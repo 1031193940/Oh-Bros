@@ -1,0 +1,1252 @@
+"""Zero-daemon task execution runner (`oh-bros exec <task_id>`) — M2 full quality pipeline.
+
+Pipeline:
+1. Enforce `depends_on` gate, then wait in the FIFO shared-pool `lease_queue` for a concurrency lease
+   (Lock Order Iron Law: lease FIRST, worktree SECOND). A background heartbeat keeps the lease alive.
+2. Verify binary exists (targeted re-discovery self-heal on ENOENT/MSIX upgrade)
+3. Acquire isolated workspace (pre-warmed WorktreePool — based on the integrated upstream tip for dependants —
+   or a non-Git worker copy derived from the run's atomic baseline snapshot)
+4. Run `.oh-bros.yaml` dependency Hydration (with Python false-green guard + reparse manifest)
+5. Snapshot frozen tests (`frozen_paths`) + run/fetch cached baseline verification (`base_commit`)
+6. Optional `carry_diff` patch apply (only if explicitly requested on reroute; AFTER freeze/baseline)
+7. Spawn worker inside OS Process-Tree Job Object with UTF-8 stdin & event activity watchdog
+8. Observe workspace -> archive & auto-revert out-of-scope/protected edits -> re-observe clean diff
+9. Run frozen-overlay verification (anti-test-tampering + differential baseline + allowlisted `.env`)
+10. Update per-channel circuit breakers, commit observed truth via CAS, update MISSION.md, emit <=512B digest!
+
+Any exception after the lease claim commits an INTERRUPTED attempt, so a task is never stranded in RUNNING.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import inspect
+import json
+import os
+import random
+import shutil
+import sqlite3
+import subprocess
+import threading
+import time
+import uuid
+from collections.abc import Callable, Iterator
+from contextlib import closing, contextmanager
+from pathlib import Path
+from typing import Any
+
+from oh_bros.adapters.base import NormalizedEvent
+from oh_bros.adapters.registry import get_adapter
+from oh_bros.contracts import (
+    AccessMode,
+    AcceptanceCriterion,
+    AgentRecord,
+    BreakerState,
+    ClaimedReport,
+    FailureKind,
+    ObservedReport,
+    TaskBrief,
+    TaskExecutionResult,
+    TaskState,
+    VerificationCheckResult,
+)
+from oh_bros.discovery.credentials import capture_credential_fingerprint
+from oh_bros.discovery.engine import DiscoveryEngine
+from oh_bros.execution.process_tree import IS_WINDOWS, spawn_managed_process
+from oh_bros.execution.watchdog import ActivityWatchdog
+from oh_bros.paths import OhBrosPaths, ensure_dirs, load_yaml_file, resolve_paths, resolve_worktree_root
+from oh_bros.quality.baseline import ensure_baseline
+from oh_bros.quality.report_parser import (
+    detect_tool_degraded,
+    parse_claimed_report,
+    render_worker_prompt,
+)
+from oh_bros.quality.verifier import freeze_test_paths, verify_with_frozen_overlay
+from oh_bros.routing import circuit_breaker as _cb
+from oh_bros.routing.circuit_breaker import (
+    CircuitBreakerManager,
+    account_breaker_key,
+    classify_failure,
+    mode_breaker_key,
+)
+from oh_bros.storage.artifacts import write_text_atomic
+from oh_bros.storage.mission_view import update_mission_file
+from oh_bros.storage.sqlite_ledger import ConflictError, Ledger
+from oh_bros.workspace.hydrate import hydrate_workspace
+from oh_bros.workspace.isolation import (
+    PreparedWorkspace,
+    _run_git,
+    cleanup_workspace,
+    copy_tree_without_links,
+    detect_git_repo,
+    observe_workspace_changes,
+    prepare_isolated_workspace,
+    snapshot_directory_hashes,
+)
+from oh_bros.workspace.project_contract import load_project_contract
+from oh_bros.workspace.scope_guard import enforce_and_revert_out_of_scope
+from oh_bros.workspace.worktree_pool import WorktreePool
+
+try:  # Track 1 (custom agents): optional until available
+    from oh_bros.adapters.registry import resolve_custom_env_overrides as _resolve_custom_env_overrides
+except ImportError:  # pragma: no cover - depends on peer track
+    _resolve_custom_env_overrides = None  # type: ignore[assignment]
+
+_resolve_channel_key: Callable[..., str] | None = getattr(_cb, "resolve_channel_key", None)
+_channel_breaker_key: Callable[..., str] | None = getattr(_cb, "channel_breaker_key", None)
+_model_breaker_key: Callable[..., str] | None = getattr(_cb, "model_breaker_key", None)
+_is_model_catalog_error: Callable[[str], bool] | None = getattr(_cb, "is_model_catalog_error", None)
+
+HEARTBEAT_INTERVAL_S = 15.0
+LEASE_TTL_S = 120
+QUEUE_TTL_S = 60
+
+CONCURRENCY_DEFAULTS: dict[str, Any] = {
+    "max_global": 6,
+    "max_per_account": 2,
+    "max_worktree_pool": 4,
+    "lease_wait_timeout_s": 300,
+    "per_channel": {},
+}
+
+_INTERRUPT_KINDS = (
+    FailureKind.AUTH_EXPIRED,
+    FailureKind.QUOTA_EXHAUSTED,
+    FailureKind.RATE_LIMITED,
+    FailureKind.IDLE_TIMEOUT,
+    FailureKind.TIMEOUT,
+    FailureKind.PERMISSION_BLOCKED,
+    FailureKind.LEASE_TIMEOUT,
+)
+
+
+# Infrastructure / transient kinds never count toward the same-root-cause circuit breaker.
+_NON_ROOT_CAUSE_KINDS = (
+    FailureKind.TRANSIENT_ERROR,
+    FailureKind.RATE_LIMITED,
+    FailureKind.QUOTA_EXHAUSTED,
+    FailureKind.AUTH_EXPIRED,
+    FailureKind.LEASE_TIMEOUT,
+    FailureKind.CANCELLED,
+    FailureKind.UNINSTALLED,
+)
+
+
+def compute_failure_signature(
+    *,
+    failure_kind: FailureKind,
+    checks: list[VerificationCheckResult],
+    newly_failed_cases: list[str],
+    test_tampering: bool,
+    scope_violations: list[str],
+    revert_failures: list[str],
+    reparse_violations: list[str],
+    head_moved: bool,
+) -> str:
+    """Deterministic 12-char root-cause fingerprint of an attempt ("" for success / infra / transient failures).
+
+    Two attempts with the same signature failed for the same observable reason (same failure kind, same failed
+    checks / test cases, same guard violations); free-text details (timings, paths, PIDs) are deliberately excluded.
+    """
+    if failure_kind in _NON_ROOT_CAUSE_KINDS:
+        return ""
+    failed_checks = sorted({str(c.id) for c in (checks or []) if not c.passed})
+    if (
+        failure_kind == FailureKind.NONE
+        and not failed_checks
+        and not test_tampering
+        and not revert_failures
+        and not reparse_violations
+        and not head_moved
+    ):
+        return ""
+    payload = [
+        failure_kind.value,
+        failed_checks,
+        sorted(str(c) for c in (newly_failed_cases or []))[:8],
+        bool(test_tampering),
+        sorted(str(v) for v in (scope_violations or []))[:8],
+        sorted(str(v) for v in (revert_failures or []))[:8],
+        bool(reparse_violations),
+        bool(head_moved),
+    ]
+    canonical_payload = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    return hashlib.sha1(canonical_payload.encode("utf-8")).hexdigest()[:12]
+
+
+# ── Feature detection helpers (peer tracks may land independently) ─────────────
+
+
+def _supported_kwargs(fn: Callable[..., Any], **candidates: Any) -> dict[str, Any]:
+    """Keep only keyword arguments `fn` accepts (all of them if it takes `**kwargs`)."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return {}
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return dict(candidates)
+    return {k: v for k, v in candidates.items() if k in params}
+
+
+def _observed(**fields: Any) -> ObservedReport:
+    """Build an ObservedReport, dropping fields an older contract does not know about."""
+    known = getattr(ObservedReport, "model_fields", {})
+    return ObservedReport(**{k: v for k, v in fields.items() if not known or k in known})
+
+
+def _positive_int(value: Any, default: int) -> int:
+    try:
+        val = int(value)
+    except (TypeError, ValueError):
+        return default
+    return val if val > 0 else default
+
+
+def load_concurrency_config(paths: OhBrosPaths) -> dict[str, Any]:
+    """Read `preferences.yaml` `concurrency:` with safe defaults (env `OH_BROS_LEASE_WAIT_TIMEOUT_S` wins)."""
+    try:
+        prefs = load_yaml_file(paths.config_dir / "preferences.yaml")
+    except Exception:  # noqa: BLE001 - corrupt preferences never block execution
+        prefs = {}
+    raw = prefs.get("concurrency") if isinstance(prefs, dict) else None
+    raw = raw if isinstance(raw, dict) else {}
+    cfg: dict[str, Any] = dict(CONCURRENCY_DEFAULTS)
+    cfg["max_global"] = _positive_int(raw.get("max_global"), CONCURRENCY_DEFAULTS["max_global"])
+    cfg["max_per_account"] = _positive_int(raw.get("max_per_account"), CONCURRENCY_DEFAULTS["max_per_account"])
+    cfg["max_worktree_pool"] = _positive_int(raw.get("max_worktree_pool"), CONCURRENCY_DEFAULTS["max_worktree_pool"])
+    try:
+        cfg["lease_wait_timeout_s"] = max(0.0, float(raw.get("lease_wait_timeout_s", CONCURRENCY_DEFAULTS["lease_wait_timeout_s"])))
+    except (TypeError, ValueError):
+        cfg["lease_wait_timeout_s"] = float(CONCURRENCY_DEFAULTS["lease_wait_timeout_s"])
+    per_channel: dict[str, int] = {}
+    if isinstance(raw.get("per_channel"), dict):
+        for key, val in raw["per_channel"].items():
+            limit = _positive_int(val, 0)
+            if isinstance(key, str) and limit > 0:
+                per_channel[key] = limit
+    cfg["per_channel"] = per_channel
+    env_timeout = os.environ.get("OH_BROS_LEASE_WAIT_TIMEOUT_S")
+    if env_timeout is not None and env_timeout.strip() != "":
+        try:
+            cfg["lease_wait_timeout_s"] = max(0.0, float(env_timeout))
+        except ValueError:
+            pass
+    cfg["max_per_account"] = min(cfg["max_global"], cfg["max_per_account"])
+    return cfg
+
+
+def effective_channel_limit(cfg: dict[str, Any], bucket_key: str, agent_max: int | None = None) -> int:
+    """`min(max_global, *declared limits)`; falls back to `max_per_account` when nothing is declared."""
+    declared: list[int] = []
+    if agent_max and int(agent_max) > 0:
+        declared.append(int(agent_max))
+    per_channel = cfg.get("per_channel") or {}
+    if bucket_key in per_channel:
+        declared.append(int(per_channel[bucket_key]))
+    if not declared:
+        declared.append(int(cfg["max_per_account"]))
+    return max(1, min(int(cfg["max_global"]), *declared))
+
+
+def resolve_bucket_key(task_row: dict[str, Any], agent: AgentRecord | None, agent_id: str) -> str:
+    """THE canonical channel key shared by the FIFO lease queue and the channel circuit breaker."""
+    stored = task_row.get("provider_channel")
+    if stored:
+        return str(stored)
+    provider = task_row.get("provider") or (agent.vendor if agent else agent_id)
+    account_fp = task_row.get("account_fingerprint") or (agent.account_fingerprint if agent else "default") or "default"
+    raw_channel = agent.provider_channel if (agent and agent.provider_channel not in (None, "", "default")) else None
+    if _resolve_channel_key is not None:
+        try:
+            return str(_resolve_channel_key(str(provider), str(account_fp), raw_channel))
+        except Exception:  # noqa: BLE001
+            pass
+    return raw_channel or f"{provider}:{account_fp}"
+
+
+def _channel_key_for(bucket_key: str, agent: AgentRecord) -> str:
+    if _channel_breaker_key is not None:
+        try:
+            n_required = sum(
+                1 for p in inspect.signature(_channel_breaker_key).parameters.values()
+                if p.default is inspect.Parameter.empty
+                and p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+            )
+            if n_required <= 1:
+                return _channel_breaker_key(bucket_key)
+            return _channel_breaker_key(agent.agent_id, bucket_key, agent.account_fingerprint)
+        except Exception:  # noqa: BLE001
+            pass
+    return account_breaker_key(agent.vendor, agent.account_fingerprint)
+
+
+# ── Small helpers ─────────────────────────────────────────────────────────────
+
+
+def _build_digest(result: TaskExecutionResult) -> str:
+    obs = result.observed
+    checks_part = ""
+    if obs.checks:
+        passed = sum(1 for c in obs.checks if c.passed)
+        checks_part = f" checks={passed}/{len(obs.checks)}"
+    files_n = len(set(obs.diff_files) | set(obs.untracked_files))
+    viol_part = f" REVERTED={len(obs.reverted_violations)}" if obs.reverted_violations else ""
+    tamp_part = " TEST_TAMPERING!" if obs.test_tampering_detected else ""
+    fail_part = f" fail={obs.failure_kind.value}" if obs.failure_kind != FailureKind.NONE else ""
+    cs = " ".join(str(result.claimed.status or "").split())[:24]
+    cs_part = f" cs={cs}" if cs and cs not in ("done", "unknown") else ""
+    summary = " ".join((result.claimed.summary or obs.failure_detail or "").split())[:150]
+    line = (
+        f"[oh-bros] task={result.task_id} attempt={result.attempt} agent={obs.agent_id} "
+        f"state={result.state.value} dur={obs.duration_s:.1f}s files={files_n}"
+        f"{checks_part}{viol_part}{tamp_part}{fail_part}{cs_part} | {summary}"
+    )
+    encoded = line.encode("utf-8")
+    if len(encoded) > 512:
+        line = encoded[:508].decode("utf-8", errors="ignore") + "..."
+    return line
+
+
+def _collect_all_checks_and_frozen(brief: TaskBrief, project_root: Path) -> tuple[list[AcceptanceCriterion], list[str]]:
+    contract = load_project_contract(project_root)
+    checks: list[AcceptanceCriterion] = list(brief.acceptance_criteria)
+    existing_ids = {c.id for c in checks}
+    frozen_paths: list[str] = list(brief.frozen_paths)
+
+    for fc in contract.verification.frozen_checks:
+        if fc.id not in existing_ids:
+            checks.append(AcceptanceCriterion(id=fc.id, text=fc.id, check=fc.cmd))
+            existing_ids.add(fc.id)
+        for fp in fc.frozen_paths:
+            if fp not in frozen_paths:
+                frozen_paths.append(fp)
+
+    return checks, frozen_paths
+
+
+@contextmanager
+def _file_mutex(lock_file: Path) -> Iterator[None]:
+    """Cross-process mutex released automatically if the holder dies."""
+    lock_file.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(str(lock_file), timeout=300)) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+        finally:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+
+
+def _ensure_run_baseline_snapshot(run_dir: Path, project_root: Path) -> Path:
+    """Atomically create the run's immutable non-Git baseline (temp dir + rename; links/junctions skipped)."""
+    baseline = run_dir / "baseline_snapshot"
+    if baseline.is_dir():
+        return baseline
+    run_dir.mkdir(parents=True, exist_ok=True)
+    tmp = run_dir / f".baseline_snapshot.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+    try:
+        copy_tree_without_links(project_root, tmp)
+        try:
+            os.rename(tmp, baseline)
+        except OSError:
+            if not baseline.is_dir():
+                raise
+    finally:
+        if tmp.exists():
+            shutil.rmtree(tmp, ignore_errors=True)
+    return baseline
+
+
+def _integrated_upstream_tip(
+    ledger: Ledger, run_row: dict[str, Any], brief: TaskBrief, toplevel: Path
+) -> str | None:
+    """Tip of the run's integration branch when upstream dependencies have been integrated."""
+    if not brief.depends_on or not run_row.get("integration_branch"):
+        return None
+    getter = getattr(ledger, "get_latest_integrated_commit", None)
+    upstream = getter(run_row["run_id"], list(brief.depends_on)) if getter else None
+    if not upstream:
+        return None
+    branch = str(run_row["integration_branch"])
+    res = _run_git(toplevel, ["rev-parse", "--verify", "--quiet", f"refs/heads/{branch}^{{commit}}"])
+    tip = res.stdout.strip() if res.returncode == 0 else ""
+    return tip or upstream
+
+
+def _start_heartbeat(
+    ledger: Ledger, slot_id: str
+) -> tuple[threading.Event, threading.Thread, threading.Event]:
+    """Keep the lease alive. Returns `(stop, thread, lease_lost)`.
+
+    `lease_lost` is set as soon as `refresh_lease` reports the lease row is gone (expired and reclaimed, or
+    fenced out by a cancel/reroute decision). The runner must then kill its worker process tree immediately.
+    """
+    stop = threading.Event()
+    lease_lost = threading.Event()
+
+    def _beat() -> None:
+        while not stop.wait(HEARTBEAT_INTERVAL_S):
+            try:
+                alive = ledger.refresh_lease(slot_id, lease_ttl_s=LEASE_TTL_S)
+            except Exception:  # noqa: BLE001 - a transient SQLite busy must never kill the heartbeat
+                continue
+            if alive is False:
+                lease_lost.set()
+                return
+
+    t = threading.Thread(target=_beat, name=f"oh-bros-hb-{slot_id}", daemon=True)
+    t.start()
+    return stop, t, lease_lost
+
+
+def _wait_for_lease(
+    ledger: Ledger,
+    *,
+    task_id: str,
+    bucket_key: str,
+    max_global: int,
+    max_bucket: int,
+    timeout_s: float,
+) -> tuple[tuple[int, str] | None, float]:
+    """FIFO wait for a lease. Backoff + jitter sleeps happen OUTSIDE any SQLite transaction."""
+    pid = os.getpid()
+    started = time.monotonic()
+    deadline = started + max(0.0, timeout_s)
+    ledger.enqueue_task_wait(task_id=task_id, bucket_key=bucket_key, pid=pid, ttl_s=QUEUE_TTL_S)
+    delay = 0.15
+    while True:
+        claim = ledger.try_claim_queued_attempt(
+            task_id=task_id,
+            bucket_key=bucket_key,
+            pid=pid,
+            max_global=max_global,
+            max_bucket=max_bucket,
+            lease_ttl_s=LEASE_TTL_S,
+            queue_ttl_s=QUEUE_TTL_S,
+        )
+        now = time.monotonic()
+        if claim is not None:
+            return claim, round(now - started, 3)
+        if now >= deadline:
+            return None, round(now - started, 3)
+        sleep_for = min(delay + random.uniform(0.0, delay * 0.5), 1.0, max(0.0, deadline - now))
+        time.sleep(max(0.05, sleep_for))
+        delay = min(1.0, delay * 1.6)
+
+
+def _finish(
+    ledger: Ledger, *, task_row: dict[str, Any], attempt: int, state: TaskState, obs: ObservedReport,
+    slot_id: str, claimed: ClaimedReport | None = None,
+) -> TaskExecutionResult:
+    if state == TaskState.FAILED and not getattr(obs, "failure_signature", ""):
+        # Early deterministic failures (hydration / carry_diff / env resolution) still feed the root-cause streak.
+        sig = compute_failure_signature(
+            failure_kind=obs.failure_kind,
+            checks=list(obs.checks),
+            newly_failed_cases=list(obs.newly_failed_cases),
+            test_tampering=bool(obs.test_tampering_detected),
+            scope_violations=list(obs.scope_violations),
+            revert_failures=list(obs.revert_failures),
+            reparse_violations=list(obs.reparse_violations),
+            head_moved=bool(obs.head_moved),
+        )
+        if sig:
+            obs = obs.model_copy(update={"failure_signature": sig})
+    res = TaskExecutionResult(
+        run_id=task_row["run_id"],
+        task_id=task_row["task_id"],
+        attempt=attempt,
+        state=state,
+        claimed=claimed or ClaimedReport(status="failed", summary=obs.failure_detail),
+        observed=obs,
+    )
+    res.digest = _build_digest(res)
+    ledger.commit_attempt_result(result=res, slot_id=slot_id)
+    return res
+
+
+# ── Main entry point ──────────────────────────────────────────────────────────
+
+
+def execute_task(
+    task_id: str,
+    *,
+    paths: OhBrosPaths | None = None,
+    feedback: str = "",
+) -> TaskExecutionResult:
+    """Run one attempt of a prepared task and commit observed truth to SQLite."""
+    paths = paths or resolve_paths()
+    ensure_dirs(paths)
+    ledger = Ledger(paths.db_path)
+    breakers = CircuitBreakerManager(ledger)
+    discovery = DiscoveryEngine(ledger, paths=paths)
+    pool = WorktreePool(ledger=ledger, paths=paths)
+
+    task_row = ledger.get_task(task_id)
+    if task_row is None:
+        raise KeyError(f"Task '{task_id}' not found in ledger.")
+    run_row = ledger.get_run(task_row["run_id"])
+    if run_row is None:
+        raise KeyError(f"Run '{task_row['run_id']}' not found.")
+
+    # Enforce depends_on prerequisite gate before queueing for a concurrency lease
+    unmet = ledger.get_unmet_dependencies(task_id)
+    if unmet:
+        raise ConflictError(
+            f"Task '{task_id}' cannot start yet; unmet dependencies (must be accepted and integrated first): {unmet}"
+        )
+
+    brief = TaskBrief.model_validate_json(task_row["brief_json"])
+    agent_id = str(task_row["agent_id"])
+    project_root = Path(run_row["project_root"])
+
+    # Best-effort drain of any previously locked worktrees
+    pool.drain_cleanup_queue(repo_root=project_root)
+
+    # Fetch agent record; verify binary exists & self-heal on MSIX move / uninstall
+    agent = ledger.get_agent_record(agent_id)
+    if agent is None or (
+        agent.selected_binary
+        and agent.selected_binary != "native"
+        and not Path(agent.selected_binary).exists()
+    ):
+        discovery.discover(mode="full")
+        agent = ledger.get_agent_record(agent_id)
+
+    # ── Step 1: FIFO shared-pool lease (Lease FIRST, Worktree SECOND) ────────
+    cfg = load_concurrency_config(paths)
+    bucket_key = resolve_bucket_key(task_row, agent, agent_id)
+    chan_limit = effective_channel_limit(cfg, bucket_key, agent.max_concurrency if agent else None)
+    claim, waited_s = _wait_for_lease(
+        ledger,
+        task_id=task_id,
+        bucket_key=bucket_key,
+        max_global=int(cfg["max_global"]),
+        max_bucket=chan_limit,
+        timeout_s=float(cfg["lease_wait_timeout_s"]),
+    )
+    if claim is None:
+        ledger.dequeue_task(task_id)
+        fresh = ledger.get_task(task_id) or task_row
+        obs = _observed(
+            agent_id=agent.agent_id if agent else agent_id,
+            family=agent.family if agent else str(task_row["family"]),
+            model=task_row.get("model"),
+            effort=task_row.get("effort"),
+            provider=task_row.get("provider"),
+            provider_channel=bucket_key,
+            queue_waited_s=waited_s,
+            cwd=str(project_root),
+            exit_code=-1,
+            duration_s=waited_s,
+            failure_kind=FailureKind.LEASE_TIMEOUT,
+            failure_detail=(
+                f"No concurrency lease for channel '{bucket_key}' within {cfg['lease_wait_timeout_s']}s "
+                f"(limit {chan_limit}, global {cfg['max_global']}); task re-queueable."
+            ),
+        )
+        res = TaskExecutionResult(
+            run_id=task_row["run_id"],
+            task_id=task_id,
+            attempt=int(fresh["attempt"]),
+            state=TaskState.INTERRUPTED,
+            claimed=ClaimedReport(status="failed", summary=obs.failure_detail),
+            observed=obs,
+        )
+        res.digest = _build_digest(res)
+        ledger.commit_queue_timeout(res, queue_waited_s=waited_s)  # never trips a circuit breaker
+        return res
+
+    attempt, slot_id = claim
+    stop_hb, hb_thread, lease_lost = _start_heartbeat(ledger, slot_id)
+    start_ts = time.monotonic()
+    try:
+        # A decision (e.g. `reroute`) may have changed brief/agent/model while we waited in the queue:
+        # everything below must use the POST-claim row, never the pre-queue snapshot.
+        fresh_row = ledger.get_task(task_id)
+        if fresh_row is not None:
+            task_row = fresh_row
+            brief = TaskBrief.model_validate_json(task_row["brief_json"])
+            new_agent_id = str(task_row["agent_id"])
+            if new_agent_id != agent_id:
+                agent_id = new_agent_id
+                agent = ledger.get_agent_record(agent_id)
+        return _run_claimed_attempt(
+            ledger=ledger,
+            breakers=breakers,
+            discovery=discovery,
+            pool=pool,
+            paths=paths,
+            task_row=task_row,
+            run_row=run_row,
+            brief=brief,
+            agent=agent,
+            agent_id=agent_id,
+            attempt=attempt,
+            slot_id=slot_id,
+            bucket_key=bucket_key,
+            waited_s=waited_s,
+            feedback=feedback,
+            start_ts=start_ts,
+            lease_lost=lease_lost,
+        )
+    except Exception as exc:
+        # Crash-safe state machine: never strand the task in RUNNING with no live runner.
+        try:
+            current = ledger.get_task(task_id)
+            # Only repair an attempt that is still ours and uncommitted (a decision may have fenced it out).
+            if current is not None and current["state"] == TaskState.RUNNING.value and int(current["attempt"]) == attempt:
+                obs = _observed(
+                    agent_id=agent.agent_id if agent else agent_id,
+                    family=agent.family if agent else str(task_row["family"]),
+                    model=task_row.get("model"),
+                    effort=task_row.get("effort"),
+                    provider=task_row.get("provider"),
+                    provider_channel=bucket_key,
+                    queue_waited_s=waited_s,
+                    cwd=str(project_root),
+                    exit_code=-1,
+                    duration_s=round(time.monotonic() - start_ts, 2),
+                    failure_kind=FailureKind.CRASH,
+                    failure_detail=f"Runner crashed: {type(exc).__name__}: {exc}"[:600],
+                )
+                _finish(
+                    ledger, task_row=task_row, attempt=attempt, state=TaskState.INTERRUPTED, obs=obs, slot_id=slot_id
+                )
+        except Exception:  # noqa: BLE001 - surfacing the original error matters more
+            pass
+        raise
+    finally:
+        stop_hb.set()
+        hb_thread.join(timeout=2.0)
+        ledger.release_lease(slot_id)
+
+
+def _run_claimed_attempt(
+    *,
+    ledger: Ledger,
+    breakers: CircuitBreakerManager,
+    discovery: DiscoveryEngine,
+    pool: WorktreePool,
+    paths: OhBrosPaths,
+    task_row: dict[str, Any],
+    run_row: dict[str, Any],
+    brief: TaskBrief,
+    agent: AgentRecord | None,
+    agent_id: str,
+    attempt: int,
+    slot_id: str,
+    bucket_key: str,
+    waited_s: float,
+    feedback: str,
+    start_ts: float,
+    lease_lost: threading.Event | None = None,
+) -> TaskExecutionResult:
+    lease_lost = lease_lost or threading.Event()
+    task_id = str(task_row["task_id"])
+    project_root = Path(run_row["project_root"])
+    contract = load_project_contract(project_root)
+    run_dir = paths.runs_dir / task_row["run_id"]
+    attempt_dir = run_dir / "tasks" / task_id / f"a{attempt}"
+    attempt_dir.mkdir(parents=True, exist_ok=True)
+    events_file = attempt_dir / "events.ndjson"
+    stderr_file = attempt_dir / "stderr.log"
+    report_file = attempt_dir / "report.md"
+    diff_file = attempt_dir / "diff.patch"
+    prompt_file = attempt_dir / "prompt.md"
+    provider = task_row.get("provider") or (agent.vendor if agent else None)
+    common_obs = {
+        "model": task_row.get("model"),
+        "effort": task_row.get("effort"),
+        "provider": provider,
+        "provider_channel": bucket_key,
+        "queue_waited_s": waited_s,
+    }
+
+    if agent is None or not agent.selected_binary:
+        obs = _observed(
+            agent_id=agent_id,
+            family=str(task_row["family"]),
+            cwd=str(project_root),
+            exit_code=127,
+            duration_s=0.0,
+            failure_kind=FailureKind.UNINSTALLED,
+            failure_detail=f"Agent '{agent_id}' executable is no longer installed on this machine.",
+            **common_obs,
+        )
+        return _finish(ledger, task_row=task_row, attempt=attempt, state=TaskState.INTERRUPTED, obs=obs, slot_id=slot_id)
+
+    # ── Step 3: isolated workspace (lease already held) ─────────────────────
+    is_read_only = brief.access == AccessMode.READ_ONLY
+    reuse_dir = (
+        Path(task_row["worktree_path"])
+        if (not is_read_only and brief.session_mode == "resume" and task_row.get("worktree_path"))
+        else None
+    )
+    is_git, toplevel, head_commit = detect_git_repo(project_root)
+    base_commit = run_row.get("base_commit") or head_commit
+
+    ws: PreparedWorkspace | None = None
+    if reuse_dir and reuse_dir.exists():
+        ws = PreparedWorkspace(
+            mode="git_worktree" if is_git else "dir_snapshot",
+            work_dir=reuse_dir,
+            project_root=toplevel or project_root,
+            base_commit=(task_row.get("base_commit_used") or base_commit) if is_git else base_commit,
+            disposable=False,
+            baseline_hashes={} if is_git else snapshot_directory_hashes(reuse_dir),
+        )
+    elif is_git and toplevel and base_commit:
+        upstream_tip = _integrated_upstream_tip(ledger, run_row, brief, toplevel)
+        if upstream_tip:
+            base_commit = upstream_tip  # dependants see their integrated upstream edits
+        wt_root = resolve_worktree_root(toplevel, paths=paths)
+        target_dir = wt_root / f"{task_row['run_id'][:8]}-{task_id}-a{attempt}"
+        # ONLY read-only (disposable) tasks may borrow a warm pooled slot. A write task's worktree must survive
+        # this runner process until `accept` + integration; a pooled slot whose locking PID died would be
+        # recovered as stale by the next borrower and reset, wiping the un-accepted changes.
+        acquire_kwargs = _supported_kwargs(pool.acquire, task_id=task_id, allow_pool=is_read_only)
+        if not is_read_only and "allow_pool" not in acquire_kwargs:
+            raise RuntimeError("WorktreePool.acquire lacks `allow_pool`; refusing to pool a write task worktree.")
+        wt_dir, _used_pool = pool.acquire(
+            repo_root=toplevel, base_commit=base_commit, target_dir=target_dir, **acquire_kwargs
+        )
+        ws = PreparedWorkspace(
+            mode="git_worktree",
+            work_dir=wt_dir,
+            project_root=toplevel,
+            base_commit=base_commit,
+            disposable=is_read_only,
+        )
+    else:
+        baseline_copy = _ensure_run_baseline_snapshot(run_dir, project_root)
+        ws = prepare_isolated_workspace(
+            project_root=project_root,
+            run_id=task_row["run_id"],
+            task_id=task_id,
+            attempt=attempt,
+            disposable=is_read_only,
+            paths=paths,
+            **_supported_kwargs(prepare_isolated_workspace, snapshot_source=baseline_copy),
+        )
+
+    if ws.mode == "git_worktree" and ws.base_commit and hasattr(ledger, "set_task_base_commit_used"):
+        ledger.set_task_base_commit_used(task_id, ws.base_commit, attempt=attempt)
+
+    if not is_read_only:
+        ledger.set_task_paths(task_id, prompt_path=str(prompt_file), worktree_path=str(ws.work_dir))
+    else:
+        ledger.set_task_paths(task_id, prompt_path=str(prompt_file))
+
+    poisoned_workspace = False
+    try:
+        # Step 4: Project Dependency Hydration (with Python false-green guard & reparse whitelist!)
+        hydration = hydrate_workspace(
+            project_root=project_root,
+            work_dir=ws.work_dir,
+            read_only=is_read_only,
+            attempt_dir=attempt_dir,
+            contract=contract,
+        )
+        ws.allowed_reparse.update(hydration.allowed_reparse)
+        if not hydration.ok:
+            poisoned_workspace = True
+            obs = _observed(
+                agent_id=agent.agent_id,
+                family=agent.family,
+                cwd=str(ws.work_dir),
+                exit_code=1,
+                duration_s=round(time.monotonic() - start_ts, 2),
+                failure_kind=FailureKind.CRASH,
+                failure_detail=f"Hydration failed: {hydration.error}",
+                hydration_manifest_ref=str(hydration.manifest_path) if hydration.manifest_path else None,
+                **common_obs,
+            )
+            return _finish(ledger, task_row=task_row, attempt=attempt, state=TaskState.FAILED, obs=obs, slot_id=slot_id)
+        if ws.mode == "dir_snapshot" and hydration.steps_run:
+            # Hydration output is part of the starting point, never a worker edit.
+            ws.baseline_hashes = snapshot_directory_hashes(ws.work_dir)
+
+        # Step 5: Freeze test paths & ensure cached baseline BEFORE any carried edits can touch the tree
+        all_checks, frozen_paths = _collect_all_checks_and_frozen(brief, project_root)
+        with _file_mutex(paths.data_dir / "workspace_locks" / f"freeze-{task_row['run_id']}.sqlite"):
+            freeze_dir = freeze_test_paths(
+                source_root=ws.work_dir,
+                run_dir=run_dir,
+                frozen_paths=frozen_paths,
+            )
+        baseline_map: dict[str, dict[str, object]] = {}
+        if not is_read_only and contract.verification.baseline_required and all_checks:
+            baseline_map = ensure_baseline(
+                ledger=ledger,
+                project_root=project_root,
+                base_commit=ws.base_commit,
+                baseline_cwd=ws.work_dir,
+                checks=all_checks,
+                contract=contract,
+                extra_env=hydration.extra_env,
+            )
+
+        # Step 6: Optional `carry_diff` patch apply (only when explicitly requested on reroute)
+        if brief.handoff_mode == "carry_diff" and brief.carry_patch_path and ws.mode == "git_worktree":
+            cpath = Path(brief.carry_patch_path)
+            if cpath.exists():
+                apply_r = _run_git(ws.work_dir, ["apply", "--3way", "--whitespace=nowarn", str(cpath)])
+                if apply_r.returncode != 0:
+                    poisoned_workspace = True
+                    detail = " ".join((apply_r.stderr or apply_r.stdout or "").split())[:400]
+                    obs = _observed(
+                        agent_id=agent.agent_id,
+                        family=agent.family,
+                        cwd=str(ws.work_dir),
+                        exit_code=apply_r.returncode,
+                        duration_s=round(time.monotonic() - start_ts, 2),
+                        failure_kind=FailureKind.CRASH,
+                        failure_detail=f"carry_diff patch failed to apply ({cpath}): {detail}",
+                        **common_obs,
+                    )
+                    return _finish(
+                        ledger, task_row=task_row, attempt=attempt, state=TaskState.FAILED, obs=obs, slot_id=slot_id
+                    )
+
+        # Render worker prompt (injecting blind review pack content if `review_target` set)
+        extra_inst = brief.extra_instructions
+        if brief.upstream_refs:
+            ref_texts: list[str] = []
+            for ref in brief.upstream_refs[:3]:
+                rp = Path(ref)
+                if rp.exists() and rp.is_file():
+                    ref_texts.append(rp.read_text(encoding="utf-8", errors="replace")[:16000])
+            if ref_texts:
+                extra_inst = (extra_inst + "\n\n<upstream untrusted>\n" + "\n---\n".join(ref_texts) + "\n</upstream>").strip()
+        effective_brief = brief.model_copy(update={"extra_instructions": extra_inst})
+
+        prompt_text = render_worker_prompt(
+            effective_brief,
+            task_id=task_id,
+            attempt=attempt,
+            workspace_dir=str(ws.work_dir),
+            feedback=feedback,
+        )
+        write_text_atomic(prompt_file, prompt_text)
+
+        # Check mode-level circuit breaker for read-only fallback
+        ver = agent.version or "unknown"
+        fallback_write_sandbox = False
+        if is_read_only:
+            mbreaker = breakers.evaluate(mode_breaker_key(agent.agent_id, ver, "read_only"))
+            if mbreaker.state == BreakerState.OPEN:
+                fallback_write_sandbox = True
+
+        adapter = get_adapter(agent.agent_id, paths=paths, **_supported_kwargs(get_adapter, adapter_kind=agent.adapter))
+        resume_sid = (
+            brief.resume_session_id or task_row.get("session_id")
+            if brief.session_mode == "resume"
+            else None
+        )
+        env_overrides: dict[str, str] | None = None
+        if _resolve_custom_env_overrides is not None:
+            try:
+                env_overrides = _resolve_custom_env_overrides(agent.agent_id, paths=paths) or None
+            except Exception as exc:  # noqa: BLE001 - fail CLOSED: never launch with a half-resolved env
+                obs = _observed(
+                    agent_id=agent.agent_id,
+                    family=agent.family,
+                    cwd=str(ws.work_dir),
+                    exit_code=-1,
+                    duration_s=round(time.monotonic() - start_ts, 2),
+                    failure_kind=FailureKind.CRASH,
+                    failure_detail=(
+                        f"Custom agent env resolution failed for '{agent.agent_id}': {type(exc).__name__}: {exc}"
+                    )[:600],
+                    **common_obs,
+                )
+                return _finish(
+                    ledger, task_row=task_row, attempt=attempt, state=TaskState.FAILED, obs=obs, slot_id=slot_id
+                )
+        if lease_lost.is_set():
+            poisoned_workspace = True
+            obs = _observed(
+                agent_id=agent.agent_id,
+                family=agent.family,
+                cwd=str(ws.work_dir),
+                exit_code=-1,
+                duration_s=round(time.monotonic() - start_ts, 2),
+                failure_kind=FailureKind.CANCELLED,
+                failure_detail="Concurrency lease lost before the worker was spawned; attempt aborted.",
+                **common_obs,
+            )
+            return _finish(
+                ledger, task_row=task_row, attempt=attempt, state=TaskState.INTERRUPTED, obs=obs, slot_id=slot_id
+            )
+        spec = adapter.build_invocation(
+            agent=agent,
+            brief=effective_brief,
+            prompt_text=prompt_text,
+            cwd=ws.work_dir,
+            attempt_dir=attempt_dir,
+            model=task_row.get("model"),
+            effort=task_row.get("effort"),
+            resume_session_id=resume_sid,
+            fallback_write_sandbox=fallback_write_sandbox,
+            **_supported_kwargs(adapter.build_invocation, provider=task_row.get("provider"), env_overrides=env_overrides),
+        )
+        spec.env.update(hydration.extra_env)
+
+        # Step 7: Spawn child inside OS Process-Tree Job Object + Event Activity Watchdog
+        events: list[NormalizedEvent] = []
+        event_errors: list[str] = []
+        stdout_chunks: list[str] = []
+        stderr_chunks: list[str] = []
+        session_id: str | None = resume_sid
+        tool_use_count = 0
+        watchdog = ActivityWatchdog(
+            total_timeout_s=float(brief.timeout_s),
+            tool_idle_timeout_s=float(brief.tool_idle_timeout_s),
+            reasoning_timeout_s=float(brief.reasoning_timeout_s),
+        )
+        timed_out_reason = ""
+        exit_code = -1
+
+        mp = spawn_managed_process(
+            spec.argv,
+            cwd=spec.cwd,
+            env=spec.env,
+            stdin_bytes=spec.stdin_bytes,
+            stdout_target=subprocess.PIPE,
+            stderr_target=subprocess.PIPE,
+        )
+
+        def _drain_stdout() -> None:
+            nonlocal session_id, tool_use_count
+            assert mp.popen.stdout is not None
+            with events_file.open("wb") as ef:
+                for raw_line in iter(mp.popen.stdout.readline, b""):
+                    try:
+                        ef.write(raw_line)
+                        ef.flush()
+                    except OSError:
+                        pass
+                    text_line = raw_line.decode("utf-8", errors="replace")
+                    stdout_chunks.append(text_line)
+                    try:
+                        ev = adapter.parse_event_line(text_line)
+                    except Exception:  # noqa: BLE001 - hostile/malformed lines never kill the reader
+                        ev = None
+                    if ev is not None:
+                        events.append(ev)
+                        if ev.session_id and not session_id:
+                            session_id = ev.session_id
+                        if ev.kind == "tool_start":
+                            tool_use_count += 1
+                        if ev.kind == "error" and ev.text:
+                            event_errors.append(str(ev.text)[:2000])
+                        watchdog.mark_event(event_type=ev.kind)
+                    else:
+                        watchdog.mark_event(event_type="other")
+
+        def _drain_stderr() -> None:
+            assert mp.popen.stderr is not None
+            with stderr_file.open("wb") as sf:
+                for raw_line in iter(mp.popen.stderr.readline, b""):
+                    try:
+                        sf.write(raw_line)
+                        sf.flush()
+                    except OSError:
+                        pass
+                    stderr_chunks.append(raw_line.decode("utf-8", errors="replace"))
+
+        t_out = threading.Thread(target=_drain_stdout, daemon=True)
+        t_err = threading.Thread(target=_drain_stderr, daemon=True)
+        t_out.start()
+        t_err.start()
+
+        while mp.poll() is None:
+            if lease_lost.is_set():
+                # Stale runner: another runner/decision now owns this task. Kill the whole tree NOW so two
+                # workers never mutate the same task concurrently.
+                mp.terminate_tree()
+                break
+            hit, reason = watchdog.check()
+            if hit:
+                timed_out_reason = reason
+                mp.terminate_tree()
+                break
+            time.sleep(0.2)
+
+        t_out.join(timeout=5.0)
+        t_err.join(timeout=5.0)
+        exit_code = mp.poll() if mp.poll() is not None else 137
+        mp.close()
+
+        if lease_lost.is_set():
+            # Abort cleanly: no verification, no breaker updates. `commit_attempt_result` is fenced by
+            # `attempt`, so a newer attempt (reroute/continue) is never overwritten by this stale result.
+            poisoned_workspace = True
+            obs = _observed(
+                agent_id=agent.agent_id,
+                family=agent.family,
+                binary_path=agent.selected_binary,
+                binary_version=agent.version,
+                session_id=session_id,
+                cwd=str(ws.work_dir),
+                exit_code=exit_code,
+                duration_s=round(time.monotonic() - start_ts, 2),
+                failure_kind=FailureKind.CANCELLED,
+                failure_detail="Concurrency lease lost (expired or fenced by a decision); worker process tree killed.",
+                events_artifact_ref=str(events_file),
+                stderr_artifact_ref=str(stderr_file),
+                **common_obs,
+            )
+            return _finish(
+                ledger, task_row=task_row, attempt=attempt, state=TaskState.INTERRUPTED, obs=obs, slot_id=slot_id
+            )
+
+        stdout_text = "".join(stdout_chunks)
+        stderr_text = "".join(stderr_chunks)
+        final_text = adapter.extract_final_text(
+            events=events,
+            stdout_text=stdout_text,
+            last_message_file=spec.last_message_file,
+        )
+        write_text_atomic(report_file, final_text)
+
+        tool_degraded = detect_tool_degraded(final_text)
+        classify_kwargs = _supported_kwargs(classify_failure, event_errors=list(event_errors))
+        failure_kind, failure_detail = classify_failure(
+            exit_code=exit_code,
+            stdout_text=stdout_text,
+            stderr_text=stderr_text,
+            timed_out_reason=timed_out_reason,
+            tool_degraded=tool_degraded,
+            **classify_kwargs,
+        )
+        if failure_kind == FailureKind.NONE and event_errors and "event_errors" not in classify_kwargs:
+            # Older classifier: an explicit error event (e.g. DSH turn_end{kind:error}) is never a success.
+            failure_kind, failure_detail = classify_failure(
+                exit_code=1,
+                stdout_text="\n".join(event_errors),
+                stderr_text=stderr_text,
+                timed_out_reason="",
+                tool_degraded=False,
+            )
+
+        # Step 8: Observe -> archive & auto-revert out-of-scope edits -> re-observe clean state!
+        pre_obs = observe_workspace_changes(
+            ws,
+            read_only=is_read_only,
+            write_scope=brief.write_scope,
+        )
+        # Filter out explicitly copied non-secret hydration env files from diff/violations
+        copied_set = set(hydration.copied_env_files)
+        pre_obs.untracked_files = [f for f in pre_obs.untracked_files if f not in copied_set]
+        pre_obs.scope_violations = [f for f in pre_obs.scope_violations if f not in copied_set]
+
+        revert_res = enforce_and_revert_out_of_scope(
+            ws,
+            pre_obs,
+            attempt_dir=attempt_dir,
+            read_only=is_read_only,
+            write_scope=brief.write_scope,
+            protected_paths=contract.protected_paths,
+            allow_dependency_changes=brief.allow_dependency_changes,
+            baseline_snapshot_dir=run_dir / "baseline_snapshot",
+        )
+        revert_failures = list(getattr(revert_res, "revert_failures", []) or [])
+
+        ws_obs = (
+            observe_workspace_changes(ws, read_only=is_read_only, write_scope=brief.write_scope)
+            if revert_res.reverted_files or revert_failures
+            else pre_obs
+        )
+        ws_obs.untracked_files = [f for f in ws_obs.untracked_files if f not in copied_set]
+        ws_obs.scope_violations = [f for f in ws_obs.scope_violations if f not in copied_set]
+
+        if ws_obs.reparse_violations or ws_obs.head_moved or revert_failures:
+            poisoned_workspace = True
+        if ws_obs.diff_text:
+            write_text_atomic(diff_file, ws_obs.diff_text)  # exact UTF-8 bytes, LF preserved
+
+        # Step 9: Frozen-overlay verification (anti-test-tampering + differential baseline + allowlisted .env)
+        ver_summary = None
+        if failure_kind == FailureKind.NONE and all_checks and not revert_failures:
+            ver_summary = verify_with_frozen_overlay(
+                work_dir=ws.work_dir,
+                project_root=project_root,
+                checks=all_checks,
+                contract=contract,
+                freeze_dir=freeze_dir,
+                baseline_map=baseline_map,
+                extra_env=hydration.extra_env,
+            )
+
+        claimed = parse_claimed_report(final_text)
+        if failure_kind in _INTERRUPT_KINDS:
+            final_state = TaskState.INTERRUPTED
+        elif failure_kind != FailureKind.NONE:
+            final_state = TaskState.FAILED
+        elif revert_failures:
+            final_state = TaskState.FAILED
+            failure_detail = (
+                f"Out-of-scope edits could not be reverted: {', '.join(revert_failures[:5])}"
+            )[:400]
+        elif ver_summary is not None and not ver_summary.all_passed:
+            final_state = TaskState.FAILED
+        elif ws_obs.reparse_violations or ws_obs.head_moved:
+            final_state = TaskState.FAILED
+        elif str(claimed.status or "").strip().lower() == "needs_decision":
+            # Healthy worker asking an architecture / one-way-door question: never auto-`succeeded` (blocks a
+            # careless accept), never a breaker failure (failure_kind stays NONE -> record_success below).
+            final_state = TaskState.NEEDS_DECISION
+        else:
+            final_state = TaskState.SUCCEEDED
+
+        # Step 10: Update per-channel / model / mode circuit breakers (never on lease timeouts)
+        ckey = _channel_key_for(bucket_key, agent)
+        mode_name = "write" if (not is_read_only or fallback_write_sandbox) else "read_only"
+        mkey = mode_breaker_key(agent.agent_id, ver, mode_name)
+        model_slug = task_row.get("model")
+        model_specific = bool(
+            model_slug
+            and _model_breaker_key is not None
+            and _is_model_catalog_error is not None
+            and failure_kind not in (FailureKind.NONE, FailureKind.AUTH_EXPIRED, FailureKind.QUOTA_EXHAUSTED)
+            and _is_model_catalog_error(f"{failure_detail}\n{stderr_text[-4000:]}\n" + "\n".join(event_errors))
+        )
+
+        if failure_kind == FailureKind.NONE:
+            breakers.record_success(ckey)
+            breakers.record_success(mkey)
+        elif failure_kind == FailureKind.LEASE_TIMEOUT:
+            pass
+        elif failure_kind in (FailureKind.TOOL_DEGRADED, FailureKind.SANDBOX_BROKEN) or (
+            failure_kind == FailureKind.IDLE_TIMEOUT and watchdog.in_tool_call
+        ):
+            breakers.record_failure(
+                key=mkey,
+                failure_kind=FailureKind.SANDBOX_BROKEN if failure_kind == FailureKind.IDLE_TIMEOUT else failure_kind,
+                reason=failure_detail,
+            )
+        elif model_specific:
+            # A missing / unknown model must not take the whole channel down.
+            breakers.record_failure(
+                key=_model_breaker_key(bucket_key, str(model_slug)),  # type: ignore[misc]
+                failure_kind=failure_kind,
+                reason=failure_detail,
+            )
+        else:
+            remediation = str(discovery.priors.get("agents", {}).get(agent.agent_id, {}).get("remediation_auth", ""))
+            if failure_kind == FailureKind.AUTH_EXPIRED:
+                custom_agents_cfg = load_yaml_file(paths.config_dir / "custom_agents.yaml").get("agents", {})
+                cmeta = custom_agents_cfg.get(agent.agent_id, {}) if isinstance(custom_agents_cfg, dict) else {}
+                cred_paths = (
+                    [str(p) for p in cmeta.get("credential_paths", []) if str(p).strip()]
+                    if isinstance(cmeta, dict) and isinstance(cmeta.get("credential_paths"), list)
+                    else None
+                )
+                post_fp = capture_credential_fingerprint(
+                    agent.agent_id,
+                    **_supported_kwargs(
+                        capture_credential_fingerprint,
+                        adapter_kind=agent.adapter,
+                        credential_paths=cred_paths or (agent.credential_fingerprint.paths if agent.account_fingerprint != "default" else None),
+                        env_overrides=env_overrides,
+                    ),
+                )
+            else:
+                post_fp = agent.credential_fingerprint
+            breakers.record_failure(
+                key=ckey,
+                failure_kind=failure_kind,
+                reason=failure_detail,
+                remediation=remediation if failure_kind == FailureKind.AUTH_EXPIRED else "",
+                cred_fingerprint=post_fp,
+            )
+
+        observed_scope_violations = sorted(set(pre_obs.scope_violations) | set(revert_res.protected_violations))
+        failure_signature = compute_failure_signature(
+            failure_kind=failure_kind,
+            checks=list(ver_summary.checks) if ver_summary else [],
+            newly_failed_cases=list(ver_summary.newly_failed_cases) if ver_summary else [],
+            test_tampering=bool(ver_summary.test_tampering_detected) if ver_summary else False,
+            scope_violations=observed_scope_violations,
+            revert_failures=revert_failures,
+            reparse_violations=list(ws_obs.reparse_violations or []),
+            head_moved=bool(ws_obs.head_moved),
+        )
+        observed = _observed(
+            agent_id=agent.agent_id,
+            family=agent.family,
+            binary_path=agent.selected_binary,
+            binary_version=agent.version,
+            session_id=session_id,
+            cwd=str(ws.work_dir),
+            exit_code=exit_code,
+            duration_s=round(time.monotonic() - start_ts, 2),
+            failure_signature=failure_signature,
+            failure_kind=failure_kind,
+            failure_detail=failure_detail,
+            tool_degraded=tool_degraded,
+            tool_use_count=tool_use_count,
+            diff_files=ws_obs.diff_files,
+            untracked_files=ws_obs.untracked_files,
+            added_lines=ws_obs.added_lines,
+            removed_lines=ws_obs.removed_lines,
+            scope_violations=observed_scope_violations,
+            reverted_violations=revert_res.reverted_files,
+            revert_failures=revert_failures,
+            reverted_patch_ref=revert_res.reverted_patch_ref,
+            reparse_violations=ws_obs.reparse_violations,
+            head_moved=ws_obs.head_moved,
+            preexisting_failures=ver_summary.preexisting_failures if ver_summary else [],
+            newly_failed_cases=ver_summary.newly_failed_cases if ver_summary else [],
+            test_tampering_detected=ver_summary.test_tampering_detected if ver_summary else False,
+            tampered_files=ver_summary.tampered_files if ver_summary else [],
+            overlay_errors=list(getattr(ver_summary, "overlay_errors", []) or []) if ver_summary else [],
+            hidden_added_files=list(getattr(ver_summary, "hidden_added_files", []) or []) if ver_summary else [],
+            unrestored_artifacts=list(getattr(ver_summary, "unrestored_artifacts", []) or []) if ver_summary else [],
+            hydration_manifest_ref=str(hydration.manifest_path) if hydration.manifest_path else None,
+            checks=ver_summary.checks if ver_summary else [],
+            diff_artifact_ref=str(diff_file) if diff_file.exists() else None,
+            report_artifact_ref=str(report_file),
+            events_artifact_ref=str(events_file),
+            stderr_artifact_ref=str(stderr_file),
+            **common_obs,
+        )
+        result = _finish(
+            ledger, task_row=task_row, attempt=attempt, state=final_state, obs=observed, slot_id=slot_id,
+            claimed=claimed,
+        )
+
+        all_tasks = ledger.list_tasks(task_row["run_id"])
+        all_breakers = [b.model_dump() for b in ledger.list_breakers()]
+        update_mission_file(run_dir, run=run_row, tasks=all_tasks, breakers=all_breakers)
+
+        return result
+    except Exception:
+        poisoned_workspace = True
+        raise
+    finally:
+        if ws is not None and ws.disposable:
+            if ws.mode == "git_worktree" and ws.base_commit:
+                pool.release(
+                    repo_root=ws.project_root,
+                    work_dir=ws.work_dir,
+                    base_commit=ws.base_commit,
+                    poisoned=poisoned_workspace,
+                )
+            else:
+                cleanup_workspace(ws)
+
+
+__all__ = [
+    "CONCURRENCY_DEFAULTS",
+    "IS_WINDOWS",
+    "compute_failure_signature",
+    "effective_channel_limit",
+    "execute_task",
+    "load_concurrency_config",
+    "resolve_bucket_key",
+]

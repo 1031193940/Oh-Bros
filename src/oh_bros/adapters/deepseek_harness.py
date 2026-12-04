@@ -1,0 +1,444 @@
+"""DeepSeek Harness (`dsh`) adapter with verified Cordis `--patch` isolation & Desktop credential reuse.
+
+Cordis plugin IDs verified live against `dsh --profile headless --dump-default-config` (v0.2.1-rc.2):
+- Re-enables `authorization`, `credentials`, and `deepseek-account` when `DEEPSEEK_API_KEY` is not exported,
+  and carries over non-UI LLM provider layers (`llm-pi-ai`, `agent-default-model`) from desktop profile.
+- Sets `approval.policy = never` + matching `permission.presets` to prevent headless approval deadlocks.
+- Pins `sandbox-policy` to `read-only` or `workspace-write` + `workspaceRoot = cwd`.
+- Disables `user-questions`, `session-title-llm`, `mcp-resources`, any installed `@deepseek-ai/dsh-mcp-client`,
+  and (in read-only mode) `tool-bash`, `tool-pwsh`, `tool-jobs`, `tool-workflow`.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import platform
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from oh_bros.adapters.base import InvocationSpec, NormalizedEvent, apply_safe_env_overrides
+from oh_bros.contracts import AccessMode, AgentRecord, CredentialStatus, ModelOption, TaskBrief
+from oh_bros.discovery.locators import IS_WINDOWS, parse_dsh_cmd_direct_launch
+from oh_bros.workspace.hydrate import build_shell_invocation
+
+_DSH_EFFORTS = ("low", "medium", "high", "max")
+_NATIVE_PROVIDER = "deepseek-official"
+_SECRET_KEY_PARTS = ("key", "token", "secret", "passw", "auth", "credential", "cookie", "bearer")
+
+
+def infer_model_family(model_name: str | None, fallback: str = "deepseek") -> str:
+    """Infer true underlying model vendor family so cross-family blind review is never fooled by proxies."""
+    m = (model_name or "").lower()
+    if any(k in m for k in ("claude", "opus", "sonnet", "haiku")):
+        return "anthropic"
+    if m in ("gpt", "o1", "o3", "o4") or any(k in m for k in ("gpt-", "codex", "o1-", "o3-", "o4-")):
+        return "openai"
+    if "gemini" in m:
+        return "google"
+    if "deepseek" in m:
+        return "deepseek"
+    return fallback
+
+
+def _dsh_home(env: Mapping[str, str]) -> Path:
+    return Path(env.get("DSH_HOME") or Path.home() / ".dsh").expanduser()
+
+
+def _safe_load_dsh_patch_list(path: Path) -> list[dict[str, Any]]:
+    """Load a DSH `cordis.patch.yml` array, tolerating custom YAML tags like `!!js` safely."""
+    if not path.exists() or not path.is_file():
+        return []
+
+    class _TolerantLoader(yaml.SafeLoader):
+        pass
+
+    _TolerantLoader.add_multi_constructor("tag:yaml.org,2002:js", lambda loader, suffix, node: None)
+    _TolerantLoader.add_constructor("tag:yaml.org,2002:js", lambda loader, node: None)
+    try:
+        loaded = yaml.load(path.read_text(encoding="utf-8", errors="replace"), Loader=_TolerantLoader)
+        return [e for e in loaded if isinstance(e, dict)] if isinstance(loaded, list) else []
+    except Exception:
+        return []
+
+
+def inspect_dsh_desktop_model_config(
+    *, env: Mapping[str, str] | None = None,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Read non-secret `agent-default-model` and `llm-pi-ai` entries from `~/.dsh/profiles/desktop/cordis.patch.yml`."""
+    entries = _safe_load_dsh_patch_list(
+        _dsh_home(os.environ if env is None else env) / "profiles" / "desktop" / "cordis.patch.yml"
+    )
+    default_model_entry: dict[str, Any] | None = None
+    pi_ai_entry: dict[str, Any] | None = None
+    for entry in entries:
+        eid = str(entry.get("id", ""))
+        if eid == "agent-default-model":
+            default_model_entry = entry
+        elif eid == "llm-pi-ai":
+            pi_ai_entry = entry
+    return default_model_entry, pi_ai_entry
+
+
+def _entry_config(entry: dict[str, Any] | None) -> dict[str, Any]:
+    cfg = (entry or {}).get("config")
+    return cfg if isinstance(cfg, dict) else {}
+
+
+def _declared_slugs(models: Any) -> list[str]:
+    if isinstance(models, dict):
+        models = list(models)
+    if not isinstance(models, list):
+        return []
+    slugs = []
+    for model in models:
+        if isinstance(model, dict):
+            model = model.get("slug") or model.get("id") or model.get("model") or model.get("name")
+        if isinstance(model, str) and model.strip():
+            slugs.append(model.strip())
+    return slugs
+
+
+def inspect_dsh_all_model_options(*, env: Mapping[str, str] | None = None) -> list[ModelOption]:
+    env = os.environ if env is None else env
+    default_entry, provider_entry = inspect_dsh_desktop_model_config(env=env)
+    default_cfg = _entry_config(default_entry)
+    provider_cfg = _entry_config(provider_entry)
+    default_provider = default_cfg.get("provider") or provider_cfg.get("provider") or _NATIVE_PROVIDER
+    native_credential = CredentialStatus.MISSING
+    if env.get("DEEPSEEK_API_KEY"):
+        native_credential = CredentialStatus.PRESENT
+    elif (_dsh_home(env) / "llm-deepseek").exists():
+        native_credential = CredentialStatus.UNKNOWN
+
+    credentials = {_NATIVE_PROVIDER: native_credential}
+    options: dict[tuple[str, str], ModelOption] = {}
+
+    def add_models(provider: Any, models: Any) -> None:
+        if not isinstance(provider, str) or not provider.strip():
+            return
+        provider = provider.strip().lower()
+        for slug in _declared_slugs(models):
+            key = (provider, slug.casefold())
+            if key not in options:
+                options[key] = ModelOption(
+                    slug=slug,
+                    provider=provider,
+                    provider_channel=f"{provider}:default",
+                    family=infer_model_family(slug, fallback="unknown"),
+                    credential=credentials.get(provider, CredentialStatus.PRESENT),
+                    efforts=list(_DSH_EFFORTS),
+                )
+
+    add_models(default_provider, [default_cfg.get("model")])
+    providers = provider_cfg.get("providers")
+    if isinstance(providers, dict):
+        for provider, entry in providers.items():
+            add_models(provider, entry.get("models") if isinstance(entry, dict) else entry)
+    elif isinstance(providers, list):
+        for entry in providers:
+            if isinstance(entry, dict):
+                add_models(entry.get("id") or entry.get("provider") or entry.get("name"), entry.get("models"))
+    add_models(provider_cfg.get("provider"), provider_cfg.get("models"))
+    add_models(_NATIVE_PROVIDER, ["deepseek-flash", "deepseek-chat", "deepseek-reasoner"])
+    return list(options.values())
+
+
+def _find_user_mcp_plugin_ids(env: Mapping[str, str]) -> list[str]:
+    """Detect any user-configured `@deepseek-ai/dsh-mcp-client` entries to disable during worker runs."""
+    ids: list[str] = []
+    for prof in ("headless", "desktop"):
+        for fname in ("cordis.patch.yml", "cordis.yml"):
+            for entry in _safe_load_dsh_patch_list(_dsh_home(env) / "profiles" / prof / fname):
+                name = str(entry.get("name", ""))
+                eid = str(entry.get("id", ""))
+                if eid and eid not in ids and any(
+                    marker in value.lower()
+                    for marker in ("mcp-client", "mcp-server")
+                    for value in (name, eid)
+                ):
+                    ids.append(eid)
+    return ids
+
+
+def _without_secrets(value: Any, parents: frozenset[int] = frozenset()) -> Any:
+    if id(value) in parents:
+        return None
+    if isinstance(value, dict):
+        sanitized = {}
+        for key, item in value.items():
+            name = str(key).casefold()
+            if name == "headers" or any(part in name for part in _SECRET_KEY_PARTS):
+                continue
+            sanitized[key] = _without_secrets(item, parents | {id(value)})
+        return sanitized
+    if isinstance(value, list):
+        return [_without_secrets(item, parents | {id(value)}) for item in value]
+    return value
+
+
+def generate_dsh_overlay(
+    *,
+    cwd: Path,
+    read_only: bool,
+    model: str | None = None,
+    effort: str | None = None,
+    reuse_desktop_credentials: bool = True,
+    provider: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> list[dict[str, Any]]:
+    """Build the verified Cordis `--patch` overlay array for a single headless DSH task."""
+    sandbox_mode = "read-only" if read_only else "workspace-write"
+    plat = "win32" if platform.system() == "Windows" else ("darwin" if platform.system() == "Darwin" else None)
+
+    overlay: list[dict[str, Any]] = []
+    env = os.environ if env is None else env
+
+    if reuse_desktop_credentials:
+        account_entry: dict[str, Any] = {"id": "deepseek-account", "disabled": False}
+        if plat is not None:
+            account_entry["config"] = {"desktopPlatform": plat}
+        overlay.extend(
+            [
+                {"id": "authorization", "disabled": False},
+                {"id": "credentials", "disabled": False},
+                account_entry,
+            ]
+        )
+
+    overlay.extend(
+        [
+            {"id": "approval", "config": {"policy": "never"}},
+            {
+                "id": "sandbox-policy",
+                "config": {
+                    "mode": sandbox_mode,
+                    "workspaceRoot": str(cwd.resolve()),
+                },
+            },
+            {
+                "id": "permission",
+                "config": {
+                    "defaultPreset": sandbox_mode,
+                    "presets": {
+                        "read-only": {"sandbox": "read-only", "approval": "never"},
+                        "workspace-write": {"sandbox": "workspace-write", "approval": "never"},
+                    },
+                },
+            },
+            {"id": "user-questions", "disabled": True},
+            {"id": "session-title-llm", "disabled": True},
+            {"id": "mcp-resources", "disabled": True},
+        ]
+    )
+
+    # Strip any user-mounted MCP client plugins so DSH workers cannot recurse into Oh-Bros MCP
+    for mcp_id in _find_user_mcp_plugin_ids(env):
+        overlay.append({"id": mcp_id, "disabled": True})
+
+    if read_only:
+        for tool_id in ("tool-bash", "tool-pwsh", "tool-jobs", "tool-workflow"):
+            overlay.append({"id": tool_id, "disabled": True})
+
+    # Inherit Desktop LLM provider configuration (`llm-pi-ai` + `agent-default-model`) cleanly
+    desktop_model, desktop_providers = inspect_dsh_desktop_model_config(env=env) if reuse_desktop_credentials else (None, None)
+    if provider_cfg := _entry_config(desktop_providers):
+        overlay.append({"id": "llm-pi-ai", "config": _without_secrets(provider_cfg)})
+    cfg = _without_secrets(_entry_config(desktop_model))
+    if provider:
+        cfg["provider"] = provider
+    if model and model != "default":
+        cfg["model"] = model
+    if effort and effort != "default":
+        cfg["reasoningEffort"] = effort
+    if cfg:
+        overlay.append({"id": "agent-default-model", "config": cfg})
+
+    return overlay
+
+
+def write_dsh_overlay_file(path: Path, overlay: list[dict[str, Any]]) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        yaml.safe_dump(overlay, allow_unicode=True, sort_keys=False),
+        encoding="utf-8",
+    )
+    return path
+
+
+def build_dsh_launcher(
+    binary: str, entry_type: str, args: list[str],
+) -> tuple[list[str] | str, dict[str, str], list[str]]:
+    if entry_type != "cmd":
+        return [binary, *args], {}, []
+    direct = parse_dsh_cmd_direct_launch(Path(binary))
+    if direct:
+        argv, env = direct
+        return [*argv, *args], env, ["Launched underlying Electron/Node binary directly (bypassed cmd.exe)."]
+
+    tokens = [binary, *args]
+    if IS_WINDOWS and any(not token or any(c.isspace() or c in '&|<>()^%!"' for c in token) for token in tokens):
+        if any(any(c in '%"\0\r\n' for c in token) for token in tokens):
+            raise ValueError("Unsupported quoting character in DSH batch launcher arguments.")
+        argv = build_shell_invocation(" ".join(f'"{token}"' for token in tokens))
+        assert isinstance(argv, str)
+        # Disable delayed expansion so exclamation marks in paths remain literal.
+        argv = argv.replace(' /d /s /c "', ' /d /v:off /s /c "', 1)
+    else:
+        argv = ["cmd", "/d", "/s", "/c", *tokens]
+    return argv, {}, ["Fallback to controlled cmd /d /s /c wrapper."]
+
+
+class DeepSeekHarnessAdapter:
+    agent_id = "deepseek-harness"
+
+    def build_invocation(
+        self,
+        *,
+        agent: AgentRecord,
+        brief: TaskBrief,
+        prompt_text: str,
+        cwd: Path,
+        attempt_dir: Path,
+        model: str | None,
+        effort: str | None,
+        resume_session_id: str | None,
+        fallback_write_sandbox: bool,
+        provider: str | None = None,
+        env_overrides: dict[str, str] | None = None,
+        overlay_path: Path | None = None,
+    ) -> InvocationSpec:
+        assert agent.selected_binary, "deepseek-harness binary missing"
+        env = apply_safe_env_overrides(
+            os.environ.copy(), env_overrides,
+            strip_inherited_auth=(agent.account_fingerprint != "default"),
+            adapter_kind=self.agent_id,
+        )
+        provider = provider or brief.provider
+        if not provider and brief.provider_channel:
+            channel = brief.provider_channel
+            matching = [
+                option for option in agent.model_options
+                if option.provider_channel == channel or option.provider_channel == f"{option.provider}:{channel}"
+            ]
+            option = next((option for option in matching if option.slug == model), matching[0] if matching else None)
+            provider = option.provider if option else channel.split(":", 1)[0]
+        if not provider and model:
+            matching = [option for option in agent.model_options if option.slug.casefold() == model.casefold()]
+            option = next((option for option in matching if option.provider_channel == agent.provider_channel), None)
+            if option or len(matching) == 1:
+                provider = (option or matching[0]).provider
+
+        is_read_only = brief.access == AccessMode.READ_ONLY and not fallback_write_sandbox
+        overlay = generate_dsh_overlay(
+            cwd=cwd,
+            read_only=is_read_only,
+            model=model,
+            effort=effort,
+            reuse_desktop_credentials=True,
+            provider=provider,
+            env=env,
+        )
+        overlay_path = write_dsh_overlay_file(overlay_path or attempt_dir / "dsh_overlay.yml", overlay)
+
+        args = [
+            "--profile",
+            "headless",
+            "--patch",
+            str(overlay_path),
+            "--json",
+        ]
+        if resume_session_id:
+            args.extend(["--session-id", resume_session_id])
+        args.append("-")
+        argv, launcher_env, notes = build_dsh_launcher(agent.selected_binary, agent.selected_entry_type, args)
+        env.update(launcher_env)
+
+        return InvocationSpec(
+            argv=argv,
+            cwd=cwd,
+            env=env,
+            stdin_bytes=prompt_text.encode("utf-8"),
+            notes=notes,
+        )
+
+    def parse_event_line(self, line: str) -> NormalizedEvent | None:
+        s = line.strip()
+        if not s or not s.startswith("{"):
+            return None
+        try:
+            obj = json.loads(s)
+        except (json.JSONDecodeError, ValueError, RecursionError):
+            return None
+        if not isinstance(obj, dict):
+            return None
+
+        sid = obj.get("sessionId") or obj.get("session_id")
+        ev_type = str(obj.get("type") or obj.get("event") or "").lower()
+
+        if ev_type == "session" and sid:
+            return NormalizedEvent(kind="session_started", session_id=str(sid), raw=obj)
+
+        if ev_type == "status":
+            reason = obj.get("reason")
+            if isinstance(reason, dict) and reason.get("kind") == "error":
+                err = reason.get("error", {})
+                msg = str(err.get("message") or err) if isinstance(err, dict) else str(err)
+                return NormalizedEvent(kind="error", session_id=str(sid) if sid else None, text=msg, raw=obj)
+            return NormalizedEvent(kind="other", session_id=str(sid) if sid else None, raw=obj)
+
+        if "tool" in ev_type and ("end" in ev_type or "result" in ev_type):
+            return NormalizedEvent(kind="tool_end", session_id=str(sid) if sid else None, raw=obj)
+        if "tool" in ev_type and ("start" in ev_type or "call" in ev_type):
+            return NormalizedEvent(
+                kind="tool_start",
+                session_id=str(sid) if sid else None,
+                tool_name=str(obj.get("name") or obj.get("tool") or ""),
+                raw=obj,
+            )
+
+        if ev_type == "final":
+            text = obj.get("text") or obj.get("result")
+            return NormalizedEvent(
+                kind="final",
+                session_id=str(sid) if sid else None,
+                text=str(text) if isinstance(text, str) else None,
+                raw=obj,
+            )
+
+        if ev_type in ("text", "message", "assistant_message"):
+            text = obj.get("text") or obj.get("content") or obj.get("message")
+            return NormalizedEvent(
+                kind="message",
+                session_id=str(sid) if sid else None,
+                text=str(text) if isinstance(text, str) else None,
+                raw=obj,
+            )
+
+        if ev_type in ("error", "failed"):
+            return NormalizedEvent(
+                kind="error",
+                session_id=str(sid) if sid else None,
+                text=str(obj.get("error") or obj.get("message") or ""),
+                raw=obj,
+            )
+
+        return NormalizedEvent(kind="other", session_id=str(sid) if sid else None, raw=obj)
+
+    def extract_final_text(
+        self,
+        *,
+        events: list[NormalizedEvent],
+        stdout_text: str,
+        last_message_file: Path | None,
+    ) -> str:
+        for ev in reversed(events):
+            if ev.kind == "final" and ev.text:
+                return ev.text
+        messages = [ev.text for ev in events if ev.kind == "message" and ev.text]
+        if messages:
+            return "".join(messages)
+        return stdout_text.strip()

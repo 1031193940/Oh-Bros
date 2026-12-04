@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+dist/
+build/
+*.egg-info/
+.oh-bros-local/
+*.db
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm

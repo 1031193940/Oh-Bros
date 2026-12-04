@@ -1,0 +1,143 @@
+# Built-in default capability priors & ordered fallback chains for Oh-Bros.
+# Users can override any entry in ~/.config/oh-bros/preferences.yaml or machine.yaml.
+
+agents:
+  claude-code:
+    display_name: Claude Code
+    vendor: anthropic
+    family: anthropic
+    executor: cli
+    capabilities: [code_read, code_write, shell, internal_subagents, resume]
+    efforts: [low, medium, high, xhigh, max]
+    default_effort: high
+    tested_versions: ">=2.0.0,<3.0.0"
+    remediation_auth: "Run `claude login` (or refresh your Claude/Bedrock credentials)."
+
+  codex:
+    display_name: Codex CLI
+    vendor: openai
+    family: openai
+    executor: cli
+    capabilities: [code_read, code_write, shell, sandbox, resume, fork]
+    efforts: [low, medium, high, xhigh, max]
+    default_effort: high
+    tested_versions: ">=0.100.0,<1.0.0"
+    remediation_auth: "Open Codex Desktop or run `codex login` to refresh OpenAI auth."
+
+  deepseek-harness:
+    display_name: DeepSeek Harness
+    vendor: deepseek
+    family: deepseek
+    executor: cli
+    capabilities: [code_read, code_write, shell, office, python, node, resume]
+    efforts: [low, medium, high, max]
+    default_effort: high
+    tested_versions: ">=0.1.0,<1.0.0"
+    remediation_auth: "Configure DeepSeek Harness credentials in Desktop or `~/.dsh/profiles/headless`."
+
+  native:research:
+    display_name: Antigravity Research Subagent
+    vendor: google
+    family: google
+    executor: native
+    capabilities: [code_read, web]
+    efforts: [default]
+    default_effort: default
+
+  native:browser:
+    display_name: Antigravity Browser Subagent
+    vendor: google
+    family: google
+    executor: native
+    capabilities: [browser, ui_verify]
+    efforts: [default]
+    default_effort: default
+
+  native:self:
+    display_name: Antigravity Self Subagent
+    vendor: google
+    family: google
+    executor: native
+    capabilities: [code_read, code_write, shell]
+    efforts: [default]
+    default_effort: default
+
+# Ordered fallback chains per role. Routing deterministically skips unavailable,
+# circuit-broken, or excluded-family agents and falls back gracefully.
+fallback_chains:
+  explore:
+    - native:research
+    - claude-code
+    - codex
+    - deepseek-harness
+  design:
+    - claude-code
+    - codex
+    - deepseek-harness
+    - native:self
+  implement:
+    - claude-code
+    - codex
+    - deepseek-harness
+    - native:self
+  verify_review:
+    - claude-code
+    - codex
+    - deepseek-harness
+    - native:self
+  verify_ui:
+    - native:browser
+
+tier_rules:
+  flagship: "(?:^|[^a-z])(opus|astra|pro|max|reasoner)(?:$|[^a-z])"
+  workhorse: "(?:^|[^a-z])(sonnet|sol|standard|chat)(?:$|[^a-z])"
+  fast: "(?:^|[^a-z])(flash|haiku|mini|lite|nano|terra|luna)(?:$|[^a-z])"
+
+role_risk_tier_matrix:
+  explore:
+    low: fast
+    medium: fast
+    high: flagship
+  design:
+    low: flagship
+    medium: flagship
+    high: flagship
+  implement:
+    low: fast
+    medium: workhorse
+    high: flagship
+  verify_review:
+    low: fast
+    medium: workhorse
+    high: flagship
+  verify_ui:
+    low: workhorse
+    medium: workhorse
+    high: flagship
+
+tier_effort_map:
+  fast: low
+  workhorse: high
+  flagship: xhigh
+
+effort_ladder:
+  explore:
+    low: low
+    medium: medium
+    high: medium
+  design:
+    low: medium
+    medium: high
+    high: xhigh
+  implement:
+    low: medium
+    medium: high
+    high: xhigh
+  verify_review:
+    low: medium
+    medium: high
+    high: xhigh
+  verify_ui:
+    low: default
+    medium: default
+    high: default

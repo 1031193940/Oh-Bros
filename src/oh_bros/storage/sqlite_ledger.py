@@ -1,0 +1,1947 @@
+"""SQLite WAL ledger with idempotent task creation, revision CAS, fencing leases and a FIFO lease queue.
+
+Schema history:
+- v1: M1 tables (runs/tasks/leases/agents_cache/circuit_breakers/decisions/telemetry)
+- v2: M2 columns + scope_leases / baselines / integration_log / cleanup_queue
+- v3: FIFO shared-pool `lease_queue`, cross-process `apply_locks`, normalized project roots, provider-channel
+      columns and queue/integration bookkeeping columns.
+- v4: governance columns — same-root-cause streak (`last_failure_sig`, `failure_streak`, `last_counted_attempt`),
+      `continue_count` cap, and decision audit (`decisions.failure_sig`, `decisions.override_reason`).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import sqlite3
+import uuid
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Iterator
+
+from oh_bros.contracts import (
+    AccessMode,
+    AgentRecord,
+    CircuitBreakerRecord,
+    DecisionKind,
+    FailureKind,
+    TaskBrief,
+    TaskExecutionResult,
+    TaskState,
+    utc_now_iso,
+)
+from oh_bros.workspace.scope_lock import normalize_pattern, scopes_overlap
+
+SCHEMA_VERSION = 4
+
+MAX_CONTINUES = 2
+SAME_ROOT_CAUSE_LIMIT = 2
+
+# Write tasks in these states still own their write-scope lease (retryable / undecided / in flight).
+ACTIVE_SCOPE_STATES: tuple[str, ...] = (
+    TaskState.PREPARED.value,
+    TaskState.QUEUED.value,
+    TaskState.RUNNING.value,
+    TaskState.SUCCEEDED.value,
+    TaskState.INTERRUPTED.value,
+    TaskState.FAILED.value,
+    TaskState.NEEDS_DECISION.value,
+)
+# States from which a new attempt may be claimed.
+CLAIMABLE_STATES: tuple[str, ...] = (
+    TaskState.PREPARED.value,
+    TaskState.QUEUED.value,
+    TaskState.INTERRUPTED.value,
+    TaskState.FAILED.value,
+)
+
+_RUN_ID_RE = re.compile(r"[A-Za-z0-9._-]{1,128}")
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS schema_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS runs (
+    run_id TEXT PRIMARY KEY,
+    project_root TEXT NOT NULL,
+    objective TEXT NOT NULL DEFAULT '',
+    base_commit TEXT,
+    status TEXT NOT NULL DEFAULT 'active',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS tasks (
+    task_id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    family TEXT NOT NULL,
+    model TEXT,
+    effort TEXT,
+    state TEXT NOT NULL,
+    revision INTEGER NOT NULL DEFAULT 1,
+    attempt INTEGER NOT NULL DEFAULT 0,
+    brief_json TEXT NOT NULL,
+    prompt_path TEXT,
+    worktree_path TEXT,
+    session_id TEXT,
+    result_json TEXT,
+    digest TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(run_id, request_id),
+    FOREIGN KEY(run_id) REFERENCES runs(run_id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_tasks_run_state ON tasks(run_id, state);
+
+CREATE TABLE IF NOT EXISTS leases (
+    slot_id TEXT PRIMARY KEY,
+    account_key TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    attempt INTEGER NOT NULL,
+    pid INTEGER NOT NULL,
+    heartbeat_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_leases_account ON leases(account_key);
+
+CREATE TABLE IF NOT EXISTS agents_cache (
+    agent_id TEXT PRIMARY KEY,
+    record_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS circuit_breakers (
+    breaker_key TEXT PRIMARY KEY,
+    record_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS decisions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    decision TEXT NOT NULL,
+    feedback TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS telemetry (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    agent_id TEXT NOT NULL,
+    family TEXT NOT NULL,
+    role TEXT NOT NULL,
+    model TEXT,
+    effort TEXT,
+    attempt INTEGER NOT NULL,
+    succeeded INTEGER NOT NULL,
+    scope_violated INTEGER NOT NULL DEFAULT 0,
+    tool_degraded INTEGER NOT NULL DEFAULT 0,
+    failure_kind TEXT NOT NULL DEFAULT 'none',
+    duration_s REAL NOT NULL DEFAULT 0.0,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_telemetry_agent_role ON telemetry(agent_id, role);
+
+CREATE TABLE IF NOT EXISTS scope_leases (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    pattern TEXT NOT NULL,
+    acquired_at TEXT NOT NULL,
+    FOREIGN KEY(run_id) REFERENCES runs(run_id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_scope_leases_run ON scope_leases(run_id, task_id);
+
+CREATE TABLE IF NOT EXISTS baselines (
+    repo_hash TEXT NOT NULL,
+    base_commit TEXT NOT NULL,
+    check_id TEXT NOT NULL,
+    exit_code INTEGER NOT NULL,
+    failed_cases_json TEXT NOT NULL DEFAULT '[]',
+    excerpt TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (repo_hash, base_commit, check_id)
+);
+
+CREATE TABLE IF NOT EXISTS integration_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    commit_sha TEXT,
+    conflict_pack_ref TEXT,
+    detail TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS cleanup_queue (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    path TEXT NOT NULL UNIQUE,
+    mode TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    retries INTEGER NOT NULL DEFAULT 0,
+    next_retry_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS lease_queue (
+    ticket INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id TEXT NOT NULL UNIQUE,
+    bucket_key TEXT NOT NULL,
+    pid INTEGER NOT NULL,
+    enqueued_at TEXT NOT NULL,
+    heartbeat_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_lease_queue_bucket_ticket ON lease_queue(bucket_key, ticket);
+
+CREATE TABLE IF NOT EXISTS apply_locks (
+    norm_project_root TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    pid INTEGER NOT NULL,
+    acquired_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+);
+"""
+
+# (table, column, definition) — applied idempotently inside ONE `BEGIN IMMEDIATE` migration transaction.
+_COLUMN_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
+    # v2
+    ("runs", "integration_branch", "TEXT"),
+    ("runs", "integration_worktree", "TEXT"),
+    ("runs", "applied_state", "TEXT NOT NULL DEFAULT 'unapplied'"),
+    ("runs", "rollback_ref", "TEXT"),
+    ("tasks", "depends_on_json", "TEXT NOT NULL DEFAULT '[]'"),
+    ("tasks", "integrated", "INTEGER NOT NULL DEFAULT 0"),
+    ("tasks", "integration_commit", "TEXT"),
+    # v3
+    ("runs", "norm_project_root", "TEXT"),
+    ("tasks", "queued_at", "TEXT"),
+    ("tasks", "queue_bucket", "TEXT"),
+    ("tasks", "queue_waited_s", "REAL NOT NULL DEFAULT 0.0"),
+    ("tasks", "provider", "TEXT"),
+    ("tasks", "provider_channel", "TEXT"),
+    ("tasks", "account_fingerprint", "TEXT DEFAULT 'default'"),
+    ("tasks", "tier", "TEXT"),
+    ("tasks", "base_commit_used", "TEXT"),
+    ("tasks", "integrated_attempt", "INTEGER NOT NULL DEFAULT 0"),
+    # v4
+    ("tasks", "last_failure_sig", "TEXT NOT NULL DEFAULT ''"),
+    ("tasks", "failure_streak", "INTEGER NOT NULL DEFAULT 0"),
+    ("tasks", "last_counted_attempt", "INTEGER NOT NULL DEFAULT 0"),
+    ("tasks", "continue_count", "INTEGER NOT NULL DEFAULT 0"),
+    ("decisions", "failure_sig", "TEXT NOT NULL DEFAULT ''"),
+    ("decisions", "override_reason", "TEXT NOT NULL DEFAULT ''"),
+)
+
+
+class ConflictError(RuntimeError):
+    """Raised on idempotency mismatch or revision CAS failure."""
+
+
+class ScopeConflictError(ConflictError):
+    """Raised when a parallel write task's write_scope overlaps an active lease."""
+
+    def __init__(self, message: str, conflicts: list[dict[str, Any]]) -> None:
+        super().__init__(message)
+        self.conflicts = conflicts
+
+
+class LeaseUnavailableError(RuntimeError):
+    """Raised when concurrency slots for an account are full."""
+
+
+# ── Public helpers ─────────────────────────────────────────────────────────────
+
+
+def validate_run_id(run_id: str) -> str:
+    """Validate a run_id that is joined into filesystem paths (`runs_dir / run_id`)."""
+    if (
+        not isinstance(run_id, str)
+        or not _RUN_ID_RE.fullmatch(run_id)
+        or run_id in (".", "..")
+        or ".." in run_id
+        or "/" in run_id
+        or "\\" in run_id
+    ):
+        raise ValueError(f"Invalid run_id: {run_id!r}")
+    return run_id
+
+
+def normalize_project_root(path: str | Path) -> str:
+    """Canonical project identity: same repo via different casing / slashes / symlinks compares equal."""
+    real = os.path.realpath(str(Path(str(path)).expanduser()))
+    if os.name == "nt":
+        real = os.path.normcase(real)
+    return real
+
+
+def pid_is_alive(pid: int) -> bool:
+    """Return True if `pid` refers to a live process (conservatively True when undeterminable)."""
+    if pid <= 0:
+        return False
+    if pid == os.getpid():
+        return True
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.OpenProcess.restype = wintypes.HANDLE
+            kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+            kernel32.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+            kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+            handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+            if not handle:
+                return ctypes.get_last_error() == 5  # ERROR_ACCESS_DENIED -> exists, not ours
+            try:
+                code = wintypes.DWORD()
+                if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                    return True
+                return code.value == 259  # STILL_ACTIVE
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:  # noqa: BLE001 - never steal a lock when liveness is unknown
+            return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _iso(dt: datetime) -> str:
+    return dt.isoformat()
+
+
+def _parse_iso(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def _brief_from_json(raw: str | None) -> TaskBrief | None:
+    if not raw:
+        return None
+    try:
+        return TaskBrief.model_validate_json(raw)
+    except Exception:  # noqa: BLE001 - corrupt/legacy briefs never break ledger bookkeeping
+        return None
+
+
+def _needs_decision_msg(task_id: str) -> str:
+    return (
+        f"Task '{task_id}' is awaiting an orchestrator decision (needs_decision); resolve it first via "
+        "`oh_bros_decide` (continue with feedback | reroute | cancel)."
+    )
+
+
+def _write_patterns(brief: TaskBrief) -> list[str]:
+    out: list[str] = []
+    for p in brief.write_scope or ["*"]:
+        norm = normalize_pattern(p)
+        if norm not in out:
+            out.append(norm)
+    return out
+
+
+class Ledger:
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = db_path
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._init_db()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.db_path), timeout=10.0, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode = WAL;")
+        conn.execute("PRAGMA synchronous = NORMAL;")
+        conn.execute("PRAGMA foreign_keys = ON;")
+        conn.execute("PRAGMA busy_timeout = 5000;")
+        return conn
+
+    @contextmanager
+    def _tx(self, *, immediate: bool = False) -> Iterator[sqlite3.Connection]:
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
+            yield conn
+            conn.execute("COMMIT")
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except Exception:
+                pass
+            raise
+        finally:
+            conn.close()
+
+    # ── Schema / migrations ────────────────────────────────────────────────
+
+    def _init_db(self) -> None:
+        conn = self._connect()
+        try:
+            # executescript implicitly commits any active transaction, so run the idempotent DDL first.
+            conn.executescript(SCHEMA_SQL)
+            # Column check-then-ALTER + back-fills are serialized behind ONE write lock so concurrently
+            # opening processes can never race into "duplicate column name".
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                prior = conn.execute("SELECT value FROM schema_meta WHERE key = 'version'").fetchone()
+                try:
+                    prior_version = int(prior["value"]) if prior else None
+                except (TypeError, ValueError):
+                    prior_version = None
+                for table, column, col_def in _COLUMN_MIGRATIONS:
+                    self._ensure_column(conn, table, column, col_def)
+                self._backfill_norm_project_roots(conn)
+                if prior_version is not None and prior_version < 3:
+                    self._backfill_v1_scope_leases(conn)
+                if prior_version != SCHEMA_VERSION:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('version', ?)",
+                        (str(SCHEMA_VERSION),),
+                    )
+                conn.execute("COMMIT")
+            except Exception:
+                try:
+                    conn.execute("ROLLBACK")
+                except Exception:
+                    pass
+                raise
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _ensure_column(conn: sqlite3.Connection, table: str, column: str, col_def: str) -> None:
+        cols = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+        if column in cols:
+            return
+        try:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {col_def}")
+        except sqlite3.OperationalError as exc:
+            if "duplicate column name" not in str(exc).lower():
+                raise
+
+    @staticmethod
+    def _backfill_norm_project_roots(conn: sqlite3.Connection) -> None:
+        rows = conn.execute(
+            "SELECT run_id, project_root FROM runs WHERE norm_project_root IS NULL"
+        ).fetchall()
+        for r in rows:
+            try:
+                norm = normalize_project_root(str(r["project_root"]))
+            except (OSError, ValueError):
+                norm = str(r["project_root"])
+            conn.execute("UPDATE runs SET norm_project_root = ? WHERE run_id = ?", (norm, r["run_id"]))
+
+    @staticmethod
+    def _backfill_v1_scope_leases(conn: sqlite3.Connection) -> None:
+        """Pre-v3 in-flight write tasks keep their write-scope lock after the upgrade."""
+        placeholders = ",".join("?" for _ in ACTIVE_SCOPE_STATES)
+        rows = conn.execute(
+            f"""
+            SELECT t.task_id, t.run_id, t.brief_json, t.created_at
+            FROM tasks t
+            WHERE t.state IN ({placeholders})
+              AND NOT EXISTS (SELECT 1 FROM scope_leases sl WHERE sl.task_id = t.task_id)
+            """,
+            ACTIVE_SCOPE_STATES,
+        ).fetchall()
+        for r in rows:
+            brief = _brief_from_json(r["brief_json"])
+            if brief is None or brief.access != AccessMode.WRITE:
+                continue
+            for pat in _write_patterns(brief):
+                conn.execute(
+                    "INSERT INTO scope_leases(run_id, task_id, pattern, acquired_at) VALUES (?, ?, ?, ?)",
+                    (r["run_id"], r["task_id"], pat, r["created_at"] or utc_now_iso()),
+                )
+
+    # ── Runs ────────────────────────────────────────────────────────────────
+
+    @staticmethod
+    def _assert_no_case_collision(conn: sqlite3.Connection, run_id: str) -> None:
+        """Run directories live on case-insensitive filesystems (Windows/macOS): `Demo` and `demo` would share
+        `runs/<run_id>/` artifacts, baselines and integration state. Reject the colliding id up front."""
+        clash = conn.execute(
+            "SELECT run_id FROM runs WHERE LOWER(run_id) = LOWER(?) AND run_id != ? LIMIT 1",
+            (run_id, run_id),
+        ).fetchone()
+        if clash is not None:
+            existing_id = str(clash["run_id"])
+            raise ConflictError(
+                f"Case-insensitive run_id collision: '{run_id}' conflicts with existing run '{existing_id}'"
+            )
+
+    def ensure_run(
+        self,
+        run_id: str,
+        project_root: str,
+        objective: str = "",
+        base_commit: str | None = None,
+    ) -> dict[str, Any]:
+        validate_run_id(run_id)
+        now = utc_now_iso()
+        norm_root = normalize_project_root(project_root)
+        with self._tx(immediate=True) as conn:
+            row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+            if row is not None:
+                return dict(row)
+            self._assert_no_case_collision(conn, run_id)
+            conn.execute(
+                """
+                INSERT INTO runs(run_id, project_root, objective, base_commit, status, created_at, updated_at,
+                                 norm_project_root)
+                VALUES (?, ?, ?, ?, 'active', ?, ?, ?)
+                """,
+                (run_id, project_root, objective, base_commit, now, now, norm_root),
+            )
+            row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+            return dict(row)
+
+    def get_run(self, run_id: str) -> dict[str, Any] | None:
+        conn = self._connect()
+        try:
+            row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+            return dict(row) if row else None
+        finally:
+            conn.close()
+
+    def list_runs(self, limit: int = 20) -> list[dict[str, Any]]:
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT * FROM runs ORDER BY updated_at DESC LIMIT ?", (limit,)
+            ).fetchall()
+            return [dict(r) for r in rows]
+        finally:
+            conn.close()
+
+    # ── Tasks (Idempotent prepare + CAS) ────────────────────────────────────
+
+    @staticmethod
+    def _active_write_holders(
+        conn: sqlite3.Connection, run_id: str, *, exclude_task_id: str | None = None
+    ) -> dict[str, dict[str, Any]]:
+        placeholders = ",".join("?" for _ in ACTIVE_SCOPE_STATES)
+        rows = conn.execute(
+            f"""
+            SELECT sl.task_id, sl.pattern, t.depends_on_json
+            FROM scope_leases sl
+            JOIN tasks t ON t.task_id = sl.task_id
+            WHERE sl.run_id = ?
+              AND t.state IN ({placeholders})
+            ORDER BY sl.id ASC
+            """,
+            (run_id, *ACTIVE_SCOPE_STATES),
+        ).fetchall()
+        holders: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            tid = str(r["task_id"])
+            if exclude_task_id is not None and tid == exclude_task_id:
+                continue
+            entry = holders.setdefault(tid, {"patterns": [], "depends_on": []})
+            entry["patterns"].append(str(r["pattern"]))
+            if not entry["depends_on"]:
+                try:
+                    entry["depends_on"] = list(json.loads(r["depends_on_json"] or "[]"))
+                except (TypeError, ValueError):
+                    entry["depends_on"] = []
+        return holders
+
+    def _check_same_run_overlaps(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        run_id: str,
+        write_scope: list[str],
+        depends_on: list[str],
+        self_task_id: str | None = None,
+    ) -> None:
+        holders = self._active_write_holders(conn, run_id, exclude_task_id=self_task_id)
+        dep_set = set(depends_on)
+        conflicts: list[dict[str, Any]] = []
+        for holder_id, info in holders.items():
+            if holder_id in dep_set:
+                continue
+            if self_task_id is not None and self_task_id in set(info["depends_on"]):
+                continue  # holder is explicitly serialized behind this task
+            overlaps = scopes_overlap(write_scope, info["patterns"])
+            if overlaps:
+                conflicts.append({"task_id": holder_id, "overlaps": overlaps})
+        if conflicts:
+            raise ScopeConflictError(
+                f"write_scope overlaps active write task(s) without `depends_on`: {conflicts}",
+                conflicts=conflicts,
+            )
+
+    def prepare_task(
+        self,
+        *,
+        run_id: str,
+        request_id: str,
+        project_root: str,
+        brief: TaskBrief,
+        agent_id: str,
+        family: str,
+        model: str | None,
+        effort: str | None,
+        objective: str = "",
+        base_commit: str | None = None,
+        provider: str | None = None,
+        provider_channel: str | None = None,
+        account_fingerprint: str = "default",
+        tier: str | None = None,
+    ) -> tuple[dict[str, Any], bool]:
+        """Idempotently register a task. Returns `(task_row, created_new)`."""
+        validate_run_id(run_id)
+        brief_json = brief.model_dump_json()
+        now = utc_now_iso()
+        norm_root = normalize_project_root(project_root)
+        with self._tx(immediate=True) as conn:
+            run_row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+            if run_row is None:
+                self._assert_no_case_collision(conn, run_id)
+                conn.execute(
+                    """
+                    INSERT INTO runs(run_id, project_root, objective, base_commit, status, created_at, updated_at,
+                                     norm_project_root)
+                    VALUES (?, ?, ?, ?, 'active', ?, ?, ?)
+                    """,
+                    (run_id, project_root, objective or brief.goal, base_commit, now, now, norm_root),
+                )
+
+            existing = conn.execute(
+                "SELECT * FROM tasks WHERE run_id = ? AND request_id = ?",
+                (run_id, request_id),
+            ).fetchone()
+            if existing is not None:
+                # Semantic (not byte) comparison: a pre-upgrade serialization lacks newer default fields.
+                stored = _brief_from_json(existing["brief_json"])
+                if stored is None or stored.model_dump(mode="json") != brief.model_dump(mode="json"):
+                    raise ConflictError(
+                        f"Idempotency conflict: request_id '{request_id}' already exists in run '{run_id}' with different brief."
+                    )
+                return dict(existing), False
+
+            # Enforce parallel write-scope locks unless explicitly serialized via `depends_on`
+            if brief.access == AccessMode.WRITE:
+                self._check_same_run_overlaps(
+                    conn, run_id=run_id, write_scope=brief.write_scope, depends_on=brief.depends_on
+                )
+
+            task_id = f"t-{uuid.uuid4().hex[:10]}"
+            conn.execute(
+                """
+                INSERT INTO tasks(
+                    task_id, run_id, request_id, role, agent_id, family, model, effort,
+                    state, revision, attempt, brief_json, depends_on_json, created_at, updated_at,
+                    provider, provider_channel, account_fingerprint, tier
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    task_id,
+                    run_id,
+                    request_id,
+                    brief.role.value,
+                    agent_id,
+                    family,
+                    model,
+                    effort,
+                    TaskState.PREPARED.value,
+                    brief_json,
+                    json.dumps(brief.depends_on),
+                    now,
+                    now,
+                    provider,
+                    provider_channel,
+                    account_fingerprint or "default",
+                    tier,
+                ),
+            )
+            if brief.access == AccessMode.WRITE:
+                for pat in _write_patterns(brief):
+                    conn.execute(
+                        "INSERT INTO scope_leases(run_id, task_id, pattern, acquired_at) VALUES (?, ?, ?, ?)",
+                        (run_id, task_id, pat, now),
+                    )
+            conn.execute("UPDATE runs SET updated_at = ? WHERE run_id = ?", (now, run_id))
+            row = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+            return dict(row), True
+
+    def find_cross_run_scope_overlaps(
+        self,
+        *,
+        run_id: str,
+        project_root: str | Path,
+        write_scope: list[str],
+    ) -> list[dict[str, Any]]:
+        """Warn (never block) about active write tasks of OTHER runs on the same normalized project root."""
+        norm_root = normalize_project_root(project_root)
+        placeholders = ",".join("?" for _ in ACTIVE_SCOPE_STATES)
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                f"""
+                SELECT sl.run_id, sl.task_id, sl.pattern, t.state
+                FROM scope_leases sl
+                JOIN tasks t ON t.task_id = sl.task_id
+                JOIN runs r ON r.run_id = sl.run_id
+                WHERE sl.run_id != ?
+                  AND r.norm_project_root = ?
+                  AND t.state IN ({placeholders})
+                ORDER BY sl.id ASC
+                """,
+                (run_id, norm_root, *ACTIVE_SCOPE_STATES),
+            ).fetchall()
+        finally:
+            conn.close()
+        grouped: dict[tuple[str, str], dict[str, Any]] = {}
+        for r in rows:
+            key = (str(r["run_id"]), str(r["task_id"]))
+            entry = grouped.setdefault(
+                key, {"run_id": key[0], "task_id": key[1], "state": str(r["state"]), "patterns": []}
+            )
+            entry["patterns"].append(str(r["pattern"]))
+        out: list[dict[str, Any]] = []
+        for entry in grouped.values():
+            overlaps = scopes_overlap(write_scope, entry["patterns"])
+            if overlaps:
+                out.append(
+                    {"run_id": entry["run_id"], "task_id": entry["task_id"], "state": entry["state"], "overlaps": overlaps}
+                )
+        return out
+
+    def get_task(self, task_id: str) -> dict[str, Any] | None:
+        conn = self._connect()
+        try:
+            row = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+            return dict(row) if row else None
+        finally:
+            conn.close()
+
+    def list_tasks(self, run_id: str | None = None) -> list[dict[str, Any]]:
+        conn = self._connect()
+        try:
+            if run_id:
+                rows = conn.execute(
+                    "SELECT * FROM tasks WHERE run_id = ? ORDER BY created_at ASC", (run_id,)
+                ).fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM tasks ORDER BY updated_at DESC LIMIT 50").fetchall()
+            return [dict(r) for r in rows]
+        finally:
+            conn.close()
+
+    def list_pending_tasks(self, run_id: str | None = None) -> list[dict[str, Any]]:
+        """Tasks that are prepared/queued (not yet executed) or finished but undecided."""
+        conn = self._connect()
+        try:
+            states = (
+                TaskState.PREPARED.value,
+                TaskState.QUEUED.value,
+                TaskState.RUNNING.value,
+                TaskState.SUCCEEDED.value,
+                TaskState.INTERRUPTED.value,
+                TaskState.NEEDS_DECISION.value,
+            )
+            placeholders = ",".join("?" for _ in states)
+            if run_id:
+                rows = conn.execute(
+                    f"SELECT * FROM tasks WHERE run_id = ? AND state IN ({placeholders}) ORDER BY created_at ASC",
+                    (run_id, *states),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    f"SELECT * FROM tasks WHERE state IN ({placeholders}) ORDER BY updated_at DESC LIMIT 30",
+                    states,
+                ).fetchall()
+            return [dict(r) for r in rows]
+        finally:
+            conn.close()
+
+    def set_task_paths(
+        self,
+        task_id: str,
+        *,
+        prompt_path: str | None = None,
+        worktree_path: str | None = None,
+    ) -> None:
+        now = utc_now_iso()
+        with self._tx(immediate=True) as conn:
+            if prompt_path is not None and worktree_path is not None:
+                conn.execute(
+                    "UPDATE tasks SET prompt_path = ?, worktree_path = ?, updated_at = ? WHERE task_id = ?",
+                    (prompt_path, worktree_path, now, task_id),
+                )
+            elif prompt_path is not None:
+                conn.execute(
+                    "UPDATE tasks SET prompt_path = ?, updated_at = ? WHERE task_id = ?",
+                    (prompt_path, now, task_id),
+                )
+            elif worktree_path is not None:
+                conn.execute(
+                    "UPDATE tasks SET worktree_path = ?, updated_at = ? WHERE task_id = ?",
+                    (worktree_path, now, task_id),
+                )
+
+    def set_task_base_commit_used(self, task_id: str, base_commit: str | None, *, attempt: int | None = None) -> bool:
+        """Record which commit the worker workspace was actually created from (fenced by `attempt`)."""
+        now = utc_now_iso()
+        with self._tx(immediate=True) as conn:
+            if attempt is None:
+                cur = conn.execute(
+                    "UPDATE tasks SET base_commit_used = ?, updated_at = ? WHERE task_id = ?",
+                    (base_commit, now, task_id),
+                )
+            else:
+                cur = conn.execute(
+                    "UPDATE tasks SET base_commit_used = ?, updated_at = ? WHERE task_id = ? AND attempt = ?",
+                    (base_commit, now, task_id, attempt),
+                )
+            return cur.rowcount > 0
+
+    # ── Fencing Token Concurrency Leases ────────────────────────────────────
+
+    @staticmethod
+    def _assert_claimable(conn: sqlite3.Connection, task: sqlite3.Row | None, task_id: str) -> sqlite3.Row:
+        if task is None:
+            raise KeyError(f"Task '{task_id}' not found")
+        run = conn.execute("SELECT status FROM runs WHERE run_id = ?", (task["run_id"],)).fetchone()
+        if task["state"] == TaskState.CANCELLED.value or (run is not None and run["status"] == "cancelled"):
+            conn.execute("DELETE FROM lease_queue WHERE task_id = ?", (task_id,))
+            raise ConflictError(f"Task '{task_id}' or its run was cancelled")
+        if task["state"] == TaskState.NEEDS_DECISION.value:
+            conn.execute("DELETE FROM lease_queue WHERE task_id = ?", (task_id,))
+            raise ConflictError(_needs_decision_msg(task_id))
+        if task["state"] not in CLAIMABLE_STATES:
+            conn.execute("DELETE FROM lease_queue WHERE task_id = ?", (task_id,))
+            raise ConflictError(
+                f"Task '{task_id}' is in state '{task['state']}' and cannot start a new attempt."
+            )
+        return task
+
+    @staticmethod
+    def _insert_claim(
+        conn: sqlite3.Connection,
+        task: sqlite3.Row,
+        *,
+        account_key: str,
+        pid: int,
+        now_dt: datetime,
+        lease_ttl_s: int,
+    ) -> tuple[int, str]:
+        task_id = str(task["task_id"])
+        next_attempt = int(task["attempt"]) + 1
+        slot_id = f"lease-{task_id}-{next_attempt}"
+        now_iso = _iso(now_dt)
+        exp_iso = _iso(now_dt + timedelta(seconds=lease_ttl_s))
+        queued_at = _parse_iso(task["queued_at"]) if "queued_at" in task.keys() else None
+        waited_s = round(max(0.0, (now_dt - queued_at).total_seconds()), 3) if queued_at else 0.0
+        conn.execute("DELETE FROM lease_queue WHERE task_id = ?", (task_id,))
+        conn.execute("DELETE FROM leases WHERE slot_id = ?", (slot_id,))
+        conn.execute(
+            """
+            INSERT INTO leases(slot_id, account_key, task_id, attempt, pid, heartbeat_at, expires_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (slot_id, account_key, task_id, next_attempt, pid, now_iso, exp_iso),
+        )
+        conn.execute(
+            """
+            UPDATE tasks
+            SET state = ?, attempt = ?, revision = revision + 1, queue_waited_s = ?, updated_at = ?
+            WHERE task_id = ?
+            """,
+            (TaskState.RUNNING.value, next_attempt, waited_s, now_iso, task_id),
+        )
+        return next_attempt, slot_id
+
+    def claim_task_attempt(
+        self,
+        *,
+        task_id: str,
+        account_key: str,
+        pid: int,
+        max_per_account: int = 2,
+        max_global: int = 4,
+        lease_ttl_s: int = 120,
+    ) -> tuple[int, str]:
+        """Atomically claim a concurrency slot and increment attempt fencing token (no queueing).
+
+        Returns `(attempt_number, slot_id)`; raises `LeaseUnavailableError` when slots are full.
+        """
+        now_dt = _now()
+        now_iso = _iso(now_dt)
+        with self._tx(immediate=True) as conn:
+            conn.execute("DELETE FROM leases WHERE expires_at <= ?", (now_iso,))
+            task = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+            task = self._assert_claimable(conn, task, task_id)
+
+            global_count = conn.execute("SELECT COUNT(*) FROM leases").fetchone()[0]
+            if global_count >= max_global:
+                raise LeaseUnavailableError(
+                    f"Global concurrency limit reached ({global_count}/{max_global})."
+                )
+            per_account = min(max_global, max_per_account)
+            acct_count = conn.execute(
+                "SELECT COUNT(*) FROM leases WHERE account_key = ?", (account_key,)
+            ).fetchone()[0]
+            if acct_count >= per_account:
+                raise LeaseUnavailableError(
+                    f"Account '{account_key}' concurrency limit reached ({acct_count}/{per_account})."
+                )
+            return self._insert_claim(
+                conn, task, account_key=account_key, pid=pid, now_dt=now_dt, lease_ttl_s=lease_ttl_s
+            )
+
+    # ── FIFO shared-pool queue ───────────────────────────────────────────────
+
+    def enqueue_task_wait(self, *, task_id: str, bucket_key: str, pid: int, ttl_s: int = 60) -> int:
+        """Enqueue (or refresh) a FIFO waiting ticket for `bucket_key`. Returns the (stable) ticket number."""
+        now_dt = _now()
+        now_iso = _iso(now_dt)
+        exp_iso = _iso(now_dt + timedelta(seconds=ttl_s))
+        with self._tx(immediate=True) as conn:
+            task = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+            if task is None:
+                raise KeyError(f"Task '{task_id}' not found")
+            run = conn.execute("SELECT status FROM runs WHERE run_id = ?", (task["run_id"],)).fetchone()
+            state = str(task["state"])
+            if state in (
+                TaskState.CANCELLED.value, TaskState.ACCEPTED.value, TaskState.SUCCEEDED.value
+            ) or (run is not None and run["status"] == "cancelled"):
+                conn.execute("DELETE FROM lease_queue WHERE task_id = ?", (task_id,))
+                raise ConflictError(f"Task '{task_id}' is in state '{state}' and cannot be queued.")
+            if state == TaskState.NEEDS_DECISION.value:
+                conn.execute("DELETE FROM lease_queue WHERE task_id = ?", (task_id,))
+                raise ConflictError(_needs_decision_msg(task_id))
+            if state == TaskState.RUNNING.value:
+                raise ConflictError(f"Task '{task_id}' is already running.")
+            if state in (TaskState.PREPARED.value, TaskState.INTERRUPTED.value, TaskState.FAILED.value):
+                conn.execute(
+                    """
+                    UPDATE tasks
+                    SET state = ?, queued_at = ?, queue_bucket = ?, queue_waited_s = 0.0, updated_at = ?
+                    WHERE task_id = ?
+                    """,
+                    (TaskState.QUEUED.value, now_iso, bucket_key, now_iso, task_id),
+                )
+            elif not task["queued_at"]:
+                conn.execute(
+                    "UPDATE tasks SET queued_at = ?, queue_bucket = ? WHERE task_id = ?",
+                    (now_iso, bucket_key, task_id),
+                )
+            existing = conn.execute(
+                "SELECT ticket FROM lease_queue WHERE task_id = ?", (task_id,)
+            ).fetchone()
+            if existing is not None:
+                conn.execute(
+                    """
+                    UPDATE lease_queue SET bucket_key = ?, pid = ?, heartbeat_at = ?, expires_at = ?
+                    WHERE task_id = ?
+                    """,
+                    (bucket_key, pid, now_iso, exp_iso, task_id),
+                )
+                return int(existing["ticket"])
+            cur = conn.execute(
+                """
+                INSERT INTO lease_queue(task_id, bucket_key, pid, enqueued_at, heartbeat_at, expires_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (task_id, bucket_key, pid, now_iso, now_iso, exp_iso),
+            )
+            return int(cur.lastrowid or 0)
+
+    def try_claim_queued_attempt(
+        self,
+        *,
+        task_id: str,
+        bucket_key: str,
+        pid: int,
+        max_global: int = 6,
+        max_bucket: int = 2,
+        lease_ttl_s: int = 120,
+        queue_ttl_s: int = 60,
+    ) -> tuple[int, str] | None:
+        """In ONE `BEGIN IMMEDIATE` TX: claim a slot iff this task heads its bucket FIFO and capacity allows.
+
+        Returns `(attempt, slot_id)` on success, `None` while still waiting (ticket heartbeat refreshed).
+        """
+        now_dt = _now()
+        now_iso = _iso(now_dt)
+        q_exp_iso = _iso(now_dt + timedelta(seconds=queue_ttl_s))
+        with self._tx(immediate=True) as conn:
+            conn.execute("DELETE FROM leases WHERE expires_at <= ?", (now_iso,))
+            conn.execute("DELETE FROM lease_queue WHERE expires_at <= ?", (now_iso,))
+            task = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+            task = self._assert_claimable(conn, task, task_id)
+
+            stored_channel = task["provider_channel"] if "provider_channel" in task.keys() else None
+            if stored_channel and str(stored_channel) != bucket_key:
+                # `reroute` switched channel/agent while this runner was waiting: its bucket (and every routing
+                # input it captured pre-queue) is stale. Never claim on the old channel's capacity.
+                conn.execute("DELETE FROM lease_queue WHERE task_id = ?", (task_id,))
+                raise ConflictError(
+                    f"Task '{task_id}' was rerouted to another channel/agent while queued "
+                    f"(queued on '{bucket_key}', now '{stored_channel}'); re-run `oh-bros exec {task_id}`."
+                )
+
+            ticket_row = conn.execute("SELECT ticket FROM lease_queue WHERE task_id = ?", (task_id,)).fetchone()
+            if ticket_row is None:
+                conn.execute(
+                    """
+                    INSERT INTO lease_queue(task_id, bucket_key, pid, enqueued_at, heartbeat_at, expires_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (task_id, bucket_key, pid, now_iso, now_iso, q_exp_iso),
+                )
+            else:
+                conn.execute(
+                    "UPDATE lease_queue SET bucket_key = ?, pid = ?, heartbeat_at = ?, expires_at = ? WHERE task_id = ?",
+                    (bucket_key, pid, now_iso, q_exp_iso, task_id),
+                )
+
+            head = conn.execute(
+                "SELECT task_id FROM lease_queue WHERE bucket_key = ? ORDER BY ticket ASC LIMIT 1",
+                (bucket_key,),
+            ).fetchone()
+            if head is None or str(head["task_id"]) != task_id:
+                return None
+
+            effective_bucket_limit = max(1, min(max_global, max_bucket))
+            global_count = conn.execute("SELECT COUNT(*) FROM leases").fetchone()[0]
+            bucket_count = conn.execute(
+                "SELECT COUNT(*) FROM leases WHERE account_key = ?", (bucket_key,)
+            ).fetchone()[0]
+            if global_count >= max_global or bucket_count >= effective_bucket_limit:
+                return None
+
+            return self._insert_claim(
+                conn, task, account_key=bucket_key, pid=pid, now_dt=now_dt, lease_ttl_s=lease_ttl_s
+            )
+
+    def get_queue_status(self, task_id: str) -> dict[str, Any] | None:
+        conn = self._connect()
+        try:
+            row = conn.execute("SELECT * FROM lease_queue WHERE task_id = ?", (task_id,)).fetchone()
+            if row is None:
+                return None
+            pos = conn.execute(
+                "SELECT COUNT(*) FROM lease_queue WHERE bucket_key = ? AND ticket < ?",
+                (row["bucket_key"], row["ticket"]),
+            ).fetchone()[0]
+            task = conn.execute("SELECT queued_at FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+            since = _parse_iso(task["queued_at"] if task else None) or _parse_iso(row["enqueued_at"])
+            waited = round(max(0.0, (_now() - since).total_seconds()), 3) if since else 0.0
+            return {
+                "ticket": int(row["ticket"]),
+                "bucket_key": str(row["bucket_key"]),
+                "queue_pos": int(pos),
+                "waited_s": waited,
+            }
+        finally:
+            conn.close()
+
+    def dequeue_task(self, task_id: str) -> None:
+        with self._tx(immediate=True) as conn:
+            conn.execute("DELETE FROM lease_queue WHERE task_id = ?", (task_id,))
+
+    def commit_queue_timeout(self, result: TaskExecutionResult, *, queue_waited_s: float = 0.0) -> bool:
+        """Record a lease-wait timeout WITHOUT consuming an attempt or polluting agent telemetry."""
+        now = utc_now_iso()
+        with self._tx(immediate=True) as conn:
+            conn.execute("DELETE FROM lease_queue WHERE task_id = ?", (result.task_id,))
+            task = conn.execute(
+                "SELECT state, attempt FROM tasks WHERE task_id = ?", (result.task_id,)
+            ).fetchone()
+            if task is None or int(task["attempt"]) != result.attempt:
+                return False
+            if task["state"] not in (TaskState.QUEUED.value, TaskState.PREPARED.value):
+                return False
+            conn.execute(
+                """
+                UPDATE tasks
+                SET state = ?, revision = revision + 1, result_json = ?, digest = ?,
+                    queue_waited_s = ?, updated_at = ?
+                WHERE task_id = ? AND attempt = ?
+                """,
+                (
+                    result.state.value,
+                    result.model_dump_json(),
+                    result.digest,
+                    float(queue_waited_s),
+                    now,
+                    result.task_id,
+                    result.attempt,
+                ),
+            )
+            conn.execute("UPDATE runs SET updated_at = ? WHERE run_id = ?", (now, result.run_id))
+            return True
+
+    def refresh_lease(self, slot_id: str, lease_ttl_s: int = 120) -> bool:
+        now_dt = _now()
+        now_iso = _iso(now_dt)
+        exp_iso = _iso(now_dt + timedelta(seconds=lease_ttl_s))
+        with self._tx(immediate=True) as conn:
+            cur = conn.execute(
+                "UPDATE leases SET heartbeat_at = ?, expires_at = ? WHERE slot_id = ?",
+                (now_iso, exp_iso, slot_id),
+            )
+            return cur.rowcount > 0
+
+    def release_lease(self, slot_id: str) -> None:
+        with self._tx(immediate=True) as conn:
+            conn.execute("DELETE FROM leases WHERE slot_id = ?", (slot_id,))
+
+    def commit_attempt_result(
+        self,
+        *,
+        result: TaskExecutionResult,
+        slot_id: str | None = None,
+    ) -> bool:
+        """Commit terminal attempt state only if fencing token (`attempt`) matches!
+
+        Prevents stale/disconnected runners from overwriting newer attempts.
+        """
+        now = utc_now_iso()
+        with self._tx(immediate=True) as conn:
+            task = conn.execute(
+                """
+                SELECT attempt, state, role, last_failure_sig, failure_streak, last_counted_attempt
+                FROM tasks WHERE task_id = ?
+                """,
+                (result.task_id,),
+            ).fetchone()
+            if task is None:
+                return False
+            if int(task["attempt"]) != result.attempt:
+                # Stale runner fenced out!
+                if slot_id:
+                    conn.execute("DELETE FROM leases WHERE slot_id = ?", (slot_id,))
+                return False
+            if task["state"] in (TaskState.CANCELLED.value, TaskState.ACCEPTED.value):
+                if slot_id:
+                    conn.execute("DELETE FROM leases WHERE slot_id = ?", (slot_id,))
+                return False
+
+            # Same-root-cause streak: each attempt is counted at most once; infra / transient failures (empty
+            # signature) never touch the streak, so they can never falsely trip the root-cause halt.
+            last_sig = str(task["last_failure_sig"] or "")
+            streak = int(task["failure_streak"] or 0)
+            counted = int(task["last_counted_attempt"] or 0)
+            sig = str(getattr(result.observed, "failure_signature", "") or "")
+            if counted != result.attempt:
+                if result.state == TaskState.SUCCEEDED:
+                    last_sig, streak, counted = "", 0, result.attempt
+                elif sig:
+                    streak = streak + 1 if sig == last_sig else 1
+                    last_sig, counted = sig, result.attempt
+
+            conn.execute(
+                """
+                UPDATE tasks
+                SET state = ?,
+                    revision = revision + 1,
+                    session_id = COALESCE(?, session_id),
+                    result_json = ?,
+                    digest = ?,
+                    last_failure_sig = ?,
+                    failure_streak = ?,
+                    last_counted_attempt = ?,
+                    updated_at = ?
+                WHERE task_id = ? AND attempt = ?
+                """,
+                (
+                    result.state.value,
+                    result.observed.session_id,
+                    result.model_dump_json(),
+                    result.digest,
+                    last_sig,
+                    streak,
+                    counted,
+                    now,
+                    result.task_id,
+                    result.attempt,
+                ),
+            )
+            if slot_id:
+                conn.execute("DELETE FROM leases WHERE slot_id = ?", (slot_id,))
+            conn.execute("DELETE FROM lease_queue WHERE task_id = ?", (result.task_id,))
+
+            conn.execute(
+                """
+                INSERT INTO telemetry(
+                    agent_id, family, role, model, effort, attempt,
+                    succeeded, scope_violated, tool_degraded, failure_kind, duration_s, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    result.observed.agent_id,
+                    result.observed.family,
+                    task["role"],
+                    result.observed.model,
+                    result.observed.effort,
+                    result.attempt,
+                    1 if result.state == TaskState.SUCCEEDED else 0,
+                    1 if result.observed.scope_violations else 0,
+                    1 if result.observed.tool_degraded else 0,
+                    result.observed.failure_kind.value,
+                    result.observed.duration_s,
+                    now,
+                ),
+            )
+            conn.execute(
+                "UPDATE runs SET updated_at = ? WHERE run_id = ?", (now, result.run_id)
+            )
+            return True
+
+    # ── Decisions (Revision CAS) ────────────────────────────────────────────
+
+    def record_decision(
+        self,
+        *,
+        run_id: str,
+        task_id: str,
+        expected_revision: int,
+        decision: DecisionKind,
+        feedback: str = "",
+        new_brief: TaskBrief | None = None,
+        new_agent_id: str | None = None,
+        new_family: str | None = None,
+        new_model: str | None = None,
+        new_effort: str | None = None,
+        new_provider: str | None = None,
+        new_provider_channel: str | None = None,
+        new_account_fingerprint: str | None = None,
+        new_tier: str | None = None,
+        clear_session: bool = False,
+        override_reason: str = "",
+        spec_changed: bool = False,
+    ) -> dict[str, Any]:
+        now = utc_now_iso()
+        override = (override_reason or "").strip()
+        with self._tx(immediate=True) as conn:
+            task = conn.execute(
+                "SELECT * FROM tasks WHERE task_id = ? AND run_id = ?",
+                (task_id, run_id),
+            ).fetchone()
+            if task is None:
+                raise KeyError(f"Task '{task_id}' not found in run '{run_id}'")
+            if int(task["revision"]) != expected_revision:
+                raise ConflictError(
+                    f"Revision mismatch for task '{task_id}': expected {expected_revision}, actual {task['revision']}."
+                )
+            state = str(task["state"])
+            if state == TaskState.CANCELLED.value:
+                raise ConflictError(f"Task '{task_id}' is cancelled; no further decisions are allowed.")
+            if decision == DecisionKind.ACCEPT:
+                if state == TaskState.QUEUED.value:
+                    raise ConflictError(f"Task '{task_id}' is still queued; nothing to accept yet.")
+                if state == TaskState.PREPARED.value and not (task["worktree_path"] or task["result_json"]):
+                    raise ConflictError(f"Task '{task_id}' has not produced any work yet; nothing to accept.")
+                if not override:
+                    self._assert_accept_evidence(task, task_id=task_id, feedback=feedback)
+
+            failure_streak = int(task["failure_streak"] or 0)
+            continue_count = int(task["continue_count"] or 0)
+            reset_streak = False
+            if decision == DecisionKind.CONTINUE:
+                if not override and failure_streak >= SAME_ROOT_CAUSE_LIMIT:
+                    raise ConflictError(
+                        "same_root_cause_x2: identical deterministic failure occurred twice; modify brief/AC/scope, "
+                        "escalate tier via reroute, supply override_reason, or cancel."
+                    )
+                if not override and continue_count >= MAX_CONTINUES:
+                    raise ConflictError(
+                        f"max_continues_reached ({MAX_CONTINUES}): reroute, change spec/AC/write_scope, "
+                        "or provide override_reason."
+                    )
+                continue_count += 1
+            elif decision == DecisionKind.REROUTE:
+                if not override and not spec_changed and failure_streak >= SAME_ROOT_CAUSE_LIMIT:
+                    raise ConflictError(
+                        "same_root_cause_x2: identical deterministic failure occurred twice; a verbatim same-tier "
+                        "reroute is blocked. Pass rework_reason / escalate the tier / change brief, AC or "
+                        "write_scope, supply override_reason, or cancel."
+                    )
+                continue_count = 0
+                reset_streak = bool(override or spec_changed)
+
+            # Fence out any in-flight / queued runner: its late commit must never overwrite this decision.
+            next_attempt = int(task["attempt"])
+            if state in (TaskState.RUNNING.value, TaskState.QUEUED.value):
+                next_attempt += 1
+                conn.execute("DELETE FROM leases WHERE task_id = ?", (task_id,))
+            conn.execute("DELETE FROM lease_queue WHERE task_id = ?", (task_id,))
+
+            reset_integration = False
+            if decision == DecisionKind.ACCEPT:
+                next_state = TaskState.ACCEPTED.value
+                conn.execute("DELETE FROM scope_leases WHERE task_id = ?", (task_id,))
+            elif decision == DecisionKind.CANCEL:
+                next_state = TaskState.CANCELLED.value
+                conn.execute("DELETE FROM leases WHERE task_id = ?", (task_id,))
+                conn.execute("DELETE FROM scope_leases WHERE task_id = ?", (task_id,))
+            else:
+                # CONTINUE or REROUTE returns task to PREPARED for next `oh-bros exec <task_id>`
+                next_state = TaskState.PREPARED.value
+                reset_integration = True
+
+            updated_brief_json = new_brief.model_dump_json() if new_brief else task["brief_json"]
+            depends_on_json = json.dumps(new_brief.depends_on) if new_brief else task["depends_on_json"]
+
+            if new_brief is not None and decision in (DecisionKind.CONTINUE, DecisionKind.REROUTE):
+                self._refresh_scope_leases(conn, run_id=run_id, task_id=task_id, brief=new_brief, now=now)
+
+            conn.execute(
+                """
+                UPDATE tasks
+                SET state = ?,
+                    revision = revision + 1,
+                    attempt = ?,
+                    brief_json = ?,
+                    depends_on_json = ?,
+                    agent_id = COALESCE(?, agent_id),
+                    family = COALESCE(?, family),
+                    model = COALESCE(?, model),
+                    effort = COALESCE(?, effort),
+                    provider = COALESCE(?, provider),
+                    provider_channel = COALESCE(?, provider_channel),
+                    account_fingerprint = COALESCE(?, account_fingerprint),
+                    tier = COALESCE(?, tier),
+                    session_id = CASE WHEN ? THEN NULL ELSE session_id END,
+                    integrated = CASE WHEN ? THEN 0 ELSE integrated END,
+                    integration_commit = CASE WHEN ? THEN NULL ELSE integration_commit END,
+                    integrated_attempt = CASE WHEN ? THEN 0 ELSE integrated_attempt END,
+                    continue_count = ?,
+                    failure_streak = CASE WHEN ? THEN 0 ELSE failure_streak END,
+                    updated_at = ?
+                WHERE task_id = ?
+                """,
+                (
+                    next_state,
+                    next_attempt,
+                    updated_brief_json,
+                    depends_on_json,
+                    new_agent_id,
+                    new_family,
+                    new_model,
+                    new_effort,
+                    new_provider,
+                    new_provider_channel,
+                    new_account_fingerprint,
+                    new_tier,
+                    1 if clear_session else 0,
+                    1 if reset_integration else 0,
+                    1 if reset_integration else 0,
+                    1 if reset_integration else 0,
+                    continue_count,
+                    1 if reset_streak else 0,
+                    now,
+                    task_id,
+                ),
+            )
+            audit_feedback = feedback if (feedback.strip() or not override) else f"[override_reason] {override}"
+            conn.execute(
+                """
+                INSERT INTO decisions(run_id, task_id, revision, decision, feedback, created_at,
+                                      failure_sig, override_reason)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    run_id,
+                    task_id,
+                    expected_revision + 1,
+                    decision.value,
+                    audit_feedback,
+                    now,
+                    str(task["last_failure_sig"] or ""),
+                    override,
+                ),
+            )
+            conn.execute("UPDATE runs SET updated_at = ? WHERE run_id = ?", (now, run_id))
+            row = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+            return dict(row)
+
+    @staticmethod
+    def _assert_accept_evidence(task: sqlite3.Row, *, task_id: str, feedback: str) -> None:
+        """Evidence hard gate for `accept` (bypassed only by an explicit, audited `override_reason`)."""
+        state = str(task["state"])
+        if state in (
+            TaskState.FAILED.value,
+            TaskState.INTERRUPTED.value,
+            TaskState.NEEDS_DECISION.value,
+            TaskState.QUEUED.value,
+            TaskState.CANCELLED.value,
+        ):
+            raise ConflictError(
+                f"accept_blocked: task '{task_id}' is in state '{state}'; resolve via continue/reroute/cancel "
+                "or provide an explicit override_reason."
+            )
+        raw = task["result_json"]
+        if state == TaskState.PREPARED.value and not (task["worktree_path"] and not raw):
+            raise ConflictError(
+                f"accept_blocked: task '{task_id}' is prepared without fresh observed evidence; run "
+                "`oh-bros exec` first or provide an explicit override_reason."
+            )
+        if not raw:
+            return
+        try:
+            res = json.loads(raw)
+            if not isinstance(res, dict):
+                raise ValueError("result_json is not an object")
+        except (TypeError, ValueError, RecursionError) as exc:
+            raise ConflictError(
+                f"accept_blocked: task '{task_id}' has unreadable observed evidence ({type(exc).__name__}); "
+                "provide an explicit override_reason."
+            ) from exc
+        if not str(task["agent_id"]).startswith("native:"):
+            try:
+                res_attempt = int(res.get("attempt", 0))
+            except (TypeError, ValueError):
+                res_attempt = -1
+            if res_attempt != int(task["attempt"]):
+                raise ConflictError(
+                    f"accept_blocked: observed evidence is from attempt {res_attempt} but task '{task_id}' is at "
+                    f"attempt {task['attempt']} (fencing mismatch)."
+                )
+            obs = res.get("observed") or {}
+            reasons: list[str] = []
+            if obs.get("test_tampering_detected"):
+                reasons.append("test_tampering_detected")
+            if obs.get("revert_failures"):
+                reasons.append("revert_failures")
+            if obs.get("reparse_violations"):
+                reasons.append("reparse_violations")
+            if obs.get("head_moved"):
+                reasons.append("head_moved")
+            failed_checks = [
+                str(c.get("id", "?"))
+                for c in (obs.get("checks") or [])
+                if isinstance(c, dict) and not c.get("passed", True)
+            ]
+            if failed_checks:
+                reasons.append(f"failed_checks={failed_checks[:5]}")
+            if reasons:
+                raise ConflictError(
+                    f"accept_blocked: observed evidence for task '{task_id}' is not green ({', '.join(reasons)}); "
+                    "provide an explicit override_reason to accept anyway."
+                )
+        claimed_status = str((res.get("claimed") or {}).get("status") or "")
+        if claimed_status in ("needs_decision", "blocked") and not feedback.strip():
+            raise ConflictError(
+                "Task reported needs_decision/blocked; resolve via continue/reroute or provide explicit "
+                "override_reason/feedback"
+            )
+
+    def _refresh_scope_leases(
+        self, conn: sqlite3.Connection, *, run_id: str, task_id: str, brief: TaskBrief, now: str
+    ) -> None:
+        if brief.access != AccessMode.WRITE:
+            conn.execute("DELETE FROM scope_leases WHERE task_id = ?", (task_id,))
+            return
+        wanted = _write_patterns(brief)
+        current = [
+            str(r["pattern"])
+            for r in conn.execute(
+                "SELECT pattern FROM scope_leases WHERE task_id = ? ORDER BY id ASC", (task_id,)
+            ).fetchall()
+        ]
+        if current == wanted:
+            return
+        self._check_same_run_overlaps(
+            conn, run_id=run_id, write_scope=brief.write_scope, depends_on=brief.depends_on, self_task_id=task_id
+        )
+        conn.execute("DELETE FROM scope_leases WHERE task_id = ?", (task_id,))
+        for pat in wanted:
+            conn.execute(
+                "INSERT INTO scope_leases(run_id, task_id, pattern, acquired_at) VALUES (?, ?, ?, ?)",
+                (run_id, task_id, pat, now),
+            )
+
+    # ── Cross-process `apply` lock (per normalized project root) ────────────
+
+    def acquire_apply_lock(self, project_root: str | Path, run_id: str, pid: int, ttl_s: int = 120) -> bool:
+        """Serialize `apply_run_to_main` across processes for one normalized project root."""
+        norm_root = normalize_project_root(project_root)
+        now_dt = _now()
+        now_iso = _iso(now_dt)
+        exp_iso = _iso(now_dt + timedelta(seconds=ttl_s))
+        with self._tx(immediate=True) as conn:
+            conn.execute("DELETE FROM apply_locks WHERE expires_at <= ?", (now_iso,))
+            row = conn.execute(
+                "SELECT run_id, pid FROM apply_locks WHERE norm_project_root = ?", (norm_root,)
+            ).fetchone()
+            if row is not None:
+                if str(row["run_id"]) == run_id and int(row["pid"]) == pid:
+                    conn.execute(
+                        "UPDATE apply_locks SET expires_at = ? WHERE norm_project_root = ?", (exp_iso, norm_root)
+                    )
+                    return True
+                if pid_is_alive(int(row["pid"])):
+                    return False
+                # Holder process died mid-apply: recover the lock (the apply itself is resumable/idempotent).
+                conn.execute("DELETE FROM apply_locks WHERE norm_project_root = ?", (norm_root,))
+            conn.execute(
+                """
+                INSERT INTO apply_locks(norm_project_root, run_id, pid, acquired_at, expires_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (norm_root, run_id, pid, now_iso, exp_iso),
+            )
+            return True
+
+    def release_apply_lock(self, project_root: str | Path, run_id: str) -> None:
+        norm_root = normalize_project_root(project_root)
+        with self._tx(immediate=True) as conn:
+            conn.execute(
+                "DELETE FROM apply_locks WHERE norm_project_root = ? AND run_id = ?", (norm_root, run_id)
+            )
+
+    def get_apply_lock(self, project_root: str | Path) -> dict[str, Any] | None:
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT * FROM apply_locks WHERE norm_project_root = ? AND expires_at > ?",
+                (normalize_project_root(project_root), utc_now_iso()),
+            ).fetchone()
+            return dict(row) if row else None
+        finally:
+            conn.close()
+
+    # ── Discovery Cache & Circuit Breakers ──────────────────────────────────
+
+    def save_agent_record(self, record: AgentRecord) -> None:
+        now = utc_now_iso()
+        with self._tx(immediate=True) as conn:
+            conn.execute(
+                """
+                INSERT INTO agents_cache(agent_id, record_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(agent_id) DO UPDATE SET
+                    record_json = excluded.record_json,
+                    updated_at = excluded.updated_at
+                """,
+                (record.agent_id, record.model_dump_json(), now),
+            )
+
+    def get_agent_record(self, agent_id: str) -> AgentRecord | None:
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT record_json FROM agents_cache WHERE agent_id = ?", (agent_id,)
+            ).fetchone()
+            if not row:
+                return None
+            return AgentRecord.model_validate_json(row["record_json"])
+        finally:
+            conn.close()
+
+    def list_agent_records(self) -> list[AgentRecord]:
+        conn = self._connect()
+        try:
+            rows = conn.execute("SELECT record_json FROM agents_cache ORDER BY agent_id").fetchall()
+            return [AgentRecord.model_validate_json(r["record_json"]) for r in rows]
+        finally:
+            conn.close()
+
+    def save_breaker(self, record: CircuitBreakerRecord) -> None:
+        now = utc_now_iso()
+        with self._tx(immediate=True) as conn:
+            conn.execute(
+                """
+                INSERT INTO circuit_breakers(breaker_key, record_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(breaker_key) DO UPDATE SET
+                    record_json = excluded.record_json,
+                    updated_at = excluded.updated_at
+                """,
+                (record.key, record.model_dump_json(), now),
+            )
+
+    def get_breaker(self, breaker_key: str) -> CircuitBreakerRecord | None:
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT record_json FROM circuit_breakers WHERE breaker_key = ?", (breaker_key,)
+            ).fetchone()
+            if not row:
+                return None
+            return CircuitBreakerRecord.model_validate_json(row["record_json"])
+        finally:
+            conn.close()
+
+    def list_breakers(self) -> list[CircuitBreakerRecord]:
+        conn = self._connect()
+        try:
+            rows = conn.execute("SELECT record_json FROM circuit_breakers").fetchall()
+            return [CircuitBreakerRecord.model_validate_json(r["record_json"]) for r in rows]
+        finally:
+            conn.close()
+
+    def delete_breaker(self, breaker_key: str) -> bool:
+        with self._tx(immediate=True) as conn:
+            cur = conn.execute(
+                "DELETE FROM circuit_breakers WHERE breaker_key = ?", (breaker_key,)
+            )
+            return cur.rowcount > 0
+
+    # ── Raw Telemetry Scorecards (No black-box math!) ───────────────────────
+
+    def get_scorecard(self, agent_id: str) -> dict[str, Any]:
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                """
+                SELECT role,
+                       COUNT(*) AS total,
+                       SUM(succeeded) AS passed,
+                       SUM(scope_violated) AS scope_violations,
+                       SUM(tool_degraded) AS tool_degraded,
+                       AVG(duration_s) AS avg_duration_s
+                FROM telemetry
+                WHERE agent_id = ?
+                GROUP BY role
+                """,
+                (agent_id,),
+            ).fetchall()
+            out: dict[str, Any] = {}
+            for r in rows:
+                out[r["role"]] = {
+                    "passed": int(r["passed"] or 0),
+                    "total": int(r["total"] or 0),
+                    "scope_violations": int(r["scope_violations"] or 0),
+                    "tool_degraded": int(r["tool_degraded"] or 0),
+                    "avg_duration_s": round(float(r["avg_duration_s"] or 0.0), 1),
+                }
+            return out
+        finally:
+            conn.close()
+
+    # ── M2: Dependencies, Baselines, Integration Log, Cleanup Queue ─────────
+
+    def get_unmet_dependencies(self, task_id: str) -> list[str]:
+        """Return prerequisite task_ids that are missing, not accepted, or (write tasks) not yet integrated."""
+        conn = self._connect()
+        try:
+            row = conn.execute("SELECT depends_on_json FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+            if not row:
+                return []
+            deps = json.loads(row["depends_on_json"] or "[]")
+            unmet: list[str] = []
+            for dep_id in deps:
+                dep = conn.execute(
+                    "SELECT run_id, state, brief_json, integrated, depends_on_json FROM tasks WHERE task_id = ?",
+                    (dep_id,),
+                ).fetchone()
+                if dep is None or dep["state"] != TaskState.ACCEPTED.value:
+                    unmet.append(dep_id)
+                    continue
+                dep_brief = _brief_from_json(dep["brief_json"])
+                if dep_brief is None or dep_brief.access != AccessMode.WRITE or dep["integrated"]:
+                    continue
+                # An accepted WRITE dependency is only usable once its edits are integrated. Integration runs on
+                # every accept; when the run has integration activity (or the dependency is itself serialized behind
+                # other tasks) a non-integrated dependency means "conflict / still pending" -> unmet.
+                integration_active = conn.execute(
+                    "SELECT 1 FROM integration_log WHERE run_id = ? LIMIT 1", (dep["run_id"],)
+                ).fetchone() is not None or conn.execute(
+                    "SELECT 1 FROM runs WHERE run_id = ? AND integration_branch IS NOT NULL", (dep["run_id"],)
+                ).fetchone() is not None
+                has_own_deps = bool(json.loads(dep["depends_on_json"] or "[]"))
+                if integration_active or has_own_deps:
+                    unmet.append(dep_id)
+            return unmet
+        finally:
+            conn.close()
+
+    def get_latest_integrated_commit(self, run_id: str, dep_ids: list[str]) -> str | None:
+        """Latest `integration_commit` among integrated dependencies (fallback: newest merged commit of the run)."""
+        conn = self._connect()
+        try:
+            if dep_ids:
+                placeholders = ",".join("?" for _ in dep_ids)
+                row = conn.execute(
+                    f"""
+                    SELECT il.commit_sha FROM integration_log il
+                    WHERE il.run_id = ? AND il.status = 'merged' AND il.commit_sha IS NOT NULL
+                      AND il.task_id IN ({placeholders})
+                    ORDER BY il.seq DESC LIMIT 1
+                    """,
+                    (run_id, *dep_ids),
+                ).fetchone()
+                if row and row["commit_sha"]:
+                    return str(row["commit_sha"])
+                row = conn.execute(
+                    f"""
+                    SELECT integration_commit FROM tasks
+                    WHERE run_id = ? AND integrated = 1 AND integration_commit IS NOT NULL
+                      AND task_id IN ({placeholders})
+                    ORDER BY updated_at DESC LIMIT 1
+                    """,
+                    (run_id, *dep_ids),
+                ).fetchone()
+                return str(row["integration_commit"]) if row and row["integration_commit"] else None
+            row = conn.execute(
+                """
+                SELECT commit_sha FROM integration_log
+                WHERE run_id = ? AND status = 'merged' AND commit_sha IS NOT NULL
+                ORDER BY seq DESC LIMIT 1
+                """,
+                (run_id,),
+            ).fetchone()
+            return str(row["commit_sha"]) if row and row["commit_sha"] else None
+        finally:
+            conn.close()
+
+    def set_run_integration_info(
+        self,
+        run_id: str,
+        *,
+        branch: str | None = None,
+        worktree: str | None = None,
+    ) -> None:
+        now = utc_now_iso()
+        with self._tx(immediate=True) as conn:
+            conn.execute(
+                """
+                UPDATE runs
+                SET integration_branch = COALESCE(?, integration_branch),
+                    integration_worktree = COALESCE(?, integration_worktree),
+                    updated_at = ?
+                WHERE run_id = ?
+                """,
+                (branch, worktree, now, run_id),
+            )
+
+    def set_run_applied(self, run_id: str, *, applied_state: str, rollback_ref: str | None = None) -> None:
+        now = utc_now_iso()
+        with self._tx(immediate=True) as conn:
+            conn.execute(
+                """
+                UPDATE runs
+                SET applied_state = ?,
+                    rollback_ref = COALESCE(?, rollback_ref),
+                    updated_at = ?
+                WHERE run_id = ?
+                """,
+                (applied_state, rollback_ref, now, run_id),
+            )
+
+    def mark_task_integrated(
+        self,
+        *,
+        run_id: str,
+        task_id: str,
+        status: str,
+        commit_sha: str | None = None,
+        conflict_pack_ref: str | None = None,
+        detail: str = "",
+    ) -> None:
+        now = utc_now_iso()
+        with self._tx(immediate=True) as conn:
+            seq = conn.execute(
+                "SELECT COALESCE(MAX(seq), 0) + 1 FROM integration_log WHERE run_id = ?", (run_id,)
+            ).fetchone()[0]
+            conn.execute(
+                """
+                INSERT INTO integration_log(run_id, task_id, seq, status, commit_sha, conflict_pack_ref, detail, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (run_id, task_id, seq, status, commit_sha, conflict_pack_ref, detail, now),
+            )
+            if status == "merged":
+                conn.execute(
+                    """
+                    UPDATE tasks
+                    SET integrated = 1, integration_commit = ?, integrated_attempt = attempt, updated_at = ?
+                    WHERE task_id = ?
+                    """,
+                    (commit_sha, now, task_id),
+                )
+
+    def list_integrations(self, run_id: str) -> list[dict[str, Any]]:
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT * FROM integration_log WHERE run_id = ? ORDER BY seq ASC", (run_id,)
+            ).fetchall()
+            return [dict(r) for r in rows]
+        finally:
+            conn.close()
+
+    def save_baseline(
+        self,
+        *,
+        repo_hash: str,
+        base_commit: str,
+        check_id: str,
+        exit_code: int,
+        failed_cases: list[str],
+        excerpt: str = "",
+    ) -> None:
+        now = utc_now_iso()
+        with self._tx(immediate=True) as conn:
+            conn.execute(
+                """
+                INSERT INTO baselines(repo_hash, base_commit, check_id, exit_code, failed_cases_json, excerpt, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(repo_hash, base_commit, check_id) DO UPDATE SET
+                    exit_code = excluded.exit_code,
+                    failed_cases_json = excluded.failed_cases_json,
+                    excerpt = excluded.excerpt,
+                    created_at = excluded.created_at
+                """,
+                (repo_hash, base_commit, check_id, exit_code, json.dumps(failed_cases), excerpt, now),
+            )
+
+    def get_baseline(self, *, repo_hash: str, base_commit: str, check_id: str) -> dict[str, Any] | None:
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT * FROM baselines WHERE repo_hash = ? AND base_commit = ? AND check_id = ?",
+                (repo_hash, base_commit, check_id),
+            ).fetchone()
+            if not row:
+                return None
+            d = dict(row)
+            d["failed_cases"] = json.loads(d.get("failed_cases_json") or "[]")
+            return d
+        finally:
+            conn.close()
+
+    def enqueue_cleanup(self, path: str, mode: str, reason: str = "") -> None:
+        now = utc_now_iso()
+        with self._tx(immediate=True) as conn:
+            conn.execute(
+                """
+                INSERT INTO cleanup_queue(path, mode, reason, retries, next_retry_at)
+                VALUES (?, ?, ?, 0, ?)
+                ON CONFLICT(path) DO UPDATE SET reason = excluded.reason, next_retry_at = excluded.next_retry_at
+                """,
+                (path, mode, reason[:300], now),
+            )
+
+    def list_cleanup_queue(self) -> list[dict[str, Any]]:
+        conn = self._connect()
+        try:
+            rows = conn.execute("SELECT * FROM cleanup_queue ORDER BY id ASC").fetchall()
+            return [dict(r) for r in rows]
+        finally:
+            conn.close()
+
+    def remove_cleanup_item(self, item_id: int) -> None:
+        with self._tx(immediate=True) as conn:
+            conn.execute("DELETE FROM cleanup_queue WHERE id = ?", (item_id,))
+
+    def bump_cleanup_retry(self, item_id: int) -> None:
+        next_at = (_now() + timedelta(minutes=5)).isoformat()
+        with self._tx(immediate=True) as conn:
+            conn.execute(
+                "UPDATE cleanup_queue SET retries = retries + 1, next_retry_at = ? WHERE id = ?",
+                (next_at, item_id),
+            )
+
+    def submit_native_result(self, result: TaskExecutionResult) -> dict[str, Any]:
+        """Record a native subagent (`native:research|browser|self`) execution into the unified ledger.
+
+        Only PREPARED `native:*` tasks are accepted; the attempt fencing token is computed atomically here.
+        """
+        now = utc_now_iso()
+        with self._tx(immediate=True) as conn:
+            task = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (result.task_id,)).fetchone()
+            if task is None:
+                raise KeyError(f"Task '{result.task_id}' not found")
+            if str(task["run_id"]) != result.run_id:
+                raise KeyError(f"Task '{result.task_id}' not found in run '{result.run_id}'")
+            if not str(task["agent_id"]).startswith("native:"):
+                raise ConflictError("Only native subagent tasks can use report_submit")
+            if task["state"] != TaskState.PREPARED.value:
+                raise ConflictError(
+                    f"Task '{result.task_id}' is in state '{task['state']}'; report_submit requires a prepared native task."
+                )
+            run = conn.execute("SELECT status FROM runs WHERE run_id = ?", (task["run_id"],)).fetchone()
+            if run is not None and run["status"] == "cancelled":
+                raise ConflictError(f"Run '{task['run_id']}' was cancelled")
+            next_attempt = int(task["attempt"]) + 1
+            update: dict[str, Any] = {"attempt": next_attempt}
+            if result.digest:
+                update["digest"] = re.sub(r"attempt=\d+", f"attempt={next_attempt}", result.digest, count=1)
+            result_fixed = result.model_copy(update=update)
+            cur = conn.execute(
+                """
+                UPDATE tasks
+                SET state = ?,
+                    attempt = ?,
+                    revision = revision + 1,
+                    result_json = ?,
+                    digest = ?,
+                    updated_at = ?
+                WHERE task_id = ? AND state = ? AND attempt = ?
+                """,
+                (
+                    result_fixed.state.value,
+                    next_attempt,
+                    result_fixed.model_dump_json(),
+                    result_fixed.digest,
+                    now,
+                    result.task_id,
+                    TaskState.PREPARED.value,
+                    int(task["attempt"]),
+                ),
+            )
+            if cur.rowcount != 1:
+                raise ConflictError(f"Task '{result.task_id}' changed concurrently; retry report_submit.")
+            failure_kind = result_fixed.observed.failure_kind
+            conn.execute(
+                """
+                INSERT INTO telemetry(
+                    agent_id, family, role, model, effort, attempt,
+                    succeeded, scope_violated, tool_degraded, failure_kind, duration_s, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+                """,
+                (
+                    result_fixed.observed.agent_id,
+                    result_fixed.observed.family,
+                    task["role"],
+                    result_fixed.observed.model,
+                    result_fixed.observed.effort,
+                    next_attempt,
+                    1 if result_fixed.state == TaskState.SUCCEEDED else 0,
+                    1 if result_fixed.observed.scope_violations else 0,
+                    failure_kind.value if isinstance(failure_kind, FailureKind) else str(failure_kind),
+                    result_fixed.observed.duration_s,
+                    now,
+                ),
+            )
+            conn.execute("UPDATE runs SET updated_at = ? WHERE run_id = ?", (now, result.run_id))
+            row = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (result.task_id,)).fetchone()
+            return dict(row)

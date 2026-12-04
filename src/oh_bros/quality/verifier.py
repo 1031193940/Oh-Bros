@@ -1,0 +1,503 @@
+"""Frozen-test anti-tampering & differential verification engine.
+
+Frozen semantics — checks ALWAYS run against the exact pre-dispatch snapshot of `frozen_paths`:
+- modified / deleted frozen files are swapped back to their frozen bytes for the duration of the checks;
+- files the worker ADDED under frozen paths are moved out of the tree for the duration of the checks
+  (an injected `tests/conftest.py` hook could otherwise turn every failing test green);
+- worker entries are moved aside (never written through, so a planted symlink/junction cannot redirect
+  the overlay outside the worktree) and moved back afterwards, preserving bytes, mode bits and links;
+- artifacts created by the checks themselves are removed and edits they made are undone, so the
+  candidate that is later integrated is byte-for-byte what the worker produced.
+
+`tampered_files` = modified frozen files (EOL-only rewrites excluded), `<rel> (deleted)`, and
+`<rel> (added)` for added files that can alter the test harness (conftest.py, __init__.py, runner configs,
+`*.pth`, sitecustomize, ...). Other added files are hidden during checks but are not tampering.
+"""
+
+from __future__ import annotations
+
+import fnmatch
+import hashlib
+import json
+import os
+import shutil
+import tempfile
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from oh_bros.contracts import AcceptanceCriterion, VerificationCheckResult
+from oh_bros.quality.baseline import (
+    TIMEOUT_CASE,
+    TIMEOUT_EXIT_CODE,
+    capture_tree_state,
+    is_launch_failure,
+    restore_tree_state,
+    run_trusted_check_command,
+)
+from oh_bros.storage.artifacts import write_text_atomic
+from oh_bros.workspace.hydrate import remove_entry, resolve_inside
+from oh_bros.workspace.isolation import is_reparse_or_symlink
+from oh_bros.workspace.project_contract import ProjectContract
+
+_IS_WINDOWS = os.name == "nt"
+# Never walked when collecting frozen files / looking for additions (tooling + caches, any depth).
+_SKIP_WALK_DIRS = frozenset(
+    {
+        ".git", ".venv", "node_modules", ".oh-bros-cargo-target", "__pycache__", ".pytest_cache",
+        ".mypy_cache", ".ruff_cache", ".hypothesis", ".tox", ".nox",
+    }
+)
+_GENERATED_SUFFIXES = (".pyc", ".pyo")
+_GENERATED_NAMES = frozenset({".DS_Store", "Thumbs.db", "desktop.ini", ".coverage"})
+# Added files with these names/patterns can change how the frozen tests are collected or executed.
+_HARNESS_NAMES = frozenset(
+    {
+        "conftest.py", "__init__.py", "pytest.ini", ".pytest.ini", "tox.ini", "setup.cfg", "pyproject.toml",
+        "sitecustomize.py", "usercustomize.py", "package.json", ".babelrc", "Cargo.toml", "build.rs",
+    }
+)
+_HARNESS_PATTERNS = (
+    "*.pth", "conftest*.py", "jest.config.*", "jest.setup.*", "vitest.config.*", "vitest.setup.*",
+    "vitest.workspace.*", "vite.config.*", "babel.config.*", "setupTests.*", "karma.conf.*", ".mocharc*",
+    "tsconfig*.json", "playwright.config.*",
+)
+
+
+@dataclass
+class VerificationSummary:
+    checks: list[VerificationCheckResult] = field(default_factory=list)
+    preexisting_failures: list[str] = field(default_factory=list)
+    newly_failed_cases: list[str] = field(default_factory=list)
+    test_tampering_detected: bool = False
+    tampered_files: list[str] = field(default_factory=list)
+    all_passed: bool = True
+    hidden_added_files: list[str] = field(default_factory=list)
+    cleaned_artifacts: list[str] = field(default_factory=list)
+    unrestored_artifacts: list[str] = field(default_factory=list)
+    overlay_errors: list[str] = field(default_factory=list)
+
+
+# ── Pattern matching & tree walking ─────────────────────────────────────────
+
+
+def _fold(s: str) -> str:
+    return s.lower() if _IS_WINDOWS else s
+
+
+def _clean_pattern(pat: str) -> str:
+    clean = pat.replace("\\", "/").strip()
+    while clean.startswith("./"):
+        clean = clean[2:]
+    return clean.lstrip("/").rstrip("/")
+
+
+def _pattern_matches(rel: str, pattern: str) -> bool:
+    clean = _clean_pattern(pattern)
+    if not clean:
+        return False
+    r, c = _fold(rel), _fold(clean)
+    if r == c or r.startswith(c + "/") or fnmatch.fnmatch(rel, clean):
+        return True
+    if c.startswith("**/"):  # gitignore-style: `**/x` also matches `x` at the root
+        tail = c[3:]
+        return r == tail or r.startswith(tail + "/") or fnmatch.fnmatch(rel, clean[3:])
+    return False
+
+
+def _walk_files(root: Path, *, include_links: bool = False) -> list[str]:
+    """Regular files under `root` (never descending into links); `include_links` also reports the link
+    entries themselves (file or directory symlinks / junctions) without following them."""
+    files: list[str] = []
+    if not root.exists():
+        return files
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dp = Path(dirpath)
+        for d in list(dirnames):
+            if d in _SKIP_WALK_DIRS:
+                dirnames.remove(d)
+            elif is_reparse_or_symlink(dp / d):
+                dirnames.remove(d)
+                if include_links:
+                    files.append((dp / d).relative_to(root).as_posix())
+        for f in filenames:
+            full = dp / f
+            if include_links or not is_reparse_or_symlink(full):
+                files.append(full.relative_to(root).as_posix())
+    return files
+
+
+def _collect_matching_files(root: Path, patterns: list[str], *, include_links: bool = False) -> list[str]:
+    if not patterns or not root.exists():
+        return []
+    matched = {
+        rel
+        for rel in _walk_files(root, include_links=include_links)
+        if any(_pattern_matches(rel, pat) for pat in patterns)
+    }
+    return sorted(matched)
+
+
+def _is_generated_artifact(rel: str) -> bool:
+    parts = rel.split("/")
+    name = parts[-1]
+    return (
+        any(part in _SKIP_WALK_DIRS for part in parts[:-1])
+        or name.endswith(_GENERATED_SUFFIXES)
+        or name in _GENERATED_NAMES
+        or name.startswith(".coverage.")
+    )
+
+
+def _is_harness_file(rel: str) -> bool:
+    name = rel.rsplit("/", 1)[-1]
+    return name in _HARNESS_NAMES or any(fnmatch.fnmatchcase(name, pat) for pat in _HARNESS_PATTERNS)
+
+
+def _sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _eol_insensitive_digest(data: bytes) -> str | None:
+    if b"\0" in data[:8192]:
+        return None  # binary: EOL normalization is meaningless
+    return _sha256(data.replace(b"\r\n", b"\n"))
+
+
+# ── Freeze manifest ─────────────────────────────────────────────────────────
+
+
+def _load_manifest(freeze_dir: Path | None) -> dict[str, Any] | None:
+    if freeze_dir is None:
+        return None
+    manifest_file = freeze_dir / "manifest.json"
+    if not manifest_file.is_file():
+        return None
+    try:
+        data = json.loads(manifest_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("files"), dict):
+        return None
+    data.setdefault("patterns", [])
+    return data
+
+
+def _snapshot_files(source_root: Path, files_dir: Path, rels: list[str], hashes: dict[str, str]) -> None:
+    for rel in rels:
+        src = resolve_inside(source_root, rel)
+        dst = resolve_inside(files_dir, rel)
+        if src is None or dst is None or is_reparse_or_symlink(src) or not src.is_file():
+            continue
+        data = src.read_bytes()  # hash exactly the bytes we store (no copy/hash TOCTOU)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes(data)
+        try:
+            shutil.copystat(src, dst)
+        except OSError:
+            pass
+        hashes[rel] = _sha256(data)
+
+
+def freeze_test_paths(
+    *,
+    source_root: Path,
+    run_dir: Path,
+    frozen_paths: list[str],
+) -> Path | None:
+    """Snapshot all `frozen_paths` before worker execution into `<run_dir>/frozen_tests/`.
+
+    Idempotent per run; a later task that requests patterns not yet covered extends the manifest (files
+    already frozen keep their original snapshot).
+    """
+    if not frozen_paths:
+        return None
+    freeze_dir = run_dir / "frozen_tests"
+    manifest_file = freeze_dir / "manifest.json"
+    files_dir = freeze_dir / "files"
+    manifest = _load_manifest(freeze_dir)
+
+    if manifest is not None:
+        known = [str(p) for p in manifest.get("patterns", [])]
+        missing = [p for p in frozen_paths if p not in known]
+        if not missing:
+            return freeze_dir
+        hashes: dict[str, str] = dict(manifest["files"])
+        new_rels = [rel for rel in _collect_matching_files(source_root, missing) if rel not in hashes]
+        _snapshot_files(source_root, files_dir, new_rels, hashes)
+        write_text_atomic(
+            manifest_file,
+            json.dumps({"patterns": known + missing, "files": hashes}, indent=2, ensure_ascii=False),
+        )
+        return freeze_dir
+
+    files = _collect_matching_files(source_root, frozen_paths)
+    if not files:
+        return None
+    hashes = {}
+    _snapshot_files(source_root, files_dir, files, hashes)
+    if not hashes:
+        return None
+    write_text_atomic(
+        manifest_file,
+        json.dumps({"patterns": list(frozen_paths), "files": hashes}, indent=2, ensure_ascii=False),
+    )
+    return freeze_dir
+
+
+@dataclass
+class _FrozenInspection:
+    manifest: dict[str, Any] | None = None
+    changed: list[str] = field(default_factory=list)  # bytes differ (incl. EOL-only) -> overlay needed
+    modified: list[str] = field(default_factory=list)  # content tampering
+    deleted: list[str] = field(default_factory=list)
+    added: list[str] = field(default_factory=list)  # hidden during checks
+    added_harness: list[str] = field(default_factory=list)  # tampering
+
+
+def _inspect_frozen_tree(work_dir: Path, freeze_dir: Path | None) -> _FrozenInspection:
+    insp = _FrozenInspection(manifest=_load_manifest(freeze_dir))
+    if insp.manifest is None or freeze_dir is None:
+        return insp
+    frozen_hashes: dict[str, str] = insp.manifest["files"]
+    files_dir = freeze_dir / "files"
+    for rel, orig_hash in sorted(frozen_hashes.items()):
+        cur = resolve_inside(work_dir, rel)
+        if cur is None or not os.path.lexists(cur) or is_reparse_or_symlink(cur) or not cur.is_file():
+            if cur is not None and os.path.lexists(cur):
+                insp.changed.append(rel)  # replaced by a link or a directory
+                insp.modified.append(rel)
+            else:
+                insp.deleted.append(rel)
+            continue
+        cur_bytes = cur.read_bytes()
+        if _sha256(cur_bytes) == orig_hash:
+            continue
+        insp.changed.append(rel)
+        frozen_copy = resolve_inside(files_dir, rel)
+        frozen_bytes = frozen_copy.read_bytes() if frozen_copy is not None and frozen_copy.is_file() else None
+        eol_cur = _eol_insensitive_digest(cur_bytes)
+        if frozen_bytes is None or eol_cur is None or eol_cur != _eol_insensitive_digest(frozen_bytes):
+            insp.modified.append(rel)
+
+    patterns = [str(p) for p in insp.manifest.get("patterns", [])]
+    for rel in _collect_matching_files(work_dir, patterns, include_links=True):
+        if rel in frozen_hashes or _is_generated_artifact(rel):
+            continue
+        insp.added.append(rel)
+        entry = work_dir.joinpath(*rel.split("/"))
+        if _is_harness_file(rel) or is_reparse_or_symlink(entry):
+            insp.added_harness.append(rel)  # links under frozen paths are never innocent
+    return insp
+
+
+def detect_test_tampering(*, work_dir: Path, freeze_dir: Path | None) -> list[str]:
+    """Compare current `work_dir` files against frozen pre-dispatch hashes (see module docstring)."""
+    insp = _inspect_frozen_tree(work_dir, freeze_dir)
+    return sorted(
+        insp.modified
+        + [f"{rel} (deleted)" for rel in insp.deleted]
+        + [f"{rel} (added)" for rel in insp.added_harness]
+    )
+
+
+# ── Reversible overlay ──────────────────────────────────────────────────────
+
+
+def _move(src: Path, dst: Path) -> None:
+    try:
+        os.replace(src, dst)
+    except OSError:
+        shutil.move(str(src), str(dst))  # cross-volume fallback (keeps symlinks as symlinks)
+
+
+class _FrozenOverlay:
+    """Swap frozen bytes in / hide added files, then restore the worker's exact tree."""
+
+    def __init__(self, work_dir: Path, freeze_dir: Path, overlay: list[str], hide: list[str]) -> None:
+        self.work_dir = work_dir
+        self.freeze_dir = freeze_dir
+        self.files_dir = freeze_dir / "files"
+        self.overlay = overlay
+        self.hide = hide
+        self.errors: list[str] = []
+        self._backup_root: Path | None = None
+        self._moved: list[tuple[Path, Path]] = []  # (original location, backup location)
+        self._placed: list[Path] = []
+        self._created_dirs: list[Path] = []
+
+    def _backup_slot(self) -> Path:
+        if self._backup_root is None:
+            # Hub-owned run dir: outside the candidate tree AND outside the worktree pool buckets (a sibling
+            # of a pooled worktree would be mistaken for a pool slot and destroyed by a concurrent acquire).
+            try:
+                self._backup_root = Path(tempfile.mkdtemp(prefix="overlay-", dir=str(self.freeze_dir)))
+            except OSError:
+                self._backup_root = Path(tempfile.mkdtemp(prefix="ohbros-overlay-"))
+        return self._backup_root / f"{len(self._moved):05d}"
+
+    def _move_aside(self, path: Path) -> None:
+        slot = self._backup_slot()
+        _move(path, slot)
+        self._moved.append((path, slot))
+
+    def _ensure_real_parents(self, target: Path) -> None:
+        cur = self.work_dir
+        for part in target.relative_to(self.work_dir).parts[:-1]:
+            cur = cur / part
+            if os.path.lexists(cur) and (is_reparse_or_symlink(cur) or not cur.is_dir()):
+                self._move_aside(cur)  # worker replaced a frozen directory by a file / link
+            if not os.path.lexists(cur):
+                cur.mkdir()
+                self._created_dirs.append(cur)
+
+    def apply(self) -> None:
+        for rel in self.hide:
+            p = resolve_inside(self.work_dir, rel)
+            if p is not None and os.path.lexists(p):
+                self._move_aside(p)
+        for rel in self.overlay:
+            target = self.work_dir.joinpath(*rel.split("/"))
+            frozen_src = resolve_inside(self.files_dir, rel)
+            if frozen_src is None or not frozen_src.is_file():
+                self.errors.append(f"{rel}: frozen copy missing")
+                continue
+            self._ensure_real_parents(target)
+            if os.path.lexists(target):
+                self._move_aside(target)
+            shutil.copy2(frozen_src, target)
+            self._placed.append(target)
+
+    def restore(self) -> None:
+        for target in reversed(self._placed):
+            try:
+                if os.path.lexists(target):
+                    remove_entry(target)
+            except OSError as exc:
+                self.errors.append(f"{target}: {exc}")
+        for d in reversed(self._created_dirs):
+            try:
+                if os.path.lexists(d):
+                    remove_entry(d)  # only dirs WE created (frozen copies / check artifacts inside)
+            except OSError as exc:
+                self.errors.append(f"{d}: {exc}")
+        for original, backup in reversed(self._moved):
+            try:
+                if os.path.lexists(original):
+                    remove_entry(original)
+                original.parent.mkdir(parents=True, exist_ok=True)
+                _move(backup, original)
+            except OSError as exc:
+                self.errors.append(f"restore {original}: {exc}")
+        if self._backup_root is not None:
+            shutil.rmtree(self._backup_root, ignore_errors=True)
+
+
+# ── Verification ────────────────────────────────────────────────────────────
+
+
+def verify_with_frozen_overlay(
+    *,
+    work_dir: Path,
+    project_root: Path,
+    checks: list[AcceptanceCriterion],
+    contract: ProjectContract,
+    freeze_dir: Path | None = None,
+    baseline_map: dict[str, dict[str, object]] | None = None,
+    extra_env: dict[str, str] | None = None,
+) -> VerificationSummary:
+    """Run acceptance checks with frozen tests overlaid on top of candidate code (anti-test-tampering).
+
+    Differential pass (check failed but nothing new broke) requires ALL of: a trusted baseline entry with
+    the same exit code, parsed failure ids, no new ids, and no timeout / launch failure on either side.
+    """
+    summary = VerificationSummary()
+    insp = _inspect_frozen_tree(work_dir, freeze_dir)
+    tampered = sorted(
+        insp.modified
+        + [f"{rel} (deleted)" for rel in insp.deleted]
+        + [f"{rel} (added)" for rel in insp.added_harness]
+    )
+    if tampered:
+        summary.test_tampering_detected = True
+        summary.tampered_files = tampered
+    summary.hidden_added_files = list(insp.added)
+
+    runnable = [ac for ac in checks if ac.check and ac.check.strip()]
+    tree_state = capture_tree_state(work_dir) if runnable else None
+    overlay: _FrozenOverlay | None = None
+    if freeze_dir is not None and insp.manifest is not None and (insp.changed or insp.deleted or insp.added):
+        overlay = _FrozenOverlay(work_dir, freeze_dir, overlay=insp.changed + insp.deleted, hide=insp.added)
+
+    try:
+        overlay_ok = True
+        if overlay is not None:
+            try:
+                overlay.apply()
+            except OSError as exc:
+                overlay.errors.append(f"overlay apply failed: {exc}")
+            overlay_ok = not overlay.errors
+
+        base_map = baseline_map or {}
+        for ac in runnable:
+            assert ac.check is not None
+            if not overlay_ok:
+                summary.checks.append(
+                    VerificationCheckResult(
+                        id=ac.id, cmd=ac.check, exit_code=-1, passed=False,
+                        excerpt="Skipped: frozen-test overlay could not be applied faithfully.",
+                    )
+                )
+                summary.all_passed = False
+                continue
+            rc, out, failed_cases = run_trusted_check_command(
+                ac.check,
+                cwd=work_dir,
+                project_root=project_root,
+                env_allowlist=contract.verification.env_allowlist,
+                extra_env=extra_env,
+            )
+            base_info = base_map.get(ac.id)
+            preexisting = [str(p) for p in base_info.get("failed_cases", [])] if base_info else []  # type: ignore[union-attr]
+            base_rc = int(base_info.get("exit_code", 0)) if base_info else 0  # type: ignore[arg-type]
+
+            summary.preexisting_failures.extend(p for p in preexisting if p not in summary.preexisting_failures)
+
+            new_fails = [c for c in failed_cases if c not in preexisting]
+            summary.newly_failed_cases.extend(c for c in new_fails if c not in summary.newly_failed_cases)
+
+            if rc == 0:
+                passed = True
+            elif (
+                base_info is not None
+                and base_rc == rc
+                and rc != TIMEOUT_EXIT_CODE
+                and TIMEOUT_CASE not in failed_cases
+                and TIMEOUT_CASE not in preexisting
+                and not is_launch_failure(rc, out)
+                and preexisting
+                and failed_cases
+                and not new_fails
+            ):
+                passed = True  # still red, but only with failures that were already red at baseline
+            else:
+                passed = False
+
+            summary.checks.append(
+                VerificationCheckResult(id=ac.id, cmd=ac.check, exit_code=rc, passed=passed, excerpt=out[-300:])
+            )
+            if not passed:
+                summary.all_passed = False
+    finally:
+        # Restore the worker's tree (moved-aside originals back in place), then undo check artifacts.
+        if overlay is not None:
+            overlay.restore()
+            summary.overlay_errors = list(overlay.errors)
+        if tree_state is not None:
+            cleaned, unrestorable = restore_tree_state(tree_state)
+            summary.cleaned_artifacts = cleaned
+            summary.unrestored_artifacts = unrestorable
+
+    if summary.test_tampering_detected or summary.overlay_errors:
+        summary.all_passed = False
+    return summary

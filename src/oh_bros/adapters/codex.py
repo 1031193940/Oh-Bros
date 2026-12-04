@@ -1,0 +1,162 @@
+"""Codex CLI adapter (UTF-8 stdin, JSONL, session resume, Windows sandbox fallback)."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+
+from oh_bros.adapters.base import InvocationSpec, NormalizedEvent, apply_safe_env_overrides
+from oh_bros.contracts import AccessMode, AgentRecord, TaskBrief
+
+
+class CodexAdapter:
+    agent_id = "codex"
+
+    def build_invocation(
+        self,
+        *,
+        agent: AgentRecord,
+        brief: TaskBrief,
+        prompt_text: str,
+        cwd: Path,
+        attempt_dir: Path,
+        model: str | None,
+        effort: str | None,
+        resume_session_id: str | None,
+        fallback_write_sandbox: bool,
+        provider: str | None = None,
+        env_overrides: dict[str, str] | None = None,
+    ) -> InvocationSpec:
+        assert agent.selected_binary, "codex binary missing"
+        last_msg = attempt_dir / "last_message.md"
+        notes: list[str] = []
+
+        if resume_session_id:
+            argv: list[str] = [agent.selected_binary, "exec", "resume"]
+            if model and model != "default":
+                argv.extend(["-m", model])
+            if effort and effort != "default":
+                argv.extend(["-c", f'model_reasoning_effort="{effort}"'])
+            argv.extend(
+                [
+                    "-c",
+                    'approval_policy="never"',
+                    "--skip-git-repo-check",
+                    "--json",
+                    "-o",
+                    str(last_msg),
+                    resume_session_id,
+                    "-",
+                ]
+            )
+        else:
+            sandbox = "workspace-write" if (brief.access == AccessMode.WRITE or fallback_write_sandbox) else "read-only"
+            if brief.access == AccessMode.READ_ONLY and fallback_write_sandbox:
+                notes.append("read_only sandbox circuit-broken on this version; using workspace-write inside disposable worktree.")
+
+            argv = [agent.selected_binary, "exec"]
+            if model and model != "default":
+                argv.extend(["-m", model])
+            if effort and effort != "default":
+                argv.extend(["-c", f'model_reasoning_effort="{effort}"'])
+            argv.extend(
+                [
+                    "-c",
+                    'approval_policy="never"',
+                    "-s",
+                    sandbox,
+                    "-C",
+                    str(cwd),
+                    "--skip-git-repo-check",
+                    "--color",
+                    "never",
+                    "--json",
+                    "-o",
+                    str(last_msg),
+                    "-",
+                ]
+            )
+
+        env = apply_safe_env_overrides(
+            os.environ.copy(), env_overrides,
+            strip_inherited_auth=(agent.account_fingerprint != "default"),
+            adapter_kind=self.agent_id,
+        )
+
+        return InvocationSpec(
+            argv=argv,
+            cwd=cwd,
+            env=env,
+            stdin_bytes=prompt_text.encode("utf-8"),
+            last_message_file=last_msg,
+            notes=notes,
+        )
+
+    def parse_event_line(self, line: str) -> NormalizedEvent | None:
+        s = line.strip()
+        if not s or not s.startswith("{"):
+            return None
+        try:
+            obj = json.loads(s)
+        except json.JSONDecodeError:
+            return None
+        if not isinstance(obj, dict):
+            return None
+
+        ev_type = str(obj.get("type", ""))
+        tid = obj.get("thread_id") or obj.get("session_id")
+        if tid and ev_type in ("thread.started", "session.started", ""):
+            return NormalizedEvent(kind="session_started", session_id=str(tid), raw=obj)
+
+        if ev_type == "item.started":
+            item = obj.get("item", {})
+            if isinstance(item, dict) and item.get("type") in ("command_execution", "tool_call", "mcp_tool_call"):
+                return NormalizedEvent(
+                    kind="tool_start",
+                    session_id=str(tid) if tid else None,
+                    tool_name=str(item.get("type")),
+                    raw=obj,
+                )
+
+        if ev_type == "item.completed":
+            item = obj.get("item", {})
+            if isinstance(item, dict):
+                itype = str(item.get("type", ""))
+                if itype in ("command_execution", "tool_call", "mcp_tool_call"):
+                    return NormalizedEvent(kind="tool_end", session_id=str(tid) if tid else None, raw=obj)
+                if itype == "agent_message" and isinstance(item.get("text"), str):
+                    return NormalizedEvent(
+                        kind="message",
+                        session_id=str(tid) if tid else None,
+                        text=item["text"],
+                        raw=obj,
+                    )
+
+        if ev_type == "turn.completed":
+            return NormalizedEvent(kind="final", session_id=str(tid) if tid else None, raw=obj)
+        if ev_type in ("error", "turn.failed"):
+            return NormalizedEvent(
+                kind="error",
+                session_id=str(tid) if tid else None,
+                text=str(obj.get("message") or obj.get("error") or ""),
+                raw=obj,
+            )
+
+        return NormalizedEvent(kind="other", session_id=str(tid) if tid else None, raw=obj)
+
+    def extract_final_text(
+        self,
+        *,
+        events: list[NormalizedEvent],
+        stdout_text: str,
+        last_message_file: Path | None,
+    ) -> str:
+        if last_message_file and last_message_file.exists():
+            txt = last_message_file.read_text(encoding="utf-8", errors="replace").strip()
+            if txt:
+                return txt
+        for ev in reversed(events):
+            if ev.kind in ("final", "message") and ev.text:
+                return ev.text
+        return stdout_text.strip()

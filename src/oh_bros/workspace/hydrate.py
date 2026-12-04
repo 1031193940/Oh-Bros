@@ -1,0 +1,750 @@
+"""Worktree dependency hydration, Python false-green guard, and `.env` least-privilege loader.
+
+Key invariants:
+- NEVER share main repo `.venv` via junction/symlink (editable installs point back to main repo `src/`,
+  causing catastrophic false-green test passes!).
+- Any legitimate reparse points created during hydration (e.g., read-only `node_modules` junction)
+  are recorded in an external `hydration_manifest.json` so `scan_reparse_points` only whitelists them.
+- Main repo `.env` is NEVER blindly copied to worker worktrees; only allowlisted variable names are
+  parsed and injected into Hub's own trusted verification subprocesses, with automatic log redaction.
+- Every Hub-run subprocess inside a worktree (hydration, import probes, verification checks) gets an
+  isolated environment (`build_isolated_env`): interpreter-selection variables that could resolve code
+  from the MAIN repo (`PYTHONPATH`, `VIRTUAL_ENV`, `UV_PROJECT_ENVIRONMENT`, ...) and main-repo virtualenv
+  `PATH` entries (an activated `<main>\\.venv\\Scripts`) are removed, and the worktree's own `.venv` is
+  activated instead.
+- Shell commands go through `build_shell_invocation`, which preserves embedded quotes verbatim on Windows
+  (`"%ComSpec%" /d /s /c "<cmd>"`). Passing an argv *list* to cmd.exe routes through `list2cmdline`, which
+  escapes inner quotes as `\\"` — syntax cmd.exe does not understand — so `"C:\\py.exe" -m pytest` could
+  never launch. Multi-line commands are made fail-fast (cmd.exe otherwise silently drops every line after
+  the first; `sh -c` otherwise masks earlier failures with a later success).
+"""
+
+from __future__ import annotations
+
+import ast
+import hashlib
+import json
+import os
+import platform
+import re
+import shutil
+import subprocess
+import urllib.parse
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from oh_bros.storage.artifacts import write_text_atomic
+from oh_bros.workspace.isolation import is_reparse_or_symlink
+from oh_bros.workspace.project_contract import ProjectContract, load_project_contract
+
+IS_WINDOWS = platform.system() == "Windows"
+_CREATE_NO_WINDOW = 0x08000000 if IS_WINDOWS else 0
+_ENV_LINE_RE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$")
+
+# Variables that steer *which* interpreter / environment / import path a child process uses. Inherited
+# from the Hub, they can make a worktree check silently import the MAIN repo's code => false green.
+ENV_SELECTION_KEYS: tuple[str, ...] = (
+    "PYTHONPATH",
+    "PYTHONHOME",
+    "PYTHONSTARTUP",
+    "PYTHONEXECUTABLE",
+    "__PYVENV_LAUNCHER__",
+    "VIRTUAL_ENV",
+    "VIRTUAL_ENV_PROMPT",
+    "UV_PROJECT_ENVIRONMENT",
+    "PIPENV_ACTIVE",
+    "POETRY_ACTIVE",
+)
+
+MIN_REDACT_LEN = 4
+REDACTION_MARK = "***REDACTED***"
+
+
+@dataclass
+class HydrationResult:
+    ok: bool = True
+    steps_run: list[str] = field(default_factory=list)
+    allowed_reparse: set[str] = field(default_factory=set)
+    copied_env_files: list[str] = field(default_factory=list)
+    extra_env: dict[str, str] = field(default_factory=dict)
+    manifest_entries: list[dict[str, str]] = field(default_factory=list)
+    manifest_path: Path | None = None
+    error: str | None = None
+
+
+def compute_lockfile_digest(project_root: Path) -> str:
+    """Hash dependency lockfiles to key the pre-warmed worktree pool."""
+    hasher = hashlib.sha256()
+    lockfiles = (
+        "uv.lock",
+        "pyproject.toml",
+        "pnpm-lock.yaml",
+        "package-lock.json",
+        "Cargo.lock",
+        ".oh-bros.yaml",
+    )
+    for name in lockfiles:
+        p = project_root / name
+        if p.exists() and p.is_file():
+            hasher.update(name.encode("utf-8"))
+            hasher.update(p.read_bytes())
+    return hasher.hexdigest()[:16]
+
+
+# ── Path normalization helpers ──────────────────────────────────────────────
+
+
+def _norm(p: str | os.PathLike[str]) -> str:
+    raw = os.fspath(p)
+    try:
+        resolved = os.path.realpath(raw)
+    except (OSError, ValueError):
+        resolved = os.path.abspath(raw)
+    return os.path.normcase(resolved)
+
+
+def is_path_within(child: str | os.PathLike[str], parent: str | os.PathLike[str]) -> bool:
+    """Case-, symlink- and junction-normalized containment check (False across drives)."""
+    c, p = _norm(child), _norm(parent)
+    try:
+        return os.path.commonpath([c, p]) == p
+    except ValueError:
+        return False
+
+
+def worktree_venv_bin(work_dir: Path) -> Path:
+    return work_dir / ".venv" / ("Scripts" if IS_WINDOWS else "bin")
+
+
+def _is_unsafe_rel(rel: str) -> bool:
+    """Reject traversal / absolute / drive / NTFS-stream relative paths (component-wise, so legit names
+    such as `a..b.py` stay addressable — a substring check would let such files dodge a revert)."""
+    parts = rel.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        return True
+    return IS_WINDOWS and ":" in rel  # `C:` drive prefixes and `file:stream` alternate data streams
+
+
+def resolve_inside(root: Path, rel: str) -> Path | None:
+    """`root / rel`, or None if `rel` is unsafe or any EXISTING parent component is a symlink/junction.
+
+    Destructive operations (revert, artifact cleanup) must never act *through* a reparse point: a
+    worker-planted junction `x -> C:\\main_repo` would otherwise turn `delete x/file` into a deletion
+    inside the main repo.
+    """
+    clean = rel.replace("\\", "/").strip().lstrip("/")
+    if not clean or _is_unsafe_rel(clean):
+        return None
+    cur = root
+    parts = clean.split("/")
+    for part in parts[:-1]:
+        cur = cur / part
+        if is_reparse_or_symlink(cur):
+            return None
+    return root.joinpath(*parts)
+
+
+def remove_entry(path: Path) -> None:
+    """Remove a file, directory tree or link WITHOUT following links (a junction is unlinked, not emptied)."""
+    if is_reparse_or_symlink(path):
+        try:
+            os.unlink(path)
+        except (IsADirectoryError, PermissionError, OSError):
+            os.rmdir(path)
+        return
+    if path.is_dir():
+        shutil.rmtree(path)
+    elif os.path.lexists(path):
+        path.unlink()
+
+
+def prune_empty_parents(path: Path, stop_at: Path) -> None:
+    """Remove now-empty parent directories of `path` up to (excluding) `stop_at`."""
+    stop = _norm(stop_at)
+    cur = path.parent
+    while _norm(cur) != stop and is_path_within(cur, stop_at):
+        try:
+            cur.rmdir()
+        except OSError:
+            return
+        cur = cur.parent
+
+
+def _is_virtualenv_tool_dir(entry: str) -> bool:
+    """True for a venv `Scripts`/`bin` dir or a `node_modules/.bin` dir (environment-owned tool shims)."""
+    p = Path(entry)
+    if p.name.lower() in ("scripts", "bin") and (p.parent / "pyvenv.cfg").is_file():
+        return True
+    return p.name == ".bin" and p.parent.name == "node_modules"
+
+
+# ── Isolated subprocess environment & shell invocation ─────────────────────
+
+
+def build_isolated_env(
+    *,
+    work_dir: Path,
+    project_root: Path | None = None,
+    base_env: dict[str, str] | None = None,
+    pycache_prefix: Path | None = None,
+) -> dict[str, str]:
+    """Environment for Hub-run subprocesses inside `work_dir` that cannot resolve main-repo code.
+
+    - drops interpreter/venv selection variables (`ENV_SELECTION_KEYS`);
+    - drops `PATH` entries that are virtualenv tool dirs inside `project_root` but outside `work_dir`
+      (e.g. the user's activated `<main>/.venv/Scripts`, whose `pytest` imports the main repo's editable
+      install — every worktree check would silently test the MAIN repo);
+    - activates `<work_dir>/.venv` (PATH prefix + `VIRTUAL_ENV`) when it is a real, non-linked directory;
+    - routes bytecode into `pycache_prefix` (outside the worktree) when given, otherwise disables bytecode
+      writes. Either way checks never litter `__pycache__/` into the candidate diff, and with a prefix
+      Python also ignores any `__pycache__/*.pyc` planted next to sources.
+    """
+    env = dict(os.environ if base_env is None else base_env)
+    for key in list(env):
+        if key.upper() in ENV_SELECTION_KEYS or key in ENV_SELECTION_KEYS:
+            env.pop(key, None)
+
+    path_key = "PATH"
+    if IS_WINDOWS:
+        path_key = next((k for k in env if k.upper() == "PATH"), "PATH")
+    kept: list[str] = []
+    for entry in env.get(path_key, "").split(os.pathsep):
+        candidate = entry.strip().strip('"')
+        if not candidate:
+            continue
+        if (
+            project_root is not None
+            and is_path_within(candidate, project_root)
+            and not is_path_within(candidate, work_dir)
+            and _is_virtualenv_tool_dir(candidate)
+        ):
+            continue
+        kept.append(entry)
+
+    venv_dir = work_dir / ".venv"
+    bin_dir = worktree_venv_bin(work_dir)
+    if bin_dir.is_dir() and not is_reparse_or_symlink(venv_dir):
+        bin_norm = _norm(bin_dir)
+        kept = [e for e in kept if _norm(e.strip().strip('"')) != bin_norm]
+        kept.insert(0, str(bin_dir))
+        env["VIRTUAL_ENV"] = str(venv_dir)
+    env[path_key] = os.pathsep.join(kept)
+
+    if pycache_prefix is not None:
+        env.pop("PYTHONDONTWRITEBYTECODE", None)
+        env["PYTHONPYCACHEPREFIX"] = str(pycache_prefix)
+    else:
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+    return env
+
+
+def _resolve_comspec() -> str:
+    comspec = os.environ.get("ComSpec") or os.environ.get("COMSPEC") or ""
+    if comspec and os.path.isabs(comspec) and os.path.isfile(comspec):
+        return comspec
+    system_root = os.environ.get("SystemRoot") or os.environ.get("SYSTEMROOT") or r"C:\Windows"
+    return os.path.join(system_root, "System32", "cmd.exe")
+
+
+def _windows_join_lines(cmd: str) -> str:
+    """cmd.exe silently ignores everything after the first newline: chain lines fail-fast with `&&`."""
+    parts: list[str] = []
+    pending = ""
+    for raw in cmd.splitlines():
+        line = raw.strip()
+        if line.endswith("^"):  # explicit cmd line continuation
+            pending += line[:-1].rstrip() + " "
+            continue
+        line = (pending + line).strip()
+        pending = ""
+        low = line.lower()
+        if not line or low == "rem" or low.startswith("rem ") or line.startswith("::"):
+            continue
+        parts.append(line)
+    if pending.strip():
+        parts.append(pending.strip())
+    return " && ".join(parts)
+
+
+def build_shell_invocation(cmd: str) -> str | list[str]:
+    """Popen-ready shell invocation that runs `cmd` verbatim (embedded quotes intact) and fail-fast.
+
+    Windows: returns a *string* command line `"<ComSpec>" /d /s /c "<cmd>"`. With `/s`, cmd.exe strips
+    exactly the outer quote pair and executes the rest unchanged; `/d` skips registry AutoRun hooks; the
+    fully-qualified ComSpec avoids current-directory executable search hijacking.
+    POSIX: `["/bin/sh", "-c", cmd]`, with `set -e` prepended for multi-line scripts.
+    """
+    if IS_WINDOWS:
+        inner = _windows_join_lines(cmd) if ("\n" in cmd or "\r" in cmd) else cmd.strip()
+        return f'"{_resolve_comspec()}" /d /s /c "{inner}"'
+    script = cmd
+    if "\n" in cmd.strip():
+        script = "set -e\n" + cmd
+    return ["/bin/sh", "-c", script]
+
+
+def _run_cmd(
+    argv: list[str] | str,
+    *,
+    cwd: Path,
+    env: dict[str, str] | None = None,
+    timeout: float = 180.0,
+) -> subprocess.CompletedProcess[str]:
+    kwargs: dict[str, Any] = {
+        "cwd": str(cwd),
+        "env": env,
+        "stdin": subprocess.DEVNULL,
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "timeout": timeout,
+    }
+    if IS_WINDOWS:
+        kwargs["creationflags"] = _CREATE_NO_WINDOW
+    return subprocess.run(argv, **kwargs)
+
+
+def _create_readonly_link(link_path: Path, target_path: Path) -> bool:
+    """Create a directory junction (Windows) or symlink (POSIX) without requiring admin privileges."""
+    if link_path.exists():
+        return True
+    try:
+        if IS_WINDOWS:
+            try:
+                import _winapi  # CPython-internal, but stable since 3.5 and needs no shell quoting
+
+                _winapi.CreateJunction(str(target_path), str(link_path))
+                return True
+            except (ImportError, AttributeError, OSError):
+                pass
+            res = _run_cmd(
+                build_shell_invocation(f'mklink /J "{link_path}" "{target_path}"'),
+                cwd=link_path.parent,
+                timeout=10.0,
+            )
+            return res.returncode == 0
+        os.symlink(target_path, link_path, target_is_directory=True)
+        return True
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+# ── Python false-green guard ────────────────────────────────────────────────
+
+
+def _detect_python_package_names(work_dir: Path, configured_name: str | None) -> list[str]:
+    if configured_name:
+        return [configured_name]
+    src_dir = work_dir / "src"
+    if not src_dir.is_dir():
+        return []
+    return sorted(
+        child.name
+        for child in src_dir.iterdir()
+        if child.is_dir() and child.name.isidentifier() and (child / "__init__.py").exists()
+    )
+
+
+def _detect_python_package_name(work_dir: Path, configured_name: str | None) -> str | None:
+    """Backward-compatible single-package variant of `_detect_python_package_names`."""
+    names = _detect_python_package_names(work_dir, configured_name)
+    return names[0] if names else None
+
+
+_PROBE_MARKER = "OHBROS_IMPORT_PROBE="
+# Uses ONLY already-loaded modules (os/sys/importlib) so a stray `json.py` at the repo root (cwd is on
+# sys.path for `-c`) cannot hijack the probe; `find_spec` locates packages WITHOUT executing them.
+_PROBE_SCRIPT = (
+    "import importlib.util, os, sys\n"
+    "res = {'prefix': os.path.realpath(sys.prefix), 'packages': {}}\n"
+    "for name in [n for n in sys.argv[1].split(',') if n]:\n"
+    "    rec = {'locations': [], 'error': None}\n"
+    "    try:\n"
+    "        spec = importlib.util.find_spec(name)\n"
+    "    except Exception as exc:\n"
+    "        spec = None\n"
+    "        rec['error'] = type(exc).__name__ + ': ' + str(exc)\n"
+    "    if spec is None:\n"
+    "        rec['error'] = rec['error'] or 'module not found'\n"
+    "    else:\n"
+    "        locs = list(spec.submodule_search_locations or [])\n"
+    "        if spec.origin and os.path.isabs(spec.origin):\n"
+    "            locs.insert(0, spec.origin)\n"
+    "        rec['locations'] = [os.path.realpath(p) for p in locs]\n"
+    "    res['packages'][name] = rec\n"
+    f"print({_PROBE_MARKER!r} + ascii(res))\n"
+)
+
+
+def verify_python_editable_root(
+    work_dir: Path,
+    package_name: str | None = None,
+    *,
+    project_root: Path | None = None,
+) -> tuple[bool, str]:
+    """Hard anti-false-green guard: the worktree venv must resolve every package INSIDE `work_dir`.
+
+    Fails when: `.venv` is a symlink/junction (shared environment); the venv's `sys.prefix` lives outside
+    the worktree; any probed package (or namespace-package portion) resolves outside the worktree (e.g. an
+    editable `.pth` still pointing at the main repo's `src/`); or no probed package is importable at all.
+    The probe runs with the same isolated environment as verification checks, so an inherited
+    `PYTHONPATH` can neither fake a pass nor fake a failure.
+    """
+    venv_dir = work_dir / ".venv"
+    if is_reparse_or_symlink(venv_dir):
+        target = os.path.realpath(venv_dir)
+        return (
+            False,
+            f"FALSE-GREEN GUARD TRIGGERED: worktree '.venv' is a symlink/junction to '{target}'! "
+            "Never share the main repo .venv.",
+        )
+
+    pkgs = _detect_python_package_names(work_dir, package_name)
+    if not pkgs:
+        return True, "no src/<pkg> detected"
+    py_exe = worktree_venv_bin(work_dir) / ("python.exe" if IS_WINDOWS else "python")
+    if not py_exe.exists():
+        return True, "no local .venv yet"
+
+    probe_cmd = f"exec(bytes.fromhex({_PROBE_SCRIPT.encode('utf-8').hex()!r}).decode('utf-8'))"
+    env = build_isolated_env(work_dir=work_dir, project_root=project_root)
+    try:
+        res = _run_cmd([str(py_exe), "-c", probe_cmd, ",".join(pkgs)], cwd=work_dir, env=env, timeout=30.0)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, f"Import probe for {pkgs} could not run in hydrated .venv: {exc}"
+    marker_line = next(
+        (ln for ln in reversed((res.stdout or "").splitlines()) if ln.startswith(_PROBE_MARKER)), None
+    )
+    if res.returncode != 0 or marker_line is None:
+        return False, f"Failed probing {pkgs} in hydrated .venv: {(res.stderr or res.stdout).strip()[:200]}"
+    try:
+        data = ast.literal_eval(marker_line[len(_PROBE_MARKER) :])
+    except (ValueError, SyntaxError) as exc:
+        return False, f"Unparseable import probe output: {exc}"
+
+    resolved_work = Path(os.path.realpath(work_dir))
+    prefix = str(data.get("prefix") or "")
+    if not prefix or not is_path_within(prefix, resolved_work):
+        return (
+            False,
+            f"FALSE-GREEN GUARD TRIGGERED: worktree interpreter sys.prefix '{prefix}' is OUTSIDE "
+            f"worktree '{resolved_work}'! Never share main repo .venv.",
+        )
+
+    resolved: list[str] = []
+    missing: list[str] = []
+    for pkg in pkgs:
+        rec = data.get("packages", {}).get(pkg) or {}
+        locations = [str(x) for x in rec.get("locations") or []]
+        if rec.get("error") or not locations:
+            missing.append(f"{pkg} ({rec.get('error') or 'no location'})")
+            continue
+        outside = [loc for loc in locations if not is_path_within(loc, resolved_work)]
+        if outside:
+            return (
+                False,
+                f"FALSE-GREEN GUARD TRIGGERED: package '{pkg}' imported from '{outside[0]}' "
+                f"which is OUTSIDE worktree '{resolved_work}'! Never share main repo .venv.",
+            )
+        resolved.append(f"{pkg} -> {locations[0]}")
+
+    if missing and (package_name or not resolved):
+        return False, f"Failed importing {', '.join(missing)} in hydrated .venv"
+    detail = "; ".join(resolved)
+    if missing:
+        detail += f" (not importable, ignored: {', '.join(missing)})"
+    return True, detail
+
+
+# ── Hydration ───────────────────────────────────────────────────────────────
+
+
+def hydrate_workspace(
+    *,
+    project_root: Path,
+    work_dir: Path,
+    read_only: bool,
+    attempt_dir: Path,
+    contract: ProjectContract | None = None,
+) -> HydrationResult:
+    """Hydrate dependencies inside `work_dir` according to `.oh-bros.yaml` / lockfiles."""
+    contract = contract or load_project_contract(project_root)
+    result = HydrationResult()
+    hcfg = contract.hydration
+
+    if hcfg.mode == "none":
+        return result
+
+    # 1. Python hydration (NEVER share .venv!)
+    py_strat = hcfg.python.strategy
+    has_uv_lock = (work_dir / "uv.lock").exists() and (work_dir / "pyproject.toml").exists()
+    if py_strat == "uv_sync" or (py_strat == "auto" and has_uv_lock):
+        uv_bin = shutil.which("uv")
+        if uv_bin:
+            if is_reparse_or_symlink(work_dir / ".venv"):
+                result.ok = False
+                result.error = (
+                    "FALSE-GREEN GUARD TRIGGERED: worktree '.venv' is a symlink/junction before uv sync; "
+                    "refusing to hydrate into a shared environment."
+                )
+                return result
+            # Isolated env: an inherited UV_PROJECT_ENVIRONMENT / VIRTUAL_ENV would make uv sync into (and
+            # re-point) a SHARED environment instead of `<work_dir>/.venv`.
+            sync_env = build_isolated_env(work_dir=work_dir, project_root=project_root)
+            try:
+                args = [uv_bin, "sync", *hcfg.python.extra_args]
+                res = _run_cmd(args, cwd=work_dir, env=sync_env, timeout=180.0)
+                if res.returncode != 0:
+                    # Retry without --frozen if lockfile is absent
+                    if "--frozen" in hcfg.python.extra_args and not (work_dir / "uv.lock").exists():
+                        fallback_args = [uv_bin, "sync"]
+                        res = _run_cmd(fallback_args, cwd=work_dir, env=sync_env, timeout=180.0)
+            except subprocess.TimeoutExpired:
+                result.ok = False
+                result.error = "Python uv sync timed out after 180s."
+                return result
+            if res.returncode != 0:
+                result.ok = False
+                result.error = f"Python uv sync failed: {(res.stderr or res.stdout).strip()[:300]}"
+                return result
+            result.steps_run.append("python:uv_sync")
+            if hcfg.python.verify_editable_root:
+                ok_root, detail = verify_python_editable_root(
+                    work_dir, hcfg.python.package_import_name, project_root=project_root
+                )
+                if not ok_root:
+                    result.ok = False
+                    result.error = detail
+                    return result
+                result.steps_run.append("python:editable_root_verified")
+
+    # 2. Node hydration
+    node_strat = hcfg.node.strategy
+    has_pnpm = (work_dir / "pnpm-lock.yaml").exists()
+    has_npm = (work_dir / "package-lock.json").exists()
+    main_nm = project_root / "node_modules"
+    wt_nm = work_dir / "node_modules"
+    node_env = build_isolated_env(work_dir=work_dir, project_root=project_root)
+
+    try:
+        if read_only and hcfg.node.readonly_junction and main_nm.is_dir() and not wt_nm.exists():
+            if _create_readonly_link(wt_nm, main_nm.resolve()):
+                result.allowed_reparse.add("node_modules")
+                result.manifest_entries.append(
+                    {
+                        "rel_path": "node_modules",
+                        "resolved_target": str(main_nm.resolve()),
+                        "purpose": "readonly_node_modules_cache",
+                    }
+                )
+                result.steps_run.append("node:readonly_junction")
+        elif not wt_nm.exists():
+            if node_strat == "pnpm_offline" or (node_strat == "auto" and has_pnpm):
+                pnpm = shutil.which("pnpm")
+                if pnpm:
+                    res = _run_cmd(
+                        [pnpm, "install", "--frozen-lockfile", "--prefer-offline"],
+                        cwd=work_dir,
+                        env=node_env,
+                        timeout=180.0,
+                    )
+                    if res.returncode != 0:
+                        result.ok = False
+                        result.error = f"pnpm install failed: {(res.stderr or res.stdout).strip()[:300]}"
+                        return result
+                    result.steps_run.append("node:pnpm_offline")
+            elif node_strat == "npm_ci" or (node_strat == "auto" and has_npm):
+                npm = shutil.which("npm")
+                if npm:
+                    res = _run_cmd([npm, "ci", "--prefer-offline"], cwd=work_dir, env=node_env, timeout=180.0)
+                    if res.returncode != 0:
+                        result.ok = False
+                        result.error = f"npm ci failed: {(res.stderr or res.stdout).strip()[:300]}"
+                        return result
+                    result.steps_run.append("node:npm_ci")
+    except subprocess.TimeoutExpired:
+        result.ok = False
+        result.error = "Node dependency hydration timed out after 180s."
+        return result
+
+    # 3. Rust isolated CARGO_TARGET_DIR
+    if hcfg.rust.isolated_target_dir and (work_dir / "Cargo.toml").exists():
+        target_dir = work_dir / ".oh-bros-cargo-target"
+        result.extra_env["CARGO_TARGET_DIR"] = str(target_dir)
+        if shutil.which("sccache"):
+            result.extra_env["RUSTC_WRAPPER"] = "sccache"
+        result.steps_run.append("rust:isolated_target_dir")
+
+    # 4. Custom commands from .oh-bros.yaml (quote-preserving shell + isolated env + hydration extras)
+    custom_env = build_isolated_env(work_dir=work_dir, project_root=project_root)
+    custom_env.update(result.extra_env)
+    for cmd in hcfg.custom_commands:
+        try:
+            res = _run_cmd(build_shell_invocation(cmd), cwd=work_dir, env=custom_env, timeout=180.0)
+        except subprocess.TimeoutExpired:
+            result.ok = False
+            result.error = f"Custom hydration cmd `{cmd}` timed out after 180s."
+            return result
+        if res.returncode != 0:
+            result.ok = False
+            result.error = f"Custom hydration cmd `{cmd}` failed: {(res.stderr or res.stdout).strip()[:300]}"
+            return result
+        result.steps_run.append(f"custom:{cmd[:40]}")
+
+    # 5. Explicitly allowlisted non-secret config files (NEVER copies `.env` by default!)
+    for rel in contract.env_files_copy_allowlist:
+        clean_rel = rel.strip().replace("\\", "/").lstrip("/")
+        if not clean_rel or _is_unsafe_rel(clean_rel):
+            continue
+        src = project_root / clean_rel
+        dst = work_dir / clean_rel
+        if not (is_path_within(src, project_root) and is_path_within(dst, work_dir)):
+            continue
+        if src.is_file() and not is_reparse_or_symlink(src) and not os.path.lexists(dst):
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+            result.copied_env_files.append(clean_rel)
+
+    # Persist manifest OUTSIDE worktree so it never pollutes git diff
+    manifest_path = attempt_dir / "hydration_manifest.json"
+    write_text_atomic(
+        manifest_path,
+        json.dumps(
+            {
+                "steps_run": result.steps_run,
+                "allowed_reparse": result.manifest_entries,
+                "copied_env_files": result.copied_env_files,
+                "extra_env_keys": sorted(result.extra_env.keys()),
+            },
+            indent=2,
+            ensure_ascii=False,
+        ),
+    )
+    result.manifest_path = manifest_path
+    return result
+
+
+# ── `.env` least-privilege loader & redaction ───────────────────────────────
+
+_DQ_ESCAPES = {"n": "\n", "r": "\r", "t": "\t", "\\": "\\", '"': '"', "'": "'", "a": "\a", "b": "\b", "f": "\f", "v": "\v"}
+
+
+def _find_closing_quote(body: str, quote: str) -> int:
+    i = 0
+    while i < len(body):
+        ch = body[i]
+        if quote == '"' and ch == "\\":
+            i += 2
+            continue
+        if ch == quote:
+            return i
+        i += 1
+    return -1
+
+
+def _unescape_double_quoted(value: str) -> str:
+    out: list[str] = []
+    i = 0
+    while i < len(value):
+        ch = value[i]
+        if ch == "\\" and i + 1 < len(value) and value[i + 1] in _DQ_ESCAPES:
+            out.append(_DQ_ESCAPES[value[i + 1]])
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _strip_inline_comment(value: str) -> str:
+    m = re.search(r"\s#", value)
+    return value[: m.start()] if m else value
+
+
+def parse_dotenv_text(text: str) -> dict[str, str]:
+    """Parse dotenv content: `export` prefixes, inline `# comments` on unquoted values, single quotes
+    (literal), double quotes (escapes) and multi-line quoted values such as PEM keys."""
+    out: dict[str, str] = {}
+    lines = text.splitlines()
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        i += 1
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        m = _ENV_LINE_RE.match(line)
+        if not m:
+            continue
+        key, rest = m.group(1), m.group(2).strip()
+        if rest[:1] in ('"', "'"):
+            quote = rest[0]
+            body = rest[1:]
+            closing = _find_closing_quote(body, quote)
+            j = i
+            while closing < 0 and j < len(lines):
+                body += "\n" + lines[j]
+                j += 1
+                closing = _find_closing_quote(body, quote)
+            if closing < 0:
+                # Unterminated quote: keep the first line only (don't swallow the rest of the file)
+                value = rest[1:].strip()
+            else:
+                value = body[:closing]
+                i = j
+            if quote == '"':
+                value = _unescape_double_quoted(value)
+        else:
+            value = _strip_inline_comment(rest).strip()
+        out[key] = value
+    return out
+
+
+def parse_dotenv_file(dotenv_path: Path) -> dict[str, str]:
+    """Parse a standard `.env` file into key-value pairs (UTF-8 with or without BOM)."""
+    if not dotenv_path.exists() or not dotenv_path.is_file():
+        return {}
+    return parse_dotenv_text(dotenv_path.read_text(encoding="utf-8-sig", errors="replace"))
+
+
+def load_allowed_verification_env(project_root: Path, allowlist: list[str]) -> dict[str, str]:
+    """Extract ONLY allowlisted env vars from `<project_root>/.env` for trusted Hub verification."""
+    if not allowlist:
+        return {}
+    parsed = parse_dotenv_file(project_root / ".env")
+    return {k: parsed[k] for k in allowlist if k in parsed}
+
+
+def _secret_variants(val: str) -> set[str]:
+    """Encodings in which a secret commonly re-appears in tool output."""
+    variants = {
+        val,
+        json.dumps(val)[1:-1],  # JSON / JS string escaping
+        repr(val)[1:-1],  # Python repr escaping
+        urllib.parse.quote(val, safe=""),  # URL-encoded (DSNs, query strings)
+        urllib.parse.quote_plus(val),
+    }
+    if "\n" in val or "\r" in val:
+        variants.add(val.replace("\r\n", "\n").replace("\n", "\r\n"))
+        variants.update(part.strip() for part in re.split(r"\r\n|\r|\n", val))
+    return {v for v in variants if len(v) >= MIN_REDACT_LEN}
+
+
+def redact_secret_values(text: str, injected_env: dict[str, str]) -> str:
+    """Mask injected secret values (and their common encodings) in verification logs.
+
+    Longest variants are replaced first so a secret that contains another secret is never left
+    half-redacted. Values shorter than `MIN_REDACT_LEN` are not redacted (too noisy to mask safely).
+    """
+    if not text or not injected_env:
+        return text
+    variants: set[str] = set()
+    for val in injected_env.values():
+        if val and len(val) >= MIN_REDACT_LEN:
+            variants |= _secret_variants(val)
+    out = text
+    for variant in sorted(variants, key=len, reverse=True):
+        out = out.replace(variant, REDACTION_MARK)
+    return out

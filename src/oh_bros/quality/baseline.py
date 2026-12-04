@@ -1,0 +1,519 @@
+"""Baseline verification cache, trusted check runner & test-case failure parser.
+
+Failure formats: pytest (parametrized ids with spaces, collection errors), cargo test, jest / vitest, go test.
+
+Trust properties of `run_trusted_check_command`:
+- quote-preserving, fail-fast shell invocation (`build_shell_invocation`);
+- isolated env: no inherited PYTHONPATH / VIRTUAL_ENV / main-repo venv on PATH, worktree `.venv` activated,
+  bytecode routed to a fresh per-run `PYTHONPYCACHEPREFIX` outside the worktree (no `__pycache__` litter,
+  planted `.pyc` files are ignored);
+- ONLY allowlisted `.env` vars injected, with redaction of every secret encoding in the output;
+- the timeout is enforced on the whole process tree (Job Object / process group): `subprocess.run(timeout=)`
+  cannot do that on Windows, where a grandchild holding the pipes keeps it blocked indefinitely.
+
+Baseline cache key = (repo, base identity, check id + command/allowlist digest + schema version). Git base
+identity is the commit, and a baseline is only *computed* on a tree that is content-identical to it (a
+`carry_diff` patch applied first would otherwise be cached as "preexisting" breakage). Non-Git identity is a
+content fingerprint of the tree. Timeouts and launch failures are never cached.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import shutil
+import signal
+import subprocess
+import tempfile
+import threading
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from oh_bros.contracts import AcceptanceCriterion
+from oh_bros.execution.process_tree import IS_WINDOWS, spawn_managed_process
+from oh_bros.storage.sqlite_ledger import Ledger
+from oh_bros.workspace.hydrate import (
+    build_isolated_env,
+    build_shell_invocation,
+    is_path_within,
+    load_allowed_verification_env,
+    prune_empty_parents,
+    redact_secret_values,
+    remove_entry,
+    resolve_inside,
+)
+from oh_bros.workspace.isolation import _run_git, is_reparse_or_symlink
+from oh_bros.workspace.project_contract import ProjectContract
+
+TIMEOUT_EXIT_CODE = 124
+TIMEOUT_CASE = "<timeout>"
+BASELINE_CACHE_VERSION = "v2"
+DEFAULT_CHECK_TIMEOUT_S = 600.0
+LAUNCH_FAILURE_EXIT_CODES = frozenset({126, 127, 9009})
+_LAUNCH_FAILURE_MARKERS = (
+    "is not recognized as an internal or external command",
+    "不是内部或外部命令",
+)
+# Hydration-managed trees: never fingerprinted, never "cleaned" (their churn is not candidate evidence).
+ENV_MANAGED_DIRS = frozenset({".git", ".venv", "node_modules", ".oh-bros-cargo-target"})
+_SAVE_BUDGET_BYTES = 64 * 1024 * 1024
+
+# ── Failed test-case parsing ────────────────────────────────────────────────
+
+_PYTEST_LINE_RE = re.compile(r"^(?P<kind>FAILED|ERROR)\s+(?P<rest>\S.*?)\s*$", re.MULTILINE)
+_CARGO_FAIL_RE = re.compile(r"^test\s+(?P<id>\S.*?)\s+\.\.\.\s+FAILED\s*$", re.MULTILINE)
+_JS_FAIL_RE = re.compile(r"^\s*(?P<mark>FAIL|✕|×)\s+(?P<id>\S.*?)\s*$", re.MULTILINE)
+_GO_FAIL_RE = re.compile(r"^\s*--- FAIL:\s+(?P<id>\S+)", re.MULTILINE)
+_PAREN_DURATION_RE = re.compile(r"\s+\(\s*\d+(?:\.\d+)?\s*(?:ms|s|m)\s*\)$")
+_BARE_DURATION_RE = re.compile(r"\s+\d+(?:\.\d+)?(?:ms|s)$")
+_TAB_DURATION_RE = re.compile(r"\t+\S*\d(?:ms|s)$")
+
+
+def _split_pytest_nodeid(rest: str) -> str:
+    """Node id ends at the first ` - ` outside `[...]` (parametrize ids may contain spaces and dashes)."""
+    depth = 0
+    for i, ch in enumerate(rest):
+        if ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth = max(0, depth - 1)
+        elif depth == 0 and rest.startswith(" - ", i):
+            return rest[:i].strip()
+    return rest.strip()
+
+
+def _cwd_prefixes(cwd: Path | None) -> tuple[str, ...]:
+    if cwd is None:
+        return ()
+    prefixes: set[str] = set()
+    for variant in (str(cwd), os.path.abspath(cwd), os.path.realpath(cwd)):
+        p = variant.replace("\\", "/").rstrip("/") + "/"
+        prefixes.add(p.lower() if IS_WINDOWS else p)
+    return tuple(sorted(prefixes, key=len, reverse=True))
+
+
+def _normalize_case_id(raw: str, prefixes: tuple[str, ...]) -> str:
+    s = raw.strip().replace("\\", "/")
+    folded = s.lower() if IS_WINDOWS else s
+    for pref in prefixes:
+        if folded.startswith(pref):
+            s = s[len(pref) :]
+            break
+    while s.startswith("./"):
+        s = s[2:]
+    return s or raw.strip()
+
+
+def parse_failed_test_cases(output: str, *, cwd: Path | None = None) -> list[str]:
+    """Extract canonical failed test identifiers from common test runner outputs.
+
+    Ids are normalized (`\\` -> `/`, worktree-absolute prefixes and runner durations stripped) so that a
+    baseline cached from one worktree matches the same failure observed in another.
+    """
+    text = output or ""
+    prefixes = _cwd_prefixes(cwd)
+    found: list[str] = []
+    seen: set[str] = set()
+
+    def _add(item: str) -> None:
+        norm = _normalize_case_id(item, prefixes)
+        if norm and norm not in seen:
+            seen.add(norm)
+            found.append(norm)
+
+    for m in _PYTEST_LINE_RE.finditer(text):
+        nodeid = _split_pytest_nodeid(m.group("rest"))
+        if "::" in nodeid:
+            _add(nodeid)
+        elif m.group("kind") == "ERROR" and " " not in nodeid and nodeid.replace("\\", "/").endswith(".py"):
+            _add(nodeid)  # collection error of a whole module (`ERROR tests/test_x.py`)
+    for m in _CARGO_FAIL_RE.finditer(text):
+        _add(m.group("id"))
+    for m in _JS_FAIL_RE.finditer(text):
+        ident = m.group("id")
+        if m.group("mark") == "×":
+            ident = _BARE_DURATION_RE.sub("", ident)  # vitest: `× suite > name 3ms`
+        ident = _TAB_DURATION_RE.sub("", _PAREN_DURATION_RE.sub("", ident))  # jest `(5 ms)` / go `\t0.01s`
+        _add(ident)
+    for m in _GO_FAIL_RE.finditer(text):
+        _add(m.group("id"))
+    return found
+
+
+def is_launch_failure(exit_code: int, output: str) -> bool:
+    """Best-effort: the command itself could not be started (missing executable / bad quoting)."""
+    if exit_code in LAUNCH_FAILURE_EXIT_CODES:
+        return True
+    return exit_code != 0 and any(marker in (output or "") for marker in _LAUNCH_FAILURE_MARKERS)
+
+
+# ── Trusted check execution ─────────────────────────────────────────────────
+
+
+def _resolve_timeout(timeout_s: float | None) -> float:
+    if timeout_s is not None and timeout_s > 0:
+        return float(timeout_s)
+    raw = os.environ.get("OH_BROS_CHECK_TIMEOUT_S", "").strip()
+    try:
+        val = float(raw) if raw else DEFAULT_CHECK_TIMEOUT_S
+    except ValueError:
+        val = DEFAULT_CHECK_TIMEOUT_S
+    return val if val > 0 else DEFAULT_CHECK_TIMEOUT_S
+
+
+def _drain(stream, sink: list[bytes]) -> None:  # type: ignore[no-untyped-def]
+    try:
+        for block in iter(lambda: stream.read(65536), b""):
+            sink.append(block)
+    except (OSError, ValueError):
+        pass
+
+
+def _kill_lingering(mp) -> None:  # type: ignore[no-untyped-def]
+    """Reap descendants that outlived the shell and still hold our pipes."""
+    if IS_WINDOWS:
+        mp.terminate_tree()  # closes the KILL_ON_JOB_CLOSE job even when the root already exited
+        return
+    try:
+        os.killpg(mp.popen.pid, signal.SIGKILL)  # session leader pid == process group id
+    except (OSError, AttributeError):
+        pass
+
+
+def _run_shell_with_tree_timeout(
+    cmd: str, *, cwd: Path, env: dict[str, str], timeout_s: float
+) -> tuple[int, str, bool]:
+    # stderr is merged into stdout at the pipe: the output keeps real chronological order, so the
+    # excerpt tail is the runner's summary whether it reports on stdout (pytest) or stderr (jest).
+    mp = spawn_managed_process(
+        build_shell_invocation(cmd),  # type: ignore[arg-type]
+        cwd=cwd,
+        env=env,
+        stdout_target=subprocess.PIPE,
+        stderr_target=subprocess.STDOUT,
+    )
+    chunks: list[bytes] = []
+    reader = threading.Thread(target=_drain, args=(mp.popen.stdout, chunks), daemon=True)
+    reader.start()
+    timed_out = False
+    try:
+        mp.popen.wait(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        mp.terminate_tree()
+    reader.join(timeout=5.0)
+    if reader.is_alive():  # a descendant outlived the shell and still holds the pipe
+        _kill_lingering(mp)
+        reader.join(timeout=5.0)
+    mp.close()
+    rc = mp.popen.returncode if mp.popen.returncode is not None else -1
+    return rc, b"".join(chunks).decode("utf-8", errors="replace").strip(), timed_out
+
+
+def run_trusted_check_command(
+    cmd: str,
+    *,
+    cwd: Path,
+    project_root: Path,
+    env_allowlist: list[str],
+    extra_env: dict[str, str] | None = None,
+    timeout_s: float | None = None,
+) -> tuple[int, str, list[str]]:
+    """Run a verification command in an isolated env with ONLY allowlisted `.env` vars and redaction.
+
+    Returns `(exit_code, redacted_output, failed_case_ids)`. On timeout the whole process tree is killed
+    and `(124, output + notice, ["<timeout>"])` is returned. `timeout_s=None` -> `OH_BROS_CHECK_TIMEOUT_S`
+    or 600s.
+    """
+    timeout = _resolve_timeout(timeout_s)
+    injected = load_allowed_verification_env(project_root, env_allowlist)
+    pyc_dir = Path(tempfile.mkdtemp(prefix="ohbros-pyc-"))
+    try:
+        env = build_isolated_env(work_dir=cwd, project_root=project_root, pycache_prefix=pyc_dir)
+        env["PYTHONUTF8"] = "1"
+        if extra_env:
+            env.update(extra_env)
+        env.update(injected)
+        try:
+            rc, raw, timed_out = _run_shell_with_tree_timeout(cmd, cwd=cwd, env=env, timeout_s=timeout)
+        except OSError as exc:
+            return 127, redact_secret_values(f"Failed to launch verification check: {exc}", injected), []
+    finally:
+        shutil.rmtree(pyc_dir, ignore_errors=True)
+
+    safe_out = redact_secret_values(raw, injected)
+    if timed_out:
+        notice = f"Verification check timed out after {timeout:.0f}s (process tree killed)."
+        return TIMEOUT_EXIT_CODE, f"{safe_out}\n{notice}".strip(), [TIMEOUT_CASE]
+    return rc, safe_out, parse_failed_test_cases(safe_out, cwd=cwd)
+
+
+# ── Workspace hygiene: undo artifacts created by Hub-run checks ─────────────
+
+
+def _walk_stats(root: Path) -> dict[str, tuple[int, int]]:
+    """`rel -> (size, mtime_ns)` for regular files, skipping links and hydration-managed trees."""
+    out: dict[str, tuple[int, int]] = {}
+    if not root.exists():
+        return out
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dp = Path(dirpath)
+        for d in list(dirnames):
+            if d in ENV_MANAGED_DIRS or is_reparse_or_symlink(dp / d):
+                dirnames.remove(d)
+        for f in filenames:
+            full = dp / f
+            if is_reparse_or_symlink(full):
+                continue
+            try:
+                st = full.stat()
+            except OSError:
+                continue
+            out[full.relative_to(root).as_posix()] = (st.st_size, st.st_mtime_ns)
+    return out
+
+
+def _is_git_toplevel(root: Path) -> bool:
+    res = _run_git(root, ["rev-parse", "--show-toplevel"])
+    if res.returncode != 0 or not res.stdout.strip():
+        return False
+    top = res.stdout.strip()
+    return is_path_within(root, top) and is_path_within(top, root)
+
+
+def _git_status_entries(root: Path) -> dict[str, str] | None:
+    res = _run_git(root, ["status", "--porcelain=v1", "-z", "-uall", "--no-renames"])
+    if res.returncode != 0:
+        return None
+    entries: dict[str, str] = {}
+    for item in (res.stdout or "").split("\0"):
+        if len(item) > 3:
+            entries[item[3:]] = item[:2]
+    return entries
+
+
+@dataclass
+class TreeState:
+    """Snapshot of a work tree taken right before Hub-run checks touch it."""
+
+    root: Path
+    git: bool
+    entries: dict[str, str] = field(default_factory=dict)  # git: rel -> porcelain XY
+    saved: dict[str, bytes | None] = field(default_factory=dict)  # git: pre-run bytes of changed paths
+    stats: dict[str, tuple[int, int]] = field(default_factory=dict)  # non-git: rel -> (size, mtime_ns)
+
+
+def capture_tree_state(root: Path) -> TreeState:
+    if _is_git_toplevel(root):
+        entries = _git_status_entries(root)
+        if entries is not None:
+            saved: dict[str, bytes | None] = {}
+            budget = _SAVE_BUDGET_BYTES
+            for rel in entries:
+                p = resolve_inside(root, rel)
+                if p is None:
+                    continue
+                if not os.path.lexists(p):
+                    saved[rel] = None
+                elif p.is_file() and not is_reparse_or_symlink(p):
+                    size = p.stat().st_size
+                    if size <= budget:
+                        saved[rel] = p.read_bytes()
+                        budget -= size
+            return TreeState(root=root, git=True, entries=entries, saved=saved)
+    return TreeState(root=root, git=False, stats=_walk_stats(root))
+
+
+def _write_back(root: Path, rel: str, data: bytes | None) -> bool:
+    p = resolve_inside(root, rel)
+    if p is None:
+        return False
+    try:
+        if data is None:
+            if os.path.lexists(p):
+                remove_entry(p)
+                prune_empty_parents(p, root)
+            return True
+        if os.path.lexists(p) and (is_reparse_or_symlink(p) or p.is_dir()):
+            remove_entry(p)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data)
+        return True
+    except OSError:
+        return False
+
+
+def _current_bytes(root: Path, rel: str) -> bytes | None:
+    p = resolve_inside(root, rel)
+    if p is None or not os.path.lexists(p) or not p.is_file() or is_reparse_or_symlink(p):
+        return None
+    try:
+        return p.read_bytes()
+    except OSError:
+        return None
+
+
+def restore_tree_state(state: TreeState) -> tuple[list[str], list[str]]:
+    """Remove files the checks created and undo edits they made. Returns `(cleaned, unrestorable)`."""
+    root = state.root
+    cleaned: list[str] = []
+    unrestorable: list[str] = []
+    if state.git:
+        now = _git_status_entries(root)
+        if now is None:
+            return cleaned, ["<git status failed>"]
+        to_checkout: list[str] = []
+        for rel, xy in now.items():
+            if rel in state.entries:
+                if rel in state.saved and _current_bytes(root, rel) != state.saved[rel]:
+                    (cleaned if _write_back(root, rel, state.saved[rel]) else unrestorable).append(rel)
+                elif rel not in state.saved and xy != state.entries[rel]:
+                    unrestorable.append(rel)
+                continue
+            if xy == "??":
+                p = resolve_inside(root, rel)
+                if p is not None and os.path.lexists(p):
+                    try:
+                        remove_entry(p)
+                        prune_empty_parents(p, root)
+                        cleaned.append(rel)
+                    except OSError:
+                        unrestorable.append(rel)
+            else:
+                to_checkout.append(rel)  # tracked file that was pristine before the checks
+        for rel in state.entries:
+            if rel not in now and rel in state.saved:  # a check reverted a worker change: put it back
+                (cleaned if _write_back(root, rel, state.saved[rel]) else unrestorable).append(rel)
+        for i in range(0, len(to_checkout), 64):
+            chunk = to_checkout[i : i + 64]
+            res = _run_git(root, ["--literal-pathspecs", "checkout", "-q", "--", *chunk])
+            (cleaned if res.returncode == 0 else unrestorable).extend(chunk)
+        return sorted(cleaned), sorted(unrestorable)
+
+    now_stats = _walk_stats(root)
+    for rel in sorted(set(now_stats) - set(state.stats)):
+        p = resolve_inside(root, rel)
+        if p is None:
+            continue
+        try:
+            remove_entry(p)
+            prune_empty_parents(p, root)
+            cleaned.append(rel)
+        except OSError:
+            unrestorable.append(rel)
+    unrestorable.extend(rel for rel, st in state.stats.items() if now_stats.get(rel) != st)
+    return sorted(cleaned), sorted(unrestorable)
+
+
+# ── Baseline cache ──────────────────────────────────────────────────────────
+
+
+def baseline_cache_key(ac: AcceptanceCriterion, contract: ProjectContract) -> str:
+    """Cache key that changes whenever the command or the env allowlist (names only) changes."""
+    material = "\0".join(
+        [(ac.check or "").strip(), ",".join(sorted(contract.verification.env_allowlist))]
+    )
+    digest = hashlib.sha256(material.encode("utf-8")).hexdigest()[:16]
+    return f"{ac.id}@{BASELINE_CACHE_VERSION}:{digest}"
+
+
+def tree_fingerprint(root: Path) -> str:
+    """Content fingerprint of a non-Git tree (hydration-managed dirs and links excluded)."""
+    hasher = hashlib.sha256()
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dp = Path(dirpath)
+        dirnames[:] = sorted(
+            d for d in dirnames
+            if d not in ENV_MANAGED_DIRS and d not in ("__pycache__", ".pytest_cache")
+            and not is_reparse_or_symlink(dp / d)
+        )
+        for f in sorted(filenames):
+            full = dp / f
+            if is_reparse_or_symlink(full) or f.endswith((".pyc", ".pyo")):
+                continue
+            try:
+                digest = hashlib.sha256(full.read_bytes()).hexdigest()
+            except OSError:
+                digest = "<unreadable>"
+            hasher.update(full.relative_to(root).as_posix().encode("utf-8"))
+            hasher.update(b"\0" + digest.encode("ascii") + b"\n")
+    return hasher.hexdigest()[:24]
+
+
+def baseline_identity(baseline_cwd: Path, base_commit: str | None) -> tuple[str, bool]:
+    """`(cache identity, pristine)`. A Git tree is pristine only if HEAD is `base_commit` and its content
+    (staged + unstaged, ignoring EOL-only phantoms) is identical to it."""
+    if not base_commit:
+        return f"non-git:{tree_fingerprint(baseline_cwd)}", True
+    head = _run_git(baseline_cwd, ["rev-parse", "HEAD"])
+    if head.returncode != 0 or head.stdout.strip() != base_commit:
+        return base_commit, False
+    diff = _run_git(baseline_cwd, ["diff", "--quiet", "--ignore-cr-at-eol", base_commit, "--"])
+    return base_commit, diff.returncode == 0
+
+
+def ensure_baseline(
+    *,
+    ledger: Ledger,
+    project_root: Path,
+    base_commit: str | None,
+    baseline_cwd: Path,
+    checks: list[AcceptanceCriterion],
+    contract: ProjectContract,
+    extra_env: dict[str, str] | None = None,
+) -> dict[str, dict[str, object]]:
+    """Run (or fetch cached) baseline check results on `base_commit` so preexisting failures aren't blamed on workers.
+
+    Checks without a trustworthy baseline (tree not pristine and nothing cached) are omitted from the result,
+    which makes the verifier judge them strictly (no failure is treated as preexisting).
+    """
+    repo_hash = hashlib.sha256(str(project_root.resolve()).encode("utf-8")).hexdigest()[:12]
+    runnable = [ac for ac in checks if ac.check and ac.check.strip()]
+    if not runnable:
+        return {}
+    commit_key, pristine = baseline_identity(baseline_cwd, base_commit)
+    results: dict[str, dict[str, object]] = {}
+    state: TreeState | None = None
+
+    try:
+        for ac in runnable:
+            check_key = baseline_cache_key(ac, contract)
+            cached = ledger.get_baseline(repo_hash=repo_hash, base_commit=commit_key, check_id=check_key)
+            if cached is not None:
+                results[ac.id] = {
+                    "exit_code": int(cached["exit_code"]),
+                    "failed_cases": list(cached.get("failed_cases", [])),
+                    "excerpt": str(cached.get("excerpt", "")),
+                }
+                continue
+            if not pristine:
+                continue
+
+            if state is None:
+                state = capture_tree_state(baseline_cwd)
+            assert ac.check is not None
+            rc, out, failed = run_trusted_check_command(
+                ac.check,
+                cwd=baseline_cwd,
+                project_root=project_root,
+                env_allowlist=contract.verification.env_allowlist,
+                extra_env=extra_env,
+            )
+            results[ac.id] = {"exit_code": rc, "failed_cases": failed, "excerpt": out[-300:]}
+            if rc != TIMEOUT_EXIT_CODE and TIMEOUT_CASE not in failed and not is_launch_failure(rc, out):
+                ledger.save_baseline(
+                    repo_hash=repo_hash,
+                    base_commit=commit_key,
+                    check_id=check_key,
+                    exit_code=rc,
+                    failed_cases=failed,
+                    excerpt=out[-300:],
+                )
+    finally:
+        # The baseline runs inside the worker's own worktree BEFORE dispatch: anything it leaves behind
+        # would later be attributed to (and integrated as part of) the worker's candidate.
+        if state is not None:
+            restore_tree_state(state)
+
+    return results

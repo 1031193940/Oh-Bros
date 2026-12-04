@@ -1,0 +1,416 @@
+"""CLI entrypoint for Oh-Bros (`oh-bros`)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+from oh_bros import __version__
+from oh_bros.adapters.deepseek_harness import (
+    DeepSeekHarnessAdapter,
+    generate_dsh_overlay,
+    write_dsh_overlay_file,
+)
+from oh_bros.discovery.engine import DiscoveryEngine
+from oh_bros.discovery.locators import parse_dsh_cmd_direct_launch
+from oh_bros.execution.process_tree import spawn_managed_process
+from oh_bros.hooks_cmd import run_hook
+from oh_bros.paths import ensure_dirs, resolve_paths
+from oh_bros.runner import execute_task
+from oh_bros.setup_cmd import run_clean, run_doctor, run_setup, run_uninstall
+from oh_bros.storage.sqlite_ledger import ConflictError, Ledger, LeaseUnavailableError
+from oh_bros.workspace.integrator import apply_run_to_main, rollback_run
+
+try:  # Shared Windows `.cmd` launcher builder (spaced-path safe) from the DSH adapter
+    from oh_bros.adapters.deepseek_harness import build_dsh_launcher as _build_dsh_launcher
+except ImportError:  # pragma: no cover - older adapter
+    _build_dsh_launcher = None  # type: ignore[assignment]
+
+
+_TIER_ORDER = ("flagship", "workhorse", "fast")
+
+
+def _format_tier_summary(models_by_tier: object) -> str:
+    """Compact `flagship=claude-opus(2) workhorse=sonnet fast=haiku` line for doctor output."""
+    if not isinstance(models_by_tier, dict) or not models_by_tier:
+        return ""
+    parts: list[str] = []
+    ordered = [t for t in _TIER_ORDER if t in models_by_tier] + [
+        t for t in models_by_tier if t not in _TIER_ORDER
+    ]
+    for tier in ordered:
+        val = models_by_tier.get(tier)
+        rep: object = None
+        count: object = None
+        if isinstance(val, dict):
+            rep = val.get("rep") or val.get("default") or val.get("slug")
+            count = val.get("count", val.get("n"))
+        elif isinstance(val, (list, tuple)):
+            rep = val[0] if val else None
+            count = len(val)
+        elif val is not None:
+            rep = val
+        label = str(rep)[:32] if rep else "-"
+        if isinstance(count, int) and count > 1:
+            label = f"{label}({count})"
+        parts.append(f"{tier}={label}")
+    return " ".join(parts)
+
+
+def _print_doctor_table(report: dict) -> None:
+    print(f"Oh-Bros v{__version__} Doctor")
+    print(f"  git:        {report['git']}")
+    print(f"  uv:         {report['uv']}")
+    print(f"  data_dir:   {report['data_dir']}")
+    print(f"  config_dir: {report['config_dir']}")
+    print("")
+    header = f"{'AGENT':<18} {'FAMILY':<10} {'HEALTH':<7} {'AUTH':<9} {'VERSION':<18} {'PROBES / STATUS'}"
+    print(header)
+    print("-" * len(header))
+    for a in report["agents"]:
+        probes_str = ", ".join(
+            f"{k}:{'OK' if v['passed'] else 'BROKEN'}"
+            for k, v in a.get("probes", {}).items()
+        )
+        if a.get("breaker"):
+            b = a["breaker"]
+            probes_str = f"BREAKER[{b['state']}:{b['failure_kind']}] {b.get('remediation') or ''}".strip()
+        elif not probes_str:
+            probes_str = "; ".join(a.get("notes") or [])[:60] or (a.get("default_model") or "-")
+        print(
+            f"{a['agent_id']:<18} {a['family']:<10} {a['health']:<7} {a['auth']:<9} "
+            f"{(a.get('version') or '-')[:18]:<18} {probes_str}"
+        )
+        tier_line = _format_tier_summary(a.get("models_by_tier") or a.get("tiers"))
+        if tier_line:
+            print(f"{'':<18} tiers: {tier_line}")
+
+
+def _cli_error(kind: str, exc: BaseException, *, task_id: str | None = None, retryable: bool = False) -> None:
+    """Print a single-line structured JSON error to stderr (never a Python traceback)."""
+    message = str(exc.args[0]) if isinstance(exc, KeyError) and exc.args else str(exc)
+    payload = {"ok": False, "error": kind, "message": message[:1000], "retryable": retryable}
+    if task_id:
+        payload["task_id"] = task_id
+    sys.stderr.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    sys.stderr.flush()
+
+
+def _recursion_block_reason() -> str | None:
+    """Same fail-closed guard as the MCP server (`OH_BROS_DEPTH != 0` OR cwd inside a worker worktree)."""
+    try:
+        from oh_bros.mcp_server import check_recursion_guard
+    except Exception:  # noqa: BLE001 - guard must stay fail-closed on depth even if MCP deps are unavailable
+        depth = os.environ.get("OH_BROS_DEPTH", "0").strip()
+        if depth and depth != "0":
+            return "Recursion blocked: worker processes (OH_BROS_DEPTH >= 1) cannot dispatch Oh-Bros tasks."
+        try:
+            cwd_parts = [p.lower() for p in Path.cwd().resolve().parts]
+        except (OSError, RuntimeError):
+            cwd_parts = []
+        if ".oh-bros-wt" in cwd_parts and os.environ.get("OH_BROS_ALLOW_WORKTREE_HOST", "").strip() != "1":
+            return "Recursion blocked: cwd is inside an Oh-Bros worker worktree."
+        return None
+    try:
+        return check_recursion_guard()
+    except Exception as exc:  # noqa: BLE001 - never fail open
+        return f"Recursion guard error (fail-closed): {type(exc).__name__}: {exc}"
+
+
+def _guard_or_none(*, task_id: str | None = None) -> int | None:
+    """Emit a clean JSON error and return the exit code when the recursion guard blocks this command."""
+    reason = _recursion_block_reason()
+    if reason is None:
+        return None
+    _cli_error("recursion_blocked", RuntimeError(reason), task_id=task_id)
+    return 3
+
+
+def _wrap_cmd_shim(shim: str, args: list[str]) -> str:
+    """Build a `cmd.exe /d /s /c "<quoted command line>"` string for a `.cmd` launcher.
+
+    With `/s`, cmd strips exactly the FIRST and LAST quote of everything after `/c`. Passing an argv list
+    lets `list2cmdline` quote a spaced shim path, so `/s` would strip that path's own quotes and break the
+    launch (e.g. `C:\\Users\\John Smith\\...\\dsh.cmd`). Wrapping the whole quoted command line in one extra
+    outer pair of quotes makes `/s` remove only that outer pair.
+    """
+    comspec = os.environ.get("COMSPEC") or "cmd.exe"
+    inner = subprocess.list2cmdline([shim, *args])
+    return f'{subprocess.list2cmdline([comspec])} /d /s /c "{inner}"'
+
+
+def _dsh_launch_argv(binary: str, entry_type: str, args: list[str]) -> tuple[list[str] | str, dict[str, str]]:
+    """Resolve the DSH launch command (shared with the adapter when available)."""
+    if _build_dsh_launcher is not None:
+        argv, env_ov, _notes = _build_dsh_launcher(binary, entry_type, list(args))
+        return argv, dict(env_ov or {})
+    if entry_type == "cmd":
+        direct = parse_dsh_cmd_direct_launch(Path(binary))
+        if direct:
+            base_argv, env_ov = direct
+            return [*base_argv, *args], dict(env_ov)
+        if os.name == "nt":
+            return _wrap_cmd_shim(binary, list(args)), {}
+        return ["cmd", "/d", "/s", "/c", binary, *args], {}
+    return [binary, *args], {}
+
+
+def _calibrate_dsh() -> dict:
+    """Calibrate DeepSeek Harness headless (`--patch` desktop auth reuse + `--session-id` resume)."""
+    paths = resolve_paths()
+    ensure_dirs(paths)
+    ledger = Ledger(paths.db_path)
+    engine = DiscoveryEngine(ledger, paths=paths)
+    records = engine.discover(mode="full")
+    dsh = next((r for r in records if r.agent_id == "deepseek-harness"), None)
+    if dsh is None or not dsh.selected_binary:
+        return {"ok": False, "error": "DeepSeek Harness is not installed on this machine."}
+
+    base_env = os.environ.copy()
+    base_env["PYTHONUTF8"] = "1"
+    base_env["OH_BROS_DEPTH"] = "1"
+
+    cwd = Path.cwd()
+    overlay = generate_dsh_overlay(cwd=cwd, read_only=True, effort="low", reuse_desktop_credentials=True)
+    overlay_path = write_dsh_overlay_file(paths.cache_dir / "dsh_calibrate_overlay.yml", overlay)
+    adapter = DeepSeekHarnessAdapter()
+
+    def _safe_parse(line: str):  # noqa: ANN202 - NormalizedEvent | None
+        try:
+            return adapter.parse_event_line(line)
+        except (json.JSONDecodeError, ValueError, RecursionError, MemoryError):
+            return None
+
+    def _run_turn(prompt: str, session_id: str | None = None) -> tuple[int, str | None, str, int]:
+        args = ["--profile", "headless", "--patch", str(overlay_path), "--json"]
+        if session_id:
+            args.extend(["--session-id", session_id])
+        args.append("-")
+        try:
+            argv, env_ov = _dsh_launch_argv(str(dsh.selected_binary), dsh.selected_entry_type, args)
+        except ValueError as exc:
+            return 126, None, f"launcher error: {exc}", 0
+        env = {**base_env, **env_ov}
+        mp = spawn_managed_process(argv, cwd=cwd, env=env, stdin_bytes=prompt.encode("utf-8"))  # type: ignore[arg-type]
+        try:
+            out_b, _ = mp.popen.communicate(timeout=45.0)
+            rc = mp.popen.returncode if mp.popen.returncode is not None else 1
+        except subprocess.TimeoutExpired:
+            mp.terminate_tree()
+            return 124, None, "", 0
+        finally:
+            mp.close()
+
+        text = (out_b or b"").decode("utf-8", errors="replace")
+        events = [e for line in text.splitlines() if (e := _safe_parse(line)) is not None]
+        sid = next((e.session_id for e in events if e.session_id), session_id)
+        final = adapter.extract_final_text(events=events, stdout_text=text, last_message_file=None)
+        return rc, sid, final, len(events)
+
+    rc1, sid1, final1, n_ev1 = _run_turn("Remember token ALPHA_42 and reply ONLY with: STEP1_OK. Do not use tools.")
+    if rc1 != 0 or not sid1:
+        return {"ok": False, "step": 1, "rc": rc1, "session_id": sid1, "final": final1}
+
+    rc2, sid2, final2, n_ev2 = _run_turn(
+        "What token did I ask you to remember? Reply with that token only. Do not use tools.",
+        session_id=sid1,
+    )
+    resume_ok = rc2 == 0 and ("ALPHA_42" in final2)
+
+    # Refresh probe state in ledger
+    engine.discover(mode="probe", probe_agents=["deepseek-harness"])
+    return {
+        "ok": rc1 == 0 and resume_ok,
+        "version": dsh.version,
+        "family": dsh.family,
+        "model": dsh.default_model,
+        "session_id": sid1,
+        "turn1": {"rc": rc1, "events": n_ev1, "final": final1[:120]},
+        "turn2_resume": {"rc": rc2, "events": n_ev2, "final": final2[:120], "memory_verified": resume_ok},
+    }
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="oh-bros", description="Oh-Bros multi-agent orchestration CLI.")
+    parser.add_argument("-V", "--version", action="version", version=f"oh-bros {__version__}")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    # setup
+    p_setup = sub.add_parser("setup", help="Install Oh-Bros plugin/hooks and run doctor.")
+    p_setup.add_argument("--host", choices=["antigravity", "generic-mcp"], default="antigravity")
+    p_setup.add_argument("--scope", choices=["global", "project"], default="global")
+    p_setup.add_argument("--project-dir", type=Path, default=None)
+    p_setup.add_argument("--probe", action="store_true", help="Run live L3 compatibility probes during setup.")
+    p_setup.add_argument("--json", action="store_true", dest="as_json")
+
+    # doctor / discover
+    for name, help_text in (
+        ("doctor", "Inspect discovered agents, auth state, and L0-L3 probes."),
+        ("discover", "List available agents and capabilities."),
+    ):
+        p = sub.add_parser(name, help=help_text)
+        p.add_argument("--probe", action="store_true")
+        p.add_argument("--reset-breaker", default=None)
+        p.add_argument("--json", action="store_true", dest="as_json")
+
+    # exec
+    p_exec = sub.add_parser("exec", help="Execute a prepared task by task_id.")
+    p_exec.add_argument("task_id", help="Prepared task_id (e.g. t-0123456789)")
+    p_exec.add_argument("--feedback", default="")
+
+    # status
+    p_st = sub.add_parser("status", help="Show runs or task ledger for a run.")
+    p_st.add_argument("--run-id", default=None)
+    p_st.add_argument("--json", action="store_true", dest="as_json")
+
+    # apply / rollback
+    p_app = sub.add_parser("apply", help="Safely apply integrated run changes after user confirmation.")
+    p_app.add_argument("run_id")
+    p_app.add_argument("--mode", choices=["branch", "patch", "apply"], default="branch")
+    p_app.add_argument("--json", action="store_true", dest="as_json")
+
+    p_rb = sub.add_parser("rollback", help="Rollback a previously applied run to its pre-apply snapshot.")
+    p_rb.add_argument("run_id")
+    p_rb.add_argument("--json", action="store_true", dest="as_json")
+
+    # calibrate
+    p_cal = sub.add_parser("calibrate", help="Calibrate an agent's live events and session resume.")
+    p_cal.add_argument("agent", choices=["dsh"])
+    p_cal.add_argument("--json", action="store_true", dest="as_json")
+
+    # hook
+    p_hook = sub.add_parser("hook", help="Internal Antigravity lifecycle hook entrypoint.")
+    p_hook.add_argument("event", choices=["session-start", "pre-tool", "post-tool", "pre-invocation", "stop"])
+
+    # clean
+    p_clean = sub.add_parser("clean", help="Clean up external worktrees and temporary snapshots.")
+    p_clean.add_argument("--project-dir", type=Path, default=None)
+
+    # uninstall
+    p_un = sub.add_parser("uninstall", help="Remove Oh-Bros plugin, hooks, worktrees, and optional data.")
+    p_un.add_argument("--scope", choices=["global", "project", "all"], default="global")
+    p_un.add_argument("--project-dir", type=Path, default=None)
+    p_un.add_argument("--purge", action="store_true", help="Also remove all data, config, and cache directories.")
+    p_un.add_argument("--json", action="store_true", dest="as_json")
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
+    args = build_parser().parse_args(argv)
+
+    if args.command == "hook":
+        return run_hook(args.event)
+
+    if args.command == "setup":
+        res = run_setup(
+            host=args.host,
+            scope=args.scope,
+            project_dir=args.project_dir,
+            probe=args.probe,
+        )
+        if args.as_json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        else:
+            if res.get("plugin_dir"):
+                print(f"Installed Oh-Bros plugin -> {res['plugin_dir']}")
+            elif res.get("generic_mcp_config"):
+                print("Add this to your MCP host config:")
+                print(json.dumps(res["generic_mcp_config"], indent=2, ensure_ascii=False))
+            print("")
+            _print_doctor_table(res["doctor"])
+        return 0
+
+    if args.command in ("doctor", "discover"):
+        res = run_doctor(probe=args.probe, reset_breaker=args.reset_breaker)
+        if args.as_json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        else:
+            _print_doctor_table(res)
+        return 0
+
+    if args.command in ("exec", "apply", "rollback"):
+        # Worker processes must never dispatch / apply / roll back Oh-Bros runs (checked BEFORE any side effect).
+        blocked = _guard_or_none(task_id=getattr(args, "task_id", None))
+        if blocked is not None:
+            return blocked
+
+    if args.command == "exec":
+        try:
+            result = execute_task(args.task_id, feedback=args.feedback)
+        except LeaseUnavailableError as exc:
+            _cli_error("lease_unavailable", exc, task_id=args.task_id, retryable=True)
+            return 2
+        except ConflictError as exc:
+            _cli_error("conflict", exc, task_id=args.task_id)
+            return 1
+        except KeyError as exc:
+            _cli_error("not_found", exc, task_id=args.task_id)
+            return 1
+        print(result.digest)
+        return 0 if result.state.value == "succeeded" else 1
+
+    if args.command == "status":
+        paths = resolve_paths()
+        ledger = Ledger(paths.db_path)
+        if args.run_id:
+            data = {
+                "run": ledger.get_run(args.run_id),
+                "tasks": ledger.list_tasks(args.run_id),
+                "integrations": ledger.list_integrations(args.run_id),
+            }
+        else:
+            data = {"runs": ledger.list_runs(limit=20)}
+        print(json.dumps(data, indent=2, ensure_ascii=False))
+        return 0
+
+    if args.command == "apply":
+        paths = resolve_paths()
+        ledger = Ledger(paths.db_path)
+        res = apply_run_to_main(args.run_id, mode=args.mode, ledger=ledger, paths=paths)
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0 if res.get("ok") else 1
+
+    if args.command == "rollback":
+        paths = resolve_paths()
+        ledger = Ledger(paths.db_path)
+        res = rollback_run(args.run_id, ledger=ledger, paths=paths)
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0 if res.get("ok") else 1
+
+    if args.command == "calibrate":
+        res = _calibrate_dsh()
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0 if res.get("ok") else 1
+
+    if args.command == "clean":
+        removed = run_clean(project_dir=args.project_dir)
+        print(json.dumps({"ok": True, "removed": removed}, ensure_ascii=False))
+        return 0
+
+    if args.command == "uninstall":
+        res = run_uninstall(scope=args.scope, project_dir=args.project_dir, purge=args.purge)
+        if args.as_json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        else:
+            print("Oh-Bros uninstalled:")
+            for item in res["removed"]:
+                print(f"  removed: {item}")
+            if not res["removed"]:
+                print("  (nothing to remove)")
+        return 0
+
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

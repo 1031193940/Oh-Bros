@@ -1,0 +1,375 @@
+"""Cross-platform process-tree execution and cleanup.
+
+Windows: Creates a nested Win32 Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`,
+spawns the target process with `CREATE_NO_WINDOW`, assigns it to the Job Object, and
+terminates the entire descendant process tree deterministically on cancel/timeout/close.
+
+POSIX (macOS/Linux): Starts child in its own session (`start_new_session=True`) and
+signals the entire process group via `os.killpg(SIGTERM -> SIGKILL)`.
+"""
+
+from __future__ import annotations
+
+import os
+import platform
+import signal
+import subprocess
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import BinaryIO
+
+IS_WINDOWS = platform.system() == "Windows"
+
+
+if IS_WINDOWS:
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    ntdll = ctypes.WinDLL("ntdll")
+
+    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS = 9
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+    PROCESS_ALL_ACCESS = 0x1F0FFF
+    PROCESS_TERMINATE = 0x0001
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    TH32CS_SNAPPROCESS = 0x00000002
+    CREATE_NO_WINDOW = 0x08000000
+    CREATE_NEW_PROCESS_GROUP = 0x00000200
+    CREATE_SUSPENDED = 0x00000004
+    MAX_PATH = 260
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD),
+            ("th32DefaultHeapID", ctypes.c_size_t),
+            ("th32ModuleID", wintypes.DWORD),
+            ("cntThreads", wintypes.DWORD),
+            ("th32ParentProcessID", wintypes.DWORD),
+            ("pcPriClassBase", ctypes.c_long),
+            ("dwFlags", wintypes.DWORD),
+            ("szExeFile", wintypes.WCHAR * MAX_PATH),
+        ]
+
+    class FILETIME(ctypes.Structure):
+        _fields_ = [("dwLowDateTime", wintypes.DWORD), ("dwHighDateTime", wintypes.DWORD)]
+
+    class IO_COUNTERS(ctypes.Structure):
+        _fields_ = [
+            ("ReadOperationCount", ctypes.c_uint64),
+            ("WriteOperationCount", ctypes.c_uint64),
+            ("OtherOperationCount", ctypes.c_uint64),
+            ("ReadTransferCount", ctypes.c_uint64),
+            ("WriteTransferCount", ctypes.c_uint64),
+            ("OtherTransferCount", ctypes.c_uint64),
+        ]
+
+    class JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_int64),
+            ("PerJobUserTimeLimit", ctypes.c_int64),
+            ("LimitFlags", wintypes.DWORD),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", wintypes.DWORD),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", wintypes.DWORD),
+            ("SchedulingClass", wintypes.DWORD),
+        ]
+
+    class JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", JOBOBJECT_BASIC_LIMIT_INFORMATION),
+            ("IoInfo", IO_COUNTERS),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
+    kernel32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+    kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+    kernel32.SetInformationJobObject.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+    ]
+    kernel32.SetInformationJobObject.restype = wintypes.BOOL
+    kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+    kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    kernel32.TerminateJobObject.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    kernel32.TerminateProcess.restype = wintypes.BOOL
+    kernel32.GetProcessTimes.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(FILETIME),
+        ctypes.POINTER(FILETIME),
+        ctypes.POINTER(FILETIME),
+        ctypes.POINTER(FILETIME),
+    ]
+    kernel32.GetProcessTimes.restype = wintypes.BOOL
+    kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    kernel32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+    kernel32.Process32FirstW.restype = wintypes.BOOL
+    kernel32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+    kernel32.Process32NextW.restype = wintypes.BOOL
+    ntdll.NtResumeProcess.argtypes = [wintypes.HANDLE]
+    ntdll.NtResumeProcess.restype = ctypes.c_long
+
+    def _win32_process_create_time(pid: int) -> tuple[int, int] | None:
+        h = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not h:
+            return None
+        try:
+            c, e, k, u = FILETIME(), FILETIME(), FILETIME(), FILETIME()
+            if kernel32.GetProcessTimes(h, ctypes.byref(c), ctypes.byref(e), ctypes.byref(k), ctypes.byref(u)):
+                return (c.dwHighDateTime, c.dwLowDateTime)
+            return None
+        finally:
+            kernel32.CloseHandle(h)
+
+    def _win32_snapshot_descendants(root_pid: int) -> list[tuple[int, tuple[int, int] | None]]:
+        """Return `[(pid, create_time), ...]` for all current descendants of `root_pid` (deepest first)."""
+        snap = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+        if not snap or snap == wintypes.HANDLE(-1).value:
+            return []
+        children_map: dict[int, list[int]] = {}
+        try:
+            entry = PROCESSENTRY32W()
+            entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+            ok = kernel32.Process32FirstW(snap, ctypes.byref(entry))
+            while ok:
+                children_map.setdefault(int(entry.th32ParentProcessID), []).append(int(entry.th32ProcessID))
+                ok = kernel32.Process32NextW(snap, ctypes.byref(entry))
+        finally:
+            kernel32.CloseHandle(snap)
+
+        ordered: list[int] = []
+        stack = [root_pid]
+        visited = {root_pid}
+        while stack:
+            cur = stack.pop()
+            for child in children_map.get(cur, ()):
+                if child not in visited:
+                    visited.add(child)
+                    ordered.append(child)
+                    stack.append(child)
+        # Deepest descendants first, tagged with creation time to prevent PID-reuse collisions
+        return [(pid, _win32_process_create_time(pid)) for pid in reversed(ordered)]
+
+    def _win32_kill_descendants(descendants: list[tuple[int, tuple[int, int] | None]]) -> None:
+        for pid, orig_ctime in descendants:
+            if orig_ctime is not None:
+                cur_ctime = _win32_process_create_time(pid)
+                if cur_ctime is None or cur_ctime != orig_ctime:
+                    continue
+            h = kernel32.OpenProcess(PROCESS_TERMINATE, False, pid)
+            if h:
+                try:
+                    kernel32.TerminateProcess(h, 137)
+                finally:
+                    kernel32.CloseHandle(h)
+
+
+class Win32JobHandle:
+    """Thin RAII wrapper around a Win32 Job Object with KILL_ON_JOB_CLOSE."""
+
+    def __init__(self) -> None:
+        self.handle: int | None = None
+        if not IS_WINDOWS:
+            return
+        h = kernel32.CreateJobObjectW(None, None)
+        if not h:
+            raise OSError(ctypes.get_last_error(), "CreateJobObjectW failed")
+        info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        ok = kernel32.SetInformationJobObject(
+            h,
+            JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+            ctypes.byref(info),
+            ctypes.sizeof(info),
+        )
+        if not ok:
+            err = ctypes.get_last_error()
+            kernel32.CloseHandle(h)
+            raise OSError(err, "SetInformationJobObject failed")
+        self.handle = int(h)
+
+    def assign_pid(self, pid: int) -> bool:
+        if not IS_WINDOWS or not self.handle:
+            return False
+        proc_handle = kernel32.OpenProcess(PROCESS_ALL_ACCESS, False, pid)
+        if not proc_handle:
+            return False
+        try:
+            return bool(kernel32.AssignProcessToJobObject(self.handle, proc_handle))
+        finally:
+            kernel32.CloseHandle(proc_handle)
+
+    def terminate(self, exit_code: int = 1) -> None:
+        if IS_WINDOWS and self.handle:
+            kernel32.TerminateJobObject(self.handle, exit_code)
+
+    def close(self) -> None:
+        if IS_WINDOWS and self.handle:
+            kernel32.CloseHandle(self.handle)
+            self.handle = None
+
+
+@dataclass
+class ManagedProcess:
+    popen: subprocess.Popen[bytes]
+    job: Win32JobHandle | None = None
+    assigned_to_job: bool = False
+
+    @property
+    def pid(self) -> int:
+        return self.popen.pid
+
+    def poll(self) -> int | None:
+        return self.popen.poll()
+
+    def terminate_tree(self, grace_s: float = 2.0) -> None:
+        """Deterministically kill the child and all descendant processes."""
+        if self.popen.poll() is not None:
+            self.close()
+            return
+
+        if IS_WINDOWS:
+            # Snapshot descendants BEFORE killing root so MSIX/breakaway children are never orphaned
+            descendants = _win32_snapshot_descendants(self.popen.pid)
+            if self.job and self.assigned_to_job:
+                self.job.terminate(exit_code=137)
+            else:
+                try:
+                    self.popen.kill()
+                except Exception:
+                    pass
+            _win32_kill_descendants(descendants)
+            try:
+                self.popen.wait(timeout=grace_s)
+            except subprocess.TimeoutExpired:
+                pass
+            # Second sweep in case a child spawned mid-teardown
+            _win32_kill_descendants(_win32_snapshot_descendants(self.popen.pid))
+            self.close()
+            return
+
+        # POSIX process group termination
+        try:
+            pgid = os.getpgid(self.popen.pid)
+            os.killpg(pgid, signal.SIGTERM)
+        except ProcessLookupError:
+            self.close()
+            return
+        except Exception:
+            try:
+                self.popen.terminate()
+            except Exception:
+                pass
+
+        deadline = time.monotonic() + grace_s
+        while time.monotonic() < deadline:
+            if self.popen.poll() is not None:
+                self.close()
+                return
+            time.sleep(0.05)
+
+        try:
+            pgid = os.getpgid(self.popen.pid)
+            os.killpg(pgid, signal.SIGKILL)
+        except Exception:
+            try:
+                self.popen.kill()
+            except Exception:
+                pass
+        try:
+            self.popen.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            pass
+        self.close()
+
+    def close(self) -> None:
+        if self.job is not None:
+            self.job.close()
+            self.job = None
+
+
+def spawn_managed_process(
+    argv: list[str],
+    *,
+    cwd: Path,
+    env: dict[str, str] | None = None,
+    stdin_bytes: bytes | None = None,
+    stdout_target: int | BinaryIO = subprocess.PIPE,
+    stderr_target: int | BinaryIO = subprocess.PIPE,
+) -> ManagedProcess:
+    """Spawn a child process attached to a dedicated OS process-tree guard.
+
+    If `stdin_bytes` is provided, writes the UTF-8 payload and closes stdin
+    immediately so interactive CLIs receive clean EOF.
+    """
+    popen_kwargs: dict[str, object] = {
+        "cwd": str(cwd),
+        "env": env,
+        "stdin": subprocess.PIPE if stdin_bytes is not None else subprocess.DEVNULL,
+        "stdout": stdout_target,
+        "stderr": stderr_target,
+    }
+
+    job: Win32JobHandle | None = None
+    assigned = False
+
+    suspended = False
+    if IS_WINDOWS:
+        # CREATE_SUSPENDED guarantees 0ms race window so launcher stubs (e.g. venvlauncher / cmd)
+        # cannot spawn descendants before entering the KILL_ON_JOB_CLOSE Job Object.
+        try:
+            job = Win32JobHandle()
+            suspended = True
+            popen_kwargs["creationflags"] = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_SUSPENDED
+        except OSError:
+            job = None
+            popen_kwargs["creationflags"] = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    proc = subprocess.Popen(argv, **popen_kwargs)  # type: ignore[arg-type]
+
+    if IS_WINDOWS:
+        if job is not None:
+            assigned = job.assign_pid(proc.pid)
+            if not assigned:
+                job.close()
+                job = None
+        if suspended:
+            hproc = kernel32.OpenProcess(PROCESS_ALL_ACCESS, False, proc.pid)
+            if hproc:
+                try:
+                    ntdll.NtResumeProcess(hproc)
+                finally:
+                    kernel32.CloseHandle(hproc)
+
+    if stdin_bytes is not None and proc.stdin is not None:
+        try:
+            proc.stdin.write(stdin_bytes)
+            proc.stdin.flush()
+        except BrokenPipeError:
+            pass
+        finally:
+            try:
+                proc.stdin.close()
+            except Exception:
+                pass
+
+    return ManagedProcess(popen=proc, job=job, assigned_to_job=assigned)

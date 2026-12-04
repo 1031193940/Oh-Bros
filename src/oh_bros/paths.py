@@ -1,0 +1,137 @@
+"""Cross-platform path and configuration resolution for Oh-Bros.
+
+Zero hardcoded drive letters or user paths. Supports explicit environment variable
+overrides (`OH_BROS_*`) for tests, CI, and custom machine layouts.
+"""
+
+from __future__ import annotations
+
+import os
+import platform
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import yaml
+from platformdirs import user_cache_dir, user_config_dir, user_data_dir
+
+APP_NAME = "oh-bros"
+
+
+@dataclass(frozen=True)
+class OhBrosPaths:
+    data_dir: Path
+    config_dir: Path
+    cache_dir: Path
+    db_path: Path
+    runs_dir: Path
+    default_worktree_root: Path
+    global_plugin_dir: Path
+
+
+def _env_path(key: str) -> Path | None:
+    raw = os.environ.get(key)
+    if raw and raw.strip():
+        return Path(raw.strip()).expanduser().resolve()
+    return None
+
+
+def resolve_paths() -> OhBrosPaths:
+    """Resolve OS-appropriate directories with environment variable overrides.
+
+    On Windows, defaults under `Path.home() / ".oh-bros"` (matching `.claude`, `.codex`,
+    `.dsh`, and `.gemini`) to avoid Microsoft Store Python's `AppData\\Local` virtualization.
+    """
+    plugin_data = _env_path("PLUGIN_DATA")
+    if platform.system() == "Windows":
+        base_home = Path.home() / ".oh-bros"
+        default_data = base_home / "data"
+        default_config = base_home / "config"
+        default_cache = base_home / "cache"
+    else:
+        default_data = Path(user_data_dir(APP_NAME, appauthor=False)).resolve()
+        default_config = Path(user_config_dir(APP_NAME, appauthor=False)).resolve()
+        default_cache = Path(user_cache_dir(APP_NAME, appauthor=False)).resolve()
+
+    data_dir = _env_path("OH_BROS_DATA_DIR") or plugin_data or default_data
+    config_dir = _env_path("OH_BROS_CONFIG_DIR") or default_config
+    cache_dir = _env_path("OH_BROS_CACHE_DIR") or default_cache
+
+    default_wt = _env_path("OH_BROS_WORKTREE_ROOT") or (cache_dir / "wt")
+
+    global_plugin_dir = _env_path("OH_BROS_GLOBAL_PLUGIN_DIR") or (
+        Path.home() / ".gemini" / "config" / "plugins" / APP_NAME
+    )
+
+    return OhBrosPaths(
+        data_dir=data_dir,
+        config_dir=config_dir,
+        cache_dir=cache_dir,
+        db_path=data_dir / "oh-bros.sqlite",
+        runs_dir=data_dir / "runs",
+        default_worktree_root=default_wt,
+        global_plugin_dir=global_plugin_dir,
+    )
+
+
+def resolve_worktree_root(project_root: Path, paths: OhBrosPaths | None = None) -> Path:
+    """Choose a short external worktree root, preferring the same drive on Windows.
+
+    Priority:
+    1. `OH_BROS_WORKTREE_ROOT` env var
+    2. `worktree_root` in `machine.yaml`
+    3. Windows: `<SameDrive>:\\.oh-bros-wt` if writable, else `<cache_dir>\\wt`
+    4. POSIX: `<cache_dir>/wt`
+    """
+    paths = paths or resolve_paths()
+    env_wt = _env_path("OH_BROS_WORKTREE_ROOT")
+    if env_wt is not None:
+        return env_wt
+
+    machine_cfg = load_yaml_file(paths.config_dir / "machine.yaml")
+    configured = machine_cfg.get("worktree_root")
+    if isinstance(configured, str) and configured.strip():
+        return Path(configured.strip()).expanduser().resolve()
+
+    if platform.system() == "Windows":
+        drive = project_root.resolve().drive
+        if drive:
+            candidate = Path(f"{drive}\\.oh-bros-wt")
+            if _is_creatable_dir(candidate):
+                return candidate
+
+    return paths.default_worktree_root
+
+
+def _is_creatable_dir(candidate: Path) -> bool:
+    if candidate.exists():
+        return candidate.is_dir() and os.access(candidate, os.W_OK)
+    parent = candidate.parent
+    return parent.exists() and os.access(parent, os.W_OK)
+
+
+def load_yaml_file(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        return {}
+    try:
+        loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+        return loaded if isinstance(loaded, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_yaml_file(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(
+        yaml.safe_dump(data, allow_unicode=True, sort_keys=False),
+        encoding="utf-8",
+    )
+    tmp.replace(path)
+
+
+def ensure_dirs(paths: OhBrosPaths) -> None:
+    paths.data_dir.mkdir(parents=True, exist_ok=True)
+    paths.config_dir.mkdir(parents=True, exist_ok=True)
+    paths.cache_dir.mkdir(parents=True, exist_ok=True)
+    paths.runs_dir.mkdir(parents=True, exist_ok=True)

@@ -1,0 +1,1551 @@
+"""Stateless 6-tool MCP server (`oh-bros-mcp`) with strict <=4 KiB UTF-8 payload cap.
+
+Tools:
+1. oh_bros_discover      - <200ms incremental L0 + L0-L3 probes + 3-state circuit breakers,
+                           compact `models_by_tier` + family->channel index, full roster via `roster_ref`
+2. oh_bros_prepare       - idempotent task registration, tier/channel routing, write-scope lock,
+                           cross-run warnings, blind review pack builder (`integration|workspace_diff|task_id`)
+3. oh_bros_status        - compact ledger digest + MISSION.md sync
+4. oh_bros_decide        - accept (auto topological integration!) | continue | reroute (clean_base default) | cancel
+5. oh_bros_artifact      - bounded, escape-aware UTF-8 file pagination (runs directory only)
+6. oh_bros_report_submit - unified ledger & telemetry ingestion for native subagents
+
+Security invariants:
+- Every mutating / active tool is blocked inside worker processes (`OH_BROS_DEPTH != 0`) AND when the
+  server process runs inside an Oh-Bros worker worktree (defense-in-depth for MCP stdio env whitelists).
+- Every `run_id` is validated before it is joined into a filesystem path.
+- Every enum conversion returns a clean JSON error instead of raising.
+"""
+
+from __future__ import annotations
+
+import inspect
+import json
+import math
+import os
+import uuid
+from pathlib import Path
+from typing import Any, Callable
+
+try:
+    from mcp.server.mcpserver import MCPServer as _MCPServer
+except ImportError:  # pragma: no cover - fallback for mcp<2
+    from mcp.server.fastmcp import FastMCP as _MCPServer  # type: ignore[no-redef]
+
+from pydantic import ValidationError
+
+from oh_bros.contracts import (
+    AccessMode,
+    AcceptanceCriterion,
+    AgentRecord,
+    AuthState,
+    BreakerState,
+    CredentialStatus,
+    DecisionKind,
+    FailureKind,
+    HealthLevel,
+    ModelOption,
+    ModelTier,
+    ObservedReport,
+    RiskLevel,
+    TaskBrief,
+    TaskExecutionResult,
+    TaskRole,
+    TaskState,
+    utc_now_iso,
+)
+from oh_bros.discovery.engine import DiscoveryEngine
+from oh_bros.paths import OhBrosPaths, ensure_dirs, load_yaml_file, resolve_paths, resolve_worktree_root
+from oh_bros.quality.blind_review import build_blind_review_pack
+from oh_bros.quality.handoff import build_reroute_handoff
+from oh_bros.quality.report_parser import parse_claimed_report
+from oh_bros.routing import circuit_breaker as _cb
+from oh_bros.routing.router import Router
+from oh_bros.storage.artifacts import MCP_MAX_BYTES, cap_mcp_json, read_artifact_slice, write_text_atomic
+from oh_bros.storage.mission_view import update_mission_file
+from oh_bros.storage.sqlite_ledger import ConflictError, Ledger, ScopeConflictError
+from oh_bros.workspace.integrator import integrate_accepted_tasks
+from oh_bros.workspace.isolation import _run_git, detect_git_repo
+
+try:  # Track 2 frozen interface (fallback keeps the server importable during staged rollouts)
+    from oh_bros.storage.sqlite_ledger import validate_run_id as _ledger_validate_run_id
+except ImportError:  # pragma: no cover - exercised only on partial installs
+    _ledger_validate_run_id = None  # type: ignore[assignment]
+
+try:  # Track 1 frozen interface
+    from oh_bros.routing.router import escalate_tier as _router_escalate_tier
+except ImportError:  # pragma: no cover - exercised only on partial installs
+    _router_escalate_tier = None  # type: ignore[assignment]
+
+try:  # Track 1 frozen interface
+    from oh_bros.discovery.engine import classify_model_tier as _classify_model_tier
+except ImportError:  # pragma: no cover - exercised only on partial installs
+    _classify_model_tier = None  # type: ignore[assignment]
+
+mcp = _MCPServer("oh-bros")
+
+_TIER_ORDER: tuple[str, ...] = (ModelTier.FLAGSHIP.value, ModelTier.WORKHORSE.value, ModelTier.FAST.value)
+_ESCALATION_LADDER: dict[str, str] = {
+    ModelTier.FAST.value: ModelTier.WORKHORSE.value,
+    ModelTier.WORKHORSE.value: ModelTier.FLAGSHIP.value,
+    ModelTier.FLAGSHIP.value: ModelTier.FLAGSHIP.value,
+}
+# Channel-domain failures: quota/auth/rate bucket outages -> same-tier swap to another healthy channel.
+_CHANNEL_FAILURES = frozenset(
+    {FailureKind.RATE_LIMITED.value, FailureKind.QUOTA_EXHAUSTED.value, FailureKind.AUTH_EXPIRED.value}
+)
+# Infrastructure failures never justify a quality-driven tier escalation.
+_INFRA_FAILURES = _CHANNEL_FAILURES | frozenset(
+    {
+        FailureKind.LEASE_TIMEOUT.value,
+        FailureKind.UNINSTALLED.value,
+        FailureKind.CANCELLED.value,
+        FailureKind.TRANSIENT_ERROR.value,
+        FailureKind.SANDBOX_BROKEN.value,
+        FailureKind.PERMISSION_BLOCKED.value,
+    }
+)
+_SENSITIVE_SUFFIXES = (".sqlite", ".sqlite-wal", ".sqlite-shm", ".sqlite-journal", ".db", ".db-wal", ".db-shm", ".db-journal")
+_SENSITIVE_NAMES = frozenset(
+    {
+        "oh_bros.db",
+        "oh_bros.db-wal",
+        "oh_bros.db-shm",
+        "oh-bros.sqlite",
+        "oh-bros.sqlite-wal",
+        "oh-bros.sqlite-shm",
+        "dsh_overlay.yml",
+        "dsh_probe_overlay.yml",
+        "dsh_calibrate_overlay.yml",
+    }
+)
+_ROSTER_FILE = "_roster_full.json"
+_SLUG_SHORT = 32
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Generic helpers
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def _json_bytes(obj: Any) -> int:
+    return len(
+        json.dumps(obj, ensure_ascii=False, separators=(",", ":"), default=str).encode("utf-8", errors="replace")
+    )
+
+
+def _err(message: str, **extra: Any) -> str:
+    return cap_mcp_json({"ok": False, "error": message, **extra})
+
+
+def _supported_kwargs(fn: Callable[..., Any], **kwargs: Any) -> dict[str, Any]:
+    """Keep only keyword arguments that `fn` accepts (staged cross-track rollouts stay compatible)."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return {}
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return dict(kwargs)
+    return {k: v for k, v in kwargs.items() if k in params}
+
+
+def _shorten(value: Any, limit: int = 120) -> Any:
+    """Bound arbitrary JSON-ish values (used for warnings/filter reasons that are not cap-trimmable)."""
+    if isinstance(value, str):
+        return value[:limit]
+    if isinstance(value, list):
+        return [_shorten(v, limit) for v in value[:3]]
+    if isinstance(value, dict):
+        return {str(k)[:40]: _shorten(v, limit) for k, v in list(value.items())[:8]}
+    return value
+
+
+def _parse_enum(enum_cls: Any, value: Any, field_name: str) -> tuple[Any, str | None]:
+    try:
+        return enum_cls(str(value).strip().lower() if isinstance(value, str) else value), None
+    except ValueError:
+        allowed = ", ".join(m.value for m in enum_cls)
+        return None, f"Invalid {field_name} '{value}'. Allowed: {allowed}."
+
+
+def _check_recursion_guard() -> str | None:
+    """Fail-closed recursion guard for every mutating / active tool."""
+    depth = os.environ.get("OH_BROS_DEPTH", "0").strip()
+    if depth and depth != "0":
+        return "Recursion blocked: worker processes (OH_BROS_DEPTH >= 1) cannot dispatch Oh-Bros tasks."
+    if _cwd_inside_worker_worktree():
+        return (
+            "Recursion blocked: this MCP server runs inside an Oh-Bros worker worktree "
+            "(cwd under the worktree root); workers cannot dispatch Oh-Bros tasks."
+        )
+    return None
+
+
+def check_recursion_guard() -> str | None:
+    """Public alias of the fail-closed recursion guard (reused by the `oh-bros` CLI boundary)."""
+    return _check_recursion_guard()
+
+
+def _cwd_inside_worker_worktree() -> bool:
+    """Defense-in-depth for MCP stdio hosts that strip `OH_BROS_DEPTH` via env whitelists."""
+    if os.environ.get("OH_BROS_ALLOW_WORKTREE_HOST", "").strip() == "1":
+        return False
+    try:
+        cwd = Path.cwd().resolve()
+    except (OSError, RuntimeError):
+        return False
+    if ".oh-bros-wt" in [p.lower() for p in cwd.parts]:
+        return True
+    roots: list[Path] = []
+    try:
+        paths = resolve_paths()
+        roots.append(paths.default_worktree_root)
+        roots.append(resolve_worktree_root(cwd, paths=paths))
+    except Exception:  # noqa: BLE001 - guard must never crash the tool
+        pass
+    for root in roots:
+        try:
+            resolved = Path(root).resolve()
+        except (OSError, RuntimeError, ValueError):
+            continue
+        if cwd == resolved or resolved in cwd.parents:
+            return True
+    return False
+
+
+def _fallback_validate_run_id(run_id: str) -> str:
+    rid = run_id.strip()
+    if (
+        not rid
+        or len(rid) > 128
+        or rid in (".", "..")
+        or any(ch in rid for ch in '/\\:*?"<>|\x00')
+        or not all(ch.isalnum() or ch in "._-" for ch in rid)
+        or rid.startswith(".")
+    ):
+        raise ValueError(f"Invalid run_id {run_id!r}: use 1-128 chars of [A-Za-z0-9._-].")
+    return rid
+
+
+def _validated_run_id(run_id: Any, paths: OhBrosPaths) -> str:
+    """Validate `run_id` and prove `runs_dir / run_id` stays strictly inside `runs_dir`."""
+    if not isinstance(run_id, str):
+        raise ValueError("Invalid run_id: must be a string.")
+    validator = _ledger_validate_run_id or _fallback_validate_run_id
+    rid = validator(run_id)
+    if not isinstance(rid, str) or not rid:
+        rid = run_id
+    runs_root = paths.runs_dir.resolve()
+    target = (runs_root / rid).resolve()
+    if target.parent != runs_root:
+        raise ValueError(f"Invalid run_id {run_id!r}: resolves outside the Oh-Bros runs directory.")
+    return rid
+
+
+def _resolve_exec_command(task_id: str) -> str:
+    return f"oh-bros exec {task_id}"
+
+
+def _escalate(tier: str) -> str:
+    if _router_escalate_tier is not None:
+        try:
+            return str(ModelTier(_router_escalate_tier(tier)).value)
+        except (ValueError, TypeError, KeyError):
+            pass
+    return _ESCALATION_LADDER.get(tier, ModelTier.FLAGSHIP.value)
+
+
+def _normalize_tier(tier: Any) -> str | None:
+    if tier is None:
+        return None
+    value = str(getattr(tier, "value", tier)).strip().lower()
+    return value if value in _TIER_ORDER else None
+
+
+def _infer_tier_from_slug(slug: str | None, paths: OhBrosPaths) -> str | None:
+    if not slug or _classify_model_tier is None:
+        return None
+    try:
+        prefs = load_yaml_file(paths.config_dir / "preferences.yaml")
+        tier, _src = _classify_model_tier(slug, preferences=prefs)
+        return _normalize_tier(tier)
+    except Exception:  # noqa: BLE001 - inference is best-effort
+        return None
+
+
+def _selected_option(agent: AgentRecord, model: str | None, channel: str | None) -> ModelOption | None:
+    options = list(agent.model_options or [])
+    if not options:
+        return None
+    for opt in options:
+        if opt.slug == model and (channel is None or opt.provider_channel == channel):
+            return opt
+    for opt in options:
+        if opt.slug == model:
+            return opt
+    if channel is not None:
+        for opt in options:
+            if opt.provider_channel == channel:
+                return opt
+    return None
+
+
+def _route_meta(decision: Any) -> dict[str, Any]:
+    """Extract provider/channel/account/tier/family from a RouteDecision (tolerates older shapes)."""
+    agent: AgentRecord = decision.selected_agent
+    channel = getattr(decision, "selected_provider_channel", None)
+    opt = _selected_option(agent, decision.selected_model, channel)
+    provider = getattr(decision, "selected_provider", None) or (opt.provider if opt and opt.provider else None)
+    account = getattr(decision, "selected_account_fingerprint", None) or (
+        opt.account_fingerprint if opt else agent.account_fingerprint
+    )
+    if channel is None and opt is not None:
+        channel = opt.provider_channel
+    family = next(
+        (
+            f
+            for f in (getattr(decision, "selected_family", None), opt.family if opt else None, agent.family)
+            if f and f != "unknown"
+        ),
+        agent.family,
+    )
+    tier = _normalize_tier(getattr(decision, "selected_tier", None)) or (opt.tier.value if opt else None)
+    return {"provider": provider, "channel": channel, "account": account, "family": family, "tier": tier}
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 1. oh_bros_discover
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def _channel_breaker_keys(agent: AgentRecord, opt: ModelOption) -> list[str]:
+    """Compute the channel breaker key(s) of an option across both known key layouts."""
+    fn = getattr(_cb, "channel_breaker_key", None)
+    if fn is None:
+        return []
+    keys: list[str] = []
+    try:
+        n_params = len(inspect.signature(fn).parameters)
+    except (TypeError, ValueError):
+        n_params = 1
+    try:
+        if n_params >= 2:
+            keys.append(str(fn(agent.agent_id, opt.provider_channel, opt.account_fingerprint)))
+        else:
+            resolve = getattr(_cb, "resolve_channel_key", None)
+            if resolve is not None:
+                channel_key = resolve(opt.provider or agent.vendor, opt.account_fingerprint, opt.provider_channel)
+            else:
+                channel_key = opt.provider_channel
+            keys.append(str(fn(channel_key)))
+    except Exception:  # noqa: BLE001 - health index is advisory
+        pass
+    return keys
+
+
+def _agent_is_usable(r: AgentRecord) -> bool:
+    if r.health == HealthLevel.ABSENT or not r.selected_binary:
+        return False
+    if r.auth_state in (AuthState.FAILED, AuthState.REQUIRED):
+        return False
+    if r.breaker is not None and r.breaker.state == BreakerState.OPEN:
+        return False
+    return True
+
+
+def _agent_options(r: AgentRecord) -> list[ModelOption]:
+    if r.model_options:
+        return list(r.model_options)
+    if r.default_model or r.models:
+        slug = r.default_model or r.models[0]
+        return [
+            ModelOption(
+                slug=slug,
+                provider=r.vendor,
+                provider_channel=r.provider_channel,
+                account_fingerprint=r.account_fingerprint,
+                family=r.family,
+            )
+        ]
+    return []
+
+
+def _routable_options(router: Router | None, r: AgentRecord, prefs: dict[str, Any]) -> list[ModelOption]:
+    """Options with router-normalized `provider_channel` keys (exactly what `oh_bros_prepare` accepts)."""
+    normalize = getattr(router, "_options", None) if router is not None else None
+    if callable(normalize):
+        try:
+            opts = normalize(r, prefs)
+            if isinstance(opts, list) and all(isinstance(o, ModelOption) for o in opts):
+                return opts
+        except Exception:  # noqa: BLE001 - fall back to raw catalog
+            pass
+    return _agent_options(r)
+
+
+def _channel_health(r: AgentRecord, open_keys: set[str], options: list[ModelOption]) -> dict[str, str]:
+    """`{provider_channel: ok|open|nocred|down}` for every channel an agent exposes."""
+    usable = _agent_is_usable(r)
+    grouped: dict[str, list[ModelOption]] = {}
+    for opt in options:
+        grouped.setdefault(opt.provider_channel or "default", []).append(opt)
+    if not grouped:
+        grouped[r.provider_channel or "default"] = []
+    out: dict[str, str] = {}
+    for channel, opts in grouped.items():
+        if not usable:
+            out[channel] = "down"
+            continue
+        if opts and any(k in open_keys for opt in opts for k in _channel_breaker_keys(r, opt)):
+            out[channel] = "open"
+            continue
+        if opts and all(o.credential in (CredentialStatus.MISSING, CredentialStatus.INVALID) for o in opts):
+            out[channel] = "nocred"
+            continue
+        out[channel] = "ok"
+    return out
+
+
+def _compact_tiers(r: AgentRecord) -> dict[str, dict[str, Any]]:
+    """At most one representative slug + count per tier (ordered flagship -> workhorse -> fast)."""
+    source: dict[str, Any] = dict(r.models_by_tier or {})
+    if not source:
+        for opt in _agent_options(r):
+            tier = opt.tier.value
+            bucket = source.setdefault(tier, {"rep": None, "count": 0})
+            bucket["count"] += 1
+            if bucket["rep"] is None or opt.slug == r.default_model:
+                bucket["rep"] = opt.slug
+    out: dict[str, dict[str, Any]] = {}
+    for tier in (*_TIER_ORDER, *[t for t in source if t not in _TIER_ORDER]):
+        val = source.get(tier)
+        if val is None:
+            continue
+        rep: Any = None
+        count: Any = None
+        if isinstance(val, dict):
+            rep = val.get("rep") or val.get("default") or val.get("slug")
+            slugs = val.get("slugs") or val.get("models")
+            if rep is None and isinstance(slugs, list) and slugs:
+                rep = slugs[0]
+            count = val.get("count", val.get("n"))
+            if count is None and isinstance(slugs, list):
+                count = len(slugs)
+        elif isinstance(val, list):
+            rep = val[0] if val else None
+            count = len(val)
+        elif isinstance(val, str):
+            rep, count = val, 1
+        entry: dict[str, Any] = {}
+        if rep is not None:
+            entry["rep"] = str(rep)
+        entry["n"] = int(count) if isinstance(count, int) else (1 if rep is not None else 0)
+        out[str(tier)] = entry
+    return out
+
+
+def _degrade_discover(envelope: dict[str, Any], max_bytes: int = MCP_MAX_BYTES) -> dict[str, Any]:
+    """Deterministic UTF-8 byte-budget degradation ladder (never strips roster_ref/fam/count/IDs/health)."""
+    if _json_bytes(envelope) <= max_bytes:
+        return envelope
+    agents: list[dict[str, Any]] = envelope["agents"]
+    envelope["truncated"] = True
+
+    # Step 1: drop score / caps / probes details; bound breaker remediation text.
+    for a in agents:
+        for key in ("score", "caps", "probes"):
+            a.pop(key, None)
+        if isinstance(a.get("breaker"), dict) and isinstance(a["breaker"].get("action"), str):
+            a["breaker"]["action"] = a["breaker"]["action"][:60]
+    if _json_bytes(envelope) <= max_bytes:
+        return envelope
+
+    # Step 2: collapse tiers to `{tier: rep_slug_or_count}` (tier keys preserved).
+    for a in agents:
+        tiers = a.get("tiers") or {}
+        a["tiers"] = {
+            t: (v.get("rep") if isinstance(v, dict) and v.get("rep") else (v.get("n", 0) if isinstance(v, dict) else v))
+            for t, v in tiers.items()
+        }
+    if _json_bytes(envelope) <= max_bytes:
+        return envelope
+
+    # Step 3: shorten long slugs.
+    for a in agents:
+        if isinstance(a.get("model"), str):
+            a["model"] = a["model"][:_SLUG_SHORT]
+        a["tiers"] = {t: (v[:_SLUG_SHORT] if isinstance(v, str) else v) for t, v in (a.get("tiers") or {}).items()}
+    if _json_bytes(envelope) <= max_bytes:
+        return envelope
+
+    # Step 4: drop optional descriptive fields; breaker -> failure kind only.
+    for a in agents:
+        for key in ("ver", "model", "exec", "auth"):
+            a.pop(key, None)
+        if isinstance(a.get("breaker"), dict):
+            a["breaker"] = a["breaker"].get("kind") or a["breaker"].get("state")
+    if _json_bytes(envelope) <= max_bytes:
+        return envelope
+
+    # Step 5: tiers -> counts only (keys still preserved).
+    for a in agents:
+        a["tiers"] = {t: (1 if isinstance(v, str) else v) for t, v in (a.get("tiers") or {}).items()}
+    return envelope
+
+
+def _persist_full_roster(paths: OhBrosPaths, records: list[AgentRecord], mode: str) -> Path | None:
+    """Persist the un-truncated roster (secret-free: only `env_keys`, never env values)."""
+    roster_path = paths.runs_dir / _ROSTER_FILE
+    payload = {
+        "generated_at": utc_now_iso(),
+        "mode": mode,
+        "count": len(records),
+        "agents": [r.model_dump(mode="json", exclude={"credential_fingerprint"}) for r in records],
+    }
+    try:
+        write_text_atomic(roster_path, json.dumps(payload, ensure_ascii=False, indent=1))
+    except OSError:
+        return roster_path if roster_path.exists() else None
+    return roster_path
+
+
+@mcp.tool()
+def oh_bros_discover(
+    refresh: bool = False,
+    probe: bool = False,
+    reset_breaker: str | None = None,
+) -> str:
+    """Discover all available coding agents (external CLIs + Antigravity native subagents),
+    their true model families, compact `tiers` (flagship/workhorse/fast rep + count), provider channels,
+    a `fam` index (family -> healthy `agent@provider_channel`), L0-L3 probes, and circuit breakers.
+    The full un-truncated roster (every model option) is persisted at `roster_ref` for `oh_bros_artifact`.
+    """
+    if probe or reset_breaker:
+        guard_err = _check_recursion_guard()
+        if guard_err:
+            return _err(guard_err)
+
+    paths = resolve_paths()
+    ensure_dirs(paths)
+    ledger = Ledger(paths.db_path)
+    engine = DiscoveryEngine(ledger, paths=paths)
+    mode = "probe" if probe else ("full" if refresh else "quick")
+    records = engine.discover(mode=mode, reset_breaker=reset_breaker)
+
+    roster_path = _persist_full_roster(paths, records, mode)
+    try:
+        open_keys = {b.key for b in ledger.list_breakers() if b.state == BreakerState.OPEN}
+    except Exception:  # noqa: BLE001 - advisory only
+        open_keys = set()
+    try:
+        router: Router | None = Router(ledger, paths=paths)
+        prefs = load_yaml_file(paths.config_dir / "preferences.yaml")
+    except Exception:  # noqa: BLE001 - advisory only
+        router, prefs = None, {}
+
+    compact_agents: list[dict[str, Any]] = []
+    fam: dict[str, list[str]] = {}
+    for r in records:
+        options = _routable_options(router, r, prefs)
+        channels = _channel_health(r, open_keys, options)
+        for opt in options:
+            ch = opt.provider_channel or "default"
+            family = opt.family if opt.family and opt.family != "unknown" else r.family
+            ref = f"{r.agent_id}@{ch}"
+            if channels.get(ch) == "ok" and ref not in fam.setdefault(family, []):
+                fam[family].append(ref)
+        if not options and all(v == "ok" for v in channels.values()):
+            fam.setdefault(r.family, []).append(f"{r.agent_id}@{r.provider_channel or 'default'}")
+
+        entry: dict[str, Any] = {
+            "id": r.agent_id,
+            "family": r.family,
+            "exec": r.executor.value,
+            "health": r.health.value,
+            "auth": r.auth_state.value,
+            "ver": r.version,
+            "model": r.default_model,
+            "channel": r.provider_channel,
+            "channels": channels,
+            "tiers": _compact_tiers(r),
+        }
+        if r.breaker and r.breaker.state != BreakerState.CLOSED:
+            entry["breaker"] = {
+                "state": r.breaker.state.value,
+                "kind": r.breaker.failure_kind.value,
+                "until": r.breaker.cooldown_until,
+                "action": r.breaker.remediation,
+            }
+        entry["caps"] = r.capabilities
+        entry["probes"] = {
+            k: ("ok" if v.passed else f"broken:{(v.reason or '')[:40]}") for k, v in r.mode_probes.items()
+        }
+        entry["score"] = r.scorecard
+        compact_agents.append(entry)
+
+    envelope: dict[str, Any] = {
+        "ok": True,
+        "mode": mode,
+        "count": len(compact_agents),
+        "roster_ref": str(roster_path) if roster_path else None,
+        "fam": {k: v for k, v in sorted(fam.items()) if v},
+        "agents": compact_agents,
+    }
+    return cap_mcp_json(_degrade_discover(envelope))
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 2. oh_bros_prepare
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+@mcp.tool()
+def oh_bros_prepare(
+    run_id: str,
+    request_id: str,
+    project_root: str,
+    goal: str,
+    role: str = "implement",
+    risk: str = "medium",
+    access: str = "read_only",
+    agent: str = "auto",
+    model: str | None = None,
+    effort: str | None = None,
+    background: str = "",
+    files: list[str] | None = None,
+    write_scope: list[str] | None = None,
+    non_goals: list[str] | None = None,
+    acceptance_criteria: list[dict[str, str]] | None = None,
+    exclude_families: list[str] | None = None,
+    depends_on: list[str] | None = None,
+    frozen_paths: list[str] | None = None,
+    review_target: str | None = None,
+    override_reason: str | None = None,
+    timeout_s: int = 900,
+    extra_instructions: str = "",
+    tier: str | None = None,
+    pin_mode: str = "strict",
+    allow_tier_downgrade: bool = False,
+    provider: str | None = None,
+    provider_channel: str | None = None,
+) -> str:
+    """Idempotently prepare and route a task (`run_id + request_id`).
+    Omit `agent`/`model`/`tier` for automatic `role x risk -> tier` routing; pin with `agent`/`model`/`tier`
+    (`pin_mode="strict"` fails if unavailable, `"prefer"` falls back). Enforces parallel write-scope locks
+    unless serialized via `depends_on`, and returns `cross_run_warning` when another run writes the same scope.
+    For `role="verify_review"` with `review_target` (`"integration"`, `"workspace_diff"` or `task_id`), builds a
+    sanitized blind review pack and auto-excludes implementer families (+ `"google"` for `workspace_diff`).
+    """
+    guard_err = _check_recursion_guard()
+    if guard_err:
+        return _err(guard_err)
+
+    paths = resolve_paths()
+    try:
+        run_id = _validated_run_id(run_id, paths)
+    except (ValueError, TypeError) as exc:
+        return _err(str(exc))
+
+    role_enum, role_err = _parse_enum(TaskRole, role, "role")
+    risk_enum, risk_err = _parse_enum(RiskLevel, risk, "risk")
+    access_enum, access_err = _parse_enum(AccessMode, access, "access")
+    for enum_err in (role_err, risk_err, access_err):
+        if enum_err:
+            return _err(enum_err)
+    pin = str(pin_mode or "strict").strip().lower()
+    if pin not in ("strict", "prefer"):
+        return _err(f"Invalid pin_mode '{pin_mode}'. Allowed: strict, prefer.")
+    tier_value: str | None = None
+    if tier is not None and str(tier).strip():
+        tier_value = str(tier).strip().lower()
+        if tier_value not in (*_TIER_ORDER, "auto"):
+            return _err(f"Invalid tier '{tier}'. Allowed: flagship, workhorse, fast, auto.")
+
+    ensure_dirs(paths)
+    ledger = Ledger(paths.db_path)
+    discovery = DiscoveryEngine(ledger, paths=paths)
+    router = Router(ledger, paths=paths)
+
+    try:
+        proj = Path(project_root).expanduser().resolve()
+    except (OSError, RuntimeError, ValueError) as exc:
+        return _err(f"Invalid project_root: {exc}")
+    _, _, base_commit = detect_git_repo(proj)
+
+    ac_models = [
+        AcceptanceCriterion(
+            id=str(item.get("id", f"AC{idx + 1}")),
+            text=str(item.get("text", "")),
+            check=item.get("check"),
+        )
+        for idx, item in enumerate(acceptance_criteria or [])
+        if isinstance(item, dict)
+    ]
+
+    excl = [str(f) for f in (exclude_families or [])]
+    upstream_refs: list[str] = []
+    blind_pack_ref: str | None = None
+
+    # Auto-build sanitized blind review pack & auto-exclude implementer families
+    if role_enum == TaskRole.VERIFY_REVIEW and review_target:
+        try:
+            if review_target == "workspace_diff":
+                # Antigravity may have edited the workspace directly on a brand-new run.
+                ledger.ensure_run(run_id, str(proj), objective=goal, base_commit=base_commit)
+                if "google" not in excl:
+                    excl.append("google")
+            pack = build_blind_review_pack(run_id, target=review_target, ledger=ledger, paths=paths)
+        except (KeyError, ValueError, RuntimeError, OSError) as exc:
+            return _err(str(exc.args[0]) if isinstance(exc, KeyError) and exc.args else str(exc))
+        blind_pack_ref = str(pack.pack_path)
+        upstream_refs.append(blind_pack_ref)
+        for fam_name in pack.implementer_families:
+            if fam_name not in excl:
+                excl.append(fam_name)
+
+    try:
+        brief = TaskBrief(
+            role=role_enum,
+            risk=risk_enum,
+            goal=goal,
+            background=background,
+            files=files or [],
+            upstream_refs=upstream_refs,
+            acceptance_criteria=ac_models,
+            non_goals=non_goals or [],
+            access=access_enum,
+            write_scope=write_scope or [],
+            agent=agent or "auto",
+            model=model,
+            effort=effort,
+            tier=tier_value,
+            pin_mode=pin,  # type: ignore[arg-type]
+            allow_tier_downgrade=bool(allow_tier_downgrade),
+            provider=provider,
+            provider_channel=provider_channel,
+            exclude_families=excl,
+            depends_on=depends_on or [],
+            frozen_paths=frozen_paths or [],
+            review_target=review_target,
+            override_reason=override_reason,
+            timeout_s=timeout_s,
+            extra_instructions=extra_instructions,
+        )
+    except ValidationError as exc:
+        return _err(f"Invalid task brief: {exc.errors()[0].get('msg', 'validation error') if exc.errors() else exc}")
+
+    agents = discovery.discover(mode="quick")
+    decision = router.route(brief, agents)
+    if decision.selected_agent is None:
+        return _err(
+            decision.degraded_reason or "No eligible agent available.",
+            filtered_out=_shorten(dict(list((decision.filtered_out or {}).items())[:8]), 100),
+        )
+
+    chosen = decision.selected_agent
+    meta = _route_meta(decision)
+
+    cross_run_warnings: list[Any] = []
+    if access_enum == AccessMode.WRITE and hasattr(ledger, "find_cross_run_scope_overlaps"):
+        try:
+            cross_run_warnings = list(
+                ledger.find_cross_run_scope_overlaps(
+                    run_id=run_id, project_root=proj, write_scope=write_scope or []
+                )
+            )
+        except Exception:  # noqa: BLE001 - warnings must never block isolated preparation
+            cross_run_warnings = []
+
+    try:
+        task_row, created_new = ledger.prepare_task(
+            run_id=run_id,
+            request_id=request_id,
+            project_root=str(proj),
+            brief=brief,
+            agent_id=chosen.agent_id,
+            family=meta["family"] or chosen.family,
+            model=decision.selected_model,
+            effort=decision.selected_effort,
+            base_commit=base_commit,
+            **_supported_kwargs(
+                ledger.prepare_task,
+                provider=meta["provider"],
+                provider_channel=meta["channel"],
+                account_fingerprint=meta["account"],
+                tier=meta["tier"],
+            ),
+        )
+    except ScopeConflictError as exc:
+        return cap_mcp_json(
+            {
+                "ok": False,
+                "error": "write_scope_conflict",
+                "message": str(exc)[:600],
+                "conflicts": _shorten(exc.conflicts, 160),
+            }
+        )
+    except (ConflictError, ValueError, KeyError) as exc:
+        return _err(str(exc))
+
+    is_native = chosen.executor.value == "native"
+    response: dict[str, Any] = {
+        "ok": True,
+        "created": created_new,
+        "run_id": run_id,
+        "task_id": task_row["task_id"],
+        "revision": task_row["revision"],
+        "agent": chosen.agent_id,
+        "family": meta["family"] or chosen.family,
+        "executor": chosen.executor.value,
+        "model": task_row["model"],
+        "effort": task_row["effort"],
+        "tier": meta["tier"],
+        "provider_channel": meta["channel"],
+        "alternatives": decision.alternatives,
+        "degraded": decision.degraded_reason,
+        "blind_review_pack": blind_pack_ref,
+        "exec_command": None if is_native else _resolve_exec_command(task_row["task_id"]),
+        "next_step": (
+            f"Invoke native subagent `{chosen.agent_id}` directly, then call `oh_bros_report_submit`."
+            if is_native
+            else f"Run `{_resolve_exec_command(task_row['task_id'])}` via background run_command."
+        ),
+    }
+    if cross_run_warnings:
+        response["cross_run_warning"] = _shorten(cross_run_warnings[:3], 160)
+    return cap_mcp_json(response)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 3. oh_bros_status
+# ─────────────────────────────────────────────────────────────────────────────
+
+_REVIEW_PENDING_TARGETS = ("workspace_diff", "integration")
+_COMPLETED_STATES = (TaskState.SUCCEEDED.value, TaskState.ACCEPTED.value)
+
+
+def _result_completed_at(task: dict[str, Any]) -> str:
+    """`completed_at` of the task's last observed result ('' when absent / unreadable)."""
+    try:
+        res = json.loads(task.get("result_json") or "{}")
+        return str(res.get("completed_at") or "") if isinstance(res, dict) else ""
+    except (TypeError, ValueError, RecursionError):
+        return ""
+
+
+def _review_pending(tasks: list[dict[str, Any]]) -> str | None:
+    """`"workspace_diff"` when a completed `native:self` write lacks a LATER independent (non-google) review."""
+    latest_self_write = ""
+    reviews_done: list[str] = []
+    for t in tasks:
+        if str(t.get("state")) not in _COMPLETED_STATES:
+            continue
+        try:
+            brief = TaskBrief.model_validate_json(t["brief_json"])
+        except (ValidationError, TypeError, ValueError):
+            continue
+        if str(t.get("agent_id")) == "native:self" and brief.access == AccessMode.WRITE:
+            done_at = _result_completed_at(t) or str(t.get("updated_at") or "")
+            latest_self_write = max(latest_self_write, done_at)
+        elif (
+            str(t.get("role")) == TaskRole.VERIFY_REVIEW.value
+            and brief.review_target in _REVIEW_PENDING_TARGETS
+            and str(t.get("family")) != "google"
+        ):
+            reviews_done.append(_result_completed_at(t) or str(t.get("updated_at") or ""))
+    if not latest_self_write:
+        return None
+    if any(done_at > latest_self_write for done_at in reviews_done):
+        return None
+    return "workspace_diff"
+
+
+
+@mcp.tool()
+def oh_bros_status(run_id: str | None = None) -> str:
+    """Return a compact ledger digest (<=4 KiB) of tasks, integration state, open questions, and breakers."""
+    paths = resolve_paths()
+    ensure_dirs(paths)
+    ledger = Ledger(paths.db_path)
+
+    if run_id is None:
+        runs = ledger.list_runs(limit=10)
+        return cap_mcp_json(
+            {
+                "ok": True,
+                "runs": [
+                    {
+                        "run_id": r["run_id"],
+                        "status": r["status"],
+                        "applied": r.get("applied_state", "unapplied"),
+                        "branch": r.get("integration_branch"),
+                        "objective": (r.get("objective") or "")[:90],
+                        "updated_at": r["updated_at"],
+                    }
+                    for r in runs
+                ],
+            }
+        )
+
+    try:
+        run_id = _validated_run_id(run_id, paths)
+    except (ValueError, TypeError) as exc:
+        return _err(str(exc))
+
+    run_row = ledger.get_run(run_id)
+    if run_row is None:
+        return _err(f"Run '{run_id}' not found.")
+
+    tasks = ledger.list_tasks(run_id)
+    breakers = [b.model_dump() for b in ledger.list_breakers() if b.state.value != "closed"]
+    mission_path = update_mission_file(
+        paths.runs_dir / run_id, run=run_row, tasks=tasks, breakers=breakers
+    )
+
+    compact_tasks = []
+    for t in tasks:
+        entry: dict[str, Any] = {
+            "id": t["task_id"],
+            "role": t["role"],
+            "agent": t["agent_id"],
+            "family": t["family"],
+            "state": t["state"],
+            "int": bool(t.get("integrated")),
+            "rev": t["revision"],
+            "att": t["attempt"],
+            "digest": (t.get("digest") or "")[:160],
+        }
+        if t.get("tier"):
+            entry["tier"] = t["tier"]
+        if t.get("provider_channel"):
+            entry["ch"] = t["provider_channel"]
+        if t.get("result_json"):
+            try:
+                res = json.loads(t["result_json"])
+                obs = res.get("observed", {})
+                entry["refs"] = {
+                    "report": obs.get("report_artifact_ref"),
+                    "diff": obs.get("diff_artifact_ref"),
+                }
+                if obs.get("test_tampering_detected"):
+                    entry["test_tampering"] = obs.get("tampered_files", [])
+                if obs.get("reverted_violations"):
+                    entry["reverted"] = obs["reverted_violations"][:5]
+                if res.get("claimed", {}).get("open_questions"):
+                    entry["open_questions"] = res["claimed"]["open_questions"][:3]
+                claimed_status = str(res.get("claimed", {}).get("status") or "")[:24]
+                if claimed_status not in ("done", "unknown", ""):
+                    entry["cs"] = claimed_status
+            except Exception:
+                pass
+        try:
+            if int(t.get("failure_streak") or 0) >= 2:
+                entry["halt"] = "same_cause"
+        except (TypeError, ValueError):
+            pass
+        compact_tasks.append(entry)
+
+    payload: dict[str, Any] = {
+        "ok": True,
+        "run_id": run_id,
+        "base_commit": run_row.get("base_commit"),
+        "integration_branch": run_row.get("integration_branch"),
+        "applied_state": run_row.get("applied_state", "unapplied"),
+        "mission_ref": str(mission_path),
+    }
+    pending_review = _review_pending(tasks)
+    if pending_review:
+        payload["review_pending"] = pending_review
+    payload["tasks"] = compact_tasks
+    payload["active_breakers"] = [
+        {"key": b["key"], "state": b["state"], "kind": b["failure_kind"]}
+        for b in breakers
+    ]
+    return cap_mcp_json(payload)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 4. oh_bros_decide
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def _previous_failure_kind(task_row: dict[str, Any]) -> str:
+    try:
+        res = json.loads(task_row.get("result_json") or "{}")
+        return str(res.get("observed", {}).get("failure_kind") or FailureKind.NONE.value)
+    except (ValueError, TypeError, AttributeError, RecursionError):
+        return FailureKind.NONE.value
+
+
+def _spec_view(brief: TaskBrief) -> dict[str, Any]:
+    """The contract a worker is judged against (handoff/session/routing bookkeeping deliberately excluded)."""
+    return brief.model_dump(
+        mode="json",
+        include={
+            "goal", "acceptance_criteria", "non_goals", "access", "write_scope", "frozen_paths",
+            "files", "max_changed_lines", "allow_dependency_changes", "depends_on",
+        },
+    )
+
+
+def _reroute_spec_changed(
+    task_row: dict[str, Any],
+    new_brief: TaskBrief | None,
+    *,
+    new_tier: str | None,
+    rework_reason: str,
+    escalated_from: str | None,
+) -> bool:
+    """True when a reroute is a *revised* attempt (rework reason, tier escalation, or brief/AC/scope change).
+
+    A verbatim reroute (same tier, same spec, no rework reason) is NOT a change: after the same deterministic
+    failure twice the ledger blocks it with `same_root_cause_x2`.
+    """
+    if rework_reason.strip() or escalated_from:
+        return True
+    prev_tier = _normalize_tier(task_row.get("tier"))
+    if prev_tier and _normalize_tier(new_tier) and _normalize_tier(new_tier) != prev_tier:
+        return True
+    if new_brief is None:
+        return False
+    try:
+        old_brief = TaskBrief.model_validate_json(task_row["brief_json"])
+    except (ValidationError, TypeError, ValueError):
+        return False
+    return _spec_view(new_brief) != _spec_view(old_brief)
+
+
+def _discard_handoff(handoff: Any) -> None:
+    """Remove un-published handoff artifacts produced by a request that lost the revision CAS."""
+    for raw in (getattr(handoff, "handoff_doc_path", None), getattr(handoff, "carry_patch_path", None)):
+        if not raw:
+            continue
+        try:
+            Path(raw).unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+@mcp.tool()
+def oh_bros_decide(
+    run_id: str,
+    task_id: str,
+    revision: int,
+    decision: str,
+    feedback: str = "",
+    reroute_agent: str = "auto",
+    handoff_mode: str = "clean_base",
+    rework_reason: str = "",
+    escalate_tier: bool = False,
+    override_reason: str = "",
+) -> str:
+    """Record an orchestrator decision (`accept` | `continue` | `reroute` | `cancel`) with revision CAS.
+    - `accept`: releases write-scope lease and automatically drains topological integration merges!
+    - `continue`: resumes same `(session_id, cwd)` on next `oh-bros exec <task_id>`
+    - `reroute`: picks the next eligible agent/channel and generates a compact handoff (`clean_base` default,
+      or `carry_diff`). Channel outages (quota/auth/rate) swap to another healthy channel at the SAME tier;
+      quality rework (`rework_reason` or `escalate_tier=true`) escalates `fast -> workhorse -> flagship`.
+    Hard gates (bypassable ONLY with an audited `override_reason`): `accept` requires green observed evidence;
+    at most 2 `continue`s per task (`max_continues_reached`); after the same deterministic failure twice
+    (`same_root_cause_x2`) `continue` and a verbatim same-tier `reroute` are blocked (use `rework_reason`/tier
+    escalation, change the spec, or cancel).
+    """
+    guard_err = _check_recursion_guard()
+    if guard_err:
+        return _err(guard_err)
+
+    paths = resolve_paths()
+    try:
+        run_id = _validated_run_id(run_id, paths)
+    except (ValueError, TypeError) as exc:
+        return _err(str(exc))
+    dec_kind, dec_err = _parse_enum(DecisionKind, decision, "decision")
+    if dec_err:
+        return _err(dec_err)
+    try:
+        expected_revision = int(revision)
+    except (TypeError, ValueError):
+        return _err(f"Invalid revision '{revision}'.")
+
+    ensure_dirs(paths)
+    ledger = Ledger(paths.db_path)
+
+    task_row = ledger.get_task(task_id)
+    if task_row is None or task_row["run_id"] != run_id:
+        return _err(f"Task '{task_id}' not found in run '{run_id}'.")
+    if int(task_row["revision"]) != expected_revision:
+        # Cheap pre-CAS check: stale requests never build (or overwrite) handoff artifacts.
+        return _err(
+            f"Revision mismatch for task '{task_id}': expected {expected_revision}, actual {task_row['revision']}."
+        )
+    run_row = ledger.get_run(run_id)
+
+    try:
+        brief = TaskBrief.model_validate_json(task_row["brief_json"])
+    except ValidationError as exc:
+        return _err(f"Stored brief is invalid: {str(exc)[:200]}")
+    new_brief: TaskBrief | None = None
+    new_agent_id: str | None = None
+    new_family: str | None = None
+    new_model: str | None = None
+    new_effort: str | None = None
+    new_meta: dict[str, Any] = {}
+    handoff_ref: str | None = None
+    handoff: Any = None
+    handoff_unique = False
+    escalated_from: str | None = None
+
+    if dec_kind == DecisionKind.CONTINUE:
+        brief.session_mode = "resume"
+        brief.resume_session_id = task_row.get("session_id")
+        if feedback:
+            brief.extra_instructions = f"{brief.extra_instructions}\n\n[Feedback]\n{feedback}".strip()
+        new_brief = brief
+    elif dec_kind == DecisionKind.REROUTE:
+        discovery = DiscoveryEngine(ledger, paths=paths)
+        router = Router(ledger, paths=paths)
+        agents = discovery.discover(mode="quick")
+
+        prev_kind = _previous_failure_kind(task_row)
+        channel_failure = prev_kind in _CHANNEL_FAILURES
+        infra_failure = prev_kind in _INFRA_FAILURES
+        is_review = brief.role == TaskRole.VERIFY_REVIEW
+        prev_family = str(task_row["family"])
+        caller_excluded = set(brief.exclude_families)
+
+        safe_handoff_mode = "carry_diff" if handoff_mode == "carry_diff" else "clean_base"
+        token = uuid.uuid4().hex[:8]
+        handoff_kwargs = _supported_kwargs(build_reroute_handoff, unique_token=token)
+        handoff_unique = "unique_token" in handoff_kwargs
+        try:
+            handoff = build_reroute_handoff(
+                run_id=run_id,
+                task_row=task_row,
+                feedback=feedback,
+                handoff_mode=safe_handoff_mode,
+                base_commit=run_row.get("base_commit") if run_row else None,
+                paths=paths,
+                **handoff_kwargs,
+            )
+        except (OSError, ValueError, RuntimeError) as exc:
+            return _err(f"Failed to build reroute handoff: {exc}")
+        handoff_ref = str(handoff.handoff_doc_path)
+
+        brief.session_mode = "fresh"
+        brief.resume_session_id = None
+        brief.handoff_mode = safe_handoff_mode  # type: ignore[assignment]
+        brief.carry_patch_path = handoff.carry_patch_path
+        brief.agent = reroute_agent or "auto"
+        if brief.agent != str(task_row["agent_id"]):
+            # Model/provider pins belong to the previous agent; let the router pick anew.
+            brief.model = None
+            brief.provider = None
+            brief.provider_channel = None
+
+        # Quality rework -> optional tier escalation (never for lease/channel/infra outages).
+        if (escalate_tier or rework_reason.strip()) and not infra_failure:
+            current = (
+                _normalize_tier(brief.tier)
+                or _normalize_tier(task_row.get("tier"))
+                or _infer_tier_from_slug(task_row.get("model"), paths)
+            )
+            if current is not None:
+                escalated = _escalate(current)
+                if escalated != current:
+                    escalated_from = current
+                brief.tier = escalated
+                brief.model = None
+        if rework_reason.strip():
+            brief.extra_instructions = f"{brief.extra_instructions}\n\n[Rework Reason]\n{rework_reason.strip()}".strip()
+
+        # Family diversity: quality reroutes (and any review) avoid the failed family; channel outages on
+        # non-review roles may stay in-family on another healthy channel / agent.
+        if brief.agent == "auto" and (is_review or not channel_failure) and prev_family not in brief.exclude_families:
+            brief.exclude_families.append(prev_family)
+        brief.background = f"{brief.background}\n\n{handoff.handoff_summary}".strip()
+        if handoff_ref not in brief.upstream_refs:
+            brief.upstream_refs.append(handoff_ref)
+
+        routed = router.route(brief, agents)
+        if routed.selected_agent is not None and brief.agent == "auto" and channel_failure and not is_review:
+            meta_try = _route_meta(routed)
+            same_agent = routed.selected_agent.agent_id == str(task_row["agent_id"])
+            prev_channel = task_row.get("provider_channel")
+            same_channel = prev_channel is None or meta_try["channel"] in (None, prev_channel)
+            if same_agent and same_channel:
+                # Re-dispatching to the identical failed bucket is pointless -> diversify by family.
+                if prev_family not in brief.exclude_families:
+                    brief.exclude_families.append(prev_family)
+                routed = router.route(brief, agents)
+
+        if routed.selected_agent is not None and brief.agent == "auto":
+            sel_family = _route_meta(routed)["family"] or routed.selected_agent.family
+            # Review independence is a HARD rule; caller-supplied exclusions are hard for every role.
+            # The failed family we appended ourselves is only a diversity preference for non-review roles.
+            if (is_review and (sel_family == "unknown" or sel_family in brief.exclude_families)) or (
+                sel_family in caller_excluded
+            ):
+                if handoff_unique:
+                    _discard_handoff(handoff)
+                return _err(
+                    f"No independent agent available for reroute (selected family '{sel_family}' is excluded).",
+                    exclude_families=brief.exclude_families[:6],
+                )
+        if routed.selected_agent is None:
+            if handoff_unique:
+                _discard_handoff(handoff)
+            return _err(routed.degraded_reason or "No alternate agent available for reroute.")
+        new_meta = _route_meta(routed)
+        new_brief = brief
+        new_agent_id = routed.selected_agent.agent_id
+        new_family = new_meta["family"] or routed.selected_agent.family
+        new_model = routed.selected_model
+        new_effort = routed.selected_effort
+
+    extra_kwargs: dict[str, Any] = {}
+    if dec_kind == DecisionKind.REROUTE:
+        clear_session = (
+            new_meta.get("channel") != task_row.get("provider_channel")
+            or new_agent_id != task_row.get("agent_id")
+        )
+        extra_kwargs = _supported_kwargs(
+            ledger.record_decision,
+            new_provider=new_meta.get("provider"),
+            new_provider_channel=new_meta.get("channel"),
+            new_account_fingerprint=new_meta.get("account"),
+            new_tier=new_meta.get("tier"),
+            clear_session=clear_session,
+            spec_changed=_reroute_spec_changed(
+                task_row, new_brief, new_tier=new_meta.get("tier"), rework_reason=rework_reason,
+                escalated_from=escalated_from,
+            ),
+        )
+    if str(override_reason or "").strip():
+        extra_kwargs.update(_supported_kwargs(ledger.record_decision, override_reason=str(override_reason)))
+
+    try:
+        updated = ledger.record_decision(
+            run_id=run_id,
+            task_id=task_id,
+            expected_revision=expected_revision,
+            decision=dec_kind,
+            feedback=feedback,
+            new_brief=new_brief,
+            new_agent_id=new_agent_id,
+            new_family=new_family,
+            new_model=new_model,
+            new_effort=new_effort,
+            **extra_kwargs,
+        )
+    except (ConflictError, KeyError, ValueError) as exc:
+        if handoff is not None and handoff_unique:
+            _discard_handoff(handoff)
+        return _err(str(exc))
+
+    integration_info: dict[str, Any] | None = None
+    if dec_kind == DecisionKind.ACCEPT:
+        try:
+            int_res = integrate_accepted_tasks(run_id, ledger=ledger, paths=paths)
+        except Exception as exc:  # noqa: BLE001 - decision already committed; never trigger CAS retries
+            return cap_mcp_json(
+                {
+                    "ok": True,
+                    "task_id": task_id,
+                    "decision": "accept",
+                    "state": updated["state"],
+                    "revision": updated["revision"],
+                    "integration_error": str(exc)[:600],
+                }
+            )
+        integration_info = {
+            "merged": int_res.merged_tasks,
+            "pending_deps": int_res.pending_deps_tasks,
+            "branch": int_res.integration_branch,
+            "conflicts": int_res.conflicts,
+            "verification_passed": int_res.verification_passed,
+            "verification_detail": int_res.verification_detail,
+        }
+
+    exec_cmd = (
+        _resolve_exec_command(task_id)
+        if dec_kind in (DecisionKind.CONTINUE, DecisionKind.REROUTE)
+        else None
+    )
+    response: dict[str, Any] = {
+        "ok": True,
+        "task_id": task_id,
+        "decision": dec_kind.value,
+        "state": updated["state"],
+        "revision": updated["revision"],
+        "agent": updated["agent_id"],
+        "handoff_ref": handoff_ref,
+        "integration": integration_info,
+        "exec_command": exec_cmd,
+    }
+    if dec_kind == DecisionKind.REROUTE:
+        response["tier"] = new_meta.get("tier")
+        response["provider_channel"] = new_meta.get("channel")
+        if escalated_from:
+            response["escalated_from"] = escalated_from
+    return cap_mcp_json(response)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 5. oh_bros_artifact
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def _is_sensitive_artifact(target: Path) -> bool:
+    name = target.name.lower()
+    if name in _SENSITIVE_NAMES or name.endswith(_SENSITIVE_SUFFIXES):
+        return True
+    return "overlay" in name and name.endswith((".yml", ".yaml"))
+
+
+_SECRET_SNAPSHOT_DIRS = ("baseline_snapshot", "rollback_backup")
+
+
+def _is_secret_bearing_artifact(target: Path, runs_root: Path) -> bool:
+    """Project-copy directories may hold raw user files; `.env*`/`.envrc` are never readable anywhere."""
+    if target.name.lower().startswith(".env"):
+        return True
+    try:
+        parts = [p.lower() for p in target.relative_to(runs_root).parts]
+    except ValueError:
+        return True
+    # `.baseline_snapshot.<pid>.<rand>.tmp` staging dirs are covered too.
+    return any(
+        part == d or (part.startswith(f".{d}.") and part.endswith(".tmp"))
+        for part in parts
+        for d in _SECRET_SNAPSHOT_DIRS
+    )
+
+
+@mcp.tool()
+def oh_bros_artifact(
+    ref: str,
+    offset: int = 0,
+    limit: int = 2800,
+) -> str:
+    """Paginate an artifact file (`report.md`, `diff.patch`, `blind-*.md`, `MISSION.md`, `_roster_full.json`)
+    within 4 KiB. Only files under the Oh-Bros runs directory are readable (ledger DB / overlays are blocked).
+    """
+    paths = resolve_paths()
+    denied = "Access denied: artifact path must reside inside the Oh-Bros runs directory."
+    try:
+        target = Path(str(ref)).expanduser().resolve()
+        runs_root = paths.runs_dir.resolve()
+    except (OSError, RuntimeError, ValueError):
+        return _err(denied)
+    if not (target == runs_root or runs_root in target.parents):
+        return _err(denied)
+    if _is_sensitive_artifact(target):
+        return _err("Access denied: ledger databases and DSH overlay files are not readable artifacts.")
+    if _is_secret_bearing_artifact(target, runs_root):
+        return _err(
+            "Access denied: project snapshots/backups (baseline_snapshot, rollback_backup) and "
+            "`.env*` / `.envrc` secret files are not readable artifacts."
+        )
+
+    try:
+        safe_offset = int(offset)
+        safe_limit = int(limit)
+    except (TypeError, ValueError):
+        return _err("offset and limit must be integers.")
+    slice_kwargs = _supported_kwargs(read_artifact_slice, max_json_bytes=3600)
+    try:
+        sliced = read_artifact_slice(target, offset=safe_offset, limit=safe_limit, **slice_kwargs)
+    except OSError as exc:
+        return _err(f"Failed to read artifact: {exc}")
+    payload: dict[str, Any] = {"ok": True, **sliced}
+
+    # Escape-aware shrink: JSON-escaping (quotes, backslashes, control chars) can double+ the byte size,
+    # so re-slice with a proportionally smaller byte window instead of collapsing into a content-less page.
+    for _ in range(10):
+        size = _json_bytes(payload)
+        if size <= MCP_MAX_BYTES or not sliced.get("exists"):
+            break
+        read_n = int(sliced.get("bytes_read") or 0)
+        if read_n <= 64:
+            break
+        content_bytes = max(1, _json_bytes(sliced.get("content", "")))
+        overhead = size - content_bytes
+        budget = MCP_MAX_BYTES - overhead - 24
+        new_limit = int(read_n * max(budget, 0) / content_bytes)
+        if new_limit >= read_n:
+            new_limit = read_n - max(1, read_n // 8)
+        new_limit = max(64, new_limit)
+        try:
+            sliced = read_artifact_slice(target, offset=safe_offset, limit=new_limit, **slice_kwargs)
+        except OSError as exc:
+            return _err(f"Failed to read artifact: {exc}")
+        payload = {"ok": True, **sliced}
+    return cap_mcp_json(payload)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 6. oh_bros_report_submit
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def _verify_self_edits(project_root: Path, files_touched: list[str]) -> dict[str, Any]:
+    """Best-effort Git verification of files a `native:self` writer claims to have touched."""
+    info: dict[str, Any] = {
+        "note": "Direct native:self edits landed in the main workspace; run review_target=\"workspace_diff\".",
+    }
+    try:
+        is_git, toplevel, _ = detect_git_repo(project_root)
+    except Exception:  # noqa: BLE001
+        is_git, toplevel = False, None
+    if not is_git or toplevel is None:
+        info["git"] = "not a git repository (unverified)"
+        return info
+    claimed = [str(f) for f in files_touched[:50] if str(f).strip()]
+    try:
+        res = _run_git(toplevel, ["status", "--porcelain=v1", "--untracked-files=all", "--", *claimed])
+        changed_lines = (res.stdout or "").splitlines() if res.returncode == 0 else []
+    except Exception:  # noqa: BLE001
+        info["git"] = "git status failed (unverified)"
+        return info
+    changed = {line[3:].strip().strip('"').replace("\\", "/") for line in changed_lines if len(line) > 3}
+    verified = [f for f in claimed if f.replace("\\", "/").removeprefix("./") in changed]
+    info["git_verified"] = verified[:20]
+    info["unverified"] = [f for f in claimed if f not in verified][:20]
+    return info
+
+
+@mcp.tool()
+def oh_bros_report_submit(
+    run_id: str,
+    task_id: str,
+    raw_report: str,
+    files_touched: list[str] | None = None,
+    duration_s: float = 0.0,
+    succeeded: bool = True,
+) -> str:
+    """Submit results from a native Antigravity subagent (`native:research|browser|self`) into the
+    unified SQLite ledger, telemetry scorecards, and MISSION.md view. Only PREPARED native tasks accept reports.
+    """
+    guard_err = _check_recursion_guard()
+    if guard_err:
+        return _err(guard_err)
+
+    paths = resolve_paths()
+    try:
+        run_id = _validated_run_id(run_id, paths)
+    except (ValueError, TypeError) as exc:
+        return _err(str(exc))
+    try:
+        duration = float(duration_s)
+    except (TypeError, ValueError):
+        return _err("Invalid duration_s")
+    if not math.isfinite(duration) or duration < 0.0:
+        return _err("Invalid duration_s")
+
+    ensure_dirs(paths)
+    ledger = Ledger(paths.db_path)
+
+    task_row = ledger.get_task(task_id)
+    if task_row is None or task_row["run_id"] != run_id:
+        return _err(f"Task '{task_id}' not found in run '{run_id}'.")
+    if not str(task_row["agent_id"]).startswith("native:"):
+        return _err(
+            f"Task '{task_id}' is routed to CLI agent '{task_row['agent_id']}'; only native subagent tasks accept "
+            "oh_bros_report_submit (CLI results are observed by `oh-bros exec`)."
+        )
+    if task_row["state"] != TaskState.PREPARED.value:
+        return _err(f"Task '{task_id}' is in state '{task_row['state']}'; only prepared native tasks accept reports.")
+    run_row = ledger.get_run(run_id)
+    if run_row is None:
+        return _err(f"Run '{run_id}' not found.")
+
+    run_dir = paths.runs_dir / run_id
+    attempt_num = int(task_row["attempt"]) + 1
+    report_file = run_dir / "tasks" / task_id / f"a{attempt_num}" / "report.md"
+    touched = [str(f) for f in (files_touched or [])]
+
+    self_edit: dict[str, Any] | None = None
+    try:
+        brief = TaskBrief.model_validate_json(task_row["brief_json"])
+        if str(task_row["agent_id"]) == "native:self" and brief.access == AccessMode.WRITE and touched:
+            self_edit = _verify_self_edits(Path(run_row["project_root"]), touched)
+    except ValidationError:
+        pass
+
+    claimed = parse_claimed_report(raw_report)
+    observed = ObservedReport(
+        agent_id=str(task_row["agent_id"]),
+        family=str(task_row["family"]),
+        model=task_row.get("model"),
+        effort=task_row.get("effort"),
+        cwd=str(run_row["project_root"]),
+        exit_code=0 if succeeded else 1,
+        duration_s=round(duration, 2),
+        failure_kind=FailureKind.NONE if succeeded else FailureKind.CRASH,
+        diff_files=touched,
+        report_artifact_ref=str(report_file),
+    )
+    state = TaskState.SUCCEEDED if succeeded else TaskState.FAILED
+    if succeeded and claimed.status == "needs_decision":
+        # Native ambiguity must block an accidental `accept` exactly like a CLI worker's needs_decision.
+        state = TaskState.NEEDS_DECISION
+    summary = " ".join((claimed.summary or "").split())[:150]
+    cs_part = f" cs={claimed.status}" if claimed.status not in ("done", "unknown", "") else ""
+    digest = (
+        f"[oh-bros] task={task_id} attempt={attempt_num} agent={observed.agent_id} "
+        f"state={state.value} dur={observed.duration_s:.1f}s files={len(observed.diff_files)}{cs_part} | {summary}"
+    )[:480]
+
+    result = TaskExecutionResult(
+        run_id=run_id,
+        task_id=task_id,
+        attempt=attempt_num,
+        state=state,
+        claimed=claimed,
+        observed=observed,
+        digest=digest,
+    )
+    # Commit FIRST (state + attempt validated atomically in the ledger TX), then publish report.md,
+    # so a rejected/late submission never leaves an orphan artifact behind.
+    try:
+        updated = ledger.submit_native_result(result)
+    except (ConflictError, KeyError, ValueError) as exc:
+        return _err(str(exc.args[0]) if isinstance(exc, KeyError) and exc.args else str(exc))
+
+    report_error: str | None = None
+    try:
+        write_text_atomic(report_file, raw_report)
+    except OSError as exc:
+        report_error = str(exc)[:200]
+    try:
+        update_mission_file(
+            run_dir,
+            run=run_row,
+            tasks=ledger.list_tasks(run_id),
+            breakers=[b.model_dump() for b in ledger.list_breakers()],
+        )
+    except OSError:
+        pass
+
+    response: dict[str, Any] = {
+        "ok": True,
+        "task_id": task_id,
+        "state": updated["state"],
+        "revision": updated["revision"],
+        "attempt": updated["attempt"],
+        "findings_count": len(claimed.findings),
+        "report_ref": str(report_file),
+    }
+    if report_error:
+        response["report_write_error"] = report_error
+    if self_edit is not None:
+        response["self_edit"] = self_edit
+    return cap_mcp_json(response)
+
+
+def main() -> None:
+    mcp.run(transport="stdio")
+
+
+if __name__ == "__main__":
+    main()

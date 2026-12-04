@@ -1,0 +1,231 @@
+"""Artifact read/write helpers with strict UTF-8 byte pagination and 4 KiB MCP cap."""
+
+from __future__ import annotations
+
+import json
+import os
+import uuid
+from pathlib import Path
+from typing import Any
+
+MCP_MAX_BYTES = 4096
+ARTIFACT_PAGE_JSON_BYTES = 3600
+
+# List-valued keys that may be progressively trimmed to honour the byte cap.
+_TRIMMABLE_KEYS = ("agents", "tasks", "runs", "items", "candidates", "findings")
+# Reference fields that must survive even the last-resort envelope (they point to the full data on disk).
+_PRESERVED_REF_KEYS = (
+    "error",
+    "run_id",
+    "task_id",
+    "conflict_pack_ref",
+    "mission_ref",
+    "roster_ref",
+    "handoff_ref",
+    "blind_review_pack",
+)
+
+
+def _unique_tmp(path: Path) -> Path:
+    return path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+
+
+def write_bytes_atomic(path: Path, data: bytes) -> Path:
+    """Atomically replace `path` with exact `data` bytes (unique temp file, no newline translation)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = _unique_tmp(path)
+    try:
+        with tmp.open("wb") as fh:
+            fh.write(data)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        tmp.replace(path)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+    return path
+
+
+def write_text_atomic(path: Path, text: str) -> Path:
+    """Atomically write UTF-8 text byte-exactly (LF is NEVER translated to CRLF on Windows)."""
+    return write_bytes_atomic(path, text.encode("utf-8", errors="replace"))
+
+
+def _dumps(obj: Any) -> str:
+    return json.dumps(obj, ensure_ascii=False, separators=(",", ":"), default=str)
+
+
+def _nbytes(text: str) -> int:
+    return len(text.encode("utf-8", errors="replace"))
+
+
+def read_artifact_slice(
+    path: Path,
+    *,
+    offset: int = 0,
+    limit: int = 3072,
+    max_json_bytes: int = ARTIFACT_PAGE_JSON_BYTES,
+) -> dict[str, Any]:
+    """Read a bounded UTF-8 slice from an artifact file.
+
+    The byte slice is shrunk until `{"ok": true, **slice}` serializes within `max_json_bytes`, so JSON-escape-heavy
+    content (quotes, backslashes, control chars) still yields a real page with an accurate `next_offset`.
+    """
+    safe_limit = max(64, min(limit, 3200))
+    safe_offset = max(0, offset)
+    if not path.exists() or not path.is_file():
+        return {
+            "exists": False,
+            "path": str(path),
+            "offset": safe_offset,
+            "total_bytes": 0,
+            "content": "",
+            "has_more": False,
+        }
+    total = path.stat().st_size
+    with path.open("rb") as fh:
+        fh.seek(safe_offset)
+        raw = fh.read(safe_limit)
+
+    def build(n: int) -> dict[str, Any]:
+        chunk = raw[:n]
+        end = safe_offset + len(chunk)
+        more = end < total
+        return {
+            "exists": True,
+            "path": str(path),
+            "offset": safe_offset,
+            "bytes_read": len(chunk),
+            "total_bytes": total,
+            "has_more": more,
+            "next_offset": end if more else None,
+            "content": chunk.decode("utf-8", errors="replace"),
+        }
+
+    def fits(page: dict[str, Any]) -> bool:
+        return _nbytes(_dumps({"ok": True, **page})) <= max_json_bytes
+
+    best = build(len(raw))
+    if fits(best) or len(raw) <= 1:
+        return best
+    lo, hi = 1, len(raw) - 1
+    best = build(1)
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        page = build(mid)
+        if fits(page):
+            best = page
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return best
+
+
+def _sanitize_surrogates(obj: Any) -> Any:
+    """Recursively replace lone UTF-16 surrogates so strict UTF-8 encoding never raises."""
+    if isinstance(obj, str):
+        try:
+            obj.encode("utf-8")
+            return obj
+        except UnicodeEncodeError:
+            return obj.encode("utf-8", errors="replace").decode("utf-8")
+    if isinstance(obj, dict):
+        return {_sanitize_surrogates(k) if isinstance(k, str) else k: _sanitize_surrogates(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_surrogates(v) for v in obj]
+    return obj
+
+
+def _fits(obj: Any, max_bytes: int) -> tuple[bool, str]:
+    s = _dumps(obj)
+    return len(s.encode("utf-8")) <= max_bytes, s
+
+
+def cap_mcp_json(payload: dict[str, Any], max_bytes: int = MCP_MAX_BYTES) -> str:
+    """Serialize JSON and strictly enforce UTF-8 byte cap (default 4 KiB)."""
+    serialized = _dumps(payload)
+    try:
+        encoded_len = len(serialized.encode("utf-8"))
+    except UnicodeEncodeError:
+        payload = _sanitize_surrogates(payload)
+        serialized = _dumps(payload)
+        encoded_len = len(serialized.encode("utf-8"))
+    if encoded_len <= max_bytes:
+        return serialized
+
+    # Progressive trimming if oversized
+    trimmed = dict(payload)
+    trimmed["_truncated"] = True
+    # Run-scoped listings (`oh_bros_status(run_id)`) are chronological: keep the NEWEST tasks visible.
+    trim_front = {"tasks"} if "run_id" in payload else set()
+    trimmed_counts: dict[str, int] = {}
+    for key in _TRIMMABLE_KEYS:
+        if not isinstance(trimmed.get(key), list):
+            continue
+        arr = list(trimmed[key])
+        ok, _ = _fits(trimmed, max_bytes)
+        while arr and not ok:
+            if key in trim_front:
+                arr.pop(0)
+            else:
+                arr.pop()
+            trimmed[key] = arr
+            trimmed_counts[key] = trimmed_counts.get(key, 0) + 1
+            ok, _ = _fits(trimmed, max_bytes)
+        if ok:
+            break
+    if trimmed_counts:
+        trimmed["_trimmed_count"] = trimmed_counts
+        ok, serialized = _fits(trimmed, max_bytes)
+        if ok:
+            return serialized
+        trimmed.pop("_trimmed_count", None)
+    ok, serialized = _fits(trimmed, max_bytes)
+    if ok:
+        return serialized
+
+    # Last-resort compact envelope (re-measured until it is GUARANTEED to fit)
+    summary = str(
+        payload.get("summary")
+        or payload.get("message")
+        or "Output truncated to 4 KiB; use oh_bros_artifact to paginate."
+    )[:800]
+    fallback: dict[str, Any] = {"ok": payload.get("ok", True), "_truncated": True}
+    for key in _PRESERVED_REF_KEYS:
+        val = payload.get(key)
+        if isinstance(val, (str, int, float, bool)) and val is not None:
+            fallback[key] = val if not isinstance(val, str) else val[:600]
+    fallback["summary"] = summary
+    ok, serialized = _fits(fallback, max_bytes)
+    if ok:
+        return serialized
+
+    # Binary-search the longest summary prefix that fits
+    lo, hi, best = 0, len(summary), ""
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        fallback["summary"] = summary[:mid]
+        if _fits(fallback, max_bytes)[0]:
+            best = summary[:mid]
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    fallback["summary"] = best
+    ok, serialized = _fits(fallback, max_bytes)
+    if ok:
+        return serialized
+
+    # Still too large (huge preserved refs): drop refs one by one, then the summary itself
+    for key in reversed(_PRESERVED_REF_KEYS):
+        if key in fallback:
+            fallback.pop(key)
+            ok, serialized = _fits(fallback, max_bytes)
+            if ok:
+                return serialized
+    return _dumps({"ok": payload.get("ok", True), "_truncated": True})

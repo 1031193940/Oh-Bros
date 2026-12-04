@@ -1,0 +1,321 @@
+"""Core typed contracts for Oh-Bros."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from enum import StrEnum
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+class ExecutorKind(StrEnum):
+    CLI = "cli"
+    NATIVE = "native"
+    ACP = "acp"
+    HTTP = "http"
+
+
+class AuthState(StrEnum):
+    VERIFIED = "verified"
+    UNKNOWN = "unknown"
+    REQUIRED = "required"
+    FAILED = "failed"
+
+
+class HealthLevel(StrEnum):
+    ABSENT = "absent"
+    L0 = "L0"  # Binary found & accessible
+    L1 = "L1"  # --version parsed & within tested range (or degraded)
+    L2 = "L2"  # Auth & models checked
+    L3 = "L3"  # Compatibility probe passed
+
+
+class BreakerState(StrEnum):
+    CLOSED = "closed"
+    OPEN = "open"
+    HALF_OPEN = "half_open"
+
+
+class ModelTier(StrEnum):
+    FLAGSHIP = "flagship"
+    WORKHORSE = "workhorse"
+    FAST = "fast"
+
+
+class CredentialStatus(StrEnum):
+    VERIFIED = "verified"
+    PRESENT = "present"
+    MISSING = "missing"
+    INVALID = "invalid"
+    UNKNOWN = "unknown"
+
+
+class FailureKind(StrEnum):
+    NONE = "none"
+    UNINSTALLED = "uninstalled"
+    AUTH_EXPIRED = "auth_expired"
+    QUOTA_EXHAUSTED = "quota_exhausted"
+    RATE_LIMITED = "rate_limited"
+    SANDBOX_BROKEN = "sandbox_broken"
+    TOOL_DEGRADED = "tool_degraded"
+    PERMISSION_BLOCKED = "permission_blocked"
+    TIMEOUT = "timeout"
+    IDLE_TIMEOUT = "idle_timeout"
+    LEASE_TIMEOUT = "lease_timeout"
+    CANCELLED = "cancelled"
+    TRANSIENT_ERROR = "transient_error"
+    CRASH = "crash"
+
+
+class TaskRole(StrEnum):
+    EXPLORE = "explore"
+    DESIGN = "design"
+    IMPLEMENT = "implement"
+    VERIFY_REVIEW = "verify_review"
+    VERIFY_UI = "verify_ui"
+
+
+class RiskLevel(StrEnum):
+    LOW = "low"
+    MEDIUM = "medium"
+    HIGH = "high"
+
+
+class AccessMode(StrEnum):
+    READ_ONLY = "read_only"
+    WRITE = "write"
+
+
+class TaskState(StrEnum):
+    PREPARED = "prepared"
+    QUEUED = "queued"
+    RUNNING = "running"
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+    INTERRUPTED = "interrupted"
+    CANCELLED = "cancelled"
+    ACCEPTED = "accepted"
+    # Healthy worker paused on an architecture / one-way-door question: releases its execution lease, keeps its
+    # write-scope lease, and must be resolved via `decide(continue|reroute|cancel)` (or an explicit override).
+    NEEDS_DECISION = "needs_decision"
+
+
+class DecisionKind(StrEnum):
+    ACCEPT = "accept"
+    CONTINUE = "continue"
+    REROUTE = "reroute"
+    CANCEL = "cancel"
+
+
+class BinaryCandidate(BaseModel):
+    path: str
+    source: str  # user_config | path | msix | localappdata | registry | known | native
+    entry_type: str = "exe"  # exe | cmd | script | native
+    version: str | None = None
+    accessible: bool = True
+    error: str | None = None
+
+
+class ModeProbeResult(BaseModel):
+    mode: str  # read_only | write
+    passed: bool
+    reason: str | None = None
+    tool_degraded: bool = False
+    duration_s: float = 0.0
+    checked_at: str = Field(default_factory=utc_now_iso)
+
+
+class CredentialFingerprint(BaseModel):
+    """Metadata-only fingerprint of local auth files (NEVER stores secret content)."""
+
+    paths: list[str] = Field(default_factory=list)
+    digest: str = ""
+    captured_at: str = Field(default_factory=utc_now_iso)
+
+
+class CircuitBreakerRecord(BaseModel):
+    key: str  # "<vendor>:<account_fingerprint>" or "<agent_id>:<version>:<mode>"
+    state: BreakerState = BreakerState.CLOSED
+    failure_kind: FailureKind = FailureKind.NONE
+    reason: str = ""
+    remediation: str = ""
+    opened_at: str | None = None
+    cooldown_until: str | None = None
+    retry_count: int = 0
+    credential_digest: str = ""
+
+
+class ModelOption(BaseModel):
+    """Orthogonal model capability unit decoupling true model `family` from quota/breaker `provider_channel`."""
+
+    slug: str
+    provider: str = ""
+    provider_channel: str = "default"
+    account_fingerprint: str = "default"
+    family: str = "unknown"
+    tier: ModelTier = ModelTier.WORKHORSE
+    tier_src: str = "inferred"  # explicit | rule | metadata | inferred
+    catalog_src: str = "discovered"  # discovered | user
+    efforts: list[str] = Field(default_factory=list)
+    credential: CredentialStatus = CredentialStatus.UNKNOWN
+
+
+class AgentRecord(BaseModel):
+    agent_id: str
+    display_name: str
+    vendor: str
+    family: str  # anthropic | openai | deepseek | google | custom
+    executor: ExecutorKind = ExecutorKind.CLI
+    adapter: str | None = None  # built-in adapter reuse (claude-code|codex|deepseek-harness|generic_cli)
+    account_fingerprint: str = "default"
+    provider_channel: str = "default"
+    max_concurrency: int | None = None
+    env_keys: list[str] = Field(default_factory=list)
+    capabilities: list[str] = Field(default_factory=list)
+    candidates: list[BinaryCandidate] = Field(default_factory=list)
+    selected_binary: str | None = None
+    selected_entry_type: str = "exe"
+    version: str | None = None
+    version_degraded: bool = False
+    health: HealthLevel = HealthLevel.ABSENT
+    auth_state: AuthState = AuthState.UNKNOWN
+    models: list[str] = Field(default_factory=list)
+    models_source: str = "unknown"
+    default_model: str | None = None
+    model_options: list[ModelOption] = Field(default_factory=list)
+    models_by_tier: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    efforts: list[str] = Field(default_factory=list)
+    mode_probes: dict[str, ModeProbeResult] = Field(default_factory=dict)
+    breaker: CircuitBreakerRecord | None = None
+    credential_fingerprint: CredentialFingerprint = Field(default_factory=CredentialFingerprint)
+    scorecard: dict[str, Any] = Field(default_factory=dict)
+    notes: list[str] = Field(default_factory=list)
+    checked_at: str = Field(default_factory=utc_now_iso)
+
+
+class AcceptanceCriterion(BaseModel):
+    id: str
+    text: str
+    check: str | None = None
+
+
+class TaskBrief(BaseModel):
+    role: TaskRole = TaskRole.IMPLEMENT
+    risk: RiskLevel = RiskLevel.MEDIUM
+    goal: str
+    background: str = ""
+    files: list[str] = Field(default_factory=list)
+    upstream_refs: list[str] = Field(default_factory=list)
+    acceptance_criteria: list[AcceptanceCriterion] = Field(default_factory=list)
+    non_goals: list[str] = Field(default_factory=list)
+    access: AccessMode = AccessMode.READ_ONLY
+    write_scope: list[str] = Field(default_factory=list)
+    max_changed_lines: int = 500
+    allow_dependency_changes: bool = False
+    agent: str = "auto"  # "auto" or explicit agent_id
+    model: str | None = None
+    effort: str | None = None
+    tier: str | None = None  # flagship | workhorse | fast | auto | None
+    pin_mode: Literal["strict", "prefer"] = "strict"
+    allow_tier_downgrade: bool = False
+    provider: str | None = None
+    provider_channel: str | None = None
+    exclude_families: list[str] = Field(default_factory=list)
+    override_reason: str | None = None
+    depends_on: list[str] = Field(default_factory=list)
+    session_mode: Literal["fresh", "resume"] = "fresh"
+    resume_session_id: str | None = None
+    timeout_s: int = 900
+    tool_idle_timeout_s: int = 90
+    reasoning_timeout_s: int = 420
+    extra_instructions: str = ""
+    # M2 fields
+    review_target: str | None = None  # "integration" | "workspace_diff" | task_id
+    frozen_paths: list[str] = Field(default_factory=list)
+    handoff_mode: Literal["clean_base", "carry_diff"] = "clean_base"
+    carry_patch_path: str | None = None
+
+
+class ParsedFinding(BaseModel):
+    severity: str = "info"
+    kind: str = "note"
+    location: str = ""
+    detail: str = ""
+
+
+class ClaimedReport(BaseModel):
+    status: str = "unknown"  # done | partial | blocked | needs_decision | failed | unknown
+    summary: str = ""
+    findings: list[ParsedFinding] = Field(default_factory=list)
+    open_questions: list[str] = Field(default_factory=list)
+    raw_excerpt: str = ""
+    parse_mode: str = "markdown"  # markdown | json | raw_fallback
+
+
+class VerificationCheckResult(BaseModel):
+    id: str
+    cmd: str
+    exit_code: int
+    passed: bool
+    excerpt: str = ""
+
+
+class ObservedReport(BaseModel):
+    agent_id: str
+    family: str
+    model: str | None = None
+    effort: str | None = None
+    provider: str | None = None
+    provider_channel: str | None = None
+    queue_waited_s: float = 0.0
+    binary_path: str | None = None
+    binary_version: str | None = None
+    session_id: str | None = None
+    cwd: str
+    exit_code: int
+    duration_s: float
+    failure_kind: FailureKind = FailureKind.NONE
+    failure_detail: str = ""
+    tool_degraded: bool = False
+    tool_use_count: int = 0
+    diff_files: list[str] = Field(default_factory=list)
+    untracked_files: list[str] = Field(default_factory=list)
+    added_lines: int = 0
+    removed_lines: int = 0
+    scope_violations: list[str] = Field(default_factory=list)
+    reverted_violations: list[str] = Field(default_factory=list)
+    revert_failures: list[str] = Field(default_factory=list)
+    reverted_patch_ref: str | None = None
+    reparse_violations: list[str] = Field(default_factory=list)
+    head_moved: bool = False
+    preexisting_failures: list[str] = Field(default_factory=list)
+    newly_failed_cases: list[str] = Field(default_factory=list)
+    test_tampering_detected: bool = False
+    tampered_files: list[str] = Field(default_factory=list)
+    overlay_errors: list[str] = Field(default_factory=list)
+    hidden_added_files: list[str] = Field(default_factory=list)
+    unrestored_artifacts: list[str] = Field(default_factory=list)
+    hydration_manifest_ref: str | None = None
+    checks: list[VerificationCheckResult] = Field(default_factory=list)
+    diff_artifact_ref: str | None = None
+    report_artifact_ref: str | None = None
+    events_artifact_ref: str | None = None
+    stderr_artifact_ref: str | None = None
+    # Deterministic root-cause fingerprint ("" for success / infra / transient failures).
+    failure_signature: str = ""
+
+
+class TaskExecutionResult(BaseModel):
+    run_id: str
+    task_id: str
+    attempt: int
+    state: TaskState
+    claimed: ClaimedReport
+    observed: ObservedReport
+    digest: str = ""
+    completed_at: str = Field(default_factory=utc_now_iso)
