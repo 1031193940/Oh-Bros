@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shlex
 import shutil
 import sys
@@ -19,9 +20,11 @@ def _resolve_installed_executables() -> tuple[str, list[str], str, str]:
     """Resolve absolute paths for `(mcp_command, mcp_args, cli_path, python_path)` cleanly across OSes.
 
     Avoids `uv run` (slow cold start / stdout pollution) and PATH drift.
+    Never `.resolve()` `sys.executable`: on POSIX virtualenvs (`bin/python3` is a symlink to
+    the base interpreter), dereferencing it leaves the venv and breaks `pyvenv.cfg` imports.
     """
-    py_exe = str(Path(sys.executable).resolve())
-    scripts_dir = Path(sys.executable).parent
+    py_exe = os.path.abspath(sys.executable)
+    scripts_dir = Path(py_exe).parent
     mcp_names = ("oh-bros-mcp.exe", "oh-bros-mcp")
     cli_names = ("oh-bros.exe", "oh-bros")
 
@@ -30,10 +33,10 @@ def _resolve_installed_executables() -> tuple[str, list[str], str, str]:
 
     if mcp_exe is None:
         found = shutil.which("oh-bros-mcp")
-        mcp_exe = Path(found).resolve() if found else None
+        mcp_exe = Path(os.path.abspath(found)) if found else None
     if cli_exe is None:
         found = shutil.which("oh-bros")
-        cli_exe = Path(found).resolve() if found else None
+        cli_exe = Path(os.path.abspath(found)) if found else None
 
     if mcp_exe:
         mcp_cmd, mcp_args = str(mcp_exe), []

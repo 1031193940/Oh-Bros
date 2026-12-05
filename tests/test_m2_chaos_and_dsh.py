@@ -1367,7 +1367,14 @@ def test_dsh_overlay_read_only_vs_write_without_desktop_profile(
     assert set(rw_ids) - set(ro_ids) == set()
     assert "agent-default-model" not in by_ro and "llm-pi-ai" not in by_ro
     expected_plat = {"Windows": "win32", "Darwin": "darwin"}.get(platform.system())
-    assert by_ro["deepseek-account"]["config"] == {"desktopPlatform": expected_plat}
+    if expected_plat is not None:
+        assert by_ro["deepseek-account"]["config"] == {"desktopPlatform": expected_plat}
+    else:
+        assert "config" not in by_ro["deepseek-account"]
+
+    monkeypatch.setattr(platform, "system", lambda: "Linux")
+    linux_ro = {e["id"]: e for e in generate_dsh_overlay(cwd=tmp_path, read_only=True)}
+    assert "config" not in linux_ro["deepseek-account"]
 
     bare = {e["id"]: e for e in generate_dsh_overlay(cwd=tmp_path, read_only=True, model="deepseek-v4-flash", reuse_desktop_credentials=False)}
     assert not {"authorization", "credentials", "deepseek-account"} & set(bare)

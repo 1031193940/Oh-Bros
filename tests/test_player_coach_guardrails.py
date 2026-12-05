@@ -17,7 +17,7 @@ import pytest
 from oh_bros.contracts import TaskBrief, TaskRole
 from oh_bros.hooks_cmd import handle_post_tool, handle_pre_invocation, handle_session_start, handle_stop, run_hook
 from oh_bros.paths import OhBrosPaths, resolve_paths
-from oh_bros.setup_cmd import run_setup
+from oh_bros.setup_cmd import _resolve_installed_executables, run_setup
 from oh_bros.storage.sqlite_ledger import Ledger
 
 
@@ -232,3 +232,28 @@ def test_setup_routes_new_hooks_through_shim_with_graceful_fallback(paths: OhBro
     payload = {"conversationId": "conversation-a"}
     assert "injectSteps" in invoke_hook(pre_hook, payload)
     assert invoke_hook(pre_hook, payload) == {}
+
+
+def test_resolve_installed_executables_preserves_venv_python_symlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base_py = tmp_path / "base" / "python3.12"
+    base_py.parent.mkdir(parents=True)
+    base_py.write_text("", encoding="utf-8")
+
+    venv_bin = tmp_path / "venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    venv_py = venv_bin / "python3"
+    try:
+        venv_py.symlink_to(base_py)
+    except OSError:
+        venv_py.write_text("", encoding="utf-8")
+
+    monkeypatch.setattr(sys, "executable", str(venv_py))
+    monkeypatch.setattr("oh_bros.setup_cmd.shutil.which", lambda _name: None)
+
+    mcp_cmd, mcp_args, cli_path, py_exe = _resolve_installed_executables()
+    assert py_exe == str(venv_py)
+    assert mcp_cmd == str(venv_py)
+    assert mcp_args == ["-m", "oh_bros.mcp_server"]
+    assert cli_path == str(venv_py)
