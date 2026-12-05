@@ -142,6 +142,8 @@ def inspect_dsh_all_model_options(*, env: Mapping[str, str] | None = None) -> li
     if isinstance(providers, dict):
         for provider, entry in providers.items():
             add_models(provider, entry.get("models") if isinstance(entry, dict) else entry)
+            if isinstance(entry, dict) and isinstance(entry.get("modelOverrides"), dict):
+                add_models(provider, list(entry["modelOverrides"]))
     elif isinstance(providers, list):
         for entry in providers:
             if isinstance(entry, dict):

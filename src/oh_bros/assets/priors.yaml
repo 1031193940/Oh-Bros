@@ -35,11 +35,13 @@ agents:
     tested_versions: ">=0.1.0,<1.0.0"
     remediation_auth: "Configure DeepSeek Harness credentials in Desktop or `~/.dsh/profiles/headless`."
 
+  # Host-provided native executors are reported as L3. Their model tier comes from metadata.
   native:research:
     display_name: Antigravity Research Subagent
     vendor: google
     family: google
     executor: native
+    default_tier: workhorse
     capabilities: [code_read, web]
     efforts: [default]
     default_effort: default
@@ -49,6 +51,7 @@ agents:
     vendor: google
     family: google
     executor: native
+    default_tier: workhorse
     capabilities: [browser, ui_verify]
     efforts: [default]
     default_effort: default
@@ -58,6 +61,7 @@ agents:
     vendor: google
     family: google
     executor: native
+    default_tier: flagship
     capabilities: [code_read, code_write, shell]
     efforts: [default]
     default_effort: default

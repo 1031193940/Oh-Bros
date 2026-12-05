@@ -114,7 +114,7 @@ def load_priors() -> dict[str, Any]:
 
 
 def classify_model_tier(
-    slug: str, *, preferences: dict | None = None, priors: dict | None = None,
+    slug: str, *, preferences: dict | None = None, priors: dict | None = None, default_tier: str | None = None,
 ) -> tuple[ModelTier, str]:
     preferences = preferences or {}
     explicit = preferences.get("model_tiers")
@@ -125,6 +125,8 @@ def classify_model_tier(
                     return ModelTier(tier), "explicit"
                 except ValueError:
                     break
+    if default_tier is not None:
+        return ModelTier(default_tier), "metadata"
     default_rules = (load_priors() if priors is None else priors).get("tier_rules")
     override_rules = preferences.get("tier_rules")
     rules = dict(default_rules) if isinstance(default_rules, dict) else {}
@@ -694,8 +696,12 @@ class DiscoveryEngine:
                 ))
 
     def _summarize(self, rec: AgentRecord, preferences: dict[str, Any]) -> None:
+        metadata = self.priors.get("agents", {}).get(rec.agent_id, {}) if rec.executor == ExecutorKind.NATIVE else {}
         for option in rec.model_options:
-            option.tier, option.tier_src = classify_model_tier(option.slug, preferences=preferences, priors=self.priors)
+            option.tier, option.tier_src = classify_model_tier(
+                option.slug, preferences=preferences, priors=self.priors,
+                default_tier=metadata.get("default_tier") if option.slug == rec.default_model else None,
+            )
         rec.models = [option.slug for option in rec.model_options]
         rec.models_by_tier = summarize_models_by_tier(rec.model_options)
 
@@ -823,7 +829,7 @@ class DiscoveryEngine:
                 "For Windows sandbox hangs or DLL initialization failures, review Windows Defender/SentinelOne "
                 "exclusions for the CLI sandbox with your security administrator. For ACL failures, repair NTFS "
                 "WRITE_DAC on the sandbox/worktree paths. To explicitly opt in for isolated write worktrees, add "
-                f"sandbox: {{ per_agent: {{ {rec.agent_id}: worktree_unconfined }} }} to ~/.oh-bros/config/machine.yaml. "
+                f"sandbox: {{ per_agent: {{ {rec.agent_id}: worktree_unconfined }} }} to {self.paths.config_dir / 'machine.yaml'}. "
                 "A worktree is a working directory, not an OS or network isolation boundary."
             )
         return result
