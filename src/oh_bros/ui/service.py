@@ -1,0 +1,1224 @@
+"""Domain service behind the Oh-Bros MCP App dashboard (read views + guarded UI actions).
+
+Every public function returns a JSON-serializable dict. Mutations reuse the exact ledger / integrator / setup code
+paths of the CLI and the core MCP tools. MCP wiring and the recursion guard live in `oh_bros.ui.app_tools`.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+import os
+import shutil
+import stat
+import tempfile
+import threading
+import uuid
+from contextlib import suppress
+from pathlib import Path
+from typing import Any
+
+import yaml
+from pydantic import ValidationError
+
+from oh_bros import __version__
+from oh_bros.contracts import AccessMode, AgentRecord, BreakerState, ExecutorKind, RiskLevel, TaskBrief, TaskRole, utc_now_iso
+from oh_bros.discovery.engine import DiscoveryEngine
+from oh_bros.execution.sandbox_policy import (
+    SANDBOX_NATIVE, SANDBOX_WORKTREE_UNCONFINED, VALID_SANDBOX_MODES, get_configured_agent_sandbox_mode,
+)
+from oh_bros.paths import OhBrosPaths, ensure_dirs, resolve_paths
+from oh_bros.routing.policy import ROUTING_PRESETS, RoutingPolicy, _PreferencesLoader, load_routing_policy_safe
+from oh_bros.routing.router import Router
+from oh_bros.setup_cmd import _agent_is_usable, run_clean, run_doctor
+from oh_bros.storage.artifacts import write_bytes_atomic, write_text_atomic
+from oh_bros.storage.sqlite_ledger import Ledger, normalize_project_root
+from oh_bros.ui.live_state import read_live_events, read_live_state
+from oh_bros.workspace.integrator import apply_run_to_main, rollback_run
+from oh_bros.workspace.isolation import _run_git
+
+SNAPSHOT_MAX_BYTES = 256 * 1024
+_TIERS = ("flagship", "workhorse", "fast")
+_COUNT_STATES = ("running", "queued", "prepared", "succeeded", "accepted", "failed", "needs_decision", "cancelled")
+_SETTLED_STATES = frozenset({"accepted", "cancelled"})
+_MAX_CONFIG_BYTES = 1 << 20
+_MAX_PAGE_BYTES = 128 * 1024
+_MACHINE_KEYS = frozenset({"sandbox", "worktree_root"})
+
+
+def _core() -> Any:
+    """Lazy import: `oh_bros.mcp_server` registers this module's tools at import time (avoid a cycle)."""
+    from oh_bros import mcp_server
+
+    return mcp_server
+
+
+def _val(value: Any) -> Any:
+    return getattr(value, "value", value)
+
+
+def _paths(paths: OhBrosPaths | None) -> OhBrosPaths:
+    paths = paths or resolve_paths()
+    ensure_dirs(paths)
+    return paths
+
+
+def _rows(ledger: Ledger, sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
+    """Read-only ad-hoc query (the ledger exposes no global active-task / per-state count view)."""
+    conn = ledger._connect()
+    try:
+        return [dict(row) for row in conn.execute(sql, params).fetchall()]
+    finally:
+        conn.close()
+
+
+def _loads(raw: Any) -> dict[str, Any]:
+    try:
+        value = json.loads(raw or "{}")
+    except (TypeError, ValueError, RecursionError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _brief(row: dict[str, Any]) -> TaskBrief | None:
+    try:
+        return TaskBrief.model_validate_json(row.get("brief_json") or "")
+    except (ValidationError, TypeError, ValueError):
+        return None
+
+
+def _strs(value: Any, limit: int = 200) -> list[str]:
+    return [str(v) for v in value[:limit]] if isinstance(value, list) else []
+
+
+def _attempt_dir(paths: OhBrosPaths, row: dict[str, Any]) -> Path | None:
+    attempt = int(row.get("attempt") or 0)
+    if attempt < 1:
+        return None
+    return paths.runs_dir / str(row["run_id"]) / "tasks" / str(row["task_id"]) / f"a{attempt}"
+
+
+def jsonable(obj: Any) -> Any:
+    """Normalize enums / datetimes / pydantic leftovers into plain JSON values."""
+    return json.loads(json.dumps(obj, ensure_ascii=False, default=str))
+
+
+def _size(obj: Any) -> int:
+    return len(json.dumps(obj, ensure_ascii=False, separators=(",", ":"), default=str).encode("utf-8", "replace"))
+
+
+class _View:
+    """Per-request caches shared by task / worker / agent projections."""
+
+    def __init__(self, paths: OhBrosPaths, ledger: Ledger) -> None:
+        self.paths = paths
+        self.ledger = ledger
+        self._modes: dict[str, str] = {}
+
+    def machine_mode(self, agent_id: str) -> str:
+        if agent_id.startswith("native:"):
+            return SANDBOX_NATIVE
+        if agent_id not in self._modes:
+            self._modes[agent_id] = get_configured_agent_sandbox_mode(agent_id, paths=self.paths)
+        return self._modes[agent_id]
+
+    def live(self, row: dict[str, Any], *, current_only: bool = True) -> dict[str, Any] | None:
+        directory = _attempt_dir(self.paths, row)
+        if directory is None or (current_only and row.get("state") in ("queued", "prepared")):
+            return None  # the next attempt has not started; the directory belongs to a finished one
+        return read_live_state(directory)
+
+    def sandbox_mode(self, row: dict[str, Any], brief: TaskBrief | None, live: dict[str, Any] | None,
+                     obs: dict[str, Any]) -> str:
+        agent_id = str(row.get("agent_id") or "")
+        if agent_id.startswith("native:") or brief is None or brief.access != AccessMode.WRITE:
+            return SANDBOX_NATIVE
+        if live and live.get("sandbox_mode"):
+            return str(live["sandbox_mode"])
+        if row.get("state") not in ("prepared", "queued", "running") and obs.get("sandbox_mode_used"):
+            return str(obs["sandbox_mode_used"])
+        return self.machine_mode(agent_id)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Task projections
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def allowed_actions(state: str, *, is_native: bool, has_result: bool, integrated: bool) -> list[str]:
+    if state in ("running", "queued"):
+        return ["cancel"]
+    if state == "prepared":
+        return ["cancel", "reroute"]
+    if state == "succeeded":
+        return ["accept", "reroute", "cancel"] if is_native else ["accept", "continue", "reroute", "cancel"]
+    if state in ("needs_decision", "failed", "interrupted"):
+        actions = ["continue", "reroute", "cancel"]
+        return ["accept", *actions] if has_result else actions  # accept needs an audited override_reason
+    if state == "accepted" and not integrated:
+        return ["reroute"] if is_native else ["continue", "reroute"]
+    return []
+
+
+def _result_parts(row: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    res = _loads(row.get("result_json"))
+    obs = res.get("observed") if isinstance(res.get("observed"), dict) else {}
+    claimed = res.get("claimed") if isinstance(res.get("claimed"), dict) else {}
+    return obs, claimed
+
+
+def _changed_files(obs: dict[str, Any], live: dict[str, Any] | None) -> list[str]:
+    files = _strs(obs.get("diff_files"))
+    files += [f for f in _strs(obs.get("untracked_files")) if f not in files]
+    return files or _strs((live or {}).get("files_preview"))
+
+
+def task_view(view: _View, row: dict[str, Any], scope_map: dict[str, list[str]]) -> dict[str, Any]:
+    brief = _brief(row)
+    obs, claimed = _result_parts(row)
+    live = view.live(row)
+    checks = [c for c in obs.get("checks") or [] if isinstance(c, dict)]
+    diff_files = _changed_files(obs, None)
+    is_native = str(row.get("agent_id") or "").startswith("native:")
+    integrated = bool(row.get("integrated"))
+    depends_on = list(brief.depends_on) if brief else _strs(_loads_list(row.get("depends_on_json")))
+    return {
+        "task_id": row["task_id"],
+        "request_id": row.get("request_id"),
+        "role": row.get("role"),
+        "risk": _val(brief.risk) if brief else None,
+        "access": _val(brief.access) if brief else None,
+        "goal": (brief.goal if brief else "")[:4000],
+        "agent_id": row.get("agent_id"),
+        "family": row.get("family"),
+        "is_native": is_native,
+        "model": row.get("model"),
+        "effort": row.get("effort"),
+        "tier": row.get("tier"),
+        "provider_channel": row.get("provider_channel"),
+        "state": row.get("state"),
+        "revision": int(row.get("revision") or 0),
+        "attempt": int(row.get("attempt") or 0),
+        "integrated": integrated,
+        "integration_commit": row.get("integration_commit"),
+        "depends_on": depends_on,
+        "write_scope": list(brief.write_scope) if brief else [],
+        "scope_leases": scope_map.get(str(row["task_id"]), []),
+        "digest": (row.get("digest") or "")[:600],
+        "duration_s": obs.get("duration_s"),
+        "files_count": len(diff_files),
+        "diff_files": diff_files,
+        "checks_passed": sum(1 for c in checks if c.get("passed")),
+        "checks_total": len(checks),
+        "findings_count": len(claimed.get("findings") or []),
+        "reverted_count": len(obs.get("reverted_violations") or []),
+        "test_tampering": bool(obs.get("test_tampering_detected")),
+        "failure_kind": obs.get("failure_kind") or None,
+        "failure_streak": int(row.get("failure_streak") or 0),
+        "continue_count": int(row.get("continue_count") or 0),
+        "sandbox_mode": view.sandbox_mode(row, brief, live, obs),
+        "live_state": live,
+        "allowed_actions": allowed_actions(
+            str(row.get("state")), is_native=is_native, has_result=bool(row.get("result_json")), integrated=integrated,
+        ),
+        "created_at": row.get("created_at"),
+        "updated_at": row.get("updated_at"),
+    }
+
+
+def _loads_list(raw: Any) -> list[Any]:
+    try:
+        value = json.loads(raw or "[]")
+    except (TypeError, ValueError, RecursionError):
+        return []
+    return value if isinstance(value, list) else []
+
+
+def _scope_map(ledger: Ledger, run_id: str | None = None) -> dict[str, list[str]]:
+    grouped: dict[str, list[str]] = {}
+    for lease in ledger.list_scope_leases(run_id):
+        grouped.setdefault(str(lease["task_id"]), []).append(str(lease["pattern"]))
+    return grouped
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Snapshot
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def _discover(ledger: Ledger, paths: OhBrosPaths, mode: str = "quick") -> list[AgentRecord]:
+    return list(DiscoveryEngine(ledger, paths=paths).discover(mode=mode))
+
+
+def _router(ledger: Ledger, paths: OhBrosPaths) -> Router | None:
+    try:
+        return Router(ledger, paths=paths)
+    except Exception:  # noqa: BLE001 - routing views are advisory
+        return None
+
+
+def simulate_routes(router: Router, records: list[AgentRecord]) -> list[dict[str, Any]]:
+    """Route a medium-risk probe brief for every role (doctor semantics: `verify_review` excludes `google`)."""
+    core = _core()
+    routes: list[dict[str, Any]] = []
+    for role in TaskRole:
+        access = AccessMode.WRITE if role == TaskRole.IMPLEMENT else AccessMode.READ_ONLY
+        excluded = ["google"] if role == TaskRole.VERIFY_REVIEW else []
+        entry: dict[str, Any] = {"role": role.value, "ok": False, "access": access.value, "exclude_families": excluded,
+                                 "agent_id": None, "family": None, "executor": None, "model": None, "effort": None,
+                                 "tier": None, "provider_channel": None, "degraded": None, "policy_override": False}
+        try:
+            brief = TaskBrief(goal="dashboard routing check", role=role, risk=RiskLevel.MEDIUM, access=access,
+                              exclude_families=excluded)
+            decision = router.route(brief, records)
+        except Exception as exc:  # noqa: BLE001 - one broken role never hides the others
+            routes.append({**entry, "degraded": f"route error: {exc}"[:300]})
+            continue
+        entry["degraded"] = decision.degraded_reason
+        if decision.selected_agent is not None:
+            meta = core._route_meta(decision)
+            entry.update(ok=True, agent_id=decision.selected_agent.agent_id, family=meta["family"],
+                         executor=_val(decision.selected_agent.executor), model=decision.selected_model,
+                         effort=decision.selected_effort, tier=meta["tier"], provider_channel=meta["channel"],
+                         policy_override=bool(getattr(decision, "policy_override", False)))
+        routes.append(entry)
+    return routes
+
+
+def policy_warnings(policy: RoutingPolicy, prefs: dict[str, Any], records: list[AgentRecord]) -> list[str]:
+    """`run_doctor` per-agent tier/credential warnings (role-routability is appended by the callers)."""
+    disabled_raw = prefs.get("disabled_agents")
+    disabled = {str(a) for a in disabled_raw} if isinstance(disabled_raw, list) else set()
+    allowed = _TIERS[:_TIERS.index(_val(policy.min_tier)) + 1]
+    warnings: list[str] = []
+    for r in records:
+        if r.agent_id in disabled or r.executor != ExecutorKind.CLI or not _agent_is_usable(r):
+            continue
+        matches = [o for o in r.model_options if _val(o.tier) in allowed]
+        if not matches and any(o.tier_src == "inferred" for o in r.model_options):
+            warnings.append(f"{r.agent_id}: no models meet min_tier '{_val(policy.min_tier)}'. "
+                            "Map inferred slugs under model_tiers: in preferences.yaml.")
+        if matches and all(_val(o.credential) == "unknown" for o in matches):
+            warnings.append(f"{r.agent_id}: all models meeting min_tier '{_val(policy.min_tier)}' have "
+                            "credential=unknown. Run oh-bros doctor --probe.")
+    return warnings
+
+
+def _agent_breakers(r: AgentRecord, channels: set[str], breakers: list[Any]) -> list[dict[str, Any]]:
+    keys = {f"channel:{c}" for c in channels} | {f"account:{r.vendor}:{r.account_fingerprint}"}
+    found = [r.breaker] if r.breaker is not None else []
+    found += [b for b in breakers if b.key in keys or b.key.startswith(f"mode:{r.agent_id}:")
+              or any(b.key.startswith(f"model:{c}#") for c in channels)]
+    out: dict[str, dict[str, Any]] = {}
+    for b in found:
+        if b.state != BreakerState.CLOSED and b.key not in out:
+            out[b.key] = {"key": b.key, "state": _val(b.state), "failure_kind": _val(b.failure_kind), "reason": b.reason,
+                          "cooldown_until": b.cooldown_until, "remediation": b.remediation}
+    return list(out.values())
+
+
+def agent_view(view: _View, r: AgentRecord, *, policy: RoutingPolicy, prefs: dict[str, Any], router: Router | None,
+               breakers: list[Any], disabled: set[str]) -> dict[str, Any]:
+    core = _core()
+    options = core._routable_options(router, r, prefs)
+    open_keys = {b.key for b in breakers if b.state == BreakerState.OPEN}
+    exempt = policy.is_native_tier_exempt(r.agent_id, r.executor)
+    floor = _TIERS.index(_val(policy.min_tier))
+    tiers = []
+    for tier in _TIERS:
+        models = [{"slug": o.slug, "channel": o.provider_channel, "family": o.family, "credential": _val(o.credential),
+                   "tier_src": o.tier_src, "denied": policy.is_model_denied(o.slug)}
+                  for o in options if _val(o.tier) == tier]
+        tiers.append({"tier": tier, "blocked": not exempt and _TIERS.index(tier) > floor, "models": models[:40]})
+    return {
+        "agent_id": r.agent_id,
+        "display_name": r.display_name,
+        "family": r.family,
+        "executor": _val(r.executor),
+        "health": _val(r.health),
+        "auth_state": _val(r.auth_state),
+        "version": r.version,
+        "default_model": r.default_model,
+        "provider_channel": r.provider_channel,
+        "disabled": r.agent_id in disabled,
+        "sandbox_mode": view.machine_mode(r.agent_id),
+        "capabilities": list(r.capabilities),
+        "efforts": list(r.efforts),
+        "channels": core._channel_health(r, open_keys, options),
+        "tiers": tiers,
+        "probes": {mode: {"passed": p.passed, "status": core._compact_probe(p), "sandbox_mode": p.sandbox_mode,
+                          "reason": p.reason, "remediation": p.remediation} for mode, p in r.mode_probes.items()},
+        "breakers": _agent_breakers(r, {o.provider_channel for o in options}, breakers),
+        "scorecard": r.scorecard,
+    }
+
+
+def _concurrency(paths: OhBrosPaths, leases: list[dict[str, Any]], queue: list[dict[str, Any]]) -> dict[str, Any]:
+    try:
+        from oh_bros.runner import load_concurrency_config
+
+        cfg = load_concurrency_config(paths)
+    except Exception:  # noqa: BLE001 - defaults keep the dashboard rendering
+        cfg = {"max_global": 6, "max_per_account": 2, "per_channel": {}}
+    return {"max_global": cfg["max_global"], "max_per_account": cfg["max_per_account"],
+            "per_channel": dict(cfg.get("per_channel") or {}), "active_slots": len(leases), "queued_count": len(queue)}
+
+
+def _active_rows(ledger: Ledger) -> list[dict[str, Any]]:
+    return _rows(ledger, """
+        SELECT t.*, r.project_root AS run_project_root FROM tasks t LEFT JOIN runs r ON r.run_id = t.run_id
+        WHERE t.state IN ('running', 'queued') OR (t.state = 'prepared' AND t.agent_id LIKE 'native:%')
+        ORDER BY t.updated_at DESC LIMIT 200""")
+
+
+def _worker_view(view: _View, row: dict[str, Any], leases: dict[str, dict[str, Any]],
+                 positions: dict[str, int]) -> dict[str, Any]:
+    brief = _brief(row)
+    obs, _ = _result_parts(row)
+    live = view.live(row)
+    lease = leases.get(str(row["task_id"]))
+    return {
+        "run_id": row["run_id"], "project_root": row.get("run_project_root"), "task_id": row["task_id"],
+        "role": row.get("role"), "agent_id": row.get("agent_id"), "family": row.get("family"),
+        "is_native": str(row.get("agent_id") or "").startswith("native:"), "model": row.get("model"),
+        "effort": row.get("effort"), "tier": row.get("tier"), "provider_channel": row.get("provider_channel"),
+        "state": row.get("state"), "revision": int(row.get("revision") or 0), "attempt": int(row.get("attempt") or 0),
+        "goal": (brief.goal if brief else "")[:600], "write_scope": list(brief.write_scope) if brief else [],
+        "sandbox_mode": view.sandbox_mode(row, brief, live, obs),
+        "lease": {k: lease.get(k) for k in ("slot_id", "pid", "heartbeat_at", "expires_at")} if lease else None,
+        "queue_position": positions.get(str(row["task_id"])),
+        "live_state": live,
+    }
+
+
+def _queue_positions(queue: list[dict[str, Any]]) -> dict[str, int]:
+    positions: dict[str, int] = {}
+    per_bucket: dict[str, int] = {}
+    for entry in sorted(queue, key=lambda q: int(q.get("ticket") or 0)):
+        bucket = str(entry.get("bucket_key"))
+        per_bucket[bucket] = per_bucket.get(bucket, 0) + 1
+        positions[str(entry["task_id"])] = per_bucket[bucket]
+    return positions
+
+
+def _run_view(paths: OhBrosPaths, run: dict[str, Any], counts: dict[str, int]) -> dict[str, Any]:
+    mission = paths.runs_dir / str(run["run_id"]) / "MISSION.md"
+    ref = str(mission)
+    with suppress(OSError, ValueError):
+        if mission.is_file():
+            ref = mission.resolve().as_uri()
+    return {**run, "mission_ref": ref, "task_counts": counts}
+
+
+def _task_counts(ledger: Ledger) -> dict[str, dict[str, int]]:
+    out: dict[str, dict[str, int]] = {}
+    for row in _rows(ledger, "SELECT run_id, state, COUNT(*) AS n FROM tasks GROUP BY run_id, state"):
+        counts = out.setdefault(str(row["run_id"]), {s: 0 for s in (*_COUNT_STATES, "interrupted", "total")})
+        counts[str(row["state"])] = counts.get(str(row["state"]), 0) + int(row["n"])
+        counts["total"] += int(row["n"])
+    return out
+
+
+def _empty_counts() -> dict[str, int]:
+    return {s: 0 for s in (*_COUNT_STATES, "interrupted", "total")}
+
+
+def selected_run_view(view: _View, run: dict[str, Any], counts: dict[str, int]) -> dict[str, Any]:
+    run_id = str(run["run_id"])
+    rows = view.ledger.list_tasks(run_id)
+    scope_map = _scope_map(view.ledger, run_id)
+    non_git_ready = not run.get("base_commit") and any(bool(t.get("integrated")) for t in rows)
+    applied = run.get("applied_state") == "applied"
+    return {
+        "run": _run_view(view.paths, run, counts),
+        "tasks": [task_view(view, row, scope_map) for row in rows[:300]],
+        "integrations": view.ledger.list_integrations(run_id)[-100:],
+        "decisions": view.ledger.list_decisions(run_id, limit=50),
+        "can_apply": bool((run.get("integration_branch") or non_git_ready) and not applied),
+        "can_rollback": bool(applied and run.get("rollback_ref")),
+    }
+
+
+def _pick_run(runs: list[dict[str, Any]]) -> dict[str, Any] | None:
+    for run in runs:
+        counts = run["task_counts"]
+        if any(n for state, n in counts.items() if state not in (*_SETTLED_STATES, "total")):
+            return run
+    return runs[0] if runs else None
+
+
+def _worktree_summary(root: Path, active_ids: set[str]) -> dict[str, Any]:
+    out: dict[str, Any] = {"root": str(root), "count": 0, "cleanable_count": 0, "approx_mb": 0.0}
+    budget = [20000]
+    total = 0
+    try:
+        with os.scandir(root) as it:
+            entries = [e for _, e in zip(range(500), it)]
+    except OSError:
+        return out
+    for entry in entries:
+        with suppress(OSError):
+            if not entry.is_dir(follow_symlinks=False):
+                continue
+            out["count"] += 1
+            if not any(tid in entry.name for tid in active_ids):
+                out["cleanable_count"] += 1
+            total += _dir_size(Path(entry.path), budget)
+    out["approx_mb"] = round(total / (1024 * 1024), 2)
+    return out
+
+
+def _dir_size(root: Path, budget: list[int]) -> int:
+    total, stack = 0, [root]
+    while stack and budget[0] > 0:
+        with suppress(OSError):
+            with os.scandir(stack.pop()) as it:
+                for entry in it:
+                    budget[0] -= 1
+                    if budget[0] <= 0:
+                        break
+                    with suppress(OSError):
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(Path(entry.path))
+                        else:
+                            total += entry.stat(follow_symlinks=False).st_size
+    return total
+
+
+def _fit_snapshot(payload: dict[str, Any], limit: int = SNAPSHOT_MAX_BYTES) -> dict[str, Any]:
+    """Degrade deterministically until the snapshot fits the MCP App structured-content budget."""
+    selected = payload.get("selected_run") or {}
+
+    def drop_live() -> None:
+        for item in (*selected.get("tasks", []), *payload.get("active_workers", [])):
+            item["live_state"] = None
+
+    def trim_lists() -> None:
+        selected["decisions"] = selected.get("decisions", [])[:10]
+        selected["integrations"] = selected.get("integrations", [])[-10:]
+        payload["telemetry"]["by_agent"] = payload["telemetry"].get("by_agent", [])[:20]
+        for agent in payload.get("agents", []):
+            for tier in agent.get("tiers", []):
+                tier["models"] = tier["models"][:5]
+
+    def trim_rows() -> None:
+        payload["runs"] = payload.get("runs", [])[:10]
+        payload["active_workers"] = payload.get("active_workers", [])[:30]
+        if "tasks" in selected:
+            selected["tasks"] = selected["tasks"][:60]
+        for task in selected.get("tasks", []):
+            task["diff_files"] = task["diff_files"][:20]
+
+    for step in (drop_live, trim_lists, trim_rows):
+        if _size(payload) <= limit:
+            break
+        payload["truncated"] = True
+        step()
+    return payload
+
+
+def build_snapshot(run_id: str | None = None, project_root: str | None = None, *,
+                   paths: OhBrosPaths | None = None) -> dict[str, Any]:
+    paths = _paths(paths)
+    ledger = Ledger(paths.db_path)
+    view = _View(paths, ledger)
+    wanted: str | None = None
+    if run_id is not None and str(run_id).strip():
+        try:
+            wanted = _core()._validated_run_id(str(run_id).strip(), paths)
+        except (ValueError, TypeError) as exc:
+            return {"ok": False, "error": str(exc)}
+
+    policy, prefs, policy_err = load_routing_policy_safe(paths)
+    records = _discover(ledger, paths)
+    router = _router(ledger, paths)
+    warnings = [] if policy_err else policy_warnings(policy, prefs, records)
+    if not policy_err and not policy.is_default() and router is not None:
+        warnings += [f"{r['role']}: {r['degraded']}" for r in simulate_routes(router, records) if not r["ok"]]
+
+    leases = ledger.list_active_leases()
+    queue = ledger.list_lease_queue()
+    lease_map = {str(lease["task_id"]): lease for lease in leases}
+    active = _active_rows(ledger)
+    positions = _queue_positions(queue)
+    workers = [_worker_view(view, row, lease_map, positions) for row in active]
+
+    counts = _task_counts(ledger)
+    norm = None
+    if project_root:
+        with suppress(OSError, ValueError):
+            norm = normalize_project_root(project_root)
+    runs: list[dict[str, Any]] = []
+    for run in ledger.list_runs(limit=200 if norm else 30):
+        if norm and (run.get("norm_project_root") or normalize_project_root(run["project_root"])) != norm:
+            continue
+        runs.append(_run_view(paths, run, counts.get(str(run["run_id"]), _empty_counts())))
+        if len(runs) >= 30:
+            break
+
+    selected: dict[str, Any] | None = None
+    if wanted is not None:
+        run_row = ledger.get_run(wanted)
+        if run_row is None:
+            return {"ok": False, "error": f"Run '{wanted}' not found."}
+        selected = selected_run_view(view, run_row, counts.get(wanted, _empty_counts()))
+    elif (picked := _pick_run(runs)) is not None:
+        base = {k: v for k, v in picked.items() if k not in ("mission_ref", "task_counts")}
+        selected = selected_run_view(view, base, picked["task_counts"])
+
+    breakers = ledger.list_breakers()
+    disabled_raw = prefs.get("disabled_agents")
+    disabled = {str(a) for a in disabled_raw} if isinstance(disabled_raw, list) else set()
+    agents = [agent_view(view, r, policy=policy, prefs=prefs, router=router, breakers=breakers, disabled=disabled)
+              for r in records]
+
+    state_totals: dict[str, int] = {}
+    for per_run in counts.values():
+        for state, n in per_run.items():
+            state_totals[state] = state_totals.get(state, 0) + n
+    telemetry = ledger.list_telemetry_summary(limit_recent=0)
+    active_ids = {str(row["task_id"]) for row in active}
+    payload = {
+        "ok": True,
+        "version": __version__,
+        "server_time": utc_now_iso(),
+        "initial_tab": "monitor",
+        "paths": {"data_dir": str(paths.data_dir), "config_dir": str(paths.config_dir),
+                  "worktree_root": str(paths.default_worktree_root)},
+        "policy": {"compact": {} if policy_err else policy.compact_dict(), "full": policy.model_dump(mode="json"),
+                   "error": policy_err, "warnings": warnings},
+        "concurrency": _concurrency(paths, leases, queue),
+        "summary_counts": {
+            "running": state_totals.get("running", 0),
+            "queued": state_totals.get("queued", 0),
+            "needs_decision": state_totals.get("needs_decision", 0),
+            "native_active": sum(1 for w in workers if w["is_native"]),
+            "failed": state_totals.get("failed", 0),
+            "open_breakers": sum(1 for b in breakers if b.state == BreakerState.OPEN),
+        },
+        "active_workers": workers,
+        "runs": runs,
+        "selected_run": selected,
+        "agents": agents,
+        "telemetry": {"totals": telemetry.get("totals", {}), "by_agent": telemetry.get("by_agent", [])[:100],
+                      "worktrees": _worktree_summary(paths.default_worktree_root, active_ids)},
+    }
+    return _fit_snapshot(jsonable(payload))
+
+
+def dashboard_summary(snapshot: dict[str, Any]) -> str:
+    """Concise text for the model (the full snapshot travels in `structured_content`)."""
+    if not snapshot.get("ok"):
+        return f"Oh-Bros dashboard error: {snapshot.get('error')}"
+    counts = snapshot["summary_counts"]
+    selected = (snapshot.get("selected_run") or {}).get("run") or {}
+    parts = [f"{counts['running']} running", f"{counts['queued']} queued", f"{counts['needs_decision']} needs_decision",
+             f"{counts['native_active']} native active", f"{counts['failed']} failed",
+             f"{counts['open_breakers']} open breakers"]
+    text = f"Oh-Bros v{snapshot['version']} dashboard opened: " + ", ".join(parts)
+    text += f"; {len(snapshot.get('runs', []))} runs, {len(snapshot.get('agents', []))} agents"
+    if selected:
+        text += f"; selected run {selected.get('run_id')} ({selected.get('applied_state', 'unapplied')})"
+    if snapshot["policy"].get("error"):
+        text += f". Policy error: {str(snapshot['policy']['error'])[:200]}"
+    return text + "."
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Task detail
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def _utf8_cut(raw: bytes) -> bytes:
+    """Drop a trailing incomplete UTF-8 sequence so the next page starts on a character boundary."""
+    for back in range(1, min(4, len(raw)) + 1):
+        byte = raw[-back]
+        if byte & 0xC0 != 0x80:
+            need = 1 if byte < 0x80 else 2 if byte >> 5 == 0b110 else 3 if byte >> 4 == 0b1110 else 4
+            return raw if need <= back else raw[:-back]
+    return raw
+
+
+def read_page(ref: Any, runs_dir: Path, offset: int, limit: int) -> dict[str, Any]:
+    """Bounded artifact page with `oh_bros_artifact` containment / sensitive-file rules."""
+    core = _core()
+    page: dict[str, Any] = {"text": "", "offset": max(0, offset), "total_bytes": 0, "has_more": False}
+    try:
+        target = Path(str(ref)).expanduser().resolve()
+        runs_root = runs_dir.resolve()
+    except (OSError, RuntimeError, ValueError):
+        return {**page, "error": "Access denied: invalid artifact path."}
+    if runs_root not in target.parents:
+        return {**page, "error": "Access denied: artifact path must reside inside the Oh-Bros runs directory."}
+    if core._is_sensitive_artifact(target) or core._is_secret_bearing_artifact(target, runs_root):
+        return {**page, "error": "Access denied: ledger databases, overlays, snapshots and secrets are not readable."}
+    try:
+        if not target.is_file():
+            return {**page, "exists": False}
+        total = target.stat().st_size
+        with target.open("rb") as fh:
+            fh.seek(page["offset"])
+            raw = fh.read(max(1, min(limit, _MAX_PAGE_BYTES)))
+    except OSError as exc:
+        return {**page, "error": f"Failed to read artifact: {exc}"}
+    if page["offset"] + len(raw) < total:
+        raw = _utf8_cut(raw) or raw
+    end = page["offset"] + len(raw)
+    return {"text": raw.decode("utf-8", errors="replace"), "offset": page["offset"], "total_bytes": total,
+            "has_more": end < total, "next_offset": end if end < total else None}
+
+
+def _file_entries(row: dict[str, Any], run: dict[str, Any] | None, rels: list[str]) -> list[dict[str, Any]]:
+    bases: list[Path] = []
+    for raw in (row.get("worktree_path"), (run or {}).get("project_root")):
+        with suppress(OSError, RuntimeError, ValueError):
+            if raw and Path(raw).is_dir():
+                bases.append(Path(raw).resolve())
+    entries = []
+    for rel in rels[:200]:
+        entry: dict[str, Any] = {"path": rel, "file_uri": None, "exists": False}
+        for base in bases:
+            try:
+                candidate = (base / rel).resolve()
+            except (OSError, RuntimeError, ValueError):
+                continue
+            if base not in candidate.parents:
+                continue  # never hand out URIs escaping the worktree / project root
+            if candidate.exists():
+                entry.update(file_uri=candidate.as_uri(), exists=True)
+                break
+            entry["file_uri"] = entry["file_uri"] or candidate.as_uri()
+        entries.append(entry)
+    return entries
+
+
+def task_detail(run_id: str, task_id: str, since_seq: int = 0, include_diff: bool = False,
+                include_report: bool = False, diff_offset: int = 0, diff_limit: int = 32768, *,
+                paths: OhBrosPaths | None = None) -> dict[str, Any]:
+    paths = _paths(paths)
+    try:
+        run_id = _core()._validated_run_id(run_id, paths)
+        since, offset, limit = int(since_seq or 0), int(diff_offset or 0), int(diff_limit or 32768)
+    except (ValueError, TypeError) as exc:
+        return {"ok": False, "error": str(exc)}
+    ledger = Ledger(paths.db_path)
+    row = ledger.get_task(str(task_id))
+    if row is None or row["run_id"] != run_id:
+        return {"ok": False, "error": f"Task '{task_id}' not found in run '{run_id}'."}
+    view = _View(paths, ledger)
+    run = ledger.get_run(run_id)
+    obs, claimed = _result_parts(row)
+    attempt_dir = _attempt_dir(paths, row)
+    live = read_live_state(attempt_dir) if attempt_dir else None
+    events = read_live_events(attempt_dir, since_seq=since, limit=200) if attempt_dir else []
+    if attempt_dir and since > 0 and not events:
+        tail = read_live_events(attempt_dir, since_seq=0, limit=1)
+        if tail and tail[-1]["seq"] < since:  # cursor from an earlier (longer) attempt: replay this one
+            since = 0
+            events = read_live_events(attempt_dir, since_seq=0, limit=200)
+    brief = _brief(row)
+    checks = [c for c in obs.get("checks") or [] if isinstance(c, dict)]
+    findings = [f for f in claimed.get("findings") or [] if isinstance(f, dict)]
+
+    def artifact(key: str, name: str, page_offset: int, page_limit: int) -> dict[str, Any] | None:
+        ref = obs.get(key) or (attempt_dir / name if attempt_dir else None)
+        return read_page(ref, paths.runs_dir, page_offset, page_limit) if ref else None
+
+    return {
+        "ok": True,
+        "task": task_view(view, row, _scope_map(ledger, run_id)),
+        "brief": brief.model_dump(mode="json") if brief else None,
+        "live_state": live,
+        "events": events,
+        "last_seq": events[-1]["seq"] if events else since,
+        "files": _file_entries(row, run, _changed_files(obs, live)),
+        "checks": [{"id": c.get("id"), "command": c.get("cmd"), "passed": bool(c.get("passed")),
+                    "exit_code": c.get("exit_code"), "excerpt": str(c.get("excerpt") or "")[:2000]} for c in checks],
+        "findings": [{"severity": f.get("severity"), "category": f.get("kind"), "location": f.get("location"),
+                      "message": f.get("detail")} for f in findings[:200]],
+        "open_questions": _strs(claimed.get("open_questions"), 50),
+        "reverted_files": _strs(obs.get("reverted_violations")),
+        "decisions": ledger.list_decisions(run_id, task_id=str(task_id), limit=50),
+        "diff": artifact("diff_artifact_ref", "diff.patch", offset, limit) if include_diff else None,
+        "report": artifact("report_artifact_ref", "report.md", 0, _MAX_PAGE_BYTES) if include_report else None,
+    }
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Actions
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def _parse_tool_json(raw: str) -> dict[str, Any]:
+    try:
+        value = json.loads(raw)
+    except (TypeError, ValueError):
+        return {"ok": False, "error": "Unparseable core tool response.", "raw": str(raw)[:500]}
+    return value if isinstance(value, dict) else {"ok": False, "error": "Unexpected core tool response."}
+
+
+def task_decide(run_id: str, task_id: str, revision: int, decision: str, feedback: str = "",
+                reroute_agent: str | None = None, escalate_tier: bool = False, rework_reason: str = "",
+                override_reason: str = "") -> dict[str, Any]:
+    return _parse_tool_json(_core().oh_bros_decide(
+        run_id=run_id, task_id=task_id, revision=revision, decision=decision, feedback=feedback or "",
+        reroute_agent=reroute_agent or "auto", rework_reason=rework_reason or "", escalate_tier=bool(escalate_tier),
+        override_reason=override_reason or "",
+    ))
+
+
+def _git_out(project: Path, args: list[str]) -> str:
+    res = _run_git(project, args, timeout=60.0)
+    if res.returncode != 0:
+        raise RuntimeError(f"git {' '.join(args[:2])} failed: {(res.stderr or res.stdout or '').strip()[:300]}")
+    return res.stdout or ""
+
+
+def _file_uri(base: Path, rel: str) -> str | None:
+    with suppress(OSError, RuntimeError, ValueError):
+        root = base.resolve()
+        candidate = (root / rel).resolve()
+        if root in candidate.parents:
+            return candidate.as_uri()
+    return None
+
+
+def apply_preview(run_id: str | None, *, paths: OhBrosPaths) -> dict[str, Any]:
+    try:
+        rid = _core()._validated_run_id(run_id, paths)
+    except (ValueError, TypeError) as exc:
+        return {"ok": False, "error": str(exc)}
+    ledger = Ledger(paths.db_path)
+    run = ledger.get_run(rid)
+    if run is None:
+        return {"ok": False, "error": f"Run '{rid}' not found."}
+    project = Path(run["project_root"])
+    branch, base = run.get("integration_branch"), run.get("base_commit")
+    holder = ledger.get_apply_lock(project)
+    payload: dict[str, Any] = {
+        "ok": True, "run_id": rid, "project_root": str(project), "integration_branch": branch, "base_commit": base,
+        "applied_state": run.get("applied_state", "unapplied"), "workspace_clean": None,
+        "apply_lock_holder": {"run_id": holder.get("run_id"), "pid": holder.get("pid")} if holder else None,
+        "diff_stat": "", "changed_files": [],
+    }
+    if not base:
+        manifest = _loads(_read_small(paths.runs_dir / rid / "integration" / "manifest.json"))
+        files = manifest.get("files") if isinstance(manifest.get("files"), dict) else {}
+        payload["changed_files"] = [{"path": rel, "status": str((info or {}).get("op") or "M"),
+                                     "file_uri": _file_uri(project, rel)} for rel, info in list(files.items())[:2000]]
+        payload["diff_stat"] = f"{len(files)} file(s) in the integrated non-Git snapshot"
+        return payload
+    try:
+        payload["workspace_clean"] = not _git_out(project, ["status", "--porcelain"]).strip()
+        if branch:
+            payload["diff_stat"] = _git_out(project, ["diff", "--stat", base, branch])[-20000:]
+            for line in _git_out(project, ["diff", "--name-status", base, branch]).splitlines()[:2000]:
+                parts = line.split("\t")
+                if len(parts) >= 2:
+                    payload["changed_files"].append(
+                        {"path": parts[-1], "status": parts[0], "file_uri": _file_uri(project, parts[-1])})
+    except (RuntimeError, OSError, ValueError) as exc:
+        return {**payload, "ok": False, "error": str(exc)}
+    except Exception as exc:  # noqa: BLE001 - e.g. git timeout
+        return {**payload, "ok": False, "error": f"{type(exc).__name__}: {exc}"[:400]}
+    return payload
+
+
+def _read_small(path: Path) -> str:
+    with suppress(OSError):
+        if path.is_file() and path.stat().st_size <= 16 * _MAX_CONFIG_BYTES:
+            return path.read_text(encoding="utf-8-sig")
+    return ""
+
+
+def run_action(action: str, run_id: str | None = None, mode: str = "apply", project_root: str | None = None,
+               confirm: bool = False, *, paths: OhBrosPaths | None = None) -> dict[str, Any]:
+    paths = _paths(paths)
+    if action == "apply_preview":
+        return apply_preview(run_id, paths=paths)
+    if action not in ("apply", "rollback", "clean_worktrees"):
+        return {"ok": False, "error": f"Unknown action '{action}'. Allowed: apply_preview, apply, rollback, clean_worktrees."}
+    if confirm is not True:
+        return {"ok": False, "error": "confirm=True required"}
+    ledger = Ledger(paths.db_path)
+    if action == "clean_worktrees":
+        busy = ledger.list_active_leases()
+        if busy:
+            return {"ok": False, "error": f"Cannot clean worktrees while {len(busy)} worker lease(s) are active."}
+        try:
+            project_dir = Path(project_root).expanduser() if project_root else None
+            return {"ok": True, "removed": run_clean(project_dir=project_dir, paths=paths)}
+        except (OSError, ValueError) as exc:
+            return {"ok": False, "error": str(exc)}
+    try:
+        rid = _core()._validated_run_id(run_id, paths)
+    except (ValueError, TypeError) as exc:
+        return {"ok": False, "error": str(exc)}
+    if ledger.get_run(rid) is None:
+        return {"ok": False, "error": f"Run '{rid}' not found."}
+    if action == "apply":
+        if mode not in ("apply", "branch", "patch"):
+            return {"ok": False, "error": f"Invalid mode '{mode}'. Allowed: apply, branch, patch."}
+        return apply_run_to_main(rid, mode=mode, ledger=ledger, paths=paths)
+    return rollback_run(rid, ledger=ledger, paths=paths)
+
+
+# ── Agent actions & background probe jobs ───────────────────────────────────
+
+_JOBS: dict[str, dict[str, Any]] = {}
+_JOBS_LOCK = threading.Lock()
+_MAX_FINISHED_JOBS = 8
+
+
+def _run_probe_job(job: dict[str, Any], paths: OhBrosPaths) -> None:
+    try:
+        update: dict[str, Any] = {"status": "done", "result": jsonable(run_doctor(probe=True, paths=paths))}
+    except Exception as exc:  # noqa: BLE001 - surfaced through poll_job
+        update = {"status": "error", "error": f"{type(exc).__name__}: {exc}"[:500]}
+    with _JOBS_LOCK:
+        job.update(update, finished_at=utc_now_iso())
+
+
+def start_probe_job(paths: OhBrosPaths) -> dict[str, Any]:
+    with _JOBS_LOCK:
+        running = next((j for j in _JOBS.values() if j["status"] == "running"), None)
+        if running is not None:
+            return {"ok": True, "job_id": running["job_id"], "status": "running"}
+        finished = [k for k, j in _JOBS.items() if j["status"] != "running"]
+        for key in finished[:max(0, len(finished) - _MAX_FINISHED_JOBS + 1)]:
+            del _JOBS[key]
+        job_id = f"probe-{uuid.uuid4().hex[:12]}"
+        job = {"job_id": job_id, "kind": "probe", "status": "running", "started_at": utc_now_iso(),
+               "finished_at": None, "error": None, "result": None}
+        _JOBS[job_id] = job
+        try:
+            threading.Thread(target=_run_probe_job, args=(job, paths), name=f"oh-bros-{job_id}", daemon=True).start()
+        except RuntimeError as exc:
+            job.update(status="error", error=str(exc), finished_at=utc_now_iso())
+            return {"ok": False, "job_id": job_id, "status": "error", "error": str(exc)}
+    return {"ok": True, "job_id": job_id, "status": "running"}
+
+
+def poll_job(job_id: str | None) -> dict[str, Any]:
+    with _JOBS_LOCK:
+        job = _JOBS.get(str(job_id or ""))
+        if job is None:
+            return {"ok": False, "error": "Unknown job_id"}
+        return {"ok": True, **{k: job[k] for k in ("job_id", "status", "started_at", "finished_at", "error", "result")}}
+
+
+def _clean_agent_id(agent_id: Any) -> str:
+    value = str(agent_id or "").strip()
+    if not value or len(value) > 128 or value == "*" or any(ch in value for ch in "*?[]\r\n\t\x00"):
+        raise ValueError(f"Invalid agent_id {agent_id!r}.")
+    return value
+
+
+def _backup(path: Path) -> str | None:
+    if not path.is_file():
+        return None
+    backup = path.with_name(path.name + ".bak")
+    write_bytes_atomic(backup, path.read_bytes())
+    return str(backup)
+
+
+def toggle_disabled(agent_id: Any, *, paths: OhBrosPaths) -> dict[str, Any]:
+    try:
+        agent = _clean_agent_id(agent_id)
+        path = paths.config_dir / "preferences.yaml"
+        data = parse_yaml_strict(read_config_text(path), "preferences.yaml")
+        current = data.get("disabled_agents")
+        if current is not None and not isinstance(current, list):
+            raise ValueError("preferences.yaml: disabled_agents must be a list.")
+        items = [str(a) for a in current or []]
+        disabled = agent not in items
+        data["disabled_agents"] = [*items, agent] if disabled else [a for a in items if a != agent]
+        backup = _backup(path)
+        write_text_atomic(path, yaml.safe_dump(data, allow_unicode=True, sort_keys=False))
+    except (ValueError, OSError) as exc:
+        return {"ok": False, "error": str(exc)}
+    return {"ok": True, "agent_id": agent, "disabled": disabled, "backup_path": backup}
+
+
+def agent_action(action: str, agent_id: str | None = None, job_id: str | None = None, *,
+                 paths: OhBrosPaths | None = None) -> dict[str, Any]:
+    paths = _paths(paths)
+    if action == "poll_job":
+        return poll_job(job_id)
+    if action == "start_probe":
+        return start_probe_job(paths)
+    if action == "toggle_disabled":
+        return toggle_disabled(agent_id, paths=paths)
+    ledger = Ledger(paths.db_path)
+    if action == "refresh":
+        return {"ok": True, "count": len(_discover(ledger, paths, "full"))}
+    if action == "reset_breaker":
+        target = str(agent_id).strip() if agent_id and str(agent_id).strip() else "all"
+        DiscoveryEngine(ledger, paths=paths).discover(mode="quick", reset_breaker=target)
+        return {"ok": True, "reset": target}
+    return {"ok": False, "error": f"Unknown action '{action}'. Allowed: refresh, reset_breaker, toggle_disabled, "
+                                  "start_probe, poll_job."}
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Configuration
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def read_config_text(path: Path) -> str:
+    if not path.exists():
+        return ""
+    if path.stat().st_size > _MAX_CONFIG_BYTES:
+        raise ValueError(f"{path.name} exceeds {_MAX_CONFIG_BYTES} bytes.")
+    return path.read_text(encoding="utf-8-sig")
+
+
+def parse_yaml_strict(text: str, label: str) -> dict[str, Any]:
+    """Duplicate-key-safe YAML mapping parse (same loader as the routing policy); fails closed."""
+    try:
+        data = yaml.load(text, Loader=_PreferencesLoader)
+    except (yaml.YAMLError, ValueError, TypeError, RecursionError) as exc:
+        raise ValueError(f"Invalid YAML in {label}: {exc}") from exc
+    if data is None and all(not line.partition("#")[0].strip() for line in text.splitlines()):
+        return {}
+    if not isinstance(data, dict):
+        raise ValueError(f"{label}: expected a YAML mapping at the document root.")
+    return data
+
+
+def _positive_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 1
+
+
+def validate_preferences(data: dict[str, Any]) -> RoutingPolicy:
+    routing = data.get("routing")
+    try:
+        policy = RoutingPolicy.model_validate({} if routing is None else routing)
+    except ValidationError as exc:
+        first = exc.errors(include_input=False)[0]
+        raise ValueError(".".join(str(k) for k in ("routing", *first["loc"])) + ": " + first["msg"]) from exc
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"routing: {exc}") from exc
+    conc = data.get("concurrency")
+    if conc is not None:
+        if not isinstance(conc, dict):
+            raise ValueError("concurrency must be a mapping.")
+        for key in ("max_global", "max_per_account", "max_worktree_pool"):
+            if key in conc and not _positive_int(conc[key]):
+                raise ValueError(f"concurrency.{key} must be an integer >= 1.")
+        timeout = conc.get("lease_wait_timeout_s", 0)
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout < 0:
+            raise ValueError("concurrency.lease_wait_timeout_s must be a number >= 0.")
+        per_channel = conc.get("per_channel")
+        if per_channel is not None and not (isinstance(per_channel, dict) and all(
+                isinstance(k, str) and k.strip() and _positive_int(v) for k, v in per_channel.items())):
+            raise ValueError("concurrency.per_channel must map channel keys to integers >= 1.")
+    disabled = data.get("disabled_agents")
+    if disabled is not None and not (isinstance(disabled, list) and all(isinstance(a, str) for a in disabled)):
+        raise ValueError("disabled_agents must be a list of agent ids.")
+    return policy
+
+
+def _candidate_preferences(data: dict[str, Any] | None, raw: str | None,
+                           paths: OhBrosPaths) -> tuple[dict[str, Any], str]:
+    if raw is not None:
+        if len(raw.encode("utf-8", "replace")) > _MAX_CONFIG_BYTES:
+            raise ValueError("preferences.yaml candidate is too large.")
+        return parse_yaml_strict(raw, "preferences.yaml"), raw
+    if data is not None:
+        if not isinstance(data, dict):
+            raise ValueError("preferences_data must be a mapping.")
+        try:
+            return data, yaml.safe_dump(data, allow_unicode=True, sort_keys=False)
+        except yaml.YAMLError as exc:
+            raise ValueError(f"preferences_data is not YAML-serializable: {exc}") from exc
+    text = read_config_text(paths.config_dir / "preferences.yaml")
+    return parse_yaml_strict(text, "preferences.yaml"), text
+
+
+def _reclassified(engine: Any, rec: AgentRecord, prefs: dict[str, Any]) -> AgentRecord:
+    """In-memory re-summary of a cached record under candidate `model_tiers` / `model_catalog` (no DB write)."""
+    summarize, supplement = getattr(engine, "_summarize", None), getattr(engine, "_supplement_catalog", None)
+    if not callable(summarize):
+        return rec
+    copy = rec.model_copy(deep=True)
+    try:
+        if callable(supplement):
+            copy.model_options = [o for o in copy.model_options if o.catalog_src != "user"]
+            supplement(copy, prefs, False)
+        summarize(copy, prefs)
+    except Exception:  # noqa: BLE001 - fall back to the live classification
+        return rec
+    return copy
+
+
+def config_preview(preferences_data: dict[str, Any] | None = None, raw_preferences_yaml: str | None = None, *,
+                   paths: OhBrosPaths | None = None) -> dict[str, Any]:
+    """Dry-run a candidate `preferences.yaml` through the real Router (the config dir is never written)."""
+    paths = _paths(paths)
+    try:
+        data, text = _candidate_preferences(preferences_data, raw_preferences_yaml, paths)
+        policy = validate_preferences(data)
+    except (ValueError, OSError) as exc:
+        return {"ok": True, "valid": False, "error": str(exc), "policy_compact": {}, "routes": [], "warnings": []}
+    ledger = Ledger(paths.db_path)
+    engine = DiscoveryEngine(ledger, paths=paths)
+    records = [_reclassified(engine, r, data) for r in engine.discover(mode="quick")]
+    with tempfile.TemporaryDirectory(prefix="oh-bros-preview-") as tmp:
+        config_dir = Path(tmp)
+        write_text_atomic(config_dir / "preferences.yaml", text)
+        for name in ("machine.yaml", "custom_agents.yaml"):
+            if (paths.config_dir / name).is_file():
+                shutil.copyfile(paths.config_dir / name, config_dir / name)
+        routes = simulate_routes(Router(ledger, paths=dataclasses.replace(paths, config_dir=config_dir)), records)
+    warnings = policy_warnings(policy, data, records) + [f"{r['role']}: {r['degraded']}" for r in routes if not r["ok"]]
+    return jsonable({"ok": True, "valid": True, "error": None, "policy_compact": policy.compact_dict(),
+                     "routes": routes, "warnings": warnings})
+
+
+def active_unconfined_task_ids(ledger: Ledger, paths: OhBrosPaths) -> list[str]:
+    """Running write tasks whose worker uses (or is about to resolve to) `worktree_unconfined`."""
+    view = _View(paths, ledger)
+    ids = {str(lease["task_id"]) for lease in ledger.list_active_leases() if lease.get("task_id")}
+    ids |= {str(r["task_id"]) for r in _rows(ledger, "SELECT task_id FROM tasks WHERE state = 'running'")}
+    found = []
+    for task_id in sorted(ids):
+        row = ledger.get_task(task_id)
+        if row is None or row.get("state") != "running":
+            continue
+        brief = _brief(row)
+        if brief is None or brief.access != AccessMode.WRITE or str(row["agent_id"]).startswith("native:"):
+            continue
+        live = view.live(row)
+        mode = (live or {}).get("sandbox_mode") or view.machine_mode(str(row["agent_id"]))
+        if mode == SANDBOX_WORKTREE_UNCONFINED:
+            found.append(task_id)
+    return found
+
+
+def config_get(*, paths: OhBrosPaths | None = None) -> dict[str, Any]:
+    paths = _paths(paths)
+    pref_path, machine_path = paths.config_dir / "preferences.yaml", paths.config_dir / "machine.yaml"
+    prefs: dict[str, Any] = {"raw_yaml": "", "parsed": None, "routing_policy": None, "error": None}
+    try:
+        prefs["raw_yaml"] = read_config_text(pref_path)
+        prefs["parsed"] = parse_yaml_strict(prefs["raw_yaml"], "preferences.yaml")
+        prefs["routing_policy"] = validate_preferences(prefs["parsed"]).model_dump(mode="json")
+    except (ValueError, OSError) as exc:
+        prefs["error"] = str(exc)
+    machine: dict[str, Any] = {"raw_yaml": "", "parsed": None, "error": None}
+    try:
+        machine["raw_yaml"] = read_config_text(machine_path)
+        machine["parsed"] = parse_yaml_strict(machine["raw_yaml"], "machine.yaml")
+    except (ValueError, OSError) as exc:
+        machine["error"] = str(exc)
+    active = active_unconfined_task_ids(Ledger(paths.db_path), paths)
+    machine.update(has_active_unconfined_workers=bool(active), active_unconfined_task_ids=active)
+    return jsonable({"ok": True, "config_dir": str(paths.config_dir), "preferences_path": str(pref_path),
+                     "machine_path": str(machine_path), "preferences": prefs, "machine": machine,
+                     "presets": ROUTING_PRESETS})
+
+
+def validate_machine(data: dict[str, Any]) -> list[str]:
+    """Strict `machine.yaml` schema. Returns agent ids opted into `worktree_unconfined`."""
+    unknown = sorted(str(k) for k in data if k not in _MACHINE_KEYS)
+    if unknown:
+        raise ValueError(f"machine.yaml: unsupported top-level key(s) {unknown}; allowed: sandbox, worktree_root.")
+    root = data.get("worktree_root")
+    if "worktree_root" in data and not (isinstance(root, str) and root.strip()):
+        raise ValueError("machine.yaml: worktree_root must be a non-empty path string.")
+    if "sandbox" not in data:
+        return []
+    sandbox = data["sandbox"]
+    if not isinstance(sandbox, dict) or any(k != "per_agent" for k in sandbox):
+        raise ValueError("machine.yaml: sandbox must be a mapping containing only per_agent.")
+    per_agent = sandbox.get("per_agent") or {}
+    if not isinstance(per_agent, dict):
+        raise ValueError("machine.yaml: sandbox.per_agent must be a mapping of agent_id -> mode.")
+    unconfined = []
+    for agent, mode in per_agent.items():
+        if not isinstance(agent, str) or "*" in agent or agent != _clean_agent_id(agent):
+            raise ValueError(f"machine.yaml: wildcard / invalid agent key {agent!r} is not allowed.")
+        if mode not in VALID_SANDBOX_MODES:
+            raise ValueError(f"machine.yaml: sandbox.per_agent.{agent} must be 'native' or 'worktree_unconfined'.")
+        if mode == SANDBOX_WORKTREE_UNCONFINED:
+            unconfined.append(agent)
+    return unconfined
+
+
+def config_save(target: str, data: dict[str, Any] | None = None, raw_yaml: str | None = None,
+                confirm_unconfined: bool = False, *, paths: OhBrosPaths | None = None) -> dict[str, Any]:
+    paths = _paths(paths)
+    if target == "preferences":
+        if raw_yaml is None and data is None:
+            return {"ok": False, "error": "Provide preferences.yaml content via data (mapping) or raw_yaml."}
+        preview = config_preview(data, raw_yaml, paths=paths)
+        if not preview.get("valid"):
+            return {"ok": False, "error": preview.get("error") or "Invalid preferences.", "preview": preview}
+        path = paths.config_dir / "preferences.yaml"
+        text = raw_yaml if raw_yaml is not None else yaml.safe_dump(data, allow_unicode=True, sort_keys=False)
+        try:
+            backup = _backup(path)
+            write_text_atomic(path, text)
+        except OSError as exc:
+            return {"ok": False, "error": f"Failed to save preferences.yaml: {exc}"}
+        return {"ok": True, "path": str(path), "backup_path": backup, "preview": preview}
+    if target != "machine":
+        return {"ok": False, "error": f"Unknown target '{target}'. Allowed: preferences, machine."}
+    try:
+        if raw_yaml is not None:
+            parsed, text = parse_yaml_strict(raw_yaml, "machine.yaml"), raw_yaml
+        elif isinstance(data, dict):
+            parsed, text = data, yaml.safe_dump(data, allow_unicode=True, sort_keys=False)
+        else:
+            raise ValueError("Provide machine.yaml content via data (mapping) or raw_yaml.")
+        unconfined = validate_machine(parsed)
+    except (ValueError, yaml.YAMLError) as exc:
+        return {"ok": False, "error": str(exc)}
+    active = active_unconfined_task_ids(Ledger(paths.db_path), paths)
+    if active:
+        return {"ok": False, "error": f"Cannot modify machine.yaml while unconfined worker(s) are running: "
+                                      f"{', '.join(active[:10])}", "active_unconfined_task_ids": active}
+    if unconfined and confirm_unconfined is not True:
+        return {"ok": False, "error": "Explicit confirm_unconfined=True required to enable worktree_unconfined.",
+                "unconfined_agents": unconfined}
+    path = paths.config_dir / "machine.yaml"
+    try:
+        backup = _backup(path)
+        write_text_atomic(path, text)
+    except OSError as exc:
+        return {"ok": False, "error": f"Failed to save machine.yaml: {exc}"}
+    return {"ok": True, "path": str(path), "backup_path": backup}
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# MCP App resource
+# ─────────────────────────────────────────────────────────────────────────────
+
+_MAX_HTML_BYTES = 10 * 1024 * 1024
+FALLBACK_HTML = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Oh-Bros</title><style>body{font:14px/1.5 system-ui,sans-serif;margin:24px;color:#1f2328}
+code{background:#f0f1f3;padding:1px 4px;border-radius:4px}</style></head>
+<body><h1>Oh-Bros</h1><p>The Oh-Bros dashboard UI bundle is not built yet
+(<code>oh_bros/assets/ui/dashboard.html</code> is missing).</p>
+<p>Build the frontend, or point <code>OH_BROS_UI_HTML</code> at a built <code>dashboard.html</code>.</p></body></html>
+"""
+
+
+def load_dashboard_html() -> str:
+    """`OH_BROS_UI_HTML` (dev override) -> packaged `assets/ui/dashboard.html` -> minimal fallback page."""
+    override = os.environ.get("OH_BROS_UI_HTML", "").strip()
+    if override:
+        with suppress(OSError, ValueError):
+            candidate = Path(override).expanduser()
+            info = candidate.stat()
+            if stat.S_ISREG(info.st_mode) and info.st_size < _MAX_HTML_BYTES:
+                return candidate.read_text(encoding="utf-8")
+    with suppress(OSError, ValueError, ModuleNotFoundError):
+        from importlib import resources
+
+        bundled = resources.files("oh_bros") / "assets" / "ui" / "dashboard.html"
+        if bundled.is_file():
+            return bundled.read_text(encoding="utf-8")
+    return FALLBACK_HTML

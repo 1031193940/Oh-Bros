@@ -15,6 +15,7 @@ Call `oh_bros_discover()` to obtain the live roster (`<200ms` incremental scan o
 - The payload is capped at 4 KiB (`truncated: true` when degraded); page the full catalog via `oh_bros_artifact(roster_ref)`.
 - If a breaker is `open` (`auth_expired` / `quota_exhausted`), surface its remediation hint and route along the ordered fallback chain.
 - If the user just re-authenticated or topped up quota, call `oh_bros_discover(refresh=true, reset_breaker="<agent>")`.
+- When the user wants to watch or steer the work visually, call `oh_bros_dashboard()` (optionally `run_id`). It opens the Oh-Bros MCP App in the Antigravity sidebar or side pane and returns only a short summary. Its `oh_bros_ui_*` tools are app-only, so don't call them yourself. Decisions the user makes in the app are recorded in the ledger. Re-read `oh_bros_status` before you decide.
 
 ## 2. Player-Coach Triage (Self vs Delegate)
 

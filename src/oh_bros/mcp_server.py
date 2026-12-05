@@ -10,6 +10,9 @@ Tools:
 5. oh_bros_artifact      - bounded, escape-aware UTF-8 file pagination (runs directory only)
 6. oh_bros_report_submit - unified ledger & telemetry ingestion for native subagents
 
+MCP App (`oh_bros.ui.app_tools`): `oh_bros_dashboard` opens `ui://oh-bros/dashboard.html`; its 8 `oh_bros_ui_*`
+tools are app-only (`_meta.ui.visibility=["app"]`) and are not part of the model-facing contract above.
+
 Security invariants:
 - Every mutating / active tool is blocked inside worker processes (`OH_BROS_DEPTH != 0`) AND when the
   server process runs inside an Oh-Bros worker worktree (defense-in-depth for MCP stdio env whitelists).
@@ -1609,6 +1612,16 @@ def oh_bros_report_submit(
     if self_edit is not None:
         response["self_edit"] = self_edit
     return cap_mcp_json(response)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# MCP App: `ui://oh-bros/dashboard.html` + `oh_bros_dashboard` entrypoint + 8 app-only `oh_bros_ui_*` tools
+# (registered last so the 6 core model tools above keep their order and contracts).
+# ─────────────────────────────────────────────────────────────────────────────
+
+from oh_bros.ui.app_tools import register_ui_app  # noqa: E402 - needs the helpers defined above
+
+register_ui_app(mcp)
 
 
 def main() -> None:
