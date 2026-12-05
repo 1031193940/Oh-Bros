@@ -90,7 +90,10 @@ def _read_session(path: Path) -> dict[str, Any]:
             and all(isinstance(file, str) for file in state["core_files"])
         ):
             return state
-    return {"started_at": utc_now_iso(), "core_files": [], "reminded_delegate": False}
+    return {
+        "started_at": utc_now_iso(), "core_files": [], "reminded_delegate": False,
+        "reminded_stop_pending": [], "reminded_stop_review": False,
+    }
 
 
 def _write_session(path: Path, state: dict[str, Any]) -> None:
@@ -99,17 +102,38 @@ def _write_session(path: Path, state: dict[str, Any]) -> None:
     temporary_path.replace(path)
 
 
-def _core_source_path(payload: dict[str, Any]) -> str | None:
+def _normalize_root(path: str) -> str:
+    return os.path.normcase(os.path.realpath(os.path.abspath(path)))
+
+
+def _workspace_root(payload: dict[str, Any]) -> str | None:
+    workspace = payload.get("workspaceRoot") or payload.get("cwd")
+    return _normalize_root(workspace) if isinstance(workspace, str) and workspace else None
+
+
+def _load_session(path: Path, workspace_root: str | None) -> dict[str, Any]:
+    """Initialize the session or remember new workspace information while holding its lock."""
+    state = _read_session(path)
+    if workspace_root and state.get("workspace_root") != workspace_root:
+        state["workspace_root"] = workspace_root
+        _write_session(path, state)
+    elif not path.exists():
+        _write_session(path, state)
+    return state
+
+
+def _edit_context(payload: dict[str, Any]) -> tuple[str | None, str | None]:
+    workspace_root = _workspace_root(payload)
     tool_call = payload.get("toolCall")
     args = tool_call.get("args") if isinstance(tool_call, dict) else None
     if not isinstance(args, dict):
-        return None
+        return workspace_root, None
     target = args.get("Path") or args.get("path") or args.get("TargetFile")
     if not isinstance(target, str) or not target.strip():
-        return None
+        return workspace_root, None
     source = Path(target.replace("\\", "/"))
     if source.suffix.lower() not in _SOURCE_SUFFIXES:
-        return None
+        return workspace_root, None
     workspace = payload.get("workspaceRoot") or payload.get("cwd")
     base = Path(os.path.abspath(workspace)) if isinstance(workspace, str) else Path.cwd()
     absolute = Path(os.path.abspath(base / source))
@@ -119,27 +143,45 @@ def _core_source_path(payload: dict[str, Any]) -> str | None:
         source = absolute
         temp_dirs = (os.environ.get(key) for key in ("TMPDIR", "TEMP", "TMP"))
         if any(temp_dir and absolute.is_relative_to(Path(os.path.abspath(temp_dir))) for temp_dir in temp_dirs):
-            return None
+            return None, None
     if any(part.lower() in _IGNORED_DIRS for part in source.parts[:-1]):
-        return None
-    return os.path.normcase(str(absolute))
+        return workspace_root, None
+    return workspace_root, os.path.normcase(str(absolute))
 
 
-def _has_external_task(db_path: Path, condition: str, parameters: tuple[str, ...] = ()) -> bool:
+def _external_task_ids(
+    db_path: Path, condition: str, parameters: tuple[str, ...], workspace_root: str | None,
+    *, first_only: bool = False,
+) -> list[str]:
     if not db_path.exists():
-        return False
+        return []
     with closing(sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True, timeout=0.25)) as conn:
         columns = {column[1] for column in conn.execute("PRAGMA table_info(tasks)")}
         if not columns:
-            return False
+            return []
         # Older ledgers record the executor only through the native agent ID prefix.
-        external = "agent_id NOT LIKE 'native:%'"
+        external = "tasks.agent_id NOT LIKE 'native:%'"
         if "executor" in columns:
-            external = f"COALESCE(executor != 'native', {external})"
-        row = conn.execute(
-            f"SELECT 1 FROM tasks WHERE {external} AND ({condition}) LIMIT 1", parameters
-        ).fetchone()
-        return row is not None
+            external += " AND tasks.executor IS NOT 'native'"
+        query = "SELECT tasks.task_id FROM tasks"
+        if workspace_root is not None:
+            query += " JOIN runs ON runs.run_id = tasks.run_id"
+            run_columns = {column[1] for column in conn.execute("PRAGMA table_info(runs)")}
+            conn.create_function("normalize_root", 1, _normalize_root)
+            root = "normalize_root(runs.project_root)"
+            if "norm_project_root" in run_columns:
+                root = f"COALESCE(runs.norm_project_root, {root})"
+            condition += f" AND {root} = ?"
+            parameters = (*parameters, workspace_root)
+        query += f" WHERE {external} AND ({condition})"
+        query += " LIMIT 1" if first_only else " ORDER BY tasks.created_at, tasks.task_id"
+        return [task_id for (task_id,) in conn.execute(query, parameters)]
+
+
+def _has_external_task(
+    db_path: Path, condition: str, parameters: tuple[str, ...] = (), workspace_root: str | None = None,
+) -> bool:
+    return bool(_external_task_ids(db_path, condition, parameters, workspace_root, first_only=True))
 
 
 def handle_session_start(payload: dict[str, Any]) -> dict[str, Any]:
@@ -148,9 +190,8 @@ def handle_session_start(payload: dict[str, Any]) -> dict[str, Any]:
     ensure_dirs(paths)
     session_path = _session_path(payload, paths.data_dir)
     if session_path is not None:
-        with suppress(OSError), _session_lock(session_path):
-            if not session_path.exists():
-                _write_session(session_path, _read_session(session_path))
+        with suppress(OSError, ValueError), _session_lock(session_path):
+            _load_session(session_path, _workspace_root(payload))
     ledger = Ledger(paths.db_path)
     engine = DiscoveryEngine(ledger, paths=paths)
     records = engine.discover(mode="quick")
@@ -209,14 +250,14 @@ def handle_pre_tool(payload: dict[str, Any]) -> dict[str, Any]:
 def handle_post_tool(payload: dict[str, Any]) -> dict[str, Any]:
     """Record unique direct source edits without affecting the tool result."""
     with suppress(OSError, ValueError):
-        source_path = _core_source_path(payload)
-        if source_path is not None:
+        workspace_root, source_path = _edit_context(payload)
+        if workspace_root is not None or source_path is not None:
             session_path = _session_path(payload, resolve_paths().data_dir)
             if session_path is not None:
                 with _session_lock(session_path):
-                    state = _read_session(session_path)
+                    state = _load_session(session_path, workspace_root)
                     core_files = set(state["core_files"])
-                    if source_path not in core_files:
+                    if source_path is not None and source_path not in core_files:
                         state["core_files"] = sorted(core_files | {source_path})
                         _write_session(session_path, state)
     return {}
@@ -230,10 +271,13 @@ def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
         if session_path is None or not session_path.exists():
             return {}
         with _session_lock(session_path):
-            state = _read_session(session_path)
+            state = _load_session(session_path, _workspace_root(payload))
             if len(state["core_files"]) < 3 or state.get("reminded_delegate"):
                 return {}
-            if _has_external_task(paths.db_path, "created_at >= ?", (state["started_at"],)):
+            if _has_external_task(
+                paths.db_path, "tasks.created_at >= ?", (state["started_at"],),
+                state.get("workspace_root"),
+            ):
                 return {}
             state["reminded_delegate"] = True
             _write_session(session_path, state)
@@ -247,37 +291,69 @@ def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
     return {}
 
 
-def handle_stop(payload: dict[str, Any]) -> dict[str, Any]:
-    """Check pending tasks and suggest blind review before the first stop."""
-    if payload.get("continuationActive"):
+def _prepared_task_ids(db_path: Path, workspace_root: str | None, started_at: str | None = None) -> list[str]:
+    condition = "tasks.state = 'prepared'"
+    parameters: tuple[str, ...] = ()
+    if started_at is not None:
+        condition += " AND tasks.created_at >= ?"
+        parameters = (started_at,)
+    return _external_task_ids(db_path, condition, parameters, workspace_root)
+
+
+def _pending_reminder(task_ids: list[str]) -> dict[str, Any]:
+    if not task_ids:
         return {"decision": "allow"}
+    ids = ", ".join(task_ids[:5])
+    if len(task_ids) > 5:
+        ids += f" (and {len(task_ids) - 5} more)"
+    return {
+        "decision": "continue",
+        "reason": f"Oh-Bros has prepared tasks not yet executed: {ids}. Run `oh-bros exec <task_id>` or cancel them via `oh_bros_decide`.",
+    }
 
-    paths = resolve_paths()
-    pending = []
-    if paths.db_path.exists():
-        ledger = Ledger(paths.db_path)
-        pending = [t for t in ledger.list_pending_tasks() if t["state"] == "prepared"]
-    if pending:
-        ids = ", ".join(t["task_id"] for t in pending[:5])
-        return {
-            "decision": "continue",
-            "reason": f"Oh-Bros has prepared tasks not yet executed: {ids}. Run `oh-bros exec <task_id>` or cancel them via `oh_bros_decide`.",
-        }
 
+def handle_stop(payload: dict[str, Any]) -> dict[str, Any]:
+    """Remind once per conversation about scoped CLI tasks and direct-edit review."""
     with suppress(OSError, ValueError, sqlite3.Error):
+        paths = resolve_paths()
+        workspace_root = _workspace_root(payload)
+        continuing = payload.get("continuationActive")
+        if continuing and workspace_root is None:
+            return {"decision": "allow"}
         session_path = _session_path(payload, paths.data_dir)
-        if session_path is not None and session_path.exists():
-            with _session_lock(session_path):
-                state = _read_session(session_path)
-            if len(state["core_files"]) < 2:
+        if session_path is None:
+            if continuing:
                 return {"decision": "allow"}
-            # Only a review created during THIS session can waive today's direct edits.
+            return _pending_reminder(_prepared_task_ids(paths.db_path, workspace_root))
+        with _session_lock(session_path):
+            existing_session = session_path.exists()
+            if not existing_session and workspace_root is None:
+                return {"decision": "allow"}
+            state = _load_session(session_path, workspace_root)
+            if continuing:
+                return {"decision": "allow"}
+            workspace_root = state.get("workspace_root")
+            # With no earlier session event, the first Stop can identify tasks only by workspace.
+            started_at = state["started_at"] if existing_session else None
+            pending = _prepared_task_ids(paths.db_path, workspace_root, started_at)
+            if pending:
+                reminded = set(state.get("reminded_stop_pending", []))
+                new_ids = [task_id for task_id in pending if task_id not in reminded]
+                if new_ids:
+                    state["reminded_stop_pending"] = sorted(reminded.union(new_ids))
+                    _write_session(session_path, state)
+                return _pending_reminder(new_ids)
+            if len(state["core_files"]) < 2 or state.get("reminded_stop_review"):
+                return {"decision": "allow"}
             if not _has_external_task(
                 paths.db_path,
                 "role = 'verify_review' AND family != 'google' AND state IN ('succeeded', 'accepted') "
-                "AND created_at >= ?",
+                "AND tasks.created_at >= ?",
                 (state["started_at"],),
+                workspace_root,
             ):
+                state["reminded_stop_review"] = True
+                _write_session(session_path, state)
                 return {
                     "decision": "continue",
                     "reason": (

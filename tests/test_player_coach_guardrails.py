@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import shlex
 import sqlite3
 import subprocess
@@ -36,8 +37,8 @@ def _edit(target: str, key: str = "Path", conversation_id: str = "conversation-a
     }
 
 
-def _session(paths: OhBrosPaths) -> dict:
-    state_path = paths.data_dir / "hook_sessions" / "conversation-a.json"
+def _session(paths: OhBrosPaths, conversation_id: str = "conversation-a") -> dict:
+    state_path = paths.data_dir / "hook_sessions" / f"{conversation_id}.json"
     return json.loads(state_path.read_text(encoding="utf-8"))
 
 
@@ -49,12 +50,13 @@ def _record_task(
     family: str = "openai",
     agent_id: str = "codex",
     created_at: str | None = None,
+    project_root: Path | None = None,
 ) -> str:
     ledger = Ledger(paths.db_path)
     task, _ = ledger.prepare_task(
-        run_id="run-player-coach",
+        run_id=f"run-{project_root.name}" if project_root else "run-player-coach",
         request_id=f"{role}-{agent_id}",
-        project_root=str(paths.data_dir.parent),
+        project_root=str(project_root or paths.data_dir.parent),
         brief=TaskBrief(goal="Exercise hook task detection", role=role),
         agent_id=agent_id,
         family=family,
@@ -178,6 +180,114 @@ def test_stop_preserves_prepared_task_reminder(paths: OhBrosPaths) -> None:
     result = handle_stop({"conversationId": "conversation-a"})
     assert result["decision"] == "continue"
     assert task_id in result["reason"]
+
+
+@pytest.mark.parametrize(
+    ("agent_id", "executor"),
+    [("native:self", None), ("native:research", "cli"), ("research", "native")],
+)
+def test_prepared_native_tasks_allow_stop(paths: OhBrosPaths, agent_id: str, executor: str | None) -> None:
+    handle_post_tool(_edit("src/core.py"))
+    task_id = _record_task(paths, state="prepared", agent_id=agent_id)
+    if executor is not None:
+        with closing(sqlite3.connect(paths.db_path)) as conn, conn:
+            conn.execute("ALTER TABLE tasks ADD COLUMN executor TEXT")
+            conn.execute("UPDATE tasks SET executor = ? WHERE task_id = ?", (executor, task_id))
+    assert handle_stop({}) == {"decision": "allow"}
+    assert handle_stop({"conversationId": "conversation-a"}) == {"decision": "allow"}
+
+
+def test_stop_isolates_prepared_tasks_by_workspace_and_session_start(paths: OhBrosPaths, tmp_path: Path) -> None:
+    repo_a, repo_b = tmp_path / "repo_a", tmp_path / "repo_b"
+    payload_a = {"conversationId": "conversation-a"}
+    payload_b = {"conversationId": "conversation-b"}
+    handle_session_start({**payload_a, "workspaceRoot": str(repo_a)})
+    handle_post_tool(_edit("core.py", conversation_id="conversation-b", cwd=str(repo_b)))
+    # Exactly on B's time boundary, so only the workspace can exclude the task there.
+    started_at = _session(paths, "conversation-b")["started_at"]
+    task_id = _record_task(paths, state="prepared", project_root=repo_a, created_at=started_at)
+    assert task_id in handle_stop(payload_a)["reason"]
+    assert handle_stop(payload_b) == {"decision": "allow"}
+    assert handle_stop({"conversationId": "new-without-workspace"}) == {"decision": "allow"}
+    assert handle_stop({"conversationId": "new-on-b", "cwd": str(repo_b)}) == {"decision": "allow"}
+    handle_session_start({"conversationId": "later-on-a", "cwd": str(repo_a)})
+    assert handle_stop({"conversationId": "later-on-a"}) == {"decision": "allow"}
+    # A first Stop can still identify the workspace before SessionStart is delivered.
+    matching_stop = {"conversationId": "new-on-a", "workspaceRoot": str(repo_b / ".." / repo_a.name)}
+    assert task_id in handle_stop(matching_stop)["reason"]
+    assert _session(paths, "new-on-a")["workspace_root"] == os.path.normcase(str(repo_a.resolve()))
+    assert task_id in handle_stop({})["reason"]
+
+
+def test_hooks_retain_workspace_without_resetting_session(paths: OhBrosPaths, tmp_path: Path) -> None:
+    payload = {"conversationId": "conversation-a"}
+    handle_post_tool(_edit("core.py"))
+    started_at = _session(paths)["started_at"]
+    for hook, repo in ((handle_session_start, "repo_a"), (handle_post_tool, "repo_b"), (handle_stop, "repo_c")):
+        workspace = tmp_path / repo
+        hook({**payload, "workspaceRoot": str(workspace / ".." / repo), "cwd": str(tmp_path),
+              "continuationActive": True})
+        state = _session(paths)
+        assert state["workspace_root"] == os.path.normcase(str(workspace.resolve()))
+        assert state["started_at"] == started_at
+        assert len(state["core_files"]) == 1
+
+
+def test_prepared_task_at_session_start_matches_legacy_run_root(paths: OhBrosPaths, tmp_path: Path) -> None:
+    workspace = tmp_path / "repo_a"
+    handle_post_tool(_edit("core.py", cwd=str(workspace)))
+    task_id = _record_task(paths, project_root=workspace, state="prepared", created_at=_session(paths)["started_at"])
+    with closing(sqlite3.connect(paths.db_path)) as conn, conn:
+        conn.execute("ALTER TABLE runs DROP COLUMN norm_project_root")
+        conn.execute("UPDATE runs SET project_root = ?", (str(tmp_path / "repo_b" / ".." / "repo_a"),))
+    assert task_id in handle_stop({"conversationId": "conversation-a"})["reason"]
+
+
+def test_stop_reminds_once_per_new_pending_task(paths: OhBrosPaths) -> None:
+    payload = {"conversationId": "conversation-a"}
+    for target in ("src/first.py", "src/second.py"):
+        handle_post_tool(_edit(target))
+    first_task = _record_task(paths, state="prepared")
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(handle_stop, [payload] * 4))
+    assert sum(first_task in result.get("reason", "") for result in results) == 1
+    assert results.count({"decision": "allow"}) == 3
+    second_task = _record_task(paths, agent_id="claude", state="prepared")
+    reminder = handle_stop(payload)
+    assert reminder["decision"] == "continue"
+    assert second_task in reminder["reason"] and first_task not in reminder["reason"]
+    assert set(_session(paths)["reminded_stop_pending"]) == {first_task, second_task}
+    assert handle_stop({**payload, "continuationActive": False}) == {"decision": "allow"}
+
+
+def test_stop_reminds_once_per_conversation_for_workspace_diff(paths: OhBrosPaths) -> None:
+    for conversation_id in ("conversation-a", "conversation-b"):
+        for target in ("src/first.py", "src/second.py"):
+            handle_post_tool(_edit(target, conversation_id=conversation_id))
+        payload = {"conversationId": conversation_id}
+        assert "workspace_diff" in handle_stop(payload)["reason"]
+        assert handle_stop(payload) == {"decision": "allow"}
+        assert _session(paths, conversation_id)["reminded_stop_review"] is True
+
+
+@pytest.mark.parametrize("root_from_edit", [True, False])
+def test_external_review_only_waives_checks_in_its_workspace(
+    paths: OhBrosPaths, tmp_path: Path, root_from_edit: bool
+) -> None:
+    for conversation_id, repo in (("conversation-a", "repo_a"), ("conversation-b", "repo_b")):
+        context = {"cwd": str(tmp_path / repo)} if root_from_edit else {}
+        for target in ("src/engine.py", "src/scene.ts", "src/adapter.go"):
+            handle_post_tool(_edit(target, conversation_id=conversation_id, **context))
+    _record_task(paths, project_root=tmp_path / "repo_a", role=TaskRole.VERIFY_REVIEW)
+    payload_a = {"conversationId": "conversation-a"}
+    payload_b = {"conversationId": "conversation-b"}
+    if not root_from_edit:
+        payload_a["workspaceRoot"] = str(tmp_path / "repo_b" / ".." / "repo_a")
+        payload_b["cwd"] = str(tmp_path / "repo_b")
+    assert handle_pre_invocation(payload_a) == {}
+    assert "injectSteps" in handle_pre_invocation(payload_b)
+    assert handle_stop(payload_a) == {"decision": "allow"}
+    assert "workspace_diff" in handle_stop(payload_b)["reason"]
 
 
 def test_run_hook_dispatches_new_events(
