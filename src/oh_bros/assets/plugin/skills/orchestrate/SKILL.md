@@ -46,6 +46,12 @@ Call `oh_bros_discover()` to obtain the live roster (`<200ms` incremental scan o
 
 ### Multi-Model Tier Routing (`role × risk → tier`)
 
+Read the compact `policy` in discover and use `roster_ref` for full settings. `fam` filters routes by the global floors and deny list. The `tiers` inventory includes blocked models. A policy `err` blocks prepare and reroute. Run `oh-bros doctor` for the full error, blocked tiers and role warnings, or `oh-bros doctor --probe` to check channel credentials.
+
+- Configure `routing: {preset: flagship}` in `preferences.yaml`. Presets are `default` (fast, no effort floor), `no_fast` (workhorse/high) and `flagship` (flagship/high). Explicit `min_tier` and `min_effort` win. Under `per_role`, a role may override either floor or its action.
+- `on_tier_floor_unmet: fail|fallback` controls lower-tier selection. A high-risk downgrade requires `allow_tier_downgrade=true`. Under `fail`, automatic downgrade requires both that flag and a nonblank, audited `override_reason`. An explicit model pin with a reason may bypass `denied_models` (case-insensitive slugs or globs). Inspect `policy_override` and `degraded` in prepare.
+- `on_effort_floor_unmet: clamp_max|strict` selects the highest available effort or rejects the option if it falls short. `native_policy: exempt_specialized` exempts browser/research from tier floors and all native executors from effort floors. Use `exempt_all` or `enforce` to exempt or enforce both floors for every native executor.
+
 | Role \ Risk | low | medium | high |
 | :--- | :--- | :--- | :--- |
 | `explore` | fast | fast | **flagship** |

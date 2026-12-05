@@ -38,6 +38,29 @@ oh-bros doctor --probe
 - **M2 Quality, Isolation & Safe Integration Pipeline**: Parallel write-scope locks + cross-run overlap warnings, `.oh-bros.yaml` dependency hydration with Python editable false-green guard, baseline differential verification + frozen-test anti-tampering overlay, out-of-scope auto-archive & revert, topological integration worktree merge, sanitized cross-family blind review (`integration` / `workspace_diff` / `task_id`), `clean_base` / `carry_diff` reroute handoff, explicit user-confirmed `oh-bros apply` / `oh-bros rollback` with cross-process repo lock, and Player-Coach soft lifecycle Hook guardrails.
 - **DSH Cordis Isolation**: Per-attempt `--patch <overlay.yml>` isolation with Desktop credential reuse and `oh-bros calibrate dsh` session-resume verification.
 
+## Routing preferences
+
+Edit `preferences.yaml` in the `config_dir` printed by `oh-bros doctor`. Model tier and reasoning effort have independent floors. The `default` preset admits every tier with no effort floor. `no_fast` requires at least workhorse/high and `flagship` requires flagship/high. Explicit fields override the preset.
+
+```yaml
+routing:
+  preset: no_fast
+  min_tier: workhorse         # fast | workhorse | flagship
+  min_effort: high            # low | medium | high | xhigh | max
+  on_tier_floor_unmet: fail   # fail | fallback
+  on_effort_floor_unmet: strict   # strict | clamp_max
+  native_policy: exempt_specialized   # exempt_specialized | exempt_all | enforce
+  per_role:
+    verify_review: {min_tier: flagship, min_effort: xhigh}
+  denied_models: ["legacy-model", "*-preview"]
+```
+
+`fallback` permits a lower tier when the floor is unavailable. High-risk fallback also requires `allow_tier_downgrade=true`. Under the default `fail`, any automatic downgrade below the floor requires both `allow_tier_downgrade=true` and a nonblank `override_reason`. Explicit model pins can use an audited reason to bypass a tier floor or a case-insensitive deny pattern. Prepare records the reason in the brief and reports `policy_override: true` when used.
+
+`clamp_max` (default) uses the highest supported effort if the floor is unreachable. `strict` filters that option. By default, `exempt_specialized` exempts native browser/research from tier floors and all native executors from effort floors. `exempt_all` exempts all native executors from both floors, while `enforce` applies both floors to them.
+
+`oh-bros doctor` marks tiers below the global floor with `[blocked]` and identifies unroutable roles. Map misclassified slugs under top-level `model_tiers:` and use `oh-bros doctor --probe` to check unverified credentials. A configuration error blocks prepare and reroute until corrected.
+
 ## Windows Sandbox Configuration (`machine.yaml`)
 
 By default, Oh-Bros **always** runs every worker inside its vendor's `native` OS sandbox and verifies real tool execution with anti-fake-green random nonce probes (`oh-bros doctor --probe`).

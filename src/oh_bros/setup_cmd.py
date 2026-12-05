@@ -11,8 +11,14 @@ from importlib import resources
 from pathlib import Path
 from typing import Any
 
+from oh_bros.contracts import (
+    AccessMode, AgentRecord, AuthState, BreakerState, CredentialStatus, ExecutorKind,
+    HealthLevel, ModelTier, RiskLevel, TaskBrief, TaskRole,
+)
 from oh_bros.discovery.engine import DiscoveryEngine
 from oh_bros.paths import APP_NAME, OhBrosPaths, ensure_dirs, resolve_paths, resolve_worktree_root
+from oh_bros.routing.policy import load_routing_policy_safe
+from oh_bros.routing.router import Router
 from oh_bros.storage.sqlite_ledger import Ledger
 
 
@@ -207,6 +213,14 @@ def run_setup(
     return result
 
 
+def _agent_is_usable(record: AgentRecord) -> bool:
+    return (
+        bool(record.selected_binary) and record.health != HealthLevel.ABSENT
+        and record.auth_state not in (AuthState.FAILED, AuthState.REQUIRED)
+        and not (record.breaker and record.breaker.state == BreakerState.OPEN)
+    )
+
+
 def run_doctor(
     *,
     probe: bool = False,
@@ -218,12 +232,24 @@ def run_doctor(
     ledger = Ledger(paths.db_path)
     engine = DiscoveryEngine(ledger, paths=paths)
     records = engine.discover(mode="probe" if probe else "full", reset_breaker=reset_breaker)
+    policy, _, policy_err = load_routing_policy_safe(paths)
+    warnings = []
+    tiers = tuple(ModelTier)  # Highest first, as displayed by doctor.
+    allowed_tiers = tiers[:tiers.index(policy.min_tier) + 1]
 
     git_bin = shutil.which("git")
     uv_bin = shutil.which("uv")
 
     items = []
     for r in records:
+        if not policy_err and r.executor == ExecutorKind.CLI and _agent_is_usable(r):
+            matches = [option for option in r.model_options if option.tier in allowed_tiers]
+            if not matches and any(option.tier_src == "inferred" for option in r.model_options):
+                warnings.append(f"{r.agent_id}: no models meet min_tier '{policy.min_tier}'. "
+                                "Map inferred slugs under model_tiers: in preferences.yaml.")
+            if matches and all(option.credential == CredentialStatus.UNKNOWN for option in matches):
+                warnings.append(f"{r.agent_id}: all models meeting min_tier '{policy.min_tier}' have "
+                                "credential=unknown. Run oh-bros doctor --probe.")
         items.append(
             {
                 "agent_id": r.agent_id,
@@ -234,6 +260,8 @@ def run_doctor(
                 "version": r.version,
                 "binary": r.selected_binary,
                 "default_model": r.default_model,
+                "models_by_tier": r.models_by_tier,
+                "efforts": r.efforts,
                 "probes": {
                     k: {
                         "passed": v.passed, "reason": v.reason, "duration_s": v.duration_s,
@@ -247,7 +275,19 @@ def run_doctor(
             }
         )
 
+    if not policy_err and not policy.is_default():
+        router = Router(ledger, paths=paths)
+        for role in TaskRole:
+            access = AccessMode.WRITE if role == TaskRole.IMPLEMENT else AccessMode.READ_ONLY
+            brief = TaskBrief(goal="doctor check", role=role, risk=RiskLevel.MEDIUM, access=access)
+            decision = router.route(brief, records)
+            if decision.selected_agent is None:
+                warnings.append(f"{role.value}: {decision.degraded_reason}")
     return {
+        "routing_policy": policy.model_dump(mode="json"),
+        "routing_policy_compact": policy.compact_dict(),
+        "routing_policy_error": policy_err,
+        "policy_warnings": warnings,
         "git": git_bin or "NOT FOUND",
         "uv": uv_bin or "NOT FOUND",
         "data_dir": str(paths.data_dir),

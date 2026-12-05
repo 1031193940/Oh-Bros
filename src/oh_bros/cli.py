@@ -21,6 +21,7 @@ from oh_bros.execution.process_tree import spawn_managed_process
 from oh_bros.execution.sandbox_policy import SANDBOX_NATIVE, SANDBOX_WORKTREE_UNCONFINED
 from oh_bros.hooks_cmd import run_hook
 from oh_bros.paths import ensure_dirs, resolve_paths
+from oh_bros.routing.policy import RoutingPolicy
 from oh_bros.runner import execute_task
 from oh_bros.setup_cmd import run_clean, run_doctor, run_setup, run_uninstall
 from oh_bros.storage.sqlite_ledger import ConflictError, Ledger, LeaseUnavailableError
@@ -35,7 +36,7 @@ except ImportError:  # pragma: no cover - older adapter
 _TIER_ORDER = ("flagship", "workhorse", "fast")
 
 
-def _format_tier_summary(models_by_tier: object) -> str:
+def _format_tier_summary(models_by_tier: object, min_tier: str = "fast") -> str:
     """Compact `flagship=claude-opus(2) workhorse=sonnet fast=haiku` line for doctor output."""
     if not isinstance(models_by_tier, dict) or not models_by_tier:
         return ""
@@ -58,6 +59,8 @@ def _format_tier_summary(models_by_tier: object) -> str:
         label = str(rep)[:32] if rep else "-"
         if isinstance(count, int) and count > 1:
             label = f"{label}({count})"
+        if tier in _TIER_ORDER and _TIER_ORDER.index(tier) > _TIER_ORDER.index(min_tier):
+            label += "[blocked]"
         parts.append(f"{tier}={label}")
     return " ".join(parts)
 
@@ -68,6 +71,11 @@ def _print_doctor_table(report: dict) -> None:
     print(f"  uv:         {report['uv']}")
     print(f"  data_dir:   {report['data_dir']}")
     print(f"  config_dir: {report['config_dir']}")
+    policy = RoutingPolicy.model_validate(report.get("routing_policy", {}))
+    if report.get("routing_policy_error"):
+        print(f"Config Error: {report['routing_policy_error']}")
+    elif report.get("routing_policy_compact"):
+        print(f"  Routing policy: {json.dumps(report['routing_policy_compact'], ensure_ascii=False)}")
     print("")
     header = f"{'AGENT':<18} {'FAMILY':<10} {'HEALTH':<7} {'AUTH':<9} {'VERSION':<18} {'PROBES / STATUS'}"
     print(header)
@@ -100,7 +108,10 @@ def _print_doctor_table(report: dict) -> None:
             f"{a['agent_id']:<18} {a['family']:<10} {a['health']:<7} {a['auth']:<9} "
             f"{(a.get('version') or '-')[:18]:<18} {probes_str}"
         )
-        tier_line = _format_tier_summary(a.get("models_by_tier") or a.get("tiers"))
+        exempt = policy.is_native_tier_exempt(a["agent_id"], a.get("executor", "cli"))
+        tier_line = _format_tier_summary(
+            a.get("models_by_tier") or a.get("tiers"), "fast" if exempt else policy.min_tier,
+        )
         if tier_line:
             print(f"{'':<18} tiers: {tier_line}")
     if unconfined_active:
@@ -111,6 +122,10 @@ def _print_doctor_table(report: dict) -> None:
     if remediation_lines:
         print("\nRemediation")
         print("\n".join(remediation_lines))
+    if report.get("policy_warnings"):
+        print("\nPolicy warnings")
+        for warning in report["policy_warnings"]:
+            print(f"  {warning}")
 
 
 def _cli_error(kind: str, exc: BaseException, *, task_id: str | None = None, retryable: bool = False) -> None:

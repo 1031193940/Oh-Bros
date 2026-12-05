@@ -38,13 +38,11 @@ from oh_bros.contracts import (
     AccessMode,
     AcceptanceCriterion,
     AgentRecord,
-    AuthState,
     BreakerState,
     CredentialStatus,
     DecisionKind,
     FailureKind,
     ModeProbeResult,
-    HealthLevel,
     ModelOption,
     ModelTier,
     ObservedReport,
@@ -62,7 +60,9 @@ from oh_bros.quality.blind_review import build_blind_review_pack
 from oh_bros.quality.handoff import build_reroute_handoff
 from oh_bros.quality.report_parser import parse_claimed_report
 from oh_bros.routing import circuit_breaker as _cb
+from oh_bros.routing.policy import RoutingPolicy, load_routing_policy_safe, resolve_effort_for_option
 from oh_bros.routing.router import Router
+from oh_bros.setup_cmd import _agent_is_usable
 from oh_bros.storage.artifacts import MCP_MAX_BYTES, cap_mcp_json, read_artifact_slice, write_text_atomic
 from oh_bros.storage.mission_view import update_mission_file
 from oh_bros.storage.sqlite_ledger import ConflictError, Ledger, ScopeConflictError
@@ -345,16 +345,6 @@ def _channel_breaker_keys(agent: AgentRecord, opt: ModelOption) -> list[str]:
     return keys
 
 
-def _agent_is_usable(r: AgentRecord) -> bool:
-    if r.health == HealthLevel.ABSENT or not r.selected_binary:
-        return False
-    if r.auth_state in (AuthState.FAILED, AuthState.REQUIRED):
-        return False
-    if r.breaker is not None and r.breaker.state == BreakerState.OPEN:
-        return False
-    return True
-
-
 def _agent_options(r: AgentRecord) -> list[ModelOption]:
     if r.model_options:
         return list(r.model_options)
@@ -456,13 +446,18 @@ def _compact_probe(probe: ModeProbeResult) -> str:
 
 
 def _degrade_discover(envelope: dict[str, Any], max_bytes: int = MCP_MAX_BYTES) -> dict[str, Any]:
-    """Deterministic UTF-8 byte-budget degradation ladder (never strips roster_ref/fam/count/IDs/health)."""
+    """Fit the UTF-8 budget, preserving policy floors/errors and a reference to the full roster."""
     if _json_bytes(envelope) <= max_bytes:
         return envelope
     agents: list[dict[str, Any]] = envelope["agents"]
     envelope["truncated"] = True
 
-    # Step 1: drop score / caps / probes details; bound breaker remediation text.
+    # Step 1: keep policy floors/errors; drop optional details and bound breaker text.
+    if summary := envelope.get("policy"):
+        for key in ("roles", "on_tier_floor_unmet", "on_effort_floor_unmet", "native_policy", "denied"):
+            summary.pop(key, None)
+        if not summary:
+            del envelope["policy"]
     for a in agents:
         for key in ("score", "caps", "probes"):
             a.pop(key, None)
@@ -472,8 +467,8 @@ def _degrade_discover(envelope: dict[str, Any], max_bytes: int = MCP_MAX_BYTES) 
         return envelope
 
     # Step 2: collapse tiers to `{tier: rep_slug_or_count}` (tier keys preserved).
-    for a in agents:
-        tiers = a.get("tiers") or {}
+    inventories = [a.get("tiers") or {} for a in agents]
+    for a, tiers in zip(agents, inventories):
         a["tiers"] = {
             t: (v.get("rep") if isinstance(v, dict) and v.get("rep") else (v.get("n", 0) if isinstance(v, dict) else v))
             for t, v in tiers.items()
@@ -499,20 +494,44 @@ def _degrade_discover(envelope: dict[str, Any], max_bytes: int = MCP_MAX_BYTES) 
         return envelope
 
     # Step 5: tiers -> counts only (keys still preserved).
-    for a in agents:
-        a["tiers"] = {t: (1 if isinstance(v, str) else v) for t, v in (a.get("tiers") or {}).items()}
+    for a, tiers in zip(agents, inventories):
+        for tier, entry in tiers.items():
+            count = entry.get("n", 0) if isinstance(entry, dict) else entry
+            a["tiers"][tier] = 1 if isinstance(count, str) else count
+    if _json_bytes(envelope) <= max_bytes:
+        return envelope
+
+    # The family index itself can exceed 4 KiB. Keep a prefix and its matching routes.
+    families = envelope["fam"]
+    envelope.update(agents=[], fam={})
+    visible_refs = set()
+    for agent in agents:
+        visible_refs.update(f"{agent['id']}@{channel}" for channel in agent["channels"])
+        visible_families = {
+            family: matches for family, refs in families.items()
+            if (matches := [ref for ref in refs if ref in visible_refs])
+        }
+        candidate = {**envelope, "agents": [*envelope["agents"], agent], "fam": visible_families}
+        if _json_bytes(candidate) > max_bytes:
+            break
+        envelope = candidate
     return envelope
 
 
-def _persist_full_roster(paths: OhBrosPaths, records: list[AgentRecord], mode: str) -> Path | None:
+def _persist_full_roster(
+    paths: OhBrosPaths, records: list[AgentRecord], mode: str, policy: RoutingPolicy, policy_err: str | None,
+) -> Path | None:
     """Persist the un-truncated roster (secret-free: only `env_keys`, never env values)."""
     roster_path = paths.runs_dir / _ROSTER_FILE
     payload = {
         "generated_at": utc_now_iso(),
         "mode": mode,
         "count": len(records),
+        "routing_policy": policy.model_dump(mode="json"),
         "agents": [r.model_dump(mode="json", exclude={"credential_fingerprint"}) for r in records],
     }
+    if policy_err:
+        payload["routing_policy_error"] = policy_err
     try:
         write_text_atomic(roster_path, json.dumps(payload, ensure_ascii=False, indent=1))
     except OSError:
@@ -543,30 +562,39 @@ def oh_bros_discover(
     mode = "probe" if probe else ("full" if refresh else "quick")
     records = engine.discover(mode=mode, reset_breaker=reset_breaker)
 
-    roster_path = _persist_full_roster(paths, records, mode)
+    policy, prefs, policy_err = load_routing_policy_safe(paths)
+    roster_path = _persist_full_roster(paths, records, mode, policy, policy_err)
     try:
         open_keys = {b.key for b in ledger.list_breakers() if b.state == BreakerState.OPEN}
     except Exception:  # noqa: BLE001 - advisory only
         open_keys = set()
     try:
         router: Router | None = Router(ledger, paths=paths)
-        prefs = load_yaml_file(paths.config_dir / "preferences.yaml")
     except Exception:  # noqa: BLE001 - advisory only
-        router, prefs = None, {}
+        router = None
 
     compact_agents: list[dict[str, Any]] = []
     fam: dict[str, list[str]] = {}
     for r in records:
         options = _routable_options(router, r, prefs)
         channels = _channel_health(r, open_keys, options)
+        tier_exempt = policy.is_native_tier_exempt(r.agent_id, r.executor)
+        strict_effort = policy.on_effort_floor_unmet == "strict" and not policy.is_native_effort_exempt(
+            r.agent_id, r.executor,
+        )
         for opt in options:
             ch = opt.provider_channel or "default"
+            if channels[ch] != "ok" or opt.credential in (CredentialStatus.INVALID, CredentialStatus.MISSING):
+                continue
+            below_floor = not tier_exempt and _TIER_ORDER.index(opt.tier) > _TIER_ORDER.index(policy.min_tier)
+            if below_floor or policy.is_model_denied(opt.slug):
+                continue
+            if strict_effort and not resolve_effort_for_option(opt.efforts or r.efforts, None, policy.min_effort)[1]:
+                continue
             family = opt.family if opt.family and opt.family != "unknown" else r.family
             ref = f"{r.agent_id}@{ch}"
-            if channels.get(ch) == "ok" and ref not in fam.setdefault(family, []):
+            if ref not in fam.setdefault(family, []):
                 fam[family].append(ref)
-        if not options and all(v == "ok" for v in channels.values()):
-            fam.setdefault(r.family, []).append(f"{r.agent_id}@{r.provider_channel or 'default'}")
 
         entry: dict[str, Any] = {
             "id": r.agent_id,
@@ -600,6 +628,9 @@ def oh_bros_discover(
         "fam": {k: v for k, v in sorted(fam.items()) if v},
         "agents": compact_agents,
     }
+    summary = {"err": policy_err[:120]} if policy_err else policy.compact_dict()
+    if summary:
+        envelope["policy"] = summary
     return cap_mcp_json(_degrade_discover(envelope))
 
 
@@ -650,6 +681,9 @@ def oh_bros_prepare(
         return _err(guard_err)
 
     paths = resolve_paths()
+    _, _, policy_err = load_routing_policy_safe(paths)
+    if policy_err:
+        return _err(policy_err)
     try:
         run_id = _validated_run_id(run_id, paths)
     except (ValueError, TypeError) as exc:
@@ -820,6 +854,8 @@ def oh_bros_prepare(
             else f"Run `{_resolve_exec_command(task_row['task_id'])}` via background run_command."
         ),
     }
+    if decision.policy_override:
+        response["policy_override"] = True
     if cross_run_warnings:
         response["cross_run_warning"] = _shorten(cross_run_warnings[:3], 160)
     return cap_mcp_json(response)
@@ -1111,6 +1147,9 @@ def oh_bros_decide(
             brief.extra_instructions = f"{brief.extra_instructions}\n\n[Feedback]\n{feedback}".strip()
         new_brief = brief
     elif dec_kind == DecisionKind.REROUTE:
+        policy, _, policy_err = load_routing_policy_safe(paths)
+        if policy_err:
+            return _err(policy_err)
         discovery = DiscoveryEngine(ledger, paths=paths)
         router = Router(ledger, paths=paths)
         agents = discovery.discover(mode="quick")
@@ -1164,6 +1203,10 @@ def oh_bros_decide(
                     escalated_from = current
                 brief.tier = escalated
                 brief.model = None
+        if brief.agent == "auto" and brief.tier in _TIER_ORDER and not (brief.override_reason or "").strip():
+            floor = policy.effective_min_tier(brief.role)
+            if _TIER_ORDER.index(brief.tier) > _TIER_ORDER.index(floor):
+                brief.tier = floor.value
         if rework_reason.strip():
             brief.extra_instructions = f"{brief.extra_instructions}\n\n[Rework Reason]\n{rework_reason.strip()}".strip()
 
@@ -1293,6 +1336,10 @@ def oh_bros_decide(
     }
     if dec_kind == DecisionKind.REROUTE:
         response["tier"] = new_meta.get("tier")
+        response["model"] = new_model
+        response["effort"] = new_effort
+        if routed.degraded_reason is not None:
+            response["degraded"] = routed.degraded_reason
         response["provider_channel"] = new_meta.get("channel")
         if escalated_from:
             response["escalated_from"] = escalated_from
