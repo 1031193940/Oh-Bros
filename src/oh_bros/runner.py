@@ -31,7 +31,8 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -80,6 +81,7 @@ from oh_bros.routing.router import _native_dsh_file_only
 from oh_bros.storage.artifacts import write_text_atomic
 from oh_bros.storage.mission_view import update_mission_file
 from oh_bros.storage.sqlite_ledger import ConflictError, Ledger
+from oh_bros.ui.live_state import LiveActivityTracker
 from oh_bros.workspace.hydrate import hydrate_workspace
 from oh_bros.workspace.isolation import (
     PreparedWorkspace,
@@ -449,7 +451,7 @@ def _wait_for_lease(
 
 def _finish(
     ledger: Ledger, *, task_row: dict[str, Any], attempt: int, state: TaskState, obs: ObservedReport,
-    slot_id: str, claimed: ClaimedReport | None = None,
+    slot_id: str, claimed: ClaimedReport | None = None, tracker: LiveActivityTracker | None = None,
 ) -> TaskExecutionResult:
     if state == TaskState.FAILED and not getattr(obs, "failure_signature", ""):
         # Early deterministic failures (hydration / carry_diff / env resolution) still feed the root-cause streak.
@@ -475,6 +477,9 @@ def _finish(
     )
     res.digest = _build_digest(res)
     ledger.commit_attempt_result(result=res, slot_id=slot_id)
+    if tracker is not None:
+        tracker.finish(state=state.value, summary=res.claimed.summary or obs.failure_detail,
+                       files=obs.diff_files + obs.untracked_files)
     return res
 
 
@@ -574,6 +579,7 @@ def execute_task(
     attempt, slot_id = claim
     stop_hb, hb_thread, lease_lost = _start_heartbeat(ledger, slot_id)
     start_ts = time.monotonic()
+    attempt_cleanup = ExitStack()
     try:
         # A decision (e.g. `reroute`) may have changed brief/agent/model while we waited in the queue:
         # everything below must use the POST-claim row, never the pre-queue snapshot.
@@ -603,6 +609,7 @@ def execute_task(
             feedback=feedback,
             start_ts=start_ts,
             lease_lost=lease_lost,
+            attempt_cleanup=attempt_cleanup,
         )
     except Exception as exc:
         # Crash-safe state machine: never strand the task in RUNNING with no live runner.
@@ -632,6 +639,7 @@ def execute_task(
             pass
         raise
     finally:
+        attempt_cleanup.close()
         stop_hb.set()
         hb_thread.join(timeout=2.0)
         ledger.release_lease(slot_id)
@@ -655,14 +663,24 @@ def _run_claimed_attempt(
     waited_s: float,
     feedback: str,
     start_ts: float,
+    attempt_cleanup: ExitStack,
     lease_lost: threading.Event | None = None,
 ) -> TaskExecutionResult:
     lease_lost = lease_lost or threading.Event()
     task_id = str(task_row["task_id"])
     project_root = Path(run_row["project_root"])
-    contract = load_project_contract(project_root)
     run_dir = paths.runs_dir / task_row["run_id"]
     attempt_dir = run_dir / "tasks" / task_id / f"a{attempt}"
+    tracker = LiveActivityTracker(
+        attempt_dir, run_id=task_row["run_id"], task_id=task_row["task_id"], attempt=attempt,
+        agent_id=agent_id, family=task_row["family"], model=task_row.get("model"),
+        effort=task_row.get("effort"), tier=task_row.get("tier"),
+    )
+    # An exception before a result is committed must still close the attempt's live view.
+    attempt_cleanup.callback(tracker.finish, state=TaskState.INTERRUPTED.value)
+    tracker.set_phase("worktree", "Preparing workspace")
+    finish_attempt = partial(_finish, ledger, task_row=task_row, attempt=attempt, slot_id=slot_id, tracker=tracker)
+    contract = load_project_contract(project_root)
     attempt_dir.mkdir(parents=True, exist_ok=True)
     events_file = attempt_dir / "events.ndjson"
     stderr_file = attempt_dir / "stderr.log"
@@ -690,7 +708,7 @@ def _run_claimed_attempt(
             failure_detail=f"Agent '{agent_id}' executable is no longer installed on this machine.",
             **common_obs,
         )
-        return _finish(ledger, task_row=task_row, attempt=attempt, state=TaskState.INTERRUPTED, obs=obs, slot_id=slot_id)
+        return finish_attempt(state=TaskState.INTERRUPTED, obs=obs)
 
     # ── Step 3: isolated workspace (lease already held) ─────────────────────
     is_read_only = brief.access == AccessMode.READ_ONLY
@@ -710,7 +728,7 @@ def _run_claimed_attempt(
                 failure_kind=FailureKind.PERMISSION_BLOCKED, failure_detail=previous["failure_detail"],
                 **common_obs,
             )
-            return _finish(ledger, task_row=task_row, attempt=attempt, state=TaskState.FAILED, obs=obs, slot_id=slot_id)
+            return finish_attempt(state=TaskState.FAILED, obs=obs)
     is_git, toplevel, head_commit = detect_git_repo(project_root)
     host_root = toplevel or project_root
     base_commit = run_row.get("base_commit") or head_commit
@@ -787,9 +805,10 @@ def _run_claimed_attempt(
                 failure_detail=f"Mode circuit open ({sandbox_reason}): {mode_breaker.reason}",
                 **common_obs,
             )
-            return _finish(ledger, task_row=task_row, attempt=attempt, state=TaskState.FAILED, obs=obs, slot_id=slot_id)
+            return finish_attempt(state=TaskState.FAILED, obs=obs)
 
         # Step 4: Project Dependency Hydration (with Python false-green guard & reparse whitelist!)
+        tracker.set_phase("hydrating", "Hydrating workspace", sandbox_mode=sandbox_mode, worktree_path=str(ws.work_dir))
         hydration = hydrate_workspace(
             project_root=project_root,
             work_dir=ws.work_dir,
@@ -811,7 +830,7 @@ def _run_claimed_attempt(
                 hydration_manifest_ref=str(hydration.manifest_path) if hydration.manifest_path else None,
                 **common_obs,
             )
-            return _finish(ledger, task_row=task_row, attempt=attempt, state=TaskState.FAILED, obs=obs, slot_id=slot_id)
+            return finish_attempt(state=TaskState.FAILED, obs=obs)
         if ws.mode == "dir_snapshot" and hydration.steps_run:
             # Hydration output is part of the starting point, never a worker edit.
             ws.baseline_hashes = snapshot_directory_hashes(ws.work_dir)
@@ -854,9 +873,7 @@ def _run_claimed_attempt(
                         failure_detail=f"carry_diff patch failed to apply ({cpath}): {detail}",
                         **common_obs,
                     )
-                    return _finish(
-                        ledger, task_row=task_row, attempt=attempt, state=TaskState.FAILED, obs=obs, slot_id=slot_id
-                    )
+                    return finish_attempt(state=TaskState.FAILED, obs=obs)
 
         # Render worker prompt (injecting blind review pack content if `review_target` set)
         extra_inst = brief.extra_instructions
@@ -907,9 +924,7 @@ def _run_claimed_attempt(
                     )[:600],
                     **common_obs,
                 )
-                return _finish(
-                    ledger, task_row=task_row, attempt=attempt, state=TaskState.FAILED, obs=obs, slot_id=slot_id
-                )
+                return finish_attempt(state=TaskState.FAILED, obs=obs)
         if lease_lost.is_set():
             poisoned_workspace = True
             obs = _observed(
@@ -922,9 +937,7 @@ def _run_claimed_attempt(
                 failure_detail="Concurrency lease lost before the worker was spawned; attempt aborted.",
                 **common_obs,
             )
-            return _finish(
-                ledger, task_row=task_row, attempt=attempt, state=TaskState.INTERRUPTED, obs=obs, slot_id=slot_id
-            )
+            return finish_attempt(state=TaskState.INTERRUPTED, obs=obs)
         spec = adapter.build_invocation(
             agent=agent,
             brief=effective_brief,
@@ -993,6 +1006,7 @@ def _run_claimed_attempt(
                         if ev.kind == "error" and ev.text:
                             event_errors.append(str(ev.text)[:2000])
                         watchdog.mark_event(event_type=ev.kind)
+                        tracker.record_event(ev, tool_name_fallback=tool_calls.get(ev.call_id or ""))
                     else:
                         watchdog.mark_event(event_type="other")
 
@@ -1018,6 +1032,7 @@ def _run_claimed_attempt(
                 stdout_target=subprocess.PIPE, stderr_target=subprocess.PIPE,
             )
             try:
+                tracker.set_phase("running", "Thinking", pid=getattr(mp.popen, "pid", None))
                 t_out = threading.Thread(target=_drain_stdout, daemon=True)
                 t_err = threading.Thread(target=_drain_stderr, daemon=True)
                 t_out.start()
@@ -1047,6 +1062,8 @@ def _run_claimed_attempt(
         except Exception as exc:
             worker_error = exc
 
+        if worker_error is None:
+            tracker.set_phase("verifying", "Verifying workspace")
         if pre_host_meta is not None:
             post_host_meta = snapshot_critical_host_metadata(project_root=host_root, paths=paths)
             if host_tampered := diff_critical_host_metadata(pre_host_meta, post_host_meta):
@@ -1067,9 +1084,7 @@ def _run_claimed_attempt(
                     **common_obs,
                 )
                 # Avoid Git and verification commands after the worker changes Git configuration or hooks.
-                return _finish(
-                    ledger, task_row=task_row, attempt=attempt, state=TaskState.FAILED, obs=obs, slot_id=slot_id
-                )
+                return finish_attempt(state=TaskState.FAILED, obs=obs)
         if worker_error is not None:
             raise worker_error
 
@@ -1092,9 +1107,7 @@ def _run_claimed_attempt(
                 stderr_artifact_ref=str(stderr_file),
                 **common_obs,
             )
-            return _finish(
-                ledger, task_row=task_row, attempt=attempt, state=TaskState.INTERRUPTED, obs=obs, slot_id=slot_id
-            )
+            return finish_attempt(state=TaskState.INTERRUPTED, obs=obs)
 
         stdout_text = "".join(stdout_chunks)
         stderr_text = "".join(stderr_chunks)
@@ -1306,10 +1319,7 @@ def _run_claimed_attempt(
             stderr_artifact_ref=str(stderr_file),
             **common_obs,
         )
-        result = _finish(
-            ledger, task_row=task_row, attempt=attempt, state=final_state, obs=observed, slot_id=slot_id,
-            claimed=claimed,
-        )
+        result = finish_attempt(state=final_state, obs=observed, claimed=claimed)
 
         all_tasks = ledger.list_tasks(task_row["run_id"])
         all_breakers = [b.model_dump() for b in ledger.list_breakers()]
@@ -1327,9 +1337,7 @@ def _run_claimed_attempt(
                     failure_detail=f"Runner crashed: {type(exc).__name__}: {exc}"[:600],
                     **common_obs,
                 )
-                _finish(
-                    ledger, task_row=task_row, attempt=attempt, state=TaskState.INTERRUPTED, obs=obs, slot_id=slot_id
-                )
+                finish_attempt(state=TaskState.INTERRUPTED, obs=obs)
         except Exception:  # noqa: BLE001 - retain the original crash for the outer recovery path
             pass
         raise

@@ -1616,6 +1616,41 @@ class Ledger:
 
     # ── Raw Telemetry Scorecards (No black-box math!) ───────────────────────
 
+    def list_active_leases(self) -> list[dict[str, Any]]:
+        with self._tx() as conn:
+            rows = conn.execute(
+                """SELECT l.*, t.run_id, t.agent_id, t.role, t.state FROM leases l
+                   LEFT JOIN tasks t ON t.task_id = l.task_id WHERE l.expires_at > ? ORDER BY l.slot_id""",
+                (utc_now_iso(),),
+            )
+            return [dict(row) for row in rows]
+
+    def list_lease_queue(self) -> list[dict[str, Any]]:
+        with self._tx() as conn:
+            rows = conn.execute("SELECT * FROM lease_queue WHERE expires_at > ? ORDER BY ticket", (utc_now_iso(),))
+            return [dict(row) for row in rows]
+
+    def list_scope_leases(self, run_id: str | None = None) -> list[dict[str, Any]]:
+        with self._tx() as conn:
+            rows = conn.execute("SELECT * FROM scope_leases WHERE (? IS NULL OR run_id = ?) ORDER BY id", (run_id, run_id))
+            return [dict(row) for row in rows]
+
+    def list_decisions(self, run_id: str, task_id: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+        with self._tx() as conn:
+            rows = conn.execute(
+                """SELECT * FROM decisions WHERE run_id = ? AND (? IS NULL OR task_id = ?) ORDER BY id DESC LIMIT ?""",
+                (run_id, task_id, task_id, max(0, limit)),
+            )
+            return [dict(row) for row in rows]
+
+    def list_telemetry_summary(self, limit_recent: int = 50) -> dict[str, Any]:
+        stats = "count(*) AS count, coalesce(sum(succeeded), 0) AS succeeded, coalesce(avg(duration_s), 0.0) AS avg_duration_s"
+        with self._tx() as conn:
+            totals = conn.execute(f"SELECT {stats} FROM telemetry").fetchone()
+            groups = conn.execute(f"SELECT agent_id, family, {stats} FROM telemetry GROUP BY agent_id, family ORDER BY agent_id, family")
+            recent = conn.execute("SELECT * FROM telemetry ORDER BY id DESC LIMIT ?", (max(0, limit_recent),))
+            return {"by_agent": [dict(row) for row in groups], "recent": [dict(row) for row in recent], "totals": dict(totals)}
+
     def get_scorecard(self, agent_id: str) -> dict[str, Any]:
         conn = self._connect()
         try:
