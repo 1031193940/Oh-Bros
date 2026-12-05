@@ -128,6 +128,12 @@ class ModeProbeResult(BaseModel):
     tool_degraded: bool = False
     duration_s: float = 0.0
     checked_at: str = Field(default_factory=utc_now_iso)
+    # L3 split verdicts: `llm_passed` = model answered; `shell_passed` = a real shell tool call completed
+    # (None when the shell is intentionally disabled, e.g. read-only mode or not probed).
+    llm_passed: bool | None = None
+    shell_passed: bool | None = None
+    sandbox_mode: str = "native"  # native | worktree_unconfined
+    remediation: str = ""
 
 
 class CredentialFingerprint(BaseModel):
@@ -308,6 +314,8 @@ class ObservedReport(BaseModel):
     stderr_artifact_ref: str | None = None
     # Deterministic root-cause fingerprint ("" for success / infra / transient failures).
     failure_signature: str = ""
+    # Effective worker sandbox after the hard policy guard: native | worktree_unconfined.
+    sandbox_mode_used: str = "native"
 
 
 class TaskExecutionResult(BaseModel):

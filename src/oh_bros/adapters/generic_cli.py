@@ -29,7 +29,10 @@ class GenericCLIAdapter:
         fallback_write_sandbox: bool,
         provider: str | None = None,
         env_overrides: dict[str, str] | None = None,
+        sandbox_mode: str = "native",
+        disable_shell_tools: bool = False,
     ) -> InvocationSpec:
+        # Declarative CLIs have no sandbox / per-tool switches: both policy knobs are accepted and ignored.
         assert agent.selected_binary, f"{self.agent_id} binary missing"
         args_key = "read_only_args" if brief.access == AccessMode.READ_ONLY else "write_args"
         raw_args = self.config.get(args_key) or self.config.get("args") or []

@@ -4,9 +4,11 @@ Cordis plugin IDs verified live against `dsh --profile headless --dump-default-c
 - Re-enables `authorization`, `credentials`, and `deepseek-account` when `DEEPSEEK_API_KEY` is not exported,
   and carries over non-UI LLM provider layers (`llm-pi-ai`, `agent-default-model`) from desktop profile.
 - Sets `approval.policy = never` + matching `permission.presets` to prevent headless approval deadlocks.
-- Pins `sandbox-policy` to `read-only` or `workspace-write` + `workspaceRoot = cwd`.
+- Pins `sandbox-policy` to `read-only` or `workspace-write` + `workspaceRoot = cwd` (write tasks only may get
+  `danger-full-access` when the sandbox policy guard verified a `worktree_unconfined` opt-in).
 - Disables `user-questions`, `session-title-llm`, `mcp-resources`, any installed `@deepseek-ai/dsh-mcp-client`,
-  and (in read-only mode) `tool-bash`, `tool-pwsh`, `tool-jobs`, `tool-workflow`.
+  and (in read-only mode or native degraded `disable_shell_tools` mode) `tool-bash`, `tool-pwsh`, `tool-jobs`,
+  `tool-workflow`.
 """
 
 from __future__ import annotations
@@ -23,11 +25,13 @@ import yaml
 from oh_bros.adapters.base import InvocationSpec, NormalizedEvent, apply_safe_env_overrides
 from oh_bros.contracts import AccessMode, AgentRecord, CredentialStatus, ModelOption, TaskBrief
 from oh_bros.discovery.locators import IS_WINDOWS, parse_dsh_cmd_direct_launch
+from oh_bros.execution.sandbox_policy import SANDBOX_WORKTREE_UNCONFINED
 from oh_bros.workspace.hydrate import build_shell_invocation
 
 _DSH_EFFORTS = ("low", "medium", "high", "max")
 _NATIVE_PROVIDER = "deepseek-official"
 _SECRET_KEY_PARTS = ("key", "token", "secret", "passw", "auth", "credential", "cookie", "bearer")
+_SHELL_TOOL_IDS = ("tool-bash", "tool-pwsh", "tool-jobs", "tool-workflow")
 
 
 def infer_model_family(model_name: str | None, fallback: str = "deepseek") -> str:
@@ -189,9 +193,28 @@ def generate_dsh_overlay(
     reuse_desktop_credentials: bool = True,
     provider: str | None = None,
     env: Mapping[str, str] | None = None,
+    sandbox_mode: str = "native",
+    disable_shell_tools: bool = False,
 ) -> list[dict[str, Any]]:
-    """Build the verified Cordis `--patch` overlay array for a single headless DSH task."""
-    sandbox_mode = "read-only" if read_only else "workspace-write"
+    """Build the verified Cordis `--patch` overlay array for a single headless DSH task.
+
+    Hard policy: `read_only` is ALWAYS `read-only` with shell tools disabled. Only a write task with the
+    policy-verified `sandbox_mode="worktree_unconfined"` gets `danger-full-access`; every other value falls back to
+    `workspace-write` with no `danger-full-access` preset. `disable_shell_tools` (native degraded mode for a broken
+    Windows `pwsh` sandbox) disables shell tools so DSH sticks to its file tools.
+    """
+    if read_only:
+        policy_mode = "read-only"
+    elif sandbox_mode == SANDBOX_WORKTREE_UNCONFINED:
+        policy_mode = "danger-full-access"
+    else:
+        policy_mode = "workspace-write"
+    presets: dict[str, dict[str, str]] = {
+        "read-only": {"sandbox": "read-only", "approval": "never"},
+        "workspace-write": {"sandbox": "workspace-write", "approval": "never"},
+    }
+    if policy_mode == "danger-full-access":
+        presets["danger-full-access"] = {"sandbox": "danger-full-access", "approval": "never"}
     plat = "win32" if platform.system() == "Windows" else ("darwin" if platform.system() == "Darwin" else None)
 
     overlay: list[dict[str, Any]] = []
@@ -215,18 +238,15 @@ def generate_dsh_overlay(
             {
                 "id": "sandbox-policy",
                 "config": {
-                    "mode": sandbox_mode,
+                    "mode": policy_mode,
                     "workspaceRoot": str(cwd.resolve()),
                 },
             },
             {
                 "id": "permission",
                 "config": {
-                    "defaultPreset": sandbox_mode,
-                    "presets": {
-                        "read-only": {"sandbox": "read-only", "approval": "never"},
-                        "workspace-write": {"sandbox": "workspace-write", "approval": "never"},
-                    },
+                    "defaultPreset": policy_mode,
+                    "presets": presets,
                 },
             },
             {"id": "user-questions", "disabled": True},
@@ -239,8 +259,8 @@ def generate_dsh_overlay(
     for mcp_id in _find_user_mcp_plugin_ids(env):
         overlay.append({"id": mcp_id, "disabled": True})
 
-    if read_only:
-        for tool_id in ("tool-bash", "tool-pwsh", "tool-jobs", "tool-workflow"):
+    if read_only or disable_shell_tools:
+        for tool_id in _SHELL_TOOL_IDS:
             overlay.append({"id": tool_id, "disabled": True})
 
     # Inherit Desktop LLM provider configuration (`llm-pi-ai` + `agent-default-model`) cleanly
@@ -292,6 +312,14 @@ def build_dsh_launcher(
     return argv, {}, ["Fallback to controlled cmd /d /s /c wrapper."]
 
 
+def _int_or_none(value: Any) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _tool_name(obj: dict[str, Any]) -> str:
+    return str(obj.get("tool") or obj.get("name") or "")
+
+
 class DeepSeekHarnessAdapter:
     agent_id = "deepseek-harness"
 
@@ -310,6 +338,8 @@ class DeepSeekHarnessAdapter:
         provider: str | None = None,
         env_overrides: dict[str, str] | None = None,
         overlay_path: Path | None = None,
+        sandbox_mode: str = "native",
+        disable_shell_tools: bool = False,
     ) -> InvocationSpec:
         assert agent.selected_binary, "deepseek-harness binary missing"
         env = apply_safe_env_overrides(
@@ -332,7 +362,11 @@ class DeepSeekHarnessAdapter:
             if option or len(matching) == 1:
                 provider = (option or matching[0]).provider
 
-        is_read_only = brief.access == AccessMode.READ_ONLY and not fallback_write_sandbox
+        # Blocker B1: a read-only task stays read-only; `fallback_write_sandbox` NEVER flips it to a write sandbox.
+        is_read_only = brief.access == AccessMode.READ_ONLY
+        policy_notes: list[str] = []
+        if is_read_only and fallback_write_sandbox:
+            policy_notes.append("read_only mode breaker is open, but read-only tasks never escalate; keeping read-only sandbox.")
         overlay = generate_dsh_overlay(
             cwd=cwd,
             read_only=is_read_only,
@@ -341,6 +375,8 @@ class DeepSeekHarnessAdapter:
             reuse_desktop_credentials=True,
             provider=provider,
             env=env,
+            sandbox_mode="native" if is_read_only else sandbox_mode,
+            disable_shell_tools=disable_shell_tools,
         )
         overlay_path = write_dsh_overlay_file(overlay_path or attempt_dir / "dsh_overlay.yml", overlay)
 
@@ -362,7 +398,7 @@ class DeepSeekHarnessAdapter:
             cwd=cwd,
             env=env,
             stdin_bytes=prompt_text.encode("utf-8"),
-            notes=notes,
+            notes=[*policy_notes, *notes],
         )
 
     def parse_event_line(self, line: str) -> NormalizedEvent | None:
@@ -378,6 +414,7 @@ class DeepSeekHarnessAdapter:
 
         sid = obj.get("sessionId") or obj.get("session_id")
         ev_type = str(obj.get("type") or obj.get("event") or "").lower()
+        call_id = str(obj.get("callId") or obj.get("call_id") or "") or None
 
         if ev_type == "session" and sid:
             return NormalizedEvent(kind="session_started", session_id=str(sid), raw=obj)
@@ -391,13 +428,32 @@ class DeepSeekHarnessAdapter:
             return NormalizedEvent(kind="other", session_id=str(sid) if sid else None, raw=obj)
 
         if "tool" in ev_type and ("end" in ev_type or "result" in ev_type):
-            return NormalizedEvent(kind="tool_end", session_id=str(sid) if sid else None, raw=obj)
+            payload = obj.get("result") or obj.get("output")
+            exit_code = _int_or_none(obj.get("exitCode", obj.get("exit_code")))
+            if isinstance(payload, dict):
+                nested = payload.get("output") or payload.get("stdout") or payload.get("text")
+                if exit_code is None:
+                    exit_code = _int_or_none(payload.get("exitCode", payload.get("exit_code")))
+                payload = nested
+            status = str(obj.get("status") or "").lower()
+            if exit_code is None and (status == "error" or obj.get("isError") is True or obj.get("is_error") is True):
+                exit_code = 1  # tool reported failure without an explicit exit code
+            return NormalizedEvent(
+                kind="tool_end",
+                session_id=str(sid) if sid else None,
+                text=payload if isinstance(payload, str) else None,
+                tool_name=_tool_name(obj),
+                raw=obj,
+                call_id=call_id,
+                exit_code=exit_code,
+            )
         if "tool" in ev_type and ("start" in ev_type or "call" in ev_type):
             return NormalizedEvent(
                 kind="tool_start",
                 session_id=str(sid) if sid else None,
-                tool_name=str(obj.get("name") or obj.get("tool") or ""),
+                tool_name=_tool_name(obj),
                 raw=obj,
+                call_id=call_id,
             )
 
         if ev_type == "final":

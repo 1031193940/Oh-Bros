@@ -109,6 +109,9 @@ class NormalizedEvent:
     text: str | None = None
     tool_name: str | None = None
     raw: dict[str, Any] | None = None
+    # Tool-call correlation (L3 shell/read probes): vendor call id and, for shell commands, the exit code.
+    call_id: str | None = None
+    exit_code: int | None = None
 
 
 class SessionStreamAdapter(Protocol):
@@ -128,6 +131,8 @@ class SessionStreamAdapter(Protocol):
         fallback_write_sandbox: bool,
         provider: str | None = None,
         env_overrides: dict[str, str] | None = None,
+        sandbox_mode: str = "native",
+        disable_shell_tools: bool = False,
     ) -> InvocationSpec: ...
 
     def parse_event_line(self, line: str) -> NormalizedEvent | None: ...

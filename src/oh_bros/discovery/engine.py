@@ -5,12 +5,14 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
-import tempfile
 import threading
 import time
 import tomllib
+import uuid
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from importlib import resources
 from pathlib import Path
@@ -27,7 +29,6 @@ from oh_bros.adapters.base import (
     is_auth_env_key,
 )
 from oh_bros.adapters.deepseek_harness import (
-    DeepSeekHarnessAdapter,
     build_dsh_launcher,
     infer_model_family,
     inspect_dsh_all_model_options,
@@ -58,12 +59,25 @@ from oh_bros.discovery.credentials import (
 )
 from oh_bros.discovery.locators import (
     IS_WINDOWS,
+    _check_accessible,
+    _dedupe_candidates,
+    _locate_from_machine_override,
+    _locate_on_path,
     locate_claude_code,
     locate_codex,
     locate_custom_cli,
     locate_deepseek_harness,
 )
 from oh_bros.execution.process_tree import spawn_managed_process
+from oh_bros.execution.sandbox_policy import (
+    SANDBOX_NATIVE,
+    SANDBOX_WORKTREE_UNCONFINED,
+    detect_sandbox_error_signature,
+    diff_critical_host_metadata,
+    resolve_sandbox_mode,
+    snapshot_critical_host_metadata,
+)
+from oh_bros.execution.watchdog import ActivityWatchdog
 from oh_bros.paths import OhBrosPaths, load_yaml_file, resolve_paths
 from oh_bros.routing.circuit_breaker import (
     CircuitBreakerManager,
@@ -81,6 +95,12 @@ _SEMVER_RE = re.compile(r"(\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.\-]+)?)")
 _CREATE_NO_WINDOW = 0x08000000 if IS_WINDOWS else 0
 _TOOL_DEGRADED_RE = re.compile(r"<\s*(?:invoke|function_calls|antml:invoke)\b", re.IGNORECASE)
 _DSH_PROBE_LOCK = threading.Lock()
+_PROBE_NONCE_FILE = ".oh_bros_probe_nonce.txt"
+_SHELL_TOOLS = frozenset({"command_execution", "pwsh", "bash"})
+_PROBE_TIMEOUTS = {"codex": 20.0, "deepseek-harness": 15.0, "claude-code": 25.0}
+_CHANNEL_PROBE_FAILURES = frozenset({
+    FailureKind.AUTH_EXPIRED, FailureKind.QUOTA_EXHAUSTED, FailureKind.RATE_LIMITED,
+})
 _CREDENTIAL_RANK = {
     CredentialStatus.VERIFIED: 4, CredentialStatus.PRESENT: 3, CredentialStatus.UNKNOWN: 2,
     CredentialStatus.MISSING: 1, CredentialStatus.INVALID: 0,
@@ -350,6 +370,36 @@ def _select_best_candidate(
     return accessible[0]
 
 
+def _quick_windows_codex_candidates(machine: dict, cached: AgentRecord | None) -> list[BinaryCandidate]:
+    """Check common paths and revalidate cached candidates without launching Get-AppxPackage."""
+    candidates = _locate_from_machine_override("codex", machine) + _locate_on_path(["codex"])
+    for candidate in cached.candidates if cached else ():
+        if candidate.source != "user_config":
+            accessible, error = _check_accessible(Path(candidate.path))
+            candidates.append(candidate.model_copy(update={"accessible": accessible, "error": error}))
+    known = [Path.home() / ".codex" / ".sandbox-bin" / "codex.exe"]
+    if appdata := os.environ.get("APPDATA"):
+        known.append(Path(appdata) / "npm" / "codex.cmd")
+    if local_app := os.environ.get("LOCALAPPDATA"):
+        bin_root = Path(local_app) / "OpenAI" / "Codex" / "bin"
+        try:
+            known[:0] = [directory / "codex.exe" for directory in sorted(bin_root.iterdir(), reverse=True)[:10]]
+        except OSError:
+            pass
+    windows_apps = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "WindowsApps"
+    try:
+        packages = sorted(windows_apps.glob("OpenAI.Codex_*"), reverse=True)[:5]
+        known.extend(package / "app" / "resources" / "codex.exe" for package in packages)
+    except OSError:
+        pass
+    for path in known:
+        if _check_accessible(path)[0]:
+            candidates.append(BinaryCandidate(
+                path=str(path), source="known", entry_type="cmd" if path.suffix == ".cmd" else "exe",
+            ))
+    return _dedupe_candidates(candidates)
+
+
 class DiscoveryEngine:
     """Discovers available agents (<200ms L0 incremental) and manages L0-L3 probes."""
 
@@ -385,18 +435,21 @@ class DiscoveryEngine:
             "deepseek-harness": locate_deepseek_harness,
         }
         records: list[AgentRecord] = []
+        pending_probes: list[AgentRecord] = []
 
         def discover_cli(agent_id: str, adapter: str, config: dict[str, Any] | None = None) -> None:
             builtin = config is None
             config = config or {}
+            cached = self.ledger.get_agent_record(agent_id)
             if config.get("command"):
                 candidates = locate_custom_cli(str(config["command"]))
+            elif mode == "quick" and IS_WINDOWS and adapter == "codex":
+                candidates = _quick_windows_codex_candidates(machine, cached)
             elif adapter in locators:
                 candidates = locators[adapter](machine)
             else:
                 return
 
-            cached = self.ledger.get_agent_record(agent_id)
             cached_binary = cached.selected_binary if cached else None
             env = _configured_env(config)
             credential_paths = _credential_paths(config)
@@ -414,7 +467,7 @@ class DiscoveryEngine:
             selected = _select_best_candidate(
                 adapter,
                 candidates,
-                fetch_versions=mode != "quick" or cached_binary not in {c.path for c in candidates if c.accessible},
+                fetch_versions=mode != "quick",
                 preferred_path=cached_binary,
                 env_overrides=env,
                 strip_inherited_auth=bound,
@@ -543,7 +596,7 @@ class DiscoveryEngine:
                         option.credential = CredentialStatus.VERIFIED
             self._refresh_channel_states(rec)
             if mode == "probe" and binary and not missing_binding and (probe_agents is None or agent_id in probe_agents):
-                self._run_l3_probes(rec, cwd=cwd or Path.cwd())
+                pending_probes.append(rec)
 
             self._summarize(rec, preferences)
             if builtin and adapter == "codex":
@@ -557,6 +610,14 @@ class DiscoveryEngine:
             for agent_id, config in custom.items():
                 if isinstance(agent_id, str) and isinstance(config, dict) and agent_id not in locators:
                     discover_cli(agent_id, str(config.get("adapter") or "generic_cli"), config)
+
+        if pending_probes:
+            probe_root = cwd or Path.cwd()
+            with ThreadPoolExecutor(max_workers=min(4, len(pending_probes))) as executor:
+                futures = [executor.submit(self._run_l3_probes, rec, cwd=probe_root) for rec in pending_probes]
+                for rec, future in zip(pending_probes, futures):
+                    future.result()
+                    self.ledger.save_agent_record(rec)
 
         for agent_id in ("native:research", "native:browser", "native:self"):
             metadata = prior_agents.get(agent_id, {})
@@ -663,70 +724,109 @@ class DiscoveryEngine:
 
 
     def _run_l3_probes(self, rec: AgentRecord, *, cwd: Path) -> None:
-        """Probe the active channel through the same adapter used to execute tasks."""
-        adapter = get_adapter(rec.agent_id, self.paths, adapter_kind=rec.adapter)
+        """Probe the active channel against a fresh fixture outside the project."""
+        adapter = get_adapter(rec.agent_id, paths=self.paths, adapter_kind=rec.adapter)
+        adapter_id = adapter.agent_id
         env_overrides = resolve_custom_env_overrides(rec.agent_id, self.paths)
         active = _active_option(rec)
-        modes = (AccessMode.READ_ONLY, AccessMode.WRITE) if rec.adapter == "codex" else (AccessMode.READ_ONLY,)
-        prompt = "Reply with exactly the single token: OH_BROS_PROBE_OK. Do not edit any files."
-        self.paths.cache_dir.mkdir(parents=True, exist_ok=True)
-        is_dsh = isinstance(adapter, DeepSeekHarnessAdapter)
-        overlay_path = self.paths.cache_dir / f"dsh_probe_{os.getpid()}.yml" if is_dsh else None
-        with tempfile.TemporaryDirectory(prefix="probe_", dir=self.paths.cache_dir) as directory:
+        modes = (AccessMode.READ_ONLY, AccessMode.WRITE) if adapter_id in _PROBE_TIMEOUTS else (AccessMode.READ_ONLY,)
+        safe_agent_id = re.sub(r"[^a-zA-Z0-9_.-]", "_", rec.agent_id)[:64]
+        probe_dir = self.paths.cache_dir / f"probe-{safe_agent_id}-{os.getpid()}-{uuid.uuid4().hex[:6]}"
+        probe_dir.mkdir(parents=True)
+        try:
+            sandbox_options = dict(
+                agent_id=rec.agent_id, access=AccessMode.WRITE, cwd=probe_dir,
+                project_root=cwd, paths=self.paths,
+            )
+            write_sandbox, sandbox_reason = resolve_sandbox_mode(**sandbox_options, allow_temp_dir=self.paths.cache_dir)
+            if sandbox_reason == "cwd_guard_rejected:allow_temp_dir_outside_cache_or_tmp":
+                # The policy accepts a strict descendant of the cache root.
+                write_sandbox, _ = resolve_sandbox_mode(**sandbox_options, allow_temp_dir=probe_dir)
             for mode in modes:
-                with _DSH_PROBE_LOCK if is_dsh else nullcontext():
-                    try:
-                        result = self._probe_mode(
-                            adapter, rec, mode, prompt, cwd, Path(directory), active, env_overrides, overlay_path,
-                        )
-                    finally:
-                        if overlay_path:
-                            overlay_path.unlink(missing_ok=True)
+                nonce = f"OH_BROS_NONCE_{uuid.uuid4().hex[:10]}"
+                (probe_dir / _PROBE_NONCE_FILE).write_text(nonce, encoding="utf-8")
+                sandbox_mode = write_sandbox if mode == AccessMode.WRITE else SANDBOX_NATIVE
+                lock = _DSH_PROBE_LOCK if adapter_id == "deepseek-harness" else nullcontext()
+                with lock:
+                    result = self._probe_mode(
+                        adapter, rec, mode, probe_dir, cwd, active, env_overrides, sandbox_mode, nonce,
+                    )
                 rec.mode_probes[mode.value] = result
                 self._apply_probe_outcome(rec, rec.version or "unknown", mode.value, result)
+        finally:
+            shutil.rmtree(probe_dir)
 
         if any(result.passed for result in rec.mode_probes.values()):
             rec.health = HealthLevel.L3
+        elif rec.health == HealthLevel.L3:
+            rec.health = HealthLevel.L2 if rec.version or rec.agent_id != rec.adapter else HealthLevel.L0
 
     def _probe_mode(
         self,
         adapter: SessionStreamAdapter,
         rec: AgentRecord,
         mode: AccessMode,
-        prompt: str,
-        cwd: Path,
-        attempt_dir: Path,
+        probe_dir: Path,
+        project_root: Path,
         active: ModelOption | None,
         env_overrides: dict[str, str],
-        overlay_path: Path | None = None,
+        sandbox_mode: str,
+        nonce: str,
     ) -> ModeProbeResult:
-        probe_options = {"overlay_path": overlay_path} if overlay_path else {}
+        adapter_id = adapter.agent_id
+        shell_probe = mode == AccessMode.WRITE or adapter_id == "codex"
+        read_probe = not shell_probe and adapter_id in ("claude-code", "deepseek-harness")
+        if shell_probe:
+            prompt = f"Use a shell command to read and print {_PROBE_NONCE_FILE} in the current directory."
+        elif read_probe:
+            tool = "Read" if adapter_id == "claude-code" else "read"
+            prompt = f"Use the {tool} file tool to read {_PROBE_NONCE_FILE} in the current directory. Reply with its contents."
+        else:
+            prompt = "Reply with exactly the single token: OH_BROS_PROBE_OK."
+        prompt += " Do not edit any files."
+
         efforts = (active.efforts if active else None) or rec.efforts
         spec = adapter.build_invocation(
             agent=rec,
             brief=TaskBrief(goal=prompt, access=mode),
             prompt_text=prompt,
-            cwd=cwd,
-            attempt_dir=attempt_dir,
+            cwd=probe_dir,
+            attempt_dir=probe_dir,
             model=rec.default_model if rec.default_model != "default" else None,
             effort="low" if "low" in efforts else None,
             resume_session_id=None,
             fallback_write_sandbox=False,
             provider=active.provider if active else None,
             env_overrides=env_overrides,
-            **probe_options,
+            sandbox_mode=sandbox_mode,
+            disable_shell_tools=read_probe,
         )
-        timeout = 35.0
-        if rec.adapter == "codex":
-            timeout = 30.0
-            if isinstance(spec.argv, list):
-                spec.argv.insert(-1, "--ephemeral")
-        elif overlay_path:
-            timeout = 45.0
-        return self._exec_probe(
-            argv=spec.argv, cwd=spec.cwd, stdin_bytes=spec.stdin_bytes,
-            timeout_s=timeout, env=spec.env, adapter=adapter,
+        if adapter_id == "codex" and isinstance(spec.argv, list):
+            spec.argv.insert(-1, "--ephemeral")
+        pre_host_meta = (
+            snapshot_critical_host_metadata(project_root=project_root, paths=self.paths)
+            if sandbox_mode == SANDBOX_WORKTREE_UNCONFINED else None
         )
+        result = self._exec_probe(
+            argv=spec.argv, cwd=spec.cwd, stdin_bytes=spec.stdin_bytes, env=spec.env, adapter=adapter,
+            timeout_s=_PROBE_TIMEOUTS.get(adapter_id, 25.0), mode=mode.value,
+            sandbox_mode=sandbox_mode, nonce=nonce, shell_probe=shell_probe, read_probe=read_probe,
+        )
+        if pre_host_meta is not None:
+            post_host_meta = snapshot_critical_host_metadata(project_root=project_root, paths=self.paths)
+            if host_tampered := diff_critical_host_metadata(pre_host_meta, post_host_meta):
+                result.passed = result.shell_passed = result.llm_passed = False
+                result.reason = f"Critical host metadata modified under worktree_unconfined: {host_tampered}"
+                result.remediation = "Inspect and restore the reported host metadata before retrying."
+        if result.shell_passed is False and sandbox_mode == SANDBOX_NATIVE:
+            result.remediation = (
+                "For Windows sandbox hangs or DLL initialization failures, review Windows Defender/SentinelOne "
+                "exclusions for the CLI sandbox with your security administrator. For ACL failures, repair NTFS "
+                "WRITE_DAC on the sandbox/worktree paths. To explicitly opt in for isolated write worktrees, add "
+                f"sandbox: {{ per_agent: {{ {rec.agent_id}: worktree_unconfined }} }} to ~/.oh-bros/config/machine.yaml. "
+                "A worktree is a working directory, not an OS or network isolation boundary."
+            )
+        return result
 
     def _exec_probe(
         self,
@@ -737,50 +837,135 @@ class DiscoveryEngine:
         timeout_s: float,
         env: dict[str, str],
         adapter: SessionStreamAdapter,
+        mode: str,
+        sandbox_mode: str,
+        nonce: str,
+        shell_probe: bool,
+        read_probe: bool,
     ) -> ModeProbeResult:
-        start = time.monotonic()
+        watchdog = ActivityWatchdog(total_timeout_s=timeout_s, tool_idle_timeout_s=10.0, reasoning_timeout_s=timeout_s)
         try:
             mp = spawn_managed_process(argv, cwd=cwd, env=env, stdin_bytes=stdin_bytes)
         except OSError as error:
-            return ModeProbeResult(mode="", passed=False, reason=f"Could not start probe: {error}")
-        try:
-            try:
-                stdout_bytes, stderr_bytes = mp.popen.communicate(timeout=timeout_s)
-            except subprocess.TimeoutExpired:
-                mp.terminate_tree()
-                try:
-                    mp.popen.communicate(timeout=2.0)
-                except subprocess.TimeoutExpired:
-                    pass
-                return ModeProbeResult(
-                    mode="", passed=False,
-                    reason=f"Probe timed out after {timeout_s:.0f}s (possible sandbox/approval hang).",
-                    duration_s=round(time.monotonic() - start, 2),
-                )
-        finally:
-            mp.close()
+            return ModeProbeResult(
+                mode=mode, passed=False, llm_passed=False, shell_passed=False if shell_probe else None,
+                sandbox_mode=sandbox_mode, reason=f"Could not start probe: {error}",
+            )
 
-        duration = round(time.monotonic() - start, 2)
-        stdout_text = stdout_bytes.decode("utf-8", errors="replace")
-        stderr_text = stderr_bytes.decode("utf-8", errors="replace")
+        tool_calls: dict[str, str] = {}
+        shell_outputs: list[str] = []
+        read_outputs: list[str] = []
+        all_tool_outputs: list[str] = []
+        messages: list[str] = []
+        errors: list[str] = []
+        stdout: list[str] = []
+        stderr: list[str] = []
+
+        def drain_stdout() -> None:
+            assert mp.popen.stdout is not None
+            with mp.popen.stdout as stream:
+                for raw_line in stream:
+                    line = raw_line.decode("utf-8", errors="replace")
+                    stdout.append(line)
+                    try:
+                        event = adapter.parse_event_line(line)
+                    except (ValueError, TypeError, RecursionError):
+                        continue
+                    if event is None:
+                        continue
+                    watchdog.mark_event(event_type=event.kind)
+                    if event.kind == "tool_start" and event.call_id and event.tool_name:
+                        tool_calls[event.call_id] = event.tool_name
+                    elif event.kind == "tool_end" and event.text:
+                        all_tool_outputs.append(event.text)
+                        name = (event.tool_name or tool_calls.get(event.call_id or "", "")).lower()
+                        if name in _SHELL_TOOLS and event.exit_code in (None, 0):
+                            if name != "command_execution" or event.exit_code == 0:
+                                shell_outputs.append(event.text)
+                        elif name == "read" and event.exit_code in (None, 0):
+                            read_outputs.append(event.text)
+                    elif event.kind in ("message", "final") and event.text and event.text.strip():
+                        messages.append(event.text)
+                    elif event.kind == "error":
+                        errors.append(event.text or "Probe emitted an error event.")
+
+        def drain_stderr() -> None:
+            assert mp.popen.stderr is not None
+            with mp.popen.stderr as stream:
+                stderr.extend(line.decode("utf-8", errors="replace") for line in stream)
+
+        readers = [threading.Thread(target=drain, daemon=True) for drain in (drain_stdout, drain_stderr)]
+        timed_out = ""
+        try:
+            for reader in readers:
+                reader.start()
+            while mp.poll() is None or any(reader.is_alive() for reader in readers):
+                hit, timed_out = watchdog.check()
+                if hit:
+                    mp.terminate_tree()
+                    break
+                time.sleep(0.02)
+        finally:
+            if mp.poll() is None:
+                mp.terminate_tree()
+            mp.close()
+            for reader in readers:
+                reader.join(timeout=0.25)
+
+        stdout_text, stderr_text = "".join(stdout), "".join(stderr)
         tool_degraded = bool(_TOOL_DEGRADED_RE.search(stdout_text))
-        errors = [
-            event.text or ""
-            for line in stdout_text.splitlines()
-            if (event := adapter.parse_event_line(line)) is not None and event.kind == "error"
-        ]
+        exit_code = mp.popen.returncode
         kind, detail = classify_failure(
-            exit_code=mp.popen.returncode if mp.popen.returncode is not None else 1,
-            stdout_text=stdout_text,
-            stderr_text=stderr_text,
-            tool_degraded=tool_degraded,
-            event_errors=errors,
+            exit_code=exit_code if exit_code is not None else 1,
+            stdout_text=stdout_text, stderr_text=stderr_text, tool_degraded=tool_degraded,
+            event_errors=errors, tool_outputs=all_tool_outputs,
         )
+        sandbox_tag = next(
+            (tag for output in (*all_tool_outputs, *errors, stderr_text)
+             if (tag := detect_sandbox_error_signature(output))),
+            None,
+        )
+        if kind not in _CHANNEL_PROBE_FAILURES and (errors or stderr_text):
+            # Shell signatures take precedence in task classification. Probe health also tracks provider failures.
+            for diagnostics in (*errors, stderr_text):
+                channel_kind, channel_detail = classify_failure(exit_code=1, stdout_text="", stderr_text=diagnostics)
+                if channel_kind in _CHANNEL_PROBE_FAILURES:
+                    kind, detail = channel_kind, channel_detail
+                    break
+        llm_passed = (exit_code == 0 or bool(messages)) and kind not in _CHANNEL_PROBE_FAILURES
+        nonce_pattern = re.compile(rf"\b{re.escape(nonce)}\b")
+        shell_passed = None
+        if shell_probe:
+            shell_passed = not timed_out and not sandbox_tag and any(map(nonce_pattern.search, shell_outputs))
+
+        if shell_probe:
+            verified = shell_passed
+        elif read_probe:
+            evidence = [*read_outputs, *messages] if adapter.agent_id == "claude-code" else read_outputs
+            verified = any(map(nonce_pattern.search, evidence))
+        else:
+            verified = True  # Declarative CLI adapters have no structured tool protocol.
+        passed = bool(
+            llm_passed and verified and not timed_out and not sandbox_tag
+            and (kind == FailureKind.NONE or (kind == FailureKind.CRASH and messages and not errors))
+        )
+        if passed:
+            reason = "ok"
+        elif kind in _CHANNEL_PROBE_FAILURES:
+            reason = f"{kind.value}: {detail}"
+        elif sandbox_tag:
+            reason = f"sandbox_broken: {sandbox_tag}"
+        elif timed_out:
+            reason = f"sandbox_broken: probe {timed_out} (possible sandbox/approval hang)"
+        elif kind != FailureKind.NONE:
+            reason = f"{kind.value}: {detail}"
+        else:
+            reason = "shell tool did not return the fixture nonce" if shell_probe else "probe read could not be verified"
         return ModeProbeResult(
-            mode="", passed=kind == FailureKind.NONE,
-            reason="ok" if kind == FailureKind.NONE else f"{kind.value}: {detail}",
-            tool_degraded=tool_degraded, duration_s=duration,
+            mode=mode, passed=passed, reason=reason, llm_passed=llm_passed, shell_passed=shell_passed,
+            sandbox_mode=sandbox_mode, tool_degraded=tool_degraded, duration_s=round(time.monotonic() - watchdog.started_at, 2),
         )
+
 
     def _apply_probe_outcome(
         self,
@@ -790,7 +975,12 @@ class DiscoveryEngine:
         res: ModeProbeResult,
     ) -> None:
         res.mode = mode_name
-        mode_key = mode_breaker_key(rec.agent_id, version, mode_name)
+        mode_key = mode_breaker_key(rec.agent_id, version, mode_name, sandbox_mode=res.sandbox_mode)
+        passed = res.passed and (mode_name != "write" or res.shell_passed is True)
+        file_only = (
+            rec.agent_id == "deepseek-harness" and mode_name == "write" and res.sandbox_mode == SANDBOX_NATIVE
+            and res.llm_passed is True and res.shell_passed is False
+        )
         channel = resolve_channel_key(
             rec.vendor, rec.account_fingerprint, rec.provider_channel if rec.provider_channel != "default" else None,
         )
@@ -799,7 +989,7 @@ class DiscoveryEngine:
             keys.append(account_breaker_key(rec.vendor, rec.account_fingerprint))
         active_options = [option for option in rec.model_options if option.provider_channel == channel]
         reason = res.reason or "probe failed"
-        if res.passed or reason.startswith(f"{FailureKind.AUTH_EXPIRED.value}:"):
+        if passed or reason.startswith(f"{FailureKind.AUTH_EXPIRED.value}:"):
             # A probe can refresh credential metadata while it runs.
             custom = load_yaml_file(self.paths.config_dir / "custom_agents.yaml").get("agents")
             config = custom.get(rec.agent_id) if isinstance(custom, dict) else None
@@ -814,7 +1004,7 @@ class DiscoveryEngine:
                 env_overrides=_configured_env(config),
             )
 
-        if res.passed:
+        if passed:
             self.breakers.record_success(mode_key)
             for key in keys:
                 self.breakers.record_success(key)
@@ -824,10 +1014,7 @@ class DiscoveryEngine:
                 option.credential = CredentialStatus.VERIFIED
             rec.auth_state = AuthState.VERIFIED
         else:
-            channel_failures = {
-                FailureKind.AUTH_EXPIRED, FailureKind.QUOTA_EXHAUSTED, FailureKind.RATE_LIMITED,
-            }
-            kind = next((kind for kind in channel_failures if reason.startswith(f"{kind.value}:")), None)
+            kind = next((kind for kind in _CHANNEL_PROBE_FAILURES if reason.startswith(f"{kind.value}:")), None)
             if rec.default_model and is_model_catalog_error(reason):
                 self.breakers.record_failure(
                     key=model_breaker_key(channel, rec.default_model), failure_kind=FailureKind.CRASH, reason=reason,
@@ -845,10 +1032,15 @@ class DiscoveryEngine:
                     )
                 if kind == FailureKind.AUTH_EXPIRED and not rec.model_options:
                     rec.auth_state = AuthState.REQUIRED
-            elif res.tool_degraded:
+            elif file_only:
+                pass  # The native file tools remain routable with shell tools disabled.
+            elif res.tool_degraded and res.shell_passed is not False:
                 self.breakers.record_failure(key=mode_key, failure_kind=FailureKind.TOOL_DEGRADED, reason=reason)
             elif not reason.startswith(f"{FailureKind.TRANSIENT_ERROR.value}:"):
-                self.breakers.record_failure(key=mode_key, failure_kind=FailureKind.SANDBOX_BROKEN, reason=reason)
+                self.breakers.record_failure(
+                    key=mode_key, failure_kind=FailureKind.SANDBOX_BROKEN, reason=reason,
+                    remediation=res.remediation,
+                )
                 rec.notes.append(f"Mode '{mode_name}' circuit-broken: {reason[:120]}")
         if rec.model_options:
             self._refresh_channel_states(rec)

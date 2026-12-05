@@ -43,6 +43,7 @@ from oh_bros.contracts import (
     CredentialStatus,
     DecisionKind,
     FailureKind,
+    ModeProbeResult,
     HealthLevel,
     ModelOption,
     ModelTier,
@@ -55,6 +56,7 @@ from oh_bros.contracts import (
     utc_now_iso,
 )
 from oh_bros.discovery.engine import DiscoveryEngine
+from oh_bros.execution.sandbox_policy import SANDBOX_WORKTREE_UNCONFINED
 from oh_bros.paths import OhBrosPaths, ensure_dirs, load_yaml_file, resolve_paths, resolve_worktree_root
 from oh_bros.quality.blind_review import build_blind_review_pack
 from oh_bros.quality.handoff import build_reroute_handoff
@@ -444,6 +446,15 @@ def _compact_tiers(r: AgentRecord) -> dict[str, dict[str, Any]]:
     return out
 
 
+def _compact_probe(probe: ModeProbeResult) -> str:
+    if probe.passed:
+        return "ok/unconf" if probe.sandbox_mode == SANDBOX_WORKTREE_UNCONFINED else "ok"
+    if probe.shell_passed is False:
+        return "shell_broken"
+    reason = (probe.reason or "").partition(":")[0]
+    return f"broken:{reason}" if reason in FailureKind else "broken:probe"
+
+
 def _degrade_discover(envelope: dict[str, Any], max_bytes: int = MCP_MAX_BYTES) -> dict[str, Any]:
     """Deterministic UTF-8 byte-budget degradation ladder (never strips roster_ref/fam/count/IDs/health)."""
     if _json_bytes(envelope) <= max_bytes:
@@ -577,9 +588,7 @@ def oh_bros_discover(
                 "action": r.breaker.remediation,
             }
         entry["caps"] = r.capabilities
-        entry["probes"] = {
-            k: ("ok" if v.passed else f"broken:{(v.reason or '')[:40]}") for k, v in r.mode_probes.items()
-        }
+        entry["probes"] = {mode: _compact_probe(probe) for mode, probe in r.mode_probes.items()}
         entry["score"] = r.scorecard
         compact_agents.append(entry)
 

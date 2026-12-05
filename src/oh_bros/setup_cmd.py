@@ -232,7 +232,11 @@ def run_doctor(
                 "binary": r.selected_binary,
                 "default_model": r.default_model,
                 "probes": {
-                    k: {"passed": v.passed, "reason": v.reason, "duration_s": v.duration_s}
+                    k: {
+                        "passed": v.passed, "reason": v.reason, "duration_s": v.duration_s,
+                        "llm_passed": v.llm_passed, "shell_passed": v.shell_passed,
+                        "sandbox_mode": v.sandbox_mode, "remediation": v.remediation,
+                    }
                     for k, v in r.mode_probes.items()
                 },
                 "breaker": r.breaker.model_dump() if r.breaker and r.breaker.state.value != "closed" else None,

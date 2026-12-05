@@ -53,6 +53,13 @@ from oh_bros.contracts import (
 from oh_bros.discovery.credentials import capture_credential_fingerprint
 from oh_bros.discovery.engine import DiscoveryEngine
 from oh_bros.execution.process_tree import IS_WINDOWS, spawn_managed_process
+from oh_bros.execution.sandbox_policy import (
+    SANDBOX_NATIVE,
+    SANDBOX_WORKTREE_UNCONFINED,
+    diff_critical_host_metadata,
+    resolve_sandbox_mode,
+    snapshot_critical_host_metadata,
+)
 from oh_bros.execution.watchdog import ActivityWatchdog
 from oh_bros.paths import OhBrosPaths, ensure_dirs, load_yaml_file, resolve_paths, resolve_worktree_root
 from oh_bros.quality.baseline import ensure_baseline
@@ -69,6 +76,7 @@ from oh_bros.routing.circuit_breaker import (
     classify_failure,
     mode_breaker_key,
 )
+from oh_bros.routing.router import _native_dsh_file_only
 from oh_bros.storage.artifacts import write_text_atomic
 from oh_bros.storage.mission_view import update_mission_file
 from oh_bros.storage.sqlite_ledger import ConflictError, Ledger
@@ -100,6 +108,9 @@ _is_model_catalog_error: Callable[[str], bool] | None = getattr(_cb, "is_model_c
 HEARTBEAT_INTERVAL_S = 15.0
 LEASE_TTL_S = 120
 QUEUE_TTL_S = 60
+_HOST_TAMPERING_DETAIL = "Critical host metadata modified under worktree_unconfined: "
+_SHELL_TOOLS = frozenset({"command_execution", "pwsh", "bash"})
+_FILE_INSPECTION_TOOLS = frozenset({"read", "grep", "glob"})
 
 CONCURRENCY_DEFAULTS: dict[str, Any] = {
     "max_global": 6,
@@ -542,6 +553,7 @@ def execute_task(
             exit_code=-1,
             duration_s=waited_s,
             failure_kind=FailureKind.LEASE_TIMEOUT,
+            sandbox_mode_used=SANDBOX_NATIVE,
             failure_detail=(
                 f"No concurrency lease for channel '{bucket_key}' within {cfg['lease_wait_timeout_s']}s "
                 f"(limit {chan_limit}, global {cfg['max_global']}); task re-queueable."
@@ -610,6 +622,7 @@ def execute_task(
                     exit_code=-1,
                     duration_s=round(time.monotonic() - start_ts, 2),
                     failure_kind=FailureKind.CRASH,
+                    sandbox_mode_used=SANDBOX_NATIVE,
                     failure_detail=f"Runner crashed: {type(exc).__name__}: {exc}"[:600],
                 )
                 _finish(
@@ -663,6 +676,7 @@ def _run_claimed_attempt(
         "provider": provider,
         "provider_channel": bucket_key,
         "queue_waited_s": waited_s,
+        "sandbox_mode_used": SANDBOX_NATIVE,
     }
 
     if agent is None or not agent.selected_binary:
@@ -685,7 +699,20 @@ def _run_claimed_attempt(
         if (not is_read_only and brief.session_mode == "resume" and task_row.get("worktree_path"))
         else None
     )
+    if reuse_dir and task_row.get("result_json"):
+        previous = json.loads(task_row["result_json"]).get("observed", {})
+        if previous.get("cwd") == str(reuse_dir) and str(previous.get("failure_detail", "")).startswith(
+            _HOST_TAMPERING_DETAIL
+        ):
+            obs = _observed(
+                agent_id=agent.agent_id, family=agent.family, cwd=str(reuse_dir), exit_code=-1,
+                duration_s=round(time.monotonic() - start_ts, 2),
+                failure_kind=FailureKind.PERMISSION_BLOCKED, failure_detail=previous["failure_detail"],
+                **common_obs,
+            )
+            return _finish(ledger, task_row=task_row, attempt=attempt, state=TaskState.FAILED, obs=obs, slot_id=slot_id)
     is_git, toplevel, head_commit = detect_git_repo(project_root)
+    host_root = toplevel or project_root
     base_commit = run_row.get("base_commit") or head_commit
 
     ws: PreparedWorkspace | None = None
@@ -742,6 +769,26 @@ def _run_claimed_attempt(
 
     poisoned_workspace = False
     try:
+        sandbox_mode, sandbox_reason = resolve_sandbox_mode(
+            agent_id=agent.agent_id, access=brief.access, cwd=ws.work_dir, project_root=host_root, paths=paths,
+        )
+        common_obs["sandbox_mode_used"] = sandbox_mode
+        disable_shell_tools = _native_dsh_file_only(agent, brief.access, sandbox_mode)
+        ver = agent.version or "unknown"
+        mkey = mode_breaker_key(agent.agent_id, ver, brief.access.value, sandbox_mode=sandbox_mode)
+        mode_breaker = breakers.evaluate(mkey)
+        if mode_breaker.state == BreakerState.OPEN and not (
+            disable_shell_tools and mode_breaker.failure_kind == FailureKind.SANDBOX_BROKEN
+        ):
+            obs = _observed(
+                agent_id=agent.agent_id, family=agent.family, cwd=str(ws.work_dir), exit_code=-1,
+                duration_s=round(time.monotonic() - start_ts, 2),
+                failure_kind=mode_breaker.failure_kind,
+                failure_detail=f"Mode circuit open ({sandbox_reason}): {mode_breaker.reason}",
+                **common_obs,
+            )
+            return _finish(ledger, task_row=task_row, attempt=attempt, state=TaskState.FAILED, obs=obs, slot_id=slot_id)
+
         # Step 4: Project Dependency Hydration (with Python false-green guard & reparse whitelist!)
         hydration = hydrate_workspace(
             project_root=project_root,
@@ -813,6 +860,11 @@ def _run_claimed_attempt(
 
         # Render worker prompt (injecting blind review pack content if `review_target` set)
         extra_inst = brief.extra_instructions
+        if disable_shell_tools:
+            extra_inst = (
+                f"{extra_inst}\n\nNote: Shell tools are disabled in this native sandbox; complete edits using file tools "
+                "directly — Oh-Bros Hub will run verification checks independently."
+            ).strip()
         if brief.upstream_refs:
             ref_texts: list[str] = []
             for ref in brief.upstream_refs[:3]:
@@ -831,14 +883,6 @@ def _run_claimed_attempt(
             feedback=feedback,
         )
         write_text_atomic(prompt_file, prompt_text)
-
-        # Check mode-level circuit breaker for read-only fallback
-        ver = agent.version or "unknown"
-        fallback_write_sandbox = False
-        if is_read_only:
-            mbreaker = breakers.evaluate(mode_breaker_key(agent.agent_id, ver, "read_only"))
-            if mbreaker.state == BreakerState.OPEN:
-                fallback_write_sandbox = True
 
         adapter = get_adapter(agent.agent_id, paths=paths, **_supported_kwargs(get_adapter, adapter_kind=agent.adapter))
         resume_sid = (
@@ -890,14 +934,19 @@ def _run_claimed_attempt(
             model=task_row.get("model"),
             effort=task_row.get("effort"),
             resume_session_id=resume_sid,
-            fallback_write_sandbox=fallback_write_sandbox,
-            **_supported_kwargs(adapter.build_invocation, provider=task_row.get("provider"), env_overrides=env_overrides),
+            fallback_write_sandbox=False,
+            **_supported_kwargs(
+                adapter.build_invocation, provider=task_row.get("provider"), env_overrides=env_overrides,
+                sandbox_mode=sandbox_mode, disable_shell_tools=disable_shell_tools,
+            ),
         )
         spec.env.update(hydration.extra_env)
 
         # Step 7: Spawn child inside OS Process-Tree Job Object + Event Activity Watchdog
         events: list[NormalizedEvent] = []
         event_errors: list[str] = []
+        tool_outputs: list[str] = []
+        tool_calls: dict[str, str] = {}
         stdout_chunks: list[str] = []
         stderr_chunks: list[str] = []
         session_id: str | None = resume_sid
@@ -909,15 +958,6 @@ def _run_claimed_attempt(
         )
         timed_out_reason = ""
         exit_code = -1
-
-        mp = spawn_managed_process(
-            spec.argv,
-            cwd=spec.cwd,
-            env=spec.env,
-            stdin_bytes=spec.stdin_bytes,
-            stdout_target=subprocess.PIPE,
-            stderr_target=subprocess.PIPE,
-        )
 
         def _drain_stdout() -> None:
             nonlocal session_id, tool_use_count
@@ -941,6 +981,12 @@ def _run_claimed_attempt(
                             session_id = ev.session_id
                         if ev.kind == "tool_start":
                             tool_use_count += 1
+                            if ev.call_id and ev.tool_name:
+                                tool_calls[ev.call_id] = ev.tool_name
+                        if ev.kind == "tool_end" and ev.text:
+                            name = (ev.tool_name or tool_calls.get(ev.call_id or "", "")).lower()
+                            if name in _SHELL_TOOLS or (name not in _FILE_INSPECTION_TOOLS and ev.exit_code not in (None, 0)):
+                                tool_outputs.append(ev.text)
                         if ev.kind == "error" and ev.text:
                             event_errors.append(str(ev.text)[:2000])
                         watchdog.mark_event(event_type=ev.kind)
@@ -958,28 +1004,71 @@ def _run_claimed_attempt(
                         pass
                     stderr_chunks.append(raw_line.decode("utf-8", errors="replace"))
 
-        t_out = threading.Thread(target=_drain_stdout, daemon=True)
-        t_err = threading.Thread(target=_drain_stderr, daemon=True)
-        t_out.start()
-        t_err.start()
+        pre_host_meta = (
+            snapshot_critical_host_metadata(project_root=host_root, paths=paths)
+            if sandbox_mode == SANDBOX_WORKTREE_UNCONFINED else None
+        )
+        worker_error: Exception | None = None
+        try:
+            mp = spawn_managed_process(
+                spec.argv, cwd=spec.cwd, env=spec.env, stdin_bytes=spec.stdin_bytes,
+                stdout_target=subprocess.PIPE, stderr_target=subprocess.PIPE,
+            )
+            try:
+                t_out = threading.Thread(target=_drain_stdout, daemon=True)
+                t_err = threading.Thread(target=_drain_stderr, daemon=True)
+                t_out.start()
+                t_err.start()
 
-        while mp.poll() is None:
-            if lease_lost.is_set():
-                # Stale runner: another runner/decision now owns this task. Kill the whole tree NOW so two
-                # workers never mutate the same task concurrently.
-                mp.terminate_tree()
-                break
-            hit, reason = watchdog.check()
-            if hit:
-                timed_out_reason = reason
-                mp.terminate_tree()
-                break
-            time.sleep(0.2)
+                while mp.poll() is None:
+                    if lease_lost.is_set():
+                        # Kill a fenced runner's worker before a replacement can reuse the workspace.
+                        mp.terminate_tree()
+                        break
+                    hit, reason = watchdog.check()
+                    if hit:
+                        timed_out_reason = reason
+                        mp.terminate_tree()
+                        break
+                    time.sleep(0.2)
+            finally:
+                if mp.poll() is None:
+                    mp.terminate_tree()
+                exit_code = mp.poll()
+                if exit_code is None:
+                    exit_code = 137
+                mp.close()
+                for reader in (t_out, t_err):
+                    if reader.ident is not None:
+                        reader.join(timeout=5.0)
+        except Exception as exc:
+            worker_error = exc
 
-        t_out.join(timeout=5.0)
-        t_err.join(timeout=5.0)
-        exit_code = mp.poll() if mp.poll() is not None else 137
-        mp.close()
+        if pre_host_meta is not None:
+            post_host_meta = snapshot_critical_host_metadata(project_root=host_root, paths=paths)
+            if host_tampered := diff_critical_host_metadata(pre_host_meta, post_host_meta):
+                poisoned_workspace = True
+                obs = _observed(
+                    agent_id=agent.agent_id,
+                    family=agent.family,
+                    binary_path=agent.selected_binary,
+                    binary_version=agent.version,
+                    session_id=session_id,
+                    cwd=str(ws.work_dir),
+                    exit_code=exit_code,
+                    duration_s=round(time.monotonic() - start_ts, 2),
+                    failure_kind=FailureKind.PERMISSION_BLOCKED,
+                    failure_detail=f"{_HOST_TAMPERING_DETAIL}{host_tampered}",
+                    events_artifact_ref=str(events_file) if events_file.exists() else None,
+                    stderr_artifact_ref=str(stderr_file) if stderr_file.exists() else None,
+                    **common_obs,
+                )
+                # Avoid Git and verification commands after the worker changes Git configuration or hooks.
+                return _finish(
+                    ledger, task_row=task_row, attempt=attempt, state=TaskState.FAILED, obs=obs, slot_id=slot_id
+                )
+        if worker_error is not None:
+            raise worker_error
 
         if lease_lost.is_set():
             # Abort cleanly: no verification, no breaker updates. `commit_attempt_result` is fenced by
@@ -1014,7 +1103,7 @@ def _run_claimed_attempt(
         write_text_atomic(report_file, final_text)
 
         tool_degraded = detect_tool_degraded(final_text)
-        classify_kwargs = _supported_kwargs(classify_failure, event_errors=list(event_errors))
+        classify_kwargs = _supported_kwargs(classify_failure, event_errors=list(event_errors), tool_outputs=tool_outputs)
         failure_kind, failure_detail = classify_failure(
             exit_code=exit_code,
             stdout_text=stdout_text,
@@ -1105,8 +1194,6 @@ def _run_claimed_attempt(
 
         # Step 10: Update per-channel / model / mode circuit breakers (never on lease timeouts)
         ckey = _channel_key_for(bucket_key, agent)
-        mode_name = "write" if (not is_read_only or fallback_write_sandbox) else "read_only"
-        mkey = mode_breaker_key(agent.agent_id, ver, mode_name)
         model_slug = task_row.get("model")
         model_specific = bool(
             model_slug
@@ -1118,7 +1205,8 @@ def _run_claimed_attempt(
 
         if failure_kind == FailureKind.NONE:
             breakers.record_success(ckey)
-            breakers.record_success(mkey)
+            if not disable_shell_tools:
+                breakers.record_success(mkey)
         elif failure_kind == FailureKind.LEASE_TIMEOUT:
             pass
         elif failure_kind in (FailureKind.TOOL_DEGRADED, FailureKind.SANDBOX_BROKEN) or (
@@ -1225,8 +1313,22 @@ def _run_claimed_attempt(
         update_mission_file(run_dir, run=run_row, tasks=all_tasks, breakers=all_breakers)
 
         return result
-    except Exception:
+    except Exception as exc:
         poisoned_workspace = True
+        try:
+            current = ledger.get_task(task_id)
+            if current and current["state"] == TaskState.RUNNING.value and int(current["attempt"]) == attempt:
+                obs = _observed(
+                    agent_id=agent.agent_id, family=agent.family, cwd=str(ws.work_dir), exit_code=-1,
+                    duration_s=round(time.monotonic() - start_ts, 2), failure_kind=FailureKind.CRASH,
+                    failure_detail=f"Runner crashed: {type(exc).__name__}: {exc}"[:600],
+                    **common_obs,
+                )
+                _finish(
+                    ledger, task_row=task_row, attempt=attempt, state=TaskState.INTERRUPTED, obs=obs, slot_id=slot_id
+                )
+        except Exception:  # noqa: BLE001 - retain the original crash for the outer recovery path
+            pass
         raise
     finally:
         if ws is not None and ws.disposable:

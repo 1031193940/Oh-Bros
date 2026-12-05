@@ -11,6 +11,7 @@ from oh_bros.contracts import (
     AuthState,
     BreakerState,
     CredentialStatus,
+    FailureKind,
     HealthLevel,
     ModelOption,
     ModelTier,
@@ -19,6 +20,7 @@ from oh_bros.contracts import (
     TaskRole,
 )
 from oh_bros.discovery.engine import classify_model_tier, load_priors
+from oh_bros.execution.sandbox_policy import SANDBOX_NATIVE, get_configured_agent_sandbox_mode
 from oh_bros.paths import OhBrosPaths, load_yaml_file, resolve_paths
 from oh_bros.routing.circuit_breaker import (
     CircuitBreakerManager,
@@ -71,6 +73,15 @@ def _required_capability(brief: TaskBrief) -> str:
 def _matches_provider(option: ModelOption, provider: str) -> bool:
     provider = provider.strip().lower()
     return option.provider.lower() == provider or option.provider_channel.startswith(f"{provider}:")
+
+
+def _native_dsh_file_only(agent: AgentRecord, access: AccessMode, sandbox_mode: str) -> bool:
+    probe = agent.mode_probes.get("write")
+    return (
+        agent.agent_id == "deepseek-harness" and access == AccessMode.WRITE and sandbox_mode == SANDBOX_NATIVE
+        and probe is not None and probe.sandbox_mode == SANDBOX_NATIVE
+        and probe.llm_passed is True and probe.shell_passed is False
+    )
 
 
 class Router:
@@ -153,13 +164,15 @@ class Router:
 
         version = agent.version or "unknown"
         mode = brief.access.value
-        breaker = self.breakers.evaluate(mode_breaker_key(agent.agent_id, version, mode))
-        if breaker.state == BreakerState.OPEN:
-            if brief.access == AccessMode.WRITE:
-                return f"mode '{mode}' circuit-broken on v{version}: {breaker.reason[:60]}"
-            write_breaker = self.breakers.evaluate(mode_breaker_key(agent.agent_id, version, AccessMode.WRITE.value))
-            if write_breaker.state == BreakerState.OPEN:
-                return f"both read_only and write modes circuit-broken on v{version}"
+        sandbox_mode = (
+            get_configured_agent_sandbox_mode(agent.agent_id, paths=self.paths)
+            if brief.access == AccessMode.WRITE else SANDBOX_NATIVE
+        )
+        breaker = self.breakers.evaluate(mode_breaker_key(agent.agent_id, version, mode, sandbox_mode=sandbox_mode))
+        if breaker.state == BreakerState.OPEN and not (
+            breaker.failure_kind == FailureKind.SANDBOX_BROKEN and _native_dsh_file_only(agent, brief.access, sandbox_mode)
+        ):
+            return f"mode '{mode}' circuit-broken on v{version}: {breaker.reason[:60]}"
 
         required = _required_capability(brief)
         if required not in agent.capabilities:
@@ -266,6 +279,14 @@ class Router:
             )
 
         pinned_agent = brief.agent if brief.agent and brief.agent != "auto" else None
+
+        def shell_broken(agent: AgentRecord) -> bool:
+            probe = agent.mode_probes.get("write")
+            return (
+                brief.access == AccessMode.WRITE and probe is not None and probe.shell_passed is False
+                and probe.sandbox_mode == get_configured_agent_sandbox_mode(agent.agent_id, paths=self.paths)
+            )
+
         pin_failure = None
         if pinned_agent or brief.model:
             pinned_entries = [(pinned_agent,)] if pinned_agent else list(dict.fromkeys((entry[0],) for entry in chain))
@@ -275,6 +296,8 @@ class Router:
                     pinned_options.sort(key=lambda pair: (
                         pair[1].provider_channel != pair[0].provider_channel, pair[1].slug != pair[0].default_model,
                     ))
+                else:
+                    pinned_options.sort(key=lambda pair: shell_broken(pair[0]))
                 return decision(pinned_options[0], pinned_options[1:])
             request = pinned_agent or brief.model
             if pinned_agent and pinned_agent not in by_id:
@@ -294,7 +317,9 @@ class Router:
             )
         target_index = _TIER_ORDER.index(target)
         tier_order = (target, *_TIER_ORDER[target_index + 1:], *reversed(_TIER_ORDER[:target_index]))
-        eligible.sort(key=lambda pair: (tier_order.index(pair[1].tier), pair[1].tier_src == "inferred"))
+        eligible.sort(key=lambda pair: (
+            tier_order.index(pair[1].tier), shell_broken(pair[0]), pair[1].tier_src == "inferred",
+        ))
         agent, option = eligible[0]
         downgraded = _TIER_ORDER.index(option.tier) < target_index
         if downgraded and brief.risk == RiskLevel.HIGH and target == ModelTier.FLAGSHIP and not brief.allow_tier_downgrade:

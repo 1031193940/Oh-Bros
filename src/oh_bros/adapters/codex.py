@@ -8,6 +8,9 @@ from pathlib import Path
 
 from oh_bros.adapters.base import InvocationSpec, NormalizedEvent, apply_safe_env_overrides
 from oh_bros.contracts import AccessMode, AgentRecord, TaskBrief
+from oh_bros.execution.sandbox_policy import SANDBOX_WORKTREE_UNCONFINED
+
+_TOOL_ITEM_TYPES = ("command_execution", "tool_call", "mcp_tool_call")
 
 
 class CodexAdapter:
@@ -27,10 +30,25 @@ class CodexAdapter:
         fallback_write_sandbox: bool,
         provider: str | None = None,
         env_overrides: dict[str, str] | None = None,
+        sandbox_mode: str = "native",
+        disable_shell_tools: bool = False,
     ) -> InvocationSpec:
         assert agent.selected_binary, "codex binary missing"
         last_msg = attempt_dir / "last_message.md"
         notes: list[str] = []
+
+        # Hard policy: READ_ONLY is ALWAYS `read-only` (never escalated by breakers or unconfined opt-in);
+        # WRITE is `danger-full-access` ONLY for the policy-verified `worktree_unconfined` mode.
+        if brief.access == AccessMode.WRITE:
+            sandbox = "danger-full-access" if sandbox_mode == SANDBOX_WORKTREE_UNCONFINED else "workspace-write"
+        else:
+            sandbox = "read-only"
+            if fallback_write_sandbox:
+                notes.append("read_only mode breaker is open, but read-only tasks never escalate; keeping read-only sandbox.")
+        if sandbox == "danger-full-access":
+            notes.append("worktree_unconfined: Codex OS sandbox disabled inside a verified isolated worktree.")
+        if disable_shell_tools:
+            notes.append("disable_shell_tools requested: Codex CLI has no per-tool switch; shell stays sandbox-governed.")
 
         if resume_session_id:
             argv: list[str] = [agent.selected_binary, "exec", "resume"]
@@ -42,6 +60,9 @@ class CodexAdapter:
                 [
                     "-c",
                     'approval_policy="never"',
+                    # Pin the resolved sandbox so a resumed session cannot drift out of the policy.
+                    "-c",
+                    f'sandbox_mode="{sandbox}"',
                     "--skip-git-repo-check",
                     "--json",
                     "-o",
@@ -51,10 +72,6 @@ class CodexAdapter:
                 ]
             )
         else:
-            sandbox = "workspace-write" if (brief.access == AccessMode.WRITE or fallback_write_sandbox) else "read-only"
-            if brief.access == AccessMode.READ_ONLY and fallback_write_sandbox:
-                notes.append("read_only sandbox circuit-broken on this version; using workspace-write inside disposable worktree.")
-
             argv = [agent.selected_binary, "exec"]
             if model and model != "default":
                 argv.extend(["-m", model])
@@ -111,20 +128,31 @@ class CodexAdapter:
 
         if ev_type == "item.started":
             item = obj.get("item", {})
-            if isinstance(item, dict) and item.get("type") in ("command_execution", "tool_call", "mcp_tool_call"):
+            if isinstance(item, dict) and item.get("type") in _TOOL_ITEM_TYPES:
                 return NormalizedEvent(
                     kind="tool_start",
                     session_id=str(tid) if tid else None,
                     tool_name=str(item.get("type")),
                     raw=obj,
+                    call_id=str(item.get("id") or "") or None,
                 )
 
         if ev_type == "item.completed":
             item = obj.get("item", {})
             if isinstance(item, dict):
                 itype = str(item.get("type", ""))
-                if itype in ("command_execution", "tool_call", "mcp_tool_call"):
-                    return NormalizedEvent(kind="tool_end", session_id=str(tid) if tid else None, raw=obj)
+                if itype in _TOOL_ITEM_TYPES:
+                    output = item.get("aggregated_output") or item.get("output")
+                    exit_code = item.get("exit_code")
+                    return NormalizedEvent(
+                        kind="tool_end",
+                        session_id=str(tid) if tid else None,
+                        text=output if isinstance(output, str) else None,
+                        tool_name=itype,
+                        raw=obj,
+                        call_id=str(item.get("id") or "") or None,
+                        exit_code=exit_code if isinstance(exit_code, int) and not isinstance(exit_code, bool) else None,
+                    )
                 if itype == "agent_message" and isinstance(item.get("text"), str):
                     return NormalizedEvent(
                         kind="message",

@@ -1458,7 +1458,7 @@ def test_dsh_overlay_keeps_effort_without_desktop_profile(tmp_path: Path, monkey
     "access, fallback_write, resume_sid, expected_mode",
     [
         (AccessMode.READ_ONLY, False, None, "read-only"),
-        (AccessMode.READ_ONLY, True, None, "workspace-write"),  # read-only mode breaker OPEN -> disposable write sandbox
+        (AccessMode.READ_ONLY, True, None, "read-only"),  # Read-only stays sandboxed with shell tools disabled.
         (AccessMode.WRITE, False, "ses-resume-1", "workspace-write"),
     ],
 )

@@ -22,6 +22,7 @@ from oh_bros.contracts import (
     utc_now_iso,
 )
 from oh_bros.discovery.credentials import EMPTY_CREDENTIAL_DIGEST, capture_default_channel_fingerprint
+from oh_bros.execution.sandbox_policy import SANDBOX_NATIVE, detect_sandbox_error_signature
 from oh_bros.storage.sqlite_ledger import Ledger
 
 _AUTH_PATTERNS = re.compile(
@@ -108,8 +109,16 @@ def classify_failure(
     tool_degraded: bool = False,
     binary_missing: bool = False,
     event_errors: list[str] | None = None,
+    tool_outputs: list[str] | None = None,
 ) -> Tuple[FailureKind, str]:
-    """Classify a CLI run outcome into one of the canonical failure kinds."""
+    """Classify a CLI run outcome into one of the canonical failure kinds.
+
+    Windows sandbox failure signatures (see `oh_bros.execution.sandbox_policy`) classify as SANDBOX_BROKEN:
+    - from explicit structured channels (`tool_outputs`, `event_errors`) regardless of the exit code;
+    - from raw process output only when the process failed (`exit_code != 0`), and then only from stderr and
+      non-JSON stdout lines, so model prose / tool transcripts that merely mention the signatures never match.
+    Callers should pass only FAILED tool outputs (non-zero exit / error status) in `tool_outputs`.
+    """
     if binary_missing:
         return FailureKind.UNINSTALLED, "Agent executable not found or inaccessible."
     if tool_degraded:
@@ -121,6 +130,17 @@ def classify_failure(
 
     event_text = "\n".join(event_errors or [])
     combined = f"{stderr_text}\n{stdout_text}"[-12000:]
+
+    sandbox_sources = [text for text in (tool_outputs or []) if isinstance(text, str)]
+    sandbox_sources.append(event_text)
+    if exit_code:
+        sandbox_sources.append(stderr_text[-12000:])
+        sandbox_sources.append(_non_json_lines(stdout_text)[-12000:])
+    for source in sandbox_sources:
+        tag = detect_sandbox_error_signature(source)
+        if tag:
+            return FailureKind.SANDBOX_BROKEN, f"windows_sandbox:{tag}: {_excerpt(source)}"[:400]
+
     patterns = (
         (_AUTH_PATTERNS, FailureKind.AUTH_EXPIRED),
         (_QUOTA_PATTERNS, FailureKind.QUOTA_EXHAUSTED),
@@ -151,6 +171,11 @@ def _excerpt(text: str, max_len: int = 240) -> str:
     return cleaned[:max_len]
 
 
+def _non_json_lines(text: str) -> str:
+    """Raw CLI log lines only: drop JSON event lines, which carry model prose and tool transcripts."""
+    return "\n".join(line for line in (text or "").splitlines() if not line.lstrip().startswith(("{", "[")))
+
+
 def is_model_catalog_error(text: str) -> bool:
     return bool(_MODEL_CATALOG_PATTERNS.search(text))
 
@@ -174,8 +199,17 @@ def model_breaker_key(channel_key: str, model: str) -> str:
     return f"model:{channel_key}#{model}"
 
 
-def mode_breaker_key(agent_id: str, version: str, mode: str) -> str:
-    return f"mode:{agent_id}:{version}:{mode}"
+def mode_breaker_key(agent_id: str, version: str, mode: str, sandbox_mode: str = "native") -> str:
+    """Per-(agent, version, mode) breaker key; non-native sandbox modes get their own isolated key.
+
+    Native keys are unchanged (`mode:<agent>:<version>:<mode>`), so an unconfined probe/run can never clear
+    or trip the native breaker (Blocker B2).
+    """
+    base = f"mode:{agent_id}:{version}:{mode}"
+    sandbox = (sandbox_mode or "").strip()
+    if not sandbox or sandbox == SANDBOX_NATIVE:
+        return base
+    return f"{base}@{sandbox}"
 
 
 class CircuitBreakerManager:

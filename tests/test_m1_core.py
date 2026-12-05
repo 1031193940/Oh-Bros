@@ -299,7 +299,8 @@ def test_ordered_fallback_routing_and_cross_family_exclusion(tmp_path: Path) -> 
     assert dec2.selected_agent is not None
     assert dec2.selected_agent.agent_id == "native:self"
 
-    # Reset codex breaker, trip ONLY codex read_only sandbox -> STILL eligible for read_only (via disposable worktree write sandbox)!
+    # Reset codex breaker, trip ONLY codex read_only sandbox -> MUST NOT escalate to write sandbox!
+    # Falls back to next healthy read-only candidate (native:self), while codex stays eligible for write tasks.
     cb.reset("openai")
     cb.record_failure(
         key=mode_breaker_key("codex", "0.173.0", "read_only"),
@@ -308,7 +309,17 @@ def test_ordered_fallback_routing_and_cross_family_exclusion(tmp_path: Path) -> 
     )
     dec3 = router.route(review_brief, roster)
     assert dec3.selected_agent is not None
-    assert dec3.selected_agent.agent_id == "codex"
+    assert dec3.selected_agent.agent_id == "native:self"
+
+    write_brief = TaskBrief(
+        role=TaskRole.IMPLEMENT,
+        goal="Implement helper",
+        access=AccessMode.WRITE,
+        exclude_families=["anthropic"],
+    )
+    dec4 = router.route(write_brief, roster)
+    assert dec4.selected_agent is not None
+    assert dec4.selected_agent.agent_id == "codex"
 
 
 def test_lenient_markdown_parser_and_tool_degraded_detector() -> None:

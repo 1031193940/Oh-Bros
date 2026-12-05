@@ -4,6 +4,18 @@
 
 ## Quick Install & Setup
 
+### Windows One-Click Scripts (`.bat`)
+
+Double-click or run from a terminal. Each script supports `--help` and `--no-pause`.
+
+- **Install** ([install.bat](scripts/install.bat)). Installs `uv` if needed, installs Oh-Bros, and registers the plugin and hooks. Uses a local checkout when available. Pass `--remote` for the latest GitHub Release, `--local` for local source, `--version <tag>` for a specific GitHub tag, or `--probe` to run the L3 probe after setup.
+- **Upgrade** ([upgrade.bat](scripts/upgrade.bat)). Checks the latest GitHub Release, releases the Windows MCP binary lock, and refreshes the plugin and hooks in place. Existing configuration, the ledger, and pending worktrees are preserved. Use `--force` to reinstall the current release, `--local` or `--version <tag>` to select the source, and `--probe` to run the L3 probe after setup.
+- **Uninstall** ([uninstall.bat](scripts/uninstall.bat)). Use `--scope project` to remove only the project plugin, `--scope global` for the global plugin, or `--scope all` for both (the default). Use `--project-dir <path>` to select the project. Global and all scopes also remove the uv-managed CLI and use the Oh-Bros CLI to clean shared worktrees when available. Standard uninstall preserves global configuration and the ledger. In global and all scopes, `--purge` also removes global configuration, the ledger, and cache. Purge prompts for Y/N confirmation unless `-y` or `--yes` is supplied. Use `--keep-config` to select standard uninstall directly.
+
+Install and upgrade use the wheel from the latest release when available, or that release's Git tag when it has no wheel. If the release API query fails, check your network or API rate limit, set `GITHUB_TOKEN`, or select `--version <tag>` or `--local`.
+
+### Manual CLI (Windows / macOS / Linux)
+
 ```bash
 # Install directly from GitHub via uv
 uv tool install git+https://github.com/1031193940/Oh-Bros.git
@@ -20,11 +32,38 @@ oh-bros doctor --probe
 
 ## Core Architecture
 
-- **Zero-Daemon Host-Supervised Execution**: Stateless 6-tool MCP server (`oh_bros_discover`, `oh_bros_prepare`, `oh_bros_status`, `oh_bros_decide`, `oh_bros_artifact`, `oh_bros_report_submit`) backed by SQLite WAL (Schema v3) + Fencing Token leases + atomic FIFO `lease_queue`; execution runs as native host-supervised background `oh-bros exec <task_id>` with cross-platform process-tree cleanup (Win32 nested Job Object / POSIX process groups).
+- **Zero-Daemon Host-Supervised Execution**: Stateless 6-tool MCP server (`oh_bros_discover`, `oh_bros_prepare`, `oh_bros_status`, `oh_bros_decide`, `oh_bros_artifact`, `oh_bros_report_submit`) backed by SQLite WAL (Schema v4) + Fencing Token leases + atomic FIFO `lease_queue`; execution runs as native host-supervised background `oh-bros exec <task_id>` with cross-platform process-tree cleanup (Win32 nested Job Object / POSIX process groups).
 - **4-Layer Orthogonal Multi-Model & Multi-Channel Architecture**: Strictly decouples **Harness / Adapter** (`claude-code`, `codex`, `deepseek-harness`, `generic_cli`, `native`), **Provider Channel** (canonical `channel_key` shared across channel/model circuit breakers, quota buckets, and FIFO concurrency limits), **ModelOption** (version-agnostic 3-layer `flagship | workhorse | fast` Tier routing + true model `family` for cross-family blind review), and **Worker Pool** (configurable `max_global` / `max_per_account` / `per_channel` concurrency).
 - **Declarative Extensibility**: Reuse built-in adapters in `~/.oh-bros/config/custom_agents.yaml` (`adapter: claude-code | codex | deepseek-harness | generic_cli` with fail-closed credential isolation & spawn-time `${env:VAR}` injection) and supplement uncached model slugs for any `(agent_id, provider)` via `model_catalog` in `~/.oh-bros/config/preferences.yaml`.
 - **M2 Quality, Isolation & Safe Integration Pipeline**: Parallel write-scope locks + cross-run overlap warnings, `.oh-bros.yaml` dependency hydration with Python editable false-green guard, baseline differential verification + frozen-test anti-tampering overlay, out-of-scope auto-archive & revert, topological integration worktree merge, sanitized cross-family blind review (`integration` / `workspace_diff` / `task_id`), `clean_base` / `carry_diff` reroute handoff, explicit user-confirmed `oh-bros apply` / `oh-bros rollback` with cross-process repo lock, and Player-Coach soft lifecycle Hook guardrails.
 - **DSH Cordis Isolation**: Per-attempt `--patch <overlay.yml>` isolation with Desktop credential reuse and `oh-bros calibrate dsh` session-resume verification.
+
+## Windows Sandbox Configuration (`machine.yaml`)
+
+By default, Oh-Bros **always** runs every worker inside its vendor's `native` OS sandbox and verifies real tool execution with anti-fake-green random nonce probes (`oh-bros doctor --probe`).
+
+On enterprise Windows machines (e.g., Windows Defender / SentinelOne EDR or non-system NTFS drives missing `WRITE_DAC`), restricted-token CLI sandboxes for **Codex CLI** or **DeepSeek Harness** may hang or fail shell execution with `0xC0000142` (`STATUS_DLL_INIT_FAILED`) or `SetNamedSecurityInfoW failed (Win32 5)`:
+
+- **Default Safe Behavior**:
+  - `oh-bros doctor --probe` reports accurate mode statuses (`write:OK`, `write:OK(unconfined)`, `write:NO-SHELL`, `write:BROKEN`) along with actionable remediation.
+  - **Preferred fix**: coordinate Defender/SentinelOne exclusions for the CLI sandbox or repair NTFS `WRITE_DAC` permissions on your sandbox/worktree paths.
+  - When DeepSeek Harness native shell fails while file tools work, Oh-Bros automatically degrades it to file-only editing (`--disable-tools pwsh,bash`) so edits still succeed safely.
+- **Explicit Per-Agent Opt-In for Trusted Repositories**:
+  If you cannot change corporate EDR/ACL policies and need isolated **write** worktrees to execute shell commands, explicitly opt in per agent in your machine-local `~/.oh-bros/config/machine.yaml`:
+
+  ```yaml
+  sandbox:
+    per_agent:
+      codex: worktree_unconfined
+      deepseek-harness: worktree_unconfined
+  ```
+
+- **Hard Security Guardrails**:
+  1. `read_only` tasks are **always** locked to `native` and never escalated.
+  2. Only machine-local `~/.oh-bros/config/machine.yaml` (`sandbox.per_agent.<agent_id>`) is honored — repository `.oh-bros.yaml`, `preferences.yaml`, and global wildcards are ignored.
+  3. `worktree_unconfined` is only granted when `cwd` is verified to be an isolated disposable worktree (never `project_root`, overlapping paths, or escaping reparse points).
+  4. Before and after every unconfined run, Oh-Bros SHA-256 hashes `.git/config`, `.git/hooks/*`, and `machine.yaml`; any tampering fails immediately with `PERMISSION_BLOCKED` before Git or verification commands run.
+  5. **Boundary notice**: a Git worktree isolates files in a working directory, **not** the OS, filesystem outside the worktree, or network. Only enable `worktree_unconfined` for trusted repositories.
 
 ## Common Commands
 
@@ -47,8 +86,7 @@ oh-bros rollback <run_id>
 ## Upgrade & Clean Uninstall
 
 ```bash
-# Safe upgrade (releases Windows MCP binary lock before upgrading)
-oh-bros uninstall
+# Upgrade in place (on Windows, use upgrade.bat to release the MCP binary lock)
 uv tool upgrade oh-bros
 oh-bros setup
 

@@ -18,6 +18,7 @@ from oh_bros.adapters.deepseek_harness import (
 from oh_bros.discovery.engine import DiscoveryEngine
 from oh_bros.discovery.locators import parse_dsh_cmd_direct_launch
 from oh_bros.execution.process_tree import spawn_managed_process
+from oh_bros.execution.sandbox_policy import SANDBOX_NATIVE, SANDBOX_WORKTREE_UNCONFINED
 from oh_bros.hooks_cmd import run_hook
 from oh_bros.paths import ensure_dirs, resolve_paths
 from oh_bros.runner import execute_task
@@ -71,16 +72,30 @@ def _print_doctor_table(report: dict) -> None:
     header = f"{'AGENT':<18} {'FAMILY':<10} {'HEALTH':<7} {'AUTH':<9} {'VERSION':<18} {'PROBES / STATUS'}"
     print(header)
     print("-" * len(header))
+    remediation_lines = []
+    unconfined_active = False
     for a in report["agents"]:
-        probes_str = ", ".join(
-            f"{k}:{'OK' if v['passed'] else 'BROKEN'}"
-            for k, v in a.get("probes", {}).items()
-        )
+        statuses = []
+        for mode, probe in a.get("probes", {}).items():
+            sandbox_mode = probe.get("sandbox_mode", SANDBOX_NATIVE)
+            unconfined = sandbox_mode == SANDBOX_WORKTREE_UNCONFINED
+            unconfined_active |= unconfined
+            if probe["passed"]:
+                status = "OK(unconfined)" if unconfined else "OK"
+            elif (
+                mode == "write" and a["agent_id"] == "deepseek-harness" and sandbox_mode == SANDBOX_NATIVE
+                and probe.get("llm_passed") is True and probe.get("shell_passed") is False
+            ):
+                status = "NO-SHELL"
+            else:
+                status = "BROKEN"
+            statuses.append(f"{mode}:{status}")
+            if probe.get("remediation"):
+                remediation_lines.append(f"  {a['agent_id']} {mode}: {probe['remediation']}")
         if a.get("breaker"):
             b = a["breaker"]
-            probes_str = f"BREAKER[{b['state']}:{b['failure_kind']}] {b.get('remediation') or ''}".strip()
-        elif not probes_str:
-            probes_str = "; ".join(a.get("notes") or [])[:60] or (a.get("default_model") or "-")
+            statuses.append(f"BREAKER[{b['state']}:{b['failure_kind']}] {b.get('remediation') or ''}".strip())
+        probes_str = ", ".join(statuses) or "; ".join(a.get("notes") or [])[:60] or (a.get("default_model") or "-")
         print(
             f"{a['agent_id']:<18} {a['family']:<10} {a['health']:<7} {a['auth']:<9} "
             f"{(a.get('version') or '-')[:18]:<18} {probes_str}"
@@ -88,6 +103,14 @@ def _print_doctor_table(report: dict) -> None:
         tier_line = _format_tier_summary(a.get("models_by_tier") or a.get("tiers"))
         if tier_line:
             print(f"{'':<18} tiers: {tier_line}")
+    if unconfined_active:
+        remediation_lines.append(
+            "  worktree_unconfined is active for a probe. A worktree is a working directory, "
+            "not an OS or network isolation boundary."
+        )
+    if remediation_lines:
+        print("\nRemediation")
+        print("\n".join(remediation_lines))
 
 
 def _cli_error(kind: str, exc: BaseException, *, task_id: str | None = None, retryable: bool = False) -> None:

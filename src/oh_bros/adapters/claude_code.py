@@ -5,9 +5,24 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+from typing import Any
 
 from oh_bros.adapters.base import InvocationSpec, NormalizedEvent, apply_safe_env_overrides
 from oh_bros.contracts import AccessMode, AgentRecord, TaskBrief
+
+
+def _tool_result_text(content: Any) -> str | None:
+    """Flatten a Claude `tool_result.content` (string or list of `{type: text, text}` blocks) to text."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        texts = [
+            str(block.get("text"))
+            for block in content
+            if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str)
+        ]
+        return "\n".join(texts) if texts else None
+    return None
 
 
 class ClaudeCodeAdapter:
@@ -27,8 +42,11 @@ class ClaudeCodeAdapter:
         fallback_write_sandbox: bool,
         provider: str | None = None,
         env_overrides: dict[str, str] | None = None,
+        sandbox_mode: str = "native",
+        disable_shell_tools: bool = False,
     ) -> InvocationSpec:
         assert agent.selected_binary, "claude-code binary missing"
+        notes: list[str] = []
 
         # Empty MCP config strips Oh-Bros MCP from child to prevent recursion bombs
         empty_mcp = attempt_dir / "mcp.empty.json"
@@ -56,12 +74,16 @@ class ClaudeCodeAdapter:
         if brief.access == AccessMode.READ_ONLY:
             argv.extend(["--permission-mode", "plan", "--tools", "Read,Glob,Grep"])
         else:
+            # Native degraded mode (broken host shell sandbox): keep the healthy file tools, drop Bash.
+            allowed_tools = "Read,Glob,Grep,Edit,Write" if disable_shell_tools else "Read,Glob,Grep,Edit,Write,Bash"
+            if disable_shell_tools:
+                notes.append("disable_shell_tools: Bash omitted from --allowedTools.")
             argv.extend(
                 [
                     "--permission-mode",
                     "dontAsk",
                     "--allowedTools",
-                    "Read,Glob,Grep,Edit,Write,Bash",
+                    allowed_tools,
                 ]
             )
 
@@ -76,6 +98,7 @@ class ClaudeCodeAdapter:
             cwd=cwd,
             env=env,
             stdin_bytes=prompt_text.encode("utf-8"),
+            notes=notes,
         )
 
     def parse_event_line(self, line: str) -> NormalizedEvent | None:
@@ -116,6 +139,7 @@ class ClaudeCodeAdapter:
                             session_id=str(sid) if sid else None,
                             tool_name=str(block.get("name", "")),
                             raw=obj,
+                            call_id=str(block.get("id") or "") or None,
                         )
                 texts = [
                     str(b.get("text", ""))
@@ -133,10 +157,19 @@ class ClaudeCodeAdapter:
         if ev_type == "user":
             msg = obj.get("message", {})
             content = msg.get("content", []) if isinstance(msg, dict) else []
-            if isinstance(content, list) and any(
-                isinstance(b, dict) and b.get("type") == "tool_result" for b in content
-            ):
-                return NormalizedEvent(kind="tool_end", session_id=str(sid) if sid else None, raw=obj)
+            if isinstance(content, list):
+                result_block = next(
+                    (b for b in content if isinstance(b, dict) and b.get("type") == "tool_result"), None
+                )
+                if result_block is not None:
+                    return NormalizedEvent(
+                        kind="tool_end",
+                        session_id=str(sid) if sid else None,
+                        text=_tool_result_text(result_block.get("content")),
+                        raw=obj,
+                        call_id=str(result_block.get("tool_use_id") or "") or None,
+                        exit_code=1 if result_block.get("is_error") is True else None,
+                    )
 
         return NormalizedEvent(
             kind="other",
