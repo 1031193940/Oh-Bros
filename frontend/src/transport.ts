@@ -60,7 +60,7 @@ export class McpAppTransport implements OhBrosTransport {
     }
   }
   async sendMessage(text:string) {
-    if (!this.app.getHostCapabilities()?.message?.text) return false;
+    if (!this.app.getHostCapabilities()?.message) return false;
     return this.queue(async () => !(await this.app.sendMessage({role:"user", content:[{type:"text",text}]})).isError);
   }
 }

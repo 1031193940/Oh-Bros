@@ -26,5 +26,6 @@ it("handles unsupported file views and gates messages on host capabilities",asyn
   for(const expected of [false,false,true]) expect(await transport.openFile("file:///a")).toBe(expected);
   expect(host.request.mock.calls[0][0]).toEqual({method:"com.google.antigravity/toggle-aux-pane",params:{tabType:"fileView",uri:"file:///a"}});
   expect(await transport.sendMessage("hello")).toBe(false);expect(host.sendMessage).not.toHaveBeenCalled();
-  host.getHostCapabilities.mockReturnValue({message:{text:{}}});host.sendMessage.mockResolvedValue({});expect(await transport.sendMessage("hello")).toBe(true);
+  host.getHostCapabilities.mockReturnValue({message:{}});host.sendMessage.mockResolvedValue({});expect(await transport.sendMessage("hello")).toBe(true);
+  expect(host.sendMessage).toHaveBeenCalledWith({role:"user",content:[{type:"text",text:"hello"}]});
 });

@@ -1,9 +1,9 @@
 export type Data = Record<string, any>; // Arbitrary YAML documents and extensible tool result metadata.
 export type Tab = "monitor" | "agents" | "config" | "ops";
 export type Rows = Data[];
-export type Worker = { run_id:string; task_id:string; agent_id:string; family:string; model:string|null; tier:string|null; effort:string|null; sandbox_mode:string; write_scope:string[]; live_state:Data|null };
+export type Worker = { run_id:string; task_id:string; agent_id:string; family:string; state:string; is_native:boolean; model:string|null; tier:string|null; effort:string|null; sandbox_mode:string; write_scope:string[]; live_state:Data|null };
 export type Task = Pick<Worker,"task_id"|"agent_id"|"write_scope"> & { goal:string; role:string; state:string; revision:number; allowed_actions:string[]; scope_leases:string[] };
 export type Run = { run_id:string; project_root:string; objective:string; status:string; mission_ref:string; updated_at:string; integration_branch:string };
-export type Agent = { agent_id:string; display_name:string; family:string; health:string; auth_state:string; version:string|null; sandbox_mode:string; disabled:boolean; probes:Record<string,Data>; breakers:Rows; tiers:Rows; scorecard:Record<string,Data> };
+export type Agent = { agent_id:string; display_name:string; family:string; executor:string; health:string; auth_state:string; version:string|null; sandbox_mode:string; disabled:boolean; probes:Record<string,Data>; breakers:Rows; tiers:Rows; scorecard:Record<string,Data> };
 export type Snapshot = { initial_tab?:Tab; paths:Record<string,string>; policy:Data; concurrency:Data; summary_counts:Data; active_workers:Worker[]; runs:Run[]; agents:Agent[]; telemetry:Data; selected_run:{ run:Run; tasks:Task[]; integrations:Rows; decisions:Rows; can_apply:boolean; can_rollback:boolean }|null };
 export type Replies = { snapshot:Snapshot; task_detail:Data; task_decide:Data; run_action:Data; agent_action:Data; config_get:Data; config_preview:Data; config_save:Data };

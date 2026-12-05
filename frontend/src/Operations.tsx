@@ -22,9 +22,12 @@ function missionUri(path:string) {
   return normalized.startsWith("//")?"file:"+encoded:"file://"+(normalized.startsWith("/")?"":"/")+encoded;
 }
 export function Ops() {
-  const {snapshot,transport,busy,perform,jump}=useConsole(),[clean,confirm]=useState(false),{telemetry}=snapshot;
+  const {snapshot,transport,busy,perform,jump}=useConsole(),[clean,confirm]=useState<{projectRoot?:string}>(),{telemetry}=snapshot;
+  const projectRoot=snapshot.selected_run?.run.project_root;
   return <><h2>跨项目运行</h2>{snapshot.runs.map(run=><article key={run.run_id}><small>{run.project_root} · {run.updated_at}</small><h3>{run.objective}</h3><footer><button onClick={()=>jump(run.run_id)}>{run.status} · 查看运行</button>{run.mission_ref && <FileButton uri={missionUri(run.mission_ref)}>MISSION.md</FileButton>}</footer></article>)}
     <h2>遥测</h2><Grid rows={[telemetry.totals]} columns={["count","succeeded","avg_duration_s"]}/><Grid rows={telemetry.by_agent} columns={["agent_id","family","count","succeeded","avg_duration_s"]}/>
-    <section><h2>Worktrees</h2><Grid rows={[telemetry.worktrees]} columns={["root","count","cleanable_count","approx_mb"]}/><button disabled={!telemetry.worktrees.cleanable_count} onClick={()=>confirm(true)}>清理工作树</button></section><h2>环境路径</h2><dl>{Object.entries(snapshot.paths).map(([key,value])=><div key={key}><dt>{key}</dt><dd>{value}</dd></div>)}</dl>
-    {clean && <Dialog title="确认清理工作树" close={()=>confirm(false)}><p>{telemetry.worktrees.root} · {telemetry.worktrees.cleanable_count} 个可清理工作树</p><button disabled={busy} onClick={()=>perform(async()=>{await transport.call("run_action",{action:"clean_worktrees",confirm:true});confirm(false);})}>确认清理</button></Dialog>}</>;
+    <section><h2>Worktrees</h2><Grid rows={[telemetry.worktrees]} columns={["root","count","cleanable_count","approx_mb"]}/><button disabled={!telemetry.worktrees.cleanable_count && !projectRoot} onClick={()=>confirm({projectRoot})}>清理工作树</button></section><h2>环境路径</h2><dl>{Object.entries(snapshot.paths).map(([key,value])=><div key={key}><dt>{key}</dt><dd>{value}</dd></div>)}</dl>
+    {clean && <Dialog title="确认清理工作树" close={()=>confirm(undefined)}><p>默认工作树目录 {telemetry.worktrees.root} · {telemetry.worktrees.cleanable_count} 个可清理工作树</p>
+      {clean.projectRoot && <p>同时清理项目 {clean.projectRoot} 对应的工作树目录。</p>}
+      <button disabled={busy} onClick={()=>perform(async()=>{await transport.call("run_action",{action:"clean_worktrees",confirm:true,project_root:clean.projectRoot});confirm(undefined);})}>确认清理</button></Dialog>}</>;
 }
