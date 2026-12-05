@@ -1,0 +1,47 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Console } from "./shared";
+import type { OhBrosTransport } from "./transport";
+import type { Snapshot, Tab } from "./types";
+import { Monitor } from "./Monitor";
+import { Agents, Ops } from "./Operations";
+import { Config } from "./Config";
+const tabs = {monitor:"实时监控",agents:"智能体",config:"策略配置",ops:"运维"};
+export function Dashboard({transport}:{transport:OhBrosTransport}) {
+  const [snapshot,setSnapshot] = useState<Snapshot>(), [ready,setReady] = useState(false), [run,selectRun] = useState(""), [tab,setTab] = useState<Tab>("monitor");
+  const [paused,pause] = useState(false), [refresh,requestRefresh] = useState(0), [message,error] = useState(""), [busy,setBusy] = useState(false);
+  const lastSnapshotRequest = useRef(""), sequence = useRef(0), locked = useRef(false), choice = useRef<string|undefined>(undefined);
+  const select = (id:string) => { sequence.current++; choice.current = id; selectRun(id); };
+  useEffect(()=>{
+    let active = true;
+    transport.connect({input:args=>{if(active){if(args.run_id) select(args.run_id); if(Object.hasOwn(tabs,args.tab)) setTab(args.tab);}},
+      snapshot:value=>{if(active && (!choice.current || value.selected_run?.run.run_id===choice.current)){sequence.current++;setSnapshot(value);if(value.initial_tab && Object.hasOwn(tabs,value.initial_tab)) setTab(value.initial_tab);}},
+      error:text=>{if(active) error(text);}
+    }).then(()=>{if(active) setReady(true);}).catch(reason=>{if(active) error(String(reason));});
+    return ()=>{active=false;transport.close();};
+  },[transport]);
+  const interval = paused ? 0 : (snapshot?.active_workers.length || snapshot?.concurrency.queued_count) ? 1500 : 8000;
+  useEffect(()=>{
+    if (!ready) return; let active=true, timer:ReturnType<typeof setTimeout>;
+    async function poll() {
+      const current=++sequence.current;
+      try { const value=await transport.call("snapshot",run?{run_id:run}:{}); if(active && current===sequence.current) setSnapshot(value); }
+      catch(reason) { if(active && current===sequence.current) error(String(reason)); }
+      if(active && interval) timer=setTimeout(poll,interval);
+    }
+    const key=JSON.stringify([run,refresh]);
+    if(interval || key!==lastSnapshotRequest.current) {lastSnapshotRequest.current=key;void poll();}
+    return ()=>{active=false;clearTimeout(timer);};
+  },[transport,run,ready,interval,refresh]);
+  const perform=useCallback(async (work:()=>Promise<void>)=>{if(locked.current) return; locked.current=true;setBusy(true);error("");
+    try { await work();requestRefresh(value=>value+1); } catch(reason){error(String(reason));} finally{locked.current=false;setBusy(false);}
+  },[]);
+  const jump=(id:string)=>{select(id);setTab("monitor");};
+  return <><header className="mast"><div className="brand"><b>OB</b><h1>Oh-Bros <small>调度台</small></h1></div>{snapshot && <button className={snapshot.policy.error?"danger":"policy"} title={snapshot.policy.error || JSON.stringify(snapshot.policy.compact)} onClick={()=>setTab("config")}>{snapshot.policy.error?"配置错误":snapshot.policy.full?.preset || "路由策略"} ↗</button>}</header>
+    {message && <aside role="alert">{message}<button onClick={()=>error("")} aria-label="关闭提示">×</button></aside>}
+    {!snapshot ? <p role="status">{ready?"正在读取运行状态…":"正在连接宿主…"}</p> : <Console.Provider value={{transport,snapshot,busy,interval,jump,perform,error,message}}>
+      <section className="overview"><div><small>活跃 Workers</small><strong>{snapshot.active_workers.length}</strong></div><div><small>并发槽位</small><strong>{snapshot.concurrency.active_slots} <em>/ {snapshot.concurrency.max_global}</em></strong><meter min={0} max={snapshot.concurrency.max_global || 1} value={snapshot.concurrency.active_slots}/></div><div><small>排队中</small><strong>{snapshot.summary_counts.queued}</strong></div></section>
+      <div className="toolbar"><select aria-label="选择运行" value={run || snapshot.selected_run?.run.run_id || ""} onChange={event=>select(event.target.value)}><option value="">最近运行</option>{snapshot.runs.map(item=><option key={item.run_id} value={item.run_id}>{item.objective || item.run_id}</option>)}</select><button onClick={()=>pause(!paused)}>{paused?"恢复轮询":"暂停 · "+interval/1000+"s"}</button><button onClick={()=>requestRefresh(value=>value+1)}>刷新</button></div>
+      <nav>{Object.entries(tabs).map(([key,label])=><button aria-current={key===tab?"page":undefined} key={key} onClick={()=>setTab(key as Tab)}>{label}</button>)}</nav>
+      {tab==="monitor"?(run && snapshot.selected_run?.run.run_id!==run?<p>正在切换运行…</p>:<Monitor key={run || snapshot.selected_run?.run.run_id}/>):tab==="agents"?<Agents/>:tab==="config"?<Config/>:<Ops/>}
+    </Console.Provider>}</>;
+}
