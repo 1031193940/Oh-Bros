@@ -530,17 +530,42 @@ def test_shell_healthy_routing_and_native_dsh_file_only_run(local_paths, tmp_pat
     assert router.breakers.evaluate(key).state == BreakerState.OPEN
 
 
-@pytest.mark.parametrize("tool", ["pwsh", "read", "grep", "glob"])
-def test_runner_classifies_shell_signature_without_flagging_file_inspection(local_paths, tmp_path, monkeypatch, tool):
+@pytest.mark.parametrize("sandbox_mode", [SANDBOX_WORKTREE_UNCONFINED, SANDBOX_NATIVE])
+def test_runner_ignores_sandbox_signature_in_successful_command_output(local_paths, tmp_path, monkeypatch, sandbox_mode):
+    agent = _agent("codex")
+    if sandbox_mode == SANDBOX_WORKTREE_UNCONFINED:
+        _opt_in(local_paths, agent.agent_id)
+    ledger, task_id = _prepare_write(local_paths, tmp_path / "project", agent, monkeypatch)
+    worker = _RecordedWorker([{"type": "item.completed", "item": {
+        "type": "command_execution", "exit_code": 0,
+        "aggregated_output": 'signature = "SetNamedSecurityInfoW failed (Win32 5)"',
+    }}])
+    monkeypatch.setattr(runner, "spawn_managed_process", lambda *args, **kwargs: worker)
+
+    result = runner.execute_task(task_id, paths=local_paths)
+    assert result.observed.sandbox_mode_used == sandbox_mode
+    assert result.observed.failure_kind == FailureKind.NONE
+    assert result.state == TaskState.SUCCEEDED
+    key = mode_breaker_key(agent.agent_id, agent.version, "write", sandbox_mode)
+    assert CircuitBreakerManager(ledger).evaluate(key).state == BreakerState.CLOSED
+
+
+@pytest.mark.parametrize("sandbox_mode", [SANDBOX_NATIVE, SANDBOX_WORKTREE_UNCONFINED])
+@pytest.mark.parametrize(("tool", "exit_code"), [("pwsh", None), ("pwsh", 1), ("read", 1), ("grep", 1), ("glob", 1)])
+def test_runner_classifies_shell_signature_without_flagging_file_inspection(
+    local_paths, tmp_path, monkeypatch, tool, exit_code, sandbox_mode,
+):
     agent = _agent("deepseek-harness")
-    _opt_in(local_paths, agent.agent_id)
+    if sandbox_mode == SANDBOX_WORKTREE_UNCONFINED:
+        _opt_in(local_paths, agent.agent_id)
     ledger, task_id = _prepare_write(local_paths, tmp_path / "project", agent, monkeypatch)
 
     def spawn(argv, **kwargs):
-        assert _dsh_patch(argv)["sandbox-policy"]["config"]["mode"] == "danger-full-access"
+        expected_mode = "danger-full-access" if sandbox_mode == SANDBOX_WORKTREE_UNCONFINED else "workspace-write"
+        assert _dsh_patch(argv)["sandbox-policy"]["config"]["mode"] == expected_mode
         return _RecordedWorker([
             {"type": "tool_start", "tool": tool, "callId": "call-1"},
-            _dsh_result("", "SetNamedSecurityInfoW failed (Win32 5)", exitCode=None if tool == "pwsh" else 1),
+            _dsh_result("", "SetNamedSecurityInfoW failed (Win32 5)", exitCode=exit_code),
         ])
 
     monkeypatch.setattr(runner, "spawn_managed_process", spawn)
@@ -548,14 +573,14 @@ def test_runner_classifies_shell_signature_without_flagging_file_inspection(loca
     breakers = CircuitBreakerManager(ledger)
     unconfined_key = mode_breaker_key(agent.agent_id, agent.version, "write", SANDBOX_WORKTREE_UNCONFINED)
     native_key = mode_breaker_key(agent.agent_id, agent.version, "write")
-    assert result.observed.exit_code == 0 and result.observed.sandbox_mode_used == SANDBOX_WORKTREE_UNCONFINED
-    assert breakers.evaluate(native_key).state == BreakerState.CLOSED
-    if tool == "pwsh":
+    assert result.observed.exit_code == 0 and result.observed.sandbox_mode_used == sandbox_mode
+    assert breakers.evaluate(unconfined_key).state == BreakerState.CLOSED
+    if sandbox_mode == SANDBOX_NATIVE and tool == "pwsh":
         assert result.state == TaskState.FAILED and result.observed.failure_kind == FailureKind.SANDBOX_BROKEN
-        assert breakers.evaluate(unconfined_key).state == BreakerState.OPEN
+        assert breakers.evaluate(native_key).state == BreakerState.OPEN
     else:
         assert result.state == TaskState.SUCCEEDED and result.observed.failure_kind == FailureKind.NONE
-        assert breakers.evaluate(unconfined_key).state == BreakerState.CLOSED
+        assert breakers.evaluate(native_key).state == BreakerState.CLOSED
 
 
 def test_discover_cap_and_doctor_probe_details(local_paths, monkeypatch, capsys):

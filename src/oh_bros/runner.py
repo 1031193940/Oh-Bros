@@ -983,9 +983,12 @@ def _run_claimed_attempt(
                             tool_use_count += 1
                             if ev.call_id and ev.tool_name:
                                 tool_calls[ev.call_id] = ev.tool_name
-                        if ev.kind == "tool_end" and ev.text:
+                        if sandbox_mode == SANDBOX_NATIVE and ev.kind == "tool_end" and ev.text:
                             name = (ev.tool_name or tool_calls.get(ev.call_id or "", "")).lower()
-                            if name in _SHELL_TOOLS or (name not in _FILE_INSPECTION_TOOLS and ev.exit_code not in (None, 0)):
+                            # A shell that fails to start may have no exit code.
+                            if (name in _SHELL_TOOLS and ev.exit_code != 0) or (
+                                name not in _FILE_INSPECTION_TOOLS and ev.exit_code not in (None, 0)
+                            ):
                                 tool_outputs.append(ev.text)
                         if ev.kind == "error" and ev.text:
                             event_errors.append(str(ev.text)[:2000])
