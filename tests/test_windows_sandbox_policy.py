@@ -550,6 +550,36 @@ def test_runner_ignores_sandbox_signature_in_successful_command_output(local_pat
     assert CircuitBreakerManager(ledger).evaluate(key).state == BreakerState.CLOSED
 
 
+@pytest.mark.parametrize(("agent_id", "status_fields", "failed"), [
+    ("claude-code", {}, False), ("claude-code", {"is_error": False}, False),
+    ("claude-code", {"is_error": True}, True),
+    ("deepseek-harness", {"status": "completed"}, False), ("deepseek-harness", {"status": "ok"}, False),
+    ("deepseek-harness", {"status": "success"}, False), ("deepseek-harness", {"status": "error"}, True),
+    ("deepseek-harness", {"status": "completed", "exitCode": 2}, True),
+    ("deepseek-harness", {"status": "ok", "isError": True}, True),
+    ("deepseek-harness", {"status": "success", "is_error": True}, True),
+])
+def test_native_shell_result_status_controls_mode_breaker(local_paths, tmp_path, monkeypatch, agent_id, status_fields, failed):
+    agent = _agent(agent_id)
+    ledger, task_id = _prepare_write(local_paths, tmp_path / "project", agent, monkeypatch)
+    output = "SetNamedSecurityInfoW failed (Win32 5)"
+    if agent_id == "claude-code":
+        tool_use = {"type": "tool_use", "id": "call-1", "name": "Bash"}
+        tool_result = {"type": "tool_result", "tool_use_id": "call-1", "content": output, **status_fields}
+        events = [{"type": "assistant", "message": {"content": [tool_use]}},
+                  {"type": "user", "message": {"content": [tool_result]}}]
+    else:
+        events = [{"type": "tool_start", "tool": "pwsh", "callId": "call-1"},
+                  _dsh_result("pwsh", output, **status_fields)]
+    monkeypatch.setattr(runner, "spawn_managed_process", lambda *args, **kwargs: _RecordedWorker(events))
+    result = runner.execute_task(task_id, paths=local_paths)
+    key = mode_breaker_key(agent_id, agent.version, "write", SANDBOX_NATIVE)
+    assert result.observed.sandbox_mode_used == SANDBOX_NATIVE
+    assert result.observed.failure_kind == (FailureKind.SANDBOX_BROKEN if failed else FailureKind.NONE)
+    assert result.state == (TaskState.FAILED if failed else TaskState.SUCCEEDED)
+    assert CircuitBreakerManager(ledger).evaluate(key).state == (BreakerState.OPEN if failed else BreakerState.CLOSED)
+
+
 @pytest.mark.parametrize("sandbox_mode", [SANDBOX_NATIVE, SANDBOX_WORKTREE_UNCONFINED])
 @pytest.mark.parametrize(("tool", "exit_code"), [("pwsh", None), ("pwsh", 1), ("read", 1), ("grep", 1), ("glob", 1)])
 def test_runner_classifies_shell_signature_without_flagging_file_inspection(

@@ -279,7 +279,10 @@ def run_doctor(
         router = Router(ledger, paths=paths)
         for role in TaskRole:
             access = AccessMode.WRITE if role == TaskRole.IMPLEMENT else AccessMode.READ_ONLY
-            brief = TaskBrief(goal="doctor check", role=role, risk=RiskLevel.MEDIUM, access=access)
+            brief = TaskBrief(
+                goal="doctor check", role=role, risk=RiskLevel.MEDIUM, access=access,
+                exclude_families=["google"] if role == TaskRole.VERIFY_REVIEW else [],
+            )
             decision = router.route(brief, records)
             if decision.selected_agent is None:
                 warnings.append(f"{role.value}: {decision.degraded_reason}")

@@ -62,8 +62,6 @@ class _Candidate:
     option: ModelOption
     effort: str | None
     effort_met: bool
-    below_floor: bool
-    policy_override: bool
 
 
 def escalate_tier(current_tier: str | ModelTier) -> ModelTier:
@@ -99,6 +97,23 @@ def _required_capability(brief: TaskBrief) -> str:
 def _matches_provider(option: ModelOption, provider: str) -> bool:
     provider = provider.strip().lower()
     return option.provider.lower() == provider or option.provider_channel.startswith(f"{provider}:")
+
+
+def _matches_selectors(option: ModelOption, brief: TaskBrief) -> bool:
+    if brief.provider and not _matches_provider(option, brief.provider):
+        return False
+    return not brief.provider_channel or option.provider_channel == resolve_channel_key(
+        option.provider, option.account_fingerprint, brief.provider_channel,
+    )
+
+
+def _family_rejection(option: ModelOption, brief: TaskBrief) -> str | None:
+    family = option.family.lower()
+    if family in {name.lower() for name in brief.exclude_families}:
+        return f"excluded family '{option.family}' (cross-family independence)"
+    if brief.role == TaskRole.VERIFY_REVIEW and brief.exclude_families and family == "unknown":
+        return "unknown family (cross-family independence cannot be verified)"
+    return None
 
 
 def _native_dsh_file_only(agent: AgentRecord, access: AccessMode, sandbox_mode: str) -> bool:
@@ -210,11 +225,8 @@ class Router:
             return f"credential={option.credential.value}"
         if option.credential == CredentialStatus.UNKNOWN and not allow_unknown:
             return "credential=unknown (channel requires verification)"
-        family = option.family.lower()
-        if family in {name.lower() for name in brief.exclude_families}:
-            return f"excluded family '{option.family}' (cross-family independence)"
-        if brief.role == TaskRole.VERIFY_REVIEW and brief.exclude_families and family == "unknown":
-            return "unknown family (cross-family independence cannot be verified)"
+        if reason := _family_rejection(option, brief):
+            return reason
 
         channel = option.provider_channel
         keys = [("channel", channel_breaker_key(channel)), ("model", model_breaker_key(channel, option.slug))]
@@ -232,13 +244,16 @@ class Router:
             return RouteDecision(None, None, None, degraded_reason=error)
         min_tier = policy.effective_min_tier(brief.role)
         min_effort = policy.effective_min_effort(brief.role)
+        requested_effort = None if brief.effort == "default" else brief.effort
+        if requested_effort and requested_effort not in EFFORT_RANK:
+            return RouteDecision(None, None, None, degraded_reason=f"Unknown effort '{requested_effort}'.")
         try:
             target = desired_tier(brief, self.priors, policy)
         except RoutingPolicyError as error:
             return RouteDecision(None, None, None, degraded_reason=str(error))
         override = (brief.override_reason or "").strip()
         tier_conflict = brief.tier in _TIER_ORDER and _TIER_ORDER.index(brief.tier) < _TIER_ORDER.index(min_tier)
-        effort_conflict = bool(brief.effort and min_effort and EFFORT_RANK.get(brief.effort, -1) < EFFORT_RANK[min_effort])
+        effort_conflict = bool(requested_effort and min_effort and EFFORT_RANK[requested_effort] < EFFORT_RANK[min_effort])
         notes = []
         for conflict, axis, requested, floor in (
             (tier_conflict, "tier", brief.tier, min_tier), (effort_conflict, "effort", brief.effort, min_effort),
@@ -254,13 +269,13 @@ class Router:
         effort_action = policy.effective_on_effort_floor_unmet(brief.role)
         effort_floor = min_effort
         if effort_conflict and override:
-            effort_floor = brief.effort if brief.effort in EFFORT_RANK else None
+            effort_floor = requested_effort
 
         def pick_effort(agent: AgentRecord, option: ModelOption) -> tuple[str | None, bool]:
             allowed = option.efforts or agent.efforts
             if not allowed and min_effort is None:
-                return brief.effort, True
-            effort_target = brief.effort or max(
+                return requested_effort, True
+            effort_target = requested_effort or max(
                 (tier_efforts.get(option.tier), ladder.get(brief.risk)), key=lambda name: EFFORT_RANK.get(name, -1),
             )
             return resolve_effort_for_option(
@@ -276,13 +291,21 @@ class Router:
         chain.extend((agent_id,) for agent_id in by_id if agent_id not in ordered_ids)
         options_by_id = {agent_id: self._options(agent, preferences) for agent_id, agent in by_id.items()}
         filtered: dict[str, str] = {}
-        flagship_hint = ""
-        if target == ModelTier.FLAGSHIP:
-            flagships = [option for options in options_by_id.values() for option in options if option.tier == ModelTier.FLAGSHIP]
+
+        def flagship_hint() -> str:
+            if target != ModelTier.FLAGSHIP:
+                return ""
+            flagships = [
+                option for agent_id, options in options_by_id.items()
+                if self._harness_rejection(by_id[agent_id], brief, disabled) is None
+                for option in options if option.tier == ModelTier.FLAGSHIP
+                and _matches_selectors(option, brief) and _family_rejection(option, brief) is None
+            ]
             if not flagships:
-                flagship_hint = "No flagship models in the catalog."
-            elif all(option.credential == CredentialStatus.UNKNOWN for option in flagships):
-                flagship_hint = "Flagship models exist only on credential=unknown channels. Verify the channel credentials."
+                return "No flagship models in the catalog."
+            if all(option.credential == CredentialStatus.UNKNOWN for option in flagships):
+                return "Flagship models exist only on credential=unknown channels. Verify the channel credentials."
+            return ""
 
         def candidates(
             entries: list[tuple[str, ...]], *, pinned: bool = False, use_selectors: bool = False,
@@ -293,9 +316,9 @@ class Router:
             below_counts: Counter[str] = Counter()
             risk_rejections: Counter[str] = Counter()
             fallback_rejections: dict[str, str] = {}
-            floor = target if tier_conflict and override and not pinned else min_tier
+            floor = target if tier_conflict and override and not brief.model else min_tier
             pin_override = bool(pinned and brief.model and override)
-            fallback = not pinned and (
+            fallback = not brief.model and (
                 tier_action == "fallback" or (brief.allow_tier_downgrade and bool(override))
             ) and (brief.risk != RiskLevel.HIGH or brief.allow_tier_downgrade)
             for agent_id, *providers in entries:
@@ -308,12 +331,8 @@ class Router:
                 for option in options:
                     if providers and not _matches_provider(option, providers[0]):
                         continue
-                    if use_selectors and brief.provider and not _matches_provider(option, brief.provider):
+                    if use_selectors and not _matches_selectors(option, brief):
                         continue
-                    if use_selectors and brief.provider_channel:
-                        requested_channel = resolve_channel_key(option.provider, option.account_fingerprint, brief.provider_channel)
-                        if requested_channel != option.provider_channel:
-                            continue
                     if pinned and brief.model and brief.model.casefold() != option.slug.casefold():
                         continue
                     identity = (agent_id, option.provider_channel, option.slug.casefold())
@@ -341,9 +360,8 @@ class Router:
                     if not reason:
                         effort, effort_met = pick_effort(agent, option)
                         if effort_met or effort_action == "clamp_max":
-                            overridden = denied or (below and (pinned or tier_action == "fail"))
                             pool = below_candidates if below else eligible
-                            pool.append(_Candidate(agent, option, effort, effort_met, below, overridden))
+                            pool.append(_Candidate(agent, option, effort, effort_met))
                             continue
                         reason = f"cannot meet min_effort '{effort_floor}'"
                     label = agent_id if len(options) == 1 else f"{group}#{option.slug}"
@@ -368,13 +386,22 @@ class Router:
             alternatives = list(dict.fromkeys(other.agent.agent_id for other in remaining if other.agent.agent_id != agent.agent_id))
             if degraded:
                 notes.append(degraded)
-            if selection.below_floor:
+            below_min_tier = (
+                not policy.is_native_tier_exempt(agent.agent_id, agent.executor)
+                and _TIER_ORDER.index(option.tier) < _TIER_ORDER.index(min_tier)
+            )
+            below_min_effort = (
+                min_effort is not None and not policy.is_native_effort_exempt(agent.agent_id, agent.executor)
+                and EFFORT_RANK.get(selection.effort, -1) < EFFORT_RANK[min_effort]
+            )
+            denied = policy.is_model_denied(option.slug)
+            if below_min_tier:
                 notes.append(f"Selected {option.tier} below min_tier '{min_tier}'.")
-            if policy.is_model_denied(option.slug):
+            if denied:
                 notes.append(f"Pinned '{option.slug}' matches denied_models.")
             if not selection.effort_met:
                 notes.append(f"Clamped effort to {selection.effort!r} below min_effort '{effort_floor}'.")
-            overridden = selection.policy_override or bool(override and (tier_conflict or effort_conflict))
+            overridden = bool(override and (below_min_tier or (effort_conflict and below_min_effort) or denied))
             if overridden:
                 notes.append(f"Policy override_reason: {override}")
             return RouteDecision(
@@ -409,8 +436,10 @@ class Router:
             if pinned_options:
                 if pinned_agent:
                     rank_tiers = not brief.model and not policy.is_default()
+                    requested_tier = _TIER_ORDER.index(brief.tier) if brief.tier in _TIER_ORDER else None
                     pinned_options.sort(key=lambda pair: (
                         not pair.effort_met,
+                        abs(_TIER_ORDER.index(pair.option.tier) - requested_tier) if requested_tier is not None else 0,
                         -_TIER_ORDER.index(pair.option.tier) if rank_tiers else 0,
                         pair.option.provider_channel != pair.agent.provider_channel, pair.option.slug != pair.agent.default_model,
                     ))
@@ -426,7 +455,7 @@ class Router:
                 filtered.update(missing_pin)
             pin_failure = f"Requested pin '{request}' unavailable ({next(iter(filtered.values()))})."
             if brief.pin_mode == "strict":
-                return RouteDecision(None, None, None, filtered_out=filtered, degraded_reason=f"{pin_failure} {flagship_hint}".strip())
+                return RouteDecision(None, None, None, filtered_out=filtered, degraded_reason=f"{pin_failure} {flagship_hint()}".strip())
             filtered.clear()
 
         eligible = candidates(chain, use_selectors=not pin_failure)
@@ -441,7 +470,7 @@ class Router:
                     detail += " Set allow_tier_downgrade=True for high-risk fallback."
             return RouteDecision(
                 None, None, None, filtered_out=filtered,
-                degraded_reason=" ".join(filter(None, (pin_failure, f"No eligible agent for '{brief.role}'.", detail, flagship_hint))),
+                degraded_reason=" ".join(filter(None, (pin_failure, f"No eligible agent for '{brief.role}'.", detail, flagship_hint()))),
             )
         target_index = _TIER_ORDER.index(target)
         tier_order = (target, *_TIER_ORDER[target_index + 1:], *reversed(_TIER_ORDER[:target_index]))
@@ -452,6 +481,6 @@ class Router:
         best = eligible[0]
         reasons = [pin_failure] if pin_failure else []
         if _TIER_ORDER.index(best.option.tier) < target_index and not policy.is_native_tier_exempt(best.agent.agent_id, best.agent.executor):
-            reasons.append(f"Tier downgraded from {target} to {best.option.tier}. {flagship_hint}".strip())
+            reasons.append(f"Tier downgraded from {target} to {best.option.tier}. {flagship_hint()}".strip())
         return decision(best, eligible[1:], " ".join(reasons) or None)
 

@@ -147,7 +147,10 @@ def inspect_dsh_all_model_options(*, env: Mapping[str, str] | None = None) -> li
     elif isinstance(providers, list):
         for entry in providers:
             if isinstance(entry, dict):
-                add_models(entry.get("id") or entry.get("provider") or entry.get("name"), entry.get("models"))
+                provider = entry.get("id") or entry.get("provider") or entry.get("name")
+                add_models(provider, entry.get("models"))
+                if isinstance(entry.get("modelOverrides"), dict):
+                    add_models(provider, list(entry["modelOverrides"]))
     add_models(provider_cfg.get("provider"), provider_cfg.get("models"))
     add_models(_NATIVE_PROVIDER, ["deepseek-flash", "deepseek-chat", "deepseek-reasoner"])
     return list(options.values())
@@ -438,8 +441,11 @@ class DeepSeekHarnessAdapter:
                     exit_code = _int_or_none(payload.get("exitCode", payload.get("exit_code")))
                 payload = nested
             status = str(obj.get("status") or "").lower()
-            if exit_code is None and (status == "error" or obj.get("isError") is True or obj.get("is_error") is True):
-                exit_code = 1  # tool reported failure without an explicit exit code
+            if exit_code is None:
+                if status == "error" or obj.get("isError") is True or obj.get("is_error") is True:
+                    exit_code = 1
+                elif status in ("completed", "ok", "success"):
+                    exit_code = 0
             return NormalizedEvent(
                 kind="tool_end",
                 session_id=str(sid) if sid else None,

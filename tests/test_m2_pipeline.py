@@ -444,6 +444,7 @@ def test_non_git_sha256_preflight_abort_and_rollback(tmp_path: Path, monkeypatch
 
 
 def test_reroute_clean_base_default_and_worktree_pool_and_dsh_overlay(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv("OH_BROS_WORKTREE_ROOT", raising=False)
     repo = tmp_path / "repo"
     base_sha = _init_git_repo(repo)
 

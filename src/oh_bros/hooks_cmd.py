@@ -103,7 +103,7 @@ def _write_session(path: Path, state: dict[str, Any]) -> None:
 
 
 def _normalize_root(path: str) -> str:
-    return os.path.normcase(os.path.realpath(os.path.abspath(path)))
+    return os.path.normcase(os.path.realpath(os.path.abspath(os.path.expanduser(path))))
 
 
 def _workspace_root(payload: dict[str, Any]) -> str | None:
@@ -337,17 +337,18 @@ def handle_stop(payload: dict[str, Any]) -> dict[str, Any]:
             started_at = state["started_at"] if existing_session else None
             pending = _prepared_task_ids(paths.db_path, workspace_root, started_at)
             if pending:
-                reminded = set(state.get("reminded_stop_pending", []))
+                raw_reminded = state.get("reminded_stop_pending")
+                reminded = set(raw_reminded) if isinstance(raw_reminded, list) else set()
                 new_ids = [task_id for task_id in pending if task_id not in reminded]
                 if new_ids:
                     state["reminded_stop_pending"] = sorted(reminded.union(new_ids))
                     _write_session(session_path, state)
-                return _pending_reminder(new_ids)
+                    return _pending_reminder(new_ids)
             if len(state["core_files"]) < 2 or state.get("reminded_stop_review"):
                 return {"decision": "allow"}
             if not _has_external_task(
                 paths.db_path,
-                "role = 'verify_review' AND family != 'google' AND state IN ('succeeded', 'accepted') "
+                "tasks.role = 'verify_review' AND tasks.family != 'google' AND tasks.state IN ('succeeded', 'accepted') "
                 "AND tasks.created_at >= ?",
                 (state["started_at"],),
                 workspace_root,

@@ -10,7 +10,7 @@ from oh_bros.adapters.deepseek_harness import inspect_dsh_all_model_options
 from oh_bros.contracts import AgentRecord, CredentialStatus, ExecutorKind, ModeProbeResult, TaskBrief
 from oh_bros.discovery.engine import DiscoveryEngine, summarize_models_by_tier
 from oh_bros.paths import save_yaml_file
-from oh_bros.routing.policy import RoutingPolicyError, load_routing_policy, load_routing_policy_safe
+from oh_bros.routing.policy import RoutingPolicyError, load_routing_policy, load_routing_policy_safe, resolve_effort_for_option
 from oh_bros.routing.router import Router
 from oh_bros.setup_cmd import run_doctor
 from oh_bros.storage.artifacts import MCP_MAX_BYTES
@@ -109,11 +109,51 @@ def test_tier_downgrade_policy(oh_env, action, allow, reason, tier, overridden):
         assert route(oh_env, [agent], risk="medium").selected_tier == "workhorse"
 
 
-def test_dsh_model_overrides_effort_ladder_and_floor(oh_env, tmp_path):
+@pytest.mark.parametrize(("preset", "requested", "available", "action", "reason", "selected", "overridden"), [
+    ("flagship", "fast", ["flagship", "workhorse", "fast"], "fail", "replay", "fast", True),
+    ("flagship", "fast", ["fast"], "fail", "replay", "fast", True),
+    ("flagship", None, ["workhorse"], "fallback", None, "workhorse", False),
+    ("no_fast", "workhorse", ["flagship", "workhorse"], "fail", None, "workhorse", False),
+    ("flagship", "fast", ["flagship"], "fail", "replay", "flagship", False),
+])
+def test_agent_pin_respects_requested_tier_and_actual_override(
+    oh_env, preset, requested, available, action, reason, selected, overridden,
+):
+    agent = _tri_agent("codex")
+    agent.model_options = [option for option in agent.model_options if option.tier in available]
+    for option in agent.model_options:
+        option.efforts = ["high"]
+    configure(oh_env, preset=preset, on_tier_floor_unmet=action)
+    decision = route(oh_env, [agent], agent="codex", tier=requested, effort="low" if reason else None,
+                     override_reason=reason)
+    assert (decision.selected_tier, decision.selected_effort, decision.policy_override) == (selected, "high", overridden)
+    notes = decision.degraded_reason or ""
+    assert ("Policy override_reason:" in notes) == overridden
+    assert (f"Selected {selected} below min_tier" in notes) == (preset == "flagship" and selected != "flagship")
+
+
+def test_unspecified_and_unknown_effort(oh_env):
+    for target in (None, "unknown"):
+        assert resolve_effort_for_option(["low", "high", "none"], target, None) == ("high", True)
+    configure(oh_env, min_effort="high")
+    for reason in (None, "replay"):
+        decision = route(oh_env, [_tri_agent()], effort="default", override_reason=reason)
+        assert decision.selected_effort == "high" and not decision.policy_override
+        unknown = route(oh_env, [_tri_agent()], effort="bogus", override_reason=reason)
+        assert unknown.selected_agent is None and unknown.degraded_reason == "Unknown effort 'bogus'."
+    replay = route(oh_env, [_tri_agent()], tier="flagship", effort="low", override_reason="replay")
+    assert (replay.selected_tier, replay.selected_effort, replay.policy_override) == ("flagship", "low", True)
+
+
+@pytest.mark.parametrize("providers", [
+    {"copilot": {"modelOverrides": {"claude-opus": {}}}},
+    [{"id": "copilot", "modelOverrides": {"claude-opus": {}}}],
+])
+def test_dsh_model_overrides_effort_ladder_and_floor(oh_env, tmp_path, providers):
     desktop = tmp_path / "dsh" / "profiles" / "desktop"
     desktop.mkdir(parents=True)
     (desktop / "cordis.patch.yml").write_text(
-        "- id: llm-pi-ai\n  config:\n    providers:\n      copilot:\n        modelOverrides: {claude-opus: {}}\n",
+        json.dumps([{"id": "llm-pi-ai", "config": {"providers": providers}}]),
         encoding="utf-8",
     )
     catalog = inspect_dsh_all_model_options(env={"DSH_HOME": str(tmp_path / "dsh")})
@@ -166,6 +206,48 @@ def test_rejection_priority_and_flagship_hints(oh_env):
     assert "only on credential=unknown channels" in decision.degraded_reason
     agent.model_options.pop(0)
     assert "No flagship models in the catalog" in route(oh_env, [agent]).degraded_reason
+
+
+def test_review_flagship_hint_and_doctor_exclude_implementer_family(oh_env, monkeypatch):
+    native = _tri_agent("native:self", "google", "google:default")
+    native.executor = ExecutorKind.NATIVE
+    external = _tri_agent()
+    external.model_options[0].credential = CredentialStatus.UNKNOWN
+    records = [native, external]
+    monkeypatch.setattr(DiscoveryEngine, "discover", lambda self, **kwargs: records)
+    configure(oh_env, preset="flagship")
+    warning = "only on credential=unknown channels"
+    decision = route(oh_env, records, role="verify_review", exclude_families=["Google"])
+    assert decision.selected_agent is None and warning in decision.degraded_reason
+    warnings = run_doctor(paths=oh_env)["policy_warnings"]
+    assert any(message.startswith("verify_review:") and warning in message for message in warnings)
+    external.model_options[0].credential = CredentialStatus.PRESENT
+    assert not any(message.startswith("verify_review:") for message in run_doctor(paths=oh_env)["policy_warnings"])
+
+
+def test_flagship_credential_hint_respects_harness_family_and_provider_filters(oh_env):
+    channel = "openai:team"
+    unknown_credential = _tri_agent("codex", "openai", channel)
+    unknown_credential.model_options[0].credential = CredentialStatus.UNKNOWN
+    records = [
+        unknown_credential, _tri_agent("disabled", "openai", channel), _tri_agent("unidentified", "unknown", channel),
+        _tri_agent("other-provider", "anthropic", "anthropic:team"), _tri_agent("other-channel", "openai", "openai:other"),
+    ]
+    save_yaml_file(oh_env.config_dir / "preferences.yaml", {"disabled_agents": ["disabled"], "routing": {"preset": "flagship"}})
+    decision = route(oh_env, records, role="verify_review", exclude_families=["google"], provider="openai", provider_channel="team")
+    assert decision.selected_agent is None and "only on credential=unknown channels" in decision.degraded_reason
+
+
+def test_discover_family_index_skips_disabled_agents_and_unknown_channels(oh_env, monkeypatch):
+    disabled = _tri_agent("disabled", "google", "google:default")
+    enabled = _tri_agent()
+    enabled.model_options[0].provider_channel = "anthropic:unverified"
+    enabled.model_options[0].credential = CredentialStatus.UNKNOWN
+    monkeypatch.setattr(DiscoveryEngine, "discover", lambda self, **kwargs: [disabled, enabled])
+    save_yaml_file(oh_env.config_dir / "preferences.yaml", {"disabled_agents": ["disabled"]})
+    roster = json.loads(mcp_server.oh_bros_discover())
+    assert roster["fam"] == {"anthropic": ["tri@anthropic:default"]}
+    assert {agent["id"] for agent in roster["agents"]} == {"disabled", "tri"}
 
 
 def test_discover_policy_budget_and_family_index(oh_env, monkeypatch):
@@ -233,6 +315,32 @@ def test_prepare_override_and_reroute_after_role_floor_change(oh_env, monkeypatc
                                                        override_reason="replay past result"))
     assert overridden["ok"] and overridden["policy_override"] and "replay past result" in overridden["degraded"]
     assert json.loads(ledger.get_task(overridden["task_id"])["brief_json"])["override_reason"] == "replay past result"
+
+
+@pytest.mark.parametrize(("tier", "effort", "floor", "reason", "expected_tier", "expected_effort"), [
+    (None, "low", "high", "", "flagship", "high"),
+    ("fast", "low", "high", "  replay  ", "fast", "low"),
+    (None, "default", "low", "", "flagship", "high"),
+])
+def test_reroute_updates_stored_effort_and_override(
+    oh_env, tmp_path, monkeypatch, tier, effort, floor, reason, expected_tier, expected_effort,
+):
+    agents = [_tri_agent(), _tri_agent("alternate", "second", "second:default")]
+    monkeypatch.setattr(DiscoveryEngine, "discover", lambda self, **kwargs: agents)
+    initial = json.loads(mcp_server.oh_bros_prepare(
+        run_id="reroute", request_id="read", project_root=str(tmp_path), goal="read", effort=effort, tier=tier,
+    ))
+    assert initial["ok"]
+    configure(oh_env, per_role={"implement": {"min_tier": "flagship", "min_effort": floor}})
+    result = json.loads(mcp_server.oh_bros_decide(
+        run_id="reroute", task_id=initial["task_id"], revision=initial["revision"], decision="reroute", override_reason=reason,
+    ))
+    assert result["ok"] and (result["tier"], result["effort"]) == (expected_tier, expected_effort)
+    assert result.get("policy_override") is (True if reason else None)
+    stored = json.loads(Ledger(oh_env.db_path).get_task(initial["task_id"])["brief_json"])
+    assert stored["effort"] == ("default" if effort == "default" else expected_effort)
+    if reason:
+        assert stored["override_reason"] == reason.strip() and stored["tier"] == tier
 
 
 def test_doctor_reports_tiers_and_blocked_models(oh_env, monkeypatch, capsys):

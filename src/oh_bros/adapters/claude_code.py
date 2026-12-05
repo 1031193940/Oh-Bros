@@ -168,7 +168,7 @@ class ClaudeCodeAdapter:
                         text=_tool_result_text(result_block.get("content")),
                         raw=obj,
                         call_id=str(result_block.get("tool_use_id") or "") or None,
-                        exit_code=1 if result_block.get("is_error") is True else None,
+                        exit_code=1 if result_block.get("is_error") is True else 0,
                     )
 
         return NormalizedEvent(

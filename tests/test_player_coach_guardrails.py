@@ -245,8 +245,7 @@ def test_prepared_task_at_session_start_matches_legacy_run_root(paths: OhBrosPat
 
 def test_stop_reminds_once_per_new_pending_task(paths: OhBrosPaths) -> None:
     payload = {"conversationId": "conversation-a"}
-    for target in ("src/first.py", "src/second.py"):
-        handle_post_tool(_edit(target))
+    handle_post_tool(_edit("src/first.py"))
     first_task = _record_task(paths, state="prepared")
     with ThreadPoolExecutor(max_workers=4) as pool:
         results = list(pool.map(handle_stop, [payload] * 4))
@@ -258,6 +257,31 @@ def test_stop_reminds_once_per_new_pending_task(paths: OhBrosPaths) -> None:
     assert second_task in reminder["reason"] and first_task not in reminder["reason"]
     assert set(_session(paths)["reminded_stop_pending"]) == {first_task, second_task}
     assert handle_stop({**payload, "continuationActive": False}) == {"decision": "allow"}
+
+
+def test_pending_reminder_then_direct_review(paths, tmp_path):
+    payload = {"conversationId": "conversation-a", "cwd": str(tmp_path)}
+    for target in ("src/first.py", "src/second.py"):
+        handle_post_tool(_edit(target, cwd=str(tmp_path)))
+    task_id = _record_task(paths, state="prepared")
+    with closing(sqlite3.connect(paths.db_path)) as conn, conn:
+        conn.execute("ALTER TABLE runs ADD COLUMN role TEXT")
+    assert task_id in handle_stop(payload)["reason"]
+    assert "workspace_diff" in handle_stop(payload)["reason"]
+    assert handle_stop(payload) == {"decision": "allow"}
+
+
+def test_null_pending_reminders_and_home_relative_root(paths, tmp_path, monkeypatch):
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    handle_post_tool(_edit("core.py", cwd="~/repo"))
+    state = _session(paths)
+    assert state["workspace_root"] == os.path.normcase(str((tmp_path / "repo").resolve()))
+    path = paths.data_dir / "hook_sessions" / "conversation-a.json"
+    path.write_text(json.dumps({**state, "reminded_stop_pending": None}), encoding="utf-8")
+    task_id = _record_task(paths, project_root=tmp_path / "repo", state="prepared")
+    assert task_id in handle_stop({"conversationId": "conversation-a"})["reason"]
+    assert _session(paths)["reminded_stop_pending"] == [task_id]
 
 
 def test_stop_reminds_once_per_conversation_for_workspace_diff(paths: OhBrosPaths) -> None:

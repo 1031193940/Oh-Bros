@@ -60,7 +60,7 @@ from oh_bros.quality.blind_review import build_blind_review_pack
 from oh_bros.quality.handoff import build_reroute_handoff
 from oh_bros.quality.report_parser import parse_claimed_report
 from oh_bros.routing import circuit_breaker as _cb
-from oh_bros.routing.policy import RoutingPolicy, load_routing_policy_safe, resolve_effort_for_option
+from oh_bros.routing.policy import EFFORT_RANK, RoutingPolicy, load_routing_policy_safe, resolve_effort_for_option
 from oh_bros.routing.router import Router
 from oh_bros.setup_cmd import _agent_is_usable
 from oh_bros.storage.artifacts import MCP_MAX_BYTES, cap_mcp_json, read_artifact_slice, write_text_atomic
@@ -575,6 +575,7 @@ def oh_bros_discover(
 
     compact_agents: list[dict[str, Any]] = []
     fam: dict[str, list[str]] = {}
+    disabled_agents = prefs.get("disabled_agents")
     for r in records:
         options = _routable_options(router, r, prefs)
         channels = _channel_health(r, open_keys, options)
@@ -582,8 +583,11 @@ def oh_bros_discover(
         strict_effort = policy.on_effort_floor_unmet == "strict" and not policy.is_native_effort_exempt(
             r.agent_id, r.executor,
         )
-        for opt in options:
+        family_options = [] if isinstance(disabled_agents, list) and r.agent_id in disabled_agents else options
+        for opt in family_options:
             ch = opt.provider_channel or "default"
+            if len(channels) > 1 and opt.credential == CredentialStatus.UNKNOWN:
+                continue
             if channels[ch] != "ok" or opt.credential in (CredentialStatus.INVALID, CredentialStatus.MISSING):
                 continue
             below_floor = not tier_exempt and _TIER_ORDER.index(opt.tier) > _TIER_ORDER.index(policy.min_tier)
@@ -1139,6 +1143,7 @@ def oh_bros_decide(
     handoff: Any = None
     handoff_unique = False
     escalated_from: str | None = None
+    explicit_override = str(override_reason or "").strip()
 
     if dec_kind == DecisionKind.CONTINUE:
         brief.session_mode = "resume"
@@ -1203,10 +1208,15 @@ def oh_bros_decide(
                     escalated_from = current
                 brief.tier = escalated
                 brief.model = None
-        if brief.agent == "auto" and brief.tier in _TIER_ORDER and not (brief.override_reason or "").strip():
+        if explicit_override:
+            brief.override_reason = explicit_override
+        if brief.agent == "auto" and not (brief.override_reason or "").strip():
             floor = policy.effective_min_tier(brief.role)
-            if _TIER_ORDER.index(brief.tier) > _TIER_ORDER.index(floor):
+            if brief.tier in _TIER_ORDER and _TIER_ORDER.index(brief.tier) > _TIER_ORDER.index(floor):
                 brief.tier = floor.value
+            min_effort = policy.effective_min_effort(brief.role)
+            if min_effort and brief.effort in EFFORT_RANK and EFFORT_RANK[brief.effort] < EFFORT_RANK[min_effort]:
+                brief.effort = min_effort
         if rework_reason.strip():
             brief.extra_instructions = f"{brief.extra_instructions}\n\n[Rework Reason]\n{rework_reason.strip()}".strip()
 
@@ -1272,8 +1282,8 @@ def oh_bros_decide(
                 escalated_from=escalated_from,
             ),
         )
-    if str(override_reason or "").strip():
-        extra_kwargs.update(_supported_kwargs(ledger.record_decision, override_reason=str(override_reason)))
+    if explicit_override:
+        extra_kwargs.update(_supported_kwargs(ledger.record_decision, override_reason=explicit_override))
 
     try:
         updated = ledger.record_decision(
@@ -1338,6 +1348,8 @@ def oh_bros_decide(
         response["tier"] = new_meta.get("tier")
         response["model"] = new_model
         response["effort"] = new_effort
+        if routed.policy_override:
+            response["policy_override"] = True
         if routed.degraded_reason is not None:
             response["degraded"] = routed.degraded_reason
         response["provider_channel"] = new_meta.get("channel")
