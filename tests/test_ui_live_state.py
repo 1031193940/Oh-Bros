@@ -25,9 +25,22 @@ def make_tracker(directory, **kwargs):
     "X-API-Key: hidden", "api_key=hidden", "token=hidden", "password='two words'", 'secret="two words"',
     '"access_token": "hidden"', "Authorization: Basic aGVsbG8=", "OPENAI_API_KEY=hidden", "Bearer 'hidden'",
     "X-API-Key: Bearer exampleValue",
+    "ghp_exampleOnly123", "github_pat_11EXAMPLE_only-value", "gho_exampleOnly", "ghs_exampleOnly",
+    "xoxb-0000-example-only", "xoxp-1-2-example", "xoxa-2-example", "xoxr-example", "xoxs-example",
 ])
 def test_redaction(credential):
     assert live.redact_sensitive_text(f"before {credential}\nafter") == "before [REDACTED]\nafter"
+
+
+@pytest.mark.parametrize(("text", "expected"), [
+    ("git clone https://user:hunter2@github.com/o/r.git", "git clone https://[REDACTED]@github.com/o/r.git"),
+    ("postgres://admin:pa:ss@db:5432/x", "postgres://[REDACTED]@db:5432/x"),
+    ("url=https://u:p%40ss@host/a and more", "url=https://[REDACTED]@host/a and more"),
+    ('{"remote": "https://u:p@h/x", "mail": "a@b"}', '{"remote": "https://[REDACTED]@h/x", "mail": "a@b"}'),
+    ("ssh://git@github.com/o/r and https://host:8080/x", "ssh://git@github.com/o/r and https://host:8080/x"),
+])
+def test_url_credential_redaction(text, expected):
+    assert live.redact_sensitive_text(text) == expected
 
 
 def test_lifecycle_and_throttle(tmp_path, monkeypatch):

@@ -395,7 +395,8 @@ def test_run_action_preview_confirm_and_execute(env, monkeypatch):
     assert not refused["ok"] and "active" in refused["error"] and leftover.exists()
     env.ledger.release_lease(slot)
     cleaned = call("oh_bros_ui_run_action", action="clean_worktrees", confirm=True)
-    assert cleaned == {"ok": True, "removed": [str(env.paths.default_worktree_root)]} and not leftover.exists()
+    assert cleaned == {"ok": True, "removed": [str(env.paths.default_worktree_root)], "skipped": []}
+    assert not leftover.exists()
     assert not call("oh_bros_ui_run_action", action="nope")["ok"]
 
 
@@ -416,9 +417,11 @@ def test_agent_actions_refresh_reset_toggle_and_probe_job(env, monkeypatch):
     codex = next(a for a in snap["agents"] if a["agent_id"] == "codex")
     assert [b["key"] for b in codex["breakers"]] == ["mode:codex:1.0:write"]
     assert snap["summary_counts"]["open_breakers"] == 1
-    assert call("oh_bros_ui_agent_action", action="reset_breaker", agent_id="codex") == {"ok": True, "reset": "codex"}
-    assert env.ledger.list_breakers() == [] and env.calls[-1] == ("quick", "codex")
+    assert call("oh_bros_ui_agent_action", action="reset_breaker", agent_id="codex") == {
+        "ok": True, "reset": "codex", "cleared_keys": ["mode:codex:1.0:write"]}
+    assert env.ledger.list_breakers() == [] and env.calls[-1] == ("quick", None)
     assert call("oh_bros_ui_agent_action", action="reset_breaker")["reset"] == "all"
+    assert env.calls[-1] == ("quick", "all")
 
     prefs = env.paths.config_dir / "preferences.yaml"
     original = "# keep me\nrouting:\n  preset: default\n"
@@ -482,6 +485,7 @@ def test_config_get_preview_and_save(env):
     assert preview["valid"] and preview["error"] is None and preview["policy_compact"]["min_tier"] == "flagship"
     routes = {r["role"]: r for r in preview["routes"]}
     assert set(routes) == ROLES and routes["verify_review"]["exclude_families"] == ["google"]
+    assert all(r["risk"] == "medium" for r in preview["routes"])
     review = routes["verify_review"]
     assert review["ok"] and (review["agent_id"], review["model"], review["tier"]) == ("codex", "gpt-mini", "flagship")
     assert {f.name: f.read_bytes() for f in cfg.iterdir()} == before  # dry run: config dir untouched
@@ -530,6 +534,85 @@ def test_config_get_preview_and_save(env):
     assert tid in blocked["error"] and yaml.safe_load(machine.read_text(encoding="utf-8")) == opt_in
     _tracker(env, tid).set_phase("hydrating", "Hydrating", sandbox_mode="native")  # cwd guard fell back to native
     assert call("oh_bros_ui_config_get")["machine"]["has_active_unconfined_workers"] is False
+
+
+def test_reset_breaker_clears_every_breaker_surfaced_for_the_agent(env):
+    owned = ["account:openai:default", "channel:openai:default", "mode:codex:1.0:write",
+             "model:openai:default#gpt-5"]
+    for key in [*owned, "channel:google:default"]:
+        env.ledger.save_breaker(CircuitBreakerRecord(key=key, state=BreakerState.OPEN,
+                                                     failure_kind=FailureKind.RATE_LIMITED, reason="429"))
+    codex = next(a for a in call("oh_bros_ui_snapshot")["agents"] if a["agent_id"] == "codex")
+    assert sorted(b["key"] for b in codex["breakers"]) == owned
+    reset = call("oh_bros_ui_agent_action", action="reset_breaker", agent_id="codex")
+    assert reset == {"ok": True, "reset": "codex", "cleared_keys": owned}
+    assert [b.key for b in env.ledger.list_breakers()] == ["channel:google:default"]
+    assert env.calls[-1] == ("quick", None)  # discovery cache refreshed after the deletes
+    codex = next(a for a in call("oh_bros_ui_snapshot")["agents"] if a["agent_id"] == "codex")
+    assert codex["breakers"] == []
+
+
+def test_machine_yaml_agents_preserved_and_non_mapping_per_agent_rejected(env):
+    machine = env.paths.config_dir / "machine.yaml"
+    machine.write_text("agents:\n  codex:\n    binary: C:/codex.exe\nsandbox:\n  per_agent:\n    codex: native\n",
+                       encoding="utf-8")
+    parsed = call("oh_bros_ui_config_get")["machine"]["parsed"]
+    assert parsed["agents"] == {"codex": {"binary": "C:/codex.exe"}}
+    edited = {**parsed, "sandbox": {"per_agent": {**parsed["sandbox"]["per_agent"], "codex": "worktree_unconfined"}}}
+    assert call("oh_bros_ui_config_save", target="machine", data=edited, confirm_unconfined=True)["ok"]
+    assert yaml.safe_load(machine.read_text(encoding="utf-8")) == {
+        "agents": {"codex": {"binary": "C:/codex.exe"}}, "sandbox": {"per_agent": {"codex": "worktree_unconfined"}}}
+    saved_text = machine.read_text(encoding="utf-8")
+    for bad, needle in [({"sandbox": {"per_agent": []}}, "sandbox.per_agent"),
+                        ({"sandbox": {"per_agent": ""}}, "sandbox.per_agent"),
+                        ({"agents": []}, "agents must be a mapping"), ({"agents": None}, "agents must be a mapping"),
+                        ({"agents": {"*": {"binary": "x"}}}, "wildcard"),
+                        ({"agents": {"codex": "C:/codex.exe"}}, "agents.codex must be a mapping"),
+                        ({"agents": {"codex": {"path": "x"}}}, "agents.codex must be a mapping"),
+                        ({"agents": {"codex": {"binary": 1}}}, "agents.codex.binary"),
+                        ({"agents": {"codex": {"candidates": "C:/codex.exe"}}}, "agents.codex.candidates"),
+                        ({"agents": {"codex": {"candidates": ["ok", 2]}}}, "agents.codex.candidates")]:
+        rejected = call("oh_bros_ui_config_save", target="machine", data=bad)
+        assert not rejected["ok"] and needle in rejected["error"], bad
+    assert "sandbox.per_agent" in call("oh_bros_ui_config_save", target="machine",
+                                       raw_yaml="sandbox:\n  per_agent: []\n")["error"]
+    assert machine.read_text(encoding="utf-8") == saved_text
+    for ok in ({"agents": {"codex": {"binary": None, "candidates": ["C:/a.exe", "C:/b.exe"]}}},
+               {"sandbox": {"per_agent": None}}):
+        assert call("oh_bros_ui_config_save", target="machine", data=ok)["ok"], ok
+
+
+def test_worktree_summary_and_clean_use_configured_machine_root(env, monkeypatch):
+    monkeypatch.delenv("OH_BROS_WORKTREE_ROOT")
+    custom = (env.tmp / "custom-wt").resolve()
+    (env.paths.config_dir / "machine.yaml").write_text(yaml.safe_dump({"worktree_root": str(custom)}),
+                                                       encoding="utf-8")
+    default_root = resolve_paths().default_worktree_root
+    tid = _prepare(env, "w", access="write", scope=["a.py"])
+    _, slot = env.ledger.claim_task_attempt(task_id=tid, account_key="openai:default", pid=os.getpid())
+    active_wt, stale, integration = custom / f"run-a-{tid}-a1", custom / "run-a-t-stale-a1", custom / "tok-int"
+    for directory in (active_wt, stale, integration, default_root / "old-t-gone-a1"):
+        directory.mkdir(parents=True)
+    (stale / "blob.bin").write_bytes(b"x" * 60000)
+    env.ledger.set_run_integration_info("run-a", branch="oh-bros/tok/integration", worktree=str(integration))
+
+    snap = call("oh_bros_ui_snapshot")
+    worktrees = snap["telemetry"]["worktrees"]
+    assert worktrees["root"] == snap["paths"]["worktree_root"] == str(custom)
+    assert worktrees["roots"] == [str(custom), str(default_root)]
+    assert (worktrees["count"], worktrees["cleanable_count"]) == (4, 2) and worktrees["approx_mb"] > 0
+    refused = call("oh_bros_ui_run_action", action="clean_worktrees", confirm=True)
+    assert not refused["ok"] and "active" in refused["error"] and stale.exists()
+
+    env.ledger.release_lease(slot)
+    cleaned = call("oh_bros_ui_run_action", action="clean_worktrees", confirm=True)
+    assert cleaned == {"ok": True, "removed": [str(active_wt), str(stale), str(default_root)],
+                       "skipped": [str(integration)]}
+    assert integration.is_dir() and not stale.exists() and not active_wt.exists() and not default_root.exists()
+    env.ledger.set_run_applied("run-a", applied_state="applied")  # applied: integration worktree is now cleanable
+    assert call("oh_bros_ui_snapshot")["telemetry"]["worktrees"]["cleanable_count"] == 1
+    again = call("oh_bros_ui_run_action", action="clean_worktrees", project_root=str(env.project), confirm=True)
+    assert again == {"ok": True, "removed": [str(custom)], "skipped": []} and not custom.exists()
 
 
 def test_recursion_guard_blocks_mutating_ui_tools(env, monkeypatch):

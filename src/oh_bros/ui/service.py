@@ -27,10 +27,10 @@ from oh_bros.discovery.engine import DiscoveryEngine
 from oh_bros.execution.sandbox_policy import (
     SANDBOX_NATIVE, SANDBOX_WORKTREE_UNCONFINED, VALID_SANDBOX_MODES, get_configured_agent_sandbox_mode,
 )
-from oh_bros.paths import OhBrosPaths, ensure_dirs, resolve_paths
+from oh_bros.paths import OhBrosPaths, ensure_dirs, load_yaml_file, resolve_paths, resolve_worktree_root
 from oh_bros.routing.policy import ROUTING_PRESETS, RoutingPolicy, _PreferencesLoader, load_routing_policy_safe
 from oh_bros.routing.router import Router
-from oh_bros.setup_cmd import _agent_is_usable, run_clean, run_doctor
+from oh_bros.setup_cmd import _agent_is_usable, run_doctor
 from oh_bros.storage.artifacts import write_bytes_atomic, write_text_atomic
 from oh_bros.storage.sqlite_ledger import Ledger, normalize_project_root
 from oh_bros.ui.live_state import read_live_events, read_live_state
@@ -43,7 +43,8 @@ _COUNT_STATES = ("running", "queued", "prepared", "succeeded", "accepted", "fail
 _SETTLED_STATES = frozenset({"accepted", "cancelled"})
 _MAX_CONFIG_BYTES = 1 << 20
 _MAX_PAGE_BYTES = 128 * 1024
-_MACHINE_KEYS = frozenset({"sandbox", "worktree_root"})
+_MACHINE_KEYS = frozenset({"agents", "sandbox", "worktree_root"})
+_MACHINE_AGENT_KEYS = frozenset({"binary", "candidates"})
 
 
 def _core() -> Any:
@@ -264,7 +265,8 @@ def simulate_routes(router: Router, records: list[AgentRecord]) -> list[dict[str
     for role in TaskRole:
         access = AccessMode.WRITE if role == TaskRole.IMPLEMENT else AccessMode.READ_ONLY
         excluded = ["google"] if role == TaskRole.VERIFY_REVIEW else []
-        entry: dict[str, Any] = {"role": role.value, "ok": False, "access": access.value, "exclude_families": excluded,
+        entry: dict[str, Any] = {"role": role.value, "ok": False, "risk": RiskLevel.MEDIUM.value,
+                                 "access": access.value, "exclude_families": excluded,
                                  "agent_id": None, "family": None, "executor": None, "model": None, "effort": None,
                                  "tier": None, "provider_channel": None, "degraded": None, "policy_override": False}
         try:
@@ -304,11 +306,15 @@ def policy_warnings(policy: RoutingPolicy, prefs: dict[str, Any], records: list[
     return warnings
 
 
+def _agent_owns_breaker(r: AgentRecord, channels: set[str], key: str) -> bool:
+    """Breakers surfaced on (and reset with) an agent: its mode probes, account, channels and channel models."""
+    return (key == f"account:{r.vendor}:{r.account_fingerprint}" or key.startswith(f"mode:{r.agent_id}:")
+            or any(key == f"channel:{c}" or key.startswith(f"model:{c}#") for c in channels))
+
+
 def _agent_breakers(r: AgentRecord, channels: set[str], breakers: list[Any]) -> list[dict[str, Any]]:
-    keys = {f"channel:{c}" for c in channels} | {f"account:{r.vendor}:{r.account_fingerprint}"}
     found = [r.breaker] if r.breaker is not None else []
-    found += [b for b in breakers if b.key in keys or b.key.startswith(f"mode:{r.agent_id}:")
-              or any(b.key.startswith(f"model:{c}#") for c in channels)]
+    found += [b for b in breakers if _agent_owns_breaker(r, channels, b.key)]
     out: dict[str, dict[str, Any]] = {}
     for b in found:
         if b.state != BreakerState.CLOSED and b.key not in out:
@@ -447,23 +453,62 @@ def _pick_run(runs: list[dict[str, Any]]) -> dict[str, Any] | None:
     return runs[0] if runs else None
 
 
-def _worktree_summary(root: Path, active_ids: set[str]) -> dict[str, Any]:
-    out: dict[str, Any] = {"root": str(root), "count": 0, "cleanable_count": 0, "approx_mb": 0.0}
+def _resolved(path: Path) -> Path:
+    try:
+        return path.expanduser().resolve()
+    except (OSError, RuntimeError, ValueError):
+        return path
+
+
+def _recent_project_roots(ledger: Ledger, limit: int = 30) -> list[str]:
+    return [str(row["project_root"]) for row in _rows(
+        ledger, "SELECT project_root FROM runs GROUP BY project_root ORDER BY MAX(updated_at) DESC LIMIT ?", (limit,))]
+
+
+def _worktree_roots(paths: OhBrosPaths, projects: list[Any]) -> list[Path]:
+    """Distinct worktree roots, primary first: each project's `resolve_worktree_root` (env / `machine.yaml` /
+    Windows `<Drive>:\\.oh-bros-wt`), then the configured `machine.yaml` `worktree_root`, then the default root."""
+    candidates: list[Path] = []
+    for proj in dict.fromkeys(str(p) for p in projects if p):
+        with suppress(OSError, RuntimeError, ValueError):
+            candidates.append(resolve_worktree_root(Path(proj).expanduser(), paths=paths))
+    configured = load_yaml_file(paths.config_dir / "machine.yaml").get("worktree_root")
+    if isinstance(configured, str) and configured.strip():
+        candidates.append(Path(configured.strip()))
+    candidates.append(paths.default_worktree_root)
+    return list(dict.fromkeys(_resolved(root) for root in candidates))
+
+
+def _protected_worktrees(ledger: Ledger) -> list[Path]:
+    """Integration worktrees of runs that are not applied yet (`apply` still needs them on disk)."""
+    rows = _rows(ledger, "SELECT integration_worktree FROM runs WHERE COALESCE(integration_worktree, '') != '' "
+                         "AND applied_state != 'applied'")
+    return [_resolved(Path(row["integration_worktree"])) for row in rows]
+
+
+def _is_protected(path: Path, protected: list[Path]) -> bool:
+    return any(path == p or path in p.parents for p in protected)
+
+
+def _worktree_summary(roots: list[Path], active_ids: set[str], protected: list[Path]) -> dict[str, Any]:
+    out: dict[str, Any] = {"root": str(roots[0]), "roots": [str(r) for r in roots], "count": 0,
+                           "cleanable_count": 0, "approx_mb": 0.0}
     budget = [20000]
     total = 0
-    try:
-        with os.scandir(root) as it:
-            entries = [e for _, e in zip(range(500), it)]
-    except OSError:
-        return out
-    for entry in entries:
-        with suppress(OSError):
-            if not entry.is_dir(follow_symlinks=False):
-                continue
-            out["count"] += 1
-            if not any(tid in entry.name for tid in active_ids):
-                out["cleanable_count"] += 1
-            total += _dir_size(Path(entry.path), budget)
+    for root in roots:
+        try:
+            with os.scandir(root) as it:
+                entries = [e for _, e in zip(range(500), it)]
+        except OSError:
+            continue
+        for entry in entries:
+            with suppress(OSError):
+                if not entry.is_dir(follow_symlinks=False):
+                    continue
+                out["count"] += 1
+                if not any(tid in entry.name for tid in active_ids) and not _is_protected(root / entry.name, protected):
+                    out["cleanable_count"] += 1
+                total += _dir_size(Path(entry.path), budget)
     out["approx_mb"] = round(total / (1024 * 1024), 2)
     return out
 
@@ -577,14 +622,18 @@ def build_snapshot(run_id: str | None = None, project_root: str | None = None, *
         for state, n in per_run.items():
             state_totals[state] = state_totals.get(state, 0) + n
     telemetry = ledger.list_telemetry_summary(limit_recent=0)
-    active_ids = {str(row["task_id"]) for row in active}
+    active_ids = {str(row["task_id"]) for row in active} | {str(lease["task_id"]) for lease in leases
+                                                            if lease.get("task_id")}
+    selected_project = ((selected or {}).get("run") or {}).get("project_root")
+    roots = _worktree_roots(paths, [project_root, selected_project, *(w["project_root"] for w in workers),
+                                    *_recent_project_roots(ledger)])
     payload = {
         "ok": True,
         "version": __version__,
         "server_time": utc_now_iso(),
         "initial_tab": "monitor",
         "paths": {"data_dir": str(paths.data_dir), "config_dir": str(paths.config_dir),
-                  "worktree_root": str(paths.default_worktree_root)},
+                  "worktree_root": str(roots[0])},
         "policy": {"compact": {} if policy_err else policy.compact_dict(), "full": policy.model_dump(mode="json"),
                    "error": policy_err, "warnings": warnings},
         "concurrency": _concurrency(paths, leases, queue),
@@ -601,7 +650,7 @@ def build_snapshot(run_id: str | None = None, project_root: str | None = None, *
         "selected_run": selected,
         "agents": agents,
         "telemetry": {"totals": telemetry.get("totals", {}), "by_agent": telemetry.get("by_agent", [])[:100],
-                      "worktrees": _worktree_summary(paths.default_worktree_root, active_ids)},
+                      "worktrees": _worktree_summary(roots, active_ids, _protected_worktrees(ledger))},
     }
     return _fit_snapshot(jsonable(payload))
 
@@ -831,6 +880,37 @@ def _read_small(path: Path) -> str:
     return ""
 
 
+def clean_worktrees(ledger: Ledger, paths: OhBrosPaths, project_root: str | None = None) -> dict[str, Any]:
+    """Remove leftover worktrees under every configured / in-use root, keeping unapplied integration worktrees."""
+    busy = ledger.list_active_leases()
+    if busy:
+        return {"ok": False, "error": f"Cannot clean worktrees while {len(busy)} worker lease(s) are active."}
+    removed: list[str] = []
+    skipped: list[str] = []
+    try:
+        protected = _protected_worktrees(ledger)
+        for root in _worktree_roots(paths, [project_root] if project_root else _recent_project_roots(ledger)):
+            if not root.is_dir():
+                continue
+            if any(root == p or p in root.parents for p in protected):  # root is (inside) an integration worktree
+                skipped.append(str(root))
+                continue
+            targets = sorted(root.iterdir()) if any(root in p.parents for p in protected) else [root]
+            for target in targets:
+                if target != root and _is_protected(target, protected):
+                    skipped.append(str(target))
+                    continue
+                if target.is_dir() and not target.is_symlink():
+                    shutil.rmtree(target, ignore_errors=True)
+                else:
+                    target.unlink(missing_ok=True)
+                if not target.exists():
+                    removed.append(str(target))
+    except (OSError, ValueError) as exc:
+        return {"ok": False, "error": str(exc), "removed": removed, "skipped": skipped}
+    return {"ok": True, "removed": removed, "skipped": skipped}
+
+
 def run_action(action: str, run_id: str | None = None, mode: str = "apply", project_root: str | None = None,
                confirm: bool = False, *, paths: OhBrosPaths | None = None) -> dict[str, Any]:
     paths = _paths(paths)
@@ -842,14 +922,7 @@ def run_action(action: str, run_id: str | None = None, mode: str = "apply", proj
         return {"ok": False, "error": "confirm=True required"}
     ledger = Ledger(paths.db_path)
     if action == "clean_worktrees":
-        busy = ledger.list_active_leases()
-        if busy:
-            return {"ok": False, "error": f"Cannot clean worktrees while {len(busy)} worker lease(s) are active."}
-        try:
-            project_dir = Path(project_root).expanduser() if project_root else None
-            return {"ok": True, "removed": run_clean(project_dir=project_dir, paths=paths)}
-        except (OSError, ValueError) as exc:
-            return {"ok": False, "error": str(exc)}
+        return clean_worktrees(ledger, paths, project_root)
     try:
         rid = _core()._validated_run_id(run_id, paths)
     except (ValueError, TypeError) as exc:
@@ -940,6 +1013,19 @@ def toggle_disabled(agent_id: Any, *, paths: OhBrosPaths) -> dict[str, Any]:
     return {"ok": True, "agent_id": agent, "disabled": disabled, "backup_path": backup}
 
 
+def reset_agent_breakers(ledger: Ledger, paths: OhBrosPaths, agent_id: str) -> dict[str, Any]:
+    """Clear every breaker the agent view surfaces (mode / account / channel / model), then refresh discovery."""
+    record = next((r for r in _discover(ledger, paths) if r.agent_id == agent_id), None)
+    channels = {c for c in ([record.provider_channel, *(o.provider_channel for o in record.model_options)]
+                            if record else []) if c}
+    cleared = sorted({b.key for b in ledger.list_breakers()
+                      if agent_id in b.key or (record is not None and _agent_owns_breaker(record, channels, b.key))})
+    for key in cleared:
+        ledger.delete_breaker(key)
+    _discover(ledger, paths)  # re-evaluate cached health / credential states without the cleared breakers
+    return {"ok": True, "reset": agent_id, "cleared_keys": cleared}
+
+
 def agent_action(action: str, agent_id: str | None = None, job_id: str | None = None, *,
                  paths: OhBrosPaths | None = None) -> dict[str, Any]:
     paths = _paths(paths)
@@ -954,8 +1040,10 @@ def agent_action(action: str, agent_id: str | None = None, job_id: str | None = 
         return {"ok": True, "count": len(_discover(ledger, paths, "full"))}
     if action == "reset_breaker":
         target = str(agent_id).strip() if agent_id and str(agent_id).strip() else "all"
-        DiscoveryEngine(ledger, paths=paths).discover(mode="quick", reset_breaker=target)
-        return {"ok": True, "reset": target}
+        if target == "all":
+            DiscoveryEngine(ledger, paths=paths).discover(mode="quick", reset_breaker=target)
+            return {"ok": True, "reset": target}
+        return reset_agent_breakers(ledger, paths, target)
     return {"ok": False, "error": f"Unknown action '{action}'. Allowed: refresh, reset_breaker, toggle_disabled, "
                                   "start_probe, poll_job."}
 
@@ -1119,26 +1207,51 @@ def config_get(*, paths: OhBrosPaths | None = None) -> dict[str, Any]:
                      "presets": ROUTING_PRESETS})
 
 
+def _check_machine_agent_key(agent: Any) -> None:
+    if not isinstance(agent, str) or "*" in agent or agent != _clean_agent_id(agent):
+        raise ValueError(f"machine.yaml: wildcard / invalid agent key {agent!r} is not allowed.")
+
+
+def _validate_machine_agents(agents: Any) -> None:
+    """`agents.<agent_id>.{binary, candidates}` binary overrides read by `discovery.locators`."""
+    if not isinstance(agents, dict):
+        raise ValueError("machine.yaml: agents must be a mapping of agent_id -> {binary, candidates}.")
+    for agent, entry in agents.items():
+        _check_machine_agent_key(agent)
+        if not isinstance(entry, dict) or any(k not in _MACHINE_AGENT_KEYS for k in entry):
+            raise ValueError(f"machine.yaml: agents.{agent} must be a mapping with optional binary / candidates.")
+        binary, candidates = entry.get("binary"), entry.get("candidates")
+        if binary is not None and not (isinstance(binary, str) and binary.strip()):
+            raise ValueError(f"machine.yaml: agents.{agent}.binary must be a non-empty path string.")
+        if candidates is not None and not (isinstance(candidates, list) and all(
+                isinstance(c, str) and c.strip() for c in candidates)):
+            raise ValueError(f"machine.yaml: agents.{agent}.candidates must be a list of path strings.")
+
+
 def validate_machine(data: dict[str, Any]) -> list[str]:
     """Strict `machine.yaml` schema. Returns agent ids opted into `worktree_unconfined`."""
     unknown = sorted(str(k) for k in data if k not in _MACHINE_KEYS)
     if unknown:
-        raise ValueError(f"machine.yaml: unsupported top-level key(s) {unknown}; allowed: sandbox, worktree_root.")
+        raise ValueError(f"machine.yaml: unsupported top-level key(s) {unknown}; "
+                         f"allowed: {', '.join(sorted(_MACHINE_KEYS))}.")
     root = data.get("worktree_root")
     if "worktree_root" in data and not (isinstance(root, str) and root.strip()):
         raise ValueError("machine.yaml: worktree_root must be a non-empty path string.")
+    if "agents" in data:
+        _validate_machine_agents(data["agents"])
     if "sandbox" not in data:
         return []
     sandbox = data["sandbox"]
     if not isinstance(sandbox, dict) or any(k != "per_agent" for k in sandbox):
         raise ValueError("machine.yaml: sandbox must be a mapping containing only per_agent.")
-    per_agent = sandbox.get("per_agent") or {}
+    per_agent = sandbox.get("per_agent")
+    if per_agent is None:
+        per_agent = {}
     if not isinstance(per_agent, dict):
         raise ValueError("machine.yaml: sandbox.per_agent must be a mapping of agent_id -> mode.")
     unconfined = []
     for agent, mode in per_agent.items():
-        if not isinstance(agent, str) or "*" in agent or agent != _clean_agent_id(agent):
-            raise ValueError(f"machine.yaml: wildcard / invalid agent key {agent!r} is not allowed.")
+        _check_machine_agent_key(agent)
         if mode not in VALID_SANDBOX_MODES:
             raise ValueError(f"machine.yaml: sandbox.per_agent.{agent} must be 'native' or 'worktree_unconfined'.")
         if mode == SANDBOX_WORKTREE_UNCONFINED:

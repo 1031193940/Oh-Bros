@@ -21,7 +21,8 @@ LIVE_EVENTS_FILENAME = "live_events.jsonl"
 _EVENT_LIMIT = 500
 _SECRET = re.compile(
     r"""\bauthorization["']?\s*[:=][^\r\n]*"""
-    r"""|\b(?:sk-|AKIA|AIza)[\w-]+"""
+    r"""|(?<=://)[^/\s:@"']+:[^/\s"']+(?=@)"""  # URL userinfo (basic-auth) credentials
+    r"""|\b(?:sk-|AKIA|AIza|gh[pousr]_|github_pat_|xox[baprs]-)[\w-]+"""
     r"""|(?:(?<![\w-])["']?[\w-]*(?:api[-_]?key|token|password|secret)["']?\s*[:=]\s*"""
     r"""|(?:\bbearer|\bx-api-key|--(?:api[-_]?key|token|password|secret))[ \t]+)"""
     r"""(?:bearer[ \t]+)?(?:"(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|[^\s,;&"']+)""", re.I,
