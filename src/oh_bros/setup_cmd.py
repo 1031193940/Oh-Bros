@@ -232,7 +232,9 @@ def run_doctor(
     ledger = Ledger(paths.db_path)
     engine = DiscoveryEngine(ledger, paths=paths)
     records = engine.discover(mode="probe" if probe else "full", reset_breaker=reset_breaker)
-    policy, _, policy_err = load_routing_policy_safe(paths)
+    policy, prefs, policy_err = load_routing_policy_safe(paths)
+    disabled_agents = prefs.get("disabled_agents")
+    disabled = {str(agent_id) for agent_id in disabled_agents} if isinstance(disabled_agents, list) else set()
     warnings = []
     tiers = tuple(ModelTier)  # Highest first, as displayed by doctor.
     allowed_tiers = tiers[:tiers.index(policy.min_tier) + 1]
@@ -242,7 +244,7 @@ def run_doctor(
 
     items = []
     for r in records:
-        if not policy_err and r.executor == ExecutorKind.CLI and _agent_is_usable(r):
+        if not policy_err and r.agent_id not in disabled and r.executor == ExecutorKind.CLI and _agent_is_usable(r):
             matches = [option for option in r.model_options if option.tier in allowed_tiers]
             if not matches and any(option.tier_src == "inferred" for option in r.model_options):
                 warnings.append(f"{r.agent_id}: no models meet min_tier '{policy.min_tier}'. "

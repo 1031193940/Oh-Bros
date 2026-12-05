@@ -243,11 +243,12 @@ def test_discover_family_index_skips_disabled_agents_and_unknown_channels(oh_env
     enabled = _tri_agent()
     enabled.model_options[0].provider_channel = "anthropic:unverified"
     enabled.model_options[0].credential = CredentialStatus.UNKNOWN
-    monkeypatch.setattr(DiscoveryEngine, "discover", lambda self, **kwargs: [disabled, enabled])
+    single = _agent("single", "anthropic", [enabled.model_options[0]])
+    monkeypatch.setattr(DiscoveryEngine, "discover", lambda self, **kwargs: [disabled, enabled, single])
     save_yaml_file(oh_env.config_dir / "preferences.yaml", {"disabled_agents": ["disabled"]})
     roster = json.loads(mcp_server.oh_bros_discover())
     assert roster["fam"] == {"anthropic": ["tri@anthropic:default"]}
-    assert {agent["id"] for agent in roster["agents"]} == {"disabled", "tri"}
+    assert {agent["id"] for agent in roster["agents"]} == {"disabled", "tri", "single"}
 
 
 def test_discover_policy_budget_and_family_index(oh_env, monkeypatch):
@@ -362,6 +363,10 @@ def test_doctor_reports_tiers_and_blocked_models(oh_env, monkeypatch, capsys):
     warnings = "\n".join(report["policy_warnings"])
     for hint in ("verify_ui", "credential=unknown", "oh-bros doctor --probe", "model_tiers:"):
         assert hint in warnings and hint in output
+    save_yaml_file(oh_env.config_dir / "preferences.yaml", {
+        "routing": {"preset": "flagship"}, "disabled_agents": ["tri", "inferred"],
+    })
+    assert not any(warning.startswith(("tri:", "inferred:")) for warning in run_doctor(paths=oh_env)["policy_warnings"])
     configure(oh_env, min_tier="high")
     report = run_doctor(paths=oh_env)
     cli._print_doctor_table(report)

@@ -555,6 +555,8 @@ def test_runner_ignores_sandbox_signature_in_successful_command_output(local_pat
     ("claude-code", {"is_error": True}, True),
     ("deepseek-harness", {"status": "completed"}, False), ("deepseek-harness", {"status": "ok"}, False),
     ("deepseek-harness", {"status": "success"}, False), ("deepseek-harness", {"status": "error"}, True),
+    ("deepseek-harness", {"isError": False}, False), ("deepseek-harness", {"is_error": False}, False),
+    ("deepseek-harness", {"status": "failed"}, True),
     ("deepseek-harness", {"status": "completed", "exitCode": 2}, True),
     ("deepseek-harness", {"status": "ok", "isError": True}, True),
     ("deepseek-harness", {"status": "success", "is_error": True}, True),
@@ -569,6 +571,10 @@ def test_native_shell_result_status_controls_mode_breaker(local_paths, tmp_path,
         events = [{"type": "assistant", "message": {"content": [tool_use]}},
                   {"type": "user", "message": {"content": [tool_result]}}]
     else:
+        event = DeepSeekHarnessAdapter().parse_event_line(
+            json.dumps({"type": "tool_end", "tool": "pwsh", **status_fields})
+        )
+        assert event is not None and event.exit_code == status_fields.get("exitCode", int(failed))
         events = [{"type": "tool_start", "tool": "pwsh", "callId": "call-1"},
                   _dsh_result("pwsh", output, **status_fields)]
     monkeypatch.setattr(runner, "spawn_managed_process", lambda *args, **kwargs: _RecordedWorker(events))

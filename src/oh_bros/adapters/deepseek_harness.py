@@ -442,9 +442,11 @@ class DeepSeekHarnessAdapter:
                 payload = nested
             status = str(obj.get("status") or "").lower()
             if exit_code is None:
-                if status == "error" or obj.get("isError") is True or obj.get("is_error") is True:
+                if status in ("error", "failed") or obj.get("isError") is True or obj.get("is_error") is True:
                     exit_code = 1
-                elif status in ("completed", "ok", "success"):
+                elif status in ("completed", "ok", "success") or (
+                    not status and (obj.get("isError") is False or obj.get("is_error") is False)
+                ):
                     exit_code = 0
             return NormalizedEvent(
                 kind="tool_end",

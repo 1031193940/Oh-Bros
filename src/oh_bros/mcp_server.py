@@ -586,7 +586,7 @@ def oh_bros_discover(
         family_options = [] if isinstance(disabled_agents, list) and r.agent_id in disabled_agents else options
         for opt in family_options:
             ch = opt.provider_channel or "default"
-            if len(channels) > 1 and opt.credential == CredentialStatus.UNKNOWN:
+            if r.model_options and opt.credential == CredentialStatus.UNKNOWN:
                 continue
             if channels[ch] != "ok" or opt.credential in (CredentialStatus.INVALID, CredentialStatus.MISSING):
                 continue

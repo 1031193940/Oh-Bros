@@ -274,9 +274,11 @@ def test_pending_reminder_then_direct_review(paths, tmp_path):
 def test_null_pending_reminders_and_home_relative_root(paths, tmp_path, monkeypatch):
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
     monkeypatch.setenv("HOME", str(tmp_path))
-    handle_post_tool(_edit("core.py", cwd="~/repo"))
+    handle_post_tool(_edit("src/core.py", cwd="~/repo"))
+    assert _session(paths)["workspace_root"] == os.path.normcase(str((tmp_path / "repo").resolve()))
+    handle_post_tool(_edit("~/repo/src/core.py", cwd=str(tmp_path / "repo")))
     state = _session(paths)
-    assert state["workspace_root"] == os.path.normcase(str((tmp_path / "repo").resolve()))
+    assert state["core_files"] == [os.path.normcase(str(tmp_path / "repo" / "src" / "core.py"))]
     path = paths.data_dir / "hook_sessions" / "conversation-a.json"
     path.write_text(json.dumps({**state, "reminded_stop_pending": None}), encoding="utf-8")
     task_id = _record_task(paths, project_root=tmp_path / "repo", state="prepared")

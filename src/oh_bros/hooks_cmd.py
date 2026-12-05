@@ -131,11 +131,11 @@ def _edit_context(payload: dict[str, Any]) -> tuple[str | None, str | None]:
     target = args.get("Path") or args.get("path") or args.get("TargetFile")
     if not isinstance(target, str) or not target.strip():
         return workspace_root, None
-    source = Path(target.replace("\\", "/"))
+    source = Path(os.path.expanduser(target).replace("\\", "/"))
     if source.suffix.lower() not in _SOURCE_SUFFIXES:
         return workspace_root, None
     workspace = payload.get("workspaceRoot") or payload.get("cwd")
-    base = Path(os.path.abspath(workspace)) if isinstance(workspace, str) else Path.cwd()
+    base = Path(os.path.abspath(os.path.expanduser(workspace))) if isinstance(workspace, str) and workspace else Path.cwd()
     absolute = Path(os.path.abspath(base / source))
     if absolute.is_relative_to(base):
         source = absolute.relative_to(base)
