@@ -619,6 +619,7 @@ class Ledger:
         provider_channel: str | None = None,
         account_fingerprint: str = "default",
         tier: str | None = None,
+        _native_tasks_dir: Path | None = None,
     ) -> tuple[dict[str, Any], bool]:
         """Idempotently register a task. Returns `(task_row, created_new)`."""
         validate_run_id(run_id)
@@ -686,6 +687,9 @@ class Ledger:
                     tier,
                 ),
             )
+            if _native_tasks_dir is not None:
+                conn.execute("UPDATE tasks SET prompt_path = ? WHERE task_id = ?",
+                             (str(_native_tasks_dir / task_id / "native_workspace.json"), task_id))
             if brief.access == AccessMode.WRITE:
                 for pat in _write_patterns(brief):
                     conn.execute(
@@ -738,6 +742,13 @@ class Ledger:
                     {"run_id": entry["run_id"], "task_id": entry["task_id"], "state": entry["state"], "overlaps": overlaps}
                 )
         return out
+
+    def find_task_by_request(self, run_id: str, request_id: str) -> dict[str, Any] | None:
+        with self._tx() as conn:
+            row = conn.execute(
+                "SELECT * FROM tasks WHERE run_id = ? AND request_id = ?", (run_id, request_id)
+            ).fetchone()
+            return dict(row) if row else None
 
     def get_task(self, task_id: str) -> dict[str, Any] | None:
         conn = self._connect()
@@ -1399,6 +1410,7 @@ class Ledger:
             TaskState.FAILED.value,
             TaskState.INTERRUPTED.value,
             TaskState.NEEDS_DECISION.value,
+            TaskState.RUNNING.value,
             TaskState.QUEUED.value,
             TaskState.CANCELLED.value,
         ):
@@ -1407,12 +1419,20 @@ class Ledger:
                 "or provide an explicit override_reason."
             )
         raw = task["result_json"]
-        if state == TaskState.PREPARED.value and not (task["worktree_path"] and not raw):
+        brief = _brief_from_json(task["brief_json"])
+        if brief is None and task["agent_id"] == "native:self" and state == TaskState.SUCCEEDED.value:
+            raise ConflictError(f"accept_blocked: task '{task_id}' has an invalid stored brief.")
+        required = {ac.id for ac in brief.acceptance_criteria if (ac.check or "").strip()} if brief else set()
+        if state == TaskState.PREPARED.value and not (
+            task["worktree_path"] and not task["prompt_path"] and not raw and brief and not required
+        ):
             raise ConflictError(
                 f"accept_blocked: task '{task_id}' is prepared without fresh observed evidence; run "
                 "`oh-bros exec` first or provide an explicit override_reason."
             )
         if not raw:
+            if state != TaskState.PREPARED.value and (required or (task["agent_id"] == "native:self" and task["prompt_path"])):
+                raise ConflictError(f"accept_blocked: task '{task_id}' has no observed evidence.")
             return
         try:
             res = json.loads(raw)
@@ -1423,7 +1443,8 @@ class Ledger:
                 f"accept_blocked: task '{task_id}' has unreadable observed evidence ({type(exc).__name__}); "
                 "provide an explicit override_reason."
             ) from exc
-        if not str(task["agent_id"]).startswith("native:"):
+        native_write = task["agent_id"] == "native:self" and brief and brief.access == AccessMode.WRITE
+        if not str(task["agent_id"]).startswith("native:") or native_write:
             try:
                 res_attempt = int(res.get("attempt", 0))
             except (TypeError, ValueError):
@@ -1434,7 +1455,11 @@ class Ledger:
                     f"attempt {task['attempt']} (fencing mismatch)."
                 )
             obs = res.get("observed") or {}
+            if not isinstance(obs, dict) or not isinstance(obs.get("checks", []), list):
+                raise ConflictError(f"accept_blocked: invalid observed evidence for task '{task_id}'.")
             reasons: list[str] = []
+            if any(not isinstance(c, dict) for c in obs.get("checks", [])):
+                reasons.append("invalid_check")
             if obs.get("test_tampering_detected"):
                 reasons.append("test_tampering_detected")
             if obs.get("revert_failures"):
@@ -1446,8 +1471,14 @@ class Ledger:
             failed_checks = [
                 str(c.get("id", "?"))
                 for c in (obs.get("checks") or [])
-                if isinstance(c, dict) and not c.get("passed", True)
+                if isinstance(c, dict) and (
+                    c.get("passed") is not True or (str(c.get("id")).startswith("spec") and c.get("exit_code") != 0)
+                )
             ]
+            if native_write:
+                observed_ids = {c.get("id") for c in obs.get("checks", []) if isinstance(c, dict)}
+                if missing := required - observed_ids:
+                    reasons.append(f"missing_checks={sorted(missing)[:5]}")
             if failed_checks:
                 reasons.append(f"failed_checks={failed_checks[:5]}")
             if reasons:

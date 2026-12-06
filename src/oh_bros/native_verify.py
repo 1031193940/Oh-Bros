@@ -1,0 +1,258 @@
+"""Host-owned workspace preparation and evidence collection for native:self writers."""
+
+from __future__ import annotations
+
+import difflib
+import hashlib
+import json
+import shutil
+from pathlib import Path
+from subprocess import SubprocessError
+from uuid import uuid4
+
+from oh_bros.contracts import FailureKind, ObservedReport, TaskBrief, TaskState
+from oh_bros.paths import OhBrosPaths, resolve_worktree_root
+from oh_bros.quality.baseline import baseline_cache_key, baseline_identity, ensure_baseline
+from oh_bros.quality.verifier import detect_test_tampering, freeze_test_paths, verify_with_frozen_overlay
+from oh_bros.runner import (
+    _collect_all_checks_and_frozen, _ensure_run_baseline_snapshot, _file_mutex, _integrated_upstream_tip,
+)
+from oh_bros.storage.artifacts import write_bytes_atomic, write_text_atomic
+from oh_bros.storage.sqlite_ledger import Ledger
+from oh_bros.workspace.hydrate import hydrate_workspace
+from oh_bros.workspace.integrator import _checked_worktree, _git, export_task_patch_git
+from oh_bros.workspace.isolation import (
+    PreparedWorkspace, cleanup_workspace, copy_tree_without_links, detect_git_repo,
+    observe_workspace_changes, snapshot_directory_hashes,
+)
+from oh_bros.workspace.project_contract import load_project_contract
+from oh_bros.workspace.scope_guard import enforce_and_revert_out_of_scope
+
+
+_SNAPSHOT_ENV_DIRS = {".venv", "node_modules", ".oh-bros-cargo-target", "__pycache__"}
+
+
+def prepare_native_write_workspace(task_row: dict, run_row: dict, brief: TaskBrief, *,
+                                   ledger: Ledger, paths: OhBrosPaths) -> dict:
+    run_id, tid = task_row["run_id"], task_row["task_id"]
+    run_dir = paths.runs_dir / run_id
+    task_dir = run_dir / "tasks" / tid
+    meta = task_dir / "native_workspace.json"
+    project = Path(run_row["project_root"])
+    attempt = int(task_row["attempt"]) + 1
+    # An interrupted allocation must not look like a legacy main-workspace task.
+    ledger.set_task_paths(tid, prompt_path=str(meta), worktree_path="")
+    _, top, head = detect_git_repo(project)
+    root = resolve_worktree_root(top or project, paths=paths).resolve()
+    if root.is_relative_to((top or project).resolve()):
+        raise ValueError("Native workspace root must be outside the project.")
+    work = root / f"{run_id[:8]}-{tid}-a{attempt}-{uuid4().hex[:8]}"
+    base = run_row.get("base_commit") or head
+    if base:
+        base = _integrated_upstream_tip(ledger, run_row, brief, top or project) or base
+        root.mkdir(parents=True, exist_ok=True)
+        _git(top or project, "worktree", "add", "--detach", str(work), base)
+    ws = PreparedWorkspace("git_worktree" if base else "dir_snapshot", work, top or project, base, disposable=False)
+    try:
+        if not base:
+            if run_dir.resolve().is_relative_to(project.resolve()):
+                raise ValueError("Native snapshot storage must be outside the project.")
+            copy_tree_without_links(_ensure_run_baseline_snapshot(run_dir, project), work)
+        contract = load_project_contract(project)
+        hydration = hydrate_workspace(project_root=project, work_dir=work, read_only=False,
+                                      attempt_dir=task_dir / f"a{attempt}", contract=contract)
+        if not hydration.ok:
+            raise ValueError(f"Native workspace hydration failed: {hydration.error}")
+        if not base and (hydration.steps_run or hydration.copied_env_files):
+            # Preserve the hydrated starting files for non-Git diffs, reverts and baseline identity.
+            ignore = shutil.ignore_patterns(".git", *_SNAPSHOT_ENV_DIRS)
+            shutil.copytree(work, task_dir / "snapshots" / work.name, symlinks=True, ignore=ignore)
+        checks, patterns = _collect_all_checks_and_frozen(brief, project)
+        with _file_mutex(paths.data_dir / "workspace_locks" / f"freeze-{run_id}.sqlite"):
+            freeze_test_paths(source_root=work, run_dir=run_dir, frozen_paths=patterns)
+        if contract.verification.baseline_required:
+            ensure_baseline(ledger=ledger, project_root=project, base_commit=base, baseline_cwd=work,
+                            checks=checks, contract=contract, extra_env=hydration.extra_env)
+        if base and brief.handoff_mode == "carry_diff" and brief.carry_patch_path:
+            _git(work, "apply", "--3way", "--whitespace=nowarn", brief.carry_patch_path)
+        hints = dict(mode=ws.mode, base_commit=base, copied_env_files=hydration.copied_env_files,
+                     allowed_reparse=sorted(hydration.allowed_reparse))
+        write_text_atomic(meta, json.dumps(hints))
+        ledger.set_task_base_commit_used(tid, base)
+        ledger.set_task_paths(tid, worktree_path=str(work), prompt_path=str(meta))
+    except Exception:
+        cleanup_workspace(ws)
+        raise
+    return dict(task_row, worktree_path=str(work), prompt_path=str(meta), base_commit_used=base)
+
+
+def _snapshot_diff(snapshot: Path, work: Path, names: list[str]) -> bytes:
+    chunks = []
+    for name in sorted(names):
+        old, new = snapshot / name, work / name
+        before = old.read_bytes() if old.is_file() else b""
+        after = new.read_bytes() if new.is_file() else b""
+        if b"\x00" in before or b"\x00" in after:
+            chunks.append(f"Binary file {name} changed\n".encode())
+        else:
+            chunks.extend(difflib.diff_bytes(
+                difflib.unified_diff, before.splitlines(True), after.splitlines(True),
+                f"a/{name}".encode() if old.exists() else b"/dev/null",
+                f"b/{name}".encode() if new.exists() else b"/dev/null",
+            ))
+    return b"".join(chunks)
+
+
+def verify_native_write_submission(task_row: dict, run_row: dict, brief: TaskBrief, *, attempt: int,
+                                   raw_report: str, files_touched: list[str], duration_s: float,
+                                   claimed_succeeded: bool, ledger: Ledger, paths: OhBrosPaths,
+                                   ) -> tuple[TaskState, ObservedReport]:
+    run_dir = paths.runs_dir / task_row["run_id"]
+    task_dir = run_dir / "tasks" / task_row["task_id"]
+    attempt_dir = task_dir / f"a{attempt}"
+    project = Path(run_row["project_root"])
+    obs = ObservedReport(agent_id=task_row["agent_id"], family=task_row["family"], model=task_row["model"],
+                         effort=task_row["effort"], cwd=str(project), duration_s=round(duration_s, 2),
+                         exit_code=0 if claimed_succeeded else 1, report_artifact_ref=str(attempt_dir / "report.md"))
+    if not claimed_succeeded:
+        obs.failure_kind = FailureKind.CRASH
+    claimed_state = TaskState.SUCCEEDED if claimed_succeeded else TaskState.FAILED
+    try:
+        if not task_row["prompt_path"]:
+            # Imported ready_task rows have no preparation receipt. Project-wide checks on those
+            # rows still run at integration; a task-specific executable AC requires isolated evidence.
+            if any((ac.check or "").strip() for ac in brief.acceptance_criteria):
+                raise ValueError("Missing native workspace preparation for executable task checks.")
+            obs.diff_files = files_touched
+            return claimed_state, obs
+        meta = task_dir / "native_workspace.json"
+        if Path(task_row["prompt_path"]) != meta or not meta.is_file() or not task_row["worktree_path"]:
+            raise ValueError("Missing native workspace metadata or worktree.")
+        hints = json.loads(meta.read_text("utf-8"))
+        if not isinstance(hints, dict):
+            raise ValueError("Expected an object in native workspace metadata.")
+        for field in ("copied_env_files", "allowed_reparse"):
+            entries = hints.get(field, [])
+            if not isinstance(entries, list) or not all(isinstance(path, str) for path in entries):
+                raise ValueError(f"Invalid native workspace hint: {field}")
+        work = Path(task_row["worktree_path"])
+        if not work.is_dir() or work.resolve() != work or work.is_relative_to(project.resolve()):
+            raise ValueError("Invalid native workspace path.")
+        base = task_row["base_commit_used"]
+        ws = PreparedWorkspace("git_worktree" if base else "dir_snapshot", work, project, base)
+        snapshot = task_dir / "snapshots" / work.name
+        if not snapshot.is_dir():
+            snapshot = run_dir / "baseline_snapshot"
+        if base:
+            _checked_worktree(work, project)
+        elif snapshot.is_dir():
+            ws.baseline_hashes = snapshot_directory_hashes(snapshot)
+        else:
+            raise ValueError("Missing native workspace baseline snapshot.")
+        contract = load_project_contract(project)
+        checks, _ = _collect_all_checks_and_frozen(brief, project)
+        copied = set(hints.get("copied_env_files", [])).intersection(
+            p.strip().replace("\\", "/").lstrip("/") for p in contract.env_files_copy_allowlist
+        )
+        trusted_write_reparse: set[str] = set()  # hydrate only grants the node_modules junction to read-only tasks.
+        ws.allowed_reparse = set(hints.get("allowed_reparse", [])) & trusted_write_reparse
+
+        def observe():
+            changes = observe_workspace_changes(ws, read_only=False, write_scope=brief.write_scope)
+            ignored = copied.intersection(changes.untracked_files)
+            if not base:
+                names = set(changes.diff_files) | set(changes.untracked_files)
+                ignored = copied | {p for p in names if _SNAPSHOT_ENV_DIRS.intersection(Path(p).parts[:-1])}
+            changes.diff_files = [p for p in changes.diff_files if p not in ignored]
+            changes.untracked_files = [p for p in changes.untracked_files if p not in ignored]
+            changes.scope_violations = [p for p in changes.scope_violations if p not in ignored]
+            return changes
+
+        freeze_dir = run_dir / "frozen_tests"
+        before = observe()
+        tampered = detect_test_tampering(work_dir=work, freeze_dir=freeze_dir)
+        if (files_touched and not (before.diff_files or before.untracked_files or before.reparse_violations
+                                  or before.head_moved or tampered)):
+            claimed_paths = {Path(p).as_posix() for p in files_touched}
+            if base:
+                _, top, _ = detect_git_repo(project)
+                git_root = (top or project).resolve()
+                prefix = project.resolve().relative_to(git_root)
+                relative_paths = set()
+                for name in map(Path, claimed_paths):
+                    anchor = git_root if name.is_relative_to(prefix) else project
+                    relative_paths.add((anchor / name).resolve().relative_to(git_root).as_posix())
+                claimed_paths = relative_paths
+                status = _git(git_root, "--literal-pathspecs", "status", "--porcelain=v1", "--no-renames", "-z", "-uall",
+                              "--", *sorted(claimed_paths))
+                dirty = {p[3:].decode("utf-8", "surrogateescape") for p in status.split(b"\0") if p}
+            else:
+                main_hashes = snapshot_directory_hashes(project)
+                original = snapshot_directory_hashes(run_dir / "baseline_snapshot")
+                dirty = {p for p in claimed_paths if main_hashes.get(p) != original.get(p)}
+            if dirty:
+                if not claimed_paths.issubset(dirty):
+                    raise ValueError("Some claimed main-workspace edits could not be verified.")
+                if any((ac.check or "").strip() for ac in checks):
+                    raise ValueError("Claimed edits are in the main workspace; executable checks require isolated edits.")
+                obs.diff_files = sorted(claimed_paths)
+                return claimed_state, obs
+        obs.cwd = str(work)
+        reverted = enforce_and_revert_out_of_scope(
+            ws, before, attempt_dir=attempt_dir, read_only=False, write_scope=brief.write_scope,
+            protected_paths=contract.protected_paths, allow_dependency_changes=brief.allow_dependency_changes,
+            baseline_snapshot_dir=snapshot,
+        )
+        after = observe()
+        obs.diff_files, obs.untracked_files = after.diff_files, after.untracked_files
+        obs.added_lines, obs.removed_lines = after.added_lines, after.removed_lines
+        obs.scope_violations = sorted(set(before.scope_violations) | set(reverted.protected_violations))
+        obs.reverted_violations, obs.revert_failures = reverted.reverted_files, reverted.revert_failures
+        obs.reverted_patch_ref = reverted.reverted_patch_ref
+        obs.reparse_violations = sorted(set(before.reparse_violations) | set(after.reparse_violations))
+        obs.head_moved = before.head_moved or after.head_moved
+        obs.tampered_files, obs.test_tampering_detected = tampered, bool(tampered)
+        if obs.reparse_violations or obs.head_moved or obs.revert_failures:
+            raise ValueError("Native workspace failed scope, reparse or HEAD verification.")
+        patch = attempt_dir / "diff.patch"
+        if base:
+            export_task_patch_git(work, base, patch, write_scope=brief.write_scope,
+                                  exclude_paths=tuple(copied.difference(after.diff_files)))
+        else:
+            write_bytes_atomic(patch, _snapshot_diff(snapshot, work, after.diff_files + after.untracked_files))
+        obs.diff_artifact_ref = str(patch)
+        manifest = attempt_dir / "hydration_manifest.json"
+        if copied and not manifest.is_file():
+            write_text_atomic(manifest, json.dumps({"copied_env_files": sorted(copied)}))
+        baseline_map = {}
+        if contract.verification.baseline_required and checks:
+            repo_hash = hashlib.sha256(str(project.resolve()).encode()).hexdigest()[:12]
+            key = base or baseline_identity(snapshot, None)[0]
+            for ac in checks:
+                cached = ledger.get_baseline(repo_hash=repo_hash, base_commit=key, check_id=baseline_cache_key(ac, contract))
+                if cached is not None:
+                    baseline_map[ac.id] = cached
+        extra_env = {}
+        if (contract.hydration.mode != "none" and contract.hydration.rust.isolated_target_dir
+                and (work / "Cargo.toml").is_file()):
+            extra_env["CARGO_TARGET_DIR"] = str(work / ".oh-bros-cargo-target")
+            if shutil.which("sccache"):
+                extra_env["RUSTC_WRAPPER"] = "sccache"
+        result = verify_with_frozen_overlay(work_dir=work, project_root=project, checks=checks, contract=contract,
+                                            freeze_dir=freeze_dir, baseline_map=baseline_map, extra_env=extra_env)
+        obs.checks = result.checks
+        for check in obs.checks:
+            if check.id.startswith("spec") and check.exit_code != 0:
+                check.passed = False
+        obs.tampered_files = sorted(set(tampered) | set(result.tampered_files))
+        obs.test_tampering_detected = bool(obs.tampered_files) or result.test_tampering_detected
+        obs.preexisting_failures, obs.newly_failed_cases = result.preexisting_failures, result.newly_failed_cases
+        obs.overlay_errors, obs.unrestored_artifacts = result.overlay_errors, result.unrestored_artifacts
+        obs.hidden_added_files = result.hidden_added_files
+        if not result.all_passed or obs.test_tampering_detected or any(not check.passed for check in obs.checks):
+            raise ValueError("Native workspace verification failed.")
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError, SubprocessError) as exc:
+        obs.failure_detail = f"Native workspace: {exc}"[:600]
+        obs.failure_kind, obs.exit_code = FailureKind.CRASH, 1
+        return TaskState.FAILED, obs
+    return claimed_state, obs

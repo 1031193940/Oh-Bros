@@ -22,12 +22,15 @@ Security invariants:
 
 from __future__ import annotations
 
+import hashlib
 import inspect
 import json
 import math
 import os
 import uuid
+from functools import wraps
 from pathlib import Path
+from subprocess import SubprocessError
 from typing import Any, Callable
 
 try:
@@ -58,6 +61,7 @@ from oh_bros.contracts import (
 )
 from oh_bros.discovery.engine import DiscoveryEngine
 from oh_bros.execution.sandbox_policy import SANDBOX_WORKTREE_UNCONFINED
+from oh_bros.native_verify import prepare_native_write_workspace, verify_native_write_submission
 from oh_bros.paths import OhBrosPaths, ensure_dirs, load_yaml_file, resolve_paths, resolve_worktree_root
 from oh_bros.quality.blind_review import build_blind_review_pack
 from oh_bros.quality.handoff import build_reroute_handoff
@@ -65,6 +69,7 @@ from oh_bros.quality.report_parser import parse_claimed_report
 from oh_bros.routing import circuit_breaker as _cb
 from oh_bros.routing.policy import EFFORT_RANK, RoutingPolicy, load_routing_policy_safe, resolve_effort_for_option
 from oh_bros.routing.router import Router
+from oh_bros.runner import _file_mutex
 from oh_bros.setup_cmd import _agent_is_usable
 from oh_bros.storage.artifacts import MCP_MAX_BYTES, cap_mcp_json, read_artifact_slice, write_text_atomic
 from oh_bros.storage.mission_view import update_mission_file
@@ -86,6 +91,13 @@ try:  # Track 1 frozen interface
     from oh_bros.discovery.engine import classify_model_tier as _classify_model_tier
 except ImportError:  # pragma: no cover - exercised only on partial installs
     _classify_model_tier = None  # type: ignore[assignment]
+
+try:
+    from oh_bros.discovery.engine import resolve_host_native_family
+except ImportError:  # Available after the independent discovery upgrade.
+    def resolve_host_native_family(paths=None):
+        return "google", "default"
+
 
 mcp = _MCPServer("oh-bros")
 
@@ -251,6 +263,57 @@ def _resolve_exec_command(task_id: str) -> str:
     return f"oh-bros exec {task_id}"
 
 
+def _serialize_task_mutation(fn: Callable[..., str]) -> Callable[..., str]:
+    """Serialize filesystem verification and publication with other decisions for this request."""
+    signature = inspect.signature(fn)
+
+    @wraps(fn)
+    def serialized(*args: Any, **kwargs: Any) -> str:
+        if guard := _check_recursion_guard():
+            return _err(guard)
+        params = signature.bind(*args, **kwargs).arguments
+        paths = resolve_paths()
+        try:
+            run_id = _validated_run_id(params["run_id"], paths)
+        except (ValueError, TypeError) as exc:
+            return _err(str(exc))
+        request_id = params.get("request_id")
+        if "task_id" in params:
+            row = Ledger(paths.db_path).get_task(params["task_id"])
+            if not row or row["run_id"] != run_id:
+                return fn(*args, **kwargs)  # Preserve argument validation for unknown tasks.
+            request_id = row["request_id"]
+        key = hashlib.sha256(f"{run_id}\0{request_id}".encode()).hexdigest()
+        with _file_mutex(paths.data_dir / "workspace_locks" / f"request-{key}.sqlite"):
+            return fn(*args, **kwargs)
+
+    return serialized
+
+
+def _dispatch_fields(row: dict[str, Any]) -> dict[str, Any]:
+    tid = row["task_id"]
+    if not row["agent_id"].startswith("native:"):
+        return {"exec_command": _resolve_exec_command(tid)}
+    fields = {"exec_command": None, "native_invocation_hint": f"[oh-bros task={tid}]"}
+    if row.get("worktree_path"):
+        fields["worktree_path"] = row["worktree_path"]
+    return fields
+
+
+def _prepare_receipt(row: dict[str, Any], *, created: bool) -> dict[str, Any]:
+    dispatch = _dispatch_fields(row)
+    native = dispatch["exec_command"] is None
+    return {
+        "ok": True, "created": created, "run_id": row["run_id"], "task_id": row["task_id"],
+        "revision": row["revision"], "agent": row["agent_id"], "family": row["family"],
+        "executor": "native" if native else "cli", "model": row["model"], "effort": row["effort"],
+        "tier": row["tier"], "provider_channel": row["provider_channel"], **dispatch,
+        "next_step": (f"Invoke `{row['agent_id']}` in the allocated workspace when present, then call "
+                      "`oh_bros_report_submit`." if native else
+                      f"Run `{dispatch['exec_command']}` via background run_command."),
+    }
+
+
 def _escalate(tier: str) -> str:
     if _router_escalate_tier is not None:
         try:
@@ -306,14 +369,7 @@ def _route_meta(decision: Any) -> dict[str, Any]:
     )
     if channel is None and opt is not None:
         channel = opt.provider_channel
-    family = next(
-        (
-            f
-            for f in (getattr(decision, "selected_family", None), opt.family if opt else None, agent.family)
-            if f and f != "unknown"
-        ),
-        agent.family,
-    )
+    family = getattr(decision, "selected_family", None) or (opt.family if opt else None) or agent.family
     tier = _normalize_tier(getattr(decision, "selected_tier", None)) or (opt.tier.value if opt else None)
     return {"provider": provider, "channel": channel, "account": account, "family": family, "tier": tier}
 
@@ -647,6 +703,7 @@ def oh_bros_discover(
 
 
 @mcp.tool()
+@_serialize_task_mutation
 def oh_bros_prepare(
     run_id: str,
     request_id: str,
@@ -681,16 +738,13 @@ def oh_bros_prepare(
     (`pin_mode="strict"` fails if unavailable, `"prefer"` falls back). Enforces parallel write-scope locks
     unless serialized via `depends_on`, and returns `cross_run_warning` when another run writes the same scope.
     For `role="verify_review"` with `review_target` (`"integration"`, `"workspace_diff"` or `task_id`), builds a
-    sanitized blind review pack and auto-excludes implementer families (+ `"google"` for `workspace_diff`).
+    sanitized blind review pack and excludes implementer families (including the host for `workspace_diff`).
     """
     guard_err = _check_recursion_guard()
     if guard_err:
         return _err(guard_err)
 
     paths = resolve_paths()
-    _, _, policy_err = load_routing_policy_safe(paths)
-    if policy_err:
-        return _err(policy_err)
     try:
         run_id = _validated_run_id(run_id, paths)
     except (ValueError, TypeError) as exc:
@@ -713,14 +767,17 @@ def oh_bros_prepare(
 
     ensure_dirs(paths)
     ledger = Ledger(paths.db_path)
-    discovery = DiscoveryEngine(ledger, paths=paths)
-    router = Router(ledger, paths=paths)
+    existing = ledger.find_task_by_request(run_id, request_id)
+    if existing is None:
+        _, _, policy_err = load_routing_policy_safe(paths)
+        if policy_err:
+            return _err(policy_err)
 
     try:
         proj = Path(project_root).expanduser().resolve()
     except (OSError, RuntimeError, ValueError) as exc:
         return _err(f"Invalid project_root: {exc}")
-    _, _, base_commit = detect_git_repo(proj)
+    base_commit = None if existing else detect_git_repo(proj)[2]
 
     ac_models = [
         AcceptanceCriterion(
@@ -737,13 +794,21 @@ def oh_bros_prepare(
     blind_pack_ref: str | None = None
 
     # Auto-build sanitized blind review pack & auto-exclude implementer families
-    if role_enum == TaskRole.VERIFY_REVIEW and review_target:
+    try:
+        stored = TaskBrief.model_validate_json(existing["brief_json"]) if existing else None
+    except ValidationError as exc:
+        return _err(f"Invalid stored brief: {exc}")
+    if stored and role_enum == TaskRole.VERIFY_REVIEW and review_target:
+        upstream_refs = stored.upstream_refs
+        excl = list(dict.fromkeys([*stored.exclude_families, *excl]))
+    elif role_enum == TaskRole.VERIFY_REVIEW and review_target:
         try:
             if review_target == "workspace_diff":
                 # Antigravity may have edited the workspace directly on a brand-new run.
                 ledger.ensure_run(run_id, str(proj), objective=goal, base_commit=base_commit)
-                if "google" not in excl:
-                    excl.append("google")
+                families = _native_write_families(ledger.list_tasks(run_id))
+                families.add(resolve_host_native_family(paths)[0].strip().casefold())
+                excl.extend(sorted(families.difference(excl)))
             pack = build_blind_review_pack(run_id, target=review_target, ledger=ledger, paths=paths)
         except (KeyError, ValueError, RuntimeError, OSError) as exc:
             return _err(str(exc.args[0]) if isinstance(exc, KeyError) and exc.args else str(exc))
@@ -784,8 +849,16 @@ def oh_bros_prepare(
     except ValidationError as exc:
         return _err(f"Invalid task brief: {exc.errors()[0].get('msg', 'validation error') if exc.errors() else exc}")
 
-    agents = discovery.discover(mode="quick")
-    decision = router.route(brief, agents)
+    if existing and stored:
+        if (existing["revision"] == 1 and stored != brief) or _spec_view(stored) != _spec_view(brief):
+            return _err(f"Idempotency conflict: request_id '{request_id}' already exists with a different brief.")
+        if (existing["agent_id"] == "native:self" and stored.access == AccessMode.WRITE
+                and existing["prompt_path"] and not existing["worktree_path"]):
+            return _err("Native workspace preparation is incomplete; use continue to retry.",
+                        task_id=existing["task_id"], revision=existing["revision"])
+        return cap_mcp_json(_prepare_receipt(existing, created=False))
+    agents = DiscoveryEngine(ledger, paths=paths).discover(mode="quick")
+    decision = Router(ledger, paths=paths).route(brief, agents)
     if decision.selected_agent is None:
         return _err(
             decision.degraded_reason or "No eligible agent available.",
@@ -823,6 +896,8 @@ def oh_bros_prepare(
                 provider_channel=meta["channel"],
                 account_fingerprint=meta["account"],
                 tier=meta["tier"],
+                _native_tasks_dir=(paths.runs_dir / run_id / "tasks"
+                                   if chosen.agent_id == "native:self" and access_enum == AccessMode.WRITE else None),
             ),
         )
     except ScopeConflictError as exc:
@@ -837,30 +912,15 @@ def oh_bros_prepare(
     except (ConflictError, ValueError, KeyError) as exc:
         return _err(str(exc))
 
-    is_native = chosen.executor.value == "native"
-    response: dict[str, Any] = {
-        "ok": True,
-        "created": created_new,
-        "run_id": run_id,
-        "task_id": task_row["task_id"],
-        "revision": task_row["revision"],
-        "agent": chosen.agent_id,
-        "family": meta["family"] or chosen.family,
-        "executor": chosen.executor.value,
-        "model": task_row["model"],
-        "effort": task_row["effort"],
-        "tier": meta["tier"],
-        "provider_channel": meta["channel"],
-        "alternatives": decision.alternatives,
-        "degraded": decision.degraded_reason,
-        "blind_review_pack": blind_pack_ref,
-        "exec_command": None if is_native else _resolve_exec_command(task_row["task_id"]),
-        "next_step": (
-            f"Invoke native subagent `{chosen.agent_id}` directly, then call `oh_bros_report_submit`."
-            if is_native
-            else f"Run `{_resolve_exec_command(task_row['task_id'])}` via background run_command."
-        ),
-    }
+    if not created_new:
+        return cap_mcp_json(_prepare_receipt(task_row, created=False))
+    if task_row["agent_id"] == "native:self" and brief.access == AccessMode.WRITE:
+        try:
+            task_row = prepare_native_write_workspace(task_row, ledger.get_run(run_id), brief, ledger=ledger, paths=paths)
+        except (ValueError, OSError, RuntimeError, SubprocessError) as exc:
+            return _err(f"Native workspace preparation failed: {exc}", task_id=task_row["task_id"], revision=task_row["revision"])
+    response = _prepare_receipt(task_row, created=True)
+    response.update(alternatives=decision.alternatives, degraded=decision.degraded_reason, blind_review_pack=blind_pack_ref)
     if decision.policy_override:
         response["policy_override"] = True
     if cross_run_warnings:
@@ -885,15 +945,29 @@ def _result_completed_at(task: dict[str, Any]) -> str:
         return ""
 
 
+def _native_write_families(tasks: list[dict[str, Any]]) -> set[str]:
+    families = set()
+    for task in tasks:
+        family = str(task.get("family") or "").strip().casefold()
+        if family and task.get("agent_id") == "native:self":
+            try:
+                if TaskBrief.model_validate_json(task.get("brief_json")).access == AccessMode.WRITE:
+                    families.add(family)
+            except (ValidationError, TypeError, ValueError):
+                continue
+    return families
+
+
 def _review_pending(tasks: list[dict[str, Any]]) -> str | None:
-    """`"workspace_diff"` when a completed `native:self` write lacks a LATER independent (non-google) review."""
+    """A completed native write needs a later review by a known, independent family."""
+    excluded = _native_write_families(tasks) | {"unknown", ""}
     latest_self_write = ""
     reviews_done: list[str] = []
     for t in tasks:
         if str(t.get("state")) not in _COMPLETED_STATES:
             continue
         try:
-            brief = TaskBrief.model_validate_json(t["brief_json"])
+            brief = TaskBrief.model_validate_json(t.get("brief_json"))
         except (ValidationError, TypeError, ValueError):
             continue
         if str(t.get("agent_id")) == "native:self" and brief.access == AccessMode.WRITE:
@@ -902,7 +976,7 @@ def _review_pending(tasks: list[dict[str, Any]]) -> str | None:
         elif (
             str(t.get("role")) == TaskRole.VERIFY_REVIEW.value
             and brief.review_target in _REVIEW_PENDING_TARGETS
-            and str(t.get("family")) != "google"
+            and str(t.get("family") or "").strip().casefold() not in excluded
         ):
             reviews_done.append(_result_completed_at(t) or str(t.get("updated_at") or ""))
     if not latest_self_write:
@@ -1035,7 +1109,7 @@ def _spec_view(brief: TaskBrief) -> dict[str, Any]:
         mode="json",
         include={
             "goal", "acceptance_criteria", "non_goals", "access", "write_scope", "frozen_paths",
-            "files", "max_changed_lines", "allow_dependency_changes", "depends_on",
+            "files", "max_changed_lines", "allow_dependency_changes", "depends_on", "role", "review_target",
         },
     )
 
@@ -1079,6 +1153,7 @@ def _discard_handoff(handoff: Any) -> None:
 
 
 @mcp.tool()
+@_serialize_task_mutation
 def oh_bros_decide(
     run_id: str,
     task_id: str,
@@ -1347,6 +1422,16 @@ def oh_bros_decide(
         "integration": integration_info,
         "exec_command": exec_cmd,
     }
+    if dec_kind in (DecisionKind.CONTINUE, DecisionKind.REROUTE) and updated["agent_id"].startswith("native:"):
+        if updated["agent_id"] == "native:self" and brief.access == AccessMode.WRITE:
+            meta = paths.runs_dir / run_id / "tasks" / task_id / "native_workspace.json"
+            if (dec_kind == DecisionKind.REROUTE or updated.get("prompt_path") != str(meta)
+                    or not meta.is_file() or not updated.get("worktree_path") or not Path(updated["worktree_path"]).is_dir()):
+                try:
+                    updated = prepare_native_write_workspace(updated, run_row, brief, ledger=ledger, paths=paths)
+                except (ValueError, OSError, RuntimeError, SubprocessError) as exc:
+                    return _err(f"Native workspace preparation failed: {exc}", task_id=task_id, revision=updated["revision"])
+        response.update(_dispatch_fields(updated))
     if dec_kind == DecisionKind.REROUTE:
         response["tier"] = new_meta.get("tier")
         response["model"] = new_model
@@ -1486,6 +1571,7 @@ def _verify_self_edits(project_root: Path, files_touched: list[str]) -> dict[str
 
 
 @mcp.tool()
+@_serialize_task_mutation
 def oh_bros_report_submit(
     run_id: str,
     task_id: str,
@@ -1530,6 +1616,8 @@ def oh_bros_report_submit(
     if run_row is None:
         return _err(f"Run '{run_id}' not found.")
 
+    if run_row.get("status") == "cancelled":
+        return _err(f"Run '{run_id}' was cancelled")
     run_dir = paths.runs_dir / run_id
     attempt_num = int(task_row["attempt"]) + 1
     report_file = run_dir / "tasks" / task_id / f"a{attempt_num}" / "report.md"
@@ -1538,10 +1626,8 @@ def oh_bros_report_submit(
     self_edit: dict[str, Any] | None = None
     try:
         brief = TaskBrief.model_validate_json(task_row["brief_json"])
-        if str(task_row["agent_id"]) == "native:self" and brief.access == AccessMode.WRITE and touched:
-            self_edit = _verify_self_edits(Path(run_row["project_root"]), touched)
-    except ValidationError:
-        pass
+    except ValidationError as exc:
+        return _err(f"Invalid stored brief: {exc}")
 
     claimed = parse_claimed_report(raw_report)
     observed = ObservedReport(
@@ -1557,7 +1643,14 @@ def oh_bros_report_submit(
         report_artifact_ref=str(report_file),
     )
     state = TaskState.SUCCEEDED if succeeded else TaskState.FAILED
-    if succeeded and claimed.status == "needs_decision":
+    if task_row["agent_id"] == "native:self" and brief.access == AccessMode.WRITE:
+        state, observed = verify_native_write_submission(
+            task_row, run_row, brief, attempt=attempt_num, raw_report=raw_report, files_touched=touched,
+            duration_s=duration, claimed_succeeded=succeeded, ledger=ledger, paths=paths,
+        )
+        if state == TaskState.SUCCEEDED and observed.cwd == run_row["project_root"] and touched:
+            self_edit = _verify_self_edits(Path(run_row["project_root"]), observed.diff_files)
+    if state == TaskState.SUCCEEDED and claimed.status == "needs_decision":
         # Native ambiguity must block an accidental `accept` exactly like a CLI worker's needs_decision.
         state = TaskState.NEEDS_DECISION
     summary = " ".join((claimed.summary or "").split())[:150]
