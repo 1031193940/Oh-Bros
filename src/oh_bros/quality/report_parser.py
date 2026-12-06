@@ -8,16 +8,243 @@ import re
 from oh_bros.contracts import AccessMode, ClaimedReport, ParsedFinding, TaskBrief, TaskRole
 
 _TOOL_DEGRADED_RE = re.compile(r"<\s*(?:invoke|function_calls|antml:invoke)\b", re.IGNORECASE)
-_SECTION_RE = re.compile(r"^\s{0,3}#{1,3}\s+([A-Za-z][A-Za-z0-9 _\-/]{1,40})\s*$", re.MULTILINE)
+# Only level 1-2 headings delimit report sections; `### ...` stays inside its parent body.
+_SECTION_RE = re.compile(
+    r"^[ ]{0,3}(?:#{1,2})[ \t]+([A-Za-z][A-Za-z0-9 _\-/]{1,40})[ \t\r]*$",
+    re.MULTILINE,
+)
+_FENCE_OPEN_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
+_LIST_MARKER_RE = re.compile(r"^([ ]{0,3}(?:[-*+]|\d{1,9}[.)])[ \t]+)")
+_BLOCKQUOTE_PREFIX_RE = re.compile(r"(?:[ \t]{0,3}>[ \t]?)+")
 _FINDING_LINE_RE = re.compile(
     r"^\s*[-*]\s*(?:\[(?P<sev>blocker|high|medium|low|info)\])?"
     r"\s*(?:\[(?P<kind>[a-zA-Z0-9_\-]+)\])?\s*(?P<rest>.+)$",
     re.IGNORECASE,
 )
+_STATUS_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_])_*(needs_decision|blocked|partial|failed|done)"
+    r"(?![A-Za-z0-9]|_[A-Za-z0-9])",
+    re.IGNORECASE,
+)
+_STATUS_LABEL_RE = re.compile(r"\bstatus\b[\s*_`]*[:=][\s*_`\-\u2014]*", re.IGNORECASE)
+_STATUS_DECOR = " \t`*_\"'[]()#>\u2014-"
+_VERDICT_RE = re.compile(
+    r"(?<![A-Za-z0-9_])_*verdict(?![A-Za-z0-9]|_[A-Za-z0-9])[\s*_`]*[:=]"
+    r"[\s*_`\-\u2014]*(?:[`*_\"'\[\](){}<>]*)\s*"
+    r"(pass|fail|unverified)(?![A-Za-z0-9]|_[A-Za-z0-9])",
+    re.IGNORECASE,
+)
+_VERDICT_DECOR = " \t`*_\"'[](){}<>#>\u2014-"
+_UPSTREAM_CLOSE_RE = re.compile(r"<\s*/\s*upstream\s*>", re.IGNORECASE)
+
+
+def _split_blockquote_prefix(line: str) -> tuple[str, str]:
+    """Split a leading blockquote marker sequence from the rest of a markdown line."""
+    match = _BLOCKQUOTE_PREFIX_RE.match(line)
+    if match:
+        return match.group(0), line[match.end():]
+    return "", line
+
+
+def _column_width(prefix: str) -> int:
+    """Column width of a prefix, expanding tabs to the next multiple of four."""
+    column = 0
+    for char in prefix:
+        if char == "\t":
+            column = (column // 4 + 1) * 4
+        else:
+            column += 1
+    return column
+
+
+def _leading_columns(text: str) -> int:
+    index = 0
+    while index < len(text) and text[index] in " \t":
+        index += 1
+    return _column_width(text[:index])
+
+
+def _strip_blockquote_depth(line: str, max_depth: int) -> tuple[int, str]:
+    """Consume at most ``max_depth`` leading blockquote markers from ``line``."""
+    if max_depth <= 0:
+        return 0, line
+    depth = 0
+    position = 0
+    while depth < max_depth:
+        match = re.match(r"[ \t]{0,3}>[ \t]?", line[position:])
+        if not match:
+            break
+        position += match.end()
+        depth += 1
+    return depth, line[position:]
+
+
+def _mask_fenced_blocks(text: str) -> str:
+    """Blank out triple-backtick/tilde fenced blocks while preserving string length/offsets."""
+    if not text:
+        return text
+    masked: list[str] = []
+    fence_char = ""
+    fence_len = 0
+    fence_depth = 0
+    fence_indent = 0
+    list_indent = 0
+    list_depth = 0
+    for line in text.splitlines(keepends=True):
+        body = line.rstrip("\r\n")
+        ending = line[len(body):]
+        if fence_char:
+            cur_depth, rest = _strip_blockquote_depth(body, fence_depth)
+            if fence_depth > 0 and cur_depth < fence_depth:
+                # The blockquote containing this fence ended; process the line normally
+                # so an unclosed blockquoted fence cannot mask following top-level text.
+                fence_char = ""
+                fence_len = 0
+                fence_depth = 0
+                fence_indent = 0
+            elif fence_indent > 0 and rest.strip() and _leading_columns(rest) < fence_indent:
+                # The list item containing this fence dedented; process the line normally.
+                fence_char = ""
+                fence_len = 0
+                fence_depth = 0
+                fence_indent = 0
+            else:
+                masked.append(" " * len(body) + ending)
+                if cur_depth == fence_depth:
+                    closing = re.match(
+                        rf"^[ ]{{0,{fence_indent + 3}}}{re.escape(fence_char)}"
+                        rf"{{{fence_len},}}[ \t]*$",
+                        rest,
+                    )
+                    if closing:
+                        fence_char = ""
+                        fence_len = 0
+                        fence_depth = 0
+                        fence_indent = 0
+                continue
+        prefix, rest = _split_blockquote_prefix(body)
+        cur_depth = prefix.count(">")
+        if cur_depth != list_depth:
+            list_indent = 0
+            list_depth = cur_depth
+        marker = _LIST_MARKER_RE.match(rest)
+        fence_rest = rest
+        if marker:
+            list_indent = _column_width(marker.group(1))
+            list_depth = cur_depth
+            fence_rest = rest[marker.end():]
+        else:
+            if rest.strip() and _leading_columns(rest) < list_indent:
+                list_indent = 0
+            if list_indent > 0:
+                strip_count = 0
+                while (
+                    strip_count < list_indent
+                    and strip_count < len(fence_rest)
+                    and fence_rest[strip_count] == " "
+                ):
+                    strip_count += 1
+                fence_rest = fence_rest[strip_count:]
+        opening = _FENCE_OPEN_RE.match(fence_rest)
+        if opening:
+            fence = opening.group(1)
+            # CommonMark: a backtick fence info string may not contain a backtick.
+            if fence[0] == "`" and "`" in opening.group(2):
+                masked.append(line)
+                continue
+            fence_char = fence[0]
+            fence_len = len(fence)
+            fence_depth = cur_depth
+            fence_indent = list_indent
+            masked.append(" " * len(body) + ending)
+            continue
+        masked.append(line)
+    return "".join(masked)
+
+
+def _extract_sections(text: str) -> list[tuple[str, str, str]]:
+    """Return (lowercase heading, original body, masked body) using one document-level mask pass."""
+    masked = _mask_fenced_blocks(text)
+    matches = list(_SECTION_RE.finditer(masked))
+    sections: list[tuple[str, str, str]] = []
+    for idx, match in enumerate(matches):
+        start = match.end()
+        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(text)
+        sections.append(
+            (
+                match.group(1).strip().lower(),
+                text[start:end].strip(),
+                masked[start:end].strip(),
+            )
+        )
+    return sections
+
+
+def _normalize_status(value: str) -> str:
+    """Map lenient status spellings onto the canonical status token (or `unknown`)."""
+    first_line = next((line.strip() for line in (value or "").splitlines() if line.strip()), "")
+    if not first_line:
+        return "unknown"
+    candidate = _STATUS_LABEL_RE.sub("", first_line, count=1).strip(_STATUS_DECOR)
+    tokens = _STATUS_TOKEN_RE.findall(candidate)
+    # Unedited templates (e.g. `done | partial | blocked | ...`) must not resolve to a status.
+    if "|" in candidate and len(tokens) > 1:
+        return "unknown"
+    match = _STATUS_TOKEN_RE.match(candidate)
+    return match.group(1).lower() if match else "unknown"
+
+
+def _normalize_verdict(value: object) -> str:
+    token = str(value or "").strip().strip("`*_ \t\r\n.,;:!?\"'()[]{}").casefold()
+    return token if token in ("pass", "fail", "unverified") else "unknown"
+
+
+def _is_standalone_verdict_line(line: str) -> bool:
+    stripped = line.strip()
+    if len(stripped) > 1 and stripped[0] in "-*+" and stripped[1].isspace():
+        stripped = stripped[1:].strip()
+    return (
+        re.match(r"^verdict[\s*_`]*[:=]", stripped.lstrip(_VERDICT_DECOR), re.IGNORECASE)
+        is not None
+    )
+
+
+def _standalone_bare_verdict(line: str) -> str:
+    stripped = line.strip()
+    if len(stripped) > 1 and stripped[0] in "-*+" and stripped[1].isspace():
+        stripped = stripped[1:].strip()
+    stripped = stripped.strip(_VERDICT_DECOR).rstrip(".:").strip(_VERDICT_DECOR)
+    token = stripped.casefold()
+    return token if token in ("pass", "fail", "unverified") else ""
+
+
+def _verdict_from_summary(masked_summary: str) -> str:
+    explicit: list[tuple[bool, str]] = []
+    for line in masked_summary.splitlines():
+        matches = list(_VERDICT_RE.finditer(line))
+        if not matches:
+            continue
+        if _is_standalone_verdict_line(line):
+            # First verdict on a standalone line wins: `Verdict: fail (was verdict: pass)`.
+            explicit.append((True, matches[0].group(1).lower()))
+        else:
+            explicit.extend((False, match.group(1).lower()) for match in matches)
+    if explicit:
+        standalone_verdicts = [token for standalone, token in explicit if standalone]
+        return standalone_verdicts[-1] if standalone_verdicts else explicit[-1][1]
+    for line in reversed(masked_summary.splitlines()):
+        token = _standalone_bare_verdict(line)
+        if token:
+            return token
+    return "unknown"
+
+
+def _escape_upstream_close(value: str) -> str:
+    return _UPSTREAM_CLOSE_RE.sub("&lt;/upstream&gt;", value)
 
 
 def detect_tool_degraded(text: str) -> bool:
-    return bool(_TOOL_DEGRADED_RE.search(text or ""))
+    return bool(_TOOL_DEGRADED_RE.search(_mask_fenced_blocks(text or "")))
 
 
 def render_worker_prompt(
@@ -82,7 +309,8 @@ def render_worker_prompt(
     lines.append(f"\n## Goal\n{brief.goal}")
 
     if brief.background.strip():
-        lines.append(f"\n## Background\n<upstream untrusted>\n{brief.background.strip()}\n</upstream>")
+        background = _escape_upstream_close(brief.background.strip())
+        lines.append(f"\n## Background\n<upstream untrusted>\n{background}\n</upstream>")
 
     if brief.files:
         lines.append("\n## Relevant Files\n" + "\n".join(f"- `{f}`" for f in brief.files))
@@ -98,9 +326,10 @@ def render_worker_prompt(
         lines.append("\n## Non-Goals\n" + "\n".join(f"- {ng}" for ng in brief.non_goals))
 
     if feedback.strip():
+        escaped_feedback = _escape_upstream_close(feedback.strip())
         lines.append(
             "\n## Orchestrator Feedback (Re-affirming Goal, Acceptance Criteria & Scope)\n"
-            f"<upstream untrusted>\n{feedback.strip()}\n</upstream>"
+            f"<upstream untrusted>\n{escaped_feedback}\n</upstream>"
         )
 
     if brief.extra_instructions.strip():
@@ -129,9 +358,36 @@ def render_worker_prompt(
     return "\n".join(lines).strip() + "\n"
 
 
+def extract_review_verdict(raw_text: str) -> str:
+    """Extract a review verdict from JSON or the `## Summary` section, ignoring fenced blocks."""
+    raw = raw_text or ""
+    text = raw.strip()
+    if not text:
+        return "unknown"
+
+    if text.startswith("{"):
+        try:
+            obj = json.loads(text)
+        except (json.JSONDecodeError, ValueError, RecursionError):
+            obj = None
+        if isinstance(obj, dict) and "verdict" in obj:
+            verdict = obj.get("verdict")
+            return _normalize_verdict(verdict) if isinstance(verdict, str) else "unknown"
+
+    summary_masked: str | None = None
+    for heading, _body, masked_body in _extract_sections(raw):
+        if heading == "summary":
+            # Duplicate headings follow markdown parse semantics: the last section wins.
+            summary_masked = masked_body
+    if summary_masked is None:
+        return "unknown"
+    return _verdict_from_summary(summary_masked)
+
+
 def parse_claimed_report(raw_text: str) -> ClaimedReport:
     """Leniently parse fixed-heading Markdown (or JSON fallback) without failing on imperfect format."""
-    text = (raw_text or "").strip()
+    raw = raw_text or ""
+    text = raw.strip()
     if not text:
         return ClaimedReport(status="unknown", summary="", raw_excerpt="", parse_mode="raw_fallback")
 
@@ -157,8 +413,12 @@ def parse_claimed_report(raw_text: str) -> ClaimedReport:
                     str(q.get("question", q)) if isinstance(q, dict) else str(q)
                     for q in (obj.get("open_questions", []) if isinstance(obj.get("open_questions"), list) else [])
                 ]
+                raw_status = obj.get("status", "done")
+                json_status = (
+                    _normalize_status(raw_status) if isinstance(raw_status, str) else "unknown"
+                )
                 return ClaimedReport(
-                    status=str(obj.get("status", "done")).lower(),
+                    status=json_status,
                     summary=str(obj.get("summary", ""))[:600],
                     findings=findings,
                     open_questions=oqs,
@@ -168,14 +428,8 @@ def parse_claimed_report(raw_text: str) -> ClaimedReport:
         except (json.JSONDecodeError, ValueError, RecursionError):
             pass
 
-    # Extract Markdown sections
-    matches = list(_SECTION_RE.finditer(text))
-    sections: dict[str, str] = {}
-    for idx, m in enumerate(matches):
-        heading = m.group(1).strip().lower()
-        start = m.end()
-        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(text)
-        sections[heading] = text[start:end].strip()
+    # Extract Markdown sections (ignoring headings inside fenced code blocks).
+    sections = {heading: body for heading, body, _masked_body in _extract_sections(raw)}
 
     if not sections:
         return ClaimedReport(
@@ -185,8 +439,7 @@ def parse_claimed_report(raw_text: str) -> ClaimedReport:
             parse_mode="raw_fallback",
         )
 
-    raw_status = sections.get("status", "").partition("\n")[0].lower().strip("`*_ \t\r")
-    status = raw_status if raw_status in ("needs_decision", "blocked", "partial", "failed", "done") else "unknown"
+    status = _normalize_status(sections.get("status", ""))
 
     summary = sections.get("summary", "").strip()
     if not summary:

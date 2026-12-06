@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 import time
@@ -19,9 +20,21 @@ def _pid_alive(pid: int) -> bool:
             ["tasklist", "/FI", f"PID eq {pid}", "/NH"],
             capture_output=True,
             text=True,
+            encoding="mbcs",
+            errors="replace",
             creationflags=0x08000000,
         )
-        return str(pid) in res.stdout
+        if res.returncode != 0:
+            raise RuntimeError(f"tasklist failed ({res.returncode}): {res.stderr}")
+        for line in (res.stdout or "").splitlines():
+            if not line.strip():
+                continue
+            match = re.search(r"\s+(\d+)\s+\S+\s+\d+\s+[\d,]+\s+\S+\s*$", line)
+            if match is None:
+                match = re.match(r"^\s*\S.*?\s+(\d+)\s+\S", line)
+            if match is not None and int(match.group(1)) == pid:
+                return True
+        return False
     try:
         os.kill(pid, 0)
         return True
