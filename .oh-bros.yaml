@@ -1,0 +1,19 @@
+# Oh-Bros project contract for developing Oh-Bros itself.
+version: 1
+hydration:
+  mode: auto
+  python:
+    strategy: uv_sync
+    extra_args: ["--frozen", "--all-extras"]
+    verify_editable_root: true
+    package_import_name: oh_bros
+  node:
+    strategy: none
+    readonly_junction: false   # Never junction main repo node_modules into read-only worktrees.
+verification:
+  # NOTE: Existing runner.py:1179 runs global `frozen_checks` even on read_only review tasks
+  # without a baseline. Until T2-3 fixes runner.py and integrator worktree hydration, every WRITE
+  # task carries explicit `acceptance_criteria` checks (strict spec test exit_code==0 + full
+  # regression `uv run --frozen --extra dev python -m pytest -q -p no:cacheprovider`).
+  baseline_required: true
+  frozen_checks: []
