@@ -24,6 +24,7 @@ import yaml
 
 from oh_bros.adapters.base import InvocationSpec, NormalizedEvent, apply_safe_env_overrides
 from oh_bros.contracts import AccessMode, AgentRecord, CredentialStatus, ModelOption, TaskBrief
+from oh_bros.discovery.engine import infer_model_family
 from oh_bros.discovery.locators import IS_WINDOWS, parse_dsh_cmd_direct_launch
 from oh_bros.execution.sandbox_policy import SANDBOX_WORKTREE_UNCONFINED
 from oh_bros.workspace.hydrate import build_shell_invocation
@@ -32,20 +33,6 @@ _DSH_EFFORTS = ("low", "medium", "high", "max")
 _NATIVE_PROVIDER = "deepseek-official"
 _SECRET_KEY_PARTS = ("key", "token", "secret", "passw", "auth", "credential", "cookie", "bearer")
 _SHELL_TOOL_IDS = ("tool-bash", "tool-pwsh", "tool-jobs", "tool-workflow")
-
-
-def infer_model_family(model_name: str | None, fallback: str = "deepseek") -> str:
-    """Infer true underlying model vendor family so cross-family blind review is never fooled by proxies."""
-    m = (model_name or "").lower()
-    if any(k in m for k in ("claude", "opus", "sonnet", "haiku")):
-        return "anthropic"
-    if m in ("gpt", "o1", "o3", "o4") or any(k in m for k in ("gpt-", "codex", "o1-", "o3-", "o4-")):
-        return "openai"
-    if "gemini" in m:
-        return "google"
-    if "deepseek" in m:
-        return "deepseek"
-    return fallback
 
 
 def _dsh_home(env: Mapping[str, str]) -> Path:

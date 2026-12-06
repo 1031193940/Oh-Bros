@@ -18,8 +18,9 @@ from pathlib import Path, PureWindowsPath
 from typing import Any, Iterator
 
 from oh_bros.contracts import utc_now_iso
-from oh_bros.discovery.engine import DiscoveryEngine
+from oh_bros.discovery.engine import DiscoveryEngine, _read_json_dict, resolve_host_native_family
 from oh_bros.paths import ensure_dirs, resolve_paths
+from oh_bros.storage.artifacts import write_text_atomic
 from oh_bros.storage.sqlite_ledger import Ledger
 
 # Strict allowlist: ONLY `oh-bros exec t-<10 hex chars>` (with optional quoted absolute executable path)
@@ -39,6 +40,19 @@ _SOURCE_SUFFIXES = {
     ".c", ".cpp", ".h", ".cs", ".rb", ".php",
 }
 _IGNORED_DIRS = {"scratch", ".gemini", ".system_generated", "tests", "tmp", "temp", ".tmp", ".temp"}
+
+
+def _record_host_model(payload: dict[str, Any]) -> None:
+    name = payload.get("modelName")
+    if not isinstance(name, str):
+        return
+    name = name.strip()
+    if not name or name.casefold() == "auto":
+        return
+    with suppress(OSError):
+        path = resolve_paths().data_dir / "host_model.json"
+        if _read_json_dict(path).get("modelName") != name:
+            write_text_atomic(path, json.dumps({"modelName": name}))
 
 
 def _session_path(payload: dict[str, Any], data_dir: Path) -> Path | None:
@@ -186,6 +200,7 @@ def _has_external_task(
 
 def handle_session_start(payload: dict[str, Any]) -> dict[str, Any]:
     """Run <200ms incremental L0 discovery and inject compact roster summary."""
+    _record_host_model(payload)
     paths = resolve_paths()
     ensure_dirs(paths)
     session_path = _session_path(payload, paths.data_dir)
@@ -224,6 +239,7 @@ def handle_session_start(payload: dict[str, Any]) -> dict[str, Any]:
 
 def handle_pre_tool(payload: dict[str, Any]) -> dict[str, Any]:
     """Allow strict `oh-bros exec <task_id>`; block direct raw external CLI invocations."""
+    _record_host_model(payload)
     tool_call = payload.get("toolCall", {})
     args = tool_call.get("args", {}) if isinstance(tool_call, dict) else {}
     cmd = str(args.get("CommandLine") or args.get("command") or "")
@@ -249,6 +265,7 @@ def handle_pre_tool(payload: dict[str, Any]) -> dict[str, Any]:
 
 def handle_post_tool(payload: dict[str, Any]) -> dict[str, Any]:
     """Record unique direct source edits without affecting the tool result."""
+    _record_host_model(payload)
     with suppress(OSError, ValueError):
         workspace_root, source_path = _edit_context(payload)
         if workspace_root is not None or source_path is not None:
@@ -265,6 +282,7 @@ def handle_post_tool(payload: dict[str, Any]) -> dict[str, Any]:
 
 def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
     """Suggest delegation once per conversation after three direct source edits."""
+    _record_host_model(payload)
     with suppress(OSError, ValueError, sqlite3.Error):
         paths = resolve_paths()
         session_path = _session_path(payload, paths.data_dir)
@@ -314,6 +332,7 @@ def _pending_reminder(task_ids: list[str]) -> dict[str, Any]:
 
 def handle_stop(payload: dict[str, Any]) -> dict[str, Any]:
     """Remind once per conversation about scoped CLI tasks and direct-edit review."""
+    _record_host_model(payload)
     with suppress(OSError, ValueError, sqlite3.Error):
         paths = resolve_paths()
         workspace_root = _workspace_root(payload)
@@ -348,9 +367,9 @@ def handle_stop(payload: dict[str, Any]) -> dict[str, Any]:
                 return {"decision": "allow"}
             if not _has_external_task(
                 paths.db_path,
-                "tasks.role = 'verify_review' AND tasks.family != 'google' AND tasks.state IN ('succeeded', 'accepted') "
-                "AND tasks.created_at >= ?",
-                (state["started_at"],),
+                "tasks.role = 'verify_review' AND LOWER(tasks.family) NOT IN (?, 'unknown', '') "
+                "AND tasks.state IN ('succeeded', 'accepted') AND tasks.created_at >= ?",
+                (resolve_host_native_family(paths)[0].casefold(), state["started_at"]),
                 workspace_root,
             ):
                 state["reminded_stop_review"] = True

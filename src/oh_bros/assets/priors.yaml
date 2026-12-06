@@ -93,9 +93,9 @@ fallback_chains:
     - native:browser
 
 tier_rules:
-  flagship: "(?:^|[^a-z])(opus|astra|pro|max|reasoner)(?:$|[^a-z])"
-  workhorse: "(?:^|[^a-z])(sonnet|sol|standard|chat)(?:$|[^a-z])"
   fast: "(?:^|[^a-z])(flash|haiku|mini|lite|nano|terra|luna)(?:$|[^a-z])"
+  flagship: '(?<![a-z0-9])(?:opus|astra|reasoner|gpt-5[._a-z0-9-]*|o[134]|deepseek-r1|pro|max)(?![a-z0-9])'
+  workhorse: "(?:^|[^a-z])(sonnet|sol|standard|chat|gpt-4o|deepseek-v3)(?:$|[^a-z])"
 
 role_risk_tier_matrix:
   explore:

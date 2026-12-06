@@ -28,13 +28,6 @@ from oh_bros.adapters.base import (
     env_override_has_value,
     is_auth_env_key,
 )
-from oh_bros.adapters.deepseek_harness import (
-    build_dsh_launcher,
-    infer_model_family,
-    inspect_dsh_all_model_options,
-    inspect_dsh_desktop_model_config,
-)
-from oh_bros.adapters.registry import get_adapter, resolve_custom_env_overrides
 from oh_bros.contracts import (
     AccessMode,
     AgentRecord,
@@ -113,6 +106,24 @@ def load_priors() -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
+def infer_model_family(model_name: str | None, fallback: str = "unknown") -> str:
+    """Identify the model behind a provider or proxy from its name."""
+    name = (model_name or "").strip().casefold()
+    if name in {"openai", "anthropic", "google", "deepseek"}:
+        return name
+    if "deepseek" in name:
+        return "deepseek"
+    if "claude" in name or re.search(r"(?<![a-z0-9])(?:opus|sonnet|haiku)(?![a-z0-9])", name):
+        return "anthropic"
+    if name == "gpt" or "gpt-" in name or "codex" in name or re.search(
+        r"(?<![a-z0-9])(?:o[134]|astra|sol|terra|luna)(?![a-z0-9])", name
+    ):
+        return "openai"
+    if "gemini" in name:
+        return "google"
+    return fallback
+
+
 def classify_model_tier(
     slug: str, *, preferences: dict | None = None, priors: dict | None = None, default_tier: str | None = None,
 ) -> tuple[ModelTier, str]:
@@ -125,14 +136,12 @@ def classify_model_tier(
                     return ModelTier(tier), "explicit"
                 except ValueError:
                     break
-    if default_tier is not None:
-        return ModelTier(default_tier), "metadata"
     default_rules = (load_priors() if priors is None else priors).get("tier_rules")
     override_rules = preferences.get("tier_rules")
     rules = dict(default_rules) if isinstance(default_rules, dict) else {}
     if isinstance(override_rules, dict):
         rules.update(override_rules)
-    for tier in ModelTier:
+    for tier in (ModelTier.FAST, ModelTier.FLAGSHIP, ModelTier.WORKHORSE):
         rule = rules.get(tier.value)
         if isinstance(rule, str) and rule:
             try:
@@ -140,6 +149,11 @@ def classify_model_tier(
                     return tier, "rule"
             except re.error:
                 continue
+    if default_tier is not None:
+        try:
+            return ModelTier(default_tier), "metadata"
+        except ValueError:
+            pass
     return ModelTier.WORKHORSE, "inferred"
 
 
@@ -184,6 +198,8 @@ def _run_quick_version(
     )
     try:
         if agent_id == "deepseek-harness":
+            from oh_bros.adapters.deepseek_harness import build_dsh_launcher
+
             argv, launcher_env, _ = build_dsh_launcher(cand.path, cand.entry_type, ["--version"])
             env.update(launcher_env)
         else:
@@ -214,12 +230,47 @@ def _read_json_dict(path: Path) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
+def resolve_host_native_family(paths: OhBrosPaths | None = None) -> tuple[str, str]:
+    """Return the native model family and the source that identified it."""
+    paths = paths or resolve_paths()
+    configured = load_yaml_file(paths.config_dir / "machine.yaml").get("host_model_family")
+    if isinstance(configured, str):
+        family = configured.strip().casefold()
+        if family and family != "auto":
+            return infer_model_family(family, fallback=family), "machine.yaml"
+    model = os.environ.get("OH_BROS_HOST_MODEL", "").strip()
+    if model and model.casefold() != "auto":
+        return infer_model_family(model), "env"
+    observed = _read_json_dict(paths.data_dir / "host_model.json").get("modelName")
+    if isinstance(observed, str) and observed.strip() and observed.strip().casefold() != "auto":
+        return infer_model_family(observed), "host_model.json"
+    return "google", "default"
+
+
+def _codex_uses_proxy(env_overrides: Mapping[str, str]) -> bool:
+    keys = ("OPENAI_BASE_URL", "CODEX_BASE_URL")
+    endpoints = apply_safe_env_overrides(
+        {key: os.environ[key] for key in keys if key in os.environ},
+        {key.upper(): value for key, value in env_overrides.items() if key.upper() in keys},
+    )
+    for key in keys:
+        if url := endpoints.get(key, "").strip():
+            try:
+                host = (urlsplit(url).hostname or "").rstrip(".")
+            except ValueError:
+                return True
+            if host != "openai.com" and not host.endswith(".openai.com"):
+                return True
+    return False
+
+
 def _inspect_local_models(
     adapter: str,
     efforts: list[str],
     env: Mapping[str, str],
     *,
     allow_default_paths: bool = True,
+    codex_proxy_family: str | None = None,
 ) -> tuple[list[ModelOption], str, str, str | None]:
     """Return the option catalog, active provider and catalog source for a harness."""
     home = Path.home()
@@ -297,10 +348,11 @@ def _inspect_local_models(
         )
         source = "models_cache" if models else "unknown"
         slugs = dict.fromkeys([*models, *([default] if isinstance(default, str) and default else [])] or ["default"])
+        fallback = codex_proxy_family or ("openai" if provider == "openai" else "unknown")
         options = [
             ModelOption(
                 slug=slug, provider=provider,
-                family=infer_model_family(slug, fallback="openai" if provider == "openai" else "unknown"),
+                family=infer_model_family(slug, fallback=fallback),
                 efforts=models.get(slug, efforts),
                 credential=CredentialStatus.PRESENT if has_auth else CredentialStatus.UNKNOWN,
             )
@@ -311,8 +363,10 @@ def _inspect_local_models(
     if adapter == "deepseek-harness":
         if not allow_default_paths and not env.get("DSH_HOME"):
             return [], "", "unknown", None
-        options = inspect_dsh_all_model_options(env=env)
-        default_entry, _ = inspect_dsh_desktop_model_config(env=env)
+        from oh_bros.adapters import deepseek_harness
+
+        options = deepseek_harness.inspect_dsh_all_model_options(env=env)
+        default_entry, _ = deepseek_harness.inspect_dsh_desktop_model_config(env=env)
         return options, options[0].provider, "desktop_patch" if default_entry else "profile_scan", options[0].slug
 
     return [], "", "unknown", None
@@ -475,8 +529,12 @@ class DiscoveryEngine:
                 strip_inherited_auth=bound,
             )
             local_env = credential_metadata_env(adapter, env, include_defaults=not bound)
+            codex_proxy = adapter == "codex" and _codex_uses_proxy(env)
+            if codex_proxy and not config.get("family"):
+                family = "unknown"
             options, discovered_provider, source, discovered_default = _inspect_local_models(
                 adapter, efforts, local_env, allow_default_paths=not bound,
+                codex_proxy_family=family if codex_proxy else None,
             )
             provider = str(config.get("provider") or discovered_provider or vendor).strip().lower()
             if not config.get("vendor") and provider == discovered_provider and (
@@ -621,6 +679,7 @@ class DiscoveryEngine:
                     future.result()
                     self.ledger.save_agent_record(rec)
 
+        host_family, _ = resolve_host_native_family(self.paths)
         for agent_id in ("native:research", "native:browser", "native:self"):
             metadata = prior_agents.get(agent_id, {})
             channel = resolve_channel_key("google")
@@ -628,7 +687,7 @@ class DiscoveryEngine:
                 agent_id=agent_id,
                 display_name=str(metadata.get("display_name", agent_id)),
                 vendor="google",
-                family="google",
+                family=host_family,
                 executor=ExecutorKind.NATIVE,
                 provider_channel=channel,
                 capabilities=list(metadata.get("capabilities", [])),
@@ -641,7 +700,7 @@ class DiscoveryEngine:
                 default_model="host-default",
                 model_options=[
                     ModelOption(
-                        slug="host-default", provider="google", provider_channel=channel, family="google",
+                        slug="host-default", provider="google", provider_channel=channel, family=host_family,
                         efforts=["default"], credential=CredentialStatus.VERIFIED,
                     )
                 ],
@@ -663,6 +722,16 @@ class DiscoveryEngine:
         entries = catalog.get(rec.agent_id) if isinstance(catalog, dict) else None
         if not isinstance(entries, dict):
             return
+        fallback_families = {rec.vendor: rec.family}
+        if rec.adapter == "codex":
+            from oh_bros.adapters.registry import _custom_config
+
+            config = {} if rec.agent_id == "codex" else (_custom_config(rec.agent_id, self.paths) or {})
+            if _codex_uses_proxy(_configured_env(config)):
+                configured_family = config.get("family")
+                fallback_families[rec.vendor] = str(configured_family or "unknown")
+                if configured_family and (active := _active_option(rec)):
+                    fallback_families[active.provider] = str(configured_family)
         seen = {(option.provider, option.slug.casefold()) for option in rec.model_options}
         for name, slugs in entries.items():
             if not isinstance(name, str) or not name.strip() or not isinstance(slugs, list):
@@ -686,7 +755,9 @@ class DiscoveryEngine:
                     provider=name,
                     provider_channel=template.provider_channel if template else resolve_channel_key(name, rec.account_fingerprint),
                     account_fingerprint=template.account_fingerprint if template else rec.account_fingerprint,
-                    family=infer_model_family(slug, fallback=rec.family if name == rec.vendor else "unknown"),
+                    family=rec.family if rec.executor == ExecutorKind.NATIVE else infer_model_family(
+                        slug, fallback=fallback_families.get(name, "unknown")
+                    ),
                     credential=(
                         CredentialStatus.MISSING if missing_binding else
                         template.credential if template else CredentialStatus.UNKNOWN
@@ -731,6 +802,8 @@ class DiscoveryEngine:
 
     def _run_l3_probes(self, rec: AgentRecord, *, cwd: Path) -> None:
         """Probe the active channel against a fresh fixture outside the project."""
+        from oh_bros.adapters.registry import get_adapter, resolve_custom_env_overrides
+
         adapter = get_adapter(rec.agent_id, paths=self.paths, adapter_kind=rec.adapter)
         adapter_id = adapter.agent_id
         env_overrides = resolve_custom_env_overrides(rec.agent_id, self.paths)

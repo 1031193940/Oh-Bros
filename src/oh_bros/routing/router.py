@@ -108,10 +108,10 @@ def _matches_selectors(option: ModelOption, brief: TaskBrief) -> bool:
 
 
 def _family_rejection(option: ModelOption, brief: TaskBrief) -> str | None:
-    family = option.family.lower()
-    if family in {name.lower() for name in brief.exclude_families}:
+    family = option.family.strip().lower()
+    if family in {name.strip().lower() for name in brief.exclude_families}:
         return f"excluded family '{option.family}' (cross-family independence)"
-    if brief.role == TaskRole.VERIFY_REVIEW and brief.exclude_families and family == "unknown":
+    if brief.exclude_families and family in ("", "unknown"):
         return "unknown family (cross-family independence cannot be verified)"
     return None
 

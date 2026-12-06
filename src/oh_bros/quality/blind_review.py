@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from oh_bros.contracts import AccessMode, TaskBrief
+from oh_bros.discovery.engine import resolve_host_native_family
 from oh_bros.paths import OhBrosPaths, resolve_paths
 from oh_bros.storage.artifacts import write_text_atomic
 from oh_bros.storage.sqlite_ledger import Ledger, validate_run_id
@@ -19,7 +20,7 @@ from oh_bros.workspace.isolation import (
     snapshot_directory_hashes,
 )
 
-# Player-Coach: direct `native:self` edits in the live workspace are authored by the orchestrator's own family.
+# Legacy default for callers without native host information.
 WORKSPACE_DIFF_IMPLICIT_FAMILY = "google"
 _MAX_UNTRACKED_FILE_BYTES = 64_000
 _MAX_DIFF_CHARS = 24_000
@@ -196,7 +197,7 @@ def build_blind_review_pack(
     elif target == "workspace_diff":
         # Player-Coach Module A: review the LIVE workspace (direct native edits + integrated changes).
         project_root = Path(run_row["project_root"])
-        implementer_families.add(WORKSPACE_DIFF_IMPLICIT_FAMILY)
+        implementer_families.add(resolve_host_native_family(paths)[0])
         is_git, toplevel, _ = detect_git_repo(project_root)
         if is_git and toplevel:
             diff_text, ws_files = _workspace_diff_git(toplevel)
