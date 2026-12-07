@@ -24,9 +24,12 @@ import os
 import re
 import shutil
 import signal
+import sqlite3
 import subprocess
 import tempfile
 import threading
+from collections.abc import Iterator
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -61,6 +64,7 @@ _SAVE_BUDGET_BYTES = 64 * 1024 * 1024
 
 # ── Failed test-case parsing ────────────────────────────────────────────────
 
+_ANSI_CSI_RE = re.compile(r"\x1b\[[0-9:;<=>?]*[ -/]*[@-~]")
 _PYTEST_LINE_RE = re.compile(r"^(?P<kind>FAILED|ERROR)\s+(?P<rest>\S.*?)\s*$", re.MULTILINE)
 _CARGO_FAIL_RE = re.compile(r"^test\s+(?P<id>\S.*?)\s+\.\.\.\s+FAILED\s*$", re.MULTILINE)
 _JS_FAIL_RE = re.compile(r"^\s*(?P<mark>FAIL|✕|×)\s+(?P<id>\S.*?)\s*$", re.MULTILINE)
@@ -111,7 +115,7 @@ def parse_failed_test_cases(output: str, *, cwd: Path | None = None) -> list[str
     Ids are normalized (`\\` -> `/`, worktree-absolute prefixes and runner durations stripped) so that a
     baseline cached from one worktree matches the same failure observed in another.
     """
-    text = output or ""
+    text = _ANSI_CSI_RE.sub("", output or "")
     prefixes = _cwd_prefixes(cwd)
     found: list[str] = []
     seen: set[str] = set()
@@ -453,6 +457,21 @@ def baseline_identity(baseline_cwd: Path, base_commit: str | None) -> tuple[str,
     return base_commit, diff.returncode == 0
 
 
+@contextmanager
+def _baseline_lock(lock_file: Path, *, timeout_s: float = 600.0) -> Iterator[None]:
+    """Cross-process single-flight mutex released automatically if the holder dies."""
+    lock_file.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(str(lock_file), timeout=timeout_s, isolation_level=None)) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+        finally:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+
+
 def ensure_baseline(
     *,
     ledger: Ledger,
@@ -474,11 +493,30 @@ def ensure_baseline(
         return {}
     commit_key, pristine = baseline_identity(baseline_cwd, base_commit)
     results: dict[str, dict[str, object]] = {}
-    state: TreeState | None = None
+    lock_timeout = max(60.0, _resolve_timeout(None) + 30.0)
+    db_path = getattr(ledger, "db_path", None)
+    lock_dir = Path(db_path).parent / "workspace_locks" if db_path is not None else None
 
-    try:
-        for ac in runnable:
-            check_key = baseline_cache_key(ac, contract)
+    for ac in runnable:
+        check_key = baseline_cache_key(ac, contract)
+        cached = ledger.get_baseline(repo_hash=repo_hash, base_commit=commit_key, check_id=check_key)
+        if cached is not None:
+            results[ac.id] = {
+                "exit_code": int(cached["exit_code"]),
+                "failed_cases": list(cached.get("failed_cases", [])),
+                "excerpt": str(cached.get("excerpt", "")),
+            }
+            continue
+        if not pristine:
+            continue
+
+        digest = hashlib.sha256(f"{repo_hash}\0{commit_key}\0{check_key}".encode("utf-8")).hexdigest()[:16]
+        lock_ctx = (
+            _baseline_lock(lock_dir / f"baseline-{digest}.sqlite", timeout_s=lock_timeout)
+            if lock_dir is not None
+            else nullcontext()
+        )
+        with lock_ctx:
             cached = ledger.get_baseline(repo_hash=repo_hash, base_commit=commit_key, check_id=check_key)
             if cached is not None:
                 results[ac.id] = {
@@ -487,19 +525,22 @@ def ensure_baseline(
                     "excerpt": str(cached.get("excerpt", "")),
                 }
                 continue
-            if not pristine:
-                continue
 
-            if state is None:
-                state = capture_tree_state(baseline_cwd)
-            assert ac.check is not None
-            rc, out, failed = run_trusted_check_command(
-                ac.check,
-                cwd=baseline_cwd,
-                project_root=project_root,
-                env_allowlist=contract.verification.env_allowlist,
-                extra_env=extra_env,
-            )
+            # The baseline runs inside the worker's own worktree BEFORE dispatch: anything it leaves behind
+            # would later be attributed to (and integrated as part of) the worker's candidate.
+            state = capture_tree_state(baseline_cwd)
+            try:
+                assert ac.check is not None
+                rc, out, failed = run_trusted_check_command(
+                    ac.check,
+                    cwd=baseline_cwd,
+                    project_root=project_root,
+                    env_allowlist=contract.verification.env_allowlist,
+                    extra_env=extra_env,
+                )
+            finally:
+                restore_tree_state(state)
+
             results[ac.id] = {"exit_code": rc, "failed_cases": failed, "excerpt": out[-300:]}
             if rc != TIMEOUT_EXIT_CODE and TIMEOUT_CASE not in failed and not is_launch_failure(rc, out):
                 ledger.save_baseline(
@@ -510,10 +551,5 @@ def ensure_baseline(
                     failed_cases=failed,
                     excerpt=out[-300:],
                 )
-    finally:
-        # The baseline runs inside the worker's own worktree BEFORE dispatch: anything it leaves behind
-        # would later be attributed to (and integrated as part of) the worker's candidate.
-        if state is not None:
-            restore_tree_state(state)
 
     return results

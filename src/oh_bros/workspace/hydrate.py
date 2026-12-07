@@ -35,7 +35,7 @@ from pathlib import Path
 from typing import Any
 
 from oh_bros.storage.artifacts import write_text_atomic
-from oh_bros.workspace.isolation import is_reparse_or_symlink
+from oh_bros.workspace.isolation import _norm_link_target, _run_git, is_reparse_or_symlink
 from oh_bros.workspace.project_contract import ProjectContract, load_project_contract
 
 IS_WINDOWS = platform.system() == "Windows"
@@ -66,6 +66,7 @@ class HydrationResult:
     ok: bool = True
     steps_run: list[str] = field(default_factory=list)
     allowed_reparse: set[str] = field(default_factory=set)
+    allowed_reparse_targets: dict[str, str] = field(default_factory=dict)
     copied_env_files: list[str] = field(default_factory=list)
     extra_env: dict[str, str] = field(default_factory=dict)
     manifest_entries: list[dict[str, str]] = field(default_factory=list)
@@ -460,6 +461,78 @@ def verify_python_editable_root(
 
 # ── Hydration ───────────────────────────────────────────────────────────────
 
+_HYDRATED_ENV_DIRS = (".venv", "node_modules", ".oh-bros-cargo-target")
+
+
+def _collect_env_reparse_targets(work_dir: Path) -> dict[str, str]:
+    """Record normalized link targets for all symlinks/junctions inside real hydrated env directories."""
+    recorded: dict[str, str] = {}
+    for env_name in _HYDRATED_ENV_DIRS:
+        env_dir = work_dir / env_name
+        if not env_dir.is_dir() or is_reparse_or_symlink(env_dir):
+            continue
+        for dirpath, dirnames, filenames in os.walk(env_dir, followlinks=False):
+            dp = Path(dirpath)
+            for d in list(dirnames):
+                full = dp / d
+                if is_reparse_or_symlink(full):
+                    rel = full.relative_to(work_dir).as_posix()
+                    try:
+                        recorded[rel] = _norm_link_target(os.readlink(full))
+                    except OSError:
+                        pass
+                    dirnames.remove(d)
+            for f in filenames:
+                full = dp / f
+                if is_reparse_or_symlink(full):
+                    rel = full.relative_to(work_dir).as_posix()
+                    try:
+                        recorded[rel] = _norm_link_target(os.readlink(full))
+                    except OSError:
+                        pass
+    return recorded
+
+
+def _is_git_worktree_root(work_dir: Path) -> bool:
+    res = _run_git(work_dir, ["rev-parse", "--show-toplevel"])
+    if res.returncode != 0 or not res.stdout.strip():
+        return False
+    top = res.stdout.strip()
+    return is_path_within(work_dir, top) and is_path_within(top, work_dir)
+
+
+def _is_git_tracked(work_dir: Path, clean_rel: str) -> bool:
+    """Return True if tracked in Git (or fail closed on git errors; only rc == 1 means untracked)."""
+    res = _run_git(work_dir, ["--literal-pathspecs", "ls-files", "--error-unmatch", "--", clean_rel])
+    return res.returncode != 1
+
+
+def _prior_copied_env_files(attempt_dir: Path) -> set[str]:
+    """Collect `copied_env_files` recorded in prior attempt manifests under `attempt_dir.parent`."""
+    parent = attempt_dir.parent
+    if not parent.is_dir():
+        return set()
+    prior: set[str] = set()
+    try:
+        children = sorted(parent.iterdir())
+    except OSError:
+        return prior
+    for child in children:
+        if not child.is_dir() or is_reparse_or_symlink(child):
+            continue
+        mf = child / "hydration_manifest.json"
+        if not mf.is_file() or is_reparse_or_symlink(mf):
+            continue
+        try:
+            data = json.loads(mf.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict) and isinstance(data.get("copied_env_files"), list):
+            for item in data["copied_env_files"]:
+                if isinstance(item, str) and item.strip():
+                    prior.add(item.strip().replace("\\", "/").lstrip("/"))
+    return prior
+
 
 def hydrate_workspace(
     *,
@@ -477,105 +550,131 @@ def hydrate_workspace(
     if hcfg.mode == "none":
         return result
 
-    # 1. Python hydration (NEVER share .venv!)
-    py_strat = hcfg.python.strategy
-    has_uv_lock = (work_dir / "uv.lock").exists() and (work_dir / "pyproject.toml").exists()
-    if py_strat == "uv_sync" or (py_strat == "auto" and has_uv_lock):
-        uv_bin = shutil.which("uv")
-        if uv_bin:
-            if is_reparse_or_symlink(work_dir / ".venv"):
-                result.ok = False
-                result.error = (
-                    "FALSE-GREEN GUARD TRIGGERED: worktree '.venv' is a symlink/junction before uv sync; "
-                    "refusing to hydrate into a shared environment."
-                )
-                return result
-            # Isolated env: an inherited UV_PROJECT_ENVIRONMENT / VIRTUAL_ENV would make uv sync into (and
-            # re-point) a SHARED environment instead of `<work_dir>/.venv`.
-            sync_env = build_isolated_env(work_dir=work_dir, project_root=project_root)
-            try:
-                args = [uv_bin, "sync", *hcfg.python.extra_args]
-                res = _run_cmd(args, cwd=work_dir, env=sync_env, timeout=180.0)
-                if res.returncode != 0:
-                    # Retry without --frozen if lockfile is absent
-                    if "--frozen" in hcfg.python.extra_args and not (work_dir / "uv.lock").exists():
-                        fallback_args = [uv_bin, "sync"]
-                        res = _run_cmd(fallback_args, cwd=work_dir, env=sync_env, timeout=180.0)
-            except subprocess.TimeoutExpired:
-                result.ok = False
-                result.error = "Python uv sync timed out after 180s."
-                return result
-            if res.returncode != 0:
-                result.ok = False
-                result.error = f"Python uv sync failed: {(res.stderr or res.stdout).strip()[:300]}"
-                return result
-            result.steps_run.append("python:uv_sync")
-            if hcfg.python.verify_editable_root:
-                ok_root, detail = verify_python_editable_root(
-                    work_dir, hcfg.python.package_import_name, project_root=project_root
-                )
-                if not ok_root:
+    if hcfg.mode != "custom":
+        # 1. Python hydration (NEVER share .venv!)
+        py_strat = hcfg.python.strategy
+        has_uv_lock = (work_dir / "uv.lock").exists() and (work_dir / "pyproject.toml").exists()
+        if py_strat == "uv_sync" or (py_strat == "auto" and has_uv_lock):
+            uv_bin = shutil.which("uv")
+            if uv_bin:
+                if is_reparse_or_symlink(work_dir / ".venv"):
                     result.ok = False
-                    result.error = detail
-                    return result
-                result.steps_run.append("python:editable_root_verified")
-
-    # 2. Node hydration
-    node_strat = hcfg.node.strategy
-    has_pnpm = (work_dir / "pnpm-lock.yaml").exists()
-    has_npm = (work_dir / "package-lock.json").exists()
-    main_nm = project_root / "node_modules"
-    wt_nm = work_dir / "node_modules"
-    node_env = build_isolated_env(work_dir=work_dir, project_root=project_root)
-
-    try:
-        if read_only and hcfg.node.readonly_junction and main_nm.is_dir() and not wt_nm.exists():
-            if _create_readonly_link(wt_nm, main_nm.resolve()):
-                result.allowed_reparse.add("node_modules")
-                result.manifest_entries.append(
-                    {
-                        "rel_path": "node_modules",
-                        "resolved_target": str(main_nm.resolve()),
-                        "purpose": "readonly_node_modules_cache",
-                    }
-                )
-                result.steps_run.append("node:readonly_junction")
-        elif not wt_nm.exists():
-            if node_strat == "pnpm_offline" or (node_strat == "auto" and has_pnpm):
-                pnpm = shutil.which("pnpm")
-                if pnpm:
-                    res = _run_cmd(
-                        [pnpm, "install", "--frozen-lockfile", "--prefer-offline"],
-                        cwd=work_dir,
-                        env=node_env,
-                        timeout=180.0,
+                    result.error = (
+                        "FALSE-GREEN GUARD TRIGGERED: worktree '.venv' is a symlink/junction before uv sync; "
+                        "refusing to hydrate into a shared environment."
                     )
+                    return result
+                # Isolated env: an inherited UV_PROJECT_ENVIRONMENT / VIRTUAL_ENV would make uv sync into (and
+                # re-point) a SHARED environment instead of `<work_dir>/.venv`.
+                sync_env = build_isolated_env(work_dir=work_dir, project_root=project_root)
+                try:
+                    args = [uv_bin, "sync", *hcfg.python.extra_args]
+                    res = _run_cmd(args, cwd=work_dir, env=sync_env, timeout=180.0)
                     if res.returncode != 0:
+                        # Retry without --frozen if lockfile is absent
+                        if "--frozen" in hcfg.python.extra_args and not (work_dir / "uv.lock").exists():
+                            fallback_args = [uv_bin, "sync"]
+                            res = _run_cmd(fallback_args, cwd=work_dir, env=sync_env, timeout=180.0)
+                except subprocess.TimeoutExpired:
+                    result.ok = False
+                    result.error = "Python uv sync timed out after 180s."
+                    return result
+                if res.returncode != 0:
+                    result.ok = False
+                    result.error = f"Python uv sync failed: {(res.stderr or res.stdout).strip()[:300]}"
+                    return result
+                result.steps_run.append("python:uv_sync")
+                if hcfg.python.verify_editable_root:
+                    ok_root, detail = verify_python_editable_root(
+                        work_dir, hcfg.python.package_import_name, project_root=project_root
+                    )
+                    if not ok_root:
                         result.ok = False
-                        result.error = f"pnpm install failed: {(res.stderr or res.stdout).strip()[:300]}"
+                        result.error = detail
                         return result
-                    result.steps_run.append("node:pnpm_offline")
-            elif node_strat == "npm_ci" or (node_strat == "auto" and has_npm):
-                npm = shutil.which("npm")
-                if npm:
-                    res = _run_cmd([npm, "ci", "--prefer-offline"], cwd=work_dir, env=node_env, timeout=180.0)
-                    if res.returncode != 0:
-                        result.ok = False
-                        result.error = f"npm ci failed: {(res.stderr or res.stdout).strip()[:300]}"
-                        return result
-                    result.steps_run.append("node:npm_ci")
-    except subprocess.TimeoutExpired:
-        result.ok = False
-        result.error = "Node dependency hydration timed out after 180s."
-        return result
+                    result.steps_run.append("python:editable_root_verified")
 
-    # 3. Rust isolated CARGO_TARGET_DIR
-    if hcfg.rust.isolated_target_dir and (work_dir / "Cargo.toml").exists():
-        target_dir = work_dir / ".oh-bros-cargo-target"
-        result.extra_env["CARGO_TARGET_DIR"] = str(target_dir)
-        if shutil.which("sccache"):
-            result.extra_env["RUSTC_WRAPPER"] = "sccache"
-        result.steps_run.append("rust:isolated_target_dir")
+        # 2. Node hydration
+        node_strat = hcfg.node.strategy
+        has_pnpm = (work_dir / "pnpm-lock.yaml").exists()
+        has_npm = (work_dir / "package-lock.json").exists()
+        main_nm = project_root / "node_modules"
+        wt_nm = work_dir / "node_modules"
+        node_env = build_isolated_env(work_dir=work_dir, project_root=project_root)
+
+        try:
+            if read_only and hcfg.node.readonly_junction and main_nm.is_dir():
+                resolved_nm = main_nm.resolve()
+                expected_norm = _norm_link_target(str(resolved_nm))
+                if not os.path.lexists(wt_nm):
+                    if _create_readonly_link(wt_nm, resolved_nm):
+                        try:
+                            norm_target = _norm_link_target(os.readlink(wt_nm))
+                        except OSError:
+                            norm_target = expected_norm
+                        result.allowed_reparse.add("node_modules")
+                        result.allowed_reparse_targets["node_modules"] = norm_target
+                        result.manifest_entries.append(
+                            {
+                                "rel_path": "node_modules",
+                                "resolved_target": str(resolved_nm),
+                                "normalized_target": norm_target,
+                                "purpose": "readonly_node_modules_cache",
+                            }
+                        )
+                        result.steps_run.append("node:readonly_junction")
+                elif is_reparse_or_symlink(wt_nm):
+                    try:
+                        actual_norm = _norm_link_target(os.readlink(wt_nm))
+                    except OSError:
+                        actual_norm = ""
+                    if actual_norm == expected_norm:
+                        result.allowed_reparse.add("node_modules")
+                        result.allowed_reparse_targets["node_modules"] = actual_norm
+                        result.manifest_entries.append(
+                            {
+                                "rel_path": "node_modules",
+                                "resolved_target": str(resolved_nm),
+                                "normalized_target": actual_norm,
+                                "purpose": "readonly_node_modules_cache",
+                            }
+                        )
+            elif not os.path.lexists(wt_nm):
+                if node_strat == "pnpm_offline" or (node_strat == "auto" and has_pnpm):
+                    pnpm = shutil.which("pnpm")
+                    if pnpm:
+                        res = _run_cmd(
+                            [pnpm, "install", "--frozen-lockfile", "--prefer-offline"],
+                            cwd=work_dir,
+                            env=node_env,
+                            timeout=180.0,
+                        )
+                        if res.returncode != 0:
+                            result.ok = False
+                            result.error = f"pnpm install failed: {(res.stderr or res.stdout).strip()[:300]}"
+                            return result
+                        result.steps_run.append("node:pnpm_offline")
+                elif node_strat == "npm_ci" or (node_strat == "auto" and has_npm):
+                    npm = shutil.which("npm")
+                    if npm:
+                        res = _run_cmd([npm, "ci", "--prefer-offline"], cwd=work_dir, env=node_env, timeout=180.0)
+                        if res.returncode != 0:
+                            result.ok = False
+                            result.error = f"npm ci failed: {(res.stderr or res.stdout).strip()[:300]}"
+                            return result
+                        result.steps_run.append("node:npm_ci")
+        except subprocess.TimeoutExpired:
+            result.ok = False
+            result.error = "Node dependency hydration timed out after 180s."
+            return result
+
+        # 3. Rust isolated CARGO_TARGET_DIR
+        if hcfg.rust.isolated_target_dir and (work_dir / "Cargo.toml").exists():
+            target_dir = work_dir / ".oh-bros-cargo-target"
+            result.extra_env["CARGO_TARGET_DIR"] = str(target_dir)
+            if shutil.which("sccache"):
+                result.extra_env["RUSTC_WRAPPER"] = "sccache"
+            result.steps_run.append("rust:isolated_target_dir")
 
     # 4. Custom commands from .oh-bros.yaml (quote-preserving shell + isolated env + hydration extras)
     custom_env = build_isolated_env(work_dir=work_dir, project_root=project_root)
@@ -594,18 +693,40 @@ def hydrate_workspace(
         result.steps_run.append(f"custom:{cmd[:40]}")
 
     # 5. Explicitly allowlisted non-secret config files (NEVER copies `.env` by default!)
-    for rel in contract.env_files_copy_allowlist:
-        clean_rel = rel.strip().replace("\\", "/").lstrip("/")
-        if not clean_rel or _is_unsafe_rel(clean_rel):
-            continue
-        src = project_root / clean_rel
-        dst = work_dir / clean_rel
-        if not (is_path_within(src, project_root) and is_path_within(dst, work_dir)):
-            continue
-        if src.is_file() and not is_reparse_or_symlink(src) and not os.path.lexists(dst):
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src, dst)
-            result.copied_env_files.append(clean_rel)
+    if contract.env_files_copy_allowlist:
+        is_git_wt = _is_git_worktree_root(work_dir)
+        prior_copied = set() if is_git_wt else _prior_copied_env_files(attempt_dir)
+        for rel in contract.env_files_copy_allowlist:
+            clean_rel = rel.strip().replace("\\", "/").lstrip("/")
+            if not clean_rel or _is_unsafe_rel(clean_rel):
+                continue
+            src = resolve_inside(project_root, clean_rel)
+            dst = resolve_inside(work_dir, clean_rel)
+            if src is None or dst is None or not (is_path_within(src, project_root) and is_path_within(dst, work_dir)):
+                continue
+            if not src.is_file() or is_reparse_or_symlink(src):
+                continue
+            if not os.path.lexists(dst):
+                if is_git_wt and _is_git_tracked(work_dir, clean_rel):
+                    continue
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dst)
+                if clean_rel not in result.copied_env_files:
+                    result.copied_env_files.append(clean_rel)
+            elif dst.is_file() and not is_reparse_or_symlink(dst):
+                try:
+                    same_bytes = dst.read_bytes() == src.read_bytes()
+                except OSError:
+                    same_bytes = False
+                if not same_bytes:
+                    continue
+                eligible = (not _is_git_tracked(work_dir, clean_rel)) if is_git_wt else (clean_rel in prior_copied)
+                if eligible and clean_rel not in result.copied_env_files:
+                    result.copied_env_files.append(clean_rel)
+
+    # 6. Record all links inside real hydrated `.venv/`, `node_modules/`, `.oh-bros-cargo-target/`
+    for rel, target_norm in _collect_env_reparse_targets(work_dir).items():
+        result.allowed_reparse_targets.setdefault(rel, target_norm)
 
     # Persist manifest OUTSIDE worktree so it never pollutes git diff
     manifest_path = attempt_dir / "hydration_manifest.json"
@@ -615,6 +736,7 @@ def hydrate_workspace(
             {
                 "steps_run": result.steps_run,
                 "allowed_reparse": result.manifest_entries,
+                "allowed_reparse_targets": result.allowed_reparse_targets,
                 "copied_env_files": result.copied_env_files,
                 "extra_env_keys": sorted(result.extra_env.keys()),
             },

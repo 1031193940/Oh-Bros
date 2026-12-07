@@ -20,8 +20,8 @@ from typing import Any
 
 from oh_bros.paths import OhBrosPaths, load_yaml_file, resolve_worktree_root
 from oh_bros.storage.sqlite_ledger import Ledger, pid_is_alive
-from oh_bros.workspace.hydrate import compute_lockfile_digest
-from oh_bros.workspace.isolation import IS_WINDOWS, _run_git
+from oh_bros.workspace.hydrate import compute_lockfile_digest, remove_entry
+from oh_bros.workspace.isolation import IS_WINDOWS, _run_git, is_reparse_or_symlink
 
 MAX_POOL_PER_KEY = 4
 _KEEP_EXCLUDES = [".venv", "node_modules", ".oh-bros-cargo-target"]
@@ -189,9 +189,10 @@ class WorktreePool:
         target_dir.parent.mkdir(parents=True, exist_ok=True)
         if target_dir.exists():
             self._destroy_worktree(repo_root, target_dir)
+        wt_args = ["worktree", "add", "--detach", str(target_dir), base_commit]
         if IS_WINDOWS:
-            _run_git(repo_root, ["config", "core.longpaths", "true"])
-        res = _run_git(repo_root, ["worktree", "add", "--detach", str(target_dir), base_commit])
+            wt_args = ["-c", "core.longpaths=true", *wt_args]
+        res = _run_git(repo_root, wt_args)
         if res.returncode != 0:
             raise RuntimeError(f"git worktree add failed: {res.stderr.strip()}")
         return target_dir, False
@@ -211,7 +212,7 @@ class WorktreePool:
             return
         if poisoned:
             self._destroy_worktree(repo_root, work_dir)
-            if in_bucket:
+            if in_bucket and not os.path.lexists(work_dir):
                 self._unlock(bucket, work_dir)
             return
 
@@ -223,30 +224,57 @@ class WorktreePool:
                 self._unlock(bucket, work_dir)
                 return
             self._destroy_worktree(repo_root, work_dir)
-            self._unlock(bucket, work_dir)
+            if not os.path.lexists(work_dir):
+                self._unlock(bucket, work_dir)
             return
 
-        # Move fresh hydrated worktree into pool if capacity remains
-        existing_pooled = [p for p in bucket.iterdir() if p.is_dir() and p.name != _LOCKS_DIRNAME]
-        if (
-            self.max_pool > 0
-            and len(existing_pooled) < self.max_pool
-            and self._reset_pooled_worktree(work_dir, base_commit)
-        ):
-            dest = bucket / f"slot-{uuid.uuid4().hex[:10]}"
-            mv = _run_git(repo_root, ["worktree", "move", str(work_dir), str(dest)])
-            if mv.returncode == 0 and dest.exists():
-                (dest / _LEGACY_MARKER).unlink(missing_ok=True)
-                # venv launchers / editable `.pth` files still point at the OLD path -> force clean re-hydration
-                venv = dest / ".venv"
-                if venv.exists() or venv.is_symlink():
-                    try:
-                        if venv.is_symlink() or venv.is_file():
-                            venv.unlink()
+        # Move fresh hydrated worktree into pool if capacity remains (serialized under bucket mutex;
+        # dest is locked BEFORE the move and unlocked ONLY after `.venv` cleanup or destruction finishes).
+        if self.max_pool > 0 and self._reset_pooled_worktree(work_dir, base_commit):
+            dest: Path | None = None
+            moved = False
+            try:
+                with self._bucket_mutex(bucket):
+                    existing_pooled = [
+                        p for p in bucket.iterdir() if p.is_dir() and p.name != _LOCKS_DIRNAME
+                    ]
+                    if len(existing_pooled) < self.max_pool:
+                        cand = bucket / f"slot-{uuid.uuid4().hex[:10]}"
+                        lock = self._lock_path(bucket, cand)
+                        self._write_lock(lock, None)
+                        try:
+                            mv = _run_git(repo_root, ["worktree", "move", str(work_dir), str(cand)])
+                            if mv.returncode == 0 and cand.exists():
+                                dest = cand
+                                moved = True
+                            else:
+                                if cand.exists():
+                                    self._destroy_worktree(repo_root, cand)
+                                lock.unlink(missing_ok=True)
+                        except Exception:
+                            lock.unlink(missing_ok=True)
+                            raise
+            except (OSError, sqlite3.Error):
+                moved = False
+                dest = None
+
+            if moved and dest is not None:
+                cleanup_failed = False
+                try:
+                    (dest / _LEGACY_MARKER).unlink(missing_ok=True)
+                    # venv launchers / editable `.pth` files still point at the OLD path -> force clean re-hydration
+                    venv = dest / ".venv"
+                    if os.path.lexists(venv):
+                        if is_reparse_or_symlink(venv) or venv.is_file():
+                            remove_entry(venv)
                         else:
                             shutil.rmtree(venv)
-                    except OSError:
-                        self._destroy_worktree(repo_root, dest)
+                except OSError:
+                    cleanup_failed = True
+                    self._destroy_worktree(repo_root, dest)
+                finally:
+                    if not cleanup_failed or not os.path.lexists(dest):
+                        self._unlock(bucket, dest)
                 return
 
         self._destroy_worktree(repo_root, work_dir)

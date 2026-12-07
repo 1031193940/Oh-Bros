@@ -61,45 +61,151 @@ def is_reparse_or_symlink(path: Path) -> bool:
     return False
 
 
-def scan_reparse_points(root: Path, allowed_rel_paths: set[str] | None = None) -> list[str]:
+_ENV_MANAGED_DIRS = frozenset({".venv", "node_modules", ".oh-bros-cargo-target"})
+_SNAPSHOT_SKIP_TOP = (".git", ".venv", "node_modules", ".oh-bros-cargo-target", "__pycache__")
+_SECRET_SUFFIXES = (".pem", ".key")
+
+
+def _norm_link_target(target: str) -> str:
+    """Normalize symlink/junction target strings across Windows prefixes, slashes, and case."""
+    s = target
+    low = s.lower()
+    if low.startswith(("\\\\?\\unc\\", "\\??\\unc\\", "//?/unc/", "/??/unc/")):
+        s = "//" + s[8:]
+    elif s.startswith(("\\\\?\\", "\\??\\", "//?/", "/??/")):
+        s = s[4:]
+    s = s.replace("\\", "/")
+    if s.endswith("/") and s not in ("/", "//") and not (len(s) == 3 and s[1:] == ":/"):
+        s = s.rstrip("/")
+    if IS_WINDOWS:
+        s = s.casefold()
+    return s
+
+
+def _strip_extended_fs_prefix(target: str) -> str:
+    """Convert Windows extended-length link target prefixes to an OS-resolvable path."""
+    low = target.lower()
+    if low.startswith(("\\\\?\\unc\\", "\\??\\unc\\")):
+        return "\\\\" + target[8:]
+    if low.startswith(("//?/unc/", "/??/unc/")):
+        return "//" + target[8:]
+    if target.startswith(("\\\\?\\", "\\??\\", "//?/", "/??/")):
+        return target[4:]
+    return target
+
+
+def _strictly_inside_root(candidate: str, root_real: str) -> bool:
+    try:
+        resolved = os.path.realpath(candidate)
+        c = os.path.normcase(resolved)
+        r = os.path.normcase(root_real)
+        return os.path.commonpath([c, r]) == r and c != r
+    except (OSError, ValueError):
+        return False
+
+
+def _link_resolves_strictly_inside(full: Path, root_real: str) -> bool:
+    """Return True iff the link target (even if dangling) resolves strictly inside `root_real`."""
+    try:
+        raw_target = os.readlink(full)
+    except OSError:
+        return False
+    clean_target = _strip_extended_fs_prefix(raw_target)
+    candidate = clean_target if os.path.isabs(clean_target) else os.path.join(str(full.parent), clean_target)
+    if not _strictly_inside_root(candidate, root_real):
+        return False
+    return _strictly_inside_root(str(full), root_real)
+
+
+def _is_link_allowed(
+    full: Path,
+    rel: str,
+    *,
+    root_real: str,
+    allowed_rel: set[str],
+    norm_targets: dict[str, str] | None,
+    inside_real_env: bool,
+) -> bool:
+    # Strict precedence: if `rel` has an expected target, it MUST match (never fall back to `allowed_rel`).
+    if norm_targets is not None and rel in norm_targets:
+        try:
+            actual = os.readlink(full)
+        except OSError:
+            return False
+        return _norm_link_target(actual) == norm_targets[rel]
+    # Links INSIDE a real env dir are allowed ONLY via matching `allowed_targets` (checked above)
+    # OR (`allowed_targets is None` AND resolved realpath stays strictly inside `root`), never `allowed_rel`.
+    if inside_real_env:
+        return norm_targets is None and _link_resolves_strictly_inside(full, root_real)
+    if rel in allowed_rel:
+        return True
+    return False
+
+
+def scan_reparse_points(
+    root: Path,
+    allowed_rel_paths: set[str] | None = None,
+    *,
+    allowed_targets: dict[str, str] | None = None,
+) -> list[str]:
     """Walk `root` without following links and report any unauthorized symlinks/junctions."""
-    allowed = allowed_rel_paths or set()
+    allowed_rel = {p.replace("\\", "/").lstrip("/") for p in (allowed_rel_paths or set())}
+    norm_targets: dict[str, str] | None = (
+        {k.replace("\\", "/").lstrip("/"): _norm_link_target(v) for k, v in allowed_targets.items()}
+        if allowed_targets is not None
+        else None
+    )
     violations: list[str] = []
     if not root.exists():
         return violations
+    root_real = os.path.realpath(root)
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         dp = Path(dirpath)
         # Skip .git internal dir
         if ".git" in dirnames:
             dirnames.remove(".git")
+        rel_dp_parts = () if dp == root else dp.relative_to(root).parts
+        inside_real_env = any(part in _ENV_MANAGED_DIRS for part in rel_dp_parts)
         # Check directories before descending into any reparse point
         for d in list(dirnames):
             full = dp / d
             if is_reparse_or_symlink(full):
                 rel = full.relative_to(root).as_posix()
-                if rel not in allowed:
+                if not _is_link_allowed(
+                    full,
+                    rel,
+                    root_real=root_real,
+                    allowed_rel=allowed_rel,
+                    norm_targets=norm_targets,
+                    inside_real_env=inside_real_env,
+                ):
                     violations.append(rel)
                 dirnames.remove(d)
         for f in filenames:
             full = dp / f
             if is_reparse_or_symlink(full):
                 rel = full.relative_to(root).as_posix()
-                if rel not in allowed:
+                if not _is_link_allowed(
+                    full,
+                    rel,
+                    root_real=root_real,
+                    allowed_rel=allowed_rel,
+                    norm_targets=norm_targets,
+                    inside_real_env=inside_real_env,
+                ):
                     violations.append(rel)
     return sorted(violations)
 
 
 def snapshot_directory_hashes(root: Path) -> dict[str, str]:
-    """Capture SHA-256 hashes of all regular files in `root` (ignoring `.git`, not following links)."""
+    """Capture SHA-256 hashes of all regular files in `root` (ignoring env/VCS dirs, not following links)."""
     hashes: dict[str, str] = {}
     if not root.exists():
         return hashes
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         dp = Path(dirpath)
-        if ".git" in dirnames:
-            dirnames.remove(".git")
         for d in list(dirnames):
-            if is_reparse_or_symlink(dp / d):
+            if d in _SNAPSHOT_SKIP_TOP or is_reparse_or_symlink(dp / d):
                 dirnames.remove(d)
         for f in filenames:
             full = dp / f
@@ -122,6 +228,7 @@ class PreparedWorkspace:
     disposable: bool = False
     baseline_hashes: dict[str, str] = field(default_factory=dict)
     allowed_reparse: set[str] = field(default_factory=set)
+    allowed_reparse_targets: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -173,9 +280,10 @@ def prepare_isolated_workspace(
 
     is_git, toplevel, head = detect_git_repo(project_root)
     if is_git and toplevel and head:
+        wt_args = ["worktree", "add", "--detach", str(work_dir), head]
         if IS_WINDOWS:
-            _run_git(toplevel, ["config", "core.longpaths", "true"])
-        res = _run_git(toplevel, ["worktree", "add", "--detach", str(work_dir), head])
+            wt_args = ["-c", "core.longpaths=true", *wt_args]
+        res = _run_git(toplevel, wt_args)
         if res.returncode == 0 and work_dir.exists():
             return PreparedWorkspace(
                 mode="git_worktree",
@@ -198,10 +306,6 @@ def prepare_isolated_workspace(
         disposable=disposable,
         baseline_hashes=baseline,
     )
-
-
-_SNAPSHOT_SKIP_TOP = (".git", ".venv", "node_modules", "__pycache__")
-_SECRET_SUFFIXES = (".pem", ".key")
 
 
 def is_secret_filename(name: str) -> bool:
@@ -285,6 +389,25 @@ def _parse_numstat_z(raw: str) -> list[tuple[str, str, str]]:
     return out
 
 
+def _git_committed_symlinks(work_dir: Path, base_commit: str) -> dict[str, str]:
+    """Return `{rel_path: committed_target}` for all `120000` symlinks recorded in `base_commit`."""
+    res = _run_git(work_dir, [*_QUOTE_OFF, "ls-tree", "-r", "-z", base_commit])
+    if res.returncode != 0 or not res.stdout:
+        return {}
+    symlinks: dict[str, str] = {}
+    for entry in res.stdout.split("\0"):
+        if not entry or "\t" not in entry:
+            continue
+        meta, rel = entry.split("\t", 1)
+        parts = meta.split(" ", 2)
+        if len(parts) < 3 or parts[0] != "120000":
+            continue
+        target_res = _run_git(work_dir, ["cat-file", "-p", f"{base_commit}:{rel}"])
+        if target_res.returncode == 0:
+            symlinks[rel] = target_res.stdout
+    return symlinks
+
+
 def observe_workspace_changes(
     ws: PreparedWorkspace,
     *,
@@ -293,7 +416,15 @@ def observe_workspace_changes(
 ) -> WorkspaceObservation:
     """Compute observed diff, untracked files, HEAD tampering, reparse escapes, and scope violations."""
     obs = WorkspaceObservation()
-    obs.reparse_violations = scan_reparse_points(ws.work_dir, ws.allowed_reparse)
+    merged_targets: dict[str, str] = dict(ws.allowed_reparse_targets)
+    if ws.mode == "git_worktree" and ws.base_commit:
+        # Git-tracked committed symlinks take authoritative target identity from `base_commit` (never index).
+        merged_targets.update(_git_committed_symlinks(ws.work_dir, ws.base_commit))
+    obs.reparse_violations = scan_reparse_points(
+        ws.work_dir,
+        ws.allowed_reparse,
+        allowed_targets=merged_targets,
+    )
 
     if ws.mode == "git_worktree" and ws.base_commit:
         head_res = _run_git(ws.work_dir, ["rev-parse", "HEAD"])
@@ -321,6 +452,9 @@ def observe_workspace_changes(
         status_res = _run_git(ws.work_dir, [*_QUOTE_OFF, "status", "--porcelain=v1", "-z", "-uall"])
         for xy, path in _parse_porcelain_z(status_res.stdout or ""):
             if xy == "??" and path:
+                norm_path = path.replace("\\", "/")
+                if norm_path == ".oh-bros-cargo-target" or norm_path.startswith(".oh-bros-cargo-target/"):
+                    continue
                 obs.untracked_files.append(path)
     else:
         after = snapshot_directory_hashes(ws.work_dir)

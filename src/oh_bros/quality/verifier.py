@@ -36,9 +36,10 @@ from oh_bros.quality.baseline import (
     run_trusted_check_command,
 )
 from oh_bros.storage.artifacts import write_text_atomic
-from oh_bros.workspace.hydrate import remove_entry, resolve_inside
+from oh_bros.workspace.hydrate import is_path_within, remove_entry, resolve_inside
 from oh_bros.workspace.isolation import is_reparse_or_symlink
 from oh_bros.workspace.project_contract import ProjectContract
+from oh_bros.workspace.scope_lock import path_matches_pattern
 
 _IS_WINDOWS = os.name == "nt"
 # Never walked when collecting frozen files / looking for additions (tooling + caches, any depth).
@@ -87,22 +88,22 @@ def _fold(s: str) -> str:
 
 def _clean_pattern(pat: str) -> str:
     clean = pat.replace("\\", "/").strip()
-    while clean.startswith("./"):
-        clean = clean[2:]
-    return clean.lstrip("/").rstrip("/")
+    while clean.startswith("./") or clean.startswith("/"):
+        if clean.startswith("./"):
+            clean = clean[2:]
+        else:
+            clean = clean[1:]
+    if clean.endswith("/"):
+        stripped = clean.rstrip("/")
+        clean = (stripped + "/") if stripped else ""
+    return clean
 
 
 def _pattern_matches(rel: str, pattern: str) -> bool:
     clean = _clean_pattern(pattern)
     if not clean:
         return False
-    r, c = _fold(rel), _fold(clean)
-    if r == c or r.startswith(c + "/") or fnmatch.fnmatch(rel, clean):
-        return True
-    if c.startswith("**/"):  # gitignore-style: `**/x` also matches `x` at the root
-        tail = c[3:]
-        return r == tail or r.startswith(tail + "/") or fnmatch.fnmatch(rel, clean[3:])
-    return False
+    return path_matches_pattern(rel, clean)
 
 
 def _walk_files(root: Path, *, include_links: bool = False) -> list[str]:
@@ -199,20 +200,37 @@ def _snapshot_files(source_root: Path, files_dir: Path, rels: list[str], hashes:
         hashes[rel] = _sha256(data)
 
 
+def resolve_freeze_dir(
+    run_dir: Path,
+    *,
+    base_commit: str | None = None,
+    frozen_paths: list[str] | None = None,
+) -> Path:
+    """Resolve the freeze directory for a run; keys by `(base_commit, sorted frozen_paths)` when given."""
+    base_root = run_dir / "frozen_tests"
+    if not base_commit:
+        return base_root
+    sorted_pats = sorted({p.strip() for p in (frozen_paths or []) if p and p.strip()})
+    material = base_commit + "\0" + "\0".join(sorted_pats)
+    digest = hashlib.sha256(material.encode("utf-8")).hexdigest()[:16]
+    return base_root / digest
+
+
 def freeze_test_paths(
     *,
     source_root: Path,
     run_dir: Path,
     frozen_paths: list[str],
+    base_commit: str | None = None,
 ) -> Path | None:
-    """Snapshot all `frozen_paths` before worker execution into `<run_dir>/frozen_tests/`.
+    """Snapshot all `frozen_paths` before worker execution into `resolve_freeze_dir(...)`.
 
-    Idempotent per run; a later task that requests patterns not yet covered extends the manifest (files
+    Idempotent per freeze dir; a later task that requests patterns not yet covered extends the manifest (files
     already frozen keep their original snapshot).
     """
     if not frozen_paths:
         return None
-    freeze_dir = run_dir / "frozen_tests"
+    freeze_dir = resolve_freeze_dir(run_dir, base_commit=base_commit, frozen_paths=frozen_paths)
     manifest_file = freeze_dir / "manifest.json"
     files_dir = freeze_dir / "files"
     manifest = _load_manifest(freeze_dir)
@@ -304,11 +322,79 @@ def detect_test_tampering(*, work_dir: Path, freeze_dir: Path | None) -> list[st
 # ── Reversible overlay ──────────────────────────────────────────────────────
 
 
+class _OverlayAbortError(RuntimeError):
+    """Internal signal to abort `_FrozenOverlay.apply()` fail-closed without deleting an unrestorable link."""
+
+
+def _contains_reparse_or_symlink(root: Path) -> bool:
+    """Return True if a real directory `root` contains any nested symlink or NTFS junction."""
+    if not root.is_dir() or is_reparse_or_symlink(root):
+        return False
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dp = Path(dirpath)
+        for d in dirnames:
+            if is_reparse_or_symlink(dp / d):
+                return True
+        for f in filenames:
+            if is_reparse_or_symlink(dp / f):
+                return True
+    return False
+
+
 def _move(src: Path, dst: Path) -> None:
     try:
         os.replace(src, dst)
+    except OSError as exc:
+        if is_reparse_or_symlink(src) or (src.is_dir() and _contains_reparse_or_symlink(src)):
+            raise OSError(f"Refusing cross-volume shutil.move on link-bearing path {src}: {exc}") from exc
+        shutil.move(str(src), str(dst))  # cross-volume fallback for regular (non-link) entries
+
+
+def _same_volume(a: Path, b: Path) -> bool:
+    try:
+        ra, rb = a.resolve(), b.resolve()
+        if _IS_WINDOWS:
+            return bool(ra.drive) and ra.drive.lower() == rb.drive.lower()
+        return os.stat(ra).st_dev == os.stat(rb).st_dev
     except OSError:
-        shutil.move(str(src), str(dst))  # cross-volume fallback (keeps symlinks as symlinks)
+        return False
+
+
+def _is_in_pool(path: Path) -> bool:
+    parts = [p.lower() if _IS_WINDOWS else p for p in path.parts]
+    return "pool" in parts
+
+
+def _pool_root_ancestor(path: Path) -> Path | None:
+    cur = path
+    while cur.parent != cur:
+        name = cur.name.lower() if _IS_WINDOWS else cur.name
+        if name == "pool":
+            return cur.parent
+        cur = cur.parent
+    return None
+
+
+def _strip_win_extended_prefix(target: str) -> str:
+    """Strip Windows extended-length prefixes (`\\?\\`, `\\??\\`, UNC) from `os.readlink` output."""
+    low = target.lower()
+    if low.startswith(("\\\\?\\unc\\", "\\??\\unc\\")):
+        return "\\\\" + target[8:]
+    if target.startswith(("\\\\?\\", "\\??\\")) and len(target) >= 6 and target[4].isalpha() and target[5] == ":":
+        return target[4:]
+    return target
+
+
+def _is_windows_junction(path: Path) -> bool:
+    if not _IS_WINDOWS:
+        return False
+    is_junc = getattr(path, "is_junction", None)
+    if callable(is_junc):
+        try:
+            return bool(is_junc())
+        except OSError:
+            return False
+    return False
 
 
 class _FrozenOverlay:
@@ -322,24 +408,130 @@ class _FrozenOverlay:
         self.hide = hide
         self.errors: list[str] = []
         self._backup_root: Path | None = None
-        self._moved: list[tuple[Path, Path]] = []  # (original location, backup location)
+        self._slot_seq: int = 0
+        self._moved: list[tuple[str, Path, Any]] = []  # (kind, original location, backup slot or link target)
         self._placed: list[Path] = []
         self._created_dirs: list[Path] = []
 
+    def _create_backup_root(self) -> Path:
+        # Prefer a same-volume directory outside both the candidate tree and any `pool/` bucket so
+        # `os.replace` moves links atomically without colliding with concurrent WorktreePool borrowers.
+        candidates: list[Path] = []
+        work_parent = self.work_dir.parent
+        if (
+            work_parent.is_dir()
+            and not _is_in_pool(work_parent)
+            and _same_volume(work_parent, self.work_dir)
+        ):
+            candidates.append(work_parent)
+        for cand in (self.freeze_dir, self.freeze_dir.parent):
+            if (
+                cand.is_dir()
+                and not _is_in_pool(cand)
+                and not is_path_within(cand, self.work_dir)
+                and _same_volume(cand, self.work_dir)
+            ):
+                candidates.append(cand)
+        above_pool = _pool_root_ancestor(self.work_dir)
+        if (
+            above_pool is not None
+            and above_pool.is_dir()
+            and not _is_in_pool(above_pool)
+            and _same_volume(above_pool, self.work_dir)
+        ):
+            candidates.append(above_pool)
+        sys_tmp = Path(tempfile.gettempdir())
+        if sys_tmp.is_dir() and not _is_in_pool(sys_tmp) and _same_volume(sys_tmp, self.work_dir):
+            candidates.append(sys_tmp)
+        if (
+            self.freeze_dir.is_dir()
+            and not _is_in_pool(self.freeze_dir)
+            and not is_path_within(self.freeze_dir, self.work_dir)
+        ):
+            candidates.append(self.freeze_dir)
+
+        seen: set[str] = set()
+        for cand in candidates:
+            try:
+                key = os.path.normcase(str(cand.resolve()))
+            except OSError:
+                key = os.path.normcase(str(cand))
+            if key in seen:
+                continue
+            seen.add(key)
+            try:
+                return Path(tempfile.mkdtemp(prefix="overlay-", dir=str(cand)))
+            except OSError:
+                continue
+        return Path(tempfile.mkdtemp(prefix="ohbros-overlay-"))
+
     def _backup_slot(self) -> Path:
         if self._backup_root is None:
-            # Hub-owned run dir: outside the candidate tree AND outside the worktree pool buckets (a sibling
-            # of a pooled worktree would be mistaken for a pool slot and destroyed by a concurrent acquire).
-            try:
-                self._backup_root = Path(tempfile.mkdtemp(prefix="overlay-", dir=str(self.freeze_dir)))
-            except OSError:
-                self._backup_root = Path(tempfile.mkdtemp(prefix="ohbros-overlay-"))
-        return self._backup_root / f"{len(self._moved):05d}"
+            self._backup_root = self._create_backup_root()
+        slot = self._backup_root / f"{self._slot_seq:05d}"
+        self._slot_seq += 1
+        return slot
 
     def _move_aside(self, path: Path) -> None:
         slot = self._backup_slot()
-        _move(path, slot)
-        self._moved.append((path, slot))
+        if not is_reparse_or_symlink(path):
+            try:
+                os.replace(path, slot)
+            except OSError as exc:
+                if path.is_dir() and _contains_reparse_or_symlink(path):
+                    self.errors.append(
+                        f"{path}: directory containing nested link/reparse point cannot be moved cross-volume ({exc})"
+                    )
+                    raise _OverlayAbortError() from exc
+                shutil.move(str(path), str(slot))
+            self._moved.append(("moved_file", path, slot))
+            return
+
+        # Links/junctions must NEVER be passed to `shutil.move` (which copies or follows link targets).
+        try:
+            os.replace(path, slot)
+            self._moved.append(("moved_link", path, slot))
+            return
+        except OSError as exc:
+            if _IS_WINDOWS:
+                if _is_windows_junction(path):
+                    try:
+                        raw_target = os.readlink(path)
+                    except OSError as read_exc:
+                        self.errors.append(f"{path}: unable to read NTFS junction target: {read_exc}")
+                        raise _OverlayAbortError() from read_exc
+                    clean_target = _strip_win_extended_prefix(raw_target)
+                    if not Path(clean_target).is_dir():
+                        self.errors.append(
+                            f"{path}: dangling NTFS junction cannot be moved cross-volume ({exc})"
+                        )
+                        raise _OverlayAbortError() from exc
+                    try:
+                        import _winapi
+
+                        create_junction = getattr(_winapi, "CreateJunction", None)
+                    except ImportError:
+                        create_junction = None
+                    if create_junction is None:
+                        self.errors.append(
+                            f"{path}: _winapi.CreateJunction unavailable; cannot restore junction ({exc})"
+                        )
+                        raise _OverlayAbortError() from exc
+                    remove_entry(path)
+                    self._moved.append(("junction", path, clean_target))
+                    return
+                self.errors.append(
+                    f"{path}: non-junction Windows symlink cannot be moved cross-volume ({exc})"
+                )
+                raise _OverlayAbortError() from exc
+
+            try:
+                raw_target = os.readlink(path)
+            except OSError as read_exc:
+                self.errors.append(f"{path}: unable to read symlink target: {read_exc}")
+                raise _OverlayAbortError() from read_exc
+            os.unlink(path)
+            self._moved.append(("symlink", path, raw_target))
 
     def _ensure_real_parents(self, target: Path) -> None:
         cur = self.work_dir
@@ -352,21 +544,24 @@ class _FrozenOverlay:
                 self._created_dirs.append(cur)
 
     def apply(self) -> None:
-        for rel in self.hide:
-            p = resolve_inside(self.work_dir, rel)
-            if p is not None and os.path.lexists(p):
-                self._move_aside(p)
-        for rel in self.overlay:
-            target = self.work_dir.joinpath(*rel.split("/"))
-            frozen_src = resolve_inside(self.files_dir, rel)
-            if frozen_src is None or not frozen_src.is_file():
-                self.errors.append(f"{rel}: frozen copy missing")
-                continue
-            self._ensure_real_parents(target)
-            if os.path.lexists(target):
-                self._move_aside(target)
-            shutil.copy2(frozen_src, target)
-            self._placed.append(target)
+        try:
+            for rel in self.hide:
+                p = resolve_inside(self.work_dir, rel)
+                if p is not None and os.path.lexists(p):
+                    self._move_aside(p)
+            for rel in self.overlay:
+                target = self.work_dir.joinpath(*rel.split("/"))
+                frozen_src = resolve_inside(self.files_dir, rel)
+                if frozen_src is None or not frozen_src.is_file():
+                    self.errors.append(f"{rel}: frozen copy missing")
+                    continue
+                self._ensure_real_parents(target)
+                if os.path.lexists(target):
+                    self._move_aside(target)
+                shutil.copy2(frozen_src, target)
+                self._placed.append(target)
+        except _OverlayAbortError:
+            return
 
     def restore(self) -> None:
         for target in reversed(self._placed):
@@ -381,12 +576,21 @@ class _FrozenOverlay:
                     remove_entry(d)  # only dirs WE created (frozen copies / check artifacts inside)
             except OSError as exc:
                 self.errors.append(f"{d}: {exc}")
-        for original, backup in reversed(self._moved):
+        for kind, original, payload in reversed(self._moved):
             try:
                 if os.path.lexists(original):
                     remove_entry(original)
                 original.parent.mkdir(parents=True, exist_ok=True)
-                _move(backup, original)
+                if kind == "moved_file":
+                    _move(payload, original)
+                elif kind == "moved_link":
+                    os.replace(payload, original)
+                elif kind == "junction":
+                    import _winapi
+
+                    _winapi.CreateJunction(str(payload), str(original))
+                elif kind == "symlink":
+                    os.symlink(str(payload), original)
             except OSError as exc:
                 self.errors.append(f"restore {original}: {exc}")
         if self._backup_root is not None:
@@ -468,6 +672,8 @@ def verify_with_frozen_overlay(
 
             if rc == 0:
                 passed = True
+            elif ac.id.startswith("spec"):
+                passed = False
             elif (
                 base_info is not None
                 and base_rc == rc
