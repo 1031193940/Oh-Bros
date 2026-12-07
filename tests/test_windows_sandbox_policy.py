@@ -308,7 +308,11 @@ def test_codex_tool_idle_kills_worker_and_opens_read_breaker(local_paths, tmp_pa
     assert len(workers) == 2 and all(worker.terminated for worker in workers)
     assert record.mode_probes["read_only"].shell_passed is False
     breaker = engine.breakers.evaluate(mode_breaker_key("codex", record.version, "read_only"))
-    assert breaker.state == BreakerState.OPEN and breaker.failure_kind == FailureKind.SANDBOX_BROKEN
+    assert breaker.failure_kind == FailureKind.IDLE_TIMEOUT and breaker.retry_count == 1
+    engine._run_l3_probes(record, cwd=tmp_path / "project")
+    breaker = engine.breakers.evaluate(mode_breaker_key("codex", record.version, "read_only"))
+    assert breaker.state == BreakerState.OPEN and breaker.failure_kind == FailureKind.IDLE_TIMEOUT
+    assert breaker.cooldown_until is not None
     assert not list(local_paths.cache_dir.glob("probe-*"))
 
 

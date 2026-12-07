@@ -112,6 +112,11 @@ except ImportError:  # pragma: no cover - fallback for mcp<2
 mcp = _MCPServer("oh-bros")
 
 _TIER_ORDER: tuple[str, ...] = (ModelTier.FLAGSHIP.value, ModelTier.WORKHORSE.value, ModelTier.FAST.value)
+_TIER_RANK: dict[str, int] = {
+    ModelTier.FAST.value: 0,
+    ModelTier.WORKHORSE.value: 1,
+    ModelTier.FLAGSHIP.value: 2,
+}
 _ESCALATION_LADDER: dict[str, str] = {
     ModelTier.FAST.value: ModelTier.WORKHORSE.value,
     ModelTier.WORKHORSE.value: ModelTier.FLAGSHIP.value,
@@ -121,8 +126,10 @@ _ESCALATION_LADDER: dict[str, str] = {
 _CHANNEL_FAILURES = frozenset(
     {FailureKind.RATE_LIMITED.value, FailureKind.QUOTA_EXHAUSTED.value, FailureKind.AUTH_EXPIRED.value}
 )
+# Liveness / wall-clock timeout interruptions -> same-tier recovery without permanent family exclusion.
+_TIMEOUT_FAILURES = frozenset({FailureKind.IDLE_TIMEOUT.value, FailureKind.TIMEOUT.value})
 # Infrastructure failures never justify a quality-driven tier escalation.
-_INFRA_FAILURES = _CHANNEL_FAILURES | frozenset(
+_INFRA_FAILURES = _CHANNEL_FAILURES | _TIMEOUT_FAILURES | frozenset(
     {
         FailureKind.LEASE_TIMEOUT.value,
         FailureKind.UNINSTALLED.value,
@@ -827,6 +834,8 @@ def oh_bros_prepare(
     review_target: str | None = None,
     override_reason: str | None = None,
     timeout_s: int = 900,
+    tool_idle_timeout_s: int | None = None,
+    reasoning_timeout_s: int | None = None,
     extra_instructions: str = "",
     tier: str | None = None,
     pin_mode: str = "strict",
@@ -912,6 +921,16 @@ def oh_bros_prepare(
             for idx, item in enumerate(acceptance_criteria or [])
             if isinstance(item, dict)
         ]
+        eff_tool_idle = (
+            int(tool_idle_timeout_s)
+            if tool_idle_timeout_s is not None
+            else int(TaskBrief.model_fields["tool_idle_timeout_s"].default)
+        )
+        eff_reasoning = (
+            int(reasoning_timeout_s)
+            if reasoning_timeout_s is not None
+            else int(TaskBrief.model_fields["reasoning_timeout_s"].default)
+        )
         brief = TaskBrief(
             role=role_enum,
             risk=risk_enum,
@@ -942,14 +961,18 @@ def oh_bros_prepare(
             override_reason=override_reason,
             safety_override_reason=safety_override_reason,
             timeout_s=timeout_s,
+            tool_idle_timeout_s=eff_tool_idle,
+            reasoning_timeout_s=eff_reasoning,
             extra_instructions=extra_instructions,
             task_profile=task_profile,
             requires_shell=requires_shell,
             competing_group=competing_group,
             review_paths=review_paths or [],
         )
-    except ValidationError as exc:
-        return _err(f"Invalid task brief: {exc.errors()[0].get('msg', 'validation error') if exc.errors() else exc}")
+    except (ValidationError, TypeError, ValueError) as exc:
+        if isinstance(exc, ValidationError) and exc.errors():
+            return _err(f"Invalid task brief: {exc.errors()[0].get('msg', 'validation error')}")
+        return _err(f"Invalid task brief: {exc}")
 
     if existing and stored:
         if (existing["revision"] == 1 and stored != brief) or _spec_view(stored) != _spec_view(brief):
@@ -1453,6 +1476,7 @@ def oh_bros_decide(
     handoff: Any = None
     handoff_unique = False
     escalated_from: str | None = None
+    diversity_warning: str | None = None
     explicit_override = str(override_reason or "").strip()
 
     if dec_kind == DecisionKind.CONTINUE:
@@ -1471,6 +1495,7 @@ def oh_bros_decide(
 
         prev_kind = _previous_failure_kind(task_row)
         channel_failure = prev_kind in _CHANNEL_FAILURES
+        timeout_failure = prev_kind in _TIMEOUT_FAILURES
         infra_failure = prev_kind in _INFRA_FAILURES
         is_review = brief.role == TaskRole.VERIFY_REVIEW
         prev_family = str(task_row["family"])
@@ -1530,15 +1555,101 @@ def oh_bros_decide(
         if rework_reason.strip():
             brief.extra_instructions = f"{brief.extra_instructions}\n\n[Rework Reason]\n{rework_reason.strip()}".strip()
 
-        # Family diversity: quality reroutes (and any review) avoid the failed family; channel outages on
-        # non-review roles may stay in-family on another healthy channel / agent.
-        if brief.agent == "auto" and (is_review or not channel_failure) and prev_family not in brief.exclude_families:
+        # Family diversity: quality reroutes (and non-timeout reviews) avoid the failed family; channel outages on
+        # non-review roles may stay in-family on another healthy channel / agent; timeout/liveness interruptions
+        # NEVER permanently exclude the previous family from `brief.exclude_families`.
+        if (
+            brief.agent == "auto"
+            and not timeout_failure
+            and (is_review or not channel_failure)
+            and prev_family not in brief.exclude_families
+        ):
             brief.exclude_families.append(prev_family)
         brief.background = f"{brief.background}\n\n{handoff.handoff_summary}".strip()
         if handoff_ref not in brief.upstream_refs:
             brief.upstream_refs.append(handoff_ref)
 
-        routed = router.route(brief, agents)
+        if brief.agent == "auto" and timeout_failure:
+            orig_tier = (
+                _normalize_tier(task_row.get("tier"))
+                or _infer_tier_from_slug(task_row.get("model"), paths)
+                or _normalize_tier(brief.tier)
+            )
+            brief_tier_norm = _normalize_tier(brief.tier)
+            route_brief = (
+                brief.model_copy(update={"tier": orig_tier})
+                if (
+                    not escalate_tier
+                    and orig_tier is not None
+                    and brief_tier_norm is not None
+                    and _TIER_RANK.get(brief_tier_norm, -1) > _TIER_RANK.get(orig_tier, 99)
+                )
+                else brief
+            )
+            probe_routed = None
+            if prev_family and prev_family not in route_brief.exclude_families:
+                probe_brief = route_brief.model_copy(
+                    update={"exclude_families": [*route_brief.exclude_families, prev_family]}
+                )
+                probe_routed = router.route(probe_brief, agents)
+            probe_tier = (
+                _normalize_tier(_route_meta(probe_routed).get("tier"))
+                if probe_routed is not None and probe_routed.selected_agent is not None
+                else None
+            )
+            probe_acceptable = (
+                probe_routed is not None
+                and probe_routed.selected_agent is not None
+                and (escalate_tier or orig_tier is None or probe_tier == orig_tier)
+            )
+            baseline_routed = None
+            if probe_acceptable and orig_tier is None and not escalate_tier:
+                # Even without a recorded tier, never silently upgrade above what the original brief would pick.
+                baseline_routed = router.route(route_brief, agents)
+                baseline_tier = (
+                    _normalize_tier(_route_meta(baseline_routed).get("tier"))
+                    if baseline_routed.selected_agent is not None
+                    else None
+                )
+                if (
+                    baseline_tier is not None
+                    and probe_tier is not None
+                    and _TIER_RANK.get(probe_tier, 99) > _TIER_RANK.get(baseline_tier, 99)
+                ):
+                    probe_acceptable = False
+            if probe_acceptable and probe_routed is not None:
+                routed = probe_routed
+            else:
+                routed = baseline_routed if baseline_routed is not None else router.route(route_brief, agents)
+                if routed.selected_agent is not None:
+                    sel_meta = _route_meta(routed)
+                    sel_family = sel_meta["family"] or routed.selected_agent.family
+                    sel_tier = _normalize_tier(sel_meta.get("tier"))
+                    if (
+                        not escalate_tier
+                        and orig_tier is not None
+                        and sel_tier is not None
+                        and _TIER_RANK.get(sel_tier, 99) > _TIER_RANK.get(orig_tier, 99)
+                    ):
+                        if handoff_unique:
+                            _discard_handoff(handoff)
+                        return _err(
+                            f"No healthy candidate at tier '{orig_tier}' after {prev_kind}; "
+                            "pass escalate_tier=True to upgrade."
+                        )
+                    if sel_family == prev_family:
+                        reason_note = (
+                            f"no alternate healthy family at tier '{orig_tier}'"
+                            if orig_tier and probe_tier and probe_tier != orig_tier
+                            else "no alternate healthy family available"
+                        )
+                        diversity_warning = (
+                            f"Reroute after {prev_kind}: {reason_note}; "
+                            f"retrying on remaining healthy family '{sel_family}'"
+                            + (f" at tier '{sel_tier}'." if sel_tier else ".")
+                        )
+        else:
+            routed = router.route(brief, agents)
         if routed.selected_agent is not None and brief.agent == "auto" and channel_failure and not is_review:
             meta_try = _route_meta(routed)
             same_agent = routed.selected_agent.agent_id == str(task_row["agent_id"])
@@ -1687,6 +1798,8 @@ def oh_bros_decide(
         response["provider_channel"] = new_meta.get("channel")
         if escalated_from:
             response["escalated_from"] = escalated_from
+        if diversity_warning:
+            response["diversity_warning"] = diversity_warning
     return cap_mcp_json(response)
 
 

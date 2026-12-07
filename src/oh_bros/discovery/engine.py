@@ -944,7 +944,12 @@ class DiscoveryEngine:
         shell_probe: bool,
         read_probe: bool,
     ) -> ModeProbeResult:
-        watchdog = ActivityWatchdog(total_timeout_s=timeout_s, tool_idle_timeout_s=10.0, reasoning_timeout_s=timeout_s)
+        tool_idle_s = max(20.0, float(timeout_s) * 0.6)
+        watchdog = ActivityWatchdog(
+            total_timeout_s=timeout_s,
+            tool_idle_timeout_s=tool_idle_s,
+            reasoning_timeout_s=timeout_s,
+        )
         try:
             mp = spawn_managed_process(argv, cwd=cwd, env=env, stdin_bytes=stdin_bytes)
         except OSError as error:
@@ -969,26 +974,28 @@ class DiscoveryEngine:
                     line = raw_line.decode("utf-8", errors="replace")
                     stdout.append(line)
                     try:
-                        event = adapter.parse_event_line(line)
+                        parsed: Any = adapter.parse_event_line(line)
                     except (ValueError, TypeError, RecursionError):
                         continue
-                    if event is None:
+                    if parsed is None:
                         continue
-                    watchdog.mark_event(event_type=event.kind, call_id=event.call_id)
-                    if event.kind == "tool_start" and event.call_id and event.tool_name:
-                        tool_calls[event.call_id] = event.tool_name
-                    elif event.kind == "tool_end" and event.text:
-                        all_tool_outputs.append(event.text)
-                        name = (event.tool_name or tool_calls.get(event.call_id or "", "")).lower()
-                        if name in _SHELL_TOOLS and event.exit_code in (None, 0):
-                            if name != "command_execution" or event.exit_code == 0:
-                                shell_outputs.append(event.text)
-                        elif name == "read" and event.exit_code in (None, 0):
-                            read_outputs.append(event.text)
-                    elif event.kind in ("message", "final") and event.text and event.text.strip():
-                        messages.append(event.text)
-                    elif event.kind == "error":
-                        errors.append(event.text or "Probe emitted an error event.")
+                    parsed_events = parsed if isinstance(parsed, list) else [parsed]
+                    for event in parsed_events:
+                        watchdog.mark_event(event_type=event.kind, call_id=event.call_id)
+                        if event.kind == "tool_start" and event.call_id and event.tool_name:
+                            tool_calls[event.call_id] = event.tool_name
+                        elif event.kind == "tool_end" and event.text:
+                            all_tool_outputs.append(event.text)
+                            name = (event.tool_name or tool_calls.get(event.call_id or "", "")).lower()
+                            if name in _SHELL_TOOLS and event.exit_code in (None, 0):
+                                if name != "command_execution" or event.exit_code == 0:
+                                    shell_outputs.append(event.text)
+                            elif name == "read" and event.exit_code in (None, 0):
+                                read_outputs.append(event.text)
+                        elif event.kind in ("message", "final") and event.text and event.text.strip():
+                            messages.append(event.text)
+                        elif event.kind == "error":
+                            errors.append(event.text or "Probe emitted an error event.")
 
         def drain_stderr() -> None:
             assert mp.popen.stderr is not None
@@ -1057,7 +1064,9 @@ class DiscoveryEngine:
         elif sandbox_tag:
             reason = f"sandbox_broken: {sandbox_tag}"
         elif timed_out:
-            reason = f"sandbox_broken: probe {timed_out} (possible sandbox/approval hang)"
+            verdict = getattr(watchdog, "verdict", None)
+            suffix = f" ({verdict})" if verdict else ""
+            reason = f"{FailureKind.IDLE_TIMEOUT.value}: probe {timed_out}{suffix}"
         elif kind != FailureKind.NONE:
             reason = f"{kind.value}: {detail}"
         else:
@@ -1133,6 +1142,11 @@ class DiscoveryEngine:
                     )
                 if kind == FailureKind.AUTH_EXPIRED and not rec.model_options:
                     rec.auth_state = AuthState.REQUIRED
+            elif reason.startswith((f"{FailureKind.IDLE_TIMEOUT.value}:", f"{FailureKind.TIMEOUT.value}:")):
+                self.breakers.record_failure(
+                    key=mode_key, failure_kind=FailureKind.IDLE_TIMEOUT, reason=reason,
+                    remediation=res.remediation,
+                )
             elif file_only:
                 pass  # The native file tools remain routable with shell tools disabled.
             elif res.tool_degraded and res.shell_passed is not False:

@@ -80,7 +80,7 @@ Read the compact `policy` in discover and use `roster_ref` for full settings. `f
 - **Pin only with a reason** (`agent`, `model`, `tier`, `provider_channel`): `pin_mode="strict"` (default) fails if the pin is unavailable or breaker-open; `pin_mode="prefer"` falls back and reports `degraded`.
 - `risk="high"` never silently downgrades below its tier unless you pass `allow_tier_downgrade=true`.
 - **Quality rework** (wrong/incomplete result): `oh_bros_decide(decision="reroute", rework_reason="…")` (or `escalate_tier=true`) escalates `fast → workhorse → flagship`.
-- **Channel outage** (`quota_exhausted` / `rate_limited` / `auth_expired`): plain `reroute` swaps to another healthy channel/agent at the SAME tier — never escalate for outages or `lease_timeout`.
+- **Channel / liveness outage** (`quota_exhausted` / `rate_limited` / `auth_expired` / `idle_timeout` / `timeout`): plain `reroute` (no `rework_reason` blame) recovers at the SAME tier — never escalate for outages, `lease_timeout`, or liveness timeouts (`idle_timeout` / `timeout` also never permanently exclude the previous model family from `brief.exclude_families`).
 
 ### Elastic 1–N Concurrency
 - Dispatch **1 to `max_global`** (default 6; tune `concurrency: {max_global, max_per_account, per_channel}` in `preferences.yaml`) independent tasks with **non-overlapping `write_scope`**, spreading them across distinct provider quota buckets (`bedrock`, `openai`, `github-copilot`, `deepseek-official`, `google`) — the `fam` index shows which routes exist.
@@ -98,7 +98,7 @@ When woken up:
    - `cancel`: task is obsolete; immediately releases leases.
 
 - **`needs_decision`** releases the execution lease and retains `scope_leases`. Resolve a two-way door with `oh_bros_decide(decision="continue", feedback=...)`. Escalate a one-way door to the user, then update the affected briefs and acceptance criteria and re-verify stale outputs after approval.
-- **Retry halts** apply on the second consecutive identical deterministic failure (`halt="same_cause"`) or a third verbatim `continue` (`max_continues=2`). Revise the brief, acceptance criteria, or scope, reroute to a higher tier with `rework_reason`, split the task, or cancel. Infrastructure interruptions such as `quota_exhausted` and `lease_timeout` are exempt. Swap to a healthy channel at the same tier.
+- **Retry halts** apply on the second consecutive identical deterministic failure (`halt="same_cause"`) or a third verbatim `continue` (`max_continues=2`). Revise the brief, acceptance criteria, or scope, reroute to a higher tier with `rework_reason`, split the task, or cancel. Infrastructure and liveness interruptions (`quota_exhausted`, `lease_timeout`, `idle_timeout`, `timeout`) are exempt — recover at the same tier without `rework_reason` blame or permanent family exclusion.
 
 ## 6. Integration-Layer / Workspace Blind Review & Safe Delivery
 - For `medium` risk: after write tasks are accepted and integrated, run ONE cross-family blind review over the integrated diff via `oh_bros_prepare(role="verify_review", review_target="integration", ...)` (automatically strips author/summary and excludes all implementer families).

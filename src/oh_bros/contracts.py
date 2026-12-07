@@ -154,6 +154,7 @@ class CircuitBreakerRecord(BaseModel):
     cooldown_until: str | None = None
     retry_count: int = 0
     credential_digest: str = ""
+    distinct_task_ids: list[str] = Field(default_factory=list)
 
 
 class ModelOption(BaseModel):
@@ -340,6 +341,7 @@ class ObservedReport(BaseModel):
     review_target: str | None = None
     integration_state_id: str | None = None
     spec_digest: str = ""
+    liveness_diagnostics: dict[str, Any] = Field(default_factory=dict)
 
 
 class TaskExecutionResult(BaseModel):

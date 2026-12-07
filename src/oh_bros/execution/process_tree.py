@@ -16,6 +16,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -257,10 +258,16 @@ class ManagedProcess:
     def pid(self) -> int:
         return self.popen.pid
 
+    @property
+    def job_handle(self) -> int | None:
+        if self.job is not None and self.assigned_to_job:
+            return self.job.handle
+        return None
+
     def poll(self) -> int | None:
         return self.popen.poll()
 
-    def terminate_tree(self, grace_s: float = 2.0) -> None:
+    def terminate_tree(self, grace_s: float = 3.0) -> None:
         """Deterministically kill the child and all descendant processes."""
         if sys.platform == "win32":
             # Snapshot descendants BEFORE killing root so MSIX/breakaway children are never orphaned
@@ -282,17 +289,36 @@ class ManagedProcess:
 
         # start_new_session makes the root PID the group ID even after the root exits.
         pgid = self.popen.pid
-        if self.popen.poll() is None:
-            try:
-                os.killpg(pgid, signal.SIGTERM)
-            except OSError:
+        deadline = time.monotonic() + max(0.0, grace_s)
+        group_alive = True
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except ProcessLookupError:
+            group_alive = False
+        except OSError:
+            if self.popen.poll() is None:
                 with suppress(OSError):
                     self.popen.terminate()
-            with suppress(subprocess.TimeoutExpired):
-                self.popen.wait(timeout=grace_s)
 
-        with suppress(ProcessLookupError, OSError):
-            os.killpg(pgid, signal.SIGKILL)
+        if self.popen.poll() is None:
+            remaining = max(0.0, deadline - time.monotonic())
+            with suppress(subprocess.TimeoutExpired):
+                self.popen.wait(timeout=remaining)
+
+        while group_alive:
+            try:
+                os.killpg(pgid, 0)
+            except (ProcessLookupError, PermissionError, OSError):
+                group_alive = False
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(0.05, remaining))
+
+        if group_alive:
+            with suppress(ProcessLookupError, OSError):
+                os.killpg(pgid, signal.SIGKILL)
         if self.popen.poll() is None:
             with suppress(OSError):
                 self.popen.kill()

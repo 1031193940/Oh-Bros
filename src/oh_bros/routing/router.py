@@ -16,6 +16,7 @@ from oh_bros.contracts import (
     ExecutorKind,
     FailureKind,
     HealthLevel,
+    ModeProbeResult,
     ModelOption,
     ModelTier,
     RiskLevel,
@@ -29,6 +30,7 @@ from oh_bros.routing.circuit_breaker import (
     CircuitBreakerManager,
     account_breaker_key,
     channel_breaker_key,
+    liveness_breaker_key,
     mode_breaker_key,
     model_breaker_key,
     resolve_channel_key,
@@ -118,12 +120,20 @@ def _family_rejection(option: ModelOption, brief: TaskBrief) -> str | None:
     return None
 
 
+def _is_timeout_probe(probe: ModeProbeResult | None) -> bool:
+    if probe is None:
+        return False
+    reason = (probe.reason or "").strip().lower()
+    return reason.startswith((f"{FailureKind.IDLE_TIMEOUT.value}:", f"{FailureKind.TIMEOUT.value}:"))
+
+
 def _native_dsh_file_only(agent: AgentRecord, access: AccessMode, sandbox_mode: str) -> bool:
     probe = agent.mode_probes.get("write")
     return (
         agent.agent_id == "deepseek-harness" and access == AccessMode.WRITE and sandbox_mode == SANDBOX_NATIVE
         and probe is not None and probe.sandbox_mode == SANDBOX_NATIVE
         and probe.llm_passed is True and probe.shell_passed is False
+        and not _is_timeout_probe(probe)
     )
 
 
@@ -210,7 +220,13 @@ class Router:
             return f"mode '{mode}' circuit-broken on v{version}: {breaker.reason[:60]}"
 
         probe = agent.mode_probes.get(mode)
-        if brief.requires_shell and probe and probe.sandbox_mode == sandbox_mode and probe.shell_passed is False:
+        if (
+            brief.requires_shell
+            and probe
+            and probe.sandbox_mode == sandbox_mode
+            and probe.shell_passed is False
+            and not _is_timeout_probe(probe)
+        ):
             return f"shell unavailable in {mode} mode"
         required = _required_capability(brief)
         if required not in agent.capabilities:
@@ -370,10 +386,17 @@ class Router:
                     if not reason:
                         effort, effort_met = pick_effort(agent, option)
                         if effort_met or effort_action == "clamp_max":
-                            pool = below_candidates if below else eligible
-                            pool.append(_Candidate(agent, option, effort, effort_met))
-                            continue
-                        reason = f"cannot meet min_effort '{effort_floor}'"
+                            lbreaker = self.breakers.evaluate(
+                                liveness_breaker_key(agent.agent_id, agent.version, option.slug, effort)
+                            )
+                            if lbreaker.state == BreakerState.OPEN:
+                                reason = f"liveness circuit_open({lbreaker.failure_kind.value}): {lbreaker.reason[:80]}"
+                            else:
+                                pool = below_candidates if below else eligible
+                                pool.append(_Candidate(agent, option, effort, effort_met))
+                                continue
+                        else:
+                            reason = f"cannot meet min_effort '{effort_floor}'"
                     label = agent_id if len(options) == 1 else f"{group}#{option.slug}"
                     rejections = fallback_rejections if below and fallback else filtered
                     rejections[label] = reason

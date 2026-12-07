@@ -85,6 +85,7 @@ class LiveActivityTracker:
             "activity": "Claiming attempt", "active_tools": [], "tool_use_count": 0, "event_count": 0,
             "error_count": 0, "last_event_seq": 0, "last_event_at": None, "started_at": now, "updated_at": now,
             "elapsed_s": 0.0, "pid": None, "sandbox_mode": None, "worktree_path": None, "files_preview": [],
+            "liveness": None,
         }
         for key, value in self._state.items():
             if isinstance(value, str):
@@ -174,6 +175,21 @@ class LiveActivityTracker:
                     state["activity"] = f"{action}: {active['detail']}"[:160].rstrip(": ")
             summary = f"{name}: {detail}" if name else detail or ev.kind
             self._emit(kind, summary, detail, tool=name or None, call_id=call_id, exit_code=ev.exit_code)
+
+    def update_liveness(self, liveness: dict[str, Any], *, force_flush: bool = False) -> None:
+        """Persist stratified liveness telemetry in `live_state.json` without emitting a stream event."""
+        with self._lock:
+            if self._state["phase"] == "finished":
+                return
+            sanitized = {
+                str(key): (redact_sensitive_text(value) if isinstance(value, str) else value)
+                for key, value in liveness.items()
+            }
+            self._state["liveness"] = sanitized
+            self._state["updated_at"] = utc_now_iso()
+            self._state["elapsed_s"] = round(monotonic() - self._start, 2)
+            if force_flush or monotonic() - self._last_flush >= self._throttle:
+                self._flush()
 
     def finish(self, *, state: str, summary: str = "", files: list[str] | None = None) -> None:
         with self._lock:

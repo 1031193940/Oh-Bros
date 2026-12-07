@@ -214,6 +214,18 @@ def model_breaker_key(channel_key: str, model: str) -> str:
     return f"model:{channel_key}#{model}"
 
 
+def liveness_breaker_key(
+    agent_id: str,
+    version: str | None = None,
+    model: str | None = None,
+    effort: str | None = None,
+) -> str:
+    ver = (version or "unknown").strip() or "unknown"
+    mdl = (model or "default").strip() or "default"
+    eff = (effort or "default").strip() or "default"
+    return f"liveness:{agent_id}:{ver}:{mdl}:{eff}"
+
+
 def mode_breaker_key(agent_id: str, version: str, mode: str, sandbox_mode: str = "native") -> str:
     """Per-(agent, version, mode) breaker key; non-native sandbox modes get their own isolated key.
 
@@ -233,20 +245,15 @@ class CircuitBreakerManager:
     def __init__(self, ledger: Ledger) -> None:
         self.ledger = ledger
 
-    def evaluate(
-        self,
-        key: str,
+    @staticmethod
+    def _try_half_open_record(
+        rec: CircuitBreakerRecord,
         *,
         current_cred_fingerprint: CredentialFingerprint | None = None,
-    ) -> CircuitBreakerRecord:
-        """Read breaker state and automatically transition OPEN -> HALF_OPEN when eligible."""
-        rec = self.ledger.get_breaker(key)
-        if rec is None:
-            return CircuitBreakerRecord(key=key, state=BreakerState.CLOSED)
-
+    ) -> CircuitBreakerRecord | None:
+        """Return updated HALF_OPEN record if `rec` is eligible to transition, else None."""
         if rec.state != BreakerState.OPEN:
-            return rec
-
+            return None
         # Trigger 1: Credential metadata fingerprint changed -> user re-authenticated!
         if (
             rec.failure_kind == FailureKind.AUTH_EXPIRED
@@ -254,25 +261,75 @@ class CircuitBreakerManager:
             and rec.credential_digest
             and current_cred_fingerprint.digest != rec.credential_digest
         ):
-            rec.state = BreakerState.HALF_OPEN
-            rec.reason = "Credential metadata changed; ready for half-open verification."
-            rec.credential_digest = current_cred_fingerprint.digest
-            self.ledger.save_breaker(rec)
-            return rec
-
+            return rec.model_copy(
+                update={
+                    "state": BreakerState.HALF_OPEN,
+                    "reason": "Credential metadata changed; ready for half-open verification.",
+                    "credential_digest": current_cred_fingerprint.digest,
+                }
+            )
         # Trigger 2: Cooldown / reset_at elapsed -> move to HALF_OPEN!
         if rec.cooldown_until:
             try:
                 until = datetime.fromisoformat(rec.cooldown_until.replace("Z", "+00:00"))
                 if datetime.now(timezone.utc) >= until:
-                    rec.state = BreakerState.HALF_OPEN
-                    rec.reason = f"Cooldown expired ({rec.failure_kind.value}); ready for half-open probe."
-                    self.ledger.save_breaker(rec)
-                    return rec
+                    return rec.model_copy(
+                        update={
+                            "state": BreakerState.HALF_OPEN,
+                            "reason": f"Cooldown expired ({rec.failure_kind.value}); ready for half-open probe.",
+                        }
+                    )
             except ValueError:
                 pass
+        return None
 
-        return rec
+    def evaluate(
+        self,
+        key: str,
+        *,
+        current_cred_fingerprint: CredentialFingerprint | None = None,
+    ) -> CircuitBreakerRecord:
+        """Read breaker state and atomically transition OPEN -> HALF_OPEN when eligible."""
+        rec = self.ledger.get_breaker(key)
+        if rec is None:
+            return CircuitBreakerRecord(key=key, state=BreakerState.CLOSED)
+
+        if rec.state != BreakerState.OPEN:
+            return rec
+
+        candidate = self._try_half_open_record(rec, current_cred_fingerprint=current_cred_fingerprint)
+        if candidate is None:
+            return rec
+
+        tx = getattr(self.ledger, "_tx", None)
+        if callable(tx):
+            with tx(immediate=True) as conn:
+                row = conn.execute(
+                    "SELECT record_json FROM circuit_breakers WHERE breaker_key = ?", (key,)
+                ).fetchone()
+                if not row:
+                    return CircuitBreakerRecord(key=key, state=BreakerState.CLOSED)
+                fresh = CircuitBreakerRecord.model_validate_json(row["record_json"])
+                if fresh.state != BreakerState.OPEN:
+                    return fresh
+                transitioned = self._try_half_open_record(fresh, current_cred_fingerprint=current_cred_fingerprint)
+                if transitioned is None:
+                    # A concurrent writer already recorded a fresh non-expired OPEN; never clobber it.
+                    return fresh
+                conn.execute(
+                    """
+                    INSERT INTO circuit_breakers(breaker_key, record_json, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(breaker_key) DO UPDATE SET
+                        record_json = excluded.record_json,
+                        updated_at = excluded.updated_at
+                    """,
+                    (transitioned.key, transitioned.model_dump_json(), utc_now_iso()),
+                )
+                return transitioned
+
+        self.ledger.save_breaker(candidate)
+        return candidate
 
     def record_success(self, key: str) -> CircuitBreakerRecord:
         rec = CircuitBreakerRecord(key=key, state=BreakerState.CLOSED)
@@ -349,12 +406,131 @@ class CircuitBreakerManager:
         self.ledger.save_breaker(rec)
         return rec
 
+    @staticmethod
+    def _next_liveness_record(
+        prev: CircuitBreakerRecord | None,
+        *,
+        key: str,
+        task_id: str,
+        failure_kind: FailureKind,
+        reason: str,
+        cooldown_s: float,
+    ) -> tuple[CircuitBreakerRecord, bool]:
+        now_dt = datetime.now(timezone.utc)
+        now_iso = now_dt.isoformat()
+        cur = prev or CircuitBreakerRecord(key=key, state=BreakerState.CLOSED)
+        if cur.state == BreakerState.OPEN and cur.cooldown_until:
+            try:
+                until = datetime.fromisoformat(cur.cooldown_until.replace("Z", "+00:00"))
+                if now_dt >= until:
+                    cur = cur.model_copy(update={"state": BreakerState.HALF_OPEN})
+            except ValueError:
+                pass
+        if cur.state == BreakerState.OPEN:
+            return cur, False
+        if cur.state == BreakerState.HALF_OPEN:
+            return (
+                CircuitBreakerRecord(
+                    key=key,
+                    state=BreakerState.OPEN,
+                    failure_kind=failure_kind,
+                    reason=reason,
+                    opened_at=now_iso,
+                    cooldown_until=(now_dt + timedelta(seconds=cooldown_s)).isoformat(),
+                    retry_count=cur.retry_count + 1,
+                    distinct_task_ids=[],
+                ),
+                True,
+            )
+
+        distinct = list(dict.fromkeys(t for t in cur.distinct_task_ids if t))
+        tid = (task_id or "").strip()
+        if tid and tid not in distinct:
+            distinct.append(tid)
+        if len(distinct) >= 3:
+            return (
+                CircuitBreakerRecord(
+                    key=key,
+                    state=BreakerState.OPEN,
+                    failure_kind=failure_kind,
+                    reason=reason,
+                    opened_at=now_iso,
+                    cooldown_until=(now_dt + timedelta(seconds=cooldown_s)).isoformat(),
+                    retry_count=len(distinct),
+                    distinct_task_ids=[],
+                ),
+                True,
+            )
+
+        return (
+            CircuitBreakerRecord(
+                key=key,
+                state=BreakerState.CLOSED,
+                failure_kind=failure_kind,
+                reason=reason,
+                retry_count=len(distinct),
+                distinct_task_ids=distinct,
+            ),
+            True,
+        )
+
+    def record_liveness_strike(
+        self,
+        key: str,
+        task_id: str,
+        *,
+        failure_kind: FailureKind = FailureKind.IDLE_TIMEOUT,
+        reason: str = "",
+        cooldown_s: float = 300.0,
+    ) -> CircuitBreakerRecord:
+        """Atomically record a liveness strike keyed by distinct `task_id`; open only after 3 distinct tasks."""
+        tx = getattr(self.ledger, "_tx", None)
+        if callable(tx):
+            with tx(immediate=True) as conn:
+                row = conn.execute(
+                    "SELECT record_json FROM circuit_breakers WHERE breaker_key = ?", (key,)
+                ).fetchone()
+                prev = CircuitBreakerRecord.model_validate_json(row["record_json"]) if row else None
+                rec, should_save = self._next_liveness_record(
+                    prev,
+                    key=key,
+                    task_id=task_id,
+                    failure_kind=failure_kind,
+                    reason=reason,
+                    cooldown_s=cooldown_s,
+                )
+                if should_save:
+                    conn.execute(
+                        """
+                        INSERT INTO circuit_breakers(breaker_key, record_json, updated_at)
+                        VALUES (?, ?, ?)
+                        ON CONFLICT(breaker_key) DO UPDATE SET
+                            record_json = excluded.record_json,
+                            updated_at = excluded.updated_at
+                        """,
+                        (rec.key, rec.model_dump_json(), utc_now_iso()),
+                    )
+                return rec
+
+        prev = self.evaluate(key)
+        rec, should_save = self._next_liveness_record(
+            prev,
+            key=key,
+            task_id=task_id,
+            failure_kind=failure_kind,
+            reason=reason,
+            cooldown_s=cooldown_s,
+        )
+        if should_save:
+            self.ledger.save_breaker(rec)
+        return rec
+
     def reset(self, target: str) -> list[str]:
         """Reset breakers matching `target` (agent_id, vendor, key, or 'all')."""
         exact_keys = {target, f"channel:{target}", f"account:{target}"}
         prefixes = (
             f"channel:{target}:", f"account:{target}:", f"model:{target}:",
-            f"model:{target}#", f"mode:{target}:",
+            f"model:{target}#", f"mode:{target}:", f"liveness:{target}:",
         )
         cleared: list[str] = []
         for b in self.ledger.list_breakers():

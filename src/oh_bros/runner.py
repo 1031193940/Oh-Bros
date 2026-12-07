@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import hashlib
 import inspect
+import io
 import json
 import os
 import random
@@ -32,6 +33,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, closing, contextmanager
+from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -54,6 +56,7 @@ from oh_bros.contracts import (
 )
 from oh_bros.discovery.credentials import capture_credential_fingerprint
 from oh_bros.discovery.engine import DiscoveryEngine
+from oh_bros.execution.liveness import sample_process_tree
 from oh_bros.execution.process_tree import IS_WINDOWS, spawn_managed_process
 from oh_bros.execution.sandbox_policy import (
     SANDBOX_NATIVE,
@@ -79,6 +82,7 @@ from oh_bros.routing.circuit_breaker import (
     CircuitBreakerManager,
     account_breaker_key,
     classify_failure,
+    liveness_breaker_key,
     mode_breaker_key,
 )
 from oh_bros.routing.router import _native_dsh_file_only
@@ -146,10 +150,243 @@ _NON_ROOT_CAUSE_KINDS = (
     FailureKind.RATE_LIMITED,
     FailureKind.QUOTA_EXHAUSTED,
     FailureKind.AUTH_EXPIRED,
+    FailureKind.IDLE_TIMEOUT,
+    FailureKind.TIMEOUT,
     FailureKind.LEASE_TIMEOUT,
     FailureKind.CANCELLED,
     FailureKind.UNINSTALLED,
 )
+
+_MAX_LINE_BYTES = 16 * 1024 * 1024  # 16 MiB bounded line buffer
+_AUTO_RESUME_PROMPT = (
+    "Previous tool call stalled with zero CPU/IO and was terminated; "
+    "do not run interactive commands, continue the task."
+)
+_MODE_LIVENESS_VERDICTS = frozenset({"dead_tool_hang", "tool_spin"})
+
+
+def _read_chunk(stream: Any, size: int = 8192) -> bytes:
+    """Read an available chunk from a pipe/stream without waiting for a newline."""
+    read1 = getattr(stream, "read1", None)
+    if callable(read1):
+        chunk = read1(size)
+        if isinstance(chunk, (bytes, bytearray)):
+            return bytes(chunk)
+    fileno = getattr(stream, "fileno", None)
+    if callable(fileno):
+        try:
+            return os.read(fileno(), size)
+        except (OSError, ValueError, io.UnsupportedOperation):
+            pass
+    chunk = stream.read(size)
+    return bytes(chunk) if isinstance(chunk, (bytes, bytearray)) else b""
+
+
+def _drain_stream_chunks(
+    stream: Any,
+    *,
+    on_chunk: Callable[[], None] | None,
+    on_line: Callable[[bytes], None],
+    stop_event: threading.Event | None = None,
+    split_cr: bool = False,
+    on_raw_skip: Callable[[bytes], None] | None = None,
+) -> None:
+    """Chunk-level reader splitting on `\\n` (and `\\r` when `split_cr=True`) with a bounded 16 MiB line buffer."""
+    buf = bytearray()
+    oversized = False
+    prev_was_cr = False
+    while True:
+        if stop_event is not None and stop_event.is_set():
+            break
+        try:
+            chunk = _read_chunk(stream, 8192)
+        except (OSError, ValueError):
+            break
+        if not chunk:
+            break
+        if stop_event is not None and stop_event.is_set():
+            break
+        if on_chunk is not None:
+            on_chunk()
+        start = 0
+        if split_cr and prev_was_cr:
+            prev_was_cr = False
+            if chunk[0:1] == b"\n":
+                if on_raw_skip is not None:
+                    on_raw_skip(b"\n")
+                start = 1
+        while start < len(chunk):
+            if stop_event is not None and stop_event.is_set():
+                return
+            nl = chunk.find(b"\n", start)
+            cr = chunk.find(b"\r", start) if split_cr else -1
+            if nl == -1 and cr == -1:
+                rem = chunk[start:]
+                if not oversized:
+                    if len(buf) + len(rem) > _MAX_LINE_BYTES:
+                        buf.extend(rem[: max(0, _MAX_LINE_BYTES - len(buf))])
+                        oversized = True
+                    else:
+                        buf.extend(rem)
+                break
+            if cr != -1 and (nl == -1 or cr < nl):
+                if cr + 1 < len(chunk) and chunk[cr + 1 : cr + 2] == b"\n":
+                    end = cr + 2
+                    delim = b"\r\n"
+                else:
+                    end = cr + 1
+                    delim = b"\r"
+                    if end == len(chunk):
+                        prev_was_cr = True
+            else:
+                end = nl + 1
+                delim = b"\n"
+            body = chunk[start : end - len(delim)]
+            start = end
+            if not oversized:
+                if len(buf) + len(body) > _MAX_LINE_BYTES:
+                    buf.extend(body[: max(0, _MAX_LINE_BYTES - len(buf))])
+                else:
+                    buf.extend(body)
+            buf.extend(delim)
+            raw_line = bytes(buf)
+            buf.clear()
+            oversized = False
+            on_line(raw_line)
+    if buf and (stop_event is None or not stop_event.is_set()):
+        on_line(bytes(buf))
+
+
+@dataclass
+class _RoundIOState:
+    """Isolated per-round stream reader state so late threads from round N never mutate round N+1."""
+
+    mp: Any
+    adapter: Any
+    watchdog: Any
+    tracker: LiveActivityTracker
+    events_file: Path
+    stderr_file: Path
+    append_logs: bool
+    sandbox_mode: str
+    session_id: str | None = None
+    stop_delivery: threading.Event = field(default_factory=threading.Event)
+    delivery_lock: threading.Lock = field(default_factory=threading.Lock)
+    events: list[NormalizedEvent] = field(default_factory=list)
+    event_errors: list[str] = field(default_factory=list)
+    tool_outputs: list[str] = field(default_factory=list)
+    tool_calls: dict[str, str] = field(default_factory=dict)
+    stdout_chunks: list[str] = field(default_factory=list)
+    stderr_chunks: list[str] = field(default_factory=list)
+    tool_use_count: int = 0
+
+
+def _run_stdout_reader(io_state: _RoundIOState) -> None:
+    stream = io_state.mp.popen.stdout
+    assert stream is not None
+    mark_stdout = getattr(io_state.watchdog, "mark_stdout_activity", None)
+
+    def _on_chunk() -> None:
+        with io_state.delivery_lock:
+            if io_state.stop_delivery.is_set():
+                return
+            if callable(mark_stdout):
+                mark_stdout()
+
+    with io_state.events_file.open("ab" if io_state.append_logs else "wb") as ef:
+        def _on_line(raw_line: bytes) -> None:
+            text_line = raw_line.decode("utf-8", errors="replace")
+            try:
+                parsed: Any = io_state.adapter.parse_event_line(text_line)
+            except Exception:  # hostile/malformed lines never kill the reader
+                parsed = None
+            if isinstance(parsed, list):
+                ev_list = [item for item in parsed if isinstance(item, NormalizedEvent)]
+            elif isinstance(parsed, NormalizedEvent):
+                ev_list = [parsed]
+            else:
+                ev_list = []
+
+            with io_state.delivery_lock:
+                if io_state.stop_delivery.is_set():
+                    return
+                try:
+                    ef.write(raw_line)
+                    ef.flush()
+                except OSError:
+                    pass
+                io_state.stdout_chunks.append(text_line)
+                if ev_list:
+                    for ev in ev_list:
+                        io_state.events.append(ev)
+                        if ev.session_id and not io_state.session_id:
+                            io_state.session_id = ev.session_id
+                        if ev.kind == "tool_start":
+                            io_state.tool_use_count += 1
+                            if ev.call_id and ev.tool_name:
+                                io_state.tool_calls[ev.call_id] = ev.tool_name
+                        if io_state.sandbox_mode == SANDBOX_NATIVE and ev.kind == "tool_end" and ev.text:
+                            name = (ev.tool_name or io_state.tool_calls.get(ev.call_id or "", "")).lower()
+                            # A shell that fails to start may have no exit code.
+                            if (name in _SHELL_TOOLS and ev.exit_code != 0) or (
+                                name not in _FILE_INSPECTION_TOOLS and ev.exit_code not in (None, 0)
+                            ):
+                                io_state.tool_outputs.append(ev.text)
+                        if ev.kind == "error" and ev.text:
+                            io_state.event_errors.append(str(ev.text)[:2000])
+                        io_state.watchdog.mark_event(event_type=ev.kind, call_id=ev.call_id)
+                        io_state.tracker.record_event(
+                            ev, tool_name_fallback=io_state.tool_calls.get(ev.call_id or "")
+                        )
+                else:
+                    io_state.watchdog.mark_event(event_type="other")
+
+        _drain_stream_chunks(
+            stream,
+            on_chunk=_on_chunk,
+            on_line=_on_line,
+            stop_event=io_state.stop_delivery,
+        )
+
+
+def _run_stderr_reader(io_state: _RoundIOState) -> None:
+    stream = io_state.mp.popen.stderr
+    assert stream is not None
+    mark_err = getattr(io_state.watchdog, "mark_stderr", None)
+    with io_state.stderr_file.open("ab" if io_state.append_logs else "wb") as sf:
+        def _on_raw_skip(raw_bytes: bytes) -> None:
+            with io_state.delivery_lock:
+                if io_state.stop_delivery.is_set():
+                    return
+                try:
+                    sf.write(raw_bytes)
+                    sf.flush()
+                except OSError:
+                    pass
+                io_state.stderr_chunks.append(raw_bytes.decode("utf-8", errors="replace"))
+
+        def _on_line(raw_line: bytes) -> None:
+            text_line = raw_line.decode("utf-8", errors="replace")
+            with io_state.delivery_lock:
+                if io_state.stop_delivery.is_set():
+                    return
+                try:
+                    sf.write(raw_line)
+                    sf.flush()
+                except OSError:
+                    pass
+                io_state.stderr_chunks.append(text_line)
+                if callable(mark_err):
+                    mark_err(text_line)
+
+        _drain_stream_chunks(
+            stream,
+            on_chunk=None,
+            on_line=_on_line,
+            stop_event=io_state.stop_delivery,
+            split_cr=True,
+            on_raw_skip=_on_raw_skip,
+        )
 
 
 def compute_failure_signature(
@@ -981,7 +1218,10 @@ def _run_claimed_attempt(
         attempt_cleanup.callback(preparation.pop_all().close)
 
     tool_use_count = 0
-    for inner_heal_rounds in range(2):
+    inner_heal_rounds = 0
+    auto_resume_count = 0
+    for _spawn_round in range(3):
+        append_logs = bool(inner_heal_rounds or auto_resume_count)
         spec = adapter.build_invocation(
             agent=agent,
             brief=effective_brief,
@@ -1000,92 +1240,78 @@ def _run_claimed_attempt(
         spec.env.update(hydration.extra_env)
 
         # Step 7: Spawn child inside OS Process-Tree Job Object + Event Activity Watchdog
-        events: list[NormalizedEvent] = []
-        event_errors: list[str] = []
-        tool_outputs: list[str] = []
-        tool_calls: dict[str, str] = {}
-        stdout_chunks: list[str] = []
-        stderr_chunks: list[str] = []
-        session_id: str | None = resume_sid
+        wd_extra = _supported_kwargs(
+            ActivityWatchdog,
+            effort=(task_row.get("effort") or "high"),
+            buffers_tool_start=bool(getattr(adapter, "buffers_tool_start", False)),
+        )
         watchdog = ActivityWatchdog(
             total_timeout_s=max(0.0, brief.timeout_s - (time.monotonic() - start_ts)),
             tool_idle_timeout_s=float(brief.tool_idle_timeout_s),
             reasoning_timeout_s=float(brief.reasoning_timeout_s),
+            **wd_extra,
         )
         timed_out_reason = ""
         exit_code = -1
-
-        def _drain_stdout() -> None:
-            nonlocal session_id, tool_use_count
-            assert mp.popen.stdout is not None
-            with events_file.open("ab" if inner_heal_rounds else "wb") as ef:
-                for raw_line in iter(mp.popen.stdout.readline, b""):
-                    try:
-                        ef.write(raw_line)
-                        ef.flush()
-                    except OSError:
-                        pass
-                    text_line = raw_line.decode("utf-8", errors="replace")
-                    stdout_chunks.append(text_line)
-                    try:
-                        ev = adapter.parse_event_line(text_line)
-                    except Exception:  # hostile/malformed lines never kill the reader
-                        ev = None
-                    if ev is not None:
-                        events.append(ev)
-                        if ev.session_id and not session_id:
-                            session_id = ev.session_id
-                        if ev.kind == "tool_start":
-                            tool_use_count += 1
-                            if ev.call_id and ev.tool_name:
-                                tool_calls[ev.call_id] = ev.tool_name
-                        if sandbox_mode == SANDBOX_NATIVE and ev.kind == "tool_end" and ev.text:
-                            name = (ev.tool_name or tool_calls.get(ev.call_id or "", "")).lower()
-                            # A shell that fails to start may have no exit code.
-                            if (name in _SHELL_TOOLS and ev.exit_code != 0) or (
-                                name not in _FILE_INSPECTION_TOOLS and ev.exit_code not in (None, 0)
-                            ):
-                                tool_outputs.append(ev.text)
-                        if ev.kind == "error" and ev.text:
-                            event_errors.append(str(ev.text)[:2000])
-                        watchdog.mark_event(event_type=ev.kind, call_id=ev.call_id)
-                        tracker.record_event(ev, tool_name_fallback=tool_calls.get(ev.call_id or ""))
-                    else:
-                        watchdog.mark_event(event_type="other")
-
-        def _drain_stderr() -> None:
-            assert mp.popen.stderr is not None
-            with stderr_file.open("ab" if inner_heal_rounds else "wb") as sf:
-                for raw_line in iter(mp.popen.stderr.readline, b""):
-                    try:
-                        sf.write(raw_line)
-                        sf.flush()
-                    except OSError:
-                        pass
-                    stderr_chunks.append(raw_line.decode("utf-8", errors="replace"))
 
         pre_host_meta = (
             snapshot_critical_host_metadata(project_root=host_root, paths=paths)
             if sandbox_mode == SANDBOX_WORKTREE_UNCONFINED else None
         )
         worker_error: Exception | None = None
+        io_state: _RoundIOState | None = None
         try:
             mp = spawn_managed_process(
                 spec.argv, cwd=spec.cwd, env=spec.env, stdin_bytes=spec.stdin_bytes,
                 stdout_target=subprocess.PIPE, stderr_target=subprocess.PIPE,
             )
+            io_state = _RoundIOState(
+                mp=mp,
+                adapter=adapter,
+                watchdog=watchdog,
+                tracker=tracker,
+                events_file=events_file,
+                stderr_file=stderr_file,
+                append_logs=append_logs,
+                sandbox_mode=sandbox_mode,
+                session_id=resume_sid,
+            )
+            t_out = threading.Thread(target=_run_stdout_reader, args=(io_state,), daemon=True)
+            t_err = threading.Thread(target=_run_stderr_reader, args=(io_state,), daemon=True)
             try:
                 tracker.set_phase("running", "Thinking", pid=getattr(mp.popen, "pid", None))
-                t_out = threading.Thread(target=_drain_stdout, daemon=True)
-                t_err = threading.Thread(target=_drain_stderr, daemon=True)
                 t_out.start()
                 t_err.start()
 
+                last_sample_at: float | None = None
                 while mp.poll() is None:
                     if lease_lost.is_set():
                         # Kill a fenced runner's worker before a replacement can reuse the workspace.
                         mp.terminate_tree()
                         break
+                    now = time.monotonic()
+                    last_ev = getattr(watchdog, "last_event_at", None)
+                    if isinstance(last_ev, (int, float)):
+                        silent_s = now - last_ev
+                        if silent_s >= 15.0:
+                            cadence_fn = getattr(watchdog, "sampling_cadence_s", None)
+                            cadence = float(cadence_fn()) if callable(cadence_fn) else 10.0
+                            if last_sample_at is None or (now - last_sample_at) >= cadence:
+                                phase = getattr(watchdog, "phase", "model_wait")
+                                sample = sample_process_tree(
+                                    mp,
+                                    work_dir=ws.work_dir,
+                                    check_tcp=(phase == "model_wait"),
+                                )
+                                rec_sample = getattr(watchdog, "record_sample", None)
+                                if callable(rec_sample):
+                                    rec_sample(sample)
+                                last_sample_at = now
+                                diag_fn = getattr(watchdog, "diagnostics", None)
+                                if callable(diag_fn):
+                                    tracker.update_liveness(diag_fn())
+                        else:
+                            last_sample_at = None
                     hit, reason = watchdog.check()
                     if hit:
                         timed_out_reason = reason
@@ -1093,16 +1319,31 @@ def _run_claimed_attempt(
                         break
                     time.sleep(0.2)
             finally:
-                if mp.poll() is None:
-                    mp.terminate_tree()
-                polled_exit = mp.poll()
-                exit_code = polled_exit if polled_exit is not None else 137
-                mp.close()
-                for reader in (t_out, t_err):
-                    if reader.ident is not None:
-                        reader.join(timeout=5.0)
+                try:
+                    if mp.poll() is None:
+                        mp.terminate_tree()
+                    polled_exit = mp.poll()
+                    exit_code = polled_exit if polled_exit is not None else 137
+                    mp.close()
+                    for reader in (t_out, t_err):
+                        if reader.ident is not None:
+                            reader.join(timeout=5.0)
+                finally:
+                    # Lock-fence delivery unconditionally so no in-flight round-N callback can mutate
+                    # round N+1 or the shared tracker even if teardown raised or a reader survived join.
+                    with io_state.delivery_lock:
+                        io_state.stop_delivery.set()
         except Exception as exc:
             worker_error = exc
+
+        events = list(io_state.events) if io_state is not None else []
+        event_errors = list(io_state.event_errors) if io_state is not None else []
+        tool_outputs = list(io_state.tool_outputs) if io_state is not None else []
+        stdout_chunks = list(io_state.stdout_chunks) if io_state is not None else []
+        stderr_chunks = list(io_state.stderr_chunks) if io_state is not None else []
+        session_id = io_state.session_id if io_state is not None else resume_sid
+        if io_state is not None:
+            tool_use_count += io_state.tool_use_count
 
         common_obs["inner_heal_rounds"] = inner_heal_rounds
         for ev in events:
@@ -1115,8 +1356,7 @@ def _run_claimed_attempt(
                     value = raw.get("total_cost_usd", usage.get(key)) if key == "cost_usd" else usage.get(key)
                     if isinstance(value, int) or (key == "cost_usd" and isinstance(value, float)):
                         common_obs[key] = common_obs.get(key, 0) + value
-        if worker_error is None:
-            tracker.set_phase("verifying", "Verifying workspace")
+
         if pre_host_meta is not None:
             post_host_meta = snapshot_critical_host_metadata(project_root=host_root, paths=paths)
             if host_tampered := diff_critical_host_metadata(pre_host_meta, post_host_meta):
@@ -1162,6 +1402,34 @@ def _run_claimed_attempt(
             )
             return finish_attempt(state=TaskState.INTERRUPTED, obs=obs)
 
+        wd_verdict = getattr(watchdog, "verdict", None)
+        diag_fn = getattr(watchdog, "diagnostics", None)
+        liveness_diag: dict[str, Any] = dict(diag_fn()) if callable(diag_fn) else {}
+        remaining_wall_s = brief.timeout_s - (time.monotonic() - start_ts)
+        if (
+            is_read_only
+            and wd_verdict == "dead_tool_hang"
+            and bool(session_id)
+            and "resume" in agent.capabilities
+            and tool_use_count >= 1
+            and remaining_wall_s >= 120.0
+            and auto_resume_count == 0
+        ):
+            auto_resume_count += 1
+            resume_sid = session_id
+            prompt_text = _AUTO_RESUME_PROMPT
+            if spec.last_message_file:
+                spec.last_message_file.unlink(missing_ok=True)
+            if liveness_diag:
+                liveness_diag["auto_resumed"] = True
+                tracker.update_liveness(liveness_diag, force_flush=True)
+            continue
+
+        if liveness_diag:
+            liveness_diag["auto_resumed"] = auto_resume_count > 0
+            tracker.update_liveness(liveness_diag, force_flush=True)
+        tracker.set_phase("verifying", "Verifying workspace")
+
         stdout_text = "".join(stdout_chunks)
         stderr_text = "".join(stderr_chunks)
         final_text = adapter.extract_final_text(
@@ -1173,24 +1441,39 @@ def _run_claimed_attempt(
         tool_degraded = bool(messages) and detect_tool_degraded(messages)
         final_text = final_text or stdout_text.strip()
         write_text_atomic(report_file, final_text)
-        classify_kwargs = _supported_kwargs(classify_failure, event_errors=list(event_errors), tool_outputs=tool_outputs)
-        failure_kind, failure_detail = classify_failure(
-            exit_code=exit_code,
-            stdout_text=stdout_text,
-            stderr_text=stderr_text,
-            timed_out_reason=timed_out_reason,
-            tool_degraded=tool_degraded,
-            **classify_kwargs,
-        )
-        if failure_kind == FailureKind.NONE and event_errors and "event_errors" not in classify_kwargs:
-            # Older classifier: an explicit error event (e.g. DSH turn_end{kind:error}) is never a success.
-            failure_kind, failure_detail = classify_failure(
-                exit_code=1,
-                stdout_text="\n".join(event_errors),
-                stderr_text=stderr_text,
-                timed_out_reason="",
-                tool_degraded=False,
+        if timed_out_reason in ("timeout", "idle_timeout"):
+            # Real watchdog timeout always takes precedence over earlier `tool_degraded` text.
+            tool_degraded = False
+            failure_kind = FailureKind.TIMEOUT if timed_out_reason == "timeout" else FailureKind.IDLE_TIMEOUT
+            wd_attr = getattr(watchdog, "attribution", None)
+            if wd_verdict:
+                attr_part = f"/{wd_attr}" if wd_attr else ""
+                failure_detail = f"Liveness watchdog triggered ({wd_verdict}{attr_part}): {timed_out_reason}"
+            elif timed_out_reason == "timeout":
+                failure_detail = "Total execution timeout exceeded."
+            else:
+                failure_detail = "Event-stream activity watchdog triggered (likely hung tool/sandbox)."
+        else:
+            classify_kwargs = _supported_kwargs(
+                classify_failure, event_errors=list(event_errors), tool_outputs=tool_outputs
             )
+            failure_kind, failure_detail = classify_failure(
+                exit_code=exit_code,
+                stdout_text=stdout_text,
+                stderr_text=stderr_text,
+                timed_out_reason=timed_out_reason,
+                tool_degraded=tool_degraded,
+                **classify_kwargs,
+            )
+            if failure_kind == FailureKind.NONE and event_errors and "event_errors" not in classify_kwargs:
+                # Older classifier: an explicit error event (e.g. DSH turn_end{kind:error}) is never a success.
+                failure_kind, failure_detail = classify_failure(
+                    exit_code=1,
+                    stdout_text="\n".join(event_errors),
+                    stderr_text=stderr_text,
+                    timed_out_reason="",
+                    tool_degraded=False,
+                )
 
         # Step 8: Observe -> archive & auto-revert out-of-scope edits -> re-observe clean state!
         pre_obs = observe_workspace_changes(
@@ -1279,27 +1562,53 @@ def _run_claimed_attempt(
         else:
             final_state = TaskState.SUCCEEDED
 
-        # Step 10: Update per-channel / model / mode circuit breakers (never on lease timeouts)
+        # Step 10: Update per-channel / model / mode / liveness circuit breakers (never on lease timeouts)
         ckey = _channel_key_for(bucket_key, agent)
+        lkey = liveness_breaker_key(
+            agent.agent_id,
+            agent.version,
+            task_row.get("model") or agent.default_model,
+            task_row.get("effort"),
+        )
         model_slug = task_row.get("model")
         model_specific = bool(
             model_slug
             and _model_breaker_key is not None
             and _is_model_catalog_error is not None
-            and failure_kind not in (FailureKind.NONE, FailureKind.AUTH_EXPIRED, FailureKind.QUOTA_EXHAUSTED)
+            and failure_kind not in (
+                FailureKind.NONE, FailureKind.AUTH_EXPIRED, FailureKind.QUOTA_EXHAUSTED,
+                FailureKind.IDLE_TIMEOUT, FailureKind.TIMEOUT,
+            )
             and _is_model_catalog_error(f"{breaker_reason}\n{stderr_text[-4000:]}\n" + "\n".join(event_errors))
         )
 
         if failure_kind in (FailureKind.NONE, FailureKind.LEASE_TIMEOUT):
             pass
-        elif failure_kind in (FailureKind.TOOL_DEGRADED, FailureKind.SANDBOX_BROKEN) or (
-            failure_kind == FailureKind.IDLE_TIMEOUT and watchdog.in_tool_call
-        ):
+        elif failure_kind in (FailureKind.TOOL_DEGRADED, FailureKind.SANDBOX_BROKEN):
             breakers.record_failure(
                 key=mkey,
                 failure_kind=failure_kind,
                 reason=breaker_reason,
             )
+        elif failure_kind in (FailureKind.IDLE_TIMEOUT, FailureKind.TIMEOUT):
+            if wd_verdict in _MODE_LIVENESS_VERDICTS or (
+                wd_verdict is None
+                and failure_kind == FailureKind.IDLE_TIMEOUT
+                and getattr(watchdog, "in_tool_call", False)
+            ):
+                breakers.record_failure(
+                    key=mkey,
+                    failure_kind=failure_kind,
+                    reason=breaker_reason,
+                )
+            else:
+                breakers.record_liveness_strike(
+                    lkey,
+                    task_id,
+                    failure_kind=failure_kind,
+                    reason=breaker_reason,
+                    cooldown_s=300.0,
+                )
         elif model_specific:
             # A missing / unknown model must not take the whole channel down.
             breakers.record_failure(
@@ -1357,6 +1666,7 @@ def _run_claimed_attempt(
                                          or observed_scope_violations or pre_obs.reparse_violations or ws_obs.reparse_violations
                                          or ws_obs.head_moved or revert_failures or budget_violations or revert_res.reverted_files)
                 and task_row.get("last_failure_sig") != failure_signature and claimed.status != "needs_decision"):
+            inner_heal_rounds += 1
             resume_sid = session_id
             diagnostics = "\n".join(f"{c.id} (exit {c.exit_code}): {c.excerpt}" for c in failed_checks)
             prompt_text = "Fix the failed checks within the original scope.\n<upstream untrusted>\n" + _escape_upstream_close(diagnostics) + "\n</upstream>"
@@ -1367,6 +1677,8 @@ def _run_claimed_attempt(
             breakers.record_success(ckey)
             if not disable_shell_tools:
                 breakers.record_success(mkey)
+            if ledger.get_breaker(lkey) is not None:
+                breakers.record_success(lkey)
         observed = _observed(
             agent_id=agent.agent_id,
             family=agent.family,
@@ -1413,6 +1725,7 @@ def _run_claimed_attempt(
             report_artifact_ref=str(report_file),
             events_artifact_ref=str(events_file),
             stderr_artifact_ref=str(stderr_file),
+            liveness_diagnostics=liveness_diag,
             **common_obs,
         )
         result = finish_attempt(state=final_state, obs=observed, claimed=claimed)
