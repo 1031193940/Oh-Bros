@@ -27,7 +27,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from oh_bros.contracts import AcceptanceCriterion, VerificationCheckResult
+from oh_bros.contracts import AcceptanceCriterion, CheckMode, VerificationCheckResult
 from oh_bros.quality.baseline import (
     TIMEOUT_CASE,
     TIMEOUT_EXIT_CODE,
@@ -40,7 +40,7 @@ from oh_bros.storage.artifacts import write_text_atomic
 from oh_bros.workspace.hydrate import is_path_within, remove_entry, resolve_inside
 from oh_bros.workspace.isolation import is_reparse_or_symlink
 from oh_bros.workspace.project_contract import ProjectContract
-from oh_bros.workspace.scope_lock import path_matches_pattern
+from oh_bros.workspace.scope_lock import path_matches_pattern, scopes_overlap
 
 _IS_WINDOWS = os.name == "nt"
 # Never walked when collecting frozen files / looking for additions (tooling + caches, any depth).
@@ -598,6 +598,91 @@ class _FrozenOverlay:
             shutil.rmtree(self._backup_root, ignore_errors=True)
 
 
+# ── Check mode resolution & effective check merging ─────────────────────────
+
+_NON_RED_EXIT_CODES = frozenset({0, 2, 3, 4, 5, TIMEOUT_EXIT_CODE})
+
+
+def resolve_check_mode(check_id: str, explicit_mode: CheckMode | None) -> CheckMode:
+    """Resolve effective check evaluation mode (explicit mode always wins over prefix)."""
+    if explicit_mode is not None:
+        return explicit_mode
+    return "must_pass" if check_id.startswith("spec") else "no_regression"
+
+
+def is_clean_red_exit(rc: int, out: str) -> bool:
+    """Return True iff `rc`/`out` represents a genuine test/assertion failure (never pass/infra/launch)."""
+    return rc not in _NON_RED_EXIT_CODES and not is_launch_failure(rc, out)
+
+
+def merge_effective_checks(
+    brief_checks: list[AcceptanceCriterion],
+    contract: ProjectContract,
+    *,
+    scope_paths: list[str] | None = None,
+    include_project_checks: bool = True,
+) -> tuple[list[AcceptanceCriterion], list[str]]:
+    """Merge brief checks with project `frozen_checks` and overlapping `path_gates`.
+
+    Identical IDs deduplicate ONLY when stripped `cmd` and resolved `CheckMode` match (unioning
+    `frozen_paths`). Any same-ID command/empty-command or resolved-mode conflict raises
+    `ValueError(f"project_check_id_conflict: {id}")`.
+    """
+    if not include_project_checks:
+        return list(brief_checks), []
+
+    merged: list[AcceptanceCriterion] = []
+    seen: dict[str, tuple[int, str, CheckMode, bool]] = {}
+    frozen_paths: list[str] = []
+    seen_frozen: set[str] = set()
+
+    def _add_frozen(paths: list[str]) -> None:
+        for fp in paths:
+            if fp not in seen_frozen:
+                seen_frozen.add(fp)
+                frozen_paths.append(fp)
+
+    def _register(ac: AcceptanceCriterion, *, is_project: bool) -> None:
+        cmd = (ac.check or "").strip()
+        mode = resolve_check_mode(ac.id, ac.mode)
+        existing = seen.get(ac.id)
+        if existing is not None:
+            idx, prev_cmd, prev_mode, prev_is_project = existing
+            if is_project or prev_is_project:
+                if not cmd or not prev_cmd or cmd != prev_cmd or mode != prev_mode:
+                    raise ValueError(f"project_check_id_conflict: {ac.id}")
+            elif cmd != prev_cmd or mode != prev_mode:
+                raise ValueError(f"project_check_id_conflict: {ac.id}")
+            if merged[idx].mode is None and ac.mode is not None:
+                merged[idx] = merged[idx].model_copy(update={"mode": ac.mode})
+            if is_project and not prev_is_project:
+                seen[ac.id] = (idx, prev_cmd, prev_mode, True)
+            return
+        seen[ac.id] = (len(merged), cmd, mode, is_project)
+        merged.append(ac)
+
+    for ac in brief_checks:
+        _register(ac, is_project=False)
+
+    for fc in contract.verification.frozen_checks:
+        _register(
+            AcceptanceCriterion(id=fc.id, text=fc.id, check=fc.cmd, mode=fc.mode),
+            is_project=True,
+        )
+        _add_frozen(fc.frozen_paths)
+
+    if scope_paths is not None:
+        for gate in contract.verification.path_gates:
+            if scopes_overlap(gate.paths, scope_paths):
+                _register(
+                    AcceptanceCriterion(id=gate.id, text=gate.id, check=gate.cmd, mode=gate.mode),
+                    is_project=True,
+                )
+                _add_frozen(gate.frozen_paths)
+
+    return merged, frozen_paths
+
+
 # ── Verification ────────────────────────────────────────────────────────────
 
 
@@ -646,11 +731,20 @@ def verify_with_frozen_overlay(
         base_map = baseline_map or {}
         for ac in runnable:
             assert ac.check is not None
+            eff_mode = resolve_check_mode(ac.id, ac.mode)
+            base_info = base_map.get(ac.id)
+            raw_rc = base_info.get("exit_code") if base_info else None
+            base_rc: int | None = raw_rc if isinstance(raw_rc, int) and not isinstance(raw_rc, bool) else None
             if not overlay_ok:
                 summary.checks.append(
                     VerificationCheckResult(
-                        id=ac.id, cmd=ac.check, exit_code=-1, passed=False,
+                        id=ac.id,
+                        cmd=ac.check,
+                        exit_code=-1,
+                        passed=False,
                         excerpt="Skipped: frozen-test overlay could not be applied faithfully.",
+                        mode=eff_mode,
+                        baseline_exit_code=base_rc,
                     )
                 )
                 summary.all_passed = False
@@ -662,39 +756,60 @@ def verify_with_frozen_overlay(
                 env_allowlist=contract.verification.env_allowlist,
                 extra_env=extra_env,
             )
-            base_info = base_map.get(ac.id)
             raw_failed = base_info.get("failed_cases", []) if base_info else []
             preexisting = [str(p) for p in raw_failed] if isinstance(raw_failed, (list, tuple, set)) else []
-            raw_rc = base_info.get("exit_code") if base_info else None
-            base_rc: int | None = raw_rc if isinstance(raw_rc, int) and not isinstance(raw_rc, bool) else None
 
             summary.preexisting_failures.extend(p for p in preexisting if p not in summary.preexisting_failures)
 
             new_fails = [c for c in failed_cases if c not in preexisting]
             summary.newly_failed_cases.extend(c for c in new_fails if c not in summary.newly_failed_cases)
 
-            if rc == 0:
-                passed = True
-            elif ac.id.startswith("spec"):
-                passed = False
-            elif (
-                base_info is not None
-                and base_rc is not None
-                and base_rc == rc
-                and rc != TIMEOUT_EXIT_CODE
-                and TIMEOUT_CASE not in failed_cases
-                and TIMEOUT_CASE not in preexisting
-                and not is_launch_failure(rc, out)
-                and preexisting
-                and failed_cases
-                and not new_fails
-            ):
-                passed = True  # still red, but only with failures that were already red at baseline
-            else:
-                passed = False
+            excerpt = out[-300:]
+            if eff_mode == "must_pass":
+                passed = rc == 0
+            elif eff_mode == "expect_red":
+                passed = is_clean_red_exit(rc, out)
+            elif eff_mode == "red_to_green":
+                base_out = str(base_info.get("excerpt") or "") if base_info is not None else ""
+                base_is_red = (
+                    base_info is not None
+                    and base_rc is not None
+                    and is_clean_red_exit(base_rc, base_out)
+                )
+                if rc == 0 and base_is_red:
+                    passed = True
+                else:
+                    passed = False
+                    excerpt = f"{excerpt} [red_to_green requires failing baseline]"
+            else:  # "no_regression"
+                if rc == 0:
+                    passed = True
+                elif (
+                    base_info is not None
+                    and base_rc is not None
+                    and base_rc == rc
+                    and rc != TIMEOUT_EXIT_CODE
+                    and TIMEOUT_CASE not in failed_cases
+                    and TIMEOUT_CASE not in preexisting
+                    and not is_launch_failure(rc, out)
+                    and preexisting
+                    and failed_cases
+                    and not new_fails
+                ):
+                    passed = True  # still red, but only with failures that were already red at baseline
+                else:
+                    passed = False
 
             summary.checks.append(
-                VerificationCheckResult(id=ac.id, cmd=ac.check, exit_code=rc, passed=passed, excerpt=out[-300:])
+                VerificationCheckResult(
+                    id=ac.id,
+                    cmd=ac.check,
+                    exit_code=rc,
+                    passed=passed,
+                    excerpt=excerpt,
+                    mode=eff_mode,
+                    baseline_exit_code=base_rc,
+                )
             )
             if not passed:
                 summary.all_passed = False

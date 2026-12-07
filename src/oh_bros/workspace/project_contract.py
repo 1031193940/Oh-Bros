@@ -7,6 +7,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from oh_bros.contracts import CheckMode
 from oh_bros.paths import load_yaml_file
 
 DEFAULT_PROTECTED_PATHS = [
@@ -48,12 +49,34 @@ class FrozenCheckSpec(BaseModel):
     id: str
     cmd: str
     frozen_paths: list[str] = Field(default_factory=list)
+    mode: CheckMode | None = None
+
+
+class PathGateSpec(BaseModel):
+    id: str
+    paths: list[str] = Field(default_factory=list)
+    cmd: str
+    frozen_paths: list[str] = Field(default_factory=list)
+    mode: CheckMode | None = None
 
 
 class VerificationConfig(BaseModel):
     baseline_required: bool = True
     frozen_checks: list[FrozenCheckSpec] = Field(default_factory=list)
+    path_gates: list[PathGateSpec] = Field(default_factory=list)
     env_allowlist: list[str] = Field(default_factory=list)
+    require_checks: Literal["medium_high", "all", "none"] = "medium_high"
+    regression_test_paths: list[str] = Field(
+        default_factory=lambda: [
+            "tests/**",
+            "test/**",
+            "**/*_test.py",
+            "**/test_*.py",
+            "**/*.test.*",
+            "**/*.spec.*",
+        ]
+    )
+    max_parallel_writers: int | None = None
 
 
 class ProjectContract(BaseModel):

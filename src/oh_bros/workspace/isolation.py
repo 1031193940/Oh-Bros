@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 import hashlib
 import os
 import platform
@@ -9,11 +10,12 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from oh_bros.paths import OhBrosPaths, resolve_worktree_root
-from oh_bros.workspace.scope_lock import path_matches_pattern
+from oh_bros.workspace.scope_lock import path_matches_any, path_matches_pattern
 
 IS_WINDOWS = platform.system() == "Windows"
 _CREATE_NO_WINDOW = 0x08000000 if IS_WINDOWS else 0
@@ -229,6 +231,13 @@ def snapshot_directory_hashes(root: Path) -> dict[str, str]:
     return hashes
 
 
+def _same_path(a: Path, b: Path) -> bool:
+    try:
+        return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
+    except OSError:
+        return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+
+
 @dataclass
 class PreparedWorkspace:
     mode: str  # git_worktree | dir_snapshot | direct
@@ -239,6 +248,8 @@ class PreparedWorkspace:
     baseline_hashes: dict[str, str] = field(default_factory=dict)
     allowed_reparse: set[str] = field(default_factory=set)
     allowed_reparse_targets: dict[str, str] = field(default_factory=dict)
+    baseline_dir: Path | None = None
+    owns_baseline_dir: bool = False
 
 
 @dataclass
@@ -251,6 +262,7 @@ class WorkspaceObservation:
     head_moved: bool = False
     reparse_violations: list[str] = field(default_factory=list)
     scope_violations: list[str] = field(default_factory=list)
+    diff_sha256: str = ""
 
 
 def prepare_isolated_workspace(
@@ -271,13 +283,45 @@ def prepare_isolated_workspace(
     """
     if reuse_dir and reuse_dir.exists():
         is_git, _, head = detect_git_repo(reuse_dir)
+        if is_git:
+            return PreparedWorkspace(
+                mode="git_worktree",
+                work_dir=reuse_dir,
+                project_root=project_root,
+                base_commit=head,
+                disposable=disposable,
+            )
+        reuse_baseline: Path
+        owns_baseline = False
+        if snapshot_source is not None and snapshot_source.is_dir():
+            reuse_baseline = snapshot_source
+        else:
+            sibling_baseline = reuse_dir.parent / f"{reuse_dir.name}.baseline"
+            if (
+                sibling_baseline.is_dir()
+                and not is_reparse_or_symlink(sibling_baseline)
+                and not _same_path(sibling_baseline, reuse_dir)
+                and not _same_path(sibling_baseline, project_root)
+            ):
+                reuse_baseline = sibling_baseline
+            else:
+                if not os.path.lexists(sibling_baseline) and not _same_path(sibling_baseline, project_root):
+                    reuse_baseline = sibling_baseline
+                else:
+                    reuse_baseline = Path(
+                        tempfile.mkdtemp(prefix=f"{reuse_dir.name}.baseline-", dir=str(reuse_dir.parent))
+                    )
+                copy_tree_without_links(reuse_dir, reuse_baseline)
+                owns_baseline = True
         return PreparedWorkspace(
-            mode="git_worktree" if is_git else "dir_snapshot",
+            mode="dir_snapshot",
             work_dir=reuse_dir,
             project_root=project_root,
-            base_commit=head,
+            base_commit=None,
             disposable=disposable,
-            baseline_hashes={} if is_git else snapshot_directory_hashes(reuse_dir),
+            baseline_hashes=snapshot_directory_hashes(reuse_baseline),
+            baseline_dir=reuse_baseline,
+            owns_baseline_dir=owns_baseline,
         )
 
     wt_root = resolve_worktree_root(project_root, paths=paths)
@@ -303,11 +347,26 @@ def prepare_isolated_workspace(
                 disposable=disposable,
             )
 
-    # Non-Git or unborn-HEAD repository fallback: clean directory snapshot
+    # Non-Git or unborn-HEAD repository fallback: clean directory snapshot + immutable baseline copy
     source = snapshot_source if (snapshot_source is not None and snapshot_source.is_dir()) else project_root
     copy_tree_without_links(source, work_dir)
 
-    baseline = snapshot_directory_hashes(work_dir)
+    baseline_dir = wt_root / f"{short_name}.baseline"
+    if (
+        os.path.lexists(baseline_dir)
+        or (snapshot_source is not None and _same_path(baseline_dir, snapshot_source))
+        or _same_path(baseline_dir, project_root)
+        or _same_path(baseline_dir, work_dir)
+    ):
+        baseline_dir = Path(tempfile.mkdtemp(prefix=f"{short_name}.baseline-", dir=str(work_dir.parent)))
+    else:
+        try:
+            baseline_dir.mkdir(exist_ok=False)
+        except FileExistsError:
+            baseline_dir = Path(tempfile.mkdtemp(prefix=f"{short_name}.baseline-", dir=str(work_dir.parent)))
+    copy_tree_without_links(work_dir, baseline_dir)
+
+    baseline = snapshot_directory_hashes(baseline_dir)
     return PreparedWorkspace(
         mode="dir_snapshot",
         work_dir=work_dir,
@@ -315,6 +374,8 @@ def prepare_isolated_workspace(
         base_commit=None,
         disposable=disposable,
         baseline_hashes=baseline,
+        baseline_dir=baseline_dir,
+        owns_baseline_dir=True,
     )
 
 
@@ -418,11 +479,209 @@ def _git_committed_symlinks(work_dir: Path, base_commit: str) -> dict[str, str]:
     return symlinks
 
 
+def _normalize_rel_path(rel: str) -> str:
+    norm = rel.replace("\\", "/")
+    while norm.startswith("./") or norm.startswith("/"):
+        norm = norm[2:] if norm.startswith("./") else norm[1:]
+    return norm.rstrip("/")
+
+
+def _is_binary_bytes(data: bytes) -> bool:
+    return b"\x00" in data[:8192]
+
+
+def _split_text_lines(data: bytes) -> list[bytes]:
+    if not data:
+        return []
+    normalized = data.replace(b"\r\n", b"\n")
+    lines = normalized[:-1].split(b"\n") if normalized.endswith(b"\n") else normalized.split(b"\n")
+    return [line[:-1] if line.endswith(b"\r") else line for line in lines]
+
+
+def _read_regular_file_bytes(root: Path, rel: str) -> bytes | None:
+    norm = _normalize_rel_path(rel)
+    if not norm:
+        return None
+    parts = norm.split("/")
+    if any(p in ("", ".", "..") for p in parts):
+        return None
+    cur = root
+    for part in parts[:-1]:
+        cur = cur / part
+        try:
+            st = os.lstat(cur)
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        if is_reparse_or_symlink(cur) or not stat.S_ISDIR(st.st_mode):
+            return None
+    full = cur / parts[-1]
+    try:
+        st = os.lstat(full)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    if is_reparse_or_symlink(full) or not stat.S_ISREG(st.st_mode):
+        return None
+    try:
+        return full.read_bytes()
+    except FileNotFoundError:
+        return None
+
+
+def _diff_line_counts(before_bytes: bytes | None, after_bytes: bytes | None) -> tuple[int, int]:
+    """Return `(added_lines, removed_lines)` for regular non-binary files (`(0, 0)` if either side is binary)."""
+    if before_bytes is not None and _is_binary_bytes(before_bytes):
+        return 0, 0
+    if after_bytes is not None and _is_binary_bytes(after_bytes):
+        return 0, 0
+    if before_bytes is None:
+        if after_bytes is None:
+            return 0, 0
+        return len(_split_text_lines(after_bytes)), 0
+    if after_bytes is None:
+        return 0, len(_split_text_lines(before_bytes))
+    before_lines = _split_text_lines(before_bytes)
+    after_lines = _split_text_lines(after_bytes)
+    if before_lines == after_lines:
+        return 0, 0
+    added = 0
+    removed = 0
+    sm = difflib.SequenceMatcher(None, before_lines, after_lines, autojunk=False)
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "insert":
+            added += j2 - j1
+        elif tag == "delete":
+            removed += i2 - i1
+        elif tag == "replace":
+            removed += i2 - i1
+            added += j2 - j1
+    return added, removed
+
+
+def _describe_workspace_entry(work_dir: Path, rel: str) -> tuple[str, str]:
+    parts = rel.split("/")
+    if not rel or any(p in ("", ".", "..") for p in parts):
+        return "invalid", "<invalid>"
+    cur = work_dir
+    for part in parts[:-1]:
+        cur = cur / part
+        if not os.path.lexists(cur):
+            return "deleted", "<deleted>"
+        if is_reparse_or_symlink(cur):
+            return "reparse", "<reparse>"
+    full = cur / parts[-1]
+    if not os.path.lexists(full):
+        return "deleted", "<deleted>"
+    if is_reparse_or_symlink(full):
+        return "reparse", "<reparse>"
+    if full.is_file():
+        try:
+            return "file", hashlib.sha256(full.read_bytes()).hexdigest()
+        except OSError:
+            return "unreadable", "<unreadable>"
+    if full.is_dir():
+        return "dir", "<dir>"
+    return "other", "<other>"
+
+
+def compute_workspace_diff_sha256(work_dir: Path, touched_files: list[str]) -> str:
+    """Compute canonical SHA-256 over sorted deduplicated normalized `/` rel paths and entry state/content."""
+    hasher = hashlib.sha256()
+    norm_paths = sorted({_normalize_rel_path(p) for p in touched_files if _normalize_rel_path(p)})
+    for rel in norm_paths:
+        kind, token = _describe_workspace_entry(work_dir, rel)
+        rel_bytes = rel.encode("utf-8")
+        hasher.update(f"{len(rel_bytes)}:".encode("ascii"))
+        hasher.update(rel_bytes)
+        hasher.update(b"\0")
+        hasher.update(kind.encode("ascii"))
+        hasher.update(b"\0")
+        hasher.update(token.encode("ascii"))
+        hasher.update(b"\n")
+    return hasher.hexdigest()
+
+
+def compute_diff_budget_stats(
+    work_dir: Path,
+    *,
+    ws: PreparedWorkspace,
+    touched_files: list[str],
+    regression_test_paths: list[str],
+    baseline_dir: Path | None = None,
+) -> tuple[int, int, int]:
+    """Compute `(non_test_lines, total_lines, total_files)` for the supplied `touched_files` list."""
+    norm_touched = sorted({_normalize_rel_path(p) for p in touched_files if _normalize_rel_path(p)})
+    if not norm_touched:
+        return 0, 0, 0
+
+    non_test_lines = 0
+    total_lines = 0
+
+    if ws.mode == "git_worktree" and ws.base_commit:
+        numstat = _run_git(
+            work_dir,
+            [*_QUOTE_OFF, "diff", "--ignore-cr-at-eol", "--numstat", "-z", "--no-renames", ws.base_commit],
+        )
+        if numstat.returncode != 0:
+            detail = (numstat.stderr or numstat.stdout or "").strip()
+            raise RuntimeError(f"git diff --numstat failed (rc={numstat.returncode}): {detail}")
+        numstat_map: dict[str, tuple[int, int]] = {}
+        for a, r, fname in _parse_numstat_z(numstat.stdout or ""):
+            key = _normalize_rel_path(fname)
+            add_n = int(a) if a.isdigit() else 0
+            rem_n = int(r) if r.isdigit() else 0
+            prev_a, prev_r = numstat_map.get(key, (0, 0))
+            numstat_map[key] = (prev_a + add_n, prev_r + rem_n)
+
+        status_res = _run_git(work_dir, [*_QUOTE_OFF, "status", "--porcelain=v1", "-z", "-uall"])
+        if status_res.returncode != 0:
+            detail = (status_res.stderr or status_res.stdout or "").strip()
+            raise RuntimeError(f"git status failed (rc={status_res.returncode}): {detail}")
+        untracked_set: set[str] = set()
+        for xy, path in _parse_porcelain_z(status_res.stdout or ""):
+            if xy == "??" and path:
+                untracked_set.add(_normalize_rel_path(path))
+
+        for rel in norm_touched:
+            add_n = 0
+            rem_n = 0
+            if rel in numstat_map:
+                a_n, r_n = numstat_map[rel]
+                add_n += a_n
+                rem_n += r_n
+            if rel in untracked_set:
+                raw_bytes = _read_regular_file_bytes(work_dir, rel)
+                u_add, _ = _diff_line_counts(None, raw_bytes)
+                add_n += u_add
+            file_lines = add_n + rem_n
+            total_lines += file_lines
+            if not (regression_test_paths and path_matches_any(rel, regression_test_paths)):
+                non_test_lines += file_lines
+    else:
+        eff_baseline_dir = baseline_dir if baseline_dir is not None else ws.baseline_dir
+        for rel in norm_touched:
+            if eff_baseline_dir is not None:
+                before_bytes = _read_regular_file_bytes(eff_baseline_dir, rel)
+                after_bytes = _read_regular_file_bytes(work_dir, rel)
+                add_n, rem_n = _diff_line_counts(before_bytes, after_bytes)
+            elif rel not in ws.baseline_hashes:
+                after_bytes = _read_regular_file_bytes(work_dir, rel)
+                add_n, rem_n = _diff_line_counts(None, after_bytes)
+            else:
+                add_n, rem_n = 0, 0
+            file_lines = add_n + rem_n
+            total_lines += file_lines
+            if not (regression_test_paths and path_matches_any(rel, regression_test_paths)):
+                non_test_lines += file_lines
+
+    return non_test_lines, total_lines, len(norm_touched)
+
+
 def observe_workspace_changes(
     ws: PreparedWorkspace,
     *,
     read_only: bool,
     write_scope: list[str],
+    baseline_dir: Path | None = None,
 ) -> WorkspaceObservation:
     """Compute observed diff, untracked files, HEAD tampering, reparse escapes, and scope violations."""
     obs = WorkspaceObservation()
@@ -448,6 +707,9 @@ def observe_workspace_changes(
             ws.work_dir,
             [*_QUOTE_OFF, "diff", "--ignore-cr-at-eol", "--numstat", "-z", "--no-renames", ws.base_commit],
         )
+        if numstat.returncode != 0:
+            detail = (numstat.stderr or numstat.stdout or "").strip()
+            raise RuntimeError(f"git diff --numstat failed (rc={numstat.returncode}): {detail}")
         seen: set[str] = set()
         for a, r, fname in _parse_numstat_z(numstat.stdout or ""):
             if fname not in seen:
@@ -460,25 +722,52 @@ def observe_workspace_changes(
 
         # Explicitly capture untracked files (git diff alone misses them!) — NUL-delimited, never stripped
         status_res = _run_git(ws.work_dir, [*_QUOTE_OFF, "status", "--porcelain=v1", "-z", "-uall"])
+        if status_res.returncode != 0:
+            detail = (status_res.stderr or status_res.stdout or "").strip()
+            raise RuntimeError(f"git status failed (rc={status_res.returncode}): {detail}")
         for xy, path in _parse_porcelain_z(status_res.stdout or ""):
             if xy == "??" and path:
                 norm_path = path.replace("\\", "/")
                 if norm_path == ".oh-bros-cargo-target" or norm_path.startswith(".oh-bros-cargo-target/"):
                     continue
                 obs.untracked_files.append(path)
+                raw_bytes = _read_regular_file_bytes(ws.work_dir, path)
+                add_n, _ = _diff_line_counts(None, raw_bytes)
+                obs.added_lines += add_n
     else:
         after = snapshot_directory_hashes(ws.work_dir)
-        before = ws.baseline_hashes
+        eff_baseline_dir = baseline_dir if baseline_dir is not None else ws.baseline_dir
+        if baseline_dir is not None and (ws.baseline_dir is None or not _same_path(baseline_dir, ws.baseline_dir)):
+            before = snapshot_directory_hashes(baseline_dir)
+        else:
+            before = ws.baseline_hashes
         for rel, h in after.items():
             if rel not in before:
                 obs.untracked_files.append(rel)
+                after_bytes = _read_regular_file_bytes(ws.work_dir, rel)
+                add_n, rem_n = _diff_line_counts(None, after_bytes)
+                obs.added_lines += add_n
+                obs.removed_lines += rem_n
             elif before[rel] != h:
                 obs.diff_files.append(rel)
+                if eff_baseline_dir is not None:
+                    before_bytes = _read_regular_file_bytes(eff_baseline_dir, rel)
+                    after_bytes = _read_regular_file_bytes(ws.work_dir, rel)
+                    add_n, rem_n = _diff_line_counts(before_bytes, after_bytes)
+                    obs.added_lines += add_n
+                    obs.removed_lines += rem_n
         for rel in before:
             if rel not in after:
                 obs.diff_files.append(rel)
+                if eff_baseline_dir is not None:
+                    before_bytes = _read_regular_file_bytes(eff_baseline_dir, rel)
+                    add_n, rem_n = _diff_line_counts(before_bytes, None)
+                    obs.added_lines += add_n
+                    obs.removed_lines += rem_n
 
     all_touched = sorted(set(obs.diff_files) | set(obs.untracked_files))
+    digest_paths = sorted(set(all_touched) | set(obs.reparse_violations))
+    obs.diff_sha256 = compute_workspace_diff_sha256(ws.work_dir, digest_paths)
     if read_only:
         obs.scope_violations = all_touched
     elif write_scope:
@@ -489,9 +778,17 @@ def observe_workspace_changes(
 
 def cleanup_workspace(ws: PreparedWorkspace) -> None:
     """Safely remove disposable worktrees or snapshots."""
-    if not ws.work_dir.exists():
-        return
-    if ws.mode == "git_worktree":
-        _run_git(ws.project_root, ["worktree", "remove", "--force", str(ws.work_dir)])
     if ws.work_dir.exists():
-        shutil.rmtree(ws.work_dir, ignore_errors=True)
+        if ws.mode == "git_worktree":
+            _run_git(ws.project_root, ["worktree", "remove", "--force", str(ws.work_dir)])
+        if ws.work_dir.exists():
+            shutil.rmtree(ws.work_dir, ignore_errors=True)
+    if (
+        ws.owns_baseline_dir
+        and ws.baseline_dir is not None
+        and ws.baseline_dir.exists()
+        and not _same_path(ws.baseline_dir, ws.work_dir)
+        and not _same_path(ws.baseline_dir, ws.project_root)
+        and _same_path(ws.baseline_dir.parent, ws.work_dir.parent)
+    ):
+        shutil.rmtree(ws.baseline_dir, ignore_errors=True)

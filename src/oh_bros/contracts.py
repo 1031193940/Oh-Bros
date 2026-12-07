@@ -204,10 +204,14 @@ class AgentRecord(BaseModel):
     checked_at: str = Field(default_factory=utc_now_iso)
 
 
+CheckMode = Literal["must_pass", "red_to_green", "expect_red", "no_regression"]
+
+
 class AcceptanceCriterion(BaseModel):
     id: str
     text: str
     check: str | None = None
+    mode: CheckMode | None = None
 
 
 class TaskBrief(BaseModel):
@@ -222,6 +226,8 @@ class TaskBrief(BaseModel):
     access: AccessMode = AccessMode.READ_ONLY
     write_scope: list[str] = Field(default_factory=list)
     max_changed_lines: int = 500
+    max_changed_files: int | None = None
+    max_inner_heal: int = 0
     allow_dependency_changes: bool = False
     agent: str = "auto"  # "auto" or explicit agent_id
     model: str | None = None
@@ -233,6 +239,7 @@ class TaskBrief(BaseModel):
     provider_channel: str | None = None
     exclude_families: list[str] = Field(default_factory=list)
     override_reason: str | None = None
+    safety_override_reason: str | None = None
     depends_on: list[str] = Field(default_factory=list)
     session_mode: Literal["fresh", "resume"] = "fresh"
     resume_session_id: str | None = None
@@ -273,6 +280,8 @@ class VerificationCheckResult(BaseModel):
     exit_code: int
     passed: bool
     excerpt: str = ""
+    mode: CheckMode | Literal[""] = ""
+    baseline_exit_code: int | None = None
 
 
 class ObservedReport(BaseModel):
@@ -297,6 +306,9 @@ class ObservedReport(BaseModel):
     untracked_files: list[str] = Field(default_factory=list)
     added_lines: int = 0
     removed_lines: int = 0
+    diff_sha256: str = ""
+    budget_violations: list[str] = Field(default_factory=list)
+    inner_heal_rounds: int = 0
     scope_violations: list[str] = Field(default_factory=list)
     reverted_violations: list[str] = Field(default_factory=list)
     revert_failures: list[str] = Field(default_factory=list)
@@ -324,6 +336,10 @@ class ObservedReport(BaseModel):
     output_tokens: int | None = None
     cost_usd: float | None = None
     review_independence: str = "independent"
+    review_verdict: str = ""
+    review_target: str | None = None
+    integration_state_id: str | None = None
+    spec_digest: str = ""
 
 
 class TaskExecutionResult(BaseModel):
