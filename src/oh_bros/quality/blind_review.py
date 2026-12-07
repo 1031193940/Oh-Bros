@@ -17,13 +17,17 @@ from oh_bros.workspace.isolation import (
     _run_git,
     detect_git_repo,
     is_reparse_or_symlink,
+    is_secret_filename,
     snapshot_directory_hashes,
 )
 
+from oh_bros.workspace.scope_lock import path_matches_any
+
 # Legacy default for callers without native host information.
 WORKSPACE_DIFF_IMPLICIT_FAMILY = "google"
-_MAX_UNTRACKED_FILE_BYTES = 64_000
-_MAX_DIFF_CHARS = 24_000
+BLIND_REVIEW_MAX_DIFF_CHARS = 64_000
+_MAX_UNTRACKED_FILE_BYTES = BLIND_REVIEW_MAX_DIFF_CHARS
+_MAX_DIFF_CHARS = BLIND_REVIEW_MAX_DIFF_CHARS
 _SKIP_DIRS = {".git", ".venv", "node_modules", "__pycache__", ".oh-bros-cargo-target"}
 _TARGET_SAFE_RE = re.compile(r"[^A-Za-z0-9._-]")
 
@@ -41,6 +45,27 @@ class BlindReviewPack:
     pack_path: Path
     implementer_families: list[str] = field(default_factory=list)
     diff_files_count: int = 0
+    truncated: bool = False
+    omitted_files: list[str] = field(default_factory=list)
+    integration_state_id: str | None = None
+    diff_sha256: str = ""
+    spec_digest: str = ""
+
+
+def parse_blind_review_pack_metadata(pack_path: Path) -> dict[str, str]:
+    with pack_path.open(encoding="utf-8") as stream:
+        next(stream, None)
+        fields = {}
+        for line in stream:
+            key, separator, value = line.rstrip("\n").partition(": ")
+            if not separator:
+                break
+            fields[key] = value
+    return fields
+
+
+def _visible(rel: str, paths: list[str] | None) -> bool:
+    return not is_secret_filename(Path(rel).name) and (not paths or path_matches_any(rel, paths))
 
 
 def compute_spec_digest(briefs: list[TaskBrief]) -> str:
@@ -52,7 +77,7 @@ def compute_spec_digest(briefs: list[TaskBrief]) -> str:
     payload = [
         {
             "acceptance_criteria": [
-                {"id": ac.id, "text": ac.text, "check": ac.check or ""} for ac in b.acceptance_criteria
+                {"id": ac.id, "text": ac.text, "check": ac.check or "", "mode": ac.mode} for ac in b.acceptance_criteria
             ],
             "non_goals": list(b.non_goals),
             "frozen_paths": sorted(b.frozen_paths),
@@ -77,52 +102,62 @@ def _is_probably_binary(data: bytes) -> bool:
 def _add_file_section(rel: str, data: bytes) -> str:
     """Render one untracked/new file as a unified add-file diff section."""
     header = f"diff --git a/{rel} b/{rel}\nnew file mode 100644\n--- /dev/null\n+++ b/{rel}\n"
+    truncated = "\\ (truncated)\n" if len(data) > _MAX_UNTRACKED_FILE_BYTES else ""
     if _is_probably_binary(data):
-        return header + f"Binary file {rel} ({len(data)} bytes) not shown\n"
+        return header + f"Binary file {rel} not shown\n" + truncated
     text = data[:_MAX_UNTRACKED_FILE_BYTES].decode("utf-8", errors="replace")
     lines = text.splitlines()
     body = "".join(f"+{line}\n" for line in lines)
-    truncated = "\\ (truncated)\n" if len(data) > _MAX_UNTRACKED_FILE_BYTES else ""
     return header + f"@@ -0,0 +1,{len(lines)} @@\n" + body + truncated
 
 
-def _workspace_diff_git(project_root: Path) -> tuple[str, set[str]]:
+def _workspace_diff_git(project_root: Path, paths: list[str] | None, *refs: str) -> tuple[str, set[str]]:
+    args = ["--literal-pathspecs", "-c", "core.quotePath=false", "diff", "--no-ext-diff", "--no-textconv", "--find-renames"]
+    fields = iter(_run_git(project_root, [*args, "--name-status", "-z", *refs]).stdout.split("\0"))
     files: set[str] = set()
-    tracked = _run_git(project_root, ["-c", "core.quotePath=false", "diff", "--ignore-cr-at-eol", "HEAD"]).stdout or ""
-    names = _run_git(project_root, ["-c", "core.quotePath=false", "diff", "--name-only", "-z", "HEAD"]).stdout or ""
-    files.update(n for n in names.split("\0") if n)
+    sections: list[str] = []
+    for status in filter(None, fields):
+        old = next(fields)
+        new = next(fields) if status.startswith(("R", "C")) else old
+        if _visible(old, paths) and _visible(new, paths):
+            files.add(new)
+            sections.append(_run_git(project_root, [*args, "--ignore-cr-at-eol", *refs, "--", *dict.fromkeys((old, new))]).stdout)
+    if len(refs) > 1:
+        return "\n".join(sections), files
     untracked_raw = _run_git(
         project_root, ["-c", "core.quotePath=false", "ls-files", "-z", "--others", "--exclude-standard"]
     ).stdout or ""
-    sections: list[str] = [tracked] if tracked else []
     budget = _MAX_DIFF_CHARS
     for rel in sorted(n for n in untracked_raw.split("\0") if n):
-        if rel.split("/", 1)[0] in _SKIP_DIRS:
+        if rel.split("/", 1)[0] in _SKIP_DIRS or not _visible(rel, paths):
             continue
         full = project_root / rel
         if is_reparse_or_symlink(full) or not full.is_file():
             continue
         files.add(rel)
-        if budget <= 0:
-            continue
         try:
-            data = full.read_bytes()
+            with full.open("rb") as stream:
+                data = stream.read(_MAX_UNTRACKED_FILE_BYTES + 1) if budget > 0 else b""
+                section = _add_file_section(rel, data)
+                if len(data) > _MAX_UNTRACKED_FILE_BYTES or budget <= 0:
+                    stream.seek(0)
+                    digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                    section = section.removesuffix("\\ (truncated)\n") + f"\\ content-sha256 {digest}\n\\ (truncated)\n"
         except OSError:
             continue
-        section = _add_file_section(rel, data)
         budget -= len(section)
         sections.append(section)
     return "\n".join(sections), files
 
 
-def _workspace_diff_snapshot(project_root: Path, baseline: Path | None) -> tuple[str, set[str]]:
+def _workspace_diff_snapshot(project_root: Path, baseline: Path | None, paths: list[str] | None) -> tuple[str, set[str]]:
     import difflib
 
-    current = {k: v for k, v in snapshot_directory_hashes(project_root).items() if k.split("/", 1)[0] not in _SKIP_DIRS}
+    current = {k: v for k, v in snapshot_directory_hashes(project_root).items() if _visible(k, paths) and k.split("/", 1)[0] not in _SKIP_DIRS}
     if baseline is None or not baseline.is_dir():
-        listing = "\n".join(f"# workspace file: {rel}" for rel in sorted(current))
+        listing = "\n".join(f"diff --git a/{rel} b/{rel}\n# workspace file: {rel}" for rel in sorted(current))
         return listing, set(current)
-    before = {k: v for k, v in snapshot_directory_hashes(baseline).items() if k.split("/", 1)[0] not in _SKIP_DIRS}
+    before = {k: v for k, v in snapshot_directory_hashes(baseline).items() if _visible(k, paths) and k.split("/", 1)[0] not in _SKIP_DIRS}
     sections: list[str] = []
     files: set[str] = set()
     budget = _MAX_DIFF_CHARS
@@ -131,6 +166,7 @@ def _workspace_diff_snapshot(project_root: Path, baseline: Path | None) -> tuple
             continue
         files.add(rel)
         if budget <= 0:
+            sections.append(f"diff --git a/{rel} b/{rel}\n# {before.get(rel)}..{current.get(rel)}\n\\ (truncated)\n")
             continue
         old = (baseline / rel).read_bytes() if rel in before else b""
         new = (project_root / rel).read_bytes() if rel in current else b""
@@ -156,6 +192,7 @@ def build_blind_review_pack(
     target: str = "integration",  # "integration" | "workspace_diff" | specific task_id
     ledger: Ledger,
     paths: OhBrosPaths | None = None,
+    review_paths: list[str] | None = None,
 ) -> BlindReviewPack:
     """Build a sanitized blind review pack containing ONLY spec, observed diff, and observed checks.
 
@@ -176,33 +213,36 @@ def build_blind_review_pack(
     observed_blocks: list[str] = []
     diff_text = ""
     diff_files: set[str] = set()
+    state_id = None
 
     if target == "integration":
+        from oh_bros.workspace.integrator import _integration_state_id
+
         # Only what actually landed on the integration branch (never merely `succeeded` work).
-        merged_ids = {row["task_id"] for row in ledger.list_integrations(run_id) if row["status"] == "merged"}
         selected_tasks = [
             t for t in tasks
-            if t["task_id"] in merged_ids
-            and t.get("integrated")
+            if t.get("integrated")
             and TaskBrief.model_validate_json(t["brief_json"]).access == AccessMode.WRITE
         ]
         # Compute integrated total diff if integration worktree exists
         int_wt_str = run_row.get("integration_worktree")
         base_commit = run_row.get("base_commit")
-        if int_wt_str and Path(int_wt_str).exists() and base_commit:
+        if int_wt_str and Path(int_wt_str).is_dir():
             int_wt = Path(int_wt_str)
-            diff_text = _run_git(int_wt, ["diff", "--ignore-cr-at-eol", str(base_commit), "HEAD"]).stdout or ""
-            names = (_run_git(int_wt, ["diff", "--name-only", str(base_commit), "HEAD"]).stdout or "").splitlines()
-            diff_files.update(n.strip() for n in names if n.strip())
+            state_id = _integration_state_id(run_dir, int_wt, git=bool(base_commit))
+            diff_text, diff_files = (_workspace_diff_git(int_wt, review_paths, base_commit, "HEAD") if base_commit
+                                     else _workspace_diff_snapshot(int_wt, run_dir / "baseline_snapshot", review_paths))
+            if state_id != _integration_state_id(run_dir, int_wt, git=bool(base_commit)):
+                raise ValueError("Integration changed during blind review pack generation.")
     elif target == "workspace_diff":
         # Player-Coach Module A: review the LIVE workspace (direct native edits + integrated changes).
         project_root = Path(run_row["project_root"])
         implementer_families.add(resolve_host_native_family(paths)[0])
         is_git, toplevel, _ = detect_git_repo(project_root)
         if is_git and toplevel:
-            diff_text, ws_files = _workspace_diff_git(toplevel)
+            diff_text, ws_files = _workspace_diff_git(toplevel, review_paths, "HEAD")
         else:
-            diff_text, ws_files = _workspace_diff_snapshot(project_root, run_dir / "baseline_snapshot")
+            diff_text, ws_files = _workspace_diff_snapshot(project_root, run_dir / "baseline_snapshot", review_paths)
         diff_files.update(ws_files)
         selected_tasks = [
             t for t in tasks
@@ -228,12 +268,14 @@ def build_blind_review_pack(
         if t.get("result_json"):
             res = json.loads(t["result_json"])
             obs = res.get("observed", {})
-            diff_files.update(obs.get("diff_files", []))
-            diff_files.update(obs.get("untracked_files", []))
-            if not diff_text and target != "workspace_diff" and obs.get("diff_artifact_ref"):
-                dp = Path(obs["diff_artifact_ref"])
-                if dp.exists():
-                    diff_text += f"\n# Task {t['task_id']} diff\n" + dp.read_text(encoding="utf-8", errors="replace")
+            if target == t["task_id"]:
+                review_paths = brief.review_paths if review_paths is None else review_paths
+                diff_files.update(obs.get("diff_files", []))
+                diff_files.update(obs.get("untracked_files", []))
+                if obs.get("diff_artifact_ref"):
+                    dp = Path(obs["diff_artifact_ref"])
+                    if dp.exists():
+                        diff_text = dp.read_text(encoding="utf-8", errors="replace")
 
             chk_summary = [
                 f"{c['id']}={'PASS' if c['passed'] else 'FAIL'}(rc={c['exit_code']})"
@@ -246,10 +288,45 @@ def build_blind_review_pack(
                 f"newly_failed={obs.get('newly_failed_cases', [])}"
             )
 
-    sanitized_diff = _sanitize_text(diff_text)[:_MAX_DIFF_CHARS]
+    reported = diff_files
+    diff_files = {name for name in reported if _visible(name, review_paths)}
+    patches: dict[str, str] = {}
+    for chunk in re.split(r"(?m)^(?=diff --git )", diff_text):
+        pair = re.fullmatch(r"diff --git a/(.+?) b/(.+)", chunk.partition("\n")[0])
+        if pair:
+            old, new = pair.groups()
+            metadata = chunk.partition("\n@@")[0]
+            aliases = re.findall(r"(?m)^(?:rename|copy) (?:from|to) (.+)$", metadata)
+            if re.search(r"[^\n]diff --git [^\n]+\n(?:--- |Binary file )", chunk):
+                continue  # Legacy snapshot patch with a missing file boundary.
+            aliases.extend(re.findall(r"(?m)^(?:--- a/|\+\+\+ b/)([^\t\n]+)", metadata))
+            if new in diff_files and _visible(old, review_paths) and all(name in (old, new) for name in aliases):
+                patches[new] = chunk
+    if not patches and reported == diff_files and len(diff_files) == 1 and diff_text.startswith("+"):
+        if all(line.startswith("+") for line in diff_text.splitlines()):
+            patches[next(iter(diff_files))] = diff_text
+    diff_parts = []
+    omitted = sorted(diff_files.difference(patches))
+    remaining = _MAX_DIFF_CHARS
+    diff_hash = hashlib.sha256()
+    for name, patch in patches.items():
+        section = _sanitize_text(patch)
+        diff_hash.update(patch.encode("utf-8"))
+        diff_parts.append(section[:remaining])
+        if len(section) > remaining or not patch or patch.rstrip("\n").endswith("\n\\ (truncated)"):
+            omitted.append(name)
+        remaining = max(0, remaining - len(section))
+    sanitized_diff = "".join(diff_parts)
+    diff_sha256 = diff_hash.hexdigest()
     spec_digest = compute_spec_digest(selected_briefs)
     sections = [
         f"# Blind Review Pack (`run={run_id}`, `target={target}`)",
+        f"review_target: {target}",
+        f"diff_sha256: {diff_sha256}",
+        f"spec_digest: {spec_digest}",
+        f"integration_state_id: {state_id or ''}",
+        f"truncated: {json.dumps(bool(omitted))}",
+        f"omitted_files: {json.dumps(omitted)}",
         "",
         f"- **Spec Digest**: `{spec_digest}`",
         "",
@@ -277,10 +354,13 @@ def build_blind_review_pack(
         "",
     ]
 
-    pack_path = run_dir / "reviews" / f"blind-{_TARGET_SAFE_RE.sub('_', target)[:80]}.md"
-    write_text_atomic(pack_path, "\n".join(sections))
+    content = "\n".join(sections)
+    identity = hashlib.sha256(content.encode()).hexdigest()[:16]
+    pack_path = run_dir / "reviews" / f"blind-{_TARGET_SAFE_RE.sub('_', target)[:80]}-{identity}.md"
+    write_text_atomic(pack_path, content)
     return BlindReviewPack(
         pack_path=pack_path,
         implementer_families=sorted(implementer_families),
-        diff_files_count=len(diff_files),
+        diff_files_count=len(diff_files), truncated=bool(omitted), omitted_files=omitted,
+        integration_state_id=state_id, diff_sha256=diff_sha256, spec_digest=spec_digest,
     )

@@ -9,6 +9,7 @@ Supports:
 
 from __future__ import annotations
 
+import json
 import re
 from datetime import datetime, timedelta, timezone
 from typing import Tuple
@@ -178,7 +179,16 @@ def _excerpt(text: str, max_len: int = 240) -> str:
 
 def _non_json_lines(text: str) -> str:
     """Raw CLI log lines only: drop JSON event lines, which carry model prose and tool transcripts."""
-    return "\n".join(line for line in (text or "").splitlines() if not line.lstrip().startswith(("{", "[")))
+    kept = []
+    for line in (text or "").splitlines():
+        if line.lstrip().startswith(("{", "[")):
+            try:
+                json.loads(line)
+                continue
+            except (ValueError, RecursionError):
+                pass
+        kept.append(line)
+    return "\n".join(kept)
 
 
 def is_model_catalog_error(text: str) -> bool:

@@ -974,7 +974,7 @@ class DiscoveryEngine:
                         continue
                     if event is None:
                         continue
-                    watchdog.mark_event(event_type=event.kind)
+                    watchdog.mark_event(event_type=event.kind, call_id=event.call_id)
                     if event.kind == "tool_start" and event.call_id and event.tool_name:
                         tool_calls[event.call_id] = event.tool_name
                     elif event.kind == "tool_end" and event.text:
@@ -1026,7 +1026,7 @@ class DiscoveryEngine:
              if (tag := detect_sandbox_error_signature(output))),
             None,
         )
-        if kind not in _CHANNEL_PROBE_FAILURES and (errors or stderr_text):
+        if kind not in _CHANNEL_PROBE_FAILURES and (errors or (exit_code != 0 and stderr_text)):
             # Shell signatures take precedence in task classification. Probe health also tracks provider failures.
             for diagnostics in (*errors, stderr_text):
                 channel_kind, channel_detail = classify_failure(exit_code=1, stdout_text="", stderr_text=diagnostics)

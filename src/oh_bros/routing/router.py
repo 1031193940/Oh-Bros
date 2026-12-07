@@ -55,6 +55,7 @@ class RouteDecision:
     selected_tier: str | None = None
     selected_family: str | None = None
     policy_override: bool = False
+    review_independence: str = "independent"
 
 
 @dataclass
@@ -208,6 +209,9 @@ class Router:
         ):
             return f"mode '{mode}' circuit-broken on v{version}: {breaker.reason[:60]}"
 
+        probe = agent.mode_probes.get(mode)
+        if brief.requires_shell and probe and probe.sandbox_mode == sandbox_mode and probe.shell_passed is False:
+            return f"shell unavailable in {mode} mode"
         required = _required_capability(brief)
         if required not in agent.capabilities:
             return f"missing capabilities: {required}"
@@ -226,7 +230,9 @@ class Router:
             return f"credential={option.credential.value}"
         if option.credential == CredentialStatus.UNKNOWN and not allow_unknown:
             return "credential=unknown (channel requires verification)"
-        if reason := _family_rejection(option, brief):
+        if (reason := _family_rejection(option, brief)) and not (
+            brief.role == TaskRole.VERIFY_REVIEW and (brief.override_reason or "").strip()
+        ):
             return reason
 
         channel = option.provider_channel
@@ -293,6 +299,8 @@ class Router:
         chain.extend((agent_id,) for agent_id in by_id if agent_id not in ordered_ids)
         options_by_id = {agent_id: self._options(agent, preferences) for agent_id, agent in by_id.items()}
         filtered: dict[str, str] = {}
+
+        channel_load = Counter(row["account_key"] for row in self.ledger.list_active_leases())
 
         def flagship_hint() -> str:
             if target != ModelTier.FLAGSHIP:
@@ -369,6 +377,11 @@ class Router:
                     label = agent_id if len(options) == 1 else f"{group}#{option.slug}"
                     rejections = fallback_rejections if below and fallback else filtered
                     rejections[label] = reason
+            if brief.role == TaskRole.VERIFY_REVIEW and override:
+                independent = [item for item in eligible + below_candidates if not _family_rejection(item.option, brief)]
+                if independent:
+                    eligible = [item for item in eligible if item in independent]
+                    below_candidates = [item for item in below_candidates if item in independent]
             if eligible:
                 below_counts.update(f"{item.agent.agent_id}@{item.option.provider_channel}" for item in below_candidates)
             filtered.update(fallback_rejections)
@@ -419,6 +432,7 @@ class Router:
                 selected_account_fingerprint=option.account_fingerprint,
                 selected_tier=option.tier.value,
                 selected_family=option.family,
+                review_independence="degraded" if _family_rejection(option, brief) else "independent",
             )
 
         pinned_agent = brief.agent if brief.agent and brief.agent != "auto" else None
@@ -443,10 +457,10 @@ class Router:
                         not pair.effort_met,
                         abs(_TIER_ORDER.index(pair.option.tier) - requested_tier) if requested_tier is not None else 0,
                         -_TIER_ORDER.index(pair.option.tier) if rank_tiers else 0,
-                        pair.option.provider_channel != pair.agent.provider_channel, pair.option.slug != pair.agent.default_model,
+                        channel_load[pair.option.provider_channel], pair.option.provider_channel != pair.agent.provider_channel, pair.option.slug != pair.agent.default_model,
                     ))
                 else:
-                    pinned_options.sort(key=lambda pair: (not pair.effort_met, shell_broken(pair.agent)))
+                    pinned_options.sort(key=lambda pair: (not pair.effort_met, shell_broken(pair.agent), channel_load[pair.option.provider_channel]))
                 return decision(pinned_options[0], pinned_options[1:])
             request = pinned_agent if pinned_agent is not None else (brief.model or "")
             if not filtered:
@@ -478,7 +492,7 @@ class Router:
         tier_order = (target, *_TIER_ORDER[target_index + 1:], *reversed(_TIER_ORDER[:target_index]))
         eligible.sort(key=lambda pair: (
             not pair.effort_met, tier_order.index(pair.option.tier), shell_broken(pair.agent),
-            pair.option.tier_src == "inferred",
+            pair.option.tier_src == "inferred", channel_load[pair.option.provider_channel],
         ))
         best = eligible[0]
         reasons = [pin_failure] if pin_failure else []

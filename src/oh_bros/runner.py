@@ -48,6 +48,7 @@ from oh_bros.contracts import (
     ObservedReport,
     TaskBrief,
     TaskExecutionResult,
+    TaskRole,
     TaskState,
     VerificationCheckResult,
 )
@@ -63,13 +64,16 @@ from oh_bros.execution.sandbox_policy import (
 )
 from oh_bros.execution.watchdog import ActivityWatchdog
 from oh_bros.paths import OhBrosPaths, ensure_dirs, load_yaml_file, resolve_paths, resolve_worktree_root
-from oh_bros.quality.baseline import ensure_baseline
+from oh_bros.quality.baseline import ensure_baseline, is_launch_failure
+from oh_bros.quality.blind_review import BLIND_REVIEW_MAX_DIFF_CHARS, build_blind_review_pack, parse_blind_review_pack_metadata
 from oh_bros.quality.report_parser import (
+    _escape_upstream_close,
     detect_tool_degraded,
+    extract_review_verdict,
     parse_claimed_report,
     render_worker_prompt,
 )
-from oh_bros.quality.verifier import freeze_test_paths, verify_with_frozen_overlay
+from oh_bros.quality.verifier import freeze_test_paths, is_clean_red_exit, merge_effective_checks, verify_with_frozen_overlay
 from oh_bros.routing import circuit_breaker as _cb
 from oh_bros.routing.circuit_breaker import (
     CircuitBreakerManager,
@@ -78,7 +82,7 @@ from oh_bros.routing.circuit_breaker import (
     mode_breaker_key,
 )
 from oh_bros.routing.router import _native_dsh_file_only
-from oh_bros.storage.artifacts import write_text_atomic
+from oh_bros.storage.artifacts import write_bytes_atomic, write_text_atomic
 from oh_bros.storage.mission_view import update_mission_file
 from oh_bros.storage.sqlite_ledger import ConflictError, Ledger
 from oh_bros.ui.live_state import LiveActivityTracker
@@ -87,13 +91,16 @@ from oh_bros.workspace.isolation import (
     PreparedWorkspace,
     _run_git,
     cleanup_workspace,
+    compute_diff_budget_stats,
+    compute_workspace_diff_sha256,
     copy_tree_without_links,
     detect_git_repo,
     observe_workspace_changes,
     prepare_isolated_workspace,
     snapshot_directory_hashes,
 )
-from oh_bros.workspace.project_contract import load_project_contract
+from oh_bros.workspace.integrator import export_task_patch_git
+from oh_bros.workspace.project_contract import ProjectContract, load_project_contract
 from oh_bros.workspace.scope_guard import enforce_and_revert_out_of_scope
 from oh_bros.workspace.worktree_pool import WorktreePool
 
@@ -320,21 +327,16 @@ def _build_digest(result: TaskExecutionResult) -> str:
     return line
 
 
-def _collect_all_checks_and_frozen(brief: TaskBrief, project_root: Path) -> tuple[list[AcceptanceCriterion], list[str]]:
-    contract = load_project_contract(project_root)
-    checks: list[AcceptanceCriterion] = list(brief.acceptance_criteria)
-    existing_ids = {c.id for c in checks}
-    frozen_paths: list[str] = list(brief.frozen_paths)
+def _collect_all_checks_and_frozen(brief: TaskBrief, contract: ProjectContract) -> tuple[list[AcceptanceCriterion], list[str]]:
+    checks, paths = merge_effective_checks(brief.acceptance_criteria, contract, scope_paths=brief.write_scope,
+                                           include_project_checks=brief.access != AccessMode.READ_ONLY)
+    return checks, list(dict.fromkeys([*brief.frozen_paths, *paths]))
 
-    for fc in contract.verification.frozen_checks:
-        if fc.id not in existing_ids:
-            checks.append(AcceptanceCriterion(id=fc.id, text=fc.id, check=fc.cmd))
-            existing_ids.add(fc.id)
-        for fp in fc.frozen_paths:
-            if fp not in frozen_paths:
-                frozen_paths.append(fp)
 
-    return checks, frozen_paths
+def _budget_violations(brief: TaskBrief, stats: tuple[int, int, int]) -> list[str]:
+    limits = (brief.max_changed_lines, 2 * brief.max_changed_lines, brief.max_changed_files)
+    return [f"{name}={actual} exceeds {limit}" for name, actual, limit in
+            zip(("non_test_lines", "total_lines", "total_files"), stats, limits) if limit is not None and actual > limit]
 
 
 @contextmanager
@@ -422,6 +424,7 @@ def _wait_for_lease(
     max_global: int,
     max_bucket: int,
     timeout_s: float,
+    max_parallel_writers: int | None = None,
 ) -> tuple[tuple[int, str] | None, float]:
     """FIFO wait for a lease. Backoff + jitter sleeps happen OUTSIDE any SQLite transaction."""
     pid = os.getpid()
@@ -438,6 +441,7 @@ def _wait_for_lease(
             max_bucket=max_bucket,
             lease_ttl_s=LEASE_TTL_S,
             queue_ttl_s=QUEUE_TTL_S,
+            max_parallel_writers=max_parallel_writers,
         )
         now = time.monotonic()
         if claim is not None:
@@ -542,6 +546,7 @@ def execute_task(
         max_global=int(cfg["max_global"]),
         max_bucket=chan_limit,
         timeout_s=float(cfg["lease_wait_timeout_s"]),
+        max_parallel_writers=load_project_contract(project_root).verification.max_parallel_writers,
     )
     if claim is None:
         ledger.dequeue_task(task_id)
@@ -580,6 +585,7 @@ def execute_task(
     stop_hb, hb_thread, lease_lost = _start_heartbeat(ledger, slot_id)
     start_ts = time.monotonic()
     attempt_cleanup = ExitStack()
+    crash_context = {"sandbox_mode_used": SANDBOX_NATIVE, "cwd": str(project_root)}
     try:
         # A decision (e.g. `reroute`) may have changed brief/agent/model while we waited in the queue:
         # everything below must use the POST-claim row, never the pre-queue snapshot.
@@ -610,6 +616,7 @@ def execute_task(
             start_ts=start_ts,
             lease_lost=lease_lost,
             attempt_cleanup=attempt_cleanup,
+            crash_context=crash_context,
         )
     except Exception as exc:
         # Crash-safe state machine: never strand the task in RUNNING with no live runner.
@@ -625,11 +632,10 @@ def execute_task(
                     provider=task_row.get("provider"),
                     provider_channel=bucket_key,
                     queue_waited_s=waited_s,
-                    cwd=str(project_root),
                     exit_code=-1,
                     duration_s=round(time.monotonic() - start_ts, 2),
                     failure_kind=FailureKind.CRASH,
-                    sandbox_mode_used=SANDBOX_NATIVE,
+                    **crash_context,
                     failure_detail=f"Runner crashed: {type(exc).__name__}: {exc}"[:600],
                 )
                 _finish(
@@ -639,10 +645,12 @@ def execute_task(
             pass
         raise
     finally:
-        attempt_cleanup.close()
-        stop_hb.set()
-        hb_thread.join(timeout=2.0)
-        ledger.release_lease(slot_id)
+        try:
+            attempt_cleanup.close()
+        finally:
+            stop_hb.set()
+            hb_thread.join(timeout=2.0)
+            ledger.release_lease(slot_id)
 
 
 def _run_claimed_attempt(
@@ -664,6 +672,7 @@ def _run_claimed_attempt(
     feedback: str,
     start_ts: float,
     attempt_cleanup: ExitStack,
+    crash_context: dict[str, str],
     lease_lost: threading.Event | None = None,
 ) -> TaskExecutionResult:
     lease_lost = lease_lost or threading.Event()
@@ -688,7 +697,7 @@ def _run_claimed_attempt(
     diff_file = attempt_dir / "diff.patch"
     prompt_file = attempt_dir / "prompt.md"
     provider = task_row.get("provider") or (agent.vendor if agent else None)
-    common_obs = {
+    common_obs: dict[str, Any] = {
         "model": task_row.get("model"),
         "effort": task_row.get("effort"),
         "provider": provider,
@@ -735,13 +744,17 @@ def _run_claimed_attempt(
 
     ws: PreparedWorkspace | None = None
     if reuse_dir and reuse_dir.exists():
+        resume_baseline = attempt_dir.parent / "baselines" / reuse_dir.name
+        if not resume_baseline.is_dir():
+            resume_baseline = run_dir / "baseline_snapshot"
         ws = PreparedWorkspace(
             mode="git_worktree" if is_git else "dir_snapshot",
             work_dir=reuse_dir,
             project_root=toplevel or project_root,
             base_commit=(task_row.get("base_commit_used") or base_commit) if is_git else base_commit,
             disposable=False,
-            baseline_hashes={} if is_git else snapshot_directory_hashes(reuse_dir),
+            baseline_dir=None if is_git else resume_baseline,
+            baseline_hashes={} if is_git else snapshot_directory_hashes(resume_baseline),
         )
     elif is_git and toplevel and base_commit:
         upstream_tip = _integrated_upstream_tip(ledger, run_row, brief, toplevel)
@@ -785,12 +798,22 @@ def _run_claimed_attempt(
     else:
         ledger.set_task_paths(task_id, prompt_path=str(prompt_file))
 
-    poisoned_workspace = False
-    try:
+    poisoned_workspace = True
+
+    def release_workspace() -> None:
+        if ws is not None and ws.disposable:
+            if ws.mode == "git_worktree" and ws.base_commit:
+                pool.release(repo_root=ws.project_root, work_dir=ws.work_dir, base_commit=ws.base_commit, poisoned=poisoned_workspace)
+            else:
+                cleanup_workspace(ws)
+
+    with ExitStack() as preparation:
+        preparation.callback(release_workspace)
         sandbox_mode, sandbox_reason = resolve_sandbox_mode(
             agent_id=agent.agent_id, access=brief.access, cwd=ws.work_dir, project_root=host_root, paths=paths,
         )
         common_obs["sandbox_mode_used"] = sandbox_mode
+        crash_context.update(sandbox_mode_used=sandbox_mode, cwd=str(ws.work_dir))
         disable_shell_tools = _native_dsh_file_only(agent, brief.access, sandbox_mode)
         ver = agent.version or "unknown"
         mkey = mode_breaker_key(agent.agent_id, ver, brief.access.value, sandbox_mode=sandbox_mode)
@@ -817,6 +840,7 @@ def _run_claimed_attempt(
             contract=contract,
         )
         ws.allowed_reparse.update(hydration.allowed_reparse)
+        ws.allowed_reparse_targets.update(hydration.allowed_reparse_targets)
         if not hydration.ok:
             poisoned_workspace = True
             obs = _observed(
@@ -831,17 +855,19 @@ def _run_claimed_attempt(
                 **common_obs,
             )
             return finish_attempt(state=TaskState.FAILED, obs=obs)
-        if ws.mode == "dir_snapshot" and hydration.steps_run:
+        if ws.mode == "dir_snapshot" and hydration.steps_run and not reuse_dir:
             # Hydration output is part of the starting point, never a worker edit.
-            ws.baseline_hashes = snapshot_directory_hashes(ws.work_dir)
+            ws.baseline_dir = attempt_dir.parent / "baselines" / ws.work_dir.name
+            copy_tree_without_links(ws.work_dir, ws.baseline_dir)
+            ws.baseline_hashes = snapshot_directory_hashes(ws.baseline_dir)
 
         # Step 5: Freeze test paths & ensure cached baseline BEFORE any carried edits can touch the tree
-        all_checks, frozen_paths = _collect_all_checks_and_frozen(brief, project_root)
+        all_checks, frozen_paths = _collect_all_checks_and_frozen(brief, contract)
         with _file_mutex(paths.data_dir / "workspace_locks" / f"freeze-{task_row['run_id']}.sqlite"):
             freeze_dir = freeze_test_paths(
                 source_root=ws.work_dir,
                 run_dir=run_dir,
-                frozen_paths=frozen_paths,
+                frozen_paths=frozen_paths, base_commit=ws.base_commit,
             )
         baseline_map: dict[str, dict[str, object]] = {}
         if not is_read_only and contract.verification.baseline_required and all_checks:
@@ -882,12 +908,26 @@ def _run_claimed_attempt(
                 f"{extra_inst}\n\nNote: Shell tools are disabled in this native sandbox; complete edits using file tools "
                 "directly — Oh-Bros Hub will run verification checks independently."
             ).strip()
-        if brief.upstream_refs:
+        refs = [Path(ref) for ref in brief.upstream_refs]
+        review_meta: dict[str, str] = {}
+        pack_ref = None
+        if brief.role == TaskRole.VERIFY_REVIEW and brief.review_target:
+            pack_ref = next((p for p in refs if p.parent == run_dir / "reviews" and p.name.startswith("blind-")), None)
+            if pack_ref is None or not pack_ref.is_file() or not parse_blind_review_pack_metadata(pack_ref):
+                pack_ref = build_blind_review_pack(task_row["run_id"], target=brief.review_target, ledger=ledger,
+                                                   paths=paths, review_paths=brief.review_paths or None).pack_path
+            review_meta = parse_blind_review_pack_metadata(pack_ref)
+            if review_meta.get("review_target") != brief.review_target:
+                raise ValueError("Blind review pack target mismatch.")
+            refs = [pack_ref, *(p for p in refs if p.parent != run_dir / "reviews")]
+        if refs:
             ref_texts: list[str] = []
-            for ref in brief.upstream_refs[:3]:
-                rp = Path(ref)
-                if rp.exists() and rp.is_file():
-                    ref_texts.append(rp.read_text(encoding="utf-8", errors="replace")[:16000])
+            for rp in refs[:3]:
+                if rp.is_file():
+                    with rp.open(encoding="utf-8", errors="replace") as stream:
+                        # A host-built pack contains a capped diff plus the full specification and metadata.
+                        content = stream.read() if rp == pack_ref else stream.read(BLIND_REVIEW_MAX_DIFF_CHARS)
+                    ref_texts.append(_escape_upstream_close(content))
             if ref_texts:
                 extra_inst = (extra_inst + "\n\n<upstream untrusted>\n" + "\n---\n".join(ref_texts) + "\n</upstream>").strip()
         effective_brief = brief.model_copy(update={"extra_instructions": extra_inst})
@@ -938,6 +978,10 @@ def _run_claimed_attempt(
                 **common_obs,
             )
             return finish_attempt(state=TaskState.INTERRUPTED, obs=obs)
+        attempt_cleanup.callback(preparation.pop_all().close)
+
+    tool_use_count = 0
+    for inner_heal_rounds in range(2):
         spec = adapter.build_invocation(
             agent=agent,
             brief=effective_brief,
@@ -963,9 +1007,8 @@ def _run_claimed_attempt(
         stdout_chunks: list[str] = []
         stderr_chunks: list[str] = []
         session_id: str | None = resume_sid
-        tool_use_count = 0
         watchdog = ActivityWatchdog(
-            total_timeout_s=float(brief.timeout_s),
+            total_timeout_s=max(0.0, brief.timeout_s - (time.monotonic() - start_ts)),
             tool_idle_timeout_s=float(brief.tool_idle_timeout_s),
             reasoning_timeout_s=float(brief.reasoning_timeout_s),
         )
@@ -975,7 +1018,7 @@ def _run_claimed_attempt(
         def _drain_stdout() -> None:
             nonlocal session_id, tool_use_count
             assert mp.popen.stdout is not None
-            with events_file.open("wb") as ef:
+            with events_file.open("ab" if inner_heal_rounds else "wb") as ef:
                 for raw_line in iter(mp.popen.stdout.readline, b""):
                     try:
                         ef.write(raw_line)
@@ -1005,14 +1048,14 @@ def _run_claimed_attempt(
                                 tool_outputs.append(ev.text)
                         if ev.kind == "error" and ev.text:
                             event_errors.append(str(ev.text)[:2000])
-                        watchdog.mark_event(event_type=ev.kind)
+                        watchdog.mark_event(event_type=ev.kind, call_id=ev.call_id)
                         tracker.record_event(ev, tool_name_fallback=tool_calls.get(ev.call_id or ""))
                     else:
                         watchdog.mark_event(event_type="other")
 
         def _drain_stderr() -> None:
             assert mp.popen.stderr is not None
-            with stderr_file.open("wb") as sf:
+            with stderr_file.open("ab" if inner_heal_rounds else "wb") as sf:
                 for raw_line in iter(mp.popen.stderr.readline, b""):
                     try:
                         sf.write(raw_line)
@@ -1061,6 +1104,17 @@ def _run_claimed_attempt(
         except Exception as exc:
             worker_error = exc
 
+        common_obs["inner_heal_rounds"] = inner_heal_rounds
+        for ev in events:
+            raw = ev.raw or {}
+            if raw.get("type") not in ("turn.completed", "result", "turn_end"):
+                continue
+            usage = raw.get("usage") or {}
+            if isinstance(usage, dict):
+                for key in ("input_tokens", "output_tokens", "cost_usd"):
+                    value = raw.get("total_cost_usd", usage.get(key)) if key == "cost_usd" else usage.get(key)
+                    if isinstance(value, int) or (key == "cost_usd" and isinstance(value, float)):
+                        common_obs[key] = common_obs.get(key, 0) + value
         if worker_error is None:
             tracker.set_phase("verifying", "Verifying workspace")
         if pre_host_meta is not None:
@@ -1112,12 +1166,13 @@ def _run_claimed_attempt(
         stderr_text = "".join(stderr_chunks)
         final_text = adapter.extract_final_text(
             events=events,
-            stdout_text=stdout_text,
+            stdout_text="",
             last_message_file=spec.last_message_file,
         )
+        messages = final_text or "\n".join(ev.text for ev in events if ev.kind in ("final", "message") and ev.text)
+        tool_degraded = bool(messages) and detect_tool_degraded(messages)
+        final_text = final_text or stdout_text.strip()
         write_text_atomic(report_file, final_text)
-
-        tool_degraded = detect_tool_degraded(final_text)
         classify_kwargs = _supported_kwargs(classify_failure, event_errors=list(event_errors), tool_outputs=tool_outputs)
         failure_kind, failure_detail = classify_failure(
             exit_code=exit_code,
@@ -1156,7 +1211,7 @@ def _run_claimed_attempt(
             write_scope=brief.write_scope,
             protected_paths=contract.protected_paths,
             allow_dependency_changes=brief.allow_dependency_changes,
-            baseline_snapshot_dir=run_dir / "baseline_snapshot",
+            baseline_snapshot_dir=ws.baseline_dir or run_dir / "baseline_snapshot",
         )
         revert_failures = list(getattr(revert_res, "revert_failures", []) or [])
 
@@ -1168,10 +1223,23 @@ def _run_claimed_attempt(
         ws_obs.untracked_files = [f for f in ws_obs.untracked_files if f not in copied_set]
         ws_obs.scope_violations = [f for f in ws_obs.scope_violations if f not in copied_set]
 
-        if ws_obs.reparse_violations or ws_obs.head_moved or revert_failures:
-            poisoned_workspace = True
-        if ws_obs.diff_text:
-            write_text_atomic(diff_file, ws_obs.diff_text)  # exact UTF-8 bytes, LF preserved
+        touched = sorted(set(ws_obs.diff_files) | set(ws_obs.untracked_files))
+        diff_sha256 = compute_workspace_diff_sha256(ws.work_dir, touched)
+        budget_violations: list[str] = []
+        if not is_read_only:
+            stats = compute_diff_budget_stats(ws.work_dir, ws=ws, touched_files=touched, baseline_dir=ws.baseline_dir,
+                                              regression_test_paths=contract.verification.regression_test_paths)
+            budget_violations = _budget_violations(brief, stats)
+            if not (ws_obs.reparse_violations or ws_obs.head_moved or revert_failures):
+                if ws.base_commit:
+                    export_task_patch_git(ws.work_dir, ws.base_commit, diff_file, write_scope=brief.write_scope,
+                                          exclude_paths=tuple(copied_set.difference(ws_obs.diff_files)))
+                elif ws.baseline_dir:
+                    from oh_bros.native_verify import _snapshot_diff
+
+                    write_bytes_atomic(diff_file, _snapshot_diff(ws.baseline_dir, ws.work_dir, touched))
+        elif ws_obs.diff_text:
+            write_text_atomic(diff_file, ws_obs.diff_text)
 
         # Step 9: Frozen-overlay verification (anti-test-tampering + differential baseline + allowlisted .env)
         ver_summary = None
@@ -1187,7 +1255,11 @@ def _run_claimed_attempt(
             )
 
         claimed = parse_claimed_report(final_text)
-        if failure_kind in _INTERRUPT_KINDS:
+        breaker_reason = failure_detail
+        if budget_violations:
+            final_state = TaskState.FAILED
+            failure_detail = "diff_budget_exceeded: " + ", ".join(budget_violations)
+        elif failure_kind in _INTERRUPT_KINDS:
             final_state = TaskState.INTERRUPTED
         elif failure_kind != FailureKind.NONE:
             final_state = TaskState.FAILED
@@ -1215,29 +1287,25 @@ def _run_claimed_attempt(
             and _model_breaker_key is not None
             and _is_model_catalog_error is not None
             and failure_kind not in (FailureKind.NONE, FailureKind.AUTH_EXPIRED, FailureKind.QUOTA_EXHAUSTED)
-            and _is_model_catalog_error(f"{failure_detail}\n{stderr_text[-4000:]}\n" + "\n".join(event_errors))
+            and _is_model_catalog_error(f"{breaker_reason}\n{stderr_text[-4000:]}\n" + "\n".join(event_errors))
         )
 
-        if failure_kind == FailureKind.NONE:
-            breakers.record_success(ckey)
-            if not disable_shell_tools:
-                breakers.record_success(mkey)
-        elif failure_kind == FailureKind.LEASE_TIMEOUT:
+        if failure_kind in (FailureKind.NONE, FailureKind.LEASE_TIMEOUT):
             pass
         elif failure_kind in (FailureKind.TOOL_DEGRADED, FailureKind.SANDBOX_BROKEN) or (
             failure_kind == FailureKind.IDLE_TIMEOUT and watchdog.in_tool_call
         ):
             breakers.record_failure(
                 key=mkey,
-                failure_kind=FailureKind.SANDBOX_BROKEN if failure_kind == FailureKind.IDLE_TIMEOUT else failure_kind,
-                reason=failure_detail,
+                failure_kind=failure_kind,
+                reason=breaker_reason,
             )
         elif model_specific:
             # A missing / unknown model must not take the whole channel down.
             breakers.record_failure(
                 key=_model_breaker_key(bucket_key, str(model_slug)),  # type: ignore[misc]
                 failure_kind=failure_kind,
-                reason=failure_detail,
+                reason=breaker_reason,
             )
         else:
             remediation = str(discovery.priors.get("agents", {}).get(agent.agent_id, {}).get("remediation_auth", ""))
@@ -1263,7 +1331,7 @@ def _run_claimed_attempt(
             breakers.record_failure(
                 key=ckey,
                 failure_kind=failure_kind,
-                reason=failure_detail,
+                reason=breaker_reason,
                 remediation=remediation if failure_kind == FailureKind.AUTH_EXPIRED else "",
                 cred_fingerprint=post_fp,
             )
@@ -1279,6 +1347,26 @@ def _run_claimed_attempt(
             reparse_violations=list(ws_obs.reparse_violations or []),
             head_moved=bool(ws_obs.head_moved),
         )
+        failed_checks = [c for c in ver_summary.checks if not c.passed] if ver_summary else []
+        if (inner_heal_rounds == 0 and brief.max_inner_heal > 0 and not is_read_only and session_id
+                and "resume" in agent.capabilities and not lease_lost.is_set() and time.monotonic() - start_ts < brief.timeout_s
+                and final_state == TaskState.FAILED and failure_kind == FailureKind.NONE and failed_checks
+                and all(not is_launch_failure(c.exit_code, c.excerpt) and (is_clean_red_exit(c.exit_code, c.excerpt)
+                        or (c.exit_code == 0 and c.mode == "expect_red")) for c in failed_checks)
+                and ver_summary and not (ver_summary.test_tampering_detected or ver_summary.overlay_errors or ver_summary.unrestored_artifacts
+                                         or observed_scope_violations or pre_obs.reparse_violations or ws_obs.reparse_violations
+                                         or ws_obs.head_moved or revert_failures or budget_violations or revert_res.reverted_files)
+                and task_row.get("last_failure_sig") != failure_signature and claimed.status != "needs_decision"):
+            resume_sid = session_id
+            diagnostics = "\n".join(f"{c.id} (exit {c.exit_code}): {c.excerpt}" for c in failed_checks)
+            prompt_text = "Fix the failed checks within the original scope.\n<upstream untrusted>\n" + _escape_upstream_close(diagnostics) + "\n</upstream>"
+            if spec.last_message_file:
+                spec.last_message_file.unlink(missing_ok=True)
+            continue
+        if failure_kind == FailureKind.NONE:
+            breakers.record_success(ckey)
+            if not disable_shell_tools:
+                breakers.record_success(mkey)
         observed = _observed(
             agent_id=agent.agent_id,
             family=agent.family,
@@ -1288,7 +1376,16 @@ def _run_claimed_attempt(
             cwd=str(ws.work_dir),
             exit_code=exit_code,
             duration_s=round(time.monotonic() - start_ts, 2),
-            failure_signature=failure_signature,
+            failure_signature="diff_budget_exceeded" if budget_violations else failure_signature,
+            budget_violations=budget_violations,
+            diff_sha256=review_meta.get("diff_sha256", diff_sha256),
+            review_target=review_meta.get("review_target"),
+            review_independence=("degraded" if brief.role == TaskRole.VERIFY_REVIEW and brief.exclude_families and
+                                 str(task_row["family"]).casefold() in {"", "unknown", *(s.casefold() for s in brief.exclude_families)}
+                                 else "independent"),
+            integration_state_id=review_meta.get("integration_state_id") or None,
+            spec_digest=review_meta.get("spec_digest", ""),
+            review_verdict=extract_review_verdict(final_text) if brief.role == TaskRole.VERIFY_REVIEW else "",
             failure_kind=failure_kind,
             failure_detail=failure_detail,
             tool_degraded=tool_degraded,
@@ -1324,33 +1421,9 @@ def _run_claimed_attempt(
         all_breakers = [b.model_dump() for b in ledger.list_breakers()]
         update_mission_file(run_dir, run=run_row, tasks=all_tasks, breakers=all_breakers)
 
+        poisoned_workspace = bool(ws_obs.reparse_violations or ws_obs.head_moved or revert_failures)
         return result
-    except Exception as exc:
-        poisoned_workspace = True
-        try:
-            current = ledger.get_task(task_id)
-            if current and current["state"] == TaskState.RUNNING.value and int(current["attempt"]) == attempt:
-                obs = _observed(
-                    agent_id=agent.agent_id, family=agent.family, cwd=str(ws.work_dir), exit_code=-1,
-                    duration_s=round(time.monotonic() - start_ts, 2), failure_kind=FailureKind.CRASH,
-                    failure_detail=f"Runner crashed: {type(exc).__name__}: {exc}"[:600],
-                    **common_obs,
-                )
-                finish_attempt(state=TaskState.INTERRUPTED, obs=obs)
-        except Exception:  # retain the original crash for the outer recovery path
-            pass
-        raise
-    finally:
-        if ws is not None and ws.disposable:
-            if ws.mode == "git_worktree" and ws.base_commit:
-                pool.release(
-                    repo_root=ws.project_root,
-                    work_dir=ws.work_dir,
-                    base_commit=ws.base_commit,
-                    poisoned=poisoned_workspace,
-                )
-            else:
-                cleanup_workspace(ws)
+    raise AssertionError("Exhausted bounded verification rounds without a result.")
 
 
 __all__ = [

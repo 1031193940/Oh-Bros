@@ -71,7 +71,7 @@ def build_reroute_handoff(
     # Byte-exact (LF/binary preserving), scope-filtered, untracked-inclusive, NON-mutating export.
     wt_str = task_row.get("worktree_path")
     patch_base = task_row.get("base_commit_used") or base_commit
-    carry_note = ""
+    carry_note = "No Git base for carry_diff; starting from the snapshot." if handoff_mode == "carry_diff" and not patch_base else ""
     if handoff_mode == "carry_diff" and wt_str and Path(wt_str).exists() and patch_base:
         from oh_bros.contracts import TaskBrief
         from oh_bros.workspace import integrator
