@@ -1,0 +1,173 @@
+"""Read-only audit of task outcomes and recurring findings in a v4 or v5 ledger."""
+
+from __future__ import annotations
+
+import sqlite3
+from contextlib import closing
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from oh_bros.quality.report_parser import _verdict_from_summary
+from oh_bros.storage.sqlite_ledger import normalize_project_root
+
+_SUCCESS = {"succeeded", "accepted"}
+_REVIEW_STATES = _SUCCESS | {"failed"}
+_EXECUTED_STATES = _REVIEW_STATES | {"interrupted", "needs_decision"}
+
+
+def _rate(count: int, total: int) -> float | None:
+    return round(count / total, 4) if total else None
+
+
+@dataclass
+class _Counts:
+    runs: int = 0
+    executed: int = 0
+    writes: int = 0
+    reviews: int = 0
+    first_pass: int = 0
+    retried: int = 0
+    rejected: int = 0
+    over_budget: int = 0
+
+    def record(self, task: sqlite3.Row, signature: str) -> None:
+        state = task["state"]
+        if task["role"] == "verify_review" and state in _REVIEW_STATES:
+            self.reviews += 1
+            verdict = str(task["verdict"] or "").strip() or _verdict_from_summary(str(task["summary"] or ""))
+            if state == "failed" or verdict == "fail":
+                self.rejected += 1
+
+        attempt = int(task["attempt"])
+        if attempt < 1 or not task["has_result"] or state not in _EXECUTED_STATES:
+            return
+        self.executed += 1
+        continues = int(task["continue_count"])
+        heals = int(task["inner_heal_rounds"])
+        if attempt > 1 or continues > 0 or heals > 0 or task["retry_decision"]:
+            self.retried += 1
+        elif state in _SUCCESS and attempt == 1 and continues == 0 and heals == 0:
+            self.first_pass += 1
+        if task["access"] == "write":
+            self.writes += 1
+            if task["budget_violations"] or "diff_budget_exceeded" in signature:
+                self.over_budget += 1
+
+    def metrics(self, alert_count: int) -> dict[str, int | float | None]:
+        return {
+            "total_runs": self.runs,
+            "total_executed_tasks": self.executed,
+            "total_write_tasks": self.writes,
+            "total_review_tasks": self.reviews,
+            "first_pass_yield": _rate(self.first_pass, self.executed),
+            "retry_heal_rate": _rate(self.retried, self.executed),
+            "review_rejection_rate": _rate(self.rejected, self.reviews),
+            "budget_exceeded_rate": _rate(self.over_budget, self.writes),
+            "repeated_finding_count": alert_count,
+        }
+
+
+# Each (root, signature) maps to its task count and latest (task update time, run ID).
+_Signatures = dict[tuple[str, str], tuple[int, tuple[str, str]]]
+
+
+def _promotion_alerts(
+    conn: sqlite3.Connection, repo: str | None, minimum: int, signatures: _Signatures,
+) -> list[dict[str, Any]]:
+    alerts: list[dict[str, Any]] = []
+    persisted: set[tuple[str, str]] = set()
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='finding_patterns'").fetchone():
+        query = """SELECT pattern_key, norm_project_root, occurrences, severity, category,
+                          summary, suggested_check, last_run_id FROM finding_patterns"""
+        if repo is not None:
+            query += " WHERE norm_project_root = ?"
+        for row in conn.execute(query, (repo,) if repo is not None else ()):
+            persisted.add((row["norm_project_root"], row["pattern_key"]))
+            count = int(row["occurrences"])
+            if count >= minimum:
+                alerts.append({**dict(row), "occurrences": count, "source": "finding_patterns", "advisory_only": True})
+
+    for (root, sig), (count, (_, last_run_id)) in signatures.items():
+        key = f"sig:{sig}"
+        if count < minimum or (root, sig) in persisted or (root, key) in persisted:
+            continue
+        alerts.append({
+            "pattern_key": key,
+            "norm_project_root": root,
+            "source": "failure_signatures",
+            "occurrences": count,
+            "severity": "medium",
+            "category": "recurring_failure",
+            "summary": f"Recurring failure signature '{sig}' observed across {count} task(s)",
+            "suggested_check": "",
+            "last_run_id": last_run_id,
+            "advisory_only": True,
+        })
+    alerts.sort(key=lambda a: (-a["occurrences"], a["pattern_key"], a["norm_project_root"]))
+    return alerts
+
+
+def _read_snapshot(
+    conn: sqlite3.Connection, repo: str | None, minimum: int,
+) -> tuple[_Counts, list[dict[str, Any]]]:
+    conn.row_factory = sqlite3.Row
+    conn.create_function("normalize_root", 1, normalize_project_root)
+    run_columns = {row["name"] for row in conn.execute("PRAGMA table_info(runs)")}
+    task_columns = {row["name"] for row in conn.execute("PRAGMA table_info(tasks)")}
+    root = "normalize_root(project_root)"
+    if "norm_project_root" in run_columns:
+        root = f"coalesce(nullif(norm_project_root, ''), {root})"
+    runs = f"SELECT run_id, {root} AS root FROM runs"
+    if repo is not None:
+        runs += f" WHERE {root} = ?"
+    params = (repo,) if repo is not None else ()
+    counts = _Counts(runs=conn.execute(f"SELECT count(*) FROM ({runs})", params).fetchone()[0])
+
+    access = "t.access" if "access" in task_columns else "json_extract(t.brief_json, '$.access')"
+    # IN tests decision membership without multiplying task rows on repeated decisions.
+    tasks = conn.execute(f"""
+        WITH scoped_runs AS ({runs})
+        SELECT r.root, t.run_id, t.updated_at, t.state, t.role, t.attempt, t.continue_count,
+               t.result_json IS NOT NULL AS has_result, {access} AS access,
+               t.task_id IN (SELECT task_id FROM decisions WHERE decision IN ('continue', 'reroute')) AS retry_decision,
+               coalesce(json_extract(t.result_json, '$.observed.inner_heal_rounds'), 0) AS inner_heal_rounds,
+               json_array_length(t.result_json, '$.observed.budget_violations') AS budget_violations,
+               json_extract(t.result_json, '$.observed.review_verdict') AS verdict,
+               json_extract(t.result_json, '$.claimed.summary') AS summary,
+               coalesce(nullif(json_extract(t.result_json, '$.observed.failure_signature'), ''),
+                        t.last_failure_sig, '') AS signature
+        FROM scoped_runs AS r JOIN tasks AS t ON t.run_id = r.run_id
+    """, params)
+    signatures: _Signatures = {}
+    for task in tasks:
+        sig = str(task["signature"]).strip()
+        counts.record(task, sig)
+        if sig:
+            key = (task["root"], sig)
+            count, latest = signatures.get(key, (0, ("", "")))
+            signatures[key] = (count + 1, max(latest, (task["updated_at"], task["run_id"])))
+    return counts, _promotion_alerts(conn, repo, minimum, signatures)
+
+
+def compute_audit_report(
+    db_path: Path, *, repo: Path | str | None = None, min_occurrences: int = 2,
+) -> dict[str, Any]:
+    """Summarize a single ledger snapshot without initializing or migrating it."""
+    report: dict[str, Any] = {
+        "ok": True, "db_exists": False, "repo": None, "metrics": _Counts().metrics(0),
+        "promotion_alerts": [], "error": None,
+    }
+    try:
+        norm_repo = normalize_project_root(repo) if repo is not None else None
+        report["repo"] = norm_repo
+        db_path = Path(db_path).resolve()
+        if not db_path.is_file():
+            return report
+        with closing(sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True, timeout=2.0)) as conn:
+            conn.execute("BEGIN")
+            counts, alerts = _read_snapshot(conn, norm_repo, min_occurrences)
+        report.update(db_exists=True, metrics=counts.metrics(len(alerts)), promotion_alerts=alerts)
+    except (sqlite3.Error, OSError, ValueError) as exc:
+        report.update(ok=False, db_exists=True, error=str(exc))
+    return report

@@ -15,6 +15,7 @@ from oh_bros.adapters.deepseek_harness import (
     generate_dsh_overlay,
     write_dsh_overlay_file,
 )
+from oh_bros.audit import compute_audit_report
 from oh_bros.discovery.engine import DiscoveryEngine
 from oh_bros.discovery.locators import parse_dsh_cmd_direct_launch
 from oh_bros.execution.process_tree import spawn_managed_process
@@ -305,6 +306,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_st.add_argument("--run-id", default=None)
     p_st.add_argument("--json", action="store_true", dest="as_json")
 
+    p_audit = sub.add_parser("audit", help="Show task metrics and recurring findings from the ledger.")
+    p_audit.add_argument("--repo", type=Path, metavar="PATH", help="Limit the report to this repository.")
+    p_audit.add_argument("--min-occurrences", type=int, default=2, metavar="N", help="Minimum occurrences per alert.")
+    p_audit.add_argument("--json", action="store_true", dest="as_json")
+
     # apply / rollback
     p_app = sub.add_parser("apply", help="Safely apply integrated run changes after user confirmation.")
     p_app.add_argument("run_id")
@@ -397,6 +403,30 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         print(result.digest)
         return 0 if result.state.value == "succeeded" else 1
+
+    if args.command == "audit":
+        report = compute_audit_report(resolve_paths().db_path, repo=args.repo, min_occurrences=args.min_occurrences)
+        if args.as_json:
+            print(json.dumps(report, indent=2, ensure_ascii=False))
+        elif not report["ok"]:
+            print(f"Audit failed: {report['error']}", file=sys.stderr)
+        else:
+            print(f"Audit for {report['repo'] or 'all repositories'}")
+            if not report["db_exists"]:
+                print("No ledger found.")
+            for name, value in report["metrics"].items():
+                label = name.replace("_", " ").capitalize()
+                display = f"{value:.2%}" if isinstance(value, float) else ("-" if value is None else str(value))
+                print(f"  {label:<24} {display}")
+            if report["promotion_alerts"]:
+                print("\nPromotion alerts (advisory only)")
+                print("COUNT  PATTERN  REPOSITORY  SUMMARY")
+                for alert in report["promotion_alerts"]:
+                    print(
+                        f"{alert['occurrences']:>5}  {alert['pattern_key']}  "
+                        f"{alert['norm_project_root']}  {alert['summary']}"
+                    )
+        return 0 if report["ok"] else 1
 
     if args.command == "status":
         paths = resolve_paths()
