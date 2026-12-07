@@ -14,7 +14,7 @@ from threading import Barrier
 import pytest
 
 from oh_bros import mcp_server
-from oh_bros.contracts import AccessMode, AcceptanceCriterion, DecisionKind, TaskBrief
+from oh_bros.contracts import AccessMode, AcceptanceCriterion, DecisionKind, RiskLevel, TaskBrief
 from oh_bros.paths import resolve_paths
 from oh_bros.quality.baseline import ensure_baseline
 from oh_bros.runner import execute_task
@@ -39,9 +39,9 @@ def workspace(tmp_path, monkeypatch):
 def ready_task(repo, ledger, worktree, name, scope, *, deps=(), run="r-integration", base=None):
     """Provide completed worker output independently of the runner's dispatch-time dependency gate."""
     row, _ = ledger.prepare_task(
-        run_id=run, request_id=name, project_root=str(repo), agent_id="native:self", family="native",
+        run_id=run, request_id=name, project_root=str(repo), agent_id="native:worker", family="native",
         model=None, effort=None, base_commit=base,
-        brief=TaskBrief(goal=name, access=AccessMode.WRITE, write_scope=scope, depends_on=list(deps)),
+        brief=TaskBrief(goal=name, risk=RiskLevel.LOW, access=AccessMode.WRITE, write_scope=scope, depends_on=list(deps)),
     )
     if base:
         git(repo, "worktree", "add", "--detach", str(worktree), base)
@@ -164,7 +164,7 @@ def test_git_reroute_carry_diff_reaches_fresh_worker(workspace, tmp_path, monkey
     _setup_mock_env(tmp_path, monkeypatch, second, "mock-next", "next-family")
     prepared = json.loads(mcp_server.oh_bros_prepare(
         run_id="r-carry", request_id="carry", project_root=str(repo), goal="Finish the partial edit",
-        access="write", agent="mock-first", write_scope=["src/other.py", "partial.bin"],
+        risk="low", access="write", agent="mock-first", write_scope=["src/other.py", "partial.bin"],
     ))
     assert prepared["ok"], prepared
     task_id = prepared["task_id"]

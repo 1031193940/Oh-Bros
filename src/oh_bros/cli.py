@@ -309,6 +309,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_app = sub.add_parser("apply", help="Safely apply integrated run changes after user confirmation.")
     p_app.add_argument("run_id")
     p_app.add_argument("--mode", choices=["branch", "patch", "apply"], default="branch")
+    p_app.add_argument("--override-reason", default="", help="Audited reason to waive missing/stale proof or review.")
     p_app.add_argument("--json", action="store_true", dest="as_json")
 
     p_rb = sub.add_parser("rollback", help="Rollback a previously applied run to its pre-apply snapshot.")
@@ -414,7 +415,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "apply":
         paths = resolve_paths()
         ledger = Ledger(paths.db_path)
-        res = apply_run_to_main(args.run_id, mode=args.mode, ledger=ledger, paths=paths)
+        res = apply_run_to_main(args.run_id, mode=args.mode, ledger=ledger, paths=paths, override_reason=args.override_reason)
         print(json.dumps(res, indent=2, ensure_ascii=False))
         return 0 if res.get("ok") else 1
 

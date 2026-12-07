@@ -240,7 +240,7 @@ def test_cli_needs_decision_keeps_scope_blocks_accept_and_exec_then_resumes_afte
     prep = json.loads(
         mcp_server.oh_bros_prepare(
             run_id=RUN, request_id="nd-1", project_root=str(repo), goal="Fix add",
-            access="write", agent="mock-a", write_scope=["src/math_mod.py"],
+            risk="low", access="write", agent="mock-a", write_scope=["src/math_mod.py"],
         )
     )
     assert prep["ok"] is True, prep
@@ -267,7 +267,7 @@ def test_cli_needs_decision_keeps_scope_blocks_accept_and_exec_then_resumes_afte
     clash = json.loads(
         mcp_server.oh_bros_prepare(
             run_id=RUN, request_id="nd-2", project_root=str(repo), goal="Parallel edit",
-            access="write", agent="mock-a", write_scope=["src/"],
+            risk="low", access="write", agent="mock-a", write_scope=["src/"],
         )
     )
     assert clash["ok"] is False and clash["error"] == "write_scope_conflict"
@@ -558,7 +558,7 @@ def test_review_pending_after_native_self_write_until_independent_workspace_revi
     selfp = json.loads(
         mcp_server.oh_bros_prepare(
             run_id=RUN, request_id="self-1", project_root=str(repo), goal="Edit other.py directly",
-            access="write", agent="native:self", write_scope=["src/other.py"],
+            risk="low", access="write", agent="native:self", write_scope=["src/other.py"],
         )
     )
     assert selfp["ok"] is True, selfp

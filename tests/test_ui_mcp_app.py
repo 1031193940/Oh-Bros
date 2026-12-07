@@ -30,7 +30,7 @@ from oh_bros.ui import service as svc
 from oh_bros.ui.live_state import LiveActivityTracker
 
 CORE_TOOLS = {"oh_bros_discover", "oh_bros_prepare", "oh_bros_status", "oh_bros_decide", "oh_bros_artifact",
-              "oh_bros_report_submit"}
+              "oh_bros_report_submit", "oh_bros_native_ack"}
 ROLES = {"explore", "design", "implement", "verify_review", "verify_ui"}
 
 

@@ -16,19 +16,28 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from typing import Any
 
-from oh_bros.contracts import AccessMode, AcceptanceCriterion, TaskBrief, TaskState
+from oh_bros.contracts import AccessMode, AcceptanceCriterion, RiskLevel, TaskBrief, TaskRole, TaskState
 from oh_bros.paths import OhBrosPaths, resolve_paths, resolve_worktree_root
 from oh_bros.quality.baseline import baseline_cache_key, baseline_identity
-from oh_bros.quality.verifier import verify_with_frozen_overlay
+from oh_bros.quality.blind_review import compute_spec_digest
+from oh_bros.quality.verifier import (
+    freeze_test_paths,
+    merge_effective_checks,
+    resolve_check_mode,
+    resolve_freeze_dir,
+    verify_with_frozen_overlay,
+)
 from oh_bros.storage.artifacts import write_text_atomic
 from oh_bros.storage.sqlite_ledger import Ledger
+from oh_bros.workspace.hydrate import hydrate_workspace
 from oh_bros.workspace.isolation import (
     _matches_scope,
     detect_git_repo,
     is_reparse_or_symlink,
     snapshot_directory_hashes,
 )
-from oh_bros.workspace.project_contract import load_project_contract
+from oh_bros.workspace.project_contract import ProjectContract, load_project_contract
+from oh_bros.workspace.scope_lock import path_matches_pattern
 
 if sys.platform == "win32":
     _CREATE_NO_WINDOW = subprocess.CREATE_NO_WINDOW
@@ -518,49 +527,250 @@ def _drain(run: dict[str, Any], ledger: Ledger, paths: OhBrosPaths) -> Integrati
     # Retrying accept without a new tree must retain its last frozen verification result.
     verification_failure = run_dir / "integration" / "verification-failure.txt"
     if outcome.merged_tasks and outcome.integration_worktree:
+        int_wt_path = Path(outcome.integration_worktree)
         contract = load_project_contract(project_root)
-        frozen_acs = [
-            AcceptanceCriterion(id=fc.id, text=fc.id, check=fc.cmd)
-            for fc in contract.verification.frozen_checks
-        ]
-        if frozen_acs:
-            freeze_dir = run_dir / "frozen_tests"
-            baseline_map = {}
-            if contract.verification.baseline_required:
-                repo_hash = hashlib.sha256(str(project_root.resolve()).encode("utf-8")).hexdigest()[:12]
-                commit_key = base or baseline_identity(run_dir / "baseline_snapshot", None)[0]
-                for check in frozen_acs:
-                    cached = ledger.get_baseline(repo_hash=repo_hash, base_commit=commit_key,
-                                                 check_id=baseline_cache_key(check, contract))
-                    if cached is not None:
-                        baseline_map[check.id] = cached
-            ver = verify_with_frozen_overlay(
-                work_dir=Path(outcome.integration_worktree),
-                project_root=project_root,
-                checks=frozen_acs,
-                contract=contract,
-                freeze_dir=freeze_dir if freeze_dir.exists() else None,
-                baseline_map=baseline_map,
+        integrated_writers = _integrated_write_tasks(ledger.list_tasks(run_id))
+        spec_digest = compute_spec_digest([brief for _, brief in integrated_writers])
+        state_id = _integration_state_id(run_dir, int_wt_path, git=bool(base))
+        changed_files = _integrated_changed_files(run_dir, int_wt_path, base_commit=base)
+        pre_hydrate = None if base else snapshot_directory_hashes(int_wt_path)
+        hydration = hydrate_workspace(project_root=project_root, work_dir=int_wt_path, read_only=False,
+                                      attempt_dir=run_dir / "integration" / "hydration", contract=contract)
+        checks_dicts: list[dict[str, Any]] = []
+        if not hydration.ok:
+            outcome.verification_passed = False
+            outcome.verification_detail = f"Integration hydration failed: {hydration.error}"
+        elif base and _git(int_wt_path, "status", "--porcelain=v1", "--untracked-files=no"):
+            outcome.verification_passed = False
+            outcome.verification_detail = (
+                "Hydration modified tracked files in integration worktree; refusing to vouch for uncommitted mutations."
             )
-            outcome.verification_passed = ver.all_passed
-            if not ver.all_passed:
-                outcome.verification_detail = (
-                    f"Integration verification failed (newly_failed={ver.newly_failed_cases}, "
-                    f"tampering={ver.test_tampering_detected})"
-                )
+        elif pre_hydrate is not None and any(
+            post.get(rel) != digest
+            for post in (snapshot_directory_hashes(int_wt_path),)
+            for rel, digest in pre_hydrate.items()
+        ):
+            outcome.verification_passed = False
+            outcome.verification_detail = (
+                "Hydration modified existing snapshot files in integration worktree; refusing to vouch for uncommitted mutations."
+            )
+        else:
+            try:
+                effective_checks, merged_frozen = _collect_integration_checks(
+                    integrated_writers, contract, changed_files=changed_files)
+            except ValueError as exc:
+                outcome.verification_passed, outcome.verification_detail = False, f"Integration check conflict: {exc}"
+                effective_checks, merged_frozen = [], []
+            if effective_checks and outcome.verification_passed:
+                try:
+                    freeze_dir = _resolve_integration_freeze_dir(
+                        run_dir, project_root=project_root, int_wt=int_wt_path, base_commit=base, frozen_paths=merged_frozen
+                    )
+                except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
+                    outcome.verification_passed = False
+                    outcome.verification_detail = f"Frozen test overlay materialization failed: {exc}"
+                    freeze_dir = None
+                if outcome.verification_passed:
+                    baseline_map: dict[str, dict[str, object]] = {}
+                    if contract.verification.baseline_required and (base or (run_dir / "baseline_snapshot").is_dir()):
+                        repo_hash = hashlib.sha256(str(project_root.resolve()).encode("utf-8")).hexdigest()[:12]
+                        commit_key = base or baseline_identity(run_dir / "baseline_snapshot", None)[0]
+                        for check in effective_checks:
+                            cached = ledger.get_baseline(repo_hash=repo_hash, base_commit=commit_key,
+                                                         check_id=baseline_cache_key(check, contract))
+                            if cached is not None:
+                                baseline_map[check.id] = cached
+                    ver = verify_with_frozen_overlay(work_dir=int_wt_path, project_root=project_root, checks=effective_checks,
+                                                     contract=contract, freeze_dir=freeze_dir, baseline_map=baseline_map,
+                                                     extra_env=hydration.extra_env or None)
+                    checks_dicts = [c.model_dump(mode="json") for c in ver.checks]
+                    outcome.verification_passed = ver.all_passed
+                    if not ver.all_passed:
+                        outcome.verification_detail = (
+                            f"Integration verification failed (newly_failed={ver.newly_failed_cases}, "
+                            f"tampering={ver.test_tampering_detected})"
+                        )
+        ledger.record_integration_verification(run_id, integration_state_id=state_id, spec_digest=spec_digest,
+                                               passed=outcome.verification_passed, checks=checks_dicts,
+                                               detail=outcome.verification_detail)
+        _write_readonly_proof(run_dir / "integration" / "proof.json", {
+            "run_id": run_id, "integration_state_id": state_id, "spec_digest": spec_digest,
+            "passed": outcome.verification_passed, "checks": checks_dicts, "detail": outcome.verification_detail,
+        })
         if outcome.verification_passed:
             verification_failure.unlink(missing_ok=True)
         else:
-            state = _integration_state_id(run_dir, Path(outcome.integration_worktree), git=bool(base))
-            write_text_atomic(
-                verification_failure,
-                f"{outcome.verification_detail}\nintegration_state: {state}\n",
-            )
+            write_text_atomic(verification_failure, f"{outcome.verification_detail}\nintegration_state: {state_id}\n")
+    elif outcome.integration_worktree:
+        int_wt_path = Path(outcome.integration_worktree)
+        current_state = _integration_state_id(run_dir, int_wt_path, git=bool(base))
+        marker_info = _read_verification_failure_marker(run_dir)
+        if marker_info is not None and (marker_info[1] is None or marker_info[1] == current_state):
+            outcome.verification_passed, outcome.verification_detail = False, marker_info[0]
+        if outcome.verification_passed:
+            spec_digest = compute_spec_digest([b for _, b in _integrated_write_tasks(ledger.list_tasks(run_id))])
+            proof_row = ledger.get_integration_verification(run_id, integration_state_id=current_state, spec_digest=spec_digest)
+            if proof_row is not None and not bool(proof_row["passed"]):
+                outcome.verification_passed = False
+                outcome.verification_detail = str(proof_row.get("detail") or "Integration verification failed")
     elif verification_failure.is_file():
-        outcome.verification_passed = False
-        outcome.verification_detail = verification_failure.read_text("utf-8").split("\nintegration_state:", 1)[0]
-
+        marker_info = _read_verification_failure_marker(run_dir)
+        if marker_info is not None:
+            outcome.verification_passed, outcome.verification_detail = False, marker_info[0]
     return outcome
+
+
+def _integrated_write_tasks(tasks: list[dict[str, Any]]) -> list[tuple[dict[str, Any], TaskBrief]]:
+    out: list[tuple[dict[str, Any], TaskBrief]] = []
+    for task in tasks:
+        if not task.get("integrated"):
+            continue
+        try:
+            brief = TaskBrief.model_validate_json(task["brief_json"])
+        except Exception:
+            continue
+        if brief.access == AccessMode.WRITE:
+            out.append((task, brief))
+    return out
+
+
+def _integrated_changed_files(run_dir: Path, int_wt: Path, *, base_commit: str | None) -> list[str]:
+    if base_commit:
+        try:
+            raw = _git(int_wt, "diff", "--name-only", "--no-renames", "-z", base_commit, "HEAD", "--")
+        except (RuntimeError, subprocess.TimeoutExpired):
+            return []
+        return sorted({os.fsdecode(name).replace("\\", "/") for name in raw.split(b"\0") if name})
+    manifest = run_dir / "integration" / "manifest.json"
+    if manifest.is_file():
+        try:
+            files = json.loads(manifest.read_text(encoding="utf-8")).get("files")
+            return sorted(str(k).replace("\\", "/") for k in files) if isinstance(files, dict) else []
+        except (OSError, ValueError):
+            return []
+    return []
+
+
+def _collect_integration_checks(
+    integrated_writers: list[tuple[dict[str, Any], TaskBrief]], contract: ProjectContract, *, changed_files: list[str],
+) -> tuple[list[AcceptanceCriterion], list[str]]:
+    project_ids = {fc.id for fc in contract.verification.frozen_checks} | {g.id for g in contract.verification.path_gates}
+    task_checks: list[AcceptanceCriterion] = []
+    seen: dict[str, tuple[str, str]] = {}
+    brief_frozen: list[str] = []
+    for task, brief in integrated_writers:
+        brief_frozen.extend(p for p in brief.frozen_paths if p and p not in brief_frozen)
+        for ac in brief.acceptance_criteria:
+            cmd = (ac.check or "").strip()
+            eff_mode = resolve_check_mode(ac.id, ac.mode)
+            if not cmd or eff_mode == "expect_red":
+                continue
+            int_ac = ac
+            prev = seen.get(int_ac.id)
+            if prev is not None:
+                if prev == (cmd, eff_mode):
+                    continue
+                if int_ac.id not in project_ids:
+                    int_ac = int_ac.model_copy(update={"id": f"{task['task_id']}:{int_ac.id}"})
+            seen[int_ac.id] = (cmd, eff_mode)
+            task_checks.append(int_ac)
+    merged, contract_frozen = merge_effective_checks(
+        task_checks, contract, scope_paths=changed_files if changed_files else None, include_project_checks=True,
+    )
+    effective = [
+        ac.model_copy(update={"mode": "must_pass"}) if resolve_check_mode(ac.id, ac.mode) == "red_to_green" else ac
+        for ac in merged if (ac.check or "").strip() and resolve_check_mode(ac.id, ac.mode) != "expect_red"
+    ]
+    return effective, list(dict.fromkeys([*contract_frozen, *brief_frozen]))
+
+
+def _clean_freeze_pattern(pat: str) -> str:
+    clean = pat.replace("\\", "/").strip()
+    while clean.startswith("./") or clean.startswith("/"):
+        clean = clean[2:] if clean.startswith("./") else clean[1:]
+    if clean.endswith("/"):
+        stripped = clean.rstrip("/")
+        clean = (stripped + "/") if stripped else ""
+    return clean
+
+
+def _materialize_git_freeze_dir(
+    run_dir: Path, int_wt: Path, *, base_commit: str, frozen_paths: list[str],
+) -> Path | None:
+    cleaned = [c for p in frozen_paths if (c := _clean_freeze_pattern(p))]
+    if not cleaned:
+        return None
+    tree_raw = _git(int_wt, "ls-tree", "-r", "-z", base_commit)
+    run_dir.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=run_dir) as scratch:
+        staging = Path(scratch) / "base"
+        staging.mkdir()
+        extracted = 0
+        for entry in tree_raw.split(b"\0"):
+            if not entry or b"\t" not in entry:
+                continue
+            meta_b, rel_b = entry.split(b"\t", 1)
+            parts = meta_b.decode("ascii", errors="replace").split()
+            if len(parts) < 3 or parts[0] not in ("100644", "100755"):
+                continue
+            rel = os.fsdecode(rel_b).replace("\\", "/")
+            if not any(path_matches_pattern(rel, pat) for pat in cleaned):
+                continue
+            dst = staging.joinpath(*rel.split("/"))
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(_git(int_wt, "cat-file", "blob", parts[2]))
+            extracted += 1
+        if not extracted:
+            return None
+        return freeze_test_paths(source_root=staging, run_dir=run_dir, frozen_paths=frozen_paths, base_commit=base_commit)
+
+
+def _resolve_integration_freeze_dir(
+    run_dir: Path, *, project_root: Path, int_wt: Path, base_commit: str | None, frozen_paths: list[str],
+) -> Path | None:
+    legacy = run_dir / "frozen_tests"
+    if not frozen_paths:
+        return legacy if (legacy / "manifest.json").is_file() else None
+    candidate = resolve_freeze_dir(run_dir, base_commit=base_commit, frozen_paths=frozen_paths)
+    if (candidate / "manifest.json").is_file():
+        return candidate
+    if base_commit:
+        materialized = _materialize_git_freeze_dir(run_dir, int_wt, base_commit=base_commit, frozen_paths=frozen_paths)
+    else:
+        source = (run_dir / "baseline_snapshot") if (run_dir / "baseline_snapshot").is_dir() else project_root
+        materialized = freeze_test_paths(source_root=source, run_dir=run_dir, frozen_paths=frozen_paths, base_commit=None)
+    if materialized is not None and (materialized / "manifest.json").is_file():
+        return materialized
+    if (legacy / "manifest.json").is_file():
+        return legacy
+    raise RuntimeError(f"Unable to materialize frozen test manifest for frozen_paths={frozen_paths!r}")
+
+
+def _write_readonly_proof(proof_path: Path, payload: dict[str, Any]) -> None:
+    if proof_path.exists():
+        try:
+            os.chmod(proof_path, 0o644)
+        except OSError:
+            pass
+    write_text_atomic(proof_path, json.dumps(payload, indent=2, ensure_ascii=False))
+    os.chmod(proof_path, 0o444)
+
+
+def _read_verification_failure_marker(run_dir: Path) -> tuple[str, str | None] | None:
+    marker = run_dir / "integration" / "verification-failure.txt"
+    if not marker.is_file():
+        return None
+    try:
+        raw = marker.read_text("utf-8", errors="replace").strip()
+    except OSError as exc:
+        return f"verification-failure marker unreadable: {exc}", None
+    marker_state, detail_lines = None, []
+    for line in raw.splitlines():
+        if line.startswith("integration_state:"):
+            marker_state = line.split(":", 1)[1].strip() or None
+        else:
+            detail_lines.append(line)
+    return ("\n".join(detail_lines).strip() or raw), marker_state
 
 
 def _integration_state_id(run_dir: Path, integration_worktree: Path, *, git: bool) -> str:
@@ -574,22 +784,135 @@ def _integration_state_id(run_dir: Path, integration_worktree: Path, *, git: boo
         return "unknown"
 
 
-def _verification_failure_reply(run_dir: Path) -> dict[str, Any] | None:
-    """Refuse `apply` while the latest post-merge frozen verification of this run's integration failed."""
-    marker = run_dir / "integration" / "verification-failure.txt"
-    if not marker.is_file():
+def _has_pending_native_review(tasks: list[dict[str, Any]]) -> str | None:
+    completed = (TaskState.SUCCEEDED.value, TaskState.ACCEPTED.value)
+    native_families: set[str] = set()
+    latest_self_write, reviews_done = "", []
+    for t in tasks:
+        try:
+            brief = TaskBrief.model_validate_json(t["brief_json"])
+        except Exception:
+            continue
+        fam = str(t.get("family") or "").strip().casefold()
+        try:
+            done_at = str(json.loads(t.get("result_json") or "{}").get("completed_at") or t.get("updated_at") or "")
+        except (TypeError, ValueError, AttributeError):
+            done_at = str(t.get("updated_at") or "")
+        if str(t.get("agent_id")) == "native:self" and brief.access == AccessMode.WRITE:
+            if fam:
+                native_families.add(fam)
+            if str(t.get("state")) in completed:
+                latest_self_write = max(latest_self_write, done_at)
+        elif (str(t.get("state")) in completed and str(t.get("role")) == TaskRole.VERIFY_REVIEW.value
+              and brief.review_target in ("workspace_diff", "integration")):
+            reviews_done.append((fam, done_at))
+    if not latest_self_write:
         return None
+    excluded = native_families | {"", "unknown"}
+    return None if any(done > latest_self_write for fam, done in reviews_done if fam not in excluded) else "workspace_diff"
+
+
+def _scoped_write_tasks(
+    tasks: list[dict[str, Any]], merged_log_ids: set[str],
+) -> list[tuple[dict[str, Any], TaskBrief]]:
+    out: list[tuple[dict[str, Any], TaskBrief]] = []
+    for task in tasks:
+        if not (task.get("integrated") or task.get("state") == TaskState.ACCEPTED.value
+                or str(task.get("task_id") or "") in merged_log_ids):
+            continue
+        try:
+            brief = TaskBrief.model_validate_json(task["brief_json"])
+        except Exception:
+            continue
+        if brief.access == AccessMode.WRITE:
+            out.append((task, brief))
+    return out
+
+
+def _evaluate_release_gate(run: dict[str, Any], run_dir: Path, ledger: Ledger) -> dict[str, Any]:
+    """Compute current verification proof, active failures, and independent review status for a run."""
+    run_id, project_root = run["run_id"], Path(run["project_root"])
+    contract = load_project_contract(project_root)
+    tasks = ledger.list_tasks(run_id)
+    merged_log_ids = {str(r["task_id"]) for r in ledger.list_integrations(run_id) if r.get("status") == "merged"}
+    integrated_writers = _integrated_write_tasks(tasks)
+    scoped_writers = _scoped_write_tasks(tasks, merged_log_ids)
+    spec_digest = compute_spec_digest([brief for _, brief in integrated_writers])
+    base, int_wt_str = run.get("base_commit"), run.get("integration_worktree")
+    int_wt = Path(int_wt_str) if int_wt_str and Path(int_wt_str).is_dir() else None
+    state_id = _integration_state_id(run_dir, int_wt, git=bool(base)) if int_wt is not None else None
+    changed_files = _integrated_changed_files(run_dir, int_wt, base_commit=base) if int_wt is not None else []
+    active_failures: list[str] = []
     try:
-        detail = marker.read_text("utf-8", errors="replace").strip()
-    except OSError as exc:
-        detail = f"verification-failure marker unreadable: {exc}"
+        effective_checks, _ = _collect_integration_checks(integrated_writers, contract, changed_files=changed_files)
+    except ValueError as exc:
+        effective_checks = []
+        active_failures.append(f"check_conflict:{exc}")
+    for task, _ in scoped_writers:
+        try:
+            obs = json.loads(task.get("result_json") or "{}").get("observed")
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if isinstance(obs, dict):
+            for key in ("test_tampering_detected", "scope_violations", "reparse_violations"):
+                if obs.get(key):
+                    active_failures.append(f"{key}:{task['task_id']}")
+    marker_info = _read_verification_failure_marker(run_dir)
+    if marker_info is not None and (marker_info[1] is None or state_id is None or marker_info[1] == state_id):
+        active_failures.append(f"verification_failure_marker:{marker_info[0][:200]}")
+    proof_row = (ledger.get_integration_verification(run_id, integration_state_id=state_id, spec_digest=spec_digest)
+                 if state_id is not None else None)
+    if proof_row is not None and not bool(proof_row["passed"]):
+        active_failures.append("integration_verification_failed")
+    strict = bool(scoped_writers) and (
+        contract.verification.require_checks == "all"
+        or any(b.risk in (RiskLevel.MEDIUM, RiskLevel.HIGH) or str(t.get("agent_id")) == "native:self"
+               for t, b in scoped_writers)
+    )
+    proof_passed: bool | None = None if proof_row is None else bool(proof_row["passed"])
+    if effective_checks:
+        required_pairs = {(ac.id, (ac.check or "").strip()) for ac in effective_checks}
+        passed_pairs: set[tuple[str, str]] = set()
+        if proof_row is not None:
+            try:
+                raw_checks = json.loads(proof_row.get("checks_json") or "[]")
+            except (TypeError, ValueError):
+                raw_checks = []
+            if isinstance(raw_checks, list):
+                passed_pairs = {
+                    (str(c.get("id") or ""), str(c.get("cmd") or "").strip())
+                    for c in raw_checks if isinstance(c, dict) and c.get("passed") is True
+                }
+        proof_ok = proof_passed is True and required_pairs.issubset(passed_pairs)
+    else:
+        proof_ok = proof_passed is not False
+    writer_families = {str(t.get("family") or "").strip().casefold() for t, _ in scoped_writers} | {"", "unknown"}
+    passing_review_id: str | None = None
+    if state_id is not None:
+        for t in tasks:
+            if str(t.get("state")) not in (TaskState.SUCCEEDED.value, TaskState.ACCEPTED.value):
+                continue
+            if str(t.get("role")) != TaskRole.VERIFY_REVIEW.value or not t.get("result_json"):
+                continue
+            try:
+                obs = json.loads(t["result_json"]).get("observed")
+            except (TypeError, ValueError, AttributeError):
+                continue
+            if (not isinstance(obs, dict) or str(obs.get("review_verdict") or "").strip().casefold() != "pass"
+                    or obs.get("review_target") != "integration" or obs.get("integration_state_id") != state_id
+                    or obs.get("spec_digest") != spec_digest):
+                continue
+            task_fam = str(t.get("family") or "").strip().casefold()
+            obs_fam = str(obs.get("family") or task_fam).strip().casefold()
+            if task_fam not in writer_families and obs_fam not in writer_families:
+                passing_review_id = str(t["task_id"])
+                break
+    review_pending = _has_pending_native_review(tasks)
     return {
-        "ok": False,
-        "error": "integration_verification_failed",
-        "detail": detail[:600],
-        "marker": str(marker),
-        "message": "Post-merge frozen verification failed for this run's integration; refusing to write the main "
-                   "workspace. Fix the integration (new accepted task / continue) and re-integrate first.",
+        "state_id": state_id, "spec_digest": spec_digest, "effective_checks": [ac.id for ac in effective_checks],
+        "active_failures": active_failures, "strict": strict, "proof_passed": proof_passed, "proof_ok": proof_ok,
+        "review_ok": passing_review_id is not None and review_pending is None,
+        "review_task_id": passing_review_id, "review_pending": review_pending,
     }
 
 
@@ -748,28 +1071,69 @@ def _apply_snapshot(run: dict[str, Any], run_dir: Path, mode: str, ledger: Ledge
 
 
 def apply_run_to_main(
-    run_id: str, *, mode: str = "branch", ledger: Ledger, paths: OhBrosPaths | None = None
+    run_id: str, *, mode: str = "branch", ledger: Ledger, paths: OhBrosPaths | None = None, override_reason: str = "",
 ) -> dict[str, Any]:
     """Deliver a branch or patch, or explicitly write integrated changes into the main workspace."""
     paths = paths or resolve_paths()
     if mode not in ("branch", "patch", "apply"):
         return {"ok": False, "error": f"Unknown apply mode: {mode}"}
+    override = str(override_reason or "").strip()
     with _apply_lock(run_id, ledger) as busy:
         if busy is not None:
             return busy
         with _locked_run(run_id, ledger, paths) as run:
+            run_dir = paths.runs_dir / run_id
+            gate: dict[str, Any] | None = None
+            gate_error: str | None = None
+            waived: list[str] = []
             if mode == "apply":
-                # Zero writes to the main workspace (Git AND non-Git) while the integration is known-bad.
-                refused = _verification_failure_reply(paths.runs_dir / run_id)
-                if refused is not None:
-                    return refused
+                try:
+                    gate = _evaluate_release_gate(run, run_dir, ledger)
+                except Exception as exc:
+                    return {"ok": False, "error": "integration_verification_failed", "detail": str(exc)[:600]}
+                if gate["active_failures"]:
+                    return {"ok": False, "error": "integration_verification_failed",
+                            "active_failures": gate["active_failures"], "detail": "; ".join(gate["active_failures"])[:600],
+                            "message": "Active integration failure or tampering/scope/reparse violation cannot be overridden."}
+                if gate["strict"]:
+                    if not gate["proof_ok"]:
+                        waived.append("missing_integration_verification")
+                    if gate["review_task_id"] is None:
+                        waived.append("missing_independent_review")
+                    if gate["review_pending"] is not None:
+                        waived.append("review_pending")
+                    if waived and not override:
+                        return {"ok": False, "error": "release_gate_blocked", "reasons": waived,
+                                "integration_state_id": gate["state_id"], "spec_digest": gate["spec_digest"],
+                                "message": "Release gate requires current integration proof and independent passing review."}
+                if override:
+                    try:
+                        ledger.record_apply_override(run_id, reason=override, detail="; ".join(waived))
+                    except (sqlite3.Error, KeyError, OSError, ValueError) as exc:
+                        return {"ok": False, "error": f"Failed to audit apply override: {exc}"}
+            else:
+                try:
+                    gate = _evaluate_release_gate(run, run_dir, ledger)
+                except Exception as exc:
+                    gate_error = str(exc)[:300]
             try:
-                apply = _apply_git if run.get("base_commit") else _apply_snapshot
-                return apply(run, paths.runs_dir / run_id, mode, ledger)
+                apply_fn = _apply_git if run.get("base_commit") else _apply_snapshot
+                result = apply_fn(run, run_dir, mode, ledger)
             except _FileConflict as exc:
-                return _conflict_reply(paths.runs_dir / run_id, "apply", exc)
+                return _conflict_reply(run_dir, "apply", exc)
             except (KeyError, OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
                 return {"ok": False, "error": str(exc)}
+            if mode in ("branch", "patch") and result.get("ok"):
+                if gate is not None:
+                    result["verification"] = {"passed": gate["proof_passed"], "proof_ok": gate["proof_ok"],
+                                              "integration_state_id": gate["state_id"], "spec_digest": gate["spec_digest"],
+                                              "active_failures": gate["active_failures"]}
+                    result["review"] = {"passed": gate["review_ok"], "review_task_id": gate["review_task_id"],
+                                        "review_pending": gate["review_pending"], "required": gate["strict"]}
+                else:
+                    result["verification"] = {"error": gate_error}
+                    result["review"] = {"error": gate_error}
+            return result
 
 
 @contextmanager

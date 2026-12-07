@@ -921,7 +921,7 @@ def test_cross_run_warning_and_apply_lock(oh_env: OhBrosPaths, tmp_path: Path) -
     first = json.loads(
         mcp_server.oh_bros_prepare(
             run_id="run-x1", request_id="w1", project_root=str(proj), goal="edit a",
-            access="write", agent="mock-w", write_scope=["src/a.py"],
+            risk="low", access="write", agent="mock-w", write_scope=["src/a.py"],
         )
     )
     assert first["ok"] is True, first
@@ -929,7 +929,7 @@ def test_cross_run_warning_and_apply_lock(oh_env: OhBrosPaths, tmp_path: Path) -
     second = json.loads(
         mcp_server.oh_bros_prepare(
             run_id="run-x2", request_id="w1", project_root=variant, goal="edit src",
-            access="write", agent="mock-w", write_scope=["src/"],
+            risk="low", access="write", agent="mock-w", write_scope=["src/"],
         )
     )
     assert second["ok"] is True, second  # isolated worktrees: never blocked across runs

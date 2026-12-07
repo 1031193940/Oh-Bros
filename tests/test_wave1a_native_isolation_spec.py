@@ -161,7 +161,9 @@ def test_ac1_1_native_prepare_isolation_workspace_hints_and_accept_gate(tmp_path
     assert row["base_commit_used"] == head
 
     # Prepare ran freeze_test_paths + ensure_baseline BEFORE handoff.
-    freeze_dir = _run_dir() / "frozen_tests"
+    from oh_bros.quality.verifier import resolve_freeze_dir
+
+    freeze_dir = resolve_freeze_dir(_run_dir(), base_commit=head, frozen_paths=["tests/"])
     assert "tests/test_math.py" in json.loads((freeze_dir / "manifest.json").read_text("utf-8"))["files"]
     conn = sqlite3.connect(str(resolve_paths().db_path))
     try:
@@ -263,7 +265,7 @@ def test_ac1_4_prepare_replay_after_roster_change_returns_persisted_identity(tmp
     worker.write_text("print('## Status\\ndone\\n## Summary\\nok')\n", encoding="utf-8")
     _add_mock_agent(tmp_path, worker, "mock-a", "fam_a")
     kwargs = dict(run_id=RUN, request_id="replay", project_root=str(repo), goal="replay me",
-                  access="write", agent="mock-a", write_scope=["src/other.py"])
+                  risk="low", access="write", agent="mock-a", write_scope=["src/other.py"])
     first = json.loads(mcp_server.oh_bros_prepare(**kwargs))
     assert first["ok"] is True and first["created"] is True, first
     assert first["executor"] == "cli" and first["exec_command"] == f"oh-bros exec {first['task_id']}"
@@ -296,7 +298,7 @@ def test_ac1_5_reroute_and_continue_to_native_self_allocate_workspaces(tmp_path,
     # reroute: a CLI-prepared WRITE task is handed to native:self and must gain an isolated workspace.
     prep = json.loads(mcp_server.oh_bros_prepare(
         run_id=RUN, request_id="ac15reroute", project_root=str(repo), goal="hand off to native",
-        access="write", agent="mock-a", write_scope=["src/math_mod.py"]))
+        risk="low", access="write", agent="mock-a", write_scope=["src/math_mod.py"]))
     assert prep["ok"] is True and not prep.get("worktree_path"), prep
     rid = prep["task_id"]
     routed = json.loads(mcp_server.oh_bros_decide(

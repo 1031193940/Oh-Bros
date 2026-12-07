@@ -105,6 +105,7 @@ agents:
             project_root=str(proj),
             goal="测试中文输入：创建新文件并回报",
             role="implement",
+            risk="low",
             access="write",
             agent="mock-bro",
             write_scope=["created_by_agent.txt"],

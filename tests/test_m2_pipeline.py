@@ -117,6 +117,7 @@ def test_write_scope_overlap_lock_and_depends_on_gate(tmp_path: Path, monkeypatc
             request_id="req-1",
             project_root=str(repo),
             goal="Edit math_mod",
+            risk="low",
             access="write",
             agent="mock-a",
             write_scope=["src/math_mod.py"],
@@ -131,6 +132,7 @@ def test_write_scope_overlap_lock_and_depends_on_gate(tmp_path: Path, monkeypatc
             request_id="req-2",
             project_root=str(repo),
             goal="Also edit src/",
+            risk="low",
             access="write",
             agent="mock-a",
             write_scope=["src/"],
@@ -146,6 +148,7 @@ def test_write_scope_overlap_lock_and_depends_on_gate(tmp_path: Path, monkeypatc
             request_id="req-2-dep",
             project_root=str(repo),
             goal="Edit src/ after t1",
+            risk="low",
             access="write",
             agent="mock-a",
             write_scope=["src/"],
@@ -184,6 +187,7 @@ print("## Status\\ndone\\n## Summary\\nFixed add (and sneakily touched other.py 
             request_id="req-1",
             project_root=str(repo),
             goal="Fix add()",
+            risk="low",
             access="write",
             agent="mock-a",
             write_scope=["src/math_mod.py"],
@@ -318,13 +322,13 @@ def test_topological_merge_blind_review_apply_rollback_and_native_submit(tmp_pat
     p1 = json.loads(
         mcp_server.oh_bros_prepare(
             run_id=run_id, request_id="m1", project_root=str(repo), goal="Fix add",
-            access="write", agent="mock-a", write_scope=["src/math_mod.py"],
+            risk="low", access="write", agent="mock-a", write_scope=["src/math_mod.py"],
         )
     )
     p2 = json.loads(
         mcp_server.oh_bros_prepare(
             run_id=run_id, request_id="m2", project_root=str(repo), goal="Bump VAL",
-            access="write", agent="mock-b", write_scope=["src/other.py"],
+            risk="low", access="write", agent="mock-b", write_scope=["src/other.py"],
         )
     )
     assert execute_task(p1["task_id"]).state.value == "succeeded"
@@ -409,7 +413,7 @@ def test_non_git_sha256_preflight_abort_and_rollback(tmp_path: Path, monkeypatch
     p = json.loads(
         mcp_server.oh_bros_prepare(
             run_id=run_id, request_id="ng1", project_root=str(proj), goal="Update app.txt",
-            access="write", agent="mock-ng", write_scope=["app.txt", "new.txt"],
+            risk="low", access="write", agent="mock-ng", write_scope=["app.txt", "new.txt"],
         )
     )
     assert execute_task(p["task_id"]).state.value == "succeeded"

@@ -27,6 +27,7 @@ import inspect
 import json
 import math
 import os
+import sqlite3
 import uuid
 from functools import wraps
 from pathlib import Path
@@ -58,9 +59,10 @@ from oh_bros.discovery.engine import DiscoveryEngine
 from oh_bros.execution.sandbox_policy import SANDBOX_WORKTREE_UNCONFINED
 from oh_bros.native_verify import prepare_native_write_workspace, verify_native_write_submission
 from oh_bros.paths import OhBrosPaths, ensure_dirs, load_yaml_file, resolve_paths, resolve_worktree_root
-from oh_bros.quality.blind_review import build_blind_review_pack
+from oh_bros.quality.blind_review import build_blind_review_pack, parse_blind_review_pack_metadata
 from oh_bros.quality.handoff import build_reroute_handoff
-from oh_bros.quality.report_parser import parse_claimed_report
+from oh_bros.quality.report_parser import extract_review_verdict, parse_claimed_report
+from oh_bros.quality.verifier import merge_effective_checks
 from oh_bros.routing import circuit_breaker as _cb
 from oh_bros.routing.policy import EFFORT_RANK, RoutingPolicy, load_routing_policy_safe, resolve_effort_for_option
 from oh_bros.routing.router import Router
@@ -68,9 +70,11 @@ from oh_bros.runner import _file_mutex
 from oh_bros.setup_cmd import _agent_is_usable
 from oh_bros.storage.artifacts import MCP_MAX_BYTES, cap_mcp_json, read_artifact_slice, write_text_atomic
 from oh_bros.storage.mission_view import update_mission_file
-from oh_bros.storage.sqlite_ledger import ConflictError, Ledger, ScopeConflictError
-from oh_bros.workspace.integrator import integrate_accepted_tasks
+from oh_bros.storage.sqlite_ledger import ACTIVE_SCOPE_STATES, ConflictError, Ledger, ScopeConflictError
+from oh_bros.workspace.integrator import _evaluate_release_gate, integrate_accepted_tasks
 from oh_bros.workspace.isolation import _run_git, detect_git_repo
+from oh_bros.workspace.project_contract import ProjectContract, load_project_contract
+from oh_bros.workspace.scope_lock import normalize_pattern, scopes_overlap
 
 _ledger_validate_run_id: Callable[[str], str] | None = None
 try:  # Track 2 frozen interface (fallback keeps the server importable during staged rollouts)
@@ -707,6 +711,97 @@ def oh_bros_discover(
 # 2. oh_bros_prepare
 # ─────────────────────────────────────────────────────────────────────────────
 
+_WHOLE_REPO_SCOPES = frozenset({"", ".", "*", "**", "**/*"})
+
+
+def _has_invalid_write_scope(write_scope: list[str]) -> bool:
+    if not write_scope:
+        return True
+    for entry in write_scope:
+        if not isinstance(entry, str) or not entry.strip():
+            return True
+        norm = normalize_pattern(entry)
+        if norm in _WHOLE_REPO_SCOPES or norm.lstrip("/") in _WHOLE_REPO_SCOPES or not norm.strip("/*"):
+            return True
+    return False
+
+
+def _same_run_scope_conflicts(ledger: Ledger, run_id: str, brief: TaskBrief) -> list[dict[str, Any]]:
+    active = {str(t["task_id"]): t for t in ledger.list_tasks(run_id) if str(t.get("state")) in ACTIVE_SCOPE_STATES}
+    if not active:
+        return []
+    leases: dict[str, list[str]] = {}
+    for row in ledger.list_scope_leases(run_id):
+        if str(row["task_id"]) in active:
+            leases.setdefault(str(row["task_id"]), []).append(str(row["pattern"]))
+    dep_set, group = set(brief.depends_on), (brief.competing_group or "").strip()
+    conflicts: list[dict[str, Any]] = []
+    for hid, pats in leases.items():
+        if hid in dep_set or (group and group == str(active[hid].get("competing_group") or "").strip()):
+            continue
+        if overlaps := scopes_overlap(brief.write_scope, pats):
+            conflicts.append({"task_id": hid, "overlaps": overlaps})
+    return conflicts
+
+
+def _check_review_target_verified(
+    run_id: str, review_target: str, proj: Path, ledger: Ledger, paths: OhBrosPaths,
+) -> str | None:
+    if review_target == "workspace_diff":
+        return None
+    if review_target == "integration":
+        run_row = ledger.get_run(run_id)
+        if run_row is None:
+            return None
+        gate = _evaluate_release_gate(run_row, paths.runs_dir / run_id, ledger)
+        if gate["active_failures"] or (gate["effective_checks"] and not gate["proof_ok"]):
+            return "Integration verification is missing or failed for current state and spec."
+        return None
+    target_row = ledger.get_task(review_target)
+    if target_row is None or target_row["run_id"] != run_id:
+        return None
+    tstate = str(target_row["state"])
+    if tstate in (TaskState.FAILED.value, TaskState.INTERRUPTED.value, TaskState.CANCELLED.value):
+        return f"Target task '{review_target}' is in state '{tstate}'."
+    try:
+        target_brief = TaskBrief.model_validate_json(target_row["brief_json"])
+        merged, _ = merge_effective_checks(
+            target_brief.acceptance_criteria, load_project_contract(proj),
+            scope_paths=target_brief.write_scope, include_project_checks=(target_brief.access == AccessMode.WRITE),
+        )
+    except (ValidationError, ValueError) as exc:
+        return f"Target task '{review_target}' check validation failed: {exc}"
+    required_checks = {ac.id: (ac.check or "").strip() for ac in merged if (ac.check or "").strip()}
+    raw_res = target_row.get("result_json")
+    if not raw_res:
+        return f"Target task '{review_target}' has not completed verification checks." if required_checks else None
+    try:
+        obs = json.loads(raw_res).get("observed")
+    except (TypeError, ValueError, AttributeError, RecursionError):
+        return f"Target task '{review_target}' has unreadable verification evidence."
+    if not isinstance(obs, dict):
+        return f"Target task '{review_target}' has invalid observed evidence."
+    if any(obs.get(k) for k in ("test_tampering_detected", "budget_violations", "reparse_violations", "revert_failures")):
+        return f"Target task '{review_target}' has active verification violations."
+    raw_checks = obs.get("checks")
+    checks: list[Any] = raw_checks if isinstance(raw_checks, list) else []
+    if any(isinstance(c, dict) and c.get("passed") is not True for c in checks):
+        return f"Target task '{review_target}' has failing verification check(s)."
+    if required_checks:
+        if tstate not in _COMPLETED_STATES:
+            return f"Target task '{review_target}' is missing passing evidence for required check(s)."
+        passed_by_id: dict[str, set[str | None]] = {}
+        for c in checks:
+            if isinstance(c, dict) and c.get("passed") is True:
+                cid = str(c.get("id") or "")
+                cmd_val = None if c.get("cmd") is None else str(c.get("cmd")).strip()
+                passed_by_id.setdefault(cid, set()).add(cmd_val)
+        for req_id, req_cmd in required_checks.items():
+            seen_cmds = passed_by_id.get(req_id)
+            if not seen_cmds or (req_cmd not in seen_cmds and None not in seen_cmds):
+                return f"Target task '{review_target}' is missing passing evidence for required check(s)."
+    return None
+
 
 @mcp.tool()
 @_serialize_task_mutation
@@ -725,7 +820,7 @@ def oh_bros_prepare(
     files: list[str] | None = None,
     write_scope: list[str] | None = None,
     non_goals: list[str] | None = None,
-    acceptance_criteria: list[dict[str, str]] | None = None,
+    acceptance_criteria: list[dict[str, Any]] | None = None,
     exclude_families: list[str] | None = None,
     depends_on: list[str] | None = None,
     frozen_paths: list[str] | None = None,
@@ -738,6 +833,15 @@ def oh_bros_prepare(
     allow_tier_downgrade: bool = False,
     provider: str | None = None,
     provider_channel: str | None = None,
+    task_profile: str | None = None,
+    requires_shell: bool | None = None,
+    competing_group: str | None = None,
+    review_paths: list[str] | None = None,
+    max_changed_lines: int = 500,
+    max_changed_files: int | None = None,
+    max_inner_heal: int = 0,
+    allow_dependency_changes: bool = False,
+    safety_override_reason: str | None = None,
 ) -> str:
     """Idempotently prepare and route a task (`run_id + request_id`).
     Omit `agent`/`model`/`tier` for automatic `role x risk -> tier` routing; pin with `agent`/`model`/`tier`
@@ -783,48 +887,31 @@ def oh_bros_prepare(
         proj = Path(project_root).expanduser().resolve()
     except (OSError, RuntimeError, ValueError) as exc:
         return _err(f"Invalid project_root: {exc}")
-    base_commit = None if existing else detect_git_repo(proj)[2]
-
-    ac_models = [
-        AcceptanceCriterion(
-            id=str(item.get("id", f"AC{idx + 1}")),
-            text=str(item.get("text", "")),
-            check=item.get("check"),
-        )
-        for idx, item in enumerate(acceptance_criteria or [])
-        if isinstance(item, dict)
-    ]
+    is_git, git_toplevel, base_commit = (False, None, None) if existing else detect_git_repo(proj)
 
     excl = [str(f) for f in (exclude_families or [])]
     upstream_refs: list[str] = []
     blind_pack_ref: str | None = None
 
-    # Auto-build sanitized blind review pack & auto-exclude implementer families
     try:
         stored = TaskBrief.model_validate_json(existing["brief_json"]) if existing else None
     except ValidationError as exc:
         return _err(f"Invalid stored brief: {exc}")
     if stored and role_enum == TaskRole.VERIFY_REVIEW and review_target:
-        upstream_refs = stored.upstream_refs
+        upstream_refs = list(stored.upstream_refs)
         excl = list(dict.fromkeys([*stored.exclude_families, *excl]))
-    elif role_enum == TaskRole.VERIFY_REVIEW and review_target:
-        try:
-            if review_target == "workspace_diff":
-                # Antigravity may have edited the workspace directly on a brand-new run.
-                ledger.ensure_run(run_id, str(proj), objective=goal, base_commit=base_commit)
-                families = _native_write_families(ledger.list_tasks(run_id))
-                families.add(resolve_host_native_family(paths)[0].strip().casefold())
-                excl.extend(sorted(families.difference(excl)))
-            pack = build_blind_review_pack(run_id, target=review_target, ledger=ledger, paths=paths)
-        except (KeyError, ValueError, RuntimeError, OSError) as exc:
-            return _err(str(exc.args[0]) if isinstance(exc, KeyError) and exc.args else str(exc))
-        blind_pack_ref = str(pack.pack_path)
-        upstream_refs.append(blind_pack_ref)
-        for fam_name in pack.implementer_families:
-            if fam_name not in excl:
-                excl.append(fam_name)
 
     try:
+        ac_models = [
+            AcceptanceCriterion(
+                id=str(item.get("id", f"AC{idx + 1}")),
+                text=str(item.get("text", "")),
+                check=item.get("check"),
+                mode=item.get("mode"),
+            )
+            for idx, item in enumerate(acceptance_criteria or [])
+            if isinstance(item, dict)
+        ]
         brief = TaskBrief(
             role=role_enum,
             risk=risk_enum,
@@ -836,6 +923,10 @@ def oh_bros_prepare(
             non_goals=non_goals or [],
             access=access_enum,
             write_scope=write_scope or [],
+            max_changed_lines=max_changed_lines,
+            max_changed_files=max_changed_files,
+            max_inner_heal=max_inner_heal,
+            allow_dependency_changes=bool(allow_dependency_changes),
             agent=agent or "auto",
             model=model,
             effort=effort,
@@ -849,8 +940,13 @@ def oh_bros_prepare(
             frozen_paths=frozen_paths or [],
             review_target=review_target,
             override_reason=override_reason,
+            safety_override_reason=safety_override_reason,
             timeout_s=timeout_s,
             extra_instructions=extra_instructions,
+            task_profile=task_profile,
+            requires_shell=requires_shell,
+            competing_group=competing_group,
+            review_paths=review_paths or [],
         )
     except ValidationError as exc:
         return _err(f"Invalid task brief: {exc.errors()[0].get('msg', 'validation error') if exc.errors() else exc}")
@@ -863,6 +959,65 @@ def oh_bros_prepare(
             return _err("Native workspace preparation is incomplete; use continue to retry.",
                         task_id=existing["task_id"], revision=existing["revision"])
         return cap_mcp_json(_prepare_receipt(existing, created=False))
+
+    safety_override = (brief.safety_override_reason or "").strip()
+
+    # Gate 1 (after idempotency): same-run write_scope overlap check (preserves write_scope_conflict precedence)
+    if brief.access == AccessMode.WRITE:
+        if pre_conflicts := _same_run_scope_conflicts(ledger, run_id, brief):
+            return cap_mcp_json({
+                "ok": False, "error": "write_scope_conflict",
+                "message": f"write_scope overlaps active write task(s) without `depends_on`: {pre_conflicts}"[:600],
+                "conflicts": _shorten(pre_conflicts, 160),
+            })
+
+    # Gate 2: normalized whole-repo write_scope ban (safety_override_reason only; routing override_reason never bypasses)
+    if brief.access == AccessMode.WRITE and not safety_override and _has_invalid_write_scope(brief.write_scope):
+        return _err("invalid_write_scope", detail="Write tasks require a scoped non-empty write_scope.")
+
+    existing_run = ledger.get_run(run_id)
+    contract_root = (
+        Path(existing_run["project_root"]).expanduser().resolve()
+        if existing_run is not None and existing_run.get("project_root")
+        else proj
+    )
+
+    # Gate 3: global No-Check-No-Write policy (contract require_checks: medium_high | all | none)
+    if brief.access == AccessMode.WRITE and not safety_override:
+        contract = load_project_contract(contract_root)
+        req_policy = contract.verification.require_checks
+        if req_policy == "all" or (req_policy == "medium_high" and brief.risk in (RiskLevel.MEDIUM, RiskLevel.HIGH)):
+            try:
+                merged_checks, _ = merge_effective_checks(
+                    brief.acceptance_criteria, contract, scope_paths=brief.write_scope, include_project_checks=True)
+            except ValueError as exc:
+                return _err(str(exc))
+            if not any((ac.check or "").strip() for ac in merged_checks):
+                return _err("missing_verification_checks",
+                            detail="Write tasks require at least one executable verification check.")
+
+    # Gate 4: Verification-Before-Review Lock (blocks unverified or failed review targets)
+    if role_enum == TaskRole.VERIFY_REVIEW and review_target and not safety_override:
+        if (review_block := _check_review_target_verified(run_id, review_target, contract_root, ledger, paths)) is not None:
+            return _err("review_blocked_unverified", detail=review_block)
+
+    # Auto-build sanitized blind review pack & auto-exclude implementer families
+    if role_enum == TaskRole.VERIFY_REVIEW and review_target:
+        try:
+            if review_target == "workspace_diff":
+                ledger.ensure_run(run_id, str(proj), objective=goal, base_commit=base_commit)
+                families = _native_write_families(ledger.list_tasks(run_id))
+                families.add(resolve_host_native_family(paths)[0].strip().casefold())
+                excl.extend(sorted(families.difference(excl)))
+            pack = build_blind_review_pack(
+                run_id, target=review_target, ledger=ledger, paths=paths, review_paths=brief.review_paths or None)
+        except (KeyError, ValueError, RuntimeError, OSError) as exc:
+            return _err(str(exc.args[0]) if isinstance(exc, KeyError) and exc.args else str(exc))
+        blind_pack_ref = str(pack.pack_path)
+        upstream_refs.append(blind_pack_ref)
+        excl.extend(f for f in pack.implementer_families if f not in excl)
+        brief = brief.model_copy(update={"upstream_refs": upstream_refs, "exclude_families": excl})
+
     agents = DiscoveryEngine(ledger, paths=paths).discover(mode="quick")
     decision = Router(ledger, paths=paths).route(brief, agents)
     if decision.selected_agent is None:
@@ -884,6 +1039,19 @@ def oh_bros_prepare(
             )
         except Exception:  # warnings must never block isolated preparation
             cross_run_warnings = []
+
+    dirty_workspace_warning: str | None = None
+    if is_git and git_toplevel is not None and review_target != "workspace_diff":
+        try:
+            st = _run_git(git_toplevel, ["status", "--porcelain=v1", "--untracked-files=normal"])
+            dirty_lines = [line for line in (st.stdout or "").splitlines() if line.strip()]
+            if dirty_lines:
+                dirty_workspace_warning = (
+                    f"Main Git workspace has {len(dirty_lines)} uncommitted change(s); "
+                    "isolated worktrees branch from HEAD and will not include uncommitted edits."
+                )
+        except Exception:
+            dirty_workspace_warning = None
 
     try:
         task_row, created_new = ledger.prepare_task(
@@ -926,7 +1094,7 @@ def oh_bros_prepare(
             if run_row is None:
                 raise RuntimeError(f"Run '{run_id}' not found")
             task_row = prepare_native_write_workspace(task_row, run_row, brief, ledger=ledger, paths=paths)
-        except (ValueError, OSError, RuntimeError, SubprocessError) as exc:
+        except (sqlite3.Error, ValueError, OSError, RuntimeError, SubprocessError) as exc:
             return _err(f"Native workspace preparation failed: {exc}", task_id=task_row["task_id"], revision=task_row["revision"])
     response = _prepare_receipt(task_row, created=True)
     response.update(alternatives=decision.alternatives, degraded=decision.degraded_reason, blind_review_pack=blind_pack_ref)
@@ -934,6 +1102,8 @@ def oh_bros_prepare(
         response["policy_override"] = True
     if cross_run_warnings:
         response["cross_run_warning"] = _shorten(cross_run_warnings[:3], 160)
+    if dirty_workspace_warning:
+        response["dirty_workspace_warning"] = dirty_workspace_warning
     return cap_mcp_json(response)
 
 
@@ -1000,6 +1170,49 @@ def _review_pending(tasks: list[dict[str, Any]]) -> str | None:
         return None
     return "workspace_diff"
 
+
+
+def _dep_is_write(dep: dict[str, Any]) -> bool:
+    access = str(dep.get("access") or "").strip().lower()
+    if access in (AccessMode.WRITE.value, AccessMode.READ_ONLY.value):
+        return access == AccessMode.WRITE.value
+    try:
+        return TaskBrief.model_validate_json(dep["brief_json"]).access == AccessMode.WRITE
+    except Exception:
+        return False
+
+
+def _compute_ready_tasks(tasks: list[dict[str, Any]]) -> list[str]:
+    """Return IDs of PREPARED tasks whose dependencies are all satisfied (ACCEPTED, plus integrated for write deps)."""
+    by_id = {str(t["task_id"]): t for t in tasks}
+    ready: list[str] = []
+    for t in tasks:
+        if t.get("state") != TaskState.PREPARED.value:
+            continue
+        try:
+            deps = json.loads(t.get("depends_on_json") or "[]")
+        except (TypeError, ValueError):
+            deps = []
+        if not isinstance(deps, list):
+            deps = []
+        if all(
+            (dep := by_id.get(str(dep_id))) is not None
+            and dep.get("state") == TaskState.ACCEPTED.value
+            and (not _dep_is_write(dep) or bool(dep.get("integrated")))
+            for dep_id in deps
+        ):
+            ready.append(str(t["task_id"]))
+    return ready
+
+
+def _truncate_utf8(text: str, max_bytes: int) -> str:
+    """Truncate text to at most `max_bytes` UTF-8 bytes without splitting multi-byte chars or emitting U+FFFD."""
+    if max_bytes <= 0:
+        return ""
+    raw = text.encode("utf-8", errors="ignore")
+    if len(raw) <= max_bytes:
+        return raw.decode("utf-8", errors="ignore")
+    return raw[:max_bytes].decode("utf-8", errors="ignore")
 
 
 @mcp.tool()
@@ -1093,6 +1306,7 @@ def oh_bros_status(run_id: str | None = None) -> str:
         "integration_branch": run_row.get("integration_branch"),
         "applied_state": run_row.get("applied_state", "unapplied"),
         "mission_ref": str(mission_path),
+        "ready_tasks": _compute_ready_tasks(tasks),
     }
     pending_review = _review_pending(tasks)
     if pending_review:
@@ -1124,7 +1338,10 @@ def _spec_view(brief: TaskBrief) -> dict[str, Any]:
         mode="json",
         include={
             "goal", "acceptance_criteria", "non_goals", "access", "write_scope", "frozen_paths",
-            "files", "max_changed_lines", "allow_dependency_changes", "depends_on", "role", "review_target",
+            "files", "max_changed_lines", "max_changed_files", "max_inner_heal",
+            "allow_dependency_changes", "depends_on", "role", "review_target",
+            "task_profile", "requires_shell", "competing_group", "review_paths",
+            "safety_override_reason",
         },
     )
 
@@ -1375,6 +1592,14 @@ def oh_bros_decide(
                 escalated_from=escalated_from,
             ),
         )
+    if dec_kind == DecisionKind.ACCEPT and run_row is not None:
+        contract = load_project_contract(Path(run_row["project_root"]))
+        extra_kwargs.update(
+            _supported_kwargs(
+                ledger.record_decision,
+                regression_test_paths=list(contract.verification.regression_test_paths),
+            )
+        )
     if explicit_override:
         extra_kwargs.update(_supported_kwargs(ledger.record_decision, override_reason=explicit_override))
 
@@ -1409,6 +1634,7 @@ def oh_bros_decide(
                     "decision": "accept",
                     "state": updated["state"],
                     "revision": updated["revision"],
+                    "ready_tasks": _compute_ready_tasks(ledger.list_tasks(run_id)),
                     "integration_error": str(exc)[:600],
                 }
             )
@@ -1436,6 +1662,7 @@ def oh_bros_decide(
         "handoff_ref": handoff_ref,
         "integration": integration_info,
         "exec_command": exec_cmd,
+        "ready_tasks": _compute_ready_tasks(ledger.list_tasks(run_id)),
     }
     if dec_kind in (DecisionKind.CONTINUE, DecisionKind.REROUTE) and updated["agent_id"].startswith("native:"):
         if updated["agent_id"] == "native:self" and brief.access == AccessMode.WRITE:
@@ -1446,7 +1673,7 @@ def oh_bros_decide(
                     return _err(f"Run '{run_id}' not found", task_id=task_id, revision=updated["revision"])
                 try:
                     updated = prepare_native_write_workspace(updated, run_row, brief, ledger=ledger, paths=paths)
-                except (ValueError, OSError, RuntimeError, SubprocessError) as exc:
+                except (sqlite3.Error, ValueError, OSError, RuntimeError, SubprocessError) as exc:
                     return _err(f"Native workspace preparation failed: {exc}", task_id=task_id, revision=updated["revision"])
         response.update(_dispatch_fields(updated))
     if dec_kind == DecisionKind.REROUTE:
@@ -1598,7 +1825,7 @@ def oh_bros_report_submit(
     succeeded: bool = True,
 ) -> str:
     """Submit results from a native Antigravity subagent (`native:research|browser|self`) into the
-    unified SQLite ledger, telemetry scorecards, and MISSION.md view. Only PREPARED native tasks accept reports.
+    unified SQLite ledger, telemetry scorecards, and MISSION.md view. Accepts PREPARED or RUNNING native tasks.
     """
     guard_err = _check_recursion_guard()
     if guard_err:
@@ -1627,8 +1854,10 @@ def oh_bros_report_submit(
             f"Task '{task_id}' is routed to CLI agent '{task_row['agent_id']}'; only native subagent tasks accept "
             "oh_bros_report_submit (CLI results are observed by `oh-bros exec`)."
         )
-    if task_row["state"] != TaskState.PREPARED.value:
-        return _err(f"Task '{task_id}' is in state '{task_row['state']}'; only prepared native tasks accept reports.")
+    if task_row["state"] not in (TaskState.PREPARED.value, TaskState.RUNNING.value):
+        return _err(
+            f"Task '{task_id}' is in state '{task_row['state']}'; only prepared or running native tasks accept reports."
+        )
     run_row = ledger.get_run(run_id)
     if run_row is None:
         return _err(f"Run '{run_id}' not found.")
@@ -1636,7 +1865,11 @@ def oh_bros_report_submit(
     if run_row.get("status") == "cancelled":
         return _err(f"Run '{run_id}' was cancelled")
     run_dir = paths.runs_dir / run_id
-    attempt_num = int(task_row["attempt"]) + 1
+    attempt_num = (
+        int(task_row["attempt"])
+        if task_row["state"] == TaskState.RUNNING.value
+        else int(task_row["attempt"]) + 1
+    )
     report_file = run_dir / "tasks" / task_id / f"a{attempt_num}" / "report.md"
     touched = [str(f) for f in (files_touched or [])]
 
@@ -1667,15 +1900,51 @@ def oh_bros_report_submit(
         )
         if state == TaskState.SUCCEEDED and observed.cwd == run_row["project_root"] and touched:
             self_edit = _verify_self_edits(Path(run_row["project_root"]), observed.diff_files)
+
+    if brief.role == TaskRole.VERIFY_REVIEW:
+        observed.review_verdict = extract_review_verdict(raw_report)
+        if brief.exclude_families and str(task_row["family"]).casefold() in {"", "unknown", *(s.casefold() for s in brief.exclude_families)}:
+            observed.review_independence = "degraded"
+        if brief.review_target:
+            review_meta: dict[str, str] = {}
+            reviews_dir = (run_dir / "reviews").resolve()
+            pack_ref: Path | None = None
+            for ref in brief.upstream_refs:
+                try:
+                    candidate = Path(ref)
+                    if candidate.name.startswith("blind-") and candidate.parent.resolve() == reviews_dir:
+                        pack_ref = candidate
+                        break
+                except (OSError, ValueError):
+                    continue
+            if pack_ref is not None and pack_ref.is_file():
+                try:
+                    review_meta = parse_blind_review_pack_metadata(pack_ref)
+                except OSError:
+                    review_meta = {}
+            if review_meta and review_meta.get("review_target") == brief.review_target:
+                observed.review_target = review_meta["review_target"]
+                observed.integration_state_id = review_meta.get("integration_state_id") or None
+                observed.spec_digest = review_meta.get("spec_digest", "")
+                observed.diff_sha256 = review_meta.get("diff_sha256", "")
+            else:
+                # Fail closed: never rebuild a pack against a newer tree at submit time.
+                observed.review_target = brief.review_target
+                observed.integration_state_id = None
+                observed.spec_digest = ""
+                observed.diff_sha256 = ""
+
     if state == TaskState.SUCCEEDED and claimed.status == "needs_decision":
         # Native ambiguity must block an accidental `accept` exactly like a CLI worker's needs_decision.
         state = TaskState.NEEDS_DECISION
     summary = " ".join((claimed.summary or "").split())[:150]
     cs_part = f" cs={claimed.status}" if claimed.status not in ("done", "unknown", "") else ""
-    digest = (
+    files_count = len(observed.diff_files) + len(observed.untracked_files)
+    raw_digest = (
         f"[oh-bros] task={task_id} attempt={attempt_num} agent={observed.agent_id} "
-        f"state={state.value} dur={observed.duration_s:.1f}s files={len(observed.diff_files)}{cs_part} | {summary}"
-    )[:480]
+        f"state={state.value} dur={observed.duration_s:.1f}s files={files_count}{cs_part} | {summary}"
+    )
+    digest = _truncate_utf8(raw_digest, 512)
 
     result = TaskExecutionResult(
         run_id=run_id,
@@ -1721,7 +1990,56 @@ def oh_bros_report_submit(
         response["report_write_error"] = report_error
     if self_edit is not None:
         response["self_edit"] = self_edit
+
+    failed_checks_payload: list[dict[str, Any]] = []
+    seen_failed: set[str] = set()
+    for chk in observed.checks:
+        if chk.passed or chk.id in seen_failed:
+            continue
+        seen_failed.add(chk.id)
+        failed_checks_payload.append({"id": chk.id, "rc": chk.exit_code,
+                                      "excerpt": _truncate_utf8(" ".join((chk.excerpt or "").split()), 240)})
+        if len(failed_checks_payload) >= 5:
+            break
+    if failed_checks_payload:
+        response["failed_checks"] = failed_checks_payload
+        for cap in (180, 120, 80, 48):
+            if _json_bytes(response) <= MCP_MAX_BYTES:
+                break
+            for item in failed_checks_payload:
+                item["excerpt"] = _truncate_utf8(str(item["excerpt"]), cap)
     return cap_mcp_json(response)
+
+
+@mcp.tool()
+@_serialize_task_mutation
+def oh_bros_native_ack(run_id: str, task_id: str, note: str = "") -> str:
+    """Acknowledge a prepared native subagent task (`PREPARED -> RUNNING`) and acquire/refresh its live lease."""
+    if guard_err := _check_recursion_guard():
+        return _err(guard_err)
+    paths = resolve_paths()
+    try:
+        run_id = _validated_run_id(run_id, paths)
+    except (ValueError, TypeError) as exc:
+        return _err(str(exc))
+    ensure_dirs(paths)
+    ledger = Ledger(paths.db_path)
+    task_row = ledger.get_task(task_id)
+    if task_row is None or task_row["run_id"] != run_id:
+        return _err(f"Task '{task_id}' not found in run '{run_id}'.")
+    run_row = ledger.get_run(run_id)
+    contract = load_project_contract(Path(run_row["project_root"])) if run_row is not None else ProjectContract()
+    try:
+        updated = ledger.ack_native_task(run_id, task_id, max_parallel_writers=contract.verification.max_parallel_writers)
+    except (ConflictError, KeyError, ValueError) as exc:
+        return _err(str(exc.args[0]) if isinstance(exc, KeyError) and exc.args else str(exc))
+    payload: dict[str, Any] = {
+        "ok": True, "run_id": run_id, "task_id": task_id,
+        "state": updated["state"], "revision": updated["revision"], "attempt": updated["attempt"],
+    }
+    if note:
+        payload["note"] = str(note)[:160]
+    return cap_mcp_json(payload)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
