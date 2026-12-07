@@ -21,10 +21,11 @@ Call `oh_bros_discover()` to obtain the live roster (`<200ms` incremental scan o
 
 | Scope & Nature of Work | Owner | Rule |
 | :--- | :--- | :--- |
-| First-hand exploration, env verification, API/AC contracts, final adjudication | **Antigravity (Orchestrator)** | Own directly so architecture & acceptance stay crystal clear |
-| Tiny single-file glue/config tweak (`≤50` lines, low risk) | **Antigravity (Fast Path)** | Direct edit allowed; no need to over-orchestrate |
+| Quick targeted lookups (1–2 files), problem framing, env verification, API/AC contracts, final adjudication | **Antigravity (Orchestrator)** | Own directly so architecture & acceptance stay crystal clear |
+| Tiny single-file glue/config tweak (`≤50` lines, low risk) | **Antigravity (Fast Path)** | Direct edit allowed; reserve Fast Path strictly for trivial tasks |
 | Feature implementation / refactor (`≥2` files or medium/high risk) | **Delegate via Oh-Bros** | Split non-overlapping `write_scope`; parallelize across strong agents at high/max reasoning effort |
-| Independent / adversarial test authoring & bug hunting | **Delegate via Oh-Bros** | Assign to a strong external agent (prefer cross-family from implementer) |
+| Non-trivial bug hunting/root-cause investigation, multi-module research/audits, optimization/architecture design proposals | **Delegate via Oh-Bros** | Fan out parallel read-only `explore`/`design` workers by subsystem or hypothesis; cross-check key findings with cross-family `verify_review` |
+| Independent / adversarial test authoring | **Delegate via Oh-Bros** | Assign to a strong external agent (prefer cross-family from implementer) |
 | Any direct core-source edits made by Antigravity (`≥2` files) | **External Blind Review** | Treated as `google`-family code; run `review_target="workspace_diff"` before delivery |
 
 ### When NOT to Parallelize
