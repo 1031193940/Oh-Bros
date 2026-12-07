@@ -612,6 +612,11 @@ def test_stop_rechecks_edit_seq_race_before_allow(
         ('cmd /c "claude"', "deny"),
         ('cmd /c "echo ok && claude"', "deny"),
         (r'cmd /c "C:\Program Files\agents\claude.exe"', "deny"),
+        ("cmd /c echo first & echo #second & codex", "deny"),
+        ('cmd /d /c "echo # & codex"', "deny"),
+        ("sh -c 'cmd /c echo ok # example | codex'", "ask"),
+        ("cmd /c echo ok & echo #second & echo final", "ask"),
+        ('powershell -Command "cmd /c echo ok; # note | codex"', "ask"),
     ],
 )
 def test_pre_tool_shell_wrappers_do_not_false_deny_path_arguments(command: str, expected: str) -> None:

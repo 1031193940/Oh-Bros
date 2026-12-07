@@ -483,6 +483,7 @@ def _split_shell_segments(text: str, *, shell_dialect: str = "auto") -> list[str
     segments: list[str] = []
     buf: list[str] = []
     quote: str | None = None
+    in_cmd_line = False
     i = 0
     n = len(text)
     while i < n:
@@ -504,7 +505,7 @@ def _split_shell_segments(text: str, *, shell_dialect: str = "auto") -> list[str
             continue
         if ch == "#" and (not buf or buf[-1].isspace()):
             is_comment = shell_dialect == "posix" or (
-                shell_dialect == "auto" and not _segment_is_cmd_shell("".join(buf))
+                shell_dialect == "auto" and not in_cmd_line and not _segment_is_cmd_shell("".join(buf))
             )
             if is_comment:
                 while i < n and text[i] not in ("\r", "\n"):
@@ -514,6 +515,7 @@ def _split_shell_segments(text: str, *, shell_dialect: str = "auto") -> list[str
             seg = "".join(buf).strip()
             if seg:
                 segments.append(seg)
+            in_cmd_line = False
             buf.clear()
             i += 1
             continue
@@ -521,6 +523,8 @@ def _split_shell_segments(text: str, *, shell_dialect: str = "auto") -> list[str
             seg = "".join(buf).strip()
             if seg:
                 segments.append(seg)
+                if shell_dialect == "auto" and _segment_is_cmd_shell(seg):
+                    in_cmd_line = True
             buf.clear()
             if i + 1 < n and text[i + 1] == ch:
                 i += 2
