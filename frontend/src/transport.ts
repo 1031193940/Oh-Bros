@@ -9,6 +9,9 @@ export interface OhBrosTransport {
   openFile(uri:string):Promise<boolean>; sendMessage(text:string):Promise<boolean>;
 }
 const envelope = z.object({ok:z.boolean(), error:z.string().nullish()}).passthrough();
+function isCompactSnapshot(value:Data) {
+  return value.compact === true && !Array.isArray(value.active_workers);
+}
 function decode(result:Data) {
   const first = result.content?.[0]?.text;
   if (result.isError) throw Error(result.structuredContent?.error || first || "工具调用失败");
@@ -37,7 +40,15 @@ export class McpAppTransport implements OhBrosTransport {
   }
   async connect(events:Events) {
     this.app.ontoolinput = input => events.input(input.arguments ?? {});
-    this.app.ontoolresult = result => { try { events.snapshot(decode(result) as unknown as Snapshot); } catch (error) { events.error(String(error)); } };
+    this.app.ontoolresult = result => {
+      try {
+        const value = decode(result);
+        if (isCompactSnapshot(value)) return;
+        events.snapshot(value as unknown as Snapshot);
+      } catch (error) {
+        events.error(String(error));
+      }
+    };
     this.app.ontoolcancelled = info => events.error(info.reason || "宿主已取消请求");
     this.app.onhostcontextchanged = theme;
     await this.app.connect();
@@ -45,7 +56,13 @@ export class McpAppTransport implements OhBrosTransport {
   }
   close() { void this.app.close(); }
   call<K extends Tool>(name:K, args:Data = {}) {
-    return this.queue(async () => decode(await this.app.callServerTool({name:"oh_bros_ui_" + name, arguments:args})) as unknown as Replies[K]);
+    return this.queue(async () => {
+      const value = decode(await this.app.callServerTool({name:"oh_bros_ui_" + name, arguments:args}));
+      if (name === "snapshot" && isCompactSnapshot(value)) {
+        throw Error("宿主未返回完整快照 structuredContent（仅收到 compact 摘要）");
+      }
+      return value as unknown as Replies[K];
+    });
   }
   async openFile(uri:string) {
     if (!/^file:\/\//i.test(uri)) return false;

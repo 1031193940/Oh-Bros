@@ -24,3 +24,19 @@ verification:
       paths: ["src/**/*.py"]
       cmd: uv run --frozen --extra dev python -m mypy src/oh_bros
       mode: must_pass
+    - id: frontend-check
+      paths: ["frontend/src/**", "frontend/package.json", "src/oh_bros/assets/ui/dashboard.html"]
+      frozen_paths: ["frontend/src/__tests__/**", "frontend/package.json", "frontend/package-lock.json"]
+      cmd: >-
+        uv run --frozen --extra dev python -c "import os, pathlib, shutil, subprocess, sys;
+        env = os.environ.copy();
+        win = sys.platform == 'win32';
+        win_node = pathlib.Path('D:/Oh-Bros/tools/node');
+        (env.update({'npm_config_cache': str(pathlib.Path('D:/Oh-Bros/cache/npm')), 'HOME': str(pathlib.Path('D:/Oh-Bros/cache/node_home')), 'USERPROFILE': str(pathlib.Path('D:/Oh-Bros/cache/node_home'))}) if win else None);
+        (env.__setitem__('PATH', str(win_node) + os.pathsep + env.get('PATH', '')) if win and win_node.is_dir() else None);
+        npm = shutil.which('npm', path=env.get('PATH'));
+        sys.exit('npm not found') if not npm else None;
+        (subprocess.run([npm, '--prefix', 'frontend', 'ci', '--offline'], env=env, check=True) if not pathlib.Path('frontend/node_modules').is_dir() else None);
+        subprocess.run([npm, '--prefix', 'frontend', 'run', 'build'], env=env, check=True);
+        subprocess.run([npm, '--prefix', 'frontend', 'test'], env=env, check=True)"
+      mode: must_pass

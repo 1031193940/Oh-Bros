@@ -155,7 +155,15 @@ async def test_mcp_wire_contract(env, monkeypatch):
     for name, args in arguments.items():
         result = await mcp_server.mcp.call_tool(name, args)
         assert isinstance(result.structured_content, dict) and "ok" in result.structured_content, name
-        if name != "oh_bros_dashboard":
+        if name == "oh_bros_ui_snapshot":
+            compact = json.loads(result.content[0].text)
+            assert compact == {
+                "ok": True, "compact": True, "run_id": None,
+                "counts": result.structured_content["summary_counts"],
+                "runs_count": len(result.structured_content["runs"]),
+            }
+            assert len(result.content[0].text.encode("utf-8")) <= 2048
+        elif name != "oh_bros_dashboard":
             assert json.loads(result.content[0].text) == result.structured_content, name
     opened = await mcp_server.mcp.call_tool("oh_bros_dashboard", {})
     assert opened.structured_content["ok"] and opened.structured_content["initial_tab"] == "monitor"
@@ -192,8 +200,11 @@ def test_snapshot_workers_queue_blocked_tiers_and_telemetry(env):
     snap = call("oh_bros_ui_snapshot")
     assert snap["ok"] and snap["version"] == __version__ and snap["initial_tab"] == "monitor"
     assert snap["paths"]["worktree_root"] == str(p.default_worktree_root)
-    assert snap["summary_counts"] == {"running": 1, "queued": 1, "needs_decision": 0, "native_active": 1,
-                                      "failed": 0, "open_breakers": 0}
+    assert snap["summary_counts"] == {
+        "running": 1, "queued": 1, "needs_decision": 0,
+        "cli_running": 2, "native_dispatched": 0, "prepared_pending": 1, "native_active": 1,
+        "failed": 0, "open_breakers": 0,
+    }
     assert snap["concurrency"] == {"max_global": 3, "max_per_account": 2, "per_channel": {}, "active_slots": 1,
                                    "queued_count": 1}
     assert snap["policy"]["compact"]["min_tier"] == "workhorse" and snap["policy"]["error"] is None
@@ -387,16 +398,19 @@ def test_run_action_preview_confirm_and_execute(env, monkeypatch):
     assert call("oh_bros_ui_run_action", action="rollback", run_id="run-a", confirm=True)["ok"]
     assert recorded == [("apply", "run-a", "branch"), ("rollback", "run-a")]
 
-    leftover = env.paths.default_worktree_root / "run-a-t-old-a1"
+    leftover = env.paths.default_worktree_root / "oh-bros--t-old-a1"
     leftover.mkdir(parents=True)
     tid = _prepare(env, "w", access="write", scope=["x.txt"])
+    active_wt = env.paths.default_worktree_root / f"oh-bros--{tid}-a1"
+    active_wt.mkdir(parents=True)
     _, slot = env.ledger.claim_task_attempt(task_id=tid, account_key="k", pid=os.getpid())
-    refused = call("oh_bros_ui_run_action", action="clean_worktrees", confirm=True)
-    assert not refused["ok"] and "active" in refused["error"] and leftover.exists()
+    partial = call("oh_bros_ui_run_action", action="clean_worktrees", confirm=True)
+    assert partial["ok"] and str(leftover) in partial["removed"] and str(active_wt) in partial["skipped"]
+    assert not leftover.exists() and active_wt.is_dir()
     env.ledger.release_lease(slot)
     cleaned = call("oh_bros_ui_run_action", action="clean_worktrees", confirm=True)
-    assert cleaned == {"ok": True, "removed": [str(env.paths.default_worktree_root)], "skipped": []}
-    assert not leftover.exists()
+    assert cleaned["ok"] and str(active_wt) in cleaned["removed"] and not active_wt.exists()
+    assert env.paths.default_worktree_root.is_dir()
     assert not call("oh_bros_ui_run_action", action="nope")["ok"]
 
 
@@ -590,8 +604,11 @@ def test_worktree_summary_and_clean_use_configured_machine_root(env, monkeypatch
     default_root = resolve_paths().default_worktree_root
     tid = _prepare(env, "w", access="write", scope=["a.py"])
     _, slot = env.ledger.claim_task_attempt(task_id=tid, account_key="openai:default", pid=os.getpid())
-    active_wt, stale, integration = custom / f"run-a-{tid}-a1", custom / "run-a-t-stale-a1", custom / "tok-int"
-    for directory in (active_wt, stale, integration, default_root / "old-t-gone-a1"):
+    active_wt = custom / f"oh-bros--{tid}-a1"
+    stale = custom / "oh-bros--t-stale-a1"
+    integration = custom / "tok-int"
+    gone_default = default_root / "oh-bros--t-gone-a1"
+    for directory in (active_wt, stale, integration, gone_default):
         directory.mkdir(parents=True)
     (stale / "blob.bin").write_bytes(b"x" * 60000)
     env.ledger.set_run_integration_info("run-a", branch="oh-bros/tok/integration", worktree=str(integration))
@@ -601,18 +618,21 @@ def test_worktree_summary_and_clean_use_configured_machine_root(env, monkeypatch
     assert worktrees["root"] == snap["paths"]["worktree_root"] == str(custom)
     assert worktrees["roots"] == [str(custom), str(default_root)]
     assert (worktrees["count"], worktrees["cleanable_count"]) == (4, 2) and worktrees["approx_mb"] > 0
-    refused = call("oh_bros_ui_run_action", action="clean_worktrees", confirm=True)
-    assert not refused["ok"] and "active" in refused["error"] and stale.exists()
+    during_lease = call("oh_bros_ui_run_action", action="clean_worktrees", confirm=True)
+    assert during_lease["ok"] and during_lease["approx_mb_freed"] > 0
+    assert set(during_lease["removed"]) == {str(stale), str(gone_default)}
+    assert set(during_lease["skipped"]) == {str(active_wt), str(integration)}
+    assert active_wt.is_dir() and integration.is_dir() and not stale.exists() and not gone_default.exists()
 
     env.ledger.release_lease(slot)
     cleaned = call("oh_bros_ui_run_action", action="clean_worktrees", confirm=True)
-    assert cleaned == {"ok": True, "removed": [str(active_wt), str(stale), str(default_root)],
-                       "skipped": [str(integration)]}
-    assert integration.is_dir() and not stale.exists() and not active_wt.exists() and not default_root.exists()
+    assert cleaned["ok"] and cleaned["removed"] == [str(active_wt)] and cleaned["skipped"] == [str(integration)]
+    assert integration.is_dir() and not active_wt.exists() and default_root.is_dir()
     env.ledger.set_run_applied("run-a", applied_state="applied")  # applied: integration worktree is now cleanable
     assert call("oh_bros_ui_snapshot")["telemetry"]["worktrees"]["cleanable_count"] == 1
     again = call("oh_bros_ui_run_action", action="clean_worktrees", project_root=str(env.project), confirm=True)
-    assert again == {"ok": True, "removed": [str(custom)], "skipped": []} and not custom.exists()
+    assert again["ok"] and again["removed"] == [str(integration)] and again["skipped"] == []
+    assert not integration.exists() and custom.is_dir()
 
 
 def test_recursion_guard_blocks_mutating_ui_tools(env, monkeypatch):
@@ -636,3 +656,92 @@ def test_recursion_guard_blocks_mutating_ui_tools(env, monkeypatch):
     assert call("oh_bros_ui_snapshot")["ok"] and call("oh_bros_ui_config_get")["ok"]
     assert "Recursion" not in call("oh_bros_ui_run_action", action="apply_preview", run_id="ghost")["error"]
     assert call("oh_bros_ui_agent_action", action="poll_job", job_id="x")["error"] == "Unknown job_id"
+
+
+def test_fit_snapshot_preserves_long_run_id_under_heavy_trim(env):
+    long_run_id = "run-" + "x" * 61
+    assert len(long_run_id) == 65
+    huge_scope = [f"src/module_{i:04d}/{'path_' * 20}{i}.py" for i in range(1200)]
+    snap = svc.build_snapshot(paths=env.paths)
+    snap["runs"] = [{"run_id": long_run_id, "objective": "材" * 90000}]
+    snap["selected_run"] = {
+        "run": {"run_id": long_run_id, "objective": "材" * 90000},
+        "tasks": [
+            {"task_id": "t-" + "y" * 70, "goal": "材" * 90000, "write_scope": huge_scope, "diff_files": []}
+            for _ in range(10)
+        ],
+        "decisions": [],
+        "integrations": [],
+    }
+    fitted = svc._fit_snapshot(snap)
+    assert fitted["ok"] and fitted.get("truncated") is True
+    assert len(json.dumps(fitted, ensure_ascii=False).encode("utf-8")) <= svc.SNAPSHOT_MAX_BYTES
+    assert fitted["selected_run"]["run"]["run_id"] == long_run_id
+    assert fitted["runs"][0]["run_id"] == long_run_id
+    assert fitted["selected_run"]["tasks"][0]["task_id"] == "t-" + "y" * 70
+    assert len(fitted["selected_run"]["tasks"][0]["write_scope"]) <= 20
+
+    # Force tight 64-byte string truncation tier and confirm 65-char run_id & 72-char task_id remain intact.
+    tight_src = svc.build_snapshot(paths=env.paths)
+    tight_src["agents"] = []
+    tight_src["runs"] = [{"run_id": long_run_id, "objective": "材" * 5000}]
+    tight_src["selected_run"] = {
+        "run": {"run_id": long_run_id, "objective": "材" * 5000},
+        "tasks": [
+            {"task_id": "t-" + "y" * 70, "goal": "材" * 5000, "write_scope": huge_scope[:40], "diff_files": []}
+            for _ in range(15)
+        ],
+        "decisions": [],
+        "integrations": [],
+    }
+    tight = svc._fit_snapshot(tight_src, limit=6000)
+    assert tight["ok"] and len(json.dumps(tight, ensure_ascii=False).encode("utf-8")) <= 6000
+    assert tight["selected_run"] is not None
+    assert len(tight["selected_run"]["tasks"][0]["goal"].encode("utf-8")) <= 64
+    assert tight["selected_run"]["run"]["run_id"] == long_run_id
+    assert tight["selected_run"]["tasks"][0]["task_id"] == "t-" + "y" * 70
+
+
+def test_fit_snapshot_enforces_hard_utf8_cap_on_oversized_metadata(env):
+    snap = svc.build_snapshot(paths=env.paths)
+    snap["concurrency"] = {
+        "max_global": 6,
+        "max_per_account": 2,
+        "active_slots": 0,
+        "queued_count": 0,
+        "per_channel": {f"{'渠' * 90}-{i}": 2 for i in range(1000)},
+    }
+    snap["paths"] = {"data_dir": "路" * 100000, "config_dir": "配" * 100000}
+    bounded = svc._fit_snapshot(snap)
+    assert bounded["ok"] and bounded.get("truncated") is True
+    assert len(json.dumps(bounded, ensure_ascii=False).encode("utf-8")) <= svc.SNAPSHOT_MAX_BYTES
+    assert isinstance(bounded["concurrency"], dict) and isinstance(bounded["paths"], dict)
+
+    # Even an unexpected oversized top-level field triggers the unconditional final fallback guard.
+    pathological = svc.build_snapshot(paths=env.paths)
+    pathological["unexpected_blob"] = "数" * 120000
+    guarded = svc._fit_snapshot(pathological)
+    assert guarded["ok"] and guarded["truncated"] is True and guarded["audit"] is None
+    assert guarded["version"] == __version__
+    assert svc.dashboard_summary(guarded).startswith(f"Oh-Bros v{__version__}")
+    assert len(json.dumps(guarded, ensure_ascii=False).encode("utf-8")) <= svc.SNAPSHOT_MAX_BYTES
+    for key in ("paths", "policy", "concurrency", "summary_counts", "active_workers", "runs", "agents", "telemetry"):
+        assert key in guarded
+
+
+def test_release_gate_cache_invalidates_on_oh_bros_yml_edit(env):
+    env.ledger.ensure_run("run-yml", str(env.project))
+    env.ledger.set_run_integration_info("run-yml", worktree=str(env.project))
+    row, _ = env.ledger.prepare_task(
+        run_id="run-yml", request_id="low-writer", project_root=str(env.project),
+        brief=TaskBrief(goal="low risk edit", risk="low", access=AccessMode.WRITE, write_scope=["a.py"]),
+        agent_id="codex", family="openai", model="gpt-pro", effort="high",
+    )
+    with env.ledger._tx() as conn:
+        conn.execute("UPDATE tasks SET state = 'accepted', integrated = 1 WHERE task_id = ?", (row["task_id"],))
+    first = svc.build_snapshot("run-yml", paths=env.paths)["selected_run"]["release_gate"]
+    assert first["strict"] is False
+    yml = env.project / ".oh-bros.yml"
+    yml.write_text("verification:\n  require_checks: all\n", encoding="utf-8")
+    second = svc.build_snapshot("run-yml", paths=env.paths)["selected_run"]["release_gate"]
+    assert second["strict"] is True

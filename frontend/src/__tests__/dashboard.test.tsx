@@ -216,3 +216,25 @@ it("shows native and running workers' states without a live snapshot",()=>{
   expect(within(cards[0]).getByText("native",{selector:"small"})).toBeTruthy();
   expect(within(cards[1]).getByText("running",{selector:"small"})).toBeTruthy();
 });
+
+it("keeps the HITL notify receipt visible when accepting a task switches the selected run",async()=>{
+  const runB={...run,run_id:"r2",objective:"Next active run"};
+  const taskB={...task,run_id:"r2",task_id:"task-b",goal:"Follow-up work"};
+  let decided=false;
+  const call=vi.fn(async(name:string,_args:Data={})=>{
+    if(name==="snapshot") return decided?{...snapshot,runs:[run,runB],selected_run:{run:runB,tasks:[taskB],integrations:[],decisions:[],can_apply:false,can_rollback:false}}:{...snapshot,runs:[run,runB]};
+    if(name==="task_detail") return {task,events:[],last_seq:0,files:[],checks:[],findings:[],open_questions:[]};
+    if(name==="task_decide") { decided=true; return {ok:true,task_id:task.task_id,decision:"accept"}; }
+    return {};
+  });
+  const transport=new MockTransport(call as MockTransport["call"],{...snapshot,runs:[run,runB]});
+  const send=vi.spyOn(transport,"sendMessage").mockResolvedValue(true);
+  render(<Dashboard transport={transport}/>);
+  click("Inspect");fireEvent.click(await screen.findByRole("button",{name:"accept"}));click("提交决定");
+  await screen.findByText("Follow-up work");
+  const notify=await screen.findByRole("button",{name:/notify orchestrator|通知编排/i});
+  expect(screen.getByText(/r1\s*\/\s*task-1/)).toBeTruthy();
+  fireEvent.click(notify);
+  await waitFor(()=>expect(send).toHaveBeenCalledWith(expect.stringContaining("r1")));
+  expect(call.mock.calls.filter(([name])=>name==="task_decide")).toHaveLength(1);
+});

@@ -44,8 +44,8 @@ _MUTATING_AGENT_ACTIONS = frozenset({"refresh", "reset_breaker", "toggle_disable
 _STRUCTURED_FIELD = "structured_content" if "structured_content" in CallToolResult.model_fields else "structuredContent"
 
 
-def tool_result(payload: dict[str, Any], text: str | None = None) -> CallToolResult:
-    data = svc.jsonable(payload)
+def tool_result(payload: dict[str, Any], text: str | None = None, *, normalized: bool = False) -> CallToolResult:
+    data: Any = payload if normalized else svc.jsonable(payload)
     body = text if text is not None else json.dumps(data, ensure_ascii=False)
     return CallToolResult(content=[TextContent(type="text", text=body)], **{_STRUCTURED_FIELD: data})
 
@@ -56,14 +56,36 @@ def _guard_error() -> str | None:
     return _check_recursion_guard()
 
 
-def _run(fn: Callable[[], dict[str, Any]], *, guarded: bool = False) -> CallToolResult:
+def _run(fn: Callable[[], dict[str, Any]], *, guarded: bool = False, normalized: bool = False) -> CallToolResult:
     if guarded and (err := _guard_error()):
-        return tool_result({"ok": False, "error": err})
+        return tool_result({"ok": False, "error": err}, normalized=True)
     try:
         payload = fn()
     except Exception as exc:  # the iframe always gets a structured error, never a bare exception
-        payload = {"ok": False, "error": f"{type(exc).__name__}: {exc}"[:600]}
-    return tool_result(payload)
+        return tool_result({"ok": False, "error": f"{type(exc).__name__}: {exc}"[:600]}, normalized=True)
+    return tool_result(payload, normalized=normalized)
+
+
+def _compact_snapshot_text(payload: dict[str, Any]) -> str:
+    selected = payload.get("selected_run")
+    selected_run = selected.get("run") if isinstance(selected, dict) else None
+    run_id = selected_run.get("run_id") if isinstance(selected_run, dict) else None
+    raw_counts = payload.get("summary_counts")
+    counts: dict[str, Any] = raw_counts if isinstance(raw_counts, dict) else {}
+    raw_runs = payload.get("runs")
+    runs: list[Any] = raw_runs if isinstance(raw_runs, list) else []
+    compact: dict[str, Any] = {
+        "ok": True,
+        "compact": True,
+        "run_id": run_id,
+        "counts": counts,
+        "runs_count": len(runs),
+    }
+    body = json.dumps(compact, ensure_ascii=False)
+    if len(body.encode("utf-8")) > 2048:
+        compact["counts"] = {}
+        body = json.dumps(compact, ensure_ascii=False)
+    return body
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -86,7 +108,7 @@ def oh_bros_dashboard(run_id: str | None = None, tab: str | None = None) -> Call
         snapshot = {"ok": False, "error": f"{type(exc).__name__}: {exc}"[:600]}
     initial_tab = str(tab).strip()[:32] if tab is not None and str(tab).strip() else "monitor"
     payload = {**snapshot, "initial_tab": initial_tab}
-    return tool_result(payload, text=svc.dashboard_summary(payload))
+    return tool_result(payload, text=svc.dashboard_summary(payload), normalized=True)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -96,7 +118,13 @@ def oh_bros_dashboard(run_id: str | None = None, tab: str | None = None) -> Call
 
 def oh_bros_ui_snapshot(run_id: str | None = None, project_root: str | None = None) -> CallToolResult:
     """[app-only] Full dashboard snapshot (optionally filtered by project_root / preselected run_id)."""
-    return _run(lambda: svc.build_snapshot(run_id, project_root))
+    try:
+        payload = svc.build_snapshot(run_id, project_root)
+    except Exception as exc:
+        return tool_result({"ok": False, "error": f"{type(exc).__name__}: {exc}"[:600]}, normalized=True)
+    if payload.get("ok"):
+        return tool_result(payload, text=_compact_snapshot_text(payload), normalized=True)
+    return tool_result(payload, normalized=True)
 
 
 def oh_bros_ui_task_detail(
@@ -139,10 +167,12 @@ def oh_bros_ui_run_action(
     mode: str = "apply",
     project_root: str | None = None,
     confirm: bool = False,
+    override_reason: str = "",
 ) -> CallToolResult:
     """[app-only] apply_preview | apply | rollback | clean_worktrees (mutations require confirm=True)."""
-    return _run(lambda: svc.run_action(action, run_id=run_id, mode=mode, project_root=project_root, confirm=confirm),
-                guarded=action in _MUTATING_RUN_ACTIONS)
+    return _run(lambda: svc.run_action(
+        action, run_id=run_id, mode=mode, project_root=project_root, confirm=confirm, override_reason=override_reason,
+    ), guarded=action in _MUTATING_RUN_ACTIONS)
 
 
 def oh_bros_ui_agent_action(action: str, agent_id: str | None = None, job_id: str | None = None) -> CallToolResult:
@@ -153,7 +183,7 @@ def oh_bros_ui_agent_action(action: str, agent_id: str | None = None, job_id: st
 
 def oh_bros_ui_config_get() -> CallToolResult:
     """[app-only] preferences.yaml + machine.yaml (raw + parsed), routing policy, presets, unconfined workers."""
-    return _run(svc.config_get)
+    return _run(svc.config_get, normalized=True)
 
 
 def oh_bros_ui_config_preview(
@@ -161,7 +191,7 @@ def oh_bros_ui_config_preview(
     raw_preferences_yaml: str | None = None,
 ) -> CallToolResult:
     """[app-only] Dry-run a candidate preferences.yaml through the real Router (never writes config)."""
-    return _run(lambda: svc.config_preview(preferences_data, raw_preferences_yaml))
+    return _run(lambda: svc.config_preview(preferences_data, raw_preferences_yaml), normalized=True)
 
 
 def oh_bros_ui_config_save(

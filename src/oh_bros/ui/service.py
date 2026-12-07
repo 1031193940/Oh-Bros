@@ -6,15 +6,20 @@ paths of the CLI and the core MCP tools. MCP wiring and the recursion guard live
 
 from __future__ import annotations
 
+import copy
 import dataclasses
+import hashlib
 import json
 import os
+import re
 import shutil
+import sqlite3
 import stat
 import tempfile
 import threading
+import time
 import uuid
-from contextlib import suppress
+from contextlib import closing, suppress
 from pathlib import Path
 from typing import Any
 
@@ -22,8 +27,10 @@ import yaml
 from pydantic import ValidationError
 
 from oh_bros import __version__
+from oh_bros import audit as audit_module
+from oh_bros import setup_cmd
 from oh_bros.contracts import AccessMode, AgentRecord, BreakerState, ExecutorKind, RiskLevel, TaskBrief, TaskRole, utc_now_iso
-from oh_bros.discovery.engine import DiscoveryEngine
+from oh_bros.discovery.engine import DiscoveryEngine, resolve_host_native_family
 from oh_bros.execution.sandbox_policy import (
     SANDBOX_NATIVE, SANDBOX_WORKTREE_UNCONFINED, VALID_SANDBOX_MODES, get_configured_agent_sandbox_mode,
 )
@@ -34,17 +41,35 @@ from oh_bros.setup_cmd import _agent_is_usable, run_doctor
 from oh_bros.storage.artifacts import write_bytes_atomic, write_text_atomic
 from oh_bros.storage.sqlite_ledger import Ledger, normalize_project_root
 from oh_bros.ui.live_state import read_live_events, read_live_state
+from oh_bros.workspace import integrator
 from oh_bros.workspace.integrator import apply_run_to_main, rollback_run
 from oh_bros.workspace.isolation import _run_git
 
 SNAPSHOT_MAX_BYTES = 256 * 1024
+WORKTREE_SUMMARY_CACHE_TTL_S = 30.0
 _TIERS = ("flagship", "workhorse", "fast")
 _COUNT_STATES = ("running", "queued", "prepared", "succeeded", "accepted", "failed", "needs_decision", "cancelled")
 _SETTLED_STATES = frozenset({"accepted", "cancelled"})
 _MAX_CONFIG_BYTES = 1 << 20
 _MAX_PAGE_BYTES = 128 * 1024
-_MACHINE_KEYS = frozenset({"agents", "sandbox", "worktree_root"})
+_MACHINE_KEYS = frozenset({"agents", "sandbox", "worktree_root", "host_model_family"})
 _MACHINE_AGENT_KEYS = frozenset({"binary", "candidates"})
+_HOST_FAMILY_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
+
+_WORKTREE_CACHE_LOCK = threading.Lock()
+_WORKTREE_ROOTS_CACHE: dict[Any, tuple[float, list[Path]]] = {}
+_WORKTREE_SUMMARY_CACHE: dict[Any, tuple[float, dict[str, Any]]] = {}
+_RELEASE_GATE_CACHE_LOCK = threading.Lock()
+_RELEASE_GATE_CACHE: dict[Any, dict[str, Any]] = {}
+
+
+def clear_worktree_summary_cache() -> None:
+    """Clear cached worktree root resolutions, disk summaries, and release-gate views."""
+    with _WORKTREE_CACHE_LOCK:
+        _WORKTREE_ROOTS_CACHE.clear()
+        _WORKTREE_SUMMARY_CACHE.clear()
+    with _RELEASE_GATE_CACHE_LOCK:
+        _RELEASE_GATE_CACHE.clear()
 
 
 def _core() -> Any:
@@ -105,7 +130,7 @@ def jsonable(obj: Any) -> Any:
 
 
 def _size(obj: Any) -> int:
-    return len(json.dumps(obj, ensure_ascii=False, separators=(",", ":"), default=str).encode("utf-8", "replace"))
+    return len(json.dumps(obj, ensure_ascii=False, default=str).encode("utf-8", "replace"))
 
 
 class _View:
@@ -260,13 +285,16 @@ def _router(ledger: Ledger, paths: OhBrosPaths) -> Router | None:
         return None
 
 
-def simulate_routes(router: Router, records: list[AgentRecord]) -> list[dict[str, Any]]:
-    """Route a medium-risk probe brief for every role (doctor semantics: `verify_review` excludes `google`)."""
+def simulate_routes(
+    router: Router, records: list[AgentRecord], paths: OhBrosPaths | None = None,
+) -> list[dict[str, Any]]:
+    """Route a medium-risk probe brief for every role (doctor semantics: `verify_review` excludes host family)."""
     core = _core()
+    host_family = resolve_host_native_family(paths)[0]
     routes: list[dict[str, Any]] = []
     for role in TaskRole:
         access = AccessMode.WRITE if role == TaskRole.IMPLEMENT else AccessMode.READ_ONLY
-        excluded = ["google"] if role == TaskRole.VERIFY_REVIEW else []
+        excluded = [host_family] if role == TaskRole.VERIFY_REVIEW else []
         entry: dict[str, Any] = {"role": role.value, "ok": False, "risk": RiskLevel.MEDIUM.value,
                                  "access": access.value, "exclude_families": excluded,
                                  "agent_id": None, "family": None, "executor": None, "model": None, "effort": None,
@@ -379,21 +407,35 @@ def _active_rows(ledger: Ledger) -> list[dict[str, Any]]:
         ORDER BY t.updated_at DESC LIMIT 200""")
 
 
-def _worker_view(view: _View, row: dict[str, Any], leases: dict[str, dict[str, Any]],
+def _worker_bucket(agent_id: str, state: str) -> str:
+    if agent_id.startswith("native:"):
+        if state == "running":
+            return "native_dispatched"
+        if state in ("prepared", "queued"):
+            return "prepared_pending"
+    return "cli_running"
+
+
+def _worker_view(view: _View, row: dict[str, Any], leases: dict[tuple[str, int], dict[str, Any]],
                  positions: dict[str, int]) -> dict[str, Any]:
     brief = _brief(row)
     obs, _ = _result_parts(row)
     live = view.live(row)
-    lease = leases.get(str(row["task_id"]))
+    agent_id = str(row.get("agent_id") or "")
+    state = str(row.get("state") or "")
+    attempt = int(row.get("attempt") or 0)
+    lease = leases.get((str(row["task_id"]), attempt))
     return {
         "run_id": row["run_id"], "project_root": row.get("run_project_root"), "task_id": row["task_id"],
-        "role": row.get("role"), "agent_id": row.get("agent_id"), "family": row.get("family"),
-        "is_native": str(row.get("agent_id") or "").startswith("native:"), "model": row.get("model"),
+        "role": row.get("role"), "agent_id": agent_id, "family": row.get("family"),
+        "is_native": agent_id.startswith("native:"), "worker_bucket": _worker_bucket(agent_id, state),
+        "model": row.get("model"),
         "effort": row.get("effort"), "tier": row.get("tier"), "provider_channel": row.get("provider_channel"),
-        "state": row.get("state"), "revision": int(row.get("revision") or 0), "attempt": int(row.get("attempt") or 0),
+        "state": state, "revision": int(row.get("revision") or 0), "attempt": attempt,
         "goal": (brief.goal if brief else "")[:600], "write_scope": list(brief.write_scope) if brief else [],
         "sandbox_mode": view.sandbox_mode(row, brief, live, obs),
         "lease": {k: lease.get(k) for k in ("slot_id", "pid", "heartbeat_at", "expires_at")} if lease else None,
+        "lease_active": lease is not None,
         "queue_position": positions.get(str(row["task_id"])),
         "live_state": live,
     }
@@ -431,19 +473,186 @@ def _empty_counts() -> dict[str, int]:
     return {s: 0 for s in (*_COUNT_STATES, "interrupted", "total")}
 
 
+def _file_sig(path: Path, *, hash_small: bool = False) -> Any:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    digest: str | None = None
+    if hash_small and stat.S_ISREG(st.st_mode) and st.st_size <= 262144:
+        with suppress(OSError):
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    return (st.st_mtime_ns, st.st_size, digest)
+
+
+def _cheap_git_head_sig(int_wt: Path) -> Any:
+    """Read an integration worktree's HEAD ref directly from git metadata without spawning a subprocess."""
+    with suppress(OSError, ValueError):
+        dot_git = int_wt / ".git"
+        if dot_git.is_file():
+            raw = dot_git.read_text(encoding="utf-8", errors="replace").strip()
+            if not raw.lower().startswith("gitdir:"):
+                return None
+            git_dir = Path(raw.split(":", 1)[1].strip())
+            if not git_dir.is_absolute():
+                git_dir = (int_wt / git_dir).resolve()
+        elif dot_git.is_dir():
+            git_dir = dot_git
+        else:
+            return None
+        head_raw = (git_dir / "HEAD").read_text(encoding="utf-8", errors="replace").strip()
+        if not head_raw.startswith("ref:"):
+            return ("detached", head_raw)
+        ref_name = head_raw.split(":", 1)[1].strip()
+        common_file = git_dir / "commondir"
+        if common_file.is_file():
+            common_rel = common_file.read_text(encoding="utf-8", errors="replace").strip()
+            common_dir = Path(common_rel)
+            if not common_dir.is_absolute():
+                common_dir = (git_dir / common_dir).resolve()
+        else:
+            common_dir = git_dir
+        ref_path = common_dir / ref_name
+        if ref_path.is_file():
+            return ("ref", ref_name, ref_path.read_text(encoding="utf-8", errors="replace").strip())
+        packed = common_dir / "packed-refs"
+        if packed.is_file():
+            st = packed.stat()
+            return ("packed", ref_name, st.st_mtime_ns, st.st_size)
+        return ("ref-missing", ref_name)
+    return None
+
+
+def build_release_gate_view(run_id: str, ledger: Ledger, paths: OhBrosPaths) -> dict[str, Any]:
+    """Compute the UI release-gate projection matching live `integrator.apply_run_to_main` semantics."""
+    run = ledger.get_run(run_id)
+    if run is None:
+        return {
+            "strict": False, "proof_ok": False, "review_ok": False,
+            "active_failures": [f"run_not_found:{run_id}"], "overridable": False,
+            "blocking_reasons": [f"run_not_found:{run_id}"], "state_id": None, "spec_digest": "",
+            "apply_override_reason": "",
+            "modes": {
+                "apply": {"allowed": False, "needs_override": False},
+                "branch": {"allowed": True},
+                "patch": {"allowed": True},
+            },
+        }
+    override_reason = str(run.get("apply_override_reason") or "")
+    try:
+        raw = integrator._evaluate_release_gate(run, paths.runs_dir / run_id, ledger)
+    except Exception as exc:
+        err = f"release_gate_error:{exc}"[:300]
+        return {
+            "strict": True, "proof_ok": False, "review_ok": False,
+            "active_failures": [err], "overridable": False,
+            "blocking_reasons": [err], "state_id": None, "spec_digest": "",
+            "apply_override_reason": override_reason,
+            "modes": {
+                "apply": {"allowed": False, "needs_override": False},
+                "branch": {"allowed": True},
+                "patch": {"allowed": True},
+            },
+        }
+    active_failures = [str(item) for item in (raw.get("active_failures") or [])]
+    strict = bool(raw.get("strict"))
+    proof_ok = bool(raw.get("proof_ok"))
+    review_ok = bool(raw.get("review_ok"))
+    waived: list[str] = []
+    if strict:
+        if not proof_ok:
+            waived.append("missing_integration_verification")
+        if raw.get("review_task_id") is None:
+            waived.append("missing_independent_review")
+        if raw.get("review_pending") is not None:
+            waived.append("review_pending")
+    overridable = not bool(active_failures)
+    blocking_reasons = [*active_failures, *(r for r in waived if r not in active_failures)]
+    return {
+        "strict": strict,
+        "proof_ok": proof_ok,
+        "review_ok": review_ok,
+        "active_failures": active_failures,
+        "overridable": overridable,
+        "blocking_reasons": blocking_reasons,
+        "state_id": raw.get("state_id"),
+        "spec_digest": str(raw.get("spec_digest") or ""),
+        "apply_override_reason": override_reason,
+        "modes": {
+            "apply": {
+                "allowed": overridable and not waived,
+                "needs_override": overridable and bool(waived),
+            },
+            "branch": {"allowed": True},
+            "patch": {"allowed": True},
+        },
+    }
+
+
+def _cached_release_gate_view(
+    run: dict[str, Any], rows: list[dict[str, Any]], integrations: list[dict[str, Any]],
+    ledger: Ledger, paths: OhBrosPaths,
+) -> dict[str, Any]:
+    run_id = str(run["run_id"])
+    run_dir = paths.runs_dir / run_id
+    verif_rows = _rows(
+        ledger,
+        "SELECT id, integration_state_id, spec_digest, passed, created_at "
+        "FROM integration_verifications WHERE run_id = ? ORDER BY id DESC LIMIT 1",
+        (run_id,),
+    )
+    verif_sig = tuple(verif_rows[0].values()) if verif_rows else None
+    int_wt_str = str(run.get("integration_worktree") or "")
+    git_sig = _cheap_git_head_sig(Path(int_wt_str)) if run.get("base_commit") and int_wt_str else None
+    key = (
+        str(paths.db_path),
+        run_id,
+        run.get("updated_at"),
+        run.get("applied_state"),
+        run.get("base_commit"),
+        run.get("integration_branch"),
+        int_wt_str,
+        run.get("apply_override_reason"),
+        tuple(
+            (str(r["task_id"]), r.get("state"), int(r.get("integrated") or 0),
+             int(r.get("revision") or 0), int(r.get("attempt") or 0), r.get("updated_at"))
+            for r in rows
+        ),
+        (len(integrations), integrations[-1]["seq"] if integrations else 0),
+        verif_sig,
+        _file_sig(run_dir / "integration" / "manifest.json", hash_small=True),
+        _file_sig(run_dir / "integration" / "verification-failure.txt"),
+        _file_sig(Path(str(run["project_root"])) / ".oh-bros.yaml", hash_small=True),
+        _file_sig(Path(str(run["project_root"])) / ".oh-bros.yml", hash_small=True),
+        git_sig,
+    )
+    with _RELEASE_GATE_CACHE_LOCK:
+        cached = _RELEASE_GATE_CACHE.get(key)
+        if cached is not None:
+            return copy.deepcopy(cached)
+    gate = build_release_gate_view(run_id, ledger, paths)
+    with _RELEASE_GATE_CACHE_LOCK:
+        if len(_RELEASE_GATE_CACHE) >= 64:
+            _RELEASE_GATE_CACHE.clear()
+        _RELEASE_GATE_CACHE[key] = copy.deepcopy(gate)
+    return gate
+
+
 def selected_run_view(view: _View, run: dict[str, Any], counts: dict[str, int]) -> dict[str, Any]:
     run_id = str(run["run_id"])
     rows = view.ledger.list_tasks(run_id)
+    integrations = view.ledger.list_integrations(run_id)
     scope_map = _scope_map(view.ledger, run_id)
     non_git_ready = not run.get("base_commit") and any(bool(t.get("integrated")) for t in rows)
     applied = run.get("applied_state") == "applied"
     return {
         "run": _run_view(view.paths, run, counts),
         "tasks": [task_view(view, row, scope_map) for row in rows[:300]],
-        "integrations": view.ledger.list_integrations(run_id)[-100:],
+        "integrations": integrations[-100:],
         "decisions": view.ledger.list_decisions(run_id, limit=50),
         "can_apply": bool((run.get("integration_branch") or non_git_ready) and not applied),
         "can_rollback": bool(applied and run.get("rollback_ref")),
+        "release_gate": _cached_release_gate_view(run, rows, integrations, view.ledger, view.paths),
     }
 
 
@@ -481,6 +690,29 @@ def _worktree_roots(paths: OhBrosPaths, projects: list[Any]) -> list[Path]:
     return list(dict.fromkeys(_resolved(root) for root in candidates))
 
 
+def _cached_worktree_roots(paths: OhBrosPaths, projects: list[Any]) -> list[Path]:
+    proj_keys = tuple(dict.fromkeys(str(p) for p in projects if p))
+    key = (
+        str(paths.data_dir),
+        str(paths.config_dir),
+        str(paths.default_worktree_root),
+        os.environ.get("OH_BROS_WORKTREE_ROOT") or "",
+        _file_sig(paths.config_dir / "machine.yaml"),
+        proj_keys,
+    )
+    now = time.monotonic()
+    with _WORKTREE_CACHE_LOCK:
+        entry = _WORKTREE_ROOTS_CACHE.get(key)
+        if entry is not None and (now - entry[0]) < WORKTREE_SUMMARY_CACHE_TTL_S:
+            return list(entry[1])
+    roots = _worktree_roots(paths, list(proj_keys))
+    with _WORKTREE_CACHE_LOCK:
+        if len(_WORKTREE_ROOTS_CACHE) >= 64:
+            _WORKTREE_ROOTS_CACHE.clear()
+        _WORKTREE_ROOTS_CACHE[key] = (time.monotonic(), list(roots))
+    return roots
+
+
 def _protected_worktrees(ledger: Ledger) -> list[Path]:
     """Integration worktrees of runs that are not applied yet (`apply` still needs them on disk)."""
     rows = _rows(ledger, "SELECT integration_worktree FROM runs WHERE COALESCE(integration_worktree, '') != '' "
@@ -515,6 +747,41 @@ def _worktree_summary(roots: list[Path], active_ids: set[str], protected: list[P
     return out
 
 
+def _cached_worktree_summary(
+    paths: OhBrosPaths, roots: list[Path], active_ids: set[str], protected: list[Path],
+) -> dict[str, Any]:
+    key = (
+        str(paths.data_dir),
+        tuple(sorted(str(r) for r in roots)),
+        tuple(sorted(active_ids)),
+        tuple(sorted(str(p) for p in protected)),
+    )
+    now = time.monotonic()
+    with _WORKTREE_CACHE_LOCK:
+        entry = _WORKTREE_SUMMARY_CACHE.get(key)
+        if entry is not None and (now - entry[0]) < WORKTREE_SUMMARY_CACHE_TTL_S:
+            return {
+                "root": str(roots[0]),
+                "roots": [str(r) for r in roots],
+                "count": entry[1]["count"],
+                "cleanable_count": entry[1]["cleanable_count"],
+                "approx_mb": entry[1]["approx_mb"],
+            }
+    summary = _worktree_summary(roots, active_ids, protected)
+    with _WORKTREE_CACHE_LOCK:
+        if len(_WORKTREE_SUMMARY_CACHE) >= 64:
+            _WORKTREE_SUMMARY_CACHE.clear()
+        _WORKTREE_SUMMARY_CACHE[key] = (
+            time.monotonic(),
+            {
+                "count": summary["count"],
+                "cleanable_count": summary["cleanable_count"],
+                "approx_mb": summary["approx_mb"],
+            },
+        )
+    return summary
+
+
 def _dir_size(root: Path, budget: list[int]) -> int:
     total, stack = 0, [root]
     while stack and budget[0] > 0:
@@ -532,43 +799,249 @@ def _dir_size(root: Path, budget: list[int]) -> int:
     return total
 
 
+def _truncate_utf8(text: str, max_bytes: int) -> str:
+    if max_bytes <= 0:
+        return ""
+    encoded = text.encode("utf-8", "replace")
+    if len(encoded) <= max_bytes:
+        return text
+    cut = _utf8_cut(encoded[:max_bytes])
+    return cut.decode("utf-8", "replace")
+
+
+_PROTECTED_ID_KEYS = frozenset({
+    "run_id", "task_id", "agent_id", "slot_id", "state_id", "spec_digest",
+    "pattern_key", "worker_bucket", "state", "role", "access", "family",
+    "review_verdict", "review_target", "review_independence", "mode",
+    "request_id", "integration_branch", "base_commit", "rollback_ref",
+})
+
+
+def _shrink_strings(obj: Any, max_bytes: int, *, max_list: int | None = None) -> Any:
+    if isinstance(obj, str):
+        return _truncate_utf8(obj, max_bytes)
+    if isinstance(obj, list):
+        items = obj[:max_list] if max_list is not None else obj
+        return [_shrink_strings(item, max_bytes, max_list=max_list) for item in items]
+    if isinstance(obj, dict):
+        out: dict[str, Any] = {}
+        for k, v in obj.items():
+            if k in _PROTECTED_ID_KEYS and isinstance(v, str):
+                out[k] = v
+            else:
+                out[k] = _shrink_strings(v, max_bytes, max_list=max_list)
+        return out
+    return obj
+
+
 def _fit_snapshot(payload: dict[str, Any], limit: int = SNAPSHOT_MAX_BYTES) -> dict[str, Any]:
     """Degrade deterministically until the snapshot fits the MCP App structured-content budget."""
-    selected = payload.get("selected_run") or {}
+    selected = payload.get("selected_run")
+    sel = selected if isinstance(selected, dict) else {}
+
+    def drop_audit() -> None:
+        payload["audit"] = None
 
     def drop_live() -> None:
-        for item in (*selected.get("tasks", []), *payload.get("active_workers", [])):
-            item["live_state"] = None
+        for item in (*sel.get("tasks", []), *payload.get("active_workers", [])):
+            if isinstance(item, dict):
+                item["live_state"] = None
 
     def trim_lists() -> None:
-        selected["decisions"] = selected.get("decisions", [])[:10]
-        selected["integrations"] = selected.get("integrations", [])[-10:]
-        payload["telemetry"]["by_agent"] = payload["telemetry"].get("by_agent", [])[:20]
+        if "decisions" in sel and isinstance(sel["decisions"], list):
+            sel["decisions"] = sel["decisions"][:10]
+        if "integrations" in sel and isinstance(sel["integrations"], list):
+            sel["integrations"] = sel["integrations"][-10:]
+        telemetry = payload.get("telemetry")
+        if isinstance(telemetry, dict) and isinstance(telemetry.get("by_agent"), list):
+            telemetry["by_agent"] = telemetry["by_agent"][:20]
         for agent in payload.get("agents", []):
-            for tier in agent.get("tiers", []):
-                tier["models"] = tier["models"][:5]
+            if isinstance(agent, dict):
+                for tier in agent.get("tiers", []):
+                    if isinstance(tier, dict) and isinstance(tier.get("models"), list):
+                        tier["models"] = tier["models"][:5]
 
     def trim_rows() -> None:
-        payload["runs"] = payload.get("runs", [])[:10]
-        payload["active_workers"] = payload.get("active_workers", [])[:30]
-        if "tasks" in selected:
-            selected["tasks"] = selected["tasks"][:60]
-        for task in selected.get("tasks", []):
-            task["diff_files"] = task["diff_files"][:20]
+        if isinstance(payload.get("runs"), list):
+            payload["runs"] = payload["runs"][:10]
+        if isinstance(payload.get("active_workers"), list):
+            payload["active_workers"] = payload["active_workers"][:30]
+            for worker in payload["active_workers"]:
+                if isinstance(worker, dict) and isinstance(worker.get("write_scope"), list):
+                    worker["write_scope"] = worker["write_scope"][:20]
+        if "tasks" in sel and isinstance(sel["tasks"], list):
+            sel["tasks"] = sel["tasks"][:60]
+            for task in sel["tasks"]:
+                if isinstance(task, dict):
+                    for list_key in ("diff_files", "write_scope", "scope_leases"):
+                        if isinstance(task.get(list_key), list):
+                            task[list_key] = task[list_key][:20]
 
-    for step in (drop_live, trim_lists, trim_rows):
+    def shrink_content(
+        max_bytes: int, max_runs: int, max_workers: int, max_tasks: int, max_agents: int, *, max_list: int,
+    ) -> None:
+        if isinstance(payload.get("runs"), list):
+            payload["runs"] = _shrink_strings(payload["runs"][:max_runs], max_bytes, max_list=max_list)
+        if isinstance(payload.get("active_workers"), list):
+            payload["active_workers"] = _shrink_strings(
+                payload["active_workers"][:max_workers], max_bytes, max_list=max_list,
+            )
+        if isinstance(payload.get("agents"), list):
+            payload["agents"] = _shrink_strings(payload["agents"][:max_agents], max_bytes, max_list=max_list)
+        if isinstance(payload.get("selected_run"), dict):
+            cur_sel = payload["selected_run"]
+            if isinstance(cur_sel.get("tasks"), list):
+                cur_sel["tasks"] = cur_sel["tasks"][:max_tasks]
+            payload["selected_run"] = _shrink_strings(cur_sel, max_bytes, max_list=max_list)
+        for key in ("policy", "telemetry"):
+            if key in payload:
+                payload[key] = _shrink_strings(payload[key], max_bytes, max_list=max_list)
+
+    def trim_metadata() -> None:
+        conc = payload.get("concurrency")
+        if isinstance(conc, dict) and _size(conc) > 4096:
+            payload["concurrency"] = {
+                k: conc[k]
+                for k in ("max_global", "max_per_account", "active_slots", "queued_count")
+                if k in conc
+            }
+            payload["concurrency"]["per_channel"] = {}
+        policy = payload.get("policy")
+        if isinstance(policy, dict) and _size(policy) > 4096:
+            err = policy.get("error")
+            payload["policy"] = {
+                "compact": {},
+                "full": {},
+                "error": _truncate_utf8(str(err), 256) if err else None,
+                "warnings": [],
+            }
+        paths_obj = payload.get("paths")
+        if isinstance(paths_obj, dict) and _size(paths_obj) > 4096:
+            payload["paths"] = {}
+        telemetry = payload.get("telemetry")
+        if isinstance(telemetry, dict) and _size(telemetry.get("worktrees")) > 4096:
+            telemetry["worktrees"] = {}
+
+    def emergency_trim() -> None:
+        payload["runs"] = []
+        payload["active_workers"] = []
+        payload["agents"] = []
+        payload["selected_run"] = None
+        payload["audit"] = None
+        payload["paths"] = {}
+        payload["policy"] = {}
+        payload["concurrency"] = {}
+        payload["telemetry"] = {"totals": {}, "by_agent": [], "worktrees": {}}
+
+    steps = (
+        drop_audit,
+        drop_live,
+        trim_lists,
+        trim_rows,
+        lambda: shrink_content(1024, 10, 30, 60, 20, max_list=20),
+        lambda: shrink_content(256, 5, 10, 20, 10, max_list=10),
+        lambda: shrink_content(64, 3, 5, 5, 5, max_list=5),
+        trim_metadata,
+        emergency_trim,
+    )
+    for step in steps:
         if _size(payload) <= limit:
             break
         payload["truncated"] = True
         step()
+
+    if _size(payload) > limit:
+        raw_counts = payload.get("summary_counts")
+        safe_counts: dict[str, int] = {
+            k: 0 for k in (
+                "running", "queued", "needs_decision", "cli_running",
+                "native_dispatched", "prepared_pending", "native_active",
+                "failed", "open_breakers",
+            )
+        }
+        if isinstance(raw_counts, dict):
+            for k in safe_counts:
+                v = raw_counts.get(k)
+                if isinstance(v, int) and not isinstance(v, bool):
+                    safe_counts[k] = v
+        raw_version = payload.get("version")
+        safe_version = _truncate_utf8(str(raw_version), 32) if raw_version is not None else __version__
+        minimal: dict[str, Any] = {
+            "ok": bool(payload.get("ok", True)),
+            "version": safe_version,
+            "truncated": True,
+            "paths": {},
+            "policy": {},
+            "concurrency": {},
+            "summary_counts": safe_counts,
+            "active_workers": [],
+            "selected_run": None,
+            "runs": [],
+            "agents": [],
+            "telemetry": {"totals": {}, "by_agent": [], "worktrees": {}},
+            "audit": None,
+        }
+        if _size(minimal) > limit:
+            minimal["summary_counts"] = {}
+        payload.clear()
+        payload.update(minimal)
     return payload
+
+
+def _peek_selected_project_root(db_path: Path, wanted: str | None, project_root: str | None) -> str | None:
+    """Resolve the selected run's project_root strictly read-only without instantiating `Ledger()`."""
+    if not db_path.is_file():
+        return None
+    norm: str | None = None
+    if project_root:
+        with suppress(OSError, ValueError):
+            norm = normalize_project_root(project_root)
+    try:
+        uri = f"{db_path.resolve().as_uri()}?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=1.0)) as conn:
+            conn.row_factory = sqlite3.Row
+            tables = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "runs" not in tables:
+                return None
+            if wanted is not None:
+                row = conn.execute("SELECT project_root FROM runs WHERE run_id = ?", (wanted,)).fetchone()
+                return str(row["project_root"]) if row and row["project_root"] else None
+            run_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(runs)")}
+            sel_norm = "norm_project_root" if "norm_project_root" in run_cols else "NULL AS norm_project_root"
+            raw_runs = conn.execute(
+                f"SELECT run_id, project_root, {sel_norm} FROM runs ORDER BY updated_at DESC LIMIT ?",
+                (200 if norm else 30,),
+            ).fetchall()
+            matched: list[dict[str, Any]] = []
+            for r in raw_runs:
+                pr = str(r["project_root"] or "")
+                r_norm = str(r["norm_project_root"] or "")
+                if norm:
+                    cmp_norm = r_norm or (normalize_project_root(pr) if pr else "")
+                    if cmp_norm != norm:
+                        continue
+                matched.append({"run_id": str(r["run_id"]), "project_root": pr})
+                if len(matched) >= 30:
+                    break
+            if not matched:
+                return None
+            counts: dict[str, dict[str, int]] = {}
+            if "tasks" in tables:
+                for row in conn.execute("SELECT run_id, state, COUNT(*) AS n FROM tasks GROUP BY run_id, state"):
+                    bucket = counts.setdefault(str(row["run_id"]), {})
+                    bucket[str(row["state"])] = bucket.get(str(row["state"]), 0) + int(row["n"])
+            for item in matched:
+                c = counts.get(item["run_id"], {})
+                if any(n for state, n in c.items() if state not in (*_SETTLED_STATES, "total")):
+                    return str(item["project_root"]) or None
+            return str(matched[0]["project_root"]) or None
+    except (sqlite3.Error, OSError, ValueError):
+        return None
 
 
 def build_snapshot(run_id: str | None = None, project_root: str | None = None, *,
                    paths: OhBrosPaths | None = None) -> dict[str, Any]:
     paths = _paths(paths)
-    ledger = Ledger(paths.db_path)
-    view = _View(paths, ledger)
     wanted: str | None = None
     if run_id is not None and str(run_id).strip():
         try:
@@ -576,16 +1049,22 @@ def build_snapshot(run_id: str | None = None, project_root: str | None = None, *
         except (ValueError, TypeError) as exc:
             return {"ok": False, "error": str(exc)}
 
+    selected_project_root = _peek_selected_project_root(paths.db_path, wanted, project_root)
+    audit = audit_module.compute_audit_report(paths.db_path, repo=selected_project_root)
+
+    ledger = Ledger(paths.db_path)
+    view = _View(paths, ledger)
+
     policy, prefs, policy_err = load_routing_policy_safe(paths)
     records = _discover(ledger, paths)
     router = _router(ledger, paths)
     warnings = [] if policy_err else policy_warnings(policy, prefs, records)
     if not policy_err and not policy.is_default() and router is not None:
-        warnings += [f"{r['role']}: {r['degraded']}" for r in simulate_routes(router, records) if not r["ok"]]
+        warnings += [f"{r['role']}: {r['degraded']}" for r in simulate_routes(router, records, paths=paths) if not r["ok"]]
 
     leases = ledger.list_active_leases()
     queue = ledger.list_lease_queue()
-    lease_map = {str(lease["task_id"]): lease for lease in leases}
+    lease_map = {(str(lease["task_id"]), int(lease.get("attempt") or 0)): lease for lease in leases}
     active = _active_rows(ledger)
     positions = _queue_positions(queue)
     workers = [_worker_view(view, row, lease_map, positions) for row in active]
@@ -627,8 +1106,11 @@ def build_snapshot(run_id: str | None = None, project_root: str | None = None, *
     active_ids = {str(row["task_id"]) for row in active} | {str(lease["task_id"]) for lease in leases
                                                             if lease.get("task_id")}
     selected_project = ((selected or {}).get("run") or {}).get("project_root")
-    roots = _worktree_roots(paths, [project_root, selected_project, *(w["project_root"] for w in workers),
-                                    *_recent_project_roots(ledger)])
+    roots = _cached_worktree_roots(paths, [project_root, selected_project, *(w["project_root"] for w in workers),
+                                           *_recent_project_roots(ledger)])
+    cli_running = sum(1 for w in workers if w["worker_bucket"] == "cli_running")
+    native_dispatched = sum(1 for w in workers if w["worker_bucket"] == "native_dispatched")
+    prepared_pending = sum(1 for w in workers if w["worker_bucket"] == "prepared_pending")
     payload = {
         "ok": True,
         "version": __version__,
@@ -643,7 +1125,10 @@ def build_snapshot(run_id: str | None = None, project_root: str | None = None, *
             "running": state_totals.get("running", 0),
             "queued": state_totals.get("queued", 0),
             "needs_decision": state_totals.get("needs_decision", 0),
-            "native_active": sum(1 for w in workers if w["is_native"]),
+            "cli_running": cli_running,
+            "native_dispatched": native_dispatched,
+            "prepared_pending": prepared_pending,
+            "native_active": native_dispatched + prepared_pending,
             "failed": state_totals.get("failed", 0),
             "open_breakers": sum(1 for b in breakers if b.state == BreakerState.OPEN),
         },
@@ -651,8 +1136,9 @@ def build_snapshot(run_id: str | None = None, project_root: str | None = None, *
         "runs": runs,
         "selected_run": selected,
         "agents": agents,
+        "audit": audit,
         "telemetry": {"totals": telemetry.get("totals", {}), "by_agent": telemetry.get("by_agent", [])[:100],
-                      "worktrees": _worktree_summary(roots, active_ids, _protected_worktrees(ledger))},
+                      "worktrees": _cached_worktree_summary(paths, roots, active_ids, _protected_worktrees(ledger))},
     }
     return _fit_snapshot(jsonable(payload))
 
@@ -771,6 +1257,20 @@ def task_detail(run_id: str, task_id: str, since_seq: int = 0, include_diff: boo
     checks = [c for c in obs.get("checks") or [] if isinstance(c, dict)]
     findings = [f for f in claimed.get("findings") or [] if isinstance(f, dict)]
 
+    def _check_view(c: dict[str, Any]) -> dict[str, Any]:
+        entry: dict[str, Any] = {
+            "id": c.get("id"),
+            "command": c.get("cmd"),
+            "passed": bool(c.get("passed")),
+            "exit_code": c.get("exit_code"),
+            "excerpt": str(c.get("excerpt") or "")[:2000],
+        }
+        if c.get("mode"):
+            entry["mode"] = str(c["mode"])
+        if c.get("baseline_exit_code") is not None:
+            entry["baseline_exit_code"] = c["baseline_exit_code"]
+        return entry
+
     def artifact(key: str, name: str, page_offset: int, page_limit: int) -> dict[str, Any] | None:
         ref = obs.get(key) or (attempt_dir / name if attempt_dir else None)
         return read_page(ref, paths.runs_dir, page_offset, page_limit) if ref else None
@@ -783,13 +1283,25 @@ def task_detail(run_id: str, task_id: str, since_seq: int = 0, include_diff: boo
         "events": events,
         "last_seq": events[-1]["seq"] if events else since,
         "files": _file_entries(row, run, _changed_files(obs, live)),
-        "checks": [{"id": c.get("id"), "command": c.get("cmd"), "passed": bool(c.get("passed")),
-                    "exit_code": c.get("exit_code"), "excerpt": str(c.get("excerpt") or "")[:2000]} for c in checks],
+        "checks": [_check_view(c) for c in checks],
         "findings": [{"severity": f.get("severity"), "category": f.get("kind"), "location": f.get("location"),
                       "message": f.get("detail")} for f in findings[:200]],
         "open_questions": _strs(claimed.get("open_questions"), 50),
         "reverted_files": _strs(obs.get("reverted_violations")),
         "decisions": ledger.list_decisions(run_id, task_id=str(task_id), limit=50),
+        "review_verdict": obs.get("review_verdict"),
+        "review_target": obs.get("review_target") if obs.get("review_target") is not None else (brief.review_target if brief else None),
+        "review_independence": obs.get("review_independence"),
+        "budget_violations": _strs(obs.get("budget_violations")),
+        "added_lines": obs.get("added_lines"),
+        "removed_lines": obs.get("removed_lines"),
+        "diff_sha256": obs.get("diff_sha256"),
+        "inner_heal_rounds": obs.get("inner_heal_rounds"),
+        "input_tokens": obs.get("input_tokens"),
+        "output_tokens": obs.get("output_tokens"),
+        "cost_usd": obs.get("cost_usd"),
+        "task_profile": brief.task_profile if brief else None,
+        "competing_group": brief.competing_group if brief else (row.get("competing_group") or None),
         "diff": artifact("diff_artifact_ref", "diff.patch", offset, limit) if include_diff else None,
         "report": artifact("report_artifact_ref", "report.md", 0, _MAX_PAGE_BYTES) if include_report else None,
     }
@@ -851,6 +1363,7 @@ def apply_preview(run_id: str | None, *, paths: OhBrosPaths) -> dict[str, Any]:
         "applied_state": run.get("applied_state", "unapplied"), "workspace_clean": None,
         "apply_lock_holder": {"run_id": holder.get("run_id"), "pid": holder.get("pid")} if holder else None,
         "diff_stat": "", "changed_files": [],
+        "release_gate": build_release_gate_view(rid, ledger, paths),
     }
     if not base:
         manifest = _loads(_read_small(paths.runs_dir / rid / "integration" / "manifest.json"))
@@ -884,38 +1397,24 @@ def _read_small(path: Path) -> str:
 
 
 def clean_worktrees(ledger: Ledger, paths: OhBrosPaths, project_root: str | None = None) -> dict[str, Any]:
-    """Remove leftover worktrees under every configured / in-use root, keeping unapplied integration worktrees."""
-    busy = ledger.list_active_leases()
-    if busy:
-        return {"ok": False, "error": f"Cannot clean worktrees while {len(busy)} worker lease(s) are active."}
-    removed: list[str] = []
-    skipped: list[str] = []
-    try:
-        protected = _protected_worktrees(ledger)
-        for root in _worktree_roots(paths, [project_root] if project_root else _recent_project_roots(ledger)):
-            if not root.is_dir():
-                continue
-            if any(root == p or p in root.parents for p in protected):  # root is (inside) an integration worktree
-                skipped.append(str(root))
-                continue
-            targets = sorted(root.iterdir()) if any(root in p.parents for p in protected) else [root]
-            for target in targets:
-                if target != root and _is_protected(target, protected):
-                    skipped.append(str(target))
-                    continue
-                if target.is_dir() and not target.is_symlink():
-                    shutil.rmtree(target, ignore_errors=True)
-                else:
-                    target.unlink(missing_ok=True)
-                if not target.exists():
-                    removed.append(str(target))
-    except (OSError, ValueError) as exc:
-        return {"ok": False, "error": str(exc), "removed": removed, "skipped": skipped}
-    return {"ok": True, "removed": removed, "skipped": skipped}
+    """Delegate worktree cleanup to the shared safe cleaner and invalidate poll caches."""
+    _ = ledger
+    proj_dir = Path(project_root).expanduser() if project_root and str(project_root).strip() else None
+    result = setup_cmd.clean_safe_worktrees(paths, project_dir=proj_dir, remove_empty_default_root=False)
+    clear_worktree_summary_cache()
+    out: dict[str, Any] = {
+        "ok": bool(result.get("ok")),
+        "removed": list(result.get("removed") or []),
+        "skipped": list(result.get("skipped") or []),
+        "approx_mb_freed": float(result.get("approx_mb_freed") or 0.0),
+    }
+    if result.get("error"):
+        out["error"] = str(result["error"])
+    return out
 
 
 def run_action(action: str, run_id: str | None = None, mode: str = "apply", project_root: str | None = None,
-               confirm: bool = False, *, paths: OhBrosPaths | None = None) -> dict[str, Any]:
+               confirm: bool = False, override_reason: str = "", *, paths: OhBrosPaths | None = None) -> dict[str, Any]:
     paths = _paths(paths)
     if action == "apply_preview":
         return apply_preview(run_id, paths=paths)
@@ -935,8 +1434,16 @@ def run_action(action: str, run_id: str | None = None, mode: str = "apply", proj
     if action == "apply":
         if mode not in ("apply", "branch", "patch"):
             return {"ok": False, "error": f"Invalid mode '{mode}'. Allowed: apply, branch, patch."}
-        return apply_run_to_main(rid, mode=mode, ledger=ledger, paths=paths)
-    return rollback_run(rid, ledger=ledger, paths=paths)
+        try:
+            if isinstance(override_reason, str) and override_reason.strip():
+                return apply_run_to_main(rid, mode=mode, ledger=ledger, paths=paths, override_reason=override_reason)
+            return apply_run_to_main(rid, mode=mode, ledger=ledger, paths=paths)
+        finally:
+            clear_worktree_summary_cache()
+    try:
+        return rollback_run(rid, ledger=ledger, paths=paths)
+    finally:
+        clear_worktree_summary_cache()
 
 
 # ── Agent actions & background probe jobs ───────────────────────────────────
@@ -1161,7 +1668,9 @@ def config_preview(preferences_data: dict[str, Any] | None = None, raw_preferenc
         for name in ("machine.yaml", "custom_agents.yaml"):
             if (paths.config_dir / name).is_file():
                 shutil.copyfile(paths.config_dir / name, config_dir / name)
-        routes = simulate_routes(Router(ledger, paths=dataclasses.replace(paths, config_dir=config_dir)), records)
+        routes = simulate_routes(
+            Router(ledger, paths=dataclasses.replace(paths, config_dir=config_dir)), records, paths=paths,
+        )
     warnings = policy_warnings(policy, data, records) + [f"{r['role']}: {r['degraded']}" for r in routes if not r["ok"]]
     return jsonable({"ok": True, "valid": True, "error": None, "policy_compact": policy.compact_dict(),
                      "routes": routes, "warnings": warnings})
@@ -1240,6 +1749,16 @@ def validate_machine(data: dict[str, Any]) -> list[str]:
     root = data.get("worktree_root")
     if "worktree_root" in data and not (isinstance(root, str) and root.strip()):
         raise ValueError("machine.yaml: worktree_root must be a non-empty path string.")
+    if "host_model_family" in data:
+        family = data["host_model_family"]
+        if family is not None:
+            if not isinstance(family, str):
+                raise ValueError("machine.yaml: host_model_family must be a string or null.")
+            trimmed = family.strip()
+            if trimmed == "auto" or not _HOST_FAMILY_RE.fullmatch(trimmed):
+                raise ValueError(
+                    "machine.yaml: host_model_family must match ^[a-z0-9][a-z0-9_-]{0,31}$ and must not be 'auto'."
+                )
     if "agents" in data:
         _validate_machine_agents(data["agents"])
     if "sandbox" not in data:
@@ -1304,6 +1823,7 @@ def config_save(target: str, data: dict[str, Any] | None = None, raw_yaml: str |
         write_text_atomic(path, text)
     except OSError as exc:
         return {"ok": False, "error": f"Failed to save machine.yaml: {exc}"}
+    clear_worktree_summary_cache()
     return {"ok": True, "path": str(path), "backup_path": backup}
 
 

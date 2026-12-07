@@ -22,10 +22,18 @@ function missionUri(path:string) {
   return normalized.startsWith("//")?"file:"+encoded:"file://"+(normalized.startsWith("/")?"":"/")+encoded;
 }
 export function Ops() {
-  const {snapshot,transport,busy,perform,jump}=useConsole(),[clean,confirm]=useState<{projectRoot?:string}>(),{telemetry}=snapshot;
+  const {snapshot,transport,busy,perform,jump}=useConsole(),[clean,confirm]=useState<{projectRoot?:string}>(),{telemetry,audit}=snapshot;
   const projectRoot=snapshot.selected_run?.run.project_root;
   return <><h2>跨项目运行</h2>{snapshot.runs.map(run=><article key={run.run_id}><small>{run.project_root} · {run.updated_at}</small><h3>{run.objective}</h3><footer><button onClick={()=>jump(run.run_id)}>{run.status} · 查看运行</button>{run.mission_ref && <FileButton uri={missionUri(run.mission_ref)}>MISSION.md</FileButton>}</footer></article>)}
     <h2>遥测</h2><Grid rows={[telemetry.totals]} columns={["count","succeeded","avg_duration_s"]}/><Grid rows={telemetry.by_agent} columns={["agent_id","family","count","succeeded","avg_duration_s"]}/>
+    <section><h2>质量审计与晋升建议 <small>只读建议 · advisory_only</small></h2>
+      {!audit ? <small>审计数据暂不可用</small> : !audit.ok ? <p role="alert">{audit.error || "审计读取失败"}</p> : <>
+        {audit.repo && <small>Scope · {audit.repo}</small>}
+        <Grid rows={[audit.metrics]} columns={["total_runs","total_executed_tasks","total_write_tasks","total_review_tasks","first_pass_yield","retry_heal_rate","review_rejection_rate","budget_exceeded_rate","repeated_finding_count"]}/>
+        <h3>晋升告警</h3>
+        <Grid rows={audit.promotion_alerts} columns={["pattern_key","severity","category","occurrences","summary","suggested_check","source","last_run_id"]}/>
+      </>}
+    </section>
     <section><h2>Worktrees</h2><Grid rows={[telemetry.worktrees]} columns={["root","count","cleanable_count","approx_mb"]}/><button disabled={!telemetry.worktrees.cleanable_count && !projectRoot} onClick={()=>confirm({projectRoot})}>清理工作树</button></section><h2>环境路径</h2><dl>{Object.entries(snapshot.paths).map(([key,value])=><div key={key}><dt>{key}</dt><dd>{value}</dd></div>)}</dl>
     {clean && <Dialog title="确认清理工作树" close={()=>confirm(undefined)}><p>默认工作树目录 {telemetry.worktrees.root} · {telemetry.worktrees.cleanable_count} 个可清理工作树</p>
       {clean.projectRoot && <p>同时清理项目 {clean.projectRoot} 对应的工作树目录。</p>}
