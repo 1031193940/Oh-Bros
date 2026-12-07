@@ -237,7 +237,7 @@ class TaskBrief(BaseModel):
     session_mode: Literal["fresh", "resume"] = "fresh"
     resume_session_id: str | None = None
     timeout_s: int = 900
-    tool_idle_timeout_s: int = 90
+    tool_idle_timeout_s: int = 300
     reasoning_timeout_s: int = 420
     extra_instructions: str = ""
     # M2 fields
@@ -245,6 +245,10 @@ class TaskBrief(BaseModel):
     frozen_paths: list[str] = Field(default_factory=list)
     handoff_mode: Literal["clean_base", "carry_diff"] = "clean_base"
     carry_patch_path: str | None = None
+    task_profile: str | None = None
+    requires_shell: bool | None = None
+    competing_group: str | None = None
+    review_paths: list[str] = Field(default_factory=list)
 
 
 class ParsedFinding(BaseModel):
@@ -316,6 +320,10 @@ class ObservedReport(BaseModel):
     failure_signature: str = ""
     # Effective worker sandbox after the hard policy guard: native | worktree_unconfined.
     sandbox_mode_used: str = "native"
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    cost_usd: float | None = None
+    review_independence: str = "independent"
 
 
 class TaskExecutionResult(BaseModel):

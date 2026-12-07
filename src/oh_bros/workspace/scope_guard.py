@@ -23,7 +23,6 @@ Windows too), preceded by a `#` preamble listing backed-up untracked files / lin
 
 from __future__ import annotations
 
-import fnmatch
 import hashlib
 import os
 import re
@@ -36,10 +35,10 @@ from oh_bros.workspace.hydrate import prune_empty_parents, remove_entry, resolve
 from oh_bros.workspace.isolation import (
     PreparedWorkspace,
     WorkspaceObservation,
-    _matches_scope,
     _run_git,
     is_reparse_or_symlink,
 )
+from oh_bros.workspace.scope_lock import path_matches_any
 
 _IS_WINDOWS = os.name == "nt"
 _ENV_MANAGED_DIRS = frozenset({".venv", "node_modules", ".oh-bros-cargo-target"})
@@ -111,46 +110,26 @@ def _clean_pattern(pat: str) -> str:
     p = pat.replace("\\", "/").strip()
     while p.startswith("./"):
         p = p[2:]
-    return p.lstrip("/").rstrip("/")
+    return p.lstrip("/")
 
 
 def _matches_any(rel_path: str, patterns: list[str]) -> bool:
-    """Prefix / glob match of a repo-relative path against patterns (kept for backward compatibility)."""
-    norm = rel_path.replace("\\", "/").lstrip("/")
-    for pat in patterns:
-        p = _clean_pattern(pat)
-        if not p:
-            continue
-        if fnmatch.fnmatch(norm, p) or _fold(norm) == _fold(p) or _fold(norm).startswith(_fold(p) + "/"):
-            return True
-    return False
+    return path_matches_any(rel_path, patterns, basename_fallback=False)
 
 
 def _matches_protected(rel: str, patterns: list[str]) -> bool:
-    """`_matches_any` plus gitignore-style basename matching for slash-less patterns (any depth)."""
-    if _matches_any(rel, patterns):
-        return True
-    norm = rel.replace("\\", "/").lstrip("/")
-    base = norm.rsplit("/", 1)[-1]
-    for pat in patterns:
-        p = _clean_pattern(pat)
-        if not p:
-            continue
-        if "/" not in p and fnmatch.fnmatch(base, p):
-            return True
-        if p.startswith("**/") and (_matches_any(norm, [p[3:]]) or fnmatch.fnmatch(base, p[3:])):
-            return True
-    return False
+    cleaned = [p for pat in patterns if (p := _clean_pattern(pat))]
+    return path_matches_any(rel, cleaned, basename_fallback=True)
 
 
 def _explicitly_allowed(rel: str, write_scope: list[str]) -> bool:
     """Only a literal write_scope entry naming exactly this path authorizes a protected-path edit."""
     target = _fold(rel.replace("\\", "/").lstrip("/"))
-    return any(_fold(_clean_pattern(entry)) == target for entry in write_scope or [])
+    return any(_fold(_clean_pattern(entry).rstrip("/")) == target for entry in write_scope or [])
 
 
 def _is_env_managed(rel: str) -> bool:
-    return rel.split("/", 1)[0] in _ENV_MANAGED_DIRS
+    return any(part in _ENV_MANAGED_DIRS for part in rel.replace("\\", "/").split("/"))
 
 
 @dataclass
@@ -171,7 +150,7 @@ class _Policy:
             and _matches_protected(rel, self.protected_paths)
             and not _explicitly_allowed(rel, self.write_scope)
         )
-        out_of_scope = self.read_only or (bool(self.write_scope) and not _matches_scope(rel, self.write_scope))
+        out_of_scope = self.read_only or (bool(self.write_scope) and not _matches_any(rel, self.write_scope))
         return out_of_scope or protected, protected
 
 
@@ -445,7 +424,8 @@ def enforce_and_revert_out_of_scope(
     policy = _Policy(
         read_only=read_only,
         write_scope=list(write_scope or []),
-        protected_paths=list(protected_paths or []),
+        # Project configs may spell repo-relative protection rules with a leading slash.
+        protected_paths=[p for entry in protected_paths or [] if (p := _clean_pattern(entry))],
         allow_dependency_changes=allow_dependency_changes,
     )
     if ws.mode == "git_worktree" and ws.base_commit:
