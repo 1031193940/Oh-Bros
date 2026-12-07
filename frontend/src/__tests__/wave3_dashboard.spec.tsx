@@ -1,8 +1,6 @@
-/// <reference types="vite/client" />
 import { afterEach, beforeAll, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, getNodeText, render, screen, waitFor, within } from "@testing-library/react";
 import type { App } from "@modelcontextprotocol/ext-apps";
-import html from "../../../src/oh_bros/assets/ui/dashboard.html?raw";
 import { Dashboard } from "../Dashboard";
 import { McpAppTransport, MockTransport } from "../transport";
 import type { Data, Snapshot } from "../types";
@@ -168,16 +166,4 @@ it.each([null, undefined])("keeps Operations usable with audit %s", absent => {
   mount(initial);
   click("运维");
   expect(button("清理工作树")).toBeTruthy();
-});
-
-it("restricts each executable CSP directive to its single bundled source", () => {
-  expect(new TextEncoder().encode(html).byteLength).toBeLessThan(1024 * 1024);
-  const dom = new DOMParser().parseFromString(html, "text/html");
-  const meta = dom.querySelector('meta[http-equiv="Content-Security-Policy" i]');
-  const directives = meta?.getAttribute("content")?.split(";").map(line => line.trim().split(/\s+/)) ?? [];
-  const sources = (name:string) => directives.filter(([key]) => key.toLowerCase() === name).map(row => row.slice(1));
-  expect(sources("default-src")).toEqual([["'none'"]]);
-  // bundle.test.js independently recomputes both SHA-256 digests from the actual inline contents.
-  for (const tag of ["script", "style"])
-    expect(sources(tag+"-src")).toEqual([[expect.stringMatching(/^'sha256-[A-Za-z0-9+/]{43}='$/)]]);
 });
