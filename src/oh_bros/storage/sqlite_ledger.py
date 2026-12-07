@@ -7,6 +7,7 @@ Schema history:
       columns and queue/integration bookkeeping columns.
 - v4: governance columns — same-root-cause streak (`last_failure_sig`, `failure_streak`, `last_counted_attempt`),
       `continue_count` cap, and decision audit (`decisions.failure_sig`, `decisions.override_reason`).
+- v5: Integration proofs, recurring findings, task access, and competing groups.
 """
 
 from __future__ import annotations
@@ -33,9 +34,10 @@ from oh_bros.contracts import (
     TaskState,
     utc_now_iso,
 )
-from oh_bros.workspace.scope_lock import normalize_pattern, scopes_overlap
+from oh_bros.workspace.project_contract import VerificationConfig
+from oh_bros.workspace.scope_lock import normalize_pattern, path_matches_any, scopes_overlap
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 MAX_CONTINUES = 2
 SAME_ROOT_CAUSE_LIMIT = 2
@@ -165,6 +167,25 @@ CREATE TABLE IF NOT EXISTS scope_leases (
 
 CREATE INDEX IF NOT EXISTS idx_scope_leases_run ON scope_leases(run_id, task_id);
 
+CREATE TABLE IF NOT EXISTS integration_verifications (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL, integration_state_id TEXT NOT NULL,
+    spec_digest TEXT NOT NULL DEFAULT '', passed INTEGER NOT NULL, checks_json TEXT NOT NULL DEFAULT '[]',
+    detail TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, UNIQUE(run_id, integration_state_id, spec_digest)
+);
+CREATE INDEX IF NOT EXISTS idx_int_verif_run_state
+    ON integration_verifications(run_id, integration_state_id, spec_digest);
+
+CREATE TABLE IF NOT EXISTS finding_patterns (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, norm_project_root TEXT NOT NULL, pattern_key TEXT NOT NULL,
+    category TEXT NOT NULL DEFAULT '', severity TEXT NOT NULL DEFAULT 'medium', summary TEXT NOT NULL DEFAULT '',
+    suggested_check TEXT NOT NULL DEFAULT '', occurrences INTEGER NOT NULL DEFAULT 1, last_run_id TEXT NOT NULL DEFAULT '',
+    last_seen_at TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE(norm_project_root, pattern_key)
+);
+CREATE TABLE IF NOT EXISTS finding_pattern_events (
+    norm_project_root TEXT NOT NULL, pattern_key TEXT NOT NULL, event_key TEXT NOT NULL, created_at TEXT NOT NULL,
+    PRIMARY KEY(norm_project_root, pattern_key, event_key)
+);
+
 CREATE TABLE IF NOT EXISTS baselines (
     repo_hash TEXT NOT NULL,
     base_commit TEXT NOT NULL,
@@ -246,6 +267,10 @@ _COLUMN_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ("tasks", "continue_count", "INTEGER NOT NULL DEFAULT 0"),
     ("decisions", "failure_sig", "TEXT NOT NULL DEFAULT ''"),
     ("decisions", "override_reason", "TEXT NOT NULL DEFAULT ''"),
+    # v5
+    ("tasks", "competing_group", "TEXT NOT NULL DEFAULT ''"),
+    ("tasks", "access", "TEXT NOT NULL DEFAULT ''"),
+    ("runs", "apply_override_reason", "TEXT NOT NULL DEFAULT ''"),
 )
 
 
@@ -408,12 +433,9 @@ class Ledger:
     def _init_db(self) -> None:
         conn = self._connect()
         try:
-            # executescript implicitly commits any active transaction, so run the idempotent DDL first.
-            conn.executescript(SCHEMA_SQL)
-            # Column check-then-ALTER + back-fills are serialized behind ONE write lock so concurrently
-            # opening processes can never race into "duplicate column name".
-            conn.execute("BEGIN IMMEDIATE")
             try:
+                # executescript commits any prior transaction. Begin inside the script so DDL rolls back too.
+                conn.executescript("BEGIN IMMEDIATE;\n" + SCHEMA_SQL)
                 prior = conn.execute("SELECT value FROM schema_meta WHERE key = 'version'").fetchone()
                 try:
                     prior_version = int(prior["value"]) if prior else None
@@ -422,8 +444,8 @@ class Ledger:
                 for table, column, col_def in _COLUMN_MIGRATIONS:
                     self._ensure_column(conn, table, column, col_def)
                 self._backfill_norm_project_roots(conn)
-                if prior_version is not None and prior_version < 3:
-                    self._backfill_v1_scope_leases(conn)
+                if prior_version is not None and prior_version < 5:
+                    self._backfill_v5_tasks(conn)
                 if prior_version != SCHEMA_VERSION:
                     conn.execute(
                         "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('version', ?)",
@@ -463,21 +485,18 @@ class Ledger:
             conn.execute("UPDATE runs SET norm_project_root = ? WHERE run_id = ?", (norm, r["run_id"]))
 
     @staticmethod
-    def _backfill_v1_scope_leases(conn: sqlite3.Connection) -> None:
-        """Pre-v3 in-flight write tasks keep their write-scope lock after the upgrade."""
-        placeholders = ",".join("?" for _ in ACTIVE_SCOPE_STATES)
-        rows = conn.execute(
-            f"""
-            SELECT t.task_id, t.run_id, t.brief_json, t.created_at
-            FROM tasks t
-            WHERE t.state IN ({placeholders})
-              AND NOT EXISTS (SELECT 1 FROM scope_leases sl WHERE sl.task_id = t.task_id)
-            """,
-            ACTIVE_SCOPE_STATES,
-        ).fetchall()
+    def _backfill_v5_tasks(conn: sqlite3.Connection) -> None:
+        rows = conn.execute("SELECT task_id, run_id, state, brief_json, created_at FROM tasks").fetchall()
         for r in rows:
             brief = _brief_from_json(r["brief_json"])
-            if brief is None or brief.access != AccessMode.WRITE:
+            if brief is None:
+                continue  # Preserve existing locks when a legacy brief cannot be decoded.
+            conn.execute(
+                "UPDATE tasks SET competing_group = ?, access = ? WHERE task_id = ?",
+                ((brief.competing_group or "").strip(), brief.access.value, r["task_id"]),
+            )
+            conn.execute("DELETE FROM scope_leases WHERE task_id = ?", (r["task_id"],))
+            if r["state"] not in ACTIVE_SCOPE_STATES or brief.access != AccessMode.WRITE:
                 continue
             for pat in _write_patterns(brief):
                 conn.execute(
@@ -554,7 +573,7 @@ class Ledger:
         placeholders = ",".join("?" for _ in ACTIVE_SCOPE_STATES)
         rows = conn.execute(
             f"""
-            SELECT sl.task_id, sl.pattern, t.depends_on_json
+            SELECT sl.task_id, sl.pattern, t.depends_on_json, t.competing_group
             FROM scope_leases sl
             JOIN tasks t ON t.task_id = sl.task_id
             WHERE sl.run_id = ?
@@ -568,7 +587,7 @@ class Ledger:
             tid = str(r["task_id"])
             if exclude_task_id is not None and tid == exclude_task_id:
                 continue
-            entry = holders.setdefault(tid, {"patterns": [], "depends_on": []})
+            entry = holders.setdefault(tid, {"patterns": [], "depends_on": [], "competing_group": r["competing_group"]})
             entry["patterns"].append(str(r["pattern"]))
             if not entry["depends_on"]:
                 try:
@@ -584,13 +603,14 @@ class Ledger:
         run_id: str,
         write_scope: list[str],
         depends_on: list[str],
+        competing_group: str = "",
         self_task_id: str | None = None,
     ) -> None:
         holders = self._active_write_holders(conn, run_id, exclude_task_id=self_task_id)
         dep_set = set(depends_on)
         conflicts: list[dict[str, Any]] = []
         for holder_id, info in holders.items():
-            if holder_id in dep_set:
+            if holder_id in dep_set or (competing_group and competing_group == info["competing_group"]):
                 continue
             if self_task_id is not None and self_task_id in set(info["depends_on"]):
                 continue  # holder is explicitly serialized behind this task
@@ -654,9 +674,11 @@ class Ledger:
                 return dict(existing), False
 
             # Enforce parallel write-scope locks unless explicitly serialized via `depends_on`
+            competing_group = (brief.competing_group or "").strip()
             if brief.access == AccessMode.WRITE:
                 self._check_same_run_overlaps(
-                    conn, run_id=run_id, write_scope=brief.write_scope, depends_on=brief.depends_on
+                    conn, run_id=run_id, write_scope=brief.write_scope, depends_on=brief.depends_on,
+                    competing_group=competing_group,
                 )
 
             task_id = f"t-{uuid.uuid4().hex[:10]}"
@@ -665,8 +687,8 @@ class Ledger:
                 INSERT INTO tasks(
                     task_id, run_id, request_id, role, agent_id, family, model, effort,
                     state, revision, attempt, brief_json, depends_on_json, created_at, updated_at,
-                    provider, provider_channel, account_fingerprint, tier
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?, ?, ?, ?, ?, ?, ?)
+                    provider, provider_channel, account_fingerprint, tier, competing_group, access
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     task_id,
@@ -686,6 +708,8 @@ class Ledger:
                     provider_channel,
                     account_fingerprint or "default",
                     tier,
+                    competing_group,
+                    brief.access.value,
                 ),
             )
             if _native_tasks_dir is not None:
@@ -843,11 +867,83 @@ class Ledger:
     # ── Fencing Token Concurrency Leases ────────────────────────────────────
 
     @staticmethod
-    def _assert_claimable(conn: sqlite3.Connection, task: sqlite3.Row | None, task_id: str) -> sqlite3.Row:
-        if task is None:
-            raise KeyError(f"Task '{task_id}' not found")
-        run = conn.execute("SELECT status FROM runs WHERE run_id = ?", (task["run_id"],)).fetchone()
-        if task["state"] == TaskState.CANCELLED.value or (run is not None and run["status"] == "cancelled"):
+    def _lease_is_stale(lease: sqlite3.Row, now: datetime) -> bool:
+        expires = _parse_iso(lease["expires_at"])
+        if expires is None:
+            return str(lease["expires_at"] or "") <= _iso(now)
+        if expires > now:
+            return False
+        heartbeat = _parse_iso(lease["heartbeat_at"])
+        if heartbeat is None or now - heartbeat > 2 * (expires - heartbeat):
+            return True
+        return not pid_is_alive(lease["pid"])
+
+    @staticmethod
+    def _reap_stale_leases_and_zombies(conn: sqlite3.Connection, now_iso: str) -> None:
+        now = _parse_iso(now_iso) or _now()
+        leases = conn.execute("SELECT * FROM leases").fetchall()
+        for lease in leases:
+            if not Ledger._lease_is_stale(lease, now):
+                continue
+            conn.execute("DELETE FROM leases WHERE slot_id = ?", (lease["slot_id"],))
+            conn.execute(
+                """UPDATE tasks SET state = ?, attempt = attempt + 1, revision = revision + 1, updated_at = ?
+                   WHERE task_id = ? AND state = ? AND NOT EXISTS (SELECT 1 FROM leases WHERE task_id = tasks.task_id)""",
+                (TaskState.INTERRUPTED.value, _iso(now), lease["task_id"], TaskState.RUNNING.value),
+            )
+        tickets = conn.execute("SELECT ticket, pid, heartbeat_at, expires_at FROM lease_queue").fetchall()
+        for ticket in tickets:
+            if Ledger._lease_is_stale(ticket, now):
+                conn.execute("DELETE FROM lease_queue WHERE ticket = ?", (ticket["ticket"],))
+
+    def recover_zombie_tasks(self) -> None:
+        with self._tx(immediate=True) as conn:
+            self._reap_stale_leases_and_zombies(conn, _iso(_now()))
+
+    @contextmanager
+    def _claim_tx(
+        self, task_id: str, *, native_ack: bool = False,
+    ) -> Iterator[tuple[sqlite3.Connection, datetime, sqlite3.Row]]:
+        """Fence abandoned attempts even when the subsequent claim is refused."""
+        refusal: ConflictError | LeaseUnavailableError | None = None
+        with self._tx(immediate=True) as conn:
+            task = conn.execute(
+                """SELECT t.*, r.status AS run_status FROM tasks t JOIN runs r ON r.run_id = t.run_id
+                   WHERE t.task_id = ?""", (task_id,),
+            ).fetchone()
+            if task is None:
+                raise KeyError(f"Task '{task_id}' not found")
+            was_running = task["state"] == TaskState.RUNNING.value
+            if not native_ack and not was_running:
+                self._assert_claimable(conn, task, task_id)
+            now = _now()
+            self._reap_stale_leases_and_zombies(conn, _iso(now))
+            conn.execute("SAVEPOINT claim")
+            try:
+                if was_running and not native_ack:
+                    raise ConflictError(f"Task '{task_id}' was running at claim time and cannot start a new attempt.")
+                yield conn, now, task
+            except (ConflictError, LeaseUnavailableError) as exc:
+                conn.execute("ROLLBACK TO claim")
+                refusal = exc
+        if refusal is not None:
+            raise refusal
+
+    @staticmethod
+    def _writer_cap_reached(conn: sqlite3.Connection, task: sqlite3.Row, limit: int | None) -> bool:
+        if limit is None or task["access"] != AccessMode.WRITE.value:
+            return False
+        count = conn.execute(
+            """SELECT COUNT(*) FROM leases l JOIN tasks t ON t.task_id = l.task_id
+               JOIN runs r ON r.run_id = t.run_id WHERE t.access = 'write'
+               AND r.norm_project_root = (SELECT norm_project_root FROM runs WHERE run_id = ?)""",
+            (task["run_id"],),
+        ).fetchone()[0]
+        return int(count) >= limit
+
+    @staticmethod
+    def _assert_claimable(conn: sqlite3.Connection, task: sqlite3.Row, task_id: str) -> None:
+        if task["state"] == TaskState.CANCELLED.value or task["run_status"] == "cancelled":
             conn.execute("DELETE FROM lease_queue WHERE task_id = ?", (task_id,))
             raise ConflictError(f"Task '{task_id}' or its run was cancelled")
         if task["state"] == TaskState.NEEDS_DECISION.value:
@@ -858,7 +954,6 @@ class Ledger:
             raise ConflictError(
                 f"Task '{task_id}' is in state '{task['state']}' and cannot start a new attempt."
             )
-        return task
 
     @staticmethod
     def _insert_claim(
@@ -869,10 +964,11 @@ class Ledger:
         pid: int,
         now_dt: datetime,
         lease_ttl_s: int,
+        slot_prefix: str = "lease",
     ) -> tuple[int, str]:
         task_id = str(task["task_id"])
         next_attempt = int(task["attempt"]) + 1
-        slot_id = f"lease-{task_id}-{next_attempt}"
+        slot_id = f"{slot_prefix}-{task_id}-{next_attempt}"
         now_iso = _iso(now_dt)
         exp_iso = _iso(now_dt + timedelta(seconds=lease_ttl_s))
         queued_at = _parse_iso(task["queued_at"]) if "queued_at" in task.keys() else None
@@ -905,17 +1001,15 @@ class Ledger:
         max_per_account: int = 2,
         max_global: int = 4,
         lease_ttl_s: int = 120,
+        max_parallel_writers: int | None = None,
     ) -> tuple[int, str]:
         """Atomically claim a concurrency slot and increment attempt fencing token (no queueing).
 
         Returns `(attempt_number, slot_id)`; raises `LeaseUnavailableError` when slots are full.
         """
-        now_dt = _now()
-        now_iso = _iso(now_dt)
-        with self._tx(immediate=True) as conn:
-            conn.execute("DELETE FROM leases WHERE expires_at <= ?", (now_iso,))
-            task = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
-            task = self._assert_claimable(conn, task, task_id)
+        with self._claim_tx(task_id) as (conn, now_dt, task):
+            if self._writer_cap_reached(conn, task, max_parallel_writers):
+                raise LeaseUnavailableError("writer_cap_reached")
 
             global_count = conn.execute("SELECT COUNT(*) FROM leases").fetchone()[0]
             if global_count >= max_global:
@@ -1002,19 +1096,15 @@ class Ledger:
         max_bucket: int = 2,
         lease_ttl_s: int = 120,
         queue_ttl_s: int = 60,
+        max_parallel_writers: int | None = None,
     ) -> tuple[int, str] | None:
         """In ONE `BEGIN IMMEDIATE` TX: claim a slot iff this task heads its bucket FIFO and capacity allows.
 
         Returns `(attempt, slot_id)` on success, `None` while still waiting (ticket heartbeat refreshed).
         """
-        now_dt = _now()
-        now_iso = _iso(now_dt)
-        q_exp_iso = _iso(now_dt + timedelta(seconds=queue_ttl_s))
-        with self._tx(immediate=True) as conn:
-            conn.execute("DELETE FROM leases WHERE expires_at <= ?", (now_iso,))
-            conn.execute("DELETE FROM lease_queue WHERE expires_at <= ?", (now_iso,))
-            task = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
-            task = self._assert_claimable(conn, task, task_id)
+        with self._claim_tx(task_id) as (conn, now_dt, task):
+            now_iso = _iso(now_dt)
+            q_exp_iso = _iso(now_dt + timedelta(seconds=queue_ttl_s))
 
             stored_channel = task["provider_channel"] if "provider_channel" in task.keys() else None
             if stored_channel and str(stored_channel) != bucket_key:
@@ -1041,11 +1131,13 @@ class Ledger:
                     (bucket_key, pid, now_iso, q_exp_iso, task_id),
                 )
 
-            head = conn.execute(
-                "SELECT task_id FROM lease_queue WHERE bucket_key = ? ORDER BY ticket ASC LIMIT 1",
+            candidates = conn.execute(
+                """SELECT t.task_id, t.run_id, t.access FROM lease_queue q JOIN tasks t ON t.task_id = q.task_id
+                   WHERE q.bucket_key = ? ORDER BY q.ticket""",
                 (bucket_key,),
-            ).fetchone()
-            if head is None or str(head["task_id"]) != task_id:
+            )
+            head = next((t for t in candidates if not self._writer_cap_reached(conn, t, max_parallel_writers)), None)
+            if head is None or head["task_id"] != task_id:
                 return None
 
             effective_bucket_limit = max(1, min(max_global, max_bucket))
@@ -1257,6 +1349,8 @@ class Ledger:
         clear_session: bool = False,
         override_reason: str = "",
         spec_changed: bool = False,
+        regression_test_paths: list[str] | None = None,
+        expected_check_ids: list[str] | None = None,
     ) -> dict[str, Any]:
         now = utc_now_iso()
         override = (override_reason or "").strip()
@@ -1272,15 +1366,27 @@ class Ledger:
                     f"Revision mismatch for task '{task_id}': expected {expected_revision}, actual {task['revision']}."
                 )
             state = str(task["state"])
+            group = (new_brief.competing_group or "").strip() if new_brief is not None else task["competing_group"]
+            depends_on_json = json.dumps(new_brief.depends_on) if new_brief is not None else task["depends_on_json"]
             if state == TaskState.CANCELLED.value:
                 raise ConflictError(f"Task '{task_id}' is cancelled; no further decisions are allowed.")
             if decision == DecisionKind.ACCEPT:
+                # Check both memberships if this decision also changes the brief.
+                for candidate_group, deps in {(task["competing_group"], task["depends_on_json"]), (group, depends_on_json)}:
+                    if candidate_group and conn.execute(
+                        """SELECT 1 FROM tasks WHERE run_id = ? AND competing_group = ? AND state = 'accepted'
+                           AND task_id != ? AND task_id NOT IN (SELECT value FROM json_each(?)) LIMIT 1""",
+                        (run_id, candidate_group, task_id, deps),
+                    ).fetchone():
+                        raise ConflictError("competing_group_already_accepted")
                 if state == TaskState.QUEUED.value:
                     raise ConflictError(f"Task '{task_id}' is still queued; nothing to accept yet.")
                 if state == TaskState.PREPARED.value and not (task["worktree_path"] or task["result_json"]):
                     raise ConflictError(f"Task '{task_id}' has not produced any work yet; nothing to accept.")
                 if not override:
-                    self._assert_accept_evidence(task, task_id=task_id, feedback=feedback)
+                    self._assert_accept_evidence(conn, task, task_id=task_id, feedback=feedback,
+                                                 regression_test_paths=regression_test_paths,
+                                                 expected_check_ids=expected_check_ids)
 
             failure_streak = int(task["failure_streak"] or 0)
             continue_count = int(task["continue_count"] or 0)
@@ -1328,7 +1434,6 @@ class Ledger:
                 reset_integration = True
 
             updated_brief_json = new_brief.model_dump_json() if new_brief else task["brief_json"]
-            depends_on_json = json.dumps(new_brief.depends_on) if new_brief else task["depends_on_json"]
 
             if new_brief is not None and decision in (DecisionKind.CONTINUE, DecisionKind.REROUTE):
                 self._refresh_scope_leases(conn, run_id=run_id, task_id=task_id, brief=new_brief, now=now)
@@ -1341,6 +1446,7 @@ class Ledger:
                     attempt = ?,
                     brief_json = ?,
                     depends_on_json = ?,
+                    competing_group = ?, access = ?,
                     agent_id = COALESCE(?, agent_id),
                     family = COALESCE(?, family),
                     model = COALESCE(?, model),
@@ -1363,6 +1469,7 @@ class Ledger:
                     next_attempt,
                     updated_brief_json,
                     depends_on_json,
+                    group, new_brief.access.value if new_brief is not None else task["access"],
                     new_agent_id,
                     new_family,
                     new_model,
@@ -1404,7 +1511,39 @@ class Ledger:
             return dict(row)
 
     @staticmethod
-    def _assert_accept_evidence(task: sqlite3.Row, *, task_id: str, feedback: str) -> None:
+    def _has_regression_file(
+        conn: sqlite3.Connection, task: sqlite3.Row, observed: dict[str, Any], regression_test_paths: list[str] | None,
+    ) -> bool:
+        paths = VerificationConfig().regression_test_paths if regression_test_paths is None else regression_test_paths
+        patterns = [*paths, "pyproject.toml", ".oh-bros.yaml"]
+
+        def matches(report: dict[str, Any]) -> bool:
+            for key in ("diff_files", "untracked_files"):
+                files = report.get(key) or []
+                if isinstance(files, list) and any(path_matches_any(p, patterns) for p in files if isinstance(p, str)):
+                    return True
+            return False
+
+        if matches(observed):
+            return True
+        upstream = conn.execute(
+            """SELECT result_json FROM tasks WHERE run_id = ? AND state = 'accepted' AND result_json IS NOT NULL
+               AND task_id IN (SELECT value FROM json_each(?))""", (task["run_id"], task["depends_on_json"]),
+        )
+        for row in upstream:
+            try:
+                report = TaskExecutionResult.model_validate_json(row["result_json"]).observed
+            except ValueError:
+                continue
+            if matches(report.model_dump(include={"diff_files", "untracked_files"})):
+                return True
+        return False
+
+    @staticmethod
+    def _assert_accept_evidence(
+        conn: sqlite3.Connection, task: sqlite3.Row, *, task_id: str, feedback: str,
+        regression_test_paths: list[str] | None, expected_check_ids: list[str] | None,
+    ) -> None:
         """Evidence hard gate for `accept` (bypassed only by an explicit, audited `override_reason`)."""
         state = str(task["state"])
         if state in (
@@ -1424,6 +1563,9 @@ class Ledger:
         if brief is None and task["agent_id"] == "native:self" and state == TaskState.SUCCEEDED.value:
             raise ConflictError(f"accept_blocked: task '{task_id}' has an invalid stored brief.")
         required = {ac.id for ac in brief.acceptance_criteria if (ac.check or "").strip()} if brief else set()
+        required.update(expected_check_ids or [])
+        is_write = brief.access == AccessMode.WRITE if brief is not None else task["access"] == AccessMode.WRITE.value
+        bugfix = is_write and brief is not None and brief.task_profile == "bugfix"
         if state == TaskState.PREPARED.value and not (
             task["worktree_path"] and not task["prompt_path"] and not raw and brief and not required
         ):
@@ -1434,6 +1576,8 @@ class Ledger:
         if not raw:
             if state != TaskState.PREPARED.value and (required or (task["agent_id"] == "native:self" and task["prompt_path"])):
                 raise ConflictError(f"accept_blocked: task '{task_id}' has no observed evidence.")
+            if bugfix and not Ledger._has_regression_file(conn, task, {}, regression_test_paths):
+                raise ConflictError("accept_blocked: missing_regression_guard")
             return
         try:
             res = json.loads(raw)
@@ -1444,8 +1588,7 @@ class Ledger:
                 f"accept_blocked: task '{task_id}' has unreadable observed evidence ({type(exc).__name__}); "
                 "provide an explicit override_reason."
             ) from exc
-        native_write = task["agent_id"] == "native:self" and brief and brief.access == AccessMode.WRITE
-        if not str(task["agent_id"]).startswith("native:") or native_write:
+        if not str(task["agent_id"]).startswith("native:") or is_write:
             try:
                 res_attempt = int(res.get("attempt", 0))
             except (TypeError, ValueError):
@@ -1459,8 +1602,6 @@ class Ledger:
             if not isinstance(obs, dict) or not isinstance(obs.get("checks", []), list):
                 raise ConflictError(f"accept_blocked: invalid observed evidence for task '{task_id}'.")
             reasons: list[str] = []
-            if any(not isinstance(c, dict) for c in obs.get("checks", [])):
-                reasons.append("invalid_check")
             if obs.get("test_tampering_detected"):
                 reasons.append("test_tampering_detected")
             if obs.get("revert_failures"):
@@ -1469,17 +1610,33 @@ class Ledger:
                 reasons.append("reparse_violations")
             if obs.get("head_moved"):
                 reasons.append("head_moved")
-            failed_checks = [
-                str(c.get("id", "?"))
-                for c in (obs.get("checks") or [])
-                if isinstance(c, dict) and (
-                    c.get("passed") is not True or (str(c.get("id")).startswith("spec") and c.get("exit_code") != 0)
-                )
-            ]
-            if native_write:
-                observed_ids = {c.get("id") for c in obs.get("checks", []) if isinstance(c, dict)}
-                if missing := required - observed_ids:
-                    reasons.append(f"missing_checks={sorted(missing)[:5]}")
+            if obs.get("budget_violations"):
+                reasons.append("diff_budget_exceeded")
+            # The verifier imports this ledger via baseline, so resolve modes lazily.
+            from oh_bros.quality.verifier import resolve_check_mode
+
+            modes = {ac.id: ac.mode for ac in brief.acceptance_criteria} if brief else {}
+            observed_ids: set[str] = set()
+            failed_checks: list[str] = []
+            regression_check = False
+            for check in obs.get("checks", []):
+                if not isinstance(check, dict):
+                    reasons.append("invalid_check")
+                    continue
+                check_id = str(check.get("id", "?"))
+                observed_ids.add(check_id)
+                explicit = modes.get(check_id, check.get("mode") or None)
+                mode = resolve_check_mode(check_id, explicit)
+                rc = check.get("exit_code")
+                green = isinstance(rc, int) and not isinstance(rc, bool) and rc == 0
+                if check.get("passed") is not True or (mode in ("must_pass", "red_to_green") and not green):
+                    failed_checks.append(check_id)
+                elif green and (mode == "red_to_green" or (explicit is None and check_id.startswith("spec"))):
+                    regression_check = True
+            if is_write and (missing := required - observed_ids):
+                reasons.append(f"missing_checks={sorted(missing)[:5]}")
+            if bugfix and not regression_check and not Ledger._has_regression_file(conn, task, obs, regression_test_paths):
+                reasons.append("missing_regression_guard")
             if failed_checks:
                 reasons.append(f"failed_checks={failed_checks[:5]}")
             if reasons:
@@ -1507,11 +1664,12 @@ class Ledger:
                 "SELECT pattern FROM scope_leases WHERE task_id = ? ORDER BY id ASC", (task_id,)
             ).fetchall()
         ]
+        self._check_same_run_overlaps(
+            conn, run_id=run_id, write_scope=brief.write_scope, depends_on=brief.depends_on,
+            competing_group=(brief.competing_group or "").strip(), self_task_id=task_id,
+        )
         if current == wanted:
             return
-        self._check_same_run_overlaps(
-            conn, run_id=run_id, write_scope=brief.write_scope, depends_on=brief.depends_on, self_task_id=task_id
-        )
         conn.execute("DELETE FROM scope_leases WHERE task_id = ?", (task_id,))
         for pat in wanted:
             conn.execute(
@@ -1652,15 +1810,16 @@ class Ledger:
         with self._tx() as conn:
             rows = conn.execute(
                 """SELECT l.*, t.run_id, t.agent_id, t.role, t.state FROM leases l
-                   LEFT JOIN tasks t ON t.task_id = l.task_id WHERE l.expires_at > ? ORDER BY l.slot_id""",
-                (utc_now_iso(),),
+                   LEFT JOIN tasks t ON t.task_id = l.task_id ORDER BY l.slot_id""",
             )
-            return [dict(row) for row in rows]
+            now = _now()
+            return [dict(row) for row in rows if not self._lease_is_stale(row, now)]
 
     def list_lease_queue(self) -> list[dict[str, Any]]:
         with self._tx() as conn:
-            rows = conn.execute("SELECT * FROM lease_queue WHERE expires_at > ? ORDER BY ticket", (utc_now_iso(),))
-            return [dict(row) for row in rows]
+            now = _now()
+            rows = conn.execute("SELECT * FROM lease_queue ORDER BY ticket")
+            return [dict(row) for row in rows if not self._lease_is_stale(row, now)]
 
     def list_scope_leases(self, run_id: str | None = None) -> list[dict[str, Any]]:
         with self._tx() as conn:
@@ -1865,6 +2024,82 @@ class Ledger:
         finally:
             conn.close()
 
+    def record_integration_verification(
+        self, run_id: str, *, integration_state_id: str, spec_digest: str, passed: bool,
+        checks: list[dict[str, Any]], detail: str = "",
+    ) -> None:
+        with self._tx(immediate=True) as conn:
+            conn.execute(
+                """INSERT INTO integration_verifications
+                       (run_id, integration_state_id, spec_digest, passed, checks_json, detail, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(run_id, integration_state_id, spec_digest)
+                   DO UPDATE SET passed=excluded.passed, checks_json=excluded.checks_json,
+                                 detail=excluded.detail, created_at=excluded.created_at""",
+                (run_id, integration_state_id, spec_digest, passed, json.dumps(checks), detail, utc_now_iso()),
+            )
+
+    def get_integration_verification(
+        self, run_id: str, *, integration_state_id: str, spec_digest: str,
+    ) -> dict[str, Any] | None:
+        with self._tx() as conn:
+            row = conn.execute(
+                "SELECT * FROM integration_verifications WHERE run_id = ? AND integration_state_id = ? AND spec_digest = ?",
+                (run_id, integration_state_id, spec_digest),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def list_integration_verifications(self, run_id: str) -> list[dict[str, Any]]:
+        with self._tx() as conn:
+            rows = conn.execute("SELECT * FROM integration_verifications WHERE run_id = ? ORDER BY id", (run_id,))
+            return [dict(row) for row in rows]
+
+    def record_finding_pattern(
+        self, project_root: str | Path, *, pattern_key: str, event_key: str, category: str = "",
+        severity: str = "medium", summary: str = "", suggested_check: str = "", run_id: str = "",
+    ) -> dict[str, Any]:
+        root = normalize_project_root(project_root)
+        with self._tx(immediate=True) as conn:
+            now = utc_now_iso()
+            event = conn.execute(
+                "INSERT OR IGNORE INTO finding_pattern_events(norm_project_root, pattern_key, event_key, created_at) "
+                "VALUES (?, ?, ?, ?)", (root, pattern_key, event_key, now),
+            )
+            if event.rowcount:
+                conn.execute(
+                    """INSERT INTO finding_patterns(norm_project_root, pattern_key, category, severity, summary,
+                               suggested_check, last_run_id, last_seen_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                       ON CONFLICT(norm_project_root, pattern_key) DO UPDATE SET occurrences=occurrences+1,
+                           category=excluded.category, severity=excluded.severity, summary=excluded.summary,
+                           suggested_check=excluded.suggested_check, last_run_id=excluded.last_run_id,
+                           last_seen_at=excluded.last_seen_at""",
+                    (root, pattern_key, category, severity, summary, suggested_check, run_id, now, now),
+                )
+            row = conn.execute("SELECT * FROM finding_patterns WHERE norm_project_root = ? AND pattern_key = ?",
+                               (root, pattern_key)).fetchone()
+            return dict(row)
+
+    def list_finding_patterns(self, project_root: str | Path, *, min_occurrences: int = 1) -> list[dict[str, Any]]:
+        root = normalize_project_root(project_root)
+        with self._tx() as conn:
+            rows = conn.execute(
+                """SELECT * FROM finding_patterns WHERE norm_project_root = ? AND occurrences >= ?
+                   ORDER BY occurrences DESC, pattern_key""", (root, min_occurrences),
+            )
+            return [dict(row) for row in rows]
+
+    def record_apply_override(self, run_id: str, *, reason: str, detail: str = "") -> None:
+        with self._tx(immediate=True) as conn:
+            now = utc_now_iso()
+            updated = conn.execute("UPDATE runs SET apply_override_reason = ?, updated_at = ? WHERE run_id = ?",
+                                   (reason, now, run_id))
+            if not updated.rowcount:
+                raise KeyError(f"Run '{run_id}' not found")
+            conn.execute(
+                """INSERT INTO integration_log(run_id, task_id, seq, status, detail, created_at)
+                   SELECT ?, '', COALESCE(MAX(seq), 0)+1, 'apply_override', ?, ? FROM integration_log WHERE run_id = ?""",
+                (run_id, "\n".join(filter(None, (reason, detail))), now, run_id),
+            )
+
     def save_baseline(
         self,
         *,
@@ -1937,10 +2172,38 @@ class Ledger:
                 (next_at, item_id),
             )
 
+    def ack_native_task(
+        self, run_id: str, task_id: str, *, pid: int | None = None, lease_ttl_s: int = 300,
+        max_parallel_writers: int | None = None,
+    ) -> dict[str, Any]:
+        with self._claim_tx(task_id, native_ack=True) as (conn, now, task):
+            if task["run_id"] != run_id:
+                raise KeyError(f"Task '{task_id}' not found in run '{run_id}'")
+            if not task["agent_id"].startswith("native:") or task["run_status"] == "cancelled":
+                raise ConflictError("ack requires a native task in an active run")
+            if task["state"] == TaskState.RUNNING.value:
+                refreshed = conn.execute(
+                    "UPDATE leases SET heartbeat_at = ?, expires_at = ? WHERE slot_id = ?",
+                    (_iso(now), _iso(now + timedelta(seconds=lease_ttl_s)), f"native-{task_id}-{task['attempt']}"),
+                )
+                if not refreshed.rowcount:
+                    raise ConflictError("native lease is no longer active for this attempt")
+            elif task["state"] == TaskState.PREPARED.value:
+                if self._writer_cap_reached(conn, task, max_parallel_writers):
+                    raise ConflictError("writer_cap_reached")
+                self._insert_claim(
+                    conn, task, account_key=task["agent_id"], pid=os.getpid() if pid is None else pid,
+                    now_dt=now, lease_ttl_s=lease_ttl_s, slot_prefix="native",
+                )
+            else:
+                raise ConflictError(f"Cannot ack native task in state '{task['state']}'")
+            row = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+            return dict(row)
+
     def submit_native_result(self, result: TaskExecutionResult) -> dict[str, Any]:
         """Record a native subagent (`native:research|browser|self`) execution into the unified ledger.
 
-        Only PREPARED `native:*` tasks are accepted; the attempt fencing token is computed atomically here.
+        A direct submission starts an attempt. An acknowledged submission completes its existing attempt.
         """
         now = utc_now_iso()
         with self._tx(immediate=True) as conn:
@@ -1951,14 +2214,19 @@ class Ledger:
                 raise KeyError(f"Task '{result.task_id}' not found in run '{result.run_id}'")
             if not str(task["agent_id"]).startswith("native:"):
                 raise ConflictError("Only native subagent tasks can use report_submit")
-            if task["state"] != TaskState.PREPARED.value:
+            if task["state"] not in (TaskState.PREPARED.value, TaskState.RUNNING.value):
                 raise ConflictError(
-                    f"Task '{result.task_id}' is in state '{task['state']}'; report_submit requires a prepared native task."
+                    f"Task '{result.task_id}' is in state '{task['state']}'; "
+                    "report_submit requires a prepared or running native task."
                 )
             run = conn.execute("SELECT status FROM runs WHERE run_id = ?", (task["run_id"],)).fetchone()
             if run is not None and run["status"] == "cancelled":
                 raise ConflictError(f"Run '{task['run_id']}' was cancelled")
-            next_attempt = int(task["attempt"]) + 1
+            next_attempt = int(task["attempt"])
+            if task["state"] == TaskState.PREPARED.value:
+                next_attempt += 1
+            elif result.attempt != next_attempt:
+                raise ConflictError("native attempt fencing mismatch")
             update: dict[str, Any] = {"attempt": next_attempt}
             if result.digest:
                 update["digest"] = re.sub(r"attempt=\d+", f"attempt={next_attempt}", result.digest, count=1)
@@ -1981,12 +2249,13 @@ class Ledger:
                     result_fixed.digest,
                     now,
                     result.task_id,
-                    TaskState.PREPARED.value,
+                    task["state"],
                     int(task["attempt"]),
                 ),
             )
             if cur.rowcount != 1:
                 raise ConflictError(f"Task '{result.task_id}' changed concurrently; retry report_submit.")
+            conn.execute("DELETE FROM leases WHERE task_id = ?", (result.task_id,))
             failure_kind = result_fixed.observed.failure_kind
             conn.execute(
                 """
