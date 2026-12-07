@@ -24,6 +24,16 @@ agents:
     tested_versions: ">=0.100.0,<1.0.0"
     remediation_auth: "Open Codex Desktop or run `codex login` to refresh OpenAI auth."
 
+  kimi-code:
+    display_name: Kimi Code
+    vendor: moonshot
+    family: moonshot
+    executor: cli
+    capabilities: [code_read, code_write, shell, resume]
+    efforts: [low, high, max]
+    default_effort: high
+    remediation_auth: "Run `kimi login` or configure `~/.kimi-code/config.toml`."
+
   deepseek-harness:
     display_name: DeepSeek Harness
     vendor: deepseek
@@ -74,28 +84,32 @@ fallback_chains:
     - claude-code
     - codex
     - deepseek-harness
+    - kimi-code
   design:
     - claude-code
     - codex
     - deepseek-harness
+    - kimi-code
     - native:self
   implement:
     - claude-code
     - codex
     - deepseek-harness
+    - kimi-code
     - native:self
   verify_review:
     - claude-code
     - codex
     - deepseek-harness
+    - kimi-code
     - native:self
   verify_ui:
     - native:browser
 
 tier_rules:
   fast: "(?:^|[^a-z])(flash|haiku|mini|lite|nano|terra|luna)(?:$|[^a-z])"
-  flagship: '(?<![a-z0-9])(?:opus|astra|reasoner|gpt-5[._a-z0-9-]*|o[134]|deepseek-r1|pro|max)(?![a-z0-9])'
-  workhorse: "(?:^|[^a-z])(sonnet|sol|standard|chat|gpt-4o|deepseek-v3)(?:$|[^a-z])"
+  flagship: '(?<![a-z0-9])(?:opus|astra|reasoner|gpt-5[._a-z0-9-]*|o[134]|deepseek-r1|pro|max|kimi-for-coding(?!-highspeed)|k3(?:\.\d+)?(?:-pro)?(?:-highspeed|-256k)?|kimi-k[23]\.[5-9])(?![a-z0-9])'
+  workhorse: "(?:^|[^a-z])(sonnet|sol|standard|chat|gpt-4o|deepseek-v3|kimi-for-coding-highspeed|kimi-k2)(?:$|[^a-z])"
 
 role_risk_tier_matrix:
   explore:

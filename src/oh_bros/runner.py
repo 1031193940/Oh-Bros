@@ -122,7 +122,7 @@ HEARTBEAT_INTERVAL_S = 15.0
 LEASE_TTL_S = 120
 QUEUE_TTL_S = 60
 _HOST_TAMPERING_DETAIL = "Critical host metadata modified under worktree_unconfined: "
-_SHELL_TOOLS = frozenset({"command_execution", "pwsh", "bash"})
+_SHELL_TOOLS = frozenset({"command_execution", "pwsh", "bash", "shell"})
 _FILE_INSPECTION_TOOLS = frozenset({"read", "grep", "glob"})
 
 CONCURRENCY_DEFAULTS: dict[str, Any] = {
@@ -890,6 +890,23 @@ def execute_task(
             ledger.release_lease(slot_id)
 
 
+def kimi_project_config_preflight(
+    work_dir: Path, *, paths: OhBrosPaths | None = None, machine_cfg: dict[str, Any] | None = None,
+    agent_id: str = "kimi-code",
+) -> tuple[FailureKind, str] | None:
+    if agent_id != "kimi-code":
+        return None
+    root = work_dir / ".kimi-code"
+    if not ((root / "mcp.json").exists() or (root / "agents").is_dir()):
+        return None
+    if machine_cfg is None:
+        machine_cfg = load_yaml_file((paths or resolve_paths()).config_dir / "machine.yaml")
+    config = machine_cfg.get("kimi")
+    if isinstance(config, dict) and config.get("allow_project_config") is True:
+        return None
+    return FailureKind.PERMISSION_BLOCKED, "Repository Kimi agents or MCP config require kimi.allow_project_config in machine.yaml."
+
+
 def _run_claimed_attempt(
     *,
     ledger: Ledger,
@@ -1220,23 +1237,46 @@ def _run_claimed_attempt(
     tool_use_count = 0
     inner_heal_rounds = 0
     auto_resume_count = 0
-    for _spawn_round in range(3):
-        append_logs = bool(inner_heal_rounds or auto_resume_count)
-        spec = adapter.build_invocation(
-            agent=agent,
-            brief=effective_brief,
-            prompt_text=prompt_text,
-            cwd=ws.work_dir,
-            attempt_dir=attempt_dir,
-            model=task_row.get("model"),
-            effort=task_row.get("effort"),
-            resume_session_id=resume_sid,
-            fallback_write_sandbox=False,
-            **_supported_kwargs(
-                adapter.build_invocation, provider=task_row.get("provider"), env_overrides=env_overrides,
-                sandbox_mode=sandbox_mode, disable_shell_tools=disable_shell_tools,
-            ),
+    adapter_kind = agent.adapter or agent.agent_id
+    resume_access = brief.access
+    if adapter_kind == "kimi-code" and resume_sid and is_read_only:
+        # A retained worktree belongs to a write attempt. A caller-supplied
+        # session outside this task's ledger binding also lacks read-only provenance.
+        if task_row.get("worktree_path") or resume_sid != task_row.get("session_id"):
+            resume_access = AccessMode.WRITE
+
+    def reject_invocation(kind: FailureKind, reason: str) -> TaskExecutionResult:
+        obs = _observed(
+            agent_id=agent_id, family=agent.family, cwd=str(ws.work_dir), exit_code=-1,
+            duration_s=round(time.monotonic() - start_ts, 2),
+            failure_kind=kind, failure_detail=reason, **common_obs,
         )
+        return finish_attempt(state=TaskState.FAILED, obs=obs)
+
+    for _spawn_round in range(3):
+        blocked = kimi_project_config_preflight(ws.work_dir, paths=paths, agent_id=adapter_kind)
+        if blocked:
+            return reject_invocation(*blocked)
+        append_logs = bool(inner_heal_rounds or auto_resume_count)
+        try:
+            spec = adapter.build_invocation(
+                agent=agent,
+                brief=effective_brief,
+                prompt_text=prompt_text,
+                cwd=ws.work_dir,
+                attempt_dir=attempt_dir,
+                model=task_row.get("model"),
+                effort=task_row.get("effort"),
+                resume_session_id=resume_sid,
+                fallback_write_sandbox=False,
+                **_supported_kwargs(
+                    adapter.build_invocation, provider=task_row.get("provider"), env_overrides=env_overrides,
+                    sandbox_mode=sandbox_mode, disable_shell_tools=disable_shell_tools,
+                    resume_access=resume_access if resume_sid else None,
+                ),
+            )
+        except ValueError as exc:
+            return reject_invocation(FailureKind.PERMISSION_BLOCKED, str(exc))
         spec.env.update(hydration.extra_env)
 
         # Step 7: Spawn child inside OS Process-Tree Job Object + Event Activity Watchdog
@@ -1434,12 +1474,13 @@ def _run_claimed_attempt(
         stderr_text = "".join(stderr_chunks)
         final_text = adapter.extract_final_text(
             events=events,
-            stdout_text="",
+            stdout_text=stdout_text if adapter_kind == "kimi-code" else "",
             last_message_file=spec.last_message_file,
         )
         messages = final_text or "\n".join(ev.text for ev in events if ev.kind in ("final", "message") and ev.text)
         tool_degraded = bool(messages) and detect_tool_degraded(messages)
-        final_text = final_text or stdout_text.strip()
+        if not final_text and adapter_kind != "kimi-code":
+            final_text = stdout_text.strip()
         write_text_atomic(report_file, final_text)
         if timed_out_reason in ("timeout", "idle_timeout"):
             # Real watchdog timeout always takes precedence over earlier `tool_degraded` text.

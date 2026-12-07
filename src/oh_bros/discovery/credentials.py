@@ -26,11 +26,13 @@ EMPTY_CREDENTIAL_DIGEST = hashlib.sha256(b"").hexdigest()[:24]
 
 _IDENTITY_DIRECTORIES = {
     "CLAUDE_CONFIG_DIR": (".credentials.json", "settings.json", ".claude.json"),
+    "KIMI_CODE_HOME": ("config.toml",),
     "CODEX_HOME": ("auth.json", "config.toml"),
     "DSH_HOME": ("llm-deepseek", "profiles/desktop/cordis.patch.yml", "profiles/headless/cordis.yml"),
 }
 _DEFAULT_IDENTITY_ENV_KEYS = {
     "claude-code": ("CLAUDE_CONFIG_DIR", "AWS_PROFILE", "ANTHROPIC_BASE_URL"),
+    "kimi-code": ("KIMI_CODE_HOME",),
     "codex": ("CODEX_HOME", "OPENAI_BASE_URL", "CODEX_BASE_URL"),
     "deepseek-harness": ("DSH_HOME", "DEEPSEEK_BASE_URL", "DSH_BASE_URL"),
 }
@@ -100,8 +102,15 @@ def derive_account_fingerprint(
     return hashlib.sha256(repr(identity).encode("utf-8")).hexdigest()[:10]
 
 
+def kimi_credential_files(root: Path) -> list[Path]:
+    return sorted(path for path in (root / "credentials").glob("*.json") if path.is_file())
+
+
 def _candidate_auth_files(agent_id: str) -> list[Path]:
     home = Path.home()
+    if agent_id == "kimi-code":
+        root = Path(os.environ.get("KIMI_CODE_HOME") or home / ".kimi-code").expanduser()
+        return [root / "config.toml", *kimi_credential_files(root)]
     if agent_id == "claude-code":
         return [
             Path(os.environ.get("CLAUDE_CONFIG_DIR") or home / ".claude") / ".credentials.json",
@@ -149,6 +158,8 @@ def capture_credential_fingerprint(
             if identity_env.get(key) and key in _IDENTITY_DIRECTORIES:
                 directory = Path(identity_env[key])
                 candidates.extend(directory / name for name in _IDENTITY_DIRECTORIES[key])
+                if key == "KIMI_CODE_HOME":
+                    candidates.extend(kimi_credential_files(directory.expanduser()))
     else:
         identity_keys = sorted(key for key in _DEFAULT_IDENTITY_ENV_KEYS.get(kind, ()) if os.environ.get(key))
         identity_env = os.environ

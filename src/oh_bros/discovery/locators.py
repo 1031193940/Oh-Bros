@@ -355,6 +355,26 @@ def locate_codex(machine_cfg: dict[str, Any]) -> list[BinaryCandidate]:
     return _dedupe_candidates(out)
 
 
+def locate_kimi_code(machine_cfg: dict[str, Any]) -> list[BinaryCandidate]:
+    out = _locate_from_machine_override("kimi-code", machine_cfg)
+    names = ["kimi.exe", "kimi"] if IS_WINDOWS else ["kimi", "kimi.exe"]
+    out.extend(_locate_on_path(names))
+    home = Path.home()
+    directories = [home / ".kimi-code" / "bin", home / ".local" / "bin"]
+    if configured := os.environ.get("KIMI_CODE_HOME"):
+        directories.insert(0, Path(configured).expanduser() / "bin")
+    if not IS_WINDOWS:
+        directories.extend([Path("/opt/homebrew/bin"), Path("/usr/local/bin")])
+    for directory in dict.fromkeys(directories):
+        for name in names:
+            path = directory / name
+            if path.is_file():
+                ok, error = _check_accessible(path)
+                out.append(BinaryCandidate(path=str(path), source="known", entry_type=_entry_type_for(path),
+                                           accessible=ok, error=error))
+    return _dedupe_candidates(out)
+
+
 def locate_deepseek_harness(machine_cfg: dict[str, Any]) -> list[BinaryCandidate]:
     out = _locate_from_machine_override("deepseek-harness", machine_cfg)
     out.extend(_locate_on_path(["dsh", "deepseek-harness"]))

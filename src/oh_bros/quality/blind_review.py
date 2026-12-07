@@ -33,6 +33,7 @@ _TARGET_SAFE_RE = re.compile(r"[^A-Za-z0-9._-]")
 
 # Sanitize any accidental author/model fingerprints in commit headers or diff headers
 _REDACT_PATTERNS = [
+    re.compile(r"(?i)\b(?:kimi[- ]?code(?:/[\w.-]+)?|kimi[- ]?(?:for-coding|k[23])[\w.-]*|k3\.1[- ]?pro(?:-highspeed)?|moonshot)\b"),
     re.compile(r"(?i)\b(claude[- ]?code|claude[- ]?opus[^\s]*|claude[- ]?sonnet[^\s]*|codex|gpt-6[^\s]*|deepseek[- ]?harness|antigravity)\b"),
     re.compile(r"(?im)^Author:.*$"),
     re.compile(r"(?im)^Co-Authored-By:.*$"),

@@ -6,9 +6,9 @@ import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, NotRequired, Protocol, TypedDict, Unpack
 
-from oh_bros.contracts import AgentRecord, TaskBrief
+from oh_bros.contracts import AccessMode, AgentRecord, TaskBrief
 
 PROTECTED_ENV_PREFIXES = ("OH_BROS_", "DYLD_", "LD_")
 PROTECTED_ENV_KEYS = {
@@ -22,11 +22,12 @@ ADAPTER_AUTH_ENV_KEYS = {
         "AWS_SESSION_TOKEN", "AWS_PROFILE", "CLAUDE_CODE_USE_BEDROCK",
     ),
     "codex": ("OPENAI_API_KEY", "CODEX_API_KEY"),
+    "kimi-code": ("KIMI_API_KEY", "MOONSHOT_API_KEY", "KIMI_MODEL_API_KEY"),
     "deepseek-harness": ("DEEPSEEK_API_KEY",),
 }
 _AUTH_ENV_KEYS = frozenset(key for keys in ADAPTER_AUTH_ENV_KEYS.values() for key in keys)
 _AUTH_ENV_SUFFIXES = ("_API_KEY", "_AUTH_TOKEN", "_ACCESS_TOKEN", "_SECRET_KEY")
-_IDENTITY_ENV_KEYS = {"CLAUDE_CONFIG_DIR", "CODEX_HOME", "AWS_PROFILE", "DSH_HOME"}
+_IDENTITY_ENV_KEYS = {"CLAUDE_CONFIG_DIR", "CODEX_HOME", "AWS_PROFILE", "DSH_HOME", "KIMI_CODE_HOME"}
 _ENV_REFERENCE = re.compile(r"\$\{env:([A-Za-z_][A-Za-z0-9_]*)\}")
 
 
@@ -114,28 +115,28 @@ class NormalizedEvent:
     exit_code: int | None = None
 
 
+class _InvocationArgs(TypedDict):
+    agent: AgentRecord
+    brief: TaskBrief
+    prompt_text: str
+    cwd: Path
+    attempt_dir: Path
+    model: str | None
+    effort: str | None
+    resume_session_id: str | None
+    fallback_write_sandbox: bool
+    provider: NotRequired[str | None]
+    env_overrides: NotRequired[dict[str, str] | None]
+    sandbox_mode: NotRequired[str]
+    disable_shell_tools: NotRequired[bool]
+
+
 class SessionStreamAdapter(Protocol):
     agent_id: str
 
-    def build_invocation(
-        self,
-        *,
-        agent: AgentRecord,
-        brief: TaskBrief,
-        prompt_text: str,
-        cwd: Path,
-        attempt_dir: Path,
-        model: str | None,
-        effort: str | None,
-        resume_session_id: str | None,
-        fallback_write_sandbox: bool,
-        provider: str | None = None,
-        env_overrides: dict[str, str] | None = None,
-        sandbox_mode: str = "native",
-        disable_shell_tools: bool = False,
-    ) -> InvocationSpec: ...
+    def build_invocation(self, **kwargs: Unpack[_InvocationArgs]) -> InvocationSpec: ...
 
-    def parse_event_line(self, line: str) -> NormalizedEvent | None: ...
+    def parse_event_line(self, line: str) -> NormalizedEvent | list[NormalizedEvent] | None: ...
 
     def extract_final_text(
         self,
@@ -144,3 +145,11 @@ class SessionStreamAdapter(Protocol):
         stdout_text: str,
         last_message_file: Path | None,
     ) -> str: ...
+
+
+class AccessAwareSessionStreamAdapter(SessionStreamAdapter, Protocol):
+    """Adapters whose resumed sessions retain the original tool permissions."""
+
+    def build_invocation(
+        self, *, resume_access: AccessMode | None = None, **kwargs: Unpack[_InvocationArgs],
+    ) -> InvocationSpec: ...

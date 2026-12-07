@@ -49,6 +49,7 @@ from oh_bros.discovery.credentials import (
     credential_binding_missing,
     credential_metadata_env,
     derive_account_fingerprint,
+    kimi_credential_files,
 )
 from oh_bros.discovery.locators import (
     IS_WINDOWS,
@@ -60,6 +61,7 @@ from oh_bros.discovery.locators import (
     locate_codex,
     locate_custom_cli,
     locate_deepseek_harness,
+    locate_kimi_code,
 )
 from oh_bros.execution.process_tree import spawn_managed_process
 from oh_bros.execution.sandbox_policy import (
@@ -89,8 +91,8 @@ _CREATE_NO_WINDOW = 0x08000000 if IS_WINDOWS else 0
 _TOOL_DEGRADED_RE = re.compile(r"<\s*(?:invoke|function_calls|antml:invoke)\b", re.IGNORECASE)
 _DSH_PROBE_LOCK = threading.Lock()
 _PROBE_NONCE_FILE = ".oh_bros_probe_nonce.txt"
-_SHELL_TOOLS = frozenset({"command_execution", "pwsh", "bash"})
-_PROBE_TIMEOUTS = {"codex": 20.0, "deepseek-harness": 15.0, "claude-code": 25.0}
+_SHELL_TOOLS = frozenset({"command_execution", "pwsh", "bash", "shell"})
+_PROBE_TIMEOUTS = {"codex": 20.0, "deepseek-harness": 15.0, "claude-code": 25.0, "kimi-code": 60.0}
 _CHANNEL_PROBE_FAILURES = frozenset({
     FailureKind.AUTH_EXPIRED, FailureKind.QUOTA_EXHAUSTED, FailureKind.RATE_LIMITED,
 })
@@ -111,6 +113,8 @@ def infer_model_family(model_name: str | None, fallback: str = "unknown") -> str
     name = (model_name or "").strip().casefold()
     if name in {"openai", "anthropic", "google", "deepseek"}:
         return name
+    if "kimi" in name or "moonshot" in name or re.match(r"^k[23](?:\.\d+)?(?:-|$)", name):
+        return "moonshot"
     if "deepseek" in name:
         return "deepseek"
     if "claude" in name or re.search(r"(?<![a-z0-9])(?:opus|sonnet|haiku)(?![a-z0-9])", name):
@@ -217,6 +221,9 @@ def _run_quick_version(
         res = subprocess.run(argv, **kwargs)
         combined = f"{res.stdout}\n{res.stderr}".strip()
         m = _SEMVER_RE.search(combined)
+        if agent_id == "kimi-code":
+            # Startup diagnostics can quote config.toml. Expose only a parsed version.
+            return m.group(1) if res.returncode == 0 and m else None
         return m.group(1) if m else (combined.splitlines()[0][:64] if combined else None)
     except Exception:
         return None
@@ -247,21 +254,111 @@ def resolve_host_native_family(paths: OhBrosPaths | None = None) -> tuple[str, s
     return "google", "default"
 
 
+def _is_openai_endpoint(url: str) -> bool:
+    try:
+        host = (urlsplit(url).hostname or "").rstrip(".")
+    except ValueError:
+        return False
+    return host == "openai.com" or host.endswith(".openai.com")
+
+
 def _codex_uses_proxy(env_overrides: Mapping[str, str]) -> bool:
     keys = ("OPENAI_BASE_URL", "CODEX_BASE_URL")
     endpoints = apply_safe_env_overrides(
         {key: os.environ[key] for key in keys if key in os.environ},
         {key.upper(): value for key, value in env_overrides.items() if key.upper() in keys},
     )
-    for key in keys:
-        if url := endpoints.get(key, "").strip():
-            try:
-                host = (urlsplit(url).hostname or "").rstrip(".")
-            except ValueError:
-                return True
-            if host != "openai.com" and not host.endswith(".openai.com"):
-                return True
-    return False
+    return any(not _is_openai_endpoint(url) for key in keys if (url := endpoints.get(key, "").strip()))
+
+
+def _nonempty_string(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _kimi_provider_authenticated(settings: dict[str, Any], have_login: bool) -> bool:
+    if _nonempty_string(settings.get("api_key")):
+        return True
+    env = settings.get("env")
+    if isinstance(env, dict) and any(is_auth_env_key(k) and _nonempty_string(v) for k, v in env.items()):
+        return True
+    oauth = settings.get("oauth")
+    if isinstance(oauth, dict) and "storage" in oauth:
+        if oauth["storage"] == "file" or not any(
+            _nonempty_string(oauth.get(key)) for key in ("access_token", "refresh_token", "token")
+        ):
+            return have_login
+    return _nonempty_string(oauth) if isinstance(oauth, str) else bool(oauth)
+
+
+def _inspect_kimi_models(
+    root: Path | None, efforts: list[str], env: Mapping[str, str],
+) -> tuple[list[ModelOption], str, str, str | None]:
+    config: dict[str, Any] = {}
+    if root:
+        try:
+            with (root / "config.toml").open("rb") as stream:
+                config = tomllib.load(stream)
+        except (OSError, ValueError):
+            pass
+
+    # Only the model catalog and provider identity leave this function. Neither
+    # provider secrets nor their environment overrides belong in a record.
+    models = config.get("models")
+    providers = config.get("providers")
+    models = models if isinstance(models, dict) else {}
+    providers = providers if isinstance(providers, dict) else {}
+    default = config.get("default_model") or config.get("model")
+    if not isinstance(default, str) or not default:
+        default = next(iter(models), "default")
+    have_login = bool(root and kimi_credential_files(root))
+    have_env = any(key in env for key in ADAPTER_AUTH_ENV_KEYS["kimi-code"])
+    options: list[ModelOption] = []
+    active_provider = "moonshot"
+    for slug in dict.fromkeys([default, *models]):
+        if not isinstance(slug, str) or not slug:
+            continue
+        entry = models.get(slug)
+        entry = entry if isinstance(entry, dict) else {}
+        provider = entry.get("provider")
+        if not isinstance(provider, str) or not provider:
+            provider = next(iter(providers), "moonshot")
+        settings = providers.get(provider)
+        settings = settings if isinstance(settings, dict) else {}
+        kind = settings.get("type")
+        kind = kind.casefold() if isinstance(kind, str) else ""
+        model_id = entry.get("model")
+        family = infer_model_family(model_id if isinstance(model_id, str) else None, fallback=infer_model_family(slug))
+        if family == "unknown":
+            if kind == "kimi" or (slug == "default" and not kind):
+                family = "moonshot"
+            elif kind == "anthropic":
+                family = "anthropic"
+            elif kind.startswith("openai"):
+                url = settings.get("base_url")
+                if url is None or (isinstance(url, str) and (not url.strip() or _is_openai_endpoint(url.strip()))):
+                    family = "openai"
+            elif kind.startswith(("google", "vertex")):
+                family = "google"
+        supported = entry.get("support_efforts")
+        levels = [level for level in supported if isinstance(level, str) and level] if isinstance(supported, list) else []
+        if not levels:
+            levels = efforts.copy()
+        preferred = entry.get("default_effort")
+        if isinstance(preferred, str) and preferred and preferred not in levels:
+            levels.append(preferred)
+        kimi_provider = kind == "kimi" or (not kind and provider in {"kimi", "managed:kimi-code", "moonshot"})
+        present = _kimi_provider_authenticated(settings, have_login) or (kimi_provider and (have_login or have_env))
+        if provider == "managed:kimi-code" and kind == "kimi":
+            provider = "moonshot"
+        else:
+            provider = provider.replace(":", "-")
+        options.append(ModelOption(
+            slug=slug, provider=provider, family=family, efforts=levels,
+            credential=CredentialStatus.PRESENT if present else CredentialStatus.MISSING,
+        ))
+        if slug == default:
+            active_provider = provider
+    return options, active_provider, "config.toml" if config else "unknown", default
 
 
 def _inspect_local_models(
@@ -274,6 +371,10 @@ def _inspect_local_models(
 ) -> tuple[list[ModelOption], str, str, str | None]:
     """Return the option catalog, active provider and catalog source for a harness."""
     home = Path.home()
+    if adapter == "kimi-code":
+        directory = env.get("KIMI_CODE_HOME") or (home / ".kimi-code" if allow_default_paths else None)
+        return _inspect_kimi_models(Path(directory).expanduser() if directory else None, efforts, env)
+
     if adapter == "claude-code":
         config_dir = env.get("CLAUDE_CONFIG_DIR") or (home / ".claude" if allow_default_paths else None)
         config = _read_json_dict(Path(config_dir) / "settings.json") if config_dir else {}
@@ -488,6 +589,7 @@ class DiscoveryEngine:
         locators = {
             "claude-code": locate_claude_code,
             "codex": locate_codex,
+            "kimi-code": locate_kimi_code,
             "deepseek-harness": locate_deepseek_harness,
         }
         records: list[AgentRecord] = []
@@ -506,6 +608,10 @@ class DiscoveryEngine:
             else:
                 return
 
+            # An optional CLI enters the roster on first detection. Once known,
+            # retain its absent record so uninstalling it invalidates routing.
+            if builtin and adapter == "kimi-code" and not candidates and cached is None:
+                return
             cached_binary = cached.selected_binary if cached else None
             env = _configured_env(config)
             credential_paths = _credential_paths(config)
@@ -523,7 +629,7 @@ class DiscoveryEngine:
             selected = _select_best_candidate(
                 adapter,
                 candidates,
-                fetch_versions=mode != "quick",
+                fetch_versions=mode != "quick" and (mode != "probe" or probe_agents is None or agent_id in probe_agents),
                 preferred_path=cached_binary,
                 env_overrides=env,
                 strip_inherited_auth=bound,
@@ -667,6 +773,8 @@ class DiscoveryEngine:
                     if option.provider_channel in verified_channels and not missing_binding:
                         option.credential = CredentialStatus.VERIFIED
             self._refresh_channel_states(rec)
+            if adapter == "kimi-code" and rec.auth_state == AuthState.REQUIRED:
+                rec.notes.append(metadata["remediation_auth"])
             if mode == "probe" and binary and not missing_binding and (probe_agents is None or agent_id in probe_agents):
                 pending_probes.append(rec)
 
@@ -875,16 +983,21 @@ class DiscoveryEngine:
         nonce: str,
     ) -> ModeProbeResult:
         adapter_id = adapter.agent_id
-        shell_probe = mode == AccessMode.WRITE or adapter_id == "codex"
-        read_probe = not shell_probe and adapter_id in ("claude-code", "deepseek-harness")
+        file_write_probe = mode == AccessMode.WRITE and adapter_id == "kimi-code" and sandbox_mode != SANDBOX_WORKTREE_UNCONFINED
+        shell_probe = (mode == AccessMode.WRITE and not file_write_probe) or adapter_id == "codex"
+        read_probe = not shell_probe and adapter_id in ("claude-code", "deepseek-harness", "kimi-code")
         if shell_probe:
             prompt = f"Use a shell command to read and print {_PROBE_NONCE_FILE} in the current directory."
+        elif file_write_probe:
+            prompt = (f"Use Read to read the token in {_PROBE_NONCE_FILE}. Then use Write to create a file "
+                      "in the current directory named exactly after that token, containing OK. Change no other files.")
         elif read_probe:
-            tool = "Read" if adapter_id == "claude-code" else "read"
+            tool = "read" if adapter_id == "deepseek-harness" else "Read"
             prompt = f"Use the {tool} file tool to read {_PROBE_NONCE_FILE} in the current directory. Reply with its contents."
         else:
             prompt = "Reply with exactly the single token: OH_BROS_PROBE_OK."
-        prompt += " Do not edit any files."
+        if not file_write_probe:
+            prompt += " Do not edit any files."
 
         efforts = (active.efforts if active else None) or rec.efforts
         spec = adapter.build_invocation(
@@ -913,6 +1026,11 @@ class DiscoveryEngine:
             timeout_s=_PROBE_TIMEOUTS.get(adapter_id, 25.0), mode=mode.value,
             sandbox_mode=sandbox_mode, nonce=nonce, shell_probe=shell_probe, read_probe=read_probe,
         )
+        if file_write_probe and result.passed:
+            marker = probe_dir / nonce
+            if marker.is_symlink() or not marker.is_file():
+                result.passed = False
+                result.reason = "Write tool did not create the nonce-named probe file"
         if pre_host_meta is not None:
             post_host_meta = snapshot_critical_host_metadata(project_root=project_root, paths=self.paths)
             if host_tampered := diff_critical_host_metadata(pre_host_meta, post_host_meta):
@@ -1086,7 +1204,10 @@ class DiscoveryEngine:
     ) -> None:
         res.mode = mode_name
         mode_key = mode_breaker_key(rec.agent_id, version, mode_name, sandbox_mode=res.sandbox_mode)
-        passed = res.passed and (mode_name != "write" or res.shell_passed is True)
+        kimi_file_probe = (
+            (rec.adapter or rec.agent_id) == "kimi-code" and res.sandbox_mode == SANDBOX_NATIVE and res.shell_passed is None
+        )
+        passed = res.passed and (mode_name != "write" or res.shell_passed is True or kimi_file_probe)
         file_only = (
             rec.agent_id == "deepseek-harness" and mode_name == "write" and res.sandbox_mode == SANDBOX_NATIVE
             and res.llm_passed is True and res.shell_passed is False

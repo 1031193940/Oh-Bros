@@ -133,12 +133,15 @@ def classify_failure(
 
     event_text = "\n".join(event_errors or [])
     diagnostics = ""
+    session_held = "session held" in event_text.casefold()
 
     sandbox_sources = [text for text in (tool_outputs or []) if isinstance(text, str)]
     sandbox_sources.append(event_text)
     if exit_code:
         raw_stderr = stderr_text[-12000:]
-        raw_stdout = _non_json_lines(stdout_text)[-12000:]
+        plain_stdout = _non_json_lines(stdout_text)
+        session_held = session_held or "session held" in stderr_text.casefold() or "session held" in plain_stdout.casefold()
+        raw_stdout = plain_stdout[-12000:]
         sandbox_sources.extend((raw_stderr, raw_stdout))
         diagnostics = f"{raw_stderr}\n{raw_stdout}".strip()
     for source in sandbox_sources:
@@ -165,10 +168,11 @@ def classify_failure(
             return FailureKind.AUTH_EXPIRED, _excerpt(stderr_text)
         if not event_errors:
             return FailureKind.NONE, ""
-        return FailureKind.CRASH, _excerpt(event_text) or "Worker emitted an error event."
+    if exit_code == 4 or session_held:
+        return FailureKind.TRANSIENT_ERROR, "Session held by another process."
 
     return FailureKind.CRASH, _excerpt(
-        event_text or diagnostics or f"Exited with code {exit_code}"
+        event_text or diagnostics or (f"Exited with code {exit_code}" if exit_code else "Worker emitted an error event.")
     )
 
 
