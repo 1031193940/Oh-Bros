@@ -11,9 +11,16 @@ hydration:
     strategy: none
     readonly_junction: false   # Never junction main repo node_modules into read-only worktrees.
 verification:
-  # NOTE: Existing runner.py:1179 runs global `frozen_checks` even on read_only review tasks
-  # without a baseline. Until T2-3 fixes runner.py and integrator worktree hydration, every WRITE
-  # task carries explicit `acceptance_criteria` checks (strict spec test exit_code==0 + full
-  # regression `uv run --frozen --extra dev python -m pytest -q -p no:cacheprovider`).
+  # Wave 2: write tasks require checks and inherit gates that match their scope.
   baseline_required: true
   frozen_checks: []
+  require_checks: all
+  path_gates:
+    - id: ruff-check
+      paths: ["src/**/*.py", "tests/**/*.py"]
+      cmd: uv run --frozen --extra dev python -m ruff check src tests
+      mode: must_pass
+    - id: mypy-check
+      paths: ["src/**/*.py"]
+      cmd: uv run --frozen --extra dev python -m mypy src/oh_bros
+      mode: must_pass
