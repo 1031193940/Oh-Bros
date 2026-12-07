@@ -15,6 +15,7 @@ import json
 import os
 import re
 import sqlite3
+import sys
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -295,7 +296,7 @@ def pid_is_alive(pid: int) -> bool:
         return False
     if pid == os.getpid():
         return True
-    if os.name == "nt":
+    if sys.platform == "win32":
         try:
             import ctypes
             from ctypes import wintypes
@@ -315,7 +316,7 @@ def pid_is_alive(pid: int) -> bool:
                 return code.value == 259  # STILL_ACTIVE
             finally:
                 kernel32.CloseHandle(handle)
-        except Exception:  # noqa: BLE001 - never steal a lock when liveness is unknown
+        except Exception:  # never steal a lock when liveness is unknown
             return True
     try:
         os.kill(pid, 0)
@@ -351,7 +352,7 @@ def _brief_from_json(raw: str | None) -> TaskBrief | None:
         return None
     try:
         return TaskBrief.model_validate_json(raw)
-    except Exception:  # noqa: BLE001 - corrupt/legacy briefs never break ledger bookkeeping
+    except Exception:  # corrupt/legacy briefs never break ledger bookkeeping
         return None
 
 

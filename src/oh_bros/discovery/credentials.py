@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import os
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -69,8 +69,9 @@ def credential_binding_missing(
     credential_paths: list[str] | None, env_overrides: dict[str, Any] | None,
 ) -> bool:
     """Fail closed when a declared credential path or configuration directory is unavailable."""
-    keys = [key for key in _identity_keys(env_overrides) if key.upper() in _IDENTITY_DIRECTORIES]
-    env = apply_safe_env_overrides({}, {key: env_overrides[key] for key in keys})
+    overrides = env_overrides or {}
+    keys = [key for key in _identity_keys(overrides) if key.upper() in _IDENTITY_DIRECTORIES]
+    env = apply_safe_env_overrides({}, {key: overrides[key] for key in keys})
     return any(not Path(path).expanduser().exists() for path in credential_paths or []) or any(
         not env.get(key) or not Path(env[key]).expanduser().is_dir()
         for key in keys
@@ -84,10 +85,11 @@ def derive_account_fingerprint(
     credential_paths: list[str] | None = None,
     env_overrides: dict[str, Any] | None = None,
 ) -> str:
-    keys = _identity_keys(env_overrides)
+    overrides = env_overrides or {}
+    keys = _identity_keys(overrides)
     if not credential_paths and not keys:
         return "default"
-    env = apply_safe_env_overrides({}, {key: env_overrides[key] for key in keys})
+    env = apply_safe_env_overrides({}, {key: overrides[key] for key in keys})
     identity = [adapter, provider.strip().lower()]
     identity.extend(sorted({_real_path(path) for path in credential_paths or []}))
     for key in keys:
@@ -139,6 +141,7 @@ def capture_credential_fingerprint(
     overrides = {key.upper(): value for key, value in (env_overrides or {}).items()}
     identity_keys = _identity_keys(overrides)
     bound = bool(credential_paths or identity_keys)
+    identity_env: Mapping[str, str]
     if bound:
         identity_env = apply_safe_env_overrides({}, {key: overrides[key] for key in identity_keys})
         candidates = [Path(path) for path in credential_paths or []]

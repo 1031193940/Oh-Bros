@@ -41,7 +41,7 @@ def load_max_worktree_pool(paths: OhBrosPaths | None) -> int:
         return MAX_POOL_PER_KEY
     try:
         prefs = load_yaml_file(paths.config_dir / "preferences.yaml")
-    except Exception:  # noqa: BLE001
+    except Exception:
         return MAX_POOL_PER_KEY
     conc = prefs.get("concurrency") if isinstance(prefs, dict) else None
     raw = conc.get("max_worktree_pool") if isinstance(conc, dict) else None

@@ -71,7 +71,7 @@ def _session_lock(path: Path) -> Iterator[None]:
     """Serialize read-modify-write across hook processes using a stable sidecar."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.with_suffix(".lock").open("a+b") as lock_file:
-        if os.name == "nt":
+        if sys.platform == "win32":
             import msvcrt
 
             def acquire() -> None:

@@ -21,6 +21,7 @@ import hashlib
 import json
 import os
 import shutil
+import sys
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -585,7 +586,7 @@ class _FrozenOverlay:
                     _move(payload, original)
                 elif kind == "moved_link":
                     os.replace(payload, original)
-                elif kind == "junction":
+                elif kind == "junction" and sys.platform == "win32":
                     import _winapi
 
                     _winapi.CreateJunction(str(payload), str(original))
@@ -662,8 +663,10 @@ def verify_with_frozen_overlay(
                 extra_env=extra_env,
             )
             base_info = base_map.get(ac.id)
-            preexisting = [str(p) for p in base_info.get("failed_cases", [])] if base_info else []  # type: ignore[union-attr]
-            base_rc = int(base_info.get("exit_code", 0)) if base_info else 0  # type: ignore[arg-type]
+            raw_failed = base_info.get("failed_cases", []) if base_info else []
+            preexisting = [str(p) for p in raw_failed] if isinstance(raw_failed, (list, tuple, set)) else []
+            raw_rc = base_info.get("exit_code") if base_info else None
+            base_rc: int | None = raw_rc if isinstance(raw_rc, int) and not isinstance(raw_rc, bool) else None
 
             summary.preexisting_failures.extend(p for p in preexisting if p not in summary.preexisting_failures)
 
@@ -676,6 +679,7 @@ def verify_with_frozen_overlay(
                 passed = False
             elif (
                 base_info is not None
+                and base_rc is not None
                 and base_rc == rc
                 and rc != TIMEOUT_EXIT_CODE
                 and TIMEOUT_CASE not in failed_cases

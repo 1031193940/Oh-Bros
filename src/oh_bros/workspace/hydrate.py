@@ -29,6 +29,7 @@ import platform
 import re
 import shutil
 import subprocess
+import sys
 import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -312,7 +313,7 @@ def _create_readonly_link(link_path: Path, target_path: Path) -> bool:
     if link_path.exists():
         return True
     try:
-        if IS_WINDOWS:
+        if sys.platform == "win32":
             try:
                 import _winapi  # CPython-internal, but stable since 3.5 and needs no shell quoting
 

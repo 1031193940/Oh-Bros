@@ -14,6 +14,7 @@ import os
 import platform
 import signal
 import subprocess
+import sys
 import threading
 from contextlib import suppress
 from dataclasses import dataclass
@@ -23,7 +24,7 @@ from typing import BinaryIO
 IS_WINDOWS = platform.system() == "Windows"
 
 
-if IS_WINDOWS:
+if sys.platform == "win32":
     import ctypes
     from ctypes import wintypes
 
@@ -206,42 +207,41 @@ class Win32JobHandle:
 
     def __init__(self) -> None:
         self.handle: int | None = None
-        if not IS_WINDOWS:
-            return
-        h = kernel32.CreateJobObjectW(None, None)
-        if not h:
-            raise OSError(ctypes.get_last_error(), "CreateJobObjectW failed")
-        info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
-        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-        ok = kernel32.SetInformationJobObject(
-            h,
-            JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
-            ctypes.byref(info),
-            ctypes.sizeof(info),
-        )
-        if not ok:
-            err = ctypes.get_last_error()
-            kernel32.CloseHandle(h)
-            raise OSError(err, "SetInformationJobObject failed")
-        self.handle = int(h)
+        if sys.platform == "win32":
+            h = kernel32.CreateJobObjectW(None, None)
+            if not h:
+                raise OSError(ctypes.get_last_error(), "CreateJobObjectW failed")
+            info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            ok = kernel32.SetInformationJobObject(
+                h,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                ctypes.byref(info),
+                ctypes.sizeof(info),
+            )
+            if not ok:
+                err = ctypes.get_last_error()
+                kernel32.CloseHandle(h)
+                raise OSError(err, "SetInformationJobObject failed")
+            self.handle = int(h)
 
     def assign_pid(self, pid: int) -> bool:
-        if not IS_WINDOWS or not self.handle:
-            return False
-        proc_handle = _win32_open_for_job(pid, PROCESS_SET_QUOTA | PROCESS_TERMINATE)
-        if not proc_handle:
-            return False
-        try:
-            return bool(kernel32.AssignProcessToJobObject(self.handle, proc_handle))
-        finally:
-            kernel32.CloseHandle(proc_handle)
+        if sys.platform == "win32" and self.handle:
+            proc_handle = _win32_open_for_job(pid, PROCESS_SET_QUOTA | PROCESS_TERMINATE)
+            if not proc_handle:
+                return False
+            try:
+                return bool(kernel32.AssignProcessToJobObject(self.handle, proc_handle))
+            finally:
+                kernel32.CloseHandle(proc_handle)
+        return False
 
     def terminate(self, exit_code: int = 1) -> None:
-        if IS_WINDOWS and self.handle:
+        if sys.platform == "win32" and self.handle:
             kernel32.TerminateJobObject(self.handle, exit_code)
 
     def close(self) -> None:
-        if IS_WINDOWS and self.handle:
+        if sys.platform == "win32" and self.handle:
             kernel32.CloseHandle(self.handle)
             self.handle = None
 
@@ -262,7 +262,7 @@ class ManagedProcess:
 
     def terminate_tree(self, grace_s: float = 2.0) -> None:
         """Deterministically kill the child and all descendant processes."""
-        if IS_WINDOWS:
+        if sys.platform == "win32":
             # Snapshot descendants BEFORE killing root so MSIX/breakaway children are never orphaned
             descendants = _win32_snapshot_descendants(self.popen.pid)
             if self.job and self.assigned_to_job:
@@ -320,7 +320,7 @@ def _write_stdin(stdin_pipe: BinaryIO, payload: bytes) -> None:
 
 
 def spawn_managed_process(
-    argv: list[str],
+    argv: list[str] | str,
     *,
     cwd: Path,
     env: dict[str, str] | None = None,
@@ -333,29 +333,40 @@ def spawn_managed_process(
     A dedicated writer sends any supplied stdin payload and closes the pipe at EOF
     while the caller drains stdout and stderr.
     """
-    popen_kwargs: dict[str, object] = {
-        "cwd": str(cwd),
-        "env": env,
-        "stdin": subprocess.PIPE if stdin_bytes is not None else subprocess.DEVNULL,
-        "stdout": stdout_target,
-        "stderr": stderr_target,
-    }
-
+    stdin_target = subprocess.PIPE if stdin_bytes is not None else subprocess.DEVNULL
     job: Win32JobHandle | None = None
-    if IS_WINDOWS:
+    creationflags = 0
+    if sys.platform == "win32":
         # CREATE_SUSPENDED guarantees 0ms race window so launcher stubs (e.g. venvlauncher / cmd)
         # cannot spawn descendants before entering the KILL_ON_JOB_CLOSE Job Object.
         try:
             job = Win32JobHandle()
-            popen_kwargs["creationflags"] = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_SUSPENDED
+            creationflags = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_SUSPENDED
         except OSError:
             job = None
-            popen_kwargs["creationflags"] = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
-    else:
-        popen_kwargs["start_new_session"] = True
+            creationflags = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
 
     try:
-        proc = subprocess.Popen(argv, **popen_kwargs)  # type: ignore[arg-type]
+        if sys.platform == "win32":
+            proc = subprocess.Popen(
+                argv,
+                cwd=str(cwd),
+                env=env,
+                stdin=stdin_target,
+                stdout=stdout_target,
+                stderr=stderr_target,
+                creationflags=creationflags,
+            )
+        else:
+            proc = subprocess.Popen(
+                argv,
+                cwd=str(cwd),
+                env=env,
+                stdin=stdin_target,
+                stdout=stdout_target,
+                stderr=stderr_target,
+                start_new_session=True,
+            )
     except BaseException:
         if job is not None:
             job.close()
@@ -363,7 +374,7 @@ def spawn_managed_process(
 
     managed = ManagedProcess(popen=proc, job=job)
     try:
-        if job is not None:  # The child was created suspended.
+        if sys.platform == "win32" and job is not None:  # The child was created suspended.
             managed.assigned_to_job = job.assign_pid(proc.pid)
             if not managed.assigned_to_job:
                 managed.close()

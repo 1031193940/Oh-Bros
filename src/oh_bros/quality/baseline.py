@@ -26,15 +26,17 @@ import shutil
 import signal
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import threading
 from collections.abc import Iterator
 from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import IO
 
 from oh_bros.contracts import AcceptanceCriterion
-from oh_bros.execution.process_tree import IS_WINDOWS, spawn_managed_process
+from oh_bros.execution.process_tree import IS_WINDOWS, ManagedProcess, spawn_managed_process
 from oh_bros.storage.sqlite_ledger import Ledger
 from oh_bros.workspace.hydrate import (
     build_isolated_env,
@@ -166,7 +168,9 @@ def _resolve_timeout(timeout_s: float | None) -> float:
     return val if val > 0 else DEFAULT_CHECK_TIMEOUT_S
 
 
-def _drain(stream, sink: list[bytes]) -> None:  # type: ignore[no-untyped-def]
+def _drain(stream: IO[bytes] | None, sink: list[bytes]) -> None:
+    if stream is None:
+        return
     try:
         for block in iter(lambda: stream.read(65536), b""):
             sink.append(block)
@@ -174,9 +178,9 @@ def _drain(stream, sink: list[bytes]) -> None:  # type: ignore[no-untyped-def]
         pass
 
 
-def _kill_lingering(mp) -> None:  # type: ignore[no-untyped-def]
+def _kill_lingering(mp: ManagedProcess) -> None:
     """Reap descendants that outlived the shell and still hold our pipes."""
-    if IS_WINDOWS:
+    if sys.platform == "win32":
         mp.terminate_tree()  # closes the KILL_ON_JOB_CLOSE job even when the root already exited
         return
     try:
@@ -191,7 +195,7 @@ def _run_shell_with_tree_timeout(
     # stderr is merged into stdout at the pipe: the output keeps real chronological order, so the
     # excerpt tail is the runner's summary whether it reports on stdout (pytest) or stderr (jest).
     mp = spawn_managed_process(
-        build_shell_invocation(cmd),  # type: ignore[arg-type]
+        build_shell_invocation(cmd),
         cwd=cwd,
         env=env,
         stdout_target=subprocess.PIPE,

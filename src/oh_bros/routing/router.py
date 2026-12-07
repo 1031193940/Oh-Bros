@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -276,7 +277,8 @@ class Router:
             if not allowed and min_effort is None:
                 return requested_effort, True
             effort_target = requested_effort or max(
-                (tier_efforts.get(option.tier), ladder.get(brief.risk)), key=lambda name: EFFORT_RANK.get(name, -1),
+                (tier_efforts.get(option.tier), ladder.get(brief.risk)),
+                key=lambda name: EFFORT_RANK.get(name, -1) if name is not None else -1,
             )
             return resolve_effort_for_option(
                 allowed, effort_target, effort_floor,
@@ -308,10 +310,10 @@ class Router:
             return ""
 
         def candidates(
-            entries: list[tuple[str, ...]], *, pinned: bool = False, use_selectors: bool = False,
+            entries: Sequence[tuple[str, ...]], *, pinned: bool = False, use_selectors: bool = False,
         ) -> list[_Candidate]:
-            eligible = []
-            below_candidates = []
+            eligible: list[_Candidate] = []
+            below_candidates: list[_Candidate] = []
             seen: set[tuple[str, str, str]] = set()
             below_counts: Counter[str] = Counter()
             risk_rejections: Counter[str] = Counter()
@@ -392,7 +394,7 @@ class Router:
             )
             below_min_effort = (
                 min_effort is not None and not policy.is_native_effort_exempt(agent.agent_id, agent.executor)
-                and EFFORT_RANK.get(selection.effort, -1) < EFFORT_RANK[min_effort]
+                and (EFFORT_RANK.get(selection.effort, -1) if selection.effort is not None else -1) < EFFORT_RANK[min_effort]
             )
             denied = policy.is_model_denied(option.slug)
             if below_min_tier:
@@ -429,7 +431,7 @@ class Router:
             )
 
         pin_failure = None
-        missing_pin = {}
+        missing_pin: dict[str, str] = {}
         if pinned_agent or brief.model:
             pinned_entries = [(pinned_agent,)] if pinned_agent else list(dict.fromkeys((entry[0],) for entry in chain))
             pinned_options = candidates(pinned_entries, pinned=True, use_selectors=True)
@@ -446,7 +448,7 @@ class Router:
                 else:
                     pinned_options.sort(key=lambda pair: (not pair.effort_met, shell_broken(pair.agent)))
                 return decision(pinned_options[0], pinned_options[1:])
-            request = pinned_agent or brief.model
+            request = pinned_agent if pinned_agent is not None else (brief.model or "")
             if not filtered:
                 missing_pin[request] = (
                     "unknown agent_id" if pinned_agent and pinned_agent not in by_id

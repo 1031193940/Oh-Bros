@@ -288,10 +288,11 @@ def build_dsh_launcher(
         return [binary, *args], {}, []
     direct = parse_dsh_cmd_direct_launch(Path(binary))
     if direct:
-        argv, env = direct
-        return [*argv, *args], env, ["Launched underlying Electron/Node binary directly (bypassed cmd.exe)."]
+        direct_argv, env = direct
+        return [*direct_argv, *args], env, ["Launched underlying Electron/Node binary directly (bypassed cmd.exe)."]
 
     tokens = [binary, *args]
+    argv: list[str] | str
     if IS_WINDOWS and any(not token or any(c.isspace() or c in '&|<>()^%!"' for c in token) for token in tokens):
         if any(any(c in '%"\0\r\n' for c in token) for token in tokens):
             raise ValueError("Unsupported quoting character in DSH batch launcher arguments.")

@@ -17,7 +17,7 @@ from oh_bros.adapters.deepseek_harness import (
     generate_dsh_overlay,
     infer_model_family,
 )
-from oh_bros.contracts import AcceptanceCriterion, AccessMode, TaskBrief, TaskRole
+from oh_bros.contracts import AcceptanceCriterion
 from oh_bros.paths import OhBrosPaths
 from oh_bros.quality.baseline import (
     baseline_cache_key,
@@ -26,7 +26,6 @@ from oh_bros.quality.baseline import (
     parse_failed_test_cases,
     run_trusted_check_command,
 )
-from oh_bros.quality.blind_review import build_blind_review_pack
 from oh_bros.quality.verifier import freeze_test_paths, verify_with_frozen_overlay
 from oh_bros.runner import execute_task
 from oh_bros.storage.sqlite_ledger import ConflictError, Ledger
@@ -37,7 +36,7 @@ from oh_bros.workspace.hydrate import (
     redact_secret_values,
     verify_python_editable_root,
 )
-from oh_bros.workspace.integrator import apply_run_to_main, integrate_accepted_tasks, rollback_run
+from oh_bros.workspace.integrator import apply_run_to_main, rollback_run
 from oh_bros.workspace.isolation import PreparedWorkspace, observe_workspace_changes
 from oh_bros.workspace.project_contract import (
     DEFAULT_PROTECTED_PATHS,
@@ -45,7 +44,6 @@ from oh_bros.workspace.project_contract import (
     NodeHydrationConfig,
     ProjectContract,
     PythonHydrationConfig,
-    load_project_contract,
 )
 from oh_bros.workspace.scope_guard import enforce_and_revert_out_of_scope
 from oh_bros.workspace.scope_lock import scopes_overlap
@@ -296,11 +294,10 @@ print("## Status\\ndone\\n## Summary\\nFixed add() properly.")
 
 def test_topological_merge_blind_review_apply_rollback_and_native_submit(tmp_path: Path, monkeypatch) -> None:
     repo = tmp_path / "repo"
-    base_sha = _init_git_repo(repo)
+    _init_git_repo(repo)
     (repo / ".oh-bros.yaml").write_text("version: 1\nhydration:\n  mode: none\n", encoding="utf-8")
     subprocess.run(["git", "add", ".oh-bros.yaml"], cwd=repo, check=True, capture_output=True)
     subprocess.run(["git", "commit", "-m", "contract"], cwd=repo, check=True, capture_output=True)
-    base_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
 
     a1 = tmp_path / "a1.py"
     a1.write_text(

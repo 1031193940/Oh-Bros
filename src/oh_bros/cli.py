@@ -142,7 +142,7 @@ def _recursion_block_reason() -> str | None:
     """Same fail-closed guard as the MCP server (`OH_BROS_DEPTH != 0` OR cwd inside a worker worktree)."""
     try:
         from oh_bros.mcp_server import check_recursion_guard
-    except Exception:  # noqa: BLE001 - guard must stay fail-closed on depth even if MCP deps are unavailable
+    except Exception:  # guard must stay fail-closed on depth even if MCP deps are unavailable
         depth = os.environ.get("OH_BROS_DEPTH", "0").strip()
         if depth and depth != "0":
             return "Recursion blocked: worker processes (OH_BROS_DEPTH >= 1) cannot dispatch Oh-Bros tasks."
@@ -155,7 +155,7 @@ def _recursion_block_reason() -> str | None:
         return None
     try:
         return check_recursion_guard()
-    except Exception as exc:  # noqa: BLE001 - never fail open
+    except Exception as exc:  # never fail open
         return f"Recursion guard error (fail-closed): {type(exc).__name__}: {exc}"
 
 
@@ -217,7 +217,7 @@ def _calibrate_dsh() -> dict:
     overlay_path = write_dsh_overlay_file(paths.cache_dir / "dsh_calibrate_overlay.yml", overlay)
     adapter = DeepSeekHarnessAdapter()
 
-    def _safe_parse(line: str):  # noqa: ANN202 - NormalizedEvent | None
+    def _safe_parse(line: str):  # NormalizedEvent | None
         try:
             return adapter.parse_event_line(line)
         except (json.JSONDecodeError, ValueError, RecursionError, MemoryError):
@@ -233,7 +233,7 @@ def _calibrate_dsh() -> dict:
         except ValueError as exc:
             return 126, None, f"launcher error: {exc}", 0
         env = {**base_env, **env_ov}
-        mp = spawn_managed_process(argv, cwd=cwd, env=env, stdin_bytes=prompt.encode("utf-8"))  # type: ignore[arg-type]
+        mp = spawn_managed_process(argv, cwd=cwd, env=env, stdin_bytes=prompt.encode("utf-8"))
         try:
             out_b, _ = mp.popen.communicate(timeout=45.0)
             rc = mp.popen.returncode if mp.popen.returncode is not None else 1

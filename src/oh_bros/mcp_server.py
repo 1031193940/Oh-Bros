@@ -33,11 +33,6 @@ from pathlib import Path
 from subprocess import SubprocessError
 from typing import Any, Callable
 
-try:
-    from mcp.server.mcpserver import MCPServer as _MCPServer
-except ImportError:  # pragma: no cover - fallback for mcp<2
-    from mcp.server.fastmcp import FastMCP as _MCPServer  # type: ignore[no-redef]
-
 from pydantic import ValidationError
 
 from oh_bros.contracts import (
@@ -77,10 +72,13 @@ from oh_bros.storage.sqlite_ledger import ConflictError, Ledger, ScopeConflictEr
 from oh_bros.workspace.integrator import integrate_accepted_tasks
 from oh_bros.workspace.isolation import _run_git, detect_git_repo
 
+_ledger_validate_run_id: Callable[[str], str] | None = None
 try:  # Track 2 frozen interface (fallback keeps the server importable during staged rollouts)
-    from oh_bros.storage.sqlite_ledger import validate_run_id as _ledger_validate_run_id
+    from oh_bros.storage.sqlite_ledger import validate_run_id as _imported_validate_run_id
+
+    _ledger_validate_run_id = _imported_validate_run_id
 except ImportError:  # pragma: no cover - exercised only on partial installs
-    _ledger_validate_run_id = None  # type: ignore[assignment]
+    pass
 
 try:  # Track 1 frozen interface
     from oh_bros.routing.router import escalate_tier as _router_escalate_tier
@@ -95,8 +93,16 @@ except ImportError:  # pragma: no cover - exercised only on partial installs
 try:
     from oh_bros.discovery.engine import resolve_host_native_family
 except ImportError:  # Available after the independent discovery upgrade.
-    def resolve_host_native_family(paths=None):
+    def resolve_host_native_family(paths: OhBrosPaths | None = None) -> tuple[str, str]:
         return "google", "default"
+
+_MCPServer: Any
+try:
+    from mcp.server.mcpserver import MCPServer as _MCPServer
+except ImportError:  # pragma: no cover - fallback for mcp<2
+    import importlib
+
+    _MCPServer = getattr(importlib.import_module("mcp.server.fastmcp"), "FastMCP")
 
 
 mcp = _MCPServer("oh-bros")
@@ -218,7 +224,7 @@ def _cwd_inside_worker_worktree() -> bool:
         paths = resolve_paths()
         roots.append(paths.default_worktree_root)
         roots.append(resolve_worktree_root(cwd, paths=paths))
-    except Exception:  # noqa: BLE001 - guard must never crash the tool
+    except Exception:  # guard must never crash the tool
         pass
     for root in roots:
         try:
@@ -248,7 +254,7 @@ def _validated_run_id(run_id: Any, paths: OhBrosPaths) -> str:
     """Validate `run_id` and prove `runs_dir / run_id` stays strictly inside `runs_dir`."""
     if not isinstance(run_id, str):
         raise ValueError("Invalid run_id: must be a string.")
-    validator = _ledger_validate_run_id or _fallback_validate_run_id
+    validator = _ledger_validate_run_id if _ledger_validate_run_id is not None else _fallback_validate_run_id
     rid = validator(run_id)
     if not isinstance(rid, str) or not rid:
         rid = run_id
@@ -337,7 +343,7 @@ def _infer_tier_from_slug(slug: str | None, paths: OhBrosPaths) -> str | None:
         prefs = load_yaml_file(paths.config_dir / "preferences.yaml")
         tier, _src = _classify_model_tier(slug, preferences=prefs)
         return _normalize_tier(tier)
-    except Exception:  # noqa: BLE001 - inference is best-effort
+    except Exception:  # inference is best-effort
         return None
 
 
@@ -399,7 +405,7 @@ def _channel_breaker_keys(agent: AgentRecord, opt: ModelOption) -> list[str]:
             else:
                 channel_key = opt.provider_channel
             keys.append(str(fn(channel_key)))
-    except Exception:  # noqa: BLE001 - health index is advisory
+    except Exception:  # health index is advisory
         pass
     return keys
 
@@ -429,7 +435,7 @@ def _routable_options(router: Router | None, r: AgentRecord, prefs: dict[str, An
             opts = normalize(r, prefs)
             if isinstance(opts, list) and all(isinstance(o, ModelOption) for o in opts):
                 return opts
-        except Exception:  # noqa: BLE001 - fall back to raw catalog
+        except Exception:  # fall back to raw catalog
             pass
     return _agent_options(r)
 
@@ -563,7 +569,7 @@ def _degrade_discover(envelope: dict[str, Any], max_bytes: int = MCP_MAX_BYTES) 
     # The family index itself can exceed 4 KiB. Keep a prefix and its matching routes.
     families = envelope["fam"]
     envelope.update(agents=[], fam={})
-    visible_refs = set()
+    visible_refs: set[str] = set()
     for agent in agents:
         visible_refs.update(f"{agent['id']}@{channel}" for channel in agent["channels"])
         visible_families = {
@@ -625,11 +631,11 @@ def oh_bros_discover(
     roster_path = _persist_full_roster(paths, records, mode, policy, policy_err)
     try:
         open_keys = {b.key for b in ledger.list_breakers() if b.state == BreakerState.OPEN}
-    except Exception:  # noqa: BLE001 - advisory only
+    except Exception:  # advisory only
         open_keys = set()
     try:
         router: Router | None = Router(ledger, paths=paths)
-    except Exception:  # noqa: BLE001 - advisory only
+    except Exception:  # advisory only
         router = None
 
     compact_agents: list[dict[str, Any]] = []
@@ -876,7 +882,7 @@ def oh_bros_prepare(
                     run_id=run_id, project_root=proj, write_scope=write_scope or []
                 )
             )
-        except Exception:  # noqa: BLE001 - warnings must never block isolated preparation
+        except Exception:  # warnings must never block isolated preparation
             cross_run_warnings = []
 
     try:
@@ -916,7 +922,10 @@ def oh_bros_prepare(
         return cap_mcp_json(_prepare_receipt(task_row, created=False))
     if task_row["agent_id"] == "native:self" and brief.access == AccessMode.WRITE:
         try:
-            task_row = prepare_native_write_workspace(task_row, ledger.get_run(run_id), brief, ledger=ledger, paths=paths)
+            run_row = ledger.get_run(run_id)
+            if run_row is None:
+                raise RuntimeError(f"Run '{run_id}' not found")
+            task_row = prepare_native_write_workspace(task_row, run_row, brief, ledger=ledger, paths=paths)
         except (ValueError, OSError, RuntimeError, SubprocessError) as exc:
             return _err(f"Native workspace preparation failed: {exc}", task_id=task_row["task_id"], revision=task_row["revision"])
     response = _prepare_receipt(task_row, created=True)
@@ -950,8 +959,11 @@ def _native_write_families(tasks: list[dict[str, Any]]) -> set[str]:
     for task in tasks:
         family = str(task.get("family") or "").strip().casefold()
         if family and task.get("agent_id") == "native:self":
+            raw_brief = task.get("brief_json")
+            if not isinstance(raw_brief, (str, bytes, bytearray)):
+                continue
             try:
-                if TaskBrief.model_validate_json(task.get("brief_json")).access == AccessMode.WRITE:
+                if TaskBrief.model_validate_json(raw_brief).access == AccessMode.WRITE:
                     families.add(family)
             except (ValidationError, TypeError, ValueError):
                 continue
@@ -966,8 +978,11 @@ def _review_pending(tasks: list[dict[str, Any]]) -> str | None:
     for t in tasks:
         if str(t.get("state")) not in _COMPLETED_STATES:
             continue
+        raw_brief = t.get("brief_json")
+        if not isinstance(raw_brief, (str, bytes, bytearray)):
+            continue
         try:
-            brief = TaskBrief.model_validate_json(t.get("brief_json"))
+            brief = TaskBrief.model_validate_json(raw_brief)
         except (ValidationError, TypeError, ValueError):
             continue
         if str(t.get("agent_id")) == "native:self" and brief.access == AccessMode.WRITE:
@@ -1386,7 +1401,7 @@ def oh_bros_decide(
     if dec_kind == DecisionKind.ACCEPT:
         try:
             int_res = integrate_accepted_tasks(run_id, ledger=ledger, paths=paths)
-        except Exception as exc:  # noqa: BLE001 - decision already committed; never trigger CAS retries
+        except Exception as exc:  # decision already committed; never trigger CAS retries
             return cap_mcp_json(
                 {
                     "ok": True,
@@ -1427,6 +1442,8 @@ def oh_bros_decide(
             meta = paths.runs_dir / run_id / "tasks" / task_id / "native_workspace.json"
             if (dec_kind == DecisionKind.REROUTE or updated.get("prompt_path") != str(meta)
                     or not meta.is_file() or not updated.get("worktree_path") or not Path(updated["worktree_path"]).is_dir()):
+                if run_row is None:
+                    return _err(f"Run '{run_id}' not found", task_id=task_id, revision=updated["revision"])
                 try:
                     updated = prepare_native_write_workspace(updated, run_row, brief, ledger=ledger, paths=paths)
                 except (ValueError, OSError, RuntimeError, SubprocessError) as exc:
@@ -1551,7 +1568,7 @@ def _verify_self_edits(project_root: Path, files_touched: list[str]) -> dict[str
     }
     try:
         is_git, toplevel, _ = detect_git_repo(project_root)
-    except Exception:  # noqa: BLE001
+    except Exception:
         is_git, toplevel = False, None
     if not is_git or toplevel is None:
         info["git"] = "not a git repository (unverified)"
@@ -1560,7 +1577,7 @@ def _verify_self_edits(project_root: Path, files_touched: list[str]) -> dict[str
     try:
         res = _run_git(toplevel, ["status", "--porcelain=v1", "--untracked-files=all", "--", *claimed])
         changed_lines = (res.stdout or "").splitlines() if res.returncode == 0 else []
-    except Exception:  # noqa: BLE001
+    except Exception:
         info["git"] = "git status failed (unverified)"
         return info
     changed = {line[3:].strip().strip('"').replace("\\", "/") for line in changed_lines if len(line) > 3}

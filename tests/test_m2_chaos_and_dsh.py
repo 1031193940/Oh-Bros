@@ -191,7 +191,7 @@ def _hammer(n: int, fn: Callable[[int], Any]) -> list[tuple[str, Any]]:
         barrier.wait()
         try:
             outcomes[i] = ("ok", fn(i))
-        except Exception as exc:  # noqa: BLE001 - every outcome is asserted by the caller
+        except Exception as exc:  # every outcome is asserted by the caller
             outcomes[i] = (type(exc).__name__, str(exc))
 
     threads = [threading.Thread(target=_run, args=(i,)) for i in range(n)]

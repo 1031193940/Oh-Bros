@@ -8,6 +8,7 @@ import platform
 import shutil
 import stat
 import subprocess
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -19,17 +20,26 @@ _CREATE_NO_WINDOW = 0x08000000 if IS_WINDOWS else 0
 
 
 def _run_git(cwd: Path, args: list[str], timeout: float = 30.0) -> subprocess.CompletedProcess[str]:
-    kwargs: dict[str, object] = {
-        "cwd": str(cwd),
-        "capture_output": True,
-        "text": True,
-        "encoding": "utf-8",
-        "errors": "replace",
-        "timeout": timeout,
-    }
-    if IS_WINDOWS:
-        kwargs["creationflags"] = _CREATE_NO_WINDOW
-    return subprocess.run(["git", *args], **kwargs)  # type: ignore[arg-type]
+    if sys.platform == "win32":
+        return subprocess.run(
+            ["git", *args],
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            creationflags=_CREATE_NO_WINDOW,
+        )
+    return subprocess.run(
+        ["git", *args],
+        cwd=str(cwd),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+    )
 
 
 def detect_git_repo(project_root: Path) -> tuple[bool, Path | None, str | None]:

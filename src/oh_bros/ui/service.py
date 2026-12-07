@@ -163,8 +163,10 @@ def allowed_actions(state: str, *, is_native: bool, has_result: bool, integrated
 
 def _result_parts(row: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
     res = _loads(row.get("result_json"))
-    obs = res.get("observed") if isinstance(res.get("observed"), dict) else {}
-    claimed = res.get("claimed") if isinstance(res.get("claimed"), dict) else {}
+    raw_obs = res.get("observed")
+    raw_claimed = res.get("claimed")
+    obs = raw_obs if isinstance(raw_obs, dict) else {}
+    claimed = raw_claimed if isinstance(raw_claimed, dict) else {}
     return obs, claimed
 
 
@@ -254,7 +256,7 @@ def _discover(ledger: Ledger, paths: OhBrosPaths, mode: str = "quick") -> list[A
 def _router(ledger: Ledger, paths: OhBrosPaths) -> Router | None:
     try:
         return Router(ledger, paths=paths)
-    except Exception:  # noqa: BLE001 - routing views are advisory
+    except Exception:  # routing views are advisory
         return None
 
 
@@ -273,7 +275,7 @@ def simulate_routes(router: Router, records: list[AgentRecord]) -> list[dict[str
             brief = TaskBrief(goal="dashboard routing check", role=role, risk=RiskLevel.MEDIUM, access=access,
                               exclude_families=excluded)
             decision = router.route(brief, records)
-        except Exception as exc:  # noqa: BLE001 - one broken role never hides the others
+        except Exception as exc:  # one broken role never hides the others
             routes.append({**entry, "degraded": f"route error: {exc}"[:300]})
             continue
         entry["degraded"] = decision.degraded_reason
@@ -364,7 +366,7 @@ def _concurrency(paths: OhBrosPaths, leases: list[dict[str, Any]], queue: list[d
         from oh_bros.runner import load_concurrency_config
 
         cfg = load_concurrency_config(paths)
-    except Exception:  # noqa: BLE001 - defaults keep the dashboard rendering
+    except Exception:  # defaults keep the dashboard rendering
         cfg = {"max_global": 6, "max_per_account": 2, "per_channel": {}}
     return {"max_global": cfg["max_global"], "max_per_account": cfg["max_per_account"],
             "per_channel": dict(cfg.get("per_channel") or {}), "active_slots": len(leases), "queued_count": len(queue)}
@@ -852,7 +854,8 @@ def apply_preview(run_id: str | None, *, paths: OhBrosPaths) -> dict[str, Any]:
     }
     if not base:
         manifest = _loads(_read_small(paths.runs_dir / rid / "integration" / "manifest.json"))
-        files = manifest.get("files") if isinstance(manifest.get("files"), dict) else {}
+        raw_files = manifest.get("files")
+        files = raw_files if isinstance(raw_files, dict) else {}
         payload["changed_files"] = [{"path": rel, "status": str((info or {}).get("op") or "M"),
                                      "file_uri": _file_uri(project, rel)} for rel, info in list(files.items())[:2000]]
         payload["diff_stat"] = f"{len(files)} file(s) in the integrated non-Git snapshot"
@@ -868,7 +871,7 @@ def apply_preview(run_id: str | None, *, paths: OhBrosPaths) -> dict[str, Any]:
                         {"path": parts[-1], "status": parts[0], "file_uri": _file_uri(project, parts[-1])})
     except (RuntimeError, OSError, ValueError) as exc:
         return {**payload, "ok": False, "error": str(exc)}
-    except Exception as exc:  # noqa: BLE001 - e.g. git timeout
+    except Exception as exc:  # e.g. git timeout
         return {**payload, "ok": False, "error": f"{type(exc).__name__}: {exc}"[:400]}
     return payload
 
@@ -946,7 +949,7 @@ _MAX_FINISHED_JOBS = 8
 def _run_probe_job(job: dict[str, Any], paths: OhBrosPaths) -> None:
     try:
         update: dict[str, Any] = {"status": "done", "result": jsonable(run_doctor(probe=True, paths=paths))}
-    except Exception as exc:  # noqa: BLE001 - surfaced through poll_job
+    except Exception as exc:  # surfaced through poll_job
         update = {"status": "error", "error": f"{type(exc).__name__}: {exc}"[:500]}
     with _JOBS_LOCK:
         job.update(update, finished_at=utc_now_iso())
@@ -1135,7 +1138,7 @@ def _reclassified(engine: Any, rec: AgentRecord, prefs: dict[str, Any]) -> Agent
             copy.model_options = [o for o in copy.model_options if o.catalog_src != "user"]
             supplement(copy, prefs, False)
         summarize(copy, prefs)
-    except Exception:  # noqa: BLE001 - fall back to the live classification
+    except Exception:  # fall back to the live classification
         return rec
     return copy
 

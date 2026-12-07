@@ -61,7 +61,7 @@ def _run(fn: Callable[[], dict[str, Any]], *, guarded: bool = False) -> CallTool
         return tool_result({"ok": False, "error": err})
     try:
         payload = fn()
-    except Exception as exc:  # noqa: BLE001 - the iframe always gets a structured error, never a bare exception
+    except Exception as exc:  # the iframe always gets a structured error, never a bare exception
         payload = {"ok": False, "error": f"{type(exc).__name__}: {exc}"[:600]}
     return tool_result(payload)
 
@@ -82,7 +82,7 @@ def oh_bros_dashboard(run_id: str | None = None, tab: str | None = None) -> Call
     """
     try:
         snapshot = svc.build_snapshot(run_id)
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         snapshot = {"ok": False, "error": f"{type(exc).__name__}: {exc}"[:600]}
     initial_tab = str(tab).strip()[:32] if tab is not None and str(tab).strip() else "monitor"
     payload = {**snapshot, "initial_tab": initial_tab}

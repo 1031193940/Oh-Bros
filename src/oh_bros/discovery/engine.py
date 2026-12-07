@@ -319,8 +319,8 @@ def _inspect_local_models(
 
     if adapter == "codex":
         config_dir = env.get("CODEX_HOME") or (home / ".codex" if allow_default_paths else None)
-        config = Path(config_dir) if config_dir else None
-        cache = _read_json_dict(config / "models_cache.json") if config else {}
+        codex_dir = Path(config_dir) if config_dir else None
+        cache = _read_json_dict(codex_dir / "models_cache.json") if codex_dir else {}
         cached_models = cache.get("models")
         models: dict[str, list[str]] = {}
         for item in cached_models if isinstance(cached_models, list) else []:
@@ -334,9 +334,9 @@ def _inspect_local_models(
                     model_efforts.append(effort)
             models[item["slug"]] = model_efforts or efforts
         settings = {}
-        if config:
+        if codex_dir:
             try:
-                settings = tomllib.loads((config / "config.toml").read_text(encoding="utf-8"))
+                settings = tomllib.loads((codex_dir / "config.toml").read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 pass
         default = settings.get("model")
@@ -344,7 +344,7 @@ def _inspect_local_models(
         provider = configured_provider.strip().lower() if isinstance(configured_provider, str) else ""
         provider = provider or "openai"
         has_auth = bool(
-            (config and (config / "auth.json").exists()) or env.get("OPENAI_API_KEY") or env.get("CODEX_API_KEY")
+            (codex_dir and (codex_dir / "auth.json").exists()) or env.get("OPENAI_API_KEY") or env.get("CODEX_API_KEY")
         )
         source = "models_cache" if models else "unknown"
         slugs = dict.fromkeys([*models, *([default] if isinstance(default, str) and default else [])] or ["default"])
@@ -568,7 +568,8 @@ class DiscoveryEngine:
                 or (from_provider[0].slug if from_provider else None) or "default"
             )
             inherited = max(
-                (option.credential for option in from_provider), key=_CREDENTIAL_RANK.get,
+                (option.credential for option in from_provider),
+                key=lambda status: _CREDENTIAL_RANK.get(status, -1),
                 default=CredentialStatus.UNKNOWN,
             )
             explicit_credentials = bool(credential_paths) or any(
@@ -600,16 +601,23 @@ class DiscoveryEngine:
             if missing_binding:
                 notes.append("Declared credential path or configuration directory is unavailable.")
 
-            binary = selected.path if selected and selected.accessible else None
-            same_binary = bool(cached and binary and cached.selected_binary == binary)
-            version = (selected.version or (cached.version if same_binary else None)) if binary else None
-            version_changed = bool(same_binary and cached.version and version and cached.version != version)
-            if version_changed:
-                notes.append(f"Version changed ({cached.version} -> {version}). L3 probes invalidated.")
+            selected_ok = selected if selected is not None and selected.accessible else None
+            binary = selected_ok.path if selected_ok is not None else None
+            cached_same = (
+                cached if cached is not None and binary is not None and cached.selected_binary == binary else None
+            )
+            version = (
+                selected_ok.version or (cached_same.version if cached_same is not None else None)
+            ) if selected_ok is not None else None
+            version_changed = bool(
+                cached_same is not None and cached_same.version and version and cached_same.version != version
+            )
+            if version_changed and cached_same is not None:
+                notes.append(f"Version changed ({cached_same.version} -> {version}). L3 probes invalidated.")
             if not binary:
                 notes.append("Not installed or inaccessible on this machine.")
 
-            modes = dict(cached.mode_probes) if same_binary and not version_changed else {}
+            modes = dict(cached_same.mode_probes) if cached_same is not None and not version_changed else {}
             health = HealthLevel.ABSENT
             if binary:
                 health = HealthLevel.L2 if version or not builtin else HealthLevel.L0
@@ -632,7 +640,7 @@ class DiscoveryEngine:
                 capabilities=list(config.get("capabilities", metadata.get("capabilities", ["code_read"]))),
                 candidates=candidates,
                 selected_binary=binary,
-                selected_entry_type=selected.entry_type if binary else "exe",
+                selected_entry_type=selected_ok.entry_type if selected_ok is not None else "exe",
                 version=version,
                 health=health,
                 models_source=source if builtin else "custom_agents.yaml",
@@ -647,9 +655,13 @@ class DiscoveryEngine:
                 notes=notes,
             )
             self._supplement_catalog(rec, preferences, missing_binding)
-            if same_binary and not version_changed and cached.credential_fingerprint.digest == rec.credential_fingerprint.digest:
+            if (
+                cached_same is not None
+                and not version_changed
+                and cached_same.credential_fingerprint.digest == rec.credential_fingerprint.digest
+            ):
                 verified_channels = {
-                    option.provider_channel for option in cached.model_options if option.credential == CredentialStatus.VERIFIED
+                    option.provider_channel for option in cached_same.model_options if option.credential == CredentialStatus.VERIFIED
                 }
                 for option in rec.model_options:
                     if option.provider_channel in verified_channels and not missing_binding:
@@ -813,14 +825,24 @@ class DiscoveryEngine:
         probe_dir = self.paths.cache_dir / f"probe-{safe_agent_id}-{os.getpid()}-{uuid.uuid4().hex[:6]}"
         probe_dir.mkdir(parents=True)
         try:
-            sandbox_options = dict(
-                agent_id=rec.agent_id, access=AccessMode.WRITE, cwd=probe_dir,
-                project_root=cwd, paths=self.paths,
+            write_sandbox, sandbox_reason = resolve_sandbox_mode(
+                agent_id=rec.agent_id,
+                access=AccessMode.WRITE,
+                cwd=probe_dir,
+                project_root=cwd,
+                paths=self.paths,
+                allow_temp_dir=self.paths.cache_dir,
             )
-            write_sandbox, sandbox_reason = resolve_sandbox_mode(**sandbox_options, allow_temp_dir=self.paths.cache_dir)
             if sandbox_reason == "cwd_guard_rejected:allow_temp_dir_outside_cache_or_tmp":
                 # The policy accepts a strict descendant of the cache root.
-                write_sandbox, _ = resolve_sandbox_mode(**sandbox_options, allow_temp_dir=probe_dir)
+                write_sandbox, _ = resolve_sandbox_mode(
+                    agent_id=rec.agent_id,
+                    access=AccessMode.WRITE,
+                    cwd=probe_dir,
+                    project_root=cwd,
+                    paths=self.paths,
+                    allow_temp_dir=probe_dir,
+                )
             for mode in modes:
                 nonce = f"OH_BROS_NONCE_{uuid.uuid4().hex[:10]}"
                 (probe_dir / _PROBE_NONCE_FILE).write_text(nonce, encoding="utf-8")

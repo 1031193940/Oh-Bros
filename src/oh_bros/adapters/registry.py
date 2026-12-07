@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 from oh_bros.adapters.base import SessionStreamAdapter
@@ -12,7 +13,7 @@ from oh_bros.adapters.generic_cli import GenericCLIAdapter
 from oh_bros.paths import OhBrosPaths, load_yaml_file, resolve_paths
 
 
-_BUILTIN_ADAPTERS = {
+_BUILTIN_ADAPTERS: dict[str, Callable[[], SessionStreamAdapter]] = {
     "claude-code": ClaudeCodeAdapter,
     "codex": CodexAdapter,
     "deepseek-harness": DeepSeekHarnessAdapter,

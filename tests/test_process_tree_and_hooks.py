@@ -11,7 +11,6 @@ from pathlib import Path
 
 from oh_bros.execution.process_tree import IS_WINDOWS, spawn_managed_process
 from oh_bros.hooks_cmd import handle_pre_tool, handle_session_start, handle_stop
-from oh_bros.paths import OhBrosPaths
 
 
 def _pid_alive(pid: int) -> bool:

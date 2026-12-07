@@ -17,6 +17,7 @@ import platform
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -114,7 +115,7 @@ def _locate_on_path(names: list[str]) -> list[BinaryCandidate]:
 
 def _windows_uninstall_locations(pattern: str) -> list[Path]:
     """Query HKCU/HKLM 64-bit & 32-bit Uninstall registry keys directly via `winreg`."""
-    if not IS_WINDOWS:
+    if sys.platform != "win32":
         return []
     import winreg
 

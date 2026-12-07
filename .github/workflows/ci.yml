@@ -2,10 +2,10 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, "dev/**"]
     tags: ["v*"]
   pull_request:
-    branches: [main]
+    branches: [main, "dev/**"]
 
 jobs:
   test:
@@ -20,9 +20,32 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install dependencies
-        run: uv sync --all-extras
+        run: uv sync --frozen --all-extras
+      - name: Lint with ruff
+        run: uv run --frozen --all-extras ruff check src tests
+      - name: Type-check with mypy
+        run: uv run --frozen --all-extras mypy src/oh_bros
       - name: Run test suite
-        run: uv run pytest -q
+        run: uv run --frozen --all-extras pytest -q
       - name: Build distribution artifacts
         if: matrix.os == 'ubuntu-latest'
         run: uv build
+
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install dependencies
+        run: npm ci
+      - name: Run frontend tests
+        run: npm test
+      - name: Build frontend
+        run: npm run build

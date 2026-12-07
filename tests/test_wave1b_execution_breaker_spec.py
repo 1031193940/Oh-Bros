@@ -7,7 +7,12 @@ suite fails RED until the contract lands.
 
 from __future__ import annotations
 
-import os, signal, subprocess, sys, threading, time
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace

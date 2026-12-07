@@ -219,7 +219,7 @@ def load_concurrency_config(paths: OhBrosPaths) -> dict[str, Any]:
     """Read `preferences.yaml` `concurrency:` with safe defaults (env `OH_BROS_LEASE_WAIT_TIMEOUT_S` wins)."""
     try:
         prefs = load_yaml_file(paths.config_dir / "preferences.yaml")
-    except Exception:  # noqa: BLE001 - corrupt preferences never block execution
+    except Exception:  # corrupt preferences never block execution
         prefs = {}
     raw = prefs.get("concurrency") if isinstance(prefs, dict) else None
     raw = raw if isinstance(raw, dict) else {}
@@ -272,7 +272,7 @@ def resolve_bucket_key(task_row: dict[str, Any], agent: AgentRecord | None, agen
     if _resolve_channel_key is not None:
         try:
             return str(_resolve_channel_key(str(provider), str(account_fp), raw_channel))
-        except Exception:  # noqa: BLE001
+        except Exception:
             pass
     return raw_channel or f"{provider}:{account_fp}"
 
@@ -288,7 +288,7 @@ def _channel_key_for(bucket_key: str, agent: AgentRecord) -> str:
             if n_required <= 1:
                 return _channel_breaker_key(bucket_key)
             return _channel_breaker_key(agent.agent_id, bucket_key, agent.account_fingerprint)
-        except Exception:  # noqa: BLE001
+        except Exception:
             pass
     return account_breaker_key(agent.vendor, agent.account_fingerprint)
 
@@ -403,7 +403,7 @@ def _start_heartbeat(
         while not stop.wait(HEARTBEAT_INTERVAL_S):
             try:
                 alive = ledger.refresh_lease(slot_id, lease_ttl_s=LEASE_TTL_S)
-            except Exception:  # noqa: BLE001 - a transient SQLite busy must never kill the heartbeat
+            except Exception:  # a transient SQLite busy must never kill the heartbeat
                 continue
             if alive is False:
                 lease_lost.set()
@@ -635,7 +635,7 @@ def execute_task(
                 _finish(
                     ledger, task_row=task_row, attempt=attempt, state=TaskState.INTERRUPTED, obs=obs, slot_id=slot_id
                 )
-        except Exception:  # noqa: BLE001 - surfacing the original error matters more
+        except Exception:  # surfacing the original error matters more
             pass
         raise
     finally:
@@ -911,7 +911,7 @@ def _run_claimed_attempt(
         if _resolve_custom_env_overrides is not None:
             try:
                 env_overrides = _resolve_custom_env_overrides(agent.agent_id, paths=paths) or None
-            except Exception as exc:  # noqa: BLE001 - fail CLOSED: never launch with a half-resolved env
+            except Exception as exc:  # fail CLOSED: never launch with a half-resolved env
                 obs = _observed(
                     agent_id=agent.agent_id,
                     family=agent.family,
@@ -986,7 +986,7 @@ def _run_claimed_attempt(
                     stdout_chunks.append(text_line)
                     try:
                         ev = adapter.parse_event_line(text_line)
-                    except Exception:  # noqa: BLE001 - hostile/malformed lines never kill the reader
+                    except Exception:  # hostile/malformed lines never kill the reader
                         ev = None
                     if ev is not None:
                         events.append(ev)
@@ -1052,9 +1052,8 @@ def _run_claimed_attempt(
             finally:
                 if mp.poll() is None:
                     mp.terminate_tree()
-                exit_code = mp.poll()
-                if exit_code is None:
-                    exit_code = 137
+                polled_exit = mp.poll()
+                exit_code = polled_exit if polled_exit is not None else 137
                 mp.close()
                 for reader in (t_out, t_err):
                     if reader.ident is not None:
@@ -1338,7 +1337,7 @@ def _run_claimed_attempt(
                     **common_obs,
                 )
                 finish_attempt(state=TaskState.INTERRUPTED, obs=obs)
-        except Exception:  # noqa: BLE001 - retain the original crash for the outer recovery path
+        except Exception:  # retain the original crash for the outer recovery path
             pass
         raise
     finally:

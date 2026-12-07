@@ -8,6 +8,7 @@ import os
 import shutil
 import sqlite3
 import subprocess
+import sys
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
@@ -22,13 +23,17 @@ from oh_bros.quality.verifier import verify_with_frozen_overlay
 from oh_bros.storage.artifacts import write_text_atomic
 from oh_bros.storage.sqlite_ledger import Ledger
 from oh_bros.workspace.isolation import (
-    IS_WINDOWS,
     _matches_scope,
     detect_git_repo,
     is_reparse_or_symlink,
     snapshot_directory_hashes,
 )
 from oh_bros.workspace.project_contract import load_project_contract
+
+if sys.platform == "win32":
+    _CREATE_NO_WINDOW = subprocess.CREATE_NO_WINDOW
+else:
+    _CREATE_NO_WINDOW = 0
 
 
 @dataclass
@@ -86,7 +91,7 @@ def _git(
         ["git", "-c", "core.longpaths=true", *args],
         cwd=cwd, input=stdin, capture_output=True, timeout=120,
         env=environment,
-        creationflags=subprocess.CREATE_NO_WINDOW if IS_WINDOWS else 0,
+        creationflags=_CREATE_NO_WINDOW,
     )
     if result.returncode:
         detail = (result.stderr or result.stdout).decode("utf-8", errors="replace").strip()
@@ -681,7 +686,7 @@ def _merge_tree(project: Path, base: str, ours: str, theirs: str) -> tuple[str, 
         ["git", "-c", "core.longpaths=true", "merge-tree", "--write-tree", "-z", "--name-only",
          f"--merge-base={base}", ours, theirs],
         cwd=project, capture_output=True, timeout=120, env=environment,
-        creationflags=subprocess.CREATE_NO_WINDOW if IS_WINDOWS else 0,
+        creationflags=_CREATE_NO_WINDOW,
     )
     fields = result.stdout.split(b"\0")
     tree = fields[0].decode("ascii", errors="replace").strip() if fields else ""
@@ -715,7 +720,10 @@ def _apply_snapshot(run: dict[str, Any], run_dir: Path, mode: str, ledger: Ledge
 
     if run["applied_state"] in ("applying", "rolling_back"):
         _rollback_snapshot(run, run_dir, ledger)
-        run = ledger.get_run(run["run_id"])
+        recovered_run = ledger.get_run(run["run_id"])
+        if recovered_run is None:
+            return {"ok": False, "error": "run_not_found_after_recovery", "run_id": run["run_id"]}
+        run = recovered_run
     files = json.loads(manifest.read_text("utf-8"))["files"]
     changes = {rel: (info["baseline_sha256"], info["new_sha256"]) for rel, info in files.items()}
     receipt = run_dir / "rollback_manifest.json"

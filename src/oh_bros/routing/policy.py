@@ -165,8 +165,8 @@ def resolve_effort_for_option(
 ) -> tuple[str | None, bool]:
     if min_effort is not None and min_effort not in EFFORT_RANK:
         raise RoutingPolicyError(f"Unknown min_effort '{min_effort}'")
-    floor = -1 if native_exempt else EFFORT_RANK.get(min_effort, -1)
-    target = max(EFFORT_RANK.get(target_effort, -1), floor)
+    floor = -1 if native_exempt or min_effort is None else EFFORT_RANK.get(min_effort, -1)
+    target = max(EFFORT_RANK.get(target_effort, -1) if target_effort is not None else -1, floor)
     ranked = sorted((effort for effort in allowed_efforts if effort in EFFORT_RANK), key=EFFORT_RANK.__getitem__)
     if ranked and target < 0:
         return ranked[-1], True
