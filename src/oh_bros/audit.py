@@ -35,16 +35,21 @@ class _Counts:
         state = task["state"]
         if task["role"] == "verify_review" and state in _REVIEW_STATES:
             self.reviews += 1
-            verdict = str(task["verdict"] or "").strip() or _verdict_from_summary(str(task["summary"] or ""))
+            verdict = (
+                str(task["verdict"] or "").strip() or _verdict_from_summary(str(task["summary"] or ""))
+            ).casefold()
             if state == "failed" or verdict == "fail":
                 self.rejected += 1
 
-        attempt = int(task["attempt"])
+        attempt = int(task["attempt"] or 0)
         if attempt < 1 or not task["has_result"] or state not in _EXECUTED_STATES:
             return
         self.executed += 1
-        continues = int(task["continue_count"])
-        heals = int(task["inner_heal_rounds"])
+        continues = int(task["continue_count"] or 0)
+        try:
+            heals = int(task["inner_heal_rounds"] or 0)
+        except (TypeError, ValueError):
+            heals = 0
         if attempt > 1 or continues > 0 or heals > 0 or task["retry_decision"]:
             self.retried += 1
         elif state in _SUCCESS and attempt == 1 and continues == 0 and heals == 0:
@@ -124,24 +129,37 @@ def _read_snapshot(
     params = (repo,) if repo is not None else ()
     counts = _Counts(runs=conn.execute(f"SELECT count(*) FROM ({runs})", params).fetchone()[0])
 
-    access = "t.access" if "access" in task_columns else "json_extract(t.brief_json, '$.access')"
+    access = (
+        "t.access"
+        if "access" in task_columns
+        else "CASE WHEN json_valid(t.brief_json) THEN json_extract(t.brief_json, '$.access') END"
+    )
     # IN tests decision membership without multiplying task rows on repeated decisions.
     tasks = conn.execute(f"""
         WITH scoped_runs AS ({runs})
         SELECT r.root, t.run_id, t.updated_at, t.state, t.role, t.attempt, t.continue_count,
                t.result_json IS NOT NULL AS has_result, {access} AS access,
                t.task_id IN (SELECT task_id FROM decisions WHERE decision IN ('continue', 'reroute')) AS retry_decision,
-               coalesce(json_extract(t.result_json, '$.observed.inner_heal_rounds'), 0) AS inner_heal_rounds,
-               json_array_length(t.result_json, '$.observed.budget_violations') AS budget_violations,
-               json_extract(t.result_json, '$.observed.review_verdict') AS verdict,
-               json_extract(t.result_json, '$.claimed.summary') AS summary,
-               coalesce(nullif(json_extract(t.result_json, '$.observed.failure_signature'), ''),
-                        t.last_failure_sig, '') AS signature
+               coalesce(
+                   CASE WHEN json_valid(t.result_json)
+                        THEN json_extract(t.result_json, '$.observed.inner_heal_rounds') END,
+                   0
+               ) AS inner_heal_rounds,
+               CASE WHEN json_valid(t.result_json)
+                         AND json_type(t.result_json, '$.observed.budget_violations') = 'array'
+                    THEN json_array_length(t.result_json, '$.observed.budget_violations') END AS budget_violations,
+               CASE WHEN json_valid(t.result_json)
+                    THEN json_extract(t.result_json, '$.observed.review_verdict') END AS verdict,
+               CASE WHEN json_valid(t.result_json)
+                    THEN json_extract(t.result_json, '$.claimed.summary') END AS summary,
+               CASE WHEN json_valid(t.result_json)
+                    THEN json_extract(t.result_json, '$.observed.failure_signature') END AS obs_signature,
+               t.last_failure_sig AS last_signature
         FROM scoped_runs AS r JOIN tasks AS t ON t.run_id = r.run_id
     """, params)
     signatures: _Signatures = {}
     for task in tasks:
-        sig = str(task["signature"]).strip()
+        sig = str(task["obs_signature"] or "").strip() or str(task["last_signature"] or "").strip()
         counts.record(task, sig)
         if sig:
             key = (task["root"], sig)
@@ -158,16 +176,18 @@ def compute_audit_report(
         "ok": True, "db_exists": False, "repo": None, "metrics": _Counts().metrics(0),
         "promotion_alerts": [], "error": None,
     }
+    db_exists = False
     try:
         norm_repo = normalize_project_root(repo) if repo is not None else None
         report["repo"] = norm_repo
         db_path = Path(db_path).resolve()
         if not db_path.is_file():
             return report
+        db_exists = True
         with closing(sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True, timeout=2.0)) as conn:
             conn.execute("BEGIN")
             counts, alerts = _read_snapshot(conn, norm_repo, min_occurrences)
         report.update(db_exists=True, metrics=counts.metrics(len(alerts)), promotion_alerts=alerts)
     except (sqlite3.Error, OSError, ValueError) as exc:
-        report.update(ok=False, db_exists=True, error=str(exc))
+        report.update(ok=False, db_exists=db_exists, error=str(exc))
     return report

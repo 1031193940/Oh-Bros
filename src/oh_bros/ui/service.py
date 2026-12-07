@@ -603,7 +603,15 @@ def _cached_release_gate_view(
     )
     verif_sig = tuple(verif_rows[0].values()) if verif_rows else None
     int_wt_str = str(run.get("integration_worktree") or "")
-    git_sig = _cheap_git_head_sig(Path(int_wt_str)) if run.get("base_commit") and int_wt_str else None
+    int_wt_path = Path(int_wt_str) if int_wt_str else None
+    if int_wt_path is not None:
+        try:
+            int_wt_exists = (os.path.lexists(int_wt_path), int_wt_path.is_dir())
+        except OSError:
+            int_wt_exists = (False, False)
+    else:
+        int_wt_exists = (False, False)
+    git_sig = _cheap_git_head_sig(int_wt_path) if run.get("base_commit") and int_wt_path is not None else None
     key = (
         str(paths.db_path),
         run_id,
@@ -612,6 +620,7 @@ def _cached_release_gate_view(
         run.get("base_commit"),
         run.get("integration_branch"),
         int_wt_str,
+        int_wt_exists,
         run.get("apply_override_reason"),
         tuple(
             (str(r["task_id"]), r.get("state"), int(r.get("integrated") or 0),

@@ -241,6 +241,37 @@ def _load_session(path: Path, workspace_root: str | None) -> dict[str, Any]:
     return state
 
 
+def _declared_workspace_roots(payload: dict[str, Any]) -> list[str]:
+    roots: list[str] = []
+    raw_root = payload.get("workspaceRoot")
+    if isinstance(raw_root, str) and raw_root.strip():
+        roots.append(raw_root.strip())
+    workspace_paths = payload.get("workspacePaths")
+    if isinstance(workspace_paths, list):
+        for entry in workspace_paths:
+            if isinstance(entry, str) and entry.strip():
+                roots.append(entry.strip())
+    return roots
+
+
+def _best_matching_root(abs_lex: Path, abs_real: Path, candidates: list[str]) -> tuple[str, Path] | None:
+    best: tuple[int, int, str, Path] | None = None
+    for raw_root in candidates:
+        cand_lex = Path(os.path.normcase(os.path.abspath(os.path.expanduser(raw_root))))
+        cand_real_str = _normalize_root(raw_root)
+        cand_real = Path(cand_real_str)
+        rel: Path | None = None
+        if abs_lex.is_relative_to(cand_lex):
+            rel = abs_lex.relative_to(cand_lex)
+        elif abs_real.is_relative_to(cand_real):
+            rel = abs_real.relative_to(cand_real)
+        if rel is not None:
+            rank = (len(cand_real.parts), len(cand_real_str))
+            if best is None or rank > (best[0], best[1]):
+                best = (rank[0], rank[1], cand_real_str, rel)
+    return (best[2], best[3]) if best is not None else None
+
+
 def _edit_context(payload: dict[str, Any]) -> tuple[str | None, str | None]:
     raw_workspace = _resolve_workspace_root(payload)
     workspace_root = _normalize_root(raw_workspace) if raw_workspace else None
@@ -262,12 +293,24 @@ def _edit_context(payload: dict[str, Any]) -> tuple[str | None, str | None]:
         return workspace_root, None
     base = Path(os.path.abspath(os.path.expanduser(raw_workspace))) if raw_workspace else Path.cwd()
     absolute = Path(os.path.abspath(base / source))
-    if absolute.is_relative_to(base):
-        source = absolute.relative_to(base)
+    abs_lex = Path(os.path.normcase(str(absolute)))
+    abs_real = Path(_normalize_root(str(absolute)))
+    matched = _best_matching_root(abs_lex, abs_real, _declared_workspace_roots(payload))
+    if matched is None:
+        raw_cwd = payload.get("cwd")
+        if isinstance(raw_cwd, str) and raw_cwd.strip():
+            matched = _best_matching_root(abs_lex, abs_real, [raw_cwd.strip()])
+    if matched is not None:
+        workspace_root, source = matched
+    elif not raw_workspace and abs_lex.is_relative_to(Path(os.path.normcase(str(base)))):
+        source = abs_lex.relative_to(Path(os.path.normcase(str(base))))
     else:
         source = absolute
         temp_dirs = (os.environ.get(key) for key in ("TMPDIR", "TEMP", "TMP"))
-        if any(temp_dir and absolute.is_relative_to(Path(os.path.abspath(temp_dir))) for temp_dir in temp_dirs):
+        if any(
+            temp_dir and abs_lex.is_relative_to(Path(os.path.normcase(os.path.abspath(temp_dir))))
+            for temp_dir in temp_dirs
+        ):
             return None, None
     if any(part.lower() in _IGNORED_DIRS for part in source.parts[:-1]):
         return workspace_root, None
@@ -416,7 +459,26 @@ def handle_session_start(payload: dict[str, Any]) -> dict[str, Any]:
 # ── C2: Shell segment & wrapper inspection (`run_command`) ───────────────────
 
 
-def _split_shell_segments(text: str) -> list[str]:
+def _segment_is_cmd_shell(prefix: str) -> bool:
+    """Return True if `prefix` begins a `cmd /c` or `cmd /k` invocation (where `#` is NOT a comment)."""
+    tokens = _tokenize_segment_with_spans(prefix)
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx][0]
+        low = tok.casefold()
+        if tok == "&" or low in ("call", "exec", "env") or _ENV_ASSIGN_RE.match(tok):
+            idx += 1
+            continue
+        break
+    if idx >= len(tokens):
+        return False
+    rest = tokens[idx:]
+    if _cli_basename(rest[0][0]) != "cmd":
+        return False
+    return any(tok.casefold() in ("/c", "/k") for tok, _, _ in rest[1:])
+
+
+def _split_shell_segments(text: str, *, shell_dialect: str = "auto") -> list[str]:
     """Split a shell command string on `&&`, `||`, `;`, `|`, `&`, newlines outside quotes."""
     segments: list[str] = []
     buf: list[str] = []
@@ -440,6 +502,14 @@ def _split_shell_segments(text: str) -> list[str]:
             buf.append(ch)
             i += 1
             continue
+        if ch == "#" and (not buf or buf[-1].isspace()):
+            is_comment = shell_dialect == "posix" or (
+                shell_dialect == "auto" and not _segment_is_cmd_shell("".join(buf))
+            )
+            if is_comment:
+                while i < n and text[i] not in ("\r", "\n"):
+                    i += 1
+                continue
         if ch in ("\r", "\n", ";"):
             seg = "".join(buf).strip()
             if seg:
@@ -556,9 +626,11 @@ def _tokens_invoke_direct_cli(tokens: list[tuple[str, int, int]], segment: str, 
                     single = tail[0][0]
                     if _is_single_executable_path_token(single) and _cli_basename(single) in _BLOCKED_CLIS:
                         return True
-                    return _command_invokes_direct_cli(single, depth + 1)
+                    return _command_invokes_direct_cli(single, depth + 1, shell_dialect="cmd")
                 raw_inner = segment[tail[0][1]:].strip()
-                return bool(raw_inner) and _command_invokes_direct_cli(raw_inner, depth + 1)
+                return bool(raw_inner) and _command_invokes_direct_cli(
+                    raw_inner, depth + 1, shell_dialect="cmd"
+                )
         return False
 
     if head in ("powershell", "pwsh"):
@@ -585,7 +657,7 @@ def _tokens_invoke_direct_cli(tokens: list[tuple[str, int, int]], segment: str, 
         for i in range(1, len(rest)):
             if _SHORT_C_FLAG_RE.match(rest[i][0]):
                 if i + 1 < len(rest):
-                    return _command_invokes_direct_cli(rest[i + 1][0], depth + 1)
+                    return _command_invokes_direct_cli(rest[i + 1][0], depth + 1, shell_dialect="posix")
                 return False
         return False
 
@@ -608,10 +680,10 @@ def _tokens_invoke_direct_cli(tokens: list[tuple[str, int, int]], segment: str, 
     return False
 
 
-def _command_invokes_direct_cli(cmd: str, depth: int = 0) -> bool:
+def _command_invokes_direct_cli(cmd: str, depth: int = 0, *, shell_dialect: str = "auto") -> bool:
     if depth > 4 or not cmd.strip():
         return False
-    for segment in _split_shell_segments(cmd):
+    for segment in _split_shell_segments(cmd, shell_dialect=shell_dialect):
         tokens = _tokenize_segment_with_spans(segment)
         if _tokens_invoke_direct_cli(tokens, segment, depth):
             return True

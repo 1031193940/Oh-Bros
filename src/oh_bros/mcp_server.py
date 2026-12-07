@@ -790,15 +790,15 @@ def _check_review_target_verified(
     if required_checks:
         if tstate not in _COMPLETED_STATES:
             return f"Target task '{review_target}' is missing passing evidence for required check(s)."
-        passed_by_id: dict[str, set[str | None]] = {}
+        passed_pairs: set[tuple[str, str]] = set()
         for c in checks:
             if isinstance(c, dict) and c.get("passed") is True:
                 cid = str(c.get("id") or "")
-                cmd_val = None if c.get("cmd") is None else str(c.get("cmd")).strip()
-                passed_by_id.setdefault(cid, set()).add(cmd_val)
+                raw_cmd = c.get("cmd")
+                if isinstance(raw_cmd, str) and raw_cmd.strip():
+                    passed_pairs.add((cid, raw_cmd.strip()))
         for req_id, req_cmd in required_checks.items():
-            seen_cmds = passed_by_id.get(req_id)
-            if not seen_cmds or (req_cmd not in seen_cmds and None not in seen_cmds):
+            if (req_id, req_cmd) not in passed_pairs:
                 return f"Target task '{review_target}' is missing passing evidence for required check(s)."
     return None
 

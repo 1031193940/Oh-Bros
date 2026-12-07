@@ -11,6 +11,9 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -61,15 +64,15 @@ def is_reparse_or_symlink(path: Path) -> bool:
     """Detect symlinks and Windows NTFS junctions/reparse points without following them."""
     try:
         st = os.lstat(path)
-        if stat.S_ISLNK(st.st_mode):
-            return True
-        if IS_WINDOWS:
-            attrs = getattr(st, "st_file_attributes", 0)
-            FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
-            if attrs & FILE_ATTRIBUTE_REPARSE_POINT:
-                return True
-    except OSError:
+    except FileNotFoundError:
         return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    if IS_WINDOWS:
+        attrs = getattr(st, "st_file_attributes", 0)
+        FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
+        if attrs & FILE_ATTRIBUTE_REPARSE_POINT:
+            return True
     return False
 
 
@@ -168,10 +171,16 @@ def scan_reparse_points(
         else None
     )
     violations: list[str] = []
-    if not root.exists():
+    try:
+        os.lstat(root)
+    except FileNotFoundError:
         return violations
+
+    def _raise_walk_error(err: OSError) -> None:
+        raise err
+
     root_real = os.path.realpath(root)
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+    for dirpath, dirnames, filenames in os.walk(root, onerror=_raise_walk_error, followlinks=False):
         dp = Path(dirpath)
         # Skip .git internal dir
         if ".git" in dirnames:
@@ -238,6 +247,33 @@ def _same_path(a: Path, b: Path) -> bool:
         return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
 
 
+@contextmanager
+def _exclusive_publish_lock(lock_path: Path, *, timeout_s: float = 2.0) -> Iterator[bool]:
+    """Acquire a short-lived cross-platform exclusive lock file via O_CREAT|O_EXCL."""
+    deadline = time.monotonic() + timeout_s
+    fd: int | None = None
+    while True:
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            break
+        except FileExistsError:
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.01)
+    try:
+        yield fd is not None
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            try:
+                os.unlink(lock_path)
+            except OSError:
+                pass
+
+
 @dataclass
 class PreparedWorkspace:
     mode: str  # git_worktree | dir_snapshot | direct
@@ -297,20 +333,52 @@ def prepare_isolated_workspace(
             reuse_baseline = snapshot_source
         else:
             sibling_baseline = reuse_dir.parent / f"{reuse_dir.name}.baseline"
-            if (
-                sibling_baseline.is_dir()
-                and not is_reparse_or_symlink(sibling_baseline)
-                and not _same_path(sibling_baseline, reuse_dir)
+            can_use_sibling = (
+                not _same_path(sibling_baseline, reuse_dir)
                 and not _same_path(sibling_baseline, project_root)
-            ):
+            )
+            if can_use_sibling and sibling_baseline.is_dir() and not is_reparse_or_symlink(sibling_baseline):
                 reuse_baseline = sibling_baseline
+            elif can_use_sibling and not os.path.lexists(sibling_baseline):
+                staging = Path(
+                    tempfile.mkdtemp(prefix=f"{reuse_dir.name}.baseline-", dir=str(reuse_dir.parent))
+                )
+                keep_staging = False
+                try:
+                    copy_tree_without_links(reuse_dir, staging)
+                    published = False
+                    lock_acquired = False
+                    lock_path = sibling_baseline.with_name(f"{sibling_baseline.name}.lock")
+                    with _exclusive_publish_lock(lock_path) as acquired:
+                        lock_acquired = acquired
+                        if acquired:
+                            try:
+                                os.lstat(sibling_baseline)
+                            except FileNotFoundError:
+                                try:
+                                    os.rename(staging, sibling_baseline)
+                                    published = True
+                                except OSError:
+                                    published = False
+                    if published:
+                        reuse_baseline = sibling_baseline
+                        owns_baseline = True
+                    elif sibling_baseline.is_dir() and not is_reparse_or_symlink(sibling_baseline):
+                        reuse_baseline = sibling_baseline
+                        owns_baseline = False
+                    elif not lock_acquired:
+                        raise TimeoutError(f"Timed out acquiring baseline publish lock: {lock_path}")
+                    else:
+                        reuse_baseline = staging
+                        owns_baseline = True
+                        keep_staging = True
+                finally:
+                    if not keep_staging and staging.exists():
+                        shutil.rmtree(staging, ignore_errors=True)
             else:
-                if not os.path.lexists(sibling_baseline) and not _same_path(sibling_baseline, project_root):
-                    reuse_baseline = sibling_baseline
-                else:
-                    reuse_baseline = Path(
-                        tempfile.mkdtemp(prefix=f"{reuse_dir.name}.baseline-", dir=str(reuse_dir.parent))
-                    )
+                reuse_baseline = Path(
+                    tempfile.mkdtemp(prefix=f"{reuse_dir.name}.baseline-", dir=str(reuse_dir.parent))
+                )
                 copy_tree_without_links(reuse_dir, reuse_baseline)
                 owns_baseline = True
         return PreparedWorkspace(
@@ -410,13 +478,10 @@ def copy_tree_without_links(source: Path, dest: Path) -> None:
         if is_secret_filename(entry.name):
             continue
         dst = dest / entry.name
-        try:
-            if entry.is_dir():
-                shutil.copytree(entry, dst, symlinks=True, ignore=_ignore_links, ignore_dangling_symlinks=True)
-            elif entry.is_file():
-                shutil.copy2(entry, dst)
-        except OSError:
-            continue
+        if entry.is_dir():
+            shutil.copytree(entry, dst, symlinks=True, ignore=_ignore_links, ignore_dangling_symlinks=True)
+        elif entry.is_file():
+            shutil.copy2(entry, dst)
 
 
 def _matches_scope(rel_path: str, write_scope: list[str]) -> bool:
@@ -564,21 +629,25 @@ def _describe_workspace_entry(work_dir: Path, rel: str) -> tuple[str, str]:
     cur = work_dir
     for part in parts[:-1]:
         cur = cur / part
-        if not os.path.lexists(cur):
+        try:
+            os.lstat(cur)
+        except (FileNotFoundError, NotADirectoryError):
             return "deleted", "<deleted>"
         if is_reparse_or_symlink(cur):
             return "reparse", "<reparse>"
     full = cur / parts[-1]
-    if not os.path.lexists(full):
+    try:
+        st = os.lstat(full)
+    except (FileNotFoundError, NotADirectoryError):
         return "deleted", "<deleted>"
     if is_reparse_or_symlink(full):
         return "reparse", "<reparse>"
-    if full.is_file():
+    if stat.S_ISREG(st.st_mode):
         try:
             return "file", hashlib.sha256(full.read_bytes()).hexdigest()
-        except OSError:
-            return "unreadable", "<unreadable>"
-    if full.is_dir():
+        except FileNotFoundError:
+            return "deleted", "<deleted>"
+    if stat.S_ISDIR(st.st_mode):
         return "dir", "<dir>"
     return "other", "<other>"
 

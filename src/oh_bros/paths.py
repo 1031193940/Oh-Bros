@@ -65,8 +65,9 @@ def resolve_paths() -> OhBrosPaths:
     data_dir = _env_path("OH_BROS_DATA_DIR") or plugin_data or default_data
     config_dir = _env_path("OH_BROS_CONFIG_DIR") or default_config
     cache_dir = _env_path("OH_BROS_CACHE_DIR") or default_cache
+    raw_cache_dir = _env_path_unresolved("OH_BROS_CACHE_DIR")
 
-    default_wt = _env_path_unresolved("OH_BROS_WORKTREE_ROOT") or (cache_dir / "wt")
+    default_wt = _env_path_unresolved("OH_BROS_WORKTREE_ROOT") or ((raw_cache_dir or cache_dir) / "wt")
 
     global_plugin_dir = _env_path("OH_BROS_GLOBAL_PLUGIN_DIR") or (
         Path.home() / ".gemini" / "config" / "plugins" / APP_NAME

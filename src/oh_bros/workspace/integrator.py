@@ -644,7 +644,8 @@ def _integrated_changed_files(run_dir: Path, int_wt: Path, *, base_commit: str |
     manifest = run_dir / "integration" / "manifest.json"
     if manifest.is_file():
         try:
-            files = json.loads(manifest.read_text(encoding="utf-8")).get("files")
+            parsed = json.loads(manifest.read_text(encoding="utf-8"))
+            files = parsed.get("files") if isinstance(parsed, dict) else None
             return sorted(str(k).replace("\\", "/") for k in files) if isinstance(files, dict) else []
         except (OSError, ValueError):
             return []
@@ -728,6 +729,17 @@ def _materialize_git_freeze_dir(
 def _resolve_integration_freeze_dir(
     run_dir: Path, *, project_root: Path, int_wt: Path, base_commit: str | None, frozen_paths: list[str],
 ) -> Path | None:
+    if not base_commit:
+        int_manifest = run_dir / "integration" / "manifest.json"
+        if int_manifest.is_file():
+            try:
+                manifest_data = json.loads(int_manifest.read_text(encoding="utf-8"))
+            except ValueError as exc:
+                raise ValueError(f"Malformed integration manifest {int_manifest}: {exc}") from exc
+            if not isinstance(manifest_data, dict) or not isinstance(manifest_data.get("files"), dict):
+                raise ValueError(
+                    f"Corrupt integration manifest {int_manifest}: expected JSON object with 'files' map"
+                )
     legacy = run_dir / "frozen_tests"
     if not frozen_paths:
         return legacy if (legacy / "manifest.json").is_file() else None
@@ -880,8 +892,12 @@ def _evaluate_release_gate(run: dict[str, Any], run_dir: Path, ledger: Ledger) -
                 raw_checks = []
             if isinstance(raw_checks, list):
                 passed_pairs = {
-                    (str(c.get("id") or ""), str(c.get("cmd") or "").strip())
-                    for c in raw_checks if isinstance(c, dict) and c.get("passed") is True
+                    (str(c.get("id") or ""), c["cmd"].strip())
+                    for c in raw_checks
+                    if isinstance(c, dict)
+                    and c.get("passed") is True
+                    and isinstance(c.get("cmd"), str)
+                    and c["cmd"].strip()
                 }
         proof_ok = proof_passed is True and required_pairs.issubset(passed_pairs)
     else:
@@ -894,6 +910,14 @@ def _evaluate_release_gate(run: dict[str, Any], run_dir: Path, ledger: Ledger) -
                 continue
             if str(t.get("role")) != TaskRole.VERIFY_REVIEW.value or not t.get("result_json"):
                 continue
+            raw_brief = t.get("brief_json")
+            if raw_brief:
+                try:
+                    brief_data = json.loads(raw_brief)
+                except (TypeError, ValueError, RecursionError):
+                    continue
+                if not isinstance(brief_data, dict) or brief_data.get("review_paths"):
+                    continue
             try:
                 obs = json.loads(t["result_json"]).get("observed")
             except (TypeError, ValueError, AttributeError):

@@ -359,8 +359,12 @@ def _has_reparse_or_symlink_component(path: Path) -> bool:
         parent = cur.parent
         if parent == cur:
             break
-        if str(cur) not in _OS_SYSTEM_SYMLINKS and is_reparse_or_symlink(cur):
-            return True
+        if str(cur) not in _OS_SYSTEM_SYMLINKS:
+            try:
+                if is_reparse_or_symlink(cur):
+                    return True
+            except OSError:
+                return True
         cur = parent
     return False
 
@@ -509,7 +513,10 @@ def _is_recognized_oh_bros_entry(entry: Path, known_managed: set[str]) -> bool:
 def _dir_size_no_follow(target: Path, budget: int = 20000) -> int:
     total = 0
     remaining = budget
-    if is_reparse_or_symlink(target):
+    try:
+        if is_reparse_or_symlink(target):
+            return 0
+    except OSError:
         return 0
     if not target.is_dir():
         with suppress(OSError):
@@ -525,7 +532,10 @@ def _dir_size_no_follow(target: Path, budget: int = 20000) -> int:
                     if remaining <= 0:
                         break
                     ep = Path(entry.path)
-                    if is_reparse_or_symlink(ep):
+                    try:
+                        if is_reparse_or_symlink(ep):
+                            continue
+                    except OSError:
                         continue
                     with suppress(OSError):
                         if entry.is_dir(follow_symlinks=False):
@@ -546,7 +556,10 @@ def _unlink_reparse_only(path: Path) -> None:
 
 def _safe_remove_tree(target: Path) -> None:
     """Remove `target` without ever descending into symlinks or Windows NTFS junctions."""
-    if not os.path.lexists(target) or is_reparse_or_symlink(target):
+    try:
+        if not os.path.lexists(target) or is_reparse_or_symlink(target):
+            return
+    except OSError:
         return
     if not target.is_dir():
         try:
@@ -564,8 +577,11 @@ def _safe_remove_tree(target: Path) -> None:
     stack: list[Path] = [target]
     while stack:
         cur = stack.pop()
-        if is_reparse_or_symlink(cur):
-            _unlink_reparse_only(cur)
+        try:
+            if is_reparse_or_symlink(cur):
+                _unlink_reparse_only(cur)
+                continue
+        except OSError:
             continue
         dirs_to_remove.append(cur)
         try:
@@ -575,8 +591,11 @@ def _safe_remove_tree(target: Path) -> None:
             continue
         for entry in entries:
             ep = Path(entry.path)
-            if is_reparse_or_symlink(ep):
-                _unlink_reparse_only(ep)
+            try:
+                if is_reparse_or_symlink(ep):
+                    _unlink_reparse_only(ep)
+                    continue
+            except OSError:
                 continue
             try:
                 is_dir = entry.is_dir(follow_symlinks=False)
@@ -684,6 +703,10 @@ def clean_safe_worktrees(
     env_wt = os.environ.get("OH_BROS_WORKTREE_ROOT")
     if env_wt and env_wt.strip():
         raw_roots.append(Path(os.path.abspath(os.path.expanduser(env_wt.strip()))))
+    else:
+        env_cache = os.environ.get("OH_BROS_CACHE_DIR")
+        if env_cache and env_cache.strip():
+            raw_roots.append(Path(os.path.abspath(os.path.expanduser(env_cache.strip()))) / "wt")
     if project_dir is not None:
         with suppress(OSError, RuntimeError, ValueError):
             raw_roots.append(resolve_worktree_root(Path(project_dir).expanduser(), paths=paths))
@@ -731,7 +754,12 @@ def clean_safe_worktrees(
             continue
 
         for entry in entries:
-            if is_reparse_or_symlink(entry):
+            try:
+                entry_is_link = is_reparse_or_symlink(entry)
+            except OSError:
+                _skip(str(entry))
+                continue
+            if entry_is_link:
                 _skip(str(entry))
                 continue
             if _matches_any_project_root(entry, project_root_forms):
