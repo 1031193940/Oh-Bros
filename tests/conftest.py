@@ -25,6 +25,7 @@ _PATH_ENV = {
     "OH_BROS_CACHE_DIR": "cache",
     "OH_BROS_WORKTREE_ROOT": "wt",
     "OH_BROS_GLOBAL_PLUGIN_DIR": "plugin",
+    "KIMI_CODE_HOME": "kimi_code_home",
 }
 
 
