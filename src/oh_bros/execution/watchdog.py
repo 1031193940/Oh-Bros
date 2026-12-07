@@ -15,16 +15,25 @@ class ActivityWatchdog:
     last_event_at: float = field(default_factory=time.monotonic)
     in_tool_call: bool = False
     tool_started_at: float | None = None
+    active_call_ids: set[str] = field(default_factory=set)
 
-    def mark_event(self, *, event_type: str = "other") -> None:
+    def mark_event(self, *, event_type: str = "other", call_id: str | None = None) -> None:
         now = time.monotonic()
         self.last_event_at = now
         if event_type == "tool_start":
+            if call_id:
+                self.active_call_ids.add(call_id)
             self.in_tool_call = True
-            self.tool_started_at = now
+            if self.tool_started_at is None or not self.active_call_ids:
+                self.tool_started_at = now
         elif event_type in ("tool_end", "message", "final"):
-            self.in_tool_call = False
-            self.tool_started_at = None
+            if event_type == "final":
+                self.active_call_ids.clear()
+            elif event_type == "tool_end" and call_id:
+                self.active_call_ids.discard(call_id)
+            self.in_tool_call = bool(self.active_call_ids)
+            if not self.in_tool_call:
+                self.tool_started_at = None
 
     def check(self) -> tuple[bool, str]:
         """Return `(timed_out, reason_code)` where reason is `timeout` or `idle_timeout`."""

@@ -11,7 +11,7 @@ Every decision about running a worker outside its vendor OS sandbox (`worktree_u
 4. Only then `worktree_unconfined` is granted.
 
 `snapshot_critical_host_metadata` / `diff_critical_host_metadata` detect an unconfined worker tampering with the
-host-level state it could reach: the opt-in file itself (`machine.yaml`) and the shared Git config / hooks.
+host-level state it could reach, including Oh-Bros configuration, plugin hooks, and shared Git config / hooks.
 
 This module has no side effects besides reading files; it never writes.
 """
@@ -271,7 +271,7 @@ def _resolve_git_dirs(project_root: Path) -> tuple[Path | None, Path | None]:
 def snapshot_critical_host_metadata(*, project_root: Path, paths: OhBrosPaths | None = None) -> dict[str, str]:
     """SHA-256 every host-level file an unconfined worker could abuse. Missing files are skipped cleanly.
 
-    Labels: `oh_bros:machine.yaml`, `git:config`, `git:config.worktree`, `git:hooks/<relative posix path>`.
+    Labels use `oh_bros:<filename>`, `git:config`, `git:config.worktree`, or `git:hooks/<relative posix path>`.
     """
     paths = paths or resolve_paths()
     snapshot: dict[str, str] = {}
@@ -281,7 +281,9 @@ def snapshot_critical_host_metadata(*, project_root: Path, paths: OhBrosPaths | 
         if digest is not None:
             snapshot[label] = digest
 
-    _add("oh_bros:machine.yaml", paths.config_dir / "machine.yaml")
+    for name in ("machine.yaml", "preferences.yaml", "custom_agents.yaml"):
+        _add(f"oh_bros:{name}", paths.config_dir / name)
+    _add("oh_bros:hooks.json", paths.global_plugin_dir / "hooks.json")
 
     git_dir, common_dir = _resolve_git_dirs(project_root)
     if common_dir is not None:

@@ -25,13 +25,15 @@ from oh_bros.discovery.credentials import EMPTY_CREDENTIAL_DIGEST, capture_defau
 from oh_bros.execution.sandbox_policy import SANDBOX_NATIVE, detect_sandbox_error_signature
 from oh_bros.storage.sqlite_ledger import Ledger
 
-_AUTH_PATTERNS = re.compile(
-    r"(401\b|403\b|unauthorized|invalid[_\s-]?api[_\s-]?key|authentication\s+failed|"
+_AUTH_PHRASES = re.compile(
+    r"(unauthorized|invalid[_\s-]?api[_\s-]?key|authentication\s+failed|"
     r"not\s+logged\s+in|please\s+run\s+.*login|session\s+expired|token\s+expired|"
     r"expiredtoken|unrecognizedclientexception|accessdeniedexception|"
     r"missing[_\s-]?credential|missing\s+api\s+key|no\s+api\s+key)",
     re.IGNORECASE,
 )
+
+_AUTH_PATTERNS = re.compile(r"(?:401|403)\b|" + _AUTH_PHRASES.pattern, re.IGNORECASE)
 
 _QUOTA_PATTERNS = re.compile(
     r"(402\b|insufficient[_\s-]?quota|credit\s+balance\s+is\s+too\s+low|"
@@ -129,13 +131,15 @@ def classify_failure(
         return FailureKind.TIMEOUT, "Total execution timeout exceeded."
 
     event_text = "\n".join(event_errors or [])
-    combined = f"{stderr_text}\n{stdout_text}"[-12000:]
+    diagnostics = ""
 
     sandbox_sources = [text for text in (tool_outputs or []) if isinstance(text, str)]
     sandbox_sources.append(event_text)
     if exit_code:
-        sandbox_sources.append(stderr_text[-12000:])
-        sandbox_sources.append(_non_json_lines(stdout_text)[-12000:])
+        raw_stderr = stderr_text[-12000:]
+        raw_stdout = _non_json_lines(stdout_text)[-12000:]
+        sandbox_sources.extend((raw_stderr, raw_stdout))
+        diagnostics = f"{raw_stderr}\n{raw_stdout}".strip()
     for source in sandbox_sources:
         tag = detect_sandbox_error_signature(source)
         if tag:
@@ -148,21 +152,22 @@ def classify_failure(
         (_PERMISSION_PATTERNS, FailureKind.PERMISSION_BLOCKED),
         (_TRANSIENT_PATTERNS, FailureKind.TRANSIENT_ERROR),
     )
-    messages = (event_text, combined) if exit_code else (event_text,)
+    messages = (event_text, diagnostics) if exit_code else (event_text,)
     for message in messages:
         for pattern, kind in patterns:
             if pattern.search(message):
                 return kind, _excerpt(message)
 
     if exit_code == 0:
-        if _AUTH_PATTERNS.search(stderr_text):
+        auth_pattern = _AUTH_PATTERNS if event_errors else _AUTH_PHRASES
+        if auth_pattern.search(stderr_text):
             return FailureKind.AUTH_EXPIRED, _excerpt(stderr_text)
         if not event_errors:
             return FailureKind.NONE, ""
         return FailureKind.CRASH, _excerpt(event_text) or "Worker emitted an error event."
 
     return FailureKind.CRASH, _excerpt(
-        event_text or stderr_text or stdout_text or f"Exited with code {exit_code}"
+        event_text or diagnostics or f"Exited with code {exit_code}"
     )
 
 
@@ -304,7 +309,9 @@ class CircuitBreakerManager:
             cooldown_until = None
         else:
             # Repeated crashes/timeouts open a brief 120s cooldown after 2+ failures
-            if retries < 2 and not key.startswith("model:"):
+            failed_probe = prev is not None and prev.state == BreakerState.HALF_OPEN
+            immediate_model_failure = key.startswith("model:") and failure_kind != FailureKind.IDLE_TIMEOUT
+            if retries < 2 and not failed_probe and not immediate_model_failure:
                 rec = CircuitBreakerRecord(
                     key=key,
                     state=BreakerState.CLOSED,
@@ -334,9 +341,14 @@ class CircuitBreakerManager:
 
     def reset(self, target: str) -> list[str]:
         """Reset breakers matching `target` (agent_id, vendor, key, or 'all')."""
+        exact_keys = {target, f"channel:{target}", f"account:{target}"}
+        prefixes = (
+            f"channel:{target}:", f"account:{target}:", f"model:{target}:",
+            f"model:{target}#", f"mode:{target}:",
+        )
         cleared: list[str] = []
         for b in self.ledger.list_breakers():
-            if target == "all" or target in b.key:
+            if target == "all" or b.key in exact_keys or b.key.startswith(prefixes):
                 self.ledger.delete_breaker(b.key)
                 cleared.append(b.key)
         return cleared

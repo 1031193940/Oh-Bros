@@ -14,7 +14,8 @@ import os
 import platform
 import signal
 import subprocess
-import time
+import threading
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
@@ -33,6 +34,8 @@ if IS_WINDOWS:
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
     PROCESS_ALL_ACCESS = 0x1F0FFF
     PROCESS_TERMINATE = 0x0001
+    PROCESS_SET_QUOTA = 0x0100
+    PROCESS_SUSPEND_RESUME = 0x0800
     PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
     TH32CS_SNAPPROCESS = 0x00000002
     CREATE_NO_WINDOW = 0x08000000
@@ -126,6 +129,23 @@ if IS_WINDOWS:
     ntdll.NtResumeProcess.argtypes = [wintypes.HANDLE]
     ntdll.NtResumeProcess.restype = ctypes.c_long
 
+    def _win32_open_for_job(pid: int, access: int) -> int | None:
+        handle = kernel32.OpenProcess(access, False, pid)
+        if not handle:
+            handle = kernel32.OpenProcess(PROCESS_ALL_ACCESS, False, pid)
+        return handle
+
+    def _win32_resume_process(pid: int) -> None:
+        handle = _win32_open_for_job(pid, PROCESS_SUSPEND_RESUME)
+        if not handle:
+            raise OSError(ctypes.get_last_error(), "OpenProcess for resume failed")
+        try:
+            status = ntdll.NtResumeProcess(handle)
+            if status != 0:
+                raise OSError(f"NtResumeProcess failed with NTSTATUS 0x{status & 0xffffffff:08X}")
+        finally:
+            kernel32.CloseHandle(handle)
+
     def _win32_process_create_time(pid: int) -> tuple[int, int] | None:
         h = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
         if not h:
@@ -208,7 +228,7 @@ class Win32JobHandle:
     def assign_pid(self, pid: int) -> bool:
         if not IS_WINDOWS or not self.handle:
             return False
-        proc_handle = kernel32.OpenProcess(PROCESS_ALL_ACCESS, False, pid)
+        proc_handle = _win32_open_for_job(pid, PROCESS_SET_QUOTA | PROCESS_TERMINATE)
         if not proc_handle:
             return False
         try:
@@ -231,6 +251,7 @@ class ManagedProcess:
     popen: subprocess.Popen[bytes]
     job: Win32JobHandle | None = None
     assigned_to_job: bool = False
+    stdin_thread: threading.Thread | None = None
 
     @property
     def pid(self) -> int:
@@ -241,20 +262,14 @@ class ManagedProcess:
 
     def terminate_tree(self, grace_s: float = 2.0) -> None:
         """Deterministically kill the child and all descendant processes."""
-        if self.popen.poll() is not None:
-            self.close()
-            return
-
         if IS_WINDOWS:
             # Snapshot descendants BEFORE killing root so MSIX/breakaway children are never orphaned
             descendants = _win32_snapshot_descendants(self.popen.pid)
             if self.job and self.assigned_to_job:
                 self.job.terminate(exit_code=137)
-            else:
-                try:
+            elif self.popen.poll() is None:
+                with suppress(OSError):
                     self.popen.kill()
-                except Exception:
-                    pass
             _win32_kill_descendants(descendants)
             try:
                 self.popen.wait(timeout=grace_s)
@@ -265,44 +280,43 @@ class ManagedProcess:
             self.close()
             return
 
-        # POSIX process group termination
-        try:
-            pgid = os.getpgid(self.popen.pid)
-            os.killpg(pgid, signal.SIGTERM)
-        except ProcessLookupError:
-            self.close()
-            return
-        except Exception:
+        # start_new_session makes the root PID the group ID even after the root exits.
+        pgid = self.popen.pid
+        if self.popen.poll() is None:
             try:
-                self.popen.terminate()
-            except Exception:
-                pass
+                os.killpg(pgid, signal.SIGTERM)
+            except OSError:
+                with suppress(OSError):
+                    self.popen.terminate()
+            with suppress(subprocess.TimeoutExpired):
+                self.popen.wait(timeout=grace_s)
 
-        deadline = time.monotonic() + grace_s
-        while time.monotonic() < deadline:
-            if self.popen.poll() is not None:
-                self.close()
-                return
-            time.sleep(0.05)
-
-        try:
-            pgid = os.getpgid(self.popen.pid)
+        with suppress(ProcessLookupError, OSError):
             os.killpg(pgid, signal.SIGKILL)
-        except Exception:
-            try:
+        if self.popen.poll() is None:
+            with suppress(OSError):
                 self.popen.kill()
-            except Exception:
-                pass
-        try:
-            self.popen.wait(timeout=2.0)
-        except subprocess.TimeoutExpired:
-            pass
+            with suppress(subprocess.TimeoutExpired):
+                self.popen.wait(timeout=2.0)
         self.close()
 
     def close(self) -> None:
         if self.job is not None:
             self.job.close()
             self.job = None
+        if self.stdin_thread is not None and self.stdin_thread.is_alive():
+            self.stdin_thread.join(timeout=0.5)
+
+
+def _write_stdin(stdin_pipe: BinaryIO, payload: bytes) -> None:
+    try:
+        stdin_pipe.write(payload)
+        stdin_pipe.flush()
+    except (BrokenPipeError, OSError, ValueError):
+        pass
+    finally:
+        with suppress(OSError, ValueError):
+            stdin_pipe.close()
 
 
 def spawn_managed_process(
@@ -316,8 +330,8 @@ def spawn_managed_process(
 ) -> ManagedProcess:
     """Spawn a child process attached to a dedicated OS process-tree guard.
 
-    If `stdin_bytes` is provided, writes the UTF-8 payload and closes stdin
-    immediately so interactive CLIs receive clean EOF.
+    A dedicated writer sends any supplied stdin payload and closes the pipe at EOF
+    while the caller drains stdout and stderr.
     """
     popen_kwargs: dict[str, object] = {
         "cwd": str(cwd),
@@ -328,15 +342,11 @@ def spawn_managed_process(
     }
 
     job: Win32JobHandle | None = None
-    assigned = False
-
-    suspended = False
     if IS_WINDOWS:
         # CREATE_SUSPENDED guarantees 0ms race window so launcher stubs (e.g. venvlauncher / cmd)
         # cannot spawn descendants before entering the KILL_ON_JOB_CLOSE Job Object.
         try:
             job = Win32JobHandle()
-            suspended = True
             popen_kwargs["creationflags"] = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_SUSPENDED
         except OSError:
             job = None
@@ -344,32 +354,38 @@ def spawn_managed_process(
     else:
         popen_kwargs["start_new_session"] = True
 
-    proc = subprocess.Popen(argv, **popen_kwargs)  # type: ignore[arg-type]
-
-    if IS_WINDOWS:
+    try:
+        proc = subprocess.Popen(argv, **popen_kwargs)  # type: ignore[arg-type]
+    except BaseException:
         if job is not None:
-            assigned = job.assign_pid(proc.pid)
-            if not assigned:
-                job.close()
-                job = None
-        if suspended:
-            hproc = kernel32.OpenProcess(PROCESS_ALL_ACCESS, False, proc.pid)
-            if hproc:
-                try:
-                    ntdll.NtResumeProcess(hproc)
-                finally:
-                    kernel32.CloseHandle(hproc)
+            job.close()
+        raise
 
-    if stdin_bytes is not None and proc.stdin is not None:
-        try:
-            proc.stdin.write(stdin_bytes)
-            proc.stdin.flush()
-        except BrokenPipeError:
-            pass
-        finally:
+    managed = ManagedProcess(popen=proc, job=job)
+    try:
+        if job is not None:  # The child was created suspended.
+            managed.assigned_to_job = job.assign_pid(proc.pid)
+            if not managed.assigned_to_job:
+                managed.close()
+            _win32_resume_process(proc.pid)
+
+        if stdin_bytes is not None and proc.stdin is not None:
+            stdin_pipe = proc.stdin
+            managed.stdin_thread = threading.Thread(target=_write_stdin, args=(stdin_pipe, stdin_bytes), daemon=True)
+            proc.stdin = None
             try:
-                proc.stdin.close()
-            except Exception:
-                pass
-
-    return ManagedProcess(popen=proc, job=job, assigned_to_job=assigned)
+                managed.stdin_thread.start()
+            except RuntimeError:
+                stdin_pipe.close()
+                raise
+        return managed
+    except BaseException:
+        # No caller owns this child yet. Close Popen's pipes and reap it on failure.
+        with proc:
+            try:
+                proc.kill()
+            finally:
+                if managed.job is not None and managed.assigned_to_job:
+                    managed.job.terminate(1)
+                managed.close()
+        raise
