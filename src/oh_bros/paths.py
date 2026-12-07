@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import platform
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -36,6 +37,14 @@ def _env_path(key: str) -> Path | None:
     return None
 
 
+def _env_path_unresolved(key: str) -> Path | None:
+    """Resolve an env path to an absolute lexical path without following final symlinks/junctions."""
+    raw = os.environ.get(key)
+    if raw and raw.strip():
+        return Path(os.path.abspath(os.path.expanduser(raw.strip())))
+    return None
+
+
 def resolve_paths() -> OhBrosPaths:
     """Resolve OS-appropriate directories with environment variable overrides.
 
@@ -57,7 +66,7 @@ def resolve_paths() -> OhBrosPaths:
     config_dir = _env_path("OH_BROS_CONFIG_DIR") or default_config
     cache_dir = _env_path("OH_BROS_CACHE_DIR") or default_cache
 
-    default_wt = _env_path("OH_BROS_WORKTREE_ROOT") or (cache_dir / "wt")
+    default_wt = _env_path_unresolved("OH_BROS_WORKTREE_ROOT") or (cache_dir / "wt")
 
     global_plugin_dir = _env_path("OH_BROS_GLOBAL_PLUGIN_DIR") or (
         Path.home() / ".gemini" / "config" / "plugins" / APP_NAME
@@ -84,14 +93,14 @@ def resolve_worktree_root(project_root: Path, paths: OhBrosPaths | None = None) 
     4. POSIX: `<cache_dir>/wt`
     """
     paths = paths or resolve_paths()
-    env_wt = _env_path("OH_BROS_WORKTREE_ROOT")
+    env_wt = _env_path_unresolved("OH_BROS_WORKTREE_ROOT")
     if env_wt is not None:
         return env_wt
 
     machine_cfg = load_yaml_file(paths.config_dir / "machine.yaml")
     configured = machine_cfg.get("worktree_root")
     if isinstance(configured, str) and configured.strip():
-        return Path(configured.strip()).expanduser().resolve()
+        return Path(os.path.abspath(os.path.expanduser(configured.strip())))
 
     if platform.system() == "Windows":
         drive = project_root.resolve().drive
@@ -104,10 +113,41 @@ def resolve_worktree_root(project_root: Path, paths: OhBrosPaths | None = None) 
 
 
 def _is_creatable_dir(candidate: Path) -> bool:
-    if candidate.exists():
-        return candidate.is_dir() and os.access(candidate, os.W_OK)
-    parent = candidate.parent
-    return parent.exists() and os.access(parent, os.W_OK)
+    """Return True iff `candidate` (or its nearest existing ancestor) is a writable directory."""
+    target = candidate
+    try:
+        while not target.exists():
+            if target.is_symlink():
+                return False
+            parent = target.parent
+            if parent == target:
+                return False
+            target = parent
+        if not target.is_dir():
+            return False
+    except OSError:
+        return False
+
+    probe = target / f".oh-bros-write-probe-{os.getpid()}-{uuid.uuid4().hex}"
+    fd: int | None = None
+    created = False
+    try:
+        fd = os.open(probe, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        created = True
+        return True
+    except OSError:
+        return False
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if created:
+            try:
+                probe.unlink()
+            except OSError:
+                pass
 
 
 def load_yaml_file(path: Path) -> dict[str, Any]:

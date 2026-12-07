@@ -1,7 +1,7 @@
-"""Cross-platform all-Python Antigravity lifecycle hooks (`oh-bros hook <event>`).
+"""Cross-platform all-Python Antigravity lifecycle hooks (`python -m oh_bros.hooks_cmd <event>`).
 
 Eliminates OS shell script differences (`cmd /c` vs `sh -c`) by handling Antigravity's
-camelCase JSON stdin/stdout protocol natively in Python.
+camelCase JSON stdin/stdout protocol natively in Python, with lazy imports on hot paths.
 """
 
 from __future__ import annotations
@@ -10,18 +10,18 @@ import json
 import os
 import re
 import sqlite3
+import stat
+import subprocess
 import sys
 import time
 from contextlib import closing, contextmanager, suppress
+from copy import deepcopy
+from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from pathlib import Path, PureWindowsPath
 from typing import Any, Iterator
 
-from oh_bros.contracts import utc_now_iso
-from oh_bros.discovery.engine import DiscoveryEngine, _read_json_dict, resolve_host_native_family
 from oh_bros.paths import ensure_dirs, resolve_paths
-from oh_bros.storage.artifacts import write_text_atomic
-from oh_bros.storage.sqlite_ledger import Ledger
 
 # Strict allowlist: ONLY `oh-bros exec t-<10 hex chars>` (with optional quoted absolute executable path)
 _ALLOWED_EXEC_RE = re.compile(
@@ -29,17 +29,66 @@ _ALLOWED_EXEC_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Deny direct invocations of managed external CLIs bypassing Oh-Bros
-_DIRECT_CLI_RE = re.compile(
-    r'^\s*(?:&\s*)?["\']?(?:[^"\'\s]*[/\\])?(?:claude|codex|dsh|deepseek-harness)(?:\.exe|\.cmd)?["\']?(?:\s|$)',
-    re.IGNORECASE,
-)
+_TASK_TOKEN_RE = re.compile(r"\[oh-bros\s+task=(t-[a-f0-9]{10})\]", re.IGNORECASE)
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
+_SHORT_C_FLAG_RE = re.compile(r"^-[a-z]*c$", re.IGNORECASE)
+_ABS_OR_REL_PATH_PREFIX_RE = re.compile(r"^(?:[A-Za-z]:[/\\]|\\\\|/|\.\.?[/\\])")
+
+_BLOCKED_CLIS = frozenset({"claude", "codex", "dsh", "deepseek-harness"})
+_UV_RUN_VALUE_FLAGS = frozenset({
+    "--directory", "--project", "--python", "--with", "--with-editable", "--with-requirements",
+    "--extra", "--group", "--only-group", "--env-file", "--index", "--index-url", "--extra-index-url",
+    "--cache-dir", "--config-file", "-p", "-w", "-C",
+})
 
 _SOURCE_SUFFIXES = {
     ".py", ".ts", ".tsx", ".js", ".jsx", ".go", ".rs", ".java",
     ".c", ".cpp", ".h", ".cs", ".rb", ".php",
 }
 _IGNORED_DIRS = {"scratch", ".gemini", ".system_generated", "tests", "tmp", "temp", ".tmp", ".temp"}
+_VALID_STOP_REVIEW_TARGETS = frozenset({"workspace_diff", "integration"})
+_STOP_FAST_PATH_LINE_LIMIT = 50
+_STOP_MAX_PATHSPECS = 64
+_STOP_MAX_BLOCKS = 2
+_STOP_GIT_TIMEOUT_S = 2.5
+_RO_SQLITE_TIMEOUT_S = 0.25
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _parse_utc_dt(raw: Any) -> datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _int_field(raw: Any, default: int = 0) -> int:
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return raw
+    return default
+
+
+def _read_json_dict(path: Path) -> dict[str, Any]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, RecursionError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _write_text_atomic(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    tmp.replace(path)
 
 
 def _record_host_model(payload: dict[str, Any]) -> None:
@@ -52,7 +101,15 @@ def _record_host_model(payload: dict[str, Any]) -> None:
     with suppress(OSError):
         path = resolve_paths().data_dir / "host_model.json"
         if _read_json_dict(path).get("modelName") != name:
-            write_text_atomic(path, json.dumps({"modelName": name}))
+            _write_text_atomic(path, json.dumps({"modelName": name}))
+
+
+def _connect_readonly(db_path: Path) -> sqlite3.Connection:
+    return sqlite3.connect(
+        f"{db_path.resolve().as_uri()}?mode=ro",
+        uri=True,
+        timeout=_RO_SQLITE_TIMEOUT_S,
+    )
 
 
 def _session_path(payload: dict[str, Any], data_dir: Path) -> Path | None:
@@ -94,6 +151,22 @@ def _session_lock(path: Path) -> Iterator[None]:
         yield  # Closing the file releases the lock on both platforms.
 
 
+def _default_session() -> dict[str, Any]:
+    return {
+        "started_at": _utc_now_iso(),
+        "core_files": [],
+        "edit_workspaces": [],
+        "reminded_delegate": False,
+        "reminded_stop_pending": [],
+        "reminded_stop_review": False,
+        "roster_announced": False,
+        "is_subagent": False,
+        "edit_seq": 0,
+        "last_edit_at": None,
+        "stop_review_blocks": 0,
+    }
+
+
 def _read_session(path: Path) -> dict[str, Any]:
     with suppress(FileNotFoundError, ValueError):
         state = json.loads(path.read_text(encoding="utf-8"))
@@ -104,10 +177,7 @@ def _read_session(path: Path) -> dict[str, Any]:
             and all(isinstance(file, str) for file in state["core_files"])
         ):
             return state
-    return {
-        "started_at": utc_now_iso(), "core_files": [], "reminded_delegate": False,
-        "reminded_stop_pending": [], "reminded_stop_review": False,
-    }
+    return _default_session()
 
 
 def _write_session(path: Path, state: dict[str, Any]) -> None:
@@ -120,9 +190,44 @@ def _normalize_root(path: str) -> str:
     return os.path.normcase(os.path.realpath(os.path.abspath(os.path.expanduser(path))))
 
 
+def _resolve_workspace_root(payload: dict[str, Any]) -> str:
+    """Resolve raw workspace root from `workspaceRoot` > `cwd` > first non-empty `workspacePaths` entry."""
+    for key in ("workspaceRoot", "cwd"):
+        raw = payload.get(key)
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+    workspace_paths = payload.get("workspacePaths")
+    if isinstance(workspace_paths, list):
+        for entry in workspace_paths:
+            if isinstance(entry, str) and entry.strip():
+                return entry.strip()
+    return ""
+
+
 def _workspace_root(payload: dict[str, Any]) -> str | None:
-    workspace = payload.get("workspaceRoot") or payload.get("cwd")
-    return _normalize_root(workspace) if isinstance(workspace, str) and workspace else None
+    raw = _resolve_workspace_root(payload)
+    return _normalize_root(raw) if raw else None
+
+
+def _is_trusted_subagent(payload: dict[str, Any]) -> bool:
+    """Trusted subagent identity ONLY from host metadata or env (never from prompt text)."""
+    if payload.get("isSubagent") is True:
+        return True
+    parent = payload.get("parentConversationId")
+    if isinstance(parent, str) and parent.strip():
+        return True
+    if os.environ.get("OH_BROS_SUBAGENT") == "1":
+        return True
+    return False
+
+
+def _has_oh_bros_task_token(payload: dict[str, Any]) -> bool:
+    """Detect `[oh-bros task=t-<10hex>]` in prompt fields (suppresses duplicate roster ONLY)."""
+    for key in ("prompt", "userPrompt", "initialPrompt", "message"):
+        val = payload.get(key)
+        if isinstance(val, str) and _TASK_TOKEN_RE.search(val):
+            return True
+    return False
 
 
 def _load_session(path: Path, workspace_root: str | None) -> dict[str, Any]:
@@ -137,19 +242,25 @@ def _load_session(path: Path, workspace_root: str | None) -> dict[str, Any]:
 
 
 def _edit_context(payload: dict[str, Any]) -> tuple[str | None, str | None]:
-    workspace_root = _workspace_root(payload)
+    raw_workspace = _resolve_workspace_root(payload)
+    workspace_root = _normalize_root(raw_workspace) if raw_workspace else None
     tool_call = payload.get("toolCall")
     args = tool_call.get("args") if isinstance(tool_call, dict) else None
     if not isinstance(args, dict):
         return workspace_root, None
-    target = args.get("Path") or args.get("path") or args.get("TargetFile")
+    target = (
+        args.get("Path")
+        or args.get("path")
+        or args.get("TargetFile")
+        or args.get("FilePath")
+        or args.get("AbsolutePath")
+    )
     if not isinstance(target, str) or not target.strip():
         return workspace_root, None
     source = Path(os.path.expanduser(target).replace("\\", "/"))
     if source.suffix.lower() not in _SOURCE_SUFFIXES:
         return workspace_root, None
-    workspace = payload.get("workspaceRoot") or payload.get("cwd")
-    base = Path(os.path.abspath(os.path.expanduser(workspace))) if isinstance(workspace, str) and workspace else Path.cwd()
+    base = Path(os.path.abspath(os.path.expanduser(raw_workspace))) if raw_workspace else Path.cwd()
     absolute = Path(os.path.abspath(base / source))
     if absolute.is_relative_to(base):
         source = absolute.relative_to(base)
@@ -169,7 +280,7 @@ def _external_task_ids(
 ) -> list[str]:
     if not db_path.exists():
         return []
-    with closing(sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True, timeout=0.25)) as conn:
+    with closing(_connect_readonly(db_path)) as conn:
         columns = {column[1] for column in conn.execute("PRAGMA table_info(tasks)")}
         if not columns:
             return []
@@ -198,15 +309,76 @@ def _has_external_task(
     return bool(_external_task_ids(db_path, condition, parameters, workspace_root, first_only=True))
 
 
+def _format_roster_message(ready: list[str], alerts: list[str]) -> str:
+    msg = f"[Oh-Bros Roster] Ready: {', '.join(ready) or 'none'}."
+    if alerts:
+        msg += f" Alerts: {', '.join(alerts)}."
+    msg += " Use `oh_bros_discover` / `oh_bros_prepare` + background `oh-bros exec <task_id>` to collaborate."
+    return msg
+
+
+def _read_cached_roster(db_path: Path) -> str | None:
+    """Strictly read-only query of `agents_cache` for PreInvocation (never constructs Ledger or probes)."""
+    if not db_path.is_file():
+        return None
+    with closing(_connect_readonly(db_path)) as conn:
+        tables = {str(row[0]) for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "agents_cache" not in tables:
+            return None
+        rows = conn.execute("SELECT agent_id, record_json FROM agents_cache ORDER BY agent_id").fetchall()
+
+    ready: list[str] = []
+    alerts: list[str] = []
+    for agent_id, raw_json in rows:
+        try:
+            rec = json.loads(raw_json)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(rec, dict):
+            continue
+        health = str(rec.get("health") or "").strip().casefold()
+        if health == "absent":
+            continue
+        aid = str(rec.get("agent_id") or agent_id or "").strip()
+        if not aid:
+            continue
+        family = str(rec.get("family") or "unknown").strip() or "unknown"
+        breaker = rec.get("breaker")
+        if isinstance(breaker, dict) and str(breaker.get("state") or "closed") != "closed":
+            bstate = str(breaker.get("state") or "open")
+            fkind = str(breaker.get("failure_kind") or "unknown")
+            alerts.append(f"{aid}({bstate}:{fkind})")
+        else:
+            ready.append(f"{aid}[{family}]")
+    if not ready and not alerts:
+        return None
+    return _format_roster_message(ready, alerts)
+
+
 def handle_session_start(payload: dict[str, Any]) -> dict[str, Any]:
-    """Run <200ms incremental L0 discovery and inject compact roster summary."""
+    """Run <200ms incremental L0 discovery and inject compact roster summary (suppressed for subagents)."""
     _record_host_model(payload)
     paths = resolve_paths()
     ensure_dirs(paths)
+    trusted_subagent = _is_trusted_subagent(payload)
+    has_token = _has_oh_bros_task_token(payload)
     session_path = _session_path(payload, paths.data_dir)
+    already_subagent = False
+
     if session_path is not None:
         with suppress(OSError, ValueError), _session_lock(session_path):
-            _load_session(session_path, _workspace_root(payload))
+            state = _load_session(session_path, _workspace_root(payload))
+            if trusted_subagent and state.get("is_subagent") is not True:
+                state["is_subagent"] = True
+                _write_session(session_path, state)
+            already_subagent = state.get("is_subagent") is True
+
+    if trusted_subagent or already_subagent or has_token:
+        return {}
+
+    from oh_bros.discovery.engine import DiscoveryEngine
+    from oh_bros.storage.sqlite_ledger import Ledger
+
     ledger = Ledger(paths.db_path)
     engine = DiscoveryEngine(ledger, paths=paths)
     records = engine.discover(mode="quick")
@@ -221,10 +393,14 @@ def handle_session_start(payload: dict[str, Any]) -> dict[str, Any]:
         else:
             ready.append(f"{r.agent_id}[{r.family}]")
 
-    msg = f"[Oh-Bros Roster] Ready: {', '.join(ready) or 'none'}."
-    if alerts:
-        msg += f" Alerts: {', '.join(alerts)}."
-    msg += " Use `oh_bros_discover` / `oh_bros_prepare` + background `oh-bros exec <task_id>` to collaborate."
+    msg = _format_roster_message(ready, alerts)
+
+    if session_path is not None:
+        with suppress(OSError, ValueError), _session_lock(session_path):
+            state = _load_session(session_path, _workspace_root(payload))
+            if state.get("roster_announced") is not True:
+                state["roster_announced"] = True
+                _write_session(session_path, state)
 
     return {
         "injectSteps": [
@@ -237,21 +413,429 @@ def handle_session_start(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+# ── C2: Shell segment & wrapper inspection (`run_command`) ───────────────────
+
+
+def _split_shell_segments(text: str) -> list[str]:
+    """Split a shell command string on `&&`, `||`, `;`, `|`, `&`, newlines outside quotes."""
+    segments: list[str] = []
+    buf: list[str] = []
+    quote: str | None = None
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if quote is not None:
+            buf.append(ch)
+            if quote == '"' and ch == "\\" and i + 1 < n and text[i + 1] == '"':
+                buf.append(text[i + 1])
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+            buf.append(ch)
+            i += 1
+            continue
+        if ch in ("\r", "\n", ";"):
+            seg = "".join(buf).strip()
+            if seg:
+                segments.append(seg)
+            buf.clear()
+            i += 1
+            continue
+        if ch in ("&", "|"):
+            seg = "".join(buf).strip()
+            if seg:
+                segments.append(seg)
+            buf.clear()
+            if i + 1 < n and text[i + 1] == ch:
+                i += 2
+            else:
+                i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        segments.append(tail)
+    return segments
+
+
+def _tokenize_segment_with_spans(segment: str) -> list[tuple[str, int, int]]:
+    """Quote-aware tokenizer preserving Windows backslashes and source character spans."""
+    tokens: list[tuple[str, int, int]] = []
+    buf: list[str] = []
+    quote: str | None = None
+    in_token = False
+    tok_start = 0
+    i = 0
+    n = len(segment)
+    while i < n:
+        ch = segment[i]
+        if quote is not None:
+            if quote == '"' and ch == "\\" and i + 1 < n and segment[i + 1] == '"':
+                buf.append('"')
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+            else:
+                buf.append(ch)
+            i += 1
+            continue
+        if ch.isspace():
+            if in_token:
+                tokens.append(("".join(buf), tok_start, i))
+                buf.clear()
+                in_token = False
+            i += 1
+            continue
+        if not in_token:
+            tok_start = i
+            in_token = True
+        if ch in ('"', "'"):
+            quote = ch
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    if in_token:
+        tokens.append(("".join(buf), tok_start, n))
+    return tokens
+
+
+def _cli_basename(token: str) -> str:
+    leaf = re.split(r"[/\\]", token.strip())[-1].casefold()
+    for ext in (".exe", ".cmd", ".bat", ".ps1", ".com"):
+        if leaf.endswith(ext):
+            return leaf[:-len(ext)]
+    return leaf
+
+
+def _is_single_executable_path_token(token: str) -> bool:
+    """True when `token` looks like a single executable path rather than a multi-token shell script."""
+    stripped = token.strip()
+    if not stripped:
+        return False
+    if not any(ch.isspace() for ch in stripped):
+        return True
+    return bool(_ABS_OR_REL_PATH_PREFIX_RE.match(stripped)) and not re.search(r"\s[/\\-]", stripped)
+
+
+def _tokens_invoke_direct_cli(tokens: list[tuple[str, int, int]], segment: str, depth: int) -> bool:
+    if depth > 4 or not tokens:
+        return False
+
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx][0]
+        low = tok.casefold()
+        if tok == "&" or low in ("call", "exec", "env") or _ENV_ASSIGN_RE.match(tok):
+            idx += 1
+            continue
+        break
+    if idx >= len(tokens):
+        return False
+
+    rest = tokens[idx:]
+    head = _cli_basename(rest[0][0])
+    if head in _BLOCKED_CLIS:
+        return True
+
+    if head == "cmd":
+        for i in range(1, len(rest)):
+            if rest[i][0].casefold() in ("/c", "/k"):
+                tail = rest[i + 1:]
+                if not tail:
+                    return False
+                if len(tail) == 1:
+                    single = tail[0][0]
+                    if _is_single_executable_path_token(single) and _cli_basename(single) in _BLOCKED_CLIS:
+                        return True
+                    return _command_invokes_direct_cli(single, depth + 1)
+                raw_inner = segment[tail[0][1]:].strip()
+                return bool(raw_inner) and _command_invokes_direct_cli(raw_inner, depth + 1)
+        return False
+
+    if head in ("powershell", "pwsh"):
+        for i in range(1, len(rest)):
+            if rest[i][0].casefold() in ("-command", "-c", "/command", "/c"):
+                tail = rest[i + 1:]
+                if not tail:
+                    return False
+                if len(tail) == 1:
+                    single = tail[0][0]
+                    if _is_single_executable_path_token(single) and _cli_basename(single) in _BLOCKED_CLIS:
+                        return True
+                    return _command_invokes_direct_cli(single, depth + 1)
+                raw_inner = segment[tail[0][1]:].strip()
+                return bool(raw_inner) and _command_invokes_direct_cli(raw_inner, depth + 1)
+        # Bare `pwsh dsh.ps1` without `-Command`
+        for tok, _, _ in rest[1:]:
+            if tok.startswith("-"):
+                continue
+            return _is_single_executable_path_token(tok) and _cli_basename(tok) in _BLOCKED_CLIS
+        return False
+
+    if head in ("bash", "sh", "zsh", "dash"):
+        for i in range(1, len(rest)):
+            if _SHORT_C_FLAG_RE.match(rest[i][0]):
+                if i + 1 < len(rest):
+                    return _command_invokes_direct_cli(rest[i + 1][0], depth + 1)
+                return False
+        return False
+
+    if head == "uv" and len(rest) >= 2 and rest[1][0].casefold() == "run":
+        j = 2
+        while j < len(rest):
+            tok = rest[j][0]
+            if tok == "--":
+                j += 1
+                break
+            if tok in _UV_RUN_VALUE_FLAGS:
+                j += 2
+                continue
+            if tok.startswith("-"):
+                j += 1
+                continue
+            break
+        return _tokens_invoke_direct_cli(rest[j:], segment, depth + 1)
+
+    return False
+
+
+def _command_invokes_direct_cli(cmd: str, depth: int = 0) -> bool:
+    if depth > 4 or not cmd.strip():
+        return False
+    for segment in _split_shell_segments(cmd):
+        tokens = _tokenize_segment_with_spans(segment)
+        if _tokens_invoke_direct_cli(tokens, segment, depth):
+            return True
+    return False
+
+
+# ── C2: Managed `invoke_subagent` validation & worktree injection ────────────
+
+
+_UNQUOTED_END_CHARS = frozenset(' \t\r\n"\')]}:,;!?，。；：')
+
+
+def _prompt_mentions_worktree(prompt: str, worktree_path: str) -> bool:
+    """Boundary-aware check that `prompt` names `worktree_path` (rejecting prefix and quoted-space collisions)."""
+    raw = worktree_path.strip()
+    if not raw:
+        return False
+    stripped = raw.rstrip("/\\")
+    if not stripped or (len(stripped) == 2 and stripped[1] == ":"):
+        stripped = raw
+    parts = re.split(r"[/\\]", stripped)
+    escaped_path = r"[/\\]".join(re.escape(part) for part in parts)
+    left_pat = r"(?:^|(?<![A-Za-z0-9_.\-/\\]))" + escaped_path
+    flags = re.IGNORECASE if sys.platform == "win32" else 0
+
+    for match in re.finditer(left_pat, prompt, flags):
+        start, end = match.start(), match.end()
+        opening_quote = prompt[start - 1] if start > 0 and prompt[start - 1] in ('"', "'", "`") else None
+
+        sep_end = end
+        while sep_end < len(prompt) and prompt[sep_end] in ("/", "\\"):
+            sep_end += 1
+        has_sep = sep_end > end
+
+        if opening_quote is not None:
+            # Inside quotes, require matching closing quote (directly or after trailing separator)
+            # or a non-escaping subpath strictly inside this worktree directory.
+            if sep_end < len(prompt) and prompt[sep_end] == opening_quote:
+                return True
+            if (
+                has_sep
+                and sep_end < len(prompt)
+                and not prompt[sep_end].isspace()
+                and prompt[sep_end] != opening_quote
+            ):
+                sub_rest = prompt[sep_end:].split(opening_quote, 1)[0]
+                if ".." not in re.split(r"[/\\]", sub_rest):
+                    return True
+            continue
+
+        if sep_end == len(prompt):
+            return True
+        if has_sep:
+            if prompt[sep_end] in _UNQUOTED_END_CHARS:
+                return True
+            if not prompt[sep_end].isspace():
+                sub_token = re.split(r"[\s\"'`)\]}:,;!?，。；：]", prompt[sep_end:], maxsplit=1)[0]
+                if ".." not in re.split(r"[/\\]", sub_token):
+                    return True
+            continue
+
+        nxt = prompt[end]
+        if nxt in _UNQUOTED_END_CHARS:
+            return True
+        if nxt == "." and (end + 1 == len(prompt) or prompt[end + 1] in _UNQUOTED_END_CHARS):
+            return True
+
+    return False
+
+
+def _handle_invoke_subagent(payload: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
+    targets: list[tuple[int | None, str, list[str]]] = []
+    subagents = args.get("Subagents")
+    if isinstance(subagents, list):
+        for idx, item in enumerate(subagents):
+            if not isinstance(item, dict):
+                continue
+            prompt = item.get("Prompt")
+            if isinstance(prompt, str):
+                tids = [m.lower() for m in _TASK_TOKEN_RE.findall(prompt)]
+                if tids:
+                    targets.append((idx, prompt, tids))
+    elif isinstance(args.get("Prompt"), str):
+        prompt = args["Prompt"]
+        tids = [m.lower() for m in _TASK_TOKEN_RE.findall(prompt)]
+        if tids:
+            targets.append((None, prompt, tids))
+
+    # Unmanaged subagent invocations (ordinary research/browser/etc.) fail open.
+    if not targets:
+        return {"decision": "allow"}
+
+    paths = resolve_paths()
+    if not paths.db_path.is_file():
+        return {
+            "decision": "ask",
+            "reason": "Oh-Bros ledger is missing; cannot verify managed `[oh-bros task=...]` dispatch.",
+        }
+
+    workspace_root = _workspace_root(payload)
+    all_tids = list(dict.fromkeys(tid for _, _, tids in targets for tid in tids))
+
+    task_rows: dict[str, dict[str, Any]] = {}
+    try:
+        with closing(_connect_readonly(paths.db_path)) as conn:
+            conn.row_factory = sqlite3.Row
+            task_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(tasks)")}
+            run_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(runs)")}
+            if not task_cols or not run_cols:
+                return {
+                    "decision": "ask",
+                    "reason": "Oh-Bros ledger schema is unavailable; cannot verify managed subagent dispatch.",
+                }
+            has_access = "access" in task_cols
+            has_norm_root = "norm_project_root" in run_cols
+            placeholders = ", ".join("?" for _ in all_tids)
+            query = (
+                "SELECT tasks.task_id, tasks.agent_id, tasks.state, tasks.worktree_path, tasks.brief_json, "
+                + ("tasks.access AS task_access, " if has_access else "'' AS task_access, ")
+                + "runs.project_root, "
+                + ("runs.norm_project_root AS norm_project_root " if has_norm_root else "NULL AS norm_project_root ")
+                + f"FROM tasks JOIN runs ON runs.run_id = tasks.run_id WHERE tasks.task_id IN ({placeholders})"
+            )
+            for row in conn.execute(query, all_tids):
+                task_rows[str(row["task_id"]).lower()] = dict(row)
+    except (sqlite3.Error, OSError) as exc:
+        return {
+            "decision": "ask",
+            "reason": f"Oh-Bros ledger is unreadable or locked ({exc}); cannot verify managed subagent dispatch.",
+        }
+
+    rewrites: list[tuple[int | None, str, list[str]]] = []
+    for target_idx, prompt, tids in targets:
+        missing_wts: list[str] = []
+        for tid in tids:
+            row = task_rows.get(tid)
+            if row is None:
+                return {
+                    "decision": "deny",
+                    "reason": f"Managed Oh-Bros task `{tid}` was not found in the ledger.",
+                }
+            agent_id = str(row.get("agent_id") or "")
+            if not agent_id.startswith("native:"):
+                return {
+                    "decision": "deny",
+                    "reason": (
+                        f"Task `{tid}` is assigned to non-native agent `{agent_id}`; "
+                        "run it via `oh-bros exec` instead of `invoke_subagent`."
+                    ),
+                }
+            state = str(row.get("state") or "").strip().lower()
+            if state not in ("prepared", "running"):
+                return {
+                    "decision": "deny",
+                    "reason": f"Task `{tid}` is in state `{state}` and cannot be dispatched via `invoke_subagent`.",
+                }
+            if workspace_root is not None:
+                raw_norm = row.get("norm_project_root")
+                task_root = str(raw_norm) if isinstance(raw_norm, str) and raw_norm else _normalize_root(str(row["project_root"]))
+                if task_root != workspace_root:
+                    return {
+                        "decision": "deny",
+                        "reason": f"Task `{tid}` belongs to a different workspace (`{row['project_root']}`).",
+                    }
+            access = str(row.get("task_access") or "").strip().lower()
+            if not access and row.get("brief_json"):
+                try:
+                    brief = json.loads(str(row["brief_json"]))
+                    if isinstance(brief, dict):
+                        access = str(brief.get("access") or "").strip().lower()
+                except (TypeError, ValueError):
+                    access = ""
+            if access == "write":
+                wt = str(row.get("worktree_path") or "").strip()
+                if not wt:
+                    return {
+                        "decision": "deny",
+                        "reason": (
+                            f"Managed native write task `{tid}` has no allocated `worktree_path`; "
+                            "refusing write dispatch without worktree isolation."
+                        ),
+                    }
+                if not _prompt_mentions_worktree(prompt, wt) and wt not in missing_wts:
+                    missing_wts.append(wt)
+        if missing_wts:
+            rewrites.append((target_idx, prompt, missing_wts))
+
+    if rewrites:
+        overwritten = deepcopy(args)
+        for target_idx, prompt, missing_wts in rewrites:
+            boundary = "\n".join(
+                f"[Oh-Bros Worktree Boundary] ONLY edit files inside: {wt}" for wt in missing_wts
+            )
+            new_prompt = f"{boundary}\n\n{prompt}"
+            if target_idx is None:
+                overwritten["Prompt"] = new_prompt
+            else:
+                overwritten["Subagents"][target_idx]["Prompt"] = new_prompt
+        return {"decision": "allow", "overwrite": overwritten}
+
+    return {"decision": "allow"}
+
+
 def handle_pre_tool(payload: dict[str, Any]) -> dict[str, Any]:
-    """Allow strict `oh-bros exec <task_id>`; block direct raw external CLI invocations."""
+    """Validate `run_command` (allow `oh-bros exec`, block direct CLIs) and `invoke_subagent`."""
     _record_host_model(payload)
-    tool_call = payload.get("toolCall", {})
-    args = tool_call.get("args", {}) if isinstance(tool_call, dict) else {}
+    tool_call = payload.get("toolCall")
+    tool_name = str(tool_call.get("name") or "").strip() if isinstance(tool_call, dict) else ""
+    raw_args = tool_call.get("args") if isinstance(tool_call, dict) else {}
+    args = raw_args if isinstance(raw_args, dict) else {}
+
+    if tool_name == "invoke_subagent":
+        return _handle_invoke_subagent(payload, args)
+
     cmd = str(args.get("CommandLine") or args.get("command") or "")
 
     # Never allow shell chaining characters to smuggle commands alongside `oh-bros exec`
-    if _ALLOWED_EXEC_RE.match(cmd) and not any(tok in cmd for tok in (";", "&&", "||", "|", "`", "$(")):
+    if _ALLOWED_EXEC_RE.match(cmd) and not any(tok in cmd for tok in (";", "&&", "||", "|", "`", "$(", "\n", "\r")):
         return {
             "decision": "allow",
             "reason": "Oh-Bros approved worker execution command.",
         }
 
-    if _DIRECT_CLI_RE.match(cmd):
+    if _command_invokes_direct_cli(cmd):
         return {
             "decision": "deny",
             "reason": (
@@ -264,7 +848,7 @@ def handle_pre_tool(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def handle_post_tool(payload: dict[str, Any]) -> dict[str, Any]:
-    """Record unique direct source edits without affecting the tool result."""
+    """Record direct core-source edits, advancing edit_seq/last_edit_at and resetting Stop block cap."""
     _record_host_model(payload)
     with suppress(OSError, ValueError):
         workspace_root, source_path = _edit_context(payload)
@@ -273,40 +857,94 @@ def handle_post_tool(payload: dict[str, Any]) -> dict[str, Any]:
             if session_path is not None:
                 with _session_lock(session_path):
                     state = _load_session(session_path, workspace_root)
-                    core_files = set(state["core_files"])
-                    if source_path is not None and source_path not in core_files:
-                        state["core_files"] = sorted(core_files | {source_path})
+                    if source_path is not None:
+                        core_files = set(state["core_files"])
+                        if source_path not in core_files:
+                            state["core_files"] = sorted(core_files | {source_path})
+                        edit_ws = workspace_root or state.get("workspace_root")
+                        if isinstance(edit_ws, str) and edit_ws:
+                            raw_ews = state.get("edit_workspaces")
+                            ews = [w for w in raw_ews if isinstance(w, str)] if isinstance(raw_ews, list) else []
+                            if edit_ws not in ews:
+                                ews.append(edit_ws)
+                            state["edit_workspaces"] = ews
+                        state["last_edit_at"] = _utc_now_iso()
+                        state["edit_seq"] = _int_field(state.get("edit_seq")) + 1
+                        state["stop_review_blocks"] = 0
+                        state["reminded_stop_review"] = False
                         _write_session(session_path, state)
     return {}
 
 
 def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
-    """Suggest delegation once per conversation after three direct source edits."""
+    """Inject read-only cached roster once (when not subagent) and Player-Coach delegation reminder."""
     _record_host_model(payload)
     with suppress(OSError, ValueError, sqlite3.Error):
         paths = resolve_paths()
         session_path = _session_path(payload, paths.data_dir)
-        if session_path is None or not session_path.exists():
+        if session_path is None:
             return {}
+
+        trusted_subagent = _is_trusted_subagent(payload)
+        has_token = _has_oh_bros_task_token(payload)
+        if not session_path.exists() and not trusted_subagent:
+            if has_token or not paths.db_path.is_file():
+                return {}
+
+        steps: list[dict[str, Any]] = []
         with _session_lock(session_path):
             state = _load_session(session_path, _workspace_root(payload))
-            if len(state["core_files"]) < 3 or state.get("reminded_delegate"):
-                return {}
-            if _has_external_task(
-                paths.db_path, "tasks.created_at >= ?", (state["started_at"],),
-                state.get("workspace_root"),
-            ):
-                return {}
-            state["reminded_delegate"] = True
-            _write_session(session_path, state)
-        return {
-            "injectSteps": [{"systemMessage": {"systemMessage": (
-                "[Oh-Bros Player-Coach Reminder] You've edited at least three core source files "
-                "directly in this conversation. Consider delegating the next substantial change "
-                "through `oh_bros_prepare` with a focused `write_scope`."
-            )}}]
-        }
+            changed = False
+            if trusted_subagent and state.get("is_subagent") is not True:
+                state["is_subagent"] = True
+                changed = True
+
+            is_subagent = state.get("is_subagent") is True
+
+            if not is_subagent and not has_token and not state.get("roster_announced"):
+                roster_msg: str | None = None
+                with suppress(OSError, sqlite3.Error, ValueError):
+                    roster_msg = _read_cached_roster(paths.db_path)
+                if roster_msg:
+                    state["roster_announced"] = True
+                    changed = True
+                    steps.append({"systemMessage": {"systemMessage": roster_msg}})
+
+            if not is_subagent and len(state["core_files"]) >= 3 and not state.get("reminded_delegate"):
+                has_ext: bool | None
+                try:
+                    has_ext = _has_external_task(
+                        paths.db_path,
+                        "tasks.created_at >= ?",
+                        (state["started_at"],),
+                        state.get("workspace_root"),
+                    )
+                except (OSError, sqlite3.Error, ValueError):
+                    has_ext = None
+                if has_ext is False:
+                    state["reminded_delegate"] = True
+                    changed = True
+                    steps.append(
+                        {
+                            "systemMessage": {
+                                "systemMessage": (
+                                    "[Oh-Bros Player-Coach Reminder] You've edited at least three core source files "
+                                    "directly in this conversation. Consider delegating the next substantial change "
+                                    "through `oh_bros_prepare` with a focused `write_scope`."
+                                )
+                            }
+                        }
+                    )
+
+            if changed:
+                _write_session(session_path, state)
+
+        if steps:
+            return {"injectSteps": steps}
     return {}
+
+
+# ── 5A: Bounded Stop Hook helpers (out-of-lock diff + strict review check) ───
 
 
 def _prepared_task_ids(db_path: Path, workspace_root: str | None, started_at: str | None = None) -> list[str]:
@@ -316,6 +954,13 @@ def _prepared_task_ids(db_path: Path, workspace_root: str | None, started_at: st
         condition += " AND tasks.created_at >= ?"
         parameters = (started_at,)
     return _external_task_ids(db_path, condition, parameters, workspace_root)
+
+
+def _safe_prepared_task_ids(db_path: Path, workspace_root: str | None, started_at: str | None = None) -> list[str]:
+    try:
+        return _prepared_task_ids(db_path, workspace_root, started_at)
+    except (OSError, ValueError, sqlite3.Error):
+        return []
 
 
 def _pending_reminder(task_ids: list[str]) -> dict[str, Any]:
@@ -330,31 +975,299 @@ def _pending_reminder(task_ids: list[str]) -> dict[str, Any]:
     }
 
 
+def _run_git_stop(cwd: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
+    if sys.platform == "win32":
+        return subprocess.run(
+            ["git", *args],
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=_STOP_GIT_TIMEOUT_S,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+    return subprocess.run(
+        ["git", *args],
+        cwd=str(cwd),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=_STOP_GIT_TIMEOUT_S,
+    )
+
+
+def _count_text_lines_in_file(path: Path) -> int:
+    try:
+        st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            return 0
+        if sys.platform == "win32" and (getattr(st, "st_file_attributes", 0) & 0x0400):
+            return 0
+        with path.open("rb") as stream:
+            data = stream.read()
+    except OSError:
+        return 0
+    if not data or b"\x00" in data[:8192]:
+        return 0
+    normalized = data.replace(b"\r\n", b"\n")
+    lines = normalized[:-1].split(b"\n") if normalized.endswith(b"\n") else normalized.split(b"\n")
+    return len(lines)
+
+
+def _count_git_changed_lines(core_files: list[str], workspace_root: str | None) -> int:
+    """Count tracked diff lines + untracked text lines for `core_files` outside `_session_lock`."""
+    if not core_files:
+        return 0
+    probe_dir: Path | None = None
+    if workspace_root:
+        candidate = Path(workspace_root)
+        if candidate.is_dir():
+            probe_dir = candidate
+    if probe_dir is None:
+        first_parent = Path(core_files[0]).parent
+        if first_parent.is_dir():
+            probe_dir = first_parent
+    if probe_dir is None:
+        return 0
+
+    try:
+        top_res = _run_git_stop(probe_dir, ["rev-parse", "--show-toplevel"])
+    except (OSError, subprocess.SubprocessError):
+        return 0
+    if top_res.returncode != 0 or not top_res.stdout.strip():
+        return 0
+
+    repo_top = Path(top_res.stdout.strip())
+    repo_top_real = os.path.realpath(str(repo_top))
+    repo_top_norm = os.path.normcase(repo_top_real)
+
+    pathspecs: list[str] = []
+    seen_specs: set[str] = set()
+    for raw_file in core_files:
+        if len(pathspecs) >= _STOP_MAX_PATHSPECS:
+            break
+        try:
+            file_real = os.path.realpath(os.path.abspath(raw_file))
+            file_norm = os.path.normcase(file_real)
+            if os.path.commonpath([file_norm, repo_top_norm]) != repo_top_norm:
+                continue
+            rel = os.path.relpath(file_real, repo_top_real).replace("\\", "/")
+            if not rel or rel in (".", "..") or rel.startswith("../"):
+                continue
+        except (OSError, ValueError):
+            continue
+        key = os.path.normcase(rel)
+        if key not in seen_specs:
+            seen_specs.add(key)
+            pathspecs.append(rel)
+
+    if not pathspecs:
+        return 0
+
+    try:
+        diff_res = _run_git_stop(
+            repo_top,
+            ["-c", "core.quotePath=false", "diff", "--numstat", "-z", "--ignore-cr-at-eol", "--no-renames", "HEAD", "--", *pathspecs],
+        )
+    except (OSError, subprocess.SubprocessError):
+        return 0
+    if diff_res.returncode != 0:
+        return 0
+
+    total_lines = 0
+    for rec in (diff_res.stdout or "").split("\0"):
+        if not rec:
+            continue
+        parts = rec.split("\t", 2)
+        if len(parts) != 3:
+            continue
+        added, removed, _fname = parts
+        if added == "-" or removed == "-":
+            continue
+        if added.isdigit():
+            total_lines += int(added)
+        if removed.isdigit():
+            total_lines += int(removed)
+
+    try:
+        tracked_res = _run_git_stop(
+            repo_top,
+            ["-c", "core.quotePath=false", "ls-files", "-z", "--", *pathspecs],
+        )
+    except (OSError, subprocess.SubprocessError):
+        tracked_res = None
+
+    if tracked_res is not None and tracked_res.returncode == 0:
+        tracked_set = {
+            os.path.normcase(p.replace("\\", "/"))
+            for p in (tracked_res.stdout or "").split("\0")
+            if p
+        }
+        for rel in pathspecs:
+            if os.path.normcase(rel) not in tracked_set:
+                total_lines += _count_text_lines_in_file(repo_top / rel)
+
+    return total_lines
+
+
+def _has_fresh_passing_external_review(
+    db_path: Path,
+    workspace_root: str | None,
+    last_edit_at: str,
+    host_family: str,
+) -> bool:
+    """Strictly verify a fresh external-family `verify_review` task in the SAME workspace with `review_verdict == 'pass'`."""
+    if not workspace_root or not db_path.is_file():
+        return False
+    cutoff_dt = _parse_utc_dt(last_edit_at)
+    if cutoff_dt is None:
+        return False
+    host_fam_cf = host_family.strip().casefold()
+
+    try:
+        with closing(_connect_readonly(db_path)) as conn:
+            conn.row_factory = sqlite3.Row
+            task_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(tasks)")}
+            run_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(runs)")}
+            if not task_cols or not run_cols:
+                return False
+            external = "tasks.agent_id NOT LIKE 'native:%'"
+            if "executor" in task_cols:
+                external += " AND tasks.executor IS NOT 'native'"
+            conn.create_function("normalize_root", 1, _normalize_root)
+            root_expr = "normalize_root(runs.project_root)"
+            if "norm_project_root" in run_cols:
+                root_expr = f"COALESCE(runs.norm_project_root, {root_expr})"
+            query = (
+                "SELECT tasks.family, tasks.created_at, tasks.result_json, tasks.brief_json "
+                "FROM tasks JOIN runs ON runs.run_id = tasks.run_id "
+                f"WHERE {external} AND tasks.role = 'verify_review' "
+                f"AND tasks.state IN ('succeeded', 'accepted') AND {root_expr} = ?"
+            )
+            rows = conn.execute(query, (workspace_root,)).fetchall()
+    except (OSError, ValueError, sqlite3.Error):
+        return False
+
+    for row in rows:
+        fam = str(row["family"] or "").strip().casefold()
+        if not fam or fam in (host_fam_cf, "unknown"):
+            continue
+        created_dt = _parse_utc_dt(row["created_at"])
+        if created_dt is None or created_dt < cutoff_dt:
+            continue
+
+        raw_result = row["result_json"]
+        if not isinstance(raw_result, str) or not raw_result.strip():
+            continue
+        try:
+            result = json.loads(raw_result)
+        except ValueError:
+            continue
+        if not isinstance(result, dict):
+            continue
+        observed = result.get("observed")
+        if not isinstance(observed, dict):
+            continue
+
+        verdict = observed.get("review_verdict")
+        if not isinstance(verdict, str) or verdict.strip().casefold() != "pass":
+            continue
+
+        review_target = observed.get("review_target")
+        if review_target is None and isinstance(row["brief_json"], str) and row["brief_json"].strip():
+            with suppress(ValueError):
+                brief = json.loads(row["brief_json"])
+                if isinstance(brief, dict):
+                    review_target = brief.get("review_target")
+        if review_target is not None:
+            if not isinstance(review_target, str) or review_target.strip() not in _VALID_STOP_REVIEW_TARGETS:
+                continue
+
+        return True
+
+    return False
+
+
+def _is_confirmed_external_offline(db_path: Path, host_family: str) -> bool:
+    """True ONLY when `agents_cache` is readable, fresh (<24h), non-empty, and has 0 healthy L2/L3 external agents."""
+    if not db_path.is_file():
+        return False
+    host_fam_cf = host_family.strip().casefold()
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=24)
+
+    try:
+        with closing(_connect_readonly(db_path)) as conn:
+            tables = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "agents_cache" not in tables:
+                return False
+            rows = conn.execute("SELECT agent_id, record_json, updated_at FROM agents_cache").fetchall()
+    except (OSError, ValueError, sqlite3.Error):
+        return False
+
+    if not rows:
+        return False
+
+    fresh_rows = 0
+    for agent_id, raw_json, updated_at in rows:
+        updated_dt = _parse_utc_dt(updated_at)
+        if updated_dt is not None and updated_dt >= cutoff:
+            fresh_rows += 1
+        try:
+            rec = json.loads(raw_json)
+        except (TypeError, ValueError):
+            return False
+        if not isinstance(rec, dict):
+            return False
+        aid = str(rec.get("agent_id") or agent_id or "").strip()
+        executor = str(rec.get("executor") or "").strip().lower()
+        if aid.startswith("native:") or executor == "native":
+            continue
+        fam = str(rec.get("family") or "").strip().casefold()
+        health = str(rec.get("health") or "").strip().upper()
+        if fam and fam not in (host_fam_cf, "unknown") and health in ("L2", "L3"):
+            return False
+
+    return fresh_rows >= 1
+
+
 def handle_stop(payload: dict[str, Any]) -> dict[str, Any]:
-    """Remind once per conversation about scoped CLI tasks and direct-edit review."""
+    """Bounded Stop hook (Decision 5A): pending tasks, out-of-lock diff gate, strict review check, 2-block cap."""
     _record_host_model(payload)
-    with suppress(OSError, ValueError, sqlite3.Error):
+    if (
+        payload.get("fullyIdle") is False
+        or str(payload.get("terminationReason") or "").upper() in {"USER_CANCELED", "ERROR"}
+        or _is_trusted_subagent(payload)
+    ):
+        return {"decision": "allow"}
+
+    with suppress(OSError, ValueError):
         paths = resolve_paths()
         workspace_root = _workspace_root(payload)
-        continuing = payload.get("continuationActive")
-        if continuing and workspace_root is None:
-            return {"decision": "allow"}
+        continuing = payload.get("continuationActive") is True
         session_path = _session_path(payload, paths.data_dir)
+
+        if continuing:
+            if session_path is not None and (session_path.exists() or workspace_root is not None):
+                with _session_lock(session_path):
+                    _load_session(session_path, workspace_root)
+            return {"decision": "allow"}
+
         if session_path is None:
-            if continuing:
-                return {"decision": "allow"}
-            return _pending_reminder(_prepared_task_ids(paths.db_path, workspace_root))
+            return _pending_reminder(_safe_prepared_task_ids(paths.db_path, workspace_root))
+
+        # Phase 1: Under lock — pending task reminders + snapshot edit state
         with _session_lock(session_path):
             existing_session = session_path.exists()
             if not existing_session and workspace_root is None:
                 return {"decision": "allow"}
             state = _load_session(session_path, workspace_root)
-            if continuing:
+            if state.get("is_subagent") is True:
                 return {"decision": "allow"}
-            workspace_root = state.get("workspace_root")
-            # With no earlier session event, the first Stop can identify tasks only by workspace.
+            effective_root = state.get("workspace_root")
             started_at = state["started_at"] if existing_session else None
-            pending = _prepared_task_ids(paths.db_path, workspace_root, started_at)
+            pending = _safe_prepared_task_ids(paths.db_path, effective_root, started_at)
             if pending:
                 raw_reminded = state.get("reminded_stop_pending")
                 reminded = set(raw_reminded) if isinstance(raw_reminded, list) else set()
@@ -363,30 +1276,90 @@ def handle_stop(payload: dict[str, Any]) -> dict[str, Any]:
                     state["reminded_stop_pending"] = sorted(reminded.union(new_ids))
                     _write_session(session_path, state)
                     return _pending_reminder(new_ids)
-            if len(state["core_files"]) < 2 or state.get("reminded_stop_review"):
+            core_files = list(state["core_files"])
+            if not core_files:
                 return {"decision": "allow"}
-            if not _has_external_task(
-                paths.db_path,
-                "tasks.role = 'verify_review' AND LOWER(tasks.family) NOT IN (?, 'unknown', '') "
-                "AND tasks.state IN ('succeeded', 'accepted') AND tasks.created_at >= ?",
-                (resolve_host_native_family(paths)[0].casefold(), state["started_at"]),
-                workspace_root,
-            ):
+            raw_ews = state.get("edit_workspaces")
+            if isinstance(raw_ews, list) and raw_ews:
+                review_workspaces = [ws if isinstance(ws, str) else "" for ws in raw_ews]
+            else:
+                review_workspaces = [effective_root] if isinstance(effective_root, str) and effective_root else []
+            snapshot_edit_seq = _int_field(state.get("edit_seq"))
+            raw_last_edit = state.get("last_edit_at")
+            last_edit_at = raw_last_edit if isinstance(raw_last_edit, str) and raw_last_edit else state["started_at"]
+
+        # Phase 2: Out of lock — git diff / untracked line counting + read-only SQLite checks
+        candidate_allow: dict[str, Any] | None = None
+        needs_review = len(core_files) >= 2
+        if not needs_review:
+            diff_root = (
+                review_workspaces[0]
+                if len(review_workspaces) == 1 and review_workspaces[0]
+                else effective_root
+            )
+            changed_lines = _count_git_changed_lines(core_files, diff_root)
+            needs_review = changed_lines > _STOP_FAST_PATH_LINE_LIMIT
+        if not needs_review:
+            candidate_allow = {"decision": "allow"}
+        else:
+            from oh_bros.discovery.engine import resolve_host_native_family
+
+            host_family = resolve_host_native_family(paths)[0]
+            review_passed = bool(review_workspaces) and all(
+                bool(ws) and _has_fresh_passing_external_review(paths.db_path, ws, last_edit_at, host_family)
+                for ws in review_workspaces
+            )
+            if review_passed:
+                candidate_allow = {"decision": "allow"}
+            elif _is_confirmed_external_offline(paths.db_path, host_family):
+                candidate_allow = {
+                    "decision": "allow",
+                    "systemMessage": "review_independence: degraded (no healthy external-family agent available).",
+                }
+
+        # Phase 3: Re-acquire lock — ALWAYS verify edit_seq before returning allow OR consuming a block
+        with _session_lock(session_path):
+            state = _read_session(session_path)
+            if _int_field(state.get("edit_seq")) != snapshot_edit_seq:
+                return {
+                    "decision": "continue",
+                    "reason": (
+                        "Oh-Bros detected concurrent direct core source edits during the Stop check. "
+                        'Please arrange an external blind review with `role="verify_review"` and '
+                        '`review_target="workspace_diff"` before stopping.'
+                    ),
+                }
+            if candidate_allow is not None:
+                return candidate_allow
+            blocks = _int_field(state.get("stop_review_blocks"))
+            if blocks < _STOP_MAX_BLOCKS:
+                state["stop_review_blocks"] = blocks + 1
                 state["reminded_stop_review"] = True
                 _write_session(session_path, state)
                 return {
                     "decision": "continue",
                     "reason": (
-                        "Oh-Bros recorded direct edits to at least two core source files. "
+                        "Oh-Bros recorded direct edits to core source files exceeding the fast-path threshold. "
                         'Please arrange an external blind review with `role="verify_review"` and '
                         '`review_target="workspace_diff"`, or confirm a low-risk exemption before stopping.'
                     ),
                 }
+            return {
+                "decision": "allow",
+                "systemMessage": (
+                    "Oh-Bros Stop hook reached its 2-block cap without a fresh passing external-family review "
+                    "(oh-bros apply still enforces Release Gate)."
+                ),
+            }
     return {"decision": "allow"}
 
 
 def run_hook(event: str) -> int:
-    raw = sys.stdin.read()
+    stdin_buf = getattr(sys.stdin, "buffer", None)
+    if stdin_buf is not None:
+        raw = bytes(stdin_buf.read()).decode("utf-8", errors="replace")
+    else:
+        raw = sys.stdin.read()
     try:
         payload = json.loads(raw) if raw.strip() else {}
     except json.JSONDecodeError:
@@ -407,8 +1380,15 @@ def run_hook(event: str) -> int:
     else:
         out = {}
 
-    sys.stdout.write(json.dumps(out, ensure_ascii=False) + "\n")
-    sys.stdout.flush()
+    rendered = json.dumps(out, ensure_ascii=False) + "\n"
+    stdout_buf = getattr(sys.stdout, "buffer", None)
+    if stdout_buf is not None:
+        sys.stdout.flush()
+        stdout_buf.write(rendered.encode("utf-8"))
+        stdout_buf.flush()
+    else:
+        sys.stdout.write(rendered)
+        sys.stdout.flush()
     return 0
 
 

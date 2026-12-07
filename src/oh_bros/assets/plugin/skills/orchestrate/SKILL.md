@@ -4,10 +4,17 @@ description: >-
   Orchestrate multi-agent software engineering tasks via Oh-Bros. Use whenever a
   task benefits from discovering available coding agents (Claude Code, Codex,
   DeepSeek Harness, native subagents), splitting work by agent strengths, running
-  isolated parallel workers, and synthesizing evidence-backed decisions.
+  isolated parallel workers, and synthesizing evidence-backed decisions. Don't use
+  for trivial single-file edits (<=50 lines, low risk), pure Q&A, or standalone
+  diff review (use `oh-bros-review`).
 ---
 
-# Oh-Bros Orchestration Procedure (M2 · Player-Coach Edition)
+# Oh-Bros Orchestration Procedure (v0.3 · Player-Coach Edition)
+
+## When NOT to Use
+- **Don't use** for trivial single-file glue/config tweaks (`≤50` lines, low risk) — take the Fast Path directly.
+- **Don't use** for standalone code review of an existing diff or branch — use `oh-bros-review`.
+- **Don't use** for pure conceptual Q&A or read-only lookups that require no multi-agent coordination.
 
 ## 1. Discover Available Agents
 Call `oh_bros_discover()` to obtain the live roster (`<200ms` incremental scan of newly installed, upgraded, or uninstalled agents, plus 3-state circuit breakers, true model families, and raw scorecards).
@@ -17,7 +24,7 @@ Call `oh_bros_discover()` to obtain the live roster (`<200ms` incremental scan o
 - If the user just re-authenticated or topped up quota, call `oh_bros_discover(refresh=true, reset_breaker="<agent>")`.
 - When the user wants to watch or steer the work visually, call `oh_bros_dashboard()` (optionally `run_id`). It opens the Oh-Bros MCP App in the Antigravity sidebar or side pane and returns only a short summary. Its `oh_bros_ui_*` tools are app-only, so don't call them yourself. Decisions the user makes in the app are recorded in the ledger. Re-read `oh_bros_status` before you decide.
 
-## 2. Player-Coach Triage (Self vs Delegate)
+## 2. Player-Coach Triage & Michelin-Squad Sizing
 
 | Scope & Nature of Work | Owner | Rule |
 | :--- | :--- | :--- |
@@ -25,10 +32,19 @@ Call `oh_bros_discover()` to obtain the live roster (`<200ms` incremental scan o
 | Tiny single-file glue/config tweak (`≤50` lines, low risk) | **Antigravity (Fast Path)** | Direct edit allowed; no need to over-orchestrate |
 | Feature implementation / refactor (`≥2` files or medium/high risk) | **Delegate via Oh-Bros** | Split non-overlapping `write_scope`; parallelize across strong agents at high/max reasoning effort |
 | Independent / adversarial test authoring & bug hunting | **Delegate via Oh-Bros** | Assign to a strong external agent (prefer cross-family from implementer) |
-| Any direct core-source edits made by Antigravity (`≥2` files) | **External Blind Review** | Treated as `google`-family code; run `review_target="workspace_diff"` before delivery |
+| Any direct core-source edits made by Antigravity (`≥2` files or `>50` lines) | **External Blind Review** | Treated as host-family code; run `review_target="workspace_diff"` before delivery |
+
+### Michelin-Squad Sizing
+- **Default to a lean Michelin squad**: assign ONE strong writer per disjoint module/track + ONE independent cross-family spec/review pass rather than spawning redundant overlapping workers.
+- **Reserve `competing_group` Best-of-N** strictly for high-uncertainty core modules (tricky algorithms, subtle concurrency, or ambiguous design trade-offs) where comparing independent cross-family solutions justifies extra cost.
+
+### 3-Stage Bugfix Workflow
+For non-trivial bugfix work, run a disciplined three-stage loop:
+1. **`expect_red`**: author or lock a minimal failing regression test in `frozen_paths` (`mode="expect_red"`) proving the bug reproduces deterministically before any production fix.
+2. **`red_to_green`**: delegate the minimal scoped production fix (`mode="red_to_green"`) with the regression test frozen so it turns green without test tampering.
+3. **`path_gates`**: run the repository's `.oh-bros.yaml` `path_gates` and an independent cross-family blind review before integration/apply.
 
 ### When NOT to Parallelize
-
 - Clarify an undefined problem or unsettled requirements with one task or the user before starting parallel implementation.
 - Freeze cross-module semantic or interface contracts in one `design` task or Architect step before dispatching writers with disjoint `write_scope`.
 - If a failure stems from missing facts, dispatch `explore` to gather evidence before retrying or rerouting.
@@ -43,7 +59,7 @@ Call `oh_bros_discover()` to obtain the live roster (`<200ms` incremental scan o
 ## 4. Prepare & Execute (Zero-Polling Wakeup)
 1. Call `oh_bros_prepare(run_id, request_id, project_root, goal, role, risk, access, write_scope, depends_on, frozen_paths, ...)`.
 2. If `executor == "cli"`, execute the exact returned `exec_command` (`oh-bros exec <task_id>`) using background `run_command` (`WaitMsBeforeAsync: 500`). Stop calling tools to let the host wake you automatically with zero polling tokens.
-3. If `executor == "native"`, invoke the corresponding built-in subagent directly, then submit its results via `oh_bros_report_submit(...)` so telemetry and `MISSION.md` stay unified.
+3. If `executor == "native"`, call `oh_bros_native_ack(run_id, task_id)` to transition `prepared → running` and acquire its live lease, include `[oh-bros task=<task_id>]` and the allocated `worktree_path` when invoking the built-in subagent, then submit its results via `oh_bros_report_submit(...)` so verification, telemetry, and `MISSION.md` stay unified.
 
 ### Multi-Model Tier Routing (`role × risk → tier`)
 
@@ -85,11 +101,11 @@ When woken up:
 
 ## 6. Integration-Layer / Workspace Blind Review & Safe Delivery
 - For `medium` risk: after write tasks are accepted and integrated, run ONE cross-family blind review over the integrated diff via `oh_bros_prepare(role="verify_review", review_target="integration", ...)` (automatically strips author/summary and excludes all implementer families).
-- If Antigravity directly modified core source files in the main workspace, run `oh_bros_prepare(role="verify_review", review_target="workspace_diff", ...)` (automatically excludes `"google"` + any integrated families).
+- If Antigravity directly modified core source files in the main workspace, run `oh_bros_prepare(role="verify_review", review_target="workspace_diff", ...)` (automatically excludes the host family + any integrated families).
 - When finishing or stopping on a block, report accepted and verified artifacts (including frozen-test results and current apply status), remaining blockers, open disagreements or unverified areas, and evidence that would trigger reconsideration.
 - Only run `oh-bros apply <run_id> --mode branch|patch|apply` after explicit user confirmation.
 
-## 7. Falsification for High-Risk Decisions
+## 7. Read-Only Architecture Falsification (High-Risk Decisions)
 
 Use only for high-risk or one-way-door research, architecture, or selection tasks without deterministic tests.
 

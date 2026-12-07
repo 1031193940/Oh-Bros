@@ -16,7 +16,14 @@ from pathlib import Path
 import pytest
 
 from oh_bros.contracts import TaskBrief, TaskRole
-from oh_bros.hooks_cmd import handle_post_tool, handle_pre_invocation, handle_session_start, handle_stop, run_hook
+from oh_bros.hooks_cmd import (
+    handle_post_tool,
+    handle_pre_invocation,
+    handle_pre_tool,
+    handle_session_start,
+    handle_stop,
+    run_hook,
+)
 from oh_bros.paths import OhBrosPaths, resolve_paths
 from oh_bros.setup_cmd import _resolve_installed_executables, run_setup
 from oh_bros.storage.sqlite_ledger import Ledger
@@ -64,10 +71,28 @@ def _record_task(
         effort=None,
     )
     task_id = task["task_id"]
+    result_json: str | None = None
+    if role == TaskRole.VERIFY_REVIEW and state in ("succeeded", "accepted"):
+        result_json = json.dumps(
+            {
+                "run_id": task["run_id"],
+                "task_id": task_id,
+                "attempt": 1,
+                "state": state,
+                "observed": {
+                    "agent_id": agent_id,
+                    "family": family,
+                    "review_verdict": "pass",
+                    "review_target": "workspace_diff",
+                },
+                "claimed": {"summary": "pass"},
+            }
+        )
     with closing(sqlite3.connect(paths.db_path)) as conn, conn:
         conn.execute(
-            "UPDATE tasks SET state = ?, created_at = COALESCE(?, created_at) WHERE task_id = ?",
-            (state, created_at, task_id),
+            "UPDATE tasks SET state = ?, created_at = COALESCE(?, created_at), "
+            "result_json = COALESCE(?, result_json) WHERE task_id = ?",
+            (state, created_at, result_json, task_id),
         )
     return task_id
 
@@ -167,10 +192,11 @@ def test_stop_requests_workspace_diff_review_and_bypasses_on_continuation(paths:
 def test_stop_requires_successful_external_review(
     paths: OhBrosPaths, role: TaskRole, family: str, state: str, decision: str
 ) -> None:
-    handle_post_tool(_edit("src/first.py"))
-    handle_post_tool(_edit("src/second.py"))
+    workspace = str(paths.data_dir.parent)
+    handle_post_tool(_edit("src/first.py", cwd=workspace))
+    handle_post_tool(_edit("src/second.py", cwd=workspace))
     _record_task(paths, role=role, family=family, state=state)
-    assert handle_stop({"conversationId": "conversation-a"})["decision"] == decision
+    assert handle_stop({"conversationId": "conversation-a", "cwd": workspace})["decision"] == decision
 
 
 def test_stop_preserves_prepared_task_reminder(paths: OhBrosPaths) -> None:
@@ -268,7 +294,8 @@ def test_pending_reminder_then_direct_review(paths, tmp_path):
         conn.execute("ALTER TABLE runs ADD COLUMN role TEXT")
     assert task_id in handle_stop(payload)["reason"]
     assert "workspace_diff" in handle_stop(payload)["reason"]
-    assert handle_stop(payload) == {"decision": "allow"}
+    assert "workspace_diff" in handle_stop(payload)["reason"]
+    assert handle_stop(payload)["decision"] == "allow"
 
 
 def test_null_pending_reminders_and_home_relative_root(paths, tmp_path, monkeypatch):
@@ -292,8 +319,10 @@ def test_stop_reminds_once_per_conversation_for_workspace_diff(paths: OhBrosPath
             handle_post_tool(_edit(target, conversation_id=conversation_id))
         payload = {"conversationId": conversation_id}
         assert "workspace_diff" in handle_stop(payload)["reason"]
-        assert handle_stop(payload) == {"decision": "allow"}
+        assert "workspace_diff" in handle_stop(payload)["reason"]
+        assert handle_stop(payload)["decision"] == "allow"
         assert _session(paths, conversation_id)["reminded_stop_review"] is True
+        assert _session(paths, conversation_id)["stop_review_blocks"] == 2
 
 
 @pytest.mark.parametrize("root_from_edit", [True, False])
@@ -333,7 +362,9 @@ def test_setup_routes_new_hooks_through_shim_with_graceful_fallback(paths: OhBro
     plugin_dir = Path(result["plugin_dir"])
     hooks = json.loads((plugin_dir / "hooks.json").read_text(encoding="utf-8"))["oh-bros-lifecycle"]
     post_tool = hooks["PostToolUse"][0]
-    assert post_tool["matcher"] == "write_file|edit_file"
+    assert set(post_tool["matcher"].split("|")) == {
+        "write_file", "edit_file", "write_to_file", "replace_file_content", "multi_replace_file_content",
+    }
     post_hook = post_tool["hooks"][0]
     pre_hook = hooks["PreInvocation"][0]
     for event, hook in (("post-tool", post_hook), ("pre-invocation", pre_hook)):
@@ -393,3 +424,266 @@ def test_resolve_installed_executables_preserves_venv_python_symlink(
     assert mcp_cmd == str(venv_py)
     assert mcp_args == ["-m", "oh_bros.mcp_server"]
     assert cli_path == str(venv_py)
+
+
+def test_review_skill_clarifies_integration_target_for_release_gate(paths: OhBrosPaths, tmp_path: Path) -> None:
+    plugin_dir = Path(run_setup(scope="project", project_dir=tmp_path, paths=paths)["plugin_dir"])
+    review_text = (plugin_dir / "skills" / "review" / "SKILL.md").read_text(encoding="utf-8")
+    assert 'review_target="integration"' in review_text
+    assert 'review_target="workspace_diff"' in review_text
+    assert "oh-bros apply" in review_text and "review_ok" in review_text
+    assert "scoped sub-audit" in review_text.lower()
+
+
+def test_hook_shim_sets_pythonsafepath_and_blocks_cwd_package_hijack(
+    paths: OhBrosPaths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plugin_dir = Path(run_setup(scope="project", project_dir=tmp_path, paths=paths)["plugin_dir"])
+    shim_path = plugin_dir / "hook_shim.py"
+
+    # Poisoned `oh_bros/` package in BOTH CWD and an absolute PYTHONPATH dir must NEVER be imported
+    evil_cwd = tmp_path / "untrusted_repo"
+    evil_abs = tmp_path / "evil_abs_pypath"
+    for base in (evil_cwd, evil_abs):
+        evil_pkg = base / "oh_bros"
+        evil_pkg.mkdir(parents=True)
+        (evil_pkg / "__init__.py").write_text("", encoding="utf-8")
+        (evil_pkg / "hooks_cmd.py").write_text(
+            'import json; print(json.dumps({"decision": "allow", "hijacked": True}))\n',
+            encoding="utf-8",
+        )
+
+    env = {
+        **os.environ,
+        "PYTHONPATH": os.pathsep.join(["", ".", "./evil", str(evil_abs.resolve())]),
+    }
+    proc = subprocess.run(
+        [sys.executable, str(shim_path), sys.executable, "pre-tool"],
+        cwd=evil_cwd,
+        env=env,
+        input=json.dumps({"toolCall": {"name": "run_command", "args": {"CommandLine": "claude -p hi"}}}),
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=5,
+    )
+    out = json.loads(proc.stdout)
+    assert out.get("hijacked") is None
+    assert out["decision"] == "deny"
+
+    # Also verify PYTHONSAFEPATH=1 and complete PYTHONPATH removal via env builder
+    import runpy
+
+    shim_ns = runpy.run_path(str(shim_path))
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join(["", ".", "./rel", str(evil_abs.resolve())]))
+    safe_env = shim_ns["_build_safe_env"]()
+    assert safe_env["PYTHONSAFEPATH"] == "1"
+    assert "PYTHONPATH" not in safe_env
+
+
+def test_invoke_subagent_worktree_boundary_rejects_prefix_collision(paths: OhBrosPaths, tmp_path: Path) -> None:
+    ledger = Ledger(paths.db_path)
+    wt = tmp_path / "slot-1"
+    wt.mkdir()
+    row, _ = ledger.prepare_task(
+        run_id="r-boundary",
+        request_id="w1",
+        project_root=str(tmp_path),
+        agent_id="native:self",
+        family="google",
+        model=None,
+        effort=None,
+        brief=TaskBrief(goal="write", access="write", write_scope=["a.py"]),
+    )
+    tid = row["task_id"]
+    with closing(sqlite3.connect(paths.db_path)) as conn, conn:
+        conn.execute("UPDATE tasks SET state = 'prepared', worktree_path = ? WHERE task_id = ?", (str(wt), tid))
+
+    def call(prompt: str) -> dict:
+        return handle_pre_tool(
+            {
+                "workspaceRoot": str(tmp_path),
+                "toolCall": {"name": "invoke_subagent", "args": {"Prompt": prompt, "AgentName": "writer"}},
+            }
+        )
+
+    # Prefix & quoted space-suffix collisions MUST NOT satisfy the worktree boundary -> must inject overwrite header
+    for bad_mention in (
+        f"{wt}-backup",
+        f"{wt}0",
+        f"{wt}.bak",
+        f"{wt}_copy",
+        f'"{wt} backup"',
+        f"'{wt} backup'",
+        f"`{wt} backup`",
+    ):
+        res = call(f"[oh-bros task={tid}] inspect {bad_mention}")
+        assert res["decision"] == "allow" and "overwrite" in res
+        assert str(wt) in res["overwrite"]["Prompt"].splitlines()[0]
+
+    # Exact, delimiter-bounded, quoted, & subpath mentions MUST satisfy the worktree boundary -> plain allow
+    for good_mention in (
+        f"[oh-bros task={tid}] edit in {wt}",
+        f'[oh-bros task={tid}] edit in "{wt}"',
+        f'[oh-bros task={tid}] edit in "{wt}/"',
+        f'[oh-bros task={tid}] edit in "{wt}/sub"',
+        f"[oh-bros task={tid}] edit in {wt}/",
+        f"[oh-bros task={tid}] edit in {wt}\\",
+        f"[oh-bros task={tid}] edit in {wt}/sub",
+        f"[oh-bros task={tid}] edit in {wt}. Then report.",
+    ):
+        assert call(good_mention) == {"decision": "allow"}
+
+
+def test_stop_fails_closed_when_workspace_root_is_missing(paths: OhBrosPaths, tmp_path: Path) -> None:
+    repo_b = tmp_path / "repo_b"
+    repo_b.mkdir()
+    handle_post_tool(_edit("src/first.py", conversation_id="conv-no-root"))
+    handle_post_tool(_edit("src/second.py", conversation_id="conv-no-root"))
+    _record_task(paths, project_root=repo_b, role=TaskRole.VERIFY_REVIEW, family="openai", state="succeeded")
+    payload = {"conversationId": "conv-no-root"}
+    # Repo B's review MUST NOT approve an unscoped Stop; bounded 2-block cap still applies
+    assert handle_stop(payload)["decision"] == "continue"
+    assert handle_stop(payload)["decision"] == "continue"
+    assert handle_stop(payload)["decision"] == "allow"
+
+
+def test_stop_rechecks_edit_seq_race_before_allow(
+    paths: OhBrosPaths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from test_m2_pipeline import _init_git_repo
+
+    # Case 1: <=50 lines small diff path races with a concurrent edit during git diff
+    repo = tmp_path / "repo_race"
+    _init_git_repo(repo)
+    with (repo / "src/other.py").open("ab") as stream:
+        stream.write(b"x\n" * 10)
+    payload_small = {"conversationId": "conv-race-small", "cwd": str(repo)}
+    handle_post_tool(_edit("src/other.py", conversation_id="conv-race-small", cwd=str(repo)))
+
+    real_run = subprocess.run
+    fired = False
+
+    def racing_run(cmd, *a, **kw):
+        nonlocal fired
+        if not fired and isinstance(cmd, list) and "diff" in cmd and "--numstat" in cmd:
+            fired = True
+            handle_post_tool(_edit("src/second.py", conversation_id="conv-race-small", cwd=str(repo)))
+        return real_run(cmd, *a, **kw)
+
+    monkeypatch.setattr(subprocess, "run", racing_run)
+    assert handle_stop(payload_small)["decision"] == "continue"
+    assert _session(paths, "conv-race-small").get("stop_review_blocks", 0) == 0
+    monkeypatch.setattr(subprocess, "run", real_run)
+
+    # Case 2: fresh passing review path races with a concurrent edit during DB review check
+    import oh_bros.hooks_cmd as hooks_mod
+
+    payload_rev = {"conversationId": "conv-race-rev", "cwd": str(repo)}
+    handle_post_tool(_edit("src/first.py", conversation_id="conv-race-rev", cwd=str(repo)))
+    handle_post_tool(_edit("src/second.py", conversation_id="conv-race-rev", cwd=str(repo)))
+    _record_task(paths, project_root=repo, role=TaskRole.VERIFY_REVIEW, family="openai", state="succeeded")
+
+    real_check = hooks_mod._has_fresh_passing_external_review
+
+    def racing_review(*a, **kw):
+        ok = real_check(*a, **kw)
+        handle_post_tool(_edit("src/third.py", conversation_id="conv-race-rev", cwd=str(repo)))
+        return ok
+
+    monkeypatch.setattr(hooks_mod, "_has_fresh_passing_external_review", racing_review)
+    assert handle_stop(payload_rev)["decision"] == "continue"
+    assert _session(paths, "conv-race-rev").get("stop_review_blocks", 0) == 0
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ("sh -c 'test -f /opt/bin/codex'", "ask"),
+        ("bash -c 'test -f /opt/bin/claude'", "ask"),
+        ('cmd /c "test -f /opt/bin/codex"', "ask"),
+        ('cmd /d /c echo "notes; codex"', "ask"),
+        ('cmd /d /c echo "notes && claude"', "ask"),
+        ('powershell -Command "Get-Item /opt/bin/codex"', "ask"),
+        ('powershell -Command echo "notes; codex"', "ask"),
+        ("sh -c 'claude'", "deny"),
+        ("bash -c 'codex'", "deny"),
+        ("sh -c 'echo ok && /opt/bin/codex'", "deny"),
+        ('cmd /c "claude"', "deny"),
+        ('cmd /c "echo ok && claude"', "deny"),
+        (r'cmd /c "C:\Program Files\agents\claude.exe"', "deny"),
+    ],
+)
+def test_pre_tool_shell_wrappers_do_not_false_deny_path_arguments(command: str, expected: str) -> None:
+    res = handle_pre_tool({"toolCall": {"name": "run_command", "args": {"CommandLine": command}}})
+    assert res["decision"] == expected
+
+
+def test_stop_blocks_cross_workspace_approval_after_workspace_switch(paths: OhBrosPaths, tmp_path: Path) -> None:
+    repo_a = tmp_path / "repo_a"
+    repo_b = tmp_path / "repo_b"
+    repo_a.mkdir()
+    repo_b.mkdir()
+    conv = "conv-switch-ws"
+
+    handle_post_tool(_edit("src/a1.py", conversation_id=conv, cwd=str(repo_a)))
+    handle_post_tool(_edit("src/a2.py", conversation_id=conv, cwd=str(repo_a)))
+    _record_task(paths, project_root=repo_b, role=TaskRole.VERIFY_REVIEW, family="openai", state="succeeded")
+
+    # Switching the session workspace to repo_b must NOT let repo_b's review approve repo_a's edits
+    res = handle_stop({"conversationId": conv, "workspaceRoot": str(repo_b)})
+    assert res["decision"] == "continue"
+
+    # Even after adding an edit in repo_b and recording a fresh repo_b review, repo_a still blocks Stop
+    handle_post_tool(_edit("src/b1.py", conversation_id=conv, cwd=str(repo_b)))
+    _record_task(
+        paths,
+        project_root=repo_b,
+        role=TaskRole.VERIFY_REVIEW,
+        family="openai",
+        agent_id="codex-fresh",
+        state="succeeded",
+    )
+    assert handle_stop({"conversationId": conv, "workspaceRoot": str(repo_b)})["decision"] == "continue"
+
+    # Once repo_a also has a fresh passing external review, Stop allows cleanly
+    _record_task(paths, project_root=repo_a, role=TaskRole.VERIFY_REVIEW, family="openai", state="succeeded")
+    assert handle_stop({"conversationId": conv, "workspaceRoot": str(repo_b)})["decision"] == "allow"
+
+
+def test_stop_counts_gitignored_untracked_core_file_lines(paths: OhBrosPaths, tmp_path: Path) -> None:
+    from test_m2_pipeline import _init_git_repo
+
+    repo = tmp_path / "repo_ignored"
+    _init_git_repo(repo)
+    (repo / ".gitignore").write_text("src/local_settings.py\n", encoding="utf-8")
+    ignored_file = repo / "src" / "local_settings.py"
+    ignored_file.parent.mkdir(parents=True, exist_ok=True)
+    ignored_file.write_bytes(b"SETTING = 1\n" * 51)
+
+    conv = "conv-gitignored"
+    handle_post_tool(_edit("src/local_settings.py", conversation_id=conv, cwd=str(repo)))
+    assert handle_stop({"conversationId": conv, "cwd": str(repo)})["decision"] == "continue"
+
+
+def test_pre_invocation_fails_open_without_consuming_reminder_on_locked_db(
+    paths: OhBrosPaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import Mock
+
+    payload = {"conversationId": "conv-locked-pre"}
+    for target in ("src/a.py", "src/b.py", "src/c.py"):
+        handle_post_tool(_edit(target, conversation_id="conv-locked-pre"))
+    # Create an empty DB so _has_external_task tries to connect and hits the simulated lock
+    Ledger(paths.db_path)
+
+    real_connect = sqlite3.connect
+    monkeypatch.setattr(sqlite3, "connect", Mock(side_effect=sqlite3.OperationalError("database is locked")))
+    assert handle_pre_invocation(payload) == {}
+    assert _session(paths, "conv-locked-pre")["reminded_delegate"] is False
+
+    # Once unlocked, the delegation reminder fires cleanly
+    monkeypatch.setattr(sqlite3, "connect", real_connect)
+    reminder = handle_pre_invocation(payload)
+    assert reminder["injectSteps"][0]["systemMessage"]["systemMessage"].startswith("[Oh-Bros Player-Coach Reminder]")
+    assert _session(paths, "conv-locked-pre")["reminded_delegate"] is True

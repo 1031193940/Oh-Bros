@@ -6,7 +6,12 @@ import json
 import os
 import shlex
 import shutil
+import sqlite3
+import stat
+import subprocess
 import sys
+from contextlib import closing, suppress
+from datetime import datetime, timezone
 from importlib import resources
 from pathlib import Path
 from typing import Any
@@ -15,11 +20,12 @@ from oh_bros.contracts import (
     AccessMode, AgentRecord, AuthState, BreakerState, CredentialStatus, ExecutorKind,
     HealthLevel, ModelTier, RiskLevel, TaskBrief, TaskRole,
 )
-from oh_bros.discovery.engine import DiscoveryEngine
-from oh_bros.paths import APP_NAME, OhBrosPaths, ensure_dirs, resolve_paths, resolve_worktree_root
+from oh_bros.discovery.engine import DiscoveryEngine, resolve_host_native_family
+from oh_bros.paths import APP_NAME, OhBrosPaths, ensure_dirs, load_yaml_file, resolve_paths, resolve_worktree_root
 from oh_bros.routing.policy import load_routing_policy_safe
 from oh_bros.routing.router import Router
-from oh_bros.storage.sqlite_ledger import Ledger
+from oh_bros.storage.sqlite_ledger import Ledger, pid_is_alive
+from oh_bros.workspace.isolation import is_reparse_or_symlink
 
 
 def _resolve_installed_executables() -> tuple[str, list[str], str, str]:
@@ -60,8 +66,10 @@ def _copy_plugin_assets(
     mcp_args: list[str],
     cli_path: str,
     py_exe: str,
+    paths: OhBrosPaths | None = None,
 ) -> None:
     """Render bundled plugin assets into `dest_dir` with machine-resolved absolute executables."""
+    _ = (cli_path, paths)
     dest_dir.mkdir(parents=True, exist_ok=True)
     plugin_root = resources.files("oh_bros.assets").joinpath("plugin")
 
@@ -78,13 +86,17 @@ def _copy_plugin_assets(
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
 
-    # Render mcp_config.json
+    # Render mcp_config.json (propagate OH_BROS_DATA_DIR ONLY when explicitly set in os.environ)
+    server_cfg: dict[str, Any] = {
+        "command": mcp_cmd,
+        "args": mcp_args,
+    }
+    explicit_data_dir = os.environ.get("OH_BROS_DATA_DIR")
+    if explicit_data_dir is not None and explicit_data_dir.strip():
+        server_cfg["env"] = {"OH_BROS_DATA_DIR": explicit_data_dir}
     mcp_cfg = {
         "mcpServers": {
-            APP_NAME: {
-                "command": mcp_cmd,
-                "args": mcp_args,
-            }
+            APP_NAME: server_cfg,
         }
     }
     (dest_dir / "mcp_config.json").write_text(
@@ -99,29 +111,27 @@ def _copy_plugin_assets(
         if found and "windowsapps" not in found.casefold():
             shim_python = found
             break
-    shim_args = [shim_python, str((dest_dir / "hook_shim.py").resolve()), cli_path]
+    shim_args = [shim_python, str((dest_dir / "hook_shim.py").resolve()), py_exe]
     if sys.platform == "win32":
-        legacy_shim_cmd = " ".join(f'"{arg}"' for arg in shim_args)
-        shim_cmd = f'{legacy_shim_cmd} "{py_exe}"'
+        shim_cmd = " ".join(f'"{arg}"' for arg in shim_args)
     else:
-        legacy_shim_cmd = shlex.join(shim_args)
-        shim_cmd = shlex.join([*shim_args, py_exe])
+        shim_cmd = shlex.join(shim_args)
     hooks_cfg = {
         "oh-bros-lifecycle": {
             "SessionStart": [
                 {
                     "type": "command",
-                    "command": f"{legacy_shim_cmd} session-start",
+                    "command": f"{shim_cmd} session-start",
                     "timeout": 10,
                 }
             ],
             "PreToolUse": [
                 {
-                    "matcher": "run_command",
+                    "matcher": "run_command|invoke_subagent",
                     "hooks": [
                         {
                             "type": "command",
-                            "command": f"{legacy_shim_cmd} pre-tool",
+                            "command": f"{shim_cmd} pre-tool",
                             "timeout": 5,
                         }
                     ],
@@ -129,7 +139,7 @@ def _copy_plugin_assets(
             ],
             "PostToolUse": [
                 {
-                    "matcher": "write_file|edit_file",
+                    "matcher": "write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content",
                     "hooks": [
                         {
                             "type": "command",
@@ -149,7 +159,7 @@ def _copy_plugin_assets(
             "Stop": [
                 {
                     "type": "command",
-                    "command": f"{legacy_shim_cmd} stop",
+                    "command": f"{shim_cmd} stop",
                     "timeout": 5,
                 }
             ],
@@ -194,6 +204,7 @@ def run_setup(
             mcp_args=mcp_args,
             cli_path=cli_path,
             py_exe=py_exe,
+            paths=paths,
         )
         result["plugin_dir"] = str(plugin_dir)
     elif host == "generic-mcp":
@@ -279,11 +290,12 @@ def run_doctor(
 
     if not policy_err and not policy.is_default():
         router = Router(ledger, paths=paths)
+        host_family = resolve_host_native_family(paths)[0]
         for role in TaskRole:
             access = AccessMode.WRITE if role == TaskRole.IMPLEMENT else AccessMode.READ_ONLY
             brief = TaskBrief(
                 goal="doctor check", role=role, risk=RiskLevel.MEDIUM, access=access,
-                exclude_families=["google"] if role == TaskRole.VERIFY_REVIEW else [],
+                exclude_families=[host_family] if role == TaskRole.VERIFY_REVIEW else [],
             )
             decision = router.route(brief, records)
             if decision.selected_agent is None:
@@ -301,18 +313,484 @@ def run_doctor(
     }
 
 
-def run_clean(*, project_dir: Path | None = None, paths: OhBrosPaths | None = None) -> list[str]:
-    """Remove leftover external worktrees/snapshots."""
-    paths = paths or resolve_paths()
+def _norm_clean_path(path: Path | str, *, resolve: bool = True) -> str:
+    raw = os.path.expanduser(str(path))
+    expanded = os.path.realpath(os.path.abspath(raw)) if resolve else os.path.abspath(raw)
+    return os.path.normcase(expanded)
+
+
+def _path_forms(path: Path | str) -> tuple[str, str]:
+    return _norm_clean_path(path, resolve=False), _norm_clean_path(path, resolve=True)
+
+
+def _path_equals_or_contains(parent: str, child: str) -> bool:
+    try:
+        return os.path.commonpath([parent, child]) == parent
+    except ValueError:
+        return False
+
+
+def _parse_utc_iso(raw: Any) -> datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _add_path_forms(target: set[str], raw: Path | str) -> None:
+    """Add BOTH lexical and resolved forms (ONLY for expanding protection sets, never deletion sets)."""
+    lex, real = _path_forms(raw)
+    target.add(lex)
+    target.add(real)
+
+
+_OS_SYSTEM_SYMLINKS = frozenset({"/var", "/tmp", "/etc"}) if sys.platform == "darwin" else frozenset()
+
+
+def _has_reparse_or_symlink_component(path: Path) -> bool:
+    """Return True if `path` itself OR any existing ancestor component is a symlink or NTFS junction/reparse point."""
+    cur = Path(os.path.abspath(os.path.expanduser(str(path))))
+    while True:
+        parent = cur.parent
+        if parent == cur:
+            break
+        if str(cur) not in _OS_SYSTEM_SYMLINKS and is_reparse_or_symlink(cur):
+            return True
+        cur = parent
+    return False
+
+
+def _add_managed_lexical_path(target: set[str], raw: Path | str) -> None:
+    """Record a ledger-referenced managed path strictly lexically and NEVER across symlinks/junctions."""
+    candidate = Path(os.path.abspath(os.path.expanduser(str(raw))))
+    if _has_reparse_or_symlink_component(candidate):
+        return
+    target.add(_norm_clean_path(candidate, resolve=False))
+
+
+def _collect_db_clean_state(db_path: Path) -> tuple[set[Path], set[str], set[str], set[str]]:
+    """Read protected worktrees, managed paths, project roots, and active lease task IDs (read-only)."""
+    project_roots: set[Path] = set()
+    known_managed: set[str] = set()
+    protected: set[str] = set()
+    active_lease_task_ids: set[str] = set()
+    if not db_path.exists():
+        return project_roots, known_managed, protected, active_lease_task_ids
+
+    uri = f"{db_path.resolve().as_uri()}?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True, timeout=1.0)) as conn:
+        conn.row_factory = sqlite3.Row
+        tables = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        now = datetime.now(timezone.utc)
+
+        if "leases" in tables:
+            lease_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(leases)")}
+            if {"task_id", "pid", "expires_at"} <= lease_cols:
+                for row in conn.execute("SELECT task_id, pid, expires_at FROM leases"):
+                    tid = str(row["task_id"] or "").strip()
+                    if not tid:
+                        continue
+                    expires_dt = _parse_utc_iso(row["expires_at"])
+                    try:
+                        pid = int(row["pid"])
+                    except (TypeError, ValueError):
+                        pid = 0
+                    if expires_dt is None or expires_dt > now or (pid > 0 and pid_is_alive(pid)):
+                        active_lease_task_ids.add(tid)
+
+        if "runs" in tables:
+            run_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(runs)")}
+            if "project_root" in run_cols:
+                for row in conn.execute("SELECT DISTINCT project_root FROM runs WHERE COALESCE(project_root, '') != ''"):
+                    raw_root = str(row["project_root"] or "").strip()
+                    if raw_root:
+                        project_roots.add(Path(raw_root).expanduser())
+            if "integration_worktree" in run_cols:
+                has_applied = "applied_state" in run_cols
+                sel = (
+                    "SELECT integration_worktree, applied_state FROM runs WHERE COALESCE(integration_worktree, '') != ''"
+                    if has_applied
+                    else "SELECT integration_worktree, 'unapplied' AS applied_state FROM runs "
+                    "WHERE COALESCE(integration_worktree, '') != ''"
+                )
+                for row in conn.execute(sel):
+                    iw = str(row["integration_worktree"] or "").strip()
+                    if not iw:
+                        continue
+                    _add_managed_lexical_path(known_managed, iw)
+                    if str(row["applied_state"] or "unapplied") != "applied":
+                        _add_path_forms(protected, iw)
+
+        if "tasks" in tables:
+            task_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(tasks)")}
+            if {"task_id", "state", "worktree_path"} <= task_cols:
+                has_access = "access" in task_cols
+                has_integrated = "integrated" in task_cols
+                has_brief = "brief_json" in task_cols
+                select_cols = [
+                    "task_id",
+                    "state",
+                    "worktree_path",
+                    "access" if has_access else "'' AS access",
+                    "integrated" if has_integrated else "0 AS integrated",
+                    "brief_json" if has_brief else "'' AS brief_json",
+                ]
+                for row in conn.execute(f"SELECT {', '.join(select_cols)} FROM tasks"):
+                    tid = str(row["task_id"] or "").strip()
+                    state = str(row["state"] or "").strip().lower()
+                    wt = str(row["worktree_path"] or "").strip()
+                    if not wt:
+                        continue
+                    _add_managed_lexical_path(known_managed, wt)
+
+                    access = str(row["access"] or "").strip().lower()
+                    if not access and row["brief_json"]:
+                        try:
+                            brief = json.loads(str(row["brief_json"]))
+                            if isinstance(brief, dict):
+                                access = str(brief.get("access") or "").strip().lower()
+                        except (TypeError, ValueError):
+                            access = ""
+                    is_write = access == "write"
+                    is_integrated = bool(row["integrated"])
+
+                    # Protect active leases, running tasks, and ALL write tasks unless accepted & integrated.
+                    should_protect = (
+                        tid in active_lease_task_ids
+                        or state == "running"
+                        or (is_write and not (state == "accepted" and is_integrated))
+                    )
+                    if should_protect:
+                        _add_path_forms(protected, wt)
+                        wt_path = Path(wt)
+                        _add_path_forms(protected, wt_path.parent / f"{wt_path.name}.baseline")
+
+    return project_roots, known_managed, protected, active_lease_task_ids
+
+
+def _has_live_pool_lock(pool_dir: Path) -> bool:
+    try:
+        for bucket in pool_dir.iterdir():
+            if is_reparse_or_symlink(bucket) or not bucket.is_dir():
+                continue
+            locks_dir = bucket / "_locks"
+            if not locks_dir.is_dir() or is_reparse_or_symlink(locks_dir):
+                continue
+            for lock_file in locks_dir.glob("*.lock"):
+                if is_reparse_or_symlink(lock_file):
+                    continue
+                try:
+                    info = json.loads(lock_file.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    return True  # fail closed on unreadable lock
+                pid = info.get("pid") if isinstance(info, dict) else None
+                if not isinstance(pid, int) or pid_is_alive(pid):
+                    return True
+    except OSError:
+        return True
+    return False
+
+
+def _is_recognized_oh_bros_entry(entry: Path, known_managed: set[str]) -> bool:
+    """Only reserved Oh-Bros entry names (`oh-bros--t-*`, `pool`, `*.baseline*`) or exact lexical ledger paths."""
+    name = entry.name
+    if name == "pool" or name.startswith("oh-bros--t-"):
+        return True
+    if not name.startswith(".") and (name.endswith(".baseline") or ".baseline-" in name):
+        return True
+    return _norm_clean_path(entry, resolve=False) in known_managed
+
+
+def _dir_size_no_follow(target: Path, budget: int = 20000) -> int:
+    total = 0
+    remaining = budget
+    if is_reparse_or_symlink(target):
+        return 0
+    if not target.is_dir():
+        with suppress(OSError):
+            return target.lstat().st_size
+        return 0
+    stack = [target]
+    while stack and remaining > 0:
+        cur = stack.pop()
+        with suppress(OSError):
+            with os.scandir(cur) as it:
+                for entry in it:
+                    remaining -= 1
+                    if remaining <= 0:
+                        break
+                    ep = Path(entry.path)
+                    if is_reparse_or_symlink(ep):
+                        continue
+                    with suppress(OSError):
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(ep)
+                        else:
+                            total += entry.stat(follow_symlinks=False).st_size
+    return total
+
+
+def _unlink_reparse_only(path: Path) -> None:
+    """Remove a symlink or Windows junction itself without touching its target."""
+    try:
+        os.unlink(path)
+    except OSError:
+        with suppress(OSError):
+            os.rmdir(path)
+
+
+def _safe_remove_tree(target: Path) -> None:
+    """Remove `target` without ever descending into symlinks or Windows NTFS junctions."""
+    if not os.path.lexists(target) or is_reparse_or_symlink(target):
+        return
+    if not target.is_dir():
+        try:
+            os.unlink(target)
+        except PermissionError:
+            with suppress(OSError):
+                os.chmod(target, stat.S_IWRITE)
+            with suppress(OSError):
+                os.unlink(target)
+        except OSError:
+            pass
+        return
+
+    dirs_to_remove: list[Path] = []
+    stack: list[Path] = [target]
+    while stack:
+        cur = stack.pop()
+        if is_reparse_or_symlink(cur):
+            _unlink_reparse_only(cur)
+            continue
+        dirs_to_remove.append(cur)
+        try:
+            with os.scandir(cur) as it:
+                entries = list(it)
+        except OSError:
+            continue
+        for entry in entries:
+            ep = Path(entry.path)
+            if is_reparse_or_symlink(ep):
+                _unlink_reparse_only(ep)
+                continue
+            try:
+                is_dir = entry.is_dir(follow_symlinks=False)
+            except OSError:
+                is_dir = False
+            if is_dir:
+                stack.append(ep)
+            else:
+                try:
+                    os.unlink(ep)
+                except PermissionError:
+                    with suppress(OSError):
+                        os.chmod(ep, stat.S_IWRITE)
+                    with suppress(OSError):
+                        os.unlink(ep)
+                except OSError:
+                    pass
+
+    for d in reversed(dirs_to_remove):
+        try:
+            os.rmdir(d)
+        except PermissionError:
+            with suppress(OSError):
+                os.chmod(d, stat.S_IWRITE)
+            with suppress(OSError):
+                os.rmdir(d)
+        except OSError:
+            pass
+
+
+def _prune_git_worktrees(repo: Path) -> None:
+    if not repo.is_dir():
+        return
+    with suppress(OSError, subprocess.SubprocessError):
+        if sys.platform == "win32":
+            subprocess.run(
+                ["git", "worktree", "prune"],
+                cwd=str(repo),
+                capture_output=True,
+                timeout=15.0,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+        else:
+            subprocess.run(
+                ["git", "worktree", "prune"],
+                cwd=str(repo),
+                capture_output=True,
+                timeout=15.0,
+            )
+
+
+def _matches_any_project_root(target: Path, project_root_forms: set[str]) -> bool:
+    lex, real = _path_forms(target)
+    return any(
+        _path_equals_or_contains(lex, proj) or _path_equals_or_contains(real, proj)
+        for proj in project_root_forms
+    )
+
+
+def _matches_any_protected(target: Path, protected_forms: set[str]) -> bool:
+    lex, real = _path_forms(target)
+    for prot in protected_forms:
+        if (
+            _path_equals_or_contains(lex, prot)
+            or _path_equals_or_contains(real, prot)
+            or _path_equals_or_contains(prot, lex)
+            or _path_equals_or_contains(prot, real)
+        ):
+            return True
+    return False
+
+
+def clean_safe_worktrees(
+    paths: OhBrosPaths,
+    *,
+    project_dir: Path | None = None,
+    remove_empty_default_root: bool = True,
+) -> dict[str, Any]:
+    """Safely remove stale Oh-Bros worktrees while protecting active, unaccepted, unintegrated, and foreign dirs."""
     removed: list[str] = []
-    candidates = {paths.default_worktree_root}
-    if project_dir:
-        candidates.add(resolve_worktree_root(project_dir, paths=paths))
-    for root in candidates:
-        if root.exists() and root.is_dir():
-            shutil.rmtree(root, ignore_errors=True)
-            removed.append(str(root))
-    return removed
+    skipped: list[str] = []
+    bytes_freed = 0
+
+    try:
+        db_project_roots, known_managed, protected, active_lease_task_ids = _collect_db_clean_state(paths.db_path)
+    except (sqlite3.Error, OSError, ValueError) as exc:
+        fallback_skipped = [str(paths.default_worktree_root)] if paths.default_worktree_root.exists() else [str(paths.db_path)]
+        return {
+            "ok": False,
+            "error": f"Failed to read Oh-Bros ledger safely: {exc}",
+            "removed": [],
+            "skipped": fallback_skipped,
+            "approx_mb_freed": 0.0,
+        }
+
+    all_projects: list[Path] = list(db_project_roots)
+    if project_dir is not None:
+        all_projects.append(Path(project_dir).expanduser())
+
+    project_root_forms: set[str] = set()
+    for proj in all_projects:
+        _add_path_forms(project_root_forms, proj)
+
+    raw_roots: list[Path] = [paths.default_worktree_root]
+    env_wt = os.environ.get("OH_BROS_WORKTREE_ROOT")
+    if env_wt and env_wt.strip():
+        raw_roots.append(Path(os.path.abspath(os.path.expanduser(env_wt.strip()))))
+    if project_dir is not None:
+        with suppress(OSError, RuntimeError, ValueError):
+            raw_roots.append(resolve_worktree_root(Path(project_dir).expanduser(), paths=paths))
+    configured = load_yaml_file(paths.config_dir / "machine.yaml").get("worktree_root")
+    if isinstance(configured, str) and configured.strip():
+        raw_roots.append(Path(os.path.abspath(os.path.expanduser(configured.strip()))))
+    for proj in db_project_roots:
+        with suppress(OSError, RuntimeError, ValueError):
+            raw_roots.append(resolve_worktree_root(proj, paths=paths))
+
+    seen_roots: set[str] = set()
+    roots: list[Path] = []
+    symlinked_root_targets: set[str] = set()
+    for root in raw_roots:
+        key = _norm_clean_path(root, resolve=False)
+        if _has_reparse_or_symlink_component(root):
+            symlinked_root_targets.add(_norm_clean_path(root, resolve=True))
+        if key not in seen_roots:
+            seen_roots.add(key)
+            roots.append(root)
+
+    default_root_lex = _norm_clean_path(paths.default_worktree_root, resolve=False)
+
+    def _skip(path_str: str) -> None:
+        if path_str not in skipped:
+            skipped.append(path_str)
+
+    for root in roots:
+        if not os.path.lexists(root):
+            continue
+        root_lex, root_real = _path_forms(root)
+        if (
+            _has_reparse_or_symlink_component(root)
+            or root_lex in symlinked_root_targets
+            or root_real in symlinked_root_targets
+            or not root.is_dir()
+        ):
+            _skip(str(root))
+            continue
+
+        try:
+            entries = sorted(root.iterdir(), key=lambda p: p.name)
+        except OSError:
+            _skip(str(root))
+            continue
+
+        for entry in entries:
+            if is_reparse_or_symlink(entry):
+                _skip(str(entry))
+                continue
+            if _matches_any_project_root(entry, project_root_forms):
+                _skip(str(entry))
+                continue
+            if _matches_any_protected(entry, protected):
+                _skip(str(entry))
+                continue
+            if any(tid in entry.name for tid in active_lease_task_ids):
+                _skip(str(entry))
+                continue
+            if entry.name == "pool" and _has_live_pool_lock(entry):
+                _skip(str(entry))
+                continue
+            if not _is_recognized_oh_bros_entry(entry, known_managed):
+                _skip(str(entry))
+                continue
+
+            entry_size = _dir_size_no_follow(entry)
+            _safe_remove_tree(entry)
+            if not os.path.lexists(entry):
+                removed.append(str(entry))
+                bytes_freed += entry_size
+            else:
+                _skip(str(entry))
+
+        if remove_empty_default_root and root_lex == default_root_lex:
+            if (
+                not _has_reparse_or_symlink_component(root)
+                and root_lex not in symlinked_root_targets
+                and root_real not in symlinked_root_targets
+                and not _matches_any_project_root(root, project_root_forms)
+                and not _matches_any_protected(root, protected)
+            ):
+                with suppress(OSError):
+                    if not any(root.iterdir()):
+                        root.rmdir()
+                        removed.append(str(root))
+
+    pruned_keys: set[str] = set()
+    for proj in all_projects:
+        key = _norm_clean_path(proj, resolve=True)
+        if key not in pruned_keys:
+            pruned_keys.add(key)
+            _prune_git_worktrees(proj)
+
+    return {
+        "ok": True,
+        "removed": removed,
+        "skipped": skipped,
+        "approx_mb_freed": round(bytes_freed / (1024 * 1024), 2),
+    }
+
+
+def run_clean(*, project_dir: Path | None = None, paths: OhBrosPaths | None = None) -> list[str]:
+    """Remove stale external worktrees/snapshots while protecting active and unintegrated state."""
+    paths = paths or resolve_paths()
+    result = clean_safe_worktrees(paths, project_dir=project_dir, remove_empty_default_root=True)
+    return list(result.get("removed", []))
 
 
 def run_uninstall(

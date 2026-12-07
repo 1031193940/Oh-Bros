@@ -9,10 +9,12 @@ import sys
 from pathlib import Path
 
 from oh_bros import mcp_server
-from oh_bros.paths import OhBrosPaths
+from oh_bros.contracts import TaskBrief
+from oh_bros.paths import OhBrosPaths, resolve_paths
 from oh_bros.runner import execute_task
-from oh_bros.setup_cmd import run_setup, run_uninstall
+from oh_bros.setup_cmd import clean_safe_worktrees, run_setup, run_uninstall
 from oh_bros.storage.artifacts import MCP_MAX_BYTES, cap_mcp_json
+from oh_bros.storage.sqlite_ledger import Ledger
 from oh_bros.workspace.isolation import (
     cleanup_workspace,
     observe_workspace_changes,
@@ -210,3 +212,152 @@ def test_read_only_workspace_violation_detection(tmp_path: Path) -> None:
         cleanup_workspace(ws)
     assert not ws.work_dir.exists()
     assert not (proj / "sneaky.txt").exists()
+
+
+def _make_dir_link(target: Path, link: Path) -> None:
+    if sys.platform == "win32":
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        link.symlink_to(target, target_is_directory=True)
+
+
+def test_clean_skips_symlink_or_junction_worktree_root_without_deleting_target(tmp_path: Path, monkeypatch) -> None:
+    target = tmp_path / "real_target"
+    target.mkdir()
+    wt_link = tmp_path / "wt_link"
+    _make_dir_link(target, wt_link)
+
+    monkeypatch.setenv("OH_BROS_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("OH_BROS_CONFIG_DIR", str(tmp_path / "config"))
+    monkeypatch.setenv("OH_BROS_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv("OH_BROS_WORKTREE_ROOT", str(wt_link))
+
+    paths = resolve_paths()
+    assert paths.default_worktree_root == wt_link
+
+    # Empty target MUST NOT be deleted (would leave wt_link dangling!)
+    res = clean_safe_worktrees(paths, remove_empty_default_root=True)
+    assert res["ok"] is True
+    assert res["removed"] == []
+    assert target.is_dir() and wt_link.exists()
+
+    # Non-empty target containing a managed-looking child MUST NOT be traversed either
+    child = target / "oh-bros--t-0000000001"
+    child.mkdir()
+    (child / "keep.txt").write_text("safe", encoding="utf-8")
+    res2 = clean_safe_worktrees(paths, remove_empty_default_root=True)
+    assert res2["ok"] is True
+    assert res2["removed"] == []
+    assert (child / "keep.txt").read_text(encoding="utf-8") == "safe"
+
+
+def test_clean_skips_intermediate_symlink_or_junction_ancestor_in_worktree_root(
+    tmp_path: Path, monkeypatch
+) -> None:
+    real_base = tmp_path / "real_base"
+    real_wt = real_base / "wt"
+    real_wt.mkdir(parents=True)
+    alias = tmp_path / "alias"
+    _make_dir_link(real_base, alias)
+    aliased_wt = alias / "wt"
+
+    monkeypatch.setenv("OH_BROS_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("OH_BROS_CONFIG_DIR", str(tmp_path / "config"))
+    monkeypatch.setenv("OH_BROS_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv("OH_BROS_WORKTREE_ROOT", str(aliased_wt))
+
+    paths = resolve_paths()
+    assert paths.default_worktree_root == aliased_wt
+
+    # Empty nested `alias/wt` must NOT delete `real_base/wt`
+    res = clean_safe_worktrees(paths, remove_empty_default_root=True)
+    assert res["ok"] is True
+    assert res["removed"] == []
+    assert str(aliased_wt) in res["skipped"]
+    assert real_wt.is_dir()
+
+    # Non-empty nested `alias/wt` must NOT delete managed-looking children in `real_base/wt`
+    child = real_wt / "oh-bros--t-0000000001"
+    child.mkdir()
+    (child / "keep.txt").write_text("safe", encoding="utf-8")
+    res2 = clean_safe_worktrees(paths, remove_empty_default_root=True)
+    assert res2["ok"] is True
+    assert res2["removed"] == []
+    assert (child / "keep.txt").read_text(encoding="utf-8") == "safe"
+
+
+def test_clean_stale_ledger_symlink_unregistered_dash_t_and_cancelled_write(tmp_path: Path, monkeypatch) -> None:
+    import sqlite3
+    from contextlib import closing
+
+    monkeypatch.setenv("OH_BROS_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("OH_BROS_CONFIG_DIR", str(tmp_path / "config"))
+    monkeypatch.setenv("OH_BROS_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv("OH_BROS_WORKTREE_ROOT", str(tmp_path / "wt"))
+    paths = resolve_paths()
+    root = paths.default_worktree_root
+    root.mkdir(parents=True)
+
+    personal = root / "personal"
+    personal.mkdir()
+    (personal / "secret.txt").write_text("mine", encoding="utf-8")
+
+    # 1. Stale integrated task whose worktree_path now symlinks/junctions to `personal`
+    stale_link = root / "old-integrated-wt"
+    _make_dir_link(personal, stale_link)
+
+    # 2. Unregistered directory matching `<anything>-t-<10hex>` (must NOT be deleted)
+    archive = root / "archive-t-1234567890"
+    archive.mkdir()
+    (archive / "notes.txt").write_text("keep", encoding="utf-8")
+
+    # 3. Cancelled write task worktree (must stay protected)
+    cancelled_wt = root / "oh-bros--t-0000000099"
+    cancelled_wt.mkdir()
+    (cancelled_wt / "wip.py").write_text("x = 1\n", encoding="utf-8")
+
+    # 4. Genuine stale orphan Oh-Bros worktree (must be removed)
+    orphan = root / "oh-bros--t-0000000088"
+    orphan.mkdir()
+
+    ledger = Ledger(paths.db_path)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    done_row, _ = ledger.prepare_task(
+        run_id="r-clean-safety",
+        request_id="done-writer",
+        project_root=str(repo),
+        agent_id="native:self",
+        family="google",
+        model=None,
+        effort=None,
+        brief=TaskBrief(goal="done", access="write", write_scope=["a.py"]),
+    )
+    cancel_row, _ = ledger.prepare_task(
+        run_id="r-clean-safety",
+        request_id="cancel-writer",
+        project_root=str(repo),
+        agent_id="native:self",
+        family="google",
+        model=None,
+        effort=None,
+        brief=TaskBrief(goal="cancelled", access="write", write_scope=["b.py"]),
+    )
+    with closing(sqlite3.connect(paths.db_path)) as conn, conn:
+        conn.execute(
+            "UPDATE tasks SET state = 'accepted', integrated = 1, worktree_path = ? WHERE task_id = ?",
+            (str(stale_link), done_row["task_id"]),
+        )
+        conn.execute(
+            "UPDATE tasks SET state = 'cancelled', integrated = 0, worktree_path = ? WHERE task_id = ?",
+            (str(cancelled_wt), cancel_row["task_id"]),
+        )
+
+    res = clean_safe_worktrees(paths, project_dir=repo)
+    assert res["ok"] is True
+    assert not orphan.exists()
+    assert (personal / "secret.txt").read_text(encoding="utf-8") == "mine"
+    assert (archive / "notes.txt").read_text(encoding="utf-8") == "keep"
+    assert (cancelled_wt / "wip.py").read_text(encoding="utf-8") == "x = 1\n"

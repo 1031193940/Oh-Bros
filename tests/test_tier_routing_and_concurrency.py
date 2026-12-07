@@ -1233,7 +1233,11 @@ def test_stop_hook_ignores_reviews_from_previous_sessions(oh_env: OhBrosPaths, t
     from oh_bros.hooks_cmd import handle_post_tool, handle_stop
 
     def edit(target: str) -> dict[str, Any]:
-        return {"conversationId": "conv-stop", "toolCall": {"name": "write_file", "args": {"Path": target}}}
+        return {
+            "conversationId": "conv-stop",
+            "cwd": str(tmp_path),
+            "toolCall": {"name": "write_file", "args": {"Path": target}},
+        }
 
     handle_post_tool(edit("src/first.py"))
     handle_post_tool(edit("src/second.py"))
@@ -1250,17 +1254,33 @@ def test_stop_hook_ignores_reviews_from_previous_sessions(oh_env: OhBrosPaths, t
             model=None,
             effort=None,
         )
+        result_json = json.dumps(
+            {
+                "run_id": "run-reviews",
+                "task_id": row["task_id"],
+                "attempt": 1,
+                "state": "succeeded",
+                "observed": {
+                    "agent_id": "codex",
+                    "family": "openai",
+                    "review_verdict": "pass",
+                    "review_target": "workspace_diff",
+                },
+                "claimed": {"summary": "pass"},
+            }
+        )
         con = sqlite3.connect(str(oh_env.db_path))
         try:
             with con:
                 con.execute(
-                    "UPDATE tasks SET state = 'succeeded', created_at = COALESCE(?, created_at) WHERE task_id = ?",
-                    (created_at, row["task_id"]),
+                    "UPDATE tasks SET state = 'succeeded', created_at = COALESCE(?, created_at), "
+                    "result_json = ? WHERE task_id = ?",
+                    (created_at, result_json, row["task_id"]),
                 )
         finally:
             con.close()
 
     review("yesterday", "2000-01-01T00:00:00+00:00")
-    assert handle_stop({"conversationId": "conv-stop"})["decision"] == "continue"
+    assert handle_stop({"conversationId": "conv-stop", "cwd": str(tmp_path)})["decision"] == "continue"
     review("today", None)
-    assert handle_stop({"conversationId": "conv-stop"})["decision"] == "allow"
+    assert handle_stop({"conversationId": "conv-stop", "cwd": str(tmp_path)})["decision"] == "allow"
