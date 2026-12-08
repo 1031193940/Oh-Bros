@@ -133,6 +133,7 @@ logger = logging.getLogger(__name__)
 HEARTBEAT_INTERVAL_S = 15.0
 LEASE_TTL_S = 120
 QUEUE_TTL_S = 60
+_SELFCHECK_JOIN_MIN_S = 60.0
 _HOST_TAMPERING_DETAIL = "Critical host metadata modified under worktree_unconfined: "
 _SHELL_TOOLS = frozenset({"command_execution", "pwsh", "bash", "shell"})
 _FILE_INSPECTION_TOOLS = frozenset({"read", "grep", "glob"})
@@ -875,6 +876,12 @@ def _non_neg_s(value: float) -> float:
     return round(float(value), 4)
 
 
+def _selfcheck_join_timeout_s(brief_timeout_s: float, elapsed_s: float) -> float:
+    remaining = max(0.0, float(brief_timeout_s) - max(0.0, float(elapsed_s)))
+    floor = min(max(0.0, float(brief_timeout_s)), _SELFCHECK_JOIN_MIN_S)
+    return max(floor, remaining)
+
+
 def _build_phase_timings(
     *,
     start_ts: float,
@@ -1138,7 +1145,15 @@ def execute_task(
             max_parallel_writers=max_writers,
         )
     if claim is None:
-        ledger.dequeue_task(task_id)
+        if not use_decoupled_leases:
+            ledger.dequeue_task(
+                task_id,
+                **_supported_kwargs(
+                    ledger.dequeue_task,
+                    attempt=int(task_row.get("attempt") or 0),
+                    pid=os.getpid(),
+                ),
+            )
         fresh = ledger.get_task(task_id) or task_row
         obs = _observed(
             agent_id=agent.agent_id if agent else agent_id,
@@ -1474,6 +1489,7 @@ def _run_claimed_attempt(
     base_commit = run_row.get("base_commit") or head_commit
 
     ws: PreparedWorkspace | None = None
+    slot_generation: str | None = None
     wt_start = time.monotonic()
     phase_state["_wt_start"] = wt_start
     if reuse_dir and reuse_dir.exists():
@@ -1510,6 +1526,9 @@ def _run_claimed_attempt(
                 acquire_kwargs["allow_pool"] = False
         wt_dir, _used_pool = pool.acquire(
             repo_root=toplevel, base_commit=base_commit, target_dir=target_dir, **acquire_kwargs
+        )
+        slot_generation = (
+            pool.get_lock_generation(wt_dir) if hasattr(pool, "get_lock_generation") else None
         )
         ws = PreparedWorkspace(
             mode="git_worktree",
@@ -1574,8 +1593,27 @@ def _run_claimed_attempt(
 
     poisoned_workspace = True
     hydrated_baseline_dir: Path | None = None
+    selfcheck_lock = threading.Lock()
+    selfcheck_thread: threading.Thread | None = None
+
+    def _selfcheck_is_alive() -> bool:
+        with selfcheck_lock:
+            worker_t = selfcheck_thread
+        return worker_t is not None and worker_t.is_alive()
 
     def release_workspace() -> None:
+        nonlocal poisoned_workspace
+        if _selfcheck_is_alive():
+            poisoned_workspace = True
+            # Never reset, reuse, or destroy `ws.work_dir` synchronously while an in-flight
+            # background SelfCheckPortal frozen overlay is still active on it.
+            if ws is not None and ws.disposable and ws.mode == "git_worktree" and ws.base_commit:
+                ledger.enqueue_cleanup(
+                    str(ws.work_dir),
+                    "git_worktree",
+                    "Deferred cleanup: background SelfCheckPortal thread still active at exit.",
+                )
+            return
         if ws is not None and ws.disposable and ws.mode != "direct":
             if ws.mode == "git_worktree" and ws.base_commit:
                 pool.release(
@@ -1583,7 +1621,7 @@ def _run_claimed_attempt(
                     work_dir=ws.work_dir,
                     base_commit=ws.base_commit,
                     poisoned=poisoned_workspace,
-                    **_supported_kwargs(pool.release, task_id=task_id),
+                    **_supported_kwargs(pool.release, task_id=task_id, generation=slot_generation),
                 )
             else:
                 cleanup_workspace(ws)
@@ -1891,8 +1929,6 @@ def _run_claimed_attempt(
     selfcheck_portal: SelfCheckPortal | None = (
         SelfCheckPortal(attempt_dir=attempt_dir) if (not is_read_only and all_checks) else None
     )
-    selfcheck_lock = threading.Lock()
-    selfcheck_thread: threading.Thread | None = None
     portal_tampering_detected = False
     portal_tampered_files: set[str] = set()
 
@@ -1945,17 +1981,18 @@ def _run_claimed_attempt(
                 selfcheck_thread = None
                 raise
 
-    def _join_in_flight_selfcheck(timeout_s: float = 30.0) -> None:
+    def _join_in_flight_selfcheck(timeout_s: float = _SELFCHECK_JOIN_MIN_S) -> bool:
         with selfcheck_lock:
             worker_t = selfcheck_thread
         if worker_t is None or not worker_t.is_alive():
-            return
+            return True
         deadline = time.monotonic() + max(0.0, timeout_s)
         while worker_t.is_alive() and not lease_lost.is_set():
             remaining = deadline - time.monotonic()
             if remaining <= 0.0:
                 break
             worker_t.join(timeout=min(0.05, remaining))
+        return not worker_t.is_alive()
 
     total_waited_s = waited_s
     prev_round_failure_sig = str(task_row.get("last_failure_sig") or "")
@@ -1993,7 +2030,7 @@ def _run_claimed_attempt(
                         work_dir=ws.work_dir,
                         base_commit=ws.base_commit,
                         poisoned=False,
-                        **_supported_kwargs(pool.release, task_id=task_id),
+                        **_supported_kwargs(pool.release, task_id=task_id, generation=slot_generation),
                     )
                     ledger.set_task_paths(task_id, prompt_path=str(prompt_file), worktree_path="")
                 kind = FailureKind.CANCELLED if lease_lost.is_set() else FailureKind.LEASE_TIMEOUT
@@ -2428,8 +2465,11 @@ def _run_claimed_attempt(
                     tool_degraded=False,
                 )
 
+        selfcheck_still_running = False
         if not lease_lost.is_set() and not timed_out_reason:
-            _join_in_flight_selfcheck(min(30.0, max(0.2, brief.timeout_s - (time.monotonic() - start_ts))))
+            join_timeout_s = _selfcheck_join_timeout_s(brief.timeout_s, time.monotonic() - start_ts)
+            if not _join_in_flight_selfcheck(join_timeout_s):
+                selfcheck_still_running = True
             if lease_lost.is_set():
                 poisoned_workspace = True
                 obs = _observed(
@@ -2448,6 +2488,61 @@ def _run_claimed_attempt(
                     **common_obs,
                 )
                 return finish_attempt(state=TaskState.INTERRUPTED, obs=obs)
+        elif _selfcheck_is_alive():
+            selfcheck_still_running = True
+
+        if selfcheck_still_running:
+            # Fail closed: never touch `ws.work_dir` (observe/revert/final verify) concurrently while
+            # a background SelfCheckPortal frozen overlay is still active on it, and never allow
+            # SUCCEEDED or inner-heal while selfcheck is still running.
+            poisoned_workspace = True
+            with selfcheck_lock:
+                portal_tampered_now = portal_tampering_detected
+                portal_tampered_files_now = set(portal_tampered_files)
+            if not timed_out_reason:
+                failure_kind = FailureKind.TIMEOUT
+                failure_detail = "In-flight host selfcheck did not finish before final verification."
+                final_state = TaskState.FAILED
+            else:
+                final_state = TaskState.INTERRUPTED
+            claimed = parse_claimed_report(final_text)
+            phase_timings = _build_phase_timings(
+                start_ts=start_ts,
+                worktree_s=worktree_s,
+                hydrate_s=hydrate_s,
+                ttft_s=ttft_s,
+                agent_exec_s=agent_exec_s,
+                checks_s=checks_s,
+                session_resume_hit=session_resume_hit,
+            )
+            observed = _observed(
+                agent_id=agent.agent_id,
+                family=agent.family,
+                binary_path=agent.selected_binary,
+                binary_version=agent.version,
+                session_id=session_id,
+                cwd=str(ws.work_dir),
+                exit_code=exit_code,
+                duration_s=round(time.monotonic() - start_ts, 2),
+                failure_kind=failure_kind,
+                failure_detail=failure_detail,
+                tool_degraded=tool_degraded,
+                tool_use_count=tool_use_count,
+                test_tampering_detected=portal_tampered_now,
+                tampered_files=sorted(portal_tampered_files_now),
+                hydration_manifest_ref=str(hydration.manifest_path) if hydration.manifest_path else None,
+                report_artifact_ref=str(report_file),
+                events_artifact_ref=str(events_file),
+                stderr_artifact_ref=str(stderr_file),
+                liveness_diagnostics=liveness_diag,
+                phase_timings=phase_timings,
+                **common_obs,
+            )
+            result = finish_attempt(state=final_state, obs=observed, claimed=claimed)
+            all_tasks = ledger.list_tasks(task_row["run_id"])
+            all_breakers = [b.model_dump() for b in ledger.list_breakers()]
+            update_mission_file(run_dir, run=run_row, tasks=all_tasks, breakers=all_breakers)
+            return result
 
         # Step 8: Observe -> archive & auto-revert out-of-scope edits -> re-observe clean state!
         pre_obs = observe_workspace_changes(
@@ -2742,7 +2837,11 @@ def _run_claimed_attempt(
         update_mission_file(run_dir, run=run_row, tasks=all_tasks, breakers=all_breakers)
 
         poisoned_workspace = bool(
-            ws_obs.reparse_violations or ws_obs.head_moved or revert_failures or effective_tampering
+            ws_obs.reparse_violations
+            or ws_obs.head_moved
+            or revert_failures
+            or effective_tampering
+            or _selfcheck_is_alive()
         )
         return result
     raise AssertionError("Exhausted bounded verification rounds without a result.")

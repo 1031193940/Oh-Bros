@@ -28,6 +28,7 @@ import json
 import math
 import os
 import sqlite3
+import stat
 import threading
 import time
 import uuid
@@ -1528,18 +1529,34 @@ def _discard_handoff(handoff: Any) -> None:
             pass
 
 
+def _has_any_reparse_component(path: Path) -> bool:
+    """True if `path` is relative, contains `..`, or has ANY symlink/reparse component from root to leaf."""
+    if not path.is_absolute():
+        return True
+    parts = path.parts
+    if not parts or ".." in parts:
+        return True
+    cur = Path(path.anchor)
+    for part in parts[1:]:
+        cur = cur / part
+        if is_reparse_or_symlink(cur):
+            return True
+    return False
+
+
 def _resolve_auto_handoff(
     task_row: dict[str, Any], *, paths: OhBrosPaths | None = None
 ) -> tuple[Literal["clean_base", "carry_diff"], Path | None]:
     """Resolve `handoff_mode='auto'` from the previous attempt's observed evidence.
 
     Fails closed (`clean_base`) unless the evidence is from THIS attempt, every safety field is explicitly
-    present and clean, and the diff artifact is a regular non-reparse file at the exact attempt path.
+    present and clean, and the diff artifact is a regular non-reparse file at the exact attempt path with
+    no symlink/reparse point anywhere along the expected or supplied path.
     """
-    try:
-        task_attempt = int(task_row.get("attempt", 0))
-    except (TypeError, ValueError):
+    raw_task_attempt = task_row.get("attempt")
+    if not isinstance(raw_task_attempt, int) or isinstance(raw_task_attempt, bool):
         return "clean_base", None
+    task_attempt = raw_task_attempt
     if task_attempt < 1:
         return "clean_base", None
     raw = task_row.get("result_json")
@@ -1551,11 +1568,10 @@ def _resolve_auto_handoff(
         return "clean_base", None
     if not isinstance(parsed, dict):
         return "clean_base", None
-    try:
-        parsed_attempt = int(parsed.get("attempt", -1))
-    except (TypeError, ValueError):
+    raw_parsed_attempt = parsed.get("attempt")
+    if not isinstance(raw_parsed_attempt, int) or isinstance(raw_parsed_attempt, bool):
         return "clean_base", None
-    if parsed_attempt != task_attempt:
+    if raw_parsed_attempt != task_attempt:
         return "clean_base", None
     if "task_id" in parsed and parsed.get("task_id") != task_row.get("task_id"):
         return "clean_base", None
@@ -1575,20 +1591,27 @@ def _resolve_auto_handoff(
         return "clean_base", None
     eff_paths = paths or resolve_paths()
     try:
-        expected = (
+        run_id_seg = str(task_row["run_id"])
+        task_id_seg = str(task_row["task_id"])
+        for seg in (run_id_seg, task_id_seg):
+            if not seg or seg in (".", "..") or "/" in seg or "\\" in seg:
+                return "clean_base", None
+        expected_raw = (
             eff_paths.runs_dir
-            / str(task_row["run_id"])
+            / run_id_seg
             / "tasks"
-            / str(task_row["task_id"])
+            / task_id_seg
             / f"a{task_attempt}"
             / "diff.patch"
-        ).resolve()
+        )
         diff_path = Path(diff_ref)
-        if is_reparse_or_symlink(diff_path):
+        # Walk EVERY component of BOTH expected and supplied paths BEFORE `.resolve()`.
+        if _has_any_reparse_component(expected_raw) or _has_any_reparse_component(diff_path):
             return "clean_base", None
-        if diff_path.resolve() != expected:
+        if diff_path.resolve() != expected_raw.resolve():
             return "clean_base", None
-        if not diff_path.is_file():
+        st = os.lstat(diff_path)
+        if not stat.S_ISREG(st.st_mode):
             return "clean_base", None
         raw_bytes = diff_path.read_bytes()
     except (KeyError, OSError, ValueError):

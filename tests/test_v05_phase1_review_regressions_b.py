@@ -975,3 +975,439 @@ def test_f9_benchmark1_offline_emits_and_enforces_discovery_call_reduction(
     assert degraded["context_pack"]["simulated_discovery_call_reduction_pct"] < 60.0
     assert degraded["context_pack"]["ok"] is False
     assert degraded["ok"] is False
+
+
+# ── Codex Round-2 Regressions (Track B) ─────────────────────────────────────
+
+
+def test_r2_f1_in_flight_selfcheck_timeout_fails_closed_without_overlapping_verify(
+    lab: SimpleNamespace, stub_worker: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    check = _criterion("unit", f'"{sys.executable}" tests/check.py')
+    tid = _prepare_task(
+        lab,
+        "r2-selfcheck-timeout",
+        access="write",
+        write_scope=["core.py"],
+        frozen_paths=["tests/**"],
+        acceptance_criteria=[check],
+        max_inner_heal=1,
+        timeout_s=30,
+    )
+    selfcheck_started = threading.Event()
+    release_selfcheck = threading.Event()
+
+    def slow_poll(self: SelfCheckPortal, **kw: Any) -> dict[str, Any] | None:
+        req = self.attempt_dir / SELFCHECK_REQUEST_NAME
+        if not req.exists():
+            return None
+        req.unlink(missing_ok=True)
+        selfcheck_started.set()
+        release_selfcheck.wait(timeout=10.0)
+        return {"seq": 1, "all_passed": True, "test_tampering_detected": False, "tampered_files": []}
+
+    verify_calls: list[Any] = []
+
+    def _spy_verify(**kw: Any) -> VerificationSummary:
+        verify_calls.append(kw)
+        return VerificationSummary(all_passed=True, checks=[])
+
+    monkeypatch.setattr(SelfCheckPortal, "poll_and_run", slow_poll)
+    monkeypatch.setattr(runner, "verify_with_frozen_overlay", _spy_verify)
+    monkeypatch.setattr(runner, "_selfcheck_join_timeout_s", lambda brief_t, elapsed: 0.15)
+
+    # Worker fixes core.py AND touches SELFCHECK_REQUEST, waits briefly so host spawns background thread,
+    # then exits 0 (normal completion!).
+    stub_worker.scripts["r2-selfcheck-timeout"] = (
+        "Path('core.py').write_text('answer = 42\\n', encoding='utf-8')\n"
+        "(attempt / 'SELFCHECK_REQUEST').touch()\n"
+        "deadline = time.monotonic() + 3.0\n"
+        "while (attempt / 'SELFCHECK_REQUEST').exists() and time.monotonic() < deadline:\n"
+        "    time.sleep(0.02)\n"
+    )
+
+    try:
+        res = runner.execute_task(tid, paths=lab.paths)
+    finally:
+        release_selfcheck.set()
+
+    assert selfcheck_started.is_set()
+    assert res.state == TaskState.FAILED
+    assert res.observed.failure_kind == FailureKind.TIMEOUT
+    assert res.observed.failure_detail == "In-flight host selfcheck did not finish before final verification."
+    assert verify_calls == []  # NEVER overlapped final verification on ws.work_dir!
+    assert res.observed.inner_heal_rounds == 0
+    assert len(stub_worker.turns) == 1
+
+
+def test_r2_f1_release_workspace_skips_sync_reset_while_selfcheck_alive(
+    lab: SimpleNamespace, stub_worker: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    check = _criterion("unit", f'"{sys.executable}" tests/check.py')
+    tid = _prepare_task(
+        lab,
+        "r2-selfcheck-release-guard",
+        access="write",
+        write_scope=["core.py"],
+        acceptance_criteria=[check],
+        timeout_s=30,
+    )
+    selfcheck_started = threading.Event()
+    release_selfcheck = threading.Event()
+    pool_release_called: list[bool] = []
+
+    def slow_poll(self: SelfCheckPortal, **kw: Any) -> dict[str, Any] | None:
+        req = self.attempt_dir / SELFCHECK_REQUEST_NAME
+        if not req.exists():
+            return None
+        req.unlink(missing_ok=True)
+        selfcheck_started.set()
+        release_selfcheck.wait(timeout=10.0)
+        return {"seq": 1, "all_passed": True, "test_tampering_detected": False, "tampered_files": []}
+
+    orig_ws_cls = runner.PreparedWorkspace
+
+    def _disposable_ws(*args: Any, **kwargs: Any) -> Any:
+        kwargs["disposable"] = True
+        return orig_ws_cls(*args, **kwargs)
+
+    monkeypatch.setattr(runner, "PreparedWorkspace", _disposable_ws)
+    monkeypatch.setattr(SelfCheckPortal, "poll_and_run", slow_poll)
+    monkeypatch.setattr(runner, "_selfcheck_join_timeout_s", lambda brief_t, elapsed: 0.1)
+    monkeypatch.setattr(
+        runner.WorktreePool,
+        "release",
+        lambda self, **kw: pool_release_called.append(True),
+    )
+
+    stub_worker.scripts["r2-selfcheck-release-guard"] = (
+        "(attempt / 'SELFCHECK_REQUEST').touch()\n"
+        "deadline = time.monotonic() + 3.0\n"
+        "while (attempt / 'SELFCHECK_REQUEST').exists() and time.monotonic() < deadline:\n"
+        "    time.sleep(0.02)\n"
+    )
+
+    try:
+        res = runner.execute_task(tid, paths=lab.paths)
+    finally:
+        release_selfcheck.set()
+
+    assert selfcheck_started.is_set()
+    assert res.state == TaskState.FAILED
+    assert pool_release_called == []  # Never raced with live background selfcheck overlay!
+    assert lab.db.list_cleanup_queue() != []  # Deferred cleanup enqueued instead
+
+
+def test_r2_f2_runner_forwards_slot_generation_to_both_pool_release_sites(
+    lab: SimpleNamespace, stub_worker: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    release_calls: list[dict[str, Any]] = []
+    orig_release = runner.WorktreePool.release
+
+    def _spy_release(
+        self: Any,
+        *,
+        repo_root: Path,
+        work_dir: Path,
+        base_commit: str,
+        poisoned: bool = False,
+        task_id: str | None = None,
+        generation: str | None = None,
+    ) -> None:
+        release_calls.append({
+            "work_dir": work_dir,
+            "poisoned": poisoned,
+            "task_id": task_id,
+            "generation": generation,
+        })
+        orig_release(
+            self,
+            repo_root=repo_root,
+            work_dir=work_dir,
+            base_commit=base_commit,
+            poisoned=poisoned,
+            task_id=task_id,
+            generation=generation,
+        )
+
+    monkeypatch.setattr(runner.WorktreePool, "release", _spy_release)
+
+    # Site A: disposable RO workspace release in release_workspace().
+    tid_ro = _prepare_task(lab, "r2-gen-ro", role="explore", access="read_only")
+    res_ro = runner.execute_task(tid_ro, paths=lab.paths)
+    assert res_ro.state == TaskState.SUCCEEDED
+    ro_calls = [c for c in release_calls if c["task_id"] == tid_ro]
+    assert ro_calls and isinstance(ro_calls[0]["generation"], str) and len(ro_calls[0]["generation"]) > 0
+
+    # Site B: fresh unmodified write workspace release on channel lease timeout.
+    monkeypatch.setenv("OH_BROS_LEASE_WAIT_TIMEOUT_S", "0")
+    monkeypatch.setattr(Ledger, "try_acquire_channel_lease", lambda self, **kw: None)
+    tid_w = _prepare_task(lab, "r2-gen-write", access="write", write_scope=["core.py"])
+    res_w = runner.execute_task(tid_w, paths=lab.paths)
+    assert res_w.state == TaskState.INTERRUPTED
+    w_calls = [c for c in release_calls if c["task_id"] == tid_w]
+    assert w_calls and isinstance(w_calls[0]["generation"], str) and len(w_calls[0]["generation"]) > 0
+
+
+def test_r2_f7c_fence_wait_timeout_does_not_delete_live_runner_channel_ticket(
+    lab: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tid = _prepare_task(lab, "r2-fence-timeout", access="write", write_scope=["core.py"])
+
+    # Simulate the real race: Runner A times out on `_wait_for_attempt_fence` while Runner B
+    # has claimed the attempt fence (`state == 'running'`) and is queued in `lease_queue`
+    # waiting for a scarce channel lease.
+    def _fence_timeout_while_runner_b_enqueues(
+        ledger: Ledger, *, task_id: str, timeout_s: float, max_parallel_writers: int | None = None
+    ) -> tuple[None, float]:
+        claim = ledger.try_claim_attempt_fence(task_id=task_id, pid=os.getpid(), lease_ttl_s=120)
+        assert claim is not None
+        att, _ = claim
+        assert (
+            ledger.try_acquire_channel_lease(
+                task_id=task_id,
+                attempt=att,
+                bucket_key="codex:default",
+                pid=os.getpid(),
+                max_global=0,
+                max_bucket=1,
+            )
+            is None
+        )
+        return None, 0.0
+
+    monkeypatch.setattr(runner, "_wait_for_attempt_fence", _fence_timeout_while_runner_b_enqueues)
+    res = runner.execute_task(tid, paths=lab.paths)
+    assert res.state == TaskState.INTERRUPTED
+    assert res.observed.failure_kind == FailureKind.LEASE_TIMEOUT
+    assert lab.db.get_queue_status(tid) is not None
+    row = lab.db.get_task(tid)
+    assert row is not None and row["state"] == TaskState.RUNNING.value
+
+
+def test_r2_f6_acp_multi_item_content_list_and_consecutive_json_objects(tmp_path: Path) -> None:
+    work = tmp_path / "work"
+    work.mkdir()
+    _put(work, "ok.py", "x = 1\n")
+    _put(tmp_path, "escape.py", "secret = 1\n")
+
+    def eval_perm(tc: dict[str, Any], *, sandbox: str = SANDBOX_NATIVE, no_shell: bool = True) -> bool:
+        return evaluate_acp_permission(
+            tc,
+            access=AccessMode.WRITE,
+            work_dir=work,
+            attempt_dir=tmp_path / "attempt",
+            sandbox_mode=sandbox,
+            disable_shell_tools=no_shell,
+        )
+
+    # 1. Multi-item `content` list with separate JSON objects.
+    tc_list = {
+        "name": "WriteFile",
+        "kind": "edit",
+        "content": [
+            {"type": "text", "text": '{"path":"ok.py"}'},
+            {"type": "text", "text": '{"path":"../escape.py"}'},
+        ],
+    }
+    paths_list = _collect_target_paths(tc_list)
+    assert "ok.py" in paths_list and "../escape.py" in paths_list
+    assert eval_perm(tc_list) is False
+
+    # 2. Multi-item `content` list with plain text first and JSON escape second.
+    tc_mixed = {
+        "name": "Edit",
+        "kind": "edit",
+        "content": [
+            {"type": "text", "text": "Writing ok.py"},
+            {"type": "text", "text": '{"path":"../escape.py"}'},
+        ],
+    }
+    assert "../escape.py" in _collect_target_paths(tc_mixed)
+    assert eval_perm(tc_mixed) is False
+
+    # 3. Consecutive JSON objects in a single string (`{"path":"ok.py"}{"path":"../escape.py"}`).
+    tc_concat = {
+        "name": "WriteFile",
+        "kind": "edit",
+        "content": '{"path":"ok.py"}{"path":"../escape.py"}',
+    }
+    paths_concat = _collect_target_paths(tc_concat)
+    assert "ok.py" in paths_concat and "../escape.py" in paths_concat
+    assert eval_perm(tc_concat) is False
+
+    # 4. Complete JSON object followed by incomplete trailing JSON object.
+    tc_partial = {
+        "name": "WriteFile",
+        "kind": "edit",
+        "content": '{"path":"ok.py"}\n{"path":"../escape.py", "content": "incomplete',
+    }
+    paths_partial = _collect_target_paths(tc_partial)
+    assert "ok.py" in paths_partial and "../escape.py" in paths_partial
+    assert eval_perm(tc_partial) is False
+
+    # 5. Multi-item `content` list with escaping `cwd`.
+    tc_cwd_list = {
+        "name": "Bash",
+        "kind": "execute",
+        "content": [
+            {"type": "text", "text": '{"cwd":"."}'},
+            {"type": "text", "text": '{"cwd":"../escape_dir"}'},
+        ],
+    }
+    ctx_list = _collect_context_paths(tc_cwd_list)
+    assert "." in ctx_list and "../escape_dir" in ctx_list
+    assert eval_perm(tc_cwd_list, sandbox=SANDBOX_WORKTREE_UNCONFINED, no_shell=False) is False
+
+    # 6. Benign WriteFile whose JSON string body mentions `"path": "../escape.py"` MUST still be allowed.
+    tc_benign = {
+        "name": "WriteFile",
+        "kind": "edit",
+        "rawInput": {"file_path": "ok.py", "content": '{"path": "../escape.py"}'},
+        "content": '{"file_path": "ok.py", "content": "{\\"path\\": \\"../escape.py\\"}"}',
+    }
+    assert _collect_target_paths(tc_benign) == ["ok.py"]
+    assert eval_perm(tc_benign) is True
+
+
+def test_r2_f8_benchmark1_live_validity_host_config_and_arm_isolation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from oh_bros.discovery.engine import DiscoveryEngine
+    from oh_bros.routing.circuit_breaker import CircuitBreakerManager
+
+    # Seed host config files BEFORE `_run_benchmark1_live` enters isolated arm envs.
+    host_cfg_dir = resolve_paths().config_dir
+    host_cfg_dir.mkdir(parents=True, exist_ok=True)
+    (host_cfg_dir / "preferences.yaml").write_text("sandbox_mode: worktree_unconfined\n", encoding="utf-8")
+    (host_cfg_dir / "machine.yaml").write_text("machine_tag: host-win\n", encoding="utf-8")
+    (host_cfg_dir / "custom_agents.yaml").write_text("agents: {}\n", encoding="utf-8")
+
+    fake_agent = AgentRecord(
+        agent_id="codex",
+        adapter="codex",
+        display_name="Codex",
+        vendor="openai",
+        family="openai",
+        selected_binary=sys.executable,
+        health=HealthLevel.L3,
+        default_model="flagship-model",
+        capabilities=["code_read", "code_write"],
+        model_options=[
+            ModelOption(
+                slug="flagship-model",
+                provider="openai",
+                provider_channel="codex:default",
+                family="openai",
+                tier=ModelTier.FLAGSHIP,
+                efforts=["high"],
+            )
+        ],
+    )
+    monkeypatch.setattr(DiscoveryEngine, "discover", lambda self, mode="quick", **kw: [fake_agent])
+
+    def _mk_res(
+        *,
+        state: TaskState,
+        tool_use_count: int,
+        phase_timings: dict[str, Any],
+        duration_s: float = 5.0,
+    ) -> TaskExecutionResult:
+        return TaskExecutionResult(
+            run_id="r-live",
+            task_id="t1",
+            attempt=1,
+            state=state,
+            claimed=ClaimedReport(status="done" if state == TaskState.SUCCEEDED else "failed"),
+            observed=ObservedReport(
+                agent_id="codex",
+                family="openai",
+                cwd=".",
+                exit_code=0 if state == TaskState.SUCCEEDED else 1,
+                duration_s=duration_s,
+                tool_use_count=tool_use_count,
+                phase_timings=phase_timings,
+                checks=[
+                    VerificationCheckResult(
+                        id="invoice_unit",
+                        cmd="python tests/test_invoice.py",
+                        exit_code=0 if state == TaskState.SUCCEEDED else 1,
+                        passed=(state == TaskState.SUCCEEDED),
+                    )
+                ],
+            ),
+        )
+
+    # Case 1: Missing `agent_exec_s` MUST NOT fall back to `obs.duration_s`!
+    q1 = [
+        _mk_res(state=TaskState.SUCCEEDED, tool_use_count=8, phase_timings={}, duration_s=5.0),
+        _mk_res(state=TaskState.SUCCEEDED, tool_use_count=2, phase_timings={"agent_exec_s": 1.5}, duration_s=2.0),
+    ]
+    monkeypatch.setattr(runner, "execute_task", lambda tid, paths=None: q1.pop(0))
+    r_missing = bench._run_benchmark1_live(agent="codex")
+    assert r_missing["arms"]["cold_bare"]["agent_exec_s"] is None
+    assert r_missing["comparable"] is False
+    assert r_missing["measurement_valid"] is False
+    assert r_missing["ok"] is False
+    assert r_missing["comparison"] == {"tool_use_reduction_pct": None, "agent_exec_speedup": None}
+
+    # Case 2: `cold_tools == 0` MUST NOT be comparable even when both arms pass with positive exec_s!
+    q2 = [
+        _mk_res(state=TaskState.SUCCEEDED, tool_use_count=0, phase_timings={"agent_exec_s": 4.0}),
+        _mk_res(state=TaskState.SUCCEEDED, tool_use_count=0, phase_timings={"agent_exec_s": 2.0}),
+    ]
+    monkeypatch.setattr(runner, "execute_task", lambda tid, paths=None: q2.pop(0))
+    r_zero_tools = bench._run_benchmark1_live(agent="codex")
+    assert r_zero_tools["comparable"] is False
+    assert r_zero_tools["measurement_valid"] is False
+    assert r_zero_tools["ok"] is False
+    assert r_zero_tools["comparison"] == {"tool_use_reduction_pct": None, "agent_exec_speedup": None}
+
+    # Case 3: Host configs copied + per-arm Ledger/breaker isolation + extra_instructions + valid report.
+    seen_arms: list[dict[str, Any]] = []
+    q3 = [
+        _mk_res(state=TaskState.SUCCEEDED, tool_use_count=10, phase_timings={"agent_exec_s": 4.0}),
+        _mk_res(state=TaskState.SUCCEEDED, tool_use_count=3, phase_timings={"agent_exec_s": 2.0}),
+    ]
+
+    def _inspect_execute(tid: str, paths: Any = None) -> TaskExecutionResult:
+        assert paths is not None
+        arm_ledger = Ledger(paths.db_path)
+        task_row = arm_ledger.get_task(tid)
+        assert task_row is not None
+        brief = TaskBrief.model_validate_json(task_row["brief_json"])
+        if len(seen_arms) == 0:
+            # Trip a breaker inside cold_bare's Ledger: hydrated_pack MUST NOT see it!
+            CircuitBreakerManager(arm_ledger).record_failure(
+                key="channel:codex:default",
+                failure_kind=FailureKind.SANDBOX_BROKEN,
+                reason="cold arm failure",
+            )
+        seen_arms.append({
+            "db_path": paths.db_path,
+            "config_dir": paths.config_dir,
+            "prefs": (paths.config_dir / "preferences.yaml").read_text(encoding="utf-8"),
+            "machine": (paths.config_dir / "machine.yaml").read_text(encoding="utf-8"),
+            "custom": (paths.config_dir / "custom_agents.yaml").read_text(encoding="utf-8"),
+            "breakers": arm_ledger.list_breakers(),
+            "extra_instructions": brief.extra_instructions,
+        })
+        return q3.pop(0)
+
+    monkeypatch.setattr(runner, "execute_task", _inspect_execute)
+    r_ok = bench._run_benchmark1_live(agent="codex")
+    assert len(seen_arms) == 2
+    assert seen_arms[0]["db_path"] != seen_arms[1]["db_path"]
+    assert seen_arms[0]["config_dir"] != seen_arms[1]["config_dir"]
+    assert seen_arms[1]["breakers"] == []  # Cold-arm breaker NEVER poisoned warm arm!
+    for arm_info in seen_arms:
+        assert "worktree_unconfined" in arm_info["prefs"]
+        assert "host-win" in arm_info["machine"]
+        assert "agents:" in arm_info["custom"]
+        assert "SELFCHECK_REQUEST" in arm_info["extra_instructions"]
+    assert r_ok["ok"] is True
+    assert r_ok["measurement_valid"] is True
+    assert r_ok["comparable"] is True
+    assert r_ok["cold_passed"] is True
+    assert r_ok["warm_passed"] is True
+    assert r_ok["comparison"] == {"tool_use_reduction_pct": 70.0, "agent_exec_speedup": 2.0}

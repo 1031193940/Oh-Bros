@@ -185,6 +185,11 @@ class WorktreePool:
 
     # ── Public API ───────────────────────────────────────────────────────────
 
+    def get_lock_generation(self, work_dir: Path) -> str | None:
+        """Return the lock generation recorded when THIS pool instance acquired `work_dir`, if any."""
+        recorded = self._acquired.get(self._slot_key(work_dir))
+        return recorded[1] if recorded is not None else None
+
     def acquire(
         self,
         *,
@@ -293,14 +298,55 @@ class WorktreePool:
         prevents a slow attempt from clobbering a slot that was re-borrowed by a newer task after its lock was
         reclaimed (the review's `release` generation/ownership finding).
         """
-        bucket = _pool_bucket(repo_root, paths=self.paths)
+        current_bucket = _pool_bucket(repo_root, paths=self.paths)
         key = self._slot_key(work_dir)
         recorded = self._acquired.get(key)
+        in_bucket = False
+        bucket = current_bucket
         try:
-            work_dir.resolve().relative_to(bucket.resolve())
-            in_bucket = True
-        except (OSError, ValueError):
-            in_bucket = False
+            work_resolved = work_dir.resolve()
+        except OSError:
+            work_resolved = None
+
+        if work_resolved is not None and work_resolved.name != _LOCKS_DIRNAME:
+            pool_roots: list[Path] = []
+            raw_pool_roots: list[Path] = [resolve_worktree_root(repo_root, paths=self.paths) / "pool"]
+            custom_pool_dir = getattr(self.paths, "worktree_pool_dir", None) if self.paths is not None else None
+            if isinstance(custom_pool_dir, Path):
+                raw_pool_roots.append(custom_pool_dir)
+            try:
+                cur_bucket_resolved = current_bucket.resolve()
+            except OSError:
+                cur_bucket_resolved = None
+            if cur_bucket_resolved is not None and cur_bucket_resolved.parent.name == "pool":
+                raw_pool_roots.append(cur_bucket_resolved.parent)
+            for raw_root in raw_pool_roots:
+                try:
+                    resolved_root = raw_root.resolve()
+                except OSError:
+                    continue
+                if resolved_root not in pool_roots:
+                    pool_roots.append(resolved_root)
+
+            for pool_root in pool_roots:
+                if (
+                    work_resolved.is_relative_to(pool_root)
+                    and work_resolved.parent != pool_root
+                    and work_resolved.parent.parent == pool_root
+                ):
+                    in_bucket = True
+                    bucket = work_resolved.parent
+                    break
+
+            if (
+                not in_bucket
+                and cur_bucket_resolved is not None
+                and work_resolved.is_relative_to(cur_bucket_resolved)
+                and work_resolved != cur_bucket_resolved
+                and work_resolved.parent == cur_bucket_resolved
+            ):
+                in_bucket = True
+                bucket = cur_bucket_resolved
 
         if in_bucket:
             self._release_pooled(
@@ -396,12 +442,7 @@ class WorktreePool:
                     return
                 if task_id is not None and info.get("task_id") not in (None, task_id):
                     return
-                if (
-                    recorded is not None
-                    and generation is None
-                    and task_id is None
-                    and info.get("generation") != recorded[1]
-                ):
+                if recorded is not None and generation is None and info.get("generation") != recorded[1]:
                     return
                 pid = int(info.get("pid", 0) or 0)
                 live = self._lock_is_live(lock)
@@ -409,7 +450,8 @@ class WorktreePool:
                     proved = (
                         task_id is not None
                         and task_id == info.get("task_id")
-                        and (generation is None or generation == info.get("generation"))
+                        and generation is not None
+                        and generation == info.get("generation")
                     )
                     if not proved:
                         return

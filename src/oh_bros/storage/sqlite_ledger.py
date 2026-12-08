@@ -1442,9 +1442,8 @@ class Ledger:
 
     def commit_queue_timeout(self, result: TaskExecutionResult, *, queue_waited_s: float = 0.0) -> bool:
         """Record a lease-wait timeout WITHOUT consuming an attempt or polluting agent telemetry."""
-        now = utc_now_iso()
         with self._tx(immediate=True) as conn:
-            conn.execute("DELETE FROM lease_queue WHERE task_id = ?", (result.task_id,))
+            now = utc_now_iso()
             task = conn.execute(
                 "SELECT state, attempt FROM tasks WHERE task_id = ?", (result.task_id,)
             ).fetchone()
@@ -1452,6 +1451,7 @@ class Ledger:
                 return False
             if task["state"] not in (TaskState.QUEUED.value, TaskState.PREPARED.value):
                 return False
+            conn.execute("DELETE FROM lease_queue WHERE task_id = ?", (result.task_id,))
             conn.execute(
                 """
                 UPDATE tasks
@@ -1474,10 +1474,10 @@ class Ledger:
 
     def refresh_lease(self, slot_id: str, lease_ttl_s: int = 120, *, ttl_s: int | None = None) -> bool:
         effective_ttl = lease_ttl_s if ttl_s is None else ttl_s
-        now_dt = _now()
-        now_iso = _iso(now_dt)
-        exp_iso = _iso(now_dt + timedelta(seconds=effective_ttl))
         with self._tx(immediate=True) as conn:
+            now_dt = _now()
+            now_iso = _iso(now_dt)
+            exp_iso = _iso(now_dt + timedelta(seconds=effective_ttl))
             lease = conn.execute("SELECT * FROM leases WHERE slot_id = ?", (slot_id,)).fetchone()
             if lease is None:
                 return False

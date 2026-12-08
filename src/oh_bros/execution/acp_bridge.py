@@ -170,21 +170,28 @@ def _drain_stream_lines(
         on_line(bytes(buf))
 
 
-def _extract_content_text(content: Any) -> str:
+def _extract_content_item_texts(content: Any) -> list[str]:
+    """Return individual text segments from ACP `content`, preserving list item boundaries."""
     if isinstance(content, str):
-        return content
+        return [content] if content else []
     if isinstance(content, dict):
         if isinstance(content.get("text"), str):
-            return content["text"]
+            return [content["text"]] if content["text"] else []
         if "content" in content:
-            return _extract_content_text(content.get("content"))
+            return _extract_content_item_texts(content.get("content"))
         if isinstance(content.get("output"), str):
-            return content["output"]
-        return ""
+            return [content["output"]] if content["output"] else []
+        return []
     if isinstance(content, list):
-        parts = [_extract_content_text(item) for item in content]
-        return "\n".join(part for part in parts if part)
-    return ""
+        parts: list[str] = []
+        for item in content:
+            parts.extend(_extract_content_item_texts(item))
+        return parts
+    return []
+
+
+def _extract_content_text(content: Any) -> str:
+    return "\n".join(_extract_content_item_texts(content))
 
 
 def _config_option_values(option: dict[str, Any]) -> list[str]:
@@ -296,37 +303,63 @@ def _extract_mapping_paths(mapping: dict[str, Any], allowed_keys: frozenset[str]
     return paths
 
 
-def _extract_top_level_json_paths(text: str, allowed_keys: frozenset[str]) -> list[str]:
-    """Extract path fields from complete or partially streamed top-level JSON tool-call arguments."""
-    s = text.lstrip()
-    if not s.startswith("{"):
-        return []
-    try:
-        parsed = json.loads(s)
-        if isinstance(parsed, dict):
-            return _extract_mapping_paths(parsed, allowed_keys)
-    except (ValueError, RecursionError):
-        pass
-    dec, paths, idx, n = json.JSONDecoder(), [], 1, len(s)
+def _extract_partial_json_object_paths(
+    text: str, start: int, allowed_keys: frozenset[str]
+) -> list[str]:
+    """Best-effort extract path fields from an incomplete JSON object starting at `text[start] == '{'`."""
+    dec, paths, idx, n = json.JSONDecoder(), [], start + 1, len(text)
     while idx < n:
-        while idx < n and s[idx] in " \t\r\n,":
+        while idx < n and text[idx] in " \t\r\n,":
             idx += 1
-        if idx >= n or s[idx] != '"':
+        if idx >= n or text[idx] != '"':
             break
         try:
-            key, idx = dec.raw_decode(s, idx)
-            while idx < n and s[idx] in " \t\r\n":
+            key, idx = dec.raw_decode(text, idx)
+            while idx < n and text[idx] in " \t\r\n":
                 idx += 1
-            if idx >= n or s[idx] != ":":
+            if idx >= n or text[idx] != ":":
                 break
             idx += 1
-            while idx < n and s[idx] in " \t\r\n":
+            while idx < n and text[idx] in " \t\r\n":
                 idx += 1
-            val, idx = dec.raw_decode(s, idx)
+            val, idx = dec.raw_decode(text, idx)
         except (ValueError, RecursionError):
             break
         if isinstance(key, str) and key.casefold() in allowed_keys:
             paths.extend(_extract_mapping_paths({key: val}, allowed_keys))
+    return paths
+
+
+def _extract_top_level_json_paths(text: str, allowed_keys: frozenset[str]) -> list[str]:
+    """Extract path fields from ALL consecutive complete or trailing-partial top-level JSON objects."""
+    dec, paths, idx, n = json.JSONDecoder(), [], 0, len(text)
+    while idx < n:
+        while idx < n and text[idx] in " \t\r\n,;":
+            idx += 1
+        if idx >= n or text[idx] != "{":
+            break
+        try:
+            obj, end_idx = dec.raw_decode(text, idx)
+        except (ValueError, RecursionError):
+            paths.extend(_extract_partial_json_object_paths(text, idx, allowed_keys))
+            break
+        if isinstance(obj, dict):
+            paths.extend(_extract_mapping_paths(obj, allowed_keys))
+        idx = end_idx
+    return paths
+
+
+def _extract_content_json_paths(content: Any, allowed_keys: frozenset[str]) -> list[str]:
+    """Extract JSON paths from EACH `content` item individually as well as concatenated streams."""
+    items = _extract_content_item_texts(content)
+    if not items:
+        return []
+    paths: list[str] = []
+    for item in items:
+        paths.extend(_extract_top_level_json_paths(item, allowed_keys))
+    if len(items) > 1:
+        paths.extend(_extract_top_level_json_paths("\n".join(items), allowed_keys))
+        paths.extend(_extract_top_level_json_paths("".join(items), allowed_keys))
     return paths
 
 
@@ -358,9 +391,7 @@ def _collect_target_paths(tool_call: dict[str, Any]) -> list[str]:
     streamed = tool_call.get("_streamed_content_text")
     if isinstance(streamed, str) and streamed:
         paths.extend(_extract_top_level_json_paths(streamed, _FILE_TARGET_INPUT_KEYS))
-    raw_text = _extract_content_text(tool_call.get("content"))
-    if raw_text:
-        paths.extend(_extract_top_level_json_paths(raw_text, _FILE_TARGET_INPUT_KEYS))
+    paths.extend(_extract_content_json_paths(tool_call.get("content"), _FILE_TARGET_INPUT_KEYS))
     historical = tool_call.get("_historical_target_paths")
     if isinstance(historical, list):
         paths.extend(p for p in historical if isinstance(p, str) and p.strip())
@@ -374,9 +405,7 @@ def _collect_context_paths(tool_call: dict[str, Any]) -> list[str]:
     streamed = tool_call.get("_streamed_content_text")
     if isinstance(streamed, str) and streamed:
         paths.extend(_extract_top_level_json_paths(streamed, _CONTEXT_PATH_INPUT_KEYS))
-    raw_text = _extract_content_text(tool_call.get("content"))
-    if raw_text:
-        paths.extend(_extract_top_level_json_paths(raw_text, _CONTEXT_PATH_INPUT_KEYS))
+    paths.extend(_extract_content_json_paths(tool_call.get("content"), _CONTEXT_PATH_INPUT_KEYS))
     historical = tool_call.get("_historical_context_paths")
     if isinstance(historical, list):
         paths.extend(p for p in historical if isinstance(p, str) and p.strip())

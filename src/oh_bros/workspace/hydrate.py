@@ -211,9 +211,9 @@ def _entry_signature(hasher: Any, label: str, st: os.stat_result) -> None:
 def _compute_venv_manifest_digest(work_dir: Path) -> str:
     """Fast, deterministic fingerprint of the hydrated `.venv` contents.
 
-    Hashes `pyvenv.cfg`, the venv `bin`/`Scripts` entry names+sizes, and `site-packages` top-level entries
-    plus `.dist-info/{METADATA,RECORD}` path/size/mtime. The warm-hydration stamp itself and every
-    `__pycache__` are excluded, so writing the stamp can never invalidate its own digest.
+    Hashes `pyvenv.cfg`, the venv `bin`/`Scripts` entry names+sizes, and every regular file inside
+    `site-packages` recursively by `(rel_path, size, mtime_ns)`. The warm-hydration stamp itself,
+    every `__pycache__` directory, and `.pyc`/`.pyo` bytecode files are excluded.
     """
     hasher = hashlib.sha256()
     venv = work_dir / ".venv"
@@ -262,29 +262,42 @@ def _compute_venv_manifest_digest(work_dir: Path) -> str:
         seen_site.add(site_key)
         if not site_packages.is_dir() or is_reparse_or_symlink(site_packages):
             continue
-        try:
-            entries = sorted(site_packages.iterdir(), key=lambda p: p.name)
-        except OSError:
-            entries = []
-        for entry in entries:
-            if entry.name == "__pycache__" or entry.name == ".oh-bros-hydrate.stamp":
-                continue
+        base_label = site_packages.relative_to(venv).as_posix()
+        stack: list[tuple[Path, str]] = [(site_packages, base_label)]
+        while stack:
+            cur_dir, cur_prefix = stack.pop()
             try:
-                st = os.lstat(entry)
+                with os.scandir(cur_dir) as it:
+                    dir_entries = sorted(it, key=lambda e: e.name)
             except OSError:
                 continue
-            label = site_packages.relative_to(venv).as_posix()
-            _entry_signature(hasher, f"{label}/{entry.name}", st)
-            if entry.name.endswith(".dist-info") and stat.S_ISDIR(st.st_mode):
-                for dist_name in ("METADATA", "RECORD"):
-                    dist_file = entry / dist_name
-                    try:
-                        dst = os.lstat(dist_file)
-                    except OSError:
+            subdirs: list[tuple[Path, str]] = []
+            for de in dir_entries:
+                name = de.name
+                if name in ("__pycache__", ".oh-bros-hydrate.stamp"):
+                    continue
+                try:
+                    st = de.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                rel_label = f"{cur_prefix}/{name}"
+                if stat.S_ISDIR(st.st_mode):
+                    _entry_signature(hasher, rel_label, st)
+                    entry_path = Path(de.path)
+                    if not is_reparse_or_symlink(entry_path):
+                        subdirs.append((entry_path, rel_label))
+                elif stat.S_ISLNK(st.st_mode):
+                    _entry_signature(hasher, rel_label, st)
+                elif stat.S_ISREG(st.st_mode):
+                    if name.lower().endswith((".pyc", ".pyo")):
                         continue
-                    _entry_signature(hasher, f"{label}/{entry.name}/{dist_name}", dst)
-                    hasher.update(str(int(dst.st_mtime_ns)).encode("ascii"))
+                    _entry_signature(hasher, rel_label, st)
+                    hasher.update(str(int(st.st_mtime_ns)).encode("ascii"))
                     hasher.update(b"\0")
+                else:
+                    _entry_signature(hasher, rel_label, st)
+            for sub in reversed(subdirs):
+                stack.append(sub)
     return hasher.hexdigest()
 
 

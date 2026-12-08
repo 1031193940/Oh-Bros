@@ -710,3 +710,321 @@ def test_auto_handoff_rejects_wrong_or_reparse_diff_path(
     empty.write_text("", encoding="utf-8")
     empty_result = {"task_id": task_id, "attempt": 2, "observed": obs_for(empty)}
     assert resolved(empty_result) == ("clean_base", None)
+
+
+# ── Codex Round-2 Regressions (Track A) ─────────────────────────────────────
+
+
+def test_r2_release_enforces_recorded_generation_even_when_task_id_matches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bucket = tmp_path / "pool" / "bucket"
+    pool = make_pool(bucket, monkeypatch)
+    slot = bucket / "slot-same-task"
+    marker = put(slot, "keep.txt", "keep")
+    lock = pool._lock_path(bucket, slot)
+    # Same-task retry: pool recorded gen-old for "same-task", but disk lock now has gen-new.
+    pool._acquired[pool._slot_key(slot)] = ("same-task", "gen-old")
+    assert pool.get_lock_generation(slot) == "gen-old"
+    put_lock(lock, pid=os.getpid(), task_id="same-task", lease_mode="task", generation="gen-new")
+
+    calls: list[str] = []
+    monkeypatch.setattr(pool, "_reset_pooled_worktree", lambda *a, **kw: calls.append("reset") or True)
+    monkeypatch.setattr(pool, "_destroy_worktree", lambda *a, **kw: calls.append("destroy"))
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    # Passing task_id without explicit generation MUST NOT bypass recorded generation check!
+    pool.release(repo_root=repo, work_dir=slot, base_commit="base", task_id="same-task")
+    assert calls == []
+    assert marker.read_text(encoding="utf-8") == "keep"
+    assert json.loads(lock.read_text(encoding="utf-8"))["generation"] == "gen-new"
+
+    # Foreign live PID with same task_id and fresh pool (no recorded state) also requires matching generation.
+    put_lock(lock, pid=424242, task_id="same-task", lease_mode="task", generation="gen-new")
+    fresh_pool = make_pool(bucket, monkeypatch)
+    monkeypatch.setattr(fresh_pool, "_reset_pooled_worktree", lambda *a, **kw: calls.append("reset") or True)
+    monkeypatch.setattr(fresh_pool, "_destroy_worktree", lambda *a, **kw: calls.append("destroy"))
+    fresh_pool.release(repo_root=repo, work_dir=slot, base_commit="base", task_id="same-task")
+    assert calls == []
+    assert json.loads(lock.read_text(encoding="utf-8"))["generation"] == "gen-new"
+
+    # Explicit matching task_id + generation succeeds.
+    fresh_pool.release(
+        repo_root=repo, work_dir=slot, base_commit="base", task_id="same-task", generation="gen-new"
+    )
+    assert calls == ["reset"]
+    assert not lock.exists()
+
+
+def test_r2_release_resolves_actual_slot_bucket_after_lockfile_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    wt_root = tmp_path / "wt"
+    monkeypatch.setenv("OH_BROS_WORKTREE_ROOT", str(wt_root))
+    paths = resolve_paths()
+    repo = tmp_path / "repo"
+    head = init_repo(repo)
+    put(repo, "uv.lock", "v1\n")
+
+    pool = worktree_pool.WorktreePool(paths=paths)
+    slot, _ = pool.acquire(
+        repo_root=repo, base_commit=head, target_dir=wt_root / "fallback", task_id="t1", lease_mode="pid"
+    )
+    old_bucket = slot.parent
+    old_gen = pool.get_lock_generation(slot)
+    assert old_gen is not None
+    old_lock = pool._lock_path(old_bucket, slot)
+    assert old_lock.exists()
+
+    # Mutate repo lockfile so `_pool_bucket(repo)` points to a NEW bucket!
+    put(repo, "uv.lock", "v2-changed\n")
+    new_bucket = worktree_pool._pool_bucket(repo, paths=paths)
+    assert new_bucket != old_bucket
+
+    # (a) If a peer re-acquired the slot in old_bucket with a newer generation, release() MUST stay inside
+    #     old_bucket's ownership check and refuse to reset/move/destroy it.
+    put_lock(old_lock, pid=424242, task_id="peer", lease_mode="pid", generation="peer-new-gen")
+    monkeypatch.setattr(worktree_pool, "pid_is_alive", lambda pid: True)
+    pool.release(repo_root=repo, work_dir=slot, base_commit=head, task_id="t1", generation=old_gen)
+    assert slot.exists()
+    assert json.loads(old_lock.read_text(encoding="utf-8"))["generation"] == "peer-new-gen"
+
+    # (b) With matching generation, release() resets in place inside old_bucket and removes old_lock.
+    pool.release(repo_root=repo, work_dir=slot, base_commit=head, task_id="peer", generation="peer-new-gen")
+    assert slot.exists()
+    assert not old_lock.exists()
+
+
+def test_r2_read_file_bytes_safe_descriptor_bound_containment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    work = tmp_path / "work"
+    outside = tmp_path / "outside"
+    work.mkdir()
+    outside.mkdir()
+    inside_file = put(work, "sub/a.py", b"INSIDE_OK\n")
+    outside_file = put(outside, "secret.py", b"OUTSIDE_SECRET\n")
+    work_resolved = work.resolve()
+
+    assert context_pack._read_file_bytes_safe(work, work_resolved, "sub/a.py") == b"INSIDE_OK\n"
+
+    if os.name == "nt":
+        # Simulate TOCTOU swap-and-restore on Windows: path looks clean before/after os.open,
+        # but the actual open fd points to `outside/secret.py`.
+        real_open = os.open
+
+        def _swapped_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+            if Path(path).resolve() == inside_file.resolve():
+                return real_open(outside_file, flags, *args, **kwargs)
+            return real_open(path, flags, *args, **kwargs)
+
+        monkeypatch.setattr(os, "open", _swapped_open)
+        assert context_pack._read_file_bytes_safe(work, work_resolved, "sub/a.py") is None
+    else:
+        sym_dir = work / "sym_dir"
+        sym_dir.symlink_to(outside, target_is_directory=True)
+        assert context_pack._read_file_bytes_safe(work, work_resolved, "sym_dir/secret.py") is None
+
+
+def test_r2_dirty_context_pack_invalidates_on_edits_inside_untracked_directory(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    head = init_repo(repo)
+    put(repo, "core.py", "def compute_total(x: int) -> int:\n    return x\n")
+    assert git(repo, "add", "core.py").returncode == 0
+    assert git(
+        repo, "-c", "user.name=Review", "-c", "user.email=review@example.invalid", "commit", "-m", "core"
+    ).returncode == 0
+    head = git(repo, "rev-parse", "HEAD").stdout.strip()
+
+    cache = tmp_path / "packs"
+    brief = TaskBrief(goal="inspect", write_scope=["core.py"], files=[])
+
+    # Create a caller inside a brand-new UNTRACKED directory.
+    put(repo, "untracked_pkg/caller.py", "val = compute_total(111)\n")
+    p1 = build(repo, head, cache, brief)
+    assert not p1.cache_hit
+    assert "compute_total(111)" in p1.rendered_markdown
+
+    # Mutate the file inside the untracked directory: `-uall` must expose the file and invalidate cache!
+    put(repo, "untracked_pkg/caller.py", "val = compute_total(999)\n")
+    p2 = build(repo, head, cache, brief)
+    assert not p2.cache_hit
+    assert p2.pack_id != p1.pack_id
+    assert "compute_total(999)" in p2.rendered_markdown
+
+
+def test_r2_venv_manifest_digest_detects_nested_py_edit_and_deletion(tmp_path: Path) -> None:
+    work = fake_venv(tmp_path / "work", pyvenv="version = 3.12.1\n")
+    nested = put(work, ".venv/site-packages/pkg/sub/helper.py", "VALUE = 1\n")
+    cfg = ProjectContract()
+    hydrate._write_hydrate_stamp(work, cfg)
+    assert hydrate._hydrate_stamp_matches(work, cfg)
+    base_digest = hydrate._compute_venv_manifest_digest(work)
+
+    # Bytecode files (`__pycache__`, `.pyc`, `.pyo`) must NOT perturb the digest.
+    put(work, ".venv/site-packages/pkg/sub/__pycache__/helper.cpython-312.pyc", b"\x00\x01")
+    put(work, ".venv/site-packages/pkg/sub/helper.pyc", b"\x00\x02")
+    put(work, ".venv/site-packages/pkg/sub/helper.pyo", b"\x00\x03")
+    assert hydrate._compute_venv_manifest_digest(work) == base_digest
+    assert hydrate._hydrate_stamp_matches(work, cfg)
+
+    # Mutating a nested `.py` file (even same byte length with bumped mtime_ns) MUST invalidate.
+    nested.write_text("VALUE = 9\n", encoding="utf-8")
+    st = nested.stat()
+    os.utime(nested, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+    mutated_digest = hydrate._compute_venv_manifest_digest(work)
+    assert mutated_digest != base_digest
+    assert not hydrate._hydrate_stamp_matches(work, cfg)
+
+    # Deleting the nested `.py` file MUST also invalidate.
+    hydrate._write_hydrate_stamp(work, cfg)
+    assert hydrate._hydrate_stamp_matches(work, cfg)
+    nested.unlink()
+    assert hydrate._compute_venv_manifest_digest(work) != mutated_digest
+    assert not hydrate._hydrate_stamp_matches(work, cfg)
+
+
+def test_r2_auto_handoff_rejects_non_int_attempt_and_ancestor_junction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from oh_bros import mcp_server
+
+    task_id = "t-r2-auto"
+    patch = auto_patch(tmp_path, task_id, 1)
+    valid_obs = obs_for(patch)
+
+    # Finding 5a: float/bool/str attempts must be rejected for BOTH parsed and task_row.
+    for bad_attempt in (1.9, 1.0, True, "1"):
+        assert resolved({"task_id": task_id, "attempt": bad_attempt, "observed": valid_obs}) == (
+            "clean_base",
+            None,
+        )
+        bad_row: dict[str, Any] = {
+            "task_id": task_id,
+            "run_id": RUN,
+            "attempt": bad_attempt,
+            "result_json": json.dumps({"task_id": task_id, "attempt": 1, "observed": valid_obs}),
+        }
+        assert mcp_server._resolve_auto_handoff(bad_row, paths=resolve_paths()) == ("clean_base", None)
+
+    # Finding 5b: real junction/symlink on the `a1` parent directory MUST be rejected!
+    j_task = "t-r2-junc"
+    paths = resolve_paths()
+    outside_a1 = tmp_path / "outside_a1"
+    outside_a1.mkdir()
+    put(
+        outside_a1,
+        "diff.patch",
+        "diff --git a/core.py b/core.py\n--- a/core.py\n+++ b/core.py\n@@ -1 +1 @@\n-a\n+b\n",
+    )
+    task_root = paths.runs_dir / RUN / "tasks" / j_task
+    task_root.mkdir(parents=True, exist_ok=True)
+    a1_link = task_root / "a1"
+    if os.name == "nt":
+        import _winapi
+
+        _winapi.CreateJunction(str(outside_a1), str(a1_link))
+    else:
+        a1_link.symlink_to(outside_a1, target_is_directory=True)
+    j_patch = a1_link / "diff.patch"
+    assert resolved({"task_id": j_task, "attempt": 1, "observed": obs_for(j_patch)}) == (
+        "clean_base",
+        None,
+    )
+
+    # Also reject if an ancestor directory reports `is_reparse_or_symlink == True`.
+    monkeypatch.setattr(
+        mcp_server,
+        "is_reparse_or_symlink",
+        lambda p: Path(p) == patch.parent,
+    )
+    assert resolved({"task_id": task_id, "attempt": 1, "observed": valid_obs}) == ("clean_base", None)
+
+
+def test_r2_refresh_lease_reads_now_inside_write_tx(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ledger = make_ledger(tmp_path)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    task_id = prep(ledger, repo, "refresh-now-in-tx")
+    _, slot = ledger.claim_task_attempt(task_id=task_id, account_key="acct", pid=999999)
+    monkeypatch.setattr(sqlite_ledger, "pid_is_alive", lambda pid: False)
+
+    # Set expires_at to T+10s; simulate blocking on BEGIN IMMEDIATE by advancing `_now()` only
+    # AFTER `_tx` enters!
+    t0 = datetime.now(timezone.utc)
+    sql_exec(
+        ledger.db_path,
+        "UPDATE leases SET heartbeat_at = ?, expires_at = ? WHERE slot_id = ?",
+        (t0.isoformat(), (t0 + timedelta(seconds=10)).isoformat(), slot),
+    )
+    in_tx = {"flag": False}
+    orig_tx = ledger._tx
+
+    from contextlib import contextmanager
+
+    @contextmanager
+    def _tracking_tx(*args: Any, **kwargs: Any) -> Any:
+        with orig_tx(*args, **kwargs) as conn:
+            in_tx["flag"] = True
+            try:
+                yield conn
+            finally:
+                in_tx["flag"] = False
+
+    monkeypatch.setattr(ledger, "_tx", _tracking_tx)
+    monkeypatch.setattr(
+        sqlite_ledger,
+        "_now",
+        lambda: (t0 + timedelta(seconds=30)) if in_tx["flag"] else (t0 + timedelta(seconds=1)),
+    )
+
+    assert ledger.refresh_lease(slot) is False
+    assert sql_rows(ledger.db_path, "SELECT * FROM leases WHERE slot_id = ?", (slot,)) == []
+    row = ledger.get_task(task_id)
+    assert row is not None and row["state"] == "interrupted"
+
+
+def test_r2_commit_queue_timeout_preserves_lease_queue_when_returning_false(tmp_path: Path) -> None:
+    from oh_bros.contracts import ClaimedReport, FailureKind, ObservedReport, TaskExecutionResult, TaskState
+
+    ledger = make_ledger(tmp_path)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    task_id = prep(ledger, repo, "queue-timeout-preserve")
+    claim = ledger.try_claim_attempt_fence(task_id=task_id, pid=os.getpid(), lease_ttl_s=120)
+    assert claim is not None
+    attempt, _ = claim
+    # Running task enqueues its own channel-lease wait ticket when channel capacity is full.
+    assert (
+        ledger.try_acquire_channel_lease(
+            task_id=task_id, attempt=attempt, bucket_key="codex:default", pid=os.getpid(), max_global=0, max_bucket=1
+        )
+        is None
+    )
+    assert sql_rows(ledger.db_path, "SELECT * FROM lease_queue WHERE task_id = ?", (task_id,)) != []
+
+    def _mk_timeout(att: int) -> TaskExecutionResult:
+        return TaskExecutionResult(
+            run_id=RUN,
+            task_id=task_id,
+            attempt=att,
+            state=TaskState.INTERRUPTED,
+            claimed=ClaimedReport(status="failed", summary="timeout"),
+            observed=ObservedReport(
+                agent_id="codex",
+                family="codex",
+                cwd=str(repo),
+                exit_code=-1,
+                duration_s=0.1,
+                failure_kind=FailureKind.LEASE_TIMEOUT,
+            ),
+        )
+
+    # Wrong attempt (0) AND running task state (attempt=1) must BOTH return False without deleting lease_queue!
+    assert ledger.commit_queue_timeout(_mk_timeout(0), queue_waited_s=0.1) is False
+    assert sql_rows(ledger.db_path, "SELECT * FROM lease_queue WHERE task_id = ?", (task_id,)) != []
+    assert ledger.commit_queue_timeout(_mk_timeout(attempt), queue_waited_s=0.1) is False
+    assert sql_rows(ledger.db_path, "SELECT * FROM lease_queue WHERE task_id = ?", (task_id,)) != []

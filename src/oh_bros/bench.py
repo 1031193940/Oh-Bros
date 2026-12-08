@@ -1523,26 +1523,68 @@ def _run_benchmark1_live(*, agent: str | None = None) -> dict[str, Any]:
     from oh_bros.discovery.engine import DiscoveryEngine
 
     target_agent = agent or "codex"
+    host_config_dir = resolve_paths().config_dir
+    host_configs: dict[str, bytes] = {}
+    for cfg_name in ("preferences.yaml", "machine.yaml", "custom_agents.yaml"):
+        cfg_path = host_config_dir / cfg_name
+        if cfg_path.is_file():
+            try:
+                host_configs[cfg_name] = cfg_path.read_bytes()
+            except OSError:
+                pass
+
+    def _seed_host_configs(config_dir: Path) -> None:
+        config_dir.mkdir(parents=True, exist_ok=True)
+        for cfg_name, payload in host_configs.items():
+            try:
+                (config_dir / cfg_name).write_bytes(payload)
+            except OSError:
+                pass
+
     with tempfile.TemporaryDirectory(prefix="ohbros-bench-b1-live-", ignore_cleanup_errors=True) as tmp:
         root = Path(tmp)
-        with _isolated_bench_env(root):
-            paths = resolve_paths()
-            ensure_dirs(paths)
-            db = Ledger(paths.db_path)
-            records = DiscoveryEngine(db, paths=paths).discover(mode="quick")
+        repo = root / "live_repo"
+        with _isolated_bench_env(root / "probe"):
+            probe_paths = resolve_paths()
+            ensure_dirs(probe_paths)
+            _seed_host_configs(probe_paths.config_dir)
+            probe_db = Ledger(probe_paths.db_path)
+            records = DiscoveryEngine(probe_db, paths=probe_paths).discover(mode="quick")
             rec = next((r for r in records if r.agent_id == target_agent), None)
             if rec is None or not rec.selected_binary:
-                return {"ok": False, "mode": "live", "agent": target_agent,
-                        "error": f"Requested live agent '{target_agent}' is not installed or discovered."}
+                return {
+                    "ok": False,
+                    "measurement_valid": False,
+                    "comparable": False,
+                    "mode": "live",
+                    "agent": target_agent,
+                    "error": f"Requested live agent '{target_agent}' is not installed or discovered.",
+                }
             flagship = next((m for m in rec.model_options if m.tier == ModelTier.FLAGSHIP), None)
             model_slug = flagship.slug if flagship else rec.default_model
-            repo = root / "live_repo"
             head = _init_git_repo(repo, _build_benchmark1_live_files())
-            check = AcceptanceCriterion(
-                id="invoice_unit", text="discount check", check=f'"{sys.executable}" tests/test_invoice.py', mode="must_pass",
-            )
 
-            def _run_arm(arm_name: str, *, enable_pack: bool) -> dict[str, Any]:
+        check = AcceptanceCriterion(
+            id="invoice_unit",
+            text="discount check",
+            check=f'"{sys.executable}" tests/test_invoice.py',
+            mode="must_pass",
+        )
+        arm_extra_instructions = (
+            "Apply the minimal fix directly within write_scope and return your concise report. "
+            "The host verifier runs all acceptance checks automatically (on Windows, avoid "
+            "invoking external .venv/uv binaries inside restricted sandboxes; use "
+            "SELFCHECK_REQUEST if you want a host self-check)."
+        )
+
+        def _run_arm(arm_name: str, *, enable_pack: bool) -> dict[str, Any]:
+            arm_root = root / arm_name
+            with _isolated_bench_env(arm_root):
+                arm_paths = resolve_paths()
+                ensure_dirs(arm_paths)
+                _seed_host_configs(arm_paths.config_dir)
+                arm_db = Ledger(arm_paths.db_path)
+                arm_db.save_agent_record(rec)
                 brief = TaskBrief(
                     goal="Fix compute_discounted_total in src/pricing.py so tests/test_invoice.py passes.",
                     access=AccessMode.WRITE,
@@ -1552,87 +1594,129 @@ def _run_benchmark1_live(*, agent: str | None = None) -> dict[str, Any]:
                     acceptance_criteria=[check],
                     max_inner_heal=0,
                     timeout_s=240,
+                    extra_instructions=arm_extra_instructions,
                 )
-                row, _ = db.prepare_task(
-                    run_id=f"r-live-{arm_name}", request_id=arm_name, project_root=str(repo), brief=brief,
-                    agent_id=rec.agent_id, family=rec.family, model=model_slug, effort="high",
-                    base_commit=head, provider_channel=rec.provider_channel,
+                row, _ = arm_db.prepare_task(
+                    run_id=f"r-live-{arm_name}",
+                    request_id=arm_name,
+                    project_root=str(repo),
+                    brief=brief,
+                    agent_id=rec.agent_id,
+                    family=rec.family,
+                    model=model_slug,
+                    effort="high",
+                    base_commit=head,
+                    provider_channel=rec.provider_channel,
                 )
                 orig_builder = runner_mod.build_context_pack
                 if not enable_pack:
                     runner_mod.build_context_pack = lambda **kw: context_pack_mod.ContextPack(
-                        pack_id="0" * 24, base_commit=str(kw.get("base_commit") or ""), rendered_markdown="",
+                        pack_id="0" * 24,
+                        base_commit=str(kw.get("base_commit") or ""),
+                        rendered_markdown="",
                     )
                 try:
-                    res = runner_mod.execute_task(str(row["task_id"]), paths=paths)
+                    res = runner_mod.execute_task(str(row["task_id"]), paths=arm_paths)
                 finally:
                     runner_mod.build_context_pack = orig_builder
-                obs = res.observed
-                passed = res.state == TaskState.SUCCEEDED
-                arm_out: dict[str, Any] = {
-                    "arm": arm_name,
-                    "state": res.state.value,
-                    "passed": passed,
-                    "tool_use_count": obs.tool_use_count,
-                    "input_tokens": obs.input_tokens,
-                    "output_tokens": obs.output_tokens,
-                    "context_pack_cache_hit": obs.context_pack_cache_hit,
-                    "agent_exec_s": obs.phase_timings.get("agent_exec_s", obs.duration_s),
-                    "ttft_s": obs.phase_timings.get("ttft_s", 0.0),
-                    "total_s": obs.phase_timings.get("total_s", obs.duration_s),
-                    "failure_detail": obs.failure_detail,
-                }
-                if not passed:
-                    arm_out["check_failures"] = [
-                        {
-                            "id": c.id,
-                            "exit_code": c.exit_code,
-                            "excerpt": (c.excerpt or "")[:400],
-                        }
-                        for c in obs.checks
-                        if not c.passed
-                    ]
-                return arm_out
-
-            cold_arm = _run_arm("cold_bare", enable_pack=False)
-            warm_arm = _run_arm("hydrated_pack", enable_pack=True)
-            cold_raw_tools = cold_arm.get("tool_use_count")
-            warm_raw_tools = warm_arm.get("tool_use_count")
-            cold_exec = float(cold_arm.get("agent_exec_s") or 0.0)
-            warm_exec = float(warm_arm.get("agent_exec_s") or 0.0)
-            comparable = bool(
-                cold_raw_tools is not None
-                and warm_raw_tools is not None
-                and cold_exec > 0.0
-                and warm_exec > 0.0
+            obs = res.observed
+            passed = res.state == TaskState.SUCCEEDED
+            raw_exec = obs.phase_timings.get("agent_exec_s")
+            agent_exec_s: float | None = (
+                float(raw_exec)
+                if isinstance(raw_exec, (int, float)) and not isinstance(raw_exec, bool)
+                else None
             )
-            measurement_valid = bool(comparable and cold_arm["passed"] and warm_arm["passed"])
-            tool_use_reduction_pct: float | None = None
-            agent_exec_speedup: float | None = None
-            if comparable and cold_raw_tools is not None and warm_raw_tools is not None:
-                cold_tools = int(cold_raw_tools)
-                warm_tools = int(warm_raw_tools)
-                tool_use_reduction_pct = (
-                    round(((cold_tools - warm_tools) / cold_tools) * 100.0, 2)
-                    if cold_tools > 0
-                    else None
-                )
-                agent_exec_speedup = round(cold_exec / warm_exec, 3)
-            return {
-                "ok": measurement_valid,
-                "comparable": comparable,
-                "cold_passed": bool(cold_arm["passed"]),
-                "warm_passed": bool(warm_arm["passed"]),
-                "mode": "live",
-                "agent": target_agent,
-                "model": model_slug,
-                "effort": "high",
-                "arms": {"cold_bare": cold_arm, "hydrated_pack": warm_arm},
-                "comparison": {
-                    "tool_use_reduction_pct": tool_use_reduction_pct,
-                    "agent_exec_speedup": agent_exec_speedup,
-                },
+            arm_out: dict[str, Any] = {
+                "arm": arm_name,
+                "state": res.state.value,
+                "passed": passed,
+                "tool_use_count": obs.tool_use_count,
+                "input_tokens": obs.input_tokens,
+                "output_tokens": obs.output_tokens,
+                "context_pack_cache_hit": obs.context_pack_cache_hit,
+                "agent_exec_s": agent_exec_s,
+                "ttft_s": obs.phase_timings.get("ttft_s", 0.0),
+                "total_s": obs.phase_timings.get("total_s", obs.duration_s),
+                "failure_detail": obs.failure_detail,
             }
+            if not passed:
+                arm_out["check_failures"] = [
+                    {
+                        "id": c.id,
+                        "exit_code": c.exit_code,
+                        "excerpt": (c.excerpt or "")[:400],
+                    }
+                    for c in obs.checks
+                    if not c.passed
+                ]
+            return arm_out
+
+        cold_arm = _run_arm("cold_bare", enable_pack=False)
+        warm_arm = _run_arm("hydrated_pack", enable_pack=True)
+        cold_raw_tools = cold_arm.get("tool_use_count")
+        warm_raw_tools = warm_arm.get("tool_use_count")
+        cold_tools: int | None = (
+            int(cold_raw_tools)
+            if isinstance(cold_raw_tools, int) and not isinstance(cold_raw_tools, bool)
+            else None
+        )
+        warm_tools: int | None = (
+            int(warm_raw_tools)
+            if isinstance(warm_raw_tools, int) and not isinstance(warm_raw_tools, bool)
+            else None
+        )
+        cold_raw_exec = cold_arm.get("agent_exec_s")
+        warm_raw_exec = warm_arm.get("agent_exec_s")
+        cold_exec: float | None = (
+            float(cold_raw_exec)
+            if isinstance(cold_raw_exec, (int, float)) and not isinstance(cold_raw_exec, bool)
+            else None
+        )
+        warm_exec: float | None = (
+            float(warm_raw_exec)
+            if isinstance(warm_raw_exec, (int, float)) and not isinstance(warm_raw_exec, bool)
+            else None
+        )
+        comparable = bool(
+            cold_tools is not None
+            and cold_tools > 0
+            and warm_tools is not None
+            and cold_exec is not None
+            and math.isfinite(cold_exec)
+            and cold_exec > 0.0
+            and warm_exec is not None
+            and math.isfinite(warm_exec)
+            and warm_exec > 0.0
+        )
+        measurement_valid = bool(comparable and cold_arm["passed"] and warm_arm["passed"])
+        tool_use_reduction_pct: float | None = None
+        agent_exec_speedup: float | None = None
+        if (
+            comparable
+            and cold_tools is not None
+            and warm_tools is not None
+            and cold_exec is not None
+            and warm_exec is not None
+        ):
+            tool_use_reduction_pct = round(((cold_tools - warm_tools) / cold_tools) * 100.0, 2)
+            agent_exec_speedup = round(cold_exec / warm_exec, 3)
+        return {
+            "ok": measurement_valid,
+            "measurement_valid": measurement_valid,
+            "comparable": comparable,
+            "cold_passed": bool(cold_arm["passed"]),
+            "warm_passed": bool(warm_arm["passed"]),
+            "mode": "live",
+            "agent": target_agent,
+            "model": model_slug,
+            "effort": "high",
+            "arms": {"cold_bare": cold_arm, "hydrated_pack": warm_arm},
+            "comparison": {
+                "tool_use_reduction_pct": tool_use_reduction_pct,
+                "agent_exec_speedup": agent_exec_speedup,
+            },
+        }
 
 
 def run_benchmark1_suite(*, live: bool = False, agent: str | None = None) -> dict[str, Any]:

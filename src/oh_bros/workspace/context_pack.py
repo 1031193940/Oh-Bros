@@ -9,6 +9,7 @@ import os
 import re
 import stat
 import subprocess
+import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -154,14 +155,72 @@ def _resolve_patterns(
     return sorted(matched), walk_cache
 
 
+def _read_fd_bounded(fd: int, max_bytes: int) -> bytes:
+    limit = max(0, int(max_bytes))
+    want = limit + 1
+    chunks: list[bytes] = []
+    remaining = want
+    while remaining > 0:
+        chunk = os.read(fd, remaining)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    data = b"".join(chunks)
+    if len(data) > limit:
+        return data[:limit]
+    return data
+
+
+def _win32_final_path_for_fd(fd: int) -> str | None:
+    """Resolve the actual NT canonical path for an open Windows file descriptor."""
+    if sys.platform != "win32":
+        return None
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    try:
+        handle = msvcrt.get_osfhandle(fd)
+    except OSError:
+        return None
+    if handle in (-1, 0):
+        return None
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    get_final = kernel32.GetFinalPathNameByHandleW
+    get_final.argtypes = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD]
+    get_final.restype = wintypes.DWORD
+
+    buf_len = 512
+    while True:
+        buf = ctypes.create_unicode_buffer(buf_len)
+        res = int(get_final(wintypes.HANDLE(handle), buf, buf_len, 0))
+        if res == 0:
+            return None
+        if res < buf_len:
+            raw_path = buf.value
+            break
+        if res > 65536:
+            return None
+        buf_len = res + 1
+
+    if raw_path[:8].upper() == "\\\\?\\UNC\\":
+        return "\\\\" + raw_path[8:]
+    if raw_path.startswith("\\\\?\\"):
+        return raw_path[4:]
+    return raw_path
+
+
 def _read_file_bytes_safe(
     work_dir: Path, work_resolved: Path, rel: str, *, max_bytes: int = _MAX_FILE_BYTES,
 ) -> bytes | None:
-    """Open + read `rel` exactly once, refusing symlinks/reparse points and paths outside `work_dir`.
+    """Open + read `rel` with descriptor-bound containment proof, refusing symlinks/reparse points.
 
-    The old check-then-`read_bytes()` pattern could be raced: the path was validated, then reopened by name.
-    Here the fd is opened with `O_NOFOLLOW`, `fstat`ed for regular-file-ness, and the path is re-verified while
-    that exact descriptor is open; reads are bounded to `max_bytes + 1` (truncated to `max_bytes`).
+    - POSIX: walks every directory component from `work_resolved` using `dir_fd` + `O_DIRECTORY | O_NOFOLLOW`,
+      then opens the leaf with `O_NOFOLLOW` relative to the parent `dir_fd` (kernel-enforced zero-TOCTOU).
+    - Windows: opens `fd`, verifies `S_ISREG(fstat(fd))`, queries the actual open handle's NT canonical path via
+      `GetFinalPathNameByHandleW`, verifies containment inside `work_resolved`, verifies no logical component is
+      a symlink/reparse point, and verifies `samestat(fstat(fd), lstat(validated))`.
     """
     norm = _normalize_rel(rel)
     if norm is None:
@@ -169,7 +228,42 @@ def _read_file_bytes_safe(
     parts = norm.split("/")
     if _is_ignored_or_secret(parts):
         return None
-    # Lexical/structural validation first (rejects ignored dirs, escapes, symlinked components).
+
+    if sys.platform != "win32":
+        cloexec = getattr(os, "O_CLOEXEC", 0)
+        root_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | cloexec
+        dir_flags = root_flags | getattr(os, "O_NOFOLLOW", 0)
+        file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | cloexec
+        cur_fd: int | None = None
+        fd: int | None = None
+        try:
+            cur_fd = os.open(work_resolved, root_flags)
+            for part in parts[:-1]:
+                next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+                os.close(cur_fd)
+                cur_fd = next_fd
+            fd = os.open(parts[-1], file_flags, dir_fd=cur_fd)
+            os.close(cur_fd)
+            cur_fd = None
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                return None
+            return _read_fd_bounded(fd, max_bytes)
+        except OSError:
+            return None
+        finally:
+            if cur_fd is not None:
+                try:
+                    os.close(cur_fd)
+                except OSError:
+                    pass
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+    # Windows path: lexical pre-check + open + handle-bound GetFinalPathNameByHandleW + samestat proof.
     validated = _safe_entry(work_dir, work_resolved, norm)
     if validated is None:
         return None
@@ -182,17 +276,26 @@ def _read_file_bytes_safe(
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             return None
-        # Re-verify containment / non-reparse while the descriptor is open. Never reopen by raw path.
-        if is_reparse_or_symlink(validated):
+        handle_final_path = _win32_final_path_for_fd(fd)
+        if not handle_final_path:
             return None
         try:
-            Path(os.path.realpath(validated)).relative_to(work_resolved)
+            if not Path(handle_final_path).resolve().is_relative_to(work_resolved):
+                return None
         except (OSError, ValueError):
             return None
-        data = os.read(fd, max(0, int(max_bytes)) + 1)
-        if len(data) > max_bytes:
-            data = data[:max_bytes]
-        return data
+        cur_resolved = work_resolved
+        cur_work = work_dir
+        for part in parts:
+            cur_resolved = cur_resolved / part
+            cur_work = cur_work / part
+            if is_reparse_or_symlink(cur_resolved) or is_reparse_or_symlink(cur_work):
+                return None
+        if not os.path.samestat(st, os.lstat(validated)):
+            return None
+        if not os.path.samestat(st, os.lstat(cur_resolved)):
+            return None
+        return _read_fd_bounded(fd, max_bytes)
     except OSError:
         return None
     finally:
@@ -224,7 +327,7 @@ def _content_fingerprint(work_dir: Path, work_resolved: Path, rel_files: Sequenc
 def _git_dirty_paths(work_dir: Path) -> tuple[list[str], bool]:
     """Return `(changed_paths, status_ok)` for uncommitted tracked/untracked changes in `work_dir`."""
     try:
-        res = _run_git(work_dir, ["status", "--porcelain=v1", "-z"])
+        res = _run_git(work_dir, ["status", "--porcelain=v1", "-z", "-uall"])
     except (OSError, ValueError, subprocess.SubprocessError):
         return [], False
     if res.returncode != 0:
