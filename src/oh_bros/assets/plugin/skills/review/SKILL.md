@@ -20,7 +20,10 @@ description: >-
      - `"<task_id>"` — per-task blind review for high-risk changes.
    - **Sharded review caveat (`review_paths`)**: Passing `review_paths` creates a sharded review that produces a **scoped sub-audit ONLY** (partial coverage for very large diffs). Sharded `review_paths` sub-audits NEVER satisfy the Release Gate `review_ok` requirement on their own — `oh-bros apply` requires a **full unsharded `integration` review** (`review_target="integration"` without `review_paths`) to earn Release Gate `review_ok` (whereas `review_target="workspace_diff"` is for standalone/pre-commit Stop-hook review of direct orchestrator workspace edits).
 2. `oh_bros_prepare` automatically generates a **sanitized blind review pack** (stripping implementer `agent_id`, `model`, `family`, and self-reported summary) and automatically populates `exclude_families` with every implementer's true model family.
-3. Keep the first pass strictly blind and use only the observed diff and checks. Discard style preferences without concrete impact. Require `path:line` and one kind per finding (max 10 findings ordered by severity).
+
+> **Strong Cross-Family Reviewer Policy**: For `medium` and `high` risk changes, prefer strong flagship cross-family reviewers (or parallel multi-family blind review when independent families are healthy) rather than relying solely on a weaker fast/flash model alone; use a fast/flash reviewer only as a fallback or secondary complement.
+
+3. Keep the first pass strictly blind and diff-first: start with the embedded diff in the pack first, limit exploratory repository file reads to at most 10 files so the review stays focused within budget, and rely only on the observed diff and checks. Discard style preferences without concrete impact. Require `path:line` and one kind per finding (max 10 findings ordered by severity).
    - `counterexample` includes a concrete repro command, input, or execution trace.
    - `gate` identifies a failing check, violated invariant, or contract breach.
    - `missing_evidence` identifies a critical risk or path without observed verification.

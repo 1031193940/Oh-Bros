@@ -333,6 +333,7 @@ def build_blind_review_pack(
         "",
         "> Author identity, model family, and self-reported summaries have been intentionally stripped.",
         "> Evaluate strictly against the specification, observed diff, and observed verification evidence.",
+        "> Start with the diff in this pack first; limit exploratory repository file reads to at most 10 files so the review stays focused within budget.",
         "> Report at most 10 evidence-backed findings ordered by severity (`blocker > high > medium > low`).",
         "",
         "## Objective & Task Goals",

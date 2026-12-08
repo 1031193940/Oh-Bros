@@ -100,9 +100,10 @@ fallback_chains:
   verify_review:
     - claude-code
     - codex
-    - deepseek-harness
-    - kimi-code
+    - native:research
     - native:self
+    - kimi-code
+    - deepseek-harness
   verify_ui:
     - native:browser
 

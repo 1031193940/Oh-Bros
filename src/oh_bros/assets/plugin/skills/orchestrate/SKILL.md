@@ -103,6 +103,7 @@ When woken up:
 ## 6. Integration-Layer / Workspace Blind Review & Safe Delivery
 - For `medium` risk: after write tasks are accepted and integrated, run ONE cross-family blind review over the integrated diff via `oh_bros_prepare(role="verify_review", review_target="integration", ...)` (automatically strips author/summary and excludes all implementer families).
 - If Antigravity directly modified core source files in the main workspace, run `oh_bros_prepare(role="verify_review", review_target="workspace_diff", ...)` (automatically excludes the host family + any integrated families).
+- Follow `oh-bros-review` efficiency and independence rules: reviewers start with the embedded diff first (limiting exploratory repository file reads to at most 10 files), and for `medium`/`high` risk prefer strong flagship cross-family reviewers (or parallel multi-family blind review) rather than relying solely on a weaker fast/flash model alone.
 - When finishing or stopping on a block, report accepted and verified artifacts (including frozen-test results and current apply status), remaining blockers, open disagreements or unverified areas, and evidence that would trigger reconsideration.
 - Only run `oh-bros apply <run_id> --mode branch|patch|apply` after explicit user confirmation.
 

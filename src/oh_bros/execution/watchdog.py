@@ -98,17 +98,15 @@ class ActivityWatchdog:
         if self.state == "suspect":
             return 5.0
         now = time.monotonic()
-        elapsed = now - self.started_at
-        if self.total_timeout_s > 0 and elapsed >= 0.75 * self.total_timeout_s:
+        if self.total_timeout_s > 0 and now >= self.started_at + 0.75 * self.total_timeout_s:
             return 5.0
-        silent_s = now - self.last_event_at
         if self.phase == "tool_wait":
             threshold = min(self.dead_tool_idle_s, self.tool_idle_timeout_s)
         elif self.last_tcp_established is False:
             threshold = min(self.dead_reasoning_idle_s, self.reasoning_timeout_s)
         else:
             threshold = self._effective_remote_wait_ceiling()
-        if threshold > 0 and silent_s >= 0.75 * threshold:
+        if threshold > 0 and now >= self.last_event_at + 0.75 * threshold:
             return 5.0
         return 10.0
 
@@ -268,7 +266,7 @@ class ActivityWatchdog:
             self.suspect_since = now
             self.state = "suspect"
             return False, ""
-        if now - self.suspect_since >= self.suspect_window_s:
+        if now >= self.suspect_since + self.suspect_window_s:
             return self._trigger(now, verdict, attribution, "idle_timeout")
         self.state = "suspect"
         return False, ""
@@ -279,37 +277,37 @@ class ActivityWatchdog:
             return True, self._terminal_reason
 
         now = time.monotonic()
-        if now - self.started_at >= self.total_timeout_s:
+        if now >= self.started_at + self.total_timeout_s:
             return self._trigger(now, "total_deadline", "task_budget", "timeout")
 
-        silent_s = now - self.last_event_at
-        t2_silent_s = now - max(self.last_event_at, self.last_t2_at)
+        t2_anchor = max(self.last_event_at, self.last_t2_at)
+        is_quiet = now >= self.last_event_at + 15.0 and now >= t2_anchor + 15.0
 
         if self.phase == "tool_wait":
             # T3 TCP is strictly disabled in TOOL_WAIT.
-            if silent_s >= self.tool_active_ceiling_s:
+            if now >= self.last_event_at + self.tool_active_ceiling_s:
                 return self._trigger(now, "active_work_ceiling", "agent_tool", "idle_timeout")
             if self.spin_started_at is not None:
-                if (now - self.spin_started_at) >= self.spin_budget_s:
+                if now >= self.spin_started_at + self.spin_budget_s:
                     return self._trigger(now, "tool_spin", "agent_behavior", "idle_timeout")
                 # Root CPU is actively spinning; do not misclassify as zero-CPU `dead_tool_hang`.
                 self.suspect_since = None
-                self.state = "quiet" if (silent_s >= 15.0 and t2_silent_s >= 15.0) else "active"
+                self.state = "quiet" if is_quiet else "active"
                 return False, ""
             dead_tool_s = min(self.dead_tool_idle_s, self.tool_idle_timeout_s)
-            if silent_s >= dead_tool_s and t2_silent_s >= dead_tool_s:
+            if now >= self.last_event_at + dead_tool_s and now >= t2_anchor + dead_tool_s:
                 return self._enter_or_fire_suspect(now, "dead_tool_hang", "agent_tool")
             self.suspect_since = None
-            self.state = "quiet" if (silent_s >= 15.0 and t2_silent_s >= 15.0) else "active"
+            self.state = "quiet" if is_quiet else "active"
             return False, ""
 
         # MODEL_WAIT (not in_tool_call or buffers_tool_start)
         dead_reasoning_s = min(self.dead_reasoning_idle_s, self.reasoning_timeout_s)
         remote_ceiling_s = self._effective_remote_wait_ceiling()
-        t2_active = self._t2_active_since_t1 and t2_silent_s < dead_reasoning_s
+        t2_active = self._t2_active_since_t1 and now < t2_anchor + dead_reasoning_s
 
         if t2_active:
-            if silent_s >= self.buffered_active_ceiling_s:
+            if now >= self.last_event_at + self.buffered_active_ceiling_s:
                 attr = "agent_tool" if self.in_tool_call else "agent_environment"
                 return self._trigger(now, "active_work_ceiling", attr, "idle_timeout")
             self.suspect_since = None
@@ -317,13 +315,13 @@ class ActivityWatchdog:
             return False, ""
 
         if self.last_tcp_established is False:
-            if silent_s >= dead_reasoning_s and t2_silent_s >= dead_reasoning_s:
+            if now >= self.last_event_at + dead_reasoning_s and now >= t2_anchor + dead_reasoning_s:
                 return self._enter_or_fire_suspect(now, "dead_reasoning_hang", "agent_environment")
-        elif silent_s >= remote_ceiling_s:
+        elif now >= self.last_event_at + remote_ceiling_s:
             return self._enter_or_fire_suspect(now, "model_wait_no_progress", "environment")
 
         self.suspect_since = None
-        self.state = "quiet" if (silent_s >= 15.0 and t2_silent_s >= 15.0) else "active"
+        self.state = "quiet" if is_quiet else "active"
         return False, ""
 
     def diagnostics(self) -> dict[str, Any]:

@@ -24,7 +24,11 @@ from oh_bros.contracts import (
     TaskRole,
 )
 from oh_bros.discovery.engine import classify_model_tier, load_priors
-from oh_bros.execution.sandbox_policy import SANDBOX_NATIVE, get_configured_agent_sandbox_mode
+from oh_bros.execution.sandbox_policy import (
+    SANDBOX_NATIVE,
+    SANDBOX_WORKTREE_UNCONFINED,
+    get_configured_agent_sandbox_mode,
+)
 from oh_bros.paths import OhBrosPaths, resolve_paths
 from oh_bros.routing.circuit_breaker import (
     CircuitBreakerManager,
@@ -66,6 +70,21 @@ class _Candidate:
     option: ModelOption
     effort: str | None
     effort_met: bool
+    entry_index: int = 0
+
+
+def _role_preferred_model(preferences: dict[str, Any], role: TaskRole, agent_id: str) -> str | None:
+    role_models = preferences.get("role_models")
+    if not isinstance(role_models, dict):
+        return None
+    per_agent = role_models.get(role.value)
+    if not isinstance(per_agent, dict):
+        return None
+    preferred = per_agent.get(agent_id)
+    if not isinstance(preferred, str):
+        return None
+    preferred = preferred.strip()
+    return preferred or None
 
 
 def escalate_tier(current_tier: str | ModelTier) -> ModelTier:
@@ -219,6 +238,14 @@ class Router:
         ):
             return f"mode '{mode}' circuit-broken on v{version}: {breaker.reason[:60]}"
 
+        if (
+            (agent.agent_id == "kimi-code" or agent.adapter == "kimi-code")
+            and brief.access == AccessMode.WRITE
+            and brief.requires_shell
+            and sandbox_mode != SANDBOX_WORKTREE_UNCONFINED
+        ):
+            return "kimi-code shell tools require worktree_unconfined in write mode"
+
         probe = agent.mode_probes.get(mode)
         if (
             brief.requires_shell
@@ -347,7 +374,7 @@ class Router:
             fallback = not brief.model and (
                 tier_action == "fallback" or (brief.allow_tier_downgrade and bool(override))
             ) and (brief.risk != RiskLevel.HIGH or brief.allow_tier_downgrade)
-            for agent_id, *providers in entries:
+            for entry_index, (agent_id, *providers) in enumerate(entries):
                 agent = by_id.get(agent_id)
                 if agent is None:
                     continue
@@ -393,7 +420,7 @@ class Router:
                                 reason = f"liveness circuit_open({lbreaker.failure_kind.value}): {lbreaker.reason[:80]}"
                             else:
                                 pool = below_candidates if below else eligible
-                                pool.append(_Candidate(agent, option, effort, effort_met))
+                                pool.append(_Candidate(agent, option, effort, effort_met, entry_index))
                                 continue
                         else:
                             reason = f"cannot meet min_effort '{effort_floor}'"
@@ -467,6 +494,13 @@ class Router:
                 and probe.sandbox_mode == get_configured_agent_sandbox_mode(agent.agent_id, paths=self.paths)
             )
 
+        def role_model_rank(pair: _Candidate) -> tuple[bool, bool]:
+            preferred = _role_preferred_model(preferences, brief.role, pair.agent.agent_id)
+            return (
+                preferred is None or pair.option.slug.casefold() != preferred.casefold(),
+                pair.option.slug != pair.agent.default_model,
+            )
+
         pin_failure = None
         missing_pin: dict[str, str] = {}
         if pinned_agent or brief.model:
@@ -480,7 +514,10 @@ class Router:
                         not pair.effort_met,
                         abs(_TIER_ORDER.index(pair.option.tier) - requested_tier) if requested_tier is not None else 0,
                         -_TIER_ORDER.index(pair.option.tier) if rank_tiers else 0,
-                        channel_load[pair.option.provider_channel], pair.option.provider_channel != pair.agent.provider_channel, pair.option.slug != pair.agent.default_model,
+                        channel_load[pair.option.provider_channel],
+                        role_model_rank(pair)[0],
+                        pair.option.provider_channel != pair.agent.provider_channel,
+                        pair.option.slug != pair.agent.default_model,
                     ))
                 else:
                     pinned_options.sort(key=lambda pair: (not pair.effort_met, shell_broken(pair.agent), channel_load[pair.option.provider_channel]))
@@ -513,9 +550,28 @@ class Router:
             )
         target_index = _TIER_ORDER.index(target)
         tier_order = (target, *_TIER_ORDER[target_index + 1:], *reversed(_TIER_ORDER[:target_index]))
+
+        def effective_tier_rank(pair: _Candidate) -> int:
+            if policy.is_native_tier_exempt(pair.agent.agent_id, pair.agent.executor) and (
+                brief.role == TaskRole.VERIFY_REVIEW
+                or (
+                    brief.role in (TaskRole.EXPLORE, TaskRole.VERIFY_UI)
+                    and target == ModelTier.FLAGSHIP
+                    and brief.tier is None
+                )
+            ):
+                return 0
+            return tier_order.index(pair.option.tier)
+
+        prefer_chain_order = brief.role == TaskRole.VERIFY_REVIEW
         eligible.sort(key=lambda pair: (
-            not pair.effort_met, tier_order.index(pair.option.tier), shell_broken(pair.agent),
-            pair.option.tier_src == "inferred", channel_load[pair.option.provider_channel],
+            not pair.effort_met,
+            effective_tier_rank(pair),
+            shell_broken(pair.agent),
+            pair.option.tier_src == "inferred",
+            pair.entry_index if prefer_chain_order else channel_load[pair.option.provider_channel],
+            channel_load[pair.option.provider_channel] if prefer_chain_order else pair.entry_index,
+            *role_model_rank(pair),
         ))
         best = eligible[0]
         reasons = [pin_failure] if pin_failure else []
