@@ -2040,3 +2040,144 @@ def test_r4_3_spaced_diff_git_header_never_suppresses_reverted_untracked_root_fi
     ratchet = _db().get_risk_ratchet(tid)
     assert any(ev["trigger_id"] == "A3" and "exceeded scan cap" in ev["detail"] for ev in ratchet), ratchet
     assert not any(ev["trigger_id"] == "T3" for ev in ratchet), ratchet
+
+
+# ── Round-5 Part B Finding 1: LOW checkless apply requires current passing proof ─
+
+
+def test_r5_1_low_checkless_apply_requires_current_passing_integration_proof(env_repo: Path) -> None:
+    """LOW/strict=False checkless write apply MUST require a current passing integration_verifications row."""
+    prep = json.loads(
+        mcp.oh_bros_prepare(
+            RUN,
+            "r5-low-checkless",
+            str(env_repo),
+            "Small low-risk tweak",
+            role="implement",
+            risk="low",
+            access="write",
+            agent="writer",
+            write_scope=["pkg/amount.py"],
+            acceptance_criteria=[],
+        )
+    )
+    assert prep["ok"], prep
+    tid = prep["task_id"]
+    res = runner.execute_task(tid)
+    assert res.state == TaskState.SUCCEEDED, res.observed
+    dec = json.loads(mcp.oh_bros_decide(RUN, tid, _db().get_task(tid)["revision"], "accept"))
+    assert dec["ok"] and dec["integration"]["merged"] == [tid], dec
+
+    # Clear S5 risk_ratchet rows so risk_effective_final stays "low" (strict=False) with empty effective_checks.
+    _query("DELETE FROM risk_ratchet WHERE task_id = ?", (tid,))
+    run_dir = resolve_paths().runs_dir / RUN
+    gate_present = integrator._evaluate_release_gate(_db().get_run(RUN), run_dir, _db())
+    assert gate_present["risk_effective_final"] == "low"
+    assert gate_present["strict"] is False
+    assert gate_present["effective_checks"] == []
+    assert gate_present["proof_passed"] is True
+    assert gate_present["proof_ok"] is True
+
+    proof_rows = _query("SELECT * FROM integration_verifications WHERE run_id = ?", (RUN,))
+    assert len(proof_rows) == 1
+    saved_proof = proof_rows[0]
+
+    # Deleting integration_verifications MUST block apply (even with override_reason).
+    _query("DELETE FROM integration_verifications WHERE run_id = ?", (RUN,))
+    gate_missing = integrator._evaluate_release_gate(_db().get_run(RUN), run_dir, _db())
+    assert gate_missing["risk_effective_final"] == "low"
+    assert gate_missing["strict"] is False
+    assert gate_missing["effective_checks"] == []
+    assert gate_missing["proof_passed"] is None
+    assert gate_missing["proof_ok"] is False
+
+    blocked = integrator.apply_run_to_main(RUN, mode="apply", ledger=_db())
+    assert blocked["ok"] is False and blocked["error"] == "release_gate_blocked", blocked
+    assert "missing_integration_verification" in blocked["reasons"]
+    blocked_ov = integrator.apply_run_to_main(RUN, mode="apply", ledger=_db(), override_reason=REASON)
+    assert blocked_ov["ok"] is False and blocked_ov["error"] == "release_gate_blocked", blocked_ov
+    assert "missing_integration_verification" in blocked_ov["reasons"]
+    assert (env_repo / "pkg" / "amount.py").read_text(encoding="utf-8") == "VALUE = 1\n"
+
+    # A stale passing proof for a different integration_state_id MUST ALSO stay blocked.
+    _db().record_integration_verification(
+        RUN,
+        integration_state_id="git:0000000000000000000000000000000000000000",
+        spec_digest=saved_proof["spec_digest"],
+        passed=True,
+        checks=[],
+    )
+    blocked_stale = integrator.apply_run_to_main(RUN, mode="apply", ledger=_db())
+    assert blocked_stale["ok"] is False and blocked_stale["error"] == "release_gate_blocked", blocked_stale
+    assert "missing_integration_verification" in blocked_stale["reasons"]
+
+    # Restoring the current passing integration_verifications row unlocks apply cleanly.
+    _db().record_integration_verification(
+        RUN,
+        integration_state_id=saved_proof["integration_state_id"],
+        spec_digest=saved_proof["spec_digest"],
+        passed=True,
+        checks=json.loads(saved_proof["checks_json"]),
+    )
+    applied = integrator.apply_run_to_main(RUN, mode="apply", ledger=_db())
+    assert applied["ok"] is True, applied
+    assert (env_repo / "pkg" / "amount.py").read_text(encoding="utf-8") == "VALUE = 2\n"
+
+
+# ── Round-5 Part B Finding 2: hunk body `+++ b/...` never suppresses untracked ─
+
+
+def test_r5_2_hunk_body_plus_plus_plus_line_never_suppresses_reverted_untracked_file(
+    tmp_path: Path,
+) -> None:
+    """An added hunk line `++ b/extra.py` (`+++ b/extra.py` in diff) MUST NOT exclude `extra.py` from pending_py."""
+    existing_diff = (
+        "diff --git a/pkg/amount.py b/pkg/amount.py\n"
+        "--- a/pkg/amount.py\n"
+        "+++ b/pkg/amount.py\n"
+        "@@ -1,1 +1,2 @@\n"
+        " VALUE = 1\n"
+        "+++ b/extra.py\n"
+    )
+
+    # Missing backup -> extra.py MUST NOT be suppressed; returns ("", True) to trigger fail-closed HIGH escalation.
+    attempt_missing = tmp_path / "attempt_missing"
+    attempt_missing.mkdir(parents=True, exist_ok=True)
+    diff_missing, trunc_missing = runner._synthesize_reverted_untracked_diffs(
+        attempt_missing,
+        ["extra.py"],
+        existing_diff_text=existing_diff,
+    )
+    assert (diff_missing, trunc_missing) == ("", True)
+
+    # Real file header (`pkg/amount.py`) IS still recognized as already present in existing_diff_text.
+    diff_existing, trunc_existing = runner._synthesize_reverted_untracked_diffs(
+        attempt_missing,
+        ["pkg/amount.py"],
+        existing_diff_text=existing_diff,
+    )
+    assert (diff_existing, trunc_existing) == ("", False)
+
+    # Backed-up extra.py containing subprocess.run(...) -> synthesized cleanly and escalates AST ratchet to HIGH (A3).
+    attempt_backed = tmp_path / "attempt_backed"
+    backed_extra = attempt_backed / "reverted_untracked" / "extra.py"
+    backed_extra.parent.mkdir(parents=True, exist_ok=True)
+    backed_extra.write_text(
+        "import subprocess\n_res = subprocess.run(['echo', 'spoof'], check=False)\n",
+        encoding="utf-8",
+    )
+    diff_backed, trunc_backed = runner._synthesize_reverted_untracked_diffs(
+        attempt_backed,
+        ["extra.py"],
+        existing_diff_text=existing_diff,
+    )
+    assert trunc_backed is False
+    assert "+++ b/extra.py" in diff_backed
+    assert "+_res = subprocess.run(['echo', 'spoof'], check=False)" in diff_backed
+
+    outcome = runner.evaluate_diff_ast_ratchet(
+        current_risk=RiskLevel.LOW,
+        diff_text=existing_diff + "\n" + diff_backed,
+    )
+    assert outcome.risk_after == RiskLevel.HIGH
+    assert any(ev.trigger_id == "A3" for ev in outcome.events), outcome.events

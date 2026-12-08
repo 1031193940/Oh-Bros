@@ -28,7 +28,6 @@ import logging
 import math
 import os
 import random
-import re
 import shutil
 import sqlite3
 import subprocess
@@ -96,6 +95,7 @@ from oh_bros.routing.circuit_breaker import (
 from oh_bros.routing.policy import EFFORT_RANK, load_routing_policy_safe
 from oh_bros.routing.ratchet import (
     RatchetEvent,
+    _parse_diff,
     evaluate_diff_ast_ratchet,
     evaluate_runtime_ratchet,
     persist_ratchet_events,
@@ -195,9 +195,6 @@ _AUTO_RESUME_PROMPT = (
 _MODE_LIVENESS_VERDICTS = frozenset({"dead_tool_hang", "tool_spin"})
 
 
-_SYMMETRIC_DIFF_GIT_RE = re.compile(r"^diff --git a/(?P<path>.+) b/(?P=path)$")
-
-
 def _synthesize_reverted_untracked_diffs(
     attempt_dir: Path,
     reverted_files: Sequence[str],
@@ -214,18 +211,11 @@ def _synthesize_reverted_untracked_diffs(
     """
     if not reverted_files:
         return "", False
-    existing_paths: set[str] = set()
-    for line in existing_diff_text.splitlines():
-        if line.startswith("+++ "):
-            cand = line[4:].split("\t", 1)[0].strip()
-            if len(cand) >= 2 and cand[0] == '"' and cand[-1] == '"':
-                cand = cand[1:-1]
-            if cand.startswith("b/"):
-                existing_paths.add(cand[2:].replace("\\", "/").lstrip("/"))
-        else:
-            match = _SYMMETRIC_DIFF_GIT_RE.match(line)
-            if match is not None:
-                existing_paths.add(match.group("path").replace("\\", "/").lstrip("/"))
+    existing_paths = {
+        p.replace("\\", "/").lstrip("/")
+        for p in _parse_diff(existing_diff_text).files
+        if p
+    }
     pending_py = sorted(
         {
             rel

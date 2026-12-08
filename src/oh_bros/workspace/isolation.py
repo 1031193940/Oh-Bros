@@ -348,6 +348,11 @@ def _snapshot_directory_hashes_fd(root_fd: int) -> dict[str, str]:
     POSIX-only: every ``listdir``/``lstat``/``open`` is relative to an already-open directory
     descriptor, so renaming or replacing the snapshot root after ``root_fd`` was opened cannot drop
     files from the result or redirect a read outside the originally enumerated tree.
+
+    The walk is iterative and opens one directory component at a time, so it never holds more than
+    a small constant number of descriptors regardless of tree depth and cannot raise
+    ``RecursionError``.  Descriptor exhaustion (``EMFILE``/``ENFILE``) is re-raised instead of
+    silently returning a partial snapshot.
     """
     hashes: dict[str, str] = {}
     cloexec = getattr(os, "O_CLOEXEC", 0)
@@ -356,48 +361,72 @@ def _snapshot_directory_hashes_fd(root_fd: int) -> dict[str, str]:
     dir_flags = os.O_RDONLY | directory | nofollow | cloexec
     file_flags = os.O_RDONLY | nofollow | getattr(os, "O_NONBLOCK", 0) | cloexec
 
-    def walk(dir_fd: int, prefix: tuple[str, ...]) -> None:
-        try:
-            names = sorted(os.listdir(dir_fd))
-        except OSError:
-            return
-        for name in names:
-            if name in _SNAPSHOT_SKIP_TOP:
-                continue
+    def open_prefix(prefix: tuple[str, ...]) -> int | None:
+        """Open ``prefix`` beneath ``root_fd``; close each intermediate parent immediately."""
+        current = root_fd
+        for name in prefix:
             try:
-                st = os.lstat(name, dir_fd=dir_fd)
-            except OSError:
-                continue
-            if stat.S_ISLNK(st.st_mode):
-                continue
-            rel = "/".join((*prefix, name))
-            if stat.S_ISDIR(st.st_mode):
+                child = os.open(name, dir_flags, dir_fd=current)
+            except OSError as error:
+                if current != root_fd:
+                    os.close(current)
+                if error.errno in (errno.EMFILE, errno.ENFILE):
+                    raise
+                return None
+            if current != root_fd:
+                os.close(current)
+            current = child
+        return current
+
+    pending: list[tuple[str, ...]] = [()]
+    while pending:
+        prefix = pending.pop()
+        dir_fd = open_prefix(prefix) if prefix else root_fd
+        if dir_fd is None:
+            continue
+        subdirs: list[tuple[str, ...]] = []
+        try:
+            try:
+                names = sorted(os.listdir(dir_fd))
+            except OSError as error:
+                if error.errno in (errno.EMFILE, errno.ENFILE):
+                    raise
+                names = []
+            for name in names:
                 try:
-                    child_fd = os.open(name, dir_flags, dir_fd=dir_fd)
+                    st = os.lstat(name, dir_fd=dir_fd)
                 except OSError:
                     continue
-                try:
-                    walk(child_fd, (*prefix, name))
-                finally:
-                    os.close(child_fd)
-            elif stat.S_ISREG(st.st_mode):
-                fd: int | None = None
-                try:
-                    fd = os.open(name, file_flags, dir_fd=dir_fd)
-                    if not stat.S_ISREG(os.fstat(fd).st_mode):
+                if stat.S_ISLNK(st.st_mode):
+                    continue
+                if stat.S_ISDIR(st.st_mode):
+                    # Prune skipped directories only after lstat: a *regular file* named `.git`
+                    # (for example `pkg/.git`) must still be hashed, exactly like `os.walk`.
+                    if name not in _SNAPSHOT_SKIP_TOP:
+                        subdirs.append((*prefix, name))
+                elif stat.S_ISREG(st.st_mode):
+                    rel = "/".join((*prefix, name))
+                    fd: int | None = None
+                    try:
+                        fd = os.open(name, file_flags, dir_fd=dir_fd)
+                        if not stat.S_ISREG(os.fstat(fd).st_mode):
+                            hashes[rel] = "<unreadable>"
+                            continue
+                        digest = hashlib.sha256()
+                        while chunk := os.read(fd, 1024 * 1024):
+                            digest.update(chunk)
+                        hashes[rel] = digest.hexdigest()
+                    except OSError as error:
+                        if error.errno in (errno.EMFILE, errno.ENFILE):
+                            raise
                         hashes[rel] = "<unreadable>"
-                        continue
-                    digest = hashlib.sha256()
-                    while chunk := os.read(fd, 1024 * 1024):
-                        digest.update(chunk)
-                    hashes[rel] = digest.hexdigest()
-                except OSError:
-                    hashes[rel] = "<unreadable>"
-                finally:
-                    if fd is not None:
-                        os.close(fd)
-
-    walk(root_fd, ())
+                    finally:
+                        if fd is not None:
+                            os.close(fd)
+        finally:
+            if dir_fd != root_fd:
+                os.close(dir_fd)
+            pending.extend(reversed(subdirs))
     return hashes
 
 

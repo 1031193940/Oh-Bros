@@ -1133,3 +1133,202 @@ def test_r4_bare_secret_assignment_redacts_opposite_quote(literal, secret):
     rendered = blind._sanitize_text(f"before\n{literal}\nafter")
     assert secret not in rendered
     assert "[REDACTED_SECRET]" in rendered
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Codex Round-5 Part A regressions (t-15584c96d9): native research exemption,
+# quoted `#` comments, descriptor-bound snapshot .git files and EMFILE.
+# ═══════════════════════════════════════════════════════════════════════════════
+
+
+def _native_workhorse(agent_id: str, *, efforts: tuple[str, ...] = ("high",)) -> AgentRecord:
+    agent = _agent(
+        agent_id,
+        options=[_opt(f"{agent_id}-workhorse", ModelTier.WORKHORSE, efforts=efforts)],
+        executor=ExecutorKind.NATIVE,
+    )
+    return agent.model_copy(update={"capabilities": ["code_read", "code_write", "ui_verify"]})
+
+
+# ── R5 Finding 1: the native tier exemption never waives the R-IQ deliverable floor ─
+
+
+def test_r5_unpinned_verify_review_native_research_workhorse_fails_closed(paths):
+    from oh_bros.routing.router import Router
+
+    _configure(paths)  # default native_policy="exempt_specialized"
+    router = Router(ledger_for(paths), paths=paths)
+    decision = router.route(
+        brief(role="verify_review", risk="medium", allow_tier_downgrade=False),
+        [_native_workhorse("native:research")],
+    )
+    assert decision.selected_agent is None
+    assert any("below min_tier" in reason for reason in decision.filtered_out.values())
+
+
+@pytest.mark.parametrize(("role", "agent_id"), [("verify_ui", "native:browser"), ("explore", "native:research")])
+def test_r5_native_specialized_exemption_kept_for_non_deliverable_roles(paths, role, agent_id):
+    from oh_bros.routing.router import Router
+
+    _configure(paths)
+    router = Router(ledger_for(paths), paths=paths)
+    decision = router.route(
+        brief(role=role, risk="medium", allow_tier_downgrade=False), [_native_workhorse(agent_id)],
+    )
+    assert decision.selected_agent is not None
+    assert decision.selected_tier == ModelTier.WORKHORSE.value
+
+
+def test_r5_native_self_workhorse_keeps_exempt_all_exemption(paths):
+    from oh_bros.routing.router import Router
+
+    _configure(paths, native_policy="exempt_all")
+    router = Router(ledger_for(paths), paths=paths)
+    decision = router.route(brief(role="implement", risk="medium"), [_native_workhorse("native:self")])
+    assert decision.selected_agent is not None
+    assert decision.selected_tier == ModelTier.WORKHORSE.value
+
+
+def test_r5_explicit_native_research_pin_keeps_workhorse_exemption(paths):
+    from oh_bros.routing.router import Router
+
+    _configure(paths)
+    router = Router(ledger_for(paths), paths=paths)
+    decision = router.route(
+        brief(role="implement", risk="medium", agent="native:research"),
+        [_native_workhorse("native:research")],
+    )
+    assert decision.selected_agent is not None
+    assert decision.selected_tier == ModelTier.WORKHORSE.value
+
+
+# ── R5 Finding 2: `#` inside a quoted literal does not start a comment ────────
+
+
+def test_r5_quoted_hash_does_not_hide_following_exec_kwarg():
+    patch = (
+        f"diff --git a/{SOURCE} b/{SOURCE}\n"
+        f"--- a/{SOURCE}\n+++ b/{SOURCE}\n"
+        "@@ -4,3 +4,3 @@\n"
+        "         text=True,\n"
+        "-        timeout=1,\n"
+        '+        input=b"#", cwd=new_dir,\n'
+        "         capture_output=True,\n"
+    )
+    outcome = ratchet(patch)
+    assert outcome.risk_after == RiskLevel.HIGH and "A3" in triggers(outcome)
+
+
+@pytest.mark.parametrize("added", ["        # cwd=new_dir", "        x = 1  # cwd=new_dir"])
+def test_r5_hash_comment_still_does_not_trigger_a3(added):
+    patch = (
+        f"diff --git a/{SOURCE} b/{SOURCE}\n"
+        f"--- a/{SOURCE}\n+++ b/{SOURCE}\n"
+        "@@ -4,3 +4,3 @@\n"
+        "         text=True,\n"
+        "-        timeout=1,\n"
+        f"+{added}\n"
+        "         capture_output=True,\n"
+    )
+    assert "A3" not in triggers(ratchet(patch))
+
+
+def test_r5_strip_inline_comment_tracks_quotes_and_escapes():
+    from oh_bros.routing.ratchet import _strip_inline_comment
+
+    assert _strip_inline_comment('input=b"#", cwd=new_dir,') == 'input=b"#", cwd=new_dir,'
+    assert _strip_inline_comment("input='#', cwd=new_dir,") == "input='#', cwd=new_dir,"
+    assert _strip_inline_comment('escaped = "a\\"#b" # tail') == 'escaped = "a\\"#b" '
+    assert _strip_inline_comment("x = 1  # cwd=new_dir") == "x = 1  "
+    assert _strip_inline_comment("# cwd=new_dir") == ""
+
+
+# ── R5 Findings 3+4: regular `.git` files are hashed; FD walk fails closed ────
+
+
+def test_r5_regular_git_file_is_hashed_on_every_platform(tmp_path):
+    import hashlib
+
+    from oh_bros.workspace import isolation
+
+    root = tmp_path / "root"
+    git_file = root / "pkg" / ".git"
+    git_file.parent.mkdir(parents=True, exist_ok=True)
+    git_file.write_bytes(b"gitdir: elsewhere\n")
+    amount = root / SOURCE
+    amount.write_bytes(b"amount = 1\n")
+    put(root, ".git/config", "ignored\n")
+    hashes = isolation.snapshot_directory_hashes(root)
+    assert hashes["pkg/.git"] == hashlib.sha256(b"gitdir: elsewhere\n").hexdigest()
+    assert hashes[SOURCE] == hashlib.sha256(b"amount = 1\n").hexdigest()
+    # Directory pruning still skips a real `.git` directory at any depth.
+    assert ".git/config" not in hashes
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="dir_fd/O_NOFOLLOW are POSIX semantics")
+def test_r5_snapshot_listdir_emfile_fails_closed(tmp_path, monkeypatch):
+    import errno
+
+    from oh_bros.workspace import isolation
+
+    root = tmp_path / "root"
+    put(root, SOURCE, "amount = 1\n")
+
+    def exhausted(_fd):
+        raise OSError(errno.EMFILE, "too many open files")
+
+    monkeypatch.setattr(isolation.os, "listdir", exhausted)
+    with pytest.raises(OSError) as excinfo:
+        isolation.snapshot_directory_hashes(root)
+    assert excinfo.value.errno == errno.EMFILE
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="dir_fd/O_NOFOLLOW are POSIX semantics")
+def test_r5_snapshot_file_open_emfile_fails_closed(tmp_path, monkeypatch):
+    import errno
+
+    from oh_bros.workspace import isolation
+
+    root = tmp_path / "root"
+    put(root, SOURCE, "amount = 1\n")
+    original_open = isolation.os.open
+    directory_flag = getattr(isolation.os, "O_DIRECTORY", 0)
+
+    def exhausted_regular_file_open(path, flags, *args, **kwargs):
+        if not flags & directory_flag:
+            raise OSError(errno.EMFILE, "too many open files")
+        return original_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(isolation.os, "open", exhausted_regular_file_open)
+    with pytest.raises(OSError) as excinfo:
+        isolation.snapshot_directory_hashes(root)
+    assert excinfo.value.errno == errno.EMFILE
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="dir_fd/O_NOFOLLOW are POSIX semantics")
+def test_r5_deep_snapshot_walk_is_iterative_and_fd_bound(tmp_path):
+    import hashlib
+    import inspect
+
+    from oh_bros.workspace import isolation
+
+    root = tmp_path / "deep"
+    root.mkdir()
+    frame_depth = len(inspect.stack())
+    depth = frame_depth + 120
+    current = root
+    for _ in range(depth):
+        current = current / "d"
+        current.mkdir()
+    (current / "leaf.txt").write_text("leaf\n", encoding="utf-8")
+
+    original_limit = sys.getrecursionlimit()
+    try:
+        # Far below the tree depth: the old recursive walk would raise RecursionError here.
+        sys.setrecursionlimit(frame_depth + 60)
+        hashes = isolation.snapshot_directory_hashes(root)
+    finally:
+        sys.setrecursionlimit(original_limit)
+    rel = "/".join(["d"] * depth + ["leaf.txt"])
+    assert hashes[rel] == hashlib.sha256(b"leaf\n").hexdigest()
+

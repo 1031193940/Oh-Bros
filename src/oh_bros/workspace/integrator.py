@@ -929,7 +929,7 @@ def _evaluate_release_gate(run: dict[str, Any], run_dir: Path, ledger: Ledger) -
                     and c["cmd"].strip()
                 }
         proof_ok = proof_passed is True and required_pairs.issubset(passed_pairs)
-    elif risk_effective_final == RiskLevel.CRITICAL:
+    elif scoped_writers:
         proof_ok = proof_passed is True
     else:
         proof_ok = proof_passed is not False

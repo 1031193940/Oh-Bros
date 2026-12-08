@@ -493,7 +493,11 @@ class Router:
                     if rejection:
                         filtered[label] = rejection
                         continue
-                    exempt = not is_critical and policy.is_native_tier_exempt(agent_id, agent.executor)
+                    exempt = (
+                        not is_critical
+                        and policy.is_native_tier_exempt(agent_id, agent.executor)
+                        and not (hard_tier_floor and not pinned and policy.native_policy != "exempt_all")
+                    )
                     below = not exempt and _TIER_ORDER.index(option.tier) < _TIER_ORDER.index(floor)
                     group = f"{agent_id}@{option.provider_channel}"
                     if below and (is_critical or not (pin_override or fallback)):

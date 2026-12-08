@@ -97,6 +97,29 @@ _DANGEROUS_OS_CALLS = frozenset({"remove", "unlink"})
 _DANGEROUS_SHUTIL_CALLS = frozenset({"rmtree"})
 
 
+def _strip_inline_comment(line: str) -> str:
+    """Return ``line`` truncated at the first ``#`` that is outside a quoted literal.
+
+    Both single- and double-quoted strings are tracked, with backslash escapes honoured, so
+    ``input=b"#", cwd=new_dir,`` keeps its ``cwd=`` kwarg while ``x = 1  # cwd=new_dir`` does not.
+    """
+    quote: str | None = None
+    escaped = False
+    for index, char in enumerate(line):
+        if quote is not None:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == quote:
+                quote = None
+        elif char in ("'", '"'):
+            quote = char
+        elif char == "#":
+            return line[:index]
+    return line
+
+
 class RatchetEvent(BaseModel):
     trigger_id: str
     old_risk: str
@@ -672,7 +695,7 @@ def evaluate_diff_ast_ratchet(
     # even when the opening call line is far above the hunk).
     if (
         any(_A3_RE.search(text) for _, text in changed)
-        or any(_SUBPROCESS_EXEC_KWARG_RE.search(text.split("#", 1)[0]) for _, text in changed)
+        or any(_SUBPROCESS_EXEC_KWARG_RE.search(_strip_inline_comment(text)) for _, text in changed)
         or _changed_within_multiline(diff_text, _SUBPROCESS_CALL_RE)
         or _ast_line_change_hits(project_root, added, _dangerous_call_lines)
         or _ast_line_change_hits(project_root, removed, _dangerous_call_lines)
