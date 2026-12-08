@@ -7,6 +7,7 @@ import os
 import sqlite3
 import sys
 from contextlib import closing
+from difflib import unified_diff
 from pathlib import Path
 
 import pytest
@@ -27,6 +28,8 @@ from oh_bros.paths import ensure_dirs, resolve_paths
 from oh_bros.quality import verifier
 from oh_bros.quality.review_orchestrator import (
     ReviewerOutcome,
+    build_delta_rereview_pack,
+    check_delta_rereview_eligibility,
     evaluate_early_stop,
     evaluate_review_evidence,
     plan_review_dispatch,
@@ -867,3 +870,588 @@ def test_bench_quality_s1_s7_catches_downgraded_risk_static(monkeypatch: pytest.
     s1_row = next(r for r in broken["fixtures"] if r["id"] == "p2-01-triage-signals-s1-s7")
     assert s1_row["caught"] is False
     assert broken["ok"] is False
+
+
+# ── Round-2 Part B Blocker 1: true routed family & no gateway double-counting ─
+
+
+def test_r2_blocker1_runner_records_true_routed_family_and_integrator_never_double_counts_gateways(
+    env_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two gateway agents wrapping the same model family C MUST count as 1 family, NEVER 2."""
+    _land_write(env_repo, key="high-gw", risk="high", write_scope=["pkg/amount.py"])
+
+    gw1 = _agent("gw-alpha", "gateway-alpha", tiers=("flagship",), option_families=("anthropic",), adapter="codex")
+    gw2 = _agent("gw-beta", "gateway-beta", tiers=("flagship",), option_families=("anthropic",), adapter="codex")
+    _db().save_agent_record(gw1)
+    _db().save_agent_record(gw2)
+    monkeypatch.setattr(mcp.DiscoveryEngine, "discover", lambda self, **kwargs: [gw1, gw2])
+    monkeypatch.setattr(
+        runner,
+        "spawn_managed_process",
+        lambda *a, **kw: _RecordedWorker([
+            {
+                "type": "item.completed",
+                "item": {
+                    "type": "agent_message",
+                    "text": "## Status\ndone\n## Summary\nInspected pkg/amount.py:1.\nVerdict: pass",
+                },
+            },
+            {"type": "turn.completed"},
+        ]),
+    )
+
+    rev_ids: list[str] = []
+    for key, aid in (("gw-rev-1", "gw-alpha"), ("gw-rev-2", "gw-beta")):
+        prep = json.loads(
+            mcp.oh_bros_prepare(
+                RUN,
+                key,
+                str(env_repo),
+                f"Gateway review {key}",
+                role="verify_review",
+                risk="high",
+                access="read_only",
+                agent=aid,
+                review_target="integration",
+            )
+        )
+        assert prep["ok"], prep
+        res = runner.execute_task(prep["task_id"])
+        assert res.state == TaskState.SUCCEEDED
+        # Runner MUST persist true routed model family (`anthropic`), NOT gateway agent.family!
+        assert res.observed.family == "anthropic"
+        rev_ids.append(prep["task_id"])
+
+    run_dir = resolve_paths().runs_dir / RUN
+    gate = integrator._evaluate_release_gate(_db().get_run(RUN), run_dir, _db())
+    assert gate["delivered_review_families"] == ["anthropic"]
+    assert gate["delivery_gate"]["delivered_review_families"] == 1
+    assert gate["delivery_gate"]["allowed"] is False
+    blocked = integrator.apply_run_to_main(RUN, mode="apply", ledger=_db())
+    assert blocked["ok"] is False and blocked["error"] == "release_gate_blocked"
+
+    # Even with legacy rows where observed.family stored distinct gateway strings ("gw-alpha" / "gw-beta")
+    # while task_row.family is "anthropic", integrator MUST still key by task_row.family -> 1 family!
+    for tid, legacy_obs_fam in zip(rev_ids, ("gateway-alpha", "gateway-beta"), strict=True):
+        payload = json.loads(_db().get_task(tid)["result_json"])
+        payload["observed"]["family"] = legacy_obs_fam
+        _query("UPDATE tasks SET result_json=? WHERE task_id=?", (json.dumps(payload), tid))
+
+    legacy_gate = integrator._evaluate_release_gate(_db().get_run(RUN), run_dir, _db())
+    assert legacy_gate["delivered_review_families"] == ["anthropic"]
+    assert legacy_gate["delivery_gate"]["delivered_review_families"] == 1
+    assert legacy_gate["delivery_gate"]["allowed"] is False
+    blocked_legacy = integrator.apply_run_to_main(RUN, mode="apply", ledger=_db())
+    assert blocked_legacy["ok"] is False and blocked_legacy["error"] == "release_gate_blocked"
+
+
+@pytest.mark.parametrize(
+    ("task_fam", "obs_fam"),
+    [
+        ("openai", "anthropic"),
+        ("anthropic", "openai"),
+        ("", "anthropic"),
+        ("unknown", "anthropic"),
+        ("anthropic", ""),
+        ("anthropic", "unknown"),
+    ],
+)
+def test_r2_blocker1_integrator_rejects_writer_empty_or_unknown_in_either_family_field(
+    env_repo: Path, task_fam: str, obs_fam: str
+) -> None:
+    """Reject a review if EITHER task_row.family OR observed.family is writer/empty/unknown."""
+    _land_write(env_repo, key="med-fam", risk="medium", write_scope=["pkg/amount.py"])
+    rid = _complete_integration_review(env_repo, key="rev-corrupt", agent="native:research")
+    payload = json.loads(_db().get_task(rid)["result_json"])
+    payload["observed"]["family"] = obs_fam
+    _query("UPDATE tasks SET family=?, result_json=? WHERE task_id=?", (task_fam, json.dumps(payload), rid))
+
+    run_dir = resolve_paths().runs_dir / RUN
+    gate = integrator._evaluate_release_gate(_db().get_run(RUN), run_dir, _db())
+    assert gate["delivered_review_families"] == []
+    assert gate["review_task_id"] is None
+    assert gate["review_ok"] is False
+    blocked = integrator.apply_run_to_main(RUN, mode="apply", ledger=_db(), override_reason=REASON)
+    assert blocked["ok"] is False and blocked["error"] == "release_gate_blocked"
+
+
+# ── Round-2 Part B Blocker 2: accepting an old pass must not shadow newer fail ─
+
+
+@pytest.mark.parametrize(
+    ("newer_body", "expected_verdict"),
+    [
+        ("Bug at pkg/amount.py:1.\nVerdict: fail", "fail"),
+        ("Looks good.\nVerdict: pass", "unverified"),
+    ],
+)
+def test_r2_blocker2_accepting_older_pass_never_shadows_newer_fail_or_unverified(
+    env_repo: Path, newer_body: str, expected_verdict: str
+) -> None:
+    """Accepting an older passing review mutates updated_at, but newer created_at fail/unverified MUST win."""
+    _land_write(env_repo, key="med-order", risk="medium", write_scope=["pkg/amount.py"])
+    old_pass = _complete_integration_review(env_repo, key="rev-old-pass", agent="native:research")
+    new_bad = _complete_integration_review(
+        env_repo, key="rev-new-bad", agent="native:research", report_body=newer_body
+    )
+
+    # Ensure strictly monotonic creation timestamps and then accept the OLDER passing review
+    # so old_pass.updated_at > new_bad.updated_at.
+    _query("UPDATE tasks SET created_at='2026-01-01T00:00:01+00:00' WHERE task_id=?", (old_pass,))
+    _query("UPDATE tasks SET created_at='2026-01-01T00:00:02+00:00' WHERE task_id=?", (new_bad,))
+    acc = json.loads(mcp.oh_bros_decide(RUN, old_pass, _db().get_task(old_pass)["revision"], "accept"))
+    assert acc["ok"], acc
+    _query("UPDATE tasks SET updated_at='2099-01-01T00:00:00+00:00' WHERE task_id=?", (old_pass,))
+    assert _db().get_task(old_pass)["updated_at"] > _db().get_task(new_bad)["updated_at"]
+
+    run_dir = resolve_paths().runs_dir / RUN
+    gate = integrator._evaluate_release_gate(_db().get_run(RUN), run_dir, _db())
+    assert gate["review_verdicts"] == [expected_verdict]
+    assert gate["review_ok"] is False
+    assert gate["delivery_gate"]["allowed"] is False
+
+    blocked = integrator.apply_run_to_main(RUN, mode="apply", ledger=_db(), override_reason=REASON)
+    assert blocked["ok"] is False and blocked["error"] == "release_gate_blocked"
+    assert "non_passing_review_verdict" in blocked["reasons"]
+
+
+# ── Round-2 Part B Blocker 3: CRITICAL requires actual passing proof_row ──────
+
+
+def test_r2_blocker3_critical_blocks_when_proof_row_is_none_even_with_no_checks(env_repo: Path) -> None:
+    """On CRITICAL, proof_row is None (proof_passed=None) MUST produce proof_ok=False, never True."""
+    prep = json.loads(
+        mcp.oh_bros_prepare(
+            RUN,
+            "crit-nochecks",
+            str(env_repo),
+            "Update amount with no checks",
+            role="implement",
+            risk="low",
+            access="write",
+            agent="writer",
+            write_scope=["pkg/amount.py"],
+            acceptance_criteria=[],
+        )
+    )
+    assert prep["ok"], prep
+    tid = prep["task_id"]
+    res = runner.execute_task(tid)
+    assert res.state == TaskState.SUCCEEDED
+    dec = json.loads(mcp.oh_bros_decide(RUN, tid, _db().get_task(tid)["revision"], "accept"))
+    assert dec["ok"], dec
+
+    # Ratchet to CRITICAL and delete integration_verifications so proof_row is None.
+    _db().append_risk_ratchet(RUN, tid, "T7", "medium", "critical", detail="tampering")
+    _query("DELETE FROM integration_verifications WHERE run_id=?", (RUN,))
+
+    # Complete 2 distinct independent passing reviews (passing safety_override_reason to prepare review without proof).
+    for key, aid in (("r-g", "native:research"), ("r-d", "reader-ds")):
+        rp = json.loads(
+            mcp.oh_bros_prepare(
+                RUN,
+                key,
+                str(env_repo),
+                f"Review {key}",
+                role="verify_review",
+                risk="critical",
+                access="read_only",
+                agent=aid,
+                review_target="integration",
+                safety_override_reason=REASON,
+            )
+        )
+        assert rp["ok"], rp
+        if aid.startswith("native:"):
+            sub = json.loads(
+                mcp.oh_bros_report_submit(
+                    RUN, rp["task_id"], "## Status\ndone\n## Summary\nInspected pkg/amount.py:1.\nVerdict: pass"
+                )
+            )
+            assert sub["ok"], sub
+        else:
+            rres = runner.execute_task(rp["task_id"])
+            assert rres.state == TaskState.SUCCEEDED
+
+    run_dir = resolve_paths().runs_dir / RUN
+    gate = integrator._evaluate_release_gate(_db().get_run(RUN), run_dir, _db())
+    assert gate["effective_checks"] == []
+    assert gate["risk_effective_final"] == "critical"
+    assert gate["proof_passed"] is None
+    assert gate["proof_ok"] is False
+    assert gate["delivery_gate"]["allowed"] is False
+
+    blocked = integrator.apply_run_to_main(RUN, mode="apply", ledger=_db(), override_reason=REASON)
+    assert blocked["ok"] is False and blocked["error"] == "release_gate_blocked"
+    assert "missing_integration_verification" in blocked["reasons"]
+
+    # Recording an actual passing proof_row unlocks CRITICAL!
+    _db().record_integration_verification(
+        RUN,
+        integration_state_id=gate["state_id"],
+        spec_digest=gate["spec_digest"],
+        passed=True,
+        checks=[],
+    )
+    gate_ok = integrator._evaluate_release_gate(_db().get_run(RUN), run_dir, _db())
+    assert gate_ok["proof_passed"] is True and gate_ok["proof_ok"] is True
+    applied = integrator.apply_run_to_main(RUN, mode="apply", ledger=_db())
+    assert applied["ok"] is True
+
+
+# ── Round-2 Part B High 4: override_reason never waives 0 reviews on MEDIUM ───
+
+
+def test_r2_high4_override_never_waives_zero_reviews_or_failing_verdict_on_medium_but_preserves_proof_waiver(
+    env_repo: Path,
+) -> None:
+    """On MEDIUM, override_reason MUST NOT waive 0 reviews or a failing review verdict."""
+    _land_write(env_repo, key="med-ov", risk="medium", write_scope=["pkg/amount.py"])
+
+    # 0 independent reviews -> HARD BLOCKED even with override_reason!
+    blocked0 = integrator.apply_run_to_main(RUN, mode="apply", ledger=_db(), override_reason=REASON)
+    assert blocked0["ok"] is False and blocked0["error"] == "release_gate_blocked"
+    assert "missing_independent_review" in blocked0["reasons"]
+
+    # Complete 1 passing independent review AND 1 failing review from another family -> BLOCKED even with override!
+    _complete_integration_review(env_repo, key="rev-pass-ds", agent="reader-ds")
+    failing_tid = _complete_integration_review(
+        env_repo,
+        key="rev-fail-native",
+        agent="native:research",
+        report_body="Bug in pkg/amount.py:1.\nVerdict: fail",
+    )
+    blocked_fail = integrator.apply_run_to_main(RUN, mode="apply", ledger=_db(), override_reason=REASON)
+    assert blocked_fail["ok"] is False and blocked_fail["error"] == "release_gate_blocked"
+    assert "non_passing_review_verdict" in blocked_fail["reasons"]
+
+    # Cancel failing review, remove proof_row -> blocked without override, ALLOWED with override (1 passing review exists)!
+    cancel = json.loads(
+        mcp.oh_bros_decide(RUN, failing_tid, _db().get_task(failing_tid)["revision"], "cancel")
+    )
+    assert cancel["ok"], cancel
+    _query("DELETE FROM integration_verifications WHERE run_id=?", (RUN,))
+    blocked_noproof = integrator.apply_run_to_main(RUN, mode="apply", ledger=_db())
+    assert blocked_noproof["ok"] is False and blocked_noproof["error"] == "release_gate_blocked"
+
+    allowed = integrator.apply_run_to_main(RUN, mode="apply", ledger=_db(), override_reason=REASON)
+    assert allowed["ok"] is True
+    assert _db().get_run(RUN)["apply_override_reason"] == REASON
+
+
+# ── Round-2 Part B High 5a: CRITICAL CONTINUE exact-slug match ────────────────
+
+
+def test_r2_high5a_decide_continue_critical_requires_exact_stored_model_option(
+    env_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CONTINUE on CRITICAL MUST NOT fall back to a different catalog model on the same channel."""
+    old_opt = ModelOption(
+        slug="legacy-workhorse",
+        family="anthropic",
+        provider="anthropic",
+        provider_channel="default",
+        tier="workhorse",
+        tier_src="explicit",
+        credential="verified",
+        efforts=["medium", "high"],
+    )
+    multi_before = AgentRecord(
+        agent_id="multi-cli",
+        display_name="multi-cli",
+        vendor="anthropic",
+        family="anthropic",
+        executor="cli",
+        selected_binary=sys.executable,
+        health="L3",
+        auth_state="verified",
+        capabilities=["code_read", "code_write", "resume", "shell"],
+        model_options=[old_opt],
+        default_model=old_opt.slug,
+        efforts=["medium", "high"],
+    )
+    _db().save_agent_record(multi_before)
+    monkeypatch.setattr(mcp.DiscoveryEngine, "discover", lambda self, **kwargs: [multi_before])
+
+    prep = json.loads(
+        mcp.oh_bros_prepare(
+            RUN,
+            "crit-removed-model",
+            str(env_repo),
+            "Explore module",
+            role="explore",
+            risk="low",
+            access="read_only",
+            agent="multi-cli",
+        )
+    )
+    assert prep["ok"], prep
+    tid = prep["task_id"]
+    assert _db().get_task(tid)["model"] == "legacy-workhorse"
+    _db().append_risk_ratchet(RUN, tid, "T7", "low", "critical", detail="escalated")
+
+    # Replace catalog option on the SAME provider_channel="default" with a NEW flagship+xhigh model;
+    # "legacy-workhorse" is now missing from model_options -> CONTINUE MUST be rejected!
+    new_opt = ModelOption(
+        slug="replacement-flagship",
+        family="anthropic",
+        provider="anthropic",
+        provider_channel="default",
+        tier="flagship",
+        tier_src="explicit",
+        credential="verified",
+        efforts=["high", "xhigh"],
+    )
+    multi_after = multi_before.model_copy(
+        update={"model_options": [new_opt], "default_model": new_opt.slug, "efforts": ["high", "xhigh"]}
+    )
+    _db().save_agent_record(multi_after)
+    monkeypatch.setattr(mcp.DiscoveryEngine, "discover", lambda self, **kwargs: [multi_after])
+
+    rejected = json.loads(mcp.oh_bros_decide(RUN, tid, _db().get_task(tid)["revision"], "continue"))
+    assert rejected["ok"] is False
+    assert "reroute" in rejected["error"].lower()
+
+
+# ── Round-2 Part B High 5b: runner auto inner-heal stops on CRITICAL < xhigh ──
+
+
+def test_r2_high5b_runner_stops_inner_heal_when_ratcheted_to_critical_below_xhigh(
+    env_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If round 1 ratchets risk to CRITICAL while effort < xhigh, inner-heal MUST stop cleanly."""
+    codex_writer = _agent("codex-crit-ih", "openai", adapter="codex", efforts=("high", "xhigh"))
+    _db().save_agent_record(codex_writer)
+    monkeypatch.setattr(mcp.DiscoveryEngine, "discover", lambda self, **kwargs: [codex_writer])
+    check = {"id": "unit", "text": "unit check", "check": f"{PY} check.py"}
+
+    prep = json.loads(
+        mcp.oh_bros_prepare(
+            RUN,
+            "crit-no-ih",
+            str(env_repo),
+            "Adjust auth flow",
+            risk="high",
+            effort="high",
+            access="write",
+            agent="codex-crit-ih",
+            write_scope=["pkg/amount.py"],
+            acceptance_criteria=[check],
+            max_inner_heal=2,
+            override_reason="start high",
+        )
+    )
+    assert prep["ok"], prep
+    tid = prep["task_id"]
+    assert _db().get_task(tid)["effort"] == "high"
+
+    rounds = {"n": 0}
+
+    def fake_spawn(argv, **kwargs):
+        rounds["n"] += 1
+        work = Path(kwargs["cwd"])
+        (work / "pkg" / "amount.py").write_text(f"VALUE = {rounds['n'] + 10}\n", encoding="utf-8")
+        return _RecordedWorker([
+            {"type": "thread.started", "thread_id": "sess-crit-ih"},
+            {"type": "item.completed", "item": {"type": "agent_message", "text": "## Status\ndone\n## Summary\nok"}},
+            {"type": "turn.completed"},
+        ])
+
+    def fake_verify(**kwargs):
+        return verifier.VerificationSummary(
+            all_passed=False,
+            checks=[
+                VerificationCheckResult(
+                    id="unit", cmd=check["check"], exit_code=1, passed=False, excerpt="FAILED test_one"
+                )
+            ],
+            newly_failed_cases=["tests/test_amount.py::test_one"],
+        )
+
+    monkeypatch.setattr(runner, "spawn_managed_process", fake_spawn)
+    monkeypatch.setattr(runner, "verify_with_frozen_overlay", fake_verify)
+
+    res = runner.execute_task(tid)
+    # T5 escalated HIGH -> CRITICAL on round 1 while effort="high" < "xhigh": MUST NOT run round 2!
+    assert rounds["n"] == 1
+    assert res.state == TaskState.FAILED
+    assert res.observed.inner_heal_rounds == 0
+    assert res.observed.risk_effective == "critical"
+    assert _db().get_effective_risk(tid, default_risk="high") == "critical"
+
+
+# ── Round-2 Part B High 6: reverted_untracked .py triggers A3 -> HIGH ─────────
+
+
+def test_r2_high6_runner_scans_reverted_untracked_python_body_for_a3_ratchet(
+    env_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Out-of-scope untracked .py containing subprocess.run MUST trigger A3 -> HIGH even after revert."""
+    codex_writer = _agent("codex-untracked", "openai", adapter="codex")
+    _db().save_agent_record(codex_writer)
+    monkeypatch.setattr(mcp.DiscoveryEngine, "discover", lambda self, **kwargs: [codex_writer])
+    check = {"id": "unit", "text": "unit check", "check": f"{PY} check.py"}
+
+    def spawn_with_untracked(argv, **kwargs):
+        work = Path(kwargs["cwd"])
+        (work / "pkg" / "amount.py").write_text("VALUE = 2\n", encoding="utf-8")
+        # Private-only untracked out-of-scope Python file executing subprocess.run (isolates A3 without A1!).
+        (work / "pkg" / "_sneaky.py").write_text(
+            "import subprocess\n_proc = subprocess.run(['echo', 'hi'], check=False)\n",
+            encoding="utf-8",
+        )
+        return _RecordedWorker([
+            {"type": "item.completed", "item": {"type": "agent_message", "text": "## Status\ndone\n## Summary\ndone"}},
+            {"type": "turn.completed"},
+        ])
+
+    monkeypatch.setattr(runner, "spawn_managed_process", spawn_with_untracked)
+    prep = json.loads(
+        mcp.oh_bros_prepare(
+            RUN,
+            "reverted-untracked-a3",
+            str(env_repo),
+            "Adjust amount only",
+            risk="low",
+            access="write",
+            agent="codex-untracked",
+            write_scope=["pkg/amount.py"],
+            acceptance_criteria=[check],
+            max_inner_heal=0,
+        )
+    )
+    assert prep["ok"], prep
+    tid = prep["task_id"]
+    res = runner.execute_task(tid)
+    assert "pkg/_sneaky.py" in res.observed.reverted_violations
+    triggers = {ev["trigger_id"] for ev in _db().get_risk_ratchet(tid)}
+    assert {"T1", "A3"} <= triggers, triggers
+    assert res.observed.risk_effective == "high"
+    assert _db().get_effective_risk(tid, default_risk="low") == "high"
+
+
+# ── Round-2 Part B High 7: standard unified diff A5 & lossless delta pack ─────
+
+
+def test_r2_high7_delta_eligibility_catches_standard_unified_diff_a5_and_pack_preserves_proof() -> None:
+    """Standard unified diff (no `diff --git`) removing a test assert MUST trigger A5 and block delta."""
+    std_diff = "\n".join(
+        unified_diff(
+            ["def test_amount():", "    assert amount(1) == 1"],
+            ["def test_amount():", "    pass"],
+            fromfile="a/tests/test_amount.py",
+            tofile="b/tests/test_amount.py",
+            lineterm="",
+        )
+    )
+    assert "diff --git" not in std_diff
+
+    decision = check_delta_rereview_eligibility(
+        round_index=1,
+        prev_spec_digest="d1",
+        cur_spec_digest="d1",
+        prev_files=["pkg/amount.py", "tests/test_amount.py"],
+        delta_files=["tests/test_amount.py"],
+        delta_loc=2,
+        prev_findings_count=1,
+        prev_was_full_unsharded=True,
+        delta_diff_text=std_diff,
+        prev_risk=RiskLevel.MEDIUM,
+    )
+    assert decision.eligible is False
+    assert decision.session_mode == "full_cumulative_review"
+    assert "A5" in decision.triggered_ast_signals
+
+    # build_delta_rereview_pack MUST keep Prior Findings, Regression Proof, and Delta Diff
+    # ahead of huge Cumulative Hunks, explicitly mark truncation, and obey max_chars strictly.
+    huge_cum = "\n".join(f"+line_{i} = {i}" for i in range(500))
+    pack = build_delta_rereview_pack(
+        prior_findings=["pkg/amount.py:1 - negative value accepted"],
+        delta_diff="diff --git a/pkg/amount.py b/pkg/amount.py\n+assert x >= 0",
+        cumulative_hunks=huge_cum,
+        regression_proof="red_to_green: tests/test_amount.py::test_non_negative PASSED",
+        max_chars=700,
+    )
+    assert len(pack) <= 700
+    assert "negative value accepted" in pack
+    assert "red_to_green: tests/test_amount.py::test_non_negative PASSED" in pack
+    assert "+assert x >= 0" in pack
+    assert "... [truncated]" in pack
+    assert pack.index("## Red-to-Green Regression Proof") < pack.index("## Cumulative Hunks")
+    for tiny in (0, 10, 40, 80):
+        assert len(
+            build_delta_rereview_pack(
+                prior_findings=["f1"],
+                delta_diff="+x = 1",
+                cumulative_hunks=huge_cum,
+                regression_proof="proof",
+                max_chars=tiny,
+            )
+        ) <= tiny
+
+
+# ── Round-2 Part B Medium 8: fail-closed triage.json write ────────────────────
+
+
+def test_r2_medium8_prepare_fails_closed_when_triage_snapshot_write_raises_oserror(
+    env_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """oh_bros_prepare MUST fail closed with an error if triage.json cannot be persisted."""
+    def boom(*args, **kwargs):
+        raise OSError("simulated disk full")
+
+    monkeypatch.setattr(mcp, "write_task_triage_snapshot", boom)
+    check = {"id": "unit", "text": "unit check", "check": f"{PY} check.py"}
+    reply = json.loads(
+        mcp.oh_bros_prepare(
+            RUN,
+            "triage-write-fail",
+            str(env_repo),
+            "Adjust amount",
+            risk="low",
+            access="write",
+            agent="writer",
+            write_scope=["pkg/amount.py"],
+            acceptance_criteria=[check],
+        )
+    )
+    assert reply["ok"] is False
+    assert "simulated disk full" in reply["error"]
+    assert reply.get("task_id") and reply.get("revision")
+
+
+# ── Round-2 Part B Medium 9: bench S1-S7 checks BOTH False and True decisions ─
+
+
+def test_r2_medium9_bench_s1_s7_catches_false_positive_and_false_negative_needs_decision(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """bench S1-S7 MUST fail if S1-S6 falsely sets requires_needs_decision=True OR S7 sets False."""
+    from oh_bros.routing import triage as triage_mod
+
+    real_triage = triage_mod.triage_task_brief
+
+    def false_positive_s1(brief: TaskBrief, *, project_root: Path | None = None, contract=None):
+        res = real_triage(brief, project_root=project_root, contract=contract)
+        if any(s.signal_id == "S1" for s in res.signals):
+            return res.model_copy(update={"requires_needs_decision": True})
+        return res
+
+    monkeypatch.setattr(triage_mod, "triage_task_brief", false_positive_s1)
+    fp_report = bench.run_quality_suite()
+    fp_row = next(r for r in fp_report["fixtures"] if r["id"] == "p2-01-triage-signals-s1-s7")
+    assert fp_row["caught"] is False
+    assert fp_report["ok"] is False
+
+    def false_negative_s7(brief: TaskBrief, *, project_root: Path | None = None, contract=None):
+        res = real_triage(brief, project_root=project_root, contract=contract)
+        if any(s.signal_id == "S7" for s in res.signals):
+            return res.model_copy(update={"requires_needs_decision": False})
+        return res
+
+    monkeypatch.setattr(triage_mod, "triage_task_brief", false_negative_s7)
+    fn_report = bench.run_quality_suite()
+    fn_row = next(r for r in fn_report["fixtures"] if r["id"] == "p2-01-triage-signals-s1-s7")
+    assert fn_row["caught"] is False
+    assert fn_report["ok"] is False

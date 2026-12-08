@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import ast
 import re
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 from time import perf_counter
-from typing import Sequence
 
 from pydantic import BaseModel, Field
 
@@ -40,7 +41,7 @@ _A1_MARKERS = re.compile(
 _A2_RE = re.compile(
     r"(\b(?:threading|asyncio|multiprocessing)\s*\."
     r"|\b(?:RLock|Lock|Semaphore|Condition|Event)\s*\("
-    r"|\bre\.(?:compile|match|search|sub|fullmatch|findall|finditer|split)\s*\("
+    r"|\bre\.(?:compile|match|search|sub|subn|fullmatch|findall|finditer|split)\s*\("
     r"|\btransactions?\b"
     r"|\b(?:SELECT|INSERT|UPDATE|DELETE|CREATE|ALTER)\b)",
 )
@@ -67,6 +68,27 @@ _ASSERT_RE = re.compile(r"^\s*assert\b")
 _RAISES_RE = re.compile(r"pytest\.raises\s*\(")
 _SKIP_RE = re.compile(r"(?:@?pytest\.mark\.(?:skip|xfail)\b|pytest\.skip\s*\()")
 _IMPORT_RE = re.compile(r"^\s*(?:from\s+([A-Za-z_][\w.]*)\s+import\b|import\s+([A-Za-z_][\w.]*))")
+_HUNK_HEADER_RE = re.compile(
+    r"^@@ -(?P<old_start>\d+)(?:,(?P<old_count>\d+))? "
+    r"\+(?P<new_start>\d+)(?:,(?P<new_count>\d+))? @@(?P<context>.*)$"
+)
+# The trailing text Git appends after the closing `@@` is the enclosing declaration.
+_HUNK_PUBLIC_DECL_RE = re.compile(
+    r"^\s*(?:async\s+)?(?:def|class)\s+(?P<name>[A-Za-z_]\w*)\b"
+)
+# Signature-only line shapes (used when the hunk header names a public def/class but the opening
+# line itself is outside the hunk).  Body statements such as `return x` / `x = 1` never match.
+_PARAM_ANNOTATED_RE = re.compile(
+    r"^\s*\*{0,2}[A-Za-z_]\w*\s*:\s*[^=,]+(?:=[^,]*)?\s*,?\s*$"
+)
+_PARAM_TRAILING_COMMA_RE = re.compile(
+    r"^\s*\*{0,2}[A-Za-z_]\w*(?:\s*:\s*[^=,]+)?(?:\s*=\s*[^,]+)?\s*,\s*$"
+)
+_PARAM_CLOSE_RE = re.compile(r"^\s*\)\s*(?:->\s*[^:]+)?\s*:\s*$")
+_SUBPROCESS_CALL_NAMES = frozenset({"run", "Popen", "check_output", "check_call", "call", "check"})
+_DANGEROUS_NAME_CALLS = frozenset({"eval", "exec"})
+_DANGEROUS_OS_CALLS = frozenset({"remove", "unlink"})
+_DANGEROUS_SHUTIL_CALLS = frozenset({"rmtree"})
 
 
 class RatchetEvent(BaseModel):
@@ -174,25 +196,193 @@ def evaluate_runtime_ratchet(
     )
 
 
-def _parse_diff(diff_text: str) -> tuple[list[str], list[tuple[str, str]], list[tuple[str, str]]]:
+@dataclass
+class _Hunk:
+    path: str
+    context: str
+    lines: list[tuple[str, str]] = field(default_factory=list)
+
+
+@dataclass
+class _ParsedDiff:
+    files: list[str]
+    added: list[tuple[str, str, int | None]]
+    removed: list[tuple[str, str, int | None]]
+    hunks: list[_Hunk]
+
+
+def _clean_diff_path(raw: str) -> str:
+    """Strip `a/`/`b/` prefixes, timestamp suffixes and C-style quoting from a diff path."""
+    text = raw.strip()
+    if "\t" in text:
+        text = text.split("\t", 1)[0]
+    if len(text) >= 2 and text.startswith('"') and text.endswith('"'):
+        try:
+            unquoted = ast.literal_eval(text)
+        except (ValueError, SyntaxError):
+            unquoted = text[1:-1]
+        if isinstance(unquoted, str):
+            text = unquoted
+    for prefix in ("a/", "b/"):
+        if text.startswith(prefix):
+            return text[2:]
+    return text
+
+
+def _parse_diff(diff_text: str) -> _ParsedDiff:
+    """Parse a unified/Git diff, preserving positional line numbers and hunk contexts.
+
+    Headerless unified diffs are supported: `+++ b/<path>` (or `--- a/<path>` when the new side is
+    `/dev/null`) establishes `current_file`, so test-weakening detection never loses the path.
+    """
     files: list[str] = []
-    added: list[tuple[str, str]] = []
-    removed: list[tuple[str, str]] = []
+    added: list[tuple[str, str, int | None]] = []
+    removed: list[tuple[str, str, int | None]] = []
+    hunks: list[_Hunk] = []
     current = ""
+    pending_old = ""
+    old_lineno = new_lineno = 0
+    hunk: _Hunk | None = None
+    in_hunk = False
     for raw in diff_text.splitlines():
         if raw.startswith("diff --git "):
             parts = raw.split()
-            current = parts[3][2:] if len(parts) >= 4 and parts[3].startswith("b/") else ""
+            current = _clean_diff_path(parts[3]) if len(parts) >= 4 else ""
             if current and current not in files:
                 files.append(current)
+            hunk, in_hunk = None, False
             continue
-        if raw.startswith(("+++ ", "--- ", "@@")):
+        if raw.startswith("--- "):
+            candidate = _clean_diff_path(raw[4:])
+            pending_old = "" if candidate in ("", "/dev/null") else candidate
+            hunk, in_hunk = None, False
             continue
-        if raw.startswith("+"):
-            added.append((current, raw[1:]))
-        elif raw.startswith("-"):
-            removed.append((current, raw[1:]))
-    return files, added, removed
+        if raw.startswith("+++ "):
+            candidate = _clean_diff_path(raw[4:])
+            current = pending_old if candidate in ("", "/dev/null") else candidate
+            if current and current not in files:
+                files.append(current)
+            hunk, in_hunk = None, False
+            continue
+        header = _HUNK_HEADER_RE.match(raw)
+        if header:
+            old_lineno = int(header.group("old_start"))
+            new_lineno = int(header.group("new_start"))
+            hunk = _Hunk(path=current, context=header.group("context").strip())
+            hunks.append(hunk)
+            in_hunk = True
+            continue
+        if not in_hunk or hunk is None or raw.startswith("\\"):
+            continue
+        prefix, text = raw[:1], raw[1:]
+        if prefix == "+":
+            added.append((current, text, new_lineno))
+            hunk.lines.append(("+", text))
+            new_lineno += 1
+        elif prefix == "-":
+            removed.append((current, text, old_lineno))
+            hunk.lines.append(("-", text))
+            old_lineno += 1
+        elif prefix in (" ", ""):
+            hunk.lines.append((" ", text))
+            old_lineno += 1
+            new_lineno += 1
+    return _ParsedDiff(files=files, added=added, removed=removed, hunks=hunks)
+
+
+def _looks_like_parameter_line(text: str) -> bool:
+    stripped = text.strip()
+    if not stripped or stripped.startswith("#"):
+        return False
+    return bool(
+        _PARAM_ANNOTATED_RE.match(stripped)
+        or _PARAM_TRAILING_COMMA_RE.match(stripped)
+        or _PARAM_CLOSE_RE.match(stripped)
+    )
+
+
+def _hunk_header_signature_changed(hunks: Sequence[_Hunk]) -> bool:
+    """A public decl named by the hunk header plus a changed parameter line is an A1 signature edit."""
+    for hunk in hunks:
+        match = _HUNK_PUBLIC_DECL_RE.match(hunk.context)
+        if match is None or not _is_public_name(match.group("name")):
+            continue
+        if any(prefix in "+-" and _looks_like_parameter_line(text) for prefix, text in hunk.lines):
+            return True
+    return False
+
+
+def _parse_python_tree(project_root: Path, rel: str) -> ast.AST | None:
+    if not rel.endswith(".py"):
+        return None
+    try:
+        root = project_root.resolve()
+        candidate = (root / rel).resolve()
+        candidate.relative_to(root)
+    except (OSError, ValueError):
+        return None
+    try:
+        return ast.parse(candidate.read_text(encoding="utf-8", errors="ignore"))
+    except (OSError, SyntaxError, ValueError):
+        return None
+
+
+def _changed_lines_by_file(lines: Sequence[tuple[str, str, int | None]]) -> dict[str, set[int]]:
+    grouped: dict[str, set[int]] = {}
+    for path, _text, lineno in lines:
+        if path and lineno is not None:
+            grouped.setdefault(path, set()).add(lineno)
+    return grouped
+
+
+def _public_signature_lines(tree: ast.AST) -> set[int]:
+    line_numbers: set[int] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        if not _is_public_name(node.name):
+            continue
+        body_line = node.body[0].lineno if node.body else (node.end_lineno or node.lineno)
+        line_numbers.update(range(node.lineno + 1, body_line))
+    return line_numbers
+
+
+def _is_dangerous_call(node: ast.Call) -> bool:
+    func = node.func
+    if isinstance(func, ast.Name):
+        return func.id in _DANGEROUS_NAME_CALLS
+    if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
+        base = func.value.id
+        if base == "subprocess":
+            return func.attr in _SUBPROCESS_CALL_NAMES
+        if base == "os":
+            return func.attr in _DANGEROUS_OS_CALLS
+        if base == "shutil":
+            return func.attr in _DANGEROUS_SHUTIL_CALLS
+    return False
+
+
+def _dangerous_call_lines(tree: ast.AST) -> set[int]:
+    line_numbers: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and _is_dangerous_call(node):
+            end = node.end_lineno or node.lineno
+            line_numbers.update(range(node.lineno, end + 1))
+    return line_numbers
+
+
+def _ast_line_change_hits(
+    project_root: Path | None,
+    lines: Sequence[tuple[str, str, int | None]],
+    selector: "Callable[[ast.AST], set[int]]",
+) -> bool:
+    if project_root is None:
+        return False
+    for rel, line_numbers in _changed_lines_by_file(lines).items():
+        tree = _parse_python_tree(project_root, rel)
+        if tree is not None and line_numbers & selector(tree):
+            return True
+    return False
 
 
 def _is_test_file(path: str) -> bool:
@@ -370,9 +560,19 @@ def evaluate_diff_ast_ratchet(
     started = perf_counter()
     risk = RiskLevel(current_risk)
     events: list[RatchetEvent] = []
-    parsed_files, added, removed = _parse_diff(diff_text)
-    files = list(dict.fromkeys(changed_files)) if changed_files is not None else parsed_files
-    changed = [*added, *removed]
+    parsed = _parse_diff(diff_text)
+    if not parsed.files and changed_files is not None and len(changed_files) == 1:
+        # Single-file headerless diff: attribute every changed line to the one known file.
+        fallback = changed_files[0]
+        parsed = _ParsedDiff(
+            files=[fallback],
+            added=[(fallback, text, lineno) for _path, text, lineno in parsed.added],
+            removed=[(fallback, text, lineno) for _path, text, lineno in parsed.removed],
+            hunks=[_Hunk(fallback, hunk.context, hunk.lines) for hunk in parsed.hunks],
+        )
+    files = list(dict.fromkeys(changed_files)) if changed_files is not None else parsed.files
+    added, removed = parsed.added, parsed.removed
+    changed = [(path, text) for path, text, _lineno in (*added, *removed)]
     test_files = {path for path, _ in changed if _is_test_file(path)} | {
         path for path in files if _is_test_file(path)
     }
@@ -381,11 +581,11 @@ def evaluate_diff_ast_ratchet(
     removed_defs: dict[str, str] = {}
     added_defs: dict[str, str] = {}
     added_public_def = False
-    for _, text in removed:
+    for _path, text, _lineno in removed:
         match = _DECL_RE.match(text)
         if match:
             removed_defs[match.group("name")] = text.strip()
-    for _, text in added:
+    for _path, text, _lineno in added:
         match = _DECL_RE.match(text)
         if match:
             added_defs[match.group("name")] = text.strip()
@@ -396,9 +596,14 @@ def evaluate_diff_ast_ratchet(
         _is_public_name(name) and name not in added_defs for name in removed_defs
     )
     # A changed parameter line inside a multiline public `def`/`async def`/`class` signature is a
-    # signature change even when the header itself is unchanged hunk context.
-    multiline_signature_changed = _changed_within_multiline(
-        diff_text, _PUBLIC_MULTILINE_SIG_RE, public_only=True,
+    # signature change even when the header itself is unchanged hunk context.  Three independent
+    # detectors cover (a) the opening line being inside the hunk, (b) the public declaration being
+    # named by the `@@ ... @@` context, and (c) the real AST signature span when `project_root` exists.
+    multiline_signature_changed = (
+        _changed_within_multiline(diff_text, _PUBLIC_MULTILINE_SIG_RE, public_only=True)
+        or _hunk_header_signature_changed(parsed.hunks)
+        or _ast_line_change_hits(project_root, added, _public_signature_lines)
+        or _ast_line_change_hits(project_root, removed, _public_signature_lines)
     )
     a1 = added_public_def or removed_public_def or multiline_signature_changed or any(
         removed_defs[name] != added_defs[name] for name in added_defs.keys() & removed_defs.keys()
@@ -414,26 +619,30 @@ def evaluate_diff_ast_ratchet(
     if any(_A2_RE.search(text) for _, text in changed):
         risk = _raise_to(risk, "A2", events, floor=RiskLevel.HIGH, detail="concurrency transaction surface changed")
 
-    # A3: security-execution surface change (including arguments inside a multiline subprocess call).
-    if any(_A3_RE.search(text) for _, text in changed) or _changed_within_multiline(
-        diff_text, _SUBPROCESS_CALL_RE,
+    # A3: security-execution surface change (including arguments inside a multiline subprocess call,
+    # even when the opening call line is far above the hunk).
+    if (
+        any(_A3_RE.search(text) for _, text in changed)
+        or _changed_within_multiline(diff_text, _SUBPROCESS_CALL_RE)
+        or _ast_line_change_hits(project_root, added, _dangerous_call_lines)
+        or _ast_line_change_hits(project_root, removed, _dangerous_call_lines)
     ):
         risk = _raise_to(risk, "A3", events, floor=RiskLevel.HIGH, detail="security/execution surface changed")
 
     # A4: error-handling / assertion erosion outside test files.
     removed_non_test_assert = any(
-        _ASSERT_RE.match(text) and not _is_test_file(path) for path, text in removed
+        _ASSERT_RE.match(text) and not _is_test_file(path) for path, text, _lineno in removed
     )
-    removed_except = any(path and text.strip().startswith("except") for path, text in removed)
-    added_bare_except = any(_A4_BARE_EXCEPT.match(text) for _, text in added)
+    removed_except = any(path and text.strip().startswith("except") for path, text, _lineno in removed)
+    added_bare_except = any(_A4_BARE_EXCEPT.match(text) for _, text, _lineno in added)
     if removed_non_test_assert or removed_except or added_bare_except:
         risk = _raise_to(risk, "A4", events, floor=RiskLevel.MEDIUM, detail="error handling/assertion erosion")
 
     # A5: test weakening.
     a5 = False
     for test_file in test_files:
-        test_added = [text for path, text in added if path == test_file]
-        test_removed = [text for path, text in removed if path == test_file]
+        test_added = [text for path, text, _lineno in added if path == test_file]
+        test_removed = [text for path, text, _lineno in removed if path == test_file]
         removed_guards = sum(
             1 for text in test_removed if _ASSERT_RE.match(text) or _RAISES_RE.search(text)
         )
@@ -490,16 +699,22 @@ def persist_ratchet_events(
     return max(outcome.risk_after, effective, key=_RISK_RANK.__getitem__)
 
 
-def _as_str_list(items: Sequence[str] | str | None) -> list[str]:
-    """Normalize a sequence-or-bare-string into a list of non-empty case-folded strings.
+def _as_str_sequence(items: Sequence[str] | str | None) -> list[str]:
+    """Coerce a sequence-or-bare-string into a position-preserving list of stripped strings.
 
     A bare ``str`` is ONE value (never iterated into characters), so ``"openai"`` stays
-    ``["openai"]`` instead of becoming ``["o", "p", "e", "n", "a", "i"]``.
+    ``["openai"]`` instead of becoming ``["o", "p", "e", "n", "a", "i"]``.  Empty entries are
+    intentionally preserved: review families and their positional verdicts must stay aligned.
     """
     if items is None:
         return []
     values: Sequence[str] = [items] if isinstance(items, str) else items
-    return [text for value in values if (text := str(value).strip().casefold())]
+    return [str(value).strip() for value in values]
+
+
+def _as_str_list(items: Sequence[str] | str | None) -> list[str]:
+    """Non-empty, case-folded values (used where positional pairing is not required)."""
+    return [text.casefold() for text in _as_str_sequence(items) if text]
 
 
 def check_delivery_gate(
@@ -512,9 +727,10 @@ def check_delivery_gate(
     safety_override_reason: str = "",
 ) -> DeliveryGateResult:
     risk = RiskLevel(risk_effective_final)
-    families = _as_str_list(delivered_review_families)
+    raw_families = _as_str_sequence(delivered_review_families)
+    raw_verdicts = _as_str_sequence(review_verdicts)
+    families = [family.casefold() for family in raw_families]
     authors = set(_as_str_list(primary_author_families))
-    verdicts = _as_str_list(review_verdicts)
     independent = {
         family for family in families if family and family != "unknown" and family not in authors
     }
@@ -523,12 +739,17 @@ def check_delivery_gate(
 
     if not full_verify_passed:
         missing.append("full verification did not pass")
-    if not verdicts:
+    if not raw_verdicts:
         missing.append("no review verdicts delivered")
-    elif len(verdicts) != len(families):
+    elif len(raw_families) != len(raw_verdicts):
         missing.append("review verdict count does not match delivered review families")
-    if any(verdict != "pass" for verdict in verdicts):
-        missing.append("a delivered review verdict was not passing")
+    else:
+        # Pair each family strictly with its OWN positional verdict: never filter blanks out of the
+        # two lists separately (that shifted indices and paired a different family with "pass").
+        for raw_family, raw_verdict in zip(raw_families, raw_verdicts, strict=True):
+            if not raw_family or raw_verdict.casefold() != "pass":
+                missing.append("a delivered review verdict was not passing")
+                break
     if len(independent) < required:
         waived = risk == RiskLevel.HIGH and bool(safety_override_reason.strip()) and len(independent) >= 1
         if not waived:

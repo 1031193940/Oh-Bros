@@ -306,8 +306,9 @@ def test_red_then_green_drains_hydrates_and_persists_current_evidence(repo, tmp_
     assert all(value in exported for value in binding()) and not (export.stat().st_mode & stat.S_IWUSR)
     marker.write_text(old_marker, encoding="utf-8")
     assert integrator.integrate_accepted_tasks(RUN, ledger=db()).verification_passed
+    complete_review(repo, "reader")
     marker.write_text(old_marker, encoding="utf-8")  # Exercise apply independently of drain's cleanup.
-    ok(apply(override_reason=REASON))
+    ok(apply())
     assert (repo / "value.txt").read_bytes() == b"green\n"
 
 
@@ -415,7 +416,8 @@ def test_missing_proof_or_same_family_review_cannot_release(project):
 
 
 def test_cli_apply_override_is_forwarded_and_audited(project):
-    land(project)
+    land(project, risk="high")
+    complete_review(project, "native:research")
     denied(apply(override_reason="  "), "release_gate_blocked")
     argv = ["apply", RUN, "--mode", "apply", "--override-reason", REASON]
     assert cli.build_parser().parse_args(argv).override_reason == REASON

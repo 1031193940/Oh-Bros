@@ -1128,9 +1128,13 @@ def _build_quality_fixtures() -> list[tuple[str, str, Callable[[Path], bool]]]:
             matching = [s for s in result.signals if s.signal_id == expected_signal]
             if not matching or not any(s.risk == expected_risk for s in matching):
                 return False
+            if result.requires_needs_decision is not expected_decision:
+                return False
             if expected_decision:
-                if not result.requires_needs_decision or not any(s.requires_needs_decision for s in matching):
+                if not any(s.requires_needs_decision for s in matching):
                     return False
+            elif any(s.requires_needs_decision for s in matching):
+                return False
             seen.add(expected_signal)
         return {f"S{i}" for i in range(1, 8)} <= seen
 

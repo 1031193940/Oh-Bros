@@ -488,6 +488,65 @@ def _unverified_families(completed: Sequence[CompletedCheck]) -> list[str]:
     return families
 
 
+_TRUNCATED_MARKER = "... [truncated]"
+
+
+def _clean_unified_diff_path(raw: str) -> str:
+    token = raw.split("\t", 1)[0].strip()
+    if len(token) >= 2 and token[0] == '"' and token[-1] == '"':
+        token = token[1:-1]
+    token = token.replace("\\", "/")
+    if token == "/dev/null":
+        return ""
+    if token.startswith(("a/", "b/")):
+        token = token[2:]
+    while token.startswith("./"):
+        token = token[2:]
+    return token.lstrip("/")
+
+
+def _normalize_diff_for_ast_ratchet(diff_text: str, delta_files: Sequence[str]) -> str:
+    """Inject `diff --git a/<path> b/<path>` headers when unified diffs omit git headers."""
+    if not diff_text:
+        return ""
+    lines = diff_text.splitlines()
+    out: list[str] = []
+    saw_git_header = False
+    saw_any_header = False
+    idx = 0
+    while idx < len(lines):
+        line = lines[idx]
+        if line.startswith("diff --git "):
+            saw_git_header = True
+            saw_any_header = True
+            out.append(line)
+            idx += 1
+            continue
+        if line.startswith("--- ") and idx + 1 < len(lines) and lines[idx + 1].startswith("+++ "):
+            next_line = lines[idx + 1]
+            saw_any_header = True
+            if not saw_git_header:
+                old_path = _clean_unified_diff_path(line[4:])
+                new_path = _clean_unified_diff_path(next_line[4:])
+                target = new_path or old_path
+                if target:
+                    out.append(f"diff --git a/{target} b/{target}")
+            out.append(line)
+            out.append(next_line)
+            saw_git_header = False
+            idx += 2
+            continue
+        if line.startswith(("@@ ", "Binary files ")):
+            saw_git_header = False
+        out.append(line)
+        idx += 1
+    if not saw_any_header and len(delta_files) == 1:
+        single = _clean_unified_diff_path(str(delta_files[0]))
+        if single:
+            out.insert(0, f"diff --git a/{single} b/{single}")
+    return "\n".join(out)
+
+
 def check_delta_rereview_eligibility(
     *,
     round_index: int,
@@ -503,7 +562,13 @@ def check_delta_rereview_eligibility(
     new_high_or_blocker_in_delta: bool = False,
 ) -> DeltaRereviewDecision:
     """Decide whether a narrow delta re-review is safe, or a full cumulative review is required."""
-    scan = evaluate_diff_ast_ratchet(current_risk=RiskLevel.LOW, diff_text=delta_diff_text)
+    normalized_delta_files = [str(path).replace("\\", "/") for path in delta_files]
+    normalized_diff = _normalize_diff_for_ast_ratchet(delta_diff_text, normalized_delta_files)
+    scan = evaluate_diff_ast_ratchet(
+        current_risk=RiskLevel.LOW,
+        diff_text=normalized_diff,
+        changed_files=normalized_delta_files,
+    )
     triggered = sorted({
         event.trigger_id
         for event in scan.events
@@ -551,31 +616,59 @@ def build_delta_rereview_pack(
 ) -> str:
     """Build a self-contained, author-sanitized stateless delta re-review pack."""
     findings_body = "\n".join(f"- {finding}" for finding in prior_findings) or "- *(none)*"
-    sections = [
+    findings_text = _sanitize_text(findings_body)
+    proof_text = _sanitize_text(regression_proof.strip()) or "(no regression proof supplied)"
+    delta_text = _sanitize_text(delta_diff.strip()) or "(empty delta)"
+    cumulative_text = _sanitize_text(cumulative_hunks.strip()) or "(empty cumulative diff)"
+
+    essential = "\n".join([
         "# Delta Re-Review Pack (fresh stateless session)",
         "",
         "## Prior Findings",
-        _sanitize_text(findings_body),
+        findings_text,
+        "",
+        "## Red-to-Green Regression Proof",
+        proof_text,
         "",
         "## Delta Diff",
         "```diff",
-        _sanitize_text(delta_diff.strip()) or "(empty delta)",
+        delta_text,
         "```",
         "",
-        "## Cumulative Hunks (`base..HEAD`)",
-        "```diff",
-        _sanitize_text(cumulative_hunks.strip()) or "(empty cumulative diff)",
-        "```",
-        "",
-        "## Red-to-Green Regression Proof",
-        _sanitize_text(regression_proof.strip()) or "(no regression proof supplied)",
-        "",
-    ]
-    rendered = "\n".join(sections)
+    ])
+    cum_prefix = "## Cumulative Hunks (`base..HEAD`)\n```diff\n"
+    cum_suffix = "\n```\n"
+    full = f"{essential}\n{cum_prefix}{cumulative_text}{cum_suffix}"
+
     limit = max(0, int(max_chars))
-    if len(rendered) > limit:
-        rendered = rendered[:limit]
-    return rendered
+    if len(full) <= limit:
+        return full
+    if limit == 0:
+        return ""
+
+    header_plus_essential = f"{essential}\n{cum_prefix}"
+    avail_cum = limit - len(header_plus_essential) - len(cum_suffix)
+    if avail_cum >= len(_TRUNCATED_MARKER):
+        if avail_cum > len(_TRUNCATED_MARKER) + 1:
+            keep = avail_cum - len(_TRUNCATED_MARKER) - 1
+            clipped = cumulative_text[:keep].rstrip("\n")
+            body = f"{clipped}\n{_TRUNCATED_MARKER}" if clipped else _TRUNCATED_MARKER
+        else:
+            body = _TRUNCATED_MARKER
+        return f"{header_plus_essential}{body}{cum_suffix}"
+
+    compact_cum = f"\n## Cumulative Hunks (`base..HEAD`)\n{_TRUNCATED_MARKER}"
+    if len(essential) + len(compact_cum) <= limit:
+        return essential + compact_cum
+    if len(essential) + 1 + len(_TRUNCATED_MARKER) <= limit:
+        return f"{essential}\n{_TRUNCATED_MARKER}"
+
+    if limit > len(_TRUNCATED_MARKER) + 1:
+        keep = limit - len(_TRUNCATED_MARKER) - 1
+        return essential[:keep].rstrip("\n") + "\n" + _TRUNCATED_MARKER
+    if limit >= len(_TRUNCATED_MARKER):
+        return _TRUNCATED_MARKER[:limit]
+    return essential[:limit]
 
 
 __all__ = [

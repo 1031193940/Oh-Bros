@@ -53,7 +53,8 @@ _TEST_FILE_SUFFIXES = frozenset({".py", ".ts", ".tsx", ".js", ".jsx"})
 _GENERIC_STEMS = frozenset({"__init__", "__main__", "conftest", "setup", "index", "mod"})
 _HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 _TARGET_SAFE_RE = re.compile(r"[^A-Za-z0-9._-]")
-_GIT_STATE_RE = re.compile(r"^(?:git:)?([0-9a-fA-F]{7,40})$")
+# Git commit SHAs are 40 (SHA-1) or 64 (SHA-256) hex chars; short refs may be as short as 7.
+_GIT_STATE_RE = re.compile(r"^(?:git:)?([0-9a-fA-F]{7,64})$")
 
 # Deterministic risk priority for diff sections (applied BEFORE `_MAX_DIFF_CHARS` truncation so the
 # highest-risk files always survive the budget): 0 high-risk gates/governance, 1 core source,
@@ -114,11 +115,22 @@ _SECRET_ASSIGNMENT_RE = re.compile(
     r"(\s*(?::\s*[A-Za-z_][\w\[\], |.]*\s*)?[:=]\s*)"
     r"(['\"])([^'\"\n]{4,})\3"
 )
+# Dict/JSON literals: `{"password": "fixture-value-1234"}`, `{'api_key': '...'}`, etc.
+_SECRET_QUOTED_KEY_RE = re.compile(
+    r"(?i)(?P<key>(?P<key_quote>['\"])(?:[a-z0-9]+_)*"
+    r"(?:password|secret|api[_-]?key|private[_-]?key|token)(?P=key_quote))"
+    r"(?P<sep>\s*[:=]\s*)(?P<value_quote>['\"])(?P<value>[^'\"\n]{1,})(?P=value_quote)"
+)
 
 
 def _redact_secret_assignment(match: re.Match[str]) -> str:
     quote = match.group(3)
     return f"{match.group(1)}{match.group(2)}{quote}[REDACTED_SECRET]{quote}"
+
+
+def _redact_quoted_secret(match: re.Match[str]) -> str:
+    quote = match.group("value_quote")
+    return f"{match.group('key')}{match.group('sep')}{quote}[REDACTED_SECRET]{quote}"
 
 
 @dataclass
@@ -194,7 +206,8 @@ def _sanitize_text(text: str) -> str:
         out = pat.sub("[REDACTED_AUTHOR]", out)
     for pat, replacement in _SECRET_REDACTIONS:
         out = pat.sub(replacement, out)
-    return _SECRET_ASSIGNMENT_RE.sub(_redact_secret_assignment, out)
+    out = _SECRET_ASSIGNMENT_RE.sub(_redact_secret_assignment, out)
+    return _SECRET_QUOTED_KEY_RE.sub(_redact_quoted_secret, out)
 
 
 def _is_probably_binary(data: bytes) -> bool:

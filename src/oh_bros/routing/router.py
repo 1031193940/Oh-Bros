@@ -93,34 +93,51 @@ def escalate_tier(current_tier: str | ModelTier) -> ModelTier:
     return _TIER_ORDER[min(index + 1, len(_TIER_ORDER) - 1)]
 
 
-def _deliverable_low_floor(
-    brief: TaskBrief, policy: RoutingPolicy, priors: dict[str, Any],
-) -> bool:
-    """R-IQ hard floor for an automatically routed LOW deliverable task.
+def _configured_lower_tier(policy: RoutingPolicy, role: TaskRole, risk: RiskLevel) -> bool:
+    """True when preferences explicitly lower this role/risk below the flagship tier floor."""
+    configured = policy.role_risk_tier_matrix.get(role, {}).get(risk)
+    if configured is None:
+        return False
+    try:
+        return _TIER_ORDER.index(ModelTier(configured)) < _TIER_ORDER.index(ModelTier.FLAGSHIP)
+    except ValueError:
+        return False
 
-    A LOW `design`/`implement`/`verify_review` task must not silently fall through to a lone
-    `workhorse`/`fast` option while `allow_tier_downgrade=False`.  Explicit operator choices
-    (requested tier/model, override reason, or a preferences matrix that deliberately lowers the
-    role/risk) keep their existing honoured semantics.
-    """
-    if brief.role not in _DELIVERABLE_ROLES or brief.risk != RiskLevel.LOW:
+
+def _configured_lower_effort(policy: RoutingPolicy, role: TaskRole, risk: RiskLevel) -> bool:
+    """True when preferences explicitly configure a sub-`high` effort floor for this role/risk."""
+    role_override = policy.per_role.get(role)
+    if role_override is not None and role_override.min_effort is not None:
+        return True
+    configured = policy.effort_ladder.get(role, {}).get(risk)
+    return configured is not None and EFFORT_RANK.get(configured, -1) < EFFORT_RANK["high"]
+
+
+def _deliverable_tier_floor(brief: TaskBrief, policy: RoutingPolicy) -> bool:
+    """R-IQ flagship tier floor for automatically routed deliverable roles (all risks)."""
+    if brief.role not in _DELIVERABLE_ROLES:
         return False
     if brief.allow_tier_downgrade or (brief.override_reason or "").strip():
         return False
     if brief.tier in _TIER_ORDER or brief.model:
         return False
-    row = {
-        **priors.get("role_risk_tier_matrix", {}).get(brief.role, {}),
-        **policy.role_risk_tier_matrix.get(brief.role, {}),
-    }
-    configured = row.get(brief.risk)
-    if configured is not None:
-        try:
-            if _TIER_ORDER.index(ModelTier(configured)) < _TIER_ORDER.index(ModelTier.FLAGSHIP):
-                return False
-        except ValueError:
-            pass
-    return True
+    return not _configured_lower_tier(policy, brief.role, brief.risk)
+
+
+def _deliverable_effort_floor(brief: TaskBrief, policy: RoutingPolicy) -> bool:
+    """R-IQ `>= high` effort floor for automatically routed deliverable roles (all risks).
+
+    An explicitly configured policy floor at/above `high` keeps its legacy `clamp_max` semantics;
+    R-IQ only adds the rejection of sub-`high` maximum capacities when no such floor was chosen.
+    """
+    if brief.role not in _DELIVERABLE_ROLES:
+        return False
+    if brief.allow_tier_downgrade or (brief.override_reason or "").strip():
+        return False
+    explicit = policy.effective_min_effort(brief.role)
+    if explicit is not None and EFFORT_RANK.get(explicit, -1) >= EFFORT_RANK["high"]:
+        return False
+    return not _configured_lower_effort(policy, brief.role, brief.risk)
 
 
 def desired_tier(brief: TaskBrief, priors: dict[str, Any], policy: RoutingPolicy | None = None) -> ModelTier:
@@ -336,12 +353,18 @@ class Router:
         if error:
             return RouteDecision(None, None, None, degraded_reason=error)
         is_critical = brief.risk == RiskLevel.CRITICAL
-        hard_low_floor = _deliverable_low_floor(brief, policy, self.priors)
+        hard_tier_floor = _deliverable_tier_floor(brief, policy)
+        hard_effort_floor = _deliverable_effort_floor(brief, policy)
+        # LOW deliverables fail closed even when the catalog lacks a flagship (Round-1 contract);
+        # higher risks gate on actual flagship availability below so a flagship-less catalog still
+        # gets an explicitly-degraded fallback instead of a false "no eligible agent".
         min_tier = (
-            ModelTier.FLAGSHIP if is_critical or hard_low_floor else policy.effective_min_tier(brief.role)
+            ModelTier.FLAGSHIP
+            if is_critical or (hard_tier_floor and brief.risk == RiskLevel.LOW)
+            else policy.effective_min_tier(brief.role)
         )
         min_effort = "xhigh" if is_critical else policy.effective_min_effort(brief.role)
-        if hard_low_floor and (
+        if hard_effort_floor and (
             min_effort is None or EFFORT_RANK.get(min_effort, -1) < EFFORT_RANK["high"]
         ):
             min_effort = "high"
@@ -361,7 +384,11 @@ class Router:
         ):
             if conflict:
                 detail = f"Requested {axis} '{requested}' is below min_{axis} '{floor}'."
-                if not override and brief.pin_mode == "strict" and not is_critical:
+                # The R-IQ effort floor is a safety clamp, not a pin failure: a caller that asked
+                # for `low` on a deliverable task is raised to `high` with an explicit note instead
+                # of failing the whole route (which would also break resuming stored briefs).
+                riq_clamp = axis == "effort" and hard_effort_floor and not is_critical
+                if not override and brief.pin_mode == "strict" and not is_critical and not riq_clamp:
                     return RouteDecision(None, None, None, degraded_reason=f"{detail} Supply an override_reason.")
                 notes.append(detail if override or is_critical else f"{detail} Clamped to '{floor}'.")
         tier_efforts = {**self.priors.get("tier_effort_map", {}), **policy.tier_effort_map}
@@ -396,6 +423,28 @@ class Router:
 
         channel_load = Counter(row["account_key"] for row in self.ledger.list_active_leases())
 
+        def flagship_available() -> bool:
+            """True when at least one flagship option survives harness/family/credential policy."""
+            for agent_id, options in options_by_id.items():
+                agent = by_id[agent_id]
+                if self._harness_rejection(agent, brief, disabled) is not None:
+                    continue
+                for option in options:
+                    if option.tier != ModelTier.FLAGSHIP:
+                        continue
+                    if not _matches_selectors(option, brief) or _family_rejection(option, brief):
+                        continue
+                    if policy.is_model_denied(option.slug):
+                        continue
+                    if option.credential in (CredentialStatus.MISSING, CredentialStatus.INVALID):
+                        continue
+                    if option.credential == CredentialStatus.UNKNOWN and agent.model_options:
+                        continue
+                    return True
+            return False
+
+        viable_flagship = flagship_available()
+
         def flagship_hint() -> str:
             if target != ModelTier.FLAGSHIP:
                 return ""
@@ -423,6 +472,14 @@ class Router:
             floor = min_tier if is_critical else (
                 target if tier_conflict and override and not brief.model else min_tier
             )
+            # R-IQ: non-pinned deliverable routing may never silently fall below an actually
+            # available flagship.  A flagship-less/denied catalog keeps the legacy explicitly
+            # degraded fallback (with a non-empty degraded_reason) instead of a false refusal.
+            if (
+                hard_tier_floor and not pinned and not is_critical
+                and brief.risk != RiskLevel.LOW and viable_flagship
+            ):
+                floor = ModelTier.FLAGSHIP
             pin_override = bool(pinned and brief.model and override)
             fallback = (not is_critical and not brief.model and (
                 tier_action == "fallback" or (brief.allow_tier_downgrade and bool(override))
@@ -445,6 +502,13 @@ class Router:
                     if identity in seen:
                         continue
                     seen.add(identity)
+                    label = agent_id if len(options) == 1 else f"{agent_id}@{option.provider_channel}#{option.slug}"
+                    # Harness rejections (shell-broken, circuit-broken, absent, auth-failed) are
+                    # recorded BEFORE tier/effort filtering so they remain visible even when the
+                    # option is also below the tier floor.
+                    if rejection:
+                        filtered[label] = rejection
+                        continue
                     exempt = not is_critical and policy.is_native_tier_exempt(agent_id, agent.executor)
                     below = not exempt and _TIER_ORDER.index(option.tier) < _TIER_ORDER.index(floor)
                     group = f"{agent_id}@{option.provider_channel}"
@@ -465,7 +529,20 @@ class Router:
                         reason = f"'{option.slug}' is in denied_models"
                     if not reason:
                         effort, effort_met = pick_effort(agent, option)
-                        if effort_met or effort_action == "clamp_max":
+                        # R-IQ: never silently accept a known sub-`high` maximum via clamp_max for
+                        # a non-native deliverable option.  An explicit override_reason or an
+                        # explicitly lowered per_role/effort_ladder disables `hard_effort_floor`;
+                        # an agent that declares no efforts at all keeps legacy clamp semantics.
+                        declared_efforts = option.efforts or agent.efforts
+                        known_effort_ranks = [
+                            EFFORT_RANK[effort] for effort in declared_efforts if effort in EFFORT_RANK
+                        ]
+                        if (
+                            hard_effort_floor and not is_critical and not effort_met
+                            and known_effort_ranks and max(known_effort_ranks) < EFFORT_RANK["high"]
+                        ):
+                            reason = f"cannot meet min_effort '{effort_floor}'"
+                        elif effort_met or effort_action == "clamp_max":
                             lbreaker = self.breakers.evaluate(
                                 liveness_breaker_key(agent.agent_id, agent.version, option.slug, effort)
                             )
@@ -477,7 +554,6 @@ class Router:
                                 continue
                         else:
                             reason = f"cannot meet min_effort '{effort_floor}'"
-                    label = agent_id if len(options) == 1 else f"{group}#{option.slug}"
                     rejections = fallback_rejections if below and fallback else filtered
                     rejections[label] = reason
             if brief.role == TaskRole.VERIFY_REVIEW and override and brief.risk != RiskLevel.CRITICAL:

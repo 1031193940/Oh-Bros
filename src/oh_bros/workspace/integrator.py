@@ -929,6 +929,8 @@ def _evaluate_release_gate(run: dict[str, Any], run_dir: Path, ledger: Ledger) -
                     and c["cmd"].strip()
                 }
         proof_ok = proof_passed is True and required_pairs.issubset(passed_pairs)
+    elif risk_effective_final == RiskLevel.CRITICAL:
+        proof_ok = proof_passed is True
     else:
         proof_ok = proof_passed is not False
     author_families = sorted({
@@ -938,12 +940,16 @@ def _evaluate_release_gate(run: dict[str, Any], run_dir: Path, ledger: Ledger) -
     })
     writer_families = set(author_families) | {"", "unknown"}
     latest_by_family: dict[str, tuple[str, str]] = {}
+
+    def _review_order_key(row: dict[str, Any]) -> tuple[str, int, str]:
+        try:
+            attempt_num = int(row.get("attempt") or 0)
+        except (TypeError, ValueError):
+            attempt_num = 0
+        return (str(row.get("created_at") or ""), attempt_num, str(row.get("task_id") or ""))
+
     if state_id is not None:
-        ordered_tasks = sorted(
-            tasks,
-            key=lambda row: (str(row.get("updated_at") or ""), str(row.get("task_id") or "")),
-            reverse=True,
-        )
+        ordered_tasks = sorted(tasks, key=_review_order_key, reverse=True)
         for t in ordered_tasks:
             if str(t.get("state")) not in (TaskState.SUCCEEDED.value, TaskState.ACCEPTED.value):
                 continue
@@ -969,13 +975,10 @@ def _evaluate_release_gate(run: dict[str, Any], run_dir: Path, ledger: Ledger) -
             ):
                 continue
             task_fam = str(t.get("family") or "").strip().casefold()
-            obs_fam = str(obs.get("family") or task_fam).strip().casefold()
-            if task_fam in writer_families:
-                eff_fam = task_fam or "unknown"
-            elif obs_fam in writer_families:
-                eff_fam = obs_fam or "unknown"
-            else:
-                eff_fam = obs_fam or task_fam or "unknown"
+            obs_fam = str(obs.get("family") or "").strip().casefold()
+            if task_fam in writer_families or obs_fam in writer_families:
+                continue
+            eff_fam = task_fam
             if eff_fam in latest_by_family:
                 continue
             verdict = str(obs.get("review_verdict") or "").strip().casefold() or "unknown"
@@ -1259,19 +1262,36 @@ def apply_run_to_main(
                                     "(override may waive only the 2nd family)."
                                 ),
                             }
-                    elif (waived or not gate_with_override.allowed) and not override:
-                        return {
-                            "ok": False,
-                            "error": "release_gate_blocked",
-                            "reasons": waived or ["delivery_gate_unmet"],
-                            "risk_effective_final": risk_final.value,
-                            "required_review_families": gate_with_override.required_review_families,
-                            "delivered_review_families": gate_with_override.delivered_review_families,
-                            "missing_requirements": list(gate_with_override.missing_requirements),
-                            "integration_state_id": gate["state_id"],
-                            "spec_digest": gate["spec_digest"],
-                            "message": "Release gate requires current integration proof and independent passing review.",
-                        }
+                    else:
+                        low_med_gate = (
+                            check_delivery_gate(
+                                risk_effective_final=risk_final,
+                                delivered_review_families=gate["delivered_review_families"],
+                                primary_author_families=gate["author_families"],
+                                review_verdicts=gate["review_verdicts"],
+                                full_verify_passed=True,
+                                safety_override_reason="",
+                            )
+                            if (override and not gate["proof_ok"])
+                            else gate_with_override
+                        )
+                        if not low_med_gate.allowed or gate["review_pending"] is not None:
+                            return {
+                                "ok": False,
+                                "error": "release_gate_blocked",
+                                "reasons": waived or ["delivery_gate_unmet"],
+                                "risk_effective_final": risk_final.value,
+                                "required_review_families": gate_with_override.required_review_families,
+                                "delivered_review_families": gate_with_override.delivered_review_families,
+                                "missing_requirements": list(gate_with_override.missing_requirements),
+                                "integration_state_id": gate["state_id"],
+                                "spec_digest": gate["spec_digest"],
+                                "message": (
+                                    "Release gate requires current integration proof and at least 1 "
+                                    "independent passing review (override may waive only missing proof "
+                                    "when an independent passing review already exists)."
+                                ),
+                            }
                 if override:
                     try:
                         ledger.record_apply_override(run_id, reason=override, detail="; ".join(waived))

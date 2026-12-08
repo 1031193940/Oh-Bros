@@ -11,7 +11,14 @@ from pathlib import Path
 
 import pytest
 
-from oh_bros.contracts import AgentRecord, ModelOption, ModelTier, RiskLevel, TaskBrief
+from oh_bros.contracts import (
+    AgentRecord,
+    ModeProbeResult,
+    ModelOption,
+    ModelTier,
+    RiskLevel,
+    TaskBrief,
+)
 
 RISK_ORDER = list(RiskLevel)
 RUN = "phase2-regressions-a"
@@ -529,3 +536,297 @@ def test_pack_header_exposes_caller_truncation(paths, tmp_path):
     pack = blind.build_blind_review_pack("caller-cap", target="workspace_diff", ledger=ledger, paths=paths)
     assert pack.context_truncated
     assert "context_truncated: true" in pack.pack_path.read_text(encoding="utf-8")
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Codex Round-2 Part A regressions (t-0a144d354d): findings 1-10.
+# ═══════════════════════════════════════════════════════════════════════════════
+
+
+def _hunk_patch(context: str, body: str, file: str = SOURCE) -> str:
+    return (
+        f"diff --git a/{file} b/{file}\n--- a/{file}\n+++ b/{file}\n"
+        f"@@ -3,5 +3,5 @@ {context}\n{body}"
+    )
+
+
+# ── R2 Finding 1: delivery-gate positional verdict pairing ───────────────────
+
+
+def test_delivery_gate_pairs_each_family_with_its_own_positional_verdict():
+    from oh_bros.routing.ratchet import check_delivery_gate
+
+    # Blank filtering previously shifted indices: ["A", "B", ""] + ["pass", "", "pass"]
+    # paired "B" with the third "pass" and allowed the gate.
+    gate = check_delivery_gate(
+        risk_effective_final=RiskLevel.HIGH,
+        delivered_review_families=["red", "blue", ""],
+        primary_author_families=[],
+        review_verdicts=["pass", "", "pass"],
+    )
+    assert not gate.allowed
+    assert any("not passing" in item for item in gate.missing_requirements)
+
+
+@pytest.mark.parametrize("bad_verdict", ["", "fail", "request_changes", "unverified"])
+def test_delivery_gate_any_nonpassing_positional_verdict_fails_closed(bad_verdict):
+    from oh_bros.routing.ratchet import check_delivery_gate
+
+    gate = check_delivery_gate(
+        risk_effective_final=RiskLevel.HIGH,
+        delivered_review_families=["red", "blue"],
+        primary_author_families=[],
+        review_verdicts=["pass", bad_verdict],
+    )
+    assert not gate.allowed
+
+
+def test_delivery_gate_count_mismatch_fails_closed():
+    from oh_bros.routing.ratchet import check_delivery_gate
+
+    gate = check_delivery_gate(
+        risk_effective_final=RiskLevel.HIGH,
+        delivered_review_families=["red", "blue"],
+        primary_author_families=[],
+        review_verdicts=["pass"],
+    )
+    assert not gate.allowed
+    assert any("count does not match" in item for item in gate.missing_requirements)
+
+
+# ── R2 Finding 2: A2 re.subn + A1/A3 across hunk boundaries ──────────────────
+
+
+def test_a2_re_subn_is_a_concurrency_regex_change():
+    outcome = ratchet(diff("text = value", "text = re.subn('a+', 'b', value)"))
+    assert outcome.risk_after == RiskLevel.HIGH and "A2" in triggers(outcome)
+
+
+def test_a1_hunk_header_public_signature_parameter_change():
+    patch = _hunk_patch(
+        "def public_fn(",
+        "     first,\n     second,\n-    third,\n+    third_changed,\n ):\n     return first\n",
+    )
+    outcome = ratchet(patch)
+    assert outcome.risk_after == RiskLevel.HIGH and "A1" in triggers(outcome)
+
+
+def test_a1_hunk_header_body_only_change_is_not_a_signature_change():
+    patch = _hunk_patch(
+        "def public_fn(",
+        "     first,\n     second,\n-    return first\n+    return first + 1\n",
+    )
+    outcome = ratchet(patch)
+    assert "A1" not in triggers(outcome)
+
+
+def test_a1_ast_signature_beyond_hunk_context(tmp_path):
+    old = "def public_fn(\n    a,\n    b,\n    c,\n    d,\n    e=1,\n):\n    return a\n"
+    new = old.replace("e=1", "e=2")
+    put(tmp_path, SOURCE, new)
+    # The diff hunk starts at the third parameter: the `def` opening line is >3 lines above it.
+    outcome = ratchet(diff(old, new), project_root=tmp_path)
+    assert outcome.risk_after == RiskLevel.HIGH and "A1" in triggers(outcome)
+
+
+def test_a3_ast_subprocess_argument_beyond_hunk_context(tmp_path):
+    old = (
+        "def run(cmd):\n"
+        "    proc = subprocess.run(\n"
+        "        [cmd],\n"
+        "        check=True,\n"
+        "        capture_output=True,\n"
+        "        text=True,\n"
+        "        timeout=5,\n"
+        "    )\n"
+        "    return proc\n"
+    )
+    new = old.replace("timeout=5", "timeout=6")
+    put(tmp_path, SOURCE, new)
+    # The opening `subprocess.run(` line is outside the 3-line hunk context.
+    outcome = ratchet(diff(old, new), project_root=tmp_path)
+    assert outcome.risk_after == RiskLevel.HIGH and "A3" in triggers(outcome)
+
+
+# ── R2 Finding 2b: A5 on headerless unified diffs ────────────────────────────
+
+
+def test_a5_standard_unified_diff_without_diff_git_header():
+    old = "def test_sum():\n    assert total() == 2\n"
+    new = "def test_sum():\n    pass\n"
+    lines = unified_diff(old.splitlines(), new.splitlines(), "a/tests/test_sum.py", "b/tests/test_sum.py", lineterm="")
+    patch = "\n".join(lines) + "\n"  # deliberately no `diff --git` line
+    outcome = ratchet(patch)
+    assert outcome.risk_after == RiskLevel.HIGH and "A5" in triggers(outcome)
+
+
+def test_a5_single_file_hunk_uses_changed_files_fallback():
+    patch = "@@ -1,2 +1,2 @@\n def test_sum():\n-    assert total() == 2\n+    pass\n"
+    outcome = ratchet(patch, changed_files=["tests/test_sum.py"])
+    assert outcome.risk_after == RiskLevel.HIGH and "A5" in triggers(outcome)
+
+
+# ── R2 Finding 3: S1 bracket-glob migrations normalization ───────────────────
+
+
+def test_s1_unwraps_bracket_glob_before_migrations_directory_check():
+    from oh_bros.routing.triage import triage_task_brief
+
+    result = triage_task_brief(brief(write_scope=["src/[m]igrations/001.py"]))
+    assert result.risk_static == RiskLevel.HIGH
+    assert any(signal.signal_id == "S1" for signal in result.signals)
+
+
+# ── R2 Finding 4: R-IQ tier/effort floor across all deliverable risks ────────
+
+
+def test_r_iq_rejects_non_native_deliverable_option_with_sub_high_max_effort(paths):
+    from oh_bros.routing.router import Router
+
+    router = Router(ledger_for(paths), paths=paths)
+    agent = _agent(options=[_opt("solo-flagship", ModelTier.FLAGSHIP, efforts=("medium",))])
+    refused = router.route(brief(role="design", risk="medium"), [agent])
+    assert refused.selected_agent is None
+    assert any("min_effort" in reason for reason in refused.filtered_out.values())
+
+
+def test_r_iq_override_reason_allows_explicitly_reduced_effort(paths):
+    from oh_bros.routing.router import Router
+
+    router = Router(ledger_for(paths), paths=paths)
+    agent = _agent(options=[_opt("solo-flagship", ModelTier.FLAGSHIP, efforts=("medium",))])
+    decision = router.route(
+        brief(role="design", risk="medium", override_reason="operator accepted reduced reasoning"),
+        [agent],
+    )
+    assert decision.selected_agent is not None and decision.selected_effort == "medium"
+
+
+def test_r_iq_explicit_per_role_effort_floor_is_honoured(paths):
+    from oh_bros.paths import save_yaml_file
+    from oh_bros.routing.router import Router
+
+    router = Router(ledger_for(paths), paths=paths)
+    save_yaml_file(
+        paths.config_dir / "preferences.yaml",
+        {"routing": {"per_role": {"design": {"min_effort": "medium"}}}},
+    )
+    agent = _agent(options=[_opt("solo-flagship", ModelTier.FLAGSHIP, efforts=("medium",))])
+    decision = router.route(brief(role="design", risk="medium"), [agent])
+    assert decision.selected_agent is not None and decision.selected_effort == "medium"
+
+
+def test_r_iq_never_downgrades_while_a_viable_flagship_exists(paths):
+    from oh_bros.routing.router import Router
+
+    router = Router(ledger_for(paths), paths=paths)
+    agent = _agent(options=[
+        _opt("flagship-medium", ModelTier.FLAGSHIP, efforts=("medium",)),
+        _opt("workhorse-high", ModelTier.WORKHORSE, efforts=("high",)),
+    ])
+    # The flagship exists but cannot meet `>= high`; the workhorse must not silently replace it.
+    refused = router.route(brief(role="design", risk="medium"), [agent])
+    assert refused.selected_agent is None
+
+    capable = _agent(options=[
+        _opt("flagship-high", ModelTier.FLAGSHIP, efforts=("high",)),
+        _opt("workhorse-high", ModelTier.WORKHORSE, efforts=("high",)),
+    ])
+    decision = router.route(brief(role="design", risk="medium"), [capable])
+    assert decision.selected_agent is not None and decision.selected_tier == ModelTier.FLAGSHIP.value
+
+
+def test_harness_rejection_is_recorded_before_tier_filtering(paths):
+    from oh_bros.routing.router import Router
+
+    router = Router(ledger_for(paths), paths=paths)
+    probe = ModeProbeResult(mode="write", passed=True, llm_passed=True, shell_passed=False)
+    agent = _agent("shell-agent", options=[_opt("solo-flagship", ModelTier.FLAGSHIP)]).model_copy(
+        update={"mode_probes": {"write": probe}}
+    )
+    decision = router.route(
+        brief(role="implement", risk="low", access="write", requires_shell=True, agent="shell-agent"),
+        [agent],
+    )
+    assert decision.selected_agent is None
+    assert any("shell" in reason.lower() for reason in decision.filtered_out.values())
+
+
+# ── R2 Finding 5: isolation secret names + descriptor-bound snapshot reads ───
+
+
+def test_secret_filename_covers_env_suffix_and_separator_variants():
+    from oh_bros.workspace.isolation import is_secret_filename
+
+    for name in (".env", ".ENV", ".envrc", ".env.prod", ".env-prod", ".env_local", ".env.d"):
+        assert is_secret_filename(name), name
+    assert not is_secret_filename("values.py")
+
+
+def test_visible_and_context_walk_reject_dot_env_prod(tmp_path):
+    from oh_bros.quality import blind_review as blind
+
+    assert not blind._visible(".env-prod/settings.py", None)
+    root = tmp_path / "root"
+    put(root, ".env-prod/settings.py", "TOKEN = 'hidden'\n")
+    put(root, "pkg/amount.py", "def amount(n):\n    return n\n")
+    safe = blind._safe_walk_context_files(root, root.resolve())
+    assert "pkg/amount.py" in safe
+    assert all(".env-prod" not in rel for rel in safe)
+
+
+def test_snapshot_hashes_use_descriptor_bound_reads(tmp_path, monkeypatch):
+    import hashlib
+
+    from oh_bros.workspace import isolation
+
+    root = tmp_path / "root"
+    source_path = root / SOURCE
+    source_path.parent.mkdir(parents=True, exist_ok=True)
+    source_path.write_bytes(b"amount = 1\n")
+
+    def forbidden_read_bytes(self):
+        raise AssertionError("snapshot_directory_hashes must not use Path.read_bytes")
+
+    monkeypatch.setattr(Path, "read_bytes", forbidden_read_bytes)
+    hashes = isolation.snapshot_directory_hashes(root)
+    assert hashes[SOURCE] == hashlib.sha256(b"amount = 1\n").hexdigest()
+
+
+# ── R2 Finding 5c: dict/JSON secret scrubbing + SHA-256 Git refs ─────────────
+
+
+@pytest.mark.parametrize("literal", [
+    '{"password": "fixture-value-1234"}',
+    "{'password': 'fixture-value-1234'}",
+    '{"api_key": "fixture-value-1234"}',
+    '{"secret": "fixture-value-1234"}',
+    '{"token": "fixture-value-1234"}',
+    '{"private_key": "fixture-value-1234"}',
+])
+def test_sanitize_text_redacts_dict_json_secret_values(literal):
+    from oh_bros.quality import blind_review as blind
+
+    rendered = blind._sanitize_text(f"payload = {literal}")
+    assert "fixture-value-1234" not in rendered
+    assert '"[REDACTED_SECRET]"' in rendered or "'[REDACTED_SECRET]'" in rendered
+
+
+def test_git_state_ref_accepts_sha256_commit_lengths():
+    from types import SimpleNamespace
+
+    from oh_bros.quality import blind_review as blind
+
+    sha256 = "a" * 64
+    assert blind._GIT_STATE_RE.fullmatch(sha256)
+    assert blind._GIT_STATE_RE.fullmatch("a" * 40)
+    assert blind._GIT_STATE_RE.fullmatch("a" * 7)
+    assert not blind._GIT_STATE_RE.fullmatch("a" * 6)
+    assert not blind._GIT_STATE_RE.fullmatch("a" * 65)
+
+    original = blind._run_git
+    try:
+        blind._run_git = lambda *args, **kwargs: SimpleNamespace(returncode=0, stdout=f"{sha256}\n")
+        assert blind._resolve_git_state_ref(Path("."), sha256) == sha256
+    finally:
+        blind._run_git = original

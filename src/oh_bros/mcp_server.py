@@ -473,6 +473,21 @@ def _selected_option(agent: AgentRecord, model: str | None, channel: str | None)
     return None
 
 
+def _exact_model_option(agent: AgentRecord, model: str | None, channel: str | None) -> ModelOption | None:
+    """Strictly match `model` slug against `agent.model_options` without falling back to another model."""
+    if not model:
+        return None
+    options = list(agent.model_options or [])
+    if channel is not None:
+        for opt in options:
+            if opt.slug == model and opt.provider_channel == channel:
+                return opt
+    for opt in options:
+        if opt.slug == model:
+            return opt
+    return None
+
+
 def _route_meta(decision: Any) -> dict[str, Any]:
     """Extract provider/channel/account/tier/family from a RouteDecision (tolerates older shapes)."""
     agent: AgentRecord = decision.selected_agent
@@ -1451,8 +1466,12 @@ def oh_bros_prepare(
                 "friction_removed": friction_removed_dump,
             },
         )
-    except OSError:
-        pass
+    except OSError as exc:
+        return _err(
+            f"Failed to persist task triage snapshot: {exc}",
+            task_id=task_row["task_id"],
+            revision=task_row["revision"],
+        )
 
     run_row_now = ledger.get_run(run_id)
     if run_row_now is not None:
@@ -2137,28 +2156,18 @@ def oh_bros_decide(
             cur_agent = next((a for a in discovered_agents if a.agent_id == cur_agent_id), None)
             if cur_agent is None and cur_agent_id and hasattr(ledger, "get_agent_record"):
                 cur_agent = ledger.get_agent_record(cur_agent_id)
-            cur_opt = (
-                _selected_option(cur_agent, task_row.get("model"), task_row.get("provider_channel"))
-                if cur_agent is not None
-                else None
-            )
-            if cur_opt is None and cur_agent is not None and not task_row.get("model"):
-                if cur_agent.default_model:
-                    cur_opt = _selected_option(cur_agent, cur_agent.default_model, task_row.get("provider_channel"))
-                if cur_opt is None and len(cur_agent.model_options) == 1:
-                    cur_opt = cur_agent.model_options[0]
-            cur_tier = (
-                (cur_opt.tier.value if cur_opt is not None else None)
-                or _normalize_tier(task_row.get("tier"))
-                or _infer_tier_from_slug(task_row.get("model"), paths)
-            )
-            if cur_tier != ModelTier.FLAGSHIP.value:
-                return _err(
-                    f"Task '{task_id}' ratcheted to RiskLevel.CRITICAL (requires flagship + xhigh), "
-                    f"but current tier is '{cur_tier or 'unknown'}'; use decision='reroute'."
-                )
+            stored_model = str(task_row.get("model") or "").strip()
+            stored_channel = task_row.get("provider_channel")
             cur_effort_norm = str(task_row.get("effort") or "").strip().lower()
             if cur_agent is None:
+                cur_tier = _normalize_tier(task_row.get("tier")) or _infer_tier_from_slug(
+                    stored_model or None, paths
+                )
+                if cur_tier != ModelTier.FLAGSHIP.value:
+                    return _err(
+                        f"Task '{task_id}' ratcheted to RiskLevel.CRITICAL (requires flagship + xhigh), "
+                        f"but current tier is '{cur_tier or 'unknown'}'; use decision='reroute'."
+                    )
                 if EFFORT_RANK.get(cur_effort_norm, -1) < EFFORT_RANK["xhigh"]:
                     return _err(
                         f"Task '{task_id}' ratcheted to RiskLevel.CRITICAL (requires flagship + xhigh), "
@@ -2166,11 +2175,29 @@ def oh_bros_decide(
                     )
                 new_effort = cur_effort_norm
             else:
-                allowed_efforts = (
-                    list(cur_opt.efforts or cur_agent.efforts)
-                    if cur_opt is not None
-                    else list(cur_agent.efforts or [])
-                )
+                if stored_model:
+                    cur_opt = _exact_model_option(cur_agent, stored_model, stored_channel)
+                else:
+                    cur_opt = (
+                        _exact_model_option(cur_agent, cur_agent.default_model, stored_channel)
+                        if cur_agent.default_model
+                        else None
+                    )
+                    if cur_opt is None and len(cur_agent.model_options) == 1:
+                        cur_opt = cur_agent.model_options[0]
+                if cur_opt is None:
+                    return _err(
+                        f"Task '{task_id}' ratcheted to RiskLevel.CRITICAL (requires flagship + xhigh), "
+                        f"but stored model '{stored_model or cur_agent_id}' is not present in "
+                        f"'{cur_agent_id}' model_options; use decision='reroute'."
+                    )
+                if cur_opt.tier != ModelTier.FLAGSHIP:
+                    return _err(
+                        f"Task '{task_id}' ratcheted to RiskLevel.CRITICAL (requires flagship + xhigh), "
+                        f"but current model '{cur_opt.slug}' has tier '{cur_opt.tier.value}'; "
+                        "use decision='reroute'."
+                    )
+                allowed_efforts = list(cur_opt.efforts or cur_agent.efforts or [])
                 resolved_effort, effort_ok = resolve_effort_for_option(
                     allowed_efforts, "xhigh", "xhigh", native_exempt=False
                 )
@@ -2181,7 +2208,7 @@ def oh_bros_decide(
                 ):
                     return _err(
                         f"Task '{task_id}' ratcheted to RiskLevel.CRITICAL (requires flagship + xhigh), "
-                        f"but current model '{task_row.get('model') or cur_agent_id}' cannot run at 'xhigh'; "
+                        f"but current model '{cur_opt.slug}' cannot run at 'xhigh'; "
                         "use decision='reroute'."
                     )
                 new_effort = resolved_effort

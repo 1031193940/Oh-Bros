@@ -129,6 +129,77 @@ def is_reparse_or_symlink(path: Path) -> bool:
     return False
 
 
+def _win32_final_path_for_fd(fd: int) -> str | None:
+    """Resolve the actual NT canonical path for an open Windows file descriptor."""
+    if sys.platform != "win32":
+        return None
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    try:
+        handle = msvcrt.get_osfhandle(fd)
+    except OSError:
+        return None
+    if handle in (-1, 0):
+        return None
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    get_final = kernel32.GetFinalPathNameByHandleW
+    get_final.argtypes = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD]
+    get_final.restype = wintypes.DWORD
+    buf_len = 512
+    while True:
+        buf = ctypes.create_unicode_buffer(buf_len)
+        res = int(get_final(wintypes.HANDLE(handle), buf, buf_len, 0))
+        if res == 0:
+            return None
+        if res < buf_len:
+            raw_path = buf.value
+            break
+        if res > 65536:
+            return None
+        buf_len = res + 1
+    if raw_path[:8].upper() == "\\\\?\\UNC\\":
+        return "\\\\" + raw_path[8:]
+    if raw_path.startswith("\\\\?\\"):
+        return raw_path[4:]
+    return raw_path
+
+
+def _sha256_regular_file_nofollow(path: Path, root_resolved: Path) -> str:
+    """Hash a regular file through a descriptor-bound safe open (never check-then-open).
+
+    POSIX uses `O_NOFOLLOW` + `O_NONBLOCK` and `fstat`; Windows proves the open handle's final NT
+    path is contained in `root_resolved` and that `fstat(fd)` matches `lstat(path)`.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    if sys.platform != "win32":
+        flags |= getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, "not a regular file", os.fspath(path))
+        if sys.platform == "win32":
+            final_path = _win32_final_path_for_fd(fd)
+            if not final_path:
+                raise OSError(errno.EPERM, "cannot resolve the open handle path", os.fspath(path))
+            try:
+                contained = Path(final_path).resolve().is_relative_to(root_resolved)
+            except (OSError, ValueError):
+                contained = False
+            if not contained:
+                raise OSError(errno.EPERM, "file escapes the snapshot root", os.fspath(path))
+            if not os.path.samestat(st, os.lstat(path)):
+                raise OSError(errno.EPERM, "descriptor no longer matches the path", os.fspath(path))
+        digest = hashlib.sha256()
+        while chunk := os.read(fd, 1024 * 1024):
+            digest.update(chunk)
+        return digest.hexdigest()
+    finally:
+        os.close(fd)
+
+
 _ENV_MANAGED_DIRS = frozenset({".venv", "node_modules", ".oh-bros-cargo-target"})
 _SNAPSHOT_SKIP_TOP = (".git", ".venv", "node_modules", ".oh-bros-cargo-target", "__pycache__")
 _SECRET_SUFFIXES = (".pem", ".key")
@@ -276,6 +347,10 @@ def snapshot_directory_hashes(root: Path) -> dict[str, str]:
     hashes: dict[str, str] = {}
     if not root.exists():
         return hashes
+    try:
+        root_resolved = root.resolve()
+    except OSError:
+        root_resolved = root
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         dp = Path(dirpath)
         for d in list(dirnames):
@@ -287,7 +362,7 @@ def snapshot_directory_hashes(root: Path) -> dict[str, str]:
                 continue
             rel = full.relative_to(root).as_posix()
             try:
-                hashes[rel] = hashlib.sha256(full.read_bytes()).hexdigest()
+                hashes[rel] = _sha256_regular_file_nofollow(full, root_resolved)
             except OSError:
                 hashes[rel] = "<unreadable>"
     return hashes
@@ -824,7 +899,11 @@ def is_secret_filename(name: str) -> bool:
     Explicitly allowlisted env files are still copied later by `hydrate.py` (`env_files_copy_allowlist`).
     """
     low = name.lower()
-    return low in (".env", ".envrc") or low.startswith(".env.") or low.endswith(_SECRET_SUFFIXES)
+    return (
+        low in (".env", ".envrc")
+        or low.startswith((".env.", ".env-", ".env_"))
+        or low.endswith(_SECRET_SUFFIXES)
+    )
 
 
 def copy_tree_without_links(

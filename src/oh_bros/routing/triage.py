@@ -109,12 +109,14 @@ def _sensitive_components(path: str) -> list[str]:
 
 
 def _is_sensitive_path(path: str) -> bool:
-    normalized = _normalize(path).lower()
-    if "migrations" in normalized.split("/"):
+    # `_sensitive_components` unwraps single-character glob classes (`[m]igrations` -> `migrations`)
+    # and includes both raw and declassed forms of EVERY component (directories and leaf file).
+    components = _sensitive_components(path)
+    if "migrations" in components:
         return True
     return any(
         fnmatchcase(component, pattern)
-        for component in _sensitive_components(path)
+        for component in components
         for pattern in _SENSITIVE_GLOBS
     )
 

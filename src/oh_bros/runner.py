@@ -35,7 +35,7 @@ import tempfile
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -92,7 +92,7 @@ from oh_bros.routing.circuit_breaker import (
     liveness_breaker_key,
     mode_breaker_key,
 )
-from oh_bros.routing.policy import load_routing_policy_safe
+from oh_bros.routing.policy import EFFORT_RANK, load_routing_policy_safe
 from oh_bros.routing.ratchet import (
     evaluate_diff_ast_ratchet,
     evaluate_runtime_ratchet,
@@ -104,7 +104,7 @@ from oh_bros.storage.mission_view import build_run_task_risk_meta, update_missio
 from oh_bros.storage.sqlite_ledger import ConflictError, Ledger
 from oh_bros.ui.live_state import LiveActivityTracker
 from oh_bros.workspace.context_pack import build_context_pack
-from oh_bros.workspace.hydrate import HydrationResult, hydrate_workspace
+from oh_bros.workspace.hydrate import HydrationResult, hydrate_workspace, resolve_inside
 from oh_bros.workspace.isolation import (
     PreparedWorkspace,
     WorkspaceSnapshotError,
@@ -114,6 +114,7 @@ from oh_bros.workspace.isolation import (
     compute_workspace_diff_sha256,
     copy_tree_without_links,
     detect_git_repo,
+    is_reparse_or_symlink,
     observe_workspace_changes,
     preflight_snapshot_budget,
     prepare_direct_workspace,
@@ -190,6 +191,55 @@ _AUTO_RESUME_PROMPT = (
     "do not run interactive commands, continue the task."
 )
 _MODE_LIVENESS_VERDICTS = frozenset({"dead_tool_hang", "tool_spin"})
+
+
+def _synthesize_reverted_untracked_diffs(
+    attempt_dir: Path,
+    reverted_files: Sequence[str],
+    *,
+    existing_diff_text: str = "",
+    max_file_bytes: int = 512_000,
+    max_total_bytes: int = 2_000_000,
+) -> str:
+    """Synthesize unified add-file diff sections for backed-up reverted untracked `.py` files."""
+    backup_dir = attempt_dir / "reverted_untracked"
+    if not reverted_files or not backup_dir.is_dir():
+        return ""
+    existing_paths: set[str] = set()
+    for line in existing_diff_text.splitlines():
+        if line.startswith("diff --git "):
+            parts = line.split()
+            if len(parts) >= 4 and parts[3].startswith("b/"):
+                existing_paths.add(parts[3][2:])
+    sections: list[str] = []
+    total_bytes = 0
+    for raw_rel in sorted({str(p) for p in reverted_files}):
+        rel = raw_rel.replace("\\", "/").lstrip("/")
+        if not rel or "\n" in rel or "\r" in rel or not rel.lower().endswith(".py"):
+            continue
+        if rel in existing_paths:
+            continue
+        backed = resolve_inside(backup_dir, rel)
+        if backed is None or is_reparse_or_symlink(backed) or not backed.is_file():
+            continue
+        try:
+            with backed.open("rb") as fh:
+                raw = fh.read(max_file_bytes)
+        except OSError:
+            continue
+        if b"\x00" in raw:
+            continue
+        if total_bytes + len(raw) > max_total_bytes:
+            break
+        total_bytes += len(raw)
+        body = raw.decode("utf-8", errors="replace")
+        lines = body.splitlines()
+        header = f"diff --git a/{rel} b/{rel}\n--- /dev/null\n+++ b/{rel}\n@@ -0,0 +1,{len(lines)} @@"
+        if lines:
+            sections.append(header + "\n" + "\n".join(f"+{line}" for line in lines))
+        else:
+            sections.append(header)
+    return "\n".join(sections)
 
 
 def _read_chunk(stream: Any, size: int = 8192) -> bytes:
@@ -2903,6 +2953,7 @@ def _run_claimed_attempt(
             reparse_violations=list(ws_obs.reparse_violations or []),
             head_moved=bool(ws_obs.head_moved),
         )
+        routed_family = str(task_row.get("family") or agent.family)
         round_same_cause = bool(failure_signature and failure_signature == prev_round_failure_sig)
         current_risk = RiskLevel(ledger.get_effective_risk(task_id, default_risk=brief.risk.value))
         if not is_read_only:
@@ -2917,7 +2968,7 @@ def _run_claimed_attempt(
                 ratchet_added, ratchet_removed = ws_obs.added_lines, ws_obs.removed_lines
             pre_ratchet_obs = _observed(
                 agent_id=agent.agent_id,
-                family=agent.family,
+                family=routed_family,
                 cwd=str(ws.work_dir),
                 exit_code=exit_code,
                 duration_s=round(time.monotonic() - start_ts, 2),
@@ -2959,10 +3010,18 @@ def _run_claimed_attempt(
                 diff_parts.append(reverted_patch_text)
             elif revert_res.reverted_files and pre_obs.diff_text and pre_obs.diff_text != main_diff:
                 diff_parts.append(pre_obs.diff_text)
-            combined_diff_text = "\n".join(diff_parts)
+            if revert_res.reverted_files:
+                untracked_diff_text = _synthesize_reverted_untracked_diffs(
+                    attempt_dir,
+                    revert_res.reverted_files,
+                    existing_diff_text="\n".join(diff_parts),
+                )
+                if untracked_diff_text:
+                    diff_parts.append(untracked_diff_text)
+            ast_diff_text = "\n".join(diff_parts)
             ast_outcome = evaluate_diff_ast_ratchet(
                 current_risk=rt_outcome.risk_after,
-                diff_text=combined_diff_text,
+                diff_text=ast_diff_text,
                 project_root=ws.work_dir,
                 changed_files=ratchet_touched,
             )
@@ -2971,6 +3030,32 @@ def _run_claimed_attempt(
                 ratchet_seen_triggers.update(ev.trigger_id for ev in rt_outcome.events)
             if ast_outcome.events:
                 persist_ratchet_events(ledger, run_id=task_row["run_id"], task_id=task_id, outcome=ast_outcome)
+
+        effective_risk_after_round = RiskLevel(
+            ledger.get_effective_risk(task_id, default_risk=brief.risk.value)
+        )
+        if brief.risk == RiskLevel.CRITICAL:
+            effective_risk_after_round = RiskLevel.CRITICAL
+        cur_effort_norm = str(task_row.get("effort") or brief.effort or "").strip().lower()
+        cur_tier_norm = str(task_row.get("tier") or "").strip().lower()
+        if not cur_tier_norm:
+            cur_model_slug = str(task_row.get("model") or "").strip()
+            if cur_model_slug:
+                matched_opt = next(
+                    (opt for opt in (agent.model_options or []) if opt.slug == cur_model_slug),
+                    None,
+                )
+                if matched_opt is not None:
+                    cur_tier_norm = str(matched_opt.tier.value).strip().lower()
+            elif len(agent.model_options or []) == 1:
+                cur_tier_norm = str(agent.model_options[0].tier.value).strip().lower()
+        critical_inner_heal_blocked = (
+            effective_risk_after_round == RiskLevel.CRITICAL
+            and (
+                EFFORT_RANK.get(cur_effort_norm, -1) < EFFORT_RANK["xhigh"]
+                or cur_tier_norm != "flagship"
+            )
+        )
 
         failed_checks = [c for c in ver_summary.checks if not c.passed] if ver_summary else []
         if (inner_heal_rounds < brief.max_inner_heal and not is_read_only and session_id
@@ -2983,6 +3068,7 @@ def _run_claimed_attempt(
                                          or pre_obs.head_moved or ws_obs.head_moved or revert_failures or budget_violations
                                          or revert_res.reverted_files)
                 and not round_same_cause
+                and not critical_inner_heal_blocked
                 and claimed.status != "needs_decision"):
             inner_heal_rounds += 1
             prev_round_failure_sig = failure_signature
@@ -3023,7 +3109,7 @@ def _run_claimed_attempt(
             review_verdict = review_ev.effective_verdict
         observed = _observed(
             agent_id=agent.agent_id,
-            family=agent.family,
+            family=routed_family,
             binary_path=agent.selected_binary,
             binary_version=agent.version,
             session_id=session_id,
