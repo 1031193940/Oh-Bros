@@ -942,6 +942,23 @@ class Ledger:
                     (worktree_path, now, task_id),
                 )
 
+    def clear_task_worktree_path(
+        self,
+        task_id: str,
+        *,
+        attempt: int,
+        expected_worktree_path: str,
+    ) -> bool:
+        """Atomically clear `worktree_path` only when both `attempt` and `worktree_path` still match."""
+        now = utc_now_iso()
+        with self._tx(immediate=True) as conn:
+            cur = conn.execute(
+                "UPDATE tasks SET worktree_path = '', updated_at = ? "
+                "WHERE task_id = ? AND attempt = ? AND worktree_path = ?",
+                (now, task_id, attempt, expected_worktree_path),
+            )
+            return cur.rowcount > 0
+
     def set_task_base_commit_used(self, task_id: str, base_commit: str | None, *, attempt: int | None = None) -> bool:
         """Record which commit the worker workspace was actually created from (fenced by `attempt`)."""
         now = utc_now_iso()

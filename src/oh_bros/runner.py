@@ -116,7 +116,12 @@ from oh_bros.workspace.isolation import (
 from oh_bros.workspace.integrator import export_task_patch_git
 from oh_bros.workspace.project_contract import ProjectContract, load_project_contract
 from oh_bros.workspace.scope_guard import enforce_and_revert_out_of_scope
-from oh_bros.workspace.worktree_pool import WorktreePool
+from oh_bros.workspace.worktree_pool import (
+    WorktreePool,
+    acquire_selfcheck_worktree_guard,
+    is_worktree_busy_in_selfcheck,
+    release_selfcheck_worktree_guard,
+)
 
 try:  # Track 1 (custom agents): optional until available
     from oh_bros.adapters.registry import resolve_custom_env_overrides as _resolve_custom_env_overrides
@@ -135,6 +140,7 @@ LEASE_TTL_S = 120
 QUEUE_TTL_S = 60
 _ACTIVE_SELFCHECK_WORKTREES_LOCK = threading.Lock()
 _ACTIVE_SELFCHECK_WORKTREES: set[Path] = set()
+_ACTIVE_SELFCHECK_REFCOUNTS: dict[Path, int] = {}
 _HOST_TAMPERING_DETAIL = "Critical host metadata modified under worktree_unconfined: "
 _SHELL_TOOLS = frozenset({"command_execution", "pwsh", "bash", "shell"})
 _FILE_INSPECTION_TOOLS = frozenset({"read", "grep", "glob"})
@@ -884,10 +890,36 @@ def _resolve_worktree_guard_key(path: Path) -> Path:
         return Path(os.path.abspath(os.fspath(path)))
 
 
-def _is_selfcheck_worktree_active(path: Path) -> bool:
+def _acquire_runner_selfcheck_guard(work_dir: Path, *, paths: OhBrosPaths | None = None) -> Path:
+    guard_key = _resolve_worktree_guard_key(work_dir)
+    acquire_selfcheck_worktree_guard(work_dir, paths=paths)
+    with _ACTIVE_SELFCHECK_WORKTREES_LOCK:
+        _ACTIVE_SELFCHECK_REFCOUNTS[guard_key] = _ACTIVE_SELFCHECK_REFCOUNTS.get(guard_key, 0) + 1
+        _ACTIVE_SELFCHECK_WORKTREES.add(guard_key)
+    return guard_key
+
+
+def _release_runner_selfcheck_guard(
+    work_dir: Path, guard_key: Path, *, paths: OhBrosPaths | None = None
+) -> None:
+    try:
+        release_selfcheck_worktree_guard(work_dir, paths=paths)
+    finally:
+        with _ACTIVE_SELFCHECK_WORKTREES_LOCK:
+            remaining = _ACTIVE_SELFCHECK_REFCOUNTS.get(guard_key, 0) - 1
+            if remaining > 0:
+                _ACTIVE_SELFCHECK_REFCOUNTS[guard_key] = remaining
+            else:
+                _ACTIVE_SELFCHECK_REFCOUNTS.pop(guard_key, None)
+                _ACTIVE_SELFCHECK_WORKTREES.discard(guard_key)
+
+
+def _is_selfcheck_worktree_active(path: Path, *, paths: OhBrosPaths | None = None) -> bool:
     key = _resolve_worktree_guard_key(path)
     with _ACTIVE_SELFCHECK_WORKTREES_LOCK:
-        return key in _ACTIVE_SELFCHECK_WORKTREES
+        if key in _ACTIVE_SELFCHECK_WORKTREES:
+            return True
+    return is_worktree_busy_in_selfcheck(path, paths=paths)
 
 
 def _selfcheck_join_timeout_s(brief_timeout_s: float, elapsed_s: float) -> float:
@@ -1420,13 +1452,11 @@ def _run_claimed_attempt(
         if ws is None:
             return
         try:
-            current = ledger.get_task(task_id)
-            if (
-                current is None
-                or int(current.get("attempt") or 0) == attempt
-                or current.get("worktree_path") == str(ws.work_dir)
-            ):
-                ledger.set_task_paths(task_id, prompt_path=str(prompt_file), worktree_path="")
+            ledger.clear_task_worktree_path(
+                task_id,
+                attempt=attempt,
+                expected_worktree_path=str(ws.work_dir),
+            )
         except Exception:
             pass
 
@@ -1521,7 +1551,7 @@ def _run_claimed_attempt(
                 **common_obs,
             )
             return finish_attempt(state=TaskState.FAILED, obs=obs)
-    if reuse_dir is not None and _is_selfcheck_worktree_active(reuse_dir):
+    if reuse_dir is not None and _is_selfcheck_worktree_active(reuse_dir, paths=paths):
         # Never reuse a worktree while an older attempt's background SelfCheckPortal thread is still running on it.
         reuse_dir = None
     is_git, toplevel, head_commit = detect_git_repo(project_root)
@@ -1631,10 +1661,13 @@ def _run_claimed_attempt(
         ledger.set_task_paths(task_id, prompt_path=str(prompt_file))
 
     poisoned_workspace = True
+    released = False
     hydrated_baseline_dir: Path | None = None
 
     def release_workspace() -> None:
-        nonlocal poisoned_workspace
+        nonlocal poisoned_workspace, released
+        if released:
+            return
         if _selfcheck_is_alive():
             poisoned_workspace = True
             _clear_active_selfcheck_worktree_path()
@@ -1647,6 +1680,7 @@ def _run_claimed_attempt(
                     "Deferred cleanup: background SelfCheckPortal thread still active at exit.",
                 )
             return
+        released = True
         if ws is not None and ws.disposable and ws.mode != "direct":
             if ws.mode == "git_worktree" and ws.base_commit:
                 pool.release(
@@ -1987,8 +2021,7 @@ def _run_claimed_attempt(
         except Exception:
             logger.debug("Background SelfCheckPortal run failed", exc_info=True)
         finally:
-            with _ACTIVE_SELFCHECK_WORKTREES_LOCK:
-                _ACTIVE_SELFCHECK_WORKTREES.discard(guard_key)
+            _release_runner_selfcheck_guard(ws.work_dir, guard_key, paths=paths)
             with selfcheck_lock:
                 if selfcheck_thread is threading.current_thread():
                     selfcheck_thread = None
@@ -2004,7 +2037,7 @@ def _run_claimed_attempt(
                 return
             if lease_lost.is_set() or not (attempt_dir / SELFCHECK_REQUEST_NAME).exists():
                 return
-            guard_key = _resolve_worktree_guard_key(ws.work_dir)
+            guard_key = _acquire_runner_selfcheck_guard(ws.work_dir, paths=paths)
             worker_t = threading.Thread(
                 target=_run_selfcheck_worker,
                 args=(guard_key,),
@@ -2012,13 +2045,10 @@ def _run_claimed_attempt(
                 daemon=True,
             )
             selfcheck_thread = worker_t
-            with _ACTIVE_SELFCHECK_WORKTREES_LOCK:
-                _ACTIVE_SELFCHECK_WORKTREES.add(guard_key)
             try:
                 worker_t.start()
             except Exception:
-                with _ACTIVE_SELFCHECK_WORKTREES_LOCK:
-                    _ACTIVE_SELFCHECK_WORKTREES.discard(guard_key)
+                _release_runner_selfcheck_guard(ws.work_dir, guard_key, paths=paths)
                 selfcheck_thread = None
                 raise
 
@@ -2067,7 +2097,15 @@ def _run_claimed_attempt(
                     ledger.release_lease(chan_slot)
                 fresh_unmodified = not lease_lost.is_set() and inner_heal_rounds == 0 and auto_resume_count == 0
                 poisoned_workspace = not fresh_unmodified
-                if fresh_unmodified and not is_read_only and ws.mode == "git_worktree" and ws.base_commit and not reuse_dir:
+                if (
+                    not released
+                    and fresh_unmodified
+                    and not is_read_only
+                    and ws.mode == "git_worktree"
+                    and ws.base_commit
+                    and not reuse_dir
+                ):
+                    released = True
                     pool.release(
                         repo_root=ws.project_root,
                         work_dir=ws.work_dir,
@@ -2075,7 +2113,11 @@ def _run_claimed_attempt(
                         poisoned=False,
                         **_supported_kwargs(pool.release, task_id=task_id, generation=slot_generation),
                     )
-                    ledger.set_task_paths(task_id, prompt_path=str(prompt_file), worktree_path="")
+                    ledger.clear_task_worktree_path(
+                        task_id,
+                        attempt=attempt,
+                        expected_worktree_path=str(ws.work_dir),
+                    )
                 kind = FailureKind.CANCELLED if lease_lost.is_set() else FailureKind.LEASE_TIMEOUT
                 detail = (
                     "Concurrency lease lost before model inference; attempt aborted."

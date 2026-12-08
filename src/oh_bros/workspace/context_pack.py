@@ -23,7 +23,7 @@ from oh_bros.workspace.isolation import _run_git, is_reparse_or_symlink, is_secr
 from oh_bros.workspace.project_contract import ProjectContract
 from oh_bros.workspace.scope_lock import path_matches_pattern
 
-_PACK_FORMAT_VERSION = "v1"
+_PACK_FORMAT_VERSION = "v2"
 _IGNORED_DIRS = frozenset({".git", ".venv", "node_modules", "__pycache__", ".oh-bros-cargo-target"})
 _IGNORED_DIRS_LOWER = frozenset(d.lower() for d in _IGNORED_DIRS)
 _JS_TS_SUFFIXES = frozenset({".ts", ".tsx", ".js", ".jsx"})
@@ -314,7 +314,10 @@ def _read_text_safe(work_dir: Path, work_resolved: Path, rel: str) -> str | None
         return None
     if b"\x00" in data[:8192]:
         return None
-    return data.decode("utf-8", errors="replace")
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
 
 
 def _content_fingerprint(work_dir: Path, work_resolved: Path, rel_files: Sequence[str]) -> str:

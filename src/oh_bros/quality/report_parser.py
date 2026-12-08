@@ -313,11 +313,16 @@ def render_worker_prompt(
     lines.append(f"\n## Goal\n{brief.goal}")
 
     if context_pack_markdown.strip():
+        pack_action = (
+            "— edit write_scope directly."
+            if brief.access == AccessMode.WRITE
+            else "— use them directly without re-reading."
+        )
         lines.append(
             "\n## Pre-Hydrated Workspace Context (Host-Verified)\n"
             "The files, symbols, 1-hop callers, and grading checks below were captured verbatim from your exact "
             "workspace HEAD right before this turn. Do NOT waste tool calls running directory scans (ls/find/rg) "
-            "or re-reading embedded files unless marked [truncated] or absent — edit write_scope directly.\n\n"
+            f"or re-reading embedded files unless marked [truncated] or absent {pack_action}\n\n"
             f"{context_pack_markdown.strip()}"
         )
 

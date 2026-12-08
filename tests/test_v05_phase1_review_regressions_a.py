@@ -1350,7 +1350,7 @@ def test_r3_auto_handoff_single_fd_verified_bytes_no_double_read(
         fifo_stat = os.stat_result((stat_mod.S_IFIFO | 0o600, 0, 0, 1, 0, 0, 0, 0, 0, 0))
         m.setattr(os, "fstat", lambda fd: fifo_stat)
         assert mcp_server._resolve_auto_handoff_bytes(row, paths=paths) == ("clean_base", None, None)
-        assert calls[0][0] == paths.runs_dir.resolve()
+        assert calls[0][0] == os.path.abspath(str(paths.runs_dir))
         assert (calls[0][1] & fake_nofollow) == fake_nofollow
         assert calls[-1][0] == "diff.patch"
         assert (calls[-1][1] & (fake_nofollow | fake_nonblock)) == (fake_nofollow | fake_nonblock)
@@ -1440,3 +1440,333 @@ def test_r3_auto_handoff_single_fd_verified_bytes_no_double_read(
     assert b"POISONED_SECOND_READ_PAYLOAD" not in carry_path.read_bytes()
     handoff_doc = Path(brief_out["upstream_refs"][-1])
     assert "POISONED_SECOND_READ_PAYLOAD" not in handoff_doc.read_text(encoding="utf-8")
+
+
+# ── Codex Round-4 Regressions (Track A) ─────────────────────────────────────
+
+
+def test_r4_clear_task_worktree_path_atomic_attempt_and_path_fenced(tmp_path: Path) -> None:
+    ledger = make_ledger(tmp_path)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    tid = prep(ledger, repo, "atomic-clear-wt")
+    sql_exec(ledger.db_path, "UPDATE tasks SET attempt = 1 WHERE task_id = ?", (tid,))
+    ledger.set_task_paths(tid, prompt_path="/runs/a1/prompt.md", worktree_path="/wt/slot-1")
+
+    # Wrong attempt MUST NOT clear worktree_path or touch prompt_path.
+    assert ledger.clear_task_worktree_path(tid, attempt=2, expected_worktree_path="/wt/slot-1") is False
+    row = ledger.get_task(tid)
+    assert row is not None
+    assert row["worktree_path"] == "/wt/slot-1"
+    assert row["prompt_path"] == "/runs/a1/prompt.md"
+
+    # Wrong expected_worktree_path MUST NOT clear worktree_path or touch prompt_path.
+    assert ledger.clear_task_worktree_path(tid, attempt=1, expected_worktree_path="/wt/other") is False
+    row = ledger.get_task(tid)
+    assert row is not None
+    assert row["worktree_path"] == "/wt/slot-1"
+    assert row["prompt_path"] == "/runs/a1/prompt.md"
+
+    # Exact match clears worktree_path atomically and leaves prompt_path completely untouched!
+    assert ledger.clear_task_worktree_path(tid, attempt=1, expected_worktree_path="/wt/slot-1") is True
+    row = ledger.get_task(tid)
+    assert row is not None
+    assert row["worktree_path"] == ""
+    assert row["prompt_path"] == "/runs/a1/prompt.md"
+
+    # Second identical clear is a no-op returning False.
+    assert ledger.clear_task_worktree_path(tid, attempt=1, expected_worktree_path="/wt/slot-1") is False
+
+    # Simulate Attempt 2 starting with a new worktree & prompt; stale Attempt 1 clear MUST NOT clobber either!
+    sql_exec(ledger.db_path, "UPDATE tasks SET attempt = 2 WHERE task_id = ?", (tid,))
+    ledger.set_task_paths(tid, prompt_path="/runs/a2/prompt.md", worktree_path="/wt/slot-2")
+    assert ledger.clear_task_worktree_path(tid, attempt=1, expected_worktree_path="/wt/slot-2") is False
+    assert ledger.clear_task_worktree_path(tid, attempt=1, expected_worktree_path="/wt/slot-1") is False
+    row = ledger.get_task(tid)
+    assert row is not None
+    assert row["worktree_path"] == "/wt/slot-2"
+    assert row["prompt_path"] == "/runs/a2/prompt.md"
+
+
+def test_r4_worktree_pool_same_instance_g1_g2_unkeyed_release_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    wt_root = tmp_path / "wt"
+    monkeypatch.setenv("OH_BROS_WORKTREE_ROOT", str(wt_root))
+    paths = resolve_paths()
+    repo = tmp_path / "repo"
+    head = init_repo(repo)
+    ledger = make_ledger(tmp_path)
+
+    # Vector A: clean G1 release -> G2 re-borrow in `task` mode on SAME pool instance -> unkeyed release REFUSED!
+    t1 = prep(ledger, repo, "g1-clean", write_scope=["src/g1.py"])
+    t2 = prep(ledger, repo, "g2-task", write_scope=["src/g2.py"])
+    pool = worktree_pool.WorktreePool(ledger=ledger, paths=paths)
+    pool.max_pool = 1
+    bucket = worktree_pool._pool_bucket(repo, paths=paths)
+
+    slot1, from_pool1 = pool.acquire(
+        repo_root=repo, base_commit=head, target_dir=wt_root / "fb1", task_id=t1, lease_mode="task"
+    )
+    assert not from_pool1
+    pool.release(repo_root=repo, work_dir=slot1, base_commit=head)
+    assert pool._prior_slot_generations[slot1.resolve()] == 1
+
+    slot2, from_pool2 = pool.acquire(
+        repo_root=repo, base_commit=head, target_dir=wt_root / "fb2", task_id=t2, lease_mode="task"
+    )
+    assert from_pool2 and slot2 == slot1
+    gen2 = pool.get_lock_generation(slot2)
+    assert gen2 is not None
+    marker2 = put(slot2, "g2_edit.txt", "keep-g2")
+
+    # Delayed/stale G1 unkeyed release on the SAME pool instance MUST BE REFUSED while G2's task lease is live!
+    pool.release(repo_root=repo, work_dir=slot2, base_commit=head, poisoned=True)
+    assert slot2.exists() and marker2.read_text(encoding="utf-8") == "keep-g2"
+    assert json.loads(pool._lock_path(bucket, slot2).read_text(encoding="utf-8"))["generation"] == gen2
+
+    # Explicit keyed release with G2's generation succeeds cleanly!
+    pool.release(repo_root=repo, work_dir=slot2, base_commit=head, task_id=t2, generation=gen2)
+    assert not pool._lock_path(bucket, slot2).exists()
+
+    # Vector B: unreleased G1 -> t1 cancelled -> G2 re-borrows on SAME pool instance (even `pid` mode!) ->
+    # slot marked in `_ambiguous_slots` -> unkeyed release REFUSED!
+    t3 = prep(ledger, repo, "g3-unreleased", write_scope=["src/g3.py"])
+    slot3, from_pool3 = pool.acquire(
+        repo_root=repo, base_commit=head, target_dir=wt_root / "fb3", task_id=t3, lease_mode="task"
+    )
+    assert from_pool3 and slot3 == slot1
+    # Finalize t3 WITHOUT calling pool.release -> slot3 remains in `pool._acquired`!
+    sql_exec(ledger.db_path, "UPDATE tasks SET state = 'cancelled' WHERE task_id = ?", (t3,))
+
+    slot4, from_pool4 = pool.acquire(
+        repo_root=repo, base_commit=head, target_dir=wt_root / "fb4", task_id="t4-pid", lease_mode="pid"
+    )
+    assert from_pool4 and slot4 == slot3
+    assert slot4.resolve() in pool._ambiguous_slots
+    gen4 = pool.get_lock_generation(slot4)
+    assert gen4 is not None
+    marker4 = put(slot4, "g4_edit.txt", "keep-g4")
+
+    # Unkeyed release MUST BE REFUSED even in `pid` mode because slot is ambiguous!
+    pool.release(repo_root=repo, work_dir=slot4, base_commit=head, poisoned=True)
+    assert slot4.exists() and marker4.read_text(encoding="utf-8") == "keep-g4"
+    assert json.loads(pool._lock_path(bucket, slot4).read_text(encoding="utf-8"))["generation"] == gen4
+
+    # Explicit keyed release with G4's generation succeeds!
+    pool.release(repo_root=repo, work_dir=slot4, base_commit=head, poisoned=True, task_id="t4-pid", generation=gen4)
+    assert not slot4.exists()
+
+
+def test_r4_worktree_pool_cross_process_and_inproc_selfcheck_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    wt_root = tmp_path / "wt"
+    monkeypatch.setenv("OH_BROS_WORKTREE_ROOT", str(wt_root))
+    paths = resolve_paths()
+    repo = tmp_path / "repo"
+    head = init_repo(repo)
+    ledger = make_ledger(tmp_path)
+
+    tid = prep(ledger, repo, "sc-guard-task", write_scope=["src/sc.py"])
+    pool = worktree_pool.WorktreePool(ledger=ledger, paths=paths)
+    pool.max_pool = 1
+    bucket = worktree_pool._pool_bucket(repo, paths=paths)
+    slot, _ = pool.acquire(
+        repo_root=repo, base_commit=head, target_dir=wt_root / "fb", task_id=tid, lease_mode="task"
+    )
+    gen = pool.get_lock_generation(slot)
+    assert gen is not None
+    lock = pool._lock_path(bucket, slot)
+    sc_lock = bucket / worktree_pool._LOCKS_DIRNAME / f"{slot.name}.selfcheck.lock"
+
+    # Cancel task in SQLite: normally lock would no longer be live!
+    sql_exec(ledger.db_path, "UPDATE tasks SET state = 'cancelled' WHERE task_id = ?", (tid,))
+    assert not pool._lock_is_live(lock)
+
+    # 1. In-process refcounted guard (2 nested acquires) + sidecar lock.
+    worktree_pool.acquire_selfcheck_worktree_guard(slot, paths=paths)
+    worktree_pool.acquire_selfcheck_worktree_guard(slot, paths=paths)
+    try:
+        assert sc_lock.is_file()
+        assert json.loads(sc_lock.read_text(encoding="utf-8"))["pid"] == os.getpid()
+        assert worktree_pool.is_worktree_busy_in_selfcheck(slot, paths=paths) is True
+        assert pool._lock_is_live(lock) is True  # LIVE even though SQLite task is cancelled!
+        assert pool._claim_free_slot(bucket, "other", "pid") == []
+
+        # release() MUST refuse even with exact task_id + generation + poisoned=True!
+        pool.release(repo_root=repo, work_dir=slot, base_commit=head, poisoned=True, task_id=tid, generation=gen)
+        assert slot.exists()
+
+        # drain_cleanup_queue() MUST defer deletion WITHOUT dropping the cleanup queue item!
+        ledger.enqueue_cleanup(str(slot), "git_worktree", "deferred selfcheck")
+        assert pool.drain_cleanup_queue(repo_root=repo) == 0
+        assert slot.exists()
+        assert len(ledger.list_cleanup_queue()) == 1
+
+        # First release decrements refcount 2 -> 1: sidecar stays, still guarded!
+        worktree_pool.release_selfcheck_worktree_guard(slot, paths=paths)
+        assert sc_lock.is_file()
+        assert worktree_pool.is_worktree_busy_in_selfcheck(slot, paths=paths) is True
+        assert pool._lock_is_live(lock) is True
+    finally:
+        worktree_pool.release_selfcheck_worktree_guard(slot, paths=paths)
+
+    # After refcount hits 0: sidecar unlinked, no longer live!
+    assert not sc_lock.exists()
+    assert worktree_pool.is_worktree_busy_in_selfcheck(slot, paths=paths) is False
+    assert pool._lock_is_live(lock) is False
+
+    # 2. Cross-process sidecar guard (no in-process refcount, foreign live PID in `.selfcheck.lock`).
+    foreign_pid = 987654
+    put_lock(sc_lock, pid=foreign_pid, acquired_at=123456.0)
+    with monkeypatch.context() as m:
+        m.setattr(worktree_pool, "pid_is_alive", lambda pid: pid == foreign_pid)
+        assert worktree_pool.is_worktree_busy_in_selfcheck(slot, paths=paths) is True
+        assert pool._lock_is_live(lock) is True
+        assert pool._claim_free_slot(bucket, "other", "pid") == []
+        pool.release(repo_root=repo, work_dir=slot, base_commit=head, poisoned=True, task_id=tid, generation=gen)
+        assert slot.exists()
+        assert pool.drain_cleanup_queue(repo_root=repo) == 0
+        assert slot.exists() and len(ledger.list_cleanup_queue()) == 1
+
+    # Once foreign PID dies, sidecar is no longer live -> drain_cleanup_queue removes slot and clears queue!
+    with monkeypatch.context() as m:
+        m.setattr(worktree_pool, "pid_is_alive", lambda pid: False)
+        assert worktree_pool.is_worktree_busy_in_selfcheck(slot, paths=paths) is False
+        assert pool._lock_is_live(lock) is False
+        assert pool.drain_cleanup_queue(repo_root=repo) == 1
+        assert not slot.exists()
+        assert ledger.list_cleanup_queue() == []
+
+
+def test_r4_auto_handoff_posix_opens_abspath_no_resolve_and_verifies_samestat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import errno
+
+    from oh_bros import mcp_server
+
+    paths = resolve_paths()
+    task_id = "t-r4-posix"
+    patch = auto_patch(tmp_path, task_id, 1)
+    other = put(tmp_path, "other.patch", "diff --git a/x b/x\n")
+    expected_bytes = patch.read_bytes()
+    row = row_for(task_id, 1, {"task_id": task_id, "attempt": 1, "observed": obs_for(patch)})
+
+    fake_nofollow = 0x20000
+    fake_nonblock = 0x800
+    fake_dir = 0x10000
+
+    # 1. Verify runs_dir.resolve() is NEVER called on POSIX, and happy path verifies samestat + reads bytes.
+    orig_resolve = Path.resolve
+    real_lstat = os.lstat
+    patch_stat = real_lstat(patch)
+    other_stat = real_lstat(other)
+    patch_abs = os.path.abspath(str(patch))
+
+    def _forbid_resolve(self: Path, *args: Any, **kwargs: Any) -> Path:
+        raise AssertionError(f"Path.resolve() must not be called on POSIX auto-handoff: {self}")
+
+    with monkeypatch.context() as m:
+        m.setattr(mcp_server.sys, "platform", "linux")
+        m.setattr(Path, "resolve", _forbid_resolve)
+        m.setattr(os, "O_NOFOLLOW", fake_nofollow, raising=False)
+        m.setattr(os, "O_NONBLOCK", fake_nonblock, raising=False)
+        m.setattr(os, "O_DIRECTORY", fake_dir, raising=False)
+
+        open_calls: list[tuple[Any, int, Any]] = []
+        fds = iter(range(400, 420))
+        m.setattr(os, "open", lambda p, f, *a, dir_fd=None: open_calls.append((p, f, dir_fd)) or next(fds))
+        m.setattr(os, "close", lambda fd: None)
+        m.setattr(os, "fstat", lambda fd: patch_stat)
+        chunks = iter([expected_bytes, b""])
+        m.setattr(os, "read", lambda fd, n: next(chunks))
+
+        mode, out_path, out_bytes = mcp_server._resolve_auto_handoff_bytes(row, paths=paths)
+        assert mode == "carry_diff" and out_path == patch and out_bytes == expected_bytes
+        assert open_calls[0][0] == os.path.abspath(str(paths.runs_dir))
+        assert (open_calls[0][1] & (fake_dir | fake_nofollow)) == (fake_dir | fake_nofollow)
+        assert open_calls[0][2] is None
+        assert [c[0] for c in open_calls[1:]] == [RUN, "tasks", task_id, "a1", "diff.patch"]
+        assert all(c[2] is not None for c in open_calls[1:])
+
+        # 2. If runs_dir was swapped to a symlink -> os.open raises ELOOP -> fails closed!
+        def _eloop_open(p: Any, f: int, *a: Any, dir_fd: Any = None) -> int:
+            raise OSError(errno.ELOOP, "Too many levels of symbolic links")
+
+        m.setattr(os, "open", _eloop_open)
+        assert mcp_server._resolve_auto_handoff_bytes(row, paths=paths) == ("clean_base", None, None)
+
+        # 3. If leaf lstat inode mismatches fstat(leaf_fd) (TOCTOU swap!) -> samestat fails closed!
+        fds2 = iter(range(500, 520))
+        m.setattr(os, "open", lambda p, f, *a, dir_fd=None: next(fds2))
+        m.setattr(
+            os,
+            "lstat",
+            lambda p: other_stat if os.path.abspath(str(p)) == patch_abs else real_lstat(p),
+        )
+        assert mcp_server._resolve_auto_handoff_bytes(row, paths=paths) == ("clean_base", None, None)
+
+    assert orig_resolve(patch) == patch.resolve()
+
+
+def test_r4_context_pack_v2_cache_key_and_strict_utf8_binary_filter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from oh_bros.contracts import AcceptanceCriterion
+
+    assert context_pack._PACK_FORMAT_VERSION == "v2"
+
+    repo = tmp_path / "repo"
+    head = init_repo(repo)
+    put(repo, "tests/utf8_ok.py", "# café unicode\nassert True\n")
+    put(repo, "tests/non_nul_binary.dat", b"\xff\xfe\x80\x81BINARY_NO_NUL_SENTINEL")
+    assert git(repo, "add", "tests/utf8_ok.py", "tests/non_nul_binary.dat").returncode == 0
+    assert git(
+        repo, "-c", "user.name=Review", "-c", "user.email=review@example.invalid", "commit", "-m", "utf8"
+    ).returncode == 0
+    head = git(repo, "rev-parse", "HEAD").stdout.strip()
+
+    # 1. `_read_text_safe` strictly rejects NUL-free invalid UTF-8 while accepting valid UTF-8.
+    resolved = repo.resolve()
+    assert context_pack._read_text_safe(repo, resolved, "tests/non_nul_binary.dat") is None
+    ok_text = context_pack._read_text_safe(repo, resolved, "tests/utf8_ok.py")
+    assert ok_text is not None and "café" in ok_text
+
+    # 2. `build_context_pack` excludes the NUL-free binary file even when referenced by checks/files.
+    cache = tmp_path / "packs"
+    brief = TaskBrief(goal="fix", write_scope=["core.py"], files=["tests/non_nul_binary.dat"])
+    checks = [
+        AcceptanceCriterion(
+            id="chk",
+            text="chk",
+            check="python tests/utf8_ok.py tests/non_nul_binary.dat",
+        )
+    ]
+    pack_v2 = context_pack.build_context_pack(
+        work_dir=repo,
+        project_root=repo,
+        base_commit=head,
+        brief=brief,
+        contract=ProjectContract(),
+        all_checks=checks,
+        cache_dir=cache,
+    )
+    assert "tests/utf8_ok.py" in pack_v2.included_files
+    assert "BINARY_NO_NUL_SENTINEL" not in pack_v2.model_dump_json()
+
+    # 3. A v1 pack_id MUST NOT collide with a v2 pack_id for the exact same inputs!
+    with monkeypatch.context() as m:
+        m.setattr(context_pack, "_PACK_FORMAT_VERSION", "v1")
+        v1_id = context_pack._compute_pack_id(
+            project_root=repo,
+            commit_or_fp=head,
+            write_scope=brief.write_scope,
+            files=brief.files,
+            grading_checks=pack_v2.grading_checks,
+            baseline_map=pack_v2.baseline_excerpts,
+            max_chars=80_000,
+            max_lines_per_file=400,
+        )
+    assert v1_id != pack_v2.pack_id

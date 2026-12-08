@@ -291,15 +291,41 @@ def _extract_fallback_content_paths(content: Any) -> list[str]:
     return found
 
 
-def _extract_mapping_paths(mapping: dict[str, Any], allowed_keys: frozenset[str]) -> list[str]:
+def _extract_mapping_paths(
+    mapping: dict[str, Any],
+    allowed_keys: frozenset[str],
+    *,
+    max_depth: int = 16,
+) -> list[str]:
+    if max_depth < 0:
+        return []
     paths: list[str] = []
+
+    def _walk_nested(val: Any, depth: int) -> None:
+        if depth < 0:
+            return
+        if isinstance(val, dict):
+            paths.extend(_extract_mapping_paths(val, allowed_keys, max_depth=depth))
+        elif isinstance(val, list):
+            for item in val:
+                _walk_nested(item, depth - 1)
+
     for key, value in mapping.items():
-        if not isinstance(key, str) or key.casefold() not in allowed_keys:
+        if not isinstance(key, str):
             continue
-        if isinstance(value, str) and value.strip():
-            paths.append(value.strip())
-        elif isinstance(value, list):
-            paths.extend(item.strip() for item in value if isinstance(item, str) and item.strip())
+        if key.casefold() in allowed_keys:
+            if isinstance(value, str) and value.strip():
+                paths.append(value.strip())
+            elif isinstance(value, list):
+                for item in value:
+                    if isinstance(item, str) and item.strip():
+                        paths.append(item.strip())
+                    elif isinstance(item, (dict, list)):
+                        _walk_nested(item, max_depth - 1)
+            elif isinstance(value, dict):
+                _walk_nested(value, max_depth - 1)
+        elif isinstance(value, (dict, list)):
+            _walk_nested(value, max_depth - 1)
     return paths
 
 
@@ -325,7 +351,7 @@ def _extract_partial_json_object_paths(
             val, idx = dec.raw_decode(text, idx)
         except (ValueError, RecursionError):
             break
-        if isinstance(key, str) and key.casefold() in allowed_keys:
+        if isinstance(key, str):
             paths.extend(_extract_mapping_paths({key: val}, allowed_keys))
     return paths
 

@@ -1404,7 +1404,9 @@ def test_r2_f8_benchmark1_live_validity_host_config_and_arm_isolation(
         assert "worktree_unconfined" in arm_info["prefs"]
         assert "host-win" in arm_info["machine"]
         assert "agents:" in arm_info["custom"]
-        assert "SELFCHECK_REQUEST" in arm_info["extra_instructions"]
+        assert "SELFCHECK_REQUEST" not in arm_info["extra_instructions"]
+        assert "do not run external python/pytest/uv commands." in arm_info["extra_instructions"]
+    assert seen_arms[0]["extra_instructions"] == seen_arms[1]["extra_instructions"]
     assert r_ok["ok"] is True
     assert r_ok["measurement_valid"] is True
     assert r_ok["comparable"] is True
@@ -1763,3 +1765,212 @@ def test_r3_f10_prompt_includes_context_pack_anti_reread_directive() -> None:
     assert heading in with_pack
     assert directive in with_pack
     assert with_pack.index(heading) < with_pack.index(directive) < with_pack.index(pack_body)
+
+
+# ── Codex Round-4 Regressions (Track B) ─────────────────────────────────────
+
+
+def test_r4_runner_cross_process_selfcheck_sidecar_blocks_reuse_and_clears_atomically(
+    lab: SimpleNamespace, stub_worker: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from oh_bros.workspace import worktree_pool as wp
+
+    tid = _prepare_task(lab, "r4-sidecar-reuse", access="write", write_scope=["core.py"])
+    stub_worker.scripts["r4-sidecar-reuse"] = "Path('core.py').write_text('answer = 42\\n', encoding='utf-8')\n"
+
+    # Attempt 1 acquires a pooled worktree slot and succeeds (or fails so we can continue).
+    res1 = runner.execute_task(tid, paths=lab.paths)
+    assert res1.state == TaskState.SUCCEEDED
+    wt1 = Path(res1.observed.cwd).resolve()
+    bucket = wt1.parent
+    sc_lock = bucket / wp._LOCKS_DIRNAME / f"{wt1.name}.selfcheck.lock"
+
+    # Simulate a DIFFERENT process actively running a background SelfCheckPortal on wt1
+    # (empty in-process `_ACTIVE_SELFCHECK_WORKTREES` + live foreign PID in `.selfcheck.lock`).
+    foreign_pid = 876543
+    sc_lock.parent.mkdir(parents=True, exist_ok=True)
+    sc_lock.write_text(json.dumps({"pid": foreign_pid, "acquired_at": time.time()}), encoding="utf-8")
+
+    # Move task back to prepared with `session_mode="resume"` and `worktree_path=str(wt1)`.
+    row = lab.db.get_task(tid)
+    assert row is not None
+    brief = TaskBrief.model_validate_json(row["brief_json"]).model_copy(update={"session_mode": "resume"})
+    import sqlite3
+
+    with sqlite3.connect(str(lab.db.db_path)) as conn:
+        conn.execute(
+            "UPDATE tasks SET state = ?, brief_json = ?, worktree_path = ? WHERE task_id = ?",
+            (TaskState.PREPARED.value, brief.model_dump_json(), str(wt1), tid),
+        )
+        conn.commit()
+
+    with monkeypatch.context() as m:
+        m.setattr(wp, "pid_is_alive", lambda pid: pid == foreign_pid)
+        assert runner._is_selfcheck_worktree_active(wt1, paths=lab.paths) is True
+        res2 = runner.execute_task(tid, paths=lab.paths)
+        assert res2.state == TaskState.SUCCEEDED
+        assert Path(res2.observed.cwd).resolve() != wt1
+
+    sc_lock.unlink(missing_ok=True)
+
+
+def test_r4_acp_nested_dicts_and_lists_extract_target_and_context_paths(tmp_path: Path) -> None:
+    work = tmp_path / "work"
+    work.mkdir()
+    _put(work, "ok.py", "x = 1\n")
+    _put(tmp_path, "escape.py", "secret = 1\n")
+
+    def eval_perm(tc: dict[str, Any], *, sandbox: str = SANDBOX_NATIVE, no_shell: bool = True) -> bool:
+        return evaluate_acp_permission(
+            tc,
+            access=AccessMode.WRITE,
+            work_dir=work,
+            attempt_dir=tmp_path / "attempt",
+            sandbox_mode=sandbox,
+            disable_shell_tools=no_shell,
+        )
+
+    # 1. Nested dict inside prose-prefixed JSON (`result {"details":{"path":"../escape.py"}}`).
+    tc_nested_target = {
+        "name": "WriteFile",
+        "kind": "edit",
+        "content": 'result {"details":{"path":"../escape.py"}}',
+    }
+    assert "../escape.py" in _collect_target_paths(tc_nested_target)
+    assert eval_perm(tc_nested_target) is False
+
+    # 2. Nested list + dict in `rawInput` and streamed content for target AND context/cwd paths.
+    tc_nested_list = {
+        "name": "Edit",
+        "kind": "edit",
+        "rawInput": {"operations": [{"meta": {"file_path": "../escape.py"}}]},
+    }
+    assert "../escape.py" in _collect_target_paths(tc_nested_list)
+    assert eval_perm(tc_nested_list) is False
+
+    tc_nested_cwd = {
+        "name": "Bash",
+        "kind": "execute",
+        "content": 'result {"details":{"env":[{"cwd":"../escape_dir"}]}}',
+    }
+    assert "../escape_dir" in _collect_context_paths(tc_nested_cwd)
+    assert eval_perm(tc_nested_cwd, sandbox=SANDBOX_WORKTREE_UNCONFINED, no_shell=False) is False
+
+    # 3. Incomplete outer JSON object containing a complete nested dict with escaping path.
+    tc_partial_nested = {
+        "name": "WriteFile",
+        "kind": "edit",
+        "content": '{"details":{"path":"../escape.py"}, "body":"unclosed',
+    }
+    assert "../escape.py" in _collect_target_paths(tc_partial_nested)
+    assert eval_perm(tc_partial_nested) is False
+
+    # 4. Depth guard (`max_depth=16`): 30-level nesting must never raise RecursionError.
+    deep: dict[str, Any] = {"path": "../escape.py"}
+    for _ in range(30):
+        deep = {"wrap": [deep]}
+    assert isinstance(_collect_target_paths({"name": "Read", "kind": "read", "rawInput": deep}), list)
+
+    # 5. Benign WriteFile whose string `content` field contains nested JSON text stays allowed!
+    tc_benign = {
+        "name": "WriteFile",
+        "kind": "edit",
+        "rawInput": {"file_path": "ok.py", "content": '{"details":{"path":"../escape.py"}}'},
+        "content": '{"file_path":"ok.py","content":"{\\"details\\":{\\"path\\":\\"../escape.py\\"}}"}',
+    }
+    assert _collect_target_paths(tc_benign) == ["ok.py"]
+    assert eval_perm(tc_benign) is True
+
+
+def test_r4_prompt_readonly_pack_directive_never_mentions_edit_write_scope() -> None:
+    from oh_bros.quality.report_parser import render_worker_prompt
+
+    pack_body = "### Additional Files\n#### `src/pricing.py`\n```python\nx = 1\n```"
+    ro_brief = TaskBrief(goal="analyze pricing", access=AccessMode.READ_ONLY, files=["src/pricing.py"])
+    ro_prompt = render_worker_prompt(
+        ro_brief, task_id="t-ro", attempt=1, workspace_dir=".", context_pack_markdown=pack_body
+    )
+    assert "— use them directly without re-reading." in ro_prompt
+    assert "edit write_scope directly" not in ro_prompt
+
+    wr_brief = TaskBrief(goal="fix pricing", access=AccessMode.WRITE, write_scope=["src/pricing.py"])
+    wr_prompt = render_worker_prompt(
+        wr_brief, task_id="t-wr", attempt=1, workspace_dir=".", context_pack_markdown=pack_body
+    )
+    assert "— edit write_scope directly." in wr_prompt
+    assert "use them directly without re-reading" not in wr_prompt
+
+
+def test_r4_benchmark1_multi_package_fixture_and_clean_arm_instructions(tmp_path: Path) -> None:
+    from oh_bros.workspace import context_pack as cp_mod
+
+    fixture_files = bench._build_benchmark1_live_files()
+    required_files = (
+        "src/catalog/items.py",
+        "src/catalog/rules.py",
+        "src/orders/cart.py",
+        "src/orders/summary.py",
+        "src/billing/ledger.py",
+        "src/billing/formatter.py",
+        "src/discounts/tiers.py",
+        "src/models.py",
+        "src/coupon.py",
+        "src/tax.py",
+        "src/pricing.py",
+        "src/invoice.py",
+        "tests/test_invoice.py",
+    )
+    for rel in required_files:
+        assert rel in fixture_files, rel
+
+    repo = tmp_path / "b1_multi_pkg"
+    head = bench._init_git_repo(repo, fixture_files)
+
+    # All sibling packages must import cleanly without syntax/import errors.
+    smoke = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import src.catalog.items, src.catalog.rules, src.orders.cart, src.orders.summary, "
+                "src.billing.ledger, src.billing.formatter, src.discounts.tiers; print('IMPORTS_OK')"
+            ),
+        ],
+        cwd=str(repo),
+        capture_output=True,
+        text=True,
+    )
+    assert smoke.returncode == 0, smoke.stderr
+    assert "IMPORTS_OK" in smoke.stdout
+
+    # ContextPack embeds write_scope, explicit files, 1-hop callers, AND check-referenced test file.
+    brief = TaskBrief(
+        goal="Fix compute_discounted_total",
+        access=AccessMode.WRITE,
+        write_scope=["src/pricing.py"],
+        files=["src/invoice.py", "src/coupon.py", "src/tax.py", "src/models.py"],
+    )
+    check = AcceptanceCriterion(
+        id="invoice_unit",
+        text="discount check",
+        check=f'"{sys.executable}" tests/test_invoice.py',
+        mode="must_pass",
+    )
+    pack = cp_mod.build_context_pack(
+        work_dir=repo,
+        project_root=repo,
+        base_commit=head,
+        brief=brief,
+        contract=ProjectContract(),
+        all_checks=[check],
+    )
+    for expected_inc in (
+        "src/pricing.py",
+        "src/invoice.py",
+        "src/coupon.py",
+        "src/tax.py",
+        "src/models.py",
+        "tests/test_invoice.py",
+    ):
+        assert expected_inc in pack.included_files
+    assert any(c.get("file") == "src/invoice.py" for c in pack.symbol_callers)

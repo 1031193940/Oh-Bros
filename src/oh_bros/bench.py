@@ -1251,10 +1251,94 @@ def _estimate_pack_discovery_calls(
 
 
 def _build_benchmark1_live_files() -> dict[str, str]:
-    """Return a runnable multi-module Python repo fixture for live Benchmark #1 paired runs."""
+    """Return a runnable multi-package Python repo fixture for live Benchmark #1 paired runs."""
     return {
         ".oh-bros.yaml": "hydration:\n  mode: none\nverification:\n  baseline_required: true\n",
         "src/__init__.py": "",
+        "src/catalog/__init__.py": "",
+        "src/catalog/items.py": (
+            "from dataclasses import dataclass\n\n\n"
+            "@dataclass(frozen=True)\n"
+            "class CatalogItem:\n"
+            "    sku: str\n"
+            "    title: str\n"
+            "    unit_price: int\n"
+            "    category: str = 'standard'\n\n\n"
+            "DEFAULT_CATALOG: dict[str, CatalogItem] = {\n"
+            "    'BOOK-01': CatalogItem(sku='BOOK-01', title='Systems Handbook', unit_price=50, category='books'),\n"
+            "    'DESK-02': CatalogItem(sku='DESK-02', title='Standing Desk', unit_price=200, category='office'),\n"
+            "}\n\n\n"
+            "def lookup_item(sku: str) -> CatalogItem | None:\n"
+            "    return DEFAULT_CATALOG.get(sku.strip().upper())\n"
+        ),
+        "src/catalog/rules.py": (
+            "from src.catalog.items import CatalogItem\n\n"
+            "EXEMPT_CATEGORIES: frozenset[str] = frozenset({'gift_card', 'donation'})\n\n\n"
+            "def is_discount_eligible(item: CatalogItem) -> bool:\n"
+            "    return item.unit_price > 0 and item.category not in EXEMPT_CATEGORIES\n"
+        ),
+        "src/orders/__init__.py": "",
+        "src/orders/cart.py": (
+            "from src.catalog.items import CatalogItem\n\n\n"
+            "def compute_cart_subtotal(lines: list[tuple[CatalogItem, int]]) -> int:\n"
+            "    return sum(item.unit_price * max(0, qty) for item, qty in lines)\n"
+        ),
+        "src/orders/summary.py": (
+            "from src.catalog.items import CatalogItem\n"
+            "from src.invoice import build_invoice\n"
+            "from src.orders.cart import compute_cart_subtotal\n\n\n"
+            "def summarize_order(\n"
+            "    lines: list[tuple[CatalogItem, int]],\n"
+            "    discount_pct: int,\n"
+            "    *,\n"
+            "    coupon_code: str | None = None,\n"
+            "    tax_pct: int = 0,\n"
+            ") -> dict[str, int]:\n"
+            "    subtotal = compute_cart_subtotal(lines)\n"
+            "    return build_invoice(\n"
+            "        subtotal,\n"
+            "        discount_pct,\n"
+            "        coupon_code=coupon_code,\n"
+            "        tax_pct=tax_pct,\n"
+            "    )\n"
+        ),
+        "src/billing/__init__.py": "",
+        "src/billing/ledger.py": (
+            "def build_journal_entry(order_id: str, subtotal: int, total: int) -> dict[str, int | str]:\n"
+            "    return {\n"
+            "        'order_id': order_id,\n"
+            "        'subtotal': subtotal,\n"
+            "        'total': total,\n"
+            "        'delta': total - subtotal,\n"
+            "    }\n"
+        ),
+        "src/billing/formatter.py": (
+            "from src.invoice import build_invoice\n\n\n"
+            "def format_invoice_line(\n"
+            "    subtotal: int,\n"
+            "    discount_pct: int,\n"
+            "    *,\n"
+            "    coupon_code: str | None = None,\n"
+            "    tax_pct: int = 0,\n"
+            ") -> str:\n"
+            "    inv = build_invoice(\n"
+            "        subtotal,\n"
+            "        discount_pct,\n"
+            "        coupon_code=coupon_code,\n"
+            "        tax_pct=tax_pct,\n"
+            "    )\n"
+            "    return f\"subtotal={inv['subtotal']} total={inv['total']}\"\n"
+        ),
+        "src/discounts/__init__.py": "",
+        "src/discounts/tiers.py": (
+            "from src.models import MAX_DISCOUNT_PCT, clamp_discount_pct\n\n"
+            "VOLUME_TIERS: tuple[tuple[int, int], ...] = ((1000, 20), (500, 10), (200, 5))\n\n\n"
+            "def tier_discount_pct(subtotal: int) -> int:\n"
+            "    for threshold, pct in VOLUME_TIERS:\n"
+            "        if subtotal >= threshold:\n"
+            "            return clamp_discount_pct(min(pct, MAX_DISCOUNT_PCT))\n"
+            "    return 0\n"
+        ),
         "src/models.py": (
             "MAX_DISCOUNT_PCT = 50\n\n\n"
             "def clamp_discount_pct(pct: int) -> int:\n"
@@ -1454,7 +1538,14 @@ def _run_benchmark1_offline() -> dict[str, Any]:
                 hyd2 = hydrate_mod.hydrate_workspace(
                     project_root=pool_repo, work_dir=slot2, read_only=False, attempt_dir=att2, contract=cfg,
                 )
-                pool.release(repo_root=pool_repo, work_dir=slot2, base_commit=pool_head, poisoned=True)
+                pool.release(
+                    repo_root=pool_repo,
+                    work_dir=slot2,
+                    base_commit=pool_head,
+                    poisoned=True,
+                    task_id=tid2,
+                    generation=pool.get_lock_generation(slot2),
+                )
             finally:
                 hydrate_mod.shutil.which = orig_which
                 hydrate_mod._run_cmd = orig_run_cmd
@@ -1584,9 +1675,8 @@ def _run_benchmark1_live(*, agent: str | None = None) -> dict[str, Any]:
         )
         arm_extra_instructions = (
             "Apply the minimal fix directly within write_scope and return your concise report. "
-            "The host verifier runs all acceptance checks automatically (on Windows, avoid "
-            "invoking external .venv/uv binaries inside restricted sandboxes; use "
-            "SELFCHECK_REQUEST if you want a host self-check)."
+            "The host verifier runs all acceptance checks automatically once you finish — "
+            "do not run external python/pytest/uv commands."
         )
 
         def _run_arm(arm_name: str, *, enable_pack: bool) -> dict[str, Any]:

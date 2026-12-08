@@ -11,6 +11,7 @@ import json
 import os
 import shutil
 import sqlite3
+import threading
 import time
 import uuid
 from collections.abc import Iterator
@@ -27,6 +28,140 @@ MAX_POOL_PER_KEY = 4
 _KEEP_EXCLUDES = [".venv", "node_modules", ".oh-bros-cargo-target"]
 _LOCKS_DIRNAME = "_locks"
 _LEGACY_MARKER = ".oh-bros-pool-busy"
+_SELFCHECK_LOCK_SUFFIX = ".selfcheck.lock"
+_ACTIVE_SELFCHECK_LOCK = threading.Lock()
+_ACTIVE_SELFCHECK_COUNTS: dict[Path, int] = {}
+
+
+def _resolve_guard_key(work_dir: Path) -> Path:
+    try:
+        return work_dir.resolve()
+    except OSError:
+        return Path(os.path.abspath(str(work_dir)))
+
+
+def _selfcheck_lock_path(bucket: Path, slot: Path) -> Path:
+    return bucket / _LOCKS_DIRNAME / f"{slot.name}{_SELFCHECK_LOCK_SUFFIX}"
+
+
+def _resolve_pool_bucket_for_slot(
+    work_dir: Path, *, paths: OhBrosPaths | None = None
+) -> tuple[Path, Path] | None:
+    """Return `(bucket, slot)` if `work_dir` lives inside a worktree pool bucket, else `None`."""
+    slot = _resolve_guard_key(work_dir)
+    if slot.name == _LOCKS_DIRNAME or slot.parent == slot:
+        return None
+    bucket = slot.parent
+    candidate_roots: list[Path] = []
+    if paths is not None:
+        custom_pool_dir = getattr(paths, "worktree_pool_dir", None)
+        if isinstance(custom_pool_dir, Path):
+            candidate_roots.append(custom_pool_dir)
+        candidate_roots.append(paths.default_worktree_root / "pool")
+        try:
+            machine_cfg = load_yaml_file(paths.config_dir / "machine.yaml")
+            configured = machine_cfg.get("worktree_root")
+            if isinstance(configured, str) and configured.strip():
+                candidate_roots.append(Path(os.path.abspath(os.path.expanduser(configured.strip()))) / "pool")
+        except Exception:
+            pass
+    env_wt = os.environ.get("OH_BROS_WORKTREE_ROOT")
+    if env_wt and env_wt.strip():
+        candidate_roots.append(Path(os.path.abspath(os.path.expanduser(env_wt.strip()))) / "pool")
+
+    for raw_root in candidate_roots:
+        resolved_root = _resolve_guard_key(raw_root)
+        if (
+            slot.is_relative_to(resolved_root)
+            and bucket != resolved_root
+            and bucket.parent == resolved_root
+        ):
+            return bucket, slot
+
+    if (bucket / _LOCKS_DIRNAME).is_dir():
+        return bucket, slot
+    if bucket.parent != bucket and bucket.parent.name == "pool" and slot.name.startswith("slot-"):
+        return bucket, slot
+    return None
+
+
+def _selfcheck_sidecar_is_live(sc_lock: Path) -> bool:
+    info = WorktreePool._read_lock(sc_lock)
+    if info is None:
+        return False
+    try:
+        pid = int(info.get("pid", 0))
+    except (TypeError, ValueError):
+        pid = 0
+    if pid <= 0:
+        try:
+            return (time.time() - sc_lock.stat().st_mtime) < 120
+        except OSError:
+            return False
+    return pid_is_alive(pid)
+
+
+def acquire_selfcheck_worktree_guard(work_dir: Path, *, paths: OhBrosPaths | None = None) -> None:
+    """Mark `work_dir` busy in an active SelfCheckPortal run (in-process refcount + cross-process sidecar)."""
+    key = _resolve_guard_key(work_dir)
+    resolved = _resolve_pool_bucket_for_slot(work_dir, paths=paths)
+    with _ACTIVE_SELFCHECK_LOCK:
+        _ACTIVE_SELFCHECK_COUNTS[key] = _ACTIVE_SELFCHECK_COUNTS.get(key, 0) + 1
+        if resolved is not None:
+            bucket, slot = resolved
+            sc_lock = _selfcheck_lock_path(bucket, slot)
+            payload = {"pid": os.getpid(), "acquired_at": time.time()}
+            tmp = sc_lock.with_name(f"{sc_lock.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
+            try:
+                sc_lock.parent.mkdir(parents=True, exist_ok=True)
+                tmp.write_bytes(json.dumps(payload).encode("utf-8"))
+                tmp.replace(sc_lock)
+            except OSError:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+
+def release_selfcheck_worktree_guard(work_dir: Path, *, paths: OhBrosPaths | None = None) -> None:
+    """Release one in-process SelfCheckPortal guard reference and unlink the sidecar when count hits 0."""
+    key = _resolve_guard_key(work_dir)
+    resolved = _resolve_pool_bucket_for_slot(work_dir, paths=paths)
+    with _ACTIVE_SELFCHECK_LOCK:
+        current = _ACTIVE_SELFCHECK_COUNTS.get(key, 0)
+        if current > 1:
+            _ACTIVE_SELFCHECK_COUNTS[key] = current - 1
+            return
+        _ACTIVE_SELFCHECK_COUNTS.pop(key, None)
+        if resolved is not None:
+            bucket, slot = resolved
+            sc_lock = _selfcheck_lock_path(bucket, slot)
+            try:
+                info = WorktreePool._read_lock(sc_lock)
+                if info is None:
+                    return
+                try:
+                    pid = int(info.get("pid", 0))
+                except (TypeError, ValueError):
+                    pid = 0
+                if pid in (0, os.getpid()) or not pid_is_alive(pid):
+                    sc_lock.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def is_worktree_busy_in_selfcheck(work_dir: Path, *, paths: OhBrosPaths | None = None) -> bool:
+    """Return True if `work_dir` has an active same-process or live cross-process SelfCheckPortal guard."""
+    key = _resolve_guard_key(work_dir)
+    with _ACTIVE_SELFCHECK_LOCK:
+        if _ACTIVE_SELFCHECK_COUNTS.get(key, 0) > 0:
+            return True
+    resolved = _resolve_pool_bucket_for_slot(work_dir, paths=paths)
+    if resolved is not None:
+        bucket, slot = resolved
+        if _selfcheck_sidecar_is_live(_selfcheck_lock_path(bucket, slot)):
+            return True
+    return False
 
 
 def _pool_bucket(project_root: Path, paths: OhBrosPaths | None = None) -> Path:
@@ -62,12 +197,18 @@ class WorktreePool:
         # resolved slot -> (task_id, generation) recorded when THIS pool instance acquired it. `release`
         # uses this to refuse resetting/destroying a slot that was re-borrowed by another task.
         self._acquired: dict[str, tuple[str | None, str]] = {}
+        self._prior_slot_generations: dict[Path, int] = {}
+        self._ambiguous_slots: set[Path] = set()
 
     # ── Lock helpers (outside the worktree) ───────────────────────────────────
 
     @staticmethod
     def _locks_dir(bucket: Path) -> Path:
         return bucket / _LOCKS_DIRNAME
+
+    @staticmethod
+    def _resolved_slot(slot: Path) -> Path:
+        return _resolve_guard_key(slot)
 
     @staticmethod
     def _slot_key(slot: Path) -> str:
@@ -78,6 +219,13 @@ class WorktreePool:
 
     def _lock_path(self, bucket: Path, slot: Path) -> Path:
         return self._locks_dir(bucket) / f"{slot.name}.lock"
+
+    def _selfcheck_guard_is_live(self, bucket: Path, slot: Path) -> bool:
+        key = self._resolved_slot(slot)
+        with _ACTIVE_SELFCHECK_LOCK:
+            if _ACTIVE_SELFCHECK_COUNTS.get(key, 0) > 0:
+                return True
+        return _selfcheck_sidecar_is_live(_selfcheck_lock_path(bucket, slot))
 
     @contextmanager
     def _bucket_mutex(self, bucket: Path) -> Iterator[None]:
@@ -105,6 +253,15 @@ class WorktreePool:
             return {}
 
     def _lock_is_live(self, lock: Path) -> bool:
+        if lock.name.endswith(".lock"):
+            slot_name = lock.name[:-5]
+            if slot_name:
+                if lock.parent.name == _LOCKS_DIRNAME:
+                    bucket = lock.parent.parent
+                    if self._selfcheck_guard_is_live(bucket, bucket / slot_name):
+                        return True
+                elif _selfcheck_sidecar_is_live(lock.with_name(f"{slot_name}{_SELFCHECK_LOCK_SUFFIX}")):
+                    return True
         info = self._read_lock(lock)
         if info is None:
             return False
@@ -162,10 +319,18 @@ class WorktreePool:
             for entry in sorted(bucket.iterdir()):
                 if entry.name == _LOCKS_DIRNAME or not entry.is_dir():
                     continue
+                if self._selfcheck_guard_is_live(bucket, entry):
+                    continue
                 lock = self._lock_path(bucket, entry)
-                if lock.exists() and self._lock_is_live(lock):
+                had_lock = lock.exists()
+                if had_lock and self._lock_is_live(lock):
                     continue
                 generation = self._write_lock(lock, task_id, lease_mode)
+                if had_lock:
+                    resolved_entry = self._resolved_slot(entry)
+                    self._prior_slot_generations[resolved_entry] = (
+                        self._prior_slot_generations.get(resolved_entry, 0) + 1
+                    )
                 claimed.append((entry, generation))
                 break
         return claimed
@@ -217,19 +382,31 @@ class WorktreePool:
                     if not claimed:
                         break
                     entry, generation = claimed[0]
+                    slot_key = self._slot_key(entry)
+                    resolved_entry = self._resolved_slot(entry)
+                    if slot_key in self._acquired:
+                        self._ambiguous_slots.add(resolved_entry)
+                        if self._prior_slot_generations.get(resolved_entry, 0) < 1:
+                            self._prior_slot_generations[resolved_entry] = 1
                     (entry / _LEGACY_MARKER).unlink(missing_ok=True)
                     if self._reset_pooled_worktree(entry, base_commit):
-                        self._acquired[self._slot_key(entry)] = (task_id, generation)
+                        self._acquired[slot_key] = (task_id, generation)
                         return entry, True
                     # Dirty/broken pooled entry -> destroy (while still locked) and continue
-                    self._acquired.pop(self._slot_key(entry), None)
+                    self._acquired.pop(slot_key, None)
+                    self._prior_slot_generations[resolved_entry] = (
+                        self._prior_slot_generations.get(resolved_entry, 0) + 1
+                    )
                     self._destroy_worktree(repo_root, entry)
                     self._lock_path(bucket, entry).unlink(missing_ok=True)
             # No reusable slot: mint a fresh fixed-path slot directly under the bucket when capacity remains.
             created = self._create_fixed_path_slot(bucket, repo_root, base_commit, task_id, lease_mode)
             if created is not None:
                 slot, generation = created
-                self._acquired[self._slot_key(slot)] = (task_id, generation)
+                slot_key = self._slot_key(slot)
+                if slot_key in self._acquired:
+                    self._ambiguous_slots.add(self._resolved_slot(slot))
+                self._acquired[slot_key] = (task_id, generation)
                 return slot, False
 
         # Cold path: create fresh detached worktree
@@ -353,8 +530,14 @@ class WorktreePool:
                 bucket, repo_root, work_dir, base_commit, poisoned, task_id, generation, recorded
             ):
                 self._acquired.pop(key, None)
+                resolved_slot = self._resolved_slot(work_dir)
+                self._prior_slot_generations[resolved_slot] = (
+                    self._prior_slot_generations.get(resolved_slot, 0) + 1
+                )
             return
 
+        if is_worktree_busy_in_selfcheck(work_dir, paths=self.paths):
+            return
         self._acquired.pop(key, None)
         if not work_dir.exists():
             return
@@ -428,8 +611,11 @@ class WorktreePool:
     ) -> bool:
         """Verify lock ownership, pin the slot with a maintenance lock, then reset/destroy OUTSIDE the mutex."""
         lock = self._lock_path(bucket, work_dir)
+        resolved_slot = self._resolved_slot(work_dir)
         maint_gen: str | None = None
         with self._bucket_mutex(bucket):
+            if self._selfcheck_guard_is_live(bucket, work_dir):
+                return False
             info = self._read_lock(lock)
             if info is None:
                 # No lock: only an unowned legacy release may proceed (and caller-recorded state is proof of a
@@ -438,29 +624,39 @@ class WorktreePool:
                     return False
                 mant = self._write_lock(lock, None, lease_mode="pid")
             else:
+                lock_live = self._lock_is_live(lock)
                 if task_id is not None and info.get("task_id") not in (None, task_id):
                     return False
                 if generation is not None:
                     if info.get("generation") != generation:
                         return False
                     pid = int(info.get("pid", 0) or 0)
-                    if pid not in (0, os.getpid()) and self._lock_is_live(lock):
+                    if pid not in (0, os.getpid()) and lock_live:
                         if info.get("task_id") is not None and task_id != info.get("task_id"):
                             return False
-                elif recorded is not None:
-                    if info.get("generation") != recorded[1]:
-                        return False
-                    if task_id is not None and recorded[0] not in (None, task_id):
-                        return False
-                    pid = int(info.get("pid", 0) or 0)
-                    if pid not in (0, os.getpid()) and self._lock_is_live(lock):
-                        return False
                 else:
-                    # Unowned release (this pool instance never acquired the slot or already released it):
-                    # refuse whenever the slot lock is live (same-PID repeat release, cross-instance live lock,
-                    # or live foreign PID/task lease). Only non-live locks may be reclaimed.
-                    if self._lock_is_live(lock):
-                        return False
+                    if lock_live:
+                        if resolved_slot in self._ambiguous_slots:
+                            return False
+                        if (
+                            info.get("lease_mode") == "task"
+                            and self._prior_slot_generations.get(resolved_slot, 0) >= 1
+                        ):
+                            return False
+                    if recorded is not None:
+                        if info.get("generation") != recorded[1]:
+                            return False
+                        if task_id is not None and recorded[0] not in (None, task_id):
+                            return False
+                        pid = int(info.get("pid", 0) or 0)
+                        if pid not in (0, os.getpid()) and lock_live:
+                            return False
+                    else:
+                        # Unowned release (this pool instance never acquired the slot or already released it):
+                        # refuse whenever the slot lock is live (same-PID repeat release, cross-instance live lock,
+                        # or live foreign PID/task lease). Only non-live locks may be reclaimed.
+                        if lock_live:
+                            return False
                 mant = self._write_lock(lock, None, lease_mode="pid")
             maint_gen = mant
 
@@ -540,6 +736,8 @@ class WorktreePool:
                 if self._drain_pooled_cleanup_item(repo_root, bucket, p, item):
                     cleaned += 1
                 continue
+            if is_worktree_busy_in_selfcheck(p, paths=self.paths):
+                continue
             if repo_root and item.get("mode") == "git_worktree":
                 _run_git(repo_root, ["worktree", "remove", "--force", str(p)])
             try:
@@ -560,6 +758,9 @@ class WorktreePool:
             return False
         lock = self._lock_path(bucket, slot)
         with self._bucket_mutex(bucket):
+            if self._selfcheck_guard_is_live(bucket, slot):
+                # Background selfcheck is still active on this slot: defer deletion without dropping the item.
+                return False
             if lock.exists() and self._lock_is_live(lock):
                 # Re-borrowed by a live task: the queued cleanup is stale, the slot is NOT garbage.
                 ledger.remove_cleanup_item(int(item["id"]))
@@ -571,6 +772,11 @@ class WorktreePool:
             if slot.exists():
                 shutil.rmtree(slot)
             ledger.remove_cleanup_item(int(item["id"]))
+            self._acquired.pop(self._slot_key(slot), None)
+            resolved_slot = self._resolved_slot(slot)
+            self._prior_slot_generations[resolved_slot] = (
+                self._prior_slot_generations.get(resolved_slot, 0) + 1
+            )
             return True
         except OSError:
             ledger.bump_cleanup_retry(int(item["id"]))

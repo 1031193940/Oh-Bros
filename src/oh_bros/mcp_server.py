@@ -1570,13 +1570,15 @@ def _read_auto_handoff_bytes_safe(
     diff_path: Path,
 ) -> bytes | None:
     """Open + read `diff.patch` ONCE with descriptor-bound containment proof (eliminates double-read TOCTOU)."""
-    # Walk EVERY component of BOTH expected and supplied paths BEFORE `.resolve()`.
+    # Walk EVERY component of BOTH expected and supplied paths BEFORE opening.
     if _has_any_reparse_component(expected_raw) or _has_any_reparse_component(diff_path):
-        return None
-    if diff_path.resolve() != expected_raw.resolve():
         return None
 
     if sys.platform != "win32":
+        expected_abs = os.path.normpath(os.path.abspath(str(expected_raw)))
+        diff_abs = os.path.normpath(os.path.abspath(str(diff_path)))
+        if diff_abs != expected_abs:
+            return None
         cloexec = getattr(os, "O_CLOEXEC", 0)
         nofollow = getattr(os, "O_NOFOLLOW", 0)
         nonblock = getattr(os, "O_NONBLOCK", 0)
@@ -1585,8 +1587,8 @@ def _read_auto_handoff_bytes_safe(
         cur_fd: int | None = None
         fd: int | None = None
         try:
-            runs_resolved = runs_dir.resolve()
-            cur_fd = os.open(runs_resolved, dir_flags)
+            runs_abs = os.path.abspath(str(runs_dir))
+            cur_fd = os.open(runs_abs, dir_flags)
             for part in rel_parts[:-1]:
                 next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
                 os.close(cur_fd)
@@ -1596,6 +1598,8 @@ def _read_auto_handoff_bytes_safe(
             cur_fd = None
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode):
+                return None
+            if not os.path.samestat(st, os.lstat(diff_abs)):
                 return None
             return _read_fd_all_bounded(fd)
         except OSError:
@@ -1611,6 +1615,9 @@ def _read_auto_handoff_bytes_safe(
                     os.close(fd)
                 except OSError:
                     pass
+
+    if diff_path.resolve() != expected_raw.resolve():
+        return None
 
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     try:
