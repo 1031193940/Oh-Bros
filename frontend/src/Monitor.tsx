@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Dialog, FileButton, Grid, Select, Tags, format, useConsole, useRead } from "./shared";
-import type { Data, DecisionReceipt, ReleaseGateView, Rows, TaskDetail, Worker } from "./types";
+import type { Data, DecisionReceipt, LivenessSnapshot, ReleaseGateView, Rows, TaskDetail, Worker } from "./types";
 const phases=["claiming","worktree","hydrating","running","verifying"], panels=["Timeline","Diff & Files","Report","Brief & Locks"];
 const BUCKET_LABELS:Record<string,string>={cli_running:"CLI 执行中",native_dispatched:"原生已派发",prepared_pending:"待派发"};
 type Target={run_id:string;task_id:string};
@@ -10,6 +10,21 @@ function workerBucket(worker:Worker):string {
   if(worker.is_native) return worker.state==="running"?"native_dispatched":"prepared_pending";
   return "cli_running";
 }
+function livenessLabel(lv:LivenessSnapshot):string {
+  let primary:string;
+  if(lv.state==="stalled" || lv.verdict) primary=lv.verdict?`停滞 · ${lv.verdict}`:"停滞";
+  else if(lv.state==="suspect") primary="疑似卡死";
+  else if(lv.phase==="tool_wait") primary=lv.cpu_active?"本地工具活跃 (CPU/IO)":"等待工具执行";
+  else if(lv.phase==="model_wait") {
+    if(lv.tcp_established===true) primary="远端推理等待 (TCP)";
+    else if(lv.tcp_established===false) primary="远端连接断开 (无 TCP)";
+    else primary="模型推理等待";
+  } else primary=lv.state || lv.phase || "active";
+  const parts=[primary];
+  if(typeof lv.silent_s==="number" && lv.silent_s>=1) parts.push(`静默 ${Math.round(lv.silent_s)}s`);
+  if(lv.auto_resumed) parts.push("auto-resumed");
+  return parts.join(" · ");
+}
 export function Monitor({onDelivery,onDecided}:DeliveryNotice & {onDecided:(receipt:DecisionReceipt)=>void}) {
   const {snapshot}=useConsole(), selected=snapshot.selected_run;
   const [target,inspect]=useState<Target>(), [filter,setFilter]=useState("全部"), [query,search]=useState(""), [action,confirm]=useState("");
@@ -17,8 +32,9 @@ export function Monitor({onDelivery,onDecided}:DeliveryNotice & {onDecided:(rece
     const live=worker.live_state, phase=live?.phase || (worker.is_native?"native":worker.state);
     const step=live?.phase==="finished"?phases.length:phases.indexOf(live?.phase);
     const bucket=workerBucket(worker);
+    const lv=live?.liveness && typeof live.liveness==="object"?live.liveness:null;
     return <article key={worker.run_id+worker.task_id}><header><h3>{worker.agent_id}</h3><span className="bucket" data-bucket={bucket}>{BUCKET_LABELS[bucket] ?? bucket}</span><small>{worker.family}</small></header><Tags items={[worker.model,worker.tier,worker.effort,worker.sandbox_mode]}/>
-      <small>{phase}</small><div className="phases" aria-label={phase}>{phases.map((name,index)=><i title={name} data-on={index<=step} key={name}/>)}</div><p>{live?.activity || "等待活动"}</p><small>{live?.elapsed_s || 0}s · {live?.tool_use_count || 0} tools</small><Tags items={worker.write_scope}/>
+      <small>{phase}</small><div className="phases" aria-label={phase}>{phases.map((name,index)=><i title={name} data-on={index<=step} key={name}/>)}</div><p>{live?.activity || "等待活动"}</p>{lv && <div className="liveness" data-liveness-state={lv.state || "active"}>{livenessLabel(lv)}</div>}<small>{live?.elapsed_s || 0}s · {live?.tool_use_count || 0} tools</small><Tags items={worker.write_scope}/>
       <footer><button onClick={()=>inspect({run_id:worker.run_id,task_id:worker.task_id})}>Inspect</button><button onClick={()=>{inspect({run_id:worker.run_id,task_id:worker.task_id});confirm("cancel");}}>Cancel</button></footer></article>;
   })}</div>{!snapshot.active_workers.length && <p className="empty">当前没有活跃 Worker</p>}
   {selected && <><header><h2>任务流水线</h2><input aria-label="搜索任务" placeholder="任务、角色或智能体" value={query} onChange={e=>search(e.target.value)}/><Select label="状态" value={filter} options={["全部",...new Set(selected.tasks.map(task=>task.state))]} change={setFilter}/></header>{selected.tasks.filter(task=>(filter==="全部" || task.state===filter) && [task.task_id,task.goal,task.role,task.agent_id].join(" ").toLowerCase().includes(query.toLowerCase())).map(task=><button className="task" key={task.task_id} onClick={()=>inspect({run_id:selected.run.run_id,task_id:task.task_id})}><span><small>{task.role} · {task.task_id}</small><b>{task.goal}</b></span><span>{task.state} ›</span></button>)}
@@ -76,7 +92,21 @@ function Inspector({target,cancel,onDecided,close}:{target:Target;cancel:boolean
   },[transport,target,panel,offset,interval,cancel,refresh]);
   const task=detail?.task, diff=detail?.diff;
   const budgetViolations:string[]=Array.isArray(detail?.budget_violations)?detail.budget_violations:[];
-  const hasGovernance=Boolean(detail && (detail.review_verdict || detail.review_target || detail.review_independence || budgetViolations.length || detail.diff_sha256 || detail.added_lines!=null || detail.removed_lines!=null || detail.inner_heal_rounds!=null || detail.input_tokens!=null || detail.output_tokens!=null || detail.cost_usd!=null));
+  const livenessItems:[string,string][]=[];
+  if(detail?.liveness_diagnostics && typeof detail.liveness_diagnostics==="object") {
+    const ld=detail.liveness_diagnostics;
+    if(ld.verdict) livenessItems.push(["liveness_verdict",String(ld.verdict)]);
+    if(ld.attribution) livenessItems.push(["liveness_attribution",String(ld.attribution)]);
+    if(ld.phase) livenessItems.push(["liveness_phase",String(ld.phase)]);
+    if(ld.silent_s!=null) livenessItems.push(["liveness_silent_s",`${String(ld.silent_s)}s`]);
+    if(ld.tcp_established!=null) livenessItems.push(["tcp_established",String(ld.tcp_established)]);
+    if(ld.auto_resumed) livenessItems.push(["auto_resumed","true"]);
+    if(ld.stop_reason) livenessItems.push(["stop_reason",String(ld.stop_reason)]);
+    if(ld.context_used!=null) livenessItems.push(["context_used",String(ld.context_used)]);
+    if(ld.context_size!=null) livenessItems.push(["context_size",String(ld.context_size)]);
+    if(ld.acp_fallback_to_cli) livenessItems.push(["acp_fallback_to_cli",String(ld.acp_fallback_to_cli)]);
+  }
+  const hasGovernance=Boolean(detail && (detail.review_verdict || detail.review_target || detail.review_independence || budgetViolations.length || detail.diff_sha256 || detail.inner_heal_rounds!=null || detail.input_tokens!=null || detail.output_tokens!=null || detail.cost_usd!=null || livenessItems.length>0));
   return <Dialog drawer title={target.task_id} close={close}><header><h3>{task?.goal}</h3><button onClick={()=>reload(value=>value+1)}>刷新详情</button></header><nav>{panels.map(name=><button key={name} aria-current={panel===name?"page":undefined} onClick={()=>setPanel(name)}>{name}</button>)}</nav>{error && <p role="alert">{error}</p>}
     {panel===panels[0] && <><input aria-label="过滤事件" placeholder="过滤事件" value={filter} onChange={e=>setFilter(e.target.value)}/><Grid rows={timeline.current.events.filter(event=>JSON.stringify(event).toLowerCase().includes(filter.toLowerCase()))} columns={["seq","ts","kind","tool","summary","detail"]}/></>}
     {panel===panels[1] && <>{(detail?.diff_sha256 || detail?.added_lines!=null || detail?.removed_lines!=null) && <dl className="meta">{detail?.diff_sha256 && <div><dt>diff_sha256</dt><dd>{detail.diff_sha256}</dd></div>}{(detail?.added_lines!=null || detail?.removed_lines!=null) && <div><dt>diff_lines</dt><dd>+{detail?.added_lines ?? 0} / -{detail?.removed_lines ?? 0}</dd></div>}</dl>}
@@ -93,6 +123,7 @@ function Inspector({target,cancel,onDecided,close}:{target:Target;cancel:boolean
       {detail?.inner_heal_rounds!=null && <div><dt>inner_heal_rounds</dt><dd>{detail.inner_heal_rounds}</dd></div>}
       {(detail?.input_tokens!=null || detail?.output_tokens!=null) && <div><dt>tokens</dt><dd>in {detail?.input_tokens ?? 0} / out {detail?.output_tokens ?? 0}</dd></div>}
       {detail?.cost_usd!=null && <div><dt>cost_usd</dt><dd>{detail.cost_usd}</dd></div>}
+      {livenessItems.map(([key,value])=><div key={key}><dt>{key}</dt><dd>{value}</dd></div>)}
     </dl>}{detail?.report?.error?<p role="alert">{detail.report.error}</p>:<pre>{detail?.report?.text}</pre>}<Grid rows={detail?.findings || []} columns={["severity","location","message"]}/><h3>待确认</h3><pre>{(detail?.open_questions ?? []).join("\n")}</pre><Grid rows={detail?.checks || []} columns={["command","mode","baseline_exit_code","passed","excerpt"]}/></>}
     {panel===panels[3] && <>{(detail?.task_profile || detail?.competing_group) && <Tags items={[detail?.task_profile?`profile=${detail.task_profile}`:null,detail?.competing_group?`group=${detail.competing_group}`:null]}/>}<pre>{format(detail?.brief)}</pre><h3>写入与租约</h3><Tags items={[...(task?.write_scope || []),...(task?.scope_leases || [])]}/></>}
     {task && <footer className="decisions"><small>Revision {task.revision}</small>{task.allowed_actions.map((name:string)=><button key={name} onClick={()=>{pin(task.revision);choose(name);}}>{name}</button>)}</footer>}

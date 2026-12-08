@@ -332,6 +332,10 @@ class ManagedProcess:
             self.job = None
         if self.stdin_thread is not None and self.stdin_thread.is_alive():
             self.stdin_thread.join(timeout=0.5)
+        if self.popen.stdin is not None:
+            with suppress(OSError, ValueError):
+                self.popen.stdin.close()
+            self.popen.stdin = None
 
 
 def _write_stdin(stdin_pipe: BinaryIO, payload: bytes) -> None:
@@ -351,15 +355,18 @@ def spawn_managed_process(
     cwd: Path,
     env: dict[str, str] | None = None,
     stdin_bytes: bytes | None = None,
+    keep_stdin_open: bool = False,
     stdout_target: int | BinaryIO = subprocess.PIPE,
     stderr_target: int | BinaryIO = subprocess.PIPE,
 ) -> ManagedProcess:
     """Spawn a child process attached to a dedicated OS process-tree guard.
 
-    A dedicated writer sends any supplied stdin payload and closes the pipe at EOF
-    while the caller drains stdout and stderr.
+    When `keep_stdin_open=False` (default), a dedicated writer sends any supplied stdin payload
+    and closes the pipe at EOF while the caller drains stdout and stderr. When
+    `keep_stdin_open=True`, `popen.stdin` is opened as a live `PIPE` and kept open for
+    bidirectional protocols (e.g. newline-delimited JSON-RPC over stdio).
     """
-    stdin_target = subprocess.PIPE if stdin_bytes is not None else subprocess.DEVNULL
+    stdin_target = subprocess.PIPE if (stdin_bytes is not None or keep_stdin_open) else subprocess.DEVNULL
     job: Win32JobHandle | None = None
     creationflags = 0
     if sys.platform == "win32":
@@ -403,18 +410,26 @@ def spawn_managed_process(
         if sys.platform == "win32" and job is not None:  # The child was created suspended.
             managed.assigned_to_job = job.assign_pid(proc.pid)
             if not managed.assigned_to_job:
-                managed.close()
+                job.close()
+                managed.job = None
             _win32_resume_process(proc.pid)
 
         if stdin_bytes is not None and proc.stdin is not None:
-            stdin_pipe = proc.stdin
-            managed.stdin_thread = threading.Thread(target=_write_stdin, args=(stdin_pipe, stdin_bytes), daemon=True)
-            proc.stdin = None
-            try:
-                managed.stdin_thread.start()
-            except RuntimeError:
-                stdin_pipe.close()
-                raise
+            if keep_stdin_open:
+                if stdin_bytes:
+                    proc.stdin.write(stdin_bytes)
+                    proc.stdin.flush()
+            else:
+                stdin_pipe = proc.stdin
+                managed.stdin_thread = threading.Thread(
+                    target=_write_stdin, args=(stdin_pipe, stdin_bytes), daemon=True
+                )
+                proc.stdin = None
+                try:
+                    managed.stdin_thread.start()
+                except RuntimeError:
+                    stdin_pipe.close()
+                    raise
         return managed
     except BaseException:
         # No caller owns this child yet. Close Popen's pipes and reap it on failure.

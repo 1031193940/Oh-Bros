@@ -43,6 +43,28 @@ class KimiCodeAdapter(AccessAwareSessionStreamAdapter):
     agent_id = "kimi-code"
     buffers_tool_start = True
 
+    def build_env(
+        self,
+        *,
+        agent: AgentRecord,
+        effort: str | None,
+        env_overrides: dict[str, str] | None = None,
+    ) -> dict[str, str]:
+        env = apply_safe_env_overrides(
+            os.environ.copy(),
+            env_overrides,
+            strip_inherited_auth=agent.account_fingerprint != "default",
+            adapter_kind=self.agent_id,
+        )
+        env.update({
+            "KIMI_CODE_NO_AUTO_UPDATE": "1", "KIMI_DISABLE_TELEMETRY": "1", "KIMI_CODE_TRUST_WORKSPACE": "1",
+            "KIMI_CODE_INFINITE_RETRY": "0", "KIMI_CODE_LLM_HEADERS_TIMEOUT_MS": "120000",
+            "KIMI_MCP_STARTUP_WAIT_MS": "300000", "KIMI_CODE_BACKGROUND_PRINT_BACKGROUND_MODE": "exit",
+        })
+        if effort and effort != "default":
+            env["KIMI_MODEL_THINKING_EFFORT"] = effort
+        return env
+
     def build_invocation(
         self,
         *,
@@ -87,17 +109,7 @@ class KimiCodeAdapter(AccessAwareSessionStreamAdapter):
             argv.extend(["--agent-file", str(path)])
         if model and model != "default":
             argv.extend(["--model", model])
-        env = apply_safe_env_overrides(
-            os.environ.copy(), env_overrides, strip_inherited_auth=agent.account_fingerprint != "default",
-            adapter_kind=self.agent_id,
-        )
-        env.update({
-            "KIMI_CODE_NO_AUTO_UPDATE": "1", "KIMI_DISABLE_TELEMETRY": "1", "KIMI_CODE_TRUST_WORKSPACE": "1",
-            "KIMI_CODE_INFINITE_RETRY": "0", "KIMI_CODE_LLM_HEADERS_TIMEOUT_MS": "120000",
-            "KIMI_MCP_STARTUP_WAIT_MS": "300000", "KIMI_CODE_BACKGROUND_PRINT_BACKGROUND_MODE": "exit",
-        })
-        if effort and effort != "default":
-            env["KIMI_MODEL_THINKING_EFFORT"] = effort
+        env = self.build_env(agent=agent, effort=effort, env_overrides=env_overrides)
         return InvocationSpec(argv=argv, cwd=cwd, env=env, stdin_bytes=b"")
 
     def parse_event_line(self, line: str) -> NormalizedEvent | list[NormalizedEvent] | None:

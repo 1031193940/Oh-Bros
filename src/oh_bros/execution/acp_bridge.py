@@ -1,0 +1,1542 @@
+"""Real-time Agent Client Protocol (ACP) JSON-RPC 2.0 stdio bridge for `kimi acp`.
+
+Provides bidirectional newline-delimited JSON-RPC 2.0 communication over a managed OS
+process tree with kept-open stdin:
+- Handshake: `initialize` -> `session/new` | `session/resume` -> `session/set_config_option` -> `session/prompt`
+- Non-blocking async stdin writer thread so peer pipe backpressure never wedges watchdog/cancel
+- Real-time `session/update` streaming into `NormalizedEvent`, `LiveActivityTracker`, and `ActivityWatchdog`
+- Fail-closed `session/request_permission` enforcement (workspace boundary, UNC fast-reject, read-only, shell, MCP)
+- Cooperative `session/cancel` -> `session/close` -> process-tree termination on watchdog/lease abort
+- Transparent pre-turn fallback signal (`acp_fallback_to_cli`) to Phase 2 CLI `stream-json`
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import logging
+import os
+import queue
+import re
+import subprocess
+import threading
+import time
+from collections.abc import Callable
+from contextlib import suppress
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import IO, Any, BinaryIO, TextIO
+
+from oh_bros.adapters.base import NormalizedEvent
+from oh_bros.contracts import AccessMode
+from oh_bros.execution.liveness import sample_process_tree
+from oh_bros.execution.process_tree import ManagedProcess, spawn_managed_process
+from oh_bros.execution.sandbox_policy import SANDBOX_NATIVE, SANDBOX_WORKTREE_UNCONFINED
+from oh_bros.ui.live_state import LiveActivityTracker
+
+logger = logging.getLogger(__name__)
+
+_MAX_LINE_BYTES = 16 * 1024 * 1024
+_HANDSHAKE_TIMEOUT_S = 15.0
+_CANCEL_GRACE_S = 5.0
+_CLOSE_GRACE_S = 2.0
+_EXIT_GRACE_S = 1.5
+_QUEUE_POLL_S = 0.02
+_BACKPRESSURE_THRESHOLD_S = 0.2
+
+_READ_TOOLS = frozenset({
+    "read", "readfile", "read_file", "glob", "grep", "search",
+    "find", "ls", "list", "listdir", "list_dir",
+})
+_WRITE_TOOLS = frozenset({
+    "write", "writefile", "write_file", "edit", "editfile", "edit_file",
+    "strreplacefile", "str_replace_file", "patch", "apply_patch",
+    "delete", "remove", "move", "rename", "mkdir", "create",
+})
+_SHELL_TOOLS = frozenset({
+    "bash", "shell", "sh", "pwsh", "powershell", "cmd", "terminal",
+    "command_execution", "exec", "exec_command", "run_command",
+})
+_BLOCKED_TOOLS = frozenset({
+    "askuserquestion", "webfetch", "websearch", "fetchurl",
+    "agent", "task", "subagent",
+    "exitplanmode", "exit_plan_mode", "enterplanmode", "enter_plan_mode",
+})
+_FILE_TARGET_INPUT_KEYS = frozenset({
+    "file_path", "filepath", "path", "paths", "directory", "dir",
+    "target", "target_path", "source", "destination", "dest", "root",
+})
+_CONTEXT_PATH_INPUT_KEYS = frozenset({"cwd", "workdir", "work_dir"})
+_TERMINAL_TOOL_STATUSES = frozenset({"completed", "failed", "error", "cancelled", "canceled"})
+_FILE_INSPECTION_TOOLS = frozenset({"read", "grep", "glob"})
+_CONTENT_PATH_RE = re.compile(
+    r"^\s*(?:writing|editing|reading|modifying|creating|deleting|removing|listing|searching)"
+    r"\s+(?:(?:to|in|from)\s+)?(?:file\s+)?[`'\"]?([^\r\n`'\"]+?)[`'\"]?\s*$",
+    re.IGNORECASE,
+)
+
+
+def _read_chunk(stream: Any, size: int = 8192) -> bytes:
+    read1 = getattr(stream, "read1", None)
+    if callable(read1):
+        chunk = read1(size)
+        if isinstance(chunk, (bytes, bytearray)):
+            return bytes(chunk)
+    fileno = getattr(stream, "fileno", None)
+    if callable(fileno):
+        try:
+            return os.read(fileno(), size)
+        except (OSError, ValueError, io.UnsupportedOperation):
+            pass
+    chunk = stream.read(size)
+    return bytes(chunk) if isinstance(chunk, (bytes, bytearray)) else b""
+
+
+def _drain_stream_lines(
+    stream: Any,
+    *,
+    on_line: Callable[[bytes], None],
+    stop_event: threading.Event,
+    split_cr: bool = False,
+    on_raw_skip: Callable[[bytes], None] | None = None,
+) -> None:
+    buf = bytearray()
+    oversized = False
+    prev_was_cr = False
+    while not stop_event.is_set():
+        try:
+            chunk = _read_chunk(stream, 8192)
+        except (OSError, ValueError):
+            break
+        if not chunk or stop_event.is_set():
+            break
+        start = 0
+        if split_cr and prev_was_cr:
+            prev_was_cr = False
+            if chunk[0:1] == b"\n":
+                if on_raw_skip is not None:
+                    on_raw_skip(b"\n")
+                start = 1
+        while start < len(chunk):
+            if stop_event.is_set():
+                return
+            nl = chunk.find(b"\n", start)
+            cr = chunk.find(b"\r", start) if split_cr else -1
+            if nl == -1 and cr == -1:
+                rem = chunk[start:]
+                if not oversized:
+                    if len(buf) + len(rem) > _MAX_LINE_BYTES:
+                        buf.extend(rem[: max(0, _MAX_LINE_BYTES - len(buf))])
+                        oversized = True
+                    else:
+                        buf.extend(rem)
+                break
+            if cr != -1 and (nl == -1 or cr < nl):
+                if cr + 1 < len(chunk) and chunk[cr + 1 : cr + 2] == b"\n":
+                    end = cr + 2
+                    delim = b"\r\n"
+                else:
+                    end = cr + 1
+                    delim = b"\r"
+                    if end == len(chunk):
+                        prev_was_cr = True
+            else:
+                end = nl + 1
+                delim = b"\n"
+            body = chunk[start : end - len(delim)]
+            start = end
+            if not oversized:
+                if len(buf) + len(body) > _MAX_LINE_BYTES:
+                    buf.extend(body[: max(0, _MAX_LINE_BYTES - len(buf))])
+                else:
+                    buf.extend(body)
+            buf.extend(delim)
+            raw_line = bytes(buf)
+            buf.clear()
+            oversized = False
+            on_line(raw_line)
+    if buf and not stop_event.is_set():
+        on_line(bytes(buf))
+
+
+def _extract_content_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, dict):
+        if isinstance(content.get("text"), str):
+            return content["text"]
+        if "content" in content:
+            return _extract_content_text(content.get("content"))
+        if isinstance(content.get("output"), str):
+            return content["output"]
+        return ""
+    if isinstance(content, list):
+        parts = [_extract_content_text(item) for item in content]
+        return "\n".join(part for part in parts if part)
+    return ""
+
+
+def _config_option_values(option: dict[str, Any]) -> list[str]:
+    values: list[str] = []
+    raw_options = option.get("options")
+    if not isinstance(raw_options, list):
+        return values
+    for entry in raw_options:
+        if not isinstance(entry, dict):
+            continue
+        val = entry.get("value")
+        if isinstance(val, str):
+            values.append(val)
+        nested = entry.get("options")
+        if isinstance(nested, list):
+            for child in nested:
+                if isinstance(child, dict) and isinstance(child.get("value"), str):
+                    values.append(child["value"])
+    return values
+
+
+def _extract_int_usage(usage: dict[str, Any], *keys: str) -> int | None:
+    for key in keys:
+        val = usage.get(key)
+        if isinstance(val, int) and not isinstance(val, bool):
+            return val
+    return None
+
+
+def _extract_float_usage(usage: dict[str, Any], *keys: str) -> float | None:
+    for key in keys:
+        val = usage.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            return float(val)
+    return None
+
+
+def _is_mcp_tool(title: str, name: str) -> bool:
+    for raw in (title, name):
+        lower = raw.strip().casefold()
+        if not lower:
+            continue
+        if (
+            lower.startswith(("mcp__", "mcp:", "mcp/", "mcp."))
+            or "mcp__" in lower
+        ):
+            return True
+    return False
+
+
+def _canonical_tool_token(title: str, name: str) -> str:
+    raw = (name or title).strip()
+    if not raw:
+        return ""
+    head = raw.split(":", 1)[0].split(" ", 1)[0].strip()
+    return head.casefold()
+
+
+def _is_unc_or_device_path(raw_path: str) -> bool:
+    """Fast pre-resolve rejection of Windows UNC/network/device paths to prevent SMB stalls."""
+    s = raw_path.strip()
+    if not s:
+        return False
+    if s.startswith(("\\\\", "//", "\\\\?\\", "\\\\.\\")):
+        return True
+    return len(s) >= 2 and s[0] in ("\\", "/") and s[1] in ("\\", "/")
+
+
+def _extract_fallback_content_paths(content: Any) -> list[str]:
+    """Extract path hints from ACP `content` (structured `diff` items + text lines like 'Writing app.txt')."""
+    found: list[str] = []
+    if isinstance(content, dict):
+        items: list[Any] = [content]
+    elif isinstance(content, list):
+        items = content
+    else:
+        items = []
+    for item in items:
+        if isinstance(item, dict):
+            if str(item.get("type") or "").casefold() == "diff":
+                raw_path = item.get("path")
+                if isinstance(raw_path, str) and raw_path.strip():
+                    found.append(raw_path.strip())
+            nested = item.get("content")
+            if isinstance(nested, dict) and str(nested.get("type") or "").casefold() == "diff":
+                raw_path = nested.get("path")
+                if isinstance(raw_path, str) and raw_path.strip():
+                    found.append(raw_path.strip())
+    text = _extract_content_text(content)
+    if text:
+        for line in text.splitlines():
+            m = _CONTENT_PATH_RE.match(line)
+            if m:
+                candidate = m.group(1).strip()
+                if candidate:
+                    found.append(candidate)
+    return found
+
+
+def _extract_raw_input_paths(tool_call: dict[str, Any], allowed_keys: frozenset[str]) -> list[str]:
+    paths: list[str] = []
+    raw_input = tool_call.get("rawInput")
+    if isinstance(raw_input, str) and raw_input.lstrip().startswith("{"):
+        with suppress(ValueError, RecursionError):
+            raw_input = json.loads(raw_input)
+    if isinstance(raw_input, dict):
+        for key, value in raw_input.items():
+            if not isinstance(key, str) or key.casefold() not in allowed_keys:
+                continue
+            if isinstance(value, str) and value.strip():
+                paths.append(value.strip())
+            elif isinstance(value, list):
+                for item in value:
+                    if isinstance(item, str) and item.strip():
+                        paths.append(item.strip())
+    return paths
+
+
+def _collect_target_paths(tool_call: dict[str, Any]) -> list[str]:
+    """Extract ALL target path candidates from locations, rawInput file keys, and content text."""
+    paths: list[str] = []
+    locations = tool_call.get("locations")
+    if isinstance(locations, list):
+        for loc in locations:
+            if isinstance(loc, dict):
+                raw_path = loc.get("path")
+                if isinstance(raw_path, str) and raw_path.strip():
+                    paths.append(raw_path.strip())
+    paths.extend(_extract_raw_input_paths(tool_call, _FILE_TARGET_INPUT_KEYS))
+    paths.extend(_extract_fallback_content_paths(tool_call.get("content")))
+    historical = tool_call.get("_historical_target_paths")
+    if isinstance(historical, list):
+        paths.extend(p for p in historical if isinstance(p, str) and p.strip())
+    return paths
+
+
+def _collect_context_paths(tool_call: dict[str, Any]) -> list[str]:
+    return _extract_raw_input_paths(tool_call, _CONTEXT_PATH_INPUT_KEYS)
+
+
+def _merge_tool_call_record(base: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
+    prev_paths = _collect_target_paths(base)
+    inc_paths = _collect_target_paths(incoming)
+    merged = dict(base)
+    for key, value in incoming.items():
+        if key == "_historical_target_paths":
+            continue
+        if value is None or value == "" or value == [] or value == {}:
+            if key not in merged:
+                merged[key] = value
+        else:
+            merged[key] = value
+    combined_paths = list(dict.fromkeys([*prev_paths, *inc_paths]))
+    if combined_paths:
+        merged["_historical_target_paths"] = combined_paths
+    return merged
+
+
+def evaluate_acp_permission(
+    tool_call: Any,
+    *,
+    access: AccessMode,
+    work_dir: Path,
+    attempt_dir: Path | None,
+    sandbox_mode: str,
+    disable_shell_tools: bool,
+    cached_tool_call: dict[str, Any] | None = None,
+) -> bool:
+    """Fail-closed authorization policy for ACP `session/request_permission` callbacks."""
+    if not isinstance(tool_call, dict):
+        return False
+
+    records = [tool_call]
+    if isinstance(cached_tool_call, dict):
+        records.append(cached_tool_call)
+
+    merged = _merge_tool_call_record(cached_tool_call, tool_call) if isinstance(cached_tool_call, dict) else tool_call
+    title = str(merged.get("title") or "").strip()
+    name = str(merged.get("name") or "").strip()
+    kind = str(merged.get("kind") or "").strip().casefold()
+
+    # Reject if EITHER the current request or cached tool_call record indicates MCP or a blocked tool.
+    for rec in records:
+        r_title = str(rec.get("title") or "").strip()
+        r_name = str(rec.get("name") or "").strip()
+        r_kind = str(rec.get("kind") or "").strip().casefold()
+        if _is_mcp_tool(r_title, r_name):
+            return False
+        r_token = _canonical_tool_token(r_title, r_name)
+        r_compact = re.sub(r"[\s_-]+", "", (r_name or r_title).strip().casefold())
+        if (
+            r_token in _BLOCKED_TOOLS
+            or r_compact in _BLOCKED_TOOLS
+            or r_kind in ("fetch", "switch_mode")
+        ):
+            return False
+
+    token = _canonical_tool_token(title, name)
+
+    try:
+        allowed_roots = [work_dir.resolve()]
+        if access == AccessMode.READ_ONLY and attempt_dir is not None:
+            allowed_roots.append((attempt_dir / "prompt_in").resolve())
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+    # Union ALL target and context paths across current request + cached tool_call record.
+    target_paths: list[str] = []
+    context_paths: list[str] = []
+    for rec in records:
+        target_paths.extend(_collect_target_paths(rec))
+        context_paths.extend(_collect_context_paths(rec))
+
+    for raw_path in (*target_paths, *context_paths):
+        if _is_unc_or_device_path(raw_path):
+            return False
+        try:
+            candidate = Path(raw_path)
+            resolved = candidate.resolve() if candidate.is_absolute() else (work_dir / candidate).resolve()
+        except (OSError, RuntimeError, ValueError):
+            return False
+        if not any(resolved.is_relative_to(root) for root in allowed_roots):
+            return False
+
+    is_shell = any(
+        str(rec.get("kind") or "").strip().casefold() == "execute"
+        or _canonical_tool_token(str(rec.get("title") or ""), str(rec.get("name") or "")) in _SHELL_TOOLS
+        for rec in records
+    )
+    if is_shell:
+        return (
+            access == AccessMode.WRITE
+            and sandbox_mode == SANDBOX_WORKTREE_UNCONFINED
+            and not disable_shell_tools
+        )
+
+    is_write = any(
+        str(rec.get("kind") or "").strip().casefold() in ("edit", "delete", "move")
+        or _canonical_tool_token(str(rec.get("title") or ""), str(rec.get("name") or "")) in _WRITE_TOOLS
+        for rec in records
+    )
+    if is_write:
+        return access == AccessMode.WRITE and bool(target_paths)
+
+    is_read = kind in ("read", "search") or token in _READ_TOOLS
+    if is_read:
+        if not target_paths:
+            return False
+        if access == AccessMode.READ_ONLY:
+            return (token in _READ_TOOLS) or (not token and kind in ("read", "search"))
+        return True
+
+    return False
+
+
+def _build_permission_result(allowed: bool, options: Any, *, cancelled: bool = False) -> dict[str, Any]:
+    if cancelled:
+        return {"outcome": {"outcome": "cancelled"}}
+    opts = [opt for opt in options if isinstance(opt, dict)] if isinstance(options, list) else []
+    if allowed:
+        # Auto-select ONLY `allow_once` — never `allow_always`!
+        for opt in opts:
+            if opt.get("kind") == "allow_once" and opt.get("optionId") is not None:
+                return {"outcome": {"outcome": "selected", "optionId": opt["optionId"]}}
+    for preferred_kind in ("reject_once", "reject_always"):
+        for opt in opts:
+            if opt.get("kind") == preferred_kind and opt.get("optionId") is not None:
+                return {"outcome": {"outcome": "selected", "optionId": opt["optionId"]}}
+    return {"outcome": {"outcome": "cancelled"}}
+
+
+@dataclass
+class ACPTurnResult:
+    """Observed outcome of a single `kimi acp` turn (or a pre-turn CLI fallback signal)."""
+
+    fallback_to_cli: bool = False
+    fallback_reason: str = ""
+    session_id: str | None = None
+    final_text: str = ""
+    events: list[NormalizedEvent] = field(default_factory=list)
+    event_errors: list[str] = field(default_factory=list)
+    tool_outputs: list[str] = field(default_factory=list)
+    stderr_chunks: list[str] = field(default_factory=list)
+    tool_use_count: int = 0
+    exit_code: int = -1
+    timed_out_reason: str = ""
+    stop_reason: str | None = None
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    cost_usd: float | None = None
+    context_used: int | None = None
+    context_size: int | None = None
+
+
+class ACPClientSession:
+    """Manages one bidirectional JSON-RPC 2.0 `kimi acp` child process and turn."""
+
+    def __init__(
+        self,
+        *,
+        binary: str,
+        work_dir: Path,
+        attempt_dir: Path,
+        env: dict[str, str],
+        access: AccessMode,
+        sandbox_mode: str,
+        disable_shell_tools: bool,
+        watchdog: Any,
+        tracker: LiveActivityTracker,
+        events_file: Path,
+        stderr_file: Path,
+        append_logs: bool,
+        lease_lost: threading.Event,
+        dispatched_state: dict[str, bool] | None = None,
+    ) -> None:
+        self._binary = binary
+        self._work_dir = work_dir
+        self._attempt_dir = attempt_dir
+        self._env = env
+        self._access = access
+        self._sandbox_mode = sandbox_mode
+        self._disable_shell_tools = disable_shell_tools
+        self._watchdog = watchdog
+        self._tracker = tracker
+        self._events_file = events_file
+        self._stderr_file = stderr_file
+        self._append_logs = append_logs
+        self._lease_lost = lease_lost
+        self._dispatched_state = dispatched_state
+
+        self._mp: ManagedProcess | None = None
+        self._stdin_pipe: IO[bytes] | None = None
+        self._wd_lock = threading.Lock()
+        self._delivery_lock = threading.Lock()
+        self._stop_delivery = threading.Event()
+        self._msg_queue: queue.Queue[dict[str, Any] | None] = queue.Queue()
+        self._stdin_queue: queue.Queue[bytes | None] = queue.Queue()
+        self._stdin_closed = threading.Event()
+        self._stdin_state_lock = threading.Lock()
+        self._stdin_writing_since: float | None = None
+        self._next_id = 1
+        self._events_fh: TextIO | None = None
+
+        self._session_id: str | None = None
+        self._turn_active = False
+        self._turn_dispatched = False
+        self._events: list[NormalizedEvent] = []
+        self._event_errors: list[str] = []
+        self._tool_outputs: list[str] = []
+        self._stderr_chunks: list[str] = []
+        self._tool_calls: dict[str, str] = {}
+        self._tool_calls_by_id: dict[str, dict[str, Any]] = {}
+        self._seen_tool_ids: set[str] = set()
+        self._tool_use_count = 0
+        self._message_chunks: list[str] = []
+        self._saw_tool_since_message = False
+        self._input_tokens: int | None = None
+        self._output_tokens: int | None = None
+        self._cost_usd: float | None = None
+        self._context_used: int | None = None
+        self._context_size: int | None = None
+        self._eof_seen = False
+
+    def _next_request_id(self) -> int:
+        req_id = self._next_id
+        self._next_id += 1
+        return req_id
+
+    def _write_event_json(self, record: dict[str, Any]) -> None:
+        if self._events_fh is None:
+            return
+        try:
+            self._events_fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+            self._events_fh.flush()
+        except OSError:
+            pass
+
+    def _is_stdin_backpressured(self) -> bool:
+        with self._stdin_state_lock:
+            since = self._stdin_writing_since
+        return since is not None and (time.monotonic() - since) >= _BACKPRESSURE_THRESHOLD_S
+
+    def _stdin_writer(self) -> None:
+        pipe = self._stdin_pipe
+        try:
+            while True:
+                payload = self._stdin_queue.get()
+                if payload is None:
+                    break
+                if pipe is None or self._stdin_closed.is_set():
+                    break
+                with self._stdin_state_lock:
+                    self._stdin_writing_since = time.monotonic()
+                try:
+                    pipe.write(payload)
+                    pipe.flush()
+                except (BrokenPipeError, OSError, ValueError):
+                    self._stdin_closed.set()
+                    break
+                finally:
+                    with self._stdin_state_lock:
+                        self._stdin_writing_since = None
+        finally:
+            self._stdin_closed.set()
+            with self._stdin_state_lock:
+                self._stdin_writing_since = None
+            if pipe is not None:
+                with suppress(OSError, ValueError):
+                    pipe.close()
+            if self._stdin_pipe is pipe:
+                self._stdin_pipe = None
+
+    def _send_packet(self, packet: dict[str, Any]) -> bool:
+        if self._mp is None or self._stdin_closed.is_set():
+            return False
+        payload = (json.dumps(packet, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        self._stdin_queue.put(payload)
+        return True
+
+    def _request_close_stdin(self) -> None:
+        self._stdin_queue.put(None)
+
+    def _stdout_reader(self) -> None:
+        mp = self._mp
+        assert mp is not None and mp.popen.stdout is not None
+        stream = mp.popen.stdout
+
+        def _on_line(raw_line: bytes) -> None:
+            text = raw_line.decode("utf-8", errors="replace").strip()
+            if not text:
+                return
+            try:
+                parsed = json.loads(text)
+            except (ValueError, RecursionError):
+                self._msg_queue.put({"_non_json": text[:2000]})
+                return
+            if isinstance(parsed, dict):
+                self._msg_queue.put(parsed)
+
+        try:
+            _drain_stream_lines(stream, on_line=_on_line, stop_event=self._stop_delivery)
+        finally:
+            self._msg_queue.put(None)
+
+    def _stderr_reader(self) -> None:
+        mp = self._mp
+        assert mp is not None and mp.popen.stderr is not None
+        stream = mp.popen.stderr
+        mark_err = getattr(self._watchdog, "mark_stderr", None)
+        sf: BinaryIO | None = None
+        try:
+            sf = self._stderr_file.open("ab" if self._append_logs else "wb")
+        except OSError:
+            sf = None
+        try:
+            def _on_raw_skip(raw_bytes: bytes) -> None:
+                with self._delivery_lock:
+                    if self._stop_delivery.is_set():
+                        return
+                    if sf is not None:
+                        try:
+                            sf.write(raw_bytes)
+                            sf.flush()
+                        except OSError:
+                            pass
+                    self._stderr_chunks.append(raw_bytes.decode("utf-8", errors="replace"))
+
+            def _on_line(raw_line: bytes) -> None:
+                text_line = raw_line.decode("utf-8", errors="replace")
+                with self._delivery_lock:
+                    if self._stop_delivery.is_set():
+                        return
+                    if sf is not None:
+                        try:
+                            sf.write(raw_line)
+                            sf.flush()
+                        except OSError:
+                            pass
+                    self._stderr_chunks.append(text_line)
+                    if callable(mark_err):
+                        with self._wd_lock:
+                            mark_err(text_line)
+
+            _drain_stream_lines(
+                stream,
+                on_line=_on_line,
+                stop_event=self._stop_delivery,
+                split_cr=True,
+                on_raw_skip=_on_raw_skip,
+            )
+        finally:
+            if sf is not None:
+                with suppress(OSError):
+                    sf.close()
+
+    def _handle_permission_request(self, msg: dict[str, Any], *, force_cancel: bool) -> None:
+        req_id = msg.get("id")
+        params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+        req_sid = params.get("sessionId") if isinstance(params, dict) else None
+        raw_tool_call = params.get("toolCall") if isinstance(params, dict) else None
+        options = params.get("options") if isinstance(params, dict) else None
+
+        sid_ok = bool(self._session_id) and req_sid == self._session_id
+        if force_cancel or not self._turn_active or not sid_ok:
+            result = _build_permission_result(False, options, cancelled=True)
+            self._write_event_json({
+                "type": "acp.permission",
+                "tool": raw_tool_call.get("title") if isinstance(raw_tool_call, dict) else None,
+                "kind": raw_tool_call.get("kind") if isinstance(raw_tool_call, dict) else None,
+                "allowed": False,
+                "cancelled": True,
+            })
+            if req_id is not None:
+                self._send_packet({"jsonrpc": "2.0", "id": req_id, "result": result})
+            return
+
+        cached: dict[str, Any] | None = None
+        if isinstance(raw_tool_call, dict):
+            raw_call_id = raw_tool_call.get("toolCallId")
+            if raw_call_id is not None:
+                cached = self._tool_calls_by_id.get(str(raw_call_id))
+
+        allowed = evaluate_acp_permission(
+            raw_tool_call,
+            access=self._access,
+            work_dir=self._work_dir,
+            attempt_dir=self._attempt_dir,
+            sandbox_mode=self._sandbox_mode,
+            disable_shell_tools=self._disable_shell_tools,
+            cached_tool_call=cached,
+        )
+        tool_call_meta = (
+            _merge_tool_call_record(cached, raw_tool_call)
+            if isinstance(raw_tool_call, dict) and cached is not None
+            else raw_tool_call
+        )
+        result = _build_permission_result(allowed, options, cancelled=False)
+        selected_opt = result.get("outcome", {}).get("optionId") if isinstance(result.get("outcome"), dict) else None
+        effective_allowed = bool(
+            allowed
+            and selected_opt is not None
+            and isinstance(options, list)
+            and any(
+                isinstance(o, dict) and o.get("optionId") == selected_opt and o.get("kind") == "allow_once"
+                for o in options
+            )
+        )
+        self._write_event_json({
+            "type": "acp.permission",
+            "tool": tool_call_meta.get("title") if isinstance(tool_call_meta, dict) else None,
+            "kind": tool_call_meta.get("kind") if isinstance(tool_call_meta, dict) else None,
+            "allowed": effective_allowed,
+        })
+        if req_id is not None:
+            self._send_packet({"jsonrpc": "2.0", "id": req_id, "result": result})
+
+    def _cache_tool_call(self, call_id: str | None, update: dict[str, Any]) -> None:
+        if not call_id:
+            return
+        prev = self._tool_calls_by_id.get(call_id, {})
+        self._tool_calls_by_id[call_id] = _merge_tool_call_record(prev, update)
+
+    def _handle_session_update(self, msg: dict[str, Any], *, track_turn: bool) -> None:
+        params = msg.get("params")
+        if not isinstance(params, dict):
+            return
+        upd_sid = params.get("sessionId")
+        if self._session_id is not None and upd_sid != self._session_id:
+            # Ignore notifications belonging to another/missing sessionId once active session is bound.
+            if track_turn or upd_sid is not None:
+                return
+        update = params.get("update")
+        if not isinstance(update, dict):
+            return
+        update_type = str(update.get("sessionUpdate") or "").strip()
+
+        if not track_turn:
+            self._write_event_json({"type": "acp.update", "sessionUpdate": update_type, "update": update})
+            return
+
+        if update_type == "agent_thought_chunk":
+            text = _extract_content_text(update.get("content"))
+            ev = NormalizedEvent(kind="thinking_delta", text=text, raw=update)
+            self._write_event_json({"type": "acp.update", "sessionUpdate": update_type, "update": update})
+            self._events.append(ev)
+            self._tracker.record_event(ev)
+            with self._wd_lock:
+                self._watchdog.mark_event(event_type="thinking_delta")
+            return
+
+        if update_type == "agent_message_chunk":
+            text = _extract_content_text(update.get("content"))
+            if text:
+                if (
+                    self._saw_tool_since_message
+                    and self._message_chunks
+                    and not self._message_chunks[-1].endswith("\n")
+                    and not text.startswith("\n")
+                ):
+                    self._message_chunks.append("\n")
+                self._message_chunks.append(text)
+                self._saw_tool_since_message = False
+            ev = NormalizedEvent(kind="message", text=text, raw=update)
+            self._write_event_json({"type": "acp.update", "sessionUpdate": update_type, "update": update})
+            self._events.append(ev)
+            self._tracker.record_event(ev)
+            with self._wd_lock:
+                self._watchdog.mark_event(event_type="message")
+            return
+
+        if update_type == "tool_call":
+            raw_call_id = update.get("toolCallId")
+            call_id = str(raw_call_id) if raw_call_id is not None else None
+            self._cache_tool_call(call_id, update)
+            raw_name = update.get("title") or update.get("name") or update.get("kind")
+            tool_name = str(raw_name) if raw_name is not None else None
+            if call_id is None or call_id not in self._seen_tool_ids:
+                self._tool_use_count += 1
+                if call_id is not None:
+                    self._seen_tool_ids.add(call_id)
+            if call_id and tool_name:
+                self._tool_calls[call_id] = tool_name
+            self._saw_tool_since_message = True
+            ev = NormalizedEvent(kind="tool_start", call_id=call_id, tool_name=tool_name, raw=update)
+            self._write_event_json({"type": "acp.update", "sessionUpdate": update_type, "update": update})
+            self._events.append(ev)
+            self._tracker.record_event(ev, tool_name_fallback=self._tool_calls.get(call_id or ""))
+            with self._wd_lock:
+                self._watchdog.mark_event(event_type="tool_start", call_id=call_id)
+            return
+
+        if update_type == "tool_call_update":
+            raw_call_id = update.get("toolCallId")
+            call_id = str(raw_call_id) if raw_call_id is not None else None
+            self._cache_tool_call(call_id, update)
+            status = str(update.get("status") or "").strip().casefold()
+            raw_name = update.get("title") or update.get("name") or self._tool_calls.get(call_id or "")
+            tool_name = str(raw_name) if raw_name is not None else None
+            text = _extract_content_text(update.get("content")) or _extract_content_text(update.get("rawOutput"))
+            if status in _TERMINAL_TOOL_STATUSES:
+                exit_code = 0 if status == "completed" else 1
+                raw_output = update.get("rawOutput")
+                if isinstance(raw_output, dict):
+                    ec = raw_output.get("exit_code", raw_output.get("exitCode"))
+                    if isinstance(ec, int) and not isinstance(ec, bool):
+                        exit_code = ec
+                ev = NormalizedEvent(
+                    kind="tool_end",
+                    call_id=call_id,
+                    tool_name=tool_name,
+                    text=text or None,
+                    raw=update,
+                    exit_code=exit_code,
+                )
+                if self._sandbox_mode == SANDBOX_NATIVE and ev.text:
+                    lower_name = (tool_name or self._tool_calls.get(call_id or "", "")).casefold()
+                    if (lower_name in _SHELL_TOOLS and exit_code != 0) or (
+                        lower_name not in _FILE_INSPECTION_TOOLS and exit_code != 0
+                    ):
+                        self._tool_outputs.append(ev.text)
+                self._write_event_json({"type": "acp.update", "sessionUpdate": update_type, "update": update})
+                self._events.append(ev)
+                self._tracker.record_event(ev, tool_name_fallback=self._tool_calls.get(call_id or ""))
+                with self._wd_lock:
+                    self._watchdog.mark_event(event_type="tool_end", call_id=call_id)
+            else:
+                ev = NormalizedEvent(
+                    kind="other",
+                    call_id=call_id,
+                    tool_name=tool_name,
+                    text=text or None,
+                    raw=update,
+                )
+                self._write_event_json({"type": "acp.update", "sessionUpdate": update_type, "update": update})
+                self._events.append(ev)
+                self._tracker.record_event(ev, tool_name_fallback=self._tool_calls.get(call_id or ""))
+                with self._wd_lock:
+                    self._watchdog.mark_event(event_type="other", call_id=call_id)
+            return
+
+        if update_type == "usage_update":
+            used = update.get("used")
+            size = update.get("size")
+            raw_payload: dict[str, Any] = {"sessionUpdate": "usage_update", **update}
+            if isinstance(used, int) and not isinstance(used, bool):
+                raw_payload["context_used"] = used
+                self._context_used = used
+            if isinstance(size, int) and not isinstance(size, bool):
+                raw_payload["context_size"] = size
+                self._context_size = size
+            # Never fabricate input_tokens/output_tokens from `used` (context window occupancy);
+            # capture only explicit token fields if an extended payload provides them.
+            explicit_in = _extract_int_usage(update, "inputTokens", "input_tokens")
+            explicit_out = _extract_int_usage(update, "outputTokens", "output_tokens")
+            explicit_cost = _extract_float_usage(update, "costUsd", "cost_usd")
+            if explicit_in is not None:
+                self._input_tokens = explicit_in
+            if explicit_out is not None:
+                self._output_tokens = explicit_out
+            if explicit_cost is not None:
+                self._cost_usd = explicit_cost
+            ev = NormalizedEvent(kind="other", raw=raw_payload)
+            self._write_event_json({"type": "acp.update", **raw_payload})
+            self._events.append(ev)
+            self._tracker.record_event(ev)
+            with self._wd_lock:
+                self._watchdog.mark_event(event_type="other")
+            return
+
+        ev = NormalizedEvent(kind="other", raw=update)
+        self._write_event_json({"type": "acp.update", "sessionUpdate": update_type, "update": update})
+        self._events.append(ev)
+        self._tracker.record_event(ev)
+        with self._wd_lock:
+            self._watchdog.mark_event(event_type="other")
+
+    def _dispatch_incoming(self, msg: dict[str, Any], *, track_turn: bool, force_cancel_perms: bool) -> None:
+        if "_non_json" in msg:
+            self._write_event_json({"type": "acp.raw", "text": msg["_non_json"]})
+            return
+        method = msg.get("method")
+        if method == "session/update":
+            self._handle_session_update(msg, track_turn=track_turn)
+            return
+        if method == "session/request_permission":
+            self._handle_permission_request(msg, force_cancel=force_cancel_perms)
+            return
+        if isinstance(method, str) and msg.get("id") is not None:
+            # Server invoked an unadvertised client RPC; fail closed immediately so server never hangs.
+            self._write_event_json({"type": "acp.unsupported_request", "method": method})
+            self._send_packet({
+                "jsonrpc": "2.0",
+                "id": msg["id"],
+                "error": {"code": -32601, "message": f"Unsupported client method: {method}"},
+            })
+            return
+        self._write_event_json({"type": "acp.message", "packet": msg})
+
+    def _remaining_task_budget_s(self) -> float | None:
+        with self._wd_lock:
+            started_at = getattr(self._watchdog, "started_at", None)
+            total_timeout_s = getattr(self._watchdog, "total_timeout_s", None)
+        if isinstance(started_at, (int, float)) and isinstance(total_timeout_s, (int, float)):
+            return max(0.0, float(started_at) + float(total_timeout_s) - time.monotonic())
+        return None
+
+    def _wait_rpc_response(
+        self,
+        req_id: int,
+        *,
+        timeout_s: float,
+        track_turn: bool,
+        force_cancel_perms: bool = False,
+        poll_watchdog: bool = False,
+        enforce_watchdog_deadline: bool = False,
+        ignore_lease_lost: bool = False,
+        abort_on_stdin_backpressure: bool = False,
+    ) -> tuple[dict[str, Any] | None, str]:
+        """Wait for JSON-RPC response matching `req_id`.
+
+        Returns `(response_dict | None, status)` where status is one of:
+        `"ok"`, `"eof"`, `"timeout"`, `"watchdog:<reason>"`, `"lease_lost"`, `"stdin_backpressured"`.
+        """
+        effective_timeout = max(0.0, timeout_s)
+        if enforce_watchdog_deadline:
+            rem_budget = self._remaining_task_budget_s()
+            if rem_budget is not None:
+                effective_timeout = min(effective_timeout, rem_budget)
+        deadline = time.monotonic() + effective_timeout
+        last_sample_at: float | None = None
+        while True:
+            if abort_on_stdin_backpressure and self._is_stdin_backpressured():
+                return None, "stdin_backpressured"
+            if poll_watchdog:
+                if not ignore_lease_lost and self._lease_lost.is_set():
+                    return None, "lease_lost"
+                now = time.monotonic()
+                mp = self._mp
+                with self._wd_lock:
+                    last_ev = getattr(self._watchdog, "last_event_at", None)
+                    cadence_fn = getattr(self._watchdog, "sampling_cadence_s", None)
+                    cadence = float(cadence_fn()) if callable(cadence_fn) else 10.0
+                    phase = getattr(self._watchdog, "phase", "model_wait")
+                if mp is not None and isinstance(last_ev, (int, float)):
+                    silent_s = now - last_ev
+                    if silent_s >= 15.0:
+                        if last_sample_at is None or (now - last_sample_at) >= cadence:
+                            sample = sample_process_tree(
+                                mp,
+                                work_dir=self._work_dir,
+                                check_tcp=(phase == "model_wait"),
+                            )
+                            with self._wd_lock:
+                                rec_sample = getattr(self._watchdog, "record_sample", None)
+                                if callable(rec_sample):
+                                    rec_sample(sample)
+                                diag_fn = getattr(self._watchdog, "diagnostics", None)
+                                diag = diag_fn() if callable(diag_fn) else None
+                            last_sample_at = now
+                            if isinstance(diag, dict):
+                                self._tracker.update_liveness(diag)
+                    else:
+                        last_sample_at = None
+                with self._wd_lock:
+                    hit, reason = self._watchdog.check()
+                if hit:
+                    return None, f"watchdog:{reason}"
+            else:
+                if not ignore_lease_lost and self._lease_lost.is_set():
+                    return None, "lease_lost"
+                if enforce_watchdog_deadline:
+                    with self._wd_lock:
+                        hit, reason = self._watchdog.check()
+                    if hit:
+                        return None, f"watchdog:{reason}"
+                if time.monotonic() >= deadline:
+                    return None, "timeout"
+
+            if self._eof_seen:
+                return None, "eof"
+
+            wait_slice = _QUEUE_POLL_S if poll_watchdog else min(_QUEUE_POLL_S, max(0.001, deadline - time.monotonic()))
+            try:
+                item = self._msg_queue.get(timeout=wait_slice)
+            except queue.Empty:
+                continue
+
+            if item is None:
+                self._eof_seen = True
+                return None, "eof"
+
+            if "method" not in item and item.get("id") == req_id:
+                return item, "ok"
+
+            self._dispatch_incoming(item, track_turn=track_turn, force_cancel_perms=force_cancel_perms)
+
+    def _call_rpc(
+        self,
+        method: str,
+        params: dict[str, Any],
+        *,
+        timeout_s: float,
+        track_turn: bool = False,
+        force_cancel_perms: bool = True,
+        enforce_watchdog_deadline: bool = True,
+        ignore_lease_lost: bool = False,
+        abort_on_stdin_backpressure: bool = False,
+    ) -> tuple[dict[str, Any] | None, str]:
+        req_id = self._next_request_id()
+        if not self._send_packet({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params}):
+            return None, "send_failed"
+        return self._wait_rpc_response(
+            req_id,
+            timeout_s=timeout_s,
+            track_turn=track_turn,
+            force_cancel_perms=force_cancel_perms,
+            poll_watchdog=False,
+            enforce_watchdog_deadline=enforce_watchdog_deadline,
+            ignore_lease_lost=ignore_lease_lost,
+            abort_on_stdin_backpressure=abort_on_stdin_backpressure,
+        )
+
+    def _desired_config_steps(self, *, model: str | None, effort: str | None) -> list[tuple[str, list[str]]]:
+        desired: list[tuple[str, list[str]]] = []
+        if model and model != "default":
+            desired.append(("model", [model]))
+        if effort and effort != "default":
+            effort_candidates = [effort]
+            if effort == "xhigh":
+                effort_candidates.append("max")
+            desired.append(("thinking", effort_candidates))
+        if self._access == AccessMode.READ_ONLY:
+            desired.append(("mode", ["plan", "default"]))
+        else:
+            # Never select `mode="auto"` for WRITE tasks — `default` enforces per-tool permission callbacks.
+            desired.append(("mode", ["default"]))
+        return desired
+
+    @staticmethod
+    def _pick_config_value(config_options: Any, config_id: str, candidates: list[str]) -> str | None:
+        if not isinstance(config_options, list):
+            return None
+        for opt in config_options:
+            if not isinstance(opt, dict) or opt.get("id") != config_id:
+                continue
+            valid = set(_config_option_values(opt))
+            for candidate in candidates:
+                if candidate in valid:
+                    return candidate
+        return None
+
+    @staticmethod
+    def _current_config_value(config_options: Any, config_id: str) -> tuple[bool, str | None]:
+        if not isinstance(config_options, list):
+            return False, None
+        for opt in config_options:
+            if not isinstance(opt, dict) or opt.get("id") != config_id:
+                continue
+            cur = opt.get("currentValue")
+            return True, cur if isinstance(cur, str) else None
+        return False, None
+
+    def _fallback_result(self, reason: str) -> ACPTurnResult:
+        logger.info("acp_fallback_to_cli: %s", reason)
+        self._write_event_json({"type": "acp_fallback_to_cli", "reason": reason})
+        return ACPTurnResult(
+            fallback_to_cli=True,
+            fallback_reason=reason,
+            stderr_chunks=list(self._stderr_chunks),
+        )
+
+    def run_turn(
+        self,
+        *,
+        prompt_text: str,
+        model: str | None,
+        effort: str | None,
+        resume_session_id: str | None,
+    ) -> ACPTurnResult:
+        timed_out_reason = ""
+        stop_reason: str | None = None
+        prompt_completed_ok = False
+        should_force_kill = False
+        polled_exit: int | None = None
+        t_in: threading.Thread | None = None
+        t_out: threading.Thread | None = None
+        t_err: threading.Thread | None = None
+
+        mp = spawn_managed_process(
+            [self._binary, "acp"],
+            cwd=self._work_dir,
+            env=self._env,
+            keep_stdin_open=True,
+            stdout_target=subprocess.PIPE,
+            stderr_target=subprocess.PIPE,
+        )
+        try:
+            try:
+                self._mp = mp
+                self._stdin_pipe = mp.popen.stdin
+                mp.popen.stdin = None
+                t_in = threading.Thread(target=self._stdin_writer, name="oh-bros-acp-in", daemon=True)
+                t_out = threading.Thread(target=self._stdout_reader, name="oh-bros-acp-out", daemon=True)
+                t_err = threading.Thread(target=self._stderr_reader, name="oh-bros-acp-err", daemon=True)
+
+                with self._events_file.open("a" if self._append_logs else "w", encoding="utf-8") as ef:
+                    self._events_fh = ef
+                    self._tracker.set_phase("running", "Thinking", pid=getattr(mp.popen, "pid", None))
+                    t_in.start()
+                    t_out.start()
+                    t_err.start()
+
+                    # 1. initialize (NO fs/terminal clientCapabilities so tools stay permission-gated)
+                    init_resp, status = self._call_rpc(
+                        "initialize",
+                        {"protocolVersion": 1, "clientCapabilities": {}},
+                        timeout_s=_HANDSHAKE_TIMEOUT_S,
+                        force_cancel_perms=True,
+                        enforce_watchdog_deadline=True,
+                    )
+                    if status == "lease_lost":
+                        should_force_kill = True
+                        return ACPTurnResult(
+                            fallback_to_cli=False,
+                            exit_code=137,
+                            stderr_chunks=list(self._stderr_chunks),
+                        )
+                    if status.startswith("watchdog:"):
+                        should_force_kill = True
+                        return ACPTurnResult(
+                            fallback_to_cli=False,
+                            timed_out_reason=status.split(":", 1)[1],
+                            exit_code=137,
+                            stderr_chunks=list(self._stderr_chunks),
+                        )
+                    if status != "ok" or init_resp is None:
+                        return_code = mp.poll()
+                        should_force_kill = True
+                        return self._fallback_result(f"initialize {status} (exit={return_code})")
+                    if "error" in init_resp:
+                        should_force_kill = True
+                        return self._fallback_result(f"initialize error: {init_resp['error']}")
+
+                    # 2. session/new or session/resume -> immediately capture and validate sessionId
+                    if resume_session_id:
+                        open_method = "session/resume"
+                        open_params: dict[str, Any] = {
+                            "sessionId": resume_session_id,
+                            "cwd": str(self._work_dir),
+                            "mcpServers": [],
+                        }
+                    else:
+                        open_method = "session/new"
+                        open_params = {
+                            "cwd": str(self._work_dir),
+                            "mcpServers": [],
+                        }
+                    open_resp, status = self._call_rpc(
+                        open_method,
+                        open_params,
+                        timeout_s=_HANDSHAKE_TIMEOUT_S,
+                        force_cancel_perms=True,
+                        enforce_watchdog_deadline=True,
+                    )
+                    if status == "lease_lost":
+                        should_force_kill = True
+                        return ACPTurnResult(
+                            fallback_to_cli=False,
+                            exit_code=137,
+                            stderr_chunks=list(self._stderr_chunks),
+                        )
+                    if status.startswith("watchdog:"):
+                        should_force_kill = True
+                        return ACPTurnResult(
+                            fallback_to_cli=False,
+                            timed_out_reason=status.split(":", 1)[1],
+                            exit_code=137,
+                            stderr_chunks=list(self._stderr_chunks),
+                        )
+                    if status != "ok" or open_resp is None:
+                        return_code = mp.poll()
+                        should_force_kill = True
+                        return self._fallback_result(f"{open_method} {status} (exit={return_code})")
+                    if "error" in open_resp:
+                        should_force_kill = True
+                        return self._fallback_result(f"{open_method} error: {open_resp['error']}")
+
+                    open_result = open_resp.get("result")
+                    if not isinstance(open_result, dict):
+                        should_force_kill = True
+                        return self._fallback_result(f"{open_method} returned non-object result")
+
+                    if resume_session_id:
+                        if "sessionId" in open_result:
+                            returned_sid = open_result["sessionId"]
+                            if not isinstance(returned_sid, str) or returned_sid != resume_session_id:
+                                should_force_kill = True
+                                return self._fallback_result(
+                                    f"session/resume returned mismatched sessionId ({returned_sid!r} != {resume_session_id!r})"
+                                )
+                        self._session_id = resume_session_id
+                    else:
+                        returned_sid = open_result.get("sessionId")
+                        self._session_id = str(returned_sid) if isinstance(returned_sid, str) and returned_sid else None
+                    if not self._session_id:
+                        should_force_kill = True
+                        return self._fallback_result(f"{open_method} returned empty sessionId")
+
+                    # 3. session/set_config_option (model, thinking, mode — refreshing configOptions each step)
+                    config_options = open_result.get("configOptions")
+                    for config_id, candidates in self._desired_config_steps(model=model, effort=effort):
+                        value = self._pick_config_value(config_options, config_id, candidates)
+                        if value is None:
+                            continue
+                        cfg_resp, status = self._call_rpc(
+                            "session/set_config_option",
+                            {"sessionId": self._session_id, "configId": config_id, "value": value},
+                            timeout_s=_HANDSHAKE_TIMEOUT_S,
+                            force_cancel_perms=True,
+                            enforce_watchdog_deadline=True,
+                        )
+                        if status == "lease_lost":
+                            should_force_kill = True
+                            return ACPTurnResult(
+                                fallback_to_cli=False,
+                                session_id=self._session_id,
+                                exit_code=137,
+                                stderr_chunks=list(self._stderr_chunks),
+                            )
+                        if status.startswith("watchdog:"):
+                            should_force_kill = True
+                            return ACPTurnResult(
+                                fallback_to_cli=False,
+                                session_id=self._session_id,
+                                timed_out_reason=status.split(":", 1)[1],
+                                exit_code=137,
+                                stderr_chunks=list(self._stderr_chunks),
+                            )
+                        if status != "ok" or cfg_resp is None:
+                            return_code = mp.poll()
+                            should_force_kill = True
+                            return self._fallback_result(
+                                f"session/set_config_option({config_id}) {status} (exit={return_code})"
+                            )
+                        if "error" in cfg_resp:
+                            should_force_kill = True
+                            return self._fallback_result(
+                                f"session/set_config_option({config_id}) error: {cfg_resp['error']}"
+                            )
+                        cfg_result = cfg_resp.get("result")
+                        if isinstance(cfg_result, dict) and isinstance(cfg_result.get("configOptions"), list):
+                            config_options = cfg_result["configOptions"]
+                        elif config_id == "mode":
+                            # Mode update returned empty/non-matching result without updated configOptions.
+                            _, cur_mode = self._current_config_value(config_options, "mode")
+                            if cur_mode != value:
+                                should_force_kill = True
+                                return self._fallback_result(
+                                    f"session/set_config_option(mode={value}) returned unconfirmed result"
+                                )
+
+                    # Confirm permission-enforcing mode is active before crossing turn-dispatch boundary.
+                    mode_present, mode_current = self._current_config_value(config_options, "mode")
+                    if not mode_present:
+                        should_force_kill = True
+                        return self._fallback_result("ACP session did not expose a verifiable 'mode' configOption")
+                    if self._access == AccessMode.WRITE and mode_current != "default":
+                        should_force_kill = True
+                        return self._fallback_result(
+                            f"ACP WRITE mode not confirmed as 'default' (currentValue={mode_current!r})"
+                        )
+                    if self._access == AccessMode.READ_ONLY and mode_current not in ("plan", "default"):
+                        should_force_kill = True
+                        return self._fallback_result(
+                            f"ACP READ_ONLY mode not confirmed as 'plan'/'default' (currentValue={mode_current!r})"
+                        )
+
+                    # Final watchdog & lease check right before crossing the irreversible turn-dispatch boundary.
+                    with self._wd_lock:
+                        hit, reason = self._watchdog.check()
+                    if hit:
+                        should_force_kill = True
+                        return ACPTurnResult(
+                            fallback_to_cli=False,
+                            session_id=self._session_id,
+                            timed_out_reason=reason,
+                            exit_code=137,
+                            stderr_chunks=list(self._stderr_chunks),
+                        )
+                    if self._lease_lost.is_set():
+                        should_force_kill = True
+                        return ACPTurnResult(
+                            fallback_to_cli=False,
+                            session_id=self._session_id,
+                            exit_code=137,
+                            stderr_chunks=list(self._stderr_chunks),
+                        )
+
+                    # 4. session/prompt (full prompt over async JSON-RPC stdin; zero argv length limit)
+                    prompt_req_id = self._next_request_id()
+                    sent = self._send_packet({
+                        "jsonrpc": "2.0",
+                        "id": prompt_req_id,
+                        "method": "session/prompt",
+                        "params": {
+                            "sessionId": self._session_id,
+                            "prompt": [{"type": "text", "text": prompt_text}],
+                        },
+                    })
+                    if not sent:
+                        should_force_kill = True
+                        return self._fallback_result("Failed to enqueue session/prompt to ACP stdin before dispatch")
+                    self._turn_dispatched = True
+                    if self._dispatched_state is not None:
+                        self._dispatched_state["dispatched"] = True
+                    self._turn_active = True
+
+                    prompt_resp, status = self._wait_rpc_response(
+                        prompt_req_id,
+                        timeout_s=0.0,
+                        track_turn=True,
+                        force_cancel_perms=False,
+                        poll_watchdog=True,
+                    )
+                    self._turn_active = False
+                    if status.startswith("watchdog:") or status == "lease_lost":
+                        if status.startswith("watchdog:"):
+                            timed_out_reason = status.split(":", 1)[1]
+                        should_force_kill = True
+                        if not self._is_stdin_backpressured():
+                            # Cooperative cancel: JSON-RPC notification (NO `id`) -> grace wait -> session/close
+                            self._send_packet({
+                                "jsonrpc": "2.0",
+                                "method": "session/cancel",
+                                "params": {"sessionId": self._session_id},
+                            })
+                            grace = _CANCEL_GRACE_S if status.startswith("watchdog:") else 1.0
+                            self._wait_rpc_response(
+                                prompt_req_id,
+                                timeout_s=grace,
+                                track_turn=True,
+                                force_cancel_perms=True,
+                                poll_watchdog=False,
+                                enforce_watchdog_deadline=False,
+                                ignore_lease_lost=True,
+                                abort_on_stdin_backpressure=True,
+                            )
+                    elif status == "ok" and prompt_resp is not None:
+                        if "error" in prompt_resp:
+                            err_obj = prompt_resp["error"]
+                            err_msg = (
+                                str(err_obj.get("message") or err_obj)
+                                if isinstance(err_obj, dict)
+                                else str(err_obj)
+                            )
+                            self._event_errors.append(err_msg[:2000])
+                            ev = NormalizedEvent(
+                                kind="error",
+                                text=err_msg[:2000],
+                                raw=err_obj if isinstance(err_obj, dict) else {"error": err_msg},
+                            )
+                            self._events.append(ev)
+                            self._tracker.record_event(ev)
+                        else:
+                            result_obj = prompt_resp.get("result")
+                            if not isinstance(result_obj, dict):
+                                self._event_errors.append("ACP session/prompt returned malformed non-object result.")
+                            else:
+                                raw_stop = result_obj.get("stopReason")
+                                stop_reason = raw_stop if isinstance(raw_stop, str) and raw_stop else None
+                                usage = result_obj.get("usage")
+                                if isinstance(usage, dict):
+                                    explicit_in = _extract_int_usage(usage, "inputTokens", "input_tokens")
+                                    explicit_out = _extract_int_usage(usage, "outputTokens", "output_tokens")
+                                    explicit_cost = _extract_float_usage(usage, "costUsd", "cost_usd")
+                                    if explicit_in is not None:
+                                        self._input_tokens = explicit_in
+                                    if explicit_out is not None:
+                                        self._output_tokens = explicit_out
+                                    if explicit_cost is not None:
+                                        self._cost_usd = explicit_cost
+                                if stop_reason == "end_turn":
+                                    prompt_completed_ok = True
+                                else:
+                                    reason_label = stop_reason or "missing"
+                                    self._event_errors.append(
+                                        f"ACP session/prompt finished with non-terminal stopReason={reason_label}."
+                                    )
+                    else:
+                        self._event_errors.append(f"ACP process terminated mid-turn ({status}).")
+                        should_force_kill = True
+
+                    # 5. Cooperative session/close before stdin EOF and process-tree cleanup
+                    if (
+                        self._session_id
+                        and not self._eof_seen
+                        and not self._is_stdin_backpressured()
+                        and mp.poll() is None
+                    ):
+                        self._call_rpc(
+                            "session/close",
+                            {"sessionId": self._session_id},
+                            timeout_s=_CLOSE_GRACE_S,
+                            track_turn=False,
+                            force_cancel_perms=True,
+                            enforce_watchdog_deadline=False,
+                            ignore_lease_lost=True,
+                            abort_on_stdin_backpressure=True,
+                        )
+            except Exception as exc:
+                should_force_kill = True
+                if not self._turn_dispatched:
+                    return self._fallback_result(f"pre-turn exception: {type(exc).__name__}: {exc}")
+                raise
+            finally:
+                self._events_fh = None
+                self._turn_active = False
+                try:
+                    stdin_wedged = self._is_stdin_backpressured()
+                    if not should_force_kill and not stdin_wedged and mp.poll() is None:
+                        with suppress(subprocess.TimeoutExpired):
+                            mp.popen.wait(timeout=_EXIT_GRACE_S)
+                    polled_exit = mp.poll()
+                    # Always terminate the entire process tree BEFORE joining writer or closing pipes.
+                    mp.terminate_tree()
+                    if polled_exit is None:
+                        polled_exit = mp.poll()
+                    self._stdin_closed.set()
+                    self._request_close_stdin()
+                    for worker_thread, join_timeout in ((t_in, 2.0), (t_out, 5.0), (t_err, 5.0)):
+                        if worker_thread is not None and worker_thread.ident is not None:
+                            worker_thread.join(timeout=join_timeout)
+                    mp.close()
+                    # Only close detached stdin directly after mp.close() if writer never started.
+                    if (t_in is None or t_in.ident is None) and self._stdin_pipe is not None:
+                        with suppress(OSError, ValueError):
+                            self._stdin_pipe.close()
+                        self._stdin_pipe = None
+                finally:
+                    with self._delivery_lock:
+                        self._stop_delivery.set()
+
+            if timed_out_reason or self._lease_lost.is_set():
+                exit_code = polled_exit if polled_exit is not None else 137
+            elif prompt_completed_ok and not self._event_errors:
+                exit_code = 0
+            else:
+                exit_code = polled_exit if polled_exit not in (None, 0) else 1
+
+            return ACPTurnResult(
+                fallback_to_cli=False,
+                session_id=self._session_id,
+                final_text="".join(self._message_chunks).strip(),
+                events=list(self._events),
+                event_errors=list(self._event_errors),
+                tool_outputs=list(self._tool_outputs),
+                stderr_chunks=list(self._stderr_chunks),
+                tool_use_count=self._tool_use_count,
+                exit_code=exit_code,
+                timed_out_reason=timed_out_reason,
+                stop_reason=stop_reason,
+                input_tokens=self._input_tokens,
+                output_tokens=self._output_tokens,
+                cost_usd=self._cost_usd,
+                context_used=self._context_used,
+                context_size=self._context_size,
+            )
+        except Exception as exc:
+            if self._turn_dispatched:
+                with suppress(AttributeError, TypeError):
+                    setattr(exc, "_acp_turn_dispatched", True)
+            raise
+
+
+def run_acp_turn(
+    *,
+    binary: str,
+    work_dir: Path,
+    attempt_dir: Path,
+    env: dict[str, str],
+    prompt_text: str,
+    access: AccessMode,
+    sandbox_mode: str,
+    disable_shell_tools: bool,
+    model: str | None,
+    effort: str | None,
+    resume_session_id: str | None,
+    watchdog: Any,
+    tracker: LiveActivityTracker,
+    events_file: Path,
+    stderr_file: Path,
+    append_logs: bool,
+    lease_lost: threading.Event,
+    dispatched_state: dict[str, bool] | None = None,
+) -> ACPTurnResult:
+    """Execute one real-time streaming ACP turn (or signal pre-turn fallback to CLI)."""
+    session = ACPClientSession(
+        binary=binary,
+        work_dir=work_dir,
+        attempt_dir=attempt_dir,
+        env=env,
+        access=access,
+        sandbox_mode=sandbox_mode,
+        disable_shell_tools=disable_shell_tools,
+        watchdog=watchdog,
+        tracker=tracker,
+        events_file=events_file,
+        stderr_file=stderr_file,
+        append_logs=append_logs,
+        lease_lost=lease_lost,
+        dispatched_state=dispatched_state,
+    )
+    return session.run_turn(
+        prompt_text=prompt_text,
+        model=model,
+        effort=effort,
+        resume_session_id=resume_session_id,
+    )
+
+
+__all__ = [
+    "ACPClientSession",
+    "ACPTurnResult",
+    "evaluate_acp_permission",
+    "run_acp_turn",
+]

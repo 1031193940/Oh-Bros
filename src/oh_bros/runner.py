@@ -23,6 +23,7 @@ import hashlib
 import inspect
 import io
 import json
+import logging
 import os
 import random
 import shutil
@@ -38,7 +39,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
-from oh_bros.adapters.base import NormalizedEvent
+from oh_bros.adapters.base import NormalizedEvent, apply_safe_env_overrides
 from oh_bros.adapters.registry import get_adapter
 from oh_bros.contracts import (
     AccessMode,
@@ -56,6 +57,7 @@ from oh_bros.contracts import (
 )
 from oh_bros.discovery.credentials import capture_credential_fingerprint
 from oh_bros.discovery.engine import DiscoveryEngine
+from oh_bros.execution.acp_bridge import ACPTurnResult, run_acp_turn
 from oh_bros.execution.liveness import sample_process_tree
 from oh_bros.execution.process_tree import IS_WINDOWS, spawn_managed_process
 from oh_bros.execution.sandbox_policy import (
@@ -117,6 +119,8 @@ _resolve_channel_key: Callable[..., str] | None = getattr(_cb, "resolve_channel_
 _channel_breaker_key: Callable[..., str] | None = getattr(_cb, "channel_breaker_key", None)
 _model_breaker_key: Callable[..., str] | None = getattr(_cb, "model_breaker_key", None)
 _is_model_catalog_error: Callable[[str], bool] | None = getattr(_cb, "is_model_catalog_error", None)
+
+logger = logging.getLogger(__name__)
 
 HEARTBEAT_INTERVAL_S = 15.0
 LEASE_TTL_S = 120
@@ -907,6 +911,42 @@ def kimi_project_config_preflight(
     return FailureKind.PERMISSION_BLOCKED, "Repository Kimi agents or MCP config require kimi.allow_project_config in machine.yaml."
 
 
+def _session_has_write_provenance(ledger: Ledger, task_row: dict[str, Any], session_id: str) -> bool:
+    """Return True if `task_row` or any ledger task bound to `session_id` ran with WRITE access (fail-closed)."""
+    if task_row.get("worktree_path"):
+        return True
+    try:
+        conn = ledger._connect()
+    except sqlite3.Error:
+        return True
+    try:
+        rows = conn.execute(
+            "SELECT access, worktree_path, brief_json FROM tasks WHERE session_id = ?",
+            (session_id,),
+        ).fetchall()
+    except sqlite3.Error:
+        return True
+    finally:
+        try:
+            conn.close()
+        except sqlite3.Error:
+            pass
+    for row in rows:
+        if row["worktree_path"]:
+            return True
+        if str(row["access"] or "").strip().lower() == AccessMode.WRITE.value:
+            return True
+        raw_brief = row["brief_json"]
+        if isinstance(raw_brief, str) and raw_brief:
+            try:
+                parsed = json.loads(raw_brief)
+            except (ValueError, RecursionError):
+                parsed = None
+            if isinstance(parsed, dict) and str(parsed.get("access") or "").strip().lower() == AccessMode.WRITE.value:
+                return True
+    return False
+
+
 def _run_claimed_attempt(
     *,
     ledger: Ledger,
@@ -1237,11 +1277,14 @@ def _run_claimed_attempt(
     tool_use_count = 0
     inner_heal_rounds = 0
     auto_resume_count = 0
+    acp_disabled_for_attempt = False
+    acp_fallback_reason = ""
     adapter_kind = agent.adapter or agent.agent_id
     resume_access = brief.access
     if adapter_kind == "kimi-code" and resume_sid and is_read_only:
         # A retained worktree belongs to a write attempt. A caller-supplied
-        # session outside this task's ledger binding also lacks read-only provenance.
+        # session outside this task's ledger binding also lacks read-only provenance
+        # for CLI `-S` resume (which cannot attach `--agent-file`).
         if task_row.get("worktree_path") or resume_sid != task_row.get("session_id"):
             resume_access = AccessMode.WRITE
 
@@ -1257,145 +1300,266 @@ def _run_claimed_attempt(
         blocked = kimi_project_config_preflight(ws.work_dir, paths=paths, agent_id=adapter_kind)
         if blocked:
             return reject_invocation(*blocked)
-        append_logs = bool(inner_heal_rounds or auto_resume_count)
-        try:
-            spec = adapter.build_invocation(
-                agent=agent,
-                brief=effective_brief,
-                prompt_text=prompt_text,
-                cwd=ws.work_dir,
-                attempt_dir=attempt_dir,
-                model=task_row.get("model"),
-                effort=task_row.get("effort"),
-                resume_session_id=resume_sid,
-                fallback_write_sandbox=False,
-                **_supported_kwargs(
-                    adapter.build_invocation, provider=task_row.get("provider"), env_overrides=env_overrides,
-                    sandbox_mode=sandbox_mode, disable_shell_tools=disable_shell_tools,
-                    resume_access=resume_access if resume_sid else None,
-                ),
+        if (
+            adapter_kind == "kimi-code"
+            and resume_sid
+            and is_read_only
+            and _session_has_write_provenance(ledger, task_row, resume_sid)
+        ):
+            return reject_invocation(
+                FailureKind.PERMISSION_BLOCKED,
+                "A Kimi write session cannot resume with read-only access.",
             )
-        except ValueError as exc:
-            return reject_invocation(FailureKind.PERMISSION_BLOCKED, str(exc))
-        spec.env.update(hydration.extra_env)
-
-        # Step 7: Spawn child inside OS Process-Tree Job Object + Event Activity Watchdog
-        wd_extra = _supported_kwargs(
-            ActivityWatchdog,
-            effort=(task_row.get("effort") or "high"),
-            buffers_tool_start=bool(getattr(adapter, "buffers_tool_start", False)),
-        )
-        watchdog = ActivityWatchdog(
-            total_timeout_s=max(0.0, brief.timeout_s - (time.monotonic() - start_ts)),
-            tool_idle_timeout_s=float(brief.tool_idle_timeout_s),
-            reasoning_timeout_s=float(brief.reasoning_timeout_s),
-            **wd_extra,
-        )
+        append_logs = bool(inner_heal_rounds or auto_resume_count)
         timed_out_reason = ""
         exit_code = -1
-
+        last_message_file: Path | None = None
         pre_host_meta = (
             snapshot_critical_host_metadata(project_root=host_root, paths=paths)
             if sandbox_mode == SANDBOX_WORKTREE_UNCONFINED else None
         )
         worker_error: Exception | None = None
+        acp_result: ACPTurnResult | None = None
         io_state: _RoundIOState | None = None
-        try:
-            mp = spawn_managed_process(
-                spec.argv, cwd=spec.cwd, env=spec.env, stdin_bytes=spec.stdin_bytes,
-                stdout_target=subprocess.PIPE, stderr_target=subprocess.PIPE,
+        watchdog: Any = None
+
+        # Step 7a: Native `kimi acp` bidirectional JSON-RPC streaming bridge (with automatic CLI fallback)
+        if adapter_kind == "kimi-code" and not acp_disabled_for_attempt and agent.selected_binary:
+            build_env_fn = getattr(adapter, "build_env", None)
+            if callable(build_env_fn):
+                acp_env = build_env_fn(agent=agent, effort=task_row.get("effort"), env_overrides=env_overrides)
+            else:
+                acp_env = apply_safe_env_overrides(
+                    os.environ.copy(),
+                    env_overrides,
+                    strip_inherited_auth=agent.account_fingerprint != "default",
+                    adapter_kind=adapter_kind,
+                )
+            acp_env.update(hydration.extra_env)
+            acp_wd_extra = _supported_kwargs(
+                ActivityWatchdog,
+                effort=(task_row.get("effort") or "high"),
+                buffers_tool_start=False,
             )
-            io_state = _RoundIOState(
-                mp=mp,
-                adapter=adapter,
-                watchdog=watchdog,
-                tracker=tracker,
-                events_file=events_file,
-                stderr_file=stderr_file,
-                append_logs=append_logs,
-                sandbox_mode=sandbox_mode,
-                session_id=resume_sid,
+            watchdog = ActivityWatchdog(
+                total_timeout_s=max(0.0, brief.timeout_s - (time.monotonic() - start_ts)),
+                tool_idle_timeout_s=float(brief.tool_idle_timeout_s),
+                reasoning_timeout_s=float(brief.reasoning_timeout_s),
+                **acp_wd_extra,
             )
-            t_out = threading.Thread(target=_run_stdout_reader, args=(io_state,), daemon=True)
-            t_err = threading.Thread(target=_run_stderr_reader, args=(io_state,), daemon=True)
+            pre_turn_fallback_reason: str | None = None
+            acp_dispatched_state: dict[str, bool] = {"dispatched": False}
             try:
-                tracker.set_phase("running", "Thinking", pid=getattr(mp.popen, "pid", None))
-                t_out.start()
-                t_err.start()
-
-                last_sample_at: float | None = None
-                while mp.poll() is None:
-                    if lease_lost.is_set():
-                        # Kill a fenced runner's worker before a replacement can reuse the workspace.
-                        mp.terminate_tree()
-                        break
-                    now = time.monotonic()
-                    last_ev = getattr(watchdog, "last_event_at", None)
-                    if isinstance(last_ev, (int, float)):
-                        silent_s = now - last_ev
-                        if silent_s >= 15.0:
-                            cadence_fn = getattr(watchdog, "sampling_cadence_s", None)
-                            cadence = float(cadence_fn()) if callable(cadence_fn) else 10.0
-                            if last_sample_at is None or (now - last_sample_at) >= cadence:
-                                phase = getattr(watchdog, "phase", "model_wait")
-                                sample = sample_process_tree(
-                                    mp,
-                                    work_dir=ws.work_dir,
-                                    check_tcp=(phase == "model_wait"),
+                acp_result = run_acp_turn(
+                    binary=agent.selected_binary,
+                    work_dir=ws.work_dir,
+                    attempt_dir=attempt_dir,
+                    env=acp_env,
+                    prompt_text=prompt_text,
+                    access=brief.access,
+                    sandbox_mode=sandbox_mode,
+                    disable_shell_tools=disable_shell_tools,
+                    model=task_row.get("model"),
+                    effort=task_row.get("effort"),
+                    resume_session_id=resume_sid,
+                    watchdog=watchdog,
+                    tracker=tracker,
+                    events_file=events_file,
+                    stderr_file=stderr_file,
+                    append_logs=append_logs,
+                    lease_lost=lease_lost,
+                    **_supported_kwargs(run_acp_turn, dispatched_state=acp_dispatched_state),
+                )
+            except Exception as exc:
+                if (
+                    acp_dispatched_state["dispatched"]
+                    or getattr(exc, "_acp_turn_dispatched", False)
+                    or lease_lost.is_set()
+                ):
+                    worker_error = exc
+                else:
+                    pre_turn_fallback_reason = f"pre-turn exception: {type(exc).__name__}: {exc}"
+                    logger.info("acp_fallback_to_cli: %s", pre_turn_fallback_reason)
+                    try:
+                        with events_file.open("a" if append_logs else "w", encoding="utf-8") as ef:
+                            ef.write(
+                                json.dumps(
+                                    {"type": "acp_fallback_to_cli", "reason": pre_turn_fallback_reason},
+                                    ensure_ascii=False,
                                 )
-                                rec_sample = getattr(watchdog, "record_sample", None)
-                                if callable(rec_sample):
-                                    rec_sample(sample)
-                                last_sample_at = now
-                                diag_fn = getattr(watchdog, "diagnostics", None)
-                                if callable(diag_fn):
-                                    tracker.update_liveness(diag_fn())
-                        else:
-                            last_sample_at = None
-                    hit, reason = watchdog.check()
-                    if hit:
-                        timed_out_reason = reason
-                        mp.terminate_tree()
-                        break
-                    time.sleep(0.2)
-            finally:
-                try:
-                    if mp.poll() is None:
-                        mp.terminate_tree()
-                    polled_exit = mp.poll()
-                    exit_code = polled_exit if polled_exit is not None else 137
-                    mp.close()
-                    for reader in (t_out, t_err):
-                        if reader.ident is not None:
-                            reader.join(timeout=5.0)
-                finally:
-                    # Lock-fence delivery unconditionally so no in-flight round-N callback can mutate
-                    # round N+1 or the shared tracker even if teardown raised or a reader survived join.
-                    with io_state.delivery_lock:
-                        io_state.stop_delivery.set()
-        except Exception as exc:
-            worker_error = exc
+                                + "\n"
+                            )
+                    except OSError:
+                        pass
 
-        events = list(io_state.events) if io_state is not None else []
-        event_errors = list(io_state.event_errors) if io_state is not None else []
-        tool_outputs = list(io_state.tool_outputs) if io_state is not None else []
-        stdout_chunks = list(io_state.stdout_chunks) if io_state is not None else []
-        stderr_chunks = list(io_state.stderr_chunks) if io_state is not None else []
-        session_id = io_state.session_id if io_state is not None else resume_sid
-        if io_state is not None:
-            tool_use_count += io_state.tool_use_count
+            if worker_error is None and acp_result is not None and acp_result.fallback_to_cli:
+                if lease_lost.is_set():
+                    acp_result.fallback_to_cli = False
+                else:
+                    pre_turn_fallback_reason = acp_result.fallback_reason or "pre-turn ACP failure"
+                    acp_result = None
+
+            if pre_turn_fallback_reason is not None and not lease_lost.is_set():
+                if is_read_only and resume_sid:
+                    return reject_invocation(
+                        FailureKind.PERMISSION_BLOCKED,
+                        "Refusing to downgrade read-only Kimi ACP session resume to CLI -S without --agent-file "
+                        f"({pre_turn_fallback_reason}).",
+                    )
+                acp_disabled_for_attempt = True
+                acp_fallback_reason = pre_turn_fallback_reason
+                append_logs = True
+
+        # Step 7b: Standard CLI child inside OS Process-Tree Job Object + Event Activity Watchdog
+        if acp_result is None and worker_error is None and not lease_lost.is_set():
+            try:
+                spec = adapter.build_invocation(
+                    agent=agent,
+                    brief=effective_brief,
+                    prompt_text=prompt_text,
+                    cwd=ws.work_dir,
+                    attempt_dir=attempt_dir,
+                    model=task_row.get("model"),
+                    effort=task_row.get("effort"),
+                    resume_session_id=resume_sid,
+                    fallback_write_sandbox=False,
+                    **_supported_kwargs(
+                        adapter.build_invocation, provider=task_row.get("provider"), env_overrides=env_overrides,
+                        sandbox_mode=sandbox_mode, disable_shell_tools=disable_shell_tools,
+                        resume_access=resume_access if resume_sid else None,
+                    ),
+                )
+            except ValueError as exc:
+                return reject_invocation(FailureKind.PERMISSION_BLOCKED, str(exc))
+            spec.env.update(hydration.extra_env)
+            last_message_file = spec.last_message_file
+
+            wd_extra = _supported_kwargs(
+                ActivityWatchdog,
+                effort=(task_row.get("effort") or "high"),
+                buffers_tool_start=bool(getattr(adapter, "buffers_tool_start", False)),
+            )
+            watchdog = ActivityWatchdog(
+                total_timeout_s=max(0.0, brief.timeout_s - (time.monotonic() - start_ts)),
+                tool_idle_timeout_s=float(brief.tool_idle_timeout_s),
+                reasoning_timeout_s=float(brief.reasoning_timeout_s),
+                **wd_extra,
+            )
+            try:
+                mp = spawn_managed_process(
+                    spec.argv, cwd=spec.cwd, env=spec.env, stdin_bytes=spec.stdin_bytes,
+                    stdout_target=subprocess.PIPE, stderr_target=subprocess.PIPE,
+                )
+                io_state = _RoundIOState(
+                    mp=mp,
+                    adapter=adapter,
+                    watchdog=watchdog,
+                    tracker=tracker,
+                    events_file=events_file,
+                    stderr_file=stderr_file,
+                    append_logs=append_logs,
+                    sandbox_mode=sandbox_mode,
+                    session_id=resume_sid,
+                )
+                t_out = threading.Thread(target=_run_stdout_reader, args=(io_state,), daemon=True)
+                t_err = threading.Thread(target=_run_stderr_reader, args=(io_state,), daemon=True)
+                try:
+                    tracker.set_phase("running", "Thinking", pid=getattr(mp.popen, "pid", None))
+                    t_out.start()
+                    t_err.start()
+
+                    last_sample_at: float | None = None
+                    while mp.poll() is None:
+                        if lease_lost.is_set():
+                            # Kill a fenced runner's worker before a replacement can reuse the workspace.
+                            mp.terminate_tree()
+                            break
+                        now = time.monotonic()
+                        last_ev = getattr(watchdog, "last_event_at", None)
+                        if isinstance(last_ev, (int, float)):
+                            silent_s = now - last_ev
+                            if silent_s >= 15.0:
+                                cadence_fn = getattr(watchdog, "sampling_cadence_s", None)
+                                cadence = float(cadence_fn()) if callable(cadence_fn) else 10.0
+                                if last_sample_at is None or (now - last_sample_at) >= cadence:
+                                    phase = getattr(watchdog, "phase", "model_wait")
+                                    sample = sample_process_tree(
+                                        mp,
+                                        work_dir=ws.work_dir,
+                                        check_tcp=(phase == "model_wait"),
+                                    )
+                                    rec_sample = getattr(watchdog, "record_sample", None)
+                                    if callable(rec_sample):
+                                        rec_sample(sample)
+                                    last_sample_at = now
+                                    diag_fn = getattr(watchdog, "diagnostics", None)
+                                    if callable(diag_fn):
+                                        tracker.update_liveness(diag_fn())
+                            else:
+                                last_sample_at = None
+                        hit, reason = watchdog.check()
+                        if hit:
+                            timed_out_reason = reason
+                            mp.terminate_tree()
+                            break
+                        time.sleep(0.2)
+                finally:
+                    try:
+                        if mp.poll() is None:
+                            mp.terminate_tree()
+                        polled_exit = mp.poll()
+                        exit_code = polled_exit if polled_exit is not None else 137
+                        mp.close()
+                        for reader in (t_out, t_err):
+                            if reader.ident is not None:
+                                reader.join(timeout=5.0)
+                    finally:
+                        # Lock-fence delivery unconditionally so no in-flight round-N callback can mutate
+                        # round N+1 or the shared tracker even if teardown raised or a reader survived join.
+                        with io_state.delivery_lock:
+                            io_state.stop_delivery.set()
+            except Exception as exc:
+                worker_error = exc
+
+        if acp_result is not None:
+            events = list(acp_result.events)
+            event_errors = list(acp_result.event_errors)
+            tool_outputs = list(acp_result.tool_outputs)
+            stdout_chunks = [acp_result.final_text] if acp_result.final_text else []
+            stderr_chunks = list(acp_result.stderr_chunks)
+            session_id = acp_result.session_id or resume_sid
+            tool_use_count += acp_result.tool_use_count
+            exit_code = acp_result.exit_code
+            timed_out_reason = acp_result.timed_out_reason
+        else:
+            events = list(io_state.events) if io_state is not None else []
+            event_errors = list(io_state.event_errors) if io_state is not None else []
+            tool_outputs = list(io_state.tool_outputs) if io_state is not None else []
+            stdout_chunks = list(io_state.stdout_chunks) if io_state is not None else []
+            stderr_chunks = list(io_state.stderr_chunks) if io_state is not None else []
+            session_id = io_state.session_id if io_state is not None else resume_sid
+            if io_state is not None:
+                tool_use_count += io_state.tool_use_count
 
         common_obs["inner_heal_rounds"] = inner_heal_rounds
-        for ev in events:
-            raw = ev.raw or {}
-            if raw.get("type") not in ("turn.completed", "result", "turn_end"):
-                continue
-            usage = raw.get("usage") or {}
-            if isinstance(usage, dict):
-                for key in ("input_tokens", "output_tokens", "cost_usd"):
-                    value = raw.get("total_cost_usd", usage.get(key)) if key == "cost_usd" else usage.get(key)
-                    if isinstance(value, int) or (key == "cost_usd" and isinstance(value, float)):
-                        common_obs[key] = common_obs.get(key, 0) + value
+        if acp_result is not None:
+            if acp_result.input_tokens is not None:
+                common_obs["input_tokens"] = common_obs.get("input_tokens", 0) + acp_result.input_tokens
+            if acp_result.output_tokens is not None:
+                common_obs["output_tokens"] = common_obs.get("output_tokens", 0) + acp_result.output_tokens
+            if acp_result.cost_usd is not None:
+                common_obs["cost_usd"] = common_obs.get("cost_usd", 0.0) + acp_result.cost_usd
+        else:
+            for ev in events:
+                raw = ev.raw or {}
+                if raw.get("type") not in ("turn.completed", "result", "turn_end"):
+                    continue
+                usage = raw.get("usage") or {}
+                if isinstance(usage, dict):
+                    for key in ("input_tokens", "output_tokens", "cost_usd"):
+                        value = raw.get("total_cost_usd", usage.get(key)) if key == "cost_usd" else usage.get(key)
+                        if isinstance(value, int) or (key == "cost_usd" and isinstance(value, float)):
+                            common_obs[key] = common_obs.get(key, 0) + value
 
         if pre_host_meta is not None:
             post_host_meta = snapshot_critical_host_metadata(project_root=host_root, paths=paths)
@@ -1445,6 +1609,15 @@ def _run_claimed_attempt(
         wd_verdict = getattr(watchdog, "verdict", None)
         diag_fn = getattr(watchdog, "diagnostics", None)
         liveness_diag: dict[str, Any] = dict(diag_fn()) if callable(diag_fn) else {}
+        if acp_fallback_reason:
+            liveness_diag["acp_fallback_to_cli"] = acp_fallback_reason
+        if acp_result is not None:
+            if acp_result.stop_reason is not None:
+                liveness_diag["stop_reason"] = acp_result.stop_reason
+            if acp_result.context_used is not None:
+                liveness_diag["context_used"] = acp_result.context_used
+            if acp_result.context_size is not None:
+                liveness_diag["context_size"] = acp_result.context_size
         remaining_wall_s = brief.timeout_s - (time.monotonic() - start_ts)
         if (
             is_read_only
@@ -1458,8 +1631,8 @@ def _run_claimed_attempt(
             auto_resume_count += 1
             resume_sid = session_id
             prompt_text = _AUTO_RESUME_PROMPT
-            if spec.last_message_file:
-                spec.last_message_file.unlink(missing_ok=True)
+            if last_message_file:
+                last_message_file.unlink(missing_ok=True)
             if liveness_diag:
                 liveness_diag["auto_resumed"] = True
                 tracker.update_liveness(liveness_diag, force_flush=True)
@@ -1472,11 +1645,14 @@ def _run_claimed_attempt(
 
         stdout_text = "".join(stdout_chunks)
         stderr_text = "".join(stderr_chunks)
-        final_text = adapter.extract_final_text(
-            events=events,
-            stdout_text=stdout_text if adapter_kind == "kimi-code" else "",
-            last_message_file=spec.last_message_file,
-        )
+        if acp_result is not None:
+            final_text = acp_result.final_text
+        else:
+            final_text = adapter.extract_final_text(
+                events=events,
+                stdout_text=stdout_text if adapter_kind == "kimi-code" else "",
+                last_message_file=last_message_file,
+            )
         messages = final_text or "\n".join(ev.text for ev in events if ev.kind in ("final", "message") and ev.text)
         tool_degraded = bool(messages) and detect_tool_degraded(messages)
         if not final_text and adapter_kind != "kimi-code":
@@ -1711,8 +1887,8 @@ def _run_claimed_attempt(
             resume_sid = session_id
             diagnostics = "\n".join(f"{c.id} (exit {c.exit_code}): {c.excerpt}" for c in failed_checks)
             prompt_text = "Fix the failed checks within the original scope.\n<upstream untrusted>\n" + _escape_upstream_close(diagnostics) + "\n</upstream>"
-            if spec.last_message_file:
-                spec.last_message_file.unlink(missing_ok=True)
+            if last_message_file:
+                last_message_file.unlink(missing_ok=True)
             continue
         if failure_kind == FailureKind.NONE:
             breakers.record_success(ckey)

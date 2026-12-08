@@ -56,6 +56,16 @@ export type AuditReport = {
   promotion_alerts: AuditPromotionAlert[];
   error: string | null;
 };
+export type LivenessSnapshot = {
+  phase?: string;
+  state?: string;
+  silent_s?: number;
+  tcp_established?: boolean | null;
+  cpu_active?: boolean;
+  verdict?: string | null;
+  attribution?: string | null;
+  auto_resumed?: boolean;
+};
 export type Worker = {
   run_id: string;
   task_id: string;
@@ -70,7 +80,7 @@ export type Worker = {
   effort: string | null;
   sandbox_mode: string;
   write_scope: string[];
-  live_state: Data | null;
+  live_state: (Data & { liveness?: LivenessSnapshot | null }) | null;
 };
 export type Task = Pick<Worker, "task_id" | "agent_id" | "write_scope"> & {
   goal: string;
@@ -116,6 +126,7 @@ export type TaskDetail = {
   input_tokens?: number | null;
   output_tokens?: number | null;
   cost_usd?: number | null;
+  liveness_diagnostics?: Data | null;
   task_profile?: string | null;
   competing_group?: string | null;
 };

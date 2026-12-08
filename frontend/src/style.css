@@ -12,6 +12,10 @@ dialog{width:min(540px,96vw);max-width:100%;max-height:92dvh;overflow:auto;color
 label input[type=checkbox]{width:auto}
 .bucket{font-size:.76rem;padding:.12em .5em;border-radius:4px;background:var(--tint);color:var(--accent);font-weight:550}
 .bucket[data-bucket=prepared_pending]{color:var(--amber);background:color-mix(in srgb,var(--amber) 14%,transparent)}
+.liveness{display:inline-block;font-size:.78rem;padding:.15em .55em;border-radius:4px;margin:.3rem 0;background:var(--tint);color:var(--accent);font-weight:550}
+.liveness[data-liveness-state=quiet]{color:var(--muted);background:color-mix(in srgb,var(--muted) 12%,transparent)}
+.liveness[data-liveness-state=suspect]{color:var(--amber);background:color-mix(in srgb,var(--amber) 14%,transparent)}
+.liveness[data-liveness-state=stalled]{color:light-dark(#982a28,#ffa69b);background:color-mix(in srgb,light-dark(#982a28,#ffa69b) 14%,transparent)}
 .gate,.hitl{border-color:var(--amber)}.gate ul{margin:.4rem 0;padding-left:1.2rem}.warn{color:var(--amber)}
 .meta{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,180px),1fr));gap:.5rem}
 @media(max-width:440px){main{padding:10px}nav button{flex:1;font-size:.88rem;padding:.55em .28em}.toolbar select{width:100%}.overview strong{font-size:1.4rem}.drawer{padding:12px}.presets button{min-width:0}}

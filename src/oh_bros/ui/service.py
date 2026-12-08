@@ -1284,6 +1284,9 @@ def task_detail(run_id: str, task_id: str, since_seq: int = 0, include_diff: boo
         ref = obs.get(key) or (attempt_dir / name if attempt_dir else None)
         return read_page(ref, paths.runs_dir, page_offset, page_limit) if ref else None
 
+    raw_liveness = obs.get("liveness_diagnostics")
+    liveness_diagnostics = raw_liveness if isinstance(raw_liveness, dict) and raw_liveness else None
+
     return {
         "ok": True,
         "task": task_view(view, row, _scope_map(ledger, run_id)),
@@ -1309,6 +1312,7 @@ def task_detail(run_id: str, task_id: str, since_seq: int = 0, include_diff: boo
         "input_tokens": obs.get("input_tokens"),
         "output_tokens": obs.get("output_tokens"),
         "cost_usd": obs.get("cost_usd"),
+        "liveness_diagnostics": liveness_diagnostics,
         "task_profile": brief.task_profile if brief else None,
         "competing_group": brief.competing_group if brief else (row.get("competing_group") or None),
         "diff": artifact("diff_artifact_ref", "diff.patch", offset, limit) if include_diff else None,
