@@ -10,12 +10,30 @@ const FLAME_PHASES:readonly [keyof PhaseTimings,string,string][]=[
 ];
 type Target={run_id:string;task_id:string};
 type DeliveryNotice={onDelivery:(receipt:string)=>void};
-function phaseTimingEntries(timings?:PhaseTimings | null) {
+type FlameEntry={key:keyof PhaseTimings;short:string;label:string;value:number;barValue:number;title:string};
+function positiveSeconds(raw:unknown):number {
+  return typeof raw==="number" && Number.isFinite(raw) && raw>0?raw:0;
+}
+function phaseTimingEntries(timings?:PhaseTimings | null):FlameEntry[] {
   if(!timings || typeof timings!=="object") return [];
-  const items:{key:keyof PhaseTimings;short:string;label:string;value:number}[]=[];
+  const rawTtft=positiveSeconds(timings.ttft_s);
+  const rawExec=positiveSeconds(timings.agent_exec_s);
+  const ttftSeg=rawExec>0?Math.min(rawTtft,rawExec):rawTtft;
+  const execSeg=Math.max(0,rawExec-ttftSeg);
+  const items:FlameEntry[]=[];
   for(const [key,short,label] of FLAME_PHASES) {
-    const raw=timings[key];
-    if(typeof raw==="number" && Number.isFinite(raw) && raw>0) items.push({key,short,label,value:raw});
+    const value=positiveSeconds(timings[key]);
+    if(value<=0) continue;
+    let barValue=value;
+    let title=`${String(key)}: ${value.toFixed(2)}s`;
+    if(key==="ttft_s") {
+      barValue=ttftSeg;
+      title=`ttft_s: ${ttftSeg.toFixed(2)}s`;
+    } else if(key==="agent_exec_s") {
+      barValue=execSeg;
+      title=ttftSeg>0?`agent_exec_s (post-TTFT): ${execSeg.toFixed(2)}s (total ${value.toFixed(2)}s)`:`agent_exec_s: ${value.toFixed(2)}s`;
+    }
+    items.push({key,short,label,value,barValue,title});
   }
   return items;
 }
@@ -26,11 +44,12 @@ function hasPhaseTimings(timings?:PhaseTimings | null):boolean {
 function PhaseFlame({timings,compact}:{timings?:PhaseTimings | null;compact?:boolean}) {
   if(!timings || !hasPhaseTimings(timings)) return null;
   const entries=phaseTimingEntries(timings);
-  const sum=entries.reduce((acc,item)=>acc+item.value,0);
+  const barEntries=entries.filter(item=>item.barValue>0);
+  const sum=barEntries.reduce((acc,item)=>acc+item.barValue,0);
   return <span className={compact?"flame flame-compact":"flame"} data-telemetry="phase_timings">
-    {entries.length>0 && <span className="flame-bar" aria-label="phase_timings">{entries.map(item=>{
-      const weight=Math.max(1,Math.min(10,Math.round((item.value/(sum || 1))*10)));
-      return <i key={String(item.key)} data-phase={item.label} data-weight={weight} title={`${String(item.key)}: ${item.value.toFixed(2)}s`}/>;
+    {barEntries.length>0 && <span className="flame-bar" aria-label="phase_timings">{barEntries.map(item=>{
+      const weight=Math.max(1,Math.min(10,Math.round((item.barValue/(sum || 1))*10)));
+      return <i key={String(item.key)} data-phase={item.label} data-weight={weight} title={item.title}/>;
     })}</span>}
     <span className="flame-legend">
       {entries.map(item=><small key={String(item.key)}>{item.short} {item.value.toFixed(1)}s</small>)}

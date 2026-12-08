@@ -7,6 +7,8 @@ ordered, optionally prepends a Stage 0 contract node, and derives exact wave/par
 
 from __future__ import annotations
 
+import posixpath
+import re
 from collections import Counter, deque
 from collections.abc import Sequence
 
@@ -14,6 +16,9 @@ from pydantic import BaseModel, Field
 
 from oh_bros.contracts import AcceptanceCriterion, AccessMode, RiskLevel, TaskRole
 from oh_bros.workspace.scope_lock import scopes_overlap
+
+_WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+_GLOB_CHARS = ("*", "?", "[")
 
 
 class ModuleSlice(BaseModel):
@@ -55,6 +60,45 @@ class PartitionPlan(BaseModel):
     warnings: list[str] = Field(default_factory=list)
 
 
+def _normalize_repo_pattern(
+    raw: str, *, field_name: str, allow_dot_as_wildcard: bool
+) -> str:
+    """Normalize a repo-relative path/pattern using POSIX separators and reject escapes."""
+    if not isinstance(raw, str):
+        raise ValueError(f"invalid_{field_name}: path must be a string: {raw!r}")
+    if "\x00" in raw:
+        raise ValueError(f"invalid_{field_name}: NUL byte in path: {raw!r}")
+    text = raw.strip().replace("\\", "/")
+    if not text:
+        raise ValueError(f"invalid_{field_name}: empty path")
+    if text.startswith("/"):
+        raise ValueError(f"invalid_{field_name}: absolute path not allowed: {raw!r}")
+    if _WINDOWS_DRIVE_RE.match(text):
+        raise ValueError(f"invalid_{field_name}: Windows drive prefix not allowed: {raw!r}")
+
+    raw_segments = [seg for seg in text.split("/") if seg]
+    seen_glob = False
+    for seg in raw_segments:
+        if seg == ".." and seen_glob:
+            raise ValueError(
+                f"invalid_{field_name}: parent traversal after glob not allowed: {raw!r}"
+            )
+        if any(ch in seg for ch in _GLOB_CHARS):
+            seen_glob = True
+
+    had_trailing_slash = text.endswith("/")
+    normalized = posixpath.normpath(text)
+    if normalized == ".." or normalized.startswith("../"):
+        raise ValueError(f"invalid_{field_name}: path escapes repo root: {raw!r}")
+    if normalized == ".":
+        if allow_dot_as_wildcard:
+            return "*"
+        raise ValueError(f"invalid_{field_name}: repo root '.' is not allowed: {raw!r}")
+    if had_trailing_slash and not normalized.endswith("/"):
+        normalized = normalized + "/"
+    return normalized
+
+
 def _validate_slice_ids(slices: Sequence[ModuleSlice]) -> dict[str, ModuleSlice]:
     by_id: dict[str, ModuleSlice] = {}
     for index, module_slice in enumerate(slices):
@@ -65,6 +109,38 @@ def _validate_slice_ids(slices: Sequence[ModuleSlice]) -> dict[str, ModuleSlice]
             raise ValueError(f"duplicate_slice_id: {slice_id}")
         by_id[slice_id] = module_slice
     return by_id
+
+
+def _validate_contract_stage(
+    contract_stage: ContractStageSpec, by_id: dict[str, ModuleSlice]
+) -> ContractStageSpec:
+    contract_slice = contract_stage.slice_id.strip()
+    if not contract_slice:
+        raise ValueError("empty_contract_slice_id: contract_stage.slice_id must be non-empty")
+    if contract_slice in by_id:
+        raise ValueError(
+            f"duplicate_slice_id: contract stage '{contract_slice}' collides with Stage 1 slice"
+        )
+    if not contract_stage.contract_paths:
+        raise ValueError("empty_contract_paths: contract_stage.contract_paths must be non-empty")
+    normalized_paths = [
+        _normalize_repo_pattern(path, field_name="contract_path", allow_dot_as_wildcard=False)
+        for path in contract_stage.contract_paths
+    ]
+    return contract_stage.model_copy(
+        update={"slice_id": contract_slice, "contract_paths": normalized_paths}
+    )
+
+
+def _normalize_slice_scopes(slices: Sequence[ModuleSlice]) -> dict[str, list[str]]:
+    normalized: dict[str, list[str]] = {}
+    for module_slice in slices:
+        slice_id = module_slice.slice_id.strip()
+        normalized[slice_id] = [
+            _normalize_repo_pattern(path, field_name="write_scope", allow_dot_as_wildcard=True)
+            for path in module_slice.write_scope
+        ]
+    return normalized
 
 
 def _validate_dependencies(
@@ -90,13 +166,14 @@ def _topological_levels(
     by_id: dict[str, ModuleSlice], dependencies: dict[str, list[str]]
 ) -> dict[str, int]:
     """Kahn level assignment over slice-to-slice edges; raises `dag_cycle_detected` on any cycle."""
+    for slice_id, deps in dependencies.items():
+        if slice_id in deps:
+            raise ValueError(f"dag_cycle_detected: self-dependency on '{slice_id}'")
     children: dict[str, list[str]] = {slice_id: [] for slice_id in by_id}
     indegree: dict[str, int] = {}
     for slice_id, deps in dependencies.items():
-        internal = [dep for dep in deps if dep in by_id and dep != slice_id]
+        internal = list(dict.fromkeys(dep for dep in deps if dep in by_id))
         indegree[slice_id] = len(internal)
-        if slice_id in deps:
-            indegree[slice_id] = max(indegree[slice_id], 1)
         for dep in internal:
             children[dep].append(slice_id)
     levels = {slice_id: 0 for slice_id in by_id}
@@ -137,14 +214,21 @@ def _ancestors(by_id: dict[str, ModuleSlice], dependencies: dict[str, list[str]]
 
 
 def _reject_parallel_scope_overlaps(
-    slices: Sequence[ModuleSlice], by_id: dict[str, ModuleSlice], ancestors: dict[str, set[str]]
+    slices: Sequence[ModuleSlice],
+    by_id: dict[str, ModuleSlice],
+    ancestors: dict[str, set[str]],
+    normalized_scopes: dict[str, list[str]],
 ) -> None:
     for index, first in enumerate(slices):
+        if first.access != AccessMode.WRITE:
+            continue
         for second in slices[index + 1 :]:
+            if second.access != AccessMode.WRITE:
+                continue
             a, b = first.slice_id.strip(), second.slice_id.strip()
             if b in ancestors.get(a, set()) or a in ancestors.get(b, set()):
                 continue  # transitively ordered: writes are serialized, not parallel
-            overlaps = scopes_overlap(first.write_scope, second.write_scope)
+            overlaps = scopes_overlap(normalized_scopes[a], normalized_scopes[b])
             if overlaps:
                 raise ValueError(
                     f"overlapping_write_scope: {a} <-> {b}: {'; '.join(overlaps)}"
@@ -161,23 +245,35 @@ def validate_and_partition_feature(
 ) -> PartitionPlan:
     """Validate `slices` and derive a wave-annotated, contract-first `PartitionPlan`."""
     by_id = _validate_slice_ids(slices)
-    contract_slice = contract_stage.slice_id.strip() if contract_stage is not None else None
+    validated_contract = (
+        _validate_contract_stage(contract_stage, by_id) if contract_stage is not None else None
+    )
+    contract_slice = validated_contract.slice_id if validated_contract is not None else None
+    normalized_scopes = _normalize_slice_scopes(slices)
     dependencies = _validate_dependencies(by_id, contract_slice=contract_slice)
     levels = _topological_levels(by_id, dependencies)
     ancestors = _ancestors(by_id, dependencies)
-    _reject_parallel_scope_overlaps(slices, by_id, ancestors)
+    _reject_parallel_scope_overlaps(slices, by_id, ancestors, normalized_scopes)
 
-    stage_offset = 1 if contract_stage is not None else 0
+    stage_offset = 1 if validated_contract is not None else 0
     stage1_slices: list[ModuleSlice] = []
     for module_slice in slices:
         slice_id = module_slice.slice_id.strip()
         depends_on = list(dependencies[slice_id])
         if contract_slice:
             depends_on = [contract_slice, *[dep for dep in depends_on if dep != contract_slice]]
-        stage1_slices.append(module_slice.model_copy(update={"slice_id": slice_id, "depends_on": depends_on}))
+        stage1_slices.append(
+            module_slice.model_copy(
+                update={
+                    "slice_id": slice_id,
+                    "depends_on": depends_on,
+                    "write_scope": normalized_scopes[slice_id],
+                }
+            )
+        )
 
     waves: Counter[int] = Counter()
-    if contract_stage is not None:
+    if validated_contract is not None:
         waves[0] = 1
     for slice_id in by_id:
         waves[levels[slice_id] + stage_offset] += 1
@@ -185,14 +281,14 @@ def validate_and_partition_feature(
         wave_count = max(waves) + 1
         max_parallelism = max(waves.values())
     else:
-        wave_count = 1 if contract_stage is not None else 0
+        wave_count = 1 if validated_contract is not None else 0
         max_parallelism = 1
 
     return PartitionPlan(
         run_id=run_id,
         project_root=project_root,
         objective=objective,
-        stage0_contract=contract_stage,
+        stage0_contract=validated_contract,
         stage1_slices=stage1_slices,
         wave_count=wave_count,
         max_parallelism=max_parallelism,

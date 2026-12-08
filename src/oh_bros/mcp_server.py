@@ -27,6 +27,7 @@ import inspect
 import json
 import math
 import os
+import shutil
 import sqlite3
 import stat
 import sys
@@ -89,6 +90,7 @@ from oh_bros.workspace.context_pack import _win32_final_path_for_fd
 from oh_bros.workspace.feature_partitioner import (
     ContractStageSpec,
     ModuleSlice,
+    PartitionPlan,
     validate_and_partition_feature,
 )
 from oh_bros.workspace.integrator import _evaluate_release_gate, integrate_accepted_tasks
@@ -856,15 +858,38 @@ def _has_invalid_write_scope(write_scope: list[str]) -> bool:
     return False
 
 
+def _transitive_dependency_ancestors(tasks: list[dict[str, Any]], depends_on: list[str]) -> set[str]:
+    """All transitive `depends_on` ancestors within a run (cycle-safe)."""
+    parents: dict[str, list[str]] = {}
+    for task in tasks:
+        raw = task.get("depends_on_json")
+        try:
+            parsed = json.loads(raw) if isinstance(raw, (str, bytes, bytearray)) else []
+        except (TypeError, ValueError, RecursionError):
+            parsed = []
+        parents[str(task.get("task_id"))] = [str(dep) for dep in parsed] if isinstance(parsed, list) else []
+    ancestors: set[str] = set()
+    stack = [str(dep) for dep in depends_on]
+    while stack:  # `ancestors` doubles as the visited set, so cycles terminate.
+        dep = stack.pop()
+        if dep in ancestors:
+            continue
+        ancestors.add(dep)
+        stack.extend(parents.get(dep, []))
+    return ancestors
+
+
 def _same_run_scope_conflicts(ledger: Ledger, run_id: str, brief: TaskBrief) -> list[dict[str, Any]]:
-    active = {str(t["task_id"]): t for t in ledger.list_tasks(run_id) if str(t.get("state")) in ACTIVE_SCOPE_STATES}
+    tasks = ledger.list_tasks(run_id)
+    active = {str(t["task_id"]): t for t in tasks if str(t.get("state")) in ACTIVE_SCOPE_STATES}
     if not active:
         return []
     leases: dict[str, list[str]] = {}
     for row in ledger.list_scope_leases(run_id):
         if str(row["task_id"]) in active:
             leases.setdefault(str(row["task_id"]), []).append(str(row["pattern"]))
-    dep_set, group = set(brief.depends_on), (brief.competing_group or "").strip()
+    dep_set = _transitive_dependency_ancestors(tasks, brief.depends_on)
+    group = (brief.competing_group or "").strip()
     conflicts: list[dict[str, Any]] = []
     for hid, pats in leases.items():
         if hid in dep_set or (group and group == str(active[hid].get("competing_group") or "").strip()):
@@ -1002,7 +1027,7 @@ def _check_review_target_verified(
 
 
 def _cleanup_aborted_prepared_task(ledger: Ledger, task_id: str, run_dir: Path) -> None:
-    """Delete a freshly inserted PREPARED task row (plus its leases/ratchet) when triage persistence fails."""
+    """Delete an unclaimed PREPARED task row (plus leases/ratchet) and its task artifact directory."""
     try:
         with ledger._tx(immediate=True) as conn:
             unclaimed = conn.execute(
@@ -1020,9 +1045,11 @@ def _cleanup_aborted_prepared_task(ledger: Ledger, task_id: str, run_dir: Path) 
     except sqlite3.Error:
         pass
     try:
-        task_dir = run_dir / "tasks" / task_id
-        if task_dir.is_dir():
-            task_dir.rmdir()
+        # `triage.json` / native workspace metadata make the directory non-empty: `rmdir()` would leak it.
+        tasks_root = (run_dir / "tasks").resolve()
+        task_dir = (tasks_root / task_id).resolve()
+        if task_dir.parent == tasks_root and task_dir.is_dir():
+            shutil.rmtree(task_dir, ignore_errors=True)
     except OSError:
         pass
 
@@ -1584,7 +1611,9 @@ def oh_bros_prepare(
                 raise RuntimeError(f"Run '{run_id}' not found")
             task_row = prepare_native_write_workspace(task_row, run_row, brief, ledger=ledger, paths=paths)
         except (sqlite3.Error, ValueError, OSError, RuntimeError, SubprocessError) as exc:
-            return _err(f"Native workspace preparation failed: {exc}", task_id=task_row["task_id"], revision=task_row["revision"])
+            # A failed native workspace setup must not strand a PREPARED row or its write-scope leases.
+            _cleanup_aborted_prepared_task(ledger, str(task_row["task_id"]), paths.runs_dir / run_id)
+            return _err(f"Native workspace preparation failed: {exc}")
 
     persisted_ratchet = ledger.get_risk_ratchet(task_row["task_id"])
     effective_risk_str = ledger.get_effective_risk(task_row["task_id"], default_risk=triage.risk_static.value)
@@ -1663,6 +1692,66 @@ def _topological_module_slices(slices: list[ModuleSlice]) -> list[ModuleSlice]:
     return ordered
 
 
+def _plan_waves(plan: PartitionPlan) -> list[list[str]]:
+    """Group plan slices into dependency levels (`waves[level] = [slice_id, ...]`)."""
+    deps: dict[str, list[str]] = {}
+    if plan.stage0_contract is not None:
+        deps[plan.stage0_contract.slice_id.strip()] = []
+    for module in plan.stage1_slices:
+        deps[module.slice_id.strip()] = [str(dep).strip() for dep in module.depends_on]
+    levels: dict[str, int] = {}
+
+    def level(slice_id: str, visiting: set[str]) -> int:
+        if slice_id in levels:
+            return levels[slice_id]
+        if slice_id in visiting:  # defensive: validated plans are acyclic
+            return 0
+        parents = [dep for dep in deps.get(slice_id, []) if dep in deps]
+        value = 0 if not parents else max(level(dep, visiting | {slice_id}) + 1 for dep in parents)
+        levels[slice_id] = value
+        return value
+
+    for slice_id in deps:
+        level(slice_id, set())
+    if not levels:
+        return []
+    waves: list[list[str]] = [[] for _ in range(max(levels.values()) + 1)]
+    for slice_id in deps:
+        waves[levels[slice_id]].append(slice_id)
+    return waves
+
+
+def _fit_prepare_dag_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """Shrink verbose plan prose before `cap_mcp_json` so maps/refs can never be trimmed away."""
+    if _json_bytes(payload) <= MCP_MAX_BYTES:
+        return payload
+    trimmed = dict(payload)
+    objective = str(trimmed.get("objective") or "")
+    if len(objective) > 240:
+        trimmed["objective"] = objective[:237] + "..."
+    tasks = trimmed.get("tasks")
+    if isinstance(tasks, list):
+        compact: list[dict[str, Any]] = []
+        for task in tasks:
+            if not isinstance(task, dict):
+                continue
+            item = dict(task)
+            goal = str(item.get("goal") or "")
+            if len(goal) > 160:
+                item["goal"] = goal[:157] + "..."
+            compact.append(item)
+        trimmed["tasks"] = compact
+    if _json_bytes(trimmed) <= MCP_MAX_BYTES:
+        return trimmed
+    # Keep identity/ordering metadata; maps and plan_ref are the authoritative references.
+    trimmed["tasks"] = [
+        {key: value for key, value in task.items() if key in ("slice_id", "task_id", "stage", "depends_on")}
+        for task in trimmed.get("tasks", [])
+        if isinstance(task, dict)
+    ]
+    return trimmed
+
+
 @mcp.tool()
 def oh_bros_prepare_dag(
     run_id: str,
@@ -1718,15 +1807,23 @@ def oh_bros_prepare_dag(
     created: list[str] = []
     slice_task_map: dict[str, str] = {}
     tasks: list[dict[str, Any]] = []
+    current_request_id: str | None = None
+    waves: list[list[str]] = []
+    plan_ref = paths.runs_dir / run_id / "dag_plan.json"
 
     def prepare_one(request_id: str, **kwargs: Any) -> dict[str, Any]:
+        nonlocal current_request_id
+        current_request_id = request_id
         raw = oh_bros_prepare(
             run_id=run_id,
             request_id=request_id,
             project_root=project_root,
             **kwargs,
         )
-        receipt = json.loads(raw)
+        try:
+            receipt = json.loads(raw)
+        except (TypeError, ValueError, RecursionError) as exc:
+            raise RuntimeError(f"invalid prepare receipt: {exc}") from None
         if not isinstance(receipt, dict) or not receipt.get("ok"):
             error = receipt.get("error") if isinstance(receipt, dict) else "task preparation failed"
             raise RuntimeError(str(error))
@@ -1782,22 +1879,51 @@ def oh_bros_prepare_dag(
                     "depends_on": depends_on,
                 }
             )
-    except Exception as exc:  # roll back only tasks created by this batch
-        for task_id in reversed(created):
+
+        waves = _plan_waves(plan)
+        plan_ref = paths.runs_dir / run_id / "dag_plan.json"
+        write_text_atomic(
+            plan_ref,
+            json.dumps(
+                {
+                    "run_id": run_id,
+                    "project_root": project_root,
+                    "objective": objective,
+                    "plan": plan.model_dump(mode="json"),
+                    "slice_task_map": slice_task_map,
+                    "waves": waves,
+                    "wave_count": plan.wave_count,
+                    "max_parallelism": plan.max_parallelism,
+                },
+                ensure_ascii=False,
+            ),
+        )
+    except Exception as exc:  # roll back both the failed task and every prior task from this batch
+        cleanup_ids = list(reversed(created))
+        if current_request_id:
+            for task in ledger.list_tasks(run_id):
+                if str(task.get("request_id") or "") == current_request_id:
+                    cleanup_ids.append(str(task["task_id"]))
+        seen: set[str] = set()
+        for task_id in cleanup_ids:
+            if task_id in seen:
+                continue
+            seen.add(task_id)
             _cleanup_aborted_prepared_task(ledger, task_id, paths.runs_dir / run_id)
         return _err(f"prepare_dag_failed: {exc}")
 
-    return cap_mcp_json(
-        {
-            "ok": True,
-            "run_id": run_id,
-            "objective": objective,
-            "wave_count": plan.wave_count,
-            "max_parallelism": plan.max_parallelism,
-            "tasks": tasks,
-            "slice_task_map": slice_task_map,
-        }
-    )
+    response = {
+        "ok": True,
+        "run_id": run_id,
+        "plan_ref": str(plan_ref),
+        "objective": objective,
+        "wave_count": plan.wave_count,
+        "max_parallelism": plan.max_parallelism,
+        "waves": waves,
+        "tasks": tasks,
+        "slice_task_map": slice_task_map,
+    }
+    return cap_mcp_json(_fit_prepare_dag_payload(response))
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -2824,7 +2950,41 @@ def oh_bros_decide(
             "conflicts": int_res.conflicts,
             "verification_passed": int_res.verification_passed,
             "verification_detail": int_res.verification_detail,
+            "verification_runs_count": int_res.verification_runs_count,
+            "verification_deferred": int_res.verification_deferred,
         }
+        # A read-only accept after an earlier `defer_integration_verify=True` write accept performs no
+        # verification itself, so `IntegrationOutcome.verification_passed` defaults to True. Never report
+        # that as proof for already-integrated write tasks that still lack a passing ledger proof row.
+        if (
+            int_res.verification_passed
+            and not int_res.verification_deferred
+            and int_res.verification_runs_count == 0
+        ):
+            integrated_writes = False
+            for task in ledger.list_tasks(run_id):
+                if not task.get("integrated"):
+                    continue
+                try:
+                    brief_now = TaskBrief.model_validate_json(str(task.get("brief_json") or ""))
+                except (ValidationError, TypeError, ValueError):
+                    continue
+                if brief_now.access == AccessMode.WRITE:
+                    integrated_writes = True
+                    break
+            if integrated_writes:
+                run_after = ledger.get_run(run_id)
+                try:
+                    proof_ok = bool(
+                        _evaluate_release_gate(run_after, paths.runs_dir / run_id, ledger)["proof_ok"]
+                    ) if run_after is not None else False
+                except (OSError, ValueError, RuntimeError, KeyError):
+                    proof_ok = False
+                if not proof_ok:
+                    integration_info["verification_passed"] = False
+                    integration_info["verification_detail"] = (
+                        "Verification pending: integrated write tasks lack a passing integration verification proof."
+                    )
 
     exec_cmd = (
         _resolve_exec_command(task_id)

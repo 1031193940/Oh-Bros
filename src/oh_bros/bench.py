@@ -10,6 +10,7 @@ import math
 import os
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -85,6 +86,17 @@ _ISOLATED_UNSET_KEYS: tuple[str, ...] = (
     "OH_BROS_HOST_MODEL",
     "PLUGIN_DATA",
 )
+# Host Git variables retarget commands at an external repository; bench Git must never inherit them.
+_GIT_TARGET_ENV_KEYS: tuple[str, ...] = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_PREFIX",
+    "GIT_SUPER_PREFIX",
+)
 
 
 @contextmanager
@@ -101,6 +113,8 @@ def _isolated_bench_env(root: Path) -> Iterator[None]:
         "GIT_CEILING_DIRECTORIES": str(root),
     }
     for key in _ISOLATED_UNSET_KEYS:
+        overrides[key] = None
+    for key in _GIT_TARGET_ENV_KEYS:
         overrides[key] = None
 
     saved: dict[str, str | None] = {key: os.environ.get(key) for key in overrides}
@@ -128,9 +142,44 @@ def _run_git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
         "encoding": "utf-8",
         "errors": "replace",
     }
+    env = os.environ.copy()
+    for key in _GIT_TARGET_ENV_KEYS:
+        env.pop(key, None)
+    kwargs["env"] = env
     if os.name == "nt":
         kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     return subprocess.run(["git", *args], **kwargs)
+
+
+def _bench_temp_base() -> Path:
+    """Keep bench temp DBs/worktrees under the configured Oh-Bros data dir (off the system C-drive TEMP)."""
+    configured = os.environ.get("OH_BROS_DATA_DIR", "").strip() or os.environ.get("PLUGIN_DATA", "").strip()
+    try:
+        base = (Path(configured).expanduser().resolve() if configured else resolve_paths().data_dir) / "_bench_tmp"
+        base.mkdir(parents=True, exist_ok=True)
+        return base
+    except OSError:
+        fallback = Path(tempfile.gettempdir()) / "oh-bros-bench"
+        fallback.mkdir(parents=True, exist_ok=True)
+        return fallback
+
+
+def _remove_bench_temp(path: Path, errors: list[str]) -> None:
+    """Remove a bench temp tree, retrying read-only Windows entries and recording only unresolved cleanup failures."""
+    def _onerror(func: Callable[..., Any], target: str, exc: BaseException) -> None:
+        try:
+            os.chmod(target, stat.S_IWRITE | stat.S_IREAD)
+        except OSError:
+            pass
+        try:
+            func(target)
+        except OSError as retry_exc:
+            errors.append(f"{target}: {exc} (retry failed: {retry_exc})")
+
+    try:
+        shutil.rmtree(path, onexc=_onerror)
+    except OSError as exc:
+        errors.append(f"{path}: {exc}")
 
 
 def _init_git_repo(repo: Path, files: Mapping[str, bytes | str]) -> str:
@@ -1296,10 +1345,12 @@ def run_quality_suite() -> dict[str, Any]:
     """Execute the >=30 seeded defect corpus and verify 100% catch rate."""
     results: list[dict[str, Any]] = []
     by_category: dict[str, dict[str, int]] = {}
-    with tempfile.TemporaryDirectory(prefix="ohbros-bench-quality-", ignore_cleanup_errors=True) as tmp:
-        root = Path(tmp)
-        for fixture_id, category, fn in _build_quality_fixtures():
-            fixture_root = root / fixture_id
+    cleanup_errors: list[str] = []
+    tmp = tempfile.mkdtemp(prefix="q-", dir=_bench_temp_base())
+    root = Path(tmp)
+    try:
+        for idx, (fixture_id, category, fn) in enumerate(_build_quality_fixtures()):
+            fixture_root = root / f"f{idx:02d}"
             fixture_root.mkdir(parents=True, exist_ok=True)
             detail = ""
             caught = False
@@ -1314,11 +1365,13 @@ def run_quality_suite() -> dict[str, Any]:
             cat_stats["total"] += 1
             if caught:
                 cat_stats["caught"] += 1
+    finally:
+        _remove_bench_temp(root, cleanup_errors)
 
     total = len(results)
     caught_count = sum(1 for r in results if r["caught"])
     catch_rate = round(caught_count / total, 4) if total else 0.0
-    return {
+    report: dict[str, Any] = {
         "ok": total >= 30 and caught_count == total,
         "total_fixtures": total,
         "caught": caught_count,
@@ -1326,6 +1379,9 @@ def run_quality_suite() -> dict[str, Any]:
         "by_category": by_category,
         "fixtures": results,
     }
+    if cleanup_errors:
+        report["temp_cleanup_errors"] = cleanup_errors[:10]
+    return report
 
 
 # ── Suite 4: Meta-Falsification ─────────────────────────────────────────────
@@ -2700,6 +2756,20 @@ def _bench_shadow_guard(root: Path, paths: OhBrosPaths) -> dict[str, Any]:
     }
 
 
+def _warm_acp_savings_per_turn_s(warm_acp: Mapping[str, Any]) -> float:
+    """Observed warm-process savings per ACP turn, clamped at zero (never assume a hardcoded win)."""
+    if not bool(warm_acp.get("process_warm_hit")):
+        return 0.0
+    try:
+        cold_ms = float(warm_acp.get("cold_turn_ms") or 0.0)
+        warm_ms = float(warm_acp.get("warm_turn_ms") or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+    if not (math.isfinite(cold_ms) and math.isfinite(warm_ms)):
+        return 0.0
+    return max(0.0, cold_ms - warm_ms) / 1000.0
+
+
 def _bench_paired_summary(
     *,
     parallel_checks: Mapping[str, Any],
@@ -2719,7 +2789,13 @@ def _bench_paired_summary(
     parallel_factor = max(1.0, min(4.0, float(parallel_checks.get("parallel_speedup") or 1.0)))
     batch_factor = max(1.0, float(batch_integration.get("verification_reduction_x") or 1.0))
     warm_hit = bool(warm_acp.get("process_warm_hit"))
+    warm_savings_per_turn_s = _warm_acp_savings_per_turn_s(warm_acp)
     dead_air_ratio = max(0.0, min(1.0, float(dag_runtime.get("dead_air_ratio") or 0.0)))
+
+    def _warm_review_component(cold_s: float, turns: int) -> float:
+        """Deduct only the measured per-turn warm savings from the cold review component."""
+        savings = min(cold_s, warm_savings_per_turn_s * max(0, turns))
+        return round(max(0.0, cold_s - savings), 2)
 
     # [estimate] Replay model anchored strictly by observed Phase 0-3 component measurements above.
     small_v04_s = 2400.0  # 40m v0.4 serial loop (cold setup, discovery thrash, serial checks, cold review, dead air)
@@ -2727,7 +2803,7 @@ def _bench_paired_summary(
         2.0  # fixed-path warm write pool (uv_sync:warm_hit)
         + 90.0  # ContextPack pre-hydrated flagship execution + SelfCheckPortal
         + (120.0 / parallel_factor)  # parallel frozen-overlay verification
-        + (45.0 if warm_hit else 90.0)  # 64KB+64KB self-contained blind review + warm ACP transport
+        + _warm_review_component(90.0, 2)  # 64KB+64KB self-contained blind review over 2 warm ACP turns
         + (15.0 + 180.0 * dead_air_ratio),  # autonomous orchestration overhead
         2,
     )
@@ -2738,7 +2814,7 @@ def _bench_paired_summary(
         4.0  # warm write pool slots
         + 140.0  # ContextPack pre-hydrated execution + lease-decoupled channels
         + ((480.0 / batch_factor) / parallel_factor)  # batched topological verify + parallel checks
-        + (70.0 if warm_hit else 130.0)  # STANDARD hedged 2nd family + stateless delta re-review
+        + _warm_review_component(130.0, 2)  # STANDARD hedged 2nd family + stateless delta re-review, 2 warm turns
         + (20.0 + 300.0 * dead_air_ratio),
         2,
     )
@@ -2746,7 +2822,7 @@ def _bench_paired_summary(
 
     large_v04_s = 14400.0  # 240m v0.4 sequential multi-module implementation & review
     large_verify_s = (960.0 / batch_factor) / parallel_factor
-    large_review_s = 360.0 if warm_hit else 540.0
+    large_review_s = _warm_review_component(540.0, 4)  # 2-family blind review over 4 warm ACP turns
     large_v05_s = round(
         300.0  # Stage 0 contract freeze (flagship + xhigh)
         + 720.0  # Stage 1 flat parallel 4-slice fan-out (ContextPack + warm pool)
@@ -2780,6 +2856,9 @@ def _bench_paired_summary(
             "parallel_check_speedup": float(parallel_checks.get("parallel_speedup") or 0.0),
             "batch_verification_reduction_x": float(batch_integration.get("verification_reduction_x") or 0.0),
             "acp_process_warm_hit": warm_hit,
+            "acp_cold_turn_ms": float(warm_acp.get("cold_turn_ms") or 0.0),
+            "acp_warm_turn_ms": float(warm_acp.get("warm_turn_ms") or 0.0),
+            "acp_measured_savings_per_turn_s": round(warm_savings_per_turn_s, 6),
             "dag_dead_air_ratio": round(dead_air_ratio, 4),
             "shadow_unquarantined_misses": int(shadow_guard.get("unquarantined_misses") or 0),
         },
@@ -2793,8 +2872,11 @@ def _bench_paired_summary(
 
 def run_phase3_suite() -> dict[str, Any]:
     """Run offline Phase 3 verification covering parallel checks, batch integrate, warm ACP, DAG runtime, shadow guard."""
-    with tempfile.TemporaryDirectory(prefix="ohbros-bench-phase3-", ignore_cleanup_errors=True) as tmp:
-        root = Path(tmp)
+    cleanup_errors: list[str] = []
+    tmp = tempfile.mkdtemp(prefix="p3-", dir=_bench_temp_base())
+    root = Path(tmp)
+    report: dict[str, Any] = {}
+    try:
         with _isolated_bench_env(root):
             paths = resolve_paths()
             ensure_dirs(paths)
@@ -2821,7 +2903,7 @@ def run_phase3_suite() -> dict[str, Any]:
                     paired_summary,
                 )
             )
-            return {
+            report = {
                 "ok": ok,
                 "parallel_checks": parallel_checks,
                 "batch_integration": batch_integration,
@@ -2830,6 +2912,11 @@ def run_phase3_suite() -> dict[str, Any]:
                 "shadow_guard": shadow_guard,
                 "paired_summary": paired_summary,
             }
+    finally:
+        _remove_bench_temp(root, cleanup_errors)
+    if cleanup_errors:
+        report["temp_cleanup_errors"] = cleanup_errors[:10]
+    return report
 
 
 # ── Entry point ─────────────────────────────────────────────────────────────

@@ -249,9 +249,11 @@ def run_trusted_check_command(
     try:
         env = build_isolated_env(work_dir=cwd, project_root=project_root, pycache_prefix=pyc_dir)
         env["PYTHONUTF8"] = "1"
-        if extra_env:
-            env.update(extra_env)
         env.update(injected)
+        if extra_env:
+            # Per-slot isolation vars (TMPDIR/TEMP/TMP/COVERAGE_FILE/...) MUST win over a project
+            # `.env`, otherwise parallel slots would share cache/temp/coverage state.
+            env.update(extra_env)
         try:
             rc, raw, timed_out = _run_shell_with_tree_timeout(cmd, cwd=cwd, env=env, timeout_s=timeout)
         except OSError as exc:
@@ -499,7 +501,7 @@ def effective_allowlist_env(
 ) -> dict[str, str]:
     """Compute effective allowlisted env values matching `run_trusted_check_command` precedence:
     inherited `os.environ` (minus `ENV_SELECTION_KEYS` & `PYTHONDONTWRITEBYTECODE`; `PYTHONUTF8="1"`)
-    < `extra_env` < `<project_root>/.env` allowlisted values."""
+    < `<project_root>/.env` allowlisted values < `extra_env` (per-slot isolation always wins)."""
     if not env_allowlist:
         return {}
     allowed = set(env_allowlist)
@@ -513,12 +515,12 @@ def effective_allowlist_env(
         val = os.environ.get(name)
         if val is not None:
             eff[name] = val
+    injected = load_allowed_verification_env(project_root, env_allowlist)
+    eff.update(injected)
     if extra_env:
         for k, v in extra_env.items():
             if k in allowed:
                 eff[k] = str(v)
-    injected = load_allowed_verification_env(project_root, env_allowlist)
-    eff.update(injected)
     return eff
 
 

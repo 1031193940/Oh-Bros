@@ -132,6 +132,9 @@ class RatchetOutcome(BaseModel):
     risk_before: RiskLevel
     risk_after: RiskLevel
     events: list[RatchetEvent] = Field(default_factory=list)
+    # EVERY rule that matched, even when the risk was already at/above its floor and therefore no
+    # `RatchetEvent` (risk-raising transition) was recorded.  `events` stays backward compatible.
+    matched_triggers: list[str] = Field(default_factory=list)
     elapsed_ms: float = 0.0
     escalated: bool = False
 
@@ -196,30 +199,39 @@ def evaluate_runtime_ratchet(
     started = perf_counter()
     risk = RiskLevel(current_risk)
     events: list[RatchetEvent] = []
+    matched_triggers: list[str] = []
 
     if observed.scope_violations or observed.reverted_violations:
+        matched_triggers.append("T1")
         risk = _escalate(risk, "T1", events, detail="scope/revert violation observed")
     touched = set(observed.diff_files) | set(observed.untracked_files)
     if (brief.max_changed_files is not None and len(touched) > brief.max_changed_files) or len(touched) >= 8:
+        matched_triggers.append("T2")
         risk = _escalate(risk, "T2", events, detail=f"{len(touched)} changed files")
     if observed.added_lines + observed.removed_lines > brief.max_changed_lines:
+        matched_triggers.append("T3")
         risk = _escalate(
             risk, "T3", events,
             detail=f"{observed.added_lines + observed.removed_lines} changed lines > {brief.max_changed_lines}",
         )
     if inner_heal_rounds >= 2 or same_cause_triggered:
+        matched_triggers.append("T4")
         risk = _escalate(risk, "T4", events, detail="repeated inner-heal cause")
     if observed.newly_failed_cases:
+        matched_triggers.append("T5")
         risk = _escalate(risk, "T5", events, detail="newly failing cases")
     if observed.reparse_violations or observed.head_moved:
+        matched_triggers.append("T6")
         risk = _escalate(risk, "T6", events, floor=RiskLevel.HIGH, detail="workspace HEAD moved / reparse failed")
     if observed.test_tampering_detected:
+        matched_triggers.append("T7")
         risk = _escalate(risk, "T7", events, steps=len(_RISK_ORDER), detail="test tampering detected")
 
     return RatchetOutcome(
         risk_before=RiskLevel(current_risk),
         risk_after=risk,
         events=events,
+        matched_triggers=matched_triggers,
         elapsed_ms=(perf_counter() - started) * 1000.0,
         escalated=_RISK_RANK[risk] > _RISK_RANK[RiskLevel(current_risk)],
     )
@@ -659,6 +671,7 @@ def evaluate_diff_ast_ratchet(
     started = perf_counter()
     risk = RiskLevel(current_risk)
     events: list[RatchetEvent] = []
+    matched_triggers: list[str] = []
     parsed = _parse_diff(diff_text)
     if not parsed.files and changed_files is not None and len(changed_files) == 1:
         # Single-file headerless diff: attribute every changed line to the one known file.
@@ -712,10 +725,12 @@ def evaluate_diff_ast_ratchet(
             _A1_MARKERS.search(text) for _, text in changed
         )
     if a1:
+        matched_triggers.append("A1")
         risk = _raise_to(risk, "A1", events, floor=RiskLevel.HIGH, detail="public API surface changed")
 
     # A2: concurrency / transaction / SQL / regex change.
     if any(_A2_RE.search(text) for _, text in changed):
+        matched_triggers.append("A2")
         risk = _raise_to(risk, "A2", events, floor=RiskLevel.HIGH, detail="concurrency transaction surface changed")
 
     # A3: security-execution surface change (including arguments inside a multiline subprocess call,
@@ -727,6 +742,7 @@ def evaluate_diff_ast_ratchet(
         or _ast_line_change_hits(project_root, added, _dangerous_call_lines)
         or _ast_line_change_hits(project_root, removed, _dangerous_call_lines)
     ):
+        matched_triggers.append("A3")
         risk = _raise_to(risk, "A3", events, floor=RiskLevel.HIGH, detail="security/execution surface changed")
 
     # A4: error-handling / assertion erosion outside test files.
@@ -736,6 +752,7 @@ def evaluate_diff_ast_ratchet(
     removed_except = any(path and text.strip().startswith("except") for path, text, _lineno in removed)
     added_bare_except = any(_A4_BARE_EXCEPT.match(text) for _, text, _lineno in added)
     if removed_non_test_assert or removed_except or added_bare_except:
+        matched_triggers.append("A4")
         risk = _raise_to(risk, "A4", events, floor=RiskLevel.MEDIUM, detail="error handling/assertion erosion")
 
     # A5: test weakening.
@@ -753,6 +770,7 @@ def evaluate_diff_ast_ratchet(
             a5 = True
             break
     if a5:
+        matched_triggers.append("A5")
         risk = _raise_to(risk, "A5", events, floor=RiskLevel.HIGH, detail="test weakening detected")
 
     # A6: blast radius / reverse-import fan-in.
@@ -769,12 +787,14 @@ def evaluate_diff_ast_ratchet(
         a6_floor = RiskLevel.MEDIUM
         a6_detail = f"{file_count} files, {code_lines} changed code lines, fan-in {fan_in}"
     if a6_floor is not None:
+        matched_triggers.append("A6")
         risk = _raise_to(risk, "A6", events, floor=a6_floor, detail=a6_detail)
 
     return RatchetOutcome(
         risk_before=RiskLevel(current_risk),
         risk_after=risk,
         events=events,
+        matched_triggers=matched_triggers,
         elapsed_ms=(perf_counter() - started) * 1000.0,
         escalated=_RISK_RANK[risk] > _RISK_RANK[RiskLevel(current_risk)],
     )

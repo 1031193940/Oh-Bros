@@ -2276,6 +2276,7 @@ def _run_claimed_attempt(
         worker_error: Exception | None = None
         acp_result: ACPTurnResult | None = None
         io_state: _RoundIOState | None = None
+        cli_process_started = False
         watchdog: Any = None
 
         # Step 7a: Native `kimi acp` bidirectional JSON-RPC streaming bridge (with automatic CLI fallback)
@@ -2422,92 +2423,94 @@ def _run_claimed_attempt(
                 reasoning_timeout_s=float(brief.reasoning_timeout_s),
                 **wd_extra,
             )
-            cli_spawn_ts = time.monotonic()
-            try:
-                mp = spawn_managed_process(
-                    spec.argv, cwd=spec.cwd, env=spec.env, stdin_bytes=spec.stdin_bytes,
-                    stdout_target=subprocess.PIPE, stderr_target=subprocess.PIPE,
-                )
-                io_state = _RoundIOState(
-                    mp=mp,
-                    adapter=adapter,
-                    watchdog=watchdog,
-                    tracker=tracker,
-                    events_file=events_file,
-                    stderr_file=stderr_file,
-                    append_logs=append_logs,
-                    sandbox_mode=sandbox_mode,
-                    session_id=resume_sid,
-                )
-                t_out = threading.Thread(target=_run_stdout_reader, args=(io_state,), daemon=True)
-                t_err = threading.Thread(target=_run_stderr_reader, args=(io_state,), daemon=True)
+            if not lease_lost.is_set():
+                cli_spawn_ts = time.monotonic()
                 try:
-                    tracker.set_phase("running", "Thinking", pid=getattr(mp.popen, "pid", None))
-                    t_out.start()
-                    t_err.start()
-
-                    last_sample_at: float | None = None
-                    while mp.poll() is None:
-                        if lease_lost.is_set():
-                            # Kill a fenced runner's worker before a replacement can reuse the workspace.
-                            mp.terminate_tree()
-                            break
-                        if selfcheck_portal is not None:
-                            _poll_selfcheck()
-                        now = time.monotonic()
-                        last_ev = getattr(watchdog, "last_event_at", None)
-                        if isinstance(last_ev, (int, float)):
-                            silent_s = now - last_ev
-                            if silent_s >= 15.0:
-                                cadence_fn = getattr(watchdog, "sampling_cadence_s", None)
-                                cadence = float(cadence_fn()) if callable(cadence_fn) else 10.0
-                                if last_sample_at is None or (now - last_sample_at) >= cadence:
-                                    phase = getattr(watchdog, "phase", "model_wait")
-                                    sample = sample_process_tree(
-                                        mp,
-                                        work_dir=ws.work_dir,
-                                        check_tcp=(phase == "model_wait"),
-                                    )
-                                    rec_sample = getattr(watchdog, "record_sample", None)
-                                    if callable(rec_sample):
-                                        rec_sample(sample)
-                                    last_sample_at = now
-                                    diag_fn = getattr(watchdog, "diagnostics", None)
-                                    if callable(diag_fn):
-                                        tracker.update_liveness(diag_fn())
-                            else:
-                                last_sample_at = None
-                        hit, reason = watchdog.check()
-                        if hit:
-                            timed_out_reason = reason
-                            mp.terminate_tree()
-                            break
-                        time.sleep(0.05 if selfcheck_portal is not None else 0.2)
-                finally:
+                    mp = spawn_managed_process(
+                        spec.argv, cwd=spec.cwd, env=spec.env, stdin_bytes=spec.stdin_bytes,
+                        stdout_target=subprocess.PIPE, stderr_target=subprocess.PIPE,
+                    )
+                    cli_process_started = not lease_lost.is_set()
+                    io_state = _RoundIOState(
+                        mp=mp,
+                        adapter=adapter,
+                        watchdog=watchdog,
+                        tracker=tracker,
+                        events_file=events_file,
+                        stderr_file=stderr_file,
+                        append_logs=append_logs,
+                        sandbox_mode=sandbox_mode,
+                        session_id=resume_sid,
+                    )
+                    t_out = threading.Thread(target=_run_stdout_reader, args=(io_state,), daemon=True)
+                    t_err = threading.Thread(target=_run_stderr_reader, args=(io_state,), daemon=True)
                     try:
-                        if mp.poll() is None:
-                            mp.terminate_tree()
-                        polled_exit = mp.poll()
-                        exit_code = polled_exit if polled_exit is not None else 137
-                        mp.close()
-                        for reader in (t_out, t_err):
-                            if reader.ident is not None:
-                                reader.join(timeout=5.0)
+                        tracker.set_phase("running", "Thinking", pid=getattr(mp.popen, "pid", None))
+                        t_out.start()
+                        t_err.start()
+
+                        last_sample_at: float | None = None
+                        while mp.poll() is None:
+                            if lease_lost.is_set():
+                                # Kill a fenced runner's worker before a replacement can reuse the workspace.
+                                mp.terminate_tree()
+                                break
+                            if selfcheck_portal is not None:
+                                _poll_selfcheck()
+                            now = time.monotonic()
+                            last_ev = getattr(watchdog, "last_event_at", None)
+                            if isinstance(last_ev, (int, float)):
+                                silent_s = now - last_ev
+                                if silent_s >= 15.0:
+                                    cadence_fn = getattr(watchdog, "sampling_cadence_s", None)
+                                    cadence = float(cadence_fn()) if callable(cadence_fn) else 10.0
+                                    if last_sample_at is None or (now - last_sample_at) >= cadence:
+                                        phase = getattr(watchdog, "phase", "model_wait")
+                                        sample = sample_process_tree(
+                                            mp,
+                                            work_dir=ws.work_dir,
+                                            check_tcp=(phase == "model_wait"),
+                                        )
+                                        rec_sample = getattr(watchdog, "record_sample", None)
+                                        if callable(rec_sample):
+                                            rec_sample(sample)
+                                        last_sample_at = now
+                                        diag_fn = getattr(watchdog, "diagnostics", None)
+                                        if callable(diag_fn):
+                                            tracker.update_liveness(diag_fn())
+                                else:
+                                    last_sample_at = None
+                            hit, reason = watchdog.check()
+                            if hit:
+                                timed_out_reason = reason
+                                mp.terminate_tree()
+                                break
+                            time.sleep(0.05 if selfcheck_portal is not None else 0.2)
                     finally:
-                        # Lock-fence delivery unconditionally so no in-flight round-N callback can mutate
-                        # round N+1 or the shared tracker even if teardown raised or a reader survived join.
-                        with io_state.delivery_lock:
-                            io_state.stop_delivery.set()
-            except Exception as exc:
-                worker_error = exc
-            finally:
-                cli_round_s = _non_neg_s(time.monotonic() - cli_spawn_ts)
-                agent_exec_s = _non_neg_s(agent_exec_s + cli_round_s)
-                phase_state["agent_exec_s"] = agent_exec_s
-                if not ttft_recorded and io_state is not None and io_state.first_event_ts is not None:
-                    ttft_s = _non_neg_s(io_state.first_event_ts - cli_spawn_ts)
-                    phase_state["ttft_s"] = ttft_s
-                    ttft_recorded = True
+                        try:
+                            if mp.poll() is None:
+                                mp.terminate_tree()
+                            polled_exit = mp.poll()
+                            exit_code = polled_exit if polled_exit is not None else 137
+                            mp.close()
+                            for reader in (t_out, t_err):
+                                if reader.ident is not None:
+                                    reader.join(timeout=5.0)
+                        finally:
+                            # Lock-fence delivery unconditionally so no in-flight round-N callback can mutate
+                            # round N+1 or the shared tracker even if teardown raised or a reader survived join.
+                            with io_state.delivery_lock:
+                                io_state.stop_delivery.set()
+                except Exception as exc:
+                    worker_error = exc
+                finally:
+                    cli_round_s = _non_neg_s(time.monotonic() - cli_spawn_ts)
+                    agent_exec_s = _non_neg_s(agent_exec_s + cli_round_s)
+                    phase_state["agent_exec_s"] = agent_exec_s
+                    if not ttft_recorded and io_state is not None and io_state.first_event_ts is not None:
+                        ttft_s = _non_neg_s(io_state.first_event_ts - cli_spawn_ts)
+                        phase_state["ttft_s"] = ttft_s
+                        ttft_recorded = True
 
         # Release the scarce model-channel quota lease IMMEDIATELY after inference (BEFORE Step 8/9 checks).
         if release_channel_slot is not None:
@@ -2536,7 +2539,7 @@ def _run_claimed_attempt(
             session_id = io_state.session_id if io_state is not None else resume_sid
             if io_state is not None:
                 tool_use_count += io_state.tool_use_count
-            if resume_sid:
+            if resume_sid and cli_process_started:
                 session_resume_hit = True
                 phase_state["session_resume_hit"] = True
 

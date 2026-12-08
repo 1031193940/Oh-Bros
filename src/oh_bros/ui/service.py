@@ -10,6 +10,7 @@ import copy
 import dataclasses
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -264,36 +265,70 @@ def _parse_risk(value: Any) -> RiskLevel | None:
         return None
 
 
+def _parse_phase_bool(value: Any) -> bool | None:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        if value in (0, 1):
+            return bool(value)
+        return None
+    if isinstance(value, str):
+        token = value.strip().lower()
+        if token in ("true", "1", "yes"):
+            return True
+        if token in ("false", "0", "no", ""):
+            return False
+        return None
+    return None
+
+
 def _normalize_phase_timings(raw: dict[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for key in _PHASE_FLOAT_KEYS:
         if key in raw and raw[key] is not None:
-            with suppress(TypeError, ValueError):
-                out[key] = float(raw[key])
+            val = raw[key]
+            if isinstance(val, bool):
+                continue
+            try:
+                parsed = float(val)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if math.isfinite(parsed):
+                out[key] = parsed
     for key in _PHASE_BOOL_KEYS:
         if key in raw and raw[key] is not None:
-            out[key] = bool(raw[key])
+            parsed_bool = _parse_phase_bool(raw[key])
+            if parsed_bool is not None:
+                out[key] = parsed_bool
     return out
 
 
 def _task_phase_timings(view: _View, row: dict[str, Any], obs: dict[str, Any]) -> dict[str, Any]:
     task_id = str(row.get("task_id") or "")
-    attempt = int(row.get("attempt") or 0)
+    try:
+        attempt = int(row.get("attempt") or 0)
+    except (TypeError, ValueError):
+        attempt = 0
     db_norm: dict[str, Any] = {}
-    if task_id and hasattr(view.ledger, "get_attempt_phases"):
+    if task_id and attempt >= 1 and hasattr(view.ledger, "get_attempt_phases"):
         try:
             rows = view.ledger.get_attempt_phases(task_id)
         except Exception:
             rows = []
         if rows:
-            matched = next((r for r in reversed(rows) if int(r.get("attempt") or 0) == attempt), None)
-            picked = (
-                matched
-                if matched is not None
-                else (rows[-1] if attempt < 1 or not obs.get("phase_timings") else None)
-            )
-            if isinstance(picked, dict):
-                db_norm = _normalize_phase_timings(picked)
+            matched: dict[str, Any] | None = None
+            for r in reversed(rows):
+                if not isinstance(r, dict):
+                    continue
+                try:
+                    row_attempt = int(r.get("attempt") or 0)
+                except (TypeError, ValueError):
+                    continue
+                if row_attempt == attempt:
+                    matched = r
+                    break
+            if matched is not None:
+                db_norm = _normalize_phase_timings(matched)
 
     raw_obs = obs.get("phase_timings")
     obs_norm = _normalize_phase_timings(raw_obs) if isinstance(raw_obs, dict) else {}

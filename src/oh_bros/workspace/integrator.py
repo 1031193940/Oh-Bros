@@ -19,7 +19,13 @@ from typing import Any
 
 from oh_bros.contracts import AccessMode, AcceptanceCriterion, RiskLevel, TaskBrief, TaskRole, TaskState
 from oh_bros.paths import OhBrosPaths, resolve_paths, resolve_worktree_root
-from oh_bros.quality.baseline import baseline_cache_key, baseline_identity, compute_frozen_dir_digest, effective_allowlist_env
+from oh_bros.quality.baseline import (
+    baseline_cache_key,
+    baseline_identity,
+    compute_frozen_dir_digest,
+    effective_allowlist_env,
+    tree_fingerprint,
+)
 from oh_bros.quality.blind_review import compute_spec_digest
 from oh_bros.quality.verifier import (
     freeze_test_paths,
@@ -152,6 +158,21 @@ def _ensure_git_integration_env(
     if _branch_ref(worktree) != f"refs/heads/{branch}":
         raise ValueError(f"Integration worktree is not on {branch}: {worktree}")
     _git(worktree, "merge-base", "--is-ancestor", run["base_commit"], "HEAD")
+    merged_commits = [
+        str(row["commit_sha"])
+        for row in ledger.list_integrations(run_id)
+        if row.get("status") == "merged" and row.get("commit_sha")
+    ]
+    for commit_sha in merged_commits:
+        # A reset/rollback of the integration branch must never silently drop merged task commits:
+        # the proof would then vouch for a tree that is missing accepted work.
+        try:
+            _git(worktree, "merge-base", "--is-ancestor", commit_sha, "HEAD")
+        except (RuntimeError, subprocess.TimeoutExpired) as exc:
+            raise ValueError(
+                f"Integration worktree HEAD lost merged commit {commit_sha[:12]} ({worktree}); "
+                "refusing to verify or hydrate a rolled-back integration tree."
+            ) from exc
     if not run.get("integration_worktree") or not run.get("integration_branch"):
         ledger.set_run_integration_info(run_id, branch=branch, worktree=str(worktree))
     return branch, worktree
@@ -160,6 +181,44 @@ def _ensure_git_integration_env(
 _DIFF_OPTIONS = ("--binary", "--full-index", "--no-ext-diff", "--no-textconv", "--no-color",
                  "--src-prefix=a/", "--dst-prefix=b/")
 _HYDRATION_DIRS = (".venv", "node_modules", ".oh-bros-cargo-target")
+_DEFERRED_MARKER = ".oh-bros-verify-deferred.json"
+_HOOK_JOIN_TIMEOUT_S = 300.0
+
+
+def _hook_join_timeout() -> float:
+    """Bounded wait for `parallel_hook` so a stuck hook can never deadlock the workspace lock."""
+    raw = os.environ.get("OH_BROS_INTEGRATION_HOOK_TIMEOUT_S", "").strip()
+    if not raw:
+        return _HOOK_JOIN_TIMEOUT_S
+    try:
+        value = float(raw)
+    except ValueError:
+        return _HOOK_JOIN_TIMEOUT_S
+    return value if value > 0 else _HOOK_JOIN_TIMEOUT_S
+
+
+def _deferred_marker_path(run_dir: Path) -> Path:
+    return run_dir / "integration" / _DEFERRED_MARKER
+
+
+def _mark_verification_deferred(run_dir: Path, run_id: str, state_id: str | None) -> None:
+    marker = _deferred_marker_path(run_dir)
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    write_text_atomic(
+        marker,
+        json.dumps({"run_id": run_id, "state_id": state_id, "deferred": True}, ensure_ascii=False),
+    )
+
+
+def _clear_verification_deferred(run_dir: Path) -> None:
+    try:
+        _deferred_marker_path(run_dir).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _verification_deferred(run_dir: Path) -> bool:
+    return _deferred_marker_path(run_dir).is_file()
 
 
 def _write_git_diff(worktree: Path, patch_path: Path, *refs: str, index: Path | None = None) -> bool:
@@ -521,6 +580,25 @@ def _drain(
     attempted: set[str] = set()
     skipped = {row["task_id"] for row in ledger.list_integrations(run_id) if row["status"] == "skipped"}
     int_wt: Path | None = None
+    if base:
+        integration_log = ledger.list_integrations(run_id)
+        prior_integration = bool(
+            run.get("integration_worktree")
+            or run.get("integration_branch")
+            or any(row.get("status") == "merged" for row in integration_log)
+        )
+        if prior_integration:
+            # Validate the integration worktree/branch/HEAD ancestry BEFORE hydration or signing a
+            # proof, even when this batch has no pending merges.
+            try:
+                outcome.integration_branch, int_wt = _ensure_git_integration_env(
+                    run, ledger=ledger, paths=paths
+                )
+            except (KeyError, OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
+                raise ValueError(
+                    f"Integration environment validation failed before verification: {exc}"
+                ) from exc
+            outcome.integration_worktree = str(int_wt)
     while True:
         tasks = ledger.list_tasks(run_id)
         candidates = []
@@ -585,6 +663,9 @@ def _drain(
         outcome.verification_runs_count = 0
         outcome.verification_passed = False
         outcome.verification_detail = "Verification deferred for batch finalization."
+        if outcome.integration_worktree:
+            state_id = _integration_state_id(run_dir, Path(outcome.integration_worktree), git=bool(base))
+            _mark_verification_deferred(run_dir, run_id, state_id)
         return outcome
 
     # Retrying accept without a new tree must retain its last frozen verification result.
@@ -607,6 +688,9 @@ def _drain(
     elif outcome.integration_worktree:
         int_wt_path = Path(outcome.integration_worktree)
         current_state = _integration_state_id(run_dir, int_wt_path, git=bool(base))
+        if _verification_deferred(run_dir):
+            outcome.verification_passed = False
+            outcome.verification_detail = "Verification deferred for batch finalization."
         marker_info = _read_verification_failure_marker(run_dir)
         if marker_info is not None and (marker_info[1] is None or marker_info[1] == current_state):
             outcome.verification_passed, outcome.verification_detail = False, marker_info[0]
@@ -623,6 +707,47 @@ def _drain(
     return outcome
 
 
+def _remove_proof_file(proof_path: Path) -> None:
+    try:
+        if proof_path.exists():
+            os.chmod(proof_path, 0o644)
+        proof_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _non_git_unlisted_drift(run_dir: Path, int_wt: Path) -> list[str]:
+    """Files the manifest does not list that drifted between the baseline and integration snapshot.
+
+    Non-Git proofs must never vouch for a tree whose unlisted (dependency/baseline) files silently
+    differ from the pre-dispatch baseline the tasks were built on.
+    """
+    baseline = run_dir / "baseline_snapshot"
+    manifest_path = run_dir / "integration" / "manifest.json"
+    if not baseline.is_dir():
+        return []
+    listed: set[str] = set()
+    if manifest_path.is_file():
+        try:
+            data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return ["<manifest-unreadable>"]
+        if isinstance(data, dict) and isinstance(data.get("files"), dict):
+            listed = {str(rel) for rel in data["files"]}
+        else:
+            return ["<manifest-corrupt>"]
+    baseline_hashes = snapshot_directory_hashes(baseline)
+    snapshot_hashes = snapshot_directory_hashes(int_wt)
+    drift: list[str] = []
+    for rel, digest in baseline_hashes.items():
+        if rel not in listed and snapshot_hashes.get(rel) != digest:
+            drift.append(rel)
+    for rel in snapshot_hashes:
+        if rel not in listed and rel not in baseline_hashes:
+            drift.append(rel)
+    return sorted(drift)
+
+
 def _verify_integration(
     run: dict[str, Any],
     ledger: Ledger,
@@ -632,7 +757,12 @@ def _verify_integration(
     max_parallel_checks: int = 4,
     parallel_hook: Callable[[Path, str, str], Any] | None = None,
 ) -> None:
-    """Run ONE authoritative integration verification pass (optionally overlapped with a review hook)."""
+    """Run ONE authoritative integration verification pass (optionally overlapped with a review hook).
+
+    The passing ledger row / `proof.json` / failure-marker cleanup happen only after BOTH verification
+    and the optional `parallel_hook` completed without raising.  A failing hook or verification never
+    leaves a passing proof behind, and a failed `proof.json` write rolls the ledger row back.
+    """
     run_id = run["run_id"]
     project_root = Path(run["project_root"])
     base = run.get("base_commit")
@@ -645,6 +775,7 @@ def _verify_integration(
     changed_files = _integrated_changed_files(run_dir, int_wt_path, base_commit=base)
     outcome.verification_runs_count = 1
     verification_failure = run_dir / "integration" / "verification-failure.txt"
+    proof_path = run_dir / "integration" / "proof.json"
 
     hook_thread: Thread | None = None
     hook_error: BaseException | None = None
@@ -653,17 +784,27 @@ def _verify_integration(
             nonlocal hook_error
             try:
                 parallel_hook(int_wt_path, state_id, spec_digest)
-            except BaseException as exc:  # surfaced only after the proof row is durable
+            except BaseException as exc:
                 hook_error = exc
 
         hook_thread = Thread(target=_run_hook, name="oh-bros-integration-hook", daemon=True)
         hook_thread.start()
 
-    try:
+    def _attempt_verification() -> list[dict[str, Any]]:
+        checks_dicts: list[dict[str, Any]] = []
+        if not base:
+            drift = _non_git_unlisted_drift(run_dir, int_wt_path)
+            if drift:
+                outcome.verification_passed = False
+                outcome.verification_detail = (
+                    "Integration snapshot unlisted file drift vs baseline: "
+                    + ", ".join(drift[:10])
+                    + (" ..." if len(drift) > 10 else "")
+                )
+                return checks_dicts
         pre_hydrate = None if base else snapshot_directory_hashes(int_wt_path)
         hydration = hydrate_workspace(project_root=project_root, work_dir=int_wt_path, read_only=False,
                                       attempt_dir=run_dir / "integration" / "hydration", contract=contract)
-        checks_dicts: list[dict[str, Any]] = []
         if not hydration.ok:
             outcome.verification_passed = False
             outcome.verification_detail = f"Integration hydration failed: {hydration.error}"
@@ -726,26 +867,81 @@ def _verify_integration(
                     checks_dicts = [c.model_dump(mode="json") for c in ver.checks]
                     outcome.verification_passed = ver.all_passed
                     if not ver.all_passed:
-                        outcome.verification_detail = (
-                            f"Integration verification failed (newly_failed={ver.newly_failed_cases}, "
-                            f"tampering={ver.test_tampering_detected})"
-                        )
-        ledger.record_integration_verification(run_id, integration_state_id=state_id, spec_digest=spec_digest,
-                                               passed=outcome.verification_passed, checks=checks_dicts,
-                                               detail=outcome.verification_detail)
-        _write_readonly_proof(run_dir / "integration" / "proof.json", {
-            "run_id": run_id, "integration_state_id": state_id, "spec_digest": spec_digest,
-            "passed": outcome.verification_passed, "checks": checks_dicts, "detail": outcome.verification_detail,
-        })
-        if outcome.verification_passed:
-            verification_failure.unlink(missing_ok=True)
-        else:
-            write_text_atomic(verification_failure, f"{outcome.verification_detail}\nintegration_state: {state_id}\n")
-    finally:
-        if hook_thread is not None:
-            hook_thread.join()
-    if hook_error is not None:
+                        details = [
+                            f"newly_failed={ver.newly_failed_cases}",
+                            f"tampering={ver.test_tampering_detected}",
+                        ]
+                        if ver.unrestored_artifacts:
+                            details.append(f"unrestored_artifacts={ver.unrestored_artifacts}")
+                        outcome.verification_detail = "Integration verification failed (" + ", ".join(details) + ")"
+        return checks_dicts
+
+    verification_error: BaseException | None = None
+    checks_dicts: list[dict[str, Any]] = []
+    try:
+        checks_dicts = _attempt_verification()
+    except BaseException as exc:  # verification must still persist a fail-closed marker, then re-raise
+        verification_error = exc
+        outcome.verification_passed = False
+        outcome.verification_detail = f"Integration verification raised: {exc}"
+
+    # NEVER wait forever while verifying/holding the workspace lock.  Normal hooks finish well within
+    # the bound; a stuck hook is recorded as a failure but never masks a verification exception.
+    timeout = _hook_join_timeout()
+    if hook_thread is not None:
+        hook_thread.join(timeout=timeout)
+        if hook_thread.is_alive() and hook_error is None:
+            hook_error = TimeoutError(f"parallel_hook did not finish within {timeout:.1f}s")
+
+    if verification_error is not None or hook_error is not None:
+        detail = outcome.verification_detail or "Integration verification failed"
+        if verification_error is not None:
+            detail = f"Integration verification raised: {verification_error}"
+        elif hook_error is not None:
+            detail = f"Integration parallel hook failed: {hook_error}"
+        outcome.verification_passed = False
+        outcome.verification_detail = detail
+        try:
+            ledger.record_integration_verification(
+                run_id, integration_state_id=state_id, spec_digest=spec_digest,
+                passed=False, checks=checks_dicts, detail=detail,
+            )
+        except (sqlite3.Error, KeyError, OSError, ValueError):
+            pass
+        try:
+            write_text_atomic(verification_failure, f"{detail}\nintegration_state: {state_id}\n")
+        except OSError:
+            pass
+        _remove_proof_file(proof_path)
+        if verification_error is not None:
+            raise verification_error
+        assert hook_error is not None
         raise hook_error
+
+    if outcome.verification_passed:
+        # Write `proof.json` first, then the ledger row; roll the proof back if the ledger write fails
+        # so neither artifact can exist without the other.
+        _write_readonly_proof(proof_path, {
+            "run_id": run_id, "integration_state_id": state_id, "spec_digest": spec_digest,
+            "passed": True, "checks": checks_dicts, "detail": outcome.verification_detail,
+        })
+        try:
+            ledger.record_integration_verification(
+                run_id, integration_state_id=state_id, spec_digest=spec_digest,
+                passed=True, checks=checks_dicts, detail=outcome.verification_detail,
+            )
+        except BaseException:
+            _remove_proof_file(proof_path)
+            raise
+        verification_failure.unlink(missing_ok=True)
+        _clear_verification_deferred(run_dir)
+    else:
+        ledger.record_integration_verification(
+            run_id, integration_state_id=state_id, spec_digest=spec_digest,
+            passed=False, checks=checks_dicts, detail=outcome.verification_detail,
+        )
+        write_text_atomic(verification_failure, f"{outcome.verification_detail}\nintegration_state: {state_id}\n")
+        _remove_proof_file(proof_path)
 
 
 
@@ -894,7 +1090,10 @@ def _write_readonly_proof(proof_path: Path, payload: dict[str, Any]) -> None:
         except OSError:
             pass
     write_text_atomic(proof_path, json.dumps(payload, indent=2, ensure_ascii=False))
-    os.chmod(proof_path, 0o444)
+    try:
+        os.chmod(proof_path, 0o444)
+    except OSError:
+        pass
 
 
 def _read_verification_failure_marker(run_dir: Path) -> tuple[str, str | None] | None:
@@ -915,12 +1114,15 @@ def _read_verification_failure_marker(run_dir: Path) -> tuple[str, str | None] |
 
 
 def _integration_state_id(run_dir: Path, integration_worktree: Path, *, git: bool) -> str:
-    """Identify the verified integration tree: Git HEAD of the integration worktree, else the manifest hash."""
+    """Identify the verified integration tree: Git HEAD of the integration worktree, else manifest +
+    full snapshot content hash (so unlisted/baseline drift changes the proof identity)."""
     try:
         if git:
             return f"git:{_git_revision(integration_worktree)}"
         manifest = run_dir / "integration" / "manifest.json"
-        return f"manifest-sha256:{_sha256(manifest) or 'missing'}"
+        manifest_digest = _sha256(manifest) or "missing"
+        snapshot_digest = tree_fingerprint(integration_worktree)
+        return f"manifest-sha256:{manifest_digest}:tree-sha256:{snapshot_digest}"
     except (OSError, RuntimeError, subprocess.TimeoutExpired):
         return "unknown"
 
@@ -1001,6 +1203,7 @@ def _evaluate_release_gate(run: dict[str, Any], run_dir: Path, ledger: Ledger) -
     marker_info = _read_verification_failure_marker(run_dir)
     if marker_info is not None and (marker_info[1] is None or state_id is None or marker_info[1] == state_id):
         active_failures.append(f"verification_failure_marker:{marker_info[0][:200]}")
+    deferred_pending = _verification_deferred(run_dir)
     proof_row = (ledger.get_integration_verification(run_id, integration_state_id=state_id, spec_digest=spec_digest)
                  if state_id is not None else None)
     if proof_row is not None and not bool(proof_row["passed"]):
@@ -1050,6 +1253,8 @@ def _evaluate_release_gate(run: dict[str, Any], run_dir: Path, ledger: Ledger) -
         proof_ok = proof_passed is True
     else:
         proof_ok = proof_passed is not False
+    if deferred_pending:
+        proof_ok = False
     author_families = sorted({
         str(t.get("family") or "").strip().casefold()
         for t, _ in scoped_writers
@@ -1132,6 +1337,7 @@ def _evaluate_release_gate(run: dict[str, Any], run_dir: Path, ledger: Ledger) -
         "strict": strict,
         "proof_passed": proof_passed,
         "proof_ok": proof_ok,
+        "verification_deferred": deferred_pending,
         "risk_effective_final": risk_effective_final.value,
         "delivered_review_families": delivered_families,
         "author_families": author_families,

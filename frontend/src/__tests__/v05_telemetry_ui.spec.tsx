@@ -113,3 +113,47 @@ it("renders lane, risk_effective, ratchet count, depends_on chips, and strict-CS
   expect(within(dialog).getByText("风险棘轮 ratchet_events")).toBeTruthy();
   expect(within(dialog).getByText("process execution surface")).toBeTruthy();
 });
+
+it("splits ttft_s out of agent_exec_s instead of double-counting it in flame bar widths", async () => {
+  const execSplitTask: Task = {
+    ...richTask,
+    task_id: "t-ttft-split",
+    goal: "Check TTFT split",
+    phase_timings: {
+      worktree_s: 0,
+      hydrate_s: 0,
+      ttft_s: 8,
+      agent_exec_s: 10,
+      checks_s: 0,
+      integration_s: 0,
+      dead_air_s: 0,
+      process_warm_hit: false,
+      session_resume_hit: false,
+    },
+  };
+  const splitSnapshot: Snapshot = {
+    ...snapshot,
+    selected_run: {
+      ...snapshot.selected_run!,
+      tasks: [execSplitTask],
+    },
+  };
+  const call = async (name: string, _args?: Data) => {
+    if (name === "snapshot") return splitSnapshot;
+    if (name === "task_detail") return { ...detail, task: execSplitTask };
+    throw Error(`Unexpected tool call: ${name}`);
+  };
+  render(<Dashboard transport={new MockTransport(call as MockTransport["call"], splitSnapshot)} />);
+  const row = await screen.findByRole("button", { name: /Check TTFT split/ });
+  const bar = row.querySelector(".flame-bar");
+  expect(bar).not.toBeNull();
+  const ttftSeg = bar?.querySelector('[data-phase="ttft"]');
+  const execSeg = bar?.querySelector('[data-phase="agent_exec"]');
+  expect(ttftSeg).not.toBeNull();
+  expect(execSeg).not.toBeNull();
+  // 8s TTFT + 2s post-TTFT exec against 10s total => weights 8 (80%) and 2 (20%), NOT 4 and 6 against 18s.
+  expect(ttftSeg?.getAttribute("data-weight")).toBe("8");
+  expect(execSeg?.getAttribute("data-weight")).toBe("2");
+  expect(execSeg?.getAttribute("title")).toContain("2.00s");
+  expect(bar?.querySelectorAll("[style]").length).toBe(0);
+});

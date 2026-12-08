@@ -12,6 +12,8 @@ process tree with kept-open stdin:
 
 from __future__ import annotations
 
+import atexit
+import hashlib
 import io
 import json
 import logging
@@ -22,6 +24,7 @@ import stat
 import subprocess
 import threading
 import time
+import weakref
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -911,8 +914,12 @@ class ACPClientSession:
         self._stdin_state_lock = threading.Lock()
         self._stdin_writing_since: float | None = None
         self._stdout_eof = threading.Event()
+        self._idle_eof_lock = threading.Lock()
+        self._idle_eof_cb: Callable[[ACPClientSession], None] | None = None
         self._next_id = 1
         self._events_fh: TextIO | None = None
+        self._stderr_fh: BinaryIO | None = None
+        self._attempt_detached = False
         self._t_in: threading.Thread | None = None
         self._t_out: threading.Thread | None = None
         self._t_err: threading.Thread | None = None
@@ -948,13 +955,50 @@ class ACPClientSession:
         return req_id
 
     def _write_event_json(self, record: dict[str, Any]) -> None:
-        if self._events_fh is None:
-            return
+        with self._delivery_lock:
+            fh = self._events_fh
+            if fh is None:
+                return
+            try:
+                fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+                fh.flush()
+            except (OSError, ValueError):
+                pass
+
+    def _open_attempt_io(self, *, append: bool) -> None:
+        new_events_fh = self._events_file.open("a" if append else "w", encoding="utf-8")
+        new_stderr_fh: BinaryIO | None = None
         try:
-            self._events_fh.write(json.dumps(record, ensure_ascii=False) + "\n")
-            self._events_fh.flush()
+            new_stderr_fh = self._stderr_file.open("ab" if append else "wb")
         except OSError:
-            pass
+            new_stderr_fh = None
+        with self._delivery_lock:
+            old_events_fh = self._events_fh
+            old_stderr_fh = self._stderr_fh
+            self._events_fh = new_events_fh
+            self._stderr_fh = new_stderr_fh
+            self._attempt_detached = False
+        if old_events_fh is not None:
+            with suppress(OSError, ValueError):
+                old_events_fh.close()
+        if old_stderr_fh is not None:
+            with suppress(OSError, ValueError):
+                old_stderr_fh.close()
+
+    def _detach_attempt_io(self) -> None:
+        with self._delivery_lock:
+            self._attempt_detached = True
+            self._stderr_chunks.clear()
+            old_stderr_fh = self._stderr_fh
+            self._stderr_fh = None
+            old_events_fh = self._events_fh
+            self._events_fh = None
+        if old_stderr_fh is not None:
+            with suppress(OSError, ValueError):
+                old_stderr_fh.close()
+        if old_events_fh is not None:
+            with suppress(OSError, ValueError):
+                old_events_fh.close()
 
     def _is_stdin_backpressured(self) -> bool:
         with self._stdin_state_lock:
@@ -1023,57 +1067,58 @@ class ACPClientSession:
         finally:
             self._stdout_eof.set()
             self._msg_queue.put(None)
+            with self._idle_eof_lock:
+                idle_cb = self._idle_eof_cb
+                self._idle_eof_cb = None
+            if idle_cb is not None:
+                with suppress(Exception):
+                    idle_cb(self)
 
     def _stderr_reader(self) -> None:
         mp = self._mp
         assert mp is not None and mp.popen.stderr is not None
         stream = mp.popen.stderr
-        mark_err = getattr(self._watchdog, "mark_stderr", None)
-        sf: BinaryIO | None = None
-        try:
-            sf = self._stderr_file.open("ab" if self._append_logs else "wb")
-        except OSError:
-            sf = None
-        try:
-            def _on_raw_skip(raw_bytes: bytes) -> None:
-                with self._delivery_lock:
-                    if self._stop_delivery.is_set():
-                        return
-                    if sf is not None:
-                        try:
-                            sf.write(raw_bytes)
-                            sf.flush()
-                        except OSError:
-                            pass
-                    self._stderr_chunks.append(raw_bytes.decode("utf-8", errors="replace"))
 
-            def _on_line(raw_line: bytes) -> None:
-                text_line = raw_line.decode("utf-8", errors="replace")
-                with self._delivery_lock:
-                    if self._stop_delivery.is_set():
-                        return
-                    if sf is not None:
-                        try:
-                            sf.write(raw_line)
-                            sf.flush()
-                        except OSError:
-                            pass
-                    self._stderr_chunks.append(text_line)
-                    if callable(mark_err):
-                        with self._wd_lock:
-                            mark_err(text_line)
+        def _on_raw_skip(raw_bytes: bytes) -> None:
+            with self._delivery_lock:
+                if self._stop_delivery.is_set() or self._attempt_detached:
+                    return
+                sf = self._stderr_fh
+                if sf is not None:
+                    try:
+                        sf.write(raw_bytes)
+                        sf.flush()
+                    except (OSError, ValueError):
+                        pass
+                self._stderr_chunks.append(raw_bytes.decode("utf-8", errors="replace"))
 
-            _drain_stream_lines(
-                stream,
-                on_line=_on_line,
-                stop_event=self._stop_delivery,
-                split_cr=True,
-                on_raw_skip=_on_raw_skip,
-            )
-        finally:
-            if sf is not None:
-                with suppress(OSError):
-                    sf.close()
+        def _on_line(raw_line: bytes) -> None:
+            text_line = raw_line.decode("utf-8", errors="replace")
+            with self._delivery_lock:
+                if self._stop_delivery.is_set() or self._attempt_detached:
+                    return
+                sf = self._stderr_fh
+                if sf is not None:
+                    try:
+                        sf.write(raw_line)
+                        sf.flush()
+                    except (OSError, ValueError):
+                        pass
+                self._stderr_chunks.append(text_line)
+                wd = self._watchdog
+            mark_err = getattr(wd, "mark_stderr", None)
+            if callable(mark_err):
+                with self._wd_lock:
+                    if self._watchdog is wd and not self._attempt_detached:
+                        mark_err(text_line)
+
+        _drain_stream_lines(
+            stream,
+            on_line=_on_line,
+            stop_event=self._stop_delivery,
+            split_cr=True,
+            on_raw_skip=_on_raw_skip,
+        )
 
     def _handle_permission_request(self, msg: dict[str, Any], *, force_cancel: bool) -> None:
         req_id = msg.get("id")
@@ -1542,15 +1587,83 @@ class ACPClientSession:
             and mp is not None
             and mp.poll() is None
             and not self._eof_seen
-            and not (self._stdout_eof.is_set() and self._msg_queue.empty())
+            and not self._stdout_eof.is_set()
             and not self._stdin_closed.is_set()
             and not self._is_stdin_backpressured()
         )
+
+    def _arm_idle_eof_callback(self, cb: Callable[[ACPClientSession], None] | None) -> bool:
+        """Register/clear a one-shot callback for stdout EOF while idle; returns True if EOF already occurred."""
+        with self._idle_eof_lock:
+            if cb is not None and self._stdout_eof.is_set():
+                self._idle_eof_cb = None
+                return True
+            self._idle_eof_cb = cb
+            return False
+
+    def rebind_attempt(
+        self,
+        *,
+        attempt_dir: Path,
+        watchdog: Any,
+        tracker: LiveActivityTracker,
+        events_file: Path,
+        stderr_file: Path,
+        append_logs: bool,
+        lease_lost: threading.Event,
+        dispatched_state: dict[str, bool] | None = None,
+        strict_config: bool | None = None,
+        on_poll_tick: Callable[[], None] | None = None,
+    ) -> None:
+        """Rebind all attempt-scoped handles/state and rotate log files before reusing a warm transport."""
+        self._arm_idle_eof_callback(None)
+        self._detach_attempt_io()
+        with self._wd_lock:
+            self._watchdog = watchdog
+        self._attempt_dir = attempt_dir
+        self._tracker = tracker
+        self._events_file = events_file
+        self._stderr_file = stderr_file
+        self._append_logs = append_logs
+        self._lease_lost = lease_lost
+        self._dispatched_state = dispatched_state
+        if strict_config is not None:
+            self._strict_config = strict_config
+        self._on_poll_tick = on_poll_tick
+        self._last_error_result = None
+        self._session_id = None
+        self._session_resume_hit = False
+        self._reset_turn_state()
+
+        # Drain stray unsolicited messages that arrived while idle in the pool.
+        while True:
+            try:
+                stale = self._msg_queue.get_nowait()
+            except queue.Empty:
+                break
+            if stale is None:
+                self._eof_seen = True
+                self._transport_dirty = True
+                break
+
+        if self._transport_opened and self.is_transport_alive():
+            self._open_attempt_io(append=self._append_logs)
+            mp = self._mp
+            if mp is not None:
+                self._tracker.set_phase("running", "Thinking", pid=getattr(getattr(mp, "popen", None), "pid", None))
 
     def open_transport(self) -> tuple[bool, str]:
         """Spawn `[binary, 'acp']`, start async stdio threads, open events log, and complete `initialize` once."""
         if self._transport_opened and self.is_transport_alive():
             return True, ""
+        if (
+            self._mp is not None
+            or self._events_fh is not None
+            or self._stderr_fh is not None
+            or self._transport_opened
+            or self._stdin_pipe is not None
+        ):
+            self.close(force_kill=True)
         self._last_error_result = None
         self._transport_dirty = False
         self._eof_seen = False
@@ -1581,7 +1694,7 @@ class ACPClientSession:
             self._mp = mp
             self._stdin_pipe = mp.popen.stdin
             mp.popen.stdin = None
-            self._events_fh = self._events_file.open("a" if self._append_logs else "w", encoding="utf-8")
+            self._open_attempt_io(append=self._append_logs)
             self._tracker.set_phase("running", "Thinking", pid=getattr(mp.popen, "pid", None))
             self._t_in = threading.Thread(target=self._stdin_writer, name="oh-bros-acp-in", daemon=True)
             self._t_out = threading.Thread(target=self._stdout_reader, name="oh-bros-acp-out", daemon=True)
@@ -1651,12 +1764,13 @@ class ACPClientSession:
             self._last_error_result = self._fallback_result(reason)
             return False, reason
         if self._session_id is not None:
-            self.detach_session()
-            if not self._transport_opened or self._mp is None or self._transport_dirty:
+            if not self.detach_session() or not self._transport_opened or self._mp is None or self._transport_dirty:
                 reason = "ACP transport became unhealthy while detaching previous session"
                 self._transport_dirty = True
                 self._last_error_result = self._fallback_result(reason)
                 return False, reason
+        if self._attempt_detached:
+            self._open_attempt_io(append=True)
 
         mp = self._mp
         strict = self._strict_config if strict_config is None else strict_config
@@ -2041,50 +2155,65 @@ class ACPClientSession:
             session_resume_hit=bool(self._session_resume_hit),
         )
 
-    def detach_session(self) -> None:
-        """Send cooperative `session/close` for the current session without killing the transport process."""
+    def detach_session(self) -> bool:
+        """Send cooperative `session/close` for the current session without killing the transport process.
+
+        Returns True iff the session detached cleanly and the transport remains clean for reuse.
+        """
         sid = self._session_id
         self._session_id = None
         self._session_resume_hit = False
         self._turn_active = False
+        ok = True
         try:
             mp = self._mp
-            if (
-                sid
-                and mp is not None
-                and not self._eof_seen
-                and not self._stdin_closed.is_set()
-                and not self._is_stdin_backpressured()
-                and mp.poll() is None
-            ):
-                _, status = self._call_rpc(
-                    "session/close",
-                    {"sessionId": sid},
-                    timeout_s=_CLOSE_GRACE_S,
-                    track_turn=False,
-                    force_cancel_perms=True,
-                    enforce_watchdog_deadline=False,
-                    ignore_lease_lost=True,
-                    abort_on_stdin_backpressure=True,
-                )
-                if status != "ok":
+            if sid:
+                if (
+                    mp is not None
+                    and not self._eof_seen
+                    and not self._stdout_eof.is_set()
+                    and not self._stdin_closed.is_set()
+                    and not self._is_stdin_backpressured()
+                    and mp.poll() is None
+                ):
+                    close_resp, status = self._call_rpc(
+                        "session/close",
+                        {"sessionId": sid},
+                        timeout_s=_CLOSE_GRACE_S,
+                        track_turn=False,
+                        force_cancel_perms=True,
+                        enforce_watchdog_deadline=False,
+                        ignore_lease_lost=True,
+                        abort_on_stdin_backpressure=True,
+                    )
+                    resp_result = close_resp.get("result") if isinstance(close_resp, dict) else None
+                    if (
+                        status != "ok"
+                        or not isinstance(close_resp, dict)
+                        or "error" in close_resp
+                        or "result" not in close_resp
+                        or (isinstance(resp_result, dict) and resp_result.get("ok") is False)
+                    ):
+                        self._transport_dirty = True
+                        ok = False
+                else:
                     self._transport_dirty = True
+                    ok = False
         finally:
-            with self._delivery_lock:
-                self._stderr_chunks.clear()
+            self._detach_attempt_io()
+        return bool(ok and not self._transport_dirty)
 
     def close(self, force_kill: bool = False) -> None:
         """Idempotent teardown of the managed ACP process tree, pipes, events file, and I/O threads."""
+        self._arm_idle_eof_callback(None)
         with self._close_lock:
             mp = self._mp
-            events_fh = self._events_fh
             t_in = self._t_in
             t_out = self._t_out
             t_err = self._t_err
             opened = self._transport_opened
             stdin_pipe = self._stdin_pipe
             self._mp = None
-            self._events_fh = None
             self._t_in = None
             self._t_out = None
             self._t_err = None
@@ -2093,7 +2222,12 @@ class ACPClientSession:
             self._session_resume_hit = False
             self._turn_active = False
 
-        if mp is None and events_fh is None and not opened and stdin_pipe is None:
+        with self._delivery_lock:
+            events_fh = self._events_fh
+            self._events_fh = None
+            has_stderr_fh = self._stderr_fh is not None
+
+        if mp is None and events_fh is None and not has_stderr_fh and not opened and stdin_pipe is None:
             return
 
         if events_fh is not None:
@@ -2112,8 +2246,9 @@ class ACPClientSession:
                 mp.terminate_tree()
             self._stdin_closed.set()
             self._request_close_stdin()
+            cur_tid = threading.get_ident()
             for worker_thread, join_timeout in ((t_in, 2.0), (t_out, 5.0), (t_err, 5.0)):
-                if worker_thread is not None and worker_thread.ident is not None:
+                if worker_thread is not None and worker_thread.ident is not None and worker_thread.ident != cur_tid:
                     worker_thread.join(timeout=join_timeout)
             if mp is not None:
                 mp.close()
@@ -2125,6 +2260,12 @@ class ACPClientSession:
         finally:
             with self._delivery_lock:
                 self._stop_delivery.set()
+                self._attempt_detached = True
+                stderr_fh = self._stderr_fh
+                self._stderr_fh = None
+            if stderr_fh is not None:
+                with suppress(OSError, ValueError):
+                    stderr_fh.close()
 
     def run_turn(
         self,
@@ -2177,6 +2318,25 @@ class ACPClientSession:
             raise
 
 
+_REAL_ACP_CLIENT_SESSION = ACPClientSession
+
+
+def _env_digest(env: dict[str, str]) -> str:
+    payload = json.dumps(
+        sorted((str(k), str(v)) for k, v in env.items()),
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _resolve_work_dir_key(work_dir: Path) -> str:
+    try:
+        return str(work_dir.resolve())
+    except (OSError, RuntimeError, ValueError):
+        return str(work_dir)
+
+
 class ACPTransportKey(NamedTuple):
     """Strict isolation key for warm persistent ACP transports."""
 
@@ -2196,12 +2356,52 @@ class ACPTransportPool:
         self._idle_ttl_s = max(0.0, float(idle_ttl_s))
         self._lock = threading.Lock()
         self._idle: list[tuple[ACPTransportKey, ACPClientSession, float]] = []
+        self._idle_ids: set[int] = set()
+        self._checked_out: dict[int, tuple[ACPTransportKey, weakref.ReferenceType[Any] | None]] = {}
 
     @staticmethod
     def _close_sessions(sessions: list[ACPClientSession]) -> None:
         for session in sessions:
             with suppress(Exception):
                 session.close()
+
+    def _prune_dead_checkouts_locked(self) -> None:
+        dead = [sid for sid, (_key, ref) in self._checked_out.items() if ref is not None and ref() is None]
+        for sid in dead:
+            self._checked_out.pop(sid, None)
+
+    def _track_checkout_locked(self, key: ACPTransportKey, session: ACPClientSession) -> None:
+        try:
+            ref: weakref.ReferenceType[Any] | None = weakref.ref(session)
+        except TypeError:
+            ref = None
+        self._checked_out[id(session)] = (key, ref)
+
+    def _pop_checkout_locked(self, session: ACPClientSession) -> ACPTransportKey | None:
+        sid = id(session)
+        entry = self._checked_out.get(sid)
+        if entry is None:
+            return None
+        orig_key, ref = entry
+        if ref is not None and ref() is not session:
+            self._checked_out.pop(sid, None)
+            return None
+        self._checked_out.pop(sid, None)
+        return orig_key
+
+    def _evict_session_on_eof(self, session: ACPClientSession) -> None:
+        removed = False
+        sid = id(session)
+        with self._lock:
+            if sid in self._idle_ids:
+                for idx, (_entry_key, entry_session, _released_at) in enumerate(self._idle):
+                    if entry_session is session:
+                        self._idle.pop(idx)
+                        self._idle_ids.discard(sid)
+                        removed = True
+                        break
+        if removed:
+            self._close_sessions([session])
 
     def _evict_expired_locked(self, now: float) -> list[ACPClientSession]:
         kept: list[tuple[ACPTransportKey, ACPClientSession, float]] = []
@@ -2215,6 +2415,9 @@ class ACPTransportPool:
                 except Exception:
                     alive = False
             if expired or not alive:
+                self._idle_ids.discard(id(entry_session))
+                if isinstance(entry_session, _REAL_ACP_CLIENT_SESSION):
+                    entry_session._arm_idle_eof_callback(None)
                 evicted.append(entry_session)
             else:
                 kept.append((entry_key, entry_session, released_at))
@@ -2230,11 +2433,15 @@ class ACPTransportPool:
         matched: ACPClientSession | None = None
         now = time.monotonic()
         with self._lock:
+            self._prune_dead_checkouts_locked()
             to_close = self._evict_expired_locked(now)
             for idx, (entry_key, entry_session, _released_at) in enumerate(self._idle):
                 if entry_key != key:
                     continue
                 self._idle.pop(idx)
+                self._idle_ids.discard(id(entry_session))
+                if isinstance(entry_session, _REAL_ACP_CLIENT_SESSION):
+                    entry_session._arm_idle_eof_callback(None)
                 alive = False
                 try:
                     alive = bool(entry_session.is_transport_alive())
@@ -2242,13 +2449,17 @@ class ACPTransportPool:
                     alive = False
                 if alive:
                     matched = entry_session
+                    self._track_checkout_locked(key, matched)
                     break
                 to_close.append(entry_session)
         if to_close:
             self._close_sessions(to_close)
         if matched is not None:
             return matched, True
-        return factory(), False
+        created = factory()
+        with self._lock:
+            self._track_checkout_locked(key, created)
+        return created, False
 
     def release(
         self,
@@ -2257,7 +2468,19 @@ class ACPTransportPool:
         *,
         healthy: bool,
     ) -> bool:
-        """Return a healthy alive transport to the idle pool, or close it if unhealthy/disabled."""
+        """Return a healthy alive transport to the idle pool, or close it if unhealthy/mismatched/disabled."""
+        sid = id(session)
+        with self._lock:
+            self._prune_dead_checkouts_locked()
+            if sid in self._idle_ids:
+                # Duplicate release of an already-pooled session: reject without duplicating or corrupting.
+                return False
+            orig_key = self._pop_checkout_locked(session)
+        if orig_key is not None and orig_key != key:
+            # Refuse cross-bucket insertion for a transport checked out under a different isolation key.
+            self._close_sessions([session])
+            return False
+
         alive = False
         if healthy and self._max_idle > 0:
             try:
@@ -2269,12 +2492,32 @@ class ACPTransportPool:
             return False
 
         now = time.monotonic()
+        discard_session = False
         with self._lock:
-            to_close = self._evict_expired_locked(now)
-            while len(self._idle) >= self._max_idle:
-                _old_key, old_session, _old_ts = self._idle.pop(0)
-                to_close.append(old_session)
-            self._idle.append((key, session, now))
+            if sid in self._idle_ids:
+                return False
+            raced_key = self._pop_checkout_locked(session)
+            if raced_key is not None and raced_key != key:
+                discard_session = True
+                to_close: list[ACPClientSession] = []
+            elif isinstance(session, _REAL_ACP_CLIENT_SESSION) and session._arm_idle_eof_callback(
+                self._evict_session_on_eof
+            ):
+                discard_session = True
+                to_close = []
+            else:
+                to_close = self._evict_expired_locked(now)
+                while len(self._idle) >= self._max_idle:
+                    _old_key, old_session, _old_ts = self._idle.pop(0)
+                    self._idle_ids.discard(id(old_session))
+                    if isinstance(old_session, _REAL_ACP_CLIENT_SESSION):
+                        old_session._arm_idle_eof_callback(None)
+                    to_close.append(old_session)
+                self._idle.append((key, session, now))
+                self._idle_ids.add(sid)
+        if discard_session:
+            self._close_sessions([session])
+            return False
         if to_close:
             self._close_sessions(to_close)
         return True
@@ -2283,6 +2526,7 @@ class ACPTransportPool:
         """Close and remove all expired or dead idle transports; return the number evicted."""
         now = time.monotonic()
         with self._lock:
+            self._prune_dead_checkouts_locked()
             evicted = self._evict_expired_locked(now)
         if evicted:
             self._close_sessions(evicted)
@@ -2291,8 +2535,13 @@ class ACPTransportPool:
     def close_all(self) -> None:
         """Close and remove every idle transport currently in the pool."""
         with self._lock:
+            self._prune_dead_checkouts_locked()
             sessions = [entry_session for _k, entry_session, _ts in self._idle]
+            for entry_session in sessions:
+                if isinstance(entry_session, _REAL_ACP_CLIENT_SESSION):
+                    entry_session._arm_idle_eof_callback(None)
             self._idle.clear()
+            self._idle_ids.clear()
         if sessions:
             self._close_sessions(sessions)
 
@@ -2300,6 +2549,35 @@ class ACPTransportPool:
         """Return the current number of idle transports stored in the pool."""
         with self._lock:
             return len(self._idle)
+
+
+_DEFAULT_ACP_TRANSPORT_POOL = ACPTransportPool()
+
+
+def get_default_acp_transport_pool() -> ACPTransportPool:
+    """Return the process-wide default warm ACP transport pool."""
+    return _DEFAULT_ACP_TRANSPORT_POOL
+
+
+def close_default_acp_transport_pool() -> None:
+    """Close and evict every idle transport held in the default ACP transport pool."""
+    _DEFAULT_ACP_TRANSPORT_POOL.close_all()
+
+
+atexit.register(close_default_acp_transport_pool)
+
+
+def _supports_pooled_lifecycle(session: Any) -> bool:
+    required = (
+        "open_transport",
+        "attach_session",
+        "prompt_turn",
+        "detach_session",
+        "is_transport_alive",
+        "rebind_attempt",
+        "close",
+    )
+    return all(callable(getattr(session, name, None)) for name in required)
 
 
 def run_acp_turn(
@@ -2322,32 +2600,164 @@ def run_acp_turn(
     append_logs: bool,
     lease_lost: threading.Event,
     dispatched_state: dict[str, bool] | None = None,
+    strict_config: bool = True,
     on_poll_tick: Callable[[], None] | None = None,
+    transport_pool: ACPTransportPool | None = None,
+    use_pool: bool = True,
 ) -> ACPTurnResult:
-    """Execute one real-time streaming ACP turn (or signal pre-turn fallback to CLI)."""
-    session = ACPClientSession(
-        binary=binary,
-        work_dir=work_dir,
-        attempt_dir=attempt_dir,
-        env=env,
-        access=access,
-        sandbox_mode=sandbox_mode,
-        disable_shell_tools=disable_shell_tools,
-        watchdog=watchdog,
-        tracker=tracker,
-        events_file=events_file,
-        stderr_file=stderr_file,
-        append_logs=append_logs,
-        lease_lost=lease_lost,
-        dispatched_state=dispatched_state,
-        on_poll_tick=on_poll_tick,
+    """Execute one real-time streaming ACP turn, reusing warm pooled transports by default."""
+
+    def _make_session() -> ACPClientSession:
+        if ACPClientSession is _REAL_ACP_CLIENT_SESSION:
+            return ACPClientSession(
+                binary=binary,
+                work_dir=work_dir,
+                attempt_dir=attempt_dir,
+                env=env,
+                access=access,
+                sandbox_mode=sandbox_mode,
+                disable_shell_tools=disable_shell_tools,
+                watchdog=watchdog,
+                tracker=tracker,
+                events_file=events_file,
+                stderr_file=stderr_file,
+                append_logs=append_logs,
+                lease_lost=lease_lost,
+                dispatched_state=dispatched_state,
+                strict_config=strict_config,
+                on_poll_tick=on_poll_tick,
+            )
+        return ACPClientSession(
+            binary=binary,
+            work_dir=work_dir,
+            attempt_dir=attempt_dir,
+            env=env,
+            access=access,
+            sandbox_mode=sandbox_mode,
+            disable_shell_tools=disable_shell_tools,
+            watchdog=watchdog,
+            tracker=tracker,
+            events_file=events_file,
+            stderr_file=stderr_file,
+            append_logs=append_logs,
+            lease_lost=lease_lost,
+            dispatched_state=dispatched_state,
+            on_poll_tick=on_poll_tick,
+        )
+
+    # Compatibility guard: never pool monkeypatched fake/mock sessions in the process-wide default pool.
+    if not use_pool or (transport_pool is None and ACPClientSession is not _REAL_ACP_CLIENT_SESSION):
+        session = _make_session()
+        if ACPClientSession is _REAL_ACP_CLIENT_SESSION:
+            return session.run_turn(
+                prompt_text=prompt_text,
+                model=model,
+                effort=effort,
+                resume_session_id=resume_session_id,
+                strict_config=strict_config,
+            )
+        return session.run_turn(
+            prompt_text=prompt_text,
+            model=model,
+            effort=effort,
+            resume_session_id=resume_session_id,
+        )
+
+    pool = transport_pool if transport_pool is not None else _DEFAULT_ACP_TRANSPORT_POOL
+    key = ACPTransportKey(
+        binary=str(binary),
+        resolved_work_dir=_resolve_work_dir_key(work_dir),
+        env_digest=_env_digest(env),
+        access_mode=access.value if isinstance(access, AccessMode) else str(access),
+        sandbox_mode=str(sandbox_mode),
+        disable_shell_tools=bool(disable_shell_tools),
     )
-    return session.run_turn(
-        prompt_text=prompt_text,
-        model=model,
-        effort=effort,
-        resume_session_id=resume_session_id,
-    )
+
+    session, warm_hit = pool.acquire(key, _make_session)
+    if not _supports_pooled_lifecycle(session):
+        try:
+            return session.run_turn(
+                prompt_text=prompt_text,
+                model=model,
+                effort=effort,
+                resume_session_id=resume_session_id,
+            )
+        finally:
+            pool.release(key, session, healthy=False)
+
+    healthy = False
+    force_kill = False
+    try:
+        try:
+            if warm_hit:
+                session.rebind_attempt(
+                    attempt_dir=attempt_dir,
+                    watchdog=watchdog,
+                    tracker=tracker,
+                    events_file=events_file,
+                    stderr_file=stderr_file,
+                    append_logs=append_logs,
+                    lease_lost=lease_lost,
+                    dispatched_state=dispatched_state,
+                    strict_config=strict_config,
+                    on_poll_tick=on_poll_tick,
+                )
+                if not session.is_transport_alive():
+                    warm_hit = False
+                    ok, reason = session.open_transport()
+                    if not ok:
+                        force_kill = True
+                        return session._last_error_result or session._fallback_result(reason)
+            else:
+                ok, reason = session.open_transport()
+                if not ok:
+                    force_kill = True
+                    return session._last_error_result or session._fallback_result(reason)
+
+            ok, reason = session.attach_session(
+                model=model,
+                effort=effort,
+                resume_session_id=resume_session_id,
+                strict_config=strict_config,
+            )
+            if not ok:
+                force_kill = True
+                return session._last_error_result or session._fallback_result(reason)
+
+            result = session.prompt_turn(prompt_text, process_warm_hit=warm_hit)
+            turn_clean = (
+                not session._transport_dirty
+                and not result.fallback_to_cli
+                and result.exit_code == 0
+                and not result.timed_out_reason
+                and not result.event_errors
+                and not lease_lost.is_set()
+            )
+            if not turn_clean:
+                force_kill = True
+            detached_ok = bool(session.detach_session())
+            if not detached_ok:
+                force_kill = True
+            healthy = bool(turn_clean and detached_ok and session.is_transport_alive())
+            return result
+        except Exception as exc:
+            force_kill = True
+            healthy = False
+            if not getattr(session, "_turn_dispatched", False):
+                return session._fallback_result(f"pre-turn exception: {type(exc).__name__}: {exc}")
+            raise
+        finally:
+            if not healthy:
+                if force_kill:
+                    session._transport_dirty = True
+                pool.release(key, session, healthy=False)
+            else:
+                pool.release(key, session, healthy=True)
+    except Exception as exc:
+        if getattr(session, "_turn_dispatched", False):
+            with suppress(AttributeError, TypeError):
+                setattr(exc, "_acp_turn_dispatched", True)
+        raise
 
 
 __all__ = [
@@ -2355,6 +2765,8 @@ __all__ = [
     "ACPTransportKey",
     "ACPTransportPool",
     "ACPTurnResult",
+    "close_default_acp_transport_pool",
     "evaluate_acp_permission",
+    "get_default_acp_transport_pool",
     "run_acp_turn",
 ]

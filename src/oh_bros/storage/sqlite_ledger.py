@@ -690,6 +690,36 @@ class Ledger:
                     entry["depends_on"] = []
         return holders
 
+    @staticmethod
+    def _transitive_dependency_ancestors(
+        conn: sqlite3.Connection, run_id: str, depends_on: list[str]
+    ) -> set[str]:
+        """Return every transitive `depends_on` ancestor of `depends_on` within `run_id`.
+
+        Parallel write-scope safety only requires *serialization*, so a task that transitively
+        depends on an active writer (A -> B -> C) must be allowed to reuse that writer's scope:
+        the DAG guarantees C never runs until A and B have completed.
+        """
+        rows = conn.execute(
+            "SELECT task_id, depends_on_json FROM tasks WHERE run_id = ?", (run_id,)
+        ).fetchall()
+        parents: dict[str, list[str]] = {}
+        for row in rows:
+            try:
+                raw = json.loads(row["depends_on_json"] or "[]")
+            except (TypeError, ValueError):
+                raw = []
+            parents[str(row["task_id"])] = [str(dep) for dep in raw] if isinstance(raw, list) else []
+        ancestors: set[str] = set()
+        stack = [str(dep) for dep in depends_on]
+        while stack:  # `ancestors` doubles as the visited set, so cycles terminate.
+            dep = stack.pop()
+            if dep in ancestors:
+                continue
+            ancestors.add(dep)
+            stack.extend(parents.get(dep, []))
+        return ancestors
+
     def _check_same_run_overlaps(
         self,
         conn: sqlite3.Connection,
@@ -701,7 +731,7 @@ class Ledger:
         self_task_id: str | None = None,
     ) -> None:
         holders = self._active_write_holders(conn, run_id, exclude_task_id=self_task_id)
-        dep_set = set(depends_on)
+        dep_set = self._transitive_dependency_ancestors(conn, run_id, depends_on)
         conflicts: list[dict[str, Any]] = []
         for holder_id, info in holders.items():
             if holder_id in dep_set or (competing_group and competing_group == info["competing_group"]):

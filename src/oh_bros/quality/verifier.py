@@ -21,13 +21,16 @@ import fnmatch
 import hashlib
 import json
 import os
+import posixpath
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -86,6 +89,7 @@ class VerificationSummary:
     cleaned_artifacts: list[str] = field(default_factory=list)
     unrestored_artifacts: list[str] = field(default_factory=list)
     overlay_errors: list[str] = field(default_factory=list)
+    diagnostics: list[str] = field(default_factory=list)
     parallel_workers: int = 1
     wall_clock_s: float = 0.0
     sum_check_s: float = 0.0
@@ -109,6 +113,8 @@ class ShadowComparisonResult(BaseModel):
     affected_failed: list[str] = Field(default_factory=list)
     full_failed: list[str] = Field(default_factory=list)
     quarantined_paths: list[str] = Field(default_factory=list)
+    quarantine_corrupt: bool = False
+    quarantine_backup: str = ""
 
 
 # Any change here forces the full suite instead of a heuristic affected-test subset.
@@ -132,6 +138,9 @@ FORCE_FULL_PATH_PATTERNS: tuple[str, ...] = (
     "poetry.lock",
 )
 _FORCE_FULL_AST_TRIGGERS = frozenset({"A1", "A5"})
+# Sentinel surfaced by `load_quarantined_paths` when the durable store is unreadable/corrupt.  It
+# forces the full suite so affected-only selection is never trusted on unknown quarantine state.
+QUARANTINE_CORRUPT_SENTINEL = "<quarantine-corrupt>"
 _DMYPY_DAEMON_CRASH_MARKERS = (
     "daemon crashed",
     "daemon stopped",
@@ -142,10 +151,14 @@ _AFFECTED_TEST_ROOTS = ("tests/", "test/")
 
 
 def _normalize_rel(path: str) -> str:
-    clean = str(path).replace("\\", "/").strip()
+    clean = str(path).replace("\\", "/").strip().lstrip("/")
+    if not clean:
+        return ""
+    clean = posixpath.normpath(clean)
+    if clean in ("", "."):
+        return ""
     while clean.startswith("./"):
         clean = clean[2:]
-    clean = clean.lstrip("/")
     return clean
 
 
@@ -172,6 +185,7 @@ def detect_force_full_triggers(
     changed_files: Sequence[str],
     diff_text: str = "",
     quarantined_paths: Sequence[str] = (),
+    project_root: Path | None = None,
 ) -> list[str]:
     """Return deterministic reasons a full-suite run is mandatory (empty list => affected OK)."""
     reasons: list[str] = []
@@ -182,15 +196,29 @@ def detect_force_full_triggers(
     for rel in rels:
         if _force_full_path_matches(rel):
             reasons.append(f"force_full_path:{rel}")
-    quarantined = {_normalize_rel(path) for path in quarantined_paths if _normalize_rel(path)}
+    normalized_quarantine = {_normalize_rel(path) for path in quarantined_paths if _normalize_rel(path)}
+    if QUARANTINE_CORRUPT_SENTINEL in normalized_quarantine:
+        reasons.append("quarantine_corrupt")
+    quarantined = {_fold(path) for path in normalized_quarantine if path != QUARANTINE_CORRUPT_SENTINEL}
     for rel in rels:
-        if rel in quarantined:
+        if _fold(rel) in quarantined:
             reasons.append(f"quarantined_path:{rel}")
+    if project_root is not None:
+        # A changed module that no longer exists on disk was deleted or renamed; reverse-import
+        # traversal cannot see it, so affected-only selection must never be trusted.
+        for rel in rels:
+            if not rel.endswith(".py"):
+                continue
+            candidate = project_root.joinpath(*rel.split("/"))
+            if rel.startswith("../") or not candidate.is_file() or is_reparse_or_symlink(candidate):
+                reasons.append("deleted_or_renamed_module")
+                break
     if diff_text.strip():
         outcome = evaluate_diff_ast_ratchet(current_risk=RiskLevel.LOW, diff_text=diff_text)
-        for event in outcome.events:
-            if event.trigger_id in _FORCE_FULL_AST_TRIGGERS:
-                reasons.append(f"ast_trigger:{event.trigger_id}")
+        matched = list(dict.fromkeys([*outcome.matched_triggers, *(event.trigger_id for event in outcome.events)]))
+        for trigger_id in matched:
+            if trigger_id in _FORCE_FULL_AST_TRIGGERS:
+                reasons.append(f"ast_trigger:{trigger_id}")
     return list(dict.fromkeys(reasons))
 
 
@@ -809,6 +837,23 @@ def _module_name(rel: str) -> str:
     return ".".join(part for part in parts if part)
 
 
+def _module_aliases(rel: str) -> set[str]:
+    """Dotted names a source file can be imported as.
+
+    `src/` layout packages are importable as both `src.pkg.mod` (filesystem path) and `pkg.mod`
+    (the installed/`sys.path` view), so tests importing the latter must still map back to the file.
+    """
+    names: set[str] = set()
+    direct = _module_name(rel)
+    if direct:
+        names.add(direct)
+    if rel.startswith("src/"):
+        stripped = _module_name(rel[len("src/"):])
+        if stripped:
+            names.add(stripped)
+    return names
+
+
 def _is_test_module(rel: str) -> bool:
     normalized = _normalize_rel(rel)
     return normalized.endswith(".py") and normalized.startswith(_AFFECTED_TEST_ROOTS)
@@ -860,7 +905,8 @@ def _build_import_graph(project_root: Path) -> tuple[set[str], dict[str, set[str
         if not rel.endswith(".py"):
             continue
         rels.append(rel)
-        module_files.setdefault(_module_name(rel), rel)
+        for alias in _module_aliases(rel):
+            module_files.setdefault(alias, rel)
     importers: dict[str, set[str]] = {}
     for rel in rels:
         full = project_root.joinpath(*rel.split("/"))
@@ -913,6 +959,7 @@ def select_affected_tests(
         changed_files=changed_files,
         diff_text=diff_text,
         quarantined_paths=quarantined_paths,
+        project_root=project_root,
     )
     if reasons:
         return AffectedTestsPlan(mode="full", force_full_reasons=reasons)
@@ -929,7 +976,14 @@ def select_affected_tests(
                 if clean:
                     coverage_hits.add(clean)
     static_hits = set(_static_affected_tests(project_root, normalized))
-    selected = sorted(coverage_hits | static_hits)
+    # Only direct test files that still exist as real regular files inside the tree may constrain a
+    # heuristic subset: a symlink or deleted path must never suppress the full-suite fallback.
+    existing_files = set(_walk_files(project_root))
+    selected = sorted(
+        test for test in (coverage_hits | static_hits) if test in existing_files
+    )
+    static_hits = {test for test in static_hits if test in existing_files}
+    coverage_hits = {test for test in coverage_hits if test in existing_files}
     if not selected:
         return AffectedTestsPlan(mode="full", force_full_reasons=["no_affected_tests_mapped"])
     return AffectedTestsPlan(
@@ -942,21 +996,61 @@ def select_affected_tests(
 
 # ── Shadow full-suite falsification guard ────────────────────────────────────
 
+_QUARANTINE_THREAD_LOCK = threading.Lock()
 
-def load_quarantined_paths(quarantine_store: Path) -> list[str]:
-    """Read the durable quarantine set; tolerate missing/corrupt stores by failing to an empty set."""
-    if not quarantine_store.is_file():
-        return []
+
+def _read_quarantine_store(quarantine_store: Path) -> tuple[list[str], bool]:
+    """Return `(paths, corrupt)`. Missing store => empty/healthy; unreadable/invalid => corrupt."""
+    if not quarantine_store.exists():
+        return [], False
     try:
-        data = json.loads(quarantine_store.read_text(encoding="utf-8"))
+        data: Any = json.loads(quarantine_store.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return []
+        return [], True
     if isinstance(data, dict):
         data = data.get("quarantined_paths", data.get("paths", []))
     if not isinstance(data, list):
-        return []
+        return [], True
     paths = {_normalize_rel(str(item)) for item in data if str(item).strip()}
-    return sorted(path for path in paths if path)
+    return sorted(path for path in paths if path), False
+
+
+@contextmanager
+def _quarantine_lock(quarantine_store: Path) -> Iterator[None]:
+    """Serialize quarantine read-merge-write across threads and processes (sidecar byte lock)."""
+    lock_path = quarantine_store.with_name(quarantine_store.name + ".lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with _QUARANTINE_THREAD_LOCK, lock_path.open("a+b") as lock_file:
+        lock_file.seek(0)
+        if sys.platform == "win32":
+            import msvcrt
+
+            def acquire() -> None:
+                msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            def acquire() -> None:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        deadline = time.monotonic() + 30.0
+        while True:
+            try:
+                acquire()
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.01)
+        yield  # closing the sidecar releases the OS lock on both platforms
+
+
+def load_quarantined_paths(quarantine_store: Path) -> list[str]:
+    """Read the durable quarantine set; unreadable/corrupt stores fail closed via a sentinel."""
+    paths, corrupt = _read_quarantine_store(quarantine_store)
+    if corrupt:
+        return [*paths, QUARANTINE_CORRUPT_SENTINEL]
+    return paths
 
 
 def record_shadow_comparison(
@@ -981,12 +1075,31 @@ def record_shadow_comparison(
     if not missed_cases:
         return result
     if quarantine_store is not None:
-        quarantined = set(load_quarantined_paths(quarantine_store)) | set(normalized_changed)
-        write_text_atomic(
-            quarantine_store,
-            json.dumps(sorted(quarantined), indent=2, ensure_ascii=False) + "\n",
-        )
-        result.quarantined_paths = sorted(quarantined)
+        with _quarantine_lock(quarantine_store):
+            existing, corrupt = _read_quarantine_store(quarantine_store)
+            result.quarantine_corrupt = corrupt
+            writable = True
+            if corrupt:
+                # Preserve the unreadable state instead of silently replacing it, and keep the
+                # sentinel so affected-only mode stays untrusted until an operator repairs it.
+                backup = quarantine_store.with_name(
+                    f"{quarantine_store.name}.corrupt-{time.time_ns()}"
+                )
+                try:
+                    os.replace(quarantine_store, backup)
+                    result.quarantine_backup = str(backup)
+                    existing = []
+                except OSError:
+                    writable = False
+            quarantined = set(existing) | set(normalized_changed)
+            if corrupt:
+                quarantined.add(QUARANTINE_CORRUPT_SENTINEL)
+            if writable:
+                write_text_atomic(
+                    quarantine_store,
+                    json.dumps(sorted(quarantined), indent=2, ensure_ascii=False) + "\n",
+                )
+            result.quarantined_paths = sorted(quarantined)
     else:
         result.quarantined_paths = normalized_changed
     if ledger is not None:
@@ -1051,11 +1164,12 @@ def run_typecheck_with_dmypy_fallback(
     daemon = dmypy_runner or (lambda cmd: _default_typecheck_runner(cmd, cwd=cwd))
     try:
         rc, output = daemon(dmypy_command)
-    except OSError:
+    except (OSError, subprocess.TimeoutExpired):
         return run_mypy()
     rc, output = int(rc), str(output)
     lowered = output.casefold()
-    if rc == 2 or any(marker in lowered for marker in _DMYPY_DAEMON_CRASH_MARKERS):
+    # `rc < 0` means the daemon was killed by a signal; that is never a trustworthy result.
+    if rc < 0 or rc == 2 or any(marker in lowered for marker in _DMYPY_DAEMON_CRASH_MARKERS):
         return run_mypy()
     return rc, output, True
 
@@ -1314,6 +1428,14 @@ def verify_with_frozen_overlay(
             summary.cleaned_artifacts = cleaned
             summary.unrestored_artifacts = unrestorable
 
+    if summary.unrestored_artifacts:
+        # Checks mutated files we could not restore: the tree no longer matches the candidate, so
+        # this verification must never be exported as a passing proof.
+        summary.all_passed = False
+        summary.diagnostics.append(
+            "Checks left unrestorable workspace mutations: "
+            + ", ".join(summary.unrestored_artifacts)
+        )
     if summary.test_tampering_detected or summary.overlay_errors:
         summary.all_passed = False
     return summary
