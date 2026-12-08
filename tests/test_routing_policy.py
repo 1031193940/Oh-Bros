@@ -89,7 +89,9 @@ def test_denied_models_and_audited_pin(oh_env, pattern):
     configure(oh_env, denied_models=[pattern])
     model = agent.model_options[0].slug
     assert route(oh_env, [agent], model=model).selected_agent is None
-    assert route(oh_env, [agent], role="design").selected_tier == "workhorse"
+    # R-IQ: the deliverable flagship floor now fails closed even when the only flagship is denied.
+    # An explicit downgrade opt-in keeps the legacy workhorse fallback observable.
+    assert route(oh_env, [agent], role="design", allow_tier_downgrade=True).selected_tier == "workhorse"
     decision = route(oh_env, [agent], model=model, override_reason="compare archived output")
     assert decision.selected_model == model and decision.policy_override
     assert "compare archived output" in decision.degraded_reason
@@ -162,13 +164,15 @@ def test_dsh_model_overrides_effort_ladder_and_floor(oh_env, tmp_path, providers
     assert (option.provider_channel, option.family) == ("copilot:default", "anthropic")
     harness = _agent("deepseek-harness", "anthropic", [option])
     configure(oh_env, min_effort="xhigh")
-    assert route(oh_env, [harness]).selected_effort == "max"
+    # Explore is non-deliverable, so this case isolates the explicit effort floor from R-IQ's
+    # deliverable flagship tier floor.
+    assert route(oh_env, [harness], role="explore", risk="low").selected_effort == "max"
     option = harness.model_options[0]
     option.efforts = ["low", "medium"]
-    result = route(oh_env, [harness])
+    result = route(oh_env, [harness], role="explore", risk="low")
     assert result.selected_effort == "medium" and "Clamped effort" in result.degraded_reason
     configure(oh_env, min_effort="xhigh", on_effort_floor_unmet="strict")
-    assert "cannot meet min_effort" in route(oh_env, [harness]).degraded_reason
+    assert "cannot meet min_effort" in route(oh_env, [harness], role="explore", risk="low").degraded_reason
 
 
 @pytest.mark.parametrize(("native_policy", "agent_id", "role", "tier"), [
@@ -292,7 +296,7 @@ def test_oversized_family_index_preserves_policy_and_roster_ref(policy):
 def test_prepare_override_and_reroute_after_role_floor_change(oh_env, monkeypatch, tmp_path):
     first = _tri_agent()
     second = _tri_agent("alternate", "second", "second:default")
-    second.model_options[0].efforts = ["medium"]
+    second.model_options[0].efforts = ["low"]
     monkeypatch.setattr(DiscoveryEngine, "discover", lambda self, **kwargs: [first, second])
     base = dict(run_id="policy", project_root=str(tmp_path), goal="read")
     prepared = json.loads(mcp_server.oh_bros_prepare(**base, request_id="initial", tier="fast"))
@@ -302,14 +306,14 @@ def test_prepare_override_and_reroute_after_role_floor_change(oh_env, monkeypatc
     (oh_env.config_dir / "preferences.yaml").write_text("routing: [", encoding="utf-8")
     assert "Invalid routing preferences" in json.loads(mcp_server.oh_bros_decide(**reroute))["error"]
     assert not (oh_env.runs_dir / "policy" / "handoffs").exists()
-    configure(oh_env, per_role={"implement": {"min_tier": "flagship", "min_effort": "high"}})
+    configure(oh_env, per_role={"implement": {"min_tier": "flagship", "min_effort": "medium"}})
     pinned = json.loads(mcp_server.oh_bros_decide(**reroute, reroute_agent="alternate"))
     assert not pinned["ok"] and "below min_tier" in pinned["error"]
     kept = json.loads(mcp_server.oh_bros_decide(**{**reroute, "task_id": audited["task_id"]}))
     assert kept["ok"] and kept["tier"] == "fast" and "replay" in kept["degraded"]
     moved = json.loads(mcp_server.oh_bros_decide(**reroute))
     assert moved["ok"] and moved["agent"] == "alternate" and moved["tier"] == "flagship"
-    assert (moved["model"], moved["effort"]) == (second.model_options[0].slug, "medium")
+    assert (moved["model"], moved["effort"]) == (second.model_options[0].slug, "low")
     assert "Clamped effort" in moved["degraded"]
     ledger = Ledger(oh_env.db_path)
     assert json.loads(ledger.get_task(prepared["task_id"])["brief_json"])["tier"] == "flagship"

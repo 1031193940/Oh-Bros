@@ -830,3 +830,153 @@ def test_git_state_ref_accepts_sha256_commit_lengths():
         assert blind._resolve_git_state_ref(Path("."), sha256) == sha256
     finally:
         blind._run_git = original
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Codex Round-3 Part A regressions (t-dda48a8946): findings 1-7 + path spaces.
+# ═══════════════════════════════════════════════════════════════════════════════
+
+
+# ── R3 Finding 1: deliverable flagship floor never degrades without a flagship ─
+
+
+@pytest.mark.parametrize("role", ["design", "implement", "verify_review"])
+def test_r3_deliverable_flagship_floor_fails_closed_without_a_viable_flagship(paths, role):
+    from oh_bros.routing.router import Router
+
+    router = Router(ledger_for(paths), paths=paths)
+    agent = _agent(options=[_opt("solo-workhorse", ModelTier.WORKHORSE, efforts=("high",))])
+    decision = router.route(brief(role=role, risk="medium"), [agent])
+    assert decision.selected_agent is None
+    assert "flagship" in (decision.degraded_reason or "")
+
+
+# ── R3 Finding 2: explicit `min_effort: high` still rejects sub-high maxima ──
+
+
+def test_r3_explicit_high_policy_effort_floor_rejects_medium_max_deliverable(paths):
+    from oh_bros.paths import save_yaml_file
+    from oh_bros.routing.router import Router
+
+    save_yaml_file(
+        paths.config_dir / "preferences.yaml",
+        {"routing": {"min_effort": "high"}},
+    )
+    router = Router(ledger_for(paths), paths=paths)
+    agent = _agent(options=[_opt("solo-flagship", ModelTier.FLAGSHIP, efforts=("medium",))])
+    decision = router.route(brief(role="design", risk="medium"), [agent])
+    assert decision.selected_agent is None
+    assert any("min_effort" in reason for reason in decision.filtered_out.values())
+
+
+# ── R3 Finding 3: dict/JSON secret quoting is per-quote, not cross-quote ─────
+
+
+@pytest.mark.parametrize("literal", [
+    '{"password": "fixture\'s-value"}',
+    "{'api_key': 'fixture\"s-value'}",
+])
+def test_r3_dict_secret_quoting_does_not_block_redaction(literal):
+    from oh_bros.quality import blind_review as blind
+
+    rendered = blind._sanitize_text(f"payload = {literal}")
+    assert "fixture's-value" not in rendered and 'fixture"s-value' not in rendered
+    assert "[REDACTED_SECRET]" in rendered
+
+
+# ── R3 Finding 4: POSIX snapshot reads are bound to the open root descriptor ─
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="dir_fd/O_NOFOLLOW are POSIX semantics")
+def test_r3_snapshot_parent_symlink_swap_cannot_escape_root(tmp_path, monkeypatch):
+    import hashlib
+
+    from oh_bros.workspace import isolation
+
+    root = tmp_path / "root"
+    outside = tmp_path / "outside"
+    put(root, "pkg/sub/amount.py", "inside = 1\n")
+    put(outside, "amount.py", "outside = 1\n")
+
+    def hostile_walk(top, followlinks=False):
+        # The directory was enumerated while real; the attacker swaps it for a symlink before the
+        # file is read.  A path-based read follows the parent link outside the root.
+        shutil.rmtree(root / "pkg" / "sub")
+        (root / "pkg" / "sub").symlink_to(outside, target_is_directory=True)
+        yield (str(root / "pkg" / "sub"), [], ["amount.py"])
+
+    monkeypatch.setattr(isolation.os, "walk", hostile_walk)
+    hashes = isolation.snapshot_directory_hashes(root)
+    assert hashes["pkg/sub/amount.py"] == "<unreadable>"
+    assert hashes["pkg/sub/amount.py"] != hashlib.sha256(b"outside = 1\n").hexdigest()
+
+
+# ── R3 Finding 5: `diff --git` paths with spaces are never tokenized ─────────
+
+
+def test_r3_diff_git_path_with_spaces_resolves_without_tokenizing():
+    from oh_bros.routing.ratchet import _parse_diff
+
+    path = "tests/test invoice.py"
+    patch = diff(
+        "def test_invoice():\n    assert total() == 2\n",
+        "def test_invoice():\n    pass\n",
+        path,
+    )
+    parsed = _parse_diff(patch)
+    assert parsed.files == [path]
+    assert {file for file, _text, _line in parsed.added + parsed.removed} == {path}
+    outcome = ratchet(patch)
+    assert outcome.risk_after == RiskLevel.HIGH and "A5" in triggers(outcome)
+
+
+# ── R3 Finding 6: hunk line counts stop `---`/`+++` body lines looking like headers ─
+
+
+def test_r3_hunk_body_lines_looking_like_file_headers_stay_in_hunk():
+    from oh_bros.routing.ratchet import _parse_diff
+
+    old = "note = 1\n-- legacy note\nreturn 1\n"
+    new = "note = 1\n++ added note\nreturn 1\n"
+    parsed = _parse_diff(diff(old, new))
+    assert [text for _file, text, _line in parsed.removed] == ["-- legacy note"]
+    assert [text for _file, text, _line in parsed.added] == ["++ added note"]
+    assert parsed.files == [SOURCE]
+
+
+# ── R3 Finding 7a: standalone `*,` / `/,` separators are signature edits ─────
+
+
+@pytest.mark.parametrize("separator", ["*,", "/,"])
+def test_r3_standalone_signature_separator_removal_triggers_a1(separator):
+    patch = (
+        f"diff --git a/{SOURCE} b/{SOURCE}\n"
+        f"--- a/{SOURCE}\n+++ b/{SOURCE}\n"
+        "@@ -2,3 +2,2 @@ def public_fn(\n"
+        "     first,\n"
+        f"-    {separator}\n"
+        "     second,\n"
+    )
+    outcome = ratchet(patch)
+    assert outcome.risk_after == RiskLevel.HIGH and "A1" in triggers(outcome)
+
+
+# ── R3 Finding 7b: subprocess exec kwargs escalate beyond the hunk/no project root ─
+
+
+@pytest.mark.parametrize(
+    "kwarg", ["cwd", "executable", "shell", "preexec_fn", "creationflags", "startupinfo"],
+)
+def test_r3_subprocess_exec_kwarg_edit_beyond_hunk_triggers_a3(kwarg):
+    patch = (
+        f"diff --git a/{SOURCE} b/{SOURCE}\n"
+        f"--- a/{SOURCE}\n+++ b/{SOURCE}\n"
+        "@@ -4,3 +4,3 @@\n"
+        "         check=True,\n"
+        f"-        {kwarg}=old_value,\n"
+        f"+        {kwarg}=new_value,\n"
+        "         capture_output=True,\n"
+    )
+    # The opening `subprocess.run(` line is outside the hunk and project_root is None.
+    outcome = ratchet(patch)
+    assert outcome.risk_after == RiskLevel.HIGH and "A3" in triggers(outcome)

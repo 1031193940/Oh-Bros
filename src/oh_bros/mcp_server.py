@@ -80,6 +80,7 @@ from oh_bros.storage.mission_view import (
     build_run_task_risk_meta,
     compact_ratchet_events,
     compute_task_risk_meta,
+    read_task_triage_snapshot,
     update_mission_file,
     write_task_triage_snapshot,
 )
@@ -995,6 +996,89 @@ def _check_review_target_verified(
     return None
 
 
+def _cleanup_aborted_prepared_task(ledger: Ledger, task_id: str, run_dir: Path) -> None:
+    """Delete a freshly inserted PREPARED task row (plus its leases/ratchet) when triage persistence fails."""
+    try:
+        with ledger._tx(immediate=True) as conn:
+            conn.execute("DELETE FROM risk_ratchet WHERE task_id = ?", (task_id,))
+            conn.execute("DELETE FROM scope_leases WHERE task_id = ?", (task_id,))
+            conn.execute(
+                "DELETE FROM tasks WHERE task_id = ? AND state = ? AND revision = 1 AND attempt = 0",
+                (task_id, TaskState.PREPARED.value),
+            )
+    except sqlite3.Error:
+        pass
+    try:
+        task_dir = run_dir / "tasks" / task_id
+        if task_dir.is_dir():
+            task_dir.rmdir()
+    except OSError:
+        pass
+
+
+def _ensure_replay_triage_snapshot(
+    task_row: dict[str, Any],
+    stored_brief: TaskBrief,
+    *,
+    ledger: Ledger,
+    project_root: Path,
+    policy: RoutingPolicy,
+    run_dir: Path,
+) -> None:
+    """Verify `triage.json` exists on idempotent replay; write it fail-closed if missing."""
+    task_id = str(task_row["task_id"])
+    if read_task_triage_snapshot(run_dir, task_id) is not None:
+        return
+    existing_run = ledger.get_run(str(task_row["run_id"]))
+    contract_root = (
+        Path(existing_run["project_root"]).expanduser().resolve()
+        if existing_run is not None and existing_run.get("project_root")
+        else project_root
+    )
+    triage_root = contract_root if contract_root.is_dir() else None
+    contract = load_project_contract(contract_root)
+    triage = triage_task_brief(stored_brief, project_root=triage_root, contract=contract)
+    risk_static = triage.risk_static
+    for ev in ledger.get_risk_ratchet(task_id):
+        trig = str(ev.get("trigger_id") or "")
+        if trig.startswith(("S", "U")):
+            try:
+                ev_risk = RiskLevel(str(ev.get("new_risk") or "").strip().lower())
+                if _RISK_RANK[ev_risk] > _RISK_RANK[risk_static]:
+                    risk_static = ev_risk
+            except ValueError:
+                pass
+    try:
+        lane_checks, _ = merge_effective_checks(
+            stored_brief.acceptance_criteria,
+            contract,
+            scope_paths=stored_brief.write_scope,
+            include_project_checks=(stored_brief.access == AccessMode.WRITE),
+        )
+        has_checks = any((ac.check or "").strip() for ac in lane_checks)
+    except ValueError:
+        has_checks = any((ac.check or "").strip() for ac in stored_brief.acceptance_criteria) or bool(
+            contract.verification.frozen_checks
+        )
+    lane_plan = select_lane(
+        risk_effective=risk_static,
+        brief=stored_brief.model_copy(update={"risk": risk_static}),
+        has_checks=has_checks,
+        min_lane=policy.min_lane,
+    )
+    write_task_triage_snapshot(
+        run_dir,
+        task_id,
+        {
+            "risk_static": risk_static.value,
+            "lane": lane_plan.lane.value,
+            "has_checks": bool(has_checks),
+            "min_lane": policy.min_lane,
+            "friction_removed": [f.model_dump(mode="json") for f in lane_plan.friction_removed],
+        },
+    )
+
+
 @mcp.tool()
 @_serialize_task_mutation
 def oh_bros_prepare(
@@ -1170,6 +1254,21 @@ def oh_bros_prepare(
                 and existing["prompt_path"] and not existing["worktree_path"]):
             return _err("Native workspace preparation is incomplete; use continue to retry.",
                         task_id=existing["task_id"], revision=existing["revision"])
+        try:
+            _ensure_replay_triage_snapshot(
+                existing,
+                stored,
+                ledger=ledger,
+                project_root=proj,
+                policy=policy,
+                run_dir=paths.runs_dir / run_id,
+            )
+        except OSError as exc:
+            return _err(
+                f"Failed to persist task triage snapshot: {exc}",
+                task_id=existing["task_id"],
+                revision=existing["revision"],
+            )
         existing_receipt = _prepare_receipt(existing, created=False)
         existing_receipt.update(
             compute_task_risk_meta(
@@ -1405,6 +1504,21 @@ def oh_bros_prepare(
         return _err(str(exc))
 
     if not created_new:
+        try:
+            _ensure_replay_triage_snapshot(
+                task_row,
+                brief,
+                ledger=ledger,
+                project_root=proj,
+                policy=policy,
+                run_dir=paths.runs_dir / run_id,
+            )
+        except OSError as exc:
+            return _err(
+                f"Failed to persist task triage snapshot: {exc}",
+                task_id=task_row["task_id"],
+                revision=task_row["revision"],
+            )
         replay_receipt = _prepare_receipt(task_row, created=False)
         replay_receipt.update(
             compute_task_risk_meta(
@@ -1435,25 +1549,7 @@ def oh_bros_prepare(
         if _RISK_RANK[sig.risk] > _RISK_RANK[running_risk]:
             running_risk = sig.risk
 
-    if task_row["agent_id"] == "native:self" and brief.access == AccessMode.WRITE:
-        try:
-            run_row = ledger.get_run(run_id)
-            if run_row is None:
-                raise RuntimeError(f"Run '{run_id}' not found")
-            task_row = prepare_native_write_workspace(task_row, run_row, brief, ledger=ledger, paths=paths)
-        except (sqlite3.Error, ValueError, OSError, RuntimeError, SubprocessError) as exc:
-            return _err(f"Native workspace preparation failed: {exc}", task_id=task_row["task_id"], revision=task_row["revision"])
-
-    persisted_ratchet = ledger.get_risk_ratchet(task_row["task_id"])
-    effective_risk_str = ledger.get_effective_risk(task_row["task_id"], default_risk=triage.risk_static.value)
     friction_removed_dump = [f.model_dump(mode="json") for f in lane_plan.friction_removed]
-    whitebox_meta: dict[str, Any] = {
-        "lane": lane_plan.lane.value,
-        "risk_static": triage.risk_static.value,
-        "risk_effective": effective_risk_str,
-        "ratchet_events": compact_ratchet_events(persisted_ratchet),
-        "friction_removed": friction_removed_dump,
-    }
     try:
         write_task_triage_snapshot(
             paths.runs_dir / run_id,
@@ -1467,11 +1563,27 @@ def oh_bros_prepare(
             },
         )
     except OSError as exc:
-        return _err(
-            f"Failed to persist task triage snapshot: {exc}",
-            task_id=task_row["task_id"],
-            revision=task_row["revision"],
-        )
+        _cleanup_aborted_prepared_task(ledger, str(task_row["task_id"]), paths.runs_dir / run_id)
+        return _err(f"Failed to persist task triage snapshot: {exc}")
+
+    if task_row["agent_id"] == "native:self" and brief.access == AccessMode.WRITE:
+        try:
+            run_row = ledger.get_run(run_id)
+            if run_row is None:
+                raise RuntimeError(f"Run '{run_id}' not found")
+            task_row = prepare_native_write_workspace(task_row, run_row, brief, ledger=ledger, paths=paths)
+        except (sqlite3.Error, ValueError, OSError, RuntimeError, SubprocessError) as exc:
+            return _err(f"Native workspace preparation failed: {exc}", task_id=task_row["task_id"], revision=task_row["revision"])
+
+    persisted_ratchet = ledger.get_risk_ratchet(task_row["task_id"])
+    effective_risk_str = ledger.get_effective_risk(task_row["task_id"], default_risk=triage.risk_static.value)
+    whitebox_meta: dict[str, Any] = {
+        "lane": lane_plan.lane.value,
+        "risk_static": triage.risk_static.value,
+        "risk_effective": effective_risk_str,
+        "ratchet_events": compact_ratchet_events(persisted_ratchet),
+        "friction_removed": friction_removed_dump,
+    }
 
     run_row_now = ledger.get_run(run_id)
     if run_row_now is not None:
@@ -2158,60 +2270,49 @@ def oh_bros_decide(
                 cur_agent = ledger.get_agent_record(cur_agent_id)
             stored_model = str(task_row.get("model") or "").strip()
             stored_channel = task_row.get("provider_channel")
-            cur_effort_norm = str(task_row.get("effort") or "").strip().lower()
             if cur_agent is None:
-                cur_tier = _normalize_tier(task_row.get("tier")) or _infer_tier_from_slug(
-                    stored_model or None, paths
+                return _err(
+                    f"Task '{task_id}' ratcheted to RiskLevel.CRITICAL (requires flagship + xhigh), "
+                    f"but current agent '{cur_agent_id or 'unknown'}' was not found in discovery or ledger; "
+                    "use decision='reroute'."
                 )
-                if cur_tier != ModelTier.FLAGSHIP.value:
-                    return _err(
-                        f"Task '{task_id}' ratcheted to RiskLevel.CRITICAL (requires flagship + xhigh), "
-                        f"but current tier is '{cur_tier or 'unknown'}'; use decision='reroute'."
-                    )
-                if EFFORT_RANK.get(cur_effort_norm, -1) < EFFORT_RANK["xhigh"]:
-                    return _err(
-                        f"Task '{task_id}' ratcheted to RiskLevel.CRITICAL (requires flagship + xhigh), "
-                        "but current agent capabilities cannot be verified; use decision='reroute'."
-                    )
-                new_effort = cur_effort_norm
+            if stored_model:
+                cur_opt = _exact_model_option(cur_agent, stored_model, stored_channel)
             else:
-                if stored_model:
-                    cur_opt = _exact_model_option(cur_agent, stored_model, stored_channel)
-                else:
-                    cur_opt = (
-                        _exact_model_option(cur_agent, cur_agent.default_model, stored_channel)
-                        if cur_agent.default_model
-                        else None
-                    )
-                    if cur_opt is None and len(cur_agent.model_options) == 1:
-                        cur_opt = cur_agent.model_options[0]
-                if cur_opt is None:
-                    return _err(
-                        f"Task '{task_id}' ratcheted to RiskLevel.CRITICAL (requires flagship + xhigh), "
-                        f"but stored model '{stored_model or cur_agent_id}' is not present in "
-                        f"'{cur_agent_id}' model_options; use decision='reroute'."
-                    )
-                if cur_opt.tier != ModelTier.FLAGSHIP:
-                    return _err(
-                        f"Task '{task_id}' ratcheted to RiskLevel.CRITICAL (requires flagship + xhigh), "
-                        f"but current model '{cur_opt.slug}' has tier '{cur_opt.tier.value}'; "
-                        "use decision='reroute'."
-                    )
-                allowed_efforts = list(cur_opt.efforts or cur_agent.efforts or [])
-                resolved_effort, effort_ok = resolve_effort_for_option(
-                    allowed_efforts, "xhigh", "xhigh", native_exempt=False
+                cur_opt = (
+                    _exact_model_option(cur_agent, cur_agent.default_model, stored_channel)
+                    if cur_agent.default_model
+                    else None
                 )
-                if (
-                    not effort_ok
-                    or not resolved_effort
-                    or EFFORT_RANK.get(resolved_effort, -1) < EFFORT_RANK["xhigh"]
-                ):
-                    return _err(
-                        f"Task '{task_id}' ratcheted to RiskLevel.CRITICAL (requires flagship + xhigh), "
-                        f"but current model '{cur_opt.slug}' cannot run at 'xhigh'; "
-                        "use decision='reroute'."
-                    )
-                new_effort = resolved_effort
+                if cur_opt is None and len(cur_agent.model_options) == 1:
+                    cur_opt = cur_agent.model_options[0]
+            if cur_opt is None:
+                return _err(
+                    f"Task '{task_id}' ratcheted to RiskLevel.CRITICAL (requires flagship + xhigh), "
+                    f"but stored model '{stored_model or cur_agent_id}' is not present in "
+                    f"'{cur_agent_id}' model_options; use decision='reroute'."
+                )
+            if cur_opt.tier != ModelTier.FLAGSHIP:
+                return _err(
+                    f"Task '{task_id}' ratcheted to RiskLevel.CRITICAL (requires flagship + xhigh), "
+                    f"but current model '{cur_opt.slug}' has tier '{cur_opt.tier.value}'; "
+                    "use decision='reroute'."
+                )
+            allowed_efforts = list(cur_opt.efforts or cur_agent.efforts or [])
+            resolved_effort, effort_ok = resolve_effort_for_option(
+                allowed_efforts, "xhigh", "xhigh", native_exempt=False
+            )
+            if (
+                not effort_ok
+                or not resolved_effort
+                or EFFORT_RANK.get(resolved_effort, -1) < EFFORT_RANK["xhigh"]
+            ):
+                return _err(
+                    f"Task '{task_id}' ratcheted to RiskLevel.CRITICAL (requires flagship + xhigh), "
+                    f"but current model '{cur_opt.slug}' cannot run at 'xhigh'; "
+                    "use decision='reroute'."
+                )
+            new_effort = resolved_effort
             brief.effort = new_effort
         brief.session_mode = "resume"
         brief.resume_session_id = task_row.get("session_id")

@@ -491,59 +491,145 @@ def _unverified_families(completed: Sequence[CompletedCheck]) -> list[str]:
 _TRUNCATED_MARKER = "... [truncated]"
 
 
-def _clean_unified_diff_path(raw: str) -> str:
+def _normalize_repo_path(raw: str) -> str:
+    text = str(raw).strip().replace("\\", "/")
+    while text.startswith("./"):
+        text = text[2:]
+    return text.lstrip("/")
+
+
+def _clean_unified_diff_path(raw: str, *, side: Literal["old", "new", "any"] = "any") -> str:
     token = raw.split("\t", 1)[0].strip()
     if len(token) >= 2 and token[0] == '"' and token[-1] == '"':
         token = token[1:-1]
     token = token.replace("\\", "/")
     if token == "/dev/null":
         return ""
-    if token.startswith(("a/", "b/")):
+    if side == "old":
+        if token.startswith("a/"):
+            token = token[2:]
+    elif side == "new":
+        if token.startswith("b/"):
+            token = token[2:]
+    elif token.startswith(("a/", "b/")):
         token = token[2:]
     while token.startswith("./"):
         token = token[2:]
     return token.lstrip("/")
 
 
+def _parse_git_diff_header_paths(line: str, delta_files: Sequence[str]) -> tuple[str, str]:
+    """Extract `(old_path, new_path)` from `diff --git ...` without breaking on spaces."""
+    rest = line[len("diff --git ") :].strip()
+    if not rest:
+        return "", ""
+    if rest.startswith('"'):
+        parts: list[str] = []
+        idx = 0
+        while idx < len(rest) and len(parts) < 2:
+            while idx < len(rest) and rest[idx].isspace():
+                idx += 1
+            if idx >= len(rest):
+                break
+            if rest[idx] == '"':
+                end = idx + 1
+                while end < len(rest):
+                    if rest[end] == "\\" and end + 1 < len(rest):
+                        end += 2
+                        continue
+                    if rest[end] == '"':
+                        end += 1
+                        break
+                    end += 1
+                parts.append(rest[idx:end])
+                idx = end
+            else:
+                end = idx
+                while end < len(rest) and not rest[end].isspace():
+                    end += 1
+                parts.append(rest[idx:end])
+                idx = end
+        if len(parts) == 2:
+            return (
+                _clean_unified_diff_path(parts[0], side="old"),
+                _clean_unified_diff_path(parts[1], side="new"),
+            )
+    if rest.startswith("a/"):
+        if len(rest) >= 5 and (len(rest) - 1) % 2 == 0:
+            half = (len(rest) - 1) // 2
+            if rest[half] == " " and rest[half + 1 : half + 3] == "b/" and rest[2:half] == rest[half + 3 :]:
+                clean = _normalize_repo_path(rest[2:half])
+                return clean, clean
+        for candidate in delta_files:
+            norm = _normalize_repo_path(candidate)
+            suffix = f" b/{norm}"
+            if norm and rest.endswith(suffix):
+                old = _clean_unified_diff_path(rest[: -len(suffix)], side="old")
+                return old or norm, norm
+        split_at = rest.rfind(" b/")
+        if split_at != -1:
+            return (
+                _clean_unified_diff_path(rest[:split_at], side="old"),
+                _clean_unified_diff_path(rest[split_at + 1 :], side="new"),
+            )
+    tokens = rest.split()
+    if len(tokens) >= 2:
+        return (
+            _clean_unified_diff_path(tokens[0], side="old"),
+            _clean_unified_diff_path(tokens[-1], side="new"),
+        )
+    return "", ""
+
+
 def _normalize_diff_for_ast_ratchet(diff_text: str, delta_files: Sequence[str]) -> str:
-    """Inject `diff --git a/<path> b/<path>` headers when unified diffs omit git headers."""
+    """Normalize diff headers to canonical `--- a/<path>` / `+++ b/<path>` preserving spaces."""
     if not diff_text:
         return ""
     lines = diff_text.splitlines()
     out: list[str] = []
-    saw_git_header = False
     saw_any_header = False
+    pending_git: tuple[str, str] | None = None
     idx = 0
     while idx < len(lines):
         line = lines[idx]
         if line.startswith("diff --git "):
-            saw_git_header = True
+            if pending_git is not None:
+                p_old, p_new = pending_git
+                if p_old or p_new:
+                    out.append(f"--- a/{p_old}" if p_old else "--- /dev/null")
+                    out.append(f"+++ b/{p_new}" if p_new else "+++ /dev/null")
             saw_any_header = True
-            out.append(line)
+            pending_git = _parse_git_diff_header_paths(line, delta_files)
             idx += 1
             continue
         if line.startswith("--- ") and idx + 1 < len(lines) and lines[idx + 1].startswith("+++ "):
             next_line = lines[idx + 1]
             saw_any_header = True
-            if not saw_git_header:
-                old_path = _clean_unified_diff_path(line[4:])
-                new_path = _clean_unified_diff_path(next_line[4:])
-                target = new_path or old_path
-                if target:
-                    out.append(f"diff --git a/{target} b/{target}")
-            out.append(line)
-            out.append(next_line)
-            saw_git_header = False
+            pending_git = None
+            old_path = _clean_unified_diff_path(line[4:], side="old")
+            new_path = _clean_unified_diff_path(next_line[4:], side="new")
+            out.append(f"--- a/{old_path}" if old_path else "--- /dev/null")
+            out.append(f"+++ b/{new_path}" if new_path else "+++ /dev/null")
             idx += 2
             continue
-        if line.startswith(("@@ ", "Binary files ")):
-            saw_git_header = False
+        if line.startswith(("@@ ", "Binary files ")) and pending_git is not None:
+            p_old, p_new = pending_git
+            if p_old or p_new:
+                out.append(f"--- a/{p_old}" if p_old else "--- /dev/null")
+                out.append(f"+++ b/{p_new}" if p_new else "+++ /dev/null")
+            pending_git = None
         out.append(line)
         idx += 1
+    if pending_git is not None:
+        p_old, p_new = pending_git
+        if p_old or p_new:
+            out.append(f"--- a/{p_old}" if p_old else "--- /dev/null")
+            out.append(f"+++ b/{p_new}" if p_new else "+++ /dev/null")
     if not saw_any_header and len(delta_files) == 1:
-        single = _clean_unified_diff_path(str(delta_files[0]))
+        single = _normalize_repo_path(str(delta_files[0]))
         if single:
-            out.insert(0, f"diff --git a/{single} b/{single}")
+            out.insert(0, f"+++ b/{single}")
+            out.insert(0, f"--- a/{single}")
     return "\n".join(out)
 
 
@@ -562,7 +648,7 @@ def check_delta_rereview_eligibility(
     new_high_or_blocker_in_delta: bool = False,
 ) -> DeltaRereviewDecision:
     """Decide whether a narrow delta re-review is safe, or a full cumulative review is required."""
-    normalized_delta_files = [str(path).replace("\\", "/") for path in delta_files]
+    normalized_delta_files = [_normalize_repo_path(path) for path in delta_files]
     normalized_diff = _normalize_diff_for_ast_ratchet(delta_diff_text, normalized_delta_files)
     scan = evaluate_diff_ast_ratchet(
         current_risk=RiskLevel.LOW,

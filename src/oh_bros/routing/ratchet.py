@@ -72,6 +72,8 @@ _HUNK_HEADER_RE = re.compile(
     r"^@@ -(?P<old_start>\d+)(?:,(?P<old_count>\d+))? "
     r"\+(?P<new_start>\d+)(?:,(?P<new_count>\d+))? @@(?P<context>.*)$"
 )
+# Symmetric `diff --git a/<path> b/<path>` pairs (paths may contain spaces; never tokenize).
+_DIFF_GIT_PATH_RE = re.compile(r"^diff --git a/(?P<path>.+) b/(?P=path)$")
 # The trailing text Git appends after the closing `@@` is the enclosing declaration.
 _HUNK_PUBLIC_DECL_RE = re.compile(
     r"^\s*(?:async\s+)?(?:def|class)\s+(?P<name>[A-Za-z_]\w*)\b"
@@ -84,7 +86,11 @@ _PARAM_ANNOTATED_RE = re.compile(
 _PARAM_TRAILING_COMMA_RE = re.compile(
     r"^\s*\*{0,2}[A-Za-z_]\w*(?:\s*:\s*[^=,]+)?(?:\s*=\s*[^,]+)?\s*,\s*$"
 )
+_PARAM_SEPARATOR_RE = re.compile(r"^\s*(?:\*|/)\s*,\s*(?:#.*)?$")
 _PARAM_CLOSE_RE = re.compile(r"^\s*\)\s*(?:->\s*[^:]+)?\s*:\s*$")
+_SUBPROCESS_EXEC_KWARG_RE = re.compile(
+    r"^\s*(?:cwd|executable|shell|preexec_fn|creationflags|startupinfo)\s*="
+)
 _SUBPROCESS_CALL_NAMES = frozenset({"run", "Popen", "check_output", "check_call", "call", "check"})
 _DANGEROUS_NAME_CALLS = frozenset({"eval", "exec"})
 _DANGEROUS_OS_CALLS = frozenset({"remove", "unlink"})
@@ -242,20 +248,59 @@ def _parse_diff(diff_text: str) -> _ParsedDiff:
     current = ""
     pending_old = ""
     old_lineno = new_lineno = 0
+    old_rem = new_rem = 0
     hunk: _Hunk | None = None
     in_hunk = False
     for raw in diff_text.splitlines():
+        # While a hunk still has lines remaining, every `-`/`+`/` ` line is body text even when it
+        # looks like a file header (`--- legacy note` / `+++ new note`).  Counting `@@ -a,b +c,d @@`
+        # is the only reliable way to find the real end of the hunk.
+        if in_hunk and hunk is not None and (old_rem > 0 or new_rem > 0):
+            if raw.startswith("\\"):
+                continue
+            prefix, text = raw[:1], raw[1:]
+            if prefix == "+":
+                added.append((current, text, new_lineno))
+                hunk.lines.append(("+", text))
+                new_lineno += 1
+                new_rem -= 1
+            elif prefix == "-":
+                removed.append((current, text, old_lineno))
+                hunk.lines.append(("-", text))
+                old_lineno += 1
+                old_rem -= 1
+            elif prefix in (" ", ""):
+                hunk.lines.append((" ", text))
+                old_lineno += 1
+                new_lineno += 1
+                old_rem -= 1
+                new_rem -= 1
+            else:
+                # Malformed/truncated hunk: let the real header parsers below take over.
+                in_hunk, hunk = False, None
+                old_rem = new_rem = 0
+            if prefix in ("+", "-", " ", ""):
+                if old_rem <= 0 and new_rem <= 0:
+                    in_hunk = False
+                continue
         if raw.startswith("diff --git "):
-            parts = raw.split()
-            current = _clean_diff_path(parts[3]) if len(parts) >= 4 else ""
+            match = _DIFF_GIT_PATH_RE.match(raw)
+            if match is not None:
+                current = _clean_diff_path(match.group("path"))
+            elif " b/" in raw:
+                current = _clean_diff_path(raw.rsplit(" b/", 1)[1])
+            else:
+                current = ""
             if current and current not in files:
                 files.append(current)
             hunk, in_hunk = None, False
+            old_rem = new_rem = 0
             continue
         if raw.startswith("--- "):
             candidate = _clean_diff_path(raw[4:])
             pending_old = "" if candidate in ("", "/dev/null") else candidate
             hunk, in_hunk = None, False
+            old_rem = new_rem = 0
             continue
         if raw.startswith("+++ "):
             candidate = _clean_diff_path(raw[4:])
@@ -263,11 +308,14 @@ def _parse_diff(diff_text: str) -> _ParsedDiff:
             if current and current not in files:
                 files.append(current)
             hunk, in_hunk = None, False
+            old_rem = new_rem = 0
             continue
         header = _HUNK_HEADER_RE.match(raw)
         if header:
             old_lineno = int(header.group("old_start"))
             new_lineno = int(header.group("new_start"))
+            old_rem = int(header.group("old_count") or 1)
+            new_rem = int(header.group("new_count") or 1)
             hunk = _Hunk(path=current, context=header.group("context").strip())
             hunks.append(hunk)
             in_hunk = True
@@ -297,6 +345,7 @@ def _looks_like_parameter_line(text: str) -> bool:
     return bool(
         _PARAM_ANNOTATED_RE.match(stripped)
         or _PARAM_TRAILING_COMMA_RE.match(stripped)
+        or _PARAM_SEPARATOR_RE.match(stripped)
         or _PARAM_CLOSE_RE.match(stripped)
     )
 
@@ -623,6 +672,7 @@ def evaluate_diff_ast_ratchet(
     # even when the opening call line is far above the hunk).
     if (
         any(_A3_RE.search(text) for _, text in changed)
+        or any(_SUBPROCESS_EXEC_KWARG_RE.match(text) for _, text in changed)
         or _changed_within_multiline(diff_text, _SUBPROCESS_CALL_RE)
         or _ast_line_change_hits(project_root, added, _dangerous_call_lines)
         or _ast_line_change_hits(project_root, removed, _dangerous_call_lines)

@@ -1213,7 +1213,7 @@ def apply_run_to_main(
                         delivered_review_families=gate["delivered_review_families"],
                         primary_author_families=gate["author_families"],
                         review_verdicts=gate["review_verdicts"],
-                        full_verify_passed=gate["proof_ok"],
+                        full_verify_passed=bool(gate["proof_ok"]),
                         safety_override_reason=override,
                     )
                     if not gate["proof_ok"]:
@@ -1263,19 +1263,7 @@ def apply_run_to_main(
                                 ),
                             }
                     else:
-                        low_med_gate = (
-                            check_delivery_gate(
-                                risk_effective_final=risk_final,
-                                delivered_review_families=gate["delivered_review_families"],
-                                primary_author_families=gate["author_families"],
-                                review_verdicts=gate["review_verdicts"],
-                                full_verify_passed=True,
-                                safety_override_reason="",
-                            )
-                            if (override and not gate["proof_ok"])
-                            else gate_with_override
-                        )
-                        if not low_med_gate.allowed or gate["review_pending"] is not None:
+                        if not gate_with_override.allowed or gate["review_pending"] is not None:
                             return {
                                 "ok": False,
                                 "error": "release_gate_blocked",
@@ -1288,8 +1276,7 @@ def apply_run_to_main(
                                 "spec_digest": gate["spec_digest"],
                                 "message": (
                                     "Release gate requires current integration proof and at least 1 "
-                                    "independent passing review (override may waive only missing proof "
-                                    "when an independent passing review already exists)."
+                                    "independent passing review; missing verification proof cannot be overridden."
                                 ),
                             }
                 if override:

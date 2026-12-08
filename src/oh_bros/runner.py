@@ -94,6 +94,7 @@ from oh_bros.routing.circuit_breaker import (
 )
 from oh_bros.routing.policy import EFFORT_RANK, load_routing_policy_safe
 from oh_bros.routing.ratchet import (
+    RatchetEvent,
     evaluate_diff_ast_ratchet,
     evaluate_runtime_ratchet,
     persist_ratchet_events,
@@ -198,21 +199,32 @@ def _synthesize_reverted_untracked_diffs(
     reverted_files: Sequence[str],
     *,
     existing_diff_text: str = "",
-    max_file_bytes: int = 512_000,
-    max_total_bytes: int = 2_000_000,
-) -> str:
-    """Synthesize unified add-file diff sections for backed-up reverted untracked `.py` files."""
+    max_file_bytes: int = 4 * 1024 * 1024,
+    max_total_bytes: int = 8 * 1024 * 1024,
+) -> tuple[str, bool]:
+    """Synthesize unified add-file diff sections for backed-up reverted untracked `.py` files.
+
+    Returns `(diff_text, truncated)`. If any backed-up `.py` file exceeds the read cap or cannot
+    be read cleanly, `truncated=True` so the caller can conservatively escalate risk to `HIGH`.
+    """
     backup_dir = attempt_dir / "reverted_untracked"
     if not reverted_files or not backup_dir.is_dir():
-        return ""
+        return "", False
     existing_paths: set[str] = set()
     for line in existing_diff_text.splitlines():
-        if line.startswith("diff --git "):
+        if line.startswith("+++ "):
+            cand = line[4:].split("\t", 1)[0].strip()
+            if len(cand) >= 2 and cand[0] == '"' and cand[-1] == '"':
+                cand = cand[1:-1]
+            if cand.startswith("b/"):
+                existing_paths.add(cand[2:].replace("\\", "/").lstrip("/"))
+        elif line.startswith("diff --git "):
             parts = line.split()
             if len(parts) >= 4 and parts[3].startswith("b/"):
-                existing_paths.add(parts[3][2:])
+                existing_paths.add(parts[3][2:].replace("\\", "/").lstrip("/"))
     sections: list[str] = []
     total_bytes = 0
+    truncated = False
     for raw_rel in sorted({str(p) for p in reverted_files}):
         rel = raw_rel.replace("\\", "/").lstrip("/")
         if not rel or "\n" in rel or "\r" in rel or not rel.lower().endswith(".py"):
@@ -220,26 +232,52 @@ def _synthesize_reverted_untracked_diffs(
         if rel in existing_paths:
             continue
         backed = resolve_inside(backup_dir, rel)
-        if backed is None or is_reparse_or_symlink(backed) or not backed.is_file():
+        if backed is None:
             continue
+        if is_reparse_or_symlink(backed):
+            if os.path.lexists(backed):
+                truncated = True
+            continue
+        if not backed.is_file():
+            continue
+        remaining_total = max_total_bytes - total_bytes
+        if remaining_total <= 0:
+            truncated = True
+            break
+        read_limit = min(max_file_bytes, remaining_total)
+        buf = bytearray()
+        file_truncated = False
         try:
             with backed.open("rb") as fh:
-                raw = fh.read(max_file_bytes)
+                while len(buf) <= read_limit:
+                    chunk = fh.read(min(65_536, read_limit - len(buf) + 1))
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                if len(buf) > read_limit:
+                    file_truncated = True
+                    del buf[read_limit:]
         except OSError:
+            truncated = True
             continue
+        if file_truncated:
+            truncated = True
+        raw = bytes(buf)
         if b"\x00" in raw:
+            truncated = True
             continue
-        if total_bytes + len(raw) > max_total_bytes:
-            break
         total_bytes += len(raw)
         body = raw.decode("utf-8", errors="replace")
         lines = body.splitlines()
-        header = f"diff --git a/{rel} b/{rel}\n--- /dev/null\n+++ b/{rel}\n@@ -0,0 +1,{len(lines)} @@"
+        if " " in rel:
+            header = f"--- /dev/null\n+++ b/{rel}\n@@ -0,0 +1,{len(lines)} @@"
+        else:
+            header = f"diff --git a/{rel} b/{rel}\n--- /dev/null\n+++ b/{rel}\n@@ -0,0 +1,{len(lines)} @@"
         if lines:
             sections.append(header + "\n" + "\n".join(f"+{line}" for line in lines))
         else:
             sections.append(header)
-    return "\n".join(sections)
+    return "\n".join(sections), truncated
 
 
 def _read_chunk(stream: Any, size: int = 8192) -> bytes:
@@ -3010,8 +3048,9 @@ def _run_claimed_attempt(
                 diff_parts.append(reverted_patch_text)
             elif revert_res.reverted_files and pre_obs.diff_text and pre_obs.diff_text != main_diff:
                 diff_parts.append(pre_obs.diff_text)
+            untracked_truncated = False
             if revert_res.reverted_files:
-                untracked_diff_text = _synthesize_reverted_untracked_diffs(
+                untracked_diff_text, untracked_truncated = _synthesize_reverted_untracked_diffs(
                     attempt_dir,
                     revert_res.reverted_files,
                     existing_diff_text="\n".join(diff_parts),
@@ -3025,6 +3064,22 @@ def _run_claimed_attempt(
                 project_root=ws.work_dir,
                 changed_files=ratchet_touched,
             )
+            if untracked_truncated and ast_outcome.risk_after in (RiskLevel.LOW, RiskLevel.MEDIUM):
+                ast_outcome = ast_outcome.model_copy(
+                    update={
+                        "risk_after": RiskLevel.HIGH,
+                        "escalated": True,
+                        "events": [
+                            *ast_outcome.events,
+                            RatchetEvent(
+                                trigger_id="A3",
+                                old_risk=ast_outcome.risk_after.value,
+                                new_risk=RiskLevel.HIGH.value,
+                                detail="reverted untracked source exceeded scan cap",
+                            ),
+                        ],
+                    }
+                )
             if rt_outcome.events:
                 persist_ratchet_events(ledger, run_id=task_row["run_id"], task_id=task_id, outcome=rt_outcome)
                 ratchet_seen_triggers.update(ev.trigger_id for ev in rt_outcome.events)
@@ -3036,7 +3091,7 @@ def _run_claimed_attempt(
         )
         if brief.risk == RiskLevel.CRITICAL:
             effective_risk_after_round = RiskLevel.CRITICAL
-        cur_effort_norm = str(task_row.get("effort") or brief.effort or "").strip().lower()
+        cur_effort_norm = str(task_row.get("effort") or "").strip().lower()
         cur_tier_norm = str(task_row.get("tier") or "").strip().lower()
         if not cur_tier_norm:
             cur_model_slug = str(task_row.get("model") or "").strip()

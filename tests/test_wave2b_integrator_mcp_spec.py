@@ -412,7 +412,8 @@ def test_missing_proof_or_same_family_review_cannot_release(project):
     query("DELETE FROM integration_verifications WHERE run_id=?", (RUN,))
     denied(apply(), "release_gate_blocked")
     assert (project / "value.txt").read_bytes() == b"red\n"
-    ok(apply(override_reason=REASON))
+    denied(apply(override_reason=REASON), "release_gate_blocked")
+    assert (project / "value.txt").read_bytes() == b"red\n"
 
 
 def test_cli_apply_override_is_forwarded_and_audited(project):

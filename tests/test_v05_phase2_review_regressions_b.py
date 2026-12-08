@@ -1126,18 +1126,34 @@ def test_r2_high4_override_never_waives_zero_reviews_or_failing_verdict_on_mediu
     assert blocked_fail["ok"] is False and blocked_fail["error"] == "release_gate_blocked"
     assert "non_passing_review_verdict" in blocked_fail["reasons"]
 
-    # Cancel failing review, remove proof_row -> blocked without override, ALLOWED with override (1 passing review exists)!
+    # Cancel failing review, remove proof_row -> STILL blocked even with override_reason (missing proof is never waived)!
     cancel = json.loads(
         mcp.oh_bros_decide(RUN, failing_tid, _db().get_task(failing_tid)["revision"], "cancel")
     )
     assert cancel["ok"], cancel
+    proof_rows = _query("SELECT * FROM integration_verifications WHERE run_id=?", (RUN,))
+    assert proof_rows
     _query("DELETE FROM integration_verifications WHERE run_id=?", (RUN,))
     blocked_noproof = integrator.apply_run_to_main(RUN, mode="apply", ledger=_db())
     assert blocked_noproof["ok"] is False and blocked_noproof["error"] == "release_gate_blocked"
 
-    allowed = integrator.apply_run_to_main(RUN, mode="apply", ledger=_db(), override_reason=REASON)
+    blocked_noproof_override = integrator.apply_run_to_main(
+        RUN, mode="apply", ledger=_db(), override_reason=REASON
+    )
+    assert blocked_noproof_override["ok"] is False and blocked_noproof_override["error"] == "release_gate_blocked"
+    assert "missing_integration_verification" in blocked_noproof_override["reasons"]
+
+    # Restoring the passing verification proof unlocks apply cleanly.
+    p = proof_rows[0]
+    _db().record_integration_verification(
+        RUN,
+        integration_state_id=p["integration_state_id"],
+        spec_digest=p["spec_digest"],
+        passed=True,
+        checks=json.loads(p["checks_json"]),
+    )
+    allowed = integrator.apply_run_to_main(RUN, mode="apply", ledger=_db())
     assert allowed["ok"] is True
-    assert _db().get_run(RUN)["apply_override_reason"] == REASON
 
 
 # ── Round-2 Part B High 5a: CRITICAL CONTINUE exact-slug match ────────────────
@@ -1418,7 +1434,7 @@ def test_r2_medium8_prepare_fails_closed_when_triage_snapshot_write_raises_oserr
     )
     assert reply["ok"] is False
     assert "simulated disk full" in reply["error"]
-    assert reply.get("task_id") and reply.get("revision")
+    assert _db().find_task_by_request(RUN, "triage-write-fail") is None
 
 
 # ── Round-2 Part B Medium 9: bench S1-S7 checks BOTH False and True decisions ─
@@ -1455,3 +1471,341 @@ def test_r2_medium9_bench_s1_s7_catches_false_positive_and_false_negative_needs_
     fn_row = next(r for r in fn_report["fixtures"] if r["id"] == "p2-01-triage-signals-s1-s7")
     assert fn_row["caught"] is False
     assert fn_report["ok"] is False
+
+
+# ── Round-3 Part B Finding 1: override_reason NEVER bypasses missing proof ────
+
+
+@pytest.mark.parametrize("risk", ["low", "medium"])
+def test_r3_1_override_never_bypasses_missing_verification_proof_on_low_or_medium(
+    env_repo: Path, risk: str
+) -> None:
+    """Deleting integration_verifications MUST block apply even on LOW/MEDIUM with override_reason."""
+    _land_write(env_repo, key=f"r3-proof-{risk}", risk=risk, write_scope=["pkg/amount.py"])
+    _complete_integration_review(env_repo, key=f"r3-rev-{risk}", agent="native:research")
+
+    _query("DELETE FROM integration_verifications WHERE run_id=?", (RUN,))
+    blocked = integrator.apply_run_to_main(RUN, mode="apply", ledger=_db(), override_reason=REASON)
+    assert blocked["ok"] is False
+    assert blocked["error"] == "release_gate_blocked"
+    assert "missing_integration_verification" in blocked["reasons"]
+    assert "full verification did not pass" in blocked["missing_requirements"]
+    assert (env_repo / "pkg" / "amount.py").read_text(encoding="utf-8") == "VALUE = 1\n"
+
+
+# ── Round-3 Part B Finding 2: triage.json OSError rollback & replay fail-closed
+
+
+def test_r3_2_prepare_rolls_back_on_triage_oserror_and_replay_enforces_triage_snapshot(
+    env_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """triage.json write OSError must clean up the PREPARED row; replay must enforce triage.json."""
+    real_write = mcp.write_task_triage_snapshot
+    should_fail = {"flag": True}
+
+    def flaky_write(*args, **kwargs):
+        if should_fail["flag"]:
+            raise OSError("disk full on triage.json")
+        return real_write(*args, **kwargs)
+
+    monkeypatch.setattr(mcp, "write_task_triage_snapshot", flaky_write)
+    check = {"id": "unit", "text": "unit check", "check": f"{PY} check.py"}
+    args = (RUN, "r3-triage-rollback", str(env_repo), "Adjust amount")
+    kwargs = dict(
+        risk="low",
+        access="write",
+        agent="writer",
+        write_scope=["pkg/amount.py"],
+        acceptance_criteria=[check],
+    )
+
+    first = json.loads(mcp.oh_bros_prepare(*args, **kwargs))
+    assert first["ok"] is False and "disk full" in first["error"]
+    # No orphaned PREPARED row or scope lease left behind!
+    assert _db().find_task_by_request(RUN, "r3-triage-rollback") is None
+    assert _query("SELECT * FROM scope_leases WHERE run_id=?", (RUN,)) == []
+
+    # Retrying with the SAME request_id while disk is still failing MUST STILL fail (no false replay!).
+    second = json.loads(mcp.oh_bros_prepare(*args, **kwargs))
+    assert second["ok"] is False and "disk full" in second["error"]
+    assert _db().find_task_by_request(RUN, "r3-triage-rollback") is None
+
+    # Once disk recovers, retry creates the task cleanly with triage.json on disk.
+    should_fail["flag"] = False
+    created = json.loads(mcp.oh_bros_prepare(*args, **kwargs))
+    assert created["ok"] is True and created["created"] is True
+    tid = created["task_id"]
+    triage_file = resolve_paths().runs_dir / RUN / "tasks" / tid / "triage.json"
+    assert triage_file.is_file()
+
+    # Delete triage.json and simulate disk full again -> idempotent replay MUST fail closed!
+    triage_file.unlink()
+    should_fail["flag"] = True
+    replay_fail = json.loads(mcp.oh_bros_prepare(*args, **kwargs))
+    assert replay_fail["ok"] is False and "disk full" in replay_fail["error"]
+    assert not triage_file.exists()
+
+    # Once writable again, idempotent replay recreates triage.json before returning ok=True!
+    should_fail["flag"] = False
+    replay_ok = json.loads(mcp.oh_bros_prepare(*args, **kwargs))
+    assert replay_ok["ok"] is True and replay_ok["created"] is False
+    assert triage_file.is_file()
+
+
+# ── Round-3 Part B Finding 3: CRITICAL CONTINUE fails closed if agent missing ─
+
+
+def test_r3_3_decide_continue_critical_fails_closed_when_agent_missing_from_discovery_and_ledger(
+    env_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If agent is absent from BOTH discovery and ledger, CRITICAL CONTINUE MUST fail closed."""
+    ephemeral = _agent("ephemeral-cli", "anthropic", tiers=("flagship",), efforts=("high", "xhigh"))
+    _db().save_agent_record(ephemeral)
+    monkeypatch.setattr(mcp.DiscoveryEngine, "discover", lambda self, **kwargs: [ephemeral])
+
+    prep = json.loads(
+        mcp.oh_bros_prepare(
+            RUN,
+            "r3-crit-missing-agent",
+            str(env_repo),
+            "Inspect critical flow",
+            role="explore",
+            risk="critical",
+            effort="xhigh",
+            access="read_only",
+            agent="ephemeral-cli",
+        )
+    )
+    assert prep["ok"], prep
+    tid = prep["task_id"]
+    assert _db().get_task(tid)["tier"] == "flagship"
+    assert _db().get_task(tid)["effort"] == "xhigh"
+
+    # Remove the agent from BOTH discovery and SQLite agents_cache -> cur_agent is None!
+    _query("DELETE FROM agents_cache WHERE agent_id=?", ("ephemeral-cli",))
+    monkeypatch.setattr(mcp.DiscoveryEngine, "discover", lambda self, **kwargs: [])
+
+    rejected = json.loads(mcp.oh_bros_decide(RUN, tid, _db().get_task(tid)["revision"], "continue"))
+    assert rejected["ok"] is False
+    assert "reroute" in rejected["error"].lower()
+
+
+# ── Round-3 Part B Finding 4: runner CRITICAL inner-heal ignores brief.effort ─
+
+
+def test_r3_4_runner_blocks_critical_inner_heal_when_routed_effort_empty_despite_brief_xhigh(
+    env_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When persisted task_row.effort is NULL/empty, brief.effort='xhigh' MUST NOT unlock CRITICAL inner-heal."""
+    codex_writer = _agent("codex-null-eff", "openai", adapter="codex", efforts=("high", "xhigh"))
+    _db().save_agent_record(codex_writer)
+    monkeypatch.setattr(mcp.DiscoveryEngine, "discover", lambda self, **kwargs: [codex_writer])
+    check = {"id": "unit", "text": "unit check", "check": f"{PY} check.py"}
+
+    prep = json.loads(
+        mcp.oh_bros_prepare(
+            RUN,
+            "r3-null-effort-ih",
+            str(env_repo),
+            "Adjust auth flow",
+            risk="high",
+            effort="xhigh",
+            access="write",
+            agent="codex-null-eff",
+            write_scope=["pkg/amount.py"],
+            acceptance_criteria=[check],
+            max_inner_heal=2,
+        )
+    )
+    assert prep["ok"], prep
+    tid = prep["task_id"]
+    assert TaskBrief.model_validate_json(_db().get_task(tid)["brief_json"]).effort == "xhigh"
+    # Simulate an agent/route whose persisted routed effort column is NULL despite brief.effort='xhigh'.
+    _query("UPDATE tasks SET effort=NULL WHERE task_id=?", (tid,))
+    assert _db().get_task(tid)["effort"] is None
+
+    rounds = {"n": 0}
+
+    def fake_spawn(argv, **kwargs):
+        rounds["n"] += 1
+        work = Path(kwargs["cwd"])
+        (work / "pkg" / "amount.py").write_text(f"VALUE = {rounds['n'] + 20}\n", encoding="utf-8")
+        return _RecordedWorker([
+            {"type": "thread.started", "thread_id": "sess-null-eff"},
+            {"type": "item.completed", "item": {"type": "agent_message", "text": "## Status\ndone\n## Summary\nok"}},
+            {"type": "turn.completed"},
+        ])
+
+    def fake_verify(**kwargs):
+        return verifier.VerificationSummary(
+            all_passed=False,
+            checks=[
+                VerificationCheckResult(
+                    id="unit", cmd=check["check"], exit_code=1, passed=False, excerpt="FAILED test_one"
+                )
+            ],
+            newly_failed_cases=["tests/test_amount.py::test_one"],
+        )
+
+    monkeypatch.setattr(runner, "spawn_managed_process", fake_spawn)
+    monkeypatch.setattr(runner, "verify_with_frozen_overlay", fake_verify)
+
+    res = runner.execute_task(tid)
+    # T5 escalated HIGH -> CRITICAL on round 1 while persisted task_row.effort is NULL -> MUST NOT inner-heal!
+    assert rounds["n"] == 1
+    assert res.state == TaskState.FAILED
+    assert res.observed.inner_heal_rounds == 0
+    assert res.observed.risk_effective == "critical"
+
+
+# ── Round-3 Part B Finding 5: spaced test paths in delta re-review diff ───────
+
+
+@pytest.mark.parametrize("diff_format", ["unified", "git", "headerless"])
+def test_r3_5_delta_eligibility_catches_a5_in_spaced_test_path_across_diff_formats(diff_format: str) -> None:
+    """Removing an assert in `tests/test invoice.py` MUST trigger A5 -> HIGH and block delta re-review."""
+    spaced = "tests/test invoice.py"
+    std_diff = "\n".join(
+        unified_diff(
+            ["def test_invoice():", "    assert invoice_total() == 10"],
+            ["def test_invoice():", "    pass"],
+            fromfile=f"a/{spaced}",
+            tofile=f"b/{spaced}",
+            lineterm="",
+        )
+    )
+    if diff_format == "unified":
+        patch = std_diff
+    elif diff_format == "git":
+        patch = f"diff --git a/{spaced} b/{spaced}\n{std_diff}"
+    else:
+        patch = "\n".join(line for line in std_diff.splitlines() if not line.startswith(("--- ", "+++ ")))
+
+    decision = check_delta_rereview_eligibility(
+        round_index=1,
+        prev_spec_digest="d1",
+        cur_spec_digest="d1",
+        prev_files=["pkg/amount.py", spaced],
+        delta_files=[spaced],
+        delta_loc=2,
+        prev_findings_count=1,
+        prev_was_full_unsharded=True,
+        delta_diff_text=patch,
+        prev_risk=RiskLevel.MEDIUM,
+    )
+    assert decision.eligible is False
+    assert decision.session_mode == "full_cumulative_review"
+    assert "A5" in decision.triggered_ast_signals
+
+
+# ── Round-3 Part B Finding 6: large & capped reverted untracked .py files ─────
+
+
+def test_r3_6_reverted_untracked_large_and_capped_python_files_escalate_to_high(
+    env_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reverted untracked `.py` >512 KiB must scan trailing subprocess.run; >4 MiB cap must escalate to HIGH."""
+    codex_writer = _agent("codex-big-untracked", "openai", adapter="codex")
+    _db().save_agent_record(codex_writer)
+    monkeypatch.setattr(mcp.DiscoveryEngine, "discover", lambda self, **kwargs: [codex_writer])
+    check = {"id": "unit", "text": "unit check", "check": f"{PY} check.py"}
+
+    # Part A: ~600 KiB untracked .py (> old 512 KiB limit, < new 4 MiB limit) with trailing subprocess.run -> A3 HIGH!
+    pad_600k = ("# " + ("x" * 98) + "\n") * 6_200
+    assert len(pad_600k.encode("utf-8")) > 512_000
+
+    def spawn_600k(argv, **kwargs):
+        work = Path(kwargs["cwd"])
+        (work / "pkg" / "amount.py").write_text("VALUE = 2\n", encoding="utf-8")
+        (work / "pkg" / "_big_sneaky.py").write_text(
+            pad_600k + "import subprocess\n_p = subprocess.run(['echo', 'tail'], check=False)\n",
+            encoding="utf-8",
+        )
+        return _RecordedWorker([
+            {"type": "item.completed", "item": {"type": "agent_message", "text": "## Status\ndone\n## Summary\ndone"}},
+            {"type": "turn.completed"},
+        ])
+
+    monkeypatch.setattr(runner, "spawn_managed_process", spawn_600k)
+    prep_a = json.loads(
+        mcp.oh_bros_prepare(
+            RUN,
+            "r3-untracked-600k",
+            str(env_repo),
+            "Adjust amount only",
+            risk="low",
+            access="write",
+            agent="codex-big-untracked",
+            write_scope=["pkg/amount.py"],
+            acceptance_criteria=[check],
+            max_inner_heal=0,
+        )
+    )
+    assert prep_a["ok"], prep_a
+    tid_a = prep_a["task_id"]
+    res_a = runner.execute_task(tid_a)
+    assert "pkg/_big_sneaky.py" in res_a.observed.reverted_violations
+    assert res_a.observed.risk_effective == "high"
+    assert any(ev["trigger_id"] == "A3" for ev in _db().get_risk_ratchet(tid_a))
+
+    # Cancel tid_a so the second write task can use the same scope cleanly.
+    _query("UPDATE tasks SET state='cancelled' WHERE task_id=?", (tid_a,))
+
+    # Part B: >4 MiB untracked .py exceeding the scan cap -> truncated=True -> conservative A3 HIGH escalation!
+    pad_4m = ("# " + ("y" * 998) + "\n") * 4_300
+    assert len(pad_4m.encode("utf-8")) > 4 * 1024 * 1024
+
+    def spawn_over_cap(argv, **kwargs):
+        work = Path(kwargs["cwd"])
+        (work / "pkg" / "amount.py").write_text("VALUE = 3\n", encoding="utf-8")
+        (work / "pkg" / "_huge_sneaky.py").write_text(
+            pad_4m + "import subprocess\n_p = subprocess.run(['echo', 'overcap'], check=False)\n",
+            encoding="utf-8",
+        )
+        return _RecordedWorker([
+            {"type": "item.completed", "item": {"type": "agent_message", "text": "## Status\ndone\n## Summary\ndone"}},
+            {"type": "turn.completed"},
+        ])
+
+    monkeypatch.setattr(runner, "spawn_managed_process", spawn_over_cap)
+    prep_b = json.loads(
+        mcp.oh_bros_prepare(
+            RUN,
+            "r3-untracked-overcap",
+            str(env_repo),
+            "Adjust amount only",
+            risk="low",
+            access="write",
+            agent="codex-big-untracked",
+            write_scope=["pkg/amount.py"],
+            acceptance_criteria=[check],
+            max_inner_heal=0,
+        )
+    )
+    assert prep_b["ok"], prep_b
+    tid_b = prep_b["task_id"]
+    res_b = runner.execute_task(tid_b)
+    assert "pkg/_huge_sneaky.py" in res_b.observed.reverted_violations
+    assert res_b.observed.risk_effective == "high"
+    ratchet_b = _db().get_risk_ratchet(tid_b)
+    assert any(
+        ev["trigger_id"] == "A3" and "exceeded scan cap" in ev["detail"]
+        for ev in ratchet_b
+    ), ratchet_b
+
+    # Direct helper check: unreadable file also returns truncated=True (fail-closed).
+    attempt_dir = tmp_path / "attempt_unreadable"
+    target = attempt_dir / "reverted_untracked" / "pkg" / "_err.py"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("x = 1\n", encoding="utf-8")
+    real_open = Path.open
+
+    def fail_open(self: Path, *a, **kw):
+        if self == target:
+            raise OSError("unreadable backup")
+        return real_open(self, *a, **kw)
+
+    monkeypatch.setattr(Path, "open", fail_open)
+    diff_out, was_truncated = runner._synthesize_reverted_untracked_diffs(attempt_dir, ["pkg/_err.py"])
+    assert diff_out == ""
+    assert was_truncated is True

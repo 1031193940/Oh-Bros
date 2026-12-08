@@ -108,7 +108,7 @@ def _configured_lower_effort(policy: RoutingPolicy, role: TaskRole, risk: RiskLe
     """True when preferences explicitly configure a sub-`high` effort floor for this role/risk."""
     role_override = policy.per_role.get(role)
     if role_override is not None and role_override.min_effort is not None:
-        return True
+        return EFFORT_RANK.get(role_override.min_effort, -1) < EFFORT_RANK["high"]
     configured = policy.effort_ladder.get(role, {}).get(risk)
     return configured is not None and EFFORT_RANK.get(configured, -1) < EFFORT_RANK["high"]
 
@@ -127,15 +127,13 @@ def _deliverable_tier_floor(brief: TaskBrief, policy: RoutingPolicy) -> bool:
 def _deliverable_effort_floor(brief: TaskBrief, policy: RoutingPolicy) -> bool:
     """R-IQ `>= high` effort floor for automatically routed deliverable roles (all risks).
 
-    An explicitly configured policy floor at/above `high` keeps its legacy `clamp_max` semantics;
-    R-IQ only adds the rejection of sub-`high` maximum capacities when no such floor was chosen.
+    The floor applies whenever the effective required effort is `>= high`, whether it comes from
+    R-IQ or from an explicit `policy.min_effort >= high`; only an explicitly configured sub-`high`
+    per-role/ladder effort lowers it.
     """
     if brief.role not in _DELIVERABLE_ROLES:
         return False
     if brief.allow_tier_downgrade or (brief.override_reason or "").strip():
-        return False
-    explicit = policy.effective_min_effort(brief.role)
-    if explicit is not None and EFFORT_RANK.get(explicit, -1) >= EFFORT_RANK["high"]:
         return False
     return not _configured_lower_effort(policy, brief.role, brief.risk)
 
@@ -423,28 +421,6 @@ class Router:
 
         channel_load = Counter(row["account_key"] for row in self.ledger.list_active_leases())
 
-        def flagship_available() -> bool:
-            """True when at least one flagship option survives harness/family/credential policy."""
-            for agent_id, options in options_by_id.items():
-                agent = by_id[agent_id]
-                if self._harness_rejection(agent, brief, disabled) is not None:
-                    continue
-                for option in options:
-                    if option.tier != ModelTier.FLAGSHIP:
-                        continue
-                    if not _matches_selectors(option, brief) or _family_rejection(option, brief):
-                        continue
-                    if policy.is_model_denied(option.slug):
-                        continue
-                    if option.credential in (CredentialStatus.MISSING, CredentialStatus.INVALID):
-                        continue
-                    if option.credential == CredentialStatus.UNKNOWN and agent.model_options:
-                        continue
-                    return True
-            return False
-
-        viable_flagship = flagship_available()
-
         def flagship_hint() -> str:
             if target != ModelTier.FLAGSHIP:
                 return ""
@@ -472,13 +448,11 @@ class Router:
             floor = min_tier if is_critical else (
                 target if tier_conflict and override and not brief.model else min_tier
             )
-            # R-IQ: non-pinned deliverable routing may never silently fall below an actually
-            # available flagship.  A flagship-less/denied catalog keeps the legacy explicitly
-            # degraded fallback (with a non-empty degraded_reason) instead of a false refusal.
-            if (
-                hard_tier_floor and not pinned and not is_critical
-                and brief.risk != RiskLevel.LOW and viable_flagship
-            ):
+            # R-IQ: non-pinned deliverables must not drop to `workhorse` merely because no
+            # flagship currently survives policy/credential filtering.  Explicit downgrade paths
+            # (`allow_tier_downgrade`/`override_reason`/configured matrix) already disable the
+            # hard floor; otherwise fail closed rather than silently lowering the tier.
+            if hard_tier_floor and not pinned:
                 floor = ModelTier.FLAGSHIP
             pin_override = bool(pinned and brief.model and override)
             fallback = (not is_critical and not brief.model and (

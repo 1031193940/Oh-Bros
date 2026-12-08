@@ -116,10 +116,16 @@ _SECRET_ASSIGNMENT_RE = re.compile(
     r"(['\"])([^'\"\n]{4,})\3"
 )
 # Dict/JSON literals: `{"password": "fixture-value-1234"}`, `{'api_key': '...'}`, etc.
+# Double- and single-quoted values are matched separately: a `'` inside `"..."` (and vice versa)
+# is a perfectly valid value character and must never break redaction.
 _SECRET_QUOTED_KEY_RE = re.compile(
     r"(?i)(?P<key>(?P<key_quote>['\"])(?:[a-z0-9]+_)*"
     r"(?:password|secret|api[_-]?key|private[_-]?key|token)(?P=key_quote))"
-    r"(?P<sep>\s*[:=]\s*)(?P<value_quote>['\"])(?P<value>[^'\"\n]{1,})(?P=value_quote)"
+    r"(?P<sep>\s*[:=]\s*)"
+    r"(?P<value>"
+    r"\"(?:[^\"\\\n]|\\.)*\""
+    r"|'(?:[^'\\\n]|\\.)*'"
+    r")"
 )
 
 
@@ -129,7 +135,7 @@ def _redact_secret_assignment(match: re.Match[str]) -> str:
 
 
 def _redact_quoted_secret(match: re.Match[str]) -> str:
-    quote = match.group("value_quote")
+    quote = match.group("value")[:1]
     return f"{match.group('key')}{match.group('sep')}{quote}[REDACTED_SECRET]{quote}"
 
 
