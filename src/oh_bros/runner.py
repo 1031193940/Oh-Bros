@@ -52,6 +52,7 @@ from oh_bros.contracts import (
     ClaimedReport,
     FailureKind,
     ObservedReport,
+    RiskLevel,
     TaskBrief,
     TaskExecutionResult,
     TaskRole,
@@ -91,9 +92,15 @@ from oh_bros.routing.circuit_breaker import (
     liveness_breaker_key,
     mode_breaker_key,
 )
+from oh_bros.routing.policy import load_routing_policy_safe
+from oh_bros.routing.ratchet import (
+    evaluate_diff_ast_ratchet,
+    evaluate_runtime_ratchet,
+    persist_ratchet_events,
+)
 from oh_bros.routing.router import _native_dsh_file_only
 from oh_bros.storage.artifacts import write_bytes_atomic, write_text_atomic
-from oh_bros.storage.mission_view import update_mission_file
+from oh_bros.storage.mission_view import build_run_task_risk_meta, update_mission_file
 from oh_bros.storage.sqlite_ledger import ConflictError, Ledger
 from oh_bros.ui.live_state import LiveActivityTracker
 from oh_bros.workspace.context_pack import build_context_pack
@@ -2627,6 +2634,27 @@ def _run_claimed_attempt(
                 checks_s=checks_s,
                 session_resume_hit=session_resume_hit,
             )
+            sc_risk = RiskLevel(ledger.get_effective_risk(task_id, default_risk=brief.risk.value))
+            if not is_read_only and portal_tampered_now:
+                sc_pre_obs = _observed(
+                    agent_id=agent.agent_id,
+                    family=agent.family,
+                    cwd=str(ws.work_dir),
+                    exit_code=exit_code,
+                    duration_s=round(time.monotonic() - start_ts, 2),
+                    test_tampering_detected=True,
+                )
+                sc_rt = evaluate_runtime_ratchet(
+                    current_risk=sc_risk,
+                    observed=sc_pre_obs,
+                    brief=brief,
+                    inner_heal_rounds=inner_heal_rounds,
+                    same_cause_triggered=False,
+                )
+                if sc_rt.events:
+                    persist_ratchet_events(ledger, run_id=task_row["run_id"], task_id=task_id, outcome=sc_rt)
+            sc_final_risk = RiskLevel(ledger.get_effective_risk(task_id, default_risk=sc_risk.value))
+            sc_ratchet_events = ledger.get_risk_ratchet(task_id)
             observed = _observed(
                 agent_id=agent.agent_id,
                 family=agent.family,
@@ -2648,12 +2676,28 @@ def _run_claimed_attempt(
                 stderr_artifact_ref=str(stderr_file),
                 liveness_diagnostics=liveness_diag,
                 phase_timings=phase_timings,
+                risk_effective=sc_final_risk.value,
+                ratchet_events=sc_ratchet_events,
                 **common_obs,
             )
             result = finish_attempt(state=final_state, obs=observed, claimed=claimed)
             all_tasks = ledger.list_tasks(task_row["run_id"])
             all_breakers = [b.model_dump() for b in ledger.list_breakers()]
-            update_mission_file(run_dir, run=run_row, tasks=all_tasks, breakers=all_breakers)
+            mission_policy, _, _ = load_routing_policy_safe(paths)
+            risk_meta_map = build_run_task_risk_meta(
+                all_tasks,
+                ledger=ledger,
+                project_root=project_root if project_root.is_dir() else None,
+                contract=contract,
+                min_lane=mission_policy.min_lane,
+            )
+            update_mission_file(
+                run_dir,
+                run=run_row,
+                tasks=all_tasks,
+                breakers=all_breakers,
+                task_risk_meta=risk_meta_map,
+            )
             return result
 
         # Step 8: Observe -> archive & auto-revert out-of-scope edits -> re-observe clean state!
@@ -2883,6 +2927,46 @@ def _run_claimed_attempt(
                 breakers.record_success(mkey)
             if ledger.get_breaker(lkey) is not None:
                 breakers.record_success(lkey)
+        current_risk = RiskLevel(ledger.get_effective_risk(task_id, default_risk=brief.risk.value))
+        if not is_read_only:
+            pre_ratchet_obs = _observed(
+                agent_id=agent.agent_id,
+                family=agent.family,
+                cwd=str(ws.work_dir),
+                exit_code=exit_code,
+                duration_s=round(time.monotonic() - start_ts, 2),
+                scope_violations=observed_scope_violations,
+                reverted_violations=revert_res.reverted_files,
+                diff_files=ws_obs.diff_files,
+                untracked_files=ws_obs.untracked_files,
+                added_lines=ws_obs.added_lines,
+                removed_lines=ws_obs.removed_lines,
+                newly_failed_cases=ver_summary.newly_failed_cases if ver_summary else [],
+                reparse_violations=ws_obs.reparse_violations,
+                head_moved=ws_obs.head_moved,
+                test_tampering_detected=effective_tampering,
+            )
+            rt_outcome = evaluate_runtime_ratchet(
+                current_risk=current_risk,
+                observed=pre_ratchet_obs,
+                brief=brief,
+                inner_heal_rounds=inner_heal_rounds,
+                same_cause_triggered=bool(failure_signature and failure_signature == prev_round_failure_sig),
+            )
+            diff_text = diff_file.read_text(encoding="utf-8", errors="replace") if diff_file.exists() else ws_obs.diff_text
+            ast_outcome = evaluate_diff_ast_ratchet(
+                current_risk=rt_outcome.risk_after,
+                diff_text=diff_text,
+                project_root=ws.work_dir,
+                changed_files=touched,
+            )
+            if rt_outcome.events:
+                persist_ratchet_events(ledger, run_id=task_row["run_id"], task_id=task_id, outcome=rt_outcome)
+            if ast_outcome.events:
+                persist_ratchet_events(ledger, run_id=task_row["run_id"], task_id=task_id, outcome=ast_outcome)
+        final_effective_risk = RiskLevel(ledger.get_effective_risk(task_id, default_risk=current_risk.value))
+        persisted_ratchet_events = ledger.get_risk_ratchet(task_id)
+
         phase_timings = _build_phase_timings(
             start_ts=start_ts,
             worktree_s=worktree_s,
@@ -2940,13 +3024,29 @@ def _run_claimed_attempt(
             stderr_artifact_ref=str(stderr_file),
             liveness_diagnostics=liveness_diag,
             phase_timings=phase_timings,
+            risk_effective=final_effective_risk.value,
+            ratchet_events=persisted_ratchet_events,
             **common_obs,
         )
         result = finish_attempt(state=final_state, obs=observed, claimed=claimed)
 
         all_tasks = ledger.list_tasks(task_row["run_id"])
         all_breakers = [b.model_dump() for b in ledger.list_breakers()]
-        update_mission_file(run_dir, run=run_row, tasks=all_tasks, breakers=all_breakers)
+        mission_policy, _, _ = load_routing_policy_safe(paths)
+        risk_meta_map = build_run_task_risk_meta(
+            all_tasks,
+            ledger=ledger,
+            project_root=project_root if project_root.is_dir() else None,
+            contract=contract,
+            min_lane=mission_policy.min_lane,
+        )
+        update_mission_file(
+            run_dir,
+            run=run_row,
+            tasks=all_tasks,
+            breakers=all_breakers,
+            task_risk_meta=risk_meta_map,
+        )
 
         poisoned_workspace = bool(
             ws_obs.reparse_violations

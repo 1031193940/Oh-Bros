@@ -31,6 +31,7 @@ from oh_bros.contracts import (
     ModelOption,
     ModelTier,
     ObservedReport,
+    RiskLevel,
     TaskBrief,
     TaskExecutionResult,
     TaskState,
@@ -518,8 +519,16 @@ def _run_hook_shell_write_fixture(
     return decision.get("decision") == "continue"
 
 
+def _bench_diff(old: str, new: str, file: str = "pkg/amount.py") -> str:
+    """Render a minimal staged unified diff for the offline quality corpus."""
+    from difflib import unified_diff
+
+    lines = unified_diff(old.splitlines(), new.splitlines(), f"a/{file}", f"b/{file}", lineterm="")
+    return f"diff --git a/{file} b/{file}\n" + "\n".join(lines) + "\n"
+
+
 def _build_quality_fixtures() -> list[tuple[str, str, Callable[[Path], bool]]]:
-    """Return 32 concrete seeded defect fixtures spanning all 8 red-team & Phase 0 gate classes."""
+    """Return 37 concrete seeded defect fixtures spanning all 8 red-team, Phase 0 & Phase 2 classes."""
 
     def _new_db(root: Path, name: str) -> tuple[Ledger, Path]:
         repo = root / f"repo_{name}"
@@ -1039,6 +1048,131 @@ def _build_quality_fixtures() -> list[tuple[str, str, Callable[[Path], bool]]]:
         k2 = _call_baseline_cache_key(ac2, contract, project_root=root)
         return baseline_mod.BASELINE_CACHE_VERSION != "v2" and (k1 == k1_repeat) and (k1 != k2)
 
+    # 9. Phase 2 fail-high risk engine & review orchestrator decisions (5 fixtures)
+    def p2_01_triage_signals(root: Path) -> bool:
+        from oh_bros.routing.triage import triage_task_brief
+
+        check = AcceptanceCriterion(id="check", text="Check the result", check="echo ok", mode="must_pass")
+        base: dict[str, Any] = {
+            "goal": "Adjust a label",
+            "risk": RiskLevel.LOW,
+            "access": AccessMode.WRITE,
+            "write_scope": ["pkg/amount.py"],
+            "acceptance_criteria": [check],
+        }
+        calls = [
+            triage_task_brief(TaskBrief(**(base | {"write_scope": ["pkg/auth.py"]}))),
+            triage_task_brief(TaskBrief(**(base | {"background": "Change the public API schema"}))),
+            triage_task_brief(TaskBrief(**(base | {"extra_instructions": "Use a mutex"}))),
+            triage_task_brief(TaskBrief(
+                **(base | {"write_scope": [f"pkg/f{i}.py" for i in range(8)]})
+            )),
+            triage_task_brief(TaskBrief(**(base | {"acceptance_criteria": []}))),
+            triage_task_brief(
+                TaskBrief(**(base | {"write_scope": ["pkg/new_module.py"]})),
+                project_root=root / "triage_repo",
+            ),
+            triage_task_brief(TaskBrief(**(base | {"goal": "Drop tables and disable auth checks"}))),
+        ]
+        signals = {signal.signal_id for result in calls for signal in result.signals}
+        return {f"S{i}" for i in range(1, 8)} <= signals
+
+    def p2_02_ast_ratchet_signals(root: Path) -> bool:
+        from oh_bros.routing.ratchet import evaluate_diff_ast_ratchet
+
+        cases = [
+            ("A1", _bench_diff("def price(x):\n    return x", "def price(x, y):\n    return x")),
+            ("A2", _bench_diff("guard = None", "guard = threading.Lock()")),
+            ("A3", _bench_diff("answer = text", "answer = eval(text)")),
+            ("A4", _bench_diff("def _amount(n):\n    assert n >= 0\n    return n", "def _amount(n):\n    return n")),
+            ("A5", _bench_diff(
+                "def test_sum():\n    pass",
+                "@pytest.mark.skip\ndef test_sum():\n    pass",
+                "tests/test_sum.py",
+            )),
+            ("A6", _bench_diff("", "\n".join(f"value_{i} = {i}" for i in range(31)))),
+        ]
+        seen: set[str] = set()
+        for trigger, patch in cases:
+            result = evaluate_diff_ast_ratchet(current_risk=RiskLevel.LOW, diff_text=patch)
+            if result.elapsed_ms >= 20.0:
+                return False
+            trigger_ids = {event.trigger_id for event in result.events}
+            if trigger not in trigger_ids:
+                return False
+            seen |= trigger_ids
+        return {f"A{i}" for i in range(1, 7)} <= seen
+
+    def p2_03_delivery_gate_under_verified(root: Path) -> bool:
+        from oh_bros.routing.ratchet import check_delivery_gate
+
+        high = check_delivery_gate(
+            risk_effective_final=RiskLevel.HIGH,
+            delivered_review_families=["red"],
+            primary_author_families=["author"],
+            review_verdicts=["pass"],
+        )
+        critical = check_delivery_gate(
+            risk_effective_final=RiskLevel.CRITICAL,
+            delivered_review_families=["red"],
+            primary_author_families=["author"],
+            review_verdicts=["pass"],
+        )
+        return (
+            not high.allowed
+            and not critical.allowed
+            and high.required_review_families == critical.required_review_families == 2
+            and bool(high.missing_requirements)
+            and bool(critical.missing_requirements)
+        )
+
+    def p2_04_review_evidence_floor(root: Path) -> bool:
+        from oh_bros.quality.review_orchestrator import evaluate_review_evidence
+
+        shallow = evaluate_review_evidence(
+            "Looks good.\nVerdict: pass", diff_truncated=False, tool_use_count=2,
+        )
+        concrete = evaluate_review_evidence(
+            "- [high][bug] pkg/amount.py:14 - Counterexample: amount(0) returns 7, expected 0.\nVerdict: fail",
+            diff_truncated=False,
+            tool_use_count=0,
+        )
+        return (
+            shallow.raw_verdict in {"pass", "approve"}
+            and shallow.effective_verdict == "unverified"
+            and not shallow.evidence_ok
+            and concrete.effective_verdict == "fail"
+            and concrete.evidence_ok
+            and concrete.has_concrete_high_or_blocker
+        )
+
+    def p2_05_delta_rereview_round2(root: Path) -> bool:
+        from oh_bros.quality.review_orchestrator import check_delta_rereview_eligibility
+
+        delta_args: dict[str, Any] = dict(
+            round_index=2,
+            prev_spec_digest="digest",
+            cur_spec_digest="digest",
+            prev_files=["pkg/amount.py"],
+            delta_files=["pkg/amount.py"],
+            delta_loc=5,
+            prev_findings_count=1,
+            prev_was_full_unsharded=True,
+            delta_diff_text=_bench_diff("amount = 1", "amount = 2"),
+            prev_risk=RiskLevel.HIGH,
+            new_high_or_blocker_in_delta=False,
+        )
+        rejected = check_delta_rereview_eligibility(**delta_args)
+        accepted = check_delta_rereview_eligibility(**(delta_args | {"round_index": 1}))
+        return (
+            not rejected.eligible
+            and rejected.session_mode == "full_cumulative_review"
+            and rejected.require_different_family
+            and bool(rejected.escalation_reason)
+            and accepted.eligible
+            and accepted.session_mode == "fresh_stateless"
+        )
+
     return [
         ("api-01-ratchet-explicit-downgrade", "public_api_contract", api_01_ratchet_explicit_downgrade),
         ("api-02-ratchet-stale-downgrade", "public_api_contract", api_02_ratchet_stale_downgrade),
@@ -1072,6 +1206,11 @@ def _build_quality_fixtures() -> list[tuple[str, str, Callable[[Path], bool]]]:
         ("base-02-lockfile-drift-key", "baseline_env_drift", base_02_lockfile_drift_invalidates_key),
         ("base-03-frozen-digest-drift-key", "baseline_env_drift", base_03_frozen_digest_drift_invalidates_key),
         ("base-04-check-mode-version-drift", "baseline_env_drift", base_04_check_mode_and_version_drift),
+        ("p2-01-triage-signals-s1-s7", "phase2_risk_review", p2_01_triage_signals),
+        ("p2-02-ast-ratchet-signals-a1-a6", "phase2_risk_review", p2_02_ast_ratchet_signals),
+        ("p2-03-delivery-gate-under-verified", "phase2_risk_review", p2_03_delivery_gate_under_verified),
+        ("p2-04-review-evidence-floor", "phase2_risk_review", p2_04_review_evidence_floor),
+        ("p2-05-delta-rereview-round2", "phase2_risk_review", p2_05_delta_rereview_round2),
     ]
 
 

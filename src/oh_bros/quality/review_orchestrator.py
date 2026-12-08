@@ -1,0 +1,568 @@
+"""High-speed, high-catch blind review orchestration (v0.5 Phase 2, AC-P2.4).
+
+The orchestrator is deliberately deterministic and provider-agnostic: it plans dispatch across
+independent model *families*, enforces an evidence floor on reviewer verdicts, and decides when a
+running review cohort may be cancelled or approved.  A shallow ``pass`` (no inspected path, or a
+truncated diff with zero tool use) is always downgraded to ``unverified`` and can never approve a
+task or cancel a peer reviewer.
+"""
+
+from __future__ import annotations
+
+import math
+import re
+from collections.abc import Mapping, Sequence
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field
+
+from oh_bros.contracts import (
+    AgentRecord,
+    CredentialStatus,
+    ModelOption,
+    ModelTier,
+    ObservedReport,
+    RiskLevel,
+)
+from oh_bros.quality.blind_review import _sanitize_text
+from oh_bros.routing.lanes import LanePlan, ProcessLane
+from oh_bros.routing.ratchet import evaluate_diff_ast_ratchet
+
+_SLOW_API_LATENCY_S = 180.0
+_DEFAULT_UNKNOWN_LATENCY_S = 120.0
+_BAD_HEALTH = frozenset({"", "absent", "broken", "down"})
+_HIGH_AST_TRIGGERS = frozenset({"A1", "A2", "A3", "A5"})
+_DELTA_MAX_LOC = 60
+_DELTA_MAX_FINDINGS = 3
+
+_CODE_SUFFIXES = frozenset({
+    "py", "pyi", "ts", "tsx", "js", "jsx", "go", "rs", "java", "c", "h", "cc", "cpp", "hpp", "cs",
+    "rb", "php", "sql", "sh", "ps1", "yaml", "yml", "toml", "json", "md", "lock", "txt", "cfg",
+    "ini", "xml", "html", "css",
+})
+_PATH_RE = re.compile(r"(?<![\w./\\-])((?:[\w.\\-]+[/\\])*[\w.-]+\.[A-Za-z][A-Za-z0-9]{0,7})(?::(\d+))?")
+_VERDICT_RE = re.compile(r"(?im)\bverdict\b\s*[:=]\s*[*_`\"']*\s*([A-Za-z][A-Za-z _-]*)")
+_SEVERITY_RE = re.compile(r"\[\s*(?:blocker|high)\s*\]", re.IGNORECASE)
+_EVIDENCE_KEYWORD_RE = re.compile(
+    r"(?i)(counter[- ]?example|expected|actual|returns?|raises?|repro\w*|traceback|assert\w*"
+    r"|fails?|failed|crash\w*|regression|instead|should\s+be|off[- ]by|bypass\w*|leak\w*"
+    r"|overflow\w*|race|deadlock|missing|wrong|invalid|unsafe|uncaught|allows?|accepts?"
+    r"|permits?|ignores?|violat\w*)"
+)
+_PASS_RAW = frozenset({"pass", "approve", "approved", "lgtm"})
+_FAIL_RAW = frozenset({"fail", "request_changes", "changes_requested", "reject", "rejected", "needs_fix"})
+
+
+class ReviewSlot(BaseModel):
+    agent_id: str
+    family: str
+    model: str
+    tier: str = "flagship"
+    effort: str = "high"
+    blocking: bool = True
+    delay_s: float = 0.0
+    estimated_latency_s: float | None = None
+
+
+class ReviewDispatchPlan(BaseModel):
+    lane: ProcessLane
+    risk_effective: RiskLevel
+    primary: ReviewSlot | None = None
+    secondary: ReviewSlot | None = None
+    slots: list[ReviewSlot] = Field(default_factory=list)
+    excluded_families: list[str] = Field(default_factory=list)
+    degraded_reason: str | None = None
+
+
+class ReviewEvidenceCheck(BaseModel):
+    raw_verdict: str
+    effective_verdict: Literal["pass", "fail", "unverified"]
+    evidence_ok: bool
+    has_concrete_high_or_blocker: bool
+    cited_paths: list[str] = Field(default_factory=list)
+    reasons: list[str] = Field(default_factory=list)
+
+
+class ReviewerOutcome(BaseModel):
+    agent_id: str
+    family: str
+    blocking: bool = True
+    completed: bool = True
+    review_text: str = ""
+    diff_truncated: bool = False
+    tool_use_count: int = 0
+    evidence: ReviewEvidenceCheck | None = None
+
+
+class EarlyStopDecision(BaseModel):
+    action: Literal["continue", "cancel_peers_and_fix", "approve"]
+    reason: str
+    trigger_family: str | None = None
+    verified_pass_families: list[str] = Field(default_factory=list)
+    unverified_families: list[str] = Field(default_factory=list)
+
+
+class DeltaRereviewDecision(BaseModel):
+    eligible: bool
+    session_mode: Literal["fresh_stateless", "full_cumulative_review"]
+    escalation_reason: str = ""
+    require_different_family: bool = False
+    triggered_ast_signals: list[str] = Field(default_factory=list)
+
+
+def should_dispatch_blind_review(observed: ObservedReport) -> tuple[bool, str]:
+    """Shift-left pre-gate: refuse blind review when observed evidence is already unsafe."""
+    failed = [str(check.id) for check in observed.checks if not check.passed]
+    if failed:
+        return False, f"verification checks failed: {', '.join(failed[:8])}"
+    if observed.scope_violations:
+        return False, f"scope violations observed: {', '.join(observed.scope_violations[:5])}"
+    if observed.reverted_violations:
+        return False, f"reverted violations observed: {', '.join(observed.reverted_violations[:5])}"
+    if observed.head_moved:
+        return False, "workspace HEAD moved during execution; review evidence is stale"
+    if observed.test_tampering_detected:
+        return False, "test tampering detected; refusing blind review"
+    if observed.reparse_violations:
+        return False, f"reparse violations observed: {', '.join(observed.reparse_violations[:5])}"
+    return True, ""
+
+
+def _normalized_family(value: str) -> str:
+    return str(value or "").strip().lower()
+
+
+def _health_ok(agent: AgentRecord) -> bool:
+    raw: Any = getattr(agent.health, "value", agent.health)
+    return str(raw or "").strip().lower() not in _BAD_HEALTH
+
+
+def _flagship_option(agent: AgentRecord) -> ModelOption | None:
+    for option in agent.model_options:
+        if option.tier == ModelTier.FLAGSHIP and option.credential == CredentialStatus.VERIFIED:
+            return option
+    return None
+
+
+def _observed_latency(agent_id: str, latencies: Mapping[str, float] | None) -> float | None:
+    if latencies is None:
+        return None
+    raw = latencies.get(agent_id)
+    if raw is None:
+        return None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(value) or value < 0.0:
+        return None
+    return value
+
+
+def _latency_order_key(
+    agent: AgentRecord, latency: float | None,
+) -> tuple[int, int, float, str]:
+    """Known latencies first, then slow (>=180s) APIs strictly behind faster flagships."""
+    if latency is None:
+        return (1, 0, _DEFAULT_UNKNOWN_LATENCY_S, agent.agent_id)
+    slow = 1 if latency >= _SLOW_API_LATENCY_S else 0
+    return (0, slow, latency, agent.agent_id)
+
+
+def _slot_for(
+    agent: AgentRecord,
+    option: ModelOption,
+    *,
+    effort: str,
+    blocking: bool,
+    delay_s: float,
+    latency: float | None,
+) -> ReviewSlot:
+    return ReviewSlot(
+        agent_id=agent.agent_id,
+        family=_normalized_family(agent.family),
+        model=option.slug,
+        tier="flagship",
+        effort=effort,
+        blocking=blocking,
+        delay_s=delay_s,
+        estimated_latency_s=latency,
+    )
+
+
+def plan_review_dispatch(
+    *,
+    lane_plan: LanePlan,
+    risk_effective: RiskLevel,
+    author_families: Sequence[str],
+    available_agents: Sequence[AgentRecord],
+    hedge_delay_s: float = 15.0,
+    observed_latencies_s: Mapping[str, float] | None = None,
+) -> ReviewDispatchPlan:
+    """Plan the synchronous primary + optional cross-family secondary review slots."""
+    risk = RiskLevel(risk_effective)
+    authors = {_normalized_family(family) for family in author_families}
+    effort = "xhigh" if risk == RiskLevel.CRITICAL else "high"
+    excluded: set[str] = {family for family in authors if family}
+
+    eligible: list[tuple[AgentRecord, ModelOption, float | None]] = []
+    for agent in available_agents:
+        family = _normalized_family(agent.family)
+        option = _flagship_option(agent)
+        if not family or family == "unknown":
+            excluded.add("unknown")
+            continue
+        if family in authors:
+            excluded.add(family)
+            continue
+        if not _health_ok(agent) or not (agent.selected_binary or "").strip() or option is None:
+            excluded.add(family)
+            continue
+        eligible.append((agent, option, _observed_latency(agent.agent_id, observed_latencies_s)))
+
+    eligible.sort(key=lambda item: _latency_order_key(item[0], item[2]))
+
+    primary: ReviewSlot | None = None
+    secondary: ReviewSlot | None = None
+    if eligible:
+        agent, option, latency = eligible[0]
+        primary = _slot_for(
+            agent, option, effort=effort, blocking=True, delay_s=0.0, latency=latency,
+        )
+
+    lane = lane_plan.lane
+    if primary is not None and lane is not ProcessLane.FAST:
+        secondary_agent = next(
+            (item for item in eligible[1:] if _normalized_family(item[0].family) != primary.family),
+            None,
+        )
+        if secondary_agent is not None:
+            agent, option, latency = secondary_agent
+            blocking = lane is ProcessLane.DEEP
+            secondary = _slot_for(
+                agent,
+                option,
+                effort=effort,
+                blocking=blocking,
+                delay_s=0.0 if blocking else float(hedge_delay_s),
+                latency=latency,
+            )
+
+    slots = [slot for slot in (primary, secondary) if slot is not None]
+    degraded_reasons: list[str] = []
+    if primary is None:
+        degraded_reasons.append("no eligible healthy flagship reviewer outside author families")
+    if lane is not ProcessLane.FAST and primary is not None and secondary is None:
+        degraded_reasons.append(
+            f"lane {lane.value} requires a second reviewer from a distinct family"
+        )
+
+    return ReviewDispatchPlan(
+        lane=lane,
+        risk_effective=risk,
+        primary=primary,
+        secondary=secondary,
+        slots=slots,
+        excluded_families=sorted(excluded),
+        degraded_reason="; ".join(degraded_reasons) if degraded_reasons else None,
+    )
+
+
+def _looks_like_path(candidate: str) -> bool:
+    normalized = candidate.replace("\\", "/")
+    if "/" in normalized:
+        return True
+    if normalized.lower() in {"e.g", "i.e", "etc"}:
+        return False
+    suffix = normalized.rsplit(".", 1)[-1].lower()
+    return suffix in _CODE_SUFFIXES
+
+
+def _cited_paths(review_text: str) -> list[str]:
+    seen: list[str] = []
+    for match in _PATH_RE.finditer(review_text):
+        candidate = match.group(1)
+        if not _looks_like_path(candidate):
+            continue
+        if candidate not in seen:
+            seen.append(candidate)
+    return seen
+
+
+def _has_substantive_evidence(line: str) -> bool:
+    residue = _SEVERITY_RE.sub(" ", line)
+    residue = _PATH_RE.sub(" ", residue).strip()
+    if not residue:
+        return False
+    if _EVIDENCE_KEYWORD_RE.search(line):
+        return True
+    if re.search(r"\d", residue) and len(residue) >= 8:
+        return True
+    return bool(re.search(r"==|!=|<=|>=|->", residue))
+
+
+def _concrete_high_or_blocker(review_text: str) -> bool:
+    for line in review_text.splitlines():
+        if not _SEVERITY_RE.search(line):
+            continue
+        has_path_line = any(match.group(2) for match in _PATH_RE.finditer(line))
+        if not has_path_line:
+            continue
+        if _has_substantive_evidence(line):
+            return True
+    return False
+
+
+def _parse_raw_verdict(review_text: str) -> str:
+    matches = list(_VERDICT_RE.finditer(review_text))
+    if not matches:
+        return "unknown"
+    token = matches[-1].group(1).strip().lower()
+    return re.sub(r"[\s-]+", "_", token).strip("_") or "unknown"
+
+
+def evaluate_review_evidence(
+    review_text: str,
+    *,
+    diff_truncated: bool,
+    tool_use_count: int = 0,
+) -> ReviewEvidenceCheck:
+    """Parse a reviewer verdict and enforce the inspected-path / diff-visibility evidence floor."""
+    raw_verdict = _parse_raw_verdict(review_text)
+    cited_paths = _cited_paths(review_text)
+    concrete = _concrete_high_or_blocker(review_text)
+    reasons: list[str] = []
+
+    if concrete:
+        reasons.append("concrete high/blocker finding cites a path with a line and substantive evidence")
+        effective: Literal["pass", "fail", "unverified"] = "fail"
+        evidence_ok = True
+    elif raw_verdict in _PASS_RAW:
+        if not cited_paths:
+            reasons.append("pass verdict cites no concrete inspected path")
+        if diff_truncated and tool_use_count == 0:
+            reasons.append("pass verdict on a truncated diff without any reviewer tool use")
+        if reasons:
+            effective = "unverified"
+            evidence_ok = False
+        else:
+            effective = "pass"
+            evidence_ok = True
+    elif raw_verdict in _FAIL_RAW:
+        effective = "fail"
+        evidence_ok = bool(cited_paths)
+        if not evidence_ok:
+            reasons.append("fail verdict cites no concrete path supporting the finding")
+    else:
+        effective = "unverified"
+        evidence_ok = False
+        reasons.append(f"no recognized verdict in review text (raw={raw_verdict!r})")
+
+    return ReviewEvidenceCheck(
+        raw_verdict=raw_verdict,
+        effective_verdict=effective,
+        evidence_ok=evidence_ok,
+        has_concrete_high_or_blocker=concrete,
+        cited_paths=cited_paths,
+        reasons=reasons,
+    )
+
+
+def _outcome_evidence(outcome: ReviewerOutcome) -> ReviewEvidenceCheck:
+    if outcome.evidence is not None:
+        return outcome.evidence
+    return evaluate_review_evidence(
+        outcome.review_text,
+        diff_truncated=outcome.diff_truncated,
+        tool_use_count=outcome.tool_use_count,
+    )
+
+
+CompletedCheck = tuple[ReviewerOutcome, ReviewEvidenceCheck]
+
+
+def evaluate_early_stop(
+    outcomes: Sequence[ReviewerOutcome],
+    *,
+    risk_effective: RiskLevel,
+) -> EarlyStopDecision:
+    """Approve only on enough distinct verified passes; cancel peers only on concrete high findings."""
+    risk = RiskLevel(risk_effective)
+    completed: list[CompletedCheck] = [
+        (outcome, _outcome_evidence(outcome)) for outcome in outcomes if outcome.completed
+    ]
+
+    for outcome, check in completed:
+        if check.has_concrete_high_or_blocker:
+            return EarlyStopDecision(
+                action="cancel_peers_and_fix",
+                reason=(
+                    f"concrete high/blocker finding from family "
+                    f"{_normalized_family(outcome.family) or 'unknown'}"
+                ),
+                trigger_family=outcome.family,
+                verified_pass_families=_verified_pass_families(completed),
+                unverified_families=_unverified_families(completed),
+            )
+
+    verified = _verified_pass_families(completed)
+    unverified = _unverified_families(completed)
+    required = 2 if risk in (RiskLevel.HIGH, RiskLevel.CRITICAL) else 1
+    incomplete_blocking = [outcome for outcome in outcomes if outcome.blocking and not outcome.completed]
+    completed_failures = [outcome for outcome, check in completed if check.effective_verdict == "fail"]
+
+    if len(verified) < required:
+        return EarlyStopDecision(
+            action="continue",
+            reason=f"requires {required} distinct verified passing families, have {len(verified)}",
+            verified_pass_families=verified,
+            unverified_families=unverified,
+        )
+    if incomplete_blocking:
+        return EarlyStopDecision(
+            action="continue",
+            reason=f"{len(incomplete_blocking)} blocking reviewer(s) still running",
+            verified_pass_families=verified,
+            unverified_families=unverified,
+        )
+    if completed_failures:
+        return EarlyStopDecision(
+            action="continue",
+            reason=f"{len(completed_failures)} completed reviewer(s) reported failure",
+            verified_pass_families=verified,
+            unverified_families=unverified,
+        )
+    return EarlyStopDecision(
+        action="approve",
+        reason=f"{len(verified)} distinct verified passing families satisfy the {required}-family floor",
+        verified_pass_families=verified,
+        unverified_families=unverified,
+    )
+
+
+def _verified_pass_families(completed: Sequence[CompletedCheck]) -> list[str]:
+    families: list[str] = []
+    for outcome, check in completed:
+        family = str(outcome.family or "").strip()
+        if not family or family.lower() == "unknown":
+            continue
+        if check.effective_verdict == "pass" and check.evidence_ok and family not in families:
+            families.append(family)
+    return families
+
+
+def _unverified_families(completed: Sequence[CompletedCheck]) -> list[str]:
+    families: list[str] = []
+    for outcome, check in completed:
+        family = str(outcome.family or "").strip()
+        if not family or check.effective_verdict != "unverified":
+            continue
+        if family not in families:
+            families.append(family)
+    return families
+
+
+def check_delta_rereview_eligibility(
+    *,
+    round_index: int,
+    prev_spec_digest: str,
+    cur_spec_digest: str,
+    prev_files: Sequence[str],
+    delta_files: Sequence[str],
+    delta_loc: int,
+    prev_findings_count: int,
+    prev_was_full_unsharded: bool,
+    delta_diff_text: str,
+    prev_risk: RiskLevel,
+    new_high_or_blocker_in_delta: bool = False,
+) -> DeltaRereviewDecision:
+    """Decide whether a narrow delta re-review is safe, or a full cumulative review is required."""
+    scan = evaluate_diff_ast_ratchet(current_risk=RiskLevel.LOW, diff_text=delta_diff_text)
+    triggered = sorted({
+        event.trigger_id
+        for event in scan.events
+        if event.trigger_id in _HIGH_AST_TRIGGERS
+        and event.new_risk in (RiskLevel.HIGH.value, RiskLevel.CRITICAL.value)
+    })
+
+    problems: list[str] = []
+    if round_index != 1:
+        problems.append(f"round_index={round_index} (only round 1 delta is allowed)")
+    if prev_spec_digest != cur_spec_digest:
+        problems.append("spec digest changed since the prior review")
+    if not set(delta_files) <= set(prev_files):
+        problems.append("delta touches files outside the previously reviewed set")
+    if delta_loc > _DELTA_MAX_LOC:
+        problems.append(f"delta_loc={delta_loc} exceeds {_DELTA_MAX_LOC}")
+    if prev_was_full_unsharded is not True:
+        problems.append("prior review was not a full unsharded pass")
+    if prev_findings_count > _DELTA_MAX_FINDINGS:
+        problems.append(f"prev_findings_count={prev_findings_count} exceeds {_DELTA_MAX_FINDINGS}")
+    if RiskLevel(prev_risk) == RiskLevel.CRITICAL:
+        problems.append("prior effective risk was CRITICAL")
+    if triggered:
+        problems.append(f"delta AST ratchet emitted high/critical triggers: {', '.join(triggered)}")
+    if new_high_or_blocker_in_delta:
+        problems.append("a new high/blocker finding exists in the delta")
+
+    eligible = not problems
+    return DeltaRereviewDecision(
+        eligible=eligible,
+        session_mode="fresh_stateless" if eligible else "full_cumulative_review",
+        escalation_reason="" if eligible else "; ".join(problems),
+        require_different_family=bool(round_index >= 2 or new_high_or_blocker_in_delta),
+        triggered_ast_signals=triggered,
+    )
+
+
+def build_delta_rereview_pack(
+    *,
+    prior_findings: Sequence[str],
+    delta_diff: str,
+    cumulative_hunks: str,
+    regression_proof: str,
+    max_chars: int = 64_000,
+) -> str:
+    """Build a self-contained, author-sanitized stateless delta re-review pack."""
+    findings_body = "\n".join(f"- {finding}" for finding in prior_findings) or "- *(none)*"
+    sections = [
+        "# Delta Re-Review Pack (fresh stateless session)",
+        "",
+        "## Prior Findings",
+        _sanitize_text(findings_body),
+        "",
+        "## Delta Diff",
+        "```diff",
+        _sanitize_text(delta_diff.strip()) or "(empty delta)",
+        "```",
+        "",
+        "## Cumulative Hunks (`base..HEAD`)",
+        "```diff",
+        _sanitize_text(cumulative_hunks.strip()) or "(empty cumulative diff)",
+        "```",
+        "",
+        "## Red-to-Green Regression Proof",
+        _sanitize_text(regression_proof.strip()) or "(no regression proof supplied)",
+        "",
+    ]
+    rendered = "\n".join(sections)
+    limit = max(0, int(max_chars))
+    if len(rendered) > limit:
+        rendered = rendered[:limit]
+    return rendered
+
+
+__all__ = [
+    "DeltaRereviewDecision",
+    "EarlyStopDecision",
+    "ReviewDispatchPlan",
+    "ReviewEvidenceCheck",
+    "ReviewerOutcome",
+    "ReviewSlot",
+    "build_delta_rereview_pack",
+    "check_delta_rereview_eligibility",
+    "evaluate_early_stop",
+    "evaluate_review_evidence",
+    "plan_review_dispatch",
+    "should_dispatch_blind_review",
+]

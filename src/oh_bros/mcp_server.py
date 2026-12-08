@@ -68,12 +68,19 @@ from oh_bros.quality.handoff import build_reroute_handoff
 from oh_bros.quality.report_parser import extract_review_verdict, parse_claimed_report
 from oh_bros.quality.verifier import merge_effective_checks
 from oh_bros.routing import circuit_breaker as _cb
+from oh_bros.routing.lanes import select_lane
 from oh_bros.routing.policy import EFFORT_RANK, RoutingPolicy, load_routing_policy_safe, resolve_effort_for_option
 from oh_bros.routing.router import Router
+from oh_bros.routing.triage import triage_task_brief
 from oh_bros.runner import _file_mutex
 from oh_bros.setup_cmd import _agent_is_usable
 from oh_bros.storage.artifacts import MCP_MAX_BYTES, cap_mcp_json, read_artifact_slice, write_bytes_atomic, write_text_atomic
-from oh_bros.storage.mission_view import update_mission_file
+from oh_bros.storage.mission_view import (
+    build_run_task_risk_meta,
+    compact_ratchet_events,
+    compute_task_risk_meta,
+    update_mission_file,
+)
 from oh_bros.storage.sqlite_ledger import ACTIVE_SCOPE_STATES, ConflictError, Ledger, ScopeConflictError
 from oh_bros.workspace.context_pack import _win32_final_path_for_fd
 from oh_bros.workspace.integrator import _evaluate_release_gate, integrate_accepted_tasks
@@ -127,6 +134,12 @@ _TIER_RANK: dict[str, int] = {
     ModelTier.FAST.value: 0,
     ModelTier.WORKHORSE.value: 1,
     ModelTier.FLAGSHIP.value: 2,
+}
+_RISK_RANK: dict[RiskLevel, int] = {
+    RiskLevel.LOW: 0,
+    RiskLevel.MEDIUM: 1,
+    RiskLevel.HIGH: 2,
+    RiskLevel.CRITICAL: 3,
 }
 _ESCALATION_LADDER: dict[str, str] = {
     ModelTier.FAST.value: ModelTier.WORKHORSE.value,
@@ -385,6 +398,19 @@ def _dispatch_fields(row: dict[str, Any]) -> dict[str, Any]:
     if row.get("worktree_path"):
         fields["worktree_path"] = row["worktree_path"]
     return fields
+
+
+def _resolve_run_project_root(run_row: dict[str, Any] | None) -> Path | None:
+    if run_row is None:
+        return None
+    raw = run_row.get("project_root")
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        resolved = Path(raw).expanduser().resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return resolved if resolved.is_dir() else None
 
 
 def _prepare_receipt(row: dict[str, Any], *, created: bool) -> dict[str, Any]:
@@ -961,10 +987,9 @@ def oh_bros_prepare(
     ensure_dirs(paths)
     ledger = Ledger(paths.db_path)
     existing = ledger.find_task_by_request(run_id, request_id)
-    if existing is None:
-        _, _, policy_err = load_routing_policy_safe(paths)
-        if policy_err:
-            return _err(policy_err)
+    policy, _, policy_err = load_routing_policy_safe(paths)
+    if existing is None and policy_err:
+        return _err(policy_err)
 
     try:
         proj = Path(project_root).expanduser().resolve()
@@ -1060,7 +1085,16 @@ def oh_bros_prepare(
                 and existing["prompt_path"] and not existing["worktree_path"]):
             return _err("Native workspace preparation is incomplete; use continue to retry.",
                         task_id=existing["task_id"], revision=existing["revision"])
-        return cap_mcp_json(_prepare_receipt(existing, created=False))
+        existing_receipt = _prepare_receipt(existing, created=False)
+        existing_receipt.update(
+            compute_task_risk_meta(
+                existing,
+                ledger=ledger,
+                project_root=proj if proj.is_dir() else None,
+                min_lane=policy.min_lane,
+            )
+        )
+        return cap_mcp_json(existing_receipt)
 
     safety_override = (brief.safety_override_reason or "").strip()
 
@@ -1083,12 +1117,15 @@ def oh_bros_prepare(
         if existing_run is not None and existing_run.get("project_root")
         else proj
     )
+    contract = load_project_contract(contract_root)
 
     # Gate 3: global No-Check-No-Write policy (contract require_checks: medium_high | all | none)
     if brief.access == AccessMode.WRITE and not safety_override:
-        contract = load_project_contract(contract_root)
         req_policy = contract.verification.require_checks
-        if req_policy == "all" or (req_policy == "medium_high" and brief.risk in (RiskLevel.MEDIUM, RiskLevel.HIGH)):
+        if req_policy == "all" or (
+            req_policy == "medium_high"
+            and brief.risk in (RiskLevel.MEDIUM, RiskLevel.HIGH, RiskLevel.CRITICAL)
+        ):
             try:
                 merged_checks, _ = merge_effective_checks(
                     brief.acceptance_criteria, contract, scope_paths=brief.write_scope, include_project_checks=True)
@@ -1120,8 +1157,46 @@ def oh_bros_prepare(
         excl.extend(f for f in pack.implementer_families if f not in excl)
         brief = brief.model_copy(update={"upstream_refs": upstream_refs, "exclude_families": excl})
 
+    # Phase 2 static pre-triage (S1-S7) & decoupled process-lane selection
+    triage_root = contract_root if contract_root.is_dir() else None
+    triage = triage_task_brief(brief, project_root=triage_root, contract=contract)
+    risk_effective = triage.risk_static
+    if brief.risk == RiskLevel.CRITICAL or risk_effective == RiskLevel.CRITICAL:
+        if tier_value is not None and tier_value not in ("auto", ModelTier.FLAGSHIP.value):
+            return _err(
+                f"RiskLevel.CRITICAL cannot be downgraded to tier '{tier_value}'; "
+                "flagship tier with xhigh effort is strictly required."
+            )
+        if (
+            brief.effort is not None
+            and brief.effort.strip().lower() not in ("", "default")
+            and EFFORT_RANK.get(brief.effort.strip().lower(), -1) < EFFORT_RANK["xhigh"]
+        ):
+            return _err(
+                f"RiskLevel.CRITICAL cannot be downgraded to effort '{brief.effort}'; "
+                "flagship tier with xhigh effort is strictly required."
+            )
+
+    try:
+        lane_checks, _ = merge_effective_checks(
+            brief.acceptance_criteria,
+            contract,
+            scope_paths=brief.write_scope,
+            include_project_checks=(brief.access == AccessMode.WRITE),
+        )
+    except ValueError as exc:
+        return _err(str(exc))
+    has_effective_checks = any((ac.check or "").strip() for ac in lane_checks)
+    routed_brief = brief.model_copy(update={"risk": risk_effective})
+    lane_plan = select_lane(
+        risk_effective=risk_effective,
+        brief=routed_brief,
+        has_checks=has_effective_checks,
+        min_lane=policy.min_lane,
+    )
+
     agents = _quick_discovery_cached(ledger, paths)
-    decision = Router(ledger, paths=paths).route(brief, agents)
+    decision = Router(ledger, paths=paths).route(routed_brief, agents)
     if decision.selected_agent is None:
         return _err(
             decision.degraded_reason or "No eligible agent available.",
@@ -1130,6 +1205,13 @@ def oh_bros_prepare(
 
     chosen = decision.selected_agent
     meta = _route_meta(decision)
+    if brief.risk == RiskLevel.CRITICAL or risk_effective == RiskLevel.CRITICAL:
+        sel_tier = _normalize_tier(meta.get("tier"))
+        sel_effort = str(decision.selected_effort or "").strip().lower()
+        if sel_tier != ModelTier.FLAGSHIP.value or EFFORT_RANK.get(sel_effort, -1) < EFFORT_RANK["xhigh"]:
+            return _err(
+                f"RiskLevel.CRITICAL requires flagship + >=xhigh (routed tier={sel_tier!r}, effort={sel_effort!r})."
+            )
 
     if existing_run is not None:
         snap_is_git, _, snap_head = detect_git_repo(contract_root)
@@ -1232,7 +1314,35 @@ def oh_bros_prepare(
         return _err(str(exc))
 
     if not created_new:
-        return cap_mcp_json(_prepare_receipt(task_row, created=False))
+        replay_receipt = _prepare_receipt(task_row, created=False)
+        replay_receipt.update(
+            compute_task_risk_meta(
+                task_row,
+                ledger=ledger,
+                project_root=triage_root,
+                contract=contract,
+                min_lane=policy.min_lane,
+            )
+        )
+        return cap_mcp_json(replay_receipt)
+
+    running_risk = triage.caller_risk
+    for sig in sorted(
+        (s for s in triage.signals if _RISK_RANK[s.risk] > _RISK_RANK[triage.caller_risk]),
+        key=lambda s: _RISK_RANK[s.risk],
+    ):
+        ledger.append_risk_ratchet(
+            run_id,
+            task_row["task_id"],
+            sig.signal_id,
+            running_risk.value,
+            sig.risk.value,
+            sig.evidence,
+            sig.reason,
+        )
+        if _RISK_RANK[sig.risk] > _RISK_RANK[running_risk]:
+            running_risk = sig.risk
+
     if task_row["agent_id"] == "native:self" and brief.access == AccessMode.WRITE:
         try:
             run_row = ledger.get_run(run_id)
@@ -1241,8 +1351,47 @@ def oh_bros_prepare(
             task_row = prepare_native_write_workspace(task_row, run_row, brief, ledger=ledger, paths=paths)
         except (sqlite3.Error, ValueError, OSError, RuntimeError, SubprocessError) as exc:
             return _err(f"Native workspace preparation failed: {exc}", task_id=task_row["task_id"], revision=task_row["revision"])
+
+    persisted_ratchet = ledger.get_risk_ratchet(task_row["task_id"])
+    effective_risk_str = ledger.get_effective_risk(task_row["task_id"], default_risk=triage.risk_static.value)
+    whitebox_meta: dict[str, Any] = {
+        "lane": lane_plan.lane.value,
+        "risk_static": triage.risk_static.value,
+        "risk_effective": effective_risk_str,
+        "ratchet_events": compact_ratchet_events(persisted_ratchet),
+        "friction_removed": [f.model_dump(mode="json") for f in lane_plan.friction_removed],
+    }
+
+    run_row_now = ledger.get_run(run_id)
+    if run_row_now is not None:
+        try:
+            all_tasks = ledger.list_tasks(run_id)
+            risk_meta_map = build_run_task_risk_meta(
+                all_tasks,
+                ledger=ledger,
+                project_root=triage_root,
+                contract=contract,
+                min_lane=policy.min_lane,
+            )
+            risk_meta_map[str(task_row["task_id"])] = whitebox_meta
+            active_breakers = [b.model_dump() for b in ledger.list_breakers() if b.state.value != "closed"]
+            update_mission_file(
+                paths.runs_dir / run_id,
+                run=run_row_now,
+                tasks=all_tasks,
+                breakers=active_breakers,
+                task_risk_meta=risk_meta_map,
+            )
+        except OSError:
+            pass
+
     response = _prepare_receipt(task_row, created=True)
-    response.update(alternatives=decision.alternatives, degraded=decision.degraded_reason, blind_review_pack=blind_pack_ref)
+    response.update(
+        alternatives=decision.alternatives,
+        degraded=decision.degraded_reason,
+        blind_review_pack=blind_pack_ref,
+        **whitebox_meta,
+    )
     if decision.policy_override:
         response["policy_override"] = True
     if cross_run_warnings:
@@ -1399,12 +1548,33 @@ def oh_bros_status(run_id: str | None = None) -> str:
 
     tasks = ledger.list_tasks(run_id)
     breakers = [b.model_dump() for b in ledger.list_breakers() if b.state.value != "closed"]
+    status_policy, _, _ = load_routing_policy_safe(paths)
+    status_root = _resolve_run_project_root(run_row)
+    status_contract = load_project_contract(status_root) if status_root is not None else ProjectContract()
+    risk_meta_map = build_run_task_risk_meta(
+        tasks,
+        ledger=ledger,
+        project_root=status_root,
+        contract=status_contract,
+        min_lane=status_policy.min_lane,
+    )
     mission_path = update_mission_file(
-        paths.runs_dir / run_id, run=run_row, tasks=tasks, breakers=breakers
+        paths.runs_dir / run_id,
+        run=run_row,
+        tasks=tasks,
+        breakers=breakers,
+        task_risk_meta=risk_meta_map,
     )
 
     compact_tasks = []
     for t in tasks:
+        wb = risk_meta_map.get(str(t["task_id"])) or compute_task_risk_meta(
+            t,
+            ledger=ledger,
+            project_root=status_root,
+            contract=status_contract,
+            min_lane=status_policy.min_lane,
+        )
         entry: dict[str, Any] = {
             "id": t["task_id"],
             "role": t["role"],
@@ -1415,6 +1585,11 @@ def oh_bros_status(run_id: str | None = None) -> str:
             "rev": t["revision"],
             "att": t["attempt"],
             "digest": (t.get("digest") or "")[:160],
+            "lane": wb["lane"],
+            "risk_static": wb["risk_static"],
+            "risk_effective": wb["risk_effective"],
+            "ratchet_events": wb["ratchet_events"],
+            "friction_removed": wb["friction_removed"],
         }
         if t.get("tier"):
             entry["tier"] = t["tier"]
@@ -1987,6 +2162,11 @@ def oh_bros_decide(
         if handoff_ref not in brief.upstream_refs:
             brief.upstream_refs.append(handoff_ref)
 
+        effective_reroute_risk = RiskLevel(
+            ledger.get_effective_risk(task_id, default_risk=brief.risk.value)
+        )
+        reroute_brief = brief.model_copy(update={"risk": effective_reroute_risk})
+
         if brief.agent == "auto" and timeout_failure:
             orig_tier = (
                 _normalize_tier(task_row.get("tier"))
@@ -1995,14 +2175,14 @@ def oh_bros_decide(
             )
             brief_tier_norm = _normalize_tier(brief.tier)
             route_brief = (
-                brief.model_copy(update={"tier": orig_tier})
+                reroute_brief.model_copy(update={"tier": orig_tier})
                 if (
                     not escalate_tier
                     and orig_tier is not None
                     and brief_tier_norm is not None
                     and _TIER_RANK.get(brief_tier_norm, -1) > _TIER_RANK.get(orig_tier, 99)
                 )
-                else brief
+                else reroute_brief
             )
             probe_routed = None
             if prev_family and prev_family not in route_brief.exclude_families:
@@ -2067,7 +2247,7 @@ def oh_bros_decide(
                             + (f" at tier '{sel_tier}'." if sel_tier else ".")
                         )
         else:
-            routed = router.route(brief, agents)
+            routed = router.route(reroute_brief, agents)
         if routed.selected_agent is not None and brief.agent == "auto" and channel_failure and not is_review:
             meta_try = _route_meta(routed)
             same_agent = routed.selected_agent.agent_id == str(task_row["agent_id"])
@@ -2077,7 +2257,7 @@ def oh_bros_decide(
                 # Re-dispatching to the identical failed bucket is pointless -> diversify by family.
                 if prev_family not in brief.exclude_families:
                     brief.exclude_families.append(prev_family)
-                routed = router.route(brief, agents)
+                routed = router.route(brief.model_copy(update={"risk": effective_reroute_risk}), agents)
 
         if routed.selected_agent is not None and brief.agent == "auto":
             sel_family = _route_meta(routed)["family"] or routed.selected_agent.family
@@ -2500,11 +2680,21 @@ def oh_bros_report_submit(
     except OSError as exc:
         report_error = str(exc)[:200]
     try:
+        submit_tasks = ledger.list_tasks(run_id)
+        submit_policy, _, _ = load_routing_policy_safe(paths)
+        submit_root = _resolve_run_project_root(run_row)
+        submit_risk_meta = build_run_task_risk_meta(
+            submit_tasks,
+            ledger=ledger,
+            project_root=submit_root,
+            min_lane=submit_policy.min_lane,
+        )
         update_mission_file(
             run_dir,
             run=run_row,
-            tasks=ledger.list_tasks(run_id),
+            tasks=submit_tasks,
             breakers=[b.model_dump() for b in ledger.list_breakers()],
+            task_risk_meta=submit_risk_meta,
         )
     except OSError:
         pass
