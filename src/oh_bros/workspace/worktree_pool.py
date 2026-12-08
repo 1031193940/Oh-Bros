@@ -16,7 +16,7 @@ import uuid
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from oh_bros.paths import OhBrosPaths, load_yaml_file, resolve_worktree_root
 from oh_bros.storage.sqlite_ledger import Ledger, pid_is_alive
@@ -98,6 +98,24 @@ class WorktreePool:
         info = self._read_lock(lock)
         if info is None:
             return False
+        if info.get("lease_mode") == "task":
+            # Task-scoped persistent write lease: never reclaimed by dead-PID checks. It is LIVE unless the
+            # owning task is finalized (`cancelled`, or `accepted` with `integrated`). Missing ledger / task
+            # fails closed (live).
+            if self.ledger is None:
+                return True
+            task_id = info.get("task_id")
+            if not task_id:
+                return True
+            row = self.ledger.get_task(task_id)
+            if row is None:
+                return True
+            state = row.get("state")
+            if state == "cancelled":
+                return False
+            if state == "accepted" and bool(row.get("integrated")):
+                return False
+            return True
         try:
             pid = int(info.get("pid", 0))
         except (TypeError, ValueError):
@@ -111,10 +129,11 @@ class WorktreePool:
         return pid_is_alive(pid)
 
     @staticmethod
-    def _write_lock(lock: Path, task_id: str | None) -> None:
+    def _write_lock(lock: Path, task_id: str | None, lease_mode: Literal["pid", "task"] = "pid") -> None:
         payload = {
             "pid": os.getpid(),
             "task_id": task_id,
+            "lease_mode": lease_mode,
             "acquired_at": time.time(),
             "generation": uuid.uuid4().hex,
         }
@@ -122,7 +141,9 @@ class WorktreePool:
         tmp.write_bytes(json.dumps(payload).encode("utf-8"))
         tmp.replace(lock)
 
-    def _claim_free_slot(self, bucket: Path, task_id: str | None) -> list[Path]:
+    def _claim_free_slot(
+        self, bucket: Path, task_id: str | None, lease_mode: Literal["pid", "task"] = "pid"
+    ) -> list[Path]:
         """Return pooled slots this process now owns (locked), in preference order."""
         claimed: list[Path] = []
         with self._bucket_mutex(bucket):
@@ -132,7 +153,7 @@ class WorktreePool:
                 lock = self._lock_path(bucket, entry)
                 if lock.exists() and self._lock_is_live(lock):
                     continue
-                self._write_lock(lock, task_id)
+                self._write_lock(lock, task_id, lease_mode)
                 claimed.append(entry)
                 break
         return claimed
@@ -160,30 +181,35 @@ class WorktreePool:
         target_dir: Path,
         task_id: str | None = None,
         allow_pool: bool = True,
+        lease_mode: Literal["pid", "task"] = "pid",
     ) -> tuple[Path, bool]:
         """Try to check out a pre-warmed worktree from the pool and reset it to `base_commit`.
 
         Returns `(worktree_path, from_pool)`. If pool is empty (or `allow_pool=False`), creates a fresh dedicated
-        worktree at `target_dir`. Write tasks MUST pass `allow_pool=False`: their worktree outlives the runner
-        process (it waits for `accept` + integration), so a pooled slot would be recovered as "stale" by the
-        dead-PID lock check and reset/wiped by the next borrower.
+        worktree at `target_dir`. Write tasks pass `lease_mode="task"` so their slot is never reclaimed by a dead-PID
+        check; it stays live until the owning task is integrated or cancelled.
         """
         bucket = _pool_bucket(repo_root, paths=self.paths)
-        if allow_pool and bucket.is_dir() and self.max_pool > 0:
-            for _ in range(self.max_pool + 1):
-                try:
-                    claimed = self._claim_free_slot(bucket, task_id)
-                except (OSError, sqlite3.Error):
-                    break
-                if not claimed:
-                    break
-                entry = claimed[0]
-                (entry / _LEGACY_MARKER).unlink(missing_ok=True)
-                if self._reset_pooled_worktree(entry, base_commit):
-                    return entry, True
-                # Dirty/broken pooled entry -> destroy (while still locked) and continue
-                self._destroy_worktree(repo_root, entry)
-                self._lock_path(bucket, entry).unlink(missing_ok=True)
+        if allow_pool and self.max_pool > 0:
+            if bucket.is_dir():
+                for _ in range(self.max_pool + 1):
+                    try:
+                        claimed = self._claim_free_slot(bucket, task_id, lease_mode)
+                    except (OSError, sqlite3.Error):
+                        break
+                    if not claimed:
+                        break
+                    entry = claimed[0]
+                    (entry / _LEGACY_MARKER).unlink(missing_ok=True)
+                    if self._reset_pooled_worktree(entry, base_commit):
+                        return entry, True
+                    # Dirty/broken pooled entry -> destroy (while still locked) and continue
+                    self._destroy_worktree(repo_root, entry)
+                    self._lock_path(bucket, entry).unlink(missing_ok=True)
+            # No reusable slot: mint a fresh fixed-path slot directly under the bucket when capacity remains.
+            slot = self._create_fixed_path_slot(bucket, repo_root, base_commit, task_id, lease_mode)
+            if slot is not None:
+                return slot, False
 
         # Cold path: create fresh detached worktree
         target_dir.parent.mkdir(parents=True, exist_ok=True)
@@ -196,6 +222,44 @@ class WorktreePool:
         if res.returncode != 0:
             raise RuntimeError(f"git worktree add failed: {res.stderr.strip()}")
         return target_dir, False
+
+    def _create_fixed_path_slot(
+        self,
+        bucket: Path,
+        repo_root: Path,
+        base_commit: str,
+        task_id: str | None,
+        lease_mode: Literal["pid", "task"],
+    ) -> Path | None:
+        """Create a new pooled slot at a fixed `bucket/slot-<hex>` path; returns `None` when capacity is full.
+
+        The lock (with `lease_mode` + `task_id`) is written BEFORE `git worktree add` so a concurrent borrower can
+        never claim the half-created slot. `-c core.longpaths=true` is preserved on Windows.
+        """
+        try:
+            with self._bucket_mutex(bucket):
+                existing_slots = [
+                    p for p in bucket.iterdir() if p.is_dir() and p.name != _LOCKS_DIRNAME
+                ]
+                if len(existing_slots) >= self.max_pool:
+                    return None
+                slot = bucket / f"slot-{uuid.uuid4().hex[:10]}"
+                lock = self._lock_path(bucket, slot)
+                self._write_lock(lock, task_id, lease_mode)
+                try:
+                    wt_args = ["worktree", "add", "--detach", str(slot), base_commit]
+                    if IS_WINDOWS:
+                        wt_args = ["-c", "core.longpaths=true", *wt_args]
+                    res = _run_git(repo_root, wt_args)
+                    if res.returncode != 0:
+                        lock.unlink(missing_ok=True)
+                        raise RuntimeError(f"git worktree add failed: {res.stderr.strip()}")
+                    return slot
+                except Exception:
+                    lock.unlink(missing_ok=True)
+                    raise
+        except (OSError, sqlite3.Error):
+            return None
 
     def release(self, *, repo_root: Path, work_dir: Path, base_commit: str, poisoned: bool = False) -> None:
         """Return a clean worktree to the warm pool (up to `max_worktree_pool`), else destroy it."""

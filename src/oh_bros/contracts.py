@@ -359,6 +359,8 @@ class ObservedReport(BaseModel):
     spec_digest: str = ""
     liveness_diagnostics: dict[str, Any] = Field(default_factory=dict)
     phase_timings: dict[str, Any] = Field(default_factory=dict)
+    context_pack_ref: str | None = None
+    context_pack_cache_hit: bool = False
 
 
 class TaskExecutionResult(BaseModel):

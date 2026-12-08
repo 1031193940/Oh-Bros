@@ -94,6 +94,46 @@ def compute_lockfile_digest(project_root: Path) -> str:
     return hasher.hexdigest()[:16]
 
 
+def compute_hydration_contract_digest(contract: ProjectContract) -> str:
+    """SHA-256 over the JSON-normalized hydration config (any config change invalidates the warm stamp)."""
+    return hashlib.sha256(
+        json.dumps(contract.hydration.model_dump(mode="json"), sort_keys=True, default=str).encode("utf-8")
+    ).hexdigest()
+
+
+def _hydrate_stamp_payload(work_dir: Path, contract: ProjectContract) -> dict[str, str]:
+    return {
+        "lockfile_digest": compute_lockfile_digest(work_dir),
+        "work_dir": str(work_dir.resolve()),
+        "python_version": f"{sys.version_info.major}.{sys.version_info.minor}",
+        "contract_digest": compute_hydration_contract_digest(contract),
+    }
+
+
+def _hydrate_stamp_matches(work_dir: Path, contract: ProjectContract) -> bool:
+    """True iff the recorded warm-hydration stamp matches lockfile/path/python/config AND the venv interpreter
+    still exists (so a full `uv sync` can be safely skipped)."""
+    stamp = work_dir / ".venv" / ".oh-bros-hydrate.stamp"
+    if not stamp.is_file():
+        return False
+    try:
+        data = json.loads(stamp.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    py_exe = worktree_venv_bin(work_dir) / ("python.exe" if IS_WINDOWS else "python")
+    if not py_exe.exists():
+        return False
+    expected = _hydrate_stamp_payload(work_dir, contract)
+    return all(data.get(k) == v for k, v in expected.items())
+
+
+def _write_hydrate_stamp(work_dir: Path, contract: ProjectContract) -> None:
+    stamp = work_dir / ".venv" / ".oh-bros-hydrate.stamp"
+    write_text_atomic(stamp, json.dumps(_hydrate_stamp_payload(work_dir, contract), indent=2, ensure_ascii=False))
+
+
 # ── Path normalization helpers ──────────────────────────────────────────────
 
 
@@ -567,24 +607,29 @@ def hydrate_workspace(
                     return result
                 # Isolated env: an inherited UV_PROJECT_ENVIRONMENT / VIRTUAL_ENV would make uv sync into (and
                 # re-point) a SHARED environment instead of `<work_dir>/.venv`.
-                sync_env = build_isolated_env(work_dir=work_dir, project_root=project_root)
-                try:
-                    args = [uv_bin, "sync", *hcfg.python.extra_args]
-                    res = _run_cmd(args, cwd=work_dir, env=sync_env, timeout=180.0)
+                if _hydrate_stamp_matches(work_dir, contract):
+                    # Warm hit: dependencies already synced into this exact fixed-path worktree.
+                    result.steps_run.append("uv_sync:warm_hit")
+                else:
+                    sync_env = build_isolated_env(work_dir=work_dir, project_root=project_root)
+                    try:
+                        args = [uv_bin, "sync", *hcfg.python.extra_args]
+                        res = _run_cmd(args, cwd=work_dir, env=sync_env, timeout=180.0)
+                        if res.returncode != 0:
+                            # Retry without --frozen if lockfile is absent
+                            if "--frozen" in hcfg.python.extra_args and not (work_dir / "uv.lock").exists():
+                                fallback_args = [uv_bin, "sync"]
+                                res = _run_cmd(fallback_args, cwd=work_dir, env=sync_env, timeout=180.0)
+                    except subprocess.TimeoutExpired:
+                        result.ok = False
+                        result.error = "Python uv sync timed out after 180s."
+                        return result
                     if res.returncode != 0:
-                        # Retry without --frozen if lockfile is absent
-                        if "--frozen" in hcfg.python.extra_args and not (work_dir / "uv.lock").exists():
-                            fallback_args = [uv_bin, "sync"]
-                            res = _run_cmd(fallback_args, cwd=work_dir, env=sync_env, timeout=180.0)
-                except subprocess.TimeoutExpired:
-                    result.ok = False
-                    result.error = "Python uv sync timed out after 180s."
-                    return result
-                if res.returncode != 0:
-                    result.ok = False
-                    result.error = f"Python uv sync failed: {(res.stderr or res.stdout).strip()[:300]}"
-                    return result
-                result.steps_run.append("python:uv_sync")
+                        result.ok = False
+                        result.error = f"Python uv sync failed: {(res.stderr or res.stdout).strip()[:300]}"
+                        return result
+                    result.steps_run.append("python:uv_sync")
+                    _write_hydrate_stamp(work_dir, contract)
                 if hcfg.python.verify_editable_root:
                     ok_root, detail = verify_python_editable_root(
                         work_dir, hcfg.python.package_import_name, project_root=project_root

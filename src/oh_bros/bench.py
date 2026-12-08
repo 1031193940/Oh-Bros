@@ -1166,10 +1166,30 @@ def run_meta_suite() -> dict[str, Any]:
     }
 
 
+# ── Suite 5: Benchmark #1 (Wave 2 placeholder) ──────────────────────────────
+
+
+def run_benchmark1_suite(*, live: bool = False, agent: str | None = None) -> dict[str, Any]:
+    """Structured placeholder for Benchmark #1; Wave 2 wires real Track A components."""
+    return {
+        "ok": False,
+        "status": "pending_wave2_integration",
+        "mode": "live" if live else "offline",
+        "agent": agent,
+        "error": "benchmark1 requires Track A components (context_pack, worktree_pool, selfcheck_portal) in Wave 2.",
+    }
+
+
 # ── Entry point ─────────────────────────────────────────────────────────────
 
 
-def run_bench(*, suite: str = "all", output: Path | None = None) -> tuple[int, dict[str, Any]]:
+def run_bench(
+    *,
+    suite: str = "all",
+    output: Path | None = None,
+    live: bool = False,
+    agent: str | None = None,
+) -> tuple[int, dict[str, Any]]:
     """Run one or all offline benchmark suites, optionally persisting JSON output."""
     selected = list(VALID_SUITES) if suite == "all" else [suite]
     runners: dict[str, Callable[[], dict[str, Any]]] = {
@@ -1177,6 +1197,7 @@ def run_bench(*, suite: str = "all", output: Path | None = None) -> tuple[int, d
         "telemetry": run_telemetry_suite,
         "quality": run_quality_suite,
         "meta": run_meta_suite,
+        "benchmark1": lambda: run_benchmark1_suite(live=live, agent=agent),
     }
     suites_report: dict[str, dict[str, Any]] = {}
     for name in selected:
@@ -1200,6 +1221,7 @@ def run_bench(*, suite: str = "all", output: Path | None = None) -> tuple[int, d
 __all__ = [
     "VALID_SUITES",
     "run_bench",
+    "run_benchmark1_suite",
     "run_meta_suite",
     "run_quality_suite",
     "run_speed_suite",

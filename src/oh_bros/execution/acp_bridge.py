@@ -497,6 +497,7 @@ class ACPClientSession:
         lease_lost: threading.Event,
         dispatched_state: dict[str, bool] | None = None,
         strict_config: bool = True,
+        on_poll_tick: Callable[[], None] | None = None,
     ) -> None:
         self._binary = binary
         self._work_dir = work_dir
@@ -513,6 +514,7 @@ class ACPClientSession:
         self._lease_lost = lease_lost
         self._dispatched_state = dispatched_state
         self._strict_config = strict_config
+        self._on_poll_tick = on_poll_tick
 
         self._mp: ManagedProcess | None = None
         self._stdin_pipe: IO[bytes] | None = None
@@ -964,6 +966,11 @@ class ACPClientSession:
             if poll_watchdog:
                 if not ignore_lease_lost and self._lease_lost.is_set():
                     return None, "lease_lost"
+                if self._on_poll_tick is not None:
+                    try:
+                        self._on_poll_tick()
+                    except Exception:
+                        logger.debug("ACP on_poll_tick callback failed", exc_info=True)
                 now = time.monotonic()
                 mp = self._mp
                 with self._wd_lock:
@@ -1572,6 +1579,7 @@ def run_acp_turn(
     append_logs: bool,
     lease_lost: threading.Event,
     dispatched_state: dict[str, bool] | None = None,
+    on_poll_tick: Callable[[], None] | None = None,
 ) -> ACPTurnResult:
     """Execute one real-time streaming ACP turn (or signal pre-turn fallback to CLI)."""
     session = ACPClientSession(
@@ -1589,6 +1597,7 @@ def run_acp_turn(
         append_logs=append_logs,
         lease_lost=lease_lost,
         dispatched_state=dispatched_state,
+        on_poll_tick=on_poll_tick,
     )
     return session.run_turn(
         prompt_text=prompt_text,

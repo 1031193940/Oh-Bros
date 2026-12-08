@@ -34,7 +34,7 @@ import uuid
 from functools import wraps
 from pathlib import Path
 from subprocess import SubprocessError
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 from pydantic import ValidationError
 
@@ -70,7 +70,7 @@ from oh_bros.routing.policy import EFFORT_RANK, RoutingPolicy, load_routing_poli
 from oh_bros.routing.router import Router
 from oh_bros.runner import _file_mutex
 from oh_bros.setup_cmd import _agent_is_usable
-from oh_bros.storage.artifacts import MCP_MAX_BYTES, cap_mcp_json, read_artifact_slice, write_text_atomic
+from oh_bros.storage.artifacts import MCP_MAX_BYTES, cap_mcp_json, read_artifact_slice, write_bytes_atomic, write_text_atomic
 from oh_bros.storage.mission_view import update_mission_file
 from oh_bros.storage.sqlite_ledger import ACTIVE_SCOPE_STATES, ConflictError, Ledger, ScopeConflictError
 from oh_bros.workspace.integrator import _evaluate_release_gate, integrate_accepted_tasks
@@ -913,7 +913,7 @@ def oh_bros_prepare(
     review_paths: list[str] | None = None,
     max_changed_lines: int = 500,
     max_changed_files: int | None = None,
-    max_inner_heal: int = 0,
+    max_inner_heal: int | None = None,
     allow_dependency_changes: bool = False,
     safety_override_reason: str | None = None,
 ) -> str:
@@ -996,6 +996,11 @@ def oh_bros_prepare(
             if reasoning_timeout_s is not None
             else int(TaskBrief.model_fields["reasoning_timeout_s"].default)
         )
+        eff_max_inner_heal = (
+            (2 if access_enum == AccessMode.WRITE else 0)
+            if max_inner_heal is None
+            else max_inner_heal
+        )
         brief = TaskBrief(
             role=role_enum,
             risk=risk_enum,
@@ -1009,7 +1014,7 @@ def oh_bros_prepare(
             write_scope=write_scope or [],
             max_changed_lines=max_changed_lines,
             max_changed_files=max_changed_files,
-            max_inner_heal=max_inner_heal,
+            max_inner_heal=eff_max_inner_heal,
             allow_dependency_changes=bool(allow_dependency_changes),
             agent=agent or "auto",
             model=model,
@@ -1517,6 +1522,41 @@ def _discard_handoff(handoff: Any) -> None:
             pass
 
 
+def _resolve_auto_handoff(task_row: dict[str, Any]) -> tuple[Literal["clean_base", "carry_diff"], Path | None]:
+    """Resolve `handoff_mode='auto'` from the previous attempt's observed evidence."""
+    raw = task_row.get("result_json")
+    if not isinstance(raw, str) or not raw.strip():
+        return "clean_base", None
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError, RecursionError):
+        return "clean_base", None
+    obs = parsed.get("observed") if isinstance(parsed, dict) else None
+    if not isinstance(obs, dict):
+        return "clean_base", None
+    if (
+        obs.get("test_tampering_detected")
+        or obs.get("head_moved")
+        or obs.get("reparse_violations")
+        or obs.get("revert_failures")
+        or obs.get("scope_violations")
+    ):
+        return "clean_base", None
+    diff_ref = obs.get("diff_artifact_ref")
+    if not isinstance(diff_ref, str) or not diff_ref.strip():
+        return "clean_base", None
+    try:
+        diff_path = Path(diff_ref)
+        if not diff_path.is_file():
+            return "clean_base", None
+        raw_bytes = diff_path.read_bytes()
+    except OSError:
+        return "clean_base", None
+    if not raw_bytes.strip():
+        return "clean_base", None
+    return "carry_diff", diff_path
+
+
 @mcp.tool()
 @_serialize_task_mutation
 def oh_bros_decide(
@@ -1612,7 +1652,15 @@ def oh_bros_decide(
         prev_family = str(task_row["family"])
         caller_excluded = set(brief.exclude_families)
 
-        safe_handoff_mode = "carry_diff" if handoff_mode == "carry_diff" else "clean_base"
+        auto_diff_path: Path | None = None
+        norm_handoff = str(handoff_mode or "clean_base").strip().lower()
+        safe_handoff_mode: Literal["clean_base", "carry_diff"]
+        if norm_handoff == "auto":
+            safe_handoff_mode, auto_diff_path = _resolve_auto_handoff(task_row)
+        elif norm_handoff == "carry_diff":
+            safe_handoff_mode = "carry_diff"
+        else:
+            safe_handoff_mode = "clean_base"
         token = uuid.uuid4().hex[:8]
         handoff_kwargs = _supported_kwargs(build_reroute_handoff, unique_token=token)
         handoff_unique = "unique_token" in handoff_kwargs
@@ -1628,11 +1676,25 @@ def oh_bros_decide(
             )
         except (OSError, ValueError, RuntimeError) as exc:
             return _err(f"Failed to build reroute handoff: {exc}")
+        if safe_handoff_mode == "carry_diff" and not handoff.carry_patch_path and auto_diff_path is not None:
+            try:
+                patch_bytes = auto_diff_path.read_bytes()
+                if patch_bytes.strip():
+                    carry_copy = handoff.handoff_doc_path.with_name(f"{handoff.handoff_doc_path.stem}-carry.patch")
+                    write_bytes_atomic(carry_copy, patch_bytes)
+                    handoff.carry_patch_path = str(carry_copy)
+                else:
+                    safe_handoff_mode = "clean_base"
+            except OSError:
+                safe_handoff_mode = "clean_base"
+                handoff.carry_patch_path = None
+        if safe_handoff_mode == "clean_base":
+            handoff.carry_patch_path = None
         handoff_ref = str(handoff.handoff_doc_path)
 
         brief.session_mode = "fresh"
         brief.resume_session_id = None
-        brief.handoff_mode = safe_handoff_mode  # type: ignore[assignment]
+        brief.handoff_mode = safe_handoff_mode
         brief.carry_patch_path = handoff.carry_patch_path
         brief.agent = reroute_agent or "auto"
         if brief.agent != str(task_row["agent_id"]):

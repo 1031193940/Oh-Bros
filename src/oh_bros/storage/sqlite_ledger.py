@@ -46,6 +46,7 @@ SCHEMA_VERSION = 6
 
 MAX_CONTINUES = 2
 SAME_ROOT_CAUSE_LIMIT = 2
+FENCE_LEASE_PREFIX = "__fence__:"
 
 # Write tasks in these states still own their write-scope lease (retryable / undecided / in flight).
 ACTIVE_SCOPE_STATES: tuple[str, ...] = (
@@ -978,7 +979,13 @@ class Ledger:
         for lease in leases:
             if not Ledger._lease_is_stale(lease, now):
                 continue
-            conn.execute("DELETE FROM leases WHERE slot_id = ?", (lease["slot_id"],))
+            if str(lease["account_key"]).startswith(FENCE_LEASE_PREFIX):
+                conn.execute(
+                    "DELETE FROM leases WHERE task_id = ? AND attempt = ?",
+                    (lease["task_id"], lease["attempt"]),
+                )
+            else:
+                conn.execute("DELETE FROM leases WHERE slot_id = ?", (lease["slot_id"],))
             conn.execute(
                 """UPDATE tasks SET state = ?, attempt = attempt + 1, revision = revision + 1, updated_at = ?
                    WHERE task_id = ? AND state = ? AND NOT EXISTS (SELECT 1 FROM leases WHERE task_id = tasks.task_id)""",
@@ -1027,12 +1034,27 @@ class Ledger:
         if limit is None or task["access"] != AccessMode.WRITE.value:
             return False
         count = conn.execute(
-            """SELECT COUNT(*) FROM leases l JOIN tasks t ON t.task_id = l.task_id
+            """SELECT COUNT(DISTINCT l.task_id) FROM leases l JOIN tasks t ON t.task_id = l.task_id
                JOIN runs r ON r.run_id = t.run_id WHERE t.access = 'write'
                AND r.norm_project_root = (SELECT norm_project_root FROM runs WHERE run_id = ?)""",
             (task["run_id"],),
         ).fetchone()[0]
         return int(count) >= limit
+
+    @staticmethod
+    def _active_channel_lease_count(conn: sqlite3.Connection, *, bucket_key: str | None = None) -> int:
+        prefix_len = len(FENCE_LEASE_PREFIX)
+        if bucket_key is None:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM leases WHERE substr(account_key, 1, ?) != ?",
+                (prefix_len, FENCE_LEASE_PREFIX),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM leases WHERE account_key = ? AND substr(account_key, 1, ?) != ?",
+                (bucket_key, prefix_len, FENCE_LEASE_PREFIX),
+            ).fetchone()
+        return int(row[0])
 
     @staticmethod
     def _assert_claimable(conn: sqlite3.Connection, task: sqlite3.Row, task_id: str) -> None:
@@ -1104,15 +1126,13 @@ class Ledger:
             if self._writer_cap_reached(conn, task, max_parallel_writers):
                 raise LeaseUnavailableError("writer_cap_reached")
 
-            global_count = conn.execute("SELECT COUNT(*) FROM leases").fetchone()[0]
+            global_count = self._active_channel_lease_count(conn)
             if global_count >= max_global:
                 raise LeaseUnavailableError(
                     f"Global concurrency limit reached ({global_count}/{max_global})."
                 )
             per_account = min(max_global, max_per_account)
-            acct_count = conn.execute(
-                "SELECT COUNT(*) FROM leases WHERE account_key = ?", (account_key,)
-            ).fetchone()[0]
+            acct_count = self._active_channel_lease_count(conn, bucket_key=account_key)
             if acct_count >= per_account:
                 raise LeaseUnavailableError(
                     f"Account '{account_key}' concurrency limit reached ({acct_count}/{per_account})."
@@ -1120,6 +1140,119 @@ class Ledger:
             return self._insert_claim(
                 conn, task, account_key=account_key, pid=pid, now_dt=now_dt, lease_ttl_s=lease_ttl_s
             )
+
+    def try_claim_attempt_fence(
+        self,
+        *,
+        task_id: str,
+        pid: int,
+        lease_ttl_s: int = 90,
+        max_parallel_writers: int | None = None,
+    ) -> tuple[int, str] | None:
+        """Atomically claim a per-attempt execution fence without consuming model-channel quota.
+
+        Returns `(attempt, fence_slot_id)` on success, or `None` when `max_parallel_writers` is reached.
+        """
+        with self._claim_tx(task_id) as (conn, now_dt, task):
+            if self._writer_cap_reached(conn, task, max_parallel_writers):
+                return None
+            return self._insert_claim(
+                conn,
+                task,
+                account_key=f"{FENCE_LEASE_PREFIX}{task_id}",
+                pid=pid,
+                now_dt=now_dt,
+                lease_ttl_s=lease_ttl_s,
+                slot_prefix="fence",
+            )
+
+    def try_acquire_channel_lease(
+        self,
+        *,
+        task_id: str,
+        attempt: int,
+        bucket_key: str,
+        pid: int,
+        max_global: int = 6,
+        max_bucket: int = 2,
+        lease_ttl_s: int = 90,
+        queue_ttl_s: int = 60,
+    ) -> str | None:
+        """Atomically acquire a scarce model-channel lease for an already-fenced `RUNNING` attempt.
+
+        Returns `channel_slot_id` on success, `None` when busy or behind another FIFO waiter,
+        and raises `ConflictError` if the task is no longer `RUNNING` at `attempt`.
+        """
+        if bucket_key.startswith(FENCE_LEASE_PREFIX):
+            raise ValueError(f"bucket_key cannot start with internal fence prefix {FENCE_LEASE_PREFIX!r}")
+        refusal: ConflictError | None = None
+        channel_slot_id: str | None = None
+        with self._tx(immediate=True) as conn:
+            now_dt = _now()
+            now_iso = _iso(now_dt)
+            self._reap_stale_leases_and_zombies(conn, now_iso)
+            task = conn.execute(
+                """SELECT t.task_id, t.state, t.attempt, r.status AS run_status
+                   FROM tasks t JOIN runs r ON r.run_id = t.run_id
+                   WHERE t.task_id = ?""",
+                (task_id,),
+            ).fetchone()
+            if task is None:
+                raise KeyError(f"Task '{task_id}' not found")
+            if (
+                task["state"] != TaskState.RUNNING.value
+                or int(task["attempt"]) != int(attempt)
+                or task["run_status"] == "cancelled"
+            ):
+                conn.execute("DELETE FROM lease_queue WHERE task_id = ?", (task_id,))
+                refusal = ConflictError(
+                    f"Task '{task_id}' attempt {attempt} is no longer active "
+                    f"(state='{task['state']}', attempt={task['attempt']})."
+                )
+            else:
+                q_exp_iso = _iso(now_dt + timedelta(seconds=queue_ttl_s))
+                ticket_row = conn.execute(
+                    "SELECT ticket FROM lease_queue WHERE task_id = ?", (task_id,)
+                ).fetchone()
+                if ticket_row is not None:
+                    conn.execute(
+                        "UPDATE lease_queue SET bucket_key = ?, pid = ?, heartbeat_at = ?, expires_at = ? WHERE task_id = ?",
+                        (bucket_key, pid, now_iso, q_exp_iso, task_id),
+                    )
+                head = conn.execute(
+                    """SELECT q.task_id FROM lease_queue q
+                       JOIN tasks t ON t.task_id = q.task_id
+                       WHERE q.bucket_key = ?
+                         AND t.state IN ('prepared', 'queued', 'interrupted', 'failed', 'running')
+                       ORDER BY q.ticket ASC LIMIT 1""",
+                    (bucket_key,),
+                ).fetchone()
+                at_head = head is None or str(head["task_id"]) == task_id
+                effective_bucket_limit = max(1, min(max_global, max_bucket))
+                global_count = self._active_channel_lease_count(conn)
+                bucket_count = self._active_channel_lease_count(conn, bucket_key=bucket_key)
+                if at_head and max_global > 0 and global_count < max_global and bucket_count < effective_bucket_limit:
+                    channel_slot_id = f"channel-{task_id}-{int(attempt)}-{uuid.uuid4().hex[:8]}"
+                    exp_iso = _iso(now_dt + timedelta(seconds=lease_ttl_s))
+                    conn.execute("DELETE FROM lease_queue WHERE task_id = ?", (task_id,))
+                    conn.execute(
+                        """
+                        INSERT INTO leases(slot_id, account_key, task_id, attempt, pid, heartbeat_at, expires_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (channel_slot_id, bucket_key, task_id, int(attempt), pid, now_iso, exp_iso),
+                    )
+                elif ticket_row is None:
+                    conn.execute(
+                        """
+                        INSERT INTO lease_queue(task_id, bucket_key, pid, enqueued_at, heartbeat_at, expires_at)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        (task_id, bucket_key, pid, now_iso, now_iso, q_exp_iso),
+                    )
+        if refusal is not None:
+            raise refusal
+        return channel_slot_id
 
     # ── FIFO shared-pool queue ───────────────────────────────────────────────
 
@@ -1234,10 +1367,8 @@ class Ledger:
                 return None
 
             effective_bucket_limit = max(1, min(max_global, max_bucket))
-            global_count = conn.execute("SELECT COUNT(*) FROM leases").fetchone()[0]
-            bucket_count = conn.execute(
-                "SELECT COUNT(*) FROM leases WHERE account_key = ?", (bucket_key,)
-            ).fetchone()[0]
+            global_count = self._active_channel_lease_count(conn)
+            bucket_count = self._active_channel_lease_count(conn, bucket_key=bucket_key)
             if global_count >= max_global or bucket_count >= effective_bucket_limit:
                 return None
 
@@ -1303,11 +1434,32 @@ class Ledger:
             conn.execute("UPDATE runs SET updated_at = ? WHERE run_id = ?", (now, result.run_id))
             return True
 
-    def refresh_lease(self, slot_id: str, lease_ttl_s: int = 120) -> bool:
+    def refresh_lease(self, slot_id: str, lease_ttl_s: int = 120, *, ttl_s: int | None = None) -> bool:
+        effective_ttl = lease_ttl_s if ttl_s is None else ttl_s
         now_dt = _now()
         now_iso = _iso(now_dt)
-        exp_iso = _iso(now_dt + timedelta(seconds=lease_ttl_s))
+        exp_iso = _iso(now_dt + timedelta(seconds=effective_ttl))
         with self._tx(immediate=True) as conn:
+            lease = conn.execute(
+                "SELECT task_id, attempt FROM leases WHERE slot_id = ?",
+                (slot_id,),
+            ).fetchone()
+            if lease is None:
+                return False
+            task = conn.execute(
+                """SELECT t.state, t.attempt, r.status AS run_status
+                   FROM tasks t JOIN runs r ON r.run_id = t.run_id
+                   WHERE t.task_id = ?""",
+                (lease["task_id"],),
+            ).fetchone()
+            if (
+                task is None
+                or task["state"] != TaskState.RUNNING.value
+                or int(task["attempt"]) != int(lease["attempt"])
+                or task["run_status"] == "cancelled"
+            ):
+                conn.execute("DELETE FROM leases WHERE slot_id = ?", (slot_id,))
+                return False
             cur = conn.execute(
                 "UPDATE leases SET heartbeat_at = ?, expires_at = ? WHERE slot_id = ?",
                 (now_iso, exp_iso, slot_id),
@@ -1346,10 +1498,18 @@ class Ledger:
                 # Stale runner fenced out!
                 if slot_id:
                     conn.execute("DELETE FROM leases WHERE slot_id = ?", (slot_id,))
+                conn.execute(
+                    "DELETE FROM leases WHERE task_id = ? AND attempt = ?",
+                    (result.task_id, result.attempt),
+                )
                 return False
             if task["state"] in (TaskState.CANCELLED.value, TaskState.ACCEPTED.value):
                 if slot_id:
                     conn.execute("DELETE FROM leases WHERE slot_id = ?", (slot_id,))
+                conn.execute(
+                    "DELETE FROM leases WHERE task_id = ? AND attempt = ?",
+                    (result.task_id, result.attempt),
+                )
                 return False
 
             # Same-root-cause streak: each attempt is counted at most once; infra / transient failures (empty
@@ -1394,6 +1554,10 @@ class Ledger:
             )
             if slot_id:
                 conn.execute("DELETE FROM leases WHERE slot_id = ?", (slot_id,))
+            conn.execute(
+                "DELETE FROM leases WHERE task_id = ? AND attempt = ?",
+                (result.task_id, result.attempt),
+            )
             conn.execute("DELETE FROM lease_queue WHERE task_id = ?", (result.task_id,))
 
             conn.execute(

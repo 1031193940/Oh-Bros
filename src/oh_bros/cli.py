@@ -339,10 +339,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_bench = sub.add_parser("bench", help="Run offline speed, telemetry, quality, and meta regression benchmarks.")
     p_bench.add_argument(
         "--suite",
-        choices=["all", "speed", "quality", "telemetry", "meta"],
+        choices=["all", "speed", "quality", "telemetry", "meta", "benchmark1"],
         default="all",
         help="Benchmark suite to run (default: all).",
     )
+    p_bench.add_argument("--live", action="store_true", help="Run optional live paired flagship benchmark (benchmark1).")
+    p_bench.add_argument("--agent", default=None, help="Target agent_id for live benchmark1 runs.")
     p_bench.add_argument("--json", action="store_true", dest="as_json")
     p_bench.add_argument("--output", type=Path, default=None, help="Write JSON report to PATH.")
 
@@ -480,7 +482,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "bench":
         from oh_bros.bench import run_bench
 
-        rc, report = run_bench(suite=args.suite, output=args.output)
+        rc, report = run_bench(suite=args.suite, output=args.output, live=args.live, agent=args.agent)
         if args.as_json:
             print(json.dumps(report, indent=2, ensure_ascii=False))
         else:

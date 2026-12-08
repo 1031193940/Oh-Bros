@@ -254,6 +254,7 @@ def render_worker_prompt(
     attempt: int,
     workspace_dir: str,
     feedback: str = "",
+    context_pack_markdown: str = "",
 ) -> str:
     """Render a deterministic, self-contained prompt delivered strictly via UTF-8 stdin."""
     mode_rule = (
@@ -310,6 +311,11 @@ def render_worker_prompt(
         finding_kind = "gate"
 
     lines.append(f"\n## Goal\n{brief.goal}")
+
+    if context_pack_markdown.strip():
+        lines.append(
+            f"\n## Pre-Hydrated Workspace Context (Host-Verified)\n{context_pack_markdown.strip()}"
+        )
 
     if brief.background.strip():
         background = _escape_upstream_close(brief.background.strip())
