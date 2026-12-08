@@ -36,6 +36,7 @@ from oh_bros.workspace.isolation import (
     PreparedWorkspace,
     WorkspaceObservation,
     _run_git,
+    _same_or_contains_root,
     is_reparse_or_symlink,
 )
 from oh_bros.workspace.scope_lock import path_matches_any
@@ -356,6 +357,11 @@ def _enforce_snapshot(
     if not candidates:
         return res
 
+    if _same_or_contains_root(ws.work_dir, ws.project_root):
+        # Defensive guard: never delete or overwrite files directly inside the live project_root.
+        res.revert_failures = sorted(candidates)
+        return res
+
     restore_root = (
         baseline_snapshot_dir if (baseline_snapshot_dir and baseline_snapshot_dir.exists()) else ws.project_root
     )
@@ -428,6 +434,26 @@ def enforce_and_revert_out_of_scope(
         protected_paths=[p for entry in protected_paths or [] if (p := _clean_pattern(entry))],
         allow_dependency_changes=allow_dependency_changes,
     )
+    if ws.mode == "direct":
+        # Direct read-only workspaces point at the live project_root: judge scope purely in memory
+        # (ZERO disk I/O) and fail closed — never delete or overwrite files in place.
+        res = ScopeRevertResult()
+        tracked = {p.replace("\\", "/").lstrip("/") for p in obs.diff_files}
+        # Normalize BEFORE deduplicating so `a\b.py` and `a/b.py` cannot yield duplicate revert entries.
+        all_paths = sorted(tracked | {p.replace("\\", "/").lstrip("/") for p in obs.untracked_files})
+        if not all_paths:
+            return res
+        protected: set[str] = set()
+        candidates: list[str] = []
+        for rel in all_paths:
+            must, prot = policy.judge(rel, tracked=rel in tracked)
+            if prot:
+                protected.add(rel)
+            if must:
+                candidates.append(rel)
+        res.protected_violations = sorted(protected)
+        res.revert_failures = sorted(candidates)
+        return res
     if ws.mode == "git_worktree" and ws.base_commit:
         return _enforce_git(ws, obs, attempt_dir=attempt_dir, policy=policy)
     return _enforce_snapshot(

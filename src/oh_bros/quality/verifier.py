@@ -695,13 +695,36 @@ def verify_with_frozen_overlay(
     freeze_dir: Path | None = None,
     baseline_map: dict[str, dict[str, object]] | None = None,
     extra_env: dict[str, str] | None = None,
+    direct_workspace: bool = False,
 ) -> VerificationSummary:
     """Run acceptance checks with frozen tests overlaid on top of candidate code (anti-test-tampering).
 
     Differential pass (check failed but nothing new broke) requires ALL of: a trusted baseline entry with
     the same exit code, parsed failure ids, no new ids, and no timeout / launch failure on either side.
+    When `direct_workspace=True` (non-Git read-only direct mode), skip whole-tree snapshots and in-place
+    overlay mutations so the live `project_root` is never walked or modified.
     """
     summary = VerificationSummary()
+    if direct_workspace:
+        runnable = [ac for ac in checks if ac.check and ac.check.strip()]
+        if runnable:
+            for ac in runnable:
+                summary.checks.append(
+                    VerificationCheckResult(
+                        id=ac.id,
+                        cmd=ac.check or "",
+                        exit_code=-1,
+                        passed=False,
+                        excerpt=(
+                            "Refused to execute shell check directly inside live non-Git project_root in "
+                            "direct read-only mode (no isolation/rollback boundary)."
+                        ),
+                        mode=resolve_check_mode(ac.id, ac.mode),
+                    )
+                )
+            summary.all_passed = False
+        return summary
+
     insp = _inspect_frozen_tree(work_dir, freeze_dir)
     tampered = sorted(
         insp.modified

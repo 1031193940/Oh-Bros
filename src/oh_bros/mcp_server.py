@@ -72,7 +72,7 @@ from oh_bros.storage.artifacts import MCP_MAX_BYTES, cap_mcp_json, read_artifact
 from oh_bros.storage.mission_view import update_mission_file
 from oh_bros.storage.sqlite_ledger import ACTIVE_SCOPE_STATES, ConflictError, Ledger, ScopeConflictError
 from oh_bros.workspace.integrator import _evaluate_release_gate, integrate_accepted_tasks
-from oh_bros.workspace.isolation import _run_git, detect_git_repo
+from oh_bros.workspace.isolation import WorkspaceSnapshotError, _run_git, detect_git_repo, preflight_snapshot_budget
 from oh_bros.workspace.project_contract import ProjectContract, load_project_contract
 from oh_bros.workspace.scope_lock import normalize_pattern, scopes_overlap
 
@@ -192,6 +192,23 @@ def _shorten(value: Any, limit: int = 120) -> Any:
     if isinstance(value, dict):
         return {str(k)[:40]: _shorten(v, limit) for k, v in list(value.items())[:8]}
     return value
+
+
+def _same_volume(a: Path, b: Path) -> bool:
+    """True when both paths (or their nearest existing ancestors) live on the same volume."""
+    try:
+        pa, pb = Path(a), Path(b)
+        while not pa.exists() and pa.parent != pa:
+            pa = pa.parent
+        while not pb.exists() and pb.parent != pb:
+            pb = pb.parent
+        return os.stat(pa).st_dev == os.stat(pb).st_dev
+    except OSError:
+        if os.name == "nt":
+            drive_a = os.path.splitdrive(os.path.abspath(a))[0].lower()
+            drive_b = os.path.splitdrive(os.path.abspath(b))[0].lower()
+            return drive_a == drive_b
+        return False
 
 
 def _parse_enum(enum_cls: Any, value: Any, field_name: str) -> tuple[Any, str | None]:
@@ -1051,6 +1068,49 @@ def oh_bros_prepare(
 
     chosen = decision.selected_agent
     meta = _route_meta(decision)
+
+    if existing_run is not None:
+        snap_is_git, _, snap_head = detect_git_repo(contract_root)
+        stored_base = existing_run.get("base_commit")
+        snap_base: str | None = str(stored_base) if stored_base else snap_head
+    else:
+        snap_is_git, snap_base = is_git, base_commit
+
+    if not (snap_is_git and snap_base) and access_enum == AccessMode.WRITE:
+        snap_contract = load_project_contract(contract_root)
+        has_baseline = (paths.runs_dir / run_id / "baseline_snapshot").is_dir()
+        wt_copies = 1 if chosen.agent_id == "native:self" else 2
+        try:
+            wt_root = resolve_worktree_root(contract_root, paths=paths)
+            if _same_volume(paths.runs_dir, wt_root):
+                preflight_snapshot_budget(
+                    contract_root,
+                    wt_root,
+                    extra_excludes=snap_contract.snapshot_exclude,
+                    max_bytes=snap_contract.max_snapshot_bytes,
+                    max_files=snap_contract.max_snapshot_files,
+                    copies=(0 if has_baseline else 1) + wt_copies,
+                )
+            else:
+                if not has_baseline:
+                    preflight_snapshot_budget(
+                        contract_root,
+                        paths.runs_dir,
+                        extra_excludes=snap_contract.snapshot_exclude,
+                        max_bytes=snap_contract.max_snapshot_bytes,
+                        max_files=snap_contract.max_snapshot_files,
+                        copies=1,
+                    )
+                preflight_snapshot_budget(
+                    contract_root,
+                    wt_root,
+                    extra_excludes=snap_contract.snapshot_exclude,
+                    max_bytes=snap_contract.max_snapshot_bytes,
+                    max_files=snap_contract.max_snapshot_files,
+                    copies=wt_copies,
+                )
+        except WorkspaceSnapshotError as exc:
+            return _err(str(exc))
 
     cross_run_warnings: list[Any] = []
     if access_enum == AccessMode.WRITE and hasattr(ledger, "find_cross_run_scope_overlaps"):

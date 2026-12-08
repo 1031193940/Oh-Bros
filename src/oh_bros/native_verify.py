@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import difflib
+import errno
+import fnmatch
 import hashlib
 import json
+import os
 import shutil
+from collections.abc import Callable
 from pathlib import Path
 from subprocess import SubprocessError
 from uuid import uuid4
@@ -22,14 +26,137 @@ from oh_bros.storage.sqlite_ledger import Ledger
 from oh_bros.workspace.hydrate import hydrate_workspace
 from oh_bros.workspace.integrator import _checked_worktree, _git, export_task_patch_git
 from oh_bros.workspace.isolation import (
-    PreparedWorkspace, cleanup_workspace, copy_tree_without_links, detect_git_repo,
-    compute_diff_budget_stats, compute_workspace_diff_sha256, observe_workspace_changes, snapshot_directory_hashes,
+    DEFAULT_MAX_SNAPSHOT_BYTES, DEFAULT_MAX_SNAPSHOT_FILES, IS_WINDOWS, PreparedWorkspace, WorkspaceSnapshotError,
+    cleanup_workspace, copy_tree_without_links, detect_git_repo, compute_diff_budget_stats,
+    compute_workspace_diff_sha256, observe_workspace_changes, preflight_snapshot_budget, snapshot_directory_hashes,
 )
 from oh_bros.workspace.project_contract import ProjectContract, load_project_contract
 from oh_bros.workspace.scope_guard import enforce_and_revert_out_of_scope
+from oh_bros.workspace.scope_lock import path_matches_pattern
 
 
 _SNAPSHOT_ENV_DIRS = {".venv", "node_modules", ".oh-bros-cargo-target", "__pycache__"}
+_DISK_FULL_HINTS = (
+    "no space left", "disk full", "not enough space", "insufficient disk", "disk quota",
+    "winerror 39", "winerror 112", "winerror 1295",
+)
+
+
+def _is_disk_full_error(exc: BaseException) -> bool:
+    """True for disk-full / quota-exhausted errors, including `shutil.Error` text aggregation."""
+    if isinstance(exc, OSError) and (
+        exc.errno in (errno.ENOSPC, errno.EDQUOT)
+        or getattr(exc, "winerror", None) in (39, 112, 1295)
+    ):
+        return True
+    text = str(exc).casefold()
+    return any(hint in text for hint in _DISK_FULL_HINTS)
+
+
+def _snapshot_limit(value: int | None, env_name: str, default: int) -> int:
+    """Resolve a positive snapshot cap from the contract, then env, then the module default."""
+    if value is not None and value > 0:
+        return value
+    raw = os.environ.get(env_name)
+    if raw is not None and raw.strip():
+        try:
+            parsed = int(raw.strip())
+        except ValueError:
+            return default
+        if parsed >= 1:
+            return parsed
+    return default
+
+
+def _normalized_exclude_patterns(excludes: list[str]) -> tuple[str, ...]:
+    """Normalize `snapshot_exclude` entries exactly like `isolation._normalize_excludes`."""
+    patterns: list[str] = []
+    for raw in excludes:
+        pattern = str(raw).replace("\\", "/").strip()
+        while pattern.startswith("./"):
+            pattern = pattern[2:]
+        pattern = pattern.strip("/")
+        if pattern:
+            patterns.append(pattern)
+    return tuple(patterns)
+
+
+def _matches_snapshot_exclude(name: str, rel_posix: str, patterns: tuple[str, ...]) -> bool:
+    """Match `isolation._is_excluded` semantics while preserving hydrated `.env*` files."""
+    name_cmp = name.casefold() if IS_WINDOWS else name
+    rel_cmp = rel_posix.casefold() if IS_WINDOWS else rel_posix
+    if name_cmp == "__pycache__" or name.lower().endswith((".pem", ".key")):
+        return True
+    for pattern in patterns:
+        pattern_cmp = pattern.casefold() if IS_WINDOWS else pattern
+        if "/" in pattern:
+            if (
+                path_matches_pattern(rel_posix, pattern)
+                or rel_cmp == pattern_cmp
+                or rel_cmp.startswith(pattern_cmp + "/")
+            ):
+                return True
+        elif (
+            fnmatch.fnmatch(name_cmp, pattern_cmp)
+            or name_cmp == pattern_cmp
+            or path_matches_pattern(rel_posix, pattern)
+        ):
+            return True
+    return False
+
+
+def _snapshot_ignore(work: Path, patterns: tuple[str, ...]) -> Callable[[str, list[str]], set[str]]:
+    """Build the hydrated-snapshot ignore callback (keeps `.env*` unless explicitly excluded)."""
+    def _ignore(directory: str, names: list[str]) -> set[str]:
+        current = Path(directory)
+        try:
+            rel_dir = current.relative_to(work).as_posix()
+        except ValueError:
+            rel_dir = ""
+        ignored: set[str] = set()
+        for name in names:
+            name_cmp = name.casefold() if IS_WINDOWS else name
+            if name_cmp == ".git" or name_cmp in _SNAPSHOT_ENV_DIRS:
+                ignored.add(name)
+                continue
+            rel = f"{rel_dir}/{name}" if rel_dir else name
+            if _matches_snapshot_exclude(name, rel, patterns):
+                ignored.add(name)
+        return ignored
+    return _ignore
+
+
+def _snapshot_copy_function(work: Path, max_files: int, max_bytes: int) -> Callable[[str, str], str]:
+    """Wrap `shutil.copy2` with fail-fast runtime caps and disk-full translation."""
+    copied_files = 0
+    copied_bytes = 0
+
+    def _copy(src: str, dst: str) -> str:
+        nonlocal copied_files, copied_bytes
+        try:
+            size = int(os.stat(src).st_size)
+            copied_files += 1
+            copied_bytes += size
+            if copied_files > max_files:
+                raise WorkspaceSnapshotError(
+                    f"Aborted hydrated workspace snapshot of '{work}': file count exceeded runtime limit "
+                    f"({max_files} files)."
+                )
+            if copied_bytes > max_bytes:
+                raise WorkspaceSnapshotError(
+                    f"Aborted hydrated workspace snapshot of '{work}': size exceeded runtime limit "
+                    f"({max_bytes // (1024 * 1024)} MiB)."
+                )
+            return shutil.copy2(src, dst)
+        except WorkspaceSnapshotError:
+            raise
+        except OSError as exc:
+            if _is_disk_full_error(exc):
+                raise WorkspaceSnapshotError(
+                    f"Disk full while snapshotting hydrated workspace '{work}': {exc}"
+                ) from exc
+            raise
+    return _copy
 
 
 def prepare_native_write_workspace(task_row: dict, run_row: dict, brief: TaskBrief, *,
@@ -53,20 +180,66 @@ def prepare_native_write_workspace(task_row: dict, run_row: dict, brief: TaskBri
         root.mkdir(parents=True, exist_ok=True)
         _git(top or project, "worktree", "add", "--detach", str(work), base)
     ws = PreparedWorkspace("git_worktree" if base else "dir_snapshot", work, top or project, base, disposable=False)
+    hydrated_snapshot_dir: Path | None = None
     try:
+        contract = load_project_contract(project)
         if not base:
             if run_dir.resolve().is_relative_to(project.resolve()):
                 raise ValueError("Native snapshot storage must be outside the project.")
-            copy_tree_without_links(_ensure_run_baseline_snapshot(run_dir, project), work)
-        contract = load_project_contract(project)
+            baseline_snap = _ensure_run_baseline_snapshot(
+                run_dir,
+                project,
+                paths=paths,
+                extra_excludes=contract.snapshot_exclude,
+                max_bytes=contract.max_snapshot_bytes,
+                max_files=contract.max_snapshot_files,
+            )
+            preflight_snapshot_budget(
+                baseline_snap,
+                work.parent,
+                extra_excludes=contract.snapshot_exclude,
+                max_bytes=contract.max_snapshot_bytes,
+                max_files=contract.max_snapshot_files,
+                copies=1,
+            )
+            copy_tree_without_links(
+                baseline_snap,
+                work,
+                extra_excludes=contract.snapshot_exclude,
+                max_bytes=contract.max_snapshot_bytes,
+                max_files=contract.max_snapshot_files,
+            )
         hydration = hydrate_workspace(project_root=project, work_dir=work, read_only=False,
                                       attempt_dir=task_dir / f"a{attempt}", contract=contract)
         if not hydration.ok:
             raise ValueError(f"Native workspace hydration failed: {hydration.error}")
         if not base and (hydration.steps_run or hydration.copied_env_files):
             # Preserve the hydrated starting files for non-Git diffs, reverts and baseline identity.
-            ignore = shutil.ignore_patterns(".git", *_SNAPSHOT_ENV_DIRS)
-            shutil.copytree(work, task_dir / "snapshots" / work.name, symlinks=True, ignore=ignore)
+            snapshots_root = task_dir / "snapshots"
+            target_snap = snapshots_root / work.name
+            preflight_snapshot_budget(
+                work,
+                snapshots_root,
+                extra_excludes=contract.snapshot_exclude,
+                max_bytes=contract.max_snapshot_bytes,
+                max_files=contract.max_snapshot_files,
+                copies=1,
+            )
+            hydrated_snapshot_dir = target_snap
+            eff_max_files = _snapshot_limit(
+                contract.max_snapshot_files, "OH_BROS_MAX_SNAPSHOT_FILES", DEFAULT_MAX_SNAPSHOT_FILES)
+            eff_max_bytes = _snapshot_limit(
+                contract.max_snapshot_bytes, "OH_BROS_MAX_SNAPSHOT_BYTES", DEFAULT_MAX_SNAPSHOT_BYTES)
+            ignore = _snapshot_ignore(work, _normalized_exclude_patterns(contract.snapshot_exclude))
+            copy_function = _snapshot_copy_function(work, eff_max_files, eff_max_bytes)
+            try:
+                shutil.copytree(work, target_snap, symlinks=True, ignore=ignore, copy_function=copy_function)
+            except (OSError, shutil.Error) as exc:
+                if _is_disk_full_error(exc):
+                    raise WorkspaceSnapshotError(
+                        f"Disk full while snapshotting hydrated workspace '{work}': {exc}"
+                    ) from exc
+                raise
         checks, patterns = _collect_all_checks_and_frozen(brief, contract)
         ws.allowed_reparse_targets.update(hydration.allowed_reparse_targets)
         with _file_mutex(paths.data_dir / "workspace_locks" / f"freeze-{run_id}.sqlite"):
@@ -83,6 +256,8 @@ def prepare_native_write_workspace(task_row: dict, run_row: dict, brief: TaskBri
         ledger.set_task_paths(tid, worktree_path=str(work), prompt_path=str(meta))
     except Exception:
         cleanup_workspace(ws)
+        if hydrated_snapshot_dir is not None and hydrated_snapshot_dir.exists():
+            shutil.rmtree(hydrated_snapshot_dir, ignore_errors=True)
         raise
     return dict(task_row, worktree_path=str(work), prompt_path=str(meta), base_commit_used=base)
 
