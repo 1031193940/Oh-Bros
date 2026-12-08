@@ -435,8 +435,25 @@ def enforce_and_revert_out_of_scope(
         allow_dependency_changes=allow_dependency_changes,
     )
     if ws.mode == "direct":
-        # Direct read-only workspaces point at the live project_root: never delete or overwrite files in place.
-        return ScopeRevertResult()
+        # Direct read-only workspaces point at the live project_root: judge scope purely in memory
+        # (ZERO disk I/O) and fail closed — never delete or overwrite files in place.
+        res = ScopeRevertResult()
+        tracked = {p.replace("\\", "/").lstrip("/") for p in obs.diff_files}
+        all_paths = sorted(set(obs.diff_files) | set(obs.untracked_files))
+        if not all_paths:
+            return res
+        protected: set[str] = set()
+        candidates: list[str] = []
+        for raw in all_paths:
+            rel = raw.replace("\\", "/").lstrip("/")
+            must, prot = policy.judge(rel, tracked=rel in tracked)
+            if prot:
+                protected.add(rel)
+            if must:
+                candidates.append(rel)
+        res.protected_violations = sorted(protected)
+        res.revert_failures = sorted(candidates)
+        return res
     if ws.mode == "git_worktree" and ws.base_commit:
         return _enforce_git(ws, obs, attempt_dir=attempt_dir, policy=policy)
     return _enforce_snapshot(

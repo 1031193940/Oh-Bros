@@ -24,7 +24,6 @@ from oh_bros.workspace.scope_lock import path_matches_any, path_matches_pattern
 
 IS_WINDOWS = platform.system() == "Windows"
 _CREATE_NO_WINDOW = 0x08000000 if IS_WINDOWS else 0
-_WIN_ERROR_DISK_FULL = 112
 
 DEFAULT_MAX_SNAPSHOT_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB
 DEFAULT_MAX_SNAPSHOT_FILES = 50_000
@@ -36,9 +35,10 @@ class WorkspaceSnapshotError(RuntimeError):
 
 
 def _is_disk_full_error(exc: OSError) -> bool:
-    if exc.errno == errno.ENOSPC:
+    """POSIX ENOSPC/EDQUOT or Windows ERROR_HANDLE_DISK_FULL(39) / ERROR_DISK_FULL(112) / 1295."""
+    if exc.errno in {errno.ENOSPC, getattr(errno, "EDQUOT", None)} - {None}:
         return True
-    return getattr(exc, "winerror", None) == _WIN_ERROR_DISK_FULL
+    return getattr(exc, "winerror", None) in (39, 112, 1295)
 
 
 def _env_int(name: str, default: int, *, minimum: int = 1) -> int:
@@ -53,16 +53,28 @@ def _env_int(name: str, default: int, *, minimum: int = 1) -> int:
 
 
 def _same_or_contains_root(work_dir: Path, project_root: Path) -> bool:
-    """True when `work_dir` is the same directory as `project_root` or an ancestor of it."""
+    """True when the two roots are identical or EITHER contains the other (fail-closed on OSError)."""
     try:
         w = Path(os.path.normcase(os.path.realpath(os.path.abspath(os.fspath(work_dir)))))
         p = Path(os.path.normcase(os.path.realpath(os.path.abspath(os.fspath(project_root)))))
-        if w == p:
-            return True
+    except OSError:
+        return True
+    if w == p:
+        return True
+    try:
         p.relative_to(w)
         return True
-    except (OSError, ValueError):
+    except ValueError:
+        pass
+    except OSError:
+        return True
+    try:
+        w.relative_to(p)
+        return True
+    except ValueError:
         return False
+    except OSError:
+        return True
 
 
 def _run_git(cwd: Path, args: list[str], timeout: float = 30.0) -> subprocess.CompletedProcess[str]:
@@ -368,15 +380,26 @@ def _normalize_excludes(extra_excludes: Iterable[str] | None) -> tuple[str, ...]
 
 
 def _is_excluded(name: str, rel_posix: str, extra_patterns: tuple[str, ...], *, is_top: bool) -> bool:
-    if is_top and name in _SNAPSHOT_SKIP_TOP:
+    name_cmp = name.casefold() if IS_WINDOWS else name
+    rel_cmp = rel_posix.casefold() if IS_WINDOWS else rel_posix
+    if is_top and name_cmp in _SNAPSHOT_SKIP_TOP:
         return True
-    if name == "__pycache__" or is_secret_filename(name):
+    if name_cmp == "__pycache__" or is_secret_filename(name):
         return True
     for pat in extra_patterns:
+        pat_cmp = pat.casefold() if IS_WINDOWS else pat
         if "/" in pat:
-            if fnmatch.fnmatch(rel_posix, pat) or rel_posix == pat or rel_posix.startswith(pat + "/"):
+            if (
+                path_matches_pattern(rel_posix, pat)
+                or rel_cmp == pat_cmp
+                or rel_cmp.startswith(pat_cmp + "/")
+            ):
                 return True
-        elif fnmatch.fnmatch(name, pat) or name == pat:
+        elif (
+            fnmatch.fnmatch(name_cmp, pat_cmp)
+            or name_cmp == pat_cmp
+            or path_matches_pattern(rel_posix, pat)
+        ):
             return True
     return False
 
@@ -448,9 +471,9 @@ def preflight_snapshot_budget(
                     if _is_excluded(name, rel, extra_patterns, is_top=is_top):
                         continue
                     full = Path(entry.path)
-                    if is_reparse_or_symlink(full):
-                        continue
                     try:
+                        if is_reparse_or_symlink(full):
+                            continue
                         is_dir = entry.is_dir(follow_symlinks=False)
                         if is_dir:
                             stack.append((full, rel, False))
@@ -532,12 +555,34 @@ def prepare_isolated_workspace(
             if can_use_sibling and sibling_baseline.is_dir() and not is_reparse_or_symlink(sibling_baseline):
                 reuse_baseline = sibling_baseline
             elif can_use_sibling and not os.path.lexists(sibling_baseline):
-                staging = Path(
-                    tempfile.mkdtemp(prefix=f"{reuse_dir.name}.baseline-", dir=str(reuse_dir.parent))
+                preflight_snapshot_budget(
+                    reuse_dir,
+                    reuse_dir.parent,
+                    extra_excludes=extra_excludes,
+                    max_bytes=max_snapshot_bytes,
+                    max_files=max_snapshot_files,
+                    min_free_bytes=min_free_bytes,
+                    copies=1,
                 )
+                try:
+                    staging = Path(
+                        tempfile.mkdtemp(prefix=f"{reuse_dir.name}.baseline-", dir=str(reuse_dir.parent))
+                    )
+                except OSError as exc:
+                    if _is_disk_full_error(exc):
+                        raise WorkspaceSnapshotError(
+                            f"Disk full while creating baseline staging directory under '{reuse_dir.parent}': {exc}"
+                        ) from exc
+                    raise
                 keep_staging = False
                 try:
-                    copy_tree_without_links(reuse_dir, staging)
+                    copy_tree_without_links(
+                        reuse_dir,
+                        staging,
+                        extra_excludes=extra_excludes,
+                        max_bytes=max_snapshot_bytes,
+                        max_files=max_snapshot_files,
+                    )
                     published = False
                     lock_acquired = False
                     lock_path = sibling_baseline.with_name(f"{sibling_baseline.name}.lock")
@@ -568,10 +613,36 @@ def prepare_isolated_workspace(
                     if not keep_staging and staging.exists():
                         shutil.rmtree(staging, ignore_errors=True)
             else:
-                reuse_baseline = Path(
-                    tempfile.mkdtemp(prefix=f"{reuse_dir.name}.baseline-", dir=str(reuse_dir.parent))
+                preflight_snapshot_budget(
+                    reuse_dir,
+                    reuse_dir.parent,
+                    extra_excludes=extra_excludes,
+                    max_bytes=max_snapshot_bytes,
+                    max_files=max_snapshot_files,
+                    min_free_bytes=min_free_bytes,
+                    copies=1,
                 )
-                copy_tree_without_links(reuse_dir, reuse_baseline)
+                try:
+                    reuse_baseline = Path(
+                        tempfile.mkdtemp(prefix=f"{reuse_dir.name}.baseline-", dir=str(reuse_dir.parent))
+                    )
+                except OSError as exc:
+                    if _is_disk_full_error(exc):
+                        raise WorkspaceSnapshotError(
+                            f"Disk full while creating baseline directory under '{reuse_dir.parent}': {exc}"
+                        ) from exc
+                    raise
+                try:
+                    copy_tree_without_links(
+                        reuse_dir,
+                        reuse_baseline,
+                        extra_excludes=extra_excludes,
+                        max_bytes=max_snapshot_bytes,
+                        max_files=max_snapshot_files,
+                    )
+                except Exception:
+                    shutil.rmtree(reuse_baseline, ignore_errors=True)
+                    raise
                 owns_baseline = True
         return PreparedWorkspace(
             mode="dir_snapshot",
@@ -585,15 +656,25 @@ def prepare_isolated_workspace(
         )
 
     wt_root = resolve_worktree_root(project_root, paths=paths)
-    wt_root.mkdir(parents=True, exist_ok=True)
     short_name = f"{run_id[:8]}-{task_id}-a{attempt}"
     work_dir = wt_root / short_name
 
+    is_git, toplevel, head = detect_git_repo(project_root)
+    is_usable_git = bool(is_git and toplevel and head)
+    source = snapshot_source if (snapshot_source is not None and snapshot_source.is_dir()) else project_root
+    # Reject overlap BEFORE creating wt_root or deleting a stale work_dir: work_dir may be the live source
+    # itself (or a directory inside it), so an earlier cleanup would destroy project files.
+    if _same_or_contains_root(work_dir, source):
+        raise WorkspaceSnapshotError(
+            f"Refusing non-Git directory snapshot: work_dir '{work_dir}' overlaps snapshot source '{source}'."
+        )
+
+    wt_root.mkdir(parents=True, exist_ok=True)
     if work_dir.exists():
         shutil.rmtree(work_dir, ignore_errors=True)
 
-    is_git, toplevel, head = detect_git_repo(project_root)
-    if is_git and toplevel and head:
+    if is_usable_git:
+        assert toplevel is not None and head is not None
         wt_args = ["worktree", "add", "--detach", str(work_dir), head]
         if IS_WINDOWS:
             wt_args = ["-c", "core.longpaths=true", *wt_args]
@@ -609,7 +690,6 @@ def prepare_isolated_workspace(
 
     # Non-Git or unborn-HEAD repository fallback: clean directory snapshot + immutable baseline copy
     # (preflight budget guard + runtime caps + disk-full fail-fast protect the destination volume).
-    source = snapshot_source if (snapshot_source is not None and snapshot_source.is_dir()) else project_root
     preflight_snapshot_budget(
         source,
         wt_root,
@@ -617,17 +697,26 @@ def prepare_isolated_workspace(
         max_bytes=max_snapshot_bytes,
         max_files=max_snapshot_files,
         min_free_bytes=min_free_bytes,
-        copies=1,
+        copies=2,
     )
 
     baseline_dir = wt_root / f"{short_name}.baseline"
+    baseline_created = False
     if (
         os.path.lexists(baseline_dir)
         or (snapshot_source is not None and _same_path(baseline_dir, snapshot_source))
         or _same_path(baseline_dir, project_root)
         or _same_path(baseline_dir, work_dir)
     ):
-        baseline_dir = Path(tempfile.mkdtemp(prefix=f"{short_name}.baseline-", dir=str(work_dir.parent)))
+        try:
+            baseline_dir = Path(tempfile.mkdtemp(prefix=f"{short_name}.baseline-", dir=str(work_dir.parent)))
+        except OSError as exc:
+            if _is_disk_full_error(exc):
+                raise WorkspaceSnapshotError(
+                    f"Disk full while creating baseline directory under '{work_dir.parent}': {exc}"
+                ) from exc
+            raise
+        baseline_created = True
     try:
         copy_tree_without_links(
             source,
@@ -640,7 +729,23 @@ def prepare_isolated_workspace(
             try:
                 baseline_dir.mkdir(exist_ok=False)
             except FileExistsError:
-                baseline_dir = Path(tempfile.mkdtemp(prefix=f"{short_name}.baseline-", dir=str(work_dir.parent)))
+                try:
+                    baseline_dir = Path(
+                        tempfile.mkdtemp(prefix=f"{short_name}.baseline-", dir=str(work_dir.parent))
+                    )
+                except OSError as exc:
+                    if _is_disk_full_error(exc):
+                        raise WorkspaceSnapshotError(
+                            f"Disk full while creating baseline directory under '{work_dir.parent}': {exc}"
+                        ) from exc
+                    raise
+            except OSError as exc:
+                if _is_disk_full_error(exc):
+                    raise WorkspaceSnapshotError(
+                        f"Disk full while creating baseline directory '{baseline_dir}': {exc}"
+                    ) from exc
+                raise
+            baseline_created = True
         copy_tree_without_links(
             work_dir,
             baseline_dir,
@@ -652,7 +757,7 @@ def prepare_isolated_workspace(
         baseline = snapshot_directory_hashes(baseline_dir)
     except Exception:
         shutil.rmtree(work_dir, ignore_errors=True)
-        if baseline_dir.exists():
+        if baseline_created and baseline_dir.exists():
             shutil.rmtree(baseline_dir, ignore_errors=True)
         raise
 
@@ -675,14 +780,6 @@ def is_secret_filename(name: str) -> bool:
     """
     low = name.lower()
     return low in (".env", ".envrc") or low.startswith(".env.") or low.endswith(_SECRET_SUFFIXES)
-
-
-def _ignore_links(directory: str, names: list[str]) -> set[str]:
-    base = Path(directory)
-    return {
-        n for n in names
-        if n == "__pycache__" or is_secret_filename(n) or is_reparse_or_symlink(base / n)
-    }
 
 
 def copy_tree_without_links(
@@ -723,48 +820,49 @@ def copy_tree_without_links(
         src_dir, dst_dir, rel_prefix, is_top = stack.pop()
         try:
             with os.scandir(src_dir) as it:
-                for entry in it:
-                    name = entry.name
-                    rel = f"{rel_prefix}/{name}" if rel_prefix else name
-                    if _is_excluded(name, rel, extra_patterns, is_top=is_top):
-                        continue
-                    src_path = Path(entry.path)
-                    if is_reparse_or_symlink(src_path):
-                        continue
-                    dst_path = dst_dir / name
-                    try:
-                        if entry.is_dir(follow_symlinks=False):
-                            dst_path.mkdir(parents=True, exist_ok=True)
-                            stack.append((src_path, dst_path, rel, False))
-                        elif entry.is_file(follow_symlinks=False):
-                            file_size = int(entry.stat(follow_symlinks=False).st_size)
-                            copied_files += 1
-                            copied_bytes += file_size
-                            if copied_files > eff_max_files:
-                                raise WorkspaceSnapshotError(
-                                    f"Aborted non-Git snapshot copy of '{source}': file count exceeded runtime limit "
-                                    f"({eff_max_files} files)."
-                                )
-                            if copied_bytes > eff_max_bytes:
-                                raise WorkspaceSnapshotError(
-                                    f"Aborted non-Git snapshot copy of '{source}': size exceeded runtime limit "
-                                    f"({eff_max_bytes // (1024 * 1024)} MiB)."
-                                )
-                            shutil.copy2(src_path, dst_path)
-                    except WorkspaceSnapshotError:
-                        raise
-                    except OSError as exc:
-                        if _is_disk_full_error(exc):
-                            raise WorkspaceSnapshotError(
-                                f"Disk full while copying snapshot file '{rel}' to '{dst_path}': {exc}"
-                            ) from exc
-                        continue
-        except WorkspaceSnapshotError:
-            raise
+                entries = list(it)
         except OSError as exc:
             if _is_disk_full_error(exc):
-                raise WorkspaceSnapshotError(f"Disk full while reading/copying '{src_dir}': {exc}") from exc
+                raise WorkspaceSnapshotError(f"Disk full while reading '{src_dir}': {exc}") from exc
             continue
+        for entry in entries:
+            name = entry.name
+            rel = f"{rel_prefix}/{name}" if rel_prefix else name
+            if _is_excluded(name, rel, extra_patterns, is_top=is_top):
+                continue
+            src_path = Path(entry.path)
+            dst_path = dst_dir / name
+            try:
+                if is_reparse_or_symlink(src_path):
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    dst_path.mkdir(parents=True, exist_ok=True)
+                    stack.append((src_path, dst_path, rel, False))
+                elif entry.is_file(follow_symlinks=False):
+                    file_size = int(entry.stat(follow_symlinks=False).st_size)
+                    copied_files += 1
+                    copied_bytes += file_size
+                    if copied_files > eff_max_files:
+                        raise WorkspaceSnapshotError(
+                            f"Aborted non-Git snapshot copy of '{source}': file count exceeded runtime limit "
+                            f"({eff_max_files} files)."
+                        )
+                    if copied_bytes > eff_max_bytes:
+                        raise WorkspaceSnapshotError(
+                            f"Aborted non-Git snapshot copy of '{source}': size exceeded runtime limit "
+                            f"({eff_max_bytes // (1024 * 1024)} MiB)."
+                        )
+                    shutil.copy2(src_path, dst_path)
+            except WorkspaceSnapshotError:
+                raise
+            except FileNotFoundError:
+                continue  # entry vanished mid-scan: skip only this transient entry
+            except OSError as exc:
+                if _is_disk_full_error(exc):
+                    raise WorkspaceSnapshotError(
+                        f"Disk full while copying snapshot file '{rel}' to '{dst_path}': {exc}"
+                    ) from exc
+                raise  # fail closed: permission / IO errors must never be silently swallowed
 
 
 def _matches_scope(rel_path: str, write_scope: list[str]) -> bool:
