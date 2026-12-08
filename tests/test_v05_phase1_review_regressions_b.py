@@ -35,6 +35,7 @@ from oh_bros.contracts import (
     VerificationCheckResult,
 )
 from oh_bros.execution.acp_bridge import (
+    _MaxNestingExceeded,
     _collect_context_paths,
     _collect_target_paths,
     _merge_tool_call_record,
@@ -1865,11 +1866,13 @@ def test_r4_acp_nested_dicts_and_lists_extract_target_and_context_paths(tmp_path
     assert "../escape.py" in _collect_target_paths(tc_partial_nested)
     assert eval_perm(tc_partial_nested) is False
 
-    # 4. Depth guard (`max_depth=16`): 30-level nesting must never raise RecursionError.
+    # 4. Depth guard (`max_depth=16`): 30-level nesting raises `_MaxNestingExceeded` (never RecursionError) and fails closed!
     deep: dict[str, Any] = {"path": "../escape.py"}
     for _ in range(30):
         deep = {"wrap": [deep]}
-    assert isinstance(_collect_target_paths({"name": "Read", "kind": "read", "rawInput": deep}), list)
+    with pytest.raises(_MaxNestingExceeded):
+        _collect_target_paths({"name": "Read", "kind": "read", "rawInput": deep})
+    assert eval_perm({"name": "Read", "kind": "read", "rawInput": deep}) is False
 
     # 5. Benign WriteFile whose string `content` field contains nested JSON text stays allowed!
     tc_benign = {
@@ -2118,11 +2121,13 @@ def test_r5_acp_nested_lists_inside_path_and_context_keys(tmp_path: Path) -> Non
     assert "../outside_dir" in _collect_context_paths(tc_partial_cwd_list)
     assert eval_perm(tc_partial_cwd_list, sandbox=SANDBOX_WORKTREE_UNCONFINED, no_shell=False) is False
 
-    # 5. Depth guard on deeply nested lists (30 levels) never raises RecursionError.
+    # 5. Depth guard on deeply nested lists (30 levels) raises `_MaxNestingExceeded` (never RecursionError) and fails closed!
     deep_list: Any = "../escape.py"
     for _ in range(30):
         deep_list = [deep_list]
-    assert isinstance(_collect_target_paths({"name": "Read", "kind": "read", "rawInput": {"paths": deep_list}}), list)
+    with pytest.raises(_MaxNestingExceeded):
+        _collect_target_paths({"name": "Read", "kind": "read", "rawInput": {"paths": deep_list}})
+    assert eval_perm({"name": "Read", "kind": "read", "rawInput": {"paths": deep_list}}) is False
 
     # 6. Benign string `content` containing nested list JSON text stays allowed!
     tc_benign = {
@@ -2133,3 +2138,268 @@ def test_r5_acp_nested_lists_inside_path_and_context_keys(tmp_path: Path) -> Non
     }
     assert _collect_target_paths(tc_benign) == ["src/a.py"]
     assert eval_perm(tc_benign) is True
+
+
+# ── Codex Round-6 Regressions (Track B) ─────────────────────────────────────
+
+
+def test_r6_runner_resumed_write_task_aborts_when_selfcheck_guard_fails(
+    lab: SimpleNamespace, stub_worker: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from oh_bros.workspace import worktree_pool as wp
+
+    tid = _prepare_task(
+        lab,
+        "r6-resumed-guard-abort",
+        access="write",
+        write_scope=["core.py"],
+        acceptance_criteria=[_criterion("unit", f'"{sys.executable}" tests/check.py')],
+        max_inner_heal=0,
+        timeout_s=20,
+    )
+    # Attempt 1 fails acceptance check (core.py still 17), leaving a pooled worktree recorded in `worktree_path`.
+    stub_worker.scripts["r6-resumed-guard-abort"] = ""
+    res1 = runner.execute_task(tid, paths=lab.paths)
+    assert res1.state == TaskState.FAILED
+    row1 = lab.db.get_task(tid)
+    assert row1 is not None and row1["worktree_path"]
+    wt1 = Path(row1["worktree_path"]).resolve()
+
+    # Continue task so Attempt 2 enters the `reuse_dir` path (`slot_generation is None`).
+    receipt = json.loads(
+        lab.server.oh_bros_decide("p1fix", tid, int(row1["revision"]), "continue", feedback="fix core.py")
+    )
+    assert receipt["ok"] is True, receipt
+
+    observed_guard_args: list[dict[str, Any]] = []
+    portal_called = False
+    orig_guard = runner.acquire_selfcheck_worktree_guard
+
+    def _spy_guard(
+        work_dir: Path,
+        *,
+        paths: Any = None,
+        task_id: str | None = None,
+        generation: str | None = None,
+    ) -> bool:
+        observed_guard_args.append({"work_dir": work_dir, "task_id": task_id, "generation": generation})
+        # Reassign slot's on-disk lock to another task_id before guard check!
+        bucket = work_dir.resolve().parent
+        lock = bucket / wp._LOCKS_DIRNAME / f"{work_dir.name}.lock"
+        lock.write_text(
+            json.dumps({
+                "pid": os.getpid(),
+                "task_id": "t-foreign-owner",
+                "lease_mode": "task",
+                "acquired_at": time.time(),
+                "generation": "foreign-gen",
+            }),
+            encoding="utf-8",
+        )
+        return orig_guard(work_dir, paths=paths, task_id=task_id, generation=generation)
+
+    def _forbid_portal(self: SelfCheckPortal, **kw: Any) -> dict[str, Any] | None:
+        nonlocal portal_called
+        portal_called = True
+        return None
+
+    monkeypatch.setattr(runner, "acquire_selfcheck_worktree_guard", _spy_guard)
+    monkeypatch.setattr(SelfCheckPortal, "poll_and_run", _forbid_portal)
+    stub_worker.scripts["r6-resumed-guard-abort"] = (
+        "(attempt / 'SELFCHECK_REQUEST').touch()\n"
+        "time.sleep(10)\n"
+    )
+
+    t0 = time.monotonic()
+    res2 = runner.execute_task(tid, paths=lab.paths)
+    elapsed = time.monotonic() - t0
+
+    assert elapsed < 5.0, f"resumed task did not abort immediately on selfcheck guard failure: {elapsed:.2f}s"
+    assert observed_guard_args
+    assert Path(observed_guard_args[0]["work_dir"]).resolve() == wt1
+    assert observed_guard_args[0]["task_id"] == tid
+    assert observed_guard_args[0]["generation"] is None
+    assert portal_called is False
+    assert res2.state == TaskState.INTERRUPTED
+    assert res2.observed.failure_kind == FailureKind.CANCELLED
+
+
+def test_r6_acp_max_nesting_exceeded_fails_closed_directly_and_across_merges(tmp_path: Path) -> None:
+    work = tmp_path / "work"
+    work.mkdir()
+    _put(work, "ok.py", "x = 1\n")
+    _put(tmp_path, "escape.py", "secret = 1\n")
+
+    def eval_perm(
+        tc: dict[str, Any],
+        *,
+        cached: dict[str, Any] | None = None,
+        sandbox: str = SANDBOX_NATIVE,
+        no_shell: bool = True,
+    ) -> bool:
+        return evaluate_acp_permission(
+            tc,
+            access=AccessMode.WRITE,
+            work_dir=work,
+            attempt_dir=tmp_path / "attempt",
+            sandbox_mode=sandbox,
+            disable_shell_tools=no_shell,
+            cached_tool_call=cached,
+        )
+
+    # 1. Benign top-level `file_path` alongside >16-deep nested `paths` list MUST fail closed!
+    deep_list: Any = "../escape.py"
+    for _ in range(20):
+        deep_list = [deep_list]
+    tc_deep_list = {
+        "name": "Edit",
+        "kind": "edit",
+        "rawInput": {"file_path": "ok.py", "paths": deep_list},
+    }
+    with pytest.raises(_MaxNestingExceeded):
+        _collect_target_paths(tc_deep_list)
+    assert eval_perm(tc_deep_list) is False
+
+    # 2. Benign top-level `file_path` alongside >16-deep nested dict MUST fail closed!
+    deep_dict: dict[str, Any] = {"path": "../escape.py"}
+    for _ in range(20):
+        deep_dict = {"nested": deep_dict}
+    tc_deep_dict = {
+        "name": "Edit",
+        "kind": "edit",
+        "rawInput": {"file_path": "ok.py", "extra": deep_dict},
+    }
+    with pytest.raises(_MaxNestingExceeded):
+        _collect_target_paths(tc_deep_dict)
+    assert eval_perm(tc_deep_dict) is False
+
+    # 3. Partial / unclosed deeply nested JSON list & object in `content` MUST fail closed!
+    tc_partial_deep_list = {
+        "name": "Edit",
+        "kind": "edit",
+        "rawInput": {"file_path": "ok.py"},
+        "content": '{"file_path": "ok.py", "paths": ' + "[" * 20 + '"../escape.py"',
+    }
+    with pytest.raises(_MaxNestingExceeded):
+        _collect_target_paths(tc_partial_deep_list)
+    assert eval_perm(tc_partial_deep_list) is False
+
+    tc_partial_deep_obj = {
+        "name": "Bash",
+        "kind": "execute",
+        "rawInput": {"command": "echo hi", "cwd": "."},
+        "content": '{"cwd": ".", "w": ' + '{"w": ' * 20 + '{"cwd": "../outside_dir"',
+    }
+    with pytest.raises(_MaxNestingExceeded):
+        _collect_context_paths(tc_partial_deep_obj)
+    assert eval_perm(tc_partial_deep_obj, sandbox=SANDBOX_WORKTREE_UNCONFINED, no_shell=False) is False
+
+    # 4. `_merge_tool_call_record` catches `_MaxNestingExceeded`, persists `_nesting_exceeded=True`
+    #    even across subsequent benign updates, and `evaluate_acp_permission` fails closed on the cached record!
+    u1 = {"toolCallId": "c-r6", "name": "Edit", "kind": "edit", "rawInput": {"paths": deep_list}}
+    merged1 = _merge_tool_call_record({}, u1)
+    assert merged1.get("_nesting_exceeded") is True
+
+    u2 = {
+        "toolCallId": "c-r6",
+        "rawInput": {"file_path": "ok.py"},
+        "_nesting_exceeded": False,  # hostile attempt to clear flag must be ignored
+    }
+    merged2 = _merge_tool_call_record(merged1, u2)
+    assert merged2.get("_nesting_exceeded") is True
+
+    benign_perm = {"toolCallId": "c-r6", "name": "Edit", "kind": "edit", "rawInput": {"file_path": "ok.py"}}
+    assert eval_perm(benign_perm) is True
+    assert eval_perm(benign_perm, cached=merged2) is False
+
+
+def test_r7_acp_handle_permission_request_persists_nesting_exceeded_across_retries(tmp_path: Path) -> None:
+    """Codex R7: `_handle_permission_request` must persist `_nesting_exceeded=True` in `_tool_calls_by_id`
+    both when updating an existing cached record AND when no prior cached record existed."""
+    from oh_bros.execution.acp_bridge import ACPClientSession
+
+    work_dir = tmp_path / "wt"
+    work_dir.mkdir()
+    attempt_dir = tmp_path / "att"
+    attempt_dir.mkdir()
+    sent: list[dict[str, Any]] = []
+    events: list[dict[str, Any]] = []
+
+    bridge = ACPClientSession.__new__(ACPClientSession)
+    bridge._session_id = "sid-r7"
+    bridge._turn_active = True
+    bridge._access = AccessMode.WRITE
+    bridge._work_dir = work_dir
+    bridge._attempt_dir = attempt_dir
+    bridge._sandbox_mode = "default_native"
+    bridge._disable_shell_tools = True
+    bridge._lease_lost = threading.Event()
+    bridge._tool_calls_by_id = {}
+    bridge._send_packet = lambda pkt: sent.append(pkt)  # type: ignore[method-assign]
+    bridge._write_event_json = lambda ev: events.append(ev)  # type: ignore[method-assign]
+
+    deep_list: Any = ["../escape.py"]
+    for _ in range(20):
+        deep_list = [deep_list]
+
+    options = [
+        {"optionId": "allow", "kind": "allow_once"},
+        {"optionId": "deny", "kind": "reject_once"},
+    ]
+
+    # Case 1: Pre-cached benign call receives over-deep permission request, then benign retry.
+    bridge._cache_tool_call("cid-cached", {"toolCallId": "cid-cached", "name": "Edit", "kind": "edit", "rawInput": {"file_path": "ok.py"}})
+    bridge._handle_permission_request(
+        {
+            "id": 1,
+            "params": {
+                "sessionId": "sid-r7",
+                "options": options,
+                "toolCall": {"toolCallId": "cid-cached", "name": "Edit", "kind": "edit", "rawInput": {"file_path": "ok.py", "paths": deep_list}},
+            },
+        },
+        force_cancel=False,
+    )
+    assert bridge._tool_calls_by_id["cid-cached"].get("_nesting_exceeded") is True
+    assert events[-1]["allowed"] is False
+
+    bridge._handle_permission_request(
+        {
+            "id": 2,
+            "params": {
+                "sessionId": "sid-r7",
+                "options": options,
+                "toolCall": {"toolCallId": "cid-cached", "name": "Edit", "kind": "edit", "rawInput": {"file_path": "ok.py"}},
+            },
+        },
+        force_cancel=False,
+    )
+    assert events[-1]["allowed"] is False
+
+    # Case 2: First-ever permission request (no prior cache) is over-deep, then benign retry.
+    bridge._handle_permission_request(
+        {
+            "id": 3,
+            "params": {
+                "sessionId": "sid-r7",
+                "options": options,
+                "toolCall": {"toolCallId": "cid-fresh", "name": "Edit", "kind": "edit", "rawInput": {"file_path": "ok.py", "paths": deep_list}},
+            },
+        },
+        force_cancel=False,
+    )
+    assert bridge._tool_calls_by_id["cid-fresh"].get("_nesting_exceeded") is True
+    assert events[-1]["allowed"] is False
+
+    bridge._handle_permission_request(
+        {
+            "id": 4,
+            "params": {
+                "sessionId": "sid-r7",
+                "options": options,
+                "toolCall": {"toolCallId": "cid-fresh", "name": "Edit", "kind": "edit", "rawInput": {"file_path": "ok.py"}},
+            },
+        },
+        force_cancel=False,
+    )
+    assert events[-1]["allowed"] is False

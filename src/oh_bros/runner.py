@@ -2059,8 +2059,7 @@ def _run_claimed_attempt(
                 generation=slot_generation,
             )
             if guard_key is None:
-                if slot_generation is not None:
-                    lease_lost.set()
+                lease_lost.set()
                 return
             worker_t = threading.Thread(
                 target=_run_selfcheck_worker,

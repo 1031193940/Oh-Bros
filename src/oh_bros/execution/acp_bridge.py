@@ -291,10 +291,14 @@ def _extract_fallback_content_paths(content: Any) -> list[str]:
     return found
 
 
+class _MaxNestingExceeded(ValueError):
+    """Raised when ACP tool payload nesting exceeds the bounded inspection depth."""
+
+
 def _extract_string_leaves(value: Any, *, max_depth: int = 16) -> list[str]:
     """Recursively extract non-empty stripped string leaves from a string or nested list/tuple."""
     if max_depth < 0:
-        return []
+        raise _MaxNestingExceeded("ACP string-leaf nesting exceeded max_depth")
     if isinstance(value, str):
         s = value.strip()
         return [s] if s else []
@@ -313,12 +317,12 @@ def _extract_mapping_paths(
     max_depth: int = 16,
 ) -> list[str]:
     if max_depth < 0:
-        return []
+        raise _MaxNestingExceeded("ACP mapping nesting exceeded max_depth")
     paths: list[str] = []
 
     def _walk_nested(val: Any, depth: int) -> None:
         if depth < 0:
-            return
+            raise _MaxNestingExceeded("ACP nested value depth exceeded max_depth")
         if isinstance(val, dict):
             paths.extend(_extract_mapping_paths(val, allowed_keys, max_depth=depth))
         elif isinstance(val, (list, tuple)):
@@ -350,7 +354,9 @@ def _extract_partial_json_list_values(
     max_depth: int = 16,
 ) -> list[str]:
     """Best-effort extract path leaves / nested mappings from an incomplete JSON array at `text[start] == '['`."""
-    if max_depth < 0 or start >= len(text) or text[start] != "[":
+    if max_depth < 0:
+        raise _MaxNestingExceeded("ACP partial JSON list nesting exceeded max_depth")
+    if start >= len(text) or text[start] != "[":
         return []
     dec, paths, idx, n = json.JSONDecoder(), [], start + 1, len(text)
     while idx < n:
@@ -360,7 +366,9 @@ def _extract_partial_json_list_values(
             break
         try:
             val, idx = dec.raw_decode(text, idx)
-        except (ValueError, RecursionError):
+        except RecursionError as exc:
+            raise _MaxNestingExceeded("ACP partial JSON list recursion limit exceeded") from exc
+        except ValueError:
             if text[idx] == "[":
                 paths.extend(
                     _extract_partial_json_list_values(
@@ -387,7 +395,9 @@ def _extract_partial_json_object_paths(
     text: str, start: int, allowed_keys: frozenset[str], *, max_depth: int = 16
 ) -> list[str]:
     """Best-effort extract path fields from an incomplete JSON object starting at `text[start] == '{'`."""
-    if max_depth < 0 or start >= len(text) or text[start] != "{":
+    if max_depth < 0:
+        raise _MaxNestingExceeded("ACP partial JSON object nesting exceeded max_depth")
+    if start >= len(text) or text[start] != "{":
         return []
     dec, paths, idx, n = json.JSONDecoder(), [], start + 1, len(text)
     while idx < n:
@@ -404,12 +414,16 @@ def _extract_partial_json_object_paths(
             idx += 1
             while idx < n and text[idx] in " \t\r\n":
                 idx += 1
-        except (ValueError, RecursionError):
+        except RecursionError as exc:
+            raise _MaxNestingExceeded("ACP partial JSON key recursion limit exceeded") from exc
+        except ValueError:
             break
         val_start = idx
         try:
             val, idx = dec.raw_decode(text, val_start)
-        except (ValueError, RecursionError):
+        except RecursionError as exc:
+            raise _MaxNestingExceeded("ACP partial JSON value recursion limit exceeded") from exc
+        except ValueError:
             if isinstance(key, str) and val_start < n:
                 if text[val_start] == "[":
                     paths.extend(
@@ -442,7 +456,9 @@ def _extract_top_level_json_paths(text: str, allowed_keys: frozenset[str]) -> li
             break
         try:
             obj, end_idx = dec.raw_decode(text, idx)
-        except (ValueError, RecursionError):
+        except RecursionError as exc:
+            raise _MaxNestingExceeded("ACP JSON recursion limit exceeded") from exc
+        except ValueError:
             paths.extend(_extract_partial_json_object_paths(text, idx, allowed_keys))
             pos = idx + 1
             continue
@@ -516,10 +532,27 @@ def _collect_context_paths(tool_call: dict[str, Any]) -> list[str]:
 
 
 def _merge_tool_call_record(base: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
-    prev_paths = _collect_target_paths(base)
-    inc_paths = _collect_target_paths(incoming)
-    prev_ctx_paths = _collect_context_paths(base)
-    inc_ctx_paths = _collect_context_paths(incoming)
+    nesting_exceeded = bool(base.get("_nesting_exceeded")) or bool(incoming.get("_nesting_exceeded"))
+    try:
+        prev_paths = _collect_target_paths(base)
+    except _MaxNestingExceeded:
+        nesting_exceeded = True
+        prev_paths = []
+    try:
+        inc_paths = _collect_target_paths(incoming)
+    except _MaxNestingExceeded:
+        nesting_exceeded = True
+        inc_paths = []
+    try:
+        prev_ctx_paths = _collect_context_paths(base)
+    except _MaxNestingExceeded:
+        nesting_exceeded = True
+        prev_ctx_paths = []
+    try:
+        inc_ctx_paths = _collect_context_paths(incoming)
+    except _MaxNestingExceeded:
+        nesting_exceeded = True
+        inc_ctx_paths = []
     prev_stream = base.get("_streamed_content_text")
     if isinstance(prev_stream, str) and prev_stream:
         stream_buf = prev_stream
@@ -531,7 +564,12 @@ def _merge_tool_call_record(base: dict[str, Any], incoming: dict[str, Any]) -> d
 
     merged = dict(base)
     for key, value in incoming.items():
-        if key in ("_historical_target_paths", "_historical_context_paths", "_streamed_content_text"):
+        if key in (
+            "_historical_target_paths",
+            "_historical_context_paths",
+            "_streamed_content_text",
+            "_nesting_exceeded",
+        ):
             continue
         if value is None or value == "" or value == [] or value == {}:
             if key not in merged:
@@ -540,18 +578,28 @@ def _merge_tool_call_record(base: dict[str, Any], incoming: dict[str, Any]) -> d
             merged[key] = value
     if stream_buf:
         merged["_streamed_content_text"] = stream_buf
-    stream_target_paths = (
-        _extract_top_level_json_paths(stream_buf, _FILE_TARGET_INPUT_KEYS) if stream_buf else []
-    )
-    stream_ctx_paths = (
-        _extract_top_level_json_paths(stream_buf, _CONTEXT_PATH_INPUT_KEYS) if stream_buf else []
-    )
+    try:
+        stream_target_paths = (
+            _extract_top_level_json_paths(stream_buf, _FILE_TARGET_INPUT_KEYS) if stream_buf else []
+        )
+    except _MaxNestingExceeded:
+        nesting_exceeded = True
+        stream_target_paths = []
+    try:
+        stream_ctx_paths = (
+            _extract_top_level_json_paths(stream_buf, _CONTEXT_PATH_INPUT_KEYS) if stream_buf else []
+        )
+    except _MaxNestingExceeded:
+        nesting_exceeded = True
+        stream_ctx_paths = []
     combined_paths = list(dict.fromkeys([*prev_paths, *inc_paths, *stream_target_paths]))
     if combined_paths:
         merged["_historical_target_paths"] = combined_paths
     combined_ctx_paths = list(dict.fromkeys([*prev_ctx_paths, *inc_ctx_paths, *stream_ctx_paths]))
     if combined_ctx_paths:
         merged["_historical_context_paths"] = combined_ctx_paths
+    if nesting_exceeded:
+        merged["_nesting_exceeded"] = True
     return merged
 
 
@@ -632,7 +680,15 @@ def evaluate_acp_permission(
     if isinstance(cached_tool_call, dict):
         records.append(cached_tool_call)
 
-    merged = _merge_tool_call_record(cached_tool_call, tool_call) if isinstance(cached_tool_call, dict) else tool_call
+    if any(rec.get("_nesting_exceeded") for rec in records):
+        return False
+
+    try:
+        merged = _merge_tool_call_record(cached_tool_call, tool_call) if isinstance(cached_tool_call, dict) else tool_call
+    except _MaxNestingExceeded:
+        return False
+    if merged.get("_nesting_exceeded"):
+        return False
     title = str(merged.get("title") or "").strip()
     name = str(merged.get("name") or "").strip()
     kind = str(merged.get("kind") or "").strip().casefold()
@@ -691,8 +747,11 @@ def evaluate_acp_permission(
 
     # Union ALL target and context paths across current request, cached record, and merged stream state.
     path_sources = [*records, merged] if isinstance(cached_tool_call, dict) else records
-    target_paths = list(dict.fromkeys(p for rec in path_sources for p in _collect_target_paths(rec)))
-    context_paths = list(dict.fromkeys(p for rec in path_sources for p in _collect_context_paths(rec)))
+    try:
+        target_paths = list(dict.fromkeys(p for rec in path_sources for p in _collect_target_paths(rec)))
+        context_paths = list(dict.fromkeys(p for rec in path_sources for p in _collect_context_paths(rec)))
+    except _MaxNestingExceeded:
+        return False
 
     # Context paths (`cwd`/`workdir`) are NEVER allowed to point into `attempt_dir` in WRITE mode.
     for raw_path in context_paths:
@@ -1026,10 +1085,12 @@ class ACPClientSession:
             return
 
         cached: dict[str, Any] | None = None
+        call_id: str | None = None
         if isinstance(raw_tool_call, dict):
             raw_call_id = raw_tool_call.get("toolCallId")
-            if raw_call_id is not None:
-                cached = self._tool_calls_by_id.get(str(raw_call_id))
+            if raw_call_id is not None and str(raw_call_id):
+                call_id = str(raw_call_id)
+                cached = self._tool_calls_by_id.get(call_id)
 
         allowed = evaluate_acp_permission(
             raw_tool_call,
@@ -1040,11 +1101,13 @@ class ACPClientSession:
             disable_shell_tools=self._disable_shell_tools,
             cached_tool_call=cached,
         )
-        tool_call_meta = (
-            _merge_tool_call_record(cached, raw_tool_call)
-            if isinstance(raw_tool_call, dict) and cached is not None
-            else raw_tool_call
-        )
+        tool_call_meta: Any
+        if isinstance(raw_tool_call, dict):
+            tool_call_meta = _merge_tool_call_record(cached or {}, raw_tool_call)
+            if call_id is not None:
+                self._tool_calls_by_id[call_id] = tool_call_meta
+        else:
+            tool_call_meta = raw_tool_call
         result = _build_permission_result(allowed, options, cancelled=False)
         selected_opt = result.get("outcome", {}).get("optionId") if isinstance(result.get("outcome"), dict) else None
         effective_allowed = bool(

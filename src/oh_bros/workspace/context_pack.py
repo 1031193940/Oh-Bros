@@ -424,10 +424,19 @@ def _read_text_safe(
 def _content_fingerprint(work_dir: Path, work_resolved: Path, rel_files: Sequence[str]) -> str:
     hasher = hashlib.sha256()
     for rel in sorted(set(rel_files)):
-        raw = _read_file_bytes_safe(work_dir, work_resolved, rel)
-        if raw is None:
-            continue
-        hasher.update(rel.encode("utf-8") + b"\0" + hashlib.sha256(raw).digest() + b"\n")
+        with _open_file_fd_safe(work_dir, work_resolved, rel) as fd:
+            if fd is None:
+                continue
+            file_hasher = hashlib.sha256()
+            try:
+                while True:
+                    chunk = os.read(fd, 65536)
+                    if not chunk:
+                        break
+                    file_hasher.update(chunk)
+            except OSError:
+                continue
+            hasher.update(rel.encode("utf-8") + b"\0" + file_hasher.digest() + b"\n")
     return hasher.hexdigest()
 
 

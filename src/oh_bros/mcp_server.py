@@ -1583,28 +1583,6 @@ def _has_reparse_under_base(base: Path, target: Path) -> bool | None:
     return False
 
 
-def _diff_path_clean_under_runs(
-    runs_dir: Path, runs_canonical: Path, rel_parts: tuple[str, ...], diff_path: Path
-) -> bool:
-    """Verify `diff_path` and `rel_parts` have no symlink/reparse components under `runs_dir`/`runs_canonical`."""
-    if not diff_path.is_absolute() or ".." in diff_path.parts:
-        return False
-    if is_reparse_or_symlink(diff_path):
-        return False
-    under_raw = _has_reparse_under_base(runs_dir, diff_path)
-    under_canon = _has_reparse_under_base(runs_canonical, diff_path)
-    if under_raw is True or under_canon is True:
-        return False
-    if under_raw is None and under_canon is None:
-        return False
-    cur = runs_canonical
-    for part in rel_parts:
-        cur = cur / part
-        if is_reparse_or_symlink(cur):
-            return False
-    return True
-
-
 def _read_auto_handoff_bytes_safe(
     runs_dir: Path,
     rel_parts: tuple[str, ...],
@@ -1615,26 +1593,43 @@ def _read_auto_handoff_bytes_safe(
 ) -> bytes | None:
     """Open + read `diff.patch` ONCE with descriptor-bound containment proof (eliminates double-read TOCTOU)."""
     if sys.platform != "win32":
+        if not rel_parts or any(not seg or seg in (".", "..") or "/" in seg or "\\" in seg for seg in rel_parts):
+            return None
         if ".." in runs_dir.parts or is_reparse_or_symlink(runs_dir):
             return None
         if data_dir is not None and (".." in data_dir.parts or is_reparse_or_symlink(data_dir)):
             return None
-        if data_dir is not None and _has_reparse_under_base(data_dir, runs_dir) is True:
+        if not diff_path.is_absolute() or ".." in diff_path.parts or ".." in expected_raw.parts:
+            return None
+        runs_abs_str = os.path.normpath(os.path.abspath(str(runs_dir)))
+        expected_abs_str = os.path.normpath(os.path.abspath(str(expected_raw)))
+        diff_abs_str = os.path.normpath(os.path.abspath(str(diff_path)))
+        if diff_abs_str != expected_abs_str:
+            return None
+        runs_abs = Path(runs_abs_str)
+        expected_abs = Path(expected_abs_str)
+        if expected_abs != Path(os.path.normpath(str(runs_abs.joinpath(*rel_parts)))):
+            return None
+        anchor_raw = runs_abs.parent
+        if data_dir is not None:
+            data_abs = Path(os.path.normpath(os.path.abspath(str(data_dir))))
+            if runs_abs.is_relative_to(data_abs):
+                anchor_raw = data_abs.parent
+        try:
+            rel_from_anchor = expected_abs.relative_to(anchor_raw).parts
+        except ValueError:
+            return None
+        if not rel_from_anchor or any(seg in ("", ".", "..") for seg in rel_from_anchor):
+            return None
+        if _has_reparse_under_base(anchor_raw, expected_abs) is not False:
             return None
         try:
-            runs_canonical = runs_dir.resolve()
+            base_anchor = anchor_raw.resolve()
         except OSError:
             return None
-        if not runs_canonical.is_absolute() or not runs_canonical.parts or ".." in runs_canonical.parts:
+        if not base_anchor.is_absolute() or not base_anchor.parts or ".." in base_anchor.parts:
             return None
-        expected_canonical = runs_canonical.joinpath(*rel_parts)
-        if not _diff_path_clean_under_runs(runs_dir, runs_canonical, rel_parts, diff_path):
-            return None
-        try:
-            if diff_path.resolve() != expected_canonical:
-                return None
-        except OSError:
-            return None
+        expected_walk_path = base_anchor.joinpath(*rel_from_anchor)
         cloexec = getattr(os, "O_CLOEXEC", 0)
         nofollow = getattr(os, "O_NOFOLLOW", 0)
         nonblock = getattr(os, "O_NONBLOCK", 0)
@@ -1646,21 +1641,19 @@ def _read_auto_handoff_bytes_safe(
         fd: int | None = None
         try:
             cur_fd = os.open("/", root_flags)
-            for part in (*runs_canonical.parts[1:], *rel_parts[:-1]):
+            for part in (*base_anchor.parts[1:], *rel_from_anchor[:-1]):
                 next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
                 os.close(cur_fd)
                 cur_fd = next_fd
-            fd = os.open(rel_parts[-1], file_flags, dir_fd=cur_fd)
+            fd = os.open(rel_from_anchor[-1], file_flags, dir_fd=cur_fd)
             os.close(cur_fd)
             cur_fd = None
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode):
                 return None
-            if not _diff_path_clean_under_runs(runs_dir, runs_canonical, rel_parts, diff_path):
+            if _has_reparse_under_base(anchor_raw, expected_abs) is not False:
                 return None
-            if diff_path.resolve() != expected_canonical:
-                return None
-            if not os.path.samestat(st, os.lstat(str(expected_canonical))):
+            if not os.path.samestat(st, os.lstat(str(expected_walk_path))):
                 return None
             return _read_fd_all_bounded(fd)
         except OSError:

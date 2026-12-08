@@ -115,9 +115,16 @@ def acquire_selfcheck_worktree_guard(
     `<slot>.selfcheck.lock` before incrementing `_ACTIVE_SELFCHECK_COUNTS`. Fails closed (`False`) on any
     ownership mismatch or I/O / SQLite error.
     """
+    try:
+        if is_reparse_or_symlink(work_dir):
+            return False
+    except OSError:
+        return False
     key = _resolve_guard_key(work_dir)
     resolved = _resolve_pool_bucket_for_slot(work_dir, paths=paths)
     if resolved is None:
+        if generation is not None:
+            return False
         with _ACTIVE_SELFCHECK_LOCK:
             _ACTIVE_SELFCHECK_COUNTS[key] = _ACTIVE_SELFCHECK_COUNTS.get(key, 0) + 1
         return True

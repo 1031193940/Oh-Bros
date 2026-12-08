@@ -1978,10 +1978,9 @@ def test_r5_auto_handoff_posix_pre_resolve_guard_and_macos_var_canonicalization(
     orig_resolve = Path.resolve
 
     def _macos_resolve(self: Path, *args: Any, **kwargs: Any) -> Path:
-        if self == paths.runs_dir:
-            return canon_runs.resolve()
-        if self == patch:
-            return canon_patch.resolve()
+        assert self not in (paths.data_dir, paths.runs_dir, patch)
+        if self == paths.data_dir.parent:
+            return (tmp_path / "private").resolve()
         return orig_resolve(self, *args, **kwargs)
 
     with monkeypatch.context() as m:
@@ -2076,3 +2075,162 @@ def test_r5_context_pack_streaming_strict_utf8_across_512k_boundary_and_tail_bin
     assert "tail_bad_utf8.dat" not in pack.included_files
     assert "TAIL_NUL_HEAD_SENTINEL" not in pack.rendered_markdown
     assert "TAIL_BAD_UTF8_HEAD_SENTINEL" not in pack.rendered_markdown
+
+
+# ── Codex Round-6 Regressions (Track A) ─────────────────────────────────────
+
+
+def test_r6_selfcheck_guard_fails_closed_on_unresolved_generation_or_reparse_workdir(
+    tmp_path: Path,
+) -> None:
+    paths = resolve_paths()
+
+    # 1. Caller holding a pool generation MUST fail closed when `work_dir` does not resolve to a pool slot.
+    non_pool = tmp_path / "not_a_pool_dir"
+    non_pool.mkdir()
+    assert worktree_pool.acquire_selfcheck_worktree_guard(
+        non_pool, paths=paths, task_id="t-r6", generation="pool-gen-1"
+    ) is False
+    assert non_pool.resolve() not in worktree_pool._ACTIVE_SELFCHECK_COUNTS
+
+    # 2. A symlink/junction `work_dir` MUST fail closed even with `generation=None`.
+    target = tmp_path / "real_target"
+    target.mkdir()
+    reparse_dir = tmp_path / "reparse_wt"
+    if os.name == "nt":
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(reparse_dir))
+    else:
+        reparse_dir.symlink_to(target, target_is_directory=True)
+
+    assert worktree_pool.acquire_selfcheck_worktree_guard(
+        reparse_dir, paths=paths, task_id="t-r6", generation=None
+    ) is False
+    assert worktree_pool.acquire_selfcheck_worktree_guard(
+        reparse_dir, paths=paths, task_id="t-r6", generation="pool-gen-1"
+    ) is False
+    assert target.resolve() not in worktree_pool._ACTIVE_SELFCHECK_COUNTS
+    assert reparse_dir not in worktree_pool._ACTIVE_SELFCHECK_COUNTS
+
+
+def test_r6_auto_handoff_posix_never_resolves_runs_data_or_diff_and_walks_from_anchor_parent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import errno
+    from dataclasses import replace
+
+    from oh_bros import mcp_server
+
+    paths = resolve_paths()
+    task_id = "t-r6-anchor"
+    patch = auto_patch(tmp_path, task_id, 1)
+    expected_bytes = patch.read_bytes()
+    row = row_for(task_id, 1, {"task_id": task_id, "attempt": 1, "observed": obs_for(patch)})
+
+    fake_nofollow = 0x20000
+    fake_nonblock = 0x800
+    fake_dir = 0x10000
+    fake_cloexec = 0x80000
+    patch_stat = os.lstat(patch)
+    orig_resolve = Path.resolve
+
+    # 1. Under `data_dir`: ONLY `data_dir.parent.resolve()` may be called — NEVER `data_dir`, `runs_dir`, or `patch`.
+    resolved_paths: list[Path] = []
+
+    def _recording_resolve(self: Path, *args: Any, **kwargs: Any) -> Path:
+        resolved_paths.append(self)
+        return orig_resolve(self, *args, **kwargs)
+
+    with monkeypatch.context() as m:
+        m.setattr(mcp_server.sys, "platform", "linux")
+        m.setattr(Path, "resolve", _recording_resolve)
+        m.setattr(os, "O_NOFOLLOW", fake_nofollow, raising=False)
+        m.setattr(os, "O_NONBLOCK", fake_nonblock, raising=False)
+        m.setattr(os, "O_DIRECTORY", fake_dir, raising=False)
+        m.setattr(os, "O_CLOEXEC", fake_cloexec, raising=False)
+        open_calls: list[tuple[Any, int, Any]] = []
+        fds = iter(range(800, 900))
+        m.setattr(os, "open", lambda p, f, *a, dir_fd=None: open_calls.append((p, f, dir_fd)) or next(fds))
+        m.setattr(os, "close", lambda fd: None)
+        m.setattr(os, "fstat", lambda fd: patch_stat)
+        chunks = iter([expected_bytes, b""])
+        m.setattr(os, "read", lambda fd, n: next(chunks))
+
+        mode, out_path, out_bytes = mcp_server._resolve_auto_handoff_bytes(row, paths=paths)
+        assert mode == "carry_diff" and out_path == patch and out_bytes == expected_bytes
+        assert resolved_paths == [paths.data_dir.parent]
+        assert paths.data_dir not in resolved_paths
+        assert paths.runs_dir not in resolved_paths
+        assert patch not in resolved_paths
+        # Both `data` and `runs` segments were walked with O_NOFOLLOW from the anchor parent!
+        walked = [c[0] for c in open_calls[1:]]
+        assert walked[-7:] == [paths.data_dir.name, paths.runs_dir.name, RUN, "tasks", task_id, "a1", "diff.patch"]
+
+        # Swapping `data` OR `runs` to a symlink during walk raises ELOOP -> fails closed!
+        for swapped_seg in (paths.data_dir.name, paths.runs_dir.name):
+            fds_eloop = iter(range(900, 1000))
+
+            def _eloop_on(p: Any, f: int, *a: Any, dir_fd: Any = None, target: str = swapped_seg) -> int:
+                if p == target:
+                    raise OSError(errno.ELOOP, "symlink swap")
+                return next(fds_eloop)
+
+            m.setattr(os, "open", _eloop_on)
+            assert mcp_server._resolve_auto_handoff_bytes(row, paths=paths) == ("clean_base", None, None)
+
+        # 2. Custom `runs_dir` outside `data_dir`: resolves ONLY `runs_dir.parent`.
+        custom_runs = tmp_path / "standalone_runs"
+        custom_patch = custom_runs / RUN / "tasks" / task_id / "a1" / "diff.patch"
+        custom_patch.parent.mkdir(parents=True, exist_ok=True)
+        custom_patch.write_bytes(expected_bytes)
+        custom_stat = os.lstat(custom_patch)
+        custom_paths = replace(paths, runs_dir=custom_runs)
+        custom_row = row_for(task_id, 1, {"task_id": task_id, "attempt": 1, "observed": obs_for(custom_patch)})
+
+        resolved_paths.clear()
+        open_calls.clear()
+        fds_custom = iter(range(1000, 1100))
+        m.setattr(os, "open", lambda p, f, *a, dir_fd=None: open_calls.append((p, f, dir_fd)) or next(fds_custom))
+        m.setattr(os, "fstat", lambda fd: custom_stat)
+        chunks_custom = iter([expected_bytes, b""])
+        m.setattr(os, "read", lambda fd, n: next(chunks_custom))
+
+        mode2, out_path2, out_bytes2 = mcp_server._resolve_auto_handoff_bytes(custom_row, paths=custom_paths)
+        assert mode2 == "carry_diff" and out_path2 == custom_patch and out_bytes2 == expected_bytes
+        assert resolved_paths == [custom_runs.parent]
+        assert [c[0] for c in open_calls[1:]][-6:] == [
+            custom_runs.name, RUN, "tasks", task_id, "a1", "diff.patch"
+        ]
+
+
+def test_r6_context_pack_fingerprint_streams_full_file_past_512k_boundary(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    head = init_repo(repo)
+    cache = tmp_path / "packs"
+    cap = context_pack._MAX_FILE_BYTES  # 524,288 bytes
+    prefix = b"BIG_HEAD_SENTINEL = 1\n" + b"a" * (cap + 4096)
+
+    # Start with a >512 KiB dirty valid UTF-8 file -> cached pack embeds its content.
+    put(repo, "big.py", prefix + b"# tail-v1\n")
+    brief = TaskBrief(goal="inspect big", write_scope=["core.py"], files=["big.py"])
+    resolved = repo.resolve()
+    fp1 = context_pack._content_fingerprint(repo, resolved, ["big.py"])
+    pack1 = build(repo, head, cache, brief)
+    assert "BIG_HEAD_SENTINEL" in pack1.rendered_markdown
+
+    # Mutate ONLY bytes AFTER byte 524,288 into valid UTF-8 v2 -> fingerprint & pack_id MUST change!
+    put(repo, "big.py", prefix + b"# tail-v2\n")
+    fp2 = context_pack._content_fingerprint(repo, resolved, ["big.py"])
+    assert fp2 != fp1
+    pack2 = build(repo, head, cache, brief)
+    assert not pack2.cache_hit and pack2.pack_id != pack1.pack_id
+    assert "BIG_HEAD_SENTINEL" in pack2.rendered_markdown
+
+    # Mutate ONLY bytes AFTER byte 524,288 into NUL/invalid UTF-8 tail -> cache miss AND body omitted!
+    put(repo, "big.py", prefix + b"\x00\xff\xfeTAIL_BINARY")
+    fp3 = context_pack._content_fingerprint(repo, resolved, ["big.py"])
+    assert fp3 not in (fp1, fp2)
+    pack3 = build(repo, head, cache, brief)
+    assert not pack3.cache_hit and pack3.pack_id not in (pack1.pack_id, pack2.pack_id)
+    assert "BIG_HEAD_SENTINEL" not in pack3.rendered_markdown
