@@ -26,7 +26,7 @@ from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import IO, Any, BinaryIO, TextIO
+from typing import IO, Any, BinaryIO, NamedTuple, TextIO
 
 from oh_bros.adapters.base import NormalizedEvent
 from oh_bros.contracts import AccessMode
@@ -855,6 +855,8 @@ class ACPTurnResult:
     context_used: int | None = None
     context_size: int | None = None
     first_event_ts: float | None = None
+    process_warm_hit: bool = False
+    session_resume_hit: bool = False
 
 
 class ACPClientSession:
@@ -899,6 +901,7 @@ class ACPClientSession:
 
         self._mp: ManagedProcess | None = None
         self._stdin_pipe: IO[bytes] | None = None
+        self._close_lock = threading.Lock()
         self._wd_lock = threading.Lock()
         self._delivery_lock = threading.Lock()
         self._stop_delivery = threading.Event()
@@ -907,10 +910,18 @@ class ACPClientSession:
         self._stdin_closed = threading.Event()
         self._stdin_state_lock = threading.Lock()
         self._stdin_writing_since: float | None = None
+        self._stdout_eof = threading.Event()
         self._next_id = 1
         self._events_fh: TextIO | None = None
+        self._t_in: threading.Thread | None = None
+        self._t_out: threading.Thread | None = None
+        self._t_err: threading.Thread | None = None
 
+        self._transport_opened = False
+        self._transport_dirty = False
+        self._last_error_result: ACPTurnResult | None = None
         self._session_id: str | None = None
+        self._session_resume_hit = False
         self._turn_active = False
         self._turn_dispatched = False
         self._events: list[NormalizedEvent] = []
@@ -1010,6 +1021,7 @@ class ACPClientSession:
         try:
             _drain_stream_lines(stream, on_line=_on_line, stop_event=self._stop_delivery)
         finally:
+            self._stdout_eof.set()
             self._msg_queue.put(None)
 
     def _stderr_reader(self) -> None:
@@ -1488,12 +1500,631 @@ class ACPClientSession:
 
     def _fallback_result(self, reason: str) -> ACPTurnResult:
         logger.info("acp_fallback_to_cli: %s", reason)
-        self._write_event_json({"type": "acp_fallback_to_cli", "reason": reason})
+        if self._events_fh is not None:
+            self._write_event_json({"type": "acp_fallback_to_cli", "reason": reason})
+        else:
+            with suppress(OSError):
+                with self._events_file.open("a" if self._append_logs else "w", encoding="utf-8") as ef:
+                    ef.write(json.dumps({"type": "acp_fallback_to_cli", "reason": reason}, ensure_ascii=False) + "\n")
         return ACPTurnResult(
             fallback_to_cli=True,
             fallback_reason=reason,
             stderr_chunks=list(self._stderr_chunks),
         )
+
+    def _reset_turn_state(self) -> None:
+        self._turn_active = False
+        self._turn_dispatched = False
+        if self._dispatched_state is not None:
+            self._dispatched_state["dispatched"] = False
+        self._events = []
+        self._event_errors = []
+        self._tool_outputs = []
+        self._tool_calls = {}
+        self._tool_calls_by_id = {}
+        self._seen_tool_ids = set()
+        self._tool_use_count = 0
+        self._message_chunks = []
+        self._saw_tool_since_message = False
+        self._input_tokens = None
+        self._output_tokens = None
+        self._cost_usd = None
+        self._context_used = None
+        self._context_size = None
+        self._first_event_ts = None
+
+    def is_transport_alive(self) -> bool:
+        """True iff the underlying ACP child process and stdio transport are open, live, and clean."""
+        mp = self._mp
+        return (
+            self._transport_opened
+            and not self._transport_dirty
+            and mp is not None
+            and mp.poll() is None
+            and not self._eof_seen
+            and not (self._stdout_eof.is_set() and self._msg_queue.empty())
+            and not self._stdin_closed.is_set()
+            and not self._is_stdin_backpressured()
+        )
+
+    def open_transport(self) -> tuple[bool, str]:
+        """Spawn `[binary, 'acp']`, start async stdio threads, open events log, and complete `initialize` once."""
+        if self._transport_opened and self.is_transport_alive():
+            return True, ""
+        self._last_error_result = None
+        self._transport_dirty = False
+        self._eof_seen = False
+        self._stdout_eof.clear()
+        self._stop_delivery.clear()
+        self._stdin_closed.clear()
+        self._msg_queue = queue.Queue()
+        self._stdin_queue = queue.Queue()
+        with self._stdin_state_lock:
+            self._stdin_writing_since = None
+
+        try:
+            mp = spawn_managed_process(
+                [self._binary, "acp"],
+                cwd=self._work_dir,
+                env=self._env,
+                keep_stdin_open=True,
+                stdout_target=subprocess.PIPE,
+                stderr_target=subprocess.PIPE,
+            )
+        except Exception as exc:
+            reason = f"pre-turn exception: {type(exc).__name__}: {exc}"
+            self._last_error_result = self._fallback_result(reason)
+            self.close(force_kill=True)
+            return False, reason
+
+        try:
+            self._mp = mp
+            self._stdin_pipe = mp.popen.stdin
+            mp.popen.stdin = None
+            self._events_fh = self._events_file.open("a" if self._append_logs else "w", encoding="utf-8")
+            self._tracker.set_phase("running", "Thinking", pid=getattr(mp.popen, "pid", None))
+            self._t_in = threading.Thread(target=self._stdin_writer, name="oh-bros-acp-in", daemon=True)
+            self._t_out = threading.Thread(target=self._stdout_reader, name="oh-bros-acp-out", daemon=True)
+            self._t_err = threading.Thread(target=self._stderr_reader, name="oh-bros-acp-err", daemon=True)
+            self._t_in.start()
+            self._t_out.start()
+            self._t_err.start()
+
+            # 1. initialize (NO fs/terminal clientCapabilities so tools stay permission-gated)
+            init_resp, status = self._call_rpc(
+                "initialize",
+                {"protocolVersion": 1, "clientCapabilities": {}},
+                timeout_s=_HANDSHAKE_TIMEOUT_S,
+                force_cancel_perms=True,
+                enforce_watchdog_deadline=True,
+            )
+            if status == "lease_lost":
+                self._last_error_result = ACPTurnResult(
+                    fallback_to_cli=False,
+                    exit_code=137,
+                    stderr_chunks=list(self._stderr_chunks),
+                )
+                self.close(force_kill=True)
+                return False, "lease_lost"
+            if status.startswith("watchdog:"):
+                self._last_error_result = ACPTurnResult(
+                    fallback_to_cli=False,
+                    timed_out_reason=status.split(":", 1)[1],
+                    exit_code=137,
+                    stderr_chunks=list(self._stderr_chunks),
+                )
+                self.close(force_kill=True)
+                return False, status
+            if status != "ok" or init_resp is None:
+                return_code = mp.poll()
+                reason = f"initialize {status} (exit={return_code})"
+                self._last_error_result = self._fallback_result(reason)
+                self.close(force_kill=True)
+                return False, reason
+            if "error" in init_resp:
+                reason = f"initialize error: {init_resp['error']}"
+                self._last_error_result = self._fallback_result(reason)
+                self.close(force_kill=True)
+                return False, reason
+        except Exception as exc:
+            reason = f"pre-turn exception: {type(exc).__name__}: {exc}"
+            self._last_error_result = self._fallback_result(reason)
+            self.close(force_kill=True)
+            return False, reason
+
+        self._transport_opened = True
+        return True, ""
+
+    def attach_session(
+        self,
+        *,
+        model: str | None,
+        effort: str | None,
+        resume_session_id: str | None,
+        strict_config: bool | None = None,
+    ) -> tuple[bool, str]:
+        """Open a fresh `session/new` (default) or `session/resume` and apply strict config options."""
+        self._last_error_result = None
+        if not self._transport_opened or self._mp is None or self._transport_dirty:
+            reason = "ACP transport is not alive"
+            self._transport_dirty = True
+            self._last_error_result = self._fallback_result(reason)
+            return False, reason
+        if self._session_id is not None:
+            self.detach_session()
+            if not self._transport_opened or self._mp is None or self._transport_dirty:
+                reason = "ACP transport became unhealthy while detaching previous session"
+                self._transport_dirty = True
+                self._last_error_result = self._fallback_result(reason)
+                return False, reason
+
+        mp = self._mp
+        strict = self._strict_config if strict_config is None else strict_config
+        self._session_resume_hit = False
+
+        # 2. session/new or session/resume -> immediately capture and validate sessionId
+        if resume_session_id:
+            open_method = "session/resume"
+            open_params: dict[str, Any] = {
+                "sessionId": resume_session_id,
+                "cwd": str(self._work_dir),
+                "mcpServers": [],
+            }
+        else:
+            open_method = "session/new"
+            open_params = {
+                "cwd": str(self._work_dir),
+                "mcpServers": [],
+            }
+        open_resp, status = self._call_rpc(
+            open_method,
+            open_params,
+            timeout_s=_HANDSHAKE_TIMEOUT_S,
+            force_cancel_perms=True,
+            enforce_watchdog_deadline=True,
+        )
+        if status == "lease_lost":
+            self._transport_dirty = True
+            self._last_error_result = ACPTurnResult(
+                fallback_to_cli=False,
+                exit_code=137,
+                stderr_chunks=list(self._stderr_chunks),
+            )
+            return False, "lease_lost"
+        if status.startswith("watchdog:"):
+            self._transport_dirty = True
+            self._last_error_result = ACPTurnResult(
+                fallback_to_cli=False,
+                timed_out_reason=status.split(":", 1)[1],
+                exit_code=137,
+                stderr_chunks=list(self._stderr_chunks),
+            )
+            return False, status
+        if status != "ok" or open_resp is None:
+            return_code = mp.poll()
+            reason = f"{open_method} {status} (exit={return_code})"
+            self._transport_dirty = True
+            self._last_error_result = self._fallback_result(reason)
+            return False, reason
+        if "error" in open_resp:
+            reason = f"{open_method} error: {open_resp['error']}"
+            self._transport_dirty = True
+            self._last_error_result = self._fallback_result(reason)
+            return False, reason
+
+        open_result = open_resp.get("result")
+        if not isinstance(open_result, dict):
+            reason = f"{open_method} returned non-object result"
+            self._transport_dirty = True
+            self._last_error_result = self._fallback_result(reason)
+            return False, reason
+
+        if resume_session_id:
+            if "sessionId" in open_result:
+                returned_sid = open_result["sessionId"]
+                if not isinstance(returned_sid, str) or returned_sid != resume_session_id:
+                    reason = (
+                        f"session/resume returned mismatched sessionId "
+                        f"({returned_sid!r} != {resume_session_id!r})"
+                    )
+                    self._transport_dirty = True
+                    self._last_error_result = self._fallback_result(reason)
+                    return False, reason
+            self._session_id = resume_session_id
+            self._session_resume_hit = True
+        else:
+            returned_sid = open_result.get("sessionId")
+            self._session_id = str(returned_sid) if isinstance(returned_sid, str) and returned_sid else None
+            self._session_resume_hit = False
+        if not self._session_id:
+            reason = f"{open_method} returned empty sessionId"
+            self._transport_dirty = True
+            self._last_error_result = self._fallback_result(reason)
+            return False, reason
+
+        # 3. session/set_config_option (model, thinking, mode — refreshing configOptions each step)
+        config_options = open_result.get("configOptions")
+        desired_steps = self._desired_config_steps(model=model, effort=effort)
+        requested_configs: list[tuple[str, str]] = []
+        for config_id, candidates in desired_steps:
+            value = self._pick_config_value(config_options, config_id, candidates)
+            if value is None:
+                if strict and self._config_option_present(config_options, config_id):
+                    # Fail closed BEFORE session/prompt: an advertised config we cannot honor
+                    # must never silently run with an unverified model/effort/mode.
+                    reason = (
+                        f"strict_config: requested ACP {config_id} value {candidates[0]!r} is "
+                        "unavailable in the advertised configOptions"
+                    )
+                    self._transport_dirty = True
+                    self._last_error_result = self._fallback_result(reason)
+                    return False, reason
+                continue
+            cfg_resp, status = self._call_rpc(
+                "session/set_config_option",
+                {"sessionId": self._session_id, "configId": config_id, "value": value},
+                timeout_s=_HANDSHAKE_TIMEOUT_S,
+                force_cancel_perms=True,
+                enforce_watchdog_deadline=True,
+            )
+            if status == "lease_lost":
+                self._transport_dirty = True
+                self._last_error_result = ACPTurnResult(
+                    fallback_to_cli=False,
+                    session_id=self._session_id,
+                    exit_code=137,
+                    stderr_chunks=list(self._stderr_chunks),
+                )
+                return False, "lease_lost"
+            if status.startswith("watchdog:"):
+                self._transport_dirty = True
+                self._last_error_result = ACPTurnResult(
+                    fallback_to_cli=False,
+                    session_id=self._session_id,
+                    timed_out_reason=status.split(":", 1)[1],
+                    exit_code=137,
+                    stderr_chunks=list(self._stderr_chunks),
+                )
+                return False, status
+            if status != "ok" or cfg_resp is None:
+                return_code = mp.poll()
+                reason = f"session/set_config_option({config_id}) {status} (exit={return_code})"
+                self._transport_dirty = True
+                self._last_error_result = self._fallback_result(reason)
+                return False, reason
+            if "error" in cfg_resp:
+                reason = f"session/set_config_option({config_id}) error: {cfg_resp['error']}"
+                self._transport_dirty = True
+                self._last_error_result = self._fallback_result(reason)
+                return False, reason
+            cfg_result = cfg_resp.get("result")
+            if isinstance(cfg_result, dict) and isinstance(cfg_result.get("configOptions"), list):
+                config_options = cfg_result["configOptions"]
+            if strict:
+                _, confirmed = self._current_config_value(config_options, config_id)
+                if confirmed != value:
+                    reason = (
+                        f"strict_config: ACP {config_id} not confirmed as {value!r} "
+                        f"(currentValue={confirmed!r})"
+                    )
+                    self._transport_dirty = True
+                    self._last_error_result = self._fallback_result(reason)
+                    return False, reason
+                requested_configs.append((config_id, value))
+            elif config_id == "mode":
+                # Mode update returned empty/non-matching result without updated configOptions.
+                _, cur_mode = self._current_config_value(config_options, "mode")
+                if cur_mode != value:
+                    reason = f"session/set_config_option(mode={value}) returned unconfirmed result"
+                    self._transport_dirty = True
+                    self._last_error_result = self._fallback_result(reason)
+                    return False, reason
+                requested_configs.append((config_id, value))
+
+        # Final strict_config verification against the final configOptions snapshot so a later
+        # set_config_option (e.g. mode=default) can never silently revert an earlier model/thinking.
+        if strict:
+            for cfg_id, expected_val in requested_configs:
+                present, final_val = self._current_config_value(config_options, cfg_id)
+                if not present or final_val != expected_val:
+                    reason = (
+                        f"strict_config: final ACP {cfg_id} drifted from {expected_val!r} "
+                        f"(present={present}, currentValue={final_val!r})"
+                    )
+                    self._transport_dirty = True
+                    self._last_error_result = self._fallback_result(reason)
+                    return False, reason
+            applied_ids = {cfg_id for cfg_id, _ in requested_configs}
+            for cfg_id, candidates in desired_steps:
+                if cfg_id in applied_ids:
+                    continue
+                present, final_val = self._current_config_value(config_options, cfg_id)
+                if present and final_val not in candidates:
+                    reason = (
+                        f"strict_config: final ACP {cfg_id} is {final_val!r}, "
+                        f"expected one of {candidates!r}"
+                    )
+                    self._transport_dirty = True
+                    self._last_error_result = self._fallback_result(reason)
+                    return False, reason
+
+        # Confirm permission-enforcing mode is active before crossing turn-dispatch boundary.
+        mode_present, mode_current = self._current_config_value(config_options, "mode")
+        if not mode_present:
+            reason = "ACP session did not expose a verifiable 'mode' configOption"
+            self._transport_dirty = True
+            self._last_error_result = self._fallback_result(reason)
+            return False, reason
+        if self._access == AccessMode.WRITE and mode_current != "default":
+            reason = f"ACP WRITE mode not confirmed as 'default' (currentValue={mode_current!r})"
+            self._transport_dirty = True
+            self._last_error_result = self._fallback_result(reason)
+            return False, reason
+        if self._access == AccessMode.READ_ONLY and mode_current not in ("plan", "default"):
+            reason = f"ACP READ_ONLY mode not confirmed as 'plan'/'default' (currentValue={mode_current!r})"
+            self._transport_dirty = True
+            self._last_error_result = self._fallback_result(reason)
+            return False, reason
+
+        return True, ""
+
+    def prompt_turn(self, prompt_text: str, *, process_warm_hit: bool = False) -> ACPTurnResult:
+        """Reset per-turn accumulators, run `session/prompt`, and preserve the warm transport when clean."""
+        self._reset_turn_state()
+        timed_out_reason = ""
+        stop_reason: str | None = None
+        prompt_completed_ok = False
+
+        if not self._transport_opened or self._mp is None or self._transport_dirty or not self._session_id:
+            self._transport_dirty = True
+            return self._fallback_result("ACP transport or session is not ready before session/prompt")
+
+        # Final watchdog & lease check right before crossing the irreversible turn-dispatch boundary.
+        with self._wd_lock:
+            hit, reason = self._watchdog.check()
+        if hit:
+            self._transport_dirty = True
+            return ACPTurnResult(
+                fallback_to_cli=False,
+                session_id=self._session_id,
+                timed_out_reason=reason,
+                exit_code=137,
+                stderr_chunks=list(self._stderr_chunks),
+                process_warm_hit=bool(process_warm_hit),
+                session_resume_hit=bool(self._session_resume_hit),
+            )
+        if self._lease_lost.is_set():
+            self._transport_dirty = True
+            return ACPTurnResult(
+                fallback_to_cli=False,
+                session_id=self._session_id,
+                exit_code=137,
+                stderr_chunks=list(self._stderr_chunks),
+                process_warm_hit=bool(process_warm_hit),
+                session_resume_hit=bool(self._session_resume_hit),
+            )
+
+        # 4. session/prompt (full prompt over async JSON-RPC stdin; zero argv length limit)
+        prompt_req_id = self._next_request_id()
+        sent = self._send_packet({
+            "jsonrpc": "2.0",
+            "id": prompt_req_id,
+            "method": "session/prompt",
+            "params": {
+                "sessionId": self._session_id,
+                "prompt": [{"type": "text", "text": prompt_text}],
+            },
+        })
+        if not sent:
+            self._transport_dirty = True
+            return self._fallback_result("Failed to enqueue session/prompt to ACP stdin before dispatch")
+        self._turn_dispatched = True
+        if self._dispatched_state is not None:
+            self._dispatched_state["dispatched"] = True
+        self._turn_active = True
+
+        try:
+            prompt_resp, status = self._wait_rpc_response(
+                prompt_req_id,
+                timeout_s=0.0,
+                track_turn=True,
+                force_cancel_perms=False,
+                poll_watchdog=True,
+            )
+            self._turn_active = False
+            if status.startswith("watchdog:") or status == "lease_lost":
+                if status.startswith("watchdog:"):
+                    timed_out_reason = status.split(":", 1)[1]
+                self._transport_dirty = True
+                if not self._is_stdin_backpressured():
+                    # Cooperative cancel: JSON-RPC notification (NO `id`) -> grace wait -> session/close
+                    self._send_packet({
+                        "jsonrpc": "2.0",
+                        "method": "session/cancel",
+                        "params": {"sessionId": self._session_id},
+                    })
+                    grace = _CANCEL_GRACE_S if status.startswith("watchdog:") else 1.0
+                    self._wait_rpc_response(
+                        prompt_req_id,
+                        timeout_s=grace,
+                        track_turn=True,
+                        force_cancel_perms=True,
+                        poll_watchdog=False,
+                        enforce_watchdog_deadline=False,
+                        ignore_lease_lost=True,
+                        abort_on_stdin_backpressure=True,
+                    )
+            elif status == "ok" and prompt_resp is not None:
+                if "error" in prompt_resp:
+                    err_obj = prompt_resp["error"]
+                    err_msg = (
+                        str(err_obj.get("message") or err_obj)
+                        if isinstance(err_obj, dict)
+                        else str(err_obj)
+                    )
+                    self._event_errors.append(err_msg[:2000])
+                    ev = NormalizedEvent(
+                        kind="error",
+                        text=err_msg[:2000],
+                        raw=err_obj if isinstance(err_obj, dict) else {"error": err_msg},
+                    )
+                    self._events.append(ev)
+                    self._tracker.record_event(ev)
+                    self._transport_dirty = True
+                else:
+                    result_obj = prompt_resp.get("result")
+                    if not isinstance(result_obj, dict):
+                        self._event_errors.append("ACP session/prompt returned malformed non-object result.")
+                        self._transport_dirty = True
+                    else:
+                        raw_stop = result_obj.get("stopReason")
+                        stop_reason = raw_stop if isinstance(raw_stop, str) and raw_stop else None
+                        usage = result_obj.get("usage")
+                        if isinstance(usage, dict):
+                            explicit_in = _extract_int_usage(usage, "inputTokens", "input_tokens")
+                            explicit_out = _extract_int_usage(usage, "outputTokens", "output_tokens")
+                            explicit_cost = _extract_float_usage(usage, "costUsd", "cost_usd")
+                            if explicit_in is not None:
+                                self._input_tokens = explicit_in
+                            if explicit_out is not None:
+                                self._output_tokens = explicit_out
+                            if explicit_cost is not None:
+                                self._cost_usd = explicit_cost
+                        if stop_reason == "end_turn":
+                            prompt_completed_ok = True
+                        else:
+                            reason_label = stop_reason or "missing"
+                            self._event_errors.append(
+                                f"ACP session/prompt finished with non-terminal stopReason={reason_label}."
+                            )
+                            self._transport_dirty = True
+            else:
+                self._event_errors.append(f"ACP process terminated mid-turn ({status}).")
+                self._transport_dirty = True
+        except Exception as exc:
+            self._turn_active = False
+            self._transport_dirty = True
+            if self._turn_dispatched:
+                with suppress(AttributeError, TypeError):
+                    setattr(exc, "_acp_turn_dispatched", True)
+            raise
+
+        polled_exit = self._mp.poll() if self._mp is not None else None
+        if timed_out_reason or self._lease_lost.is_set():
+            exit_code = polled_exit if polled_exit is not None else 137
+            self._transport_dirty = True
+        elif prompt_completed_ok and not self._event_errors:
+            exit_code = 0
+        else:
+            exit_code = polled_exit if polled_exit not in (None, 0) else 1
+            self._transport_dirty = True
+
+        return ACPTurnResult(
+            fallback_to_cli=False,
+            session_id=self._session_id,
+            final_text="".join(self._message_chunks).strip(),
+            events=list(self._events),
+            event_errors=list(self._event_errors),
+            tool_outputs=list(self._tool_outputs),
+            stderr_chunks=list(self._stderr_chunks),
+            tool_use_count=self._tool_use_count,
+            exit_code=exit_code,
+            timed_out_reason=timed_out_reason,
+            stop_reason=stop_reason,
+            input_tokens=self._input_tokens,
+            output_tokens=self._output_tokens,
+            cost_usd=self._cost_usd,
+            context_used=self._context_used,
+            context_size=self._context_size,
+            first_event_ts=self._first_event_ts,
+            process_warm_hit=bool(process_warm_hit),
+            session_resume_hit=bool(self._session_resume_hit),
+        )
+
+    def detach_session(self) -> None:
+        """Send cooperative `session/close` for the current session without killing the transport process."""
+        sid = self._session_id
+        self._session_id = None
+        self._session_resume_hit = False
+        self._turn_active = False
+        try:
+            mp = self._mp
+            if (
+                sid
+                and mp is not None
+                and not self._eof_seen
+                and not self._stdin_closed.is_set()
+                and not self._is_stdin_backpressured()
+                and mp.poll() is None
+            ):
+                _, status = self._call_rpc(
+                    "session/close",
+                    {"sessionId": sid},
+                    timeout_s=_CLOSE_GRACE_S,
+                    track_turn=False,
+                    force_cancel_perms=True,
+                    enforce_watchdog_deadline=False,
+                    ignore_lease_lost=True,
+                    abort_on_stdin_backpressure=True,
+                )
+                if status != "ok":
+                    self._transport_dirty = True
+        finally:
+            with self._delivery_lock:
+                self._stderr_chunks.clear()
+
+    def close(self, force_kill: bool = False) -> None:
+        """Idempotent teardown of the managed ACP process tree, pipes, events file, and I/O threads."""
+        with self._close_lock:
+            mp = self._mp
+            events_fh = self._events_fh
+            t_in = self._t_in
+            t_out = self._t_out
+            t_err = self._t_err
+            opened = self._transport_opened
+            stdin_pipe = self._stdin_pipe
+            self._mp = None
+            self._events_fh = None
+            self._t_in = None
+            self._t_out = None
+            self._t_err = None
+            self._transport_opened = False
+            self._session_id = None
+            self._session_resume_hit = False
+            self._turn_active = False
+
+        if mp is None and events_fh is None and not opened and stdin_pipe is None:
+            return
+
+        if events_fh is not None:
+            with suppress(OSError, ValueError):
+                events_fh.close()
+
+        effective_force_kill = bool(force_kill or self._transport_dirty)
+        try:
+            if mp is not None:
+                stdin_wedged = self._is_stdin_backpressured()
+                if not effective_force_kill and not stdin_wedged and mp.poll() is None:
+                    self._request_close_stdin()
+                    with suppress(subprocess.TimeoutExpired):
+                        mp.popen.wait(timeout=_EXIT_GRACE_S)
+                # Always terminate the entire process tree BEFORE joining writer or closing pipes.
+                mp.terminate_tree()
+            self._stdin_closed.set()
+            self._request_close_stdin()
+            for worker_thread, join_timeout in ((t_in, 2.0), (t_out, 5.0), (t_err, 5.0)):
+                if worker_thread is not None and worker_thread.ident is not None:
+                    worker_thread.join(timeout=join_timeout)
+            if mp is not None:
+                mp.close()
+            # Only close detached stdin directly after mp.close() if writer never started.
+            if (t_in is None or t_in.ident is None) and self._stdin_pipe is not None:
+                with suppress(OSError, ValueError):
+                    self._stdin_pipe.close()
+                self._stdin_pipe = None
+        finally:
+            with self._delivery_lock:
+                self._stop_delivery.set()
 
     def run_turn(
         self,
@@ -1504,444 +2135,171 @@ class ACPClientSession:
         resume_session_id: str | None,
         strict_config: bool | None = None,
     ) -> ACPTurnResult:
-        strict = self._strict_config if strict_config is None else strict_config
-        timed_out_reason = ""
-        stop_reason: str | None = None
-        prompt_completed_ok = False
-        should_force_kill = False
-        polled_exit: int | None = None
-        t_in: threading.Thread | None = None
-        t_out: threading.Thread | None = None
-        t_err: threading.Thread | None = None
-
-        mp = spawn_managed_process(
-            [self._binary, "acp"],
-            cwd=self._work_dir,
-            env=self._env,
-            keep_stdin_open=True,
-            stdout_target=subprocess.PIPE,
-            stderr_target=subprocess.PIPE,
-        )
+        force_kill = False
         try:
             try:
-                self._mp = mp
-                self._stdin_pipe = mp.popen.stdin
-                mp.popen.stdin = None
-                t_in = threading.Thread(target=self._stdin_writer, name="oh-bros-acp-in", daemon=True)
-                t_out = threading.Thread(target=self._stdout_reader, name="oh-bros-acp-out", daemon=True)
-                t_err = threading.Thread(target=self._stderr_reader, name="oh-bros-acp-err", daemon=True)
+                ok, reason = self.open_transport()
+                if not ok:
+                    force_kill = True
+                    return self._last_error_result or self._fallback_result(reason)
 
-                with self._events_file.open("a" if self._append_logs else "w", encoding="utf-8") as ef:
-                    self._events_fh = ef
-                    self._tracker.set_phase("running", "Thinking", pid=getattr(mp.popen, "pid", None))
-                    t_in.start()
-                    t_out.start()
-                    t_err.start()
+                ok, reason = self.attach_session(
+                    model=model,
+                    effort=effort,
+                    resume_session_id=resume_session_id,
+                    strict_config=strict_config,
+                )
+                if not ok:
+                    force_kill = True
+                    return self._last_error_result or self._fallback_result(reason)
 
-                    # 1. initialize (NO fs/terminal clientCapabilities so tools stay permission-gated)
-                    init_resp, status = self._call_rpc(
-                        "initialize",
-                        {"protocolVersion": 1, "clientCapabilities": {}},
-                        timeout_s=_HANDSHAKE_TIMEOUT_S,
-                        force_cancel_perms=True,
-                        enforce_watchdog_deadline=True,
-                    )
-                    if status == "lease_lost":
-                        should_force_kill = True
-                        return ACPTurnResult(
-                            fallback_to_cli=False,
-                            exit_code=137,
-                            stderr_chunks=list(self._stderr_chunks),
-                        )
-                    if status.startswith("watchdog:"):
-                        should_force_kill = True
-                        return ACPTurnResult(
-                            fallback_to_cli=False,
-                            timed_out_reason=status.split(":", 1)[1],
-                            exit_code=137,
-                            stderr_chunks=list(self._stderr_chunks),
-                        )
-                    if status != "ok" or init_resp is None:
-                        return_code = mp.poll()
-                        should_force_kill = True
-                        return self._fallback_result(f"initialize {status} (exit={return_code})")
-                    if "error" in init_resp:
-                        should_force_kill = True
-                        return self._fallback_result(f"initialize error: {init_resp['error']}")
-
-                    # 2. session/new or session/resume -> immediately capture and validate sessionId
-                    if resume_session_id:
-                        open_method = "session/resume"
-                        open_params: dict[str, Any] = {
-                            "sessionId": resume_session_id,
-                            "cwd": str(self._work_dir),
-                            "mcpServers": [],
-                        }
-                    else:
-                        open_method = "session/new"
-                        open_params = {
-                            "cwd": str(self._work_dir),
-                            "mcpServers": [],
-                        }
-                    open_resp, status = self._call_rpc(
-                        open_method,
-                        open_params,
-                        timeout_s=_HANDSHAKE_TIMEOUT_S,
-                        force_cancel_perms=True,
-                        enforce_watchdog_deadline=True,
-                    )
-                    if status == "lease_lost":
-                        should_force_kill = True
-                        return ACPTurnResult(
-                            fallback_to_cli=False,
-                            exit_code=137,
-                            stderr_chunks=list(self._stderr_chunks),
-                        )
-                    if status.startswith("watchdog:"):
-                        should_force_kill = True
-                        return ACPTurnResult(
-                            fallback_to_cli=False,
-                            timed_out_reason=status.split(":", 1)[1],
-                            exit_code=137,
-                            stderr_chunks=list(self._stderr_chunks),
-                        )
-                    if status != "ok" or open_resp is None:
-                        return_code = mp.poll()
-                        should_force_kill = True
-                        return self._fallback_result(f"{open_method} {status} (exit={return_code})")
-                    if "error" in open_resp:
-                        should_force_kill = True
-                        return self._fallback_result(f"{open_method} error: {open_resp['error']}")
-
-                    open_result = open_resp.get("result")
-                    if not isinstance(open_result, dict):
-                        should_force_kill = True
-                        return self._fallback_result(f"{open_method} returned non-object result")
-
-                    if resume_session_id:
-                        if "sessionId" in open_result:
-                            returned_sid = open_result["sessionId"]
-                            if not isinstance(returned_sid, str) or returned_sid != resume_session_id:
-                                should_force_kill = True
-                                return self._fallback_result(
-                                    f"session/resume returned mismatched sessionId ({returned_sid!r} != {resume_session_id!r})"
-                                )
-                        self._session_id = resume_session_id
-                    else:
-                        returned_sid = open_result.get("sessionId")
-                        self._session_id = str(returned_sid) if isinstance(returned_sid, str) and returned_sid else None
-                    if not self._session_id:
-                        should_force_kill = True
-                        return self._fallback_result(f"{open_method} returned empty sessionId")
-
-                    # 3. session/set_config_option (model, thinking, mode — refreshing configOptions each step)
-                    config_options = open_result.get("configOptions")
-                    desired_steps = self._desired_config_steps(model=model, effort=effort)
-                    requested_configs: list[tuple[str, str]] = []
-                    for config_id, candidates in desired_steps:
-                        value = self._pick_config_value(config_options, config_id, candidates)
-                        if value is None:
-                            if strict and self._config_option_present(config_options, config_id):
-                                # Fail closed BEFORE session/prompt: an advertised config we cannot honor
-                                # must never silently run with an unverified model/effort/mode.
-                                should_force_kill = True
-                                return self._fallback_result(
-                                    f"strict_config: requested ACP {config_id} value {candidates[0]!r} is "
-                                    "unavailable in the advertised configOptions"
-                                )
-                            continue
-                        cfg_resp, status = self._call_rpc(
-                            "session/set_config_option",
-                            {"sessionId": self._session_id, "configId": config_id, "value": value},
-                            timeout_s=_HANDSHAKE_TIMEOUT_S,
-                            force_cancel_perms=True,
-                            enforce_watchdog_deadline=True,
-                        )
-                        if status == "lease_lost":
-                            should_force_kill = True
-                            return ACPTurnResult(
-                                fallback_to_cli=False,
-                                session_id=self._session_id,
-                                exit_code=137,
-                                stderr_chunks=list(self._stderr_chunks),
-                            )
-                        if status.startswith("watchdog:"):
-                            should_force_kill = True
-                            return ACPTurnResult(
-                                fallback_to_cli=False,
-                                session_id=self._session_id,
-                                timed_out_reason=status.split(":", 1)[1],
-                                exit_code=137,
-                                stderr_chunks=list(self._stderr_chunks),
-                            )
-                        if status != "ok" or cfg_resp is None:
-                            return_code = mp.poll()
-                            should_force_kill = True
-                            return self._fallback_result(
-                                f"session/set_config_option({config_id}) {status} (exit={return_code})"
-                            )
-                        if "error" in cfg_resp:
-                            should_force_kill = True
-                            return self._fallback_result(
-                                f"session/set_config_option({config_id}) error: {cfg_resp['error']}"
-                            )
-                        cfg_result = cfg_resp.get("result")
-                        if isinstance(cfg_result, dict) and isinstance(cfg_result.get("configOptions"), list):
-                            config_options = cfg_result["configOptions"]
-                        if strict:
-                            _, confirmed = self._current_config_value(config_options, config_id)
-                            if confirmed != value:
-                                should_force_kill = True
-                                return self._fallback_result(
-                                    f"strict_config: ACP {config_id} not confirmed as {value!r} "
-                                    f"(currentValue={confirmed!r})"
-                                )
-                            requested_configs.append((config_id, value))
-                        elif config_id == "mode":
-                            # Mode update returned empty/non-matching result without updated configOptions.
-                            _, cur_mode = self._current_config_value(config_options, "mode")
-                            if cur_mode != value:
-                                should_force_kill = True
-                                return self._fallback_result(
-                                    f"session/set_config_option(mode={value}) returned unconfirmed result"
-                                )
-                            requested_configs.append((config_id, value))
-
-                    # Final strict_config verification against the final configOptions snapshot so a later
-                    # set_config_option (e.g. mode=default) can never silently revert an earlier model/thinking.
-                    if strict:
-                        for cfg_id, expected_val in requested_configs:
-                            present, final_val = self._current_config_value(config_options, cfg_id)
-                            if not present or final_val != expected_val:
-                                should_force_kill = True
-                                return self._fallback_result(
-                                    f"strict_config: final ACP {cfg_id} drifted from {expected_val!r} "
-                                    f"(present={present}, currentValue={final_val!r})"
-                                )
-                        applied_ids = {cfg_id for cfg_id, _ in requested_configs}
-                        for cfg_id, candidates in desired_steps:
-                            if cfg_id in applied_ids:
-                                continue
-                            present, final_val = self._current_config_value(config_options, cfg_id)
-                            if present and final_val not in candidates:
-                                should_force_kill = True
-                                return self._fallback_result(
-                                    f"strict_config: final ACP {cfg_id} is {final_val!r}, "
-                                    f"expected one of {candidates!r}"
-                                )
-
-                    # Confirm permission-enforcing mode is active before crossing turn-dispatch boundary.
-                    mode_present, mode_current = self._current_config_value(config_options, "mode")
-                    if not mode_present:
-                        should_force_kill = True
-                        return self._fallback_result("ACP session did not expose a verifiable 'mode' configOption")
-                    if self._access == AccessMode.WRITE and mode_current != "default":
-                        should_force_kill = True
-                        return self._fallback_result(
-                            f"ACP WRITE mode not confirmed as 'default' (currentValue={mode_current!r})"
-                        )
-                    if self._access == AccessMode.READ_ONLY and mode_current not in ("plan", "default"):
-                        should_force_kill = True
-                        return self._fallback_result(
-                            f"ACP READ_ONLY mode not confirmed as 'plan'/'default' (currentValue={mode_current!r})"
-                        )
-
-                    # Final watchdog & lease check right before crossing the irreversible turn-dispatch boundary.
-                    with self._wd_lock:
-                        hit, reason = self._watchdog.check()
-                    if hit:
-                        should_force_kill = True
-                        return ACPTurnResult(
-                            fallback_to_cli=False,
-                            session_id=self._session_id,
-                            timed_out_reason=reason,
-                            exit_code=137,
-                            stderr_chunks=list(self._stderr_chunks),
-                        )
-                    if self._lease_lost.is_set():
-                        should_force_kill = True
-                        return ACPTurnResult(
-                            fallback_to_cli=False,
-                            session_id=self._session_id,
-                            exit_code=137,
-                            stderr_chunks=list(self._stderr_chunks),
-                        )
-
-                    # 4. session/prompt (full prompt over async JSON-RPC stdin; zero argv length limit)
-                    prompt_req_id = self._next_request_id()
-                    sent = self._send_packet({
-                        "jsonrpc": "2.0",
-                        "id": prompt_req_id,
-                        "method": "session/prompt",
-                        "params": {
-                            "sessionId": self._session_id,
-                            "prompt": [{"type": "text", "text": prompt_text}],
-                        },
-                    })
-                    if not sent:
-                        should_force_kill = True
-                        return self._fallback_result("Failed to enqueue session/prompt to ACP stdin before dispatch")
-                    self._turn_dispatched = True
-                    if self._dispatched_state is not None:
-                        self._dispatched_state["dispatched"] = True
-                    self._turn_active = True
-
-                    prompt_resp, status = self._wait_rpc_response(
-                        prompt_req_id,
-                        timeout_s=0.0,
-                        track_turn=True,
-                        force_cancel_perms=False,
-                        poll_watchdog=True,
-                    )
-                    self._turn_active = False
-                    if status.startswith("watchdog:") or status == "lease_lost":
-                        if status.startswith("watchdog:"):
-                            timed_out_reason = status.split(":", 1)[1]
-                        should_force_kill = True
-                        if not self._is_stdin_backpressured():
-                            # Cooperative cancel: JSON-RPC notification (NO `id`) -> grace wait -> session/close
-                            self._send_packet({
-                                "jsonrpc": "2.0",
-                                "method": "session/cancel",
-                                "params": {"sessionId": self._session_id},
-                            })
-                            grace = _CANCEL_GRACE_S if status.startswith("watchdog:") else 1.0
-                            self._wait_rpc_response(
-                                prompt_req_id,
-                                timeout_s=grace,
-                                track_turn=True,
-                                force_cancel_perms=True,
-                                poll_watchdog=False,
-                                enforce_watchdog_deadline=False,
-                                ignore_lease_lost=True,
-                                abort_on_stdin_backpressure=True,
-                            )
-                    elif status == "ok" and prompt_resp is not None:
-                        if "error" in prompt_resp:
-                            err_obj = prompt_resp["error"]
-                            err_msg = (
-                                str(err_obj.get("message") or err_obj)
-                                if isinstance(err_obj, dict)
-                                else str(err_obj)
-                            )
-                            self._event_errors.append(err_msg[:2000])
-                            ev = NormalizedEvent(
-                                kind="error",
-                                text=err_msg[:2000],
-                                raw=err_obj if isinstance(err_obj, dict) else {"error": err_msg},
-                            )
-                            self._events.append(ev)
-                            self._tracker.record_event(ev)
-                        else:
-                            result_obj = prompt_resp.get("result")
-                            if not isinstance(result_obj, dict):
-                                self._event_errors.append("ACP session/prompt returned malformed non-object result.")
-                            else:
-                                raw_stop = result_obj.get("stopReason")
-                                stop_reason = raw_stop if isinstance(raw_stop, str) and raw_stop else None
-                                usage = result_obj.get("usage")
-                                if isinstance(usage, dict):
-                                    explicit_in = _extract_int_usage(usage, "inputTokens", "input_tokens")
-                                    explicit_out = _extract_int_usage(usage, "outputTokens", "output_tokens")
-                                    explicit_cost = _extract_float_usage(usage, "costUsd", "cost_usd")
-                                    if explicit_in is not None:
-                                        self._input_tokens = explicit_in
-                                    if explicit_out is not None:
-                                        self._output_tokens = explicit_out
-                                    if explicit_cost is not None:
-                                        self._cost_usd = explicit_cost
-                                if stop_reason == "end_turn":
-                                    prompt_completed_ok = True
-                                else:
-                                    reason_label = stop_reason or "missing"
-                                    self._event_errors.append(
-                                        f"ACP session/prompt finished with non-terminal stopReason={reason_label}."
-                                    )
-                    else:
-                        self._event_errors.append(f"ACP process terminated mid-turn ({status}).")
-                        should_force_kill = True
-
-                    # 5. Cooperative session/close before stdin EOF and process-tree cleanup
-                    if (
-                        self._session_id
-                        and not self._eof_seen
-                        and not self._is_stdin_backpressured()
-                        and mp.poll() is None
-                    ):
-                        self._call_rpc(
-                            "session/close",
-                            {"sessionId": self._session_id},
-                            timeout_s=_CLOSE_GRACE_S,
-                            track_turn=False,
-                            force_cancel_perms=True,
-                            enforce_watchdog_deadline=False,
-                            ignore_lease_lost=True,
-                            abort_on_stdin_backpressure=True,
-                        )
+                result = self.prompt_turn(prompt_text, process_warm_hit=False)
+                if (
+                    self._transport_dirty
+                    or result.exit_code != 0
+                    or bool(result.timed_out_reason)
+                    or self._lease_lost.is_set()
+                ):
+                    force_kill = True
+                self.detach_session()
+                return result
             except Exception as exc:
-                should_force_kill = True
+                force_kill = True
                 if not self._turn_dispatched:
                     return self._fallback_result(f"pre-turn exception: {type(exc).__name__}: {exc}")
                 raise
             finally:
-                self._events_fh = None
-                self._turn_active = False
-                try:
-                    stdin_wedged = self._is_stdin_backpressured()
-                    if not should_force_kill and not stdin_wedged and mp.poll() is None:
-                        with suppress(subprocess.TimeoutExpired):
-                            mp.popen.wait(timeout=_EXIT_GRACE_S)
-                    polled_exit = mp.poll()
-                    # Always terminate the entire process tree BEFORE joining writer or closing pipes.
-                    mp.terminate_tree()
-                    if polled_exit is None:
-                        polled_exit = mp.poll()
-                    self._stdin_closed.set()
-                    self._request_close_stdin()
-                    for worker_thread, join_timeout in ((t_in, 2.0), (t_out, 5.0), (t_err, 5.0)):
-                        if worker_thread is not None and worker_thread.ident is not None:
-                            worker_thread.join(timeout=join_timeout)
-                    mp.close()
-                    # Only close detached stdin directly after mp.close() if writer never started.
-                    if (t_in is None or t_in.ident is None) and self._stdin_pipe is not None:
-                        with suppress(OSError, ValueError):
-                            self._stdin_pipe.close()
-                        self._stdin_pipe = None
-                finally:
-                    with self._delivery_lock:
-                        self._stop_delivery.set()
-
-            if timed_out_reason or self._lease_lost.is_set():
-                exit_code = polled_exit if polled_exit is not None else 137
-            elif prompt_completed_ok and not self._event_errors:
-                exit_code = 0
-            else:
-                exit_code = polled_exit if polled_exit not in (None, 0) else 1
-
-            return ACPTurnResult(
-                fallback_to_cli=False,
-                session_id=self._session_id,
-                final_text="".join(self._message_chunks).strip(),
-                events=list(self._events),
-                event_errors=list(self._event_errors),
-                tool_outputs=list(self._tool_outputs),
-                stderr_chunks=list(self._stderr_chunks),
-                tool_use_count=self._tool_use_count,
-                exit_code=exit_code,
-                timed_out_reason=timed_out_reason,
-                stop_reason=stop_reason,
-                input_tokens=self._input_tokens,
-                output_tokens=self._output_tokens,
-                cost_usd=self._cost_usd,
-                context_used=self._context_used,
-                context_size=self._context_size,
-                first_event_ts=self._first_event_ts,
-            )
+                self.close(force_kill=force_kill or self._transport_dirty)
         except Exception as exc:
             if self._turn_dispatched:
                 with suppress(AttributeError, TypeError):
                     setattr(exc, "_acp_turn_dispatched", True)
             raise
+
+
+class ACPTransportKey(NamedTuple):
+    """Strict isolation key for warm persistent ACP transports."""
+
+    binary: str
+    resolved_work_dir: str
+    env_digest: str
+    access_mode: str
+    sandbox_mode: str
+    disable_shell_tools: bool
+
+
+class ACPTransportPool:
+    """Bounded, thread-safe pool of warm initialized ACP transports."""
+
+    def __init__(self, *, max_idle: int = 4, idle_ttl_s: float = 120.0) -> None:
+        self._max_idle = max(0, int(max_idle))
+        self._idle_ttl_s = max(0.0, float(idle_ttl_s))
+        self._lock = threading.Lock()
+        self._idle: list[tuple[ACPTransportKey, ACPClientSession, float]] = []
+
+    @staticmethod
+    def _close_sessions(sessions: list[ACPClientSession]) -> None:
+        for session in sessions:
+            with suppress(Exception):
+                session.close()
+
+    def _evict_expired_locked(self, now: float) -> list[ACPClientSession]:
+        kept: list[tuple[ACPTransportKey, ACPClientSession, float]] = []
+        evicted: list[ACPClientSession] = []
+        for entry_key, entry_session, released_at in self._idle:
+            expired = (now - released_at) >= self._idle_ttl_s
+            alive = False
+            if not expired:
+                try:
+                    alive = bool(entry_session.is_transport_alive())
+                except Exception:
+                    alive = False
+            if expired or not alive:
+                evicted.append(entry_session)
+            else:
+                kept.append((entry_key, entry_session, released_at))
+        self._idle = kept
+        return evicted
+
+    def acquire(
+        self,
+        key: ACPTransportKey,
+        factory: Callable[[], ACPClientSession],
+    ) -> tuple[ACPClientSession, bool]:
+        """Return `(session, warm_hit)` for `key`, evicting expired/unhealthy idle transports first."""
+        matched: ACPClientSession | None = None
+        now = time.monotonic()
+        with self._lock:
+            to_close = self._evict_expired_locked(now)
+            for idx, (entry_key, entry_session, _released_at) in enumerate(self._idle):
+                if entry_key != key:
+                    continue
+                self._idle.pop(idx)
+                alive = False
+                try:
+                    alive = bool(entry_session.is_transport_alive())
+                except Exception:
+                    alive = False
+                if alive:
+                    matched = entry_session
+                    break
+                to_close.append(entry_session)
+        if to_close:
+            self._close_sessions(to_close)
+        if matched is not None:
+            return matched, True
+        return factory(), False
+
+    def release(
+        self,
+        key: ACPTransportKey,
+        session: ACPClientSession,
+        *,
+        healthy: bool,
+    ) -> bool:
+        """Return a healthy alive transport to the idle pool, or close it if unhealthy/disabled."""
+        alive = False
+        if healthy and self._max_idle > 0:
+            try:
+                alive = bool(session.is_transport_alive())
+            except Exception:
+                alive = False
+        if not healthy or self._max_idle <= 0 or not alive:
+            self._close_sessions([session])
+            return False
+
+        now = time.monotonic()
+        with self._lock:
+            to_close = self._evict_expired_locked(now)
+            while len(self._idle) >= self._max_idle:
+                _old_key, old_session, _old_ts = self._idle.pop(0)
+                to_close.append(old_session)
+            self._idle.append((key, session, now))
+        if to_close:
+            self._close_sessions(to_close)
+        return True
+
+    def evict_idle(self) -> int:
+        """Close and remove all expired or dead idle transports; return the number evicted."""
+        now = time.monotonic()
+        with self._lock:
+            evicted = self._evict_expired_locked(now)
+        if evicted:
+            self._close_sessions(evicted)
+        return len(evicted)
+
+    def close_all(self) -> None:
+        """Close and remove every idle transport currently in the pool."""
+        with self._lock:
+            sessions = [entry_session for _k, entry_session, _ts in self._idle]
+            self._idle.clear()
+        if sessions:
+            self._close_sessions(sessions)
+
+    def size(self) -> int:
+        """Return the current number of idle transports stored in the pool."""
+        with self._lock:
+            return len(self._idle)
 
 
 def run_acp_turn(
@@ -1994,6 +2352,8 @@ def run_acp_turn(
 
 __all__ = [
     "ACPClientSession",
+    "ACPTransportKey",
+    "ACPTransportPool",
     "ACPTurnResult",
     "evaluate_acp_permission",
     "run_acp_turn",

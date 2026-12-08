@@ -82,6 +82,26 @@ export type Worker = {
   write_scope: string[];
   live_state: (Data & { liveness?: LivenessSnapshot | null }) | null;
 };
+export type PhaseTimings = {
+  prepare_s?: number;
+  worktree_s?: number;
+  hydrate_s?: number;
+  ttft_s?: number;
+  agent_exec_s?: number;
+  checks_s?: number;
+  integration_s?: number;
+  total_s?: number;
+  dead_air_s?: number;
+  process_warm_hit?: boolean;
+  session_resume_hit?: boolean;
+};
+export type RatchetEvent = {
+  trigger_id: string;
+  old_risk?: string;
+  new_risk?: string;
+  evidence_ref?: string;
+  detail?: string;
+};
 export type Task = Pick<Worker, "task_id" | "agent_id" | "write_scope"> & {
   goal: string;
   role: string;
@@ -90,6 +110,12 @@ export type Task = Pick<Worker, "task_id" | "agent_id" | "write_scope"> & {
   attempt?: number;
   allowed_actions: string[];
   scope_leases: string[];
+  lane?: string | null;
+  risk?: string | null;
+  risk_effective?: string | null;
+  ratchet_events?: RatchetEvent[];
+  depends_on?: string[];
+  phase_timings?: PhaseTimings | null;
 };
 export type TaskCheck = {
   id: string;

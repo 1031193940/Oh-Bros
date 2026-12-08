@@ -14,6 +14,7 @@ from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
+from threading import Thread
 from typing import Any
 
 from oh_bros.contracts import AccessMode, AcceptanceCriterion, RiskLevel, TaskBrief, TaskRole, TaskState
@@ -55,6 +56,9 @@ class IntegrationOutcome:
     integration_worktree: str | None = None
     verification_passed: bool = True
     verification_detail: str = ""
+    verification_deferred: bool = False
+    verification_runs_count: int = 0
+    batch_mode: bool = False
 
 
 def _lock_root(run: dict[str, Any]) -> Path:
@@ -449,15 +453,65 @@ def _integrate_non_git_task(task: dict[str, Any], task_dir: Path, run_dir: Path,
 
 
 def integrate_accepted_tasks(
-    run_id: str, *, ledger: Ledger, paths: OhBrosPaths | None = None
+    run_id: str,
+    *,
+    ledger: Ledger,
+    paths: OhBrosPaths | None = None,
+    defer_verification: bool = False,
+    max_parallel_checks: int = 4,
 ) -> IntegrationOutcome:
-    """Drain every newly ready accepted write task, including dependants unlocked in this call."""
+    """Drain every newly ready accepted write task, including dependants unlocked in this call.
+
+    `defer_verification=True` merges the whole ready frontier without running checks so a
+    `integrate_batch(...)` pass can verify the final tree exactly once (fail-closed: no passing
+    `integration_verifications` row is written until that authoritative verification runs).
+    """
     paths = paths or resolve_paths()
     with _locked_run(run_id, ledger, paths) as run:
-        return _drain(run, ledger, paths)
+        return _drain(
+            run, ledger, paths, defer_verification=defer_verification, max_parallel_checks=max_parallel_checks
+        )
 
 
-def _drain(run: dict[str, Any], ledger: Ledger, paths: OhBrosPaths) -> IntegrationOutcome:
+def integrate_batch(
+    run_id: str,
+    *,
+    ledger: Ledger,
+    paths: OhBrosPaths | None = None,
+    max_parallel_checks: int = 4,
+    parallel_hook: Callable[[Path, str, str], Any] | None = None,
+) -> IntegrationOutcome:
+    """Merge the ready frontier in one pass, then verify the final tree exactly once.
+
+    When `parallel_hook` is given (e.g. cross-family blind review), it runs concurrently with the
+    full integration verification and is joined before returning. Hook exceptions propagate only
+    after the authoritative `integration_verifications` row and read-only `proof.json` are durable.
+    """
+    paths = paths or resolve_paths()
+    with _locked_run(run_id, ledger, paths) as run:
+        outcome = _drain(
+            run,
+            ledger,
+            paths,
+            max_parallel_checks=max_parallel_checks,
+            verify_without_new_merges=True,
+            parallel_hook=parallel_hook,
+        )
+        outcome.batch_mode = True
+        outcome.verification_deferred = False
+        return outcome
+
+
+def _drain(
+    run: dict[str, Any],
+    ledger: Ledger,
+    paths: OhBrosPaths,
+    *,
+    defer_verification: bool = False,
+    max_parallel_checks: int = 4,
+    verify_without_new_merges: bool = False,
+    parallel_hook: Callable[[Path, str, str], Any] | None = None,
+) -> IntegrationOutcome:
     run_id = run["run_id"]
     project_root = Path(run["project_root"])
     run_dir = paths.runs_dir / run_id
@@ -525,15 +579,87 @@ def _drain(run: dict[str, Any], ledger: Ledger, paths: OhBrosPaths) -> Integrati
                     conflict["conflicts"] = exc.conflicts
                 outcome.conflicts.append(conflict)
 
+    if defer_verification:
+        # Fail-closed batch finalization: merge everything now, verify the final tree exactly once later.
+        outcome.verification_deferred = True
+        outcome.verification_runs_count = 0
+        outcome.verification_passed = False
+        outcome.verification_detail = "Verification deferred for batch finalization."
+        return outcome
+
     # Retrying accept without a new tree must retain its last frozen verification result.
     verification_failure = run_dir / "integration" / "verification-failure.txt"
-    if outcome.merged_tasks and outcome.integration_worktree:
+    blocked_by_conflicts = verify_without_new_merges and bool(outcome.conflicts)
+    should_verify = (
+        bool(outcome.integration_worktree)
+        and not blocked_by_conflicts
+        and (bool(outcome.merged_tasks) or verify_without_new_merges)
+    )
+    if should_verify and outcome.integration_worktree:
+        _verify_integration(
+            run,
+            ledger,
+            outcome,
+            run_dir,
+            max_parallel_checks=max_parallel_checks,
+            parallel_hook=parallel_hook,
+        )
+    elif outcome.integration_worktree:
         int_wt_path = Path(outcome.integration_worktree)
-        contract = load_project_contract(project_root)
-        integrated_writers = _integrated_write_tasks(ledger.list_tasks(run_id))
-        spec_digest = compute_spec_digest([brief for _, brief in integrated_writers])
-        state_id = _integration_state_id(run_dir, int_wt_path, git=bool(base))
-        changed_files = _integrated_changed_files(run_dir, int_wt_path, base_commit=base)
+        current_state = _integration_state_id(run_dir, int_wt_path, git=bool(base))
+        marker_info = _read_verification_failure_marker(run_dir)
+        if marker_info is not None and (marker_info[1] is None or marker_info[1] == current_state):
+            outcome.verification_passed, outcome.verification_detail = False, marker_info[0]
+        if outcome.verification_passed:
+            spec_digest = compute_spec_digest([b for _, b in _integrated_write_tasks(ledger.list_tasks(run_id))])
+            proof_row = ledger.get_integration_verification(run_id, integration_state_id=current_state, spec_digest=spec_digest)
+            if proof_row is not None and not bool(proof_row["passed"]):
+                outcome.verification_passed = False
+                outcome.verification_detail = str(proof_row.get("detail") or "Integration verification failed")
+    elif verification_failure.is_file():
+        marker_info = _read_verification_failure_marker(run_dir)
+        if marker_info is not None:
+            outcome.verification_passed, outcome.verification_detail = False, marker_info[0]
+    return outcome
+
+
+def _verify_integration(
+    run: dict[str, Any],
+    ledger: Ledger,
+    outcome: IntegrationOutcome,
+    run_dir: Path,
+    *,
+    max_parallel_checks: int = 4,
+    parallel_hook: Callable[[Path, str, str], Any] | None = None,
+) -> None:
+    """Run ONE authoritative integration verification pass (optionally overlapped with a review hook)."""
+    run_id = run["run_id"]
+    project_root = Path(run["project_root"])
+    base = run.get("base_commit")
+    assert outcome.integration_worktree is not None
+    int_wt_path = Path(outcome.integration_worktree)
+    contract = load_project_contract(project_root)
+    integrated_writers = _integrated_write_tasks(ledger.list_tasks(run_id))
+    spec_digest = compute_spec_digest([brief for _, brief in integrated_writers])
+    state_id = _integration_state_id(run_dir, int_wt_path, git=bool(base))
+    changed_files = _integrated_changed_files(run_dir, int_wt_path, base_commit=base)
+    outcome.verification_runs_count = 1
+    verification_failure = run_dir / "integration" / "verification-failure.txt"
+
+    hook_thread: Thread | None = None
+    hook_error: BaseException | None = None
+    if parallel_hook is not None:
+        def _run_hook() -> None:
+            nonlocal hook_error
+            try:
+                parallel_hook(int_wt_path, state_id, spec_digest)
+            except BaseException as exc:  # surfaced only after the proof row is durable
+                hook_error = exc
+
+        hook_thread = Thread(target=_run_hook, name="oh-bros-integration-hook", daemon=True)
+        hook_thread.start()
+
+    try:
         pre_hydrate = None if base else snapshot_directory_hashes(int_wt_path)
         hydration = hydrate_workspace(project_root=project_root, work_dir=int_wt_path, read_only=False,
                                       attempt_dir=run_dir / "integration" / "hydration", contract=contract)
@@ -592,9 +718,11 @@ def _drain(run: dict[str, Any], ledger: Ledger, paths: OhBrosPaths) -> Integrati
                             )
                             if cached is not None:
                                 baseline_map[check.id] = cached
-                    ver = verify_with_frozen_overlay(work_dir=int_wt_path, project_root=project_root, checks=effective_checks,
-                                                     contract=contract, freeze_dir=freeze_dir, baseline_map=baseline_map,
-                                                     extra_env=hydration.extra_env or None)
+                    ver = verify_with_frozen_overlay(
+                        work_dir=int_wt_path, project_root=project_root, checks=effective_checks,
+                        contract=contract, freeze_dir=freeze_dir, baseline_map=baseline_map,
+                        extra_env=hydration.extra_env or None, max_parallel_checks=max_parallel_checks,
+                    )
                     checks_dicts = [c.model_dump(mode="json") for c in ver.checks]
                     outcome.verification_passed = ver.all_passed
                     if not ver.all_passed:
@@ -613,23 +741,12 @@ def _drain(run: dict[str, Any], ledger: Ledger, paths: OhBrosPaths) -> Integrati
             verification_failure.unlink(missing_ok=True)
         else:
             write_text_atomic(verification_failure, f"{outcome.verification_detail}\nintegration_state: {state_id}\n")
-    elif outcome.integration_worktree:
-        int_wt_path = Path(outcome.integration_worktree)
-        current_state = _integration_state_id(run_dir, int_wt_path, git=bool(base))
-        marker_info = _read_verification_failure_marker(run_dir)
-        if marker_info is not None and (marker_info[1] is None or marker_info[1] == current_state):
-            outcome.verification_passed, outcome.verification_detail = False, marker_info[0]
-        if outcome.verification_passed:
-            spec_digest = compute_spec_digest([b for _, b in _integrated_write_tasks(ledger.list_tasks(run_id))])
-            proof_row = ledger.get_integration_verification(run_id, integration_state_id=current_state, spec_digest=spec_digest)
-            if proof_row is not None and not bool(proof_row["passed"]):
-                outcome.verification_passed = False
-                outcome.verification_detail = str(proof_row.get("detail") or "Integration verification failed")
-    elif verification_failure.is_file():
-        marker_info = _read_verification_failure_marker(run_dir)
-        if marker_info is not None:
-            outcome.verification_passed, outcome.verification_detail = False, marker_info[0]
-    return outcome
+    finally:
+        if hook_thread is not None:
+            hook_thread.join()
+    if hook_error is not None:
+        raise hook_error
+
 
 
 def _integrated_write_tasks(tasks: list[dict[str, Any]]) -> list[tuple[dict[str, Any], TaskBrief]]:

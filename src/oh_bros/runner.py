@@ -1434,6 +1434,7 @@ def execute_task(
                     ttft_s=float(phase_state.get("ttft_s", 0.0)),
                     agent_exec_s=float(phase_state.get("agent_exec_s", 0.0)),
                     checks_s=float(phase_state.get("checks_s", 0.0)),
+                    process_warm_hit=bool(phase_state.get("process_warm_hit", False)),
                     session_resume_hit=bool(phase_state.get("session_resume_hit", False)),
                 )
                 obs = _observed(
@@ -1595,6 +1596,7 @@ def _run_claimed_attempt(
             ttft_s=float(phase_state.get("ttft_s", 0.0)),
             agent_exec_s=float(phase_state.get("agent_exec_s", 0.0)),
             checks_s=float(phase_state.get("checks_s", 0.0)),
+            process_warm_hit=bool(phase_state.get("process_warm_hit", False)),
             session_resume_hit=bool(phase_state.get("session_resume_hit", False)),
         )
 
@@ -2054,7 +2056,9 @@ def _run_claimed_attempt(
             if brief.session_mode == "resume"
             else None
         )
-        session_resume_hit = bool(resume_sid)
+        process_warm_hit = False
+        session_resume_hit = False
+        phase_state["process_warm_hit"] = process_warm_hit
         phase_state["session_resume_hit"] = session_resume_hit
         env_overrides: dict[str, str] | None = None
         if _resolve_custom_env_overrides is not None:
@@ -2519,6 +2523,10 @@ def _run_claimed_attempt(
             tool_use_count += acp_result.tool_use_count
             exit_code = acp_result.exit_code
             timed_out_reason = acp_result.timed_out_reason
+            process_warm_hit = process_warm_hit or bool(acp_result.process_warm_hit)
+            session_resume_hit = session_resume_hit or bool(acp_result.session_resume_hit)
+            phase_state["process_warm_hit"] = process_warm_hit
+            phase_state["session_resume_hit"] = session_resume_hit
         else:
             events = list(io_state.events) if io_state is not None else []
             event_errors = list(io_state.event_errors) if io_state is not None else []
@@ -2528,6 +2536,9 @@ def _run_claimed_attempt(
             session_id = io_state.session_id if io_state is not None else resume_sid
             if io_state is not None:
                 tool_use_count += io_state.tool_use_count
+            if resume_sid:
+                session_resume_hit = True
+                phase_state["session_resume_hit"] = True
 
         common_obs["inner_heal_rounds"] = inner_heal_rounds
         if acp_result is not None:
@@ -2729,6 +2740,7 @@ def _run_claimed_attempt(
                 ttft_s=ttft_s,
                 agent_exec_s=agent_exec_s,
                 checks_s=checks_s,
+                process_warm_hit=process_warm_hit,
                 session_resume_hit=session_resume_hit,
             )
             sc_risk = RiskLevel(ledger.get_effective_risk(task_id, default_risk=brief.risk.value))
@@ -3161,6 +3173,7 @@ def _run_claimed_attempt(
             ttft_s=ttft_s,
             agent_exec_s=agent_exec_s,
             checks_s=checks_s,
+            process_warm_hit=process_warm_hit,
             session_resume_hit=session_resume_hit,
         )
         review_verdict = ""

@@ -35,15 +35,18 @@ from oh_bros.execution.sandbox_policy import (
     SANDBOX_NATIVE, SANDBOX_WORKTREE_UNCONFINED, VALID_SANDBOX_MODES, get_configured_agent_sandbox_mode,
 )
 from oh_bros.paths import OhBrosPaths, ensure_dirs, load_yaml_file, resolve_paths, resolve_worktree_root
+from oh_bros.routing.lanes import ProcessLane, select_lane
 from oh_bros.routing.policy import ROUTING_PRESETS, RoutingPolicy, _PreferencesLoader, load_routing_policy_safe
 from oh_bros.routing.router import Router
 from oh_bros.setup_cmd import _agent_is_usable, run_doctor
 from oh_bros.storage.artifacts import write_bytes_atomic, write_text_atomic
+from oh_bros.storage.mission_view import compact_ratchet_events, compute_task_risk_meta
 from oh_bros.storage.sqlite_ledger import Ledger, normalize_project_root
 from oh_bros.ui.live_state import read_live_events, read_live_state
 from oh_bros.workspace import integrator
 from oh_bros.workspace.integrator import apply_run_to_main, rollback_run
 from oh_bros.workspace.isolation import _run_git
+from oh_bros.workspace.project_contract import ProjectContract, load_project_contract
 
 SNAPSHOT_MAX_BYTES = 256 * 1024
 WORKTREE_SUMMARY_CACHE_TTL_S = 30.0
@@ -55,6 +58,24 @@ _MAX_PAGE_BYTES = 128 * 1024
 _MACHINE_KEYS = frozenset({"agents", "sandbox", "worktree_root", "host_model_family"})
 _MACHINE_AGENT_KEYS = frozenset({"binary", "candidates"})
 _HOST_FAMILY_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
+_PHASE_FLOAT_KEYS = (
+    "prepare_s",
+    "worktree_s",
+    "hydrate_s",
+    "ttft_s",
+    "agent_exec_s",
+    "checks_s",
+    "integration_s",
+    "total_s",
+    "dead_air_s",
+)
+_PHASE_BOOL_KEYS = ("process_warm_hit", "session_resume_hit")
+_RISK_RANK: dict[RiskLevel, int] = {
+    RiskLevel.LOW: 0,
+    RiskLevel.MEDIUM: 1,
+    RiskLevel.HIGH: 2,
+    RiskLevel.CRITICAL: 3,
+}
 
 _WORKTREE_CACHE_LOCK = threading.Lock()
 _WORKTREE_ROOTS_CACHE: dict[Any, tuple[float, list[Path]]] = {}
@@ -140,6 +161,37 @@ class _View:
         self.paths = paths
         self.ledger = ledger
         self._modes: dict[str, str] = {}
+        self._min_lane_loaded = False
+        self._min_lane: str | None = None
+        self._run_contracts: dict[str, tuple[Path | None, ProjectContract]] = {}
+
+    def min_lane(self) -> str | None:
+        if not self._min_lane_loaded:
+            self._min_lane_loaded = True
+            try:
+                policy, _, err = load_routing_policy_safe(self.paths)
+                self._min_lane = None if err else policy.min_lane
+            except Exception:
+                self._min_lane = None
+        return self._min_lane
+
+    def run_contract(self, run_id: str) -> tuple[Path | None, ProjectContract]:
+        if run_id not in self._run_contracts:
+            project_root: Path | None = None
+            contract = ProjectContract()
+            try:
+                run_row = self.ledger.get_run(run_id)
+                raw_root = str(run_row.get("project_root") or "") if run_row else ""
+                if raw_root:
+                    candidate = Path(raw_root)
+                    if candidate.is_dir():
+                        project_root = candidate
+                        contract = load_project_contract(candidate)
+            except Exception:
+                project_root = None
+                contract = ProjectContract()
+            self._run_contracts[run_id] = (project_root, contract)
+        return self._run_contracts[run_id]
 
     def machine_mode(self, agent_id: str) -> str:
         if agent_id.startswith("native:"):
@@ -201,6 +253,110 @@ def _changed_files(obs: dict[str, Any], live: dict[str, Any] | None) -> list[str
     return files or _strs((live or {}).get("files_preview"))
 
 
+def _parse_risk(value: Any) -> RiskLevel | None:
+    if isinstance(value, RiskLevel):
+        return value
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        return RiskLevel(value.strip().lower())
+    except ValueError:
+        return None
+
+
+def _normalize_phase_timings(raw: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key in _PHASE_FLOAT_KEYS:
+        if key in raw and raw[key] is not None:
+            with suppress(TypeError, ValueError):
+                out[key] = float(raw[key])
+    for key in _PHASE_BOOL_KEYS:
+        if key in raw and raw[key] is not None:
+            out[key] = bool(raw[key])
+    return out
+
+
+def _task_phase_timings(view: _View, row: dict[str, Any], obs: dict[str, Any]) -> dict[str, Any]:
+    task_id = str(row.get("task_id") or "")
+    attempt = int(row.get("attempt") or 0)
+    db_norm: dict[str, Any] = {}
+    if task_id and hasattr(view.ledger, "get_attempt_phases"):
+        try:
+            rows = view.ledger.get_attempt_phases(task_id)
+        except Exception:
+            rows = []
+        if rows:
+            matched = next((r for r in reversed(rows) if int(r.get("attempt") or 0) == attempt), None)
+            picked = (
+                matched
+                if matched is not None
+                else (rows[-1] if attempt < 1 or not obs.get("phase_timings") else None)
+            )
+            if isinstance(picked, dict):
+                db_norm = _normalize_phase_timings(picked)
+
+    raw_obs = obs.get("phase_timings")
+    obs_norm = _normalize_phase_timings(raw_obs) if isinstance(raw_obs, dict) else {}
+    if not db_norm and not obs_norm:
+        return {}
+
+    merged: dict[str, Any] = dict(db_norm)
+    for key in _PHASE_FLOAT_KEYS:
+        if key in obs_norm and (key not in merged or obs_norm[key] != 0.0 or merged[key] == 0.0):
+            merged[key] = obs_norm[key]
+    for key in _PHASE_BOOL_KEYS:
+        if key in obs_norm:
+            merged[key] = obs_norm[key]
+    return merged
+
+
+def _task_risk_projection(
+    view: _View, row: dict[str, Any], brief: TaskBrief | None, obs: dict[str, Any],
+) -> tuple[str, str, list[dict[str, Any]]]:
+    run_id = str(row.get("run_id") or "")
+    run_dir = (
+        view.paths.runs_dir / run_id
+        if run_id and run_id not in (".", "..") and "/" not in run_id and "\\" not in run_id
+        else None
+    )
+    project_root, contract = view.run_contract(run_id) if run_id else (None, ProjectContract())
+    min_lane = view.min_lane()
+    meta = compute_task_risk_meta(
+        row,
+        ledger=view.ledger,
+        project_root=project_root,
+        contract=contract,
+        min_lane=min_lane,
+        run_dir=run_dir,
+    )
+    lane = str(meta.get("lane") or ProcessLane.STANDARD.value)
+    risk_eff_str = str(meta.get("risk_effective") or (_val(brief.risk) if brief else RiskLevel.MEDIUM.value))
+    ratchet_events: list[dict[str, Any]] = list(meta.get("ratchet_events") or [])
+
+    obs_risk = _parse_risk(obs.get("risk_effective"))
+    cur_risk = _parse_risk(risk_eff_str) or RiskLevel.MEDIUM
+    if obs_risk is not None and _RISK_RANK[obs_risk] > _RISK_RANK[cur_risk]:
+        risk_eff_str = obs_risk.value
+        if brief is not None:
+            has_checks = any((ac.check or "").strip() for ac in brief.acceptance_criteria) or bool(
+                contract.verification.frozen_checks
+            )
+            lane = select_lane(
+                risk_effective=obs_risk,
+                brief=brief.model_copy(update={"risk": obs_risk}),
+                has_checks=has_checks,
+                min_lane=min_lane,
+            ).lane.value
+        elif obs_risk in (RiskLevel.HIGH, RiskLevel.CRITICAL):
+            lane = ProcessLane.DEEP.value
+
+    raw_obs_events = obs.get("ratchet_events")
+    if not ratchet_events and isinstance(raw_obs_events, list):
+        ratchet_events = compact_ratchet_events([e for e in raw_obs_events if isinstance(e, dict)])
+
+    return lane, risk_eff_str, ratchet_events
+
+
 def task_view(view: _View, row: dict[str, Any], scope_map: dict[str, list[str]]) -> dict[str, Any]:
     brief = _brief(row)
     obs, claimed = _result_parts(row)
@@ -210,11 +366,17 @@ def task_view(view: _View, row: dict[str, Any], scope_map: dict[str, list[str]])
     is_native = str(row.get("agent_id") or "").startswith("native:")
     integrated = bool(row.get("integrated"))
     depends_on = list(brief.depends_on) if brief else _strs(_loads_list(row.get("depends_on_json")))
+    lane, risk_effective, ratchet_events = _task_risk_projection(view, row, brief, obs)
+    phase_timings = _task_phase_timings(view, row, obs)
     return {
         "task_id": row["task_id"],
         "request_id": row.get("request_id"),
         "role": row.get("role"),
         "risk": _val(brief.risk) if brief else None,
+        "risk_effective": risk_effective,
+        "lane": lane,
+        "ratchet_events": ratchet_events,
+        "phase_timings": phase_timings,
         "access": _val(brief.access) if brief else None,
         "goal": (brief.goal if brief else "")[:4000],
         "agent_id": row.get("agent_id"),
@@ -821,6 +983,7 @@ def _truncate_utf8(text: str, max_bytes: int) -> str:
 _PROTECTED_ID_KEYS = frozenset({
     "run_id", "task_id", "agent_id", "slot_id", "state_id", "spec_digest",
     "pattern_key", "worker_bucket", "state", "role", "access", "family",
+    "lane", "risk_effective",
     "review_verdict", "review_target", "review_independence", "mode",
     "request_id", "integration_branch", "base_commit", "rollback_ref",
 })
@@ -882,9 +1045,11 @@ def _fit_snapshot(payload: dict[str, Any], limit: int = SNAPSHOT_MAX_BYTES) -> d
             sel["tasks"] = sel["tasks"][:60]
             for task in sel["tasks"]:
                 if isinstance(task, dict):
-                    for list_key in ("diff_files", "write_scope", "scope_leases"):
+                    for list_key in ("diff_files", "write_scope", "scope_leases", "depends_on"):
                         if isinstance(task.get(list_key), list):
                             task[list_key] = task[list_key][:20]
+                    if isinstance(task.get("ratchet_events"), list):
+                        task["ratchet_events"] = task["ratchet_events"][:10]
 
     def shrink_content(
         max_bytes: int, max_runs: int, max_workers: int, max_tasks: int, max_agents: int, *, max_list: int,

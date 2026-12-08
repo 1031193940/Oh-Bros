@@ -16,19 +16,25 @@ Frozen semantics — checks ALWAYS run against the exact pre-dispatch snapshot o
 
 from __future__ import annotations
 
+import ast
 import fnmatch
 import hashlib
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
-from oh_bros.contracts import AcceptanceCriterion, CheckMode, VerificationCheckResult
+from pydantic import BaseModel, Field
+
+from oh_bros.contracts import AcceptanceCriterion, CheckMode, RiskLevel, VerificationCheckResult
 from oh_bros.quality.baseline import (
     TIMEOUT_CASE,
     TIMEOUT_EXIT_CODE,
@@ -37,6 +43,7 @@ from oh_bros.quality.baseline import (
     restore_tree_state,
     run_trusted_check_command,
 )
+from oh_bros.routing.ratchet import evaluate_diff_ast_ratchet
 from oh_bros.storage.artifacts import write_text_atomic
 from oh_bros.workspace.hydrate import is_path_within, remove_entry, resolve_inside
 from oh_bros.workspace.isolation import is_reparse_or_symlink
@@ -79,6 +86,112 @@ class VerificationSummary:
     cleaned_artifacts: list[str] = field(default_factory=list)
     unrestored_artifacts: list[str] = field(default_factory=list)
     overlay_errors: list[str] = field(default_factory=list)
+    parallel_workers: int = 1
+    wall_clock_s: float = 0.0
+    sum_check_s: float = 0.0
+
+
+class AffectedTestsPlan(BaseModel):
+    """Hybrid affected-test selection result (fail-high to the full suite)."""
+
+    mode: Literal["affected", "full"]
+    selected_tests: list[str] = Field(default_factory=list)
+    force_full_reasons: list[str] = Field(default_factory=list)
+    coverage_hits: list[str] = Field(default_factory=list)
+    static_hits: list[str] = Field(default_factory=list)
+
+
+class ShadowComparisonResult(BaseModel):
+    """Shadow full-suite falsification guard result."""
+
+    miss_detected: bool
+    missed_cases: list[str] = Field(default_factory=list)
+    affected_failed: list[str] = Field(default_factory=list)
+    full_failed: list[str] = Field(default_factory=list)
+    quarantined_paths: list[str] = Field(default_factory=list)
+
+
+# Any change here forces the full suite instead of a heuristic affected-test subset.
+FORCE_FULL_PATH_PATTERNS: tuple[str, ...] = (
+    "conftest*.py",
+    "pyproject.toml",
+    "setup.cfg",
+    "pytest.ini",
+    ".pytest.ini",
+    ".oh-bros.yaml",
+    "contracts.py",
+    "assets/**",
+    "migrations/**",
+    "*.sql",
+    "uv.lock",
+    "package-lock.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "Cargo.lock",
+    "go.sum",
+    "poetry.lock",
+)
+_FORCE_FULL_AST_TRIGGERS = frozenset({"A1", "A5"})
+_DMYPY_DAEMON_CRASH_MARKERS = (
+    "daemon crashed",
+    "daemon stopped",
+    "cannot connect to daemon",
+)
+_MAX_AFFECTED_IMPORT_DEPTH = 3
+_AFFECTED_TEST_ROOTS = ("tests/", "test/")
+
+
+def _normalize_rel(path: str) -> str:
+    clean = str(path).replace("\\", "/").strip()
+    while clean.startswith("./"):
+        clean = clean[2:]
+    clean = clean.lstrip("/")
+    return clean
+
+
+def _force_full_path_matches(rel: str) -> bool:
+    normalized = _normalize_rel(rel)
+    if not normalized:
+        return False
+    folded = _fold(normalized)
+    basename = folded.rsplit("/", 1)[-1]
+    for pattern in FORCE_FULL_PATH_PATTERNS:
+        clean = _clean_pattern(pattern)
+        if not clean:
+            continue
+        if "/" in clean:
+            if path_matches_pattern(normalized, clean):
+                return True
+        elif fnmatch.fnmatchcase(basename, _fold(clean)):
+            return True
+    return False
+
+
+def detect_force_full_triggers(
+    *,
+    changed_files: Sequence[str],
+    diff_text: str = "",
+    quarantined_paths: Sequence[str] = (),
+) -> list[str]:
+    """Return deterministic reasons a full-suite run is mandatory (empty list => affected OK)."""
+    reasons: list[str] = []
+    rels = [_normalize_rel(path) for path in changed_files]
+    rels = [rel for rel in rels if rel]
+    if not rels:
+        reasons.append("empty_changed_files")
+    for rel in rels:
+        if _force_full_path_matches(rel):
+            reasons.append(f"force_full_path:{rel}")
+    quarantined = {_normalize_rel(path) for path in quarantined_paths if _normalize_rel(path)}
+    for rel in rels:
+        if rel in quarantined:
+            reasons.append(f"quarantined_path:{rel}")
+    if diff_text.strip():
+        outcome = evaluate_diff_ast_ratchet(current_risk=RiskLevel.LOW, diff_text=diff_text)
+        for event in outcome.events:
+            if event.trigger_id in _FORCE_FULL_AST_TRIGGERS:
+                reasons.append(f"ast_trigger:{event.trigger_id}")
+    return list(dict.fromkeys(reasons))
 
 
 # ── Pattern matching & tree walking ─────────────────────────────────────────
@@ -684,7 +797,355 @@ def merge_effective_checks(
     return merged, frozen_paths
 
 
+# ── Hybrid affected-test selection ──────────────────────────────────────────
+
+
+def _module_name(rel: str) -> str:
+    parts = rel.split("/")
+    if parts[-1] == "__init__.py":
+        parts = parts[:-1]
+    else:
+        parts[-1] = parts[-1][:-3] if parts[-1].endswith(".py") else parts[-1]
+    return ".".join(part for part in parts if part)
+
+
+def _is_test_module(rel: str) -> bool:
+    normalized = _normalize_rel(rel)
+    return normalized.endswith(".py") and normalized.startswith(_AFFECTED_TEST_ROOTS)
+
+
+def _parse_import_targets(rel: str, source: str) -> set[str]:
+    """Return candidate dotted module names imported by the file at `rel` (relative imports resolved)."""
+    try:
+        tree = ast.parse(source, filename=rel)
+    except (SyntaxError, ValueError):
+        return set()
+    module = _module_name(rel)
+    is_package = rel.endswith("__init__.py")
+    package_parts = module.split(".") if module else []
+    if not is_package and package_parts:
+        package_parts = package_parts[:-1]
+    targets: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                targets.add(alias.name)
+        elif isinstance(node, ast.ImportFrom):
+            base_parts = list(package_parts)
+            if node.level:
+                drop = node.level - 1
+                if drop > len(base_parts):
+                    continue
+                base_parts = base_parts[: len(base_parts) - drop]
+                if node.module:
+                    base = ".".join([*base_parts, node.module]) if base_parts else node.module
+                else:
+                    base = ".".join(base_parts)
+            else:
+                base = node.module or ""
+            if not base:
+                continue
+            targets.add(base)
+            for alias in node.names:
+                if alias.name != "*":
+                    targets.add(f"{base}.{alias.name}")
+    return targets
+
+
+def _build_import_graph(project_root: Path) -> tuple[set[str], dict[str, set[str]]]:
+    """Map repo Python modules to importers (`imported file -> importing files`)."""
+    module_files: dict[str, str] = {}
+    rels: list[str] = []
+    for rel in _walk_files(project_root):
+        if not rel.endswith(".py"):
+            continue
+        rels.append(rel)
+        module_files.setdefault(_module_name(rel), rel)
+    importers: dict[str, set[str]] = {}
+    for rel in rels:
+        full = project_root.joinpath(*rel.split("/"))
+        try:
+            source = full.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for target in _parse_import_targets(rel, source):
+            imported = module_files.get(target)
+            if imported is None:
+                continue
+            if imported != rel:
+                importers.setdefault(imported, set()).add(rel)
+    return set(rels), importers
+
+
+def _static_affected_tests(project_root: Path, changed_files: Sequence[str]) -> list[str]:
+    rels, importers = _build_import_graph(project_root)
+    normalized_changed = [_normalize_rel(path) for path in changed_files]
+    changed_py = [rel for rel in normalized_changed if rel in rels]
+    hits: set[str] = {rel for rel in normalized_changed if _is_test_module(rel)}
+    frontier = set(changed_py)
+    visited = set(frontier)
+    for _depth in range(_MAX_AFFECTED_IMPORT_DEPTH):
+        next_frontier: set[str] = set()
+        for rel in frontier:
+            for importer in importers.get(rel, ()):
+                if importer in visited:
+                    continue
+                visited.add(importer)
+                next_frontier.add(importer)
+                if _is_test_module(importer):
+                    hits.add(importer)
+        frontier = next_frontier
+        if not frontier:
+            break
+    return sorted(hits)
+
+
+def select_affected_tests(
+    *,
+    project_root: Path,
+    changed_files: Sequence[str],
+    diff_text: str = "",
+    coverage_context_map: Mapping[str, Sequence[str]] | None = None,
+    quarantined_paths: Sequence[str] = (),
+) -> AffectedTestsPlan:
+    """Pick a fail-high affected-test subset from coverage context and AST reverse imports."""
+    reasons = detect_force_full_triggers(
+        changed_files=changed_files,
+        diff_text=diff_text,
+        quarantined_paths=quarantined_paths,
+    )
+    if reasons:
+        return AffectedTestsPlan(mode="full", force_full_reasons=reasons)
+
+    normalized = [_normalize_rel(path) for path in changed_files]
+    coverage_hits: set[str] = set()
+    if coverage_context_map:
+        coverage_map = {
+            _normalize_rel(str(key)): tests for key, tests in coverage_context_map.items() if str(key).strip()
+        }
+        for rel in normalized:
+            for test in coverage_map.get(rel, ()):
+                clean = _normalize_rel(str(test))
+                if clean:
+                    coverage_hits.add(clean)
+    static_hits = set(_static_affected_tests(project_root, normalized))
+    selected = sorted(coverage_hits | static_hits)
+    if not selected:
+        return AffectedTestsPlan(mode="full", force_full_reasons=["no_affected_tests_mapped"])
+    return AffectedTestsPlan(
+        mode="affected",
+        selected_tests=selected,
+        coverage_hits=sorted(coverage_hits),
+        static_hits=sorted(static_hits),
+    )
+
+
+# ── Shadow full-suite falsification guard ────────────────────────────────────
+
+
+def load_quarantined_paths(quarantine_store: Path) -> list[str]:
+    """Read the durable quarantine set; tolerate missing/corrupt stores by failing to an empty set."""
+    if not quarantine_store.is_file():
+        return []
+    try:
+        data = json.loads(quarantine_store.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if isinstance(data, dict):
+        data = data.get("quarantined_paths", data.get("paths", []))
+    if not isinstance(data, list):
+        return []
+    paths = {_normalize_rel(str(item)) for item in data if str(item).strip()}
+    return sorted(path for path in paths if path)
+
+
+def record_shadow_comparison(
+    *,
+    changed_files: Sequence[str],
+    affected_failed: Sequence[str],
+    full_failed: Sequence[str],
+    ledger: Any | None = None,
+    run_id: str = "",
+    task_id: str = "",
+    quarantine_store: Path | None = None,
+) -> ShadowComparisonResult:
+    """Compare affected vs full-suite failures and durably quarantine paths on a missed case."""
+    missed_cases = sorted(set(full_failed) - set(affected_failed))
+    normalized_changed = sorted({_normalize_rel(path) for path in changed_files if _normalize_rel(path)})
+    result = ShadowComparisonResult(
+        miss_detected=bool(missed_cases),
+        missed_cases=missed_cases,
+        affected_failed=sorted(set(affected_failed)),
+        full_failed=sorted(set(full_failed)),
+    )
+    if not missed_cases:
+        return result
+    if quarantine_store is not None:
+        quarantined = set(load_quarantined_paths(quarantine_store)) | set(normalized_changed)
+        write_text_atomic(
+            quarantine_store,
+            json.dumps(sorted(quarantined), indent=2, ensure_ascii=False) + "\n",
+        )
+        result.quarantined_paths = sorted(quarantined)
+    else:
+        result.quarantined_paths = normalized_changed
+    if ledger is not None:
+        shadow_check = VerificationCheckResult.model_construct(
+            id="shadow_miss",
+            cmd="shadow_guard",
+            exit_code=1,
+            passed=False,
+            excerpt="",
+            mode="shadow_guard",
+            baseline_exit_code=None,
+            duration_s=0.0,
+        )
+        ledger.record_check_runs(run_id, task_id, 0, [shadow_check])
+    return result
+
+
+# ── Warm dmypy daemon with transparent mypy fallback ─────────────────────────
+
+
+def build_dmypy_command(
+    targets: Sequence[str], *, cache_dir: Path, status_file: Path, platform: str | None = None
+) -> list[str]:
+    options = ["--cache-dir", str(cache_dir)]
+    if platform:
+        options.extend(["--platform", platform])
+    return ["dmypy", "--status-file", str(status_file), "run", "--", *options, *targets]
+
+
+def _default_typecheck_runner(command: list[str], *, cwd: Path) -> tuple[int, str]:
+    completed = subprocess.run(
+        command, cwd=cwd, capture_output=True, text=True, timeout=1800, check=False
+    )
+    output = (completed.stdout or "") + (completed.stderr or "")
+    return int(completed.returncode), output
+
+
+def run_typecheck_with_dmypy_fallback(
+    *,
+    targets: Sequence[str],
+    cwd: Path,
+    cache_dir: Path,
+    status_file: Path,
+    platform: str | None = None,
+    dmypy_runner: Any | None = None,
+    mypy_runner: Any | None = None,
+) -> tuple[int, str, bool]:
+    """Run the warm `dmypy` daemon, falling back to a cold `mypy` run on any daemon failure."""
+    mypy_options = ["--cache-dir", str(cache_dir)]
+    if platform:
+        mypy_options.extend(["--platform", platform])
+    mypy_command = ["mypy", *mypy_options, *targets]
+    dmypy_command = build_dmypy_command(
+        targets, cache_dir=cache_dir, status_file=status_file, platform=platform
+    )
+
+    def run_mypy() -> tuple[int, str, bool]:
+        runner = mypy_runner or (lambda cmd: _default_typecheck_runner(cmd, cwd=cwd))
+        rc, output = runner(mypy_command)
+        return int(rc), str(output), False
+
+    daemon = dmypy_runner or (lambda cmd: _default_typecheck_runner(cmd, cwd=cwd))
+    try:
+        rc, output = daemon(dmypy_command)
+    except OSError:
+        return run_mypy()
+    rc, output = int(rc), str(output)
+    lowered = output.casefold()
+    if rc == 2 or any(marker in lowered for marker in _DMYPY_DAEMON_CRASH_MARKERS):
+        return run_mypy()
+    return rc, output, True
+
+
 # ── Verification ────────────────────────────────────────────────────────────
+
+
+@dataclass
+class _CheckExecution:
+    result: VerificationCheckResult
+    preexisting: list[str]
+    new_fails: list[str]
+
+
+def _execute_check(
+    ac: AcceptanceCriterion,
+    *,
+    work_dir: Path,
+    project_root: Path,
+    contract: ProjectContract,
+    base_info: dict[str, object] | None,
+    extra_env: dict[str, str] | None,
+) -> _CheckExecution:
+    assert ac.check is not None
+    eff_mode = resolve_check_mode(ac.id, ac.mode)
+    raw_rc = base_info.get("exit_code") if base_info else None
+    base_rc: int | None = raw_rc if isinstance(raw_rc, int) and not isinstance(raw_rc, bool) else None
+    check_start = time.monotonic()
+    rc, out, failed_cases = run_trusted_check_command(
+        ac.check,
+        cwd=work_dir,
+        project_root=project_root,
+        env_allowlist=contract.verification.env_allowlist,
+        extra_env=extra_env,
+    )
+    check_duration_s = round(max(0.0, time.monotonic() - check_start), 4)
+    raw_failed = base_info.get("failed_cases", []) if base_info else []
+    preexisting = [str(p) for p in raw_failed] if isinstance(raw_failed, (list, tuple, set)) else []
+    new_fails = [c for c in failed_cases if c not in preexisting]
+
+    excerpt = out[-300:]
+    if eff_mode == "must_pass":
+        passed = rc == 0
+    elif eff_mode == "expect_red":
+        passed = is_clean_red_exit(rc, out)
+    elif eff_mode == "red_to_green":
+        base_out = str(base_info.get("excerpt") or "") if base_info is not None else ""
+        base_is_red = (
+            base_info is not None
+            and base_rc is not None
+            and is_clean_red_exit(base_rc, base_out)
+        )
+        if rc == 0 and base_is_red:
+            passed = True
+        else:
+            passed = False
+            excerpt = f"{excerpt} [red_to_green requires failing baseline]"
+    else:  # "no_regression"
+        if rc == 0:
+            passed = True
+        elif (
+            base_info is not None
+            and base_rc is not None
+            and base_rc == rc
+            and rc != TIMEOUT_EXIT_CODE
+            and TIMEOUT_CASE not in failed_cases
+            and TIMEOUT_CASE not in preexisting
+            and not is_launch_failure(rc, out)
+            and preexisting
+            and failed_cases
+            and not new_fails
+        ):
+            passed = True  # still red, but only with failures that were already red at baseline
+        else:
+            passed = False
+
+    return _CheckExecution(
+        result=VerificationCheckResult(
+            id=ac.id,
+            cmd=ac.check,
+            exit_code=rc,
+            passed=passed,
+            excerpt=excerpt,
+            mode=eff_mode,
+            baseline_exit_code=base_rc,
+            duration_s=check_duration_s,
+        ),
+        preexisting=preexisting,
+        new_fails=new_fails,
+    )
 
 
 def verify_with_frozen_overlay(
@@ -697,6 +1158,7 @@ def verify_with_frozen_overlay(
     baseline_map: dict[str, dict[str, object]] | None = None,
     extra_env: dict[str, str] | None = None,
     direct_workspace: bool = False,
+    max_parallel_checks: int = 1,
 ) -> VerificationSummary:
     """Run acceptance checks with frozen tests overlaid on top of candidate code (anti-test-tampering).
 
@@ -704,6 +1166,10 @@ def verify_with_frozen_overlay(
     the same exit code, parsed failure ids, no new ids, and no timeout / launch failure on either side.
     When `direct_workspace=True` (non-Git read-only direct mode), skip whole-tree snapshots and in-place
     overlay mutations so the live `project_root` is never walked or modified.
+
+    When `max_parallel_checks > 1`, independent checks run concurrently in isolated per-slot temp
+    directories (never sharing temp/coverage files), while the frozen overlay and tree restoration remain
+    strictly applied for the whole batch. `summary.checks` always preserves the exact input order.
     """
     summary = VerificationSummary()
     if direct_workspace:
@@ -724,6 +1190,7 @@ def verify_with_frozen_overlay(
                     )
                 )
             summary.all_passed = False
+        summary.sum_check_s = round(sum(c.duration_s for c in summary.checks), 4)
         return summary
 
     insp = _inspect_frozen_tree(work_dir, freeze_dir)
@@ -742,6 +1209,7 @@ def verify_with_frozen_overlay(
     overlay: _FrozenOverlay | None = None
     if freeze_dir is not None and insp.manifest is not None and (insp.changed or insp.deleted or insp.added):
         overlay = _FrozenOverlay(work_dir, freeze_dir, overlay=insp.changed + insp.deleted, hide=insp.added)
+    slot_root: Path | None = None
 
     try:
         overlay_ok = True
@@ -753,94 +1221,90 @@ def verify_with_frozen_overlay(
             overlay_ok = not overlay.errors
 
         base_map = baseline_map or {}
-        for ac in runnable:
-            assert ac.check is not None
-            eff_mode = resolve_check_mode(ac.id, ac.mode)
-            base_info = base_map.get(ac.id)
-            raw_rc = base_info.get("exit_code") if base_info else None
-            base_rc: int | None = raw_rc if isinstance(raw_rc, int) and not isinstance(raw_rc, bool) else None
-            if not overlay_ok:
+        if not overlay_ok:
+            for ac in runnable:
+                base_info = base_map.get(ac.id)
+                raw_rc = base_info.get("exit_code") if base_info else None
+                base_rc: int | None = (
+                    raw_rc if isinstance(raw_rc, int) and not isinstance(raw_rc, bool) else None
+                )
                 summary.checks.append(
                     VerificationCheckResult(
                         id=ac.id,
-                        cmd=ac.check,
+                        cmd=ac.check or "",
                         exit_code=-1,
                         passed=False,
                         excerpt="Skipped: frozen-test overlay could not be applied faithfully.",
-                        mode=eff_mode,
+                        mode=resolve_check_mode(ac.id, ac.mode),
                         baseline_exit_code=base_rc,
                     )
                 )
-                summary.all_passed = False
-                continue
-            check_start = time.monotonic()
-            rc, out, failed_cases = run_trusted_check_command(
-                ac.check,
-                cwd=work_dir,
-                project_root=project_root,
-                env_allowlist=contract.verification.env_allowlist,
-                extra_env=extra_env,
-            )
-            check_duration_s = round(max(0.0, time.monotonic() - check_start), 4)
-            raw_failed = base_info.get("failed_cases", []) if base_info else []
-            preexisting = [str(p) for p in raw_failed] if isinstance(raw_failed, (list, tuple, set)) else []
+            summary.all_passed = False
+        elif runnable:
+            wall_start = time.monotonic()
+            parallel = max_parallel_checks > 1 and len(runnable) > 1
+            if parallel:
+                workers = min(max_parallel_checks, len(runnable))
+                summary.parallel_workers = workers
+                slot_root = Path(tempfile.mkdtemp(prefix="oh-bros-checks-"))
 
-            summary.preexisting_failures.extend(p for p in preexisting if p not in summary.preexisting_failures)
+                def _run_slot(index: int, ac: AcceptanceCriterion) -> _CheckExecution:
+                    assert slot_root is not None
+                    slot_dir = slot_root / f"slot-{index}"
+                    slot_dir.mkdir(parents=True, exist_ok=True)
+                    slot_env = {
+                        **(extra_env or {}),
+                        "TMPDIR": str(slot_dir),
+                        "TEMP": str(slot_dir),
+                        "TMP": str(slot_dir),
+                        "OH_BROS_CHECK_SLOT": str(index),
+                        "COVERAGE_FILE": str(slot_dir / ".coverage"),
+                    }
+                    return _execute_check(
+                        ac,
+                        work_dir=work_dir,
+                        project_root=project_root,
+                        contract=contract,
+                        base_info=base_map.get(ac.id),
+                        extra_env=slot_env,
+                    )
 
-            new_fails = [c for c in failed_cases if c not in preexisting]
-            summary.newly_failed_cases.extend(c for c in new_fails if c not in summary.newly_failed_cases)
-
-            excerpt = out[-300:]
-            if eff_mode == "must_pass":
-                passed = rc == 0
-            elif eff_mode == "expect_red":
-                passed = is_clean_red_exit(rc, out)
-            elif eff_mode == "red_to_green":
-                base_out = str(base_info.get("excerpt") or "") if base_info is not None else ""
-                base_is_red = (
-                    base_info is not None
-                    and base_rc is not None
-                    and is_clean_red_exit(base_rc, base_out)
+                executions: list[_CheckExecution | None] = [None] * len(runnable)
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    futures = {
+                        pool.submit(_run_slot, index, ac): index for index, ac in enumerate(runnable)
+                    }
+                    for future in as_completed(futures):
+                        executions[futures[future]] = future.result()
+                ordered = [item for item in executions if item is not None]
+            else:
+                ordered = [
+                    _execute_check(
+                        ac,
+                        work_dir=work_dir,
+                        project_root=project_root,
+                        contract=contract,
+                        base_info=base_map.get(ac.id),
+                        extra_env=extra_env,
+                    )
+                    for ac in runnable
+                ]
+            wall_end = time.monotonic()
+            for execution in ordered:
+                summary.preexisting_failures.extend(
+                    p for p in execution.preexisting if p not in summary.preexisting_failures
                 )
-                if rc == 0 and base_is_red:
-                    passed = True
-                else:
-                    passed = False
-                    excerpt = f"{excerpt} [red_to_green requires failing baseline]"
-            else:  # "no_regression"
-                if rc == 0:
-                    passed = True
-                elif (
-                    base_info is not None
-                    and base_rc is not None
-                    and base_rc == rc
-                    and rc != TIMEOUT_EXIT_CODE
-                    and TIMEOUT_CASE not in failed_cases
-                    and TIMEOUT_CASE not in preexisting
-                    and not is_launch_failure(rc, out)
-                    and preexisting
-                    and failed_cases
-                    and not new_fails
-                ):
-                    passed = True  # still red, but only with failures that were already red at baseline
-                else:
-                    passed = False
-
-            summary.checks.append(
-                VerificationCheckResult(
-                    id=ac.id,
-                    cmd=ac.check,
-                    exit_code=rc,
-                    passed=passed,
-                    excerpt=excerpt,
-                    mode=eff_mode,
-                    baseline_exit_code=base_rc,
-                    duration_s=check_duration_s,
+                summary.newly_failed_cases.extend(
+                    c for c in execution.new_fails if c not in summary.newly_failed_cases
                 )
-            )
-            if not passed:
+                summary.checks.append(execution.result)
+            if any(not execution.result.passed for execution in ordered):
                 summary.all_passed = False
+            summary.sum_check_s = round(sum(c.duration_s for c in summary.checks), 4)
+            summary.wall_clock_s = round(max(0.0, wall_end - wall_start), 4)
     finally:
+        if slot_root is not None:
+            shutil.rmtree(slot_root, ignore_errors=True)
         # Restore the worker's tree (moved-aside originals back in place), then undo check artifacts.
         if overlay is not None:
             overlay.restore()
