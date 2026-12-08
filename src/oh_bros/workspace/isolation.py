@@ -465,49 +465,63 @@ def preflight_snapshot_budget(
         cur_dir, rel_prefix, is_top = stack.pop()
         try:
             with os.scandir(cur_dir) as it:
-                for entry in it:
-                    name = entry.name
-                    rel = f"{rel_prefix}/{name}" if rel_prefix else name
-                    if _is_excluded(name, rel, extra_patterns, is_top=is_top):
-                        continue
-                    full = Path(entry.path)
-                    try:
-                        if is_reparse_or_symlink(full):
-                            continue
-                        is_dir = entry.is_dir(follow_symlinks=False)
-                        if is_dir:
-                            stack.append((full, rel, False))
-                            continue
-                        if not entry.is_file(follow_symlinks=False):
-                            continue
-                        st = entry.stat(follow_symlinks=False)
-                    except OSError:
-                        continue
-                    total_files += 1
-                    total_bytes += int(st.st_size)
-                    if total_files > eff_max_files:
-                        raise WorkspaceSnapshotError(
-                            f"Refusing non-Git directory snapshot of '{source}': file count exceeds limit "
-                            f"({eff_max_files} files). Use a Git repo, `access='read_only'` (direct mode), "
-                            "narrow `project_root` to a subdirectory, or set `snapshot_exclude` / "
-                            "`max_snapshot_files` in `.oh-bros.yaml` (or `OH_BROS_MAX_SNAPSHOT_FILES`)."
-                        )
-                    if total_bytes > eff_max_bytes:
-                        raise WorkspaceSnapshotError(
-                            f"Refusing non-Git directory snapshot of '{source}': size exceeds limit "
-                            f"({eff_max_bytes // (1024 * 1024)} MiB). Use a Git repo, `access='read_only'` "
-                            "(direct mode), narrow `project_root` to a subdirectory, or set `snapshot_exclude` / "
-                            "`max_snapshot_bytes` in `.oh-bros.yaml` (or `OH_BROS_MAX_SNAPSHOT_BYTES`)."
-                        )
-                    if free_bytes is not None and (eff_copies * total_bytes + eff_min_free) > free_bytes:
-                        raise WorkspaceSnapshotError(
-                            f"Refusing non-Git directory snapshot of '{source}': estimated {eff_copies}x copy "
-                            f"(>= {(eff_copies * total_bytes) // (1024 * 1024)} MiB) plus "
-                            f"{eff_min_free // (1024 * 1024)} MiB reserve exceeds free space "
-                            f"({free_bytes // (1024 * 1024)} MiB) on '{dest_parent}'."
-                        )
-        except OSError:
-            continue
+                entries = list(it)
+        except FileNotFoundError:
+            continue  # vanished transient directory: skip it instead of counting it as empty
+        except OSError as exc:
+            if _is_disk_full_error(exc):
+                raise WorkspaceSnapshotError(
+                    f"Disk full while scanning '{cur_dir}' for a non-Git directory snapshot: {exc}"
+                ) from exc
+            # Fail closed: a PermissionError / EIO / EMFILE subtree must never be under-counted as 0 files / 0 bytes.
+            raise
+        for entry in entries:
+            name = entry.name
+            rel = f"{rel_prefix}/{name}" if rel_prefix else name
+            if _is_excluded(name, rel, extra_patterns, is_top=is_top):
+                continue
+            full = Path(entry.path)
+            try:
+                if is_reparse_or_symlink(full):
+                    continue
+                is_dir = entry.is_dir(follow_symlinks=False)
+                if is_dir:
+                    stack.append((full, rel, False))
+                    continue
+                if not entry.is_file(follow_symlinks=False):
+                    continue
+                st = entry.stat(follow_symlinks=False)
+            except FileNotFoundError:
+                continue  # entry vanished mid-scan: skip only that transient entry
+            except OSError as exc:
+                if _is_disk_full_error(exc):
+                    raise WorkspaceSnapshotError(
+                        f"Disk full while inspecting snapshot entry '{rel}' in '{cur_dir}': {exc}"
+                    ) from exc
+                raise  # fail closed: permission / IO errors must never be silently swallowed
+            total_files += 1
+            total_bytes += int(st.st_size)
+            if total_files > eff_max_files:
+                raise WorkspaceSnapshotError(
+                    f"Refusing non-Git directory snapshot of '{source}': file count exceeds limit "
+                    f"({eff_max_files} files). Use a Git repo, `access='read_only'` (direct mode), "
+                    "narrow `project_root` to a subdirectory, or set `snapshot_exclude` / "
+                    "`max_snapshot_files` in `.oh-bros.yaml` (or `OH_BROS_MAX_SNAPSHOT_FILES`)."
+                )
+            if total_bytes > eff_max_bytes:
+                raise WorkspaceSnapshotError(
+                    f"Refusing non-Git directory snapshot of '{source}': size exceeds limit "
+                    f"({eff_max_bytes // (1024 * 1024)} MiB). Use a Git repo, `access='read_only'` "
+                    "(direct mode), narrow `project_root` to a subdirectory, or set `snapshot_exclude` / "
+                    "`max_snapshot_bytes` in `.oh-bros.yaml` (or `OH_BROS_MAX_SNAPSHOT_BYTES`)."
+                )
+            if free_bytes is not None and (eff_copies * total_bytes + eff_min_free) > free_bytes:
+                raise WorkspaceSnapshotError(
+                    f"Refusing non-Git directory snapshot of '{source}': estimated {eff_copies}x copy "
+                    f"(>= {(eff_copies * total_bytes) // (1024 * 1024)} MiB) plus "
+                    f"{eff_min_free // (1024 * 1024)} MiB reserve exceeds free space "
+                    f"({free_bytes // (1024 * 1024)} MiB) on '{dest_parent}'."
+                )
 
     return total_files, total_bytes
 
@@ -663,18 +677,35 @@ def prepare_isolated_workspace(
     is_usable_git = bool(is_git and toplevel and head)
     source = snapshot_source if (snapshot_source is not None and snapshot_source.is_dir()) else project_root
     # Reject overlap BEFORE creating wt_root or deleting a stale work_dir: work_dir may be the live source
-    # itself (or a directory inside it), so an earlier cleanup would destroy project files.
+    # (or the project root itself) even when `snapshot_source` points at a separate baseline directory.
+    overlap_target: Path | None = None
     if _same_or_contains_root(work_dir, source):
+        overlap_target = source
+    elif _same_or_contains_root(work_dir, project_root):
+        overlap_target = project_root
+    elif toplevel is not None and _same_or_contains_root(work_dir, toplevel):
+        overlap_target = toplevel
+    if overlap_target is not None:
         raise WorkspaceSnapshotError(
-            f"Refusing non-Git directory snapshot: work_dir '{work_dir}' overlaps snapshot source '{source}'."
+            f"Refusing non-Git directory snapshot: work_dir '{work_dir}' overlaps '{overlap_target}'."
         )
 
-    wt_root.mkdir(parents=True, exist_ok=True)
-    if work_dir.exists():
-        shutil.rmtree(work_dir, ignore_errors=True)
+    def _preflight_fallback() -> None:
+        preflight_snapshot_budget(
+            source,
+            wt_root,
+            extra_excludes=extra_excludes,
+            max_bytes=max_snapshot_bytes,
+            max_files=max_snapshot_files,
+            min_free_bytes=min_free_bytes,
+            copies=2,
+        )
 
     if is_usable_git:
         assert toplevel is not None and head is not None
+        wt_root.mkdir(parents=True, exist_ok=True)
+        if work_dir.exists():
+            shutil.rmtree(work_dir, ignore_errors=True)
         wt_args = ["worktree", "add", "--detach", str(work_dir), head]
         if IS_WINDOWS:
             wt_args = ["-c", "core.longpaths=true", *wt_args]
@@ -687,27 +718,40 @@ def prepare_isolated_workspace(
                 base_commit=head,
                 disposable=disposable,
             )
-
-    # Non-Git or unborn-HEAD repository fallback: clean directory snapshot + immutable baseline copy
-    # (preflight budget guard + runtime caps + disk-full fail-fast protect the destination volume).
-    preflight_snapshot_budget(
-        source,
-        wt_root,
-        extra_excludes=extra_excludes,
-        max_bytes=max_snapshot_bytes,
-        max_files=max_snapshot_files,
-        min_free_bytes=min_free_bytes,
-        copies=2,
-    )
+        # Worktree creation failed: fall through to the directory-snapshot fallback below.
+        _preflight_fallback()
+    else:
+        # Non-Git / unborn-HEAD fallback: preflight BEFORE any disk mutation so a budget rejection
+        # never creates wt_root or deletes a pre-existing work_dir.
+        _preflight_fallback()
+        try:
+            wt_root.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            if _is_disk_full_error(exc):
+                raise WorkspaceSnapshotError(
+                    f"Disk full while creating worktree root '{wt_root}': {exc}"
+                ) from exc
+            raise
+        if work_dir.exists():
+            shutil.rmtree(work_dir, ignore_errors=True)
 
     baseline_dir = wt_root / f"{short_name}.baseline"
     baseline_created = False
-    if (
+    baseline_unsafe = (
         os.path.lexists(baseline_dir)
         or (snapshot_source is not None and _same_path(baseline_dir, snapshot_source))
-        or _same_path(baseline_dir, project_root)
-        or _same_path(baseline_dir, work_dir)
-    ):
+        or _same_or_contains_root(baseline_dir, project_root)
+        or _same_or_contains_root(baseline_dir, source)
+        or _same_or_contains_root(baseline_dir, work_dir)
+    )
+    if baseline_unsafe:
+        if _same_or_contains_root(work_dir.parent, project_root) or _same_or_contains_root(
+            work_dir.parent, source
+        ):
+            raise WorkspaceSnapshotError(
+                f"Refusing non-Git directory snapshot: baseline parent '{work_dir.parent}' overlaps "
+                f"project root '{project_root}' or snapshot source '{source}'."
+            )
         try:
             baseline_dir = Path(tempfile.mkdtemp(prefix=f"{short_name}.baseline-", dir=str(work_dir.parent)))
         except OSError as exc:
@@ -725,10 +769,11 @@ def prepare_isolated_workspace(
             max_bytes=max_snapshot_bytes,
             max_files=max_snapshot_files,
         )
-        if not baseline_dir.exists():
+        if not baseline_created:
             try:
                 baseline_dir.mkdir(exist_ok=False)
             except FileExistsError:
+                # Concurrently created after our preflight: never adopt/overwrite it; mint a fresh owned dir.
                 try:
                     baseline_dir = Path(
                         tempfile.mkdtemp(prefix=f"{short_name}.baseline-", dir=str(work_dir.parent))
@@ -821,10 +866,14 @@ def copy_tree_without_links(
         try:
             with os.scandir(src_dir) as it:
                 entries = list(it)
+        except FileNotFoundError:
+            if not is_top:
+                continue  # vanished transient subdirectory: nothing left to copy
+            raise
         except OSError as exc:
             if _is_disk_full_error(exc):
                 raise WorkspaceSnapshotError(f"Disk full while reading '{src_dir}': {exc}") from exc
-            continue
+            raise  # fail closed: permission / IO errors must never silently drop a subtree
         for entry in entries:
             name = entry.name
             rel = f"{rel_prefix}/{name}" if rel_prefix else name

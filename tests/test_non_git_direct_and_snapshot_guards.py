@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import errno
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -950,3 +951,115 @@ def test_verify_with_frozen_overlay_direct_workspace_refuses_shell_checks_agains
     assert "Refused to execute shell check" in blocked_summary.checks[0].excerpt
     assert not (proj / "pwn.txt").exists()
     assert target.read_text(encoding="utf-8") == "ok"
+
+
+def test_scandir_permission_error_propagates_from_copy_and_preflight(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proj = tmp_path / "denied_scan"
+    proj.mkdir()
+    (proj / "keep.txt").write_text("data", encoding="utf-8")
+    dest = tmp_path / "denied_dest"
+    dest.mkdir()
+
+    real_scandir = os.scandir
+
+    def deny_scandir(path: object = ".") -> object:
+        if Path(str(path)) == proj:
+            raise PermissionError(errno.EACCES, "access denied", str(path))
+        return real_scandir(path)
+
+    monkeypatch.setattr(isolation.os, "scandir", deny_scandir)
+
+    with pytest.raises(PermissionError):
+        preflight_snapshot_budget(proj, dest, min_free_bytes=0)
+    with pytest.raises(PermissionError):
+        copy_tree_without_links(proj, dest / "copied")
+
+    assert (proj / "keep.txt").read_text(encoding="utf-8") == "data"
+
+
+def test_prepare_rejects_work_dir_overlap_with_project_root_even_with_external_snapshot_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proj = tmp_path / "overlap_proj"
+    proj.mkdir()
+    (proj / "live.txt").write_text("live", encoding="utf-8")
+    baseline = tmp_path / "external_baseline"
+    baseline.mkdir()
+    (baseline / "baselined.txt").write_text("base", encoding="utf-8")
+
+    wt_root = proj / "wt"
+    run_id, task_id, attempt = "run-overlap", "t-overlap", 1
+    short_name = f"{run_id[:8]}-{task_id}-a{attempt}"
+    stale_work = wt_root / short_name
+    stale_work.mkdir(parents=True)
+    sentinel = stale_work / "do-not-delete.txt"
+    sentinel.write_text("keep", encoding="utf-8")
+
+    monkeypatch.setenv("OH_BROS_WORKTREE_ROOT", str(wt_root))
+    paths = _make_paths(tmp_path)
+
+    with pytest.raises(WorkspaceSnapshotError, match="overlaps"):
+        prepare_isolated_workspace(
+            project_root=proj,
+            run_id=run_id,
+            task_id=task_id,
+            attempt=attempt,
+            disposable=False,
+            paths=paths,
+            snapshot_source=baseline,
+            min_free_bytes=0,
+        )
+
+    assert sentinel.read_text(encoding="utf-8") == "keep"
+    assert stale_work.exists()
+    assert (proj / "live.txt").read_text(encoding="utf-8") == "live"
+
+
+def test_prepare_preflight_failure_does_not_create_wt_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proj = tmp_path / "budget_proj"
+    proj.mkdir()
+    (proj / "hello.txt").write_bytes(b"x" * 200)
+    wt_root = tmp_path / "untouched_wt"
+
+    monkeypatch.setenv("OH_BROS_WORKTREE_ROOT", str(wt_root))
+    monkeypatch.setattr(isolation, "detect_git_repo", lambda _root: (False, None, None))
+    paths = _make_paths(tmp_path)
+
+    with pytest.raises(WorkspaceSnapshotError, match="size exceeds limit"):
+        prepare_isolated_workspace(
+            project_root=proj,
+            run_id="run-budget",
+            task_id="t-budget",
+            attempt=1,
+            disposable=False,
+            paths=paths,
+            max_snapshot_bytes=50,
+            min_free_bytes=0,
+        )
+
+    assert not wt_root.exists()
+    assert (proj / "hello.txt").read_bytes() == b"x" * 200
+
+
+def test_direct_scope_guard_deduplicates_windows_and_posix_spellings(tmp_path: Path) -> None:
+    live = tmp_path / "dedupe_live"
+    live.mkdir()
+    ws = prepare_direct_workspace(live)
+    obs = WorkspaceObservation(diff_files=["a\\b.py"], untracked_files=["a/b.py"])
+
+    res = enforce_and_revert_out_of_scope(
+        ws,
+        obs,
+        attempt_dir=tmp_path / "attempt",
+        read_only=False,
+        write_scope=["allowed.py"],
+        protected_paths=[],
+        allow_dependency_changes=False,
+    )
+
+    assert res.revert_failures == ["a/b.py"]
+    assert not (tmp_path / "attempt").exists()

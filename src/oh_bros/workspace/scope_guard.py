@@ -439,13 +439,13 @@ def enforce_and_revert_out_of_scope(
         # (ZERO disk I/O) and fail closed — never delete or overwrite files in place.
         res = ScopeRevertResult()
         tracked = {p.replace("\\", "/").lstrip("/") for p in obs.diff_files}
-        all_paths = sorted(set(obs.diff_files) | set(obs.untracked_files))
+        # Normalize BEFORE deduplicating so `a\b.py` and `a/b.py` cannot yield duplicate revert entries.
+        all_paths = sorted(tracked | {p.replace("\\", "/").lstrip("/") for p in obs.untracked_files})
         if not all_paths:
             return res
         protected: set[str] = set()
         candidates: list[str] = []
-        for raw in all_paths:
-            rel = raw.replace("\\", "/").lstrip("/")
+        for rel in all_paths:
             must, prot = policy.judge(rel, tracked=rel in tracked)
             if prot:
                 protected.add(rel)
