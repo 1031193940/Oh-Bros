@@ -19,6 +19,7 @@ Any exception after the lease claim commits an INTERRUPTED attempt, so a task is
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import inspect
 import json
@@ -27,6 +28,7 @@ import random
 import shutil
 import sqlite3
 import subprocess
+import tempfile
 import threading
 import time
 import uuid
@@ -217,6 +219,23 @@ def _observed(**fields: Any) -> ObservedReport:
     return ObservedReport(**{k: v for k, v in fields.items() if not known or k in known})
 
 
+def _is_snapshot_disk_full(exc: OSError) -> bool:
+    """True for disk-full / quota-exhausted OS errors on POSIX and Windows."""
+    return exc.errno in (errno.ENOSPC, errno.EDQUOT) or getattr(exc, "winerror", None) in (39, 112, 1295)
+
+
+def _make_snapshot_staging_dir(parent: Path, prefix: str) -> Path:
+    """Create a staging directory, translating disk-full errors into `WorkspaceSnapshotError`."""
+    try:
+        return Path(tempfile.mkdtemp(prefix=prefix, dir=str(parent)))
+    except OSError as exc:
+        if _is_snapshot_disk_full(exc):
+            raise WorkspaceSnapshotError(
+                f"Disk full while preparing baseline staging in '{parent}': {exc}"
+            ) from exc
+        raise
+
+
 def _positive_int(value: Any, default: int) -> int:
     try:
         val = int(value)
@@ -368,6 +387,21 @@ def _ensure_run_baseline_snapshot(
     min_free_bytes: int | None = None,
 ) -> Path:
     """Atomically create the run's immutable non-Git baseline (cross-process locked + preflight guarded)."""
+    try:
+        run_resolved = run_dir.resolve()
+        project_resolved = project_root.resolve()
+    except OSError as exc:
+        raise WorkspaceSnapshotError(
+            f"Refusing baseline snapshot with unresolvable run/project path: {exc}"
+        ) from exc
+    if (
+        run_resolved == project_resolved
+        or run_resolved.is_relative_to(project_resolved)
+        or project_resolved.is_relative_to(run_resolved)
+    ):
+        raise WorkspaceSnapshotError(
+            f"Refusing baseline snapshot: run directory '{run_dir}' overlaps project root '{project_root}'."
+        )
     baseline = run_dir / "baseline_snapshot"
     if baseline.is_dir():
         return baseline
@@ -387,7 +421,7 @@ def _ensure_run_baseline_snapshot(
                 max_bytes=max_bytes,
                 max_files=max_files,
                 min_free_bytes=min_free_bytes,
-                copies=2,
+                copies=1,
             )
             run_dir.mkdir(parents=True, exist_ok=True)
             tmp = run_dir / f".baseline_snapshot.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
@@ -953,15 +987,55 @@ def _run_claimed_attempt(
             return finish_attempt(state=TaskState.FAILED, obs=obs)
         if ws.mode == "dir_snapshot" and hydration.steps_run and not reuse_dir:
             # Hydration output is part of the starting point, never a worker edit.
-            ws.baseline_dir = attempt_dir.parent / "baselines" / ws.work_dir.name
-            copy_tree_without_links(
-                ws.work_dir,
-                ws.baseline_dir,
-                extra_excludes=contract.snapshot_exclude,
-                max_bytes=contract.max_snapshot_bytes,
-                max_files=contract.max_snapshot_files,
-            )
-            ws.baseline_hashes = snapshot_directory_hashes(ws.baseline_dir)
+            baselines_root = attempt_dir.parent / "baselines"
+            target_baseline = baselines_root / ws.work_dir.name
+            old_baseline_dir = ws.baseline_dir
+            staging: Path | None = None
+            try:
+                preflight_snapshot_budget(
+                    ws.work_dir,
+                    baselines_root,
+                    extra_excludes=contract.snapshot_exclude,
+                    max_bytes=contract.max_snapshot_bytes,
+                    max_files=contract.max_snapshot_files,
+                    copies=1,
+                )
+                baselines_root.mkdir(parents=True, exist_ok=True)
+                staging = _make_snapshot_staging_dir(
+                    baselines_root, f".staging-{ws.work_dir.name}-")
+                copy_tree_without_links(
+                    ws.work_dir,
+                    staging,
+                    extra_excludes=contract.snapshot_exclude,
+                    max_bytes=contract.max_snapshot_bytes,
+                    max_files=contract.max_snapshot_files,
+                )
+                if target_baseline.exists():
+                    shutil.rmtree(target_baseline, ignore_errors=True)
+                os.rename(staging, target_baseline)
+                staging = None
+                if (old_baseline_dir is not None and ws.owns_baseline_dir
+                        and old_baseline_dir != target_baseline and old_baseline_dir.exists()):
+                    shutil.rmtree(old_baseline_dir, ignore_errors=True)
+                ws.baseline_dir = target_baseline
+                ws.owns_baseline_dir = True
+                ws.baseline_hashes = snapshot_directory_hashes(target_baseline)
+            except WorkspaceSnapshotError as exc:
+                poisoned_workspace = True
+                obs = _observed(
+                    agent_id=agent.agent_id,
+                    family=agent.family,
+                    cwd=str(ws.work_dir),
+                    exit_code=-1,
+                    duration_s=round(time.monotonic() - start_ts, 2),
+                    failure_kind=FailureKind.CRASH,
+                    failure_detail=str(exc)[:600],
+                    **common_obs,
+                )
+                return finish_attempt(state=TaskState.FAILED, obs=obs)
+            finally:
+                if staging is not None and staging.exists():
+                    shutil.rmtree(staging, ignore_errors=True)
 
         # Step 5: Freeze test paths & ensure cached baseline BEFORE any carried edits can touch the tree
         all_checks, frozen_paths = _collect_all_checks_and_frozen(brief, contract)

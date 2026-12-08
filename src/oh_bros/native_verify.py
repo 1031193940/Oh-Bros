@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import difflib
+import errno
 import hashlib
 import json
 import shutil
@@ -22,7 +23,7 @@ from oh_bros.storage.sqlite_ledger import Ledger
 from oh_bros.workspace.hydrate import hydrate_workspace
 from oh_bros.workspace.integrator import _checked_worktree, _git, export_task_patch_git
 from oh_bros.workspace.isolation import (
-    PreparedWorkspace, cleanup_workspace, copy_tree_without_links, detect_git_repo,
+    PreparedWorkspace, WorkspaceSnapshotError, cleanup_workspace, copy_tree_without_links, detect_git_repo,
     compute_diff_budget_stats, compute_workspace_diff_sha256, observe_workspace_changes, preflight_snapshot_budget,
     snapshot_directory_hashes,
 )
@@ -31,6 +32,21 @@ from oh_bros.workspace.scope_guard import enforce_and_revert_out_of_scope
 
 
 _SNAPSHOT_ENV_DIRS = {".venv", "node_modules", ".oh-bros-cargo-target", "__pycache__"}
+_DISK_FULL_HINTS = (
+    "no space left", "disk full", "not enough space", "insufficient disk", "disk quota",
+    "winerror 39", "winerror 112", "winerror 1295",
+)
+
+
+def _is_disk_full_error(exc: BaseException) -> bool:
+    """True for disk-full / quota-exhausted errors, including `shutil.Error` text aggregation."""
+    if isinstance(exc, OSError) and (
+        exc.errno in (errno.ENOSPC, errno.EDQUOT)
+        or getattr(exc, "winerror", None) in (39, 112, 1295)
+    ):
+        return True
+    text = str(exc).casefold()
+    return any(hint in text for hint in _DISK_FULL_HINTS)
 
 
 def prepare_native_write_workspace(task_row: dict, run_row: dict, brief: TaskBrief, *,
@@ -54,6 +70,7 @@ def prepare_native_write_workspace(task_row: dict, run_row: dict, brief: TaskBri
         root.mkdir(parents=True, exist_ok=True)
         _git(top or project, "worktree", "add", "--detach", str(work), base)
     ws = PreparedWorkspace("git_worktree" if base else "dir_snapshot", work, top or project, base, disposable=False)
+    hydrated_snapshot_dir: Path | None = None
     try:
         contract = load_project_contract(project)
         if not base:
@@ -88,8 +105,26 @@ def prepare_native_write_workspace(task_row: dict, run_row: dict, brief: TaskBri
             raise ValueError(f"Native workspace hydration failed: {hydration.error}")
         if not base and (hydration.steps_run or hydration.copied_env_files):
             # Preserve the hydrated starting files for non-Git diffs, reverts and baseline identity.
+            snapshots_root = task_dir / "snapshots"
+            target_snap = snapshots_root / work.name
+            preflight_snapshot_budget(
+                work,
+                snapshots_root,
+                extra_excludes=contract.snapshot_exclude,
+                max_bytes=contract.max_snapshot_bytes,
+                max_files=contract.max_snapshot_files,
+                copies=1,
+            )
+            hydrated_snapshot_dir = target_snap
             ignore = shutil.ignore_patterns(".git", *_SNAPSHOT_ENV_DIRS)
-            shutil.copytree(work, task_dir / "snapshots" / work.name, symlinks=True, ignore=ignore)
+            try:
+                shutil.copytree(work, target_snap, symlinks=True, ignore=ignore)
+            except (OSError, shutil.Error) as exc:
+                if _is_disk_full_error(exc):
+                    raise WorkspaceSnapshotError(
+                        f"Disk full while snapshotting hydrated workspace '{work}': {exc}"
+                    ) from exc
+                raise
         checks, patterns = _collect_all_checks_and_frozen(brief, contract)
         ws.allowed_reparse_targets.update(hydration.allowed_reparse_targets)
         with _file_mutex(paths.data_dir / "workspace_locks" / f"freeze-{run_id}.sqlite"):
@@ -106,6 +141,8 @@ def prepare_native_write_workspace(task_row: dict, run_row: dict, brief: TaskBri
         ledger.set_task_paths(tid, worktree_path=str(work), prompt_path=str(meta))
     except Exception:
         cleanup_workspace(ws)
+        if hydrated_snapshot_dir is not None and hydrated_snapshot_dir.exists():
+            shutil.rmtree(hydrated_snapshot_dir, ignore_errors=True)
         raise
     return dict(task_row, worktree_path=str(work), prompt_path=str(meta), base_commit_used=base)
 

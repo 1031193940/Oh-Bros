@@ -187,6 +187,23 @@ def _shorten(value: Any, limit: int = 120) -> Any:
     return value
 
 
+def _same_volume(a: Path, b: Path) -> bool:
+    """True when both paths (or their nearest existing ancestors) live on the same volume."""
+    try:
+        pa, pb = Path(a), Path(b)
+        while not pa.exists() and pa.parent != pa:
+            pa = pa.parent
+        while not pb.exists() and pb.parent != pb:
+            pb = pb.parent
+        return os.stat(pa).st_dev == os.stat(pb).st_dev
+    except OSError:
+        if os.name == "nt":
+            drive_a = os.path.splitdrive(os.path.abspath(a))[0].lower()
+            drive_b = os.path.splitdrive(os.path.abspath(b))[0].lower()
+            return drive_a == drive_b
+        return False
+
+
 def _parse_enum(enum_cls: Any, value: Any, field_name: str) -> tuple[Any, str | None]:
     try:
         return enum_cls(str(value).strip().lower() if isinstance(value, str) else value), None
@@ -1029,18 +1046,39 @@ def oh_bros_prepare(
     chosen = decision.selected_agent
     meta = _route_meta(decision)
 
-    if not is_git and access_enum == AccessMode.WRITE:
+    if not (is_git and base_commit) and access_enum == AccessMode.WRITE:
         snap_contract = load_project_contract(contract_root)
-        needed_copies = 1 if (paths.runs_dir / run_id / "baseline_snapshot").is_dir() else 2
+        has_baseline = (paths.runs_dir / run_id / "baseline_snapshot").is_dir()
+        wt_copies = 1 if chosen.agent_id == "native:self" else 2
         try:
-            preflight_snapshot_budget(
-                proj,
-                paths.runs_dir,
-                extra_excludes=snap_contract.snapshot_exclude,
-                max_bytes=snap_contract.max_snapshot_bytes,
-                max_files=snap_contract.max_snapshot_files,
-                copies=needed_copies,
-            )
+            wt_root = resolve_worktree_root(contract_root, paths=paths)
+            if _same_volume(paths.runs_dir, wt_root):
+                preflight_snapshot_budget(
+                    contract_root,
+                    wt_root,
+                    extra_excludes=snap_contract.snapshot_exclude,
+                    max_bytes=snap_contract.max_snapshot_bytes,
+                    max_files=snap_contract.max_snapshot_files,
+                    copies=(0 if has_baseline else 1) + wt_copies,
+                )
+            else:
+                if not has_baseline:
+                    preflight_snapshot_budget(
+                        contract_root,
+                        paths.runs_dir,
+                        extra_excludes=snap_contract.snapshot_exclude,
+                        max_bytes=snap_contract.max_snapshot_bytes,
+                        max_files=snap_contract.max_snapshot_files,
+                        copies=1,
+                    )
+                preflight_snapshot_budget(
+                    contract_root,
+                    wt_root,
+                    extra_excludes=snap_contract.snapshot_exclude,
+                    max_bytes=snap_contract.max_snapshot_bytes,
+                    max_files=snap_contract.max_snapshot_files,
+                    copies=wt_copies,
+                )
         except WorkspaceSnapshotError as exc:
             return _err(str(exc))
 
