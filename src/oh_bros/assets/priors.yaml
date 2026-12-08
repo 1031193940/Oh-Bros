@@ -114,25 +114,30 @@ tier_rules:
 
 role_risk_tier_matrix:
   explore:
-    low: fast
-    medium: fast
+    low: workhorse
+    medium: workhorse
     high: flagship
+    critical: flagship
   design:
     low: flagship
     medium: flagship
     high: flagship
+    critical: flagship
   implement:
-    low: fast
-    medium: workhorse
+    low: flagship
+    medium: flagship
     high: flagship
+    critical: flagship
   verify_review:
-    low: fast
-    medium: workhorse
+    low: flagship
+    medium: flagship
     high: flagship
+    critical: flagship
   verify_ui:
     low: workhorse
     medium: workhorse
     high: flagship
+    critical: flagship
 
 tier_effort_map:
   fast: low
@@ -141,22 +146,27 @@ tier_effort_map:
 
 effort_ladder:
   explore:
-    low: low
+    low: medium
     medium: medium
-    high: medium
+    high: high
+    critical: xhigh
   design:
-    low: medium
+    low: high
     medium: high
     high: xhigh
+    critical: xhigh
   implement:
-    low: medium
+    low: high
     medium: high
     high: xhigh
+    critical: xhigh
   verify_review:
-    low: medium
+    low: high
     medium: high
     high: xhigh
+    critical: xhigh
   verify_ui:
     low: default
     medium: default
     high: default
+    critical: default

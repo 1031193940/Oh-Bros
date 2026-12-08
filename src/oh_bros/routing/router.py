@@ -45,6 +45,7 @@ from oh_bros.routing.policy import (
 from oh_bros.storage.sqlite_ledger import Ledger
 
 _TIER_ORDER = (ModelTier.FAST, ModelTier.WORKHORSE, ModelTier.FLAGSHIP)
+_DELIVERABLE_ROLES = frozenset({TaskRole.DESIGN, TaskRole.IMPLEMENT, TaskRole.VERIFY_REVIEW})
 
 
 @dataclass
@@ -94,6 +95,9 @@ def escalate_tier(current_tier: str | ModelTier) -> ModelTier:
 
 def desired_tier(brief: TaskBrief, priors: dict[str, Any], policy: RoutingPolicy | None = None) -> ModelTier:
     policy = policy or RoutingPolicy()
+    if brief.risk == RiskLevel.CRITICAL:
+        # R-IQ hard floor: CRITICAL is never downgradable by any policy/matrix override.
+        return ModelTier.FLAGSHIP
     floor = policy.effective_min_tier(brief.role)
     if brief.tier in _TIER_ORDER:
         target = ModelTier(brief.tier)
@@ -106,7 +110,11 @@ def desired_tier(brief: TaskBrief, priors: dict[str, Any], policy: RoutingPolicy
             **priors.get("role_risk_tier_matrix", {}).get(brief.role, {}),
             **policy.role_risk_tier_matrix.get(brief.role, {}),
         }
-        default = ModelTier.FLAGSHIP if brief.risk == RiskLevel.HIGH else ModelTier.WORKHORSE
+        default = (
+            ModelTier.FLAGSHIP
+            if brief.role in _DELIVERABLE_ROLES or brief.risk in (RiskLevel.HIGH, RiskLevel.CRITICAL)
+            else ModelTier.WORKHORSE
+        )
         target = ModelTier(row.get(brief.risk, default))
     return max(target, floor, key=_TIER_ORDER.index)
 
@@ -292,13 +300,14 @@ class Router:
         policy, preferences, error = load_routing_policy_safe(self.paths)
         if error:
             return RouteDecision(None, None, None, degraded_reason=error)
-        min_tier = policy.effective_min_tier(brief.role)
-        min_effort = policy.effective_min_effort(brief.role)
-        requested_effort = None if brief.effort == "default" else brief.effort
-        if requested_effort and requested_effort not in EFFORT_RANK:
+        is_critical = brief.risk == RiskLevel.CRITICAL
+        min_tier = ModelTier.FLAGSHIP if is_critical else policy.effective_min_tier(brief.role)
+        min_effort = "xhigh" if is_critical else policy.effective_min_effort(brief.role)
+        requested_effort = "xhigh" if is_critical else (None if brief.effort == "default" else brief.effort)
+        if requested_effort and requested_effort not in EFFORT_RANK and not is_critical:
             return RouteDecision(None, None, None, degraded_reason=f"Unknown effort '{requested_effort}'.")
         try:
-            target = desired_tier(brief, self.priors, policy)
+            target = ModelTier.FLAGSHIP if is_critical else desired_tier(brief, self.priors, policy)
         except RoutingPolicyError as error:
             return RouteDecision(None, None, None, degraded_reason=str(error))
         override = (brief.override_reason or "").strip()
@@ -310,15 +319,15 @@ class Router:
         ):
             if conflict:
                 detail = f"Requested {axis} '{requested}' is below min_{axis} '{floor}'."
-                if not override and brief.pin_mode == "strict":
+                if not override and brief.pin_mode == "strict" and not is_critical:
                     return RouteDecision(None, None, None, degraded_reason=f"{detail} Supply an override_reason.")
-                notes.append(detail if override else f"{detail} Clamped to '{floor}'.")
+                notes.append(detail if override or is_critical else f"{detail} Clamped to '{floor}'.")
         tier_efforts = {**self.priors.get("tier_effort_map", {}), **policy.tier_effort_map}
         ladder = {**self.priors.get("effort_ladder", {}).get(brief.role, {}), **policy.effort_ladder.get(brief.role, {})}
-        tier_action = policy.effective_on_tier_floor_unmet(brief.role)
-        effort_action = policy.effective_on_effort_floor_unmet(brief.role)
+        tier_action = "fail" if is_critical else policy.effective_on_tier_floor_unmet(brief.role)
+        effort_action = "strict" if is_critical else policy.effective_on_effort_floor_unmet(brief.role)
         effort_floor = min_effort
-        if effort_conflict and override:
+        if effort_conflict and override and not is_critical:
             effort_floor = requested_effort
 
         def pick_effort(agent: AgentRecord, option: ModelOption) -> tuple[str | None, bool]:
@@ -331,7 +340,7 @@ class Router:
             )
             return resolve_effort_for_option(
                 allowed, effort_target, effort_floor,
-                native_exempt=policy.is_native_effort_exempt(agent.agent_id, agent.executor),
+                native_exempt=not is_critical and policy.is_native_effort_exempt(agent.agent_id, agent.executor),
             )
 
         disabled_ids = preferences.get("disabled_agents")
@@ -369,11 +378,13 @@ class Router:
             below_counts: Counter[str] = Counter()
             risk_rejections: Counter[str] = Counter()
             fallback_rejections: dict[str, str] = {}
-            floor = target if tier_conflict and override and not brief.model else min_tier
+            floor = min_tier if is_critical else (
+                target if tier_conflict and override and not brief.model else min_tier
+            )
             pin_override = bool(pinned and brief.model and override)
-            fallback = not brief.model and (
+            fallback = (not is_critical and not brief.model and (
                 tier_action == "fallback" or (brief.allow_tier_downgrade and bool(override))
-            ) and (brief.risk != RiskLevel.HIGH or brief.allow_tier_downgrade)
+            ) and (brief.risk != RiskLevel.HIGH or brief.allow_tier_downgrade))
             for entry_index, (agent_id, *providers) in enumerate(entries):
                 agent = by_id.get(agent_id)
                 if agent is None:
@@ -392,13 +403,13 @@ class Router:
                     if identity in seen:
                         continue
                     seen.add(identity)
-                    exempt = policy.is_native_tier_exempt(agent_id, agent.executor)
+                    exempt = not is_critical and policy.is_native_tier_exempt(agent_id, agent.executor)
                     below = not exempt and _TIER_ORDER.index(option.tier) < _TIER_ORDER.index(floor)
                     group = f"{agent_id}@{option.provider_channel}"
-                    if below and not (pin_override or fallback):
+                    if below and (is_critical or not (pin_override or fallback)):
                         below_counts[group] += 1
                         continue
-                    if not pinned and not exempt and brief.risk == RiskLevel.HIGH and (
+                    if not pinned and not exempt and brief.risk in (RiskLevel.HIGH, RiskLevel.CRITICAL) and (
                         target == ModelTier.FLAGSHIP and option.tier != target and not brief.allow_tier_downgrade
                     ):
                         risk_rejections[group] += 1
@@ -452,7 +463,7 @@ class Router:
             if degraded:
                 notes.append(degraded)
             below_min_tier = (
-                not policy.is_native_tier_exempt(agent.agent_id, agent.executor)
+                (is_critical or not policy.is_native_tier_exempt(agent.agent_id, agent.executor))
                 and _TIER_ORDER.index(option.tier) < _TIER_ORDER.index(min_tier)
             )
             below_min_effort = (
@@ -552,7 +563,7 @@ class Router:
         tier_order = (target, *_TIER_ORDER[target_index + 1:], *reversed(_TIER_ORDER[:target_index]))
 
         def effective_tier_rank(pair: _Candidate) -> int:
-            if policy.is_native_tier_exempt(pair.agent.agent_id, pair.agent.executor) and (
+            if not is_critical and policy.is_native_tier_exempt(pair.agent.agent_id, pair.agent.executor) and (
                 brief.role == TaskRole.VERIFY_REVIEW
                 or (
                     brief.role in (TaskRole.EXPLORE, TaskRole.VERIFY_UI)

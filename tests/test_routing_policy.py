@@ -78,7 +78,8 @@ def test_role_floors_and_matrix_overrides(oh_env):
               effort_ladder={"design": {"low": "high"}})
     design = route(oh_env, [agent], role="design", risk="low")
     assert (design.selected_tier, design.selected_effort) == ("fast", "high")
-    configure(oh_env, tier_effort_map={"workhorse": "medium"}, effort_ladder={"implement": {"medium": "low"}})
+    configure(oh_env, role_risk_tier_matrix={"implement": {"medium": "workhorse"}},
+              tier_effort_map={"workhorse": "medium"}, effort_ladder={"implement": {"medium": "low"}})
     assert route(oh_env, [agent]).selected_effort == "medium"
 
 

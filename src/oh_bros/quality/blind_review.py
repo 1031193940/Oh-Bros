@@ -2,17 +2,23 @@
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
+import os
 import re
+import stat
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from oh_bros.contracts import AccessMode, TaskBrief
 from oh_bros.discovery.engine import resolve_host_native_family
 from oh_bros.paths import OhBrosPaths, resolve_paths
 from oh_bros.storage.artifacts import write_text_atomic
 from oh_bros.storage.sqlite_ledger import Ledger, validate_run_id
+from oh_bros.workspace.context_pack import _open_file_fd_safe
 from oh_bros.workspace.isolation import (
     _run_git,
     detect_git_repo,
@@ -26,11 +32,26 @@ from oh_bros.workspace.scope_lock import path_matches_any
 # Legacy default for callers without native host information.
 WORKSPACE_DIFF_IMPLICIT_FAMILY = "google"
 BLIND_REVIEW_MAX_DIFF_CHARS = 64_000
+BLIND_REVIEW_MAX_CONTEXT_CHARS = 64_000
 _MAX_UNTRACKED_FILE_BYTES = BLIND_REVIEW_MAX_DIFF_CHARS
 _MAX_DIFF_CHARS = BLIND_REVIEW_MAX_DIFF_CHARS
+_MAX_CONTEXT_SCAN_FILES = 2000
+_MAX_CONTEXT_FILE_BYTES = 512 * 1024
+_MAX_CONTEXT_CALLERS_PER_SYMBOL = 25
+_MAX_CONTEXT_TOTAL_CALLERS = 120
+_MAX_CONTEXT_RELATED_TESTS = 8
+_MAX_CONTEXT_TEST_LINES = 300
+_MAX_CONTEXT_CLASS_FULL_LINES = 200
 _DIFF_BATCH_MAX_PATHS = 150
 _DIFF_BATCH_MAX_CHARS = 12_000
 _SKIP_DIRS = {".git", ".venv", "node_modules", "__pycache__", ".oh-bros-cargo-target"}
+_SKIP_DIRS_LOWER = frozenset(d.lower() for d in _SKIP_DIRS)
+_CALLER_SUFFIXES = frozenset({
+    ".py", ".ts", ".tsx", ".js", ".jsx", ".go", ".rs", ".java", ".c", ".cpp", ".h", ".cs", ".rb", ".php",
+})
+_TEST_FILE_SUFFIXES = frozenset({".py", ".ts", ".tsx", ".js", ".jsx"})
+_GENERIC_STEMS = frozenset({"__init__", "__main__", "conftest", "setup", "index", "mod"})
+_HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 _TARGET_SAFE_RE = re.compile(r"[^A-Za-z0-9._-]")
 
 # Deterministic risk priority for diff sections (applied BEFORE `_MAX_DIFF_CHARS` truncation so the
@@ -85,6 +106,8 @@ class BlindReviewPack:
     integration_state_id: str | None = None
     diff_sha256: str = ""
     spec_digest: str = ""
+    context_chars: int = 0
+    context_truncated: bool = False
 
 
 def parse_blind_review_pack_metadata(pack_path: Path) -> dict[str, str]:
@@ -327,6 +350,351 @@ def _workspace_diff_snapshot(project_root: Path, baseline: Path | None, paths: l
     return "\n".join(sections), files
 
 
+def _is_link_fail_closed(path: Path) -> bool:
+    try:
+        return is_reparse_or_symlink(path)
+    except OSError:
+        return True
+
+
+def _is_ignored_or_secret_parts(parts: Sequence[str]) -> bool:
+    return any(p in _SKIP_DIRS or p.lower() in _SKIP_DIRS_LOWER or is_secret_filename(p) for p in parts)
+
+
+def _safe_walk_context_files(root: Path, root_resolved: Path, *, max_files: int = _MAX_CONTEXT_SCAN_FILES) -> list[str]:
+    """Walk `root` safely without following symlinks/junctions, skipping ignored dirs & secrets."""
+    found: list[str] = []
+    if not root.is_dir():
+        return found
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dp = Path(dirpath)
+        dirnames[:] = [d for d in sorted(dirnames) if not _is_ignored_or_secret_parts((d,)) and not _is_link_fail_closed(dp / d)]
+        for fname in sorted(filenames):
+            full = dp / fname
+            if is_secret_filename(fname) or _is_link_fail_closed(full):
+                continue
+            try:
+                if not stat.S_ISREG(os.lstat(full).st_mode):
+                    continue
+                full.resolve().relative_to(root_resolved)
+                rel = full.relative_to(root).as_posix()
+            except (OSError, ValueError):
+                continue
+            if not _is_ignored_or_secret_parts(rel.split("/")):
+                found.append(rel)
+                if len(found) >= max_files:
+                    return sorted(found)
+    return sorted(found)
+
+
+def _read_context_text_safe(
+    root: Path, root_resolved: Path, rel: str, *, max_bytes: int = _MAX_CONTEXT_FILE_BYTES,
+) -> tuple[str | None, bool]:
+    """Read text from `rel` strictly inside `root` without following symlinks/junctions or reading secrets."""
+    limit = max(1, int(max_bytes))
+    with _open_file_fd_safe(root, root_resolved, rel) as fd:
+        if fd is None:
+            return None, False
+        chunks: list[bytes] = []
+        remaining = limit + 1
+        try:
+            while remaining > 0 and (chunk := os.read(fd, min(65536, remaining))):
+                chunks.append(chunk)
+                remaining -= len(chunk)
+        except OSError:
+            return None, False
+    data = b"".join(chunks)
+    truncated = len(data) > limit
+    if truncated:
+        data = data[:limit]
+    if _is_probably_binary(data):
+        return None, False
+    return data.decode("utf-8", errors="replace"), truncated
+
+
+def _extract_changed_new_lines(patch: str) -> tuple[set[int], set[int]]:
+    """Parse unified diff hunks into `(changed_new_lines, deletion_anchor_lines)`."""
+    changed: set[int] = set()
+    deleted: set[int] = set()
+    in_hunk, hunk_start, hunk_count, cur_line, had_edits = False, 1, 0, 1, False
+
+    def _flush() -> None:
+        if in_hunk and not had_edits:
+            start = max(1, hunk_start)
+            changed.update(range(start, max(start, start + max(1, hunk_count) - 1) + 1))
+
+    for line in patch.splitlines():
+        m = _HUNK_HEADER_RE.match(line)
+        if m:
+            _flush()
+            hunk_start = int(m.group(1))
+            hunk_count = int(m.group(2)) if m.group(2) is not None else 1
+            cur_line, in_hunk, had_edits = max(1, hunk_start), True, False
+        elif not in_hunk:
+            continue
+        elif line.startswith("+") and not line.startswith("+++ "):
+            changed.add(cur_line)
+            cur_line += 1
+            had_edits = True
+        elif line.startswith("-") and not line.startswith("--- "):
+            anchor = max(1, cur_line)
+            changed.add(anchor)
+            deleted.add(anchor)
+            had_edits = True
+        elif line.startswith(" "):
+            cur_line += 1
+        elif not line.startswith("\\"):
+            _flush()
+            in_hunk = False
+    _flush()
+    return changed, deleted
+
+
+def _ast_node_span(node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef) -> tuple[int, int]:
+    start = min([int(node.lineno), *(int(d.lineno) for d in node.decorator_list)])
+    return start, max(start, int(node.end_lineno or node.lineno))
+
+
+def _is_dunder(name: str) -> bool:
+    return len(name) >= 4 and name.startswith("__") and name.endswith("__")
+
+
+def _iter_module_defs(stmts: Sequence[ast.stmt]) -> list[ast.stmt]:
+    out: list[ast.stmt] = []
+    for stmt in stmts:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Assign, ast.AnnAssign)):
+            out.append(stmt)
+        elif isinstance(stmt, ast.If):
+            out.extend(_iter_module_defs(stmt.body))
+            out.extend(_iter_module_defs(stmt.orelse))
+        elif isinstance(stmt, ast.Try):
+            for branch in (stmt.body, *(h.body for h in stmt.handlers), stmt.orelse, stmt.finalbody):
+                out.extend(_iter_module_defs(branch))
+    return out
+
+
+def _extract_enclosing_python_blocks(
+    rel: str, source: str, changed_lines: set[int], deleted_lines: set[int],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Return `(enclosing_blocks, modified_symbols)` for changed hunks in a Python file."""
+    if not changed_lines and not deleted_lines:
+        return [], []
+    try:
+        tree = ast.parse(source, filename=rel)
+    except (SyntaxError, ValueError, TypeError):
+        return [], []
+
+    lines = source.splitlines()
+    blocks: list[dict[str, Any]] = []
+    symbols: list[dict[str, Any]] = []
+    module_nodes = _iter_module_defs(tree.body)
+    top_spans = [_ast_node_span(n) for n in module_nodes if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
+    uncontained = {ln for ln in deleted_lines if not any(s <= ln <= e for s, e in top_spans)}
+
+    def _touched(start: int, end: int) -> bool:
+        return any(start <= ln <= end for ln in changed_lines) or any(end == ln - 1 for ln in uncontained)
+
+    def _add_sym(name: str, lineno: int, span: tuple[int, int]) -> None:
+        if len(name) >= 2 and not _is_dunder(name):
+            symbols.append({"name": name, "file": rel, "line": lineno, "span": span})
+
+    def _add_block(name: str, start: int, end: int) -> None:
+        blocks.append({"file": rel, "name": name, "start_line": start, "end_line": end, "body": "\n".join(lines[start - 1 : end])})
+
+    for node in module_nodes:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            start, end = _ast_node_span(node)
+            if _touched(start, end):
+                _add_block(node.name, start, end)
+                _add_sym(node.name, int(node.lineno), (start, end))
+        elif isinstance(node, ast.ClassDef):
+            start, end = _ast_node_span(node)
+            if not _touched(start, end):
+                continue
+            _add_sym(node.name, int(node.lineno), (start, end))
+            touched_methods: list[tuple[ast.FunctionDef | ast.AsyncFunctionDef, int, int]] = []
+            for child in node.body:
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    ms, me = _ast_node_span(child)
+                    if _touched(ms, me):
+                        touched_methods.append((child, ms, me))
+                        _add_sym(child.name, int(child.lineno), (ms, me))
+            inside = [ln for ln in changed_lines if start <= ln <= end]
+            only_methods = bool(touched_methods) and all(any(ms <= ln <= me for _, ms, me in touched_methods) for ln in inside)
+            if (end - start + 1) <= _MAX_CONTEXT_CLASS_FULL_LINES or not only_methods:
+                _add_block(node.name, start, end)
+            else:
+                for m, ms, me in touched_methods:
+                    _add_block(f"{node.name}.{m.name}", ms, me)
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+            start, end = int(node.lineno), int(node.end_lineno or node.lineno)
+            if any(start <= ln <= end for ln in changed_lines):
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                for target in targets:
+                    if isinstance(target, ast.Name):
+                        _add_sym(target.id, start, (start, end))
+    return blocks, symbols
+
+
+def _scan_context_reverse_callers(
+    root: Path, root_resolved: Path, modified_symbols: Sequence[dict[str, Any]], safe_files: Sequence[str],
+) -> list[dict[str, Any]]:
+    """Find bounded 1-hop reverse callers of `modified_symbols` across safe repo source files."""
+    defined_spans: dict[str, list[tuple[str, int, int]]] = {}
+    for sym in modified_symbols:
+        name = str(sym.get("name") or "")
+        if len(name) < 2 or _is_dunder(name):
+            continue
+        span = sym.get("span")
+        s_lo, s_hi = (int(span[0]), int(span[1])) if isinstance(span, tuple) and len(span) == 2 else (int(sym.get("line") or 0),) * 2
+        defined_spans.setdefault(name, []).append((str(sym["file"]), s_lo, s_hi))
+    if not defined_spans:
+        return []
+    pat = re.compile(r"\b(" + "|".join(re.escape(n) for n in sorted(defined_spans, key=len, reverse=True)) + r")\b")
+    counts: dict[str, int] = {}
+    callers: list[dict[str, Any]] = []
+    for rel in sorted(safe_files):
+        if Path(rel).suffix.lower() not in _CALLER_SUFFIXES:
+            continue
+        text, _ = _read_context_text_safe(root, root_resolved, rel)
+        if not text:
+            continue
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            seen: set[str] = set()
+            for m in pat.finditer(line):
+                sym_name = m.group(1)
+                if sym_name in seen or counts.get(sym_name, 0) >= _MAX_CONTEXT_CALLERS_PER_SYMBOL:
+                    continue
+                if any(f == rel and lo <= lineno <= hi for f, lo, hi in defined_spans[sym_name]):
+                    continue
+                seen.add(sym_name)
+                counts[sym_name] = counts.get(sym_name, 0) + 1
+                callers.append({"symbol": sym_name, "file": rel, "line": lineno, "excerpt": line.strip()[:200]})
+                if len(callers) >= _MAX_CONTEXT_TOTAL_CALLERS:
+                    return sorted(callers, key=lambda c: (c["symbol"], c["file"], c["line"]))
+    return sorted(callers, key=lambda c: (c["symbol"], c["file"], c["line"]))
+
+
+def _is_named_test_file(rel: str) -> bool:
+    fname = rel.replace("\\", "/").lower().rsplit("/", 1)[-1]
+    if Path(fname).suffix not in _TEST_FILE_SUFFIXES:
+        return False
+    return fname.startswith("test_") or Path(fname).stem.endswith("_test") or ".test." in fname or ".spec." in fname
+
+
+def _find_related_test_files(modified_files: Sequence[str], safe_files: Sequence[str]) -> tuple[list[str], bool]:
+    """Match related unit test files by modified module stems (e.g. `pkg/amount.py` -> `tests/test_*amount*.py`)."""
+    modified_set = set(modified_files)
+    stems = {
+        Path(rel).stem.lower()
+        for rel in modified_files
+        if not _is_named_test_file(rel) and len(Path(rel).stem) >= 2 and Path(rel).stem.lower() not in _GENERIC_STEMS
+    }
+    if not stems:
+        return [], False
+    matched = [
+        rel for rel in sorted(safe_files)
+        if rel not in modified_set and _is_named_test_file(rel) and any(s in Path(rel).stem.lower() for s in stems)
+    ]
+    return matched[:_MAX_CONTEXT_RELATED_TESTS], len(matched) > _MAX_CONTEXT_RELATED_TESTS
+
+
+def _build_self_contained_context(
+    context_root: Path | None,
+    ordered_patches: Sequence[tuple[str, str]],
+    *,
+    max_chars: int = BLIND_REVIEW_MAX_CONTEXT_CHARS,
+) -> tuple[str, int, bool]:
+    """Build bounded, sanitized self-contained review context: AST hunk bodies, 1-hop callers, related tests."""
+    budget = max(0, int(max_chars))
+    if budget <= 0 or context_root is None or not context_root.is_dir() or not ordered_patches:
+        return "", 0, False
+    try:
+        root_resolved = context_root.resolve()
+    except OSError:
+        return "", 0, False
+
+    truncated = False
+    enclosing_blocks: list[dict[str, Any]] = []
+    modified_symbols: list[dict[str, Any]] = []
+    modified_files = [rel for rel, _ in ordered_patches]
+    for rel, patch in ordered_patches:
+        if Path(rel).suffix.lower() != ".py":
+            continue
+        changed_lines, deleted_lines = _extract_changed_new_lines(patch)
+        if not changed_lines and not deleted_lines:
+            continue
+        source, file_trimmed = _read_context_text_safe(context_root, root_resolved, rel)
+        if source is None:
+            continue
+        truncated = truncated or file_trimmed
+        blocks, symbols = _extract_enclosing_python_blocks(rel, source, changed_lines, deleted_lines)
+        enclosing_blocks.extend(blocks)
+        modified_symbols.extend(symbols)
+
+    has_stems = any(
+        not _is_named_test_file(r) and len(Path(r).stem) >= 2 and Path(r).stem.lower() not in _GENERIC_STEMS
+        for r in modified_files
+    )
+    if modified_symbols or has_stems:
+        safe_files = _safe_walk_context_files(context_root, root_resolved)
+        callers = _scan_context_reverse_callers(context_root, root_resolved, modified_symbols, safe_files)
+        related_test_paths, tests_capped = _find_related_test_files(modified_files, safe_files)
+        truncated = truncated or tests_capped
+    else:
+        callers, related_test_paths = [], []
+
+    sections: list[str] = []
+    if enclosing_blocks:
+        body_parts = ["### Enclosing Symbol Bodies"]
+        for b in enclosing_blocks:
+            hdr = _sanitize_text(f"#### `{b['file']}` (`{b['name']}`, L{b['start_line']}-L{b['end_line']})")
+            body_parts.append(f"{hdr}\n```python\n{_sanitize_text(str(b['body']))}\n```")
+        sections.append("\n\n".join(body_parts))
+    if callers:
+        sections.append("\n".join([
+            "### 1-Hop Reverse Callers",
+            *(_sanitize_text(f"- `{c['symbol']}` <- `{c['file']}:{c['line']}`: `{c['excerpt']}`") for c in callers),
+        ]))
+    if related_test_paths:
+        test_parts = ["### Related Unit Tests"]
+        for rel in related_test_paths:
+            text, file_trimmed = _read_context_text_safe(context_root, root_resolved, rel)
+            if text is None:
+                continue
+            lines = text.splitlines()
+            line_trimmed = len(lines) > _MAX_CONTEXT_TEST_LINES
+            truncated = truncated or file_trimmed or line_trimmed
+            body = "\n".join(lines[:_MAX_CONTEXT_TEST_LINES]) + (
+                f"\n# ... [truncated {len(lines) - _MAX_CONTEXT_TEST_LINES} more lines]" if line_trimmed else ""
+            )
+            test_parts.append(f"{_sanitize_text(f'#### `{rel}`')}\n```{Path(rel).suffix.lstrip('.').lower()}\n{_sanitize_text(body)}\n```")
+        if len(test_parts) > 1:
+            sections.append("\n\n".join(test_parts))
+    if not sections:
+        return "", 0, False
+
+    marker = "\n... [truncated]"
+    parts: list[str] = []
+    used = 0
+    for sec in sections:
+        sep = "\n\n" if parts else ""
+        if used + len(sep) + len(sec) <= budget:
+            parts.append(sep + sec)
+            used += len(sep) + len(sec)
+            continue
+        truncated = True
+        rem = budget - used - len(sep)
+        if rem > 0:
+            parts.append(sep + ((sec[: rem - len(marker)].rstrip() + marker)[:rem] if rem > len(marker) + 4 else sec[:rem]))
+        break
+    rendered = "".join(parts).strip()
+    if len(rendered) > budget:
+        truncated = True
+        rendered = ((rendered[: budget - len(marker)].rstrip() + marker)[:budget] if budget > len(marker) + 4 else rendered[:budget]).strip()
+    return rendered, len(rendered), truncated
+
+
 def build_blind_review_pack(
     run_id: str,
     *,
@@ -334,6 +702,7 @@ def build_blind_review_pack(
     ledger: Ledger,
     paths: OhBrosPaths | None = None,
     review_paths: list[str] | None = None,
+    include_context_pack: bool = True,
 ) -> BlindReviewPack:
     """Build a sanitized blind review pack containing ONLY spec, observed diff, and observed checks.
 
@@ -355,6 +724,7 @@ def build_blind_review_pack(
     diff_text = ""
     diff_files: set[str] = set()
     state_id = None
+    context_root: Path | None = None
 
     if target == "integration":
         from oh_bros.workspace.integrator import _integration_state_id
@@ -370,6 +740,7 @@ def build_blind_review_pack(
         base_commit = run_row.get("base_commit")
         if int_wt_str and Path(int_wt_str).is_dir():
             int_wt = Path(int_wt_str)
+            context_root = int_wt
             state_id = _integration_state_id(run_dir, int_wt, git=bool(base_commit))
             diff_text, diff_files = (_workspace_diff_git(int_wt, review_paths, base_commit, "HEAD") if base_commit
                                      else _workspace_diff_snapshot(int_wt, run_dir / "baseline_snapshot", review_paths))
@@ -381,8 +752,10 @@ def build_blind_review_pack(
         implementer_families.add(resolve_host_native_family(paths)[0])
         is_git, toplevel, _ = detect_git_repo(project_root)
         if is_git and toplevel:
+            context_root = toplevel
             diff_text, ws_files = _workspace_diff_git(toplevel, review_paths, "HEAD")
         else:
+            context_root = project_root
             diff_text, ws_files = _workspace_diff_snapshot(project_root, run_dir / "baseline_snapshot", review_paths)
         diff_files.update(ws_files)
         selected_tasks = [
@@ -411,6 +784,17 @@ def build_blind_review_pack(
             obs = res.get("observed", {})
             if target == t["task_id"]:
                 review_paths = brief.review_paths if review_paths is None else review_paths
+                obs_cwd_raw = obs.get("cwd")
+                if isinstance(obs_cwd_raw, str) and obs_cwd_raw:
+                    obs_cwd = Path(obs_cwd_raw)
+                    if obs_cwd.is_absolute() and obs_cwd.is_dir():
+                        context_root = obs_cwd
+                if context_root is None:
+                    proj_raw = run_row.get("project_root")
+                    if isinstance(proj_raw, str) and proj_raw:
+                        proj_path = Path(proj_raw)
+                        if proj_path.is_dir():
+                            context_root = proj_path
                 diff_files.update(obs.get("diff_files", []))
                 diff_files.update(obs.get("untracked_files", []))
                 if obs.get("diff_artifact_ref"):
@@ -481,7 +865,8 @@ def build_blind_review_pack(
     omitted = sorted(diff_files.difference(patches))
     remaining = _MAX_DIFF_CHARS
     diff_hash = hashlib.sha256()
-    for name, patch in sorted(patches.items(), key=lambda item: (_diff_risk_priority(item[0]), item[0])):
+    ordered_patches = sorted(patches.items(), key=lambda item: (_diff_risk_priority(item[0]), item[0]))
+    for name, patch in ordered_patches:
         section = _sanitize_text(patch)
         diff_hash.update(patch.encode("utf-8"))
         diff_parts.append(section[:remaining])
@@ -491,6 +876,15 @@ def build_blind_review_pack(
     sanitized_diff = "".join(diff_parts)
     diff_sha256 = diff_hash.hexdigest()
     spec_digest = compute_spec_digest(selected_briefs)
+    context_body = ""
+    context_chars = 0
+    context_truncated = False
+    if include_context_pack and ordered_patches:
+        context_body, context_chars, context_truncated = _build_self_contained_context(
+            context_root,
+            ordered_patches,
+            max_chars=BLIND_REVIEW_MAX_CONTEXT_CHARS,
+        )
     sections = [
         f"# Blind Review Pack (`run={run_id}`, `target={target}`)",
         f"review_target: {target}",
@@ -499,6 +893,8 @@ def build_blind_review_pack(
         f"integration_state_id: {state_id or ''}",
         f"truncated: {json.dumps(bool(omitted))}",
         f"omitted_files: {json.dumps(omitted)}",
+        f"context_chars: {context_chars}",
+        f"context_truncated: {json.dumps(context_truncated)}",
         "",
         f"- **Spec Digest**: `{spec_digest}`",
         "",
@@ -526,6 +922,12 @@ def build_blind_review_pack(
         "```",
         "",
     ]
+    if include_context_pack and context_body:
+        sections.extend([
+            "## Self-Contained Review Context",
+            context_body,
+            "",
+        ])
 
     content = "\n".join(sections)
     identity = hashlib.sha256(content.encode()).hexdigest()[:16]
@@ -536,4 +938,5 @@ def build_blind_review_pack(
         implementer_families=sorted(implementer_families),
         diff_files_count=len(diff_files), truncated=bool(omitted), omitted_files=omitted,
         integration_state_id=state_id, diff_sha256=diff_sha256, spec_digest=spec_digest,
+        context_chars=context_chars, context_truncated=context_truncated,
     )

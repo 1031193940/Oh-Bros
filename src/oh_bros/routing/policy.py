@@ -44,6 +44,7 @@ class RoleRoutingOverride(BaseModel):
 
 class RoutingPolicy(RoleRoutingOverride):
     preset: Literal["default", "no_fast", "flagship"] = "default"
+    min_lane: Literal["fast", "standard", "deep"] | None = None
     min_tier: ModelTier = ModelTier.FAST
     on_tier_floor_unmet: TierAction = "fail"
     on_effort_floor_unmet: EffortAction = "clamp_max"

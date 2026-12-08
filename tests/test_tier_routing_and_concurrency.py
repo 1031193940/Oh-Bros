@@ -434,11 +434,11 @@ def test_tier_classifier_explicit_rule_inferred_layers() -> None:
 @pytest.mark.parametrize(
     "role, risk, expected",
     [
-        (TaskRole.EXPLORE, RiskLevel.LOW, ModelTier.FAST),
-        (TaskRole.EXPLORE, RiskLevel.MEDIUM, ModelTier.FAST),
+        (TaskRole.EXPLORE, RiskLevel.LOW, ModelTier.WORKHORSE),
+        (TaskRole.EXPLORE, RiskLevel.MEDIUM, ModelTier.WORKHORSE),
         (TaskRole.EXPLORE, RiskLevel.HIGH, ModelTier.FLAGSHIP),
         (TaskRole.DESIGN, RiskLevel.LOW, ModelTier.FLAGSHIP),
-        (TaskRole.IMPLEMENT, RiskLevel.MEDIUM, ModelTier.WORKHORSE),
+        (TaskRole.IMPLEMENT, RiskLevel.MEDIUM, ModelTier.FLAGSHIP),
         (TaskRole.IMPLEMENT, RiskLevel.HIGH, ModelTier.FLAGSHIP),
     ],
 )
@@ -808,8 +808,8 @@ def test_same_harness_two_workers_same_channel_different_tiers(oh_env: OhBrosPat
         vendor="deepseek",
     )
     d_flag = router.route(_brief(TaskRole.DESIGN, RiskLevel.LOW), [dsh])
-    d_work = router.route(_brief(TaskRole.IMPLEMENT, RiskLevel.MEDIUM), [dsh])
-    d_third = router.route(_brief(TaskRole.IMPLEMENT, RiskLevel.MEDIUM), [dsh])
+    d_work = router.route(_brief(TaskRole.EXPLORE, RiskLevel.LOW), [dsh])
+    d_third = router.route(_brief(TaskRole.EXPLORE, RiskLevel.LOW), [dsh])
     assert (d_flag.selected_tier, d_work.selected_tier) == ("flagship", "workhorse")
     assert d_flag.selected_model != d_work.selected_model
     assert d_flag.selected_provider_channel == d_work.selected_provider_channel == channel
