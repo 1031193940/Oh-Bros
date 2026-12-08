@@ -423,7 +423,14 @@ def _ensure_run_baseline_snapshot(
                 min_free_bytes=min_free_bytes,
                 copies=1,
             )
-            run_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                run_dir.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                if _is_snapshot_disk_full(exc):
+                    raise WorkspaceSnapshotError(
+                        f"Disk full while creating run directory '{run_dir}': {exc}"
+                    ) from exc
+                raise
             tmp = run_dir / f".baseline_snapshot.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
             try:
                 copy_tree_without_links(
@@ -435,7 +442,11 @@ def _ensure_run_baseline_snapshot(
                 )
                 try:
                     os.rename(tmp, baseline)
-                except OSError:
+                except OSError as exc:
+                    if _is_snapshot_disk_full(exc):
+                        raise WorkspaceSnapshotError(
+                            f"Disk full while publishing baseline snapshot '{baseline}': {exc}"
+                        ) from exc
                     if not baseline.is_dir():
                         raise
             finally:
@@ -925,6 +936,7 @@ def _run_claimed_attempt(
         ledger.set_task_paths(task_id, prompt_path=str(prompt_file))
 
     poisoned_workspace = True
+    hydrated_baseline_dir: Path | None = None
 
     def release_workspace() -> None:
         if ws is not None and ws.disposable and ws.mode != "direct":
@@ -932,6 +944,14 @@ def _run_claimed_attempt(
                 pool.release(repo_root=ws.project_root, work_dir=ws.work_dir, base_commit=ws.base_commit, poisoned=poisoned_workspace)
             else:
                 cleanup_workspace(ws)
+        if (
+            ws is not None
+            and hydrated_baseline_dir is not None
+            and hydrated_baseline_dir.exists()
+            and (ws.disposable or poisoned_workspace)
+        ):
+            # Disposable/poisoned non-Git attempts must not leak hydrated snapshot copies under runs_dir.
+            shutil.rmtree(hydrated_baseline_dir, ignore_errors=True)
 
     with ExitStack() as preparation:
         preparation.callback(release_workspace)
@@ -1000,7 +1020,14 @@ def _run_claimed_attempt(
                     max_files=contract.max_snapshot_files,
                     copies=1,
                 )
-                baselines_root.mkdir(parents=True, exist_ok=True)
+                try:
+                    baselines_root.mkdir(parents=True, exist_ok=True)
+                except OSError as exc:
+                    if _is_snapshot_disk_full(exc):
+                        raise WorkspaceSnapshotError(
+                            f"Disk full while creating hydrated baseline root '{baselines_root}': {exc}"
+                        ) from exc
+                    raise
                 staging = _make_snapshot_staging_dir(
                     baselines_root, f".staging-{ws.work_dir.name}-")
                 copy_tree_without_links(
@@ -1012,8 +1039,16 @@ def _run_claimed_attempt(
                 )
                 if target_baseline.exists():
                     shutil.rmtree(target_baseline, ignore_errors=True)
-                os.rename(staging, target_baseline)
+                try:
+                    os.rename(staging, target_baseline)
+                except OSError as exc:
+                    if _is_snapshot_disk_full(exc):
+                        raise WorkspaceSnapshotError(
+                            f"Disk full while publishing hydrated baseline '{target_baseline}': {exc}"
+                        ) from exc
+                    raise
                 staging = None
+                hydrated_baseline_dir = target_baseline
                 if (old_baseline_dir is not None and ws.owns_baseline_dir
                         and old_baseline_dir != target_baseline and old_baseline_dir.exists()):
                     shutil.rmtree(old_baseline_dir, ignore_errors=True)

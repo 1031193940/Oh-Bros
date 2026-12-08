@@ -1046,7 +1046,14 @@ def oh_bros_prepare(
     chosen = decision.selected_agent
     meta = _route_meta(decision)
 
-    if not (is_git and base_commit) and access_enum == AccessMode.WRITE:
+    if existing_run is not None:
+        snap_is_git, _, snap_head = detect_git_repo(contract_root)
+        stored_base = existing_run.get("base_commit")
+        snap_base: str | None = str(stored_base) if stored_base else snap_head
+    else:
+        snap_is_git, snap_base = is_git, base_commit
+
+    if not (snap_is_git and snap_base) and access_enum == AccessMode.WRITE:
         snap_contract = load_project_contract(contract_root)
         has_baseline = (paths.runs_dir / run_id / "baseline_snapshot").is_dir()
         wt_copies = 1 if chosen.agent_id == "native:self" else 2
