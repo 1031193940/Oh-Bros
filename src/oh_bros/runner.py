@@ -890,9 +890,24 @@ def _resolve_worktree_guard_key(path: Path) -> Path:
         return Path(os.path.abspath(os.fspath(path)))
 
 
-def _acquire_runner_selfcheck_guard(work_dir: Path, *, paths: OhBrosPaths | None = None) -> Path:
+def _acquire_runner_selfcheck_guard(
+    work_dir: Path,
+    *,
+    paths: OhBrosPaths | None = None,
+    task_id: str | None = None,
+    generation: str | None = None,
+) -> Path | None:
     guard_key = _resolve_worktree_guard_key(work_dir)
-    acquire_selfcheck_worktree_guard(work_dir, paths=paths)
+    if not acquire_selfcheck_worktree_guard(
+        work_dir,
+        **_supported_kwargs(
+            acquire_selfcheck_worktree_guard,
+            paths=paths,
+            task_id=task_id,
+            generation=generation,
+        ),
+    ):
+        return None
     with _ACTIVE_SELFCHECK_WORKTREES_LOCK:
         _ACTIVE_SELFCHECK_REFCOUNTS[guard_key] = _ACTIVE_SELFCHECK_REFCOUNTS.get(guard_key, 0) + 1
         _ACTIVE_SELFCHECK_WORKTREES.add(guard_key)
@@ -2037,7 +2052,16 @@ def _run_claimed_attempt(
                 return
             if lease_lost.is_set() or not (attempt_dir / SELFCHECK_REQUEST_NAME).exists():
                 return
-            guard_key = _acquire_runner_selfcheck_guard(ws.work_dir, paths=paths)
+            guard_key = _acquire_runner_selfcheck_guard(
+                ws.work_dir,
+                paths=paths,
+                task_id=task_id,
+                generation=slot_generation,
+            )
+            if guard_key is None:
+                if slot_generation is not None:
+                    lease_lost.set()
+                return
             worker_t = threading.Thread(
                 target=_run_selfcheck_worker,
                 args=(guard_key,),

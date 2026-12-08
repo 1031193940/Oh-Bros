@@ -101,53 +101,89 @@ def _selfcheck_sidecar_is_live(sc_lock: Path) -> bool:
     return pid_is_alive(pid)
 
 
-def acquire_selfcheck_worktree_guard(work_dir: Path, *, paths: OhBrosPaths | None = None) -> None:
-    """Mark `work_dir` busy in an active SelfCheckPortal run (in-process refcount + cross-process sidecar)."""
+def acquire_selfcheck_worktree_guard(
+    work_dir: Path,
+    *,
+    paths: OhBrosPaths | None = None,
+    task_id: str | None = None,
+    generation: str | None = None,
+) -> bool:
+    """Mark `work_dir` busy in an active SelfCheckPortal run (in-process refcount + cross-process sidecar).
+
+    For pooled worktree slots, acquires the bucket SQLite mutex (`WorktreePool._bucket_mutex_for`), verifies
+    the slot's main lock matches any supplied `generation`/`task_id`, and atomically writes
+    `<slot>.selfcheck.lock` before incrementing `_ACTIVE_SELFCHECK_COUNTS`. Fails closed (`False`) on any
+    ownership mismatch or I/O / SQLite error.
+    """
     key = _resolve_guard_key(work_dir)
     resolved = _resolve_pool_bucket_for_slot(work_dir, paths=paths)
-    with _ACTIVE_SELFCHECK_LOCK:
-        _ACTIVE_SELFCHECK_COUNTS[key] = _ACTIVE_SELFCHECK_COUNTS.get(key, 0) + 1
-        if resolved is not None:
-            bucket, slot = resolved
-            sc_lock = _selfcheck_lock_path(bucket, slot)
+    if resolved is None:
+        with _ACTIVE_SELFCHECK_LOCK:
+            _ACTIVE_SELFCHECK_COUNTS[key] = _ACTIVE_SELFCHECK_COUNTS.get(key, 0) + 1
+        return True
+
+    bucket, slot = resolved
+    lock = WorktreePool._locks_dir(bucket) / f"{slot.name}.lock"
+    sc_lock = _selfcheck_lock_path(bucket, slot)
+    tmp = sc_lock.with_name(f"{sc_lock.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
+    try:
+        with WorktreePool._bucket_mutex_for(bucket):
+            info = WorktreePool._read_lock(lock)
+            if generation is not None and (info is None or info.get("generation") != generation):
+                return False
+            if task_id is not None and (info is None or info.get("task_id") != task_id):
+                return False
             payload = {"pid": os.getpid(), "acquired_at": time.time()}
-            tmp = sc_lock.with_name(f"{sc_lock.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
-            try:
-                sc_lock.parent.mkdir(parents=True, exist_ok=True)
-                tmp.write_bytes(json.dumps(payload).encode("utf-8"))
-                tmp.replace(sc_lock)
-            except OSError:
-                try:
-                    tmp.unlink(missing_ok=True)
-                except OSError:
-                    pass
+            sc_lock.parent.mkdir(parents=True, exist_ok=True)
+            tmp.write_bytes(json.dumps(payload).encode("utf-8"))
+            tmp.replace(sc_lock)
+            with _ACTIVE_SELFCHECK_LOCK:
+                _ACTIVE_SELFCHECK_COUNTS[key] = _ACTIVE_SELFCHECK_COUNTS.get(key, 0) + 1
+            return True
+    except (OSError, sqlite3.Error):
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return False
 
 
 def release_selfcheck_worktree_guard(work_dir: Path, *, paths: OhBrosPaths | None = None) -> None:
     """Release one in-process SelfCheckPortal guard reference and unlink the sidecar when count hits 0."""
     key = _resolve_guard_key(work_dir)
     resolved = _resolve_pool_bucket_for_slot(work_dir, paths=paths)
-    with _ACTIVE_SELFCHECK_LOCK:
-        current = _ACTIVE_SELFCHECK_COUNTS.get(key, 0)
-        if current > 1:
-            _ACTIVE_SELFCHECK_COUNTS[key] = current - 1
-            return
-        _ACTIVE_SELFCHECK_COUNTS.pop(key, None)
-        if resolved is not None:
-            bucket, slot = resolved
-            sc_lock = _selfcheck_lock_path(bucket, slot)
-            try:
-                info = WorktreePool._read_lock(sc_lock)
-                if info is None:
-                    return
+
+    def _decrement_and_unlink(bucket: Path | None, slot: Path | None) -> None:
+        with _ACTIVE_SELFCHECK_LOCK:
+            current = _ACTIVE_SELFCHECK_COUNTS.get(key, 0)
+            if current > 1:
+                _ACTIVE_SELFCHECK_COUNTS[key] = current - 1
+                return
+            _ACTIVE_SELFCHECK_COUNTS.pop(key, None)
+            if bucket is not None and slot is not None:
+                sc_lock = _selfcheck_lock_path(bucket, slot)
                 try:
-                    pid = int(info.get("pid", 0))
-                except (TypeError, ValueError):
-                    pid = 0
-                if pid in (0, os.getpid()) or not pid_is_alive(pid):
-                    sc_lock.unlink(missing_ok=True)
-            except OSError:
-                pass
+                    info = WorktreePool._read_lock(sc_lock)
+                    if info is None:
+                        return
+                    try:
+                        pid = int(info.get("pid", 0))
+                    except (TypeError, ValueError):
+                        pid = 0
+                    if pid in (0, os.getpid()) or not pid_is_alive(pid):
+                        sc_lock.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    if resolved is not None and resolved[0].is_dir():
+        bucket, slot = resolved
+        try:
+            with WorktreePool._bucket_mutex_for(bucket):
+                _decrement_and_unlink(bucket, slot)
+            return
+        except (OSError, sqlite3.Error):
+            pass
+    _decrement_and_unlink(resolved[0] if resolved is not None else None, resolved[1] if resolved is not None else None)
 
 
 def is_worktree_busy_in_selfcheck(work_dir: Path, *, paths: OhBrosPaths | None = None) -> bool:
@@ -227,10 +263,11 @@ class WorktreePool:
                 return True
         return _selfcheck_sidecar_is_live(_selfcheck_lock_path(bucket, slot))
 
+    @staticmethod
     @contextmanager
-    def _bucket_mutex(self, bucket: Path) -> Iterator[None]:
+    def _bucket_mutex_for(bucket: Path) -> Iterator[None]:
         """Short cross-process critical section (auto-released if the holder dies)."""
-        locks = self._locks_dir(bucket)
+        locks = WorktreePool._locks_dir(bucket)
         locks.mkdir(parents=True, exist_ok=True)
         with closing(sqlite3.connect(str(locks / ".mutex.sqlite"), timeout=60)) as mutex:
             mutex.execute("BEGIN IMMEDIATE")
@@ -241,6 +278,12 @@ class WorktreePool:
                     mutex.execute("ROLLBACK")
                 except sqlite3.Error:
                     pass
+
+    @contextmanager
+    def _bucket_mutex(self, bucket: Path) -> Iterator[None]:
+        """Short cross-process critical section (auto-released if the holder dies)."""
+        with self._bucket_mutex_for(bucket):
+            yield
 
     @staticmethod
     def _read_lock(lock: Path) -> dict[str, Any] | None:
@@ -473,7 +516,14 @@ class WorktreePool:
 
         For pooled slots, ownership is verified under the bucket mutex BEFORE any reset/destroy/unlock. This
         prevents a slow attempt from clobbering a slot that was re-borrowed by a newer task after its lock was
-        reclaimed (the review's `release` generation/ownership finding).
+        reclaimed (the review's `release` generation/ownership finding). Whenever `task_id` is supplied, the
+        on-disk lock MUST record the exact same `task_id` (`info.get("task_id") == task_id`; an unowned
+        `task_id=None` lock never satisfies a keyed release).
+
+        Unkeyed `release(work_dir=slot)` across sequential `lease_mode="pid"` reuse on the same `WorktreePool`
+        instance is preserved solely for backward compatibility with frozen single-owner sequential callers
+        (`test_v05_phase1_fpy_pool_spec.py:216-219`), while concurrent/production callers (`runner.py`,
+        `bench.py`) MUST pass explicit `generation=pool.get_lock_generation(slot)`.
         """
         current_bucket = _pool_bucket(repo_root, paths=self.paths)
         key = self._slot_key(work_dir)
@@ -625,7 +675,7 @@ class WorktreePool:
                 mant = self._write_lock(lock, None, lease_mode="pid")
             else:
                 lock_live = self._lock_is_live(lock)
-                if task_id is not None and info.get("task_id") not in (None, task_id):
+                if task_id is not None and info.get("task_id") != task_id:
                     return False
                 if generation is not None:
                     if info.get("generation") != generation:
@@ -646,7 +696,7 @@ class WorktreePool:
                     if recorded is not None:
                         if info.get("generation") != recorded[1]:
                             return False
-                        if task_id is not None and recorded[0] not in (None, task_id):
+                        if task_id is not None and recorded[0] != task_id:
                             return False
                         pid = int(info.get("pid", 0) or 0)
                         if pid not in (0, os.getpid()) and lock_live:

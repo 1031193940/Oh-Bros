@@ -291,6 +291,21 @@ def _extract_fallback_content_paths(content: Any) -> list[str]:
     return found
 
 
+def _extract_string_leaves(value: Any, *, max_depth: int = 16) -> list[str]:
+    """Recursively extract non-empty stripped string leaves from a string or nested list/tuple."""
+    if max_depth < 0:
+        return []
+    if isinstance(value, str):
+        s = value.strip()
+        return [s] if s else []
+    if isinstance(value, (list, tuple)):
+        leaves: list[str] = []
+        for item in value:
+            leaves.extend(_extract_string_leaves(item, max_depth=max_depth - 1))
+        return leaves
+    return []
+
+
 def _extract_mapping_paths(
     mapping: dict[str, Any],
     allowed_keys: frozenset[str],
@@ -306,7 +321,7 @@ def _extract_mapping_paths(
             return
         if isinstance(val, dict):
             paths.extend(_extract_mapping_paths(val, allowed_keys, max_depth=depth))
-        elif isinstance(val, list):
+        elif isinstance(val, (list, tuple)):
             for item in val:
                 _walk_nested(item, depth - 1)
 
@@ -314,25 +329,66 @@ def _extract_mapping_paths(
         if not isinstance(key, str):
             continue
         if key.casefold() in allowed_keys:
-            if isinstance(value, str) and value.strip():
-                paths.append(value.strip())
-            elif isinstance(value, list):
-                for item in value:
-                    if isinstance(item, str) and item.strip():
-                        paths.append(item.strip())
-                    elif isinstance(item, (dict, list)):
-                        _walk_nested(item, max_depth - 1)
+            if isinstance(value, str):
+                paths.extend(_extract_string_leaves(value, max_depth=max_depth))
+            elif isinstance(value, (list, tuple)):
+                paths.extend(_extract_string_leaves(value, max_depth=max_depth))
+                _walk_nested(value, max_depth - 1)
             elif isinstance(value, dict):
                 _walk_nested(value, max_depth - 1)
-        elif isinstance(value, (dict, list)):
+        elif isinstance(value, (dict, list, tuple)):
             _walk_nested(value, max_depth - 1)
     return paths
 
 
+def _extract_partial_json_list_values(
+    text: str,
+    start: int,
+    allowed_keys: frozenset[str],
+    *,
+    collect_strings: bool,
+    max_depth: int = 16,
+) -> list[str]:
+    """Best-effort extract path leaves / nested mappings from an incomplete JSON array at `text[start] == '['`."""
+    if max_depth < 0 or start >= len(text) or text[start] != "[":
+        return []
+    dec, paths, idx, n = json.JSONDecoder(), [], start + 1, len(text)
+    while idx < n:
+        while idx < n and text[idx] in " \t\r\n,":
+            idx += 1
+        if idx >= n or text[idx] == "]":
+            break
+        try:
+            val, idx = dec.raw_decode(text, idx)
+        except (ValueError, RecursionError):
+            if text[idx] == "[":
+                paths.extend(
+                    _extract_partial_json_list_values(
+                        text,
+                        idx,
+                        allowed_keys,
+                        collect_strings=collect_strings,
+                        max_depth=max_depth - 1,
+                    )
+                )
+            elif text[idx] == "{":
+                paths.extend(
+                    _extract_partial_json_object_paths(text, idx, allowed_keys, max_depth=max_depth - 1)
+                )
+            break
+        if collect_strings:
+            paths.extend(_extract_string_leaves(val, max_depth=max_depth))
+        if isinstance(val, (dict, list, tuple)):
+            paths.extend(_extract_mapping_paths({"": val}, allowed_keys, max_depth=max_depth))
+    return paths
+
+
 def _extract_partial_json_object_paths(
-    text: str, start: int, allowed_keys: frozenset[str]
+    text: str, start: int, allowed_keys: frozenset[str], *, max_depth: int = 16
 ) -> list[str]:
     """Best-effort extract path fields from an incomplete JSON object starting at `text[start] == '{'`."""
+    if max_depth < 0 or start >= len(text) or text[start] != "{":
+        return []
     dec, paths, idx, n = json.JSONDecoder(), [], start + 1, len(text)
     while idx < n:
         while idx < n and text[idx] in " \t\r\n,":
@@ -348,11 +404,32 @@ def _extract_partial_json_object_paths(
             idx += 1
             while idx < n and text[idx] in " \t\r\n":
                 idx += 1
-            val, idx = dec.raw_decode(text, idx)
         except (ValueError, RecursionError):
             break
+        val_start = idx
+        try:
+            val, idx = dec.raw_decode(text, val_start)
+        except (ValueError, RecursionError):
+            if isinstance(key, str) and val_start < n:
+                if text[val_start] == "[":
+                    paths.extend(
+                        _extract_partial_json_list_values(
+                            text,
+                            val_start,
+                            allowed_keys,
+                            collect_strings=(key.casefold() in allowed_keys),
+                            max_depth=max_depth - 1,
+                        )
+                    )
+                elif text[val_start] == "{":
+                    paths.extend(
+                        _extract_partial_json_object_paths(
+                            text, val_start, allowed_keys, max_depth=max_depth - 1
+                        )
+                    )
+            break
         if isinstance(key, str):
-            paths.extend(_extract_mapping_paths({key: val}, allowed_keys))
+            paths.extend(_extract_mapping_paths({key: val}, allowed_keys, max_depth=max_depth))
     return paths
 
 

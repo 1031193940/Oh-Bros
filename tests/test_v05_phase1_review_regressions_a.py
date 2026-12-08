@@ -1344,15 +1344,21 @@ def test_r3_auto_handoff_single_fd_verified_bytes_no_double_read(
         m.setattr(os, "O_NONBLOCK", fake_nonblock, raising=False)
         m.setattr(os, "O_DIRECTORY", fake_dir, raising=False)
         calls: list[tuple[Any, int, Any]] = []
-        fds = iter(range(300, 320))
+        fds = iter(range(300, 400))
         m.setattr(os, "open", lambda p, f, *a, dir_fd=None: calls.append((p, f, dir_fd)) or next(fds))
         m.setattr(os, "close", lambda fd: None)
         fifo_stat = os.stat_result((stat_mod.S_IFIFO | 0o600, 0, 0, 1, 0, 0, 0, 0, 0, 0))
         m.setattr(os, "fstat", lambda fd: fifo_stat)
         assert mcp_server._resolve_auto_handoff_bytes(row, paths=paths) == ("clean_base", None, None)
-        assert calls[0][0] == os.path.abspath(str(paths.runs_dir))
-        assert (calls[0][1] & fake_nofollow) == fake_nofollow
+        assert calls[0][0] == "/"
+        assert (calls[0][1] & fake_dir) == fake_dir
+        assert calls[0][2] is None
+        assert len(calls) >= 3
+        for _, flags, dfd in calls[1:-1]:
+            assert dfd is not None
+            assert (flags & (fake_dir | fake_nofollow)) == (fake_dir | fake_nofollow)
         assert calls[-1][0] == "diff.patch"
+        assert calls[-1][2] is not None
         assert (calls[-1][1] & (fake_nofollow | fake_nonblock)) == (fake_nofollow | fake_nonblock)
 
     # 4. End-to-end `oh_bros_decide(..., handoff_mode="auto")` MUST NEVER re-read `diff.patch` after
@@ -1657,58 +1663,66 @@ def test_r4_auto_handoff_posix_opens_abspath_no_resolve_and_verifies_samestat(
     fake_nofollow = 0x20000
     fake_nonblock = 0x800
     fake_dir = 0x10000
+    fake_cloexec = 0x80000
 
-    # 1. Verify runs_dir.resolve() is NEVER called on POSIX, and happy path verifies samestat + reads bytes.
-    orig_resolve = Path.resolve
+    # 1. Verify full step-by-step walk from `/` through runs_canonical.parts[1:] + rel_parts and samestat proof.
     real_lstat = os.lstat
     patch_stat = real_lstat(patch)
     other_stat = real_lstat(other)
-    patch_abs = os.path.abspath(str(patch))
-
-    def _forbid_resolve(self: Path, *args: Any, **kwargs: Any) -> Path:
-        raise AssertionError(f"Path.resolve() must not be called on POSIX auto-handoff: {self}")
+    runs_canonical = paths.runs_dir.resolve()
+    expected_canonical = runs_canonical / RUN / "tasks" / task_id / "a1" / "diff.patch"
+    expected_canonical_str = str(expected_canonical)
 
     with monkeypatch.context() as m:
         m.setattr(mcp_server.sys, "platform", "linux")
-        m.setattr(Path, "resolve", _forbid_resolve)
         m.setattr(os, "O_NOFOLLOW", fake_nofollow, raising=False)
         m.setattr(os, "O_NONBLOCK", fake_nonblock, raising=False)
         m.setattr(os, "O_DIRECTORY", fake_dir, raising=False)
+        m.setattr(os, "O_CLOEXEC", fake_cloexec, raising=False)
 
         open_calls: list[tuple[Any, int, Any]] = []
-        fds = iter(range(400, 420))
+        closed_fds: list[int] = []
+        fds = iter(range(400, 500))
         m.setattr(os, "open", lambda p, f, *a, dir_fd=None: open_calls.append((p, f, dir_fd)) or next(fds))
-        m.setattr(os, "close", lambda fd: None)
+        m.setattr(os, "close", lambda fd: closed_fds.append(fd))
         m.setattr(os, "fstat", lambda fd: patch_stat)
         chunks = iter([expected_bytes, b""])
         m.setattr(os, "read", lambda fd, n: next(chunks))
 
         mode, out_path, out_bytes = mcp_server._resolve_auto_handoff_bytes(row, paths=paths)
         assert mode == "carry_diff" and out_path == patch and out_bytes == expected_bytes
-        assert open_calls[0][0] == os.path.abspath(str(paths.runs_dir))
-        assert (open_calls[0][1] & (fake_dir | fake_nofollow)) == (fake_dir | fake_nofollow)
+        assert open_calls[0][0] == "/"
+        assert (open_calls[0][1] & (fake_dir | fake_cloexec)) == (fake_dir | fake_cloexec)
         assert open_calls[0][2] is None
-        assert [c[0] for c in open_calls[1:]] == [RUN, "tasks", task_id, "a1", "diff.patch"]
+        expected_walk = [*runs_canonical.parts[1:], RUN, "tasks", task_id, "a1", "diff.patch"]
+        assert [c[0] for c in open_calls[1:]] == expected_walk
         assert all(c[2] is not None for c in open_calls[1:])
+        for _, flags, _ in open_calls[1:-1]:
+            assert (flags & (fake_dir | fake_nofollow | fake_cloexec)) == (fake_dir | fake_nofollow | fake_cloexec)
+        assert (open_calls[-1][1] & (fake_nofollow | fake_nonblock | fake_cloexec)) == (
+            fake_nofollow | fake_nonblock | fake_cloexec
+        )
+        # Every opened fd (including intermediate parent dir_fds and final leaf_fd) was closed cleanly.
+        assert len(closed_fds) == len(open_calls)
 
-        # 2. If runs_dir was swapped to a symlink -> os.open raises ELOOP -> fails closed!
+        # 2. If any walked directory component was swapped to a symlink -> os.open raises ELOOP -> fails closed!
         def _eloop_open(p: Any, f: int, *a: Any, dir_fd: Any = None) -> int:
-            raise OSError(errno.ELOOP, "Too many levels of symbolic links")
+            if p == runs_canonical.parts[-1]:
+                raise OSError(errno.ELOOP, "Too many levels of symbolic links")
+            return next(fds)
 
         m.setattr(os, "open", _eloop_open)
         assert mcp_server._resolve_auto_handoff_bytes(row, paths=paths) == ("clean_base", None, None)
 
         # 3. If leaf lstat inode mismatches fstat(leaf_fd) (TOCTOU swap!) -> samestat fails closed!
-        fds2 = iter(range(500, 520))
+        fds2 = iter(range(500, 600))
         m.setattr(os, "open", lambda p, f, *a, dir_fd=None: next(fds2))
         m.setattr(
             os,
             "lstat",
-            lambda p: other_stat if os.path.abspath(str(p)) == patch_abs else real_lstat(p),
+            lambda p: other_stat if str(p) == expected_canonical_str else real_lstat(p),
         )
         assert mcp_server._resolve_auto_handoff_bytes(row, paths=paths) == ("clean_base", None, None)
-
-    assert orig_resolve(patch) == patch.resolve()
 
 
 def test_r4_context_pack_v2_cache_key_and_strict_utf8_binary_filter(
@@ -1770,3 +1784,295 @@ def test_r4_context_pack_v2_cache_key_and_strict_utf8_binary_filter(
             max_lines_per_file=400,
         )
     assert v1_id != pack_v2.pack_id
+
+
+# ── Codex Round-5 Regressions (Track A) ─────────────────────────────────────
+
+
+def test_r5_selfcheck_guard_mutex_ownership_and_fail_closed_on_io_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from contextlib import contextmanager
+
+    wt_root = tmp_path / "wt"
+    monkeypatch.setenv("OH_BROS_WORKTREE_ROOT", str(wt_root))
+    paths = resolve_paths()
+    repo = tmp_path / "repo"
+    head = init_repo(repo)
+    ledger = make_ledger(tmp_path)
+
+    tid = prep(ledger, repo, "r5-sc-owner", write_scope=["src/a.py"])
+    pool = worktree_pool.WorktreePool(ledger=ledger, paths=paths)
+    pool.max_pool = 1
+    bucket = worktree_pool._pool_bucket(repo, paths=paths)
+    slot, _ = pool.acquire(
+        repo_root=repo, base_commit=head, target_dir=wt_root / "fb", task_id=tid, lease_mode="task"
+    )
+    gen = pool.get_lock_generation(slot)
+    assert gen is not None
+    lock = pool._lock_path(bucket, slot)
+    sc_lock = bucket / worktree_pool._LOCKS_DIRNAME / f"{slot.name}.selfcheck.lock"
+    key = slot.resolve()
+
+    # 1. Acquires WorktreePool._bucket_mutex_for(bucket) and succeeds with matching task_id + generation.
+    mutex_buckets: list[Path] = []
+    real_mutex_for = worktree_pool.WorktreePool._bucket_mutex_for
+
+    @contextmanager
+    def _tracking_mutex(b: Path) -> Any:
+        mutex_buckets.append(b)
+        with real_mutex_for(b):
+            yield
+
+    with monkeypatch.context() as m:
+        m.setattr(worktree_pool.WorktreePool, "_bucket_mutex_for", staticmethod(_tracking_mutex))
+        assert worktree_pool.acquire_selfcheck_worktree_guard(
+            slot, paths=paths, task_id=tid, generation=gen
+        ) is True
+        assert mutex_buckets == [bucket.resolve()]
+        assert sc_lock.is_file()
+        assert worktree_pool._ACTIVE_SELFCHECK_COUNTS.get(key) == 1
+        worktree_pool.release_selfcheck_worktree_guard(slot, paths=paths)
+        assert not sc_lock.exists()
+        assert key not in worktree_pool._ACTIVE_SELFCHECK_COUNTS
+
+    # 2. Wrong generation or wrong task_id MUST return False without writing sidecar or incrementing refcount!
+    assert worktree_pool.acquire_selfcheck_worktree_guard(
+        slot, paths=paths, task_id=tid, generation="stale-gen"
+    ) is False
+    assert worktree_pool.acquire_selfcheck_worktree_guard(
+        slot, paths=paths, task_id="other-task", generation=gen
+    ) is False
+    assert not sc_lock.exists()
+    assert key not in worktree_pool._ACTIVE_SELFCHECK_COUNTS
+
+    # 3. Missing main lock fails closed when task_id or generation is supplied.
+    saved_lock = lock.read_bytes()
+    lock.unlink()
+    try:
+        assert worktree_pool.acquire_selfcheck_worktree_guard(
+            slot, paths=paths, task_id=tid
+        ) is False
+        assert worktree_pool.acquire_selfcheck_worktree_guard(
+            slot, paths=paths, generation=gen
+        ) is False
+        assert not sc_lock.exists()
+        assert key not in worktree_pool._ACTIVE_SELFCHECK_COUNTS
+    finally:
+        lock.write_bytes(saved_lock)
+
+    # 4. OSError during sidecar write/replace MUST fail closed (return False, clean tmp, NO refcount increment!).
+    real_replace = Path.replace
+
+    def _fail_sc_replace(self: Path, target: Path) -> Path:
+        if target == sc_lock:
+            raise OSError("simulated permission denied on .selfcheck.lock")
+        return real_replace(self, target)
+
+    with monkeypatch.context() as m:
+        m.setattr(Path, "replace", _fail_sc_replace)
+        assert worktree_pool.acquire_selfcheck_worktree_guard(
+            slot, paths=paths, task_id=tid, generation=gen
+        ) is False
+    assert not sc_lock.exists()
+    assert not list((bucket / worktree_pool._LOCKS_DIRNAME).glob("*.tmp"))
+    assert key not in worktree_pool._ACTIVE_SELFCHECK_COUNTS
+
+    # 5. sqlite3.Error while acquiring bucket mutex MUST fail closed (return False, NO refcount increment!).
+    @contextmanager
+    def _failing_mutex(b: Path) -> Any:
+        raise sqlite3.OperationalError("database is locked")
+        yield  # pragma: no cover
+
+    with monkeypatch.context() as m:
+        m.setattr(worktree_pool.WorktreePool, "_bucket_mutex_for", staticmethod(_failing_mutex))
+        assert worktree_pool.acquire_selfcheck_worktree_guard(
+            slot, paths=paths, task_id=tid, generation=gen
+        ) is False
+    assert not sc_lock.exists()
+    assert key not in worktree_pool._ACTIVE_SELFCHECK_COUNTS
+
+    # 6. Dedicated non-pooled worktree returns True and tracks in-process refcount cleanly.
+    dedicated = tmp_path / "dedicated_wt"
+    dedicated.mkdir()
+    assert worktree_pool.acquire_selfcheck_worktree_guard(
+        dedicated, paths=paths, task_id=tid, generation=None
+    ) is True
+    assert worktree_pool._ACTIVE_SELFCHECK_COUNTS.get(dedicated.resolve()) == 1
+    worktree_pool.release_selfcheck_worktree_guard(dedicated, paths=paths)
+    assert dedicated.resolve() not in worktree_pool._ACTIVE_SELFCHECK_COUNTS
+
+
+def test_r5_release_strict_task_id_equality_rejects_unowned_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bucket = tmp_path / "pool" / "bucket"
+    pool = make_pool(bucket, monkeypatch)
+    slot = bucket / "slot-strict-task"
+    marker = put(slot, "keep.txt", "keep")
+    lock = pool._lock_path(bucket, slot)
+    # Disk lock is held by a `task_id=None` pid borrower (unowned task_id).
+    put_lock(lock, pid=os.getpid(), task_id=None, lease_mode="pid", generation="unowned-gen")
+    pool._acquired[pool._slot_key(slot)] = (None, "unowned-gen")
+
+    calls: list[str] = []
+    monkeypatch.setattr(pool, "_reset_pooled_worktree", lambda *a, **kw: calls.append("reset") or True)
+    monkeypatch.setattr(pool, "_destroy_worktree", lambda *a, **kw: calls.append("destroy"))
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    # Passing a non-None task_id MUST NEVER match an on-disk lock with `task_id=None` (even with same generation!).
+    pool.release(repo_root=repo, work_dir=slot, base_commit="base", task_id="t-caller")
+    pool.release(
+        repo_root=repo, work_dir=slot, base_commit="base", task_id="t-caller", generation="unowned-gen"
+    )
+    assert calls == []
+    assert marker.read_text(encoding="utf-8") == "keep"
+    assert json.loads(lock.read_text(encoding="utf-8"))["generation"] == "unowned-gen"
+
+    # Explicit matching `task_id=None` + `generation="unowned-gen"` succeeds cleanly.
+    pool.release(repo_root=repo, work_dir=slot, base_commit="base", task_id=None, generation="unowned-gen")
+    assert calls == ["reset"]
+    assert not lock.exists()
+
+
+def test_r5_auto_handoff_posix_pre_resolve_guard_and_macos_var_canonicalization(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from oh_bros import mcp_server
+
+    paths = resolve_paths()
+    task_id = "t-r5-guard"
+    patch = auto_patch(tmp_path, task_id, 1)
+    expected_bytes = patch.read_bytes()
+    row = row_for(task_id, 1, {"task_id": task_id, "attempt": 1, "observed": obs_for(patch)})
+
+    # 1. Symlinked `runs_dir` OR `data_dir` MUST be rejected BEFORE `Path.resolve()` is ever called!
+    for bad_dir in (paths.runs_dir, paths.data_dir):
+        resolve_called = False
+        orig_resolve = Path.resolve
+
+        def _fail_if_resolve(self: Path, *args: Any, **kwargs: Any) -> Path:
+            nonlocal resolve_called
+            resolve_called = True
+            return orig_resolve(self, *args, **kwargs)
+
+        with monkeypatch.context() as m:
+            m.setattr(mcp_server.sys, "platform", "linux")
+            m.setattr(mcp_server, "is_reparse_or_symlink", lambda p, bd=bad_dir: Path(p) == bd)
+            m.setattr(Path, "resolve", _fail_if_resolve)
+            assert mcp_server._resolve_auto_handoff_bytes(row, paths=paths) == ("clean_base", None, None)
+            assert resolve_called is False
+
+    # 2. Simulate macOS OS-level `/var` -> `/private/var` ancestor symlink:
+    #    `data_dir` and `runs_dir` are real dirs, while an ancestor resolves to a canonical prefix.
+    fake_nofollow = 0x20000
+    fake_nonblock = 0x800
+    fake_dir = 0x10000
+    fake_cloexec = 0x80000
+    patch_stat = os.lstat(patch)
+    canon_runs = tmp_path / "private" / "data" / "runs"
+    canon_patch = canon_runs / RUN / "tasks" / task_id / "a1" / "diff.patch"
+    canon_patch.parent.mkdir(parents=True, exist_ok=True)
+    canon_patch.write_bytes(expected_bytes)
+    orig_resolve = Path.resolve
+
+    def _macos_resolve(self: Path, *args: Any, **kwargs: Any) -> Path:
+        if self == paths.runs_dir:
+            return canon_runs.resolve()
+        if self == patch:
+            return canon_patch.resolve()
+        return orig_resolve(self, *args, **kwargs)
+
+    with monkeypatch.context() as m:
+        m.setattr(mcp_server.sys, "platform", "darwin")
+        m.setattr(Path, "resolve", _macos_resolve)
+        m.setattr(os, "O_NOFOLLOW", fake_nofollow, raising=False)
+        m.setattr(os, "O_NONBLOCK", fake_nonblock, raising=False)
+        m.setattr(os, "O_DIRECTORY", fake_dir, raising=False)
+        m.setattr(os, "O_CLOEXEC", fake_cloexec, raising=False)
+        open_calls: list[tuple[Any, int, Any]] = []
+        fds = iter(range(700, 800))
+        m.setattr(os, "open", lambda p, f, *a, dir_fd=None: open_calls.append((p, f, dir_fd)) or next(fds))
+        m.setattr(os, "close", lambda fd: None)
+        m.setattr(os, "fstat", lambda fd: patch_stat)
+        m.setattr(os, "lstat", lambda p: patch_stat if str(p) == str(canon_patch.resolve()) else os.stat(p))
+        chunks = iter([expected_bytes, b""])
+        m.setattr(os, "read", lambda fd, n: next(chunks))
+
+        mode, out_path, out_bytes = mcp_server._resolve_auto_handoff_bytes(row, paths=paths)
+        assert mode == "carry_diff" and out_path == patch and out_bytes == expected_bytes
+        assert open_calls[0][0] == "/"
+        assert [c[0] for c in open_calls[1:]] == [
+            *canon_runs.resolve().parts[1:], RUN, "tasks", task_id, "a1", "diff.patch"
+        ]
+
+        # A symlink component under `runs_dir` MUST still be rejected!
+        m.setattr(mcp_server, "is_reparse_or_symlink", lambda p: Path(p) == patch.parent)
+        assert mcp_server._resolve_auto_handoff_bytes(row, paths=paths) == ("clean_base", None, None)
+
+
+def test_r5_context_pack_streaming_strict_utf8_across_512k_boundary_and_tail_binary(
+    tmp_path: Path,
+) -> None:
+    work = tmp_path / "work"
+    work.mkdir()
+    resolved = work.resolve()
+    cap = context_pack._MAX_FILE_BYTES  # 524,288 bytes (8 * 64 KiB)
+
+    # 1. Valid 3-byte Chinese char '中' straddling byte 524,288 (`b"\xe4"` at 524287, `b"\xb8\xad"` at 524288..524289).
+    zh_bytes = "中".encode("utf-8")
+    assert len(zh_bytes) == 3
+    put(work, "zh_straddle.py", b"a" * (cap - 1) + zh_bytes + b"b" * 1000)
+    zh_text = context_pack._read_text_safe(work, resolved, "zh_straddle.py")
+    assert zh_text is not None
+    assert zh_text == ("a" * (cap - 1) + "中")
+
+    # 2. Valid 4-byte emoji '🚀' straddling byte 524,288 (2 bytes before, 2 bytes after).
+    emoji_bytes = "🚀".encode("utf-8")
+    assert len(emoji_bytes) == 4
+    put(work, "emoji_straddle.py", b"x" * (cap - 2) + emoji_bytes + b"y" * 2048)
+    emoji_text = context_pack._read_text_safe(work, resolved, "emoji_straddle.py")
+    assert emoji_text is not None
+    assert emoji_text == ("x" * (cap - 2) + "🚀")
+
+    # 3. NUL byte AFTER byte 524,288 MUST still reject the entire file as binary!
+    put(work, "tail_nul.dat", b"TAIL_NUL_HEAD_SENTINEL\n" + b"a" * (cap + 70_000) + b"\x00tail")
+    assert context_pack._read_text_safe(work, resolved, "tail_nul.dat") is None
+
+    # 4. Invalid UTF-8 byte AFTER byte 524,288 MUST still reject the entire file as binary!
+    put(work, "tail_bad_utf8.dat", b"TAIL_BAD_UTF8_HEAD_SENTINEL\n" + b"a" * (cap + 70_000) + b"\xff\xfe")
+    assert context_pack._read_text_safe(work, resolved, "tail_bad_utf8.dat") is None
+
+    # 5. Truncated multi-byte UTF-8 sequence at EOF past 512 KiB MUST reject via `final=True` flush!
+    put(work, "tail_truncated_utf8.dat", b"a" * (cap + 10_000) + b"\xe4\xb8")
+    assert context_pack._read_text_safe(work, resolved, "tail_truncated_utf8.dat") is None
+
+    # 6. `build_context_pack` embeds valid straddling UTF-8 file, excludes >512 KiB tail-binary
+    #    check-referenced files, and never embeds head bytes of explicit >512 KiB binary files.
+    from oh_bros.contracts import AcceptanceCriterion
+
+    brief = TaskBrief(
+        goal="check utf8 streaming",
+        write_scope=["zh_straddle.py"],
+        files=["tail_nul.dat"],
+    )
+    checks = [
+        AcceptanceCriterion(
+            id="chk",
+            text="chk",
+            check="python zh_straddle.py tail_bad_utf8.dat",
+        )
+    ]
+    pack = context_pack.build_context_pack(
+        work_dir=work,
+        project_root=work,
+        base_commit="",
+        brief=brief,
+        contract=ProjectContract(),
+        all_checks=checks,
+    )
+    assert "zh_straddle.py" in pack.included_files
+    assert "tail_bad_utf8.dat" not in pack.included_files
+    assert "TAIL_NUL_HEAD_SENTINEL" not in pack.rendered_markdown
+    assert "TAIL_BAD_UTF8_HEAD_SENTINEL" not in pack.rendered_markdown

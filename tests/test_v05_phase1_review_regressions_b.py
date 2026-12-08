@@ -1974,3 +1974,162 @@ def test_r4_benchmark1_multi_package_fixture_and_clean_arm_instructions(tmp_path
     ):
         assert expected_inc in pack.included_files
     assert any(c.get("file") == "src/invoice.py" for c in pack.symbol_callers)
+
+
+# ── Codex Round-5 Regressions (Track B) ─────────────────────────────────────
+
+
+def test_r5_runner_selfcheck_guard_failure_aborts_without_launching_thread(
+    lab: SimpleNamespace, stub_worker: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from oh_bros.workspace import worktree_pool as wp
+
+    tid = _prepare_task(
+        lab,
+        "r5-reborrowed-slot-selfcheck",
+        access="write",
+        write_scope=["core.py"],
+        acceptance_criteria=[_criterion("unit", f'"{sys.executable}" -c "print(1)"')],
+        timeout_s=20,
+    )
+
+    observed_guard_args: list[dict[str, Any]] = []
+    portal_called = False
+    orig_guard = runner.acquire_selfcheck_worktree_guard
+
+    def _spy_guard(
+        work_dir: Path,
+        *,
+        paths: Any = None,
+        task_id: str | None = None,
+        generation: str | None = None,
+    ) -> bool:
+        observed_guard_args.append({"work_dir": work_dir, "task_id": task_id, "generation": generation})
+        # Simulate another task having reclaimed & re-borrowed this pooled slot before selfcheck guard ran!
+        bucket = work_dir.resolve().parent
+        lock = bucket / wp._LOCKS_DIRNAME / f"{work_dir.name}.lock"
+        lock.write_text(
+            json.dumps({
+                "pid": os.getpid(),
+                "task_id": "t-other-borrower",
+                "lease_mode": "task",
+                "acquired_at": time.time(),
+                "generation": "reborrowed-gen",
+            }),
+            encoding="utf-8",
+        )
+        return orig_guard(work_dir, paths=paths, task_id=task_id, generation=generation)
+
+    def _forbid_portal(self: SelfCheckPortal, **kw: Any) -> dict[str, Any] | None:
+        nonlocal portal_called
+        portal_called = True
+        return None
+
+    monkeypatch.setattr(runner, "acquire_selfcheck_worktree_guard", _spy_guard)
+    monkeypatch.setattr(SelfCheckPortal, "poll_and_run", _forbid_portal)
+
+    stub_worker.scripts["r5-reborrowed-slot-selfcheck"] = (
+        "(attempt / 'SELFCHECK_REQUEST').touch()\n"
+        "time.sleep(10)\n"
+    )
+
+    t0 = time.monotonic()
+    res = runner.execute_task(tid, paths=lab.paths)
+    elapsed = time.monotonic() - t0
+
+    assert elapsed < 5.0
+    assert observed_guard_args, "runner must pass task_id and slot_generation to acquire_selfcheck_worktree_guard"
+    assert observed_guard_args[0]["task_id"] == tid
+    assert isinstance(observed_guard_args[0]["generation"], str) and observed_guard_args[0]["generation"]
+    assert portal_called is False
+    assert res.state == TaskState.INTERRUPTED
+    assert res.observed.failure_kind == FailureKind.CANCELLED
+    wt_key = Path(observed_guard_args[0]["work_dir"]).resolve()
+    assert wt_key not in runner._ACTIVE_SELFCHECK_WORKTREES
+    assert wt_key not in wp._ACTIVE_SELFCHECK_COUNTS
+
+
+def test_r5_acp_nested_lists_inside_path_and_context_keys(tmp_path: Path) -> None:
+    work = tmp_path / "work"
+    work.mkdir()
+    _put(work, "src/a.py", "a = 1\n")
+    _put(work, "src/b.py", "b = 2\n")
+    _put(tmp_path, "escape.py", "secret = 1\n")
+
+    def eval_perm(tc: dict[str, Any], *, sandbox: str = SANDBOX_NATIVE, no_shell: bool = True) -> bool:
+        return evaluate_acp_permission(
+            tc,
+            access=AccessMode.WRITE,
+            work_dir=work,
+            attempt_dir=tmp_path / "attempt",
+            sandbox_mode=sandbox,
+            disable_shell_tools=no_shell,
+        )
+
+    # 1. Nested list inside `paths`: extracts BOTH `"src/a.py"` and `"src/b.py"`.
+    tc_nested_ok = {
+        "name": "Read",
+        "kind": "read",
+        "rawInput": {"paths": ["src/a.py", ["src/b.py"]]},
+    }
+    assert _collect_target_paths(tc_nested_ok) == ["src/a.py", "src/b.py"]
+    assert eval_perm(tc_nested_ok) is True
+
+    # 2. Nested list carrying escaping target path MUST be extracted and denied!
+    tc_nested_escape = {
+        "name": "Edit",
+        "kind": "edit",
+        "rawInput": {"paths": ["src/a.py", [["../escape.py"]]]},
+    }
+    assert "../escape.py" in _collect_target_paths(tc_nested_escape)
+    assert eval_perm(tc_nested_escape) is False
+
+    # 3. Nested list inside context/cwd keys MUST be extracted and denied!
+    tc_nested_cwd = {
+        "name": "Bash",
+        "kind": "execute",
+        "rawInput": {"command": "echo hi", "cwd": [".", ["../outside_dir"]]},
+    }
+    assert "../outside_dir" in _collect_context_paths(tc_nested_cwd)
+    assert eval_perm(tc_nested_cwd, sandbox=SANDBOX_WORKTREE_UNCONFINED, no_shell=False) is False
+
+    # 4. Partial / unclosed JSON objects with nested lists (both closed inner list and unclosed list).
+    tc_partial_closed_list = {
+        "name": "WriteFile",
+        "kind": "edit",
+        "content": '{"paths": ["src/a.py", ["../escape.py"]], "body": "unclosed',
+    }
+    assert set(_collect_target_paths(tc_partial_closed_list)) >= {"src/a.py", "../escape.py"}
+    assert eval_perm(tc_partial_closed_list) is False
+
+    tc_partial_unclosed_list = {
+        "name": "WriteFile",
+        "kind": "edit",
+        "content": '{"paths": ["src/a.py", ["../escape.py", "unclosed',
+    }
+    assert set(_collect_target_paths(tc_partial_unclosed_list)) >= {"src/a.py", "../escape.py"}
+    assert eval_perm(tc_partial_unclosed_list) is False
+
+    tc_partial_cwd_list = {
+        "name": "Bash",
+        "kind": "execute",
+        "content": '{"work_dir": [".", ["../outside_dir"], "cmd": "unclosed',
+    }
+    assert "../outside_dir" in _collect_context_paths(tc_partial_cwd_list)
+    assert eval_perm(tc_partial_cwd_list, sandbox=SANDBOX_WORKTREE_UNCONFINED, no_shell=False) is False
+
+    # 5. Depth guard on deeply nested lists (30 levels) never raises RecursionError.
+    deep_list: Any = "../escape.py"
+    for _ in range(30):
+        deep_list = [deep_list]
+    assert isinstance(_collect_target_paths({"name": "Read", "kind": "read", "rawInput": {"paths": deep_list}}), list)
+
+    # 6. Benign string `content` containing nested list JSON text stays allowed!
+    tc_benign = {
+        "name": "WriteFile",
+        "kind": "edit",
+        "rawInput": {"file_path": "src/a.py", "content": '{"paths": ["src/a.py", ["../escape.py"]]}'},
+        "content": '{"file_path": "src/a.py", "content": "{\\"paths\\": [\\"src/a.py\\", [\\"../escape.py\\"]]}"}',
+    }
+    assert _collect_target_paths(tc_benign) == ["src/a.py"]
+    assert eval_perm(tc_benign) is True

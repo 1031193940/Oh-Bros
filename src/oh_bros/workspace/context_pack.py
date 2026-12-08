@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import codecs
 import hashlib
 import json
 import os
@@ -11,7 +12,8 @@ import shlex
 import stat
 import subprocess
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -212,10 +214,9 @@ def _win32_final_path_for_fd(fd: int) -> str | None:
     return raw_path
 
 
-def _read_file_bytes_safe(
-    work_dir: Path, work_resolved: Path, rel: str, *, max_bytes: int = _MAX_FILE_BYTES,
-) -> bytes | None:
-    """Open + read `rel` with descriptor-bound containment proof, refusing symlinks/reparse points.
+@contextmanager
+def _open_file_fd_safe(work_dir: Path, work_resolved: Path, rel: str) -> Iterator[int | None]:
+    """Open `rel` with descriptor-bound containment proof, refusing symlinks/reparse points.
 
     - POSIX: walks every directory component from `work_resolved` using `dir_fd` + `O_DIRECTORY | O_NOFOLLOW`,
       then opens the leaf with `O_NOFOLLOW` relative to the parent `dir_fd` (kernel-enforced zero-TOCTOU).
@@ -225,10 +226,12 @@ def _read_file_bytes_safe(
     """
     norm = _normalize_rel(rel)
     if norm is None:
-        return None
+        yield None
+        return
     parts = norm.split("/")
     if _is_ignored_or_secret(parts):
-        return None
+        yield None
+        return
 
     if sys.platform != "win32":
         cloexec = getattr(os, "O_CLOEXEC", 0)
@@ -240,20 +243,27 @@ def _read_file_bytes_safe(
         cur_fd: int | None = None
         fd: int | None = None
         try:
-            cur_fd = os.open(work_resolved, root_flags)
-            for part in parts[:-1]:
-                next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+            try:
+                cur_fd = os.open(work_resolved, root_flags)
+                for part in parts[:-1]:
+                    next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+                    os.close(cur_fd)
+                    cur_fd = next_fd
+                fd = os.open(parts[-1], file_flags, dir_fd=cur_fd)
                 os.close(cur_fd)
-                cur_fd = next_fd
-            fd = os.open(parts[-1], file_flags, dir_fd=cur_fd)
-            os.close(cur_fd)
-            cur_fd = None
-            st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode):
-                return None
-            return _read_fd_bounded(fd, max_bytes)
-        except OSError:
-            return None
+                cur_fd = None
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    os.close(fd)
+                    fd = None
+            except OSError:
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                    fd = None
+            yield fd
         finally:
             if cur_fd is not None:
                 try:
@@ -265,59 +275,150 @@ def _read_file_bytes_safe(
                     os.close(fd)
                 except OSError:
                     pass
+        return
 
     # Windows path: lexical pre-check + open + handle-bound GetFinalPathNameByHandleW + samestat proof.
     validated = _safe_entry(work_dir, work_resolved, norm)
     if validated is None:
-        return None
+        yield None
+        return
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    fd = None
     try:
-        fd = os.open(validated, flags)
-    except OSError:
-        return None
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            return None
-        handle_final_path = _win32_final_path_for_fd(fd)
-        if not handle_final_path:
-            return None
         try:
-            if not Path(handle_final_path).resolve().is_relative_to(work_resolved):
-                return None
-        except (OSError, ValueError):
-            return None
-        cur_resolved = work_resolved
-        cur_work = work_dir
-        for part in parts:
-            cur_resolved = cur_resolved / part
-            cur_work = cur_work / part
-            if is_reparse_or_symlink(cur_resolved) or is_reparse_or_symlink(cur_work):
-                return None
-        if not os.path.samestat(st, os.lstat(validated)):
-            return None
-        if not os.path.samestat(st, os.lstat(cur_resolved)):
-            return None
-        return _read_fd_bounded(fd, max_bytes)
-    except OSError:
-        return None
-    finally:
-        try:
-            os.close(fd)
+            fd = os.open(validated, flags)
+            st = os.fstat(fd)
+            valid = stat.S_ISREG(st.st_mode)
+            if valid:
+                handle_final_path = _win32_final_path_for_fd(fd)
+                if not handle_final_path:
+                    valid = False
+                else:
+                    try:
+                        if not Path(handle_final_path).resolve().is_relative_to(work_resolved):
+                            valid = False
+                    except (OSError, ValueError):
+                        valid = False
+            cur_resolved = work_resolved
+            if valid:
+                cur_work = work_dir
+                for part in parts:
+                    cur_resolved = cur_resolved / part
+                    cur_work = cur_work / part
+                    if is_reparse_or_symlink(cur_resolved) or is_reparse_or_symlink(cur_work):
+                        valid = False
+                        break
+            if valid and (
+                not os.path.samestat(st, os.lstat(validated))
+                or not os.path.samestat(st, os.lstat(cur_resolved))
+            ):
+                valid = False
+            if not valid:
+                os.close(fd)
+                fd = None
         except OSError:
-            pass
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                fd = None
+        yield fd
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
-def _read_text_safe(work_dir: Path, work_resolved: Path, rel: str) -> str | None:
-    data = _read_file_bytes_safe(work_dir, work_resolved, rel)
-    if data is None:
-        return None
-    if b"\x00" in data[:8192]:
-        return None
+def _read_file_bytes_safe(
+    work_dir: Path, work_resolved: Path, rel: str, *, max_bytes: int = _MAX_FILE_BYTES,
+) -> bytes | None:
+    """Open + read `rel` with descriptor-bound containment proof, refusing symlinks/reparse points."""
+    with _open_file_fd_safe(work_dir, work_resolved, rel) as fd:
+        if fd is None:
+            return None
+        try:
+            return _read_fd_bounded(fd, max_bytes)
+        except OSError:
+            return None
+
+
+def _read_fd_text_strict(fd: int, *, max_bytes: int = _MAX_FILE_BYTES) -> str | None:
+    """Stream `fd` in 64 KiB chunks with strict full-file UTF-8/NUL validation and bounded preview text."""
+    limit = max(0, int(max_bytes))
+    decoder = codecs.getincrementaldecoder("utf-8")("strict")
+    out_parts: list[str] = []
+    bytes_read = 0
+    collecting = limit > 0
+    while True:
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            break
+        if b"\x00" in chunk:
+            return None
+        prev_bytes = bytes_read
+        bytes_read += len(chunk)
+        try:
+            if not collecting:
+                decoder.decode(chunk, final=False)
+            elif bytes_read <= limit:
+                decoded = decoder.decode(chunk, final=False)
+                if decoded:
+                    out_parts.append(decoded)
+                if bytes_read == limit and not decoder.getstate()[0]:
+                    collecting = False
+            elif prev_bytes < limit:
+                cut = limit - prev_bytes
+                decoded_head = decoder.decode(chunk[:cut], final=False)
+                if decoded_head:
+                    out_parts.append(decoded_head)
+                tail = chunk[cut:]
+                idx = 0
+                while idx < len(tail) and decoder.getstate()[0]:
+                    ch = decoder.decode(tail[idx : idx + 1], final=False)
+                    idx += 1
+                    if ch:
+                        out_parts.append(ch)
+                if not decoder.getstate()[0]:
+                    collecting = False
+                if idx < len(tail):
+                    decoder.decode(tail[idx:], final=False)
+            else:
+                # Previous chunk ended at `limit` mid-codepoint; finish ONLY that straddling character.
+                idx = 0
+                while idx < len(chunk) and decoder.getstate()[0]:
+                    ch = decoder.decode(chunk[idx : idx + 1], final=False)
+                    idx += 1
+                    if ch:
+                        out_parts.append(ch)
+                if not decoder.getstate()[0]:
+                    collecting = False
+                if idx < len(chunk):
+                    decoder.decode(chunk[idx:], final=False)
+        except UnicodeDecodeError:
+            return None
     try:
-        return data.decode("utf-8")
+        flushed = decoder.decode(b"", final=True)
+        if flushed and collecting:
+            out_parts.append(flushed)
     except UnicodeDecodeError:
         return None
+    return "".join(out_parts)
+
+
+def _read_text_safe(
+    work_dir: Path, work_resolved: Path, rel: str, *, max_bytes: int = _MAX_FILE_BYTES,
+) -> str | None:
+    """Open + stream `rel` safely with strict full-file UTF-8/NUL validation and `_MAX_FILE_BYTES` text cap."""
+    with _open_file_fd_safe(work_dir, work_resolved, rel) as fd:
+        if fd is None:
+            return None
+        try:
+            return _read_fd_text_strict(fd, max_bytes=max_bytes)
+        except OSError:
+            return None
 
 
 def _content_fingerprint(work_dir: Path, work_resolved: Path, rel_files: Sequence[str]) -> str:
