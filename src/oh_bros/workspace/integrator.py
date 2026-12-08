@@ -27,6 +27,7 @@ from oh_bros.quality.verifier import (
     resolve_freeze_dir,
     verify_with_frozen_overlay,
 )
+from oh_bros.routing.ratchet import check_delivery_gate
 from oh_bros.storage.artifacts import write_text_atomic
 from oh_bros.storage.sqlite_ledger import Ledger
 from oh_bros.workspace.hydrate import hydrate_workspace
@@ -887,10 +888,27 @@ def _evaluate_release_gate(run: dict[str, Any], run_dir: Path, ledger: Ledger) -
                  if state_id is not None else None)
     if proof_row is not None and not bool(proof_row["passed"]):
         active_failures.append("integration_verification_failed")
+    _risk_order = (RiskLevel.LOW, RiskLevel.MEDIUM, RiskLevel.HIGH, RiskLevel.CRITICAL)
+    _risk_rank = {r: idx for idx, r in enumerate(_risk_order)}
+    effective_risks: list[RiskLevel] = []
+    for t, b in scoped_writers:
+        raw_eff = (
+            ledger.get_effective_risk(str(t["task_id"]), default_risk=b.risk.value)
+            if hasattr(ledger, "get_effective_risk")
+            else b.risk.value
+        )
+        try:
+            eff_r = RiskLevel(str(raw_eff).strip().lower())
+        except ValueError:
+            eff_r = b.risk
+        effective_risks.append(eff_r if _risk_rank[eff_r] >= _risk_rank[b.risk] else b.risk)
+    risk_effective_final = (
+        max(effective_risks, key=lambda r: _risk_rank[r]) if effective_risks else RiskLevel.LOW
+    )
     strict = bool(scoped_writers) and (
         contract.verification.require_checks == "all"
-        or any(b.risk in (RiskLevel.MEDIUM, RiskLevel.HIGH) or str(t.get("agent_id")) == "native:self"
-               for t, b in scoped_writers)
+        or risk_effective_final in (RiskLevel.MEDIUM, RiskLevel.HIGH, RiskLevel.CRITICAL)
+        or any(str(t.get("agent_id")) == "native:self" for t, _ in scoped_writers)
     )
     proof_passed: bool | None = None if proof_row is None else bool(proof_row["passed"])
     if effective_checks:
@@ -913,10 +931,20 @@ def _evaluate_release_gate(run: dict[str, Any], run_dir: Path, ledger: Ledger) -
         proof_ok = proof_passed is True and required_pairs.issubset(passed_pairs)
     else:
         proof_ok = proof_passed is not False
-    writer_families = {str(t.get("family") or "").strip().casefold() for t, _ in scoped_writers} | {"", "unknown"}
-    passing_review_id: str | None = None
+    author_families = sorted({
+        str(t.get("family") or "").strip().casefold()
+        for t, _ in scoped_writers
+        if str(t.get("family") or "").strip()
+    })
+    writer_families = set(author_families) | {"", "unknown"}
+    latest_by_family: dict[str, tuple[str, str]] = {}
     if state_id is not None:
-        for t in tasks:
+        ordered_tasks = sorted(
+            tasks,
+            key=lambda row: (str(row.get("updated_at") or ""), str(row.get("task_id") or "")),
+            reverse=True,
+        )
+        for t in ordered_tasks:
             if str(t.get("state")) not in (TaskState.SUCCEEDED.value, TaskState.ACCEPTED.value):
                 continue
             if str(t.get("role")) != TaskRole.VERIFY_REVIEW.value or not t.get("result_json"):
@@ -933,21 +961,66 @@ def _evaluate_release_gate(run: dict[str, Any], run_dir: Path, ledger: Ledger) -
                 obs = json.loads(t["result_json"]).get("observed")
             except (TypeError, ValueError, AttributeError):
                 continue
-            if (not isinstance(obs, dict) or str(obs.get("review_verdict") or "").strip().casefold() != "pass"
-                    or obs.get("review_target") != "integration" or obs.get("integration_state_id") != state_id
-                    or obs.get("spec_digest") != spec_digest):
+            if (
+                not isinstance(obs, dict)
+                or obs.get("review_target") != "integration"
+                or obs.get("integration_state_id") != state_id
+                or obs.get("spec_digest") != spec_digest
+            ):
                 continue
             task_fam = str(t.get("family") or "").strip().casefold()
             obs_fam = str(obs.get("family") or task_fam).strip().casefold()
-            if task_fam not in writer_families and obs_fam not in writer_families:
-                passing_review_id = str(t["task_id"])
-                break
+            if task_fam in writer_families:
+                eff_fam = task_fam or "unknown"
+            elif obs_fam in writer_families:
+                eff_fam = obs_fam or "unknown"
+            else:
+                eff_fam = obs_fam or task_fam or "unknown"
+            if eff_fam in latest_by_family:
+                continue
+            verdict = str(obs.get("review_verdict") or "").strip().casefold() or "unknown"
+            latest_by_family[eff_fam] = (str(t["task_id"]), verdict)
+    delivered_families = list(latest_by_family.keys())
+    review_verdicts = [verdict for _, verdict in latest_by_family.values()]
+    passing_review_id: str | None = next(
+        (
+            tid
+            for fam, (tid, verdict) in latest_by_family.items()
+            if fam not in writer_families and verdict == "pass"
+        ),
+        None,
+    )
+    delivery_gate = check_delivery_gate(
+        risk_effective_final=risk_effective_final,
+        delivered_review_families=delivered_families,
+        primary_author_families=author_families,
+        review_verdicts=review_verdicts,
+        full_verify_passed=proof_ok,
+        safety_override_reason="",
+    )
     review_pending = _has_pending_native_review(tasks)
+    review_sufficient = (
+        delivery_gate.delivered_review_families >= delivery_gate.required_review_families
+        and bool(review_verdicts)
+        and all(v == "pass" for v in review_verdicts)
+    )
     return {
-        "state_id": state_id, "spec_digest": spec_digest, "effective_checks": [ac.id for ac in effective_checks],
-        "active_failures": active_failures, "strict": strict, "proof_passed": proof_passed, "proof_ok": proof_ok,
-        "review_ok": passing_review_id is not None and review_pending is None,
-        "review_task_id": passing_review_id, "review_pending": review_pending,
+        "state_id": state_id,
+        "spec_digest": spec_digest,
+        "effective_checks": [ac.id for ac in effective_checks],
+        "active_failures": active_failures,
+        "strict": strict,
+        "proof_passed": proof_passed,
+        "proof_ok": proof_ok,
+        "risk_effective_final": risk_effective_final.value,
+        "delivered_review_families": delivered_families,
+        "author_families": author_families,
+        "review_verdicts": review_verdicts,
+        "required_review_families": delivery_gate.required_review_families,
+        "delivery_gate": delivery_gate.model_dump(mode="json"),
+        "review_ok": passing_review_id is not None and review_sufficient and review_pending is None,
+        "review_task_id": passing_review_id,
+        "review_pending": review_pending,
     }
 
 
@@ -1131,16 +1204,74 @@ def apply_run_to_main(
                             "active_failures": gate["active_failures"], "detail": "; ".join(gate["active_failures"])[:600],
                             "message": "Active integration failure or tampering/scope/reparse violation cannot be overridden."}
                 if gate["strict"]:
+                    risk_final = RiskLevel(gate["risk_effective_final"])
+                    gate_with_override = check_delivery_gate(
+                        risk_effective_final=risk_final,
+                        delivered_review_families=gate["delivered_review_families"],
+                        primary_author_families=gate["author_families"],
+                        review_verdicts=gate["review_verdicts"],
+                        full_verify_passed=gate["proof_ok"],
+                        safety_override_reason=override,
+                    )
                     if not gate["proof_ok"]:
                         waived.append("missing_integration_verification")
                     if gate["review_task_id"] is None:
                         waived.append("missing_independent_review")
+                    elif gate_with_override.delivered_review_families < gate_with_override.required_review_families:
+                        waived.append("insufficient_independent_reviews")
+                    if any(v != "pass" for v in gate["review_verdicts"]):
+                        waived.append("non_passing_review_verdict")
                     if gate["review_pending"] is not None:
                         waived.append("review_pending")
-                    if waived and not override:
-                        return {"ok": False, "error": "release_gate_blocked", "reasons": waived,
-                                "integration_state_id": gate["state_id"], "spec_digest": gate["spec_digest"],
-                                "message": "Release gate requires current integration proof and independent passing review."}
+
+                    if risk_final == RiskLevel.CRITICAL:
+                        if not gate_with_override.allowed or gate["review_pending"] is not None:
+                            return {
+                                "ok": False,
+                                "error": "release_gate_blocked",
+                                "reasons": waived or ["critical_delivery_gate_unmet"],
+                                "risk_effective_final": risk_final.value,
+                                "required_review_families": gate_with_override.required_review_families,
+                                "delivered_review_families": gate_with_override.delivered_review_families,
+                                "missing_requirements": list(gate_with_override.missing_requirements),
+                                "integration_state_id": gate["state_id"],
+                                "spec_digest": gate["spec_digest"],
+                                "message": (
+                                    "RiskLevel.CRITICAL delivery gate cannot be overridden; "
+                                    "full verification and 2 distinct independent passing review families are required."
+                                ),
+                            }
+                    elif risk_final == RiskLevel.HIGH:
+                        if not gate_with_override.allowed or gate["review_pending"] is not None:
+                            return {
+                                "ok": False,
+                                "error": "release_gate_blocked",
+                                "reasons": waived or ["high_delivery_gate_unmet"],
+                                "risk_effective_final": risk_final.value,
+                                "required_review_families": gate_with_override.required_review_families,
+                                "delivered_review_families": gate_with_override.delivered_review_families,
+                                "missing_requirements": list(gate_with_override.missing_requirements),
+                                "integration_state_id": gate["state_id"],
+                                "spec_digest": gate["spec_digest"],
+                                "message": (
+                                    "RiskLevel.HIGH release gate requires current integration proof and "
+                                    "2 distinct independent passing review families "
+                                    "(override may waive only the 2nd family)."
+                                ),
+                            }
+                    elif (waived or not gate_with_override.allowed) and not override:
+                        return {
+                            "ok": False,
+                            "error": "release_gate_blocked",
+                            "reasons": waived or ["delivery_gate_unmet"],
+                            "risk_effective_final": risk_final.value,
+                            "required_review_families": gate_with_override.required_review_families,
+                            "delivered_review_families": gate_with_override.delivered_review_families,
+                            "missing_requirements": list(gate_with_override.missing_requirements),
+                            "integration_state_id": gate["state_id"],
+                            "spec_digest": gate["spec_digest"],
+                            "message": "Release gate requires current integration proof and independent passing review.",
+                        }
                 if override:
                     try:
                         ledger.record_apply_override(run_id, reason=override, detail="; ".join(waived))

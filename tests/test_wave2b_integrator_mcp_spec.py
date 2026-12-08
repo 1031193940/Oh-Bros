@@ -84,7 +84,7 @@ def repo(tmp_path, monkeypatch):
         db().save_agent_record(agent)
         if not native:
             edit = "from pathlib import Path\nPath('value.txt').write_bytes(b'green\\n')\n" if aid == "writer" else ""
-            commands[aid] = {"args": ["-B", "-c", edit + f"print({(REPORT + 'Verdict: pass')!r})"]}
+            commands[aid] = {"args": ["-B", "-c", edit + f"print({(REPORT + 'Inspected value.txt:1.\nVerdict: pass')!r})"]}
     (paths.config_dir / "custom_agents.yaml").write_text(json.dumps({"agents": commands}), encoding="utf-8")
     monkeypatch.setattr(mcp.DiscoveryEngine, "discover", lambda self, **kwargs: agents)
     return project
@@ -202,6 +202,10 @@ def test_review_task_needs_positive_evidence_for_every_check(repo, state):
         query("UPDATE tasks SET result_json=? WHERE task_id=?", (json.dumps(result), tid))
     if state in ("green", "no-checks"):
         ok(review(repo, tid))
+    elif state == "failed":
+        # v0.5 AC-P2.4 Shift-Left gate: failed checks block task-ID blind review even with safety_override_reason.
+        denied(review(repo, tid, override_reason=REASON), "review_blocked_unverified")
+        denied(review(repo, tid, safety_override_reason=REASON), "review_blocked_unverified")
     else:
         denied(review(repo, tid, override_reason=REASON), "review_blocked_unverified")
         ok(review(repo, tid, safety_override_reason=REASON))
@@ -325,7 +329,7 @@ def complete_review(project, agent, key="review", verdict="pass"):
     task = ok(review(project, "integration", key, agent))
     tid = task["task_id"]
     if agent.startswith("native:"):
-        assert submit(tid, f"Verdict: {verdict}")["state"] == "succeeded"
+        assert submit(tid, f"Inspected value.txt:1.\nVerdict: {verdict}")["state"] == "succeeded"
     else:
         assert execute_task(tid).state.value == "succeeded"
     obs = observed(tid)
@@ -340,12 +344,25 @@ def test_release_requires_independent_review_and_applies_reviewed_bytes(project,
     writer = land(project, risk=risk)
     denied(apply(), "release_gate_blocked")
     assert (project / "value.txt").read_bytes() == b"red\n"
-    complete_review(project, "native:research", "negative", "fail")
+    neg = complete_review(project, "native:research", "negative", "fail")
     denied(apply(), "release_gate_blocked")
     tid = complete_review(project, agent)
     if accepted:
         accept(tid)
     assert db().get_task(writer)["family"] != db().get_task(tid)["family"]
+    if risk == "high":
+        # v0.5 AC-P2.3: HIGH requires 2 distinct independent passing review families.
+        denied(apply(), "release_gate_blocked")
+        assert (project / "value.txt").read_bytes() == b"red\n"
+        tid2 = complete_review(project, "reader", "second")
+        assert db().get_task(tid2)["family"] not in {
+            db().get_task(writer)["family"],
+            db().get_task(tid)["family"],
+        }
+    else:
+        # Unresolved failing review from another family blocks release until superseded/cancelled.
+        denied(apply(), "release_gate_blocked")
+        ok(json.loads(mcp.oh_bros_decide(RUN, neg, db().get_task(neg)["revision"], "cancel")))
     ok(apply())
     assert (project / "value.txt").read_bytes() == b"green\n"
 

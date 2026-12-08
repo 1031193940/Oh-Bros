@@ -281,7 +281,13 @@ def test_runner_injects_blind_review_pack_and_binds_review_evidence(tmp_path, mo
     def spawn(argv, **kwargs):
         prompts.append(kwargs["stdin_bytes"].decode("utf-8", errors="replace"))
         return _RecordedWorker([
-            {"type": "item.completed", "item": {"type": "agent_message", "text": "## Status\ndone\n## Summary\npass"}},
+            {
+                "type": "item.completed",
+                "item": {
+                    "type": "agent_message",
+                    "text": "## Status\ndone\n## Summary\nInspected src/app.py:1.\nVerdict: pass",
+                },
+            },
         ])
 
     monkeypatch.setattr(runner, "spawn_managed_process", spawn)
@@ -306,7 +312,10 @@ def test_blind_review_pack_uses_64kb_and_reports_metadata(tmp_path) -> None:
     )
     paths, ledger, task_id = _prepare(project_root, brief, "big-pack")
     artifact = _write_diff(
-        tmp_path, "diff.patch", "+padding line\n" * 2000 + "+KEEP_MARKER_LINE\n" + "+tail line\n" * 4000,
+        tmp_path,
+        "diff.patch",
+        "diff --git a/src/app.py b/src/app.py\n--- a/src/app.py\n+++ b/src/app.py\n"
+        + "+padding line\n" * 2000 + "+KEEP_MARKER_LINE\n" + "+tail line\n" * 4000,
     )
     _set_result(ledger, task_id, {"diff_files": ["src/app.py"], "diff_artifact_ref": str(artifact)})
     pack = build_blind_review_pack(RUN, target=task_id, ledger=ledger, paths=paths)

@@ -78,10 +78,10 @@ from oh_bros.quality.blind_review import BLIND_REVIEW_MAX_DIFF_CHARS, build_blin
 from oh_bros.quality.report_parser import (
     _escape_upstream_close,
     detect_tool_degraded,
-    extract_review_verdict,
     parse_claimed_report,
     render_worker_prompt,
 )
+from oh_bros.quality.review_orchestrator import evaluate_review_evidence
 from oh_bros.quality.selfcheck_portal import SELFCHECK_REQUEST_NAME, SelfCheckPortal
 from oh_bros.quality.verifier import freeze_test_paths, is_clean_red_exit, merge_effective_checks, verify_with_frozen_overlay
 from oh_bros.routing import circuit_breaker as _cb
@@ -2099,6 +2099,7 @@ def _run_claimed_attempt(
 
     total_waited_s = waited_s
     prev_round_failure_sig = str(task_row.get("last_failure_sig") or "")
+    ratchet_seen_triggers: set[str] = set()
 
     for _spawn_round in range(max(3, brief.max_inner_heal + 2)):
         blocked = kimi_project_config_preflight(ws.work_dir, paths=paths, agent_id=adapter_kind)
@@ -2690,6 +2691,7 @@ def _run_claimed_attempt(
                 project_root=project_root if project_root.is_dir() else None,
                 contract=contract,
                 min_lane=mission_policy.min_lane,
+                run_dir=run_dir,
             )
             update_mission_file(
                 run_dir,
@@ -2901,6 +2903,75 @@ def _run_claimed_attempt(
             reparse_violations=list(ws_obs.reparse_violations or []),
             head_moved=bool(ws_obs.head_moved),
         )
+        round_same_cause = bool(failure_signature and failure_signature == prev_round_failure_sig)
+        current_risk = RiskLevel(ledger.get_effective_risk(task_id, default_risk=brief.risk.value))
+        if not is_read_only:
+            ratchet_diff_files = sorted(set(pre_obs.diff_files) | set(ws_obs.diff_files))
+            ratchet_untracked_files = sorted(set(pre_obs.untracked_files) | set(ws_obs.untracked_files))
+            ratchet_touched = sorted(
+                set(ratchet_diff_files) | set(ratchet_untracked_files) | set(revert_res.reverted_files)
+            )
+            if (pre_obs.added_lines + pre_obs.removed_lines) >= (ws_obs.added_lines + ws_obs.removed_lines):
+                ratchet_added, ratchet_removed = pre_obs.added_lines, pre_obs.removed_lines
+            else:
+                ratchet_added, ratchet_removed = ws_obs.added_lines, ws_obs.removed_lines
+            pre_ratchet_obs = _observed(
+                agent_id=agent.agent_id,
+                family=agent.family,
+                cwd=str(ws.work_dir),
+                exit_code=exit_code,
+                duration_s=round(time.monotonic() - start_ts, 2),
+                scope_violations=[] if "T1" in ratchet_seen_triggers else observed_scope_violations,
+                reverted_violations=[] if "T1" in ratchet_seen_triggers else revert_res.reverted_files,
+                diff_files=[] if "T2" in ratchet_seen_triggers else ratchet_diff_files,
+                untracked_files=[] if "T2" in ratchet_seen_triggers else ratchet_untracked_files,
+                added_lines=0 if "T3" in ratchet_seen_triggers else ratchet_added,
+                removed_lines=0 if "T3" in ratchet_seen_triggers else ratchet_removed,
+                newly_failed_cases=(
+                    []
+                    if "T5" in ratchet_seen_triggers
+                    else (ver_summary.newly_failed_cases if ver_summary else [])
+                ),
+                reparse_violations=ws_obs.reparse_violations,
+                head_moved=ws_obs.head_moved,
+                test_tampering_detected=effective_tampering,
+            )
+            rt_outcome = evaluate_runtime_ratchet(
+                current_risk=current_risk,
+                observed=pre_ratchet_obs,
+                brief=brief,
+                inner_heal_rounds=0 if "T4" in ratchet_seen_triggers else inner_heal_rounds,
+                same_cause_triggered=False if "T4" in ratchet_seen_triggers else round_same_cause,
+            )
+            diff_parts: list[str] = []
+            main_diff = diff_file.read_text(encoding="utf-8", errors="replace") if diff_file.exists() else ws_obs.diff_text
+            if main_diff:
+                diff_parts.append(main_diff)
+            reverted_patch_text = ""
+            if revert_res.reverted_patch_ref:
+                try:
+                    rev_p = Path(revert_res.reverted_patch_ref)
+                    if rev_p.is_file():
+                        reverted_patch_text = rev_p.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    reverted_patch_text = ""
+            if reverted_patch_text:
+                diff_parts.append(reverted_patch_text)
+            elif revert_res.reverted_files and pre_obs.diff_text and pre_obs.diff_text != main_diff:
+                diff_parts.append(pre_obs.diff_text)
+            combined_diff_text = "\n".join(diff_parts)
+            ast_outcome = evaluate_diff_ast_ratchet(
+                current_risk=rt_outcome.risk_after,
+                diff_text=combined_diff_text,
+                project_root=ws.work_dir,
+                changed_files=ratchet_touched,
+            )
+            if rt_outcome.events:
+                persist_ratchet_events(ledger, run_id=task_row["run_id"], task_id=task_id, outcome=rt_outcome)
+                ratchet_seen_triggers.update(ev.trigger_id for ev in rt_outcome.events)
+            if ast_outcome.events:
+                persist_ratchet_events(ledger, run_id=task_row["run_id"], task_id=task_id, outcome=ast_outcome)
+
         failed_checks = [c for c in ver_summary.checks if not c.passed] if ver_summary else []
         if (inner_heal_rounds < brief.max_inner_heal and not is_read_only and session_id
                 and "resume" in agent.capabilities and not lease_lost.is_set() and time.monotonic() - start_ts < brief.timeout_s
@@ -2911,7 +2982,7 @@ def _run_claimed_attempt(
                                          or observed_scope_violations or pre_obs.reparse_violations or ws_obs.reparse_violations
                                          or pre_obs.head_moved or ws_obs.head_moved or revert_failures or budget_violations
                                          or revert_res.reverted_files)
-                and not (failure_signature and failure_signature == prev_round_failure_sig)
+                and not round_same_cause
                 and claimed.status != "needs_decision"):
             inner_heal_rounds += 1
             prev_round_failure_sig = failure_signature
@@ -2927,43 +2998,6 @@ def _run_claimed_attempt(
                 breakers.record_success(mkey)
             if ledger.get_breaker(lkey) is not None:
                 breakers.record_success(lkey)
-        current_risk = RiskLevel(ledger.get_effective_risk(task_id, default_risk=brief.risk.value))
-        if not is_read_only:
-            pre_ratchet_obs = _observed(
-                agent_id=agent.agent_id,
-                family=agent.family,
-                cwd=str(ws.work_dir),
-                exit_code=exit_code,
-                duration_s=round(time.monotonic() - start_ts, 2),
-                scope_violations=observed_scope_violations,
-                reverted_violations=revert_res.reverted_files,
-                diff_files=ws_obs.diff_files,
-                untracked_files=ws_obs.untracked_files,
-                added_lines=ws_obs.added_lines,
-                removed_lines=ws_obs.removed_lines,
-                newly_failed_cases=ver_summary.newly_failed_cases if ver_summary else [],
-                reparse_violations=ws_obs.reparse_violations,
-                head_moved=ws_obs.head_moved,
-                test_tampering_detected=effective_tampering,
-            )
-            rt_outcome = evaluate_runtime_ratchet(
-                current_risk=current_risk,
-                observed=pre_ratchet_obs,
-                brief=brief,
-                inner_heal_rounds=inner_heal_rounds,
-                same_cause_triggered=bool(failure_signature and failure_signature == prev_round_failure_sig),
-            )
-            diff_text = diff_file.read_text(encoding="utf-8", errors="replace") if diff_file.exists() else ws_obs.diff_text
-            ast_outcome = evaluate_diff_ast_ratchet(
-                current_risk=rt_outcome.risk_after,
-                diff_text=diff_text,
-                project_root=ws.work_dir,
-                changed_files=touched,
-            )
-            if rt_outcome.events:
-                persist_ratchet_events(ledger, run_id=task_row["run_id"], task_id=task_id, outcome=rt_outcome)
-            if ast_outcome.events:
-                persist_ratchet_events(ledger, run_id=task_row["run_id"], task_id=task_id, outcome=ast_outcome)
         final_effective_risk = RiskLevel(ledger.get_effective_risk(task_id, default_risk=current_risk.value))
         persisted_ratchet_events = ledger.get_risk_ratchet(task_id)
 
@@ -2976,6 +3010,17 @@ def _run_claimed_attempt(
             checks_s=checks_s,
             session_resume_hit=session_resume_hit,
         )
+        review_verdict = ""
+        if brief.role == TaskRole.VERIFY_REVIEW:
+            diff_truncated = (
+                str(review_meta.get("diff_truncated") or review_meta.get("truncated") or "").strip().lower() == "true"
+            )
+            review_ev = evaluate_review_evidence(
+                final_text,
+                diff_truncated=diff_truncated,
+                tool_use_count=tool_use_count,
+            )
+            review_verdict = review_ev.effective_verdict
         observed = _observed(
             agent_id=agent.agent_id,
             family=agent.family,
@@ -2994,7 +3039,7 @@ def _run_claimed_attempt(
                                  else "independent"),
             integration_state_id=review_meta.get("integration_state_id") or None,
             spec_digest=review_meta.get("spec_digest", ""),
-            review_verdict=extract_review_verdict(final_text) if brief.role == TaskRole.VERIFY_REVIEW else "",
+            review_verdict=review_verdict,
             failure_kind=failure_kind,
             failure_detail=failure_detail,
             tool_degraded=tool_degraded,
@@ -3039,6 +3084,7 @@ def _run_claimed_attempt(
             project_root=project_root if project_root.is_dir() else None,
             contract=contract,
             min_lane=mission_policy.min_lane,
+            run_dir=run_dir,
         )
         update_mission_file(
             run_dir,

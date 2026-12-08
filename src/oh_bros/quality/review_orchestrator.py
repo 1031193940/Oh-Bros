@@ -25,6 +25,7 @@ from oh_bros.contracts import (
     RiskLevel,
 )
 from oh_bros.quality.blind_review import _sanitize_text
+from oh_bros.quality.report_parser import _mask_fenced_blocks, extract_review_verdict
 from oh_bros.routing.lanes import LanePlan, ProcessLane
 from oh_bros.routing.ratchet import evaluate_diff_ast_ratchet
 
@@ -43,6 +44,9 @@ _CODE_SUFFIXES = frozenset({
 _PATH_RE = re.compile(r"(?<![\w./\\-])((?:[\w.\\-]+[/\\])*[\w.-]+\.[A-Za-z][A-Za-z0-9]{0,7})(?::(\d+))?")
 _VERDICT_RE = re.compile(r"(?im)\bverdict\b\s*[:=]\s*[*_`\"']*\s*([A-Za-z][A-Za-z _-]*)")
 _SEVERITY_RE = re.compile(r"\[\s*(?:blocker|high)\s*\]", re.IGNORECASE)
+_LIST_PREFIX_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s*")
+_TAG_RE = re.compile(r"(?<![A-Za-z0-9_])\[\s*[A-Za-z][A-Za-z0-9 _-]{0,32}\s*\]")
+_EDGE_PUNCT_RE = re.compile(r"^[\s\-—–:|`*_.,;()]+|[\s\-—–:|`*_.,;()]+$")
 _EVIDENCE_KEYWORD_RE = re.compile(
     r"(?i)(counter[- ]?example|expected|actual|returns?|raises?|repro\w*|traceback|assert\w*"
     r"|fails?|failed|crash\w*|regression|instead|should\s+be|off[- ]by|bypass\w*|leak\w*"
@@ -129,7 +133,7 @@ def should_dispatch_blind_review(observed: ObservedReport) -> tuple[bool, str]:
 
 
 def _normalized_family(value: str) -> str:
-    return str(value or "").strip().lower()
+    return str(value or "").strip().casefold()
 
 
 def _health_ok(agent: AgentRecord) -> bool:
@@ -137,11 +141,16 @@ def _health_ok(agent: AgentRecord) -> bool:
     return str(raw or "").strip().lower() not in _BAD_HEALTH
 
 
-def _flagship_option(agent: AgentRecord) -> ModelOption | None:
-    for option in agent.model_options:
-        if option.tier == ModelTier.FLAGSHIP and option.credential == CredentialStatus.VERIFIED:
-            return option
-    return None
+def _option_family(agent: AgentRecord, option: ModelOption) -> str:
+    return _normalized_family(option.family or agent.family)
+
+
+def _flagship_options(agent: AgentRecord) -> list[ModelOption]:
+    return [
+        option
+        for option in agent.model_options
+        if option.tier == ModelTier.FLAGSHIP and option.credential == CredentialStatus.VERIFIED
+    ]
 
 
 def _observed_latency(agent_id: str, latencies: Mapping[str, float] | None) -> float | None:
@@ -173,6 +182,7 @@ def _slot_for(
     agent: AgentRecord,
     option: ModelOption,
     *,
+    family: str,
     effort: str,
     blocking: bool,
     delay_s: float,
@@ -180,7 +190,7 @@ def _slot_for(
 ) -> ReviewSlot:
     return ReviewSlot(
         agent_id=agent.agent_id,
-        family=_normalized_family(agent.family),
+        family=family,
         model=option.slug,
         tier="flagship",
         effort=effort,
@@ -205,43 +215,51 @@ def plan_review_dispatch(
     effort = "xhigh" if risk == RiskLevel.CRITICAL else "high"
     excluded: set[str] = {family for family in authors if family}
 
-    eligible: list[tuple[AgentRecord, ModelOption, float | None]] = []
+    eligible: list[tuple[AgentRecord, ModelOption, str, float | None]] = []
     for agent in available_agents:
-        family = _normalized_family(agent.family)
-        option = _flagship_option(agent)
-        if not family or family == "unknown":
-            excluded.add("unknown")
+        agent_family = _normalized_family(agent.family)
+        options = _flagship_options(agent)
+        if not options:
+            excluded.add(agent_family or "unknown")
             continue
-        if family in authors:
-            excluded.add(family)
-            continue
-        if not _health_ok(agent) or not (agent.selected_binary or "").strip() or option is None:
-            excluded.add(family)
-            continue
-        eligible.append((agent, option, _observed_latency(agent.agent_id, observed_latencies_s)))
+        agent_ok = _health_ok(agent) and bool((agent.selected_binary or "").strip())
+        latency = _observed_latency(agent.agent_id, observed_latencies_s)
+        for option in options:
+            opt_family = _option_family(agent, option)
+            if not opt_family or opt_family == "unknown":
+                excluded.add("unknown")
+                continue
+            if opt_family in authors:
+                excluded.add(opt_family)
+                continue
+            if not agent_ok:
+                excluded.add(opt_family)
+                continue
+            eligible.append((agent, option, opt_family, latency))
 
-    eligible.sort(key=lambda item: _latency_order_key(item[0], item[2]))
+    eligible.sort(key=lambda item: (_latency_order_key(item[0], item[3]), item[2], item[1].slug))
 
     primary: ReviewSlot | None = None
     secondary: ReviewSlot | None = None
     if eligible:
-        agent, option, latency = eligible[0]
+        agent, option, opt_family, latency = eligible[0]
         primary = _slot_for(
-            agent, option, effort=effort, blocking=True, delay_s=0.0, latency=latency,
+            agent, option, family=opt_family, effort=effort, blocking=True, delay_s=0.0, latency=latency,
         )
 
     lane = lane_plan.lane
     if primary is not None and lane is not ProcessLane.FAST:
-        secondary_agent = next(
-            (item for item in eligible[1:] if _normalized_family(item[0].family) != primary.family),
+        secondary_item = next(
+            (item for item in eligible[1:] if item[2] != primary.family),
             None,
         )
-        if secondary_agent is not None:
-            agent, option, latency = secondary_agent
+        if secondary_item is not None:
+            agent, option, opt_family, latency = secondary_item
             blocking = lane is ProcessLane.DEEP
             secondary = _slot_for(
                 agent,
                 option,
+                family=opt_family,
                 effort=effort,
                 blocking=blocking,
                 delay_s=0.0 if blocking else float(hedge_delay_s),
@@ -290,11 +308,14 @@ def _cited_paths(review_text: str) -> list[str]:
 
 
 def _has_substantive_evidence(line: str) -> bool:
-    residue = _SEVERITY_RE.sub(" ", line)
-    residue = _PATH_RE.sub(" ", residue).strip()
+    residue = _LIST_PREFIX_RE.sub("", line)
+    residue = _SEVERITY_RE.sub(" ", residue)
+    residue = _TAG_RE.sub(" ", residue)
+    residue = _PATH_RE.sub(" ", residue)
+    residue = _EDGE_PUNCT_RE.sub("", residue).strip()
     if not residue:
         return False
-    if _EVIDENCE_KEYWORD_RE.search(line):
+    if _EVIDENCE_KEYWORD_RE.search(residue):
         return True
     if re.search(r"\d", residue) and len(residue) >= 8:
         return True
@@ -314,7 +335,11 @@ def _concrete_high_or_blocker(review_text: str) -> bool:
 
 
 def _parse_raw_verdict(review_text: str) -> str:
-    matches = list(_VERDICT_RE.finditer(review_text))
+    extracted = extract_review_verdict(review_text)
+    if extracted in ("pass", "fail", "unverified"):
+        return extracted
+    masked = _mask_fenced_blocks(review_text or "")
+    matches = list(_VERDICT_RE.finditer(masked))
     if not matches:
         return "unknown"
     token = matches[-1].group(1).strip().lower()
@@ -394,13 +419,14 @@ def evaluate_early_stop(
 
     for outcome, check in completed:
         if check.has_concrete_high_or_blocker:
+            norm_fam = _normalized_family(outcome.family)
             return EarlyStopDecision(
                 action="cancel_peers_and_fix",
                 reason=(
                     f"concrete high/blocker finding from family "
-                    f"{_normalized_family(outcome.family) or 'unknown'}"
+                    f"{norm_fam or 'unknown'}"
                 ),
-                trigger_family=outcome.family,
+                trigger_family=norm_fam or None,
                 verified_pass_families=_verified_pass_families(completed),
                 unverified_families=_unverified_families(completed),
             )
@@ -443,8 +469,8 @@ def evaluate_early_stop(
 def _verified_pass_families(completed: Sequence[CompletedCheck]) -> list[str]:
     families: list[str] = []
     for outcome, check in completed:
-        family = str(outcome.family or "").strip()
-        if not family or family.lower() == "unknown":
+        family = _normalized_family(outcome.family)
+        if not family or family == "unknown":
             continue
         if check.effective_verdict == "pass" and check.evidence_ok and family not in families:
             families.append(family)
@@ -454,7 +480,7 @@ def _verified_pass_families(completed: Sequence[CompletedCheck]) -> list[str]:
 def _unverified_families(completed: Sequence[CompletedCheck]) -> list[str]:
     families: list[str] = []
     for outcome, check in completed:
-        family = str(outcome.family or "").strip()
+        family = _normalized_family(outcome.family)
         if not family or check.effective_verdict != "unverified":
             continue
         if family not in families:

@@ -53,6 +53,7 @@ _TEST_FILE_SUFFIXES = frozenset({".py", ".ts", ".tsx", ".js", ".jsx"})
 _GENERIC_STEMS = frozenset({"__init__", "__main__", "conftest", "setup", "index", "mod"})
 _HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 _TARGET_SAFE_RE = re.compile(r"[^A-Za-z0-9._-]")
+_GIT_STATE_RE = re.compile(r"^(?:git:)?([0-9a-fA-F]{7,40})$")
 
 # Deterministic risk priority for diff sections (applied BEFORE `_MAX_DIFF_CHARS` truncation so the
 # highest-risk files always survive the budget): 0 high-risk gates/governance, 1 core source,
@@ -95,6 +96,30 @@ _REDACT_PATTERNS = [
     re.compile(r"(?im)^(?:Agent|Model|Family|Implementer|Generated[- ]By|Claimed[- ]Summary)\s*:.*$"),
 ]
 
+_SECRET_REDACTIONS: list[tuple[re.Pattern[str], str]] = [
+    (
+        re.compile(
+            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+            re.DOTALL,
+        ),
+        "[REDACTED_SECRET]",
+    ),
+    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[REDACTED_SECRET]"),
+    (re.compile(r"\bgh[pousr]_[A-Za-z0-9_]{20,}\b"), "[REDACTED_SECRET]"),
+    (re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b"), "[REDACTED_SECRET]"),
+    (re.compile(r"\bBearer\s+[A-Za-z0-9._-]{16,}\b"), "Bearer [REDACTED_SECRET]"),
+]
+_SECRET_ASSIGNMENT_RE = re.compile(
+    r"(?i)\b((?:[a-z0-9]+_)*(?:password|secret|api[_-]?key|private[_-]?key|token))\b"
+    r"(\s*(?::\s*[A-Za-z_][\w\[\], |.]*\s*)?[:=]\s*)"
+    r"(['\"])([^'\"\n]{4,})\3"
+)
+
+
+def _redact_secret_assignment(match: re.Match[str]) -> str:
+    quote = match.group(3)
+    return f"{match.group(1)}{match.group(2)}{quote}[REDACTED_SECRET]{quote}"
+
 
 @dataclass
 class BlindReviewPack:
@@ -123,7 +148,24 @@ def parse_blind_review_pack_metadata(pack_path: Path) -> dict[str, str]:
 
 
 def _visible(rel: str, paths: list[str] | None) -> bool:
-    return not is_secret_filename(Path(rel).name) and (not paths or path_matches_any(rel, paths))
+    # Every path segment is checked: `.env.d/values.py` is a secret directory even though its leaf
+    # filename is innocuous.
+    secret = any(is_secret_filename(part) for part in rel.replace("\\", "/").split("/") if part)
+    return not secret and (not paths or path_matches_any(rel, paths))
+
+
+def _resolve_git_state_ref(repo_root: Path, state_id: str | None) -> str | None:
+    """Return a canonical commit SHA when `state_id` names a real commit in `repo_root`."""
+    if not state_id:
+        return None
+    match = _GIT_STATE_RE.fullmatch(state_id.strip())
+    if match is None:
+        return None
+    result = _run_git(repo_root, ["rev-parse", "--verify", f"{match.group(1)}^{{commit}}"])
+    if result.returncode != 0:
+        return None
+    resolved = result.stdout.strip().splitlines()[0] if result.stdout.strip() else ""
+    return resolved or None
 
 
 def compute_spec_digest(briefs: list[TaskBrief]) -> str:
@@ -150,11 +192,43 @@ def _sanitize_text(text: str) -> str:
     out = text
     for pat in _REDACT_PATTERNS:
         out = pat.sub("[REDACTED_AUTHOR]", out)
-    return out
+    for pat, replacement in _SECRET_REDACTIONS:
+        out = pat.sub(replacement, out)
+    return _SECRET_ASSIGNMENT_RE.sub(_redact_secret_assignment, out)
 
 
 def _is_probably_binary(data: bytes) -> bool:
     return b"\0" in data[:8000]
+
+
+def _read_fd_bytes(fd: int, limit: int | None = None) -> bytes:
+    """Read at most ``limit`` bytes (or everything) from an already validated descriptor."""
+    chunks: list[bytes] = []
+    remaining = limit
+    while remaining is None or remaining > 0:
+        size = 65536 if remaining is None else min(65536, remaining)
+        chunk = os.read(fd, size)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        if remaining is not None:
+            remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+def _fd_sha256(fd: int) -> str:
+    digest = hashlib.sha256()
+    while chunk := os.read(fd, 65536):
+        digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _read_file_bytes_safe(root: Path, root_resolved: Path, rel: str) -> bytes | None:
+    """Descriptor-bound read used by snapshot diffs (never a path check-then-open race)."""
+    with _open_file_fd_safe(root, root_resolved, rel) as fd:
+        if fd is None:
+            return None
+        return _read_fd_bytes(fd)
 
 
 def _add_file_section(rel: str, data: bytes) -> str:
@@ -292,23 +366,27 @@ def _workspace_diff_git(project_root: Path, paths: list[str] | None, *refs: str)
         project_root, ["-c", "core.quotePath=false", "ls-files", "-z", "--others", "--exclude-standard"]
     ).stdout or ""
     budget = _MAX_DIFF_CHARS
+    try:
+        project_root_resolved = project_root.resolve()
+    except OSError:
+        return "\n".join(sections), files
     for rel in sorted(n for n in untracked_raw.split("\0") if n):
         if rel.split("/", 1)[0] in _SKIP_DIRS or not _visible(rel, paths):
             continue
-        full = project_root / rel
-        if is_reparse_or_symlink(full) or not full.is_file():
-            continue
-        files.add(rel)
         try:
-            with full.open("rb") as stream:
-                data = stream.read(_MAX_UNTRACKED_FILE_BYTES + 1) if budget > 0 else b""
+            # Descriptor-bound: no `is_file()`/symlink check-then-open TOCTOU on untracked files.
+            with _open_file_fd_safe(project_root, project_root_resolved, rel) as fd:
+                if fd is None:
+                    continue
+                data = _read_fd_bytes(fd, _MAX_UNTRACKED_FILE_BYTES + 1) if budget > 0 else b""
                 section = _add_file_section(rel, data)
                 if len(data) > _MAX_UNTRACKED_FILE_BYTES or budget <= 0:
-                    stream.seek(0)
-                    digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    digest = _fd_sha256(fd)
                     section = section.removesuffix("\\ (truncated)\n") + f"\\ content-sha256 {digest}\n\\ (truncated)\n"
         except OSError:
             continue
+        files.add(rel)
         budget -= len(section)
         sections.append(section)
     return "\n".join(sections), files
@@ -325,15 +403,23 @@ def _workspace_diff_snapshot(project_root: Path, baseline: Path | None, paths: l
     sections: list[str] = []
     files: set[str] = set()
     budget = _MAX_DIFF_CHARS
+    try:
+        baseline_resolved = baseline.resolve()
+        current_resolved = project_root.resolve()
+    except OSError:
+        return "", set()
     for rel in sorted(before.keys() | current.keys()):
         if before.get(rel) == current.get(rel):
+            continue
+        # Descriptor-bound reads on BOTH sides: no raw-path check-then-open TOCTOU.
+        old = _read_file_bytes_safe(baseline, baseline_resolved, rel) if rel in before else b""
+        new = _read_file_bytes_safe(project_root, current_resolved, rel) if rel in current else b""
+        if old is None or new is None:
             continue
         files.add(rel)
         if budget <= 0:
             sections.append(f"diff --git a/{rel} b/{rel}\n# {before.get(rel)}..{current.get(rel)}\n\\ (truncated)\n")
             continue
-        old = (baseline / rel).read_bytes() if rel in before else b""
-        new = (project_root / rel).read_bytes() if rel in current else b""
         if _is_probably_binary(old) or _is_probably_binary(new):
             section = f"diff --git a/{rel} b/{rel}\nBinary file {rel} changed\n"
         else:
@@ -410,6 +496,39 @@ def _read_context_text_safe(
     if _is_probably_binary(data):
         return None, False
     return data.decode("utf-8", errors="replace"), truncated
+
+
+def _read_context_text_git(
+    root: Path, git_ref: str, rel: str, *, max_bytes: int = _MAX_CONTEXT_FILE_BYTES,
+) -> tuple[str | None, bool]:
+    """Read a context file from one immutable committed Git tree (`<ref>:<path>`)."""
+    result = _run_git(root, ["show", f"{git_ref}:{rel}"])
+    if result.returncode != 0:
+        return None, False
+    text = result.stdout
+    if "\0" in text[:8000]:
+        return None, False
+    limit = max(1, int(max_bytes))
+    if len(text) > limit:
+        return text[:limit], True
+    return text, False
+
+
+def _list_context_files_git(
+    root: Path, git_ref: str, *, max_files: int = _MAX_CONTEXT_SCAN_FILES,
+) -> list[str]:
+    """List repository files from the exact committed tree bound to `git_ref`."""
+    result = _run_git(root, ["ls-tree", "-r", "-z", "--name-only", git_ref])
+    if result.returncode != 0:
+        return []
+    found: list[str] = []
+    for rel in result.stdout.split("\0"):
+        if not rel or _is_ignored_or_secret_parts(rel.split("/")):
+            continue
+        found.append(rel)
+        if len(found) >= max_files:
+            break
+    return sorted(found)
 
 
 def _extract_changed_new_lines(patch: str) -> tuple[set[int], set[int]]:
@@ -537,9 +656,18 @@ def _extract_enclosing_python_blocks(
 
 
 def _scan_context_reverse_callers(
-    root: Path, root_resolved: Path, modified_symbols: Sequence[dict[str, Any]], safe_files: Sequence[str],
-) -> list[dict[str, Any]]:
-    """Find bounded 1-hop reverse callers of `modified_symbols` across safe repo source files."""
+    root: Path,
+    root_resolved: Path,
+    modified_symbols: Sequence[dict[str, Any]],
+    safe_files: Sequence[str],
+    *,
+    git_ref: str | None = None,
+) -> tuple[list[dict[str, Any]], bool]:
+    """Find bounded 1-hop reverse callers of `modified_symbols` across safe repo source files.
+
+    Returns ``(callers, truncated)`` so a per-symbol/total caller cap is surfaced through
+    ``BlindReviewPack.context_truncated`` instead of being silently swallowed.
+    """
     defined_spans: dict[str, list[tuple[str, int, int]]] = {}
     for sym in modified_symbols:
         name = str(sym.get("name") or "")
@@ -549,21 +677,28 @@ def _scan_context_reverse_callers(
         s_lo, s_hi = (int(span[0]), int(span[1])) if isinstance(span, tuple) and len(span) == 2 else (int(sym.get("line") or 0),) * 2
         defined_spans.setdefault(name, []).append((str(sym["file"]), s_lo, s_hi))
     if not defined_spans:
-        return []
+        return [], False
     pat = re.compile(r"\b(" + "|".join(re.escape(n) for n in sorted(defined_spans, key=len, reverse=True)) + r")\b")
     counts: dict[str, int] = {}
     callers: list[dict[str, Any]] = []
+    truncated = False
     for rel in sorted(safe_files):
         if Path(rel).suffix.lower() not in _CALLER_SUFFIXES:
             continue
-        text, _ = _read_context_text_safe(root, root_resolved, rel)
+        if git_ref:
+            text, _ = _read_context_text_git(root, git_ref, rel)
+        else:
+            text, _ = _read_context_text_safe(root, root_resolved, rel)
         if not text:
             continue
         for lineno, line in enumerate(text.splitlines(), start=1):
             seen: set[str] = set()
             for m in pat.finditer(line):
                 sym_name = m.group(1)
-                if sym_name in seen or counts.get(sym_name, 0) >= _MAX_CONTEXT_CALLERS_PER_SYMBOL:
+                if sym_name in seen:
+                    continue
+                if counts.get(sym_name, 0) >= _MAX_CONTEXT_CALLERS_PER_SYMBOL:
+                    truncated = True
                     continue
                 if any(f == rel and lo <= lineno <= hi for f, lo, hi in defined_spans[sym_name]):
                     continue
@@ -571,8 +706,8 @@ def _scan_context_reverse_callers(
                 counts[sym_name] = counts.get(sym_name, 0) + 1
                 callers.append({"symbol": sym_name, "file": rel, "line": lineno, "excerpt": line.strip()[:200]})
                 if len(callers) >= _MAX_CONTEXT_TOTAL_CALLERS:
-                    return sorted(callers, key=lambda c: (c["symbol"], c["file"], c["line"]))
-    return sorted(callers, key=lambda c: (c["symbol"], c["file"], c["line"]))
+                    return sorted(callers, key=lambda c: (c["symbol"], c["file"], c["line"])), True
+    return sorted(callers, key=lambda c: (c["symbol"], c["file"], c["line"])), truncated
 
 
 def _is_named_test_file(rel: str) -> bool:
@@ -603,9 +738,14 @@ def _build_self_contained_context(
     context_root: Path | None,
     ordered_patches: Sequence[tuple[str, str]],
     *,
+    git_ref: str | None = None,
     max_chars: int = BLIND_REVIEW_MAX_CONTEXT_CHARS,
 ) -> tuple[str, int, bool]:
-    """Build bounded, sanitized self-contained review context: AST hunk bodies, 1-hop callers, related tests."""
+    """Build bounded, sanitized self-contained review context: AST hunk bodies, 1-hop callers, related tests.
+
+    When ``git_ref`` is supplied, every file body/caller/test read comes from that exact committed
+    tree (never the mutable working tree), so context and diff share one immutable state.
+    """
     budget = max(0, int(max_chars))
     if budget <= 0 or context_root is None or not context_root.is_dir() or not ordered_patches:
         return "", 0, False
@@ -624,7 +764,10 @@ def _build_self_contained_context(
         changed_lines, deleted_lines = _extract_changed_new_lines(patch)
         if not changed_lines and not deleted_lines:
             continue
-        source, file_trimmed = _read_context_text_safe(context_root, root_resolved, rel)
+        if git_ref:
+            source, file_trimmed = _read_context_text_git(context_root, git_ref, rel)
+        else:
+            source, file_trimmed = _read_context_text_safe(context_root, root_resolved, rel)
         if source is None:
             continue
         truncated = truncated or file_trimmed
@@ -637,10 +780,15 @@ def _build_self_contained_context(
         for r in modified_files
     )
     if modified_symbols or has_stems:
-        safe_files = _safe_walk_context_files(context_root, root_resolved)
-        callers = _scan_context_reverse_callers(context_root, root_resolved, modified_symbols, safe_files)
+        safe_files = (
+            _list_context_files_git(context_root, git_ref)
+            if git_ref else _safe_walk_context_files(context_root, root_resolved)
+        )
+        callers, callers_truncated = _scan_context_reverse_callers(
+            context_root, root_resolved, modified_symbols, safe_files, git_ref=git_ref,
+        )
         related_test_paths, tests_capped = _find_related_test_files(modified_files, safe_files)
-        truncated = truncated or tests_capped
+        truncated = truncated or tests_capped or callers_truncated
     else:
         callers, related_test_paths = [], []
 
@@ -659,7 +807,10 @@ def _build_self_contained_context(
     if related_test_paths:
         test_parts = ["### Related Unit Tests"]
         for rel in related_test_paths:
-            text, file_trimmed = _read_context_text_safe(context_root, root_resolved, rel)
+            if git_ref:
+                text, file_trimmed = _read_context_text_git(context_root, git_ref, rel)
+            else:
+                text, file_trimmed = _read_context_text_safe(context_root, root_resolved, rel)
             if text is None:
                 continue
             lines = text.splitlines()
@@ -724,6 +875,7 @@ def build_blind_review_pack(
     diff_text = ""
     diff_files: set[str] = set()
     state_id = None
+    context_git_ref: str | None = None
     context_root: Path | None = None
 
     if target == "integration":
@@ -742,8 +894,16 @@ def build_blind_review_pack(
             int_wt = Path(int_wt_str)
             context_root = int_wt
             state_id = _integration_state_id(run_dir, int_wt, git=bool(base_commit))
-            diff_text, diff_files = (_workspace_diff_git(int_wt, review_paths, base_commit, "HEAD") if base_commit
-                                     else _workspace_diff_snapshot(int_wt, run_dir / "baseline_snapshot", review_paths))
+            if base_commit:
+                # Bind BOTH diff and context to the exact state SHA (never a moving `HEAD`).
+                context_git_ref = _resolve_git_state_ref(int_wt, state_id)
+                diff_text, diff_files = _workspace_diff_git(
+                    int_wt, review_paths, base_commit, context_git_ref or "HEAD",
+                )
+            else:
+                diff_text, diff_files = _workspace_diff_snapshot(
+                    int_wt, run_dir / "baseline_snapshot", review_paths,
+                )
             if state_id != _integration_state_id(run_dir, int_wt, git=bool(base_commit)):
                 raise ValueError("Integration changed during blind review pack generation.")
     elif target == "workspace_diff":
@@ -883,6 +1043,7 @@ def build_blind_review_pack(
         context_body, context_chars, context_truncated = _build_self_contained_context(
             context_root,
             ordered_patches,
+            git_ref=context_git_ref,
             max_chars=BLIND_REVIEW_MAX_CONTEXT_CHARS,
         )
     sections = [

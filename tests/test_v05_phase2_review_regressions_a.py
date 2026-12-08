@@ -1,0 +1,531 @@
+"""Regression tests for the Phase 2 Wave 1 Codex blind review findings (A worker, findings 1-15)."""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
+import sys
+from contextlib import contextmanager
+from difflib import unified_diff
+from pathlib import Path
+
+import pytest
+
+from oh_bros.contracts import AgentRecord, ModelOption, ModelTier, RiskLevel, TaskBrief
+
+RISK_ORDER = list(RiskLevel)
+RUN = "phase2-regressions-a"
+SOURCE = "pkg/amount.py"
+AC = {"id": "check", "text": "Check the result", "check": "echo ok"}
+HAS_GIT = shutil.which("git") is not None
+
+
+def brief(**fields):
+    return TaskBrief(**({"goal": "Adjust a label", "risk": "low", "access": "read_only",
+                         "write_scope": [SOURCE], "acceptance_criteria": [AC]} | fields))
+
+
+def diff(old: str, new: str, file: str = SOURCE) -> str:
+    lines = unified_diff(old.splitlines(), new.splitlines(), f"a/{file}", f"b/{file}", lineterm="")
+    return f"diff --git a/{file} b/{file}\n" + "\n".join(lines) + "\n"
+
+
+def put(root: Path, name: str, body: str) -> Path:
+    path = root / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(body, encoding="utf-8")
+    return path
+
+
+@pytest.fixture
+def paths(tmp_path: Path):
+    from oh_bros.paths import ensure_dirs, resolve_paths
+
+    resolved = resolve_paths()
+    ensure_dirs(resolved)
+    return resolved
+
+
+def ledger_for(paths):
+    from oh_bros.storage.sqlite_ledger import Ledger
+
+    return Ledger(paths.db_path)
+
+
+def ratchet(patch: str, *, current: RiskLevel = RiskLevel.LOW, **kwargs):
+    from oh_bros.routing.ratchet import evaluate_diff_ast_ratchet
+
+    return evaluate_diff_ast_ratchet(current_risk=current, diff_text=patch, **kwargs)
+
+
+def triggers(outcome) -> set[str]:
+    return {event.trigger_id for event in outcome.events}
+
+
+def _opt(
+    slug: str,
+    tier: ModelTier,
+    *,
+    family: str = "openai",
+    efforts: tuple[str, ...] = ("low", "medium", "high"),
+) -> ModelOption:
+    return ModelOption(
+        slug=slug,
+        provider=family,
+        provider_channel=f"{family}:default",
+        family=family,
+        tier=tier,
+        tier_src="explicit",
+        credential="verified",
+        efforts=list(efforts),
+    )
+
+
+def _agent(
+    agent_id: str = "solo",
+    family: str = "openai",
+    options: list[ModelOption] | None = None,
+) -> AgentRecord:
+    options = options or [_opt(f"{family}-flagship", ModelTier.FLAGSHIP, family=family)]
+    return AgentRecord(
+        agent_id=agent_id,
+        display_name=agent_id,
+        family=family,
+        vendor=family,
+        selected_binary=sys.executable,
+        health="L3",
+        auth_state="verified",
+        capabilities=["code_read", "code_write"],
+        model_options=options,
+        default_model=options[0].slug,
+        efforts=["low", "medium", "high", "xhigh"],
+    )
+
+
+# ── Finding 1: persist_ratchet_events never lowers CRITICAL ───────────────────
+
+
+def test_persist_ratchet_keeps_critical_without_new_events(paths, tmp_path):
+    from oh_bros.routing.ratchet import RatchetOutcome, persist_ratchet_events
+
+    ledger = ledger_for(paths)
+    request = brief(risk="critical")
+    row, _ = ledger.prepare_task(
+        run_id=RUN, request_id="critical", project_root=str(tmp_path), brief=request,
+        agent_id="codex", family="openai", model=None, effort=None,
+    )
+    task_id = row["task_id"]
+    outcome = RatchetOutcome(
+        risk_before=RiskLevel.CRITICAL, risk_after=RiskLevel.CRITICAL, events=[],
+    )
+    # With zero ratchet rows the ledger's generic default is only `medium`; persistence must not
+    # lower the authoritative CRITICAL outcome to that default.
+    assert ledger.get_effective_risk(task_id) == "medium"
+    assert persist_ratchet_events(ledger, run_id=RUN, task_id=task_id, outcome=outcome) == RiskLevel.CRITICAL
+    # The audit history is untouched: no fabricated event was appended.
+    assert ledger.get_risk_ratchet(task_id) == []
+
+
+# ── Finding 2: bare strings are single review families, never char sequences ──
+
+
+def test_delivery_gate_bare_string_is_one_family():
+    from oh_bros.routing.ratchet import check_delivery_gate
+
+    gate = check_delivery_gate(
+        risk_effective_final=RiskLevel.HIGH,
+        delivered_review_families="openai",
+        primary_author_families="openai",
+        review_verdicts="pass",
+    )
+    assert gate.delivered_review_families == 0
+    assert not gate.allowed
+    assert any("requires 2 independent review families" in item for item in gate.missing_requirements)
+
+    medium = check_delivery_gate(
+        risk_effective_final=RiskLevel.MEDIUM,
+        delivered_review_families=" Red ",
+        primary_author_families="blue",
+        review_verdicts="PASS",
+    )
+    assert medium.allowed and medium.delivered_review_families == 1
+
+
+# ── Finding 3: A1 deleted public API + multiline public signatures ────────────
+
+
+@pytest.mark.parametrize(("old", "new"), [
+    ("def price(x):\n    return x\n", ""),
+    ("class Ledger:\n    pass\n", ""),
+])
+def test_a1_deleted_public_declaration(old, new):
+    outcome = ratchet(diff(old, new))
+    assert outcome.risk_after == RiskLevel.HIGH and "A1" in triggers(outcome)
+
+
+def test_a1_multiline_public_signature_parameter_change():
+    old = "def price(\n    x,\n    y=1,\n):\n    return x + y\n"
+    new = "def price(\n    x,\n    y=2,\n):\n    return x + y\n"
+    outcome = ratchet(diff(old, new))
+    assert outcome.risk_after == RiskLevel.HIGH and "A1" in triggers(outcome)
+
+
+def test_a1_multiline_signature_body_only_change_is_not_signature_change():
+    old = "def price(\n    x,\n):\n    return x\n"
+    new = "def price(\n    x,\n):\n    return x + 1\n"
+    outcome = ratchet(diff(old, new))
+    assert "A1" not in triggers(outcome)
+
+
+# ── Finding 4: A2 regex variants + A3 multiline subprocess arguments ─────────
+
+
+@pytest.mark.parametrize("line", [
+    'found = re.fullmatch("a+", text)',
+    'found = re.findall("a+", text)',
+    'found = re.finditer("a+", text)',
+    'found = re.split("a+", text)',
+])
+def test_a2_expanded_regex_variants(line):
+    outcome = ratchet(diff("found = text", line))
+    assert outcome.risk_after == RiskLevel.HIGH and "A2" in triggers(outcome)
+
+
+@pytest.mark.parametrize("call", ["subprocess.run", "subprocess.Popen", "subprocess.check_output", "subprocess.check_call"])
+def test_a3_multiline_subprocess_argument_change(call):
+    old = f"def run(cmd):\n    proc = {call}(\n        [cmd],\n        check=True,\n    )\n    return proc\n"
+    new = f"def run(cmd):\n    proc = {call}(\n        [cmd, '--unsafe'],\n        check=True,\n    )\n    return proc\n"
+    outcome = ratchet(diff(old, new))
+    assert outcome.risk_after == RiskLevel.HIGH and "A3" in triggers(outcome)
+
+
+# ── Finding 5: pytestmark = pytest.mark.skip(...) test weakening ─────────────
+
+
+@pytest.mark.parametrize("line", [
+    'pytestmark = pytest.mark.skip(reason="legacy")',
+    'pytestmark = pytest.mark.xfail(reason="legacy")',
+])
+def test_a5_pytestmark_without_decorator_at(line):
+    old = "def test_sum():\n    assert 1 == 1\n"
+    new = old + line + "\n"
+    outcome = ratchet(diff(old, new, "tests/test_sum.py"))
+    assert outcome.risk_after == RiskLevel.HIGH and "A5" in triggers(outcome)
+
+
+# ── Finding 6: A6 relative-import fan-in ─────────────────────────────────────
+
+
+def test_a6_relative_imports_count_toward_fan_in(tmp_path):
+    put(tmp_path, "pkg/price.py", "def total(value):\n    return value\n")
+    put(tmp_path, "pkg/order.py", "from .price import total\n")
+    put(tmp_path, "pkg/billing.py", "from . import price\n")
+    put(tmp_path, "pkg/sub/deep.py", "from ..price import total\n")
+    put(tmp_path, "reader_abs.py", "import pkg.price\n")
+    put(tmp_path, "reader_from.py", "from pkg.price import total\n")
+    patch = diff("def total(value):\n    return value\n", "def total(value):\n    return value + 1\n", "pkg/price.py")
+    outcome = ratchet(patch, project_root=tmp_path, changed_files=["pkg/price.py"])
+    assert outcome.risk_after == RiskLevel.MEDIUM and "A6" in triggers(outcome)
+    detail = next(event.detail for event in outcome.events if event.trigger_id == "A6")
+    assert "fan-in 5" in detail
+
+
+# ── Finding 7: A4 bare except with a trailing comment ────────────────────────
+
+
+@pytest.mark.parametrize("except_line", ["except:  # legacy", "except Exception:  # legacy"])
+def test_a4_bare_except_with_trailing_comment(except_line):
+    old = "def amount(n):\n    try:\n        return n + 1\n    finally:\n        pass\n"
+    new = f"def amount(n):\n    try:\n        return n + 1\n    {except_line}\n        pass\n"
+    outcome = ratchet(diff(old, new))
+    assert outcome.risk_after == RiskLevel.MEDIUM and "A4" in triggers(outcome)
+
+
+# ── Finding 8: S1 checks every path component + bracket glob literals ────────
+
+
+@pytest.mark.parametrize("path", [
+    r"src\AUTH\session.py",
+    "src/[p]olicy.py",
+    "SECRETS/values.py",
+    "pkg/[c]rypto.py",
+])
+def test_s1_sensitive_directory_segments_and_bracket_globs(path):
+    from oh_bros.routing.triage import triage_task_brief
+
+    result = triage_task_brief(brief(write_scope=[path]))
+    assert result.risk_static == RiskLevel.HIGH
+    assert any(signal.signal_id == "S1" for signal in result.signals)
+
+
+# ── Finding 9: S7 authentication disabling variants ──────────────────────────
+
+
+@pytest.mark.parametrize("goal", [
+    "Disable authentication for the legacy route",
+    "Bypass auth on the admin endpoint",
+    "Remove authorization from this handler",
+    "Turn off auth entirely",
+    "disable authentication checks in production",
+])
+def test_s7_auth_disable_variants_need_decision(goal):
+    from oh_bros.routing.triage import triage_task_brief
+
+    result = triage_task_brief(brief(goal=goal, write_scope=["pkg/label.py"]))
+    signal = next(signal for signal in result.signals if signal.signal_id == "S7")
+    assert signal.risk == RiskLevel.HIGH and signal.requires_needs_decision
+    assert result.risk_static == RiskLevel.HIGH and result.requires_needs_decision
+
+
+# ── Finding 10: R-IQ hard floor for a LOW deliverable role ───────────────────
+
+
+def test_low_deliverable_lone_workhorse_fails_closed(paths):
+    from oh_bros.routing.router import Router
+
+    router = Router(ledger_for(paths), paths=paths)
+    agent = _agent(options=[_opt("solo-workhorse", ModelTier.WORKHORSE, efforts=("low",))])
+    refused = router.route(brief(role="design", risk="low", allow_tier_downgrade=False), [agent])
+    assert refused.selected_agent is None
+
+    allowed = router.route(brief(role="design", risk="low", allow_tier_downgrade=True), [agent])
+    assert allowed.selected_agent is not None and allowed.selected_tier == ModelTier.WORKHORSE.value
+
+
+def test_low_deliverable_explicit_matrix_lowering_is_honoured(paths):
+    from oh_bros.paths import save_yaml_file
+    from oh_bros.routing.router import Router
+
+    router = Router(ledger_for(paths), paths=paths)
+    agent = _agent(options=[_opt("solo-workhorse", ModelTier.WORKHORSE, efforts=("high",))])
+    save_yaml_file(
+        paths.config_dir / "preferences.yaml",
+        {"routing": {"role_risk_tier_matrix": {"design": {"low": "workhorse"}}}},
+    )
+    decision = router.route(brief(role="design", risk="low", allow_tier_downgrade=False), [agent])
+    assert decision.selected_agent is not None and decision.selected_tier == ModelTier.WORKHORSE.value
+
+
+# ── Finding 11: CRITICAL exclude_families is never waived by override ────────
+
+
+def test_critical_excluded_family_is_never_waived_by_override(paths):
+    from oh_bros.routing.router import Router
+
+    router = Router(ledger_for(paths), paths=paths)
+    openai = _agent(
+        "openai-only", "openai",
+        [_opt("openai-flagship", ModelTier.FLAGSHIP, family="openai", efforts=("high", "xhigh"))],
+    )
+    request = dict(
+        role="verify_review", risk="critical", exclude_families=["openai"],
+        override_reason="incident", allow_tier_downgrade=True,
+    )
+    refused = router.route(brief(**request), [openai])
+    assert refused.selected_agent is None
+
+    deepseek = _agent(
+        "deepseek", "deepseek",
+        [_opt("deepseek-flagship", ModelTier.FLAGSHIP, family="deepseek", efforts=("high", "xhigh"))],
+    )
+    selected = router.route(brief(**request), [openai, deepseek])
+    assert selected.selected_agent is not None and selected.selected_family == "deepseek"
+    assert selected.review_independence == "independent"
+
+
+# ── Finding 12: untracked + snapshot reads are descriptor-bound ──────────────
+
+
+def _git(cwd: Path, *args: str) -> str:
+    result = subprocess.run(
+        ["git", "-c", "user.name=Test", "-c", "user.email=test@example.com", *args],
+        cwd=cwd, check=True, capture_output=True, text=True, encoding="utf-8",
+    )
+    return result.stdout
+
+
+def _spy_open(monkeypatch, blind, seen):
+    original = blind._open_file_fd_safe
+
+    @contextmanager
+    def spy(root, resolved, rel):
+        seen.append((Path(root), rel))
+        with original(root, resolved, rel) as fd:
+            yield fd
+
+    monkeypatch.setattr(blind, "_open_file_fd_safe", spy)
+
+
+@pytest.mark.skipif(not HAS_GIT, reason="git is required")
+def test_untracked_diff_reads_use_fd_safe(tmp_path, monkeypatch):
+    from oh_bros.quality import blind_review as blind
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init")
+    put(repo, "tracked.txt", "base\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "base")
+    put(repo, "notes.md", "untracked notes\n")
+    seen: list[tuple[Path, str]] = []
+    _spy_open(monkeypatch, blind, seen)
+    text, files = blind._workspace_diff_git(repo, None)
+    assert "notes.md" in files and "untracked notes" in text
+    assert any(rel == "notes.md" for _, rel in seen)
+
+
+def test_snapshot_diff_reads_use_fd_safe(tmp_path, monkeypatch):
+    from oh_bros.quality import blind_review as blind
+
+    root = tmp_path / "root"
+    baseline = tmp_path / "baseline"
+    put(baseline, SOURCE, "amount = 1\n")
+    put(root, SOURCE, "amount = 2\n")
+    seen: list[tuple[Path, str]] = []
+    _spy_open(monkeypatch, blind, seen)
+    text, files = blind._workspace_diff_snapshot(root, baseline, None)
+    assert SOURCE in files and "amount = 2" in text
+    assert sum(1 for _, rel in seen if rel == SOURCE) >= 2
+
+
+# ── Finding 13: all-segment secret paths + inline secret scrubbing ───────────
+
+
+def test_visible_rejects_secret_directory_segments():
+    from oh_bros.quality import blind_review as blind
+
+    assert not blind._visible(".env.d/values.py", None)
+    assert not blind._visible("pkg/.env/values.py", None)
+    assert blind._visible("pkg/values.py", None)
+
+
+@pytest.mark.parametrize("secret", [
+    "AKIAABCDEFGHIJKLMNOP",
+    "ghp_abcdefghijklmnopqrstuvwx",
+    "sk-abcdefghijklmnopqrstuvwx",
+    "Bearer abcdefghijklmnopqrstuvwx",
+    'password = "hunter2"',
+    'api_key = "super-secret-value"',
+    'private_key: "not-a-real-key-material"',
+    'secret: "another-secret-value"',
+    'token = "token-value-123456"',
+    "-----BEGIN RSA PRIVATE KEY-----\nMIIEexample\n-----END RSA PRIVATE KEY-----",
+])
+def test_sanitize_text_redacts_inline_secrets(secret):
+    from oh_bros.quality import blind_review as blind
+
+    rendered = blind._sanitize_text(f"before\n{secret}\nafter")
+    assert secret not in rendered
+    assert "[REDACTED_SECRET]" in rendered
+
+
+def test_context_redacts_unchanged_inline_secret(tmp_path):
+    from oh_bros.quality import blind_review as blind
+
+    root = tmp_path / "root"
+    old = 'def amount(n):\n    token = "supersecretvalue123"\n    return n + 1\n'
+    new = 'def amount(n):\n    token = "supersecretvalue123"\n    return n + 2\n'
+    put(root, SOURCE, new)
+    context, _, _ = blind._build_self_contained_context(
+        root, [(SOURCE, diff(old, new))],
+    )
+    assert "def amount(n)" in context and "return n + 2" in context
+    assert "supersecretvalue123" not in context and "[REDACTED_SECRET]" in context
+
+
+def test_context_walk_skips_secret_directories(tmp_path):
+    from oh_bros.quality import blind_review as blind
+
+    root = tmp_path / "root"
+    put(root, ".env.d/values.py", "TOKEN = 'hidden'\n")
+    put(root, "pkg/amount.py", "def amount(n):\n    return n\n")
+    safe = blind._safe_walk_context_files(root, root.resolve())
+    assert "pkg/amount.py" in safe
+    assert all(".env.d" not in rel for rel in safe)
+
+
+# ── Finding 14: integration context binds to the exact committed state ──────
+
+
+@pytest.mark.skipif(not HAS_GIT, reason="git is required")
+def test_integration_context_uses_committed_state_not_dirty_worktree(paths, tmp_path):
+    from oh_bros.paths import save_yaml_file
+    from oh_bros.quality import blind_review as blind
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init")
+    save_yaml_file(paths.config_dir / "preferences.yaml", {"routing": {}})
+    base_body = "def amount(n):\n    return n + 1\n"
+    head_body = "def amount(n):\n    return n + 2\n"
+    put(repo, SOURCE, base_body)
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "base")
+    base_commit = _git(repo, "rev-parse", "HEAD").strip()
+    put(repo, SOURCE, head_body)
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "head")
+    head_commit = _git(repo, "rev-parse", "HEAD").strip()
+    # Dirty the mutable worktree AFTER the integration state commit was created.
+    put(repo, SOURCE, "def amount(n):\n    return n + 999  # dirty_marker\n")
+
+    ledger = ledger_for(paths)
+    run_id = "integration-binding"
+    ledger.ensure_run(run_id, str(repo), base_commit=base_commit)
+    ledger.set_run_integration_info(run_id, branch="main", worktree=str(repo))
+    pack = blind.build_blind_review_pack(run_id, target="integration", ledger=ledger, paths=paths)
+    content = pack.pack_path.read_text(encoding="utf-8")
+    assert head_commit in (pack.integration_state_id or "")
+    assert "dirty_marker" not in content
+    assert "return n + 2" in content
+
+    committed, _ = blind._read_context_text_git(repo, head_commit, SOURCE)
+    assert committed is not None and "return n + 2" in committed and "dirty_marker" not in committed
+    listed = blind._list_context_files_git(repo, head_commit)
+    assert SOURCE in listed
+
+
+# ── Finding 15: caller truncation propagates into context_truncated ─────────
+
+
+def test_caller_truncation_is_reported(tmp_path):
+    from oh_bros.quality import blind_review as blind
+
+    root = tmp_path / "root"
+    old = "def target(n):\n    return n + 1\n"
+    new = "def target(n):\n    return n + 2\n"
+    put(root, "pkg/mod.py", new)
+    put(root, "caller.py", "".join(f"value_{i} = target({i})\n" for i in range(130)))
+    patch = diff(old, new, "pkg/mod.py")
+    callers = blind._scan_context_reverse_callers(
+        root, root.resolve(),
+        [{"name": "target", "file": "pkg/mod.py", "line": 1, "span": (1, 2)}],
+        ["caller.py"],
+    )
+    assert isinstance(callers, tuple) and len(callers) == 2
+    found, truncated = callers
+    assert found and truncated and len(found) == blind._MAX_CONTEXT_CALLERS_PER_SYMBOL
+
+    rendered, _, context_truncated = blind._build_self_contained_context(
+        root, [("pkg/mod.py", patch)],
+    )
+    assert rendered and context_truncated
+
+
+@pytest.mark.skipif(not HAS_GIT, reason="git is required")
+def test_pack_header_exposes_caller_truncation(paths, tmp_path):
+    from oh_bros.quality import blind_review as blind
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init")
+    put(repo, "pkg/mod.py", "def target(n):\n    return n + 1\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "base")
+    put(repo, "pkg/mod.py", "def target(n):\n    return n + 2\n")
+    put(repo, "caller.py", "".join(f"value_{i} = target({i})\n" for i in range(130)))
+    ledger = ledger_for(paths)
+    ledger.ensure_run("caller-cap", str(repo))
+    pack = blind.build_blind_review_pack("caller-cap", target="workspace_diff", ledger=ledger, paths=paths)
+    assert pack.context_truncated
+    assert "context_truncated: true" in pack.pack_path.read_text(encoding="utf-8")

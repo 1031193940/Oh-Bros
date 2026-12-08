@@ -93,6 +93,36 @@ def escalate_tier(current_tier: str | ModelTier) -> ModelTier:
     return _TIER_ORDER[min(index + 1, len(_TIER_ORDER) - 1)]
 
 
+def _deliverable_low_floor(
+    brief: TaskBrief, policy: RoutingPolicy, priors: dict[str, Any],
+) -> bool:
+    """R-IQ hard floor for an automatically routed LOW deliverable task.
+
+    A LOW `design`/`implement`/`verify_review` task must not silently fall through to a lone
+    `workhorse`/`fast` option while `allow_tier_downgrade=False`.  Explicit operator choices
+    (requested tier/model, override reason, or a preferences matrix that deliberately lowers the
+    role/risk) keep their existing honoured semantics.
+    """
+    if brief.role not in _DELIVERABLE_ROLES or brief.risk != RiskLevel.LOW:
+        return False
+    if brief.allow_tier_downgrade or (brief.override_reason or "").strip():
+        return False
+    if brief.tier in _TIER_ORDER or brief.model:
+        return False
+    row = {
+        **priors.get("role_risk_tier_matrix", {}).get(brief.role, {}),
+        **policy.role_risk_tier_matrix.get(brief.role, {}),
+    }
+    configured = row.get(brief.risk)
+    if configured is not None:
+        try:
+            if _TIER_ORDER.index(ModelTier(configured)) < _TIER_ORDER.index(ModelTier.FLAGSHIP):
+                return False
+        except ValueError:
+            pass
+    return True
+
+
 def desired_tier(brief: TaskBrief, priors: dict[str, Any], policy: RoutingPolicy | None = None) -> ModelTier:
     policy = policy or RoutingPolicy()
     if brief.risk == RiskLevel.CRITICAL:
@@ -281,9 +311,14 @@ class Router:
             return f"credential={option.credential.value}"
         if option.credential == CredentialStatus.UNKNOWN and not allow_unknown:
             return "credential=unknown (channel requires verification)"
-        if (reason := _family_rejection(option, brief)) and not (
-            brief.role == TaskRole.VERIFY_REVIEW and (brief.override_reason or "").strip()
-        ):
+        # CRITICAL cross-family exclusion is a hard safety boundary: an override_reason may never
+        # waive it (fail closed instead of falling back to an excluded family).
+        reviewer_override = (
+            brief.role == TaskRole.VERIFY_REVIEW
+            and brief.risk != RiskLevel.CRITICAL
+            and bool((brief.override_reason or "").strip())
+        )
+        if (reason := _family_rejection(option, brief)) and not reviewer_override:
             return reason
 
         channel = option.provider_channel
@@ -301,8 +336,15 @@ class Router:
         if error:
             return RouteDecision(None, None, None, degraded_reason=error)
         is_critical = brief.risk == RiskLevel.CRITICAL
-        min_tier = ModelTier.FLAGSHIP if is_critical else policy.effective_min_tier(brief.role)
+        hard_low_floor = _deliverable_low_floor(brief, policy, self.priors)
+        min_tier = (
+            ModelTier.FLAGSHIP if is_critical or hard_low_floor else policy.effective_min_tier(brief.role)
+        )
         min_effort = "xhigh" if is_critical else policy.effective_min_effort(brief.role)
+        if hard_low_floor and (
+            min_effort is None or EFFORT_RANK.get(min_effort, -1) < EFFORT_RANK["high"]
+        ):
+            min_effort = "high"
         requested_effort = "xhigh" if is_critical else (None if brief.effort == "default" else brief.effort)
         if requested_effort and requested_effort not in EFFORT_RANK and not is_critical:
             return RouteDecision(None, None, None, degraded_reason=f"Unknown effort '{requested_effort}'.")
@@ -438,7 +480,7 @@ class Router:
                     label = agent_id if len(options) == 1 else f"{group}#{option.slug}"
                     rejections = fallback_rejections if below and fallback else filtered
                     rejections[label] = reason
-            if brief.role == TaskRole.VERIFY_REVIEW and override:
+            if brief.role == TaskRole.VERIFY_REVIEW and override and brief.risk != RiskLevel.CRITICAL:
                 independent = [item for item in eligible + below_candidates if not _family_rejection(item.option, brief)]
                 if independent:
                     eligible = [item for item in eligible if item in independent]

@@ -56,7 +56,11 @@ _DESTRUCTIVE_RE = re.compile(
     r"|\brm\s+-rf\b"
     r"|\bdelete\s+all\b"
     r"|\bremove\s+(?:the\s+)?public\s+api\b"
+    r"|\b(?:disable|bypass|remove|turn\s+off|skip|ignore|weaken)\s+"
+    r"(?:the\s+)?auth(?:entication|orization)?\b"
     r"|\bdisable\b[^.\n]*\b(?:auth|security|checks?)\b"
+    r"|\b(?:disable|bypass|remove|turn\s+off|skip|ignore|weaken)\s+"
+    r"(?:the\s+)?(?:security|checks?)\b"
     r"|\bbreak\w*\s+migrations?\b)",
     re.IGNORECASE,
 )
@@ -86,16 +90,33 @@ def _normalize(path: str) -> str:
     return str(path).replace("\\", "/").strip()
 
 
-def _basename(path: str) -> str:
-    return _normalize(path).rsplit("/", 1)[-1].lower()
+def _declass_component(component: str) -> str:
+    """Strip single-character glob character classes: ``[p]olicy.py`` -> ``policy.py``."""
+    return re.sub(r"\[([^\[\]])\]", r"\1", component)
+
+
+def _sensitive_components(path: str) -> list[str]:
+    normalized = _normalize(path).lower()
+    components: list[str] = []
+    for raw in normalized.split("/"):
+        if not raw:
+            continue
+        components.append(raw)
+        declassed = _declass_component(raw)
+        if declassed != raw:
+            components.append(declassed)
+    return components
 
 
 def _is_sensitive_path(path: str) -> bool:
     normalized = _normalize(path).lower()
-    basename = _basename(path)
-    if "migrations/" in normalized:
+    if "migrations" in normalized.split("/"):
         return True
-    return any(fnmatchcase(basename, pattern) for pattern in _SENSITIVE_GLOBS)
+    return any(
+        fnmatchcase(component, pattern)
+        for component in _sensitive_components(path)
+        for pattern in _SENSITIVE_GLOBS
+    )
 
 
 def _is_test_path(path: str) -> bool:

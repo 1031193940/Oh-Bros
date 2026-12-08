@@ -1052,6 +1052,8 @@ def _build_quality_fixtures() -> list[tuple[str, str, Callable[[Path], bool]]]:
     def p2_01_triage_signals(root: Path) -> bool:
         from oh_bros.routing.triage import triage_task_brief
 
+        triage_repo = root / "triage_repo"
+        triage_repo.mkdir(parents=True, exist_ok=True)
         check = AcceptanceCriterion(id="check", text="Check the result", check="echo ok", mode="must_pass")
         base: dict[str, Any] = {
             "goal": "Adjust a label",
@@ -1060,22 +1062,77 @@ def _build_quality_fixtures() -> list[tuple[str, str, Callable[[Path], bool]]]:
             "write_scope": ["pkg/amount.py"],
             "acceptance_criteria": [check],
         }
-        calls = [
-            triage_task_brief(TaskBrief(**(base | {"write_scope": ["pkg/auth.py"]}))),
-            triage_task_brief(TaskBrief(**(base | {"background": "Change the public API schema"}))),
-            triage_task_brief(TaskBrief(**(base | {"extra_instructions": "Use a mutex"}))),
-            triage_task_brief(TaskBrief(
-                **(base | {"write_scope": [f"pkg/f{i}.py" for i in range(8)]})
-            )),
-            triage_task_brief(TaskBrief(**(base | {"acceptance_criteria": []}))),
-            triage_task_brief(
-                TaskBrief(**(base | {"write_scope": ["pkg/new_module.py"]})),
-                project_root=root / "triage_repo",
+        cases: list[tuple[str, RiskLevel, bool, Any]] = [
+            (
+                "S1",
+                RiskLevel.HIGH,
+                False,
+                triage_task_brief(TaskBrief(**(base | {"write_scope": ["pkg/auth.py"]}))),
             ),
-            triage_task_brief(TaskBrief(**(base | {"goal": "Drop tables and disable auth checks"}))),
+            (
+                "S2",
+                RiskLevel.HIGH,
+                False,
+                triage_task_brief(TaskBrief(**(base | {"background": "Change the public API schema"}))),
+            ),
+            (
+                "S3",
+                RiskLevel.MEDIUM,
+                False,
+                triage_task_brief(TaskBrief(**(base | {"extra_instructions": "Use a mutex"}))),
+            ),
+            (
+                "S3",
+                RiskLevel.HIGH,
+                False,
+                triage_task_brief(TaskBrief(**(base | {"goal": "Fix a race", "write_scope": ["pkg/auth.py"]}))),
+            ),
+            (
+                "S4",
+                RiskLevel.MEDIUM,
+                False,
+                triage_task_brief(TaskBrief(**(base | {"write_scope": [f"pkg/f{i}.py" for i in range(5)]}))),
+            ),
+            (
+                "S4",
+                RiskLevel.HIGH,
+                False,
+                triage_task_brief(TaskBrief(**(base | {"write_scope": [f"pkg/f{i}.py" for i in range(8)]}))),
+            ),
+            (
+                "S5",
+                RiskLevel.MEDIUM,
+                False,
+                triage_task_brief(TaskBrief(**(base | {"acceptance_criteria": []}))),
+            ),
+            (
+                "S6",
+                RiskLevel.MEDIUM,
+                False,
+                triage_task_brief(
+                    TaskBrief(**(base | {"write_scope": ["pkg/new_module.py"]})),
+                    project_root=triage_repo,
+                ),
+            ),
+            (
+                "S7",
+                RiskLevel.HIGH,
+                True,
+                triage_task_brief(TaskBrief(**(base | {"goal": "Drop tables and disable auth checks"}))),
+            ),
         ]
-        signals = {signal.signal_id for result in calls for signal in result.signals}
-        return {f"S{i}" for i in range(1, 8)} <= signals
+        seen: set[str] = set()
+        for expected_signal, expected_risk, expected_decision, result in cases:
+            if result.risk_static != expected_risk:
+                return False
+            matching = [s for s in result.signals if s.signal_id == expected_signal]
+            if not matching or not any(s.risk == expected_risk for s in matching):
+                return False
+            if expected_decision:
+                if not result.requires_needs_decision or not any(s.requires_needs_decision for s in matching):
+                    return False
+            seen.add(expected_signal)
+        return {f"S{i}" for i in range(1, 8)} <= seen
 
     def p2_02_ast_ratchet_signals(root: Path) -> bool:
         from oh_bros.routing.ratchet import evaluate_diff_ast_ratchet

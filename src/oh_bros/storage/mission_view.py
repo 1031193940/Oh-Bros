@@ -20,6 +20,12 @@ _RISK_ORDER: tuple[RiskLevel, ...] = (
     RiskLevel.CRITICAL,
 )
 _RISK_RANK: dict[RiskLevel, int] = {r: idx for idx, r in enumerate(_RISK_ORDER)}
+_LANE_ORDER: tuple[ProcessLane, ...] = (
+    ProcessLane.FAST,
+    ProcessLane.STANDARD,
+    ProcessLane.DEEP,
+)
+_LANE_RANK: dict[ProcessLane, int] = {lane: idx for idx, lane in enumerate(_LANE_ORDER)}
 _WHITEBOX_KEYS: tuple[str, ...] = (
     "lane",
     "risk_static",
@@ -27,6 +33,73 @@ _WHITEBOX_KEYS: tuple[str, ...] = (
     "ratchet_events",
     "friction_removed",
 )
+
+
+def _safe_task_triage_path(run_dir: Path, task_id: str) -> Path | None:
+    if not task_id or task_id in (".", "..") or "/" in task_id or "\\" in task_id or "\x00" in task_id:
+        return None
+    return run_dir / "tasks" / task_id / "triage.json"
+
+
+def write_task_triage_snapshot(run_dir: Path, task_id: str, snapshot: dict[str, Any]) -> Path | None:
+    """Persist the initial static triage snapshot atomically under `tasks/<task_id>/triage.json`."""
+    target = _safe_task_triage_path(run_dir, task_id)
+    if target is None:
+        return None
+    return write_text_atomic(target, json.dumps(snapshot, ensure_ascii=False, indent=2))
+
+
+def read_task_triage_snapshot(run_dir: Path | None, task_id: str) -> dict[str, Any] | None:
+    """Read a persisted static triage snapshot if present and valid; return `None` otherwise."""
+    if run_dir is None:
+        return None
+    target = _safe_task_triage_path(run_dir, task_id)
+    if target is None or not target.is_file():
+        return None
+    try:
+        parsed = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, TypeError, ValueError, RecursionError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    raw_rs = parsed.get("risk_static")
+    if not isinstance(raw_rs, str):
+        return None
+    try:
+        RiskLevel(raw_rs.strip().lower())
+    except ValueError:
+        return None
+    return parsed
+
+
+def _infer_run_dir(
+    task: dict[str, Any], *, ledger: Any | None, run_dir: Path | None,
+) -> Path | None:
+    if run_dir is not None:
+        return run_dir
+    run_id = str(task.get("run_id") or "")
+    if not run_id or run_id in (".", "..") or "/" in run_id or "\\" in run_id or "\x00" in run_id:
+        return None
+    db_path = getattr(ledger, "db_path", None) if ledger is not None else None
+    if db_path is not None:
+        candidate = Path(db_path).parent / "runs" / run_id
+        if candidate.is_dir():
+            return candidate
+    return None
+
+
+def _parse_lane_or_none(value: ProcessLane | str | None) -> ProcessLane | None:
+    if value is None:
+        return None
+    if isinstance(value, ProcessLane):
+        return value
+    raw = str(value).strip().lower()
+    if not raw:
+        return None
+    try:
+        return ProcessLane(raw)
+    except ValueError:
+        return None
 
 
 def compact_ratchet_events(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -50,6 +123,7 @@ def compute_task_risk_meta(
     project_root: Path | None = None,
     contract: ProjectContract | None = None,
     min_lane: ProcessLane | str | None = None,
+    run_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Compute white-box lane & risk metadata for a ledger task row."""
     raw_brief = task.get("brief_json")
@@ -61,6 +135,9 @@ def compute_task_risk_meta(
             brief = None
 
     task_id = str(task.get("task_id") or "")
+    eff_run_dir = _infer_run_dir(task, ledger=ledger, run_dir=run_dir)
+    triage_snapshot = read_task_triage_snapshot(eff_run_dir, task_id)
+
     raw_events: list[dict[str, Any]] = []
     if ledger is not None and task_id and hasattr(ledger, "get_risk_ratchet"):
         try:
@@ -76,19 +153,33 @@ def compute_task_risk_meta(
             pass
 
     if brief is None:
-        fallback_risk = RiskLevel.MEDIUM
+        fallback_risk = (
+            RiskLevel(str(triage_snapshot["risk_static"]).strip().lower())
+            if triage_snapshot is not None
+            else RiskLevel.MEDIUM
+        )
         eff_str = fallback_risk.value
         if ledger is not None and task_id and hasattr(ledger, "get_effective_risk"):
             try:
                 eff_str = str(ledger.get_effective_risk(task_id, default_risk=fallback_risk.value))
             except Exception:
                 eff_str = fallback_risk.value
+        snap_lane = (
+            str(triage_snapshot.get("lane"))
+            if triage_snapshot is not None and _parse_lane_or_none(triage_snapshot.get("lane")) is not None
+            else ProcessLane.STANDARD.value
+        )
+        snap_fric = (
+            list(triage_snapshot["friction_removed"])
+            if triage_snapshot is not None and isinstance(triage_snapshot.get("friction_removed"), list)
+            else []
+        )
         return {
-            "lane": ProcessLane.STANDARD.value,
+            "lane": snap_lane,
             "risk_static": fallback_risk.value,
             "risk_effective": eff_str,
             "ratchet_events": compact_ratchet_events(raw_events),
-            "friction_removed": [],
+            "friction_removed": snap_fric,
         }
 
     eff_root = project_root if (project_root is not None and project_root.is_dir()) else None
@@ -102,8 +193,11 @@ def compute_task_risk_meta(
         else:
             eff_contract = ProjectContract()
 
-    triage = triage_task_brief(brief, project_root=eff_root, contract=eff_contract)
-    risk_static = triage.risk_static
+    if triage_snapshot is not None:
+        risk_static = RiskLevel(str(triage_snapshot["risk_static"]).strip().lower())
+    else:
+        triage = triage_task_brief(brief, project_root=eff_root, contract=eff_contract)
+        risk_static = triage.risk_static
     for ev in raw_events:
         trig = str(ev.get("trigger_id") or "")
         if trig.startswith(("S", "U")):
@@ -134,25 +228,57 @@ def compute_task_risk_meta(
         except Exception:
             pass
 
-    has_checks = False
-    try:
-        merged, _ = merge_effective_checks(
-            brief.acceptance_criteria,
-            eff_contract,
-            scope_paths=brief.write_scope,
-            include_project_checks=(brief.access == AccessMode.WRITE),
+    req_min_lane = _parse_lane_or_none(min_lane)
+    snap_min_lane = _parse_lane_or_none(triage_snapshot.get("min_lane")) if triage_snapshot is not None else None
+    if req_min_lane is not None and snap_min_lane is not None:
+        eff_min_lane: ProcessLane | None = (
+            req_min_lane if _LANE_RANK[req_min_lane] >= _LANE_RANK[snap_min_lane] else snap_min_lane
         )
-        has_checks = any((ac.check or "").strip() for ac in merged)
-    except ValueError:
-        has_checks = any((ac.check or "").strip() for ac in brief.acceptance_criteria) or bool(
-            eff_contract.verification.frozen_checks
+    else:
+        eff_min_lane = req_min_lane or snap_min_lane
+
+    snap_lane_enum = _parse_lane_or_none(triage_snapshot.get("lane")) if triage_snapshot is not None else None
+    if (
+        triage_snapshot is not None
+        and snap_lane_enum is not None
+        and risk_effective == risk_static
+        and (eff_min_lane is None or _LANE_RANK[snap_lane_enum] >= _LANE_RANK[eff_min_lane])
+    ):
+        snap_fric = (
+            list(triage_snapshot["friction_removed"])
+            if isinstance(triage_snapshot.get("friction_removed"), list)
+            else []
         )
+        return {
+            "lane": snap_lane_enum.value,
+            "risk_static": risk_static.value,
+            "risk_effective": risk_effective.value,
+            "ratchet_events": compact_ratchet_events(raw_events),
+            "friction_removed": snap_fric,
+        }
+
+    if triage_snapshot is not None and isinstance(triage_snapshot.get("has_checks"), bool):
+        has_checks = bool(triage_snapshot["has_checks"])
+    else:
+        has_checks = False
+        try:
+            merged, _ = merge_effective_checks(
+                brief.acceptance_criteria,
+                eff_contract,
+                scope_paths=brief.write_scope,
+                include_project_checks=(brief.access == AccessMode.WRITE),
+            )
+            has_checks = any((ac.check or "").strip() for ac in merged)
+        except ValueError:
+            has_checks = any((ac.check or "").strip() for ac in brief.acceptance_criteria) or bool(
+                eff_contract.verification.frozen_checks
+            )
 
     lane_plan = select_lane(
         risk_effective=risk_effective,
         brief=brief.model_copy(update={"risk": risk_effective}),
         has_checks=has_checks,
-        min_lane=min_lane,
+        min_lane=eff_min_lane,
     )
     return {
         "lane": lane_plan.lane.value,
@@ -170,6 +296,7 @@ def build_run_task_risk_meta(
     project_root: Path | None = None,
     contract: ProjectContract | None = None,
     min_lane: ProcessLane | str | None = None,
+    run_dir: Path | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Build `{task_id: whitebox_meta}` for all tasks in a run."""
     eff_root = project_root if (project_root is not None and project_root.is_dir()) else None
@@ -189,6 +316,7 @@ def build_run_task_risk_meta(
             project_root=eff_root,
             contract=eff_contract,
             min_lane=min_lane,
+            run_dir=run_dir,
         )
         for t in tasks
         if t.get("task_id")
