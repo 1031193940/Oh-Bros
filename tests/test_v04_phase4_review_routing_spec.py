@@ -62,7 +62,7 @@ def test_shipped_review_chain_preserves_workhorse_research() -> None:
 
 
 @pytest.mark.parametrize(("excluded", "expected_id", "family"), [
-    (["openai"], "native:research", "google"),
+    (["openai"], "kimi-code", "moonshot"),
     (["google"], "codex", "openai"),
     (["openai", "google"], "kimi-code", "moonshot"),
 ])

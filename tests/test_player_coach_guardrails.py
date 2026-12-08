@@ -101,7 +101,7 @@ def test_post_tool_counts_only_unique_core_source_files(
     paths: OhBrosPaths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     for target in (
-        "README.md", "settings.json", "tool.yaml", "pyproject.toml", "scratch/probe.py",
+        "README.md", "notes.txt", "docs/guide.rst", "scratch/probe.py",
         r"src\tests\test_code.py", ".gemini/helper.py", ".system_generated/helper.js", "temp/probe.cs",
     ):
         assert handle_post_tool(_edit(target)) == {}

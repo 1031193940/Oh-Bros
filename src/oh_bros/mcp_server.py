@@ -86,6 +86,11 @@ from oh_bros.storage.mission_view import (
 )
 from oh_bros.storage.sqlite_ledger import ACTIVE_SCOPE_STATES, ConflictError, Ledger, ScopeConflictError
 from oh_bros.workspace.context_pack import _win32_final_path_for_fd
+from oh_bros.workspace.feature_partitioner import (
+    ContractStageSpec,
+    ModuleSlice,
+    validate_and_partition_feature,
+)
 from oh_bros.workspace.integrator import _evaluate_release_gate, integrate_accepted_tasks
 from oh_bros.workspace.isolation import (
     WorkspaceSnapshotError,
@@ -1631,6 +1636,170 @@ def oh_bros_prepare(
     return cap_mcp_json(response)
 
 
+def _topological_module_slices(slices: list[ModuleSlice]) -> list[ModuleSlice]:
+    """Return Stage 1 slices in dependency order (validation already proved acyclicity)."""
+    by_id = {module.slice_id.strip(): module for module in slices}
+    ordered: list[ModuleSlice] = []
+    visiting: set[str] = set()
+    emitted: set[str] = set()
+
+    def visit(module: ModuleSlice) -> None:
+        slice_id = module.slice_id.strip()
+        if slice_id in emitted:
+            return
+        if slice_id in visiting:
+            raise ValueError(f"dag_cycle_detected: {slice_id}")
+        visiting.add(slice_id)
+        for dependency in module.depends_on:
+            dep = by_id.get(str(dependency).strip())
+            if dep is not None:
+                visit(dep)
+        visiting.discard(slice_id)
+        emitted.add(slice_id)
+        ordered.append(module)
+
+    for module in slices:
+        visit(module)
+    return ordered
+
+
+@mcp.tool()
+def oh_bros_prepare_dag(
+    run_id: str,
+    project_root: str,
+    objective: str,
+    slices: list[dict[str, Any]],
+    contract_stage: dict[str, Any] | None = None,
+) -> str:
+    """Validate and prepare an entire contract-first DAG in a single MCP round-trip.
+
+    Validation runs *before* any SQLite mutation, so duplicate / empty / unknown / cyclic /
+    overlapping plans never leave partial task rows behind. Stage 0 is prepared first, then
+    Stage 1 slices in topological order with their slice dependencies mapped to real task IDs.
+    """
+    guard_err = _check_recursion_guard()
+    if guard_err:
+        return _err(guard_err)
+
+    paths = resolve_paths()
+    try:
+        run_id = _validated_run_id(run_id, paths)
+    except (ValueError, TypeError) as exc:
+        return _err(str(exc))
+
+    try:
+        module_slices = [
+            raw if isinstance(raw, ModuleSlice) else ModuleSlice.model_validate(raw) for raw in slices
+        ]
+    except (ValidationError, TypeError, ValueError) as exc:
+        return _err(f"invalid_slice: {exc}")
+    try:
+        if contract_stage is None:
+            stage: ContractStageSpec | None = None
+        elif isinstance(contract_stage, ContractStageSpec):
+            stage = contract_stage
+        else:
+            stage = ContractStageSpec.model_validate(contract_stage)
+    except (ValidationError, TypeError, ValueError) as exc:
+        return _err(f"invalid_contract_stage: {exc}")
+
+    try:
+        plan = validate_and_partition_feature(
+            run_id=run_id,
+            project_root=project_root,
+            objective=objective,
+            slices=module_slices,
+            contract_stage=stage,
+        )
+    except (ValueError, TypeError) as exc:
+        return _err(str(exc))
+
+    ledger = Ledger(paths.db_path)
+    created: list[str] = []
+    slice_task_map: dict[str, str] = {}
+    tasks: list[dict[str, Any]] = []
+
+    def prepare_one(request_id: str, **kwargs: Any) -> dict[str, Any]:
+        raw = oh_bros_prepare(
+            run_id=run_id,
+            request_id=request_id,
+            project_root=project_root,
+            **kwargs,
+        )
+        receipt = json.loads(raw)
+        if not isinstance(receipt, dict) or not receipt.get("ok"):
+            error = receipt.get("error") if isinstance(receipt, dict) else "task preparation failed"
+            raise RuntimeError(str(error))
+        task_id = str(receipt["task_id"])
+        if receipt.get("created") and task_id not in created:
+            created.append(task_id)
+        return receipt
+
+    try:
+        if stage is not None:
+            stage_id = stage.slice_id.strip()
+            receipt = prepare_one(
+                stage_id,
+                goal=stage.goal,
+                role=TaskRole.IMPLEMENT.value,
+                risk=stage.risk.value,
+                access=AccessMode.WRITE.value,
+                write_scope=stage.contract_paths,
+                acceptance_criteria=[ac.model_dump(mode="json") for ac in stage.acceptance_criteria],
+                depends_on=[],
+            )
+            task_id = str(receipt["task_id"])
+            slice_task_map[stage_id] = task_id
+            tasks.append(
+                {"slice_id": stage_id, "task_id": task_id, "goal": stage.goal, "stage": 0, "depends_on": []}
+            )
+
+        for module in _topological_module_slices(plan.stage1_slices):
+            slice_id = module.slice_id.strip()
+            missing = [str(dep) for dep in module.depends_on if str(dep).strip() not in slice_task_map]
+            if missing:
+                raise RuntimeError(f"unknown_dependency: {slice_id} depends on {missing!r}")
+            depends_on = [slice_task_map[str(dep).strip()] for dep in module.depends_on]
+            receipt = prepare_one(
+                slice_id,
+                goal=module.goal,
+                role=module.role.value,
+                risk=module.risk.value,
+                access=module.access.value,
+                write_scope=module.write_scope,
+                acceptance_criteria=[ac.model_dump(mode="json") for ac in module.acceptance_criteria],
+                depends_on=depends_on,
+                frozen_paths=module.frozen_paths,
+            )
+            task_id = str(receipt["task_id"])
+            slice_task_map[slice_id] = task_id
+            tasks.append(
+                {
+                    "slice_id": slice_id,
+                    "task_id": task_id,
+                    "goal": module.goal,
+                    "stage": 1,
+                    "depends_on": depends_on,
+                }
+            )
+    except Exception as exc:  # roll back only tasks created by this batch
+        for task_id in reversed(created):
+            _cleanup_aborted_prepared_task(ledger, task_id, paths.runs_dir / run_id)
+        return _err(f"prepare_dag_failed: {exc}")
+
+    return cap_mcp_json(
+        {
+            "ok": True,
+            "run_id": run_id,
+            "objective": objective,
+            "wave_count": plan.wave_count,
+            "max_parallelism": plan.max_parallelism,
+            "tasks": tasks,
+            "slice_task_map": slice_task_map,
+        }
+    )
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # 3. oh_bros_status
 # ─────────────────────────────────────────────────────────────────────────────
@@ -2204,6 +2373,7 @@ def oh_bros_decide(
     rework_reason: str = "",
     escalate_tier: bool = False,
     override_reason: str = "",
+    defer_integration_verify: bool = False,
 ) -> str:
     """Record an orchestrator decision (`accept` | `continue` | `reroute` | `cancel`) with revision CAS.
     - `accept`: releases write-scope lease and automatically drains topological integration merges!
@@ -2632,7 +2802,9 @@ def oh_bros_decide(
     integration_info: dict[str, Any] | None = None
     if dec_kind == DecisionKind.ACCEPT:
         try:
-            int_res = integrate_accepted_tasks(run_id, ledger=ledger, paths=paths)
+            int_res = integrate_accepted_tasks(
+                run_id, ledger=ledger, paths=paths, defer_verification=defer_integration_verify
+            )
         except Exception as exc:  # decision already committed; never trigger CAS retries
             return cap_mcp_json(
                 {

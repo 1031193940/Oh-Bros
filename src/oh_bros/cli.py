@@ -306,6 +306,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_st.add_argument("--run-id", default=None)
     p_st.add_argument("--json", action="store_true", dest="as_json")
 
+    # autonomous DAG runtime (never applies to the main workspace)
+    p_run = sub.add_parser("run", help="Execute a validated partition plan without applying it.")
+    p_run.add_argument("plan_file", help="PartitionPlan JSON file produced by oh_bros_prepare_dag.")
+    p_run.add_argument("--wait", action="store_true", help="Wait for the DAG run to finish.")
+    p_run.add_argument("--max-workers", type=int, default=4, metavar="N")
+    p_run.add_argument("--json", action="store_true", dest="as_json")
+
+    p_resume = sub.add_parser("resume", help="Resume a crash-interrupted DAG run without applying it.")
+    p_resume.add_argument("run_id", help="Run id with a runtime_state.json checkpoint.")
+    p_resume.add_argument("--wait", action="store_true", help="Wait for the DAG run to finish.")
+    p_resume.add_argument("--max-workers", type=int, default=4, metavar="N")
+    p_resume.add_argument("--json", action="store_true", dest="as_json")
+
     p_audit = sub.add_parser("audit", help="Show task metrics and recurring findings from the ledger.")
     p_audit.add_argument("--repo", type=Path, metavar="PATH", help="Limit the report to this repository.")
     p_audit.add_argument("--min-occurrences", type=int, default=2, metavar="N", help="Minimum occurrences per alert.")
@@ -396,11 +409,38 @@ def main(argv: list[str] | None = None) -> int:
             _print_doctor_table(res)
         return 0
 
-    if args.command in ("exec", "apply", "rollback"):
+    if args.command in ("exec", "apply", "rollback", "run", "resume"):
         # Worker processes must never dispatch / apply / roll back Oh-Bros runs (checked BEFORE any side effect).
         blocked = _guard_or_none(task_id=getattr(args, "task_id", None))
         if blocked is not None:
             return blocked
+
+    if args.command in ("run", "resume"):
+        from oh_bros.runtime import AutonomousDagRuntime
+        from oh_bros.workspace.feature_partitioner import PartitionPlan
+
+        paths = resolve_paths()
+        ledger = Ledger(paths.db_path)
+        runtime = AutonomousDagRuntime()
+        try:
+            if args.command == "run":
+                plan = PartitionPlan.model_validate(json.loads(Path(args.plan_file).read_text(encoding="utf-8")))
+                state = runtime.run_plan(plan, ledger=ledger, paths=paths, max_workers=args.max_workers)
+            else:
+                state = runtime.resume_run(args.run_id, ledger=ledger, paths=paths, max_workers=args.max_workers)
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            _cli_error("runtime_error", exc)
+            return 1
+        if args.as_json:
+            print(json.dumps(state.model_dump(mode="json"), indent=2, ensure_ascii=False))
+        else:
+            detail = f" ({state.interrupt.reason})" if state.interrupt is not None else ""
+            print(
+                f"Oh-Bros {args.command}: {state.status}{detail} "
+                f"completed={len(state.completed_tasks)} merged={len(state.merged_tasks)} "
+                f"batch_verified={state.batch_verified} wall_clock_s={state.wall_clock_s:.3f}"
+            )
+        return 0 if state.status == "completed_ready_for_apply" else 1
 
     if args.command == "exec":
         try:

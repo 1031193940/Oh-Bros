@@ -260,7 +260,7 @@ def test_ordered_fallback_routing_and_cross_family_exclusion(tmp_path: Path) -> 
         version="0.173.0",
         health=HealthLevel.L3,
         auth_state=AuthState.VERIFIED,
-        default_model="gpt-6.2-sol",
+        default_model="gpt-6.2-astra",
         efforts=["low", "medium", "high", "xhigh"],
     )
     native_self = AgentRecord(
