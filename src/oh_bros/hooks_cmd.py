@@ -44,7 +44,10 @@ _UV_RUN_VALUE_FLAGS = frozenset({
 _SOURCE_SUFFIXES = {
     ".py", ".ts", ".tsx", ".js", ".jsx", ".go", ".rs", ".java",
     ".c", ".cpp", ".h", ".cs", ".rb", ".php",
+    ".sql", ".yaml", ".yml", ".toml", ".json", ".sh", ".ps1",
 }
+# Critical config/governance files that count as core sources even without a code suffix.
+_CORE_CONFIG_NAMES = frozenset({".oh-bros.yaml", "agents.md", "skill.md"})
 _IGNORED_DIRS = {"scratch", ".gemini", ".system_generated", "tests", "tmp", "temp", ".tmp", ".temp"}
 _VALID_STOP_REVIEW_TARGETS = frozenset({"workspace_diff", "integration"})
 _STOP_FAST_PATH_LINE_LIMIT = 50
@@ -272,6 +275,10 @@ def _best_matching_root(abs_lex: Path, abs_real: Path, candidates: list[str]) ->
     return (best[2], best[3]) if best is not None else None
 
 
+def _is_core_source_file(path: Path) -> bool:
+    return path.suffix.lower() in _SOURCE_SUFFIXES or path.name.casefold() in _CORE_CONFIG_NAMES
+
+
 def _edit_context(payload: dict[str, Any]) -> tuple[str | None, str | None]:
     raw_workspace = _resolve_workspace_root(payload)
     workspace_root = _normalize_root(raw_workspace) if raw_workspace else None
@@ -289,7 +296,7 @@ def _edit_context(payload: dict[str, Any]) -> tuple[str | None, str | None]:
     if not isinstance(target, str) or not target.strip():
         return workspace_root, None
     source = Path(os.path.expanduser(target).replace("\\", "/"))
-    if source.suffix.lower() not in _SOURCE_SUFFIXES:
+    if not _is_core_source_file(source):
         return workspace_root, None
     base = Path(os.path.abspath(os.path.expanduser(raw_workspace))) if raw_workspace else Path.cwd()
     absolute = Path(os.path.abspath(base / source))
@@ -1188,6 +1195,57 @@ def _count_git_changed_lines(core_files: list[str], workspace_root: str | None) 
     return total_lines
 
 
+def _discover_dirty_core_files(workspace_root: str | None) -> list[str]:
+    """Git-truth dirty/untracked core files (bounded by `_STOP_GIT_TIMEOUT_S`).
+
+    Shell-command writes (`run_command` redirection, `sed -i`, inline Python writes) never pass through
+    `handle_post_tool`, so the Stop gate must also consult the workspace itself instead of trusting only
+    session-tracked edits.
+    """
+    if not workspace_root:
+        return []
+    root = Path(workspace_root)
+    if not root.is_dir():
+        return []
+    try:
+        top_res = _run_git_stop(root, ["rev-parse", "--show-toplevel"])
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if top_res.returncode != 0 or not top_res.stdout.strip():
+        return []
+    repo_top = Path(top_res.stdout.strip())
+
+    names: set[str] = set()
+    try:
+        status_res = _run_git_stop(
+            repo_top,
+            ["-c", "core.quotePath=false", "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames"],
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if status_res.returncode != 0:
+        return []
+    for record in (status_res.stdout or "").split("\0"):
+        if len(record) > 3:
+            names.add(record[3:])
+    try:
+        diff_res = _run_git_stop(repo_top, ["-c", "core.quotePath=false", "diff", "--name-only", "-z", "HEAD"])
+        if diff_res.returncode == 0:
+            names.update(entry for entry in (diff_res.stdout or "").split("\0") if entry)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+    found: list[str] = []
+    for rel in sorted(names):
+        candidate = Path(rel)
+        if not _is_core_source_file(candidate):
+            continue
+        if any(part.lower() in _IGNORED_DIRS for part in candidate.parts[:-1]):
+            continue
+        found.append(os.path.normcase(str(repo_top / rel)))
+    return found
+
+
 def _has_fresh_passing_external_review(
     db_path: Path,
     workspace_root: str | None,
@@ -1353,8 +1411,6 @@ def handle_stop(payload: dict[str, Any]) -> dict[str, Any]:
                     _write_session(session_path, state)
                     return _pending_reminder(new_ids)
             core_files = list(state["core_files"])
-            if not core_files:
-                return {"decision": "allow"}
             raw_ews = state.get("edit_workspaces")
             if isinstance(raw_ews, list) and raw_ews:
                 review_workspaces = [ws if isinstance(ws, str) else "" for ws in raw_ews]
@@ -1364,7 +1420,10 @@ def handle_stop(payload: dict[str, Any]) -> dict[str, Any]:
             raw_last_edit = state.get("last_edit_at")
             last_edit_at = raw_last_edit if isinstance(raw_last_edit, str) and raw_last_edit else state["started_at"]
 
-        # Phase 2: Out of lock — git diff / untracked line counting + read-only SQLite checks
+        # Phase 2: Out of lock — git-truth core-file discovery (shell writes leave no hook trace),
+        # then git diff / untracked line counting + read-only SQLite checks.
+        if not core_files and isinstance(effective_root, str) and effective_root:
+            core_files = _discover_dirty_core_files(effective_root)
         candidate_allow: dict[str, Any] | None = None
         needs_review = len(core_files) >= 2
         if not needs_review:

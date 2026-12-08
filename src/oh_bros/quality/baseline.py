@@ -11,7 +11,8 @@ Trust properties of `run_trusted_check_command`:
 - the timeout is enforced on the whole process tree (Job Object / process group): `subprocess.run(timeout=)`
   cannot do that on Windows, where a grandchild holding the pipes keeps it blocked indefinitely.
 
-Baseline cache key = (repo, base identity, check id + command/allowlist digest + schema version). Git base
+Baseline cache key = (repo, base identity, check id + command/mode/allowlist/env-digest/platform/lockfile
+digest + schema version). Git base
 identity is the commit, and a baseline is only *computed* on a tree that is content-identical to it (a
 `carry_diff` patch applied first would otherwise be cached as "preexisting" breakage). Non-Git identity is a
 content fingerprint of the tree. Timeouts and launch failures are never cached.
@@ -20,6 +21,7 @@ content fingerprint of the tree. Timeouts and launch failures are never cached.
 from __future__ import annotations
 
 import hashlib
+import hmac
 import os
 import re
 import shutil
@@ -29,7 +31,7 @@ import subprocess
 import sys
 import tempfile
 import threading
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -53,7 +55,9 @@ from oh_bros.workspace.project_contract import ProjectContract
 
 TIMEOUT_EXIT_CODE = 124
 TIMEOUT_CASE = "<timeout>"
-BASELINE_CACHE_VERSION = "v2"
+BASELINE_CACHE_VERSION = "v3"
+BASELINE_LOCKFILES = ("uv.lock", "pyproject.toml", "package-lock.json", "Cargo.lock", "go.sum")
+_BASELINE_ENV_HMAC_KEY = b"oh-bros/baseline-cache/env/v3"
 DEFAULT_CHECK_TIMEOUT_S = 600.0
 LAUNCH_FAILURE_EXIT_CODES = frozenset({126, 127, 9009})
 _LAUNCH_FAILURE_MARKERS = (
@@ -417,10 +421,61 @@ def restore_tree_state(state: TreeState) -> tuple[list[str], list[str]]:
 # ── Baseline cache ──────────────────────────────────────────────────────────
 
 
-def baseline_cache_key(ac: AcceptanceCriterion, contract: ProjectContract) -> str:
-    """Cache key that changes whenever the command or the env allowlist (names only) changes."""
+def _effective_env_digest(allowlist: list[str], effective_env: Mapping[str, str] | None) -> str:
+    """Keyed HMAC digest of the allowlisted env values (raw secret values never appear in the key)."""
+    mac = hmac.new(_BASELINE_ENV_HMAC_KEY, digestmod=hashlib.sha256)
+    env = effective_env or {}
+    for name in allowlist:
+        value = env.get(name)
+        mac.update(name.encode("utf-8", errors="replace"))
+        mac.update(b"\0")
+        mac.update(("<unset>" if value is None else str(value)).encode("utf-8", errors="replace"))
+        mac.update(b"\0")
+    return mac.hexdigest()[:16]
+
+
+def _lockfile_fingerprint(project_root: Path | None) -> str:
+    """Content fingerprint of the dependency lockfiles present in `project_root` (presence-sensitive)."""
+    if project_root is None:
+        return ""
+    hasher = hashlib.sha256()
+    found = False
+    for name in BASELINE_LOCKFILES:
+        candidate = project_root / name
+        try:
+            if not candidate.is_file():
+                continue
+            found = True
+            digest = hashlib.sha256(candidate.read_bytes()).hexdigest()
+        except OSError:
+            found = True
+            digest = "<unreadable>"
+        hasher.update(name.encode("utf-8") + b"\0" + digest.encode("ascii") + b"\n")
+    return hasher.hexdigest()[:16] if found else ""
+
+
+def baseline_cache_key(
+    ac: AcceptanceCriterion,
+    contract: ProjectContract,
+    *,
+    project_root: Path | None = None,
+    effective_env: Mapping[str, str] | None = None,
+    frozen_digest: str = "",
+) -> str:
+    """Cache key binding the normalized command, check mode, env allowlist names plus a keyed digest of
+    their effective values, platform/Python version, dependency lockfile contents, and frozen digest."""
+    allowlist = sorted(contract.verification.env_allowlist)
     material = "\0".join(
-        [(ac.check or "").strip(), ",".join(sorted(contract.verification.env_allowlist))]
+        [
+            (ac.check or "").strip(),
+            str(ac.mode or ""),
+            ",".join(allowlist),
+            _effective_env_digest(allowlist, effective_env),
+            sys.platform,
+            f"{sys.version_info.major}.{sys.version_info.minor}",
+            _lockfile_fingerprint(project_root),
+            frozen_digest or "",
+        ]
     )
     digest = hashlib.sha256(material.encode("utf-8")).hexdigest()[:16]
     return f"{ac.id}@{BASELINE_CACHE_VERSION}:{digest}"
@@ -500,9 +555,10 @@ def ensure_baseline(
     lock_timeout = max(60.0, _resolve_timeout(None) + 30.0)
     db_path = getattr(ledger, "db_path", None)
     lock_dir = Path(db_path).parent / "workspace_locks" if db_path is not None else None
+    effective_env = load_allowed_verification_env(project_root, contract.verification.env_allowlist)
 
     for ac in runnable:
-        check_key = baseline_cache_key(ac, contract)
+        check_key = baseline_cache_key(ac, contract, project_root=project_root, effective_env=effective_env)
         cached = ledger.get_baseline(repo_hash=repo_hash, base_commit=commit_key, check_id=check_key)
         if cached is not None:
             results[ac.id] = {

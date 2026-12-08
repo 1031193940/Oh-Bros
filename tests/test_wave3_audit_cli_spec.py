@@ -353,7 +353,7 @@ def test_ac3_2_2_repo_isolation_exact_metrics_and_relative_path(
     before = db.read_bytes()
     report = _report(db, repo=repo_a)
     assert (report["ok"], report["db_exists"], report["error"], report["metrics"]) == (True, True, None, expected)
-    assert _scalar(db, "SELECT value FROM schema_meta WHERE key = 'version'") == "5"
+    assert _scalar(db, "SELECT value FROM schema_meta WHERE key = 'version'") == "6"
     assert db.read_bytes() == before and not (repo_a / ".oh-bros.yaml").exists()
 
     # Anchor cwd inside the DB's own directory tree so `relpath` is cross-drive safe on Windows.

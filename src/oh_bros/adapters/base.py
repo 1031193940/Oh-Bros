@@ -113,6 +113,9 @@ class NormalizedEvent:
     # Tool-call correlation (L3 shell/read probes): vendor call id and, for shell commands, the exit code.
     call_id: str | None = None
     exit_code: int | None = None
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    cost_usd: float | None = None
 
 
 class _InvocationArgs(TypedDict):

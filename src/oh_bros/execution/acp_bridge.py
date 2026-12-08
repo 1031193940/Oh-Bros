@@ -488,6 +488,7 @@ class ACPClientSession:
         append_logs: bool,
         lease_lost: threading.Event,
         dispatched_state: dict[str, bool] | None = None,
+        strict_config: bool = True,
     ) -> None:
         self._binary = binary
         self._work_dir = work_dir
@@ -503,6 +504,7 @@ class ACPClientSession:
         self._append_logs = append_logs
         self._lease_lost = lease_lost
         self._dispatched_state = dispatched_state
+        self._strict_config = strict_config
 
         self._mp: ManagedProcess | None = None
         self._stdin_pipe: IO[bytes] | None = None
@@ -1045,11 +1047,9 @@ class ACPClientSession:
             if effort == "xhigh":
                 effort_candidates.append("max")
             desired.append(("thinking", effort_candidates))
-        if self._access == AccessMode.READ_ONLY:
-            desired.append(("mode", ["plan", "default"]))
-        else:
-            # Never select `mode="auto"` for WRITE tasks — `default` enforces per-tool permission callbacks.
-            desired.append(("mode", ["default"]))
+        # `default` is the only permission-enforcing mode for BOTH access modes: `plan` spins Kimi's
+        # interactive ExitPlanMode rejection loop and `auto` bypasses per-tool permission callbacks.
+        desired.append(("mode", ["default"]))
         return desired
 
     @staticmethod
@@ -1064,6 +1064,12 @@ class ACPClientSession:
                 if candidate in valid:
                     return candidate
         return None
+
+    @staticmethod
+    def _config_option_present(config_options: Any, config_id: str) -> bool:
+        return isinstance(config_options, list) and any(
+            isinstance(opt, dict) and opt.get("id") == config_id for opt in config_options
+        )
 
     @staticmethod
     def _current_config_value(config_options: Any, config_id: str) -> tuple[bool, str | None]:
@@ -1092,7 +1098,9 @@ class ACPClientSession:
         model: str | None,
         effort: str | None,
         resume_session_id: str | None,
+        strict_config: bool | None = None,
     ) -> ACPTurnResult:
+        strict = self._strict_config if strict_config is None else strict_config
         timed_out_reason = ""
         stop_reason: str | None = None
         prompt_completed_ok = False
@@ -1227,6 +1235,14 @@ class ACPClientSession:
                     for config_id, candidates in self._desired_config_steps(model=model, effort=effort):
                         value = self._pick_config_value(config_options, config_id, candidates)
                         if value is None:
+                            if strict and self._config_option_present(config_options, config_id):
+                                # Fail closed BEFORE session/prompt: an advertised config we cannot honor
+                                # must never silently run with an unverified model/effort/mode.
+                                should_force_kill = True
+                                return self._fallback_result(
+                                    f"strict_config: requested ACP {config_id} value {candidates[0]!r} is "
+                                    "unavailable in the advertised configOptions"
+                                )
                             continue
                         cfg_resp, status = self._call_rpc(
                             "session/set_config_option",
@@ -1266,6 +1282,14 @@ class ACPClientSession:
                         cfg_result = cfg_resp.get("result")
                         if isinstance(cfg_result, dict) and isinstance(cfg_result.get("configOptions"), list):
                             config_options = cfg_result["configOptions"]
+                        if strict:
+                            _, confirmed = self._current_config_value(config_options, config_id)
+                            if confirmed != value:
+                                should_force_kill = True
+                                return self._fallback_result(
+                                    f"strict_config: ACP {config_id} not confirmed as {value!r} "
+                                    f"(currentValue={confirmed!r})"
+                                )
                         elif config_id == "mode":
                             # Mode update returned empty/non-matching result without updated configOptions.
                             _, cur_mode = self._current_config_value(config_options, "mode")

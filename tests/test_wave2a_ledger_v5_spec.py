@@ -522,9 +522,9 @@ def test_ac2_1_1_v4_to_v5_migration_backfill_and_scope_lock(tmp_path: Path) -> N
     ledger: Ledger | None = None
     for _ in range(2):
         ledger = Ledger(db)
-        assert sqlite_ledger.SCHEMA_VERSION == 5
+        assert sqlite_ledger.SCHEMA_VERSION == 6
         meta = _sql_rows(db, "SELECT value FROM schema_meta WHERE key = 'version'")
-        assert meta == [{"value": "5"}]
+        assert meta == [{"value": "6"}]
         tables = _sql_tables(db)
         assert {"integration_verifications", "finding_patterns", "finding_pattern_events"} <= tables
         assert {"competing_group", "access"} <= _sql_columns(db, "tasks")

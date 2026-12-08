@@ -28,6 +28,8 @@ import json
 import math
 import os
 import sqlite3
+import threading
+import time
 import uuid
 from functools import wraps
 from pathlib import Path
@@ -155,6 +157,43 @@ _SENSITIVE_NAMES = frozenset(
 )
 _ROSTER_FILE = "_roster_full.json"
 _SLUG_SHORT = 32
+
+# Bounded in-process TTL cache for `DiscoveryEngine.discover(mode="quick")` inside `oh_bros_prepare` so
+# back-to-back prepares skip redundant binary/auth scans. Keyed by ledger path (+ custom agent catalog
+# stamp); invalidated on `oh_bros_discover(refresh=True)` / `reset_breaker` and on every `oh_bros_decide`.
+_QUICK_DISCOVERY_TTL_S = 30.0
+_QUICK_DISCOVERY_MAX_ENTRIES = 16
+_quick_discovery_lock = threading.Lock()
+_quick_discovery_cache: dict[str, tuple[float, list[AgentRecord]]] = {}
+
+
+def _quick_discovery_cache_key(paths: OhBrosPaths) -> str:
+    try:
+        st = os.stat(paths.config_dir / "custom_agents.yaml")
+        stamp = f"{st.st_mtime_ns}:{st.st_size}"
+    except OSError:
+        stamp = "absent"
+    return f"{paths.db_path}|{stamp}"
+
+
+def _quick_discovery_cached(ledger: Ledger, paths: OhBrosPaths) -> list[AgentRecord]:
+    key = _quick_discovery_cache_key(paths)
+    now = time.monotonic()
+    with _quick_discovery_lock:
+        hit = _quick_discovery_cache.get(key)
+        if hit is not None and 0 <= now - hit[0] < _QUICK_DISCOVERY_TTL_S:
+            return list(hit[1])
+    records = DiscoveryEngine(ledger, paths=paths).discover(mode="quick")
+    with _quick_discovery_lock:
+        if len(_quick_discovery_cache) >= _QUICK_DISCOVERY_MAX_ENTRIES:
+            _quick_discovery_cache.clear()
+        _quick_discovery_cache[key] = (now, list(records))
+    return records
+
+
+def _invalidate_quick_discovery_cache() -> None:
+    with _quick_discovery_lock:
+        _quick_discovery_cache.clear()
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -653,6 +692,8 @@ def oh_bros_discover(
     ledger = Ledger(paths.db_path)
     engine = DiscoveryEngine(ledger, paths=paths)
     mode = "probe" if probe else ("full" if refresh else "quick")
+    if refresh or reset_breaker:
+        _invalidate_quick_discovery_cache()
     records = engine.discover(mode=mode, reset_breaker=reset_breaker)
 
     policy, prefs, policy_err = load_routing_policy_safe(paths)
@@ -1058,7 +1099,7 @@ def oh_bros_prepare(
         excl.extend(f for f in pack.implementer_families if f not in excl)
         brief = brief.model_copy(update={"upstream_refs": upstream_refs, "exclude_families": excl})
 
-    agents = DiscoveryEngine(ledger, paths=paths).discover(mode="quick")
+    agents = _quick_discovery_cached(ledger, paths)
     decision = Router(ledger, paths=paths).route(brief, agents)
     if decision.selected_agent is None:
         return _err(
@@ -1272,14 +1313,16 @@ def _compute_ready_tasks(tasks: list[dict[str, Any]]) -> list[str]:
     for t in tasks:
         if t.get("state") != TaskState.PREPARED.value:
             continue
+        raw_deps = t.get("depends_on_json")
         try:
-            deps = json.loads(t.get("depends_on_json") or "[]")
+            deps = json.loads(raw_deps) if isinstance(raw_deps, str) else None
         except (TypeError, ValueError):
-            deps = []
-        if not isinstance(deps, list):
-            deps = []
+            deps = None
+        if not isinstance(deps, list) or not all(isinstance(dep_id, str) for dep_id in deps):
+            # Fail closed: corrupted/empty/non-list/non-string dependency metadata never yields readiness.
+            continue
         if all(
-            (dep := by_id.get(str(dep_id))) is not None
+            (dep := by_id.get(dep_id)) is not None
             and dep.get("state") == TaskState.ACCEPTED.value
             and (not _dep_is_write(dep) or bool(dep.get("integrated")))
             for dep_id in deps
@@ -1495,6 +1538,7 @@ def oh_bros_decide(
     guard_err = _check_recursion_guard()
     if guard_err:
         return _err(guard_err)
+    _invalidate_quick_discovery_cache()
 
     paths = resolve_paths()
     try:

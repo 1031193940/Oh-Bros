@@ -285,6 +285,9 @@ def render_worker_prompt(
         f"You are an Oh-Bros execution worker (`task_id={task_id}`, `attempt={attempt}`), NOT the orchestrator.",
         "Do NOT call, invoke, or delegate to any Oh-Bros / MCP orchestration tools.",
         f"Working directory: `{workspace_dir}`",
+        "Workspace boundary: operate strictly inside your current working directory (cwd) using relative "
+        "paths for every file operation; NEVER glob, read, or inspect sibling worktrees or the "
+        "`.oh-bros-wt/pool` directory outside your cwd.",
         mode_rule,
         dep_rule,
         ambiguity_rule,

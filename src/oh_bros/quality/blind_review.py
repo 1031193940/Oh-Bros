@@ -31,6 +31,38 @@ _MAX_DIFF_CHARS = BLIND_REVIEW_MAX_DIFF_CHARS
 _SKIP_DIRS = {".git", ".venv", "node_modules", "__pycache__", ".oh-bros-cargo-target"}
 _TARGET_SAFE_RE = re.compile(r"[^A-Za-z0-9._-]")
 
+# Deterministic risk priority for diff sections (applied BEFORE `_MAX_DIFF_CHARS` truncation so the
+# highest-risk files always survive the budget): 0 high-risk gates/governance, 1 core source,
+# 2 tests, 3 docs/assets/remaining.
+_DIFF_P0_NAMES = frozenset({"contracts.py", ".oh-bros.yaml", "pyproject.toml"})
+_DIFF_P0_LOCKFILES = frozenset({
+    "uv.lock", "package-lock.json", "cargo.lock", "go.sum", "poetry.lock", "yarn.lock", "pnpm-lock.yaml",
+})
+_DIFF_P0_STEMS = ("hooks", "sandbox", "security", "auth", "policy", "router", "integrator", "verifier", "ledger")
+_DIFF_CODE_SUFFIXES = frozenset({
+    ".py", ".ts", ".tsx", ".js", ".jsx", ".go", ".rs", ".java", ".c", ".cpp", ".h", ".cs", ".rb", ".php",
+    ".sql", ".sh", ".ps1",
+})
+
+
+def _diff_risk_priority(rel: str) -> int:
+    norm = rel.replace("\\", "/").lower()
+    parts = norm.split("/")
+    name = parts[-1]
+    stem = name.split(".", 1)[0]
+    if (
+        "migrations" in parts[:-1]
+        or name in _DIFF_P0_NAMES
+        or name in _DIFF_P0_LOCKFILES
+        or any(stem.startswith(prefix) for prefix in _DIFF_P0_STEMS)
+    ):
+        return 0
+    if "tests" in parts[:-1] or "__tests__" in parts[:-1]:
+        return 2
+    if "src" in parts[:-1] or Path(name).suffix in _DIFF_CODE_SUFFIXES:
+        return 1
+    return 3
+
 # Sanitize any accidental author/model fingerprints in commit headers or diff headers
 _REDACT_PATTERNS = [
     re.compile(r"(?i)\b(?:kimi[- ]?code(?:/[\w.-]+)?|kimi[- ]?(?:for-coding|k[23])[\w.-]*|k3\.1[- ]?pro(?:-highspeed)?|moonshot)\b"),
@@ -116,13 +148,32 @@ def _workspace_diff_git(project_root: Path, paths: list[str] | None, *refs: str)
     args = ["--literal-pathspecs", "-c", "core.quotePath=false", "diff", "--no-ext-diff", "--no-textconv", "--find-renames"]
     fields = iter(_run_git(project_root, [*args, "--name-status", "-z", *refs]).stdout.split("\0"))
     files: set[str] = set()
-    sections: list[str] = []
+    pairs: list[tuple[str, str]] = []
     for status in filter(None, fields):
         old = next(fields)
         new = next(fields) if status.startswith(("R", "C")) else old
         if _visible(old, paths) and _visible(new, paths):
             files.add(new)
-            sections.append(_run_git(project_root, [*args, "--ignore-cr-at-eol", *refs, "--", *dict.fromkeys((old, new))]).stdout)
+            pairs.append((old, new))
+    sections: list[str] = []
+    if pairs:
+        # ONE batched content diff over every visible changed file (no O(N) subprocess storm), split
+        # back into per-file sections on `diff --git` boundaries; only a file the batch failed to
+        # resolve falls back to an individual diff.
+        specs = list(dict.fromkeys(p for pair in pairs for p in pair))
+        batched = _run_git(project_root, [*args, "--ignore-cr-at-eol", *refs, "--", *specs]).stdout or ""
+        by_target: dict[str, str] = {}
+        for chunk in re.split(r"(?m)^(?=diff --git )", batched):
+            if not chunk.startswith("diff --git "):
+                continue
+            pair = re.fullmatch(r"diff --git a/(.+?) b/(.+)", chunk.partition("\n")[0])
+            if pair:
+                by_target[pair.group(2)] = chunk
+        for old, new in pairs:
+            section = by_target.get(new)
+            if section is None:
+                section = _run_git(project_root, [*args, "--ignore-cr-at-eol", *refs, "--", *dict.fromkeys((old, new))]).stdout
+            sections.append(section)
     if len(refs) > 1:
         return "\n".join(sections), files
     untracked_raw = _run_git(
@@ -303,14 +354,13 @@ def build_blind_review_pack(
             aliases.extend(re.findall(r"(?m)^(?:--- a/|\+\+\+ b/)([^\t\n]+)", metadata))
             if new in diff_files and _visible(old, review_paths) and all(name in (old, new) for name in aliases):
                 patches[new] = chunk
-    if not patches and reported == diff_files and len(diff_files) == 1 and diff_text.startswith("+"):
-        if all(line.startswith("+") for line in diff_text.splitlines()):
-            patches[next(iter(diff_files))] = diff_text
+    # No unlabeled `+`-only fallback: raw text is never attached without a verified `diff --git` /
+    # `+++ b/<file>` boundary matching the target file.
     diff_parts = []
     omitted = sorted(diff_files.difference(patches))
     remaining = _MAX_DIFF_CHARS
     diff_hash = hashlib.sha256()
-    for name, patch in patches.items():
+    for name, patch in sorted(patches.items(), key=lambda item: (_diff_risk_priority(item[0]), item[0])):
         section = _sanitize_text(patch)
         diff_hash.update(patch.encode("utf-8"))
         diff_parts.append(section[:remaining])

@@ -5,12 +5,21 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+from typing import Any
 
 from oh_bros.adapters.base import InvocationSpec, NormalizedEvent, apply_safe_env_overrides
 from oh_bros.contracts import AccessMode, AgentRecord, TaskBrief
 from oh_bros.execution.sandbox_policy import SANDBOX_WORKTREE_UNCONFINED
 
 _TOOL_ITEM_TYPES = ("command_execution", "tool_call", "mcp_tool_call")
+
+
+def _int_or_none(value: Any) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _float_or_none(value: Any) -> float | None:
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
 
 
 class CodexAdapter:
@@ -162,7 +171,19 @@ class CodexAdapter:
                     )
 
         if ev_type == "turn.completed":
-            return NormalizedEvent(kind="final", session_id=str(tid) if tid else None, raw=obj)
+            usage = obj.get("usage")
+            in_tok = _int_or_none(usage.get("input_tokens")) if isinstance(usage, dict) else None
+            out_tok = _int_or_none(usage.get("output_tokens")) if isinstance(usage, dict) else None
+            raw_cost = obj.get("total_cost_usd", usage.get("cost_usd") if isinstance(usage, dict) else None)
+            cost_usd = _float_or_none(raw_cost)
+            return NormalizedEvent(
+                kind="final",
+                session_id=str(tid) if tid else None,
+                raw=obj,
+                input_tokens=in_tok,
+                output_tokens=out_tok,
+                cost_usd=cost_usd,
+            )
         if ev_type in ("error", "turn.failed"):
             return NormalizedEvent(
                 kind="error",

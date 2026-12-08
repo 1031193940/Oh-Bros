@@ -291,7 +291,7 @@ def test_ac_p3_1_streamed_turn(tmp_path, monkeypatch, case, resume, counts):
         assert opened["mcpServers"] == []
     assert all(p["sessionId"] == sid for p in [*config, prompt, close])
     settings = {p["configId"]: p["value"] for p in config}
-    assert settings == {"model": MODEL, "thinking": "high", "mode": "plan"}
+    assert settings == {"model": MODEL, "thinking": "high", "mode": "default"}
     expected = (turn.attempt / "prompt.md").read_text(encoding="utf-8")
     assert LARGE in expected and prompt["prompt"] == [{"type": "text", "text": expected}]
     assert sid == turn.obs.session_id and any("closed" in r for r in turn.log)

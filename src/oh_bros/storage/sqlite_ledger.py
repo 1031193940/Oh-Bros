@@ -8,6 +8,8 @@ Schema history:
 - v4: governance columns — same-root-cause streak (`last_failure_sig`, `failure_streak`, `last_counted_attempt`),
       `continue_count` cap, and decision audit (`decisions.failure_sig`, `decisions.override_reason`).
 - v5: Integration proofs, recurring findings, task access, and competing groups.
+- v6: Per-attempt phase timings (`attempt_phases`), per-check runs (`check_runs`), monotonic `risk_ratchet`,
+      and enriched `telemetry` (`task_id`, `run_id`, `tool_use_count`, `input_tokens`, `output_tokens`).
 """
 
 from __future__ import annotations
@@ -26,18 +28,21 @@ from typing import Any, Iterator
 from oh_bros.contracts import (
     AccessMode,
     AgentRecord,
+    AttemptPhaseTimings,
     CircuitBreakerRecord,
     DecisionKind,
     FailureKind,
+    RiskLevel,
     TaskBrief,
     TaskExecutionResult,
     TaskState,
+    VerificationCheckResult,
     utc_now_iso,
 )
 from oh_bros.workspace.project_contract import VerificationConfig
 from oh_bros.workspace.scope_lock import normalize_pattern, path_matches_any, scopes_overlap
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 MAX_CONTINUES = 2
 SAME_ROOT_CAUSE_LIMIT = 2
@@ -237,6 +242,58 @@ CREATE TABLE IF NOT EXISTS apply_locks (
     acquired_at TEXT NOT NULL,
     expires_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS attempt_phases (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    attempt INTEGER NOT NULL,
+    prepare_s REAL NOT NULL DEFAULT 0.0,
+    worktree_s REAL NOT NULL DEFAULT 0.0,
+    hydrate_s REAL NOT NULL DEFAULT 0.0,
+    ttft_s REAL NOT NULL DEFAULT 0.0,
+    agent_exec_s REAL NOT NULL DEFAULT 0.0,
+    checks_s REAL NOT NULL DEFAULT 0.0,
+    integration_s REAL NOT NULL DEFAULT 0.0,
+    total_s REAL NOT NULL DEFAULT 0.0,
+    dead_air_s REAL NOT NULL DEFAULT 0.0,
+    process_warm_hit INTEGER NOT NULL DEFAULT 0,
+    session_resume_hit INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    UNIQUE(task_id, attempt)
+);
+
+CREATE INDEX IF NOT EXISTS idx_attempt_phases_run_task ON attempt_phases(run_id, task_id);
+
+CREATE TABLE IF NOT EXISTS check_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    attempt INTEGER NOT NULL,
+    check_id TEXT NOT NULL,
+    mode TEXT NOT NULL DEFAULT '',
+    exit_code INTEGER NOT NULL,
+    passed INTEGER NOT NULL,
+    duration_s REAL NOT NULL DEFAULT 0.0,
+    cache_hit INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_check_runs_task_attempt ON check_runs(task_id, attempt);
+
+CREATE TABLE IF NOT EXISTS risk_ratchet (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    trigger_id TEXT NOT NULL,
+    old_risk TEXT NOT NULL,
+    new_risk TEXT NOT NULL,
+    evidence_ref TEXT NOT NULL DEFAULT '',
+    detail TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_risk_ratchet_task ON risk_ratchet(task_id, id);
 """
 
 # (table, column, definition) — applied idempotently inside ONE `BEGIN IMMEDIATE` migration transaction.
@@ -271,7 +328,43 @@ _COLUMN_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ("tasks", "competing_group", "TEXT NOT NULL DEFAULT ''"),
     ("tasks", "access", "TEXT NOT NULL DEFAULT ''"),
     ("runs", "apply_override_reason", "TEXT NOT NULL DEFAULT ''"),
+    # v6
+    ("telemetry", "task_id", "TEXT NOT NULL DEFAULT ''"),
+    ("telemetry", "run_id", "TEXT NOT NULL DEFAULT ''"),
+    ("telemetry", "tool_use_count", "INTEGER NOT NULL DEFAULT 0"),
+    ("telemetry", "input_tokens", "INTEGER"),
+    ("telemetry", "output_tokens", "INTEGER"),
 )
+
+_RISK_RANK: dict[str, int] = {
+    RiskLevel.LOW.value: 0,
+    RiskLevel.MEDIUM.value: 1,
+    RiskLevel.HIGH.value: 2,
+    RiskLevel.CRITICAL.value: 3,
+}
+
+_PHASE_SECOND_KEYS: tuple[str, ...] = (
+    "prepare_s",
+    "worktree_s",
+    "hydrate_s",
+    "ttft_s",
+    "agent_exec_s",
+    "checks_s",
+    "integration_s",
+    "total_s",
+    "dead_air_s",
+)
+_PHASE_HIT_KEYS: tuple[str, ...] = (
+    "process_warm_hit",
+    "session_resume_hit",
+)
+
+
+def _normalize_risk(risk: str | RiskLevel) -> str:
+    raw = risk.value if isinstance(risk, RiskLevel) else str(risk).strip().lower()
+    if raw not in _RISK_RANK:
+        raise ValueError(f"Invalid risk level: {risk!r}")
+    return raw
 
 
 class ConflictError(RuntimeError):
@@ -1304,8 +1397,9 @@ class Ledger:
                 """
                 INSERT INTO telemetry(
                     agent_id, family, role, model, effort, attempt,
-                    succeeded, scope_violated, tool_degraded, failure_kind, duration_s, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    succeeded, scope_violated, tool_degraded, failure_kind, duration_s, created_at,
+                    task_id, run_id, tool_use_count, input_tokens, output_tokens
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     result.observed.agent_id,
@@ -1320,6 +1414,11 @@ class Ledger:
                     result.observed.failure_kind.value,
                     result.observed.duration_s,
                     now,
+                    result.task_id,
+                    result.run_id,
+                    int(result.observed.tool_use_count or 0),
+                    result.observed.input_tokens,
+                    result.observed.output_tokens,
                 ),
             )
             conn.execute(
@@ -2261,8 +2360,9 @@ class Ledger:
                 """
                 INSERT INTO telemetry(
                     agent_id, family, role, model, effort, attempt,
-                    succeeded, scope_violated, tool_degraded, failure_kind, duration_s, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+                    succeeded, scope_violated, tool_degraded, failure_kind, duration_s, created_at,
+                    task_id, run_id, tool_use_count, input_tokens, output_tokens
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     result_fixed.observed.agent_id,
@@ -2276,8 +2376,202 @@ class Ledger:
                     failure_kind.value if isinstance(failure_kind, FailureKind) else str(failure_kind),
                     result_fixed.observed.duration_s,
                     now,
+                    result_fixed.task_id,
+                    result_fixed.run_id,
+                    int(result_fixed.observed.tool_use_count or 0),
+                    result_fixed.observed.input_tokens,
+                    result_fixed.observed.output_tokens,
                 ),
             )
             conn.execute("UPDATE runs SET updated_at = ? WHERE run_id = ?", (now, result.run_id))
             row = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (result.task_id,)).fetchone()
             return dict(row)
+
+    # ── v6: Phase timings, per-check runs & upward-only risk ratchet ────────
+
+    def record_attempt_phases(
+        self,
+        run_id: str,
+        task_id: str,
+        attempt: int,
+        timings: dict[str, Any] | AttemptPhaseTimings,
+    ) -> None:
+        raw = timings.model_dump() if isinstance(timings, AttemptPhaseTimings) else dict(timings or {})
+        now = utc_now_iso()
+        sec_vals = [float(raw.get(k, 0.0) or 0.0) for k in _PHASE_SECOND_KEYS]
+        hit_vals = [1 if raw.get(k) else 0 for k in _PHASE_HIT_KEYS]
+        with self._tx(immediate=True) as conn:
+            conn.execute(
+                """
+                INSERT INTO attempt_phases(
+                    run_id, task_id, attempt,
+                    prepare_s, worktree_s, hydrate_s, ttft_s, agent_exec_s,
+                    checks_s, integration_s, total_s, dead_air_s,
+                    process_warm_hit, session_resume_hit, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(task_id, attempt) DO UPDATE SET
+                    run_id = excluded.run_id,
+                    prepare_s = excluded.prepare_s,
+                    worktree_s = excluded.worktree_s,
+                    hydrate_s = excluded.hydrate_s,
+                    ttft_s = excluded.ttft_s,
+                    agent_exec_s = excluded.agent_exec_s,
+                    checks_s = excluded.checks_s,
+                    integration_s = excluded.integration_s,
+                    total_s = excluded.total_s,
+                    dead_air_s = excluded.dead_air_s,
+                    process_warm_hit = excluded.process_warm_hit,
+                    session_resume_hit = excluded.session_resume_hit,
+                    created_at = excluded.created_at
+                """,
+                (run_id, task_id, int(attempt), *sec_vals, *hit_vals, now),
+            )
+
+    def get_attempt_phases(self, task_id: str, attempt: int | None = None) -> list[dict[str, Any]]:
+        conn = self._connect()
+        try:
+            if attempt is not None:
+                rows = conn.execute(
+                    "SELECT * FROM attempt_phases WHERE task_id = ? AND attempt = ? ORDER BY attempt ASC, id ASC",
+                    (task_id, int(attempt)),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM attempt_phases WHERE task_id = ? ORDER BY attempt ASC, id ASC",
+                    (task_id,),
+                ).fetchall()
+            return [dict(r) for r in rows]
+        finally:
+            conn.close()
+
+    def record_check_runs(
+        self,
+        run_id: str,
+        task_id: str,
+        attempt: int,
+        checks: list[VerificationCheckResult],
+        *,
+        cache_hits: dict[str, bool] | None = None,
+    ) -> None:
+        if not checks:
+            return
+        now = utc_now_iso()
+        with self._tx(immediate=True) as conn:
+            for chk in checks:
+                is_cached = bool(cache_hits.get(chk.id)) if cache_hits is not None else False
+                conn.execute(
+                    """
+                    INSERT INTO check_runs(
+                        run_id, task_id, attempt, check_id, mode,
+                        exit_code, passed, duration_s, cache_hit, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        run_id,
+                        task_id,
+                        int(attempt),
+                        str(chk.id),
+                        str(chk.mode or ""),
+                        int(chk.exit_code),
+                        1 if chk.passed else 0,
+                        float(chk.duration_s),
+                        1 if is_cached else 0,
+                        now,
+                    ),
+                )
+
+    def get_check_runs(self, task_id: str, attempt: int | None = None) -> list[dict[str, Any]]:
+        conn = self._connect()
+        try:
+            if attempt is not None:
+                rows = conn.execute(
+                    "SELECT * FROM check_runs WHERE task_id = ? AND attempt = ? ORDER BY id ASC",
+                    (task_id, int(attempt)),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM check_runs WHERE task_id = ? ORDER BY attempt ASC, id ASC",
+                    (task_id,),
+                ).fetchall()
+            return [dict(r) for r in rows]
+        finally:
+            conn.close()
+
+    def append_risk_ratchet(
+        self,
+        run_id: str,
+        task_id: str,
+        trigger_id: str,
+        old_risk: str | RiskLevel,
+        new_risk: str | RiskLevel,
+        evidence_ref: str = "",
+        detail: str = "",
+    ) -> bool:
+        """Append a strictly monotonic risk ratchet event (downgrades raise `ValueError`)."""
+        old_norm = _normalize_risk(old_risk)
+        new_norm = _normalize_risk(new_risk)
+        old_rank = _RISK_RANK[old_norm]
+        new_rank = _RISK_RANK[new_norm]
+        if new_rank < old_rank:
+            raise ValueError(
+                f"Risk ratchet cannot downgrade task '{task_id}' from '{old_norm}' to '{new_norm}'."
+            )
+        now = utc_now_iso()
+        with self._tx(immediate=True) as conn:
+            existing = conn.execute(
+                "SELECT new_risk FROM risk_ratchet WHERE task_id = ? ORDER BY id ASC",
+                (task_id,),
+            ).fetchall()
+            if existing:
+                current_rank = max(
+                    _RISK_RANK.get(str(r["new_risk"]).strip().lower(), -1) for r in existing
+                )
+                if new_rank < current_rank:
+                    raise ValueError(
+                        f"Risk ratchet cannot downgrade task '{task_id}' below effective risk (new='{new_norm}')."
+                    )
+                raised = new_rank > current_rank
+            else:
+                raised = new_rank > old_rank
+            conn.execute(
+                """
+                INSERT INTO risk_ratchet(
+                    run_id, task_id, trigger_id, old_risk, new_risk, evidence_ref, detail, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (run_id, task_id, str(trigger_id), old_norm, new_norm, str(evidence_ref), str(detail), now),
+            )
+            return raised
+
+    def get_risk_ratchet(self, task_id: str) -> list[dict[str, Any]]:
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT * FROM risk_ratchet WHERE task_id = ? ORDER BY id ASC",
+                (task_id,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+        finally:
+            conn.close()
+
+    def get_effective_risk(self, task_id: str, default_risk: str | RiskLevel = "medium") -> str:
+        fallback = _normalize_risk(default_risk)
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT new_risk FROM risk_ratchet WHERE task_id = ? ORDER BY id ASC",
+                (task_id,),
+            ).fetchall()
+        finally:
+            conn.close()
+        if not rows:
+            return fallback
+        best_risk = fallback
+        best_rank = -1
+        for r in rows:
+            val = str(r["new_risk"]).strip().lower()
+            rank = _RISK_RANK.get(val, -1)
+            if rank >= best_rank:
+                best_rank = rank
+                best_risk = val
+        return best_risk

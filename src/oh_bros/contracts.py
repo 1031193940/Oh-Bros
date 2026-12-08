@@ -84,6 +84,7 @@ class RiskLevel(StrEnum):
     LOW = "low"
     MEDIUM = "medium"
     HIGH = "high"
+    CRITICAL = "critical"
 
 
 class AccessMode(StrEnum):
@@ -283,6 +284,21 @@ class VerificationCheckResult(BaseModel):
     excerpt: str = ""
     mode: CheckMode | Literal[""] = ""
     baseline_exit_code: int | None = None
+    duration_s: float = 0.0
+
+
+class AttemptPhaseTimings(BaseModel):
+    prepare_s: float = 0.0
+    worktree_s: float = 0.0
+    hydrate_s: float = 0.0
+    ttft_s: float = 0.0
+    agent_exec_s: float = 0.0
+    checks_s: float = 0.0
+    integration_s: float = 0.0
+    total_s: float = 0.0
+    dead_air_s: float = 0.0
+    process_warm_hit: bool = False
+    session_resume_hit: bool = False
 
 
 class ObservedReport(BaseModel):
@@ -342,6 +358,7 @@ class ObservedReport(BaseModel):
     integration_state_id: str | None = None
     spec_digest: str = ""
     liveness_diagnostics: dict[str, Any] = Field(default_factory=dict)
+    phase_timings: dict[str, Any] = Field(default_factory=dict)
 
 
 class TaskExecutionResult(BaseModel):

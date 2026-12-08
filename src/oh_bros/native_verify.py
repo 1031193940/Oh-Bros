@@ -23,7 +23,7 @@ from oh_bros.runner import (
 )
 from oh_bros.storage.artifacts import write_bytes_atomic, write_text_atomic
 from oh_bros.storage.sqlite_ledger import Ledger
-from oh_bros.workspace.hydrate import hydrate_workspace
+from oh_bros.workspace.hydrate import hydrate_workspace, load_allowed_verification_env
 from oh_bros.workspace.integrator import _checked_worktree, _git, export_task_patch_git
 from oh_bros.workspace.isolation import (
     DEFAULT_MAX_SNAPSHOT_BYTES, DEFAULT_MAX_SNAPSHOT_FILES, IS_WINDOWS, PreparedWorkspace, WorkspaceSnapshotError,
@@ -431,8 +431,13 @@ def verify_native_write_submission(task_row: dict, run_row: dict, brief: TaskBri
         if contract.verification.baseline_required and checks:
             repo_hash = hashlib.sha256(str(project.resolve()).encode()).hexdigest()[:12]
             key = base or baseline_identity(snapshot, None)[0]
+            eff_env = load_allowed_verification_env(project, contract.verification.env_allowlist)
             for ac in checks:
-                cached = ledger.get_baseline(repo_hash=repo_hash, base_commit=key, check_id=baseline_cache_key(ac, contract))
+                cached = ledger.get_baseline(
+                    repo_hash=repo_hash,
+                    base_commit=key,
+                    check_id=baseline_cache_key(ac, contract, project_root=project, effective_env=eff_env),
+                )
                 if cached is not None:
                     baseline_map[ac.id] = cached
         extra_env = {}

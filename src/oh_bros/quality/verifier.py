@@ -23,6 +23,7 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -772,6 +773,7 @@ def verify_with_frozen_overlay(
                 )
                 summary.all_passed = False
                 continue
+            check_start = time.monotonic()
             rc, out, failed_cases = run_trusted_check_command(
                 ac.check,
                 cwd=work_dir,
@@ -779,6 +781,7 @@ def verify_with_frozen_overlay(
                 env_allowlist=contract.verification.env_allowlist,
                 extra_env=extra_env,
             )
+            check_duration_s = round(max(0.0, time.monotonic() - check_start), 4)
             raw_failed = base_info.get("failed_cases", []) if base_info else []
             preexisting = [str(p) for p in raw_failed] if isinstance(raw_failed, (list, tuple, set)) else []
 
@@ -832,6 +835,7 @@ def verify_with_frozen_overlay(
                     excerpt=excerpt,
                     mode=eff_mode,
                     baseline_exit_code=base_rc,
+                    duration_s=check_duration_s,
                 )
             )
             if not passed:

@@ -25,6 +25,7 @@ import inspect
 import io
 import json
 import logging
+import math
 import os
 import random
 import shutil
@@ -47,6 +48,7 @@ from oh_bros.contracts import (
     AccessMode,
     AcceptanceCriterion,
     AgentRecord,
+    AttemptPhaseTimings,
     BreakerState,
     ClaimedReport,
     FailureKind,
@@ -288,6 +290,7 @@ class _RoundIOState:
     stdout_chunks: list[str] = field(default_factory=list)
     stderr_chunks: list[str] = field(default_factory=list)
     tool_use_count: int = 0
+    first_event_ts: float | None = None
 
 
 def _run_stdout_reader(io_state: _RoundIOState) -> None:
@@ -326,6 +329,8 @@ def _run_stdout_reader(io_state: _RoundIOState) -> None:
                     pass
                 io_state.stdout_chunks.append(text_line)
                 if ev_list:
+                    if io_state.first_event_ts is None:
+                        io_state.first_event_ts = time.monotonic()
                     for ev in ev_list:
                         io_state.events.append(ev)
                         if ev.session_id and not io_state.session_id:
@@ -802,6 +807,149 @@ def _wait_for_lease(
         delay = min(1.0, delay * 1.6)
 
 
+def _non_neg_s(value: float) -> float:
+    if not math.isfinite(value) or value <= 0.0:
+        return 0.0
+    return round(float(value), 4)
+
+
+def _build_phase_timings(
+    *,
+    start_ts: float,
+    prepare_s: float = 0.0,
+    worktree_s: float = 0.0,
+    hydrate_s: float = 0.0,
+    ttft_s: float = 0.0,
+    agent_exec_s: float = 0.0,
+    checks_s: float = 0.0,
+    integration_s: float = 0.0,
+    process_warm_hit: bool = False,
+    session_resume_hit: bool = False,
+) -> dict[str, Any]:
+    raw_total = _non_neg_s(time.monotonic() - start_ts)
+    p_prepare = _non_neg_s(prepare_s)
+    p_worktree = _non_neg_s(worktree_s)
+    p_hydrate = _non_neg_s(hydrate_s)
+    p_ttft = _non_neg_s(ttft_s)
+    p_exec = _non_neg_s(agent_exec_s)
+    p_checks = _non_neg_s(checks_s)
+    p_integration = _non_neg_s(integration_s)
+    active_sum = p_prepare + p_worktree + p_hydrate + p_exec + p_checks + p_integration
+    p_dead_air = _non_neg_s(raw_total - active_sum)
+    p_total = max(raw_total, p_prepare, p_worktree, p_hydrate, p_ttft, p_exec, p_checks, p_integration, p_dead_air)
+    return AttemptPhaseTimings(
+        prepare_s=p_prepare,
+        worktree_s=p_worktree,
+        hydrate_s=p_hydrate,
+        ttft_s=p_ttft,
+        agent_exec_s=p_exec,
+        checks_s=p_checks,
+        integration_s=p_integration,
+        total_s=p_total,
+        dead_air_s=p_dead_air,
+        process_warm_hit=bool(process_warm_hit),
+        session_resume_hit=bool(session_resume_hit),
+    ).model_dump()
+
+
+def _extract_round_usage(
+    events: list[NormalizedEvent],
+    *,
+    adapter_kind: str,
+) -> tuple[int | None, int | None, float | None]:
+    in_tok: int | None = None
+    out_tok: int | None = None
+    cost_usd: float | None = None
+
+    if adapter_kind == "codex":
+        for ev in events:
+            if ev.input_tokens is not None or ev.output_tokens is not None or ev.cost_usd is not None:
+                if ev.input_tokens is not None:
+                    in_tok = ev.input_tokens
+                if ev.output_tokens is not None:
+                    out_tok = ev.output_tokens
+                if ev.cost_usd is not None:
+                    cost_usd = ev.cost_usd
+                continue
+            raw = ev.raw or {}
+            if raw.get("type") not in ("turn.completed", "result", "turn_end"):
+                continue
+            usage = raw.get("usage")
+            if isinstance(usage, dict):
+                ri = usage.get("input_tokens")
+                ro = usage.get("output_tokens")
+                rc = raw.get("total_cost_usd", usage.get("cost_usd"))
+                if isinstance(ri, int) and not isinstance(ri, bool):
+                    in_tok = ri
+                if isinstance(ro, int) and not isinstance(ro, bool):
+                    out_tok = ro
+                if isinstance(rc, (int, float)) and not isinstance(rc, bool):
+                    cost_usd = float(rc)
+        return in_tok, out_tok, cost_usd
+
+    if adapter_kind == "deepseek-harness":
+        step_in: list[int] = []
+        step_out: list[int] = []
+        step_cost: list[float] = []
+        final_in: int | None = None
+        final_out: int | None = None
+        final_cost: float | None = None
+        for ev in events:
+            raw = ev.raw or {}
+            raw_type = str(raw.get("type") or raw.get("event") or "").lower()
+            raw_phase = str(raw.get("phase") or "").lower()
+            if raw_type == "status" and raw_phase == "step_end":
+                if ev.input_tokens is not None:
+                    step_in.append(ev.input_tokens)
+                if ev.output_tokens is not None:
+                    step_out.append(ev.output_tokens)
+                if ev.cost_usd is not None:
+                    step_cost.append(ev.cost_usd)
+            elif ev.kind == "final" or raw_type == "final":
+                if ev.input_tokens is not None:
+                    final_in = ev.input_tokens
+                if ev.output_tokens is not None:
+                    final_out = ev.output_tokens
+                if ev.cost_usd is not None:
+                    final_cost = ev.cost_usd
+            else:
+                if ev.input_tokens is not None:
+                    step_in.append(ev.input_tokens)
+                if ev.output_tokens is not None:
+                    step_out.append(ev.output_tokens)
+                if ev.cost_usd is not None:
+                    step_cost.append(ev.cost_usd)
+        in_tok = sum(step_in) if step_in else final_in
+        out_tok = sum(step_out) if step_out else final_out
+        cost_usd = sum(step_cost) if step_cost else final_cost
+        return in_tok, out_tok, cost_usd
+
+    for ev in events:
+        if ev.input_tokens is not None or ev.output_tokens is not None or ev.cost_usd is not None:
+            if ev.input_tokens is not None:
+                in_tok = (in_tok or 0) + ev.input_tokens
+            if ev.output_tokens is not None:
+                out_tok = (out_tok or 0) + ev.output_tokens
+            if ev.cost_usd is not None:
+                cost_usd = (cost_usd or 0.0) + ev.cost_usd
+            continue
+        raw = ev.raw or {}
+        if raw.get("type") not in ("turn.completed", "result", "turn_end"):
+            continue
+        usage = raw.get("usage")
+        if isinstance(usage, dict):
+            ri = usage.get("input_tokens")
+            ro = usage.get("output_tokens")
+            rc = raw.get("total_cost_usd", usage.get("cost_usd"))
+            if isinstance(ri, int) and not isinstance(ri, bool):
+                in_tok = (in_tok or 0) + ri
+            if isinstance(ro, int) and not isinstance(ro, bool):
+                out_tok = (out_tok or 0) + ro
+            if isinstance(rc, (int, float)) and not isinstance(rc, bool):
+                cost_usd = (cost_usd or 0.0) + float(rc)
+    return in_tok, out_tok, cost_usd
+
+
 def _finish(
     ledger: Ledger, *, task_row: dict[str, Any], attempt: int, state: TaskState, obs: ObservedReport,
     slot_id: str, claimed: ClaimedReport | None = None, tracker: LiveActivityTracker | None = None,
@@ -829,7 +977,22 @@ def _finish(
         observed=obs,
     )
     res.digest = _build_digest(res)
-    ledger.commit_attempt_result(result=res, slot_id=slot_id)
+    committed = ledger.commit_attempt_result(result=res, slot_id=slot_id)
+    if committed:
+        if obs.phase_timings and hasattr(ledger, "record_attempt_phases"):
+            ledger.record_attempt_phases(
+                run_id=task_row["run_id"],
+                task_id=task_row["task_id"],
+                attempt=attempt,
+                timings=obs.phase_timings,
+            )
+        if obs.checks and hasattr(ledger, "record_check_runs"):
+            ledger.record_check_runs(
+                run_id=task_row["run_id"],
+                task_id=task_row["task_id"],
+                attempt=attempt,
+                checks=list(obs.checks),
+            )
     if tracker is not None:
         tracker.finish(state=state.value, summary=res.claimed.summary or obs.failure_detail,
                        files=obs.diff_files + obs.untracked_files)
@@ -1122,6 +1285,12 @@ def _run_claimed_attempt(
         return finish_attempt(state=TaskState.INTERRUPTED, obs=obs)
 
     # ── Step 3: isolated workspace (lease already held) ─────────────────────
+    worktree_s = 0.0
+    hydrate_s = 0.0
+    ttft_s = 0.0
+    ttft_recorded = False
+    agent_exec_s = 0.0
+    checks_s = 0.0
     is_read_only = brief.access == AccessMode.READ_ONLY
     reuse_dir = (
         Path(task_row["worktree_path"])
@@ -1145,6 +1314,7 @@ def _run_claimed_attempt(
     base_commit = run_row.get("base_commit") or head_commit
 
     ws: PreparedWorkspace | None = None
+    wt_start = time.monotonic()
     if reuse_dir and reuse_dir.exists():
         resume_baseline = attempt_dir.parent / "baselines" / reuse_dir.name
         if not resume_baseline.is_dir():
@@ -1220,6 +1390,7 @@ def _run_claimed_attempt(
                 **common_obs,
             )
             return finish_attempt(state=TaskState.FAILED, obs=obs)
+    worktree_s = _non_neg_s(time.monotonic() - wt_start)
 
     if ws.mode == "git_worktree" and ws.base_commit and hasattr(ledger, "set_task_base_commit_used"):
         ledger.set_task_base_commit_used(task_id, ws.base_commit, attempt=attempt)
@@ -1272,6 +1443,7 @@ def _run_claimed_attempt(
 
         # Step 4: Project Dependency Hydration (with Python false-green guard & reparse whitelist!)
         tracker.set_phase("hydrating", "Hydrating workspace", sandbox_mode=sandbox_mode, worktree_path=str(ws.work_dir))
+        hyd_start = time.monotonic()
         if ws.mode == "direct":
             tracker.set_phase("direct", "Using direct read-only workspace", sandbox_mode=sandbox_mode, worktree_path=str(ws.work_dir))
             hydration = HydrationResult(ok=True)
@@ -1283,6 +1455,7 @@ def _run_claimed_attempt(
                 attempt_dir=attempt_dir,
                 contract=contract,
             )
+        hydrate_s = _non_neg_s(time.monotonic() - hyd_start)
         ws.allowed_reparse.update(hydration.allowed_reparse)
         ws.allowed_reparse_targets.update(hydration.allowed_reparse_targets)
         if not hydration.ok:
@@ -1454,6 +1627,7 @@ def _run_claimed_attempt(
             if brief.session_mode == "resume"
             else None
         )
+        session_resume_hit = bool(resume_sid)
         env_overrides: dict[str, str] | None = None
         if _resolve_custom_env_overrides is not None:
             try:
@@ -1562,6 +1736,7 @@ def _run_claimed_attempt(
             )
             pre_turn_fallback_reason: str | None = None
             acp_dispatched_state: dict[str, bool] = {"dispatched": False}
+            acp_spawn_ts = time.monotonic()
             try:
                 acp_result = run_acp_turn(
                     binary=agent.selected_binary,
@@ -1604,6 +1779,17 @@ def _run_claimed_attempt(
                             )
                     except OSError:
                         pass
+            finally:
+                if acp_result is not None and not acp_result.fallback_to_cli:
+                    acp_round_s = _non_neg_s(time.monotonic() - acp_spawn_ts)
+                    agent_exec_s = _non_neg_s(agent_exec_s + acp_round_s)
+                    if not ttft_recorded and acp_result.events:
+                        acp_first_ts = getattr(acp_result, "first_event_ts", None)
+                        if isinstance(acp_first_ts, (int, float)):
+                            ttft_s = _non_neg_s(float(acp_first_ts) - acp_spawn_ts)
+                        else:
+                            ttft_s = acp_round_s
+                        ttft_recorded = True
 
             if worker_error is None and acp_result is not None and acp_result.fallback_to_cli:
                 if lease_lost.is_set():
@@ -1658,6 +1844,7 @@ def _run_claimed_attempt(
                 reasoning_timeout_s=float(brief.reasoning_timeout_s),
                 **wd_extra,
             )
+            cli_spawn_ts = time.monotonic()
             try:
                 mp = spawn_managed_process(
                     spec.argv, cwd=spec.cwd, env=spec.env, stdin_bytes=spec.stdin_bytes,
@@ -1733,6 +1920,12 @@ def _run_claimed_attempt(
                             io_state.stop_delivery.set()
             except Exception as exc:
                 worker_error = exc
+            finally:
+                cli_round_s = _non_neg_s(time.monotonic() - cli_spawn_ts)
+                agent_exec_s = _non_neg_s(agent_exec_s + cli_round_s)
+                if not ttft_recorded and io_state is not None and io_state.first_event_ts is not None:
+                    ttft_s = _non_neg_s(io_state.first_event_ts - cli_spawn_ts)
+                    ttft_recorded = True
 
         if acp_result is not None:
             events = list(acp_result.events)
@@ -1763,16 +1956,13 @@ def _run_claimed_attempt(
             if acp_result.cost_usd is not None:
                 common_obs["cost_usd"] = common_obs.get("cost_usd", 0.0) + acp_result.cost_usd
         else:
-            for ev in events:
-                raw = ev.raw or {}
-                if raw.get("type") not in ("turn.completed", "result", "turn_end"):
-                    continue
-                usage = raw.get("usage") or {}
-                if isinstance(usage, dict):
-                    for key in ("input_tokens", "output_tokens", "cost_usd"):
-                        value = raw.get("total_cost_usd", usage.get(key)) if key == "cost_usd" else usage.get(key)
-                        if isinstance(value, int) or (key == "cost_usd" and isinstance(value, float)):
-                            common_obs[key] = common_obs.get(key, 0) + value
+            round_in, round_out, round_cost = _extract_round_usage(events, adapter_kind=adapter_kind)
+            if round_in is not None:
+                common_obs["input_tokens"] = common_obs.get("input_tokens", 0) + round_in
+            if round_out is not None:
+                common_obs["output_tokens"] = common_obs.get("output_tokens", 0) + round_out
+            if round_cost is not None:
+                common_obs["cost_usd"] = common_obs.get("cost_usd", 0.0) + round_cost
 
         if pre_host_meta is not None:
             post_host_meta = snapshot_critical_host_metadata(project_root=host_root, paths=paths)
@@ -1957,6 +2147,7 @@ def _run_claimed_attempt(
         # Step 9: Frozen-overlay verification (anti-test-tampering + differential baseline + allowlisted .env)
         ver_summary = None
         if failure_kind == FailureKind.NONE and all_checks and not revert_failures:
+            checks_start = time.monotonic()
             ver_summary = verify_with_frozen_overlay(
                 work_dir=ws.work_dir,
                 project_root=project_root,
@@ -1967,6 +2158,9 @@ def _run_claimed_attempt(
                 extra_env=hydration.extra_env,
                 **_supported_kwargs(verify_with_frozen_overlay, direct_workspace=(ws.mode == "direct")),
             )
+            checks_span_s = _non_neg_s(time.monotonic() - checks_start)
+            checks_sum_s = sum(max(0.0, float(c.duration_s)) for c in ver_summary.checks)
+            checks_s = _non_neg_s(checks_s + max(checks_span_s, checks_sum_s))
 
         claimed = parse_claimed_report(final_text)
         breaker_reason = failure_detail
@@ -2110,6 +2304,15 @@ def _run_claimed_attempt(
                 breakers.record_success(mkey)
             if ledger.get_breaker(lkey) is not None:
                 breakers.record_success(lkey)
+        phase_timings = _build_phase_timings(
+            start_ts=start_ts,
+            worktree_s=worktree_s,
+            hydrate_s=hydrate_s,
+            ttft_s=ttft_s,
+            agent_exec_s=agent_exec_s,
+            checks_s=checks_s,
+            session_resume_hit=session_resume_hit,
+        )
         observed = _observed(
             agent_id=agent.agent_id,
             family=agent.family,
@@ -2157,6 +2360,7 @@ def _run_claimed_attempt(
             events_artifact_ref=str(events_file),
             stderr_artifact_ref=str(stderr_file),
             liveness_diagnostics=liveness_diag,
+            phase_timings=phase_timings,
             **common_obs,
         )
         result = finish_attempt(state=final_state, obs=observed, claimed=claimed)

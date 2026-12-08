@@ -335,6 +335,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_clean = sub.add_parser("clean", help="Clean up external worktrees and temporary snapshots.")
     p_clean.add_argument("--project-dir", type=Path, default=None)
 
+    # bench
+    p_bench = sub.add_parser("bench", help="Run offline speed, telemetry, quality, and meta regression benchmarks.")
+    p_bench.add_argument(
+        "--suite",
+        choices=["all", "speed", "quality", "telemetry", "meta"],
+        default="all",
+        help="Benchmark suite to run (default: all).",
+    )
+    p_bench.add_argument("--json", action="store_true", dest="as_json")
+    p_bench.add_argument("--output", type=Path, default=None, help="Write JSON report to PATH.")
+
     # uninstall
     p_un = sub.add_parser("uninstall", help="Remove Oh-Bros plugin, hooks, worktrees, and optional data.")
     p_un.add_argument("--scope", choices=["global", "project", "all"], default="global")
@@ -465,6 +476,20 @@ def main(argv: list[str] | None = None) -> int:
         removed = run_clean(project_dir=args.project_dir)
         print(json.dumps({"ok": True, "removed": removed}, ensure_ascii=False))
         return 0
+
+    if args.command == "bench":
+        from oh_bros.bench import run_bench
+
+        rc, report = run_bench(suite=args.suite, output=args.output)
+        if args.as_json:
+            print(json.dumps(report, indent=2, ensure_ascii=False))
+        else:
+            status = "PASS" if rc == 0 else "FAIL"
+            print(f"Oh-Bros Bench [{args.suite}]: {status}")
+            for name, section in report.get("suites", {}).items():
+                sec_ok = "PASS" if section.get("ok") else "FAIL"
+                print(f"  {name:<12} {sec_ok}")
+        return rc
 
     if args.command == "uninstall":
         res = run_uninstall(scope=args.scope, project_dir=args.project_dir, purge=args.purge)
