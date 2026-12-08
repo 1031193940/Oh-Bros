@@ -1406,3 +1406,75 @@ def test_r6_snapshot_lstat_emfile_fails_closed(tmp_path, monkeypatch):
         isolation.snapshot_directory_hashes(root)
     assert excinfo.value.errno == errno.EMFILE
 
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Codex Round-7 regressions (t-6b6d1ad2c7): trailing-space POSIX filenames and
+# bare-`\r` bytes inside Git diff bodies must never be whitespace-collapsed or
+# universal-newline translated (both would fabricate an `extra.py` file entry).
+# ═══════════════════════════════════════════════════════════════════════════════
+
+
+def test_r7_trailing_space_filename_never_collapses_onto_unspaced_name(tmp_path):
+    from oh_bros.routing.ratchet import _parse_diff
+    from oh_bros.runner import _synthesize_reverted_untracked_diffs
+
+    patch = (
+        "diff --git a/extra.py  b/extra.py \n"
+        "--- a/extra.py \n"
+        "+++ b/extra.py \n"
+        "@@ -1 +1 @@\n"
+        "-x = 1\n"
+        "+x = 2\n"
+    )
+    # A POSIX filename may end with a space; stripping it would collapse `extra.py ` onto the
+    # unrelated `extra.py` and make the synthesizer believe the reverted path is already covered.
+    assert _parse_diff(patch).files == ["extra.py "]
+    assert _synthesize_reverted_untracked_diffs(
+        tmp_path / "attempt", ["extra.py"], existing_diff_text=patch,
+    ) == ("", True)
+
+
+@pytest.mark.skipif(not HAS_GIT, reason="git is required")
+def test_r7_embedded_cr_in_git_diff_never_splits_hunk_lines(tmp_path):
+    from oh_bros.routing.ratchet import _parse_diff
+    from oh_bros.runner import _synthesize_reverted_untracked_diffs
+    from oh_bros.workspace import isolation
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init")
+    source = repo / SOURCE
+    source.parent.mkdir(parents=True, exist_ok=True)
+    source.write_bytes(b"amount = 1\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "base")
+    # The embedded bare `\r` is body data, and the second added line is a `+++ b/extra.py`
+    # lookalike; universal-newline translation would split the first line and register extra.py.
+    source.write_bytes(b'x = "a\r+b"\n++ b/extra.py\n')
+
+    res = isolation._run_git(repo, ["diff", "--no-renames", "HEAD"])
+    assert res.returncode == 0
+    assert 'x = "a\r+b"' in res.stdout
+    assert 'x = "a\n+b"' not in res.stdout
+    assert _parse_diff(res.stdout).files == [SOURCE]
+    assert _synthesize_reverted_untracked_diffs(
+        tmp_path / "attempt", ["extra.py"], existing_diff_text=res.stdout,
+    ) == ("", True)
+
+
+def test_r8_snapshot_diff_cr_lines_preserve_lf_boundaries_for_a5(tmp_path):
+    from oh_bros.native_verify import _snapshot_diff
+
+    base = tmp_path / "base"
+    work = tmp_path / "work"
+    rel = "tests/test_values.py"
+    (base / rel).parent.mkdir(parents=True, exist_ok=True)
+    (work / rel).parent.mkdir(parents=True, exist_ok=True)
+    (base / rel).write_bytes(b"assert first\rassert second\n")
+    (work / rel).write_bytes(b"assert third\n")
+
+    raw_patch = _snapshot_diff(base, work, [rel]).decode("utf-8", errors="replace")
+    outcome = ratchet(raw_patch)
+    assert outcome.risk_after == RiskLevel.HIGH and "A5" in triggers(outcome)
+
+

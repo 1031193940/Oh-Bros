@@ -3041,7 +3041,11 @@ def _run_claimed_attempt(
                 same_cause_triggered=False if "T4" in ratchet_seen_triggers else round_same_cause,
             )
             diff_parts: list[str] = []
-            main_diff = diff_file.read_text(encoding="utf-8", errors="replace") if diff_file.exists() else ws_obs.diff_text
+            main_diff = (
+                diff_file.read_bytes().decode("utf-8", errors="replace")
+                if diff_file.exists()
+                else ws_obs.diff_text
+            )
             if main_diff:
                 diff_parts.append(main_diff)
             reverted_patch_text = ""
@@ -3049,7 +3053,7 @@ def _run_claimed_attempt(
                 try:
                     rev_p = Path(revert_res.reverted_patch_ref)
                     if rev_p.is_file():
-                        reverted_patch_text = rev_p.read_text(encoding="utf-8", errors="replace")
+                        reverted_patch_text = rev_p.read_bytes().decode("utf-8", errors="replace")
                 except OSError:
                     reverted_patch_text = ""
             if reverted_patch_text:

@@ -247,7 +247,10 @@ def _clean_diff_path(raw: str, *, strip_ab: bool = True) -> str:
     `diff --git` header): the remaining text is the real repository path and a path that itself
     starts with `a/` or `b/` must never be stripped again.
     """
-    text = raw.strip()
+    # Never strip spaces: a POSIX filename may legitimately end (or start) with a space
+    # (`extra.py `), and collapsing it onto `extra.py` would let the reverted-untracked
+    # synthesizer believe that path was already represented by the diff.
+    text = raw.rstrip("\r\n")
     if "\t" in text:
         text = text.split("\t", 1)[0]
     if len(text) >= 2 and text.startswith('"') and text.endswith('"'):

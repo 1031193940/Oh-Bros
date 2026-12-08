@@ -78,25 +78,28 @@ def _same_or_contains_root(work_dir: Path, project_root: Path) -> bool:
 
 
 def _run_git(cwd: Path, args: list[str], timeout: float = 30.0) -> subprocess.CompletedProcess[str]:
+    # Capture raw bytes and decode explicitly: `text=True` uses universal newlines, which would
+    # translate a bare `\r` embedded inside a diff body line into `\n` and split hunk lines.
     if sys.platform == "win32":
-        return subprocess.run(
+        raw = subprocess.run(
             ["git", *args],
             cwd=str(cwd),
             capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
             timeout=timeout,
             creationflags=_CREATE_NO_WINDOW,
         )
-    return subprocess.run(
-        ["git", *args],
-        cwd=str(cwd),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=timeout,
+    else:
+        raw = subprocess.run(
+            ["git", *args],
+            cwd=str(cwd),
+            capture_output=True,
+            timeout=timeout,
+        )
+    return subprocess.CompletedProcess(
+        args=raw.args,
+        returncode=raw.returncode,
+        stdout=(raw.stdout or b"").decode("utf-8", errors="replace"),
+        stderr=(raw.stderr or b"").decode("utf-8", errors="replace"),
     )
 
 

@@ -273,11 +273,12 @@ def _snapshot_diff(snapshot: Path, work: Path, names: list[str]) -> bytes:
         if b"\x00" in before or b"\x00" in after:
             chunks.append(f"Binary file {name} changed\n".encode())
         else:
-            chunks.extend(difflib.diff_bytes(
+            for rec in difflib.diff_bytes(
                 difflib.unified_diff, before.splitlines(True), after.splitlines(True),
                 f"a/{name}".encode() if old.exists() else b"/dev/null",
                 f"b/{name}".encode() if new.exists() else b"/dev/null",
-            ))
+            ):
+                chunks.append(rec if rec.endswith(b"\n") else rec + b"\n")
         if not chunks[-1].endswith(b"\n"):
             chunks.append(b"\n")
     return b"".join(chunks)
