@@ -395,7 +395,9 @@ def _snapshot_directory_hashes_fd(root_fd: int) -> dict[str, str]:
             for name in names:
                 try:
                     st = os.lstat(name, dir_fd=dir_fd)
-                except OSError:
+                except OSError as error:
+                    if error.errno in (errno.EMFILE, errno.ENFILE):
+                        raise
                     continue
                 if stat.S_ISLNK(st.st_mode):
                     continue

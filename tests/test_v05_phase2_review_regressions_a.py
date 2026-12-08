@@ -1332,3 +1332,77 @@ def test_r5_deep_snapshot_walk_is_iterative_and_fd_bound(tmp_path):
     rel = "/".join(["d"] * depth + ["leaf.txt"])
     assert hashes[rel] == hashlib.sha256(b"leaf\n").hexdigest()
 
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Codex Round-6 Part A regressions (t-8d43e69af1): `a/`/`b/` repository paths in
+# `diff --git`, LF-only hunk splitting for control characters, lstat EMFILE.
+# ═══════════════════════════════════════════════════════════════════════════════
+
+
+def test_r6_diff_git_repo_path_starting_with_a_or_b_never_double_strips(tmp_path):
+    from oh_bros.routing.ratchet import _parse_diff
+    from oh_bros.runner import _synthesize_reverted_untracked_diffs
+
+    for repo_path in ("a/extra.py", "b/extra.py"):
+        patch = (
+            f"diff --git a/{repo_path} b/{repo_path}\n"
+            f"--- a/{repo_path}\n"
+            f"+++ b/{repo_path}\n"
+            "@@ -1 +1 @@\n"
+            "-x = 1\n"
+            "+x = 2\n"
+        )
+        # `diff --git a/a/extra.py b/a/extra.py` names the real repository path `a/extra.py`;
+        # stripping `a/` twice would fabricate a bogus `extra.py` file entry.
+        assert _parse_diff(patch).files == [repo_path]
+        # `extra.py` has no backup, so the synthesizer must fail closed: ("", True).  If the bogus
+        # `extra.py` (or `a/extra.py`/`b/extra.py`) were registered, this would be ("", False).
+        assert _synthesize_reverted_untracked_diffs(
+            tmp_path / "attempt", ["extra.py"], existing_diff_text=patch,
+        ) == ("", True)
+
+
+def test_r6_form_feed_in_hunk_never_breaks_hunk_counting(tmp_path):
+    from oh_bros.routing.ratchet import _parse_diff
+    from oh_bros.runner import _synthesize_reverted_untracked_diffs
+
+    patch = (
+        "diff --git a/pkg/amount.py b/pkg/amount.py\n"
+        "--- a/pkg/amount.py\n"
+        "+++ b/pkg/amount.py\n"
+        "@@ -1,2 +1,3 @@\n"
+        " x = 1\n"
+        '+x = "a\x0cb"\n'
+        "+++ b/extra.py\n"
+    )
+    parsed = _parse_diff(patch)
+    # A form-feed inside the added line must not split it into two hunk lines; otherwise the hunk
+    # is exhausted early and the `+++ b/extra.py` body line is misread as a file header.
+    assert parsed.files == ["pkg/amount.py"]
+    assert [text for _path, text, _line in parsed.added] == ['x = "a\x0cb"', "++ b/extra.py"]
+    assert _synthesize_reverted_untracked_diffs(
+        tmp_path / "attempt", ["extra.py"], existing_diff_text=patch,
+    ) == ("", True)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="dir_fd/O_NOFOLLOW are POSIX semantics")
+def test_r6_snapshot_lstat_emfile_fails_closed(tmp_path, monkeypatch):
+    import errno
+
+    from oh_bros.workspace import isolation
+
+    root = tmp_path / "root"
+    put(root, SOURCE, "amount = 1\n")
+    original_lstat = isolation.os.lstat
+
+    def exhausted_dir_fd_lstat(path, *args, **kwargs):
+        if kwargs.get("dir_fd") is not None:
+            raise OSError(errno.EMFILE, "too many open files")
+        return original_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(isolation.os, "lstat", exhausted_dir_fd_lstat)
+    # `lstat` descriptor exhaustion must fail closed instead of silently dropping the entry/subtree.
+    with pytest.raises(OSError) as excinfo:
+        isolation.snapshot_directory_hashes(root)
+    assert excinfo.value.errno == errno.EMFILE
+

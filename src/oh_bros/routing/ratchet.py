@@ -240,8 +240,13 @@ class _ParsedDiff:
     hunks: list[_Hunk]
 
 
-def _clean_diff_path(raw: str) -> str:
-    """Strip `a/`/`b/` prefixes, timestamp suffixes and C-style quoting from a diff path."""
+def _clean_diff_path(raw: str, *, strip_ab: bool = True) -> str:
+    """Strip `a/`/`b/` prefixes, timestamp suffixes and C-style quoting from a diff path.
+
+    ``strip_ab=False`` is for callers that already consumed the single Git `a/`/`b/` prefix (the
+    `diff --git` header): the remaining text is the real repository path and a path that itself
+    starts with `a/` or `b/` must never be stripped again.
+    """
     text = raw.strip()
     if "\t" in text:
         text = text.split("\t", 1)[0]
@@ -252,10 +257,27 @@ def _clean_diff_path(raw: str) -> str:
             unquoted = text[1:-1]
         if isinstance(unquoted, str):
             text = unquoted
-    for prefix in ("a/", "b/"):
-        if text.startswith(prefix):
+    if strip_ab:
+        # Exactly one prefix, never a `while` loop: `a/a/extra.py` is the path `a/extra.py`.
+        if text.startswith("a/"):
+            return text[2:]
+        if text.startswith("b/"):
             return text[2:]
     return text
+
+
+def _diff_lines(diff_text: str) -> list[str]:
+    """Split a diff on Git's LF/CRLF line endings only.
+
+    ``str.splitlines`` also breaks on form-feed (U+000C), vertical tab, ``\\x85``, ``\\u2028`` and
+    ``\\u2029``.  A single hunk body line containing one of those characters would be counted as
+    several lines, prematurely exhausting the hunk and letting a following ``+++`` body line spoof
+    a file header.  Git diffs are LF/CRLF-delimited, so split only on ``\\n`` and strip one ``\\r``.
+    """
+    if not diff_text:
+        return []
+    lines = diff_text[:-1].split("\n") if diff_text.endswith("\n") else diff_text.split("\n")
+    return [line[:-1] if line.endswith("\r") else line for line in lines]
 
 
 def _parse_diff(diff_text: str) -> _ParsedDiff:
@@ -274,7 +296,7 @@ def _parse_diff(diff_text: str) -> _ParsedDiff:
     old_rem = new_rem = 0
     hunk: _Hunk | None = None
     in_hunk = False
-    for raw in diff_text.splitlines():
+    for raw in _diff_lines(diff_text):
         # While a hunk still has lines remaining, every `-`/`+`/` ` line is body text even when it
         # looks like a file header (`--- legacy note` / `+++ new note`).  Counting `@@ -a,b +c,d @@`
         # is the only reliable way to find the real end of the hunk.
@@ -309,9 +331,11 @@ def _parse_diff(diff_text: str) -> _ParsedDiff:
         if raw.startswith("diff --git "):
             match = _DIFF_GIT_PATH_RE.match(raw)
             if match is not None:
-                current = _clean_diff_path(match.group("path"))
+                # The regex already consumed the single `a/`/`b/` prefix: keep `a/extra.py` intact.
+                current = _clean_diff_path(match.group("path"), strip_ab=False)
             elif " b/" in raw:
-                current = _clean_diff_path(raw.rsplit(" b/", 1)[1])
+                # `rsplit(" b/")` likewise leaves the repository path without its Git prefix.
+                current = _clean_diff_path(raw.rsplit(" b/", 1)[1], strip_ab=False)
             else:
                 current = ""
             if current and current not in files:
@@ -499,7 +523,7 @@ def _changed_within_multiline(
     """
     active = False
     depth = 0
-    for raw in diff_text.splitlines():
+    for raw in _diff_lines(diff_text):
         if raw.startswith(("diff --git ", "--- ", "+++ ", "@@", "\\")):
             active, depth = False, 0
             continue
