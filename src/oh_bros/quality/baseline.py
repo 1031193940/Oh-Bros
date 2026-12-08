@@ -444,50 +444,52 @@ def _get_baseline_env_hmac_key() -> bytes:
         except OSError:
             pass
         key = secrets.token_bytes(32)
-        tmp_path: Path | None = None
+        tmp_path = data_dir / f".baseline_hmac_key.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+        lock_file = data_dir / "workspace_locks" / "baseline-hmac-key.sqlite"
         try:
             data_dir.mkdir(parents=True, exist_ok=True)
-            staged = data_dir / f".baseline_hmac_key.{os.getpid()}.{secrets.token_hex(4)}.tmp"
-            tmp_path = staged
-            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
-            fd = os.open(str(staged), flags, 0o600)
-            try:
-                os.write(fd, key)
-            finally:
-                os.close(fd)
-            if not IS_WINDOWS:
+            with _baseline_lock(lock_file, timeout_s=30.0):
                 try:
-                    os.chmod(staged, 0o600)
-                except OSError:
+                    existing = key_path.read_bytes()
+                    if len(existing) == 32:
+                        _HMAC_KEY_CACHE[cache_key] = existing
+                        return existing
+                except FileNotFoundError:
                     pass
-            try:
-                existing = key_path.read_bytes()
-                if len(existing) == 32:
-                    key = existing
-                else:
-                    os.replace(staged, key_path)
-                    tmp_path = None
-            except OSError:
-                os.replace(staged, key_path)
-                tmp_path = None
-            if not IS_WINDOWS:
+                # Write all 32 bytes to a private temp file, fsync, then atomically replace under the
+                # cross-process SQLite mutex: zero 0-byte window, zero dual-publisher race, and
+                # automatically repairs any corrupt/0-byte leftover key file.
+                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+                fd = os.open(str(tmp_path), flags, 0o600)
                 try:
-                    os.chmod(key_path, 0o600)
-                except OSError:
-                    pass
-            _HMAC_KEY_CACHE[cache_key] = key
-            return key
-        except OSError:
+                    view = memoryview(key)
+                    written = 0
+                    while written < len(view):
+                        n = os.write(fd, view[written:])
+                        if n <= 0:
+                            raise OSError("Short write while persisting .baseline_hmac_key")
+                        written += n
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+                if not IS_WINDOWS:
+                    try:
+                        os.chmod(tmp_path, 0o600)
+                    except OSError:
+                        pass
+                os.replace(str(tmp_path), str(key_path))
+                _HMAC_KEY_CACHE[cache_key] = key
+                return key
+        except (OSError, sqlite3.Error):
             if _HMAC_KEY_FALLBACK is None:
                 _HMAC_KEY_FALLBACK = secrets.token_bytes(32)
             _HMAC_KEY_CACHE[cache_key] = _HMAC_KEY_FALLBACK
             return _HMAC_KEY_FALLBACK
         finally:
-            if tmp_path is not None:
-                try:
-                    tmp_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def effective_allowlist_env(
@@ -550,6 +552,28 @@ def _lockfile_fingerprint(project_root: Path | None) -> str:
             found = True
             digest = "<unreadable>"
         hasher.update(name.encode("utf-8") + b"\0" + digest.encode("ascii") + b"\n")
+    return hasher.hexdigest()[:16] if found else ""
+
+
+def compute_frozen_dir_digest(freeze_dir: Path | None) -> str:
+    """Deterministic SHA-256[:16] over sorted relative paths + file bytes in `freeze_dir` ("" if absent/empty)."""
+    if freeze_dir is None or not freeze_dir.is_dir():
+        return ""
+    scan_root = (freeze_dir / "files") if (freeze_dir / "manifest.json").is_file() and (freeze_dir / "files").is_dir() else freeze_dir
+    hasher, found = hashlib.sha256(), False
+    for dirpath, dirnames, filenames in os.walk(scan_root, followlinks=False):
+        dp = Path(dirpath)
+        dirnames[:] = sorted(d for d in dirnames if not is_reparse_or_symlink(dp / d))
+        for fname in sorted(filenames):
+            full = dp / fname
+            if is_reparse_or_symlink(full):
+                continue
+            try:
+                data = full.read_bytes()
+            except OSError:
+                continue
+            found = True
+            hasher.update(full.relative_to(scan_root).as_posix().encode("utf-8") + b"\0" + hashlib.sha256(data).digest() + b"\n")
     return hasher.hexdigest()[:16] if found else ""
 
 
@@ -639,6 +663,7 @@ def ensure_baseline(
     checks: list[AcceptanceCriterion],
     contract: ProjectContract,
     extra_env: dict[str, str] | None = None,
+    frozen_digest: str = "",
 ) -> dict[str, dict[str, object]]:
     """Run (or fetch cached) baseline check results on `base_commit` so preexisting failures aren't blamed on workers.
 
@@ -657,7 +682,13 @@ def ensure_baseline(
     effective_env = effective_allowlist_env(project_root, contract.verification.env_allowlist, extra_env=extra_env)
 
     for ac in runnable:
-        check_key = baseline_cache_key(ac, contract, project_root=project_root, effective_env=effective_env)
+        check_key = baseline_cache_key(
+            ac,
+            contract,
+            project_root=project_root,
+            effective_env=effective_env,
+            frozen_digest=frozen_digest,
+        )
         cached = ledger.get_baseline(repo_hash=repo_hash, base_commit=commit_key, check_id=check_key)
         if cached is not None:
             results[ac.id] = {

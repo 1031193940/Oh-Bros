@@ -72,7 +72,7 @@ from oh_bros.execution.sandbox_policy import (
 )
 from oh_bros.execution.watchdog import ActivityWatchdog
 from oh_bros.paths import OhBrosPaths, ensure_dirs, load_yaml_file, resolve_paths, resolve_worktree_root
-from oh_bros.quality.baseline import ensure_baseline, is_launch_failure
+from oh_bros.quality.baseline import compute_frozen_dir_digest, ensure_baseline, is_launch_failure
 from oh_bros.quality.blind_review import BLIND_REVIEW_MAX_DIFF_CHARS, build_blind_review_pack, parse_blind_review_pack_metadata
 from oh_bros.quality.report_parser import (
     _escape_upstream_close,
@@ -1618,6 +1618,7 @@ def _run_claimed_attempt(
                 checks=all_checks,
                 contract=contract,
                 extra_env=hydration.extra_env,
+                frozen_digest=compute_frozen_dir_digest(freeze_dir),
             )
 
         # Step 6: Optional `carry_diff` patch apply (only when explicitly requested on reroute)
@@ -2216,20 +2217,17 @@ def _run_claimed_attempt(
         ver_summary = None
         if failure_kind == FailureKind.NONE and all_checks and not revert_failures:
             checks_start = time.monotonic()
-            ver_summary = verify_with_frozen_overlay(
-                work_dir=ws.work_dir,
-                project_root=project_root,
-                checks=all_checks,
-                contract=contract,
-                freeze_dir=freeze_dir,
-                baseline_map=baseline_map,
-                extra_env=hydration.extra_env,
-                **_supported_kwargs(verify_with_frozen_overlay, direct_workspace=(ws.mode == "direct")),
-            )
-            checks_span_s = _non_neg_s(time.monotonic() - checks_start)
-            checks_sum_s = sum(max(0.0, float(c.duration_s)) for c in ver_summary.checks)
-            checks_s = _non_neg_s(checks_s + max(checks_span_s, checks_sum_s))
-            phase_state["checks_s"] = checks_s
+            try:
+                ver_summary = verify_with_frozen_overlay(
+                    work_dir=ws.work_dir, project_root=project_root, checks=all_checks, contract=contract,
+                    freeze_dir=freeze_dir, baseline_map=baseline_map, extra_env=hydration.extra_env,
+                    **_supported_kwargs(verify_with_frozen_overlay, direct_workspace=(ws.mode == "direct")),
+                )
+            finally:
+                checks_span_s = _non_neg_s(time.monotonic() - checks_start)
+                checks_sum_s = sum(max(0.0, float(c.duration_s)) for c in ver_summary.checks) if ver_summary is not None else 0.0
+                checks_s = _non_neg_s(checks_s + max(checks_span_s, checks_sum_s))
+                phase_state["checks_s"] = checks_s
 
         claimed = parse_claimed_report(final_text)
         breaker_reason = failure_detail

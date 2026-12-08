@@ -18,7 +18,7 @@ from typing import Any
 
 from oh_bros.contracts import AccessMode, AcceptanceCriterion, RiskLevel, TaskBrief, TaskRole, TaskState
 from oh_bros.paths import OhBrosPaths, resolve_paths, resolve_worktree_root
-from oh_bros.quality.baseline import baseline_cache_key, baseline_identity, effective_allowlist_env
+from oh_bros.quality.baseline import baseline_cache_key, baseline_identity, compute_frozen_dir_digest, effective_allowlist_env
 from oh_bros.quality.blind_review import compute_spec_digest
 from oh_bros.quality.verifier import (
     freeze_test_paths,
@@ -580,12 +580,13 @@ def _drain(run: dict[str, Any], ledger: Ledger, paths: OhBrosPaths) -> Integrati
                             contract.verification.env_allowlist,
                             extra_env=hydration.extra_env or None,
                         )
+                        frozen_digest = compute_frozen_dir_digest(freeze_dir)
                         for check in effective_checks:
                             cached = ledger.get_baseline(
                                 repo_hash=repo_hash,
                                 base_commit=commit_key,
                                 check_id=baseline_cache_key(
-                                    check, contract, project_root=project_root, effective_env=eff_env
+                                    check, contract, project_root=project_root, effective_env=eff_env, frozen_digest=frozen_digest
                                 ),
                             )
                             if cached is not None:

@@ -146,6 +146,10 @@ def _add_file_section(rel: str, data: bytes) -> str:
     return header + f"@@ -0,0 +1,{len(lines)} @@\n" + body + truncated
 
 
+def _pathspec_batch_len(batch: list[str]) -> int:
+    return sum(max(len(p), len(p.encode("utf-8", errors="replace"))) + 3 for p in batch)
+
+
 def _chunk_diff_pathspecs(
     pairs: list[tuple[str, str]],
     *,
@@ -161,14 +165,22 @@ def _chunk_diff_pathspecs(
         unit = [p for p in dict.fromkeys((old, new)) if p not in seen]
         if not unit:
             continue
-        unit_len = sum(max(len(p), len(p.encode("utf-8", errors="replace"))) + 3 for p in unit)
+        unit_len = _pathspec_batch_len(unit)
+        if unit_len > max_chars:
+            if current:
+                batches.append(current)
+                current = []
+                seen = set()
+                cur_len = 0
+            batches.append(list(dict.fromkeys((old, new))))
+            continue
         if current and (len(current) + len(unit) > max_paths or cur_len + unit_len > max_chars):
             batches.append(current)
             current = []
             seen = set()
             cur_len = 0
             unit = list(dict.fromkeys((old, new)))
-            unit_len = sum(max(len(p), len(p.encode("utf-8", errors="replace"))) + 3 for p in unit)
+            unit_len = _pathspec_batch_len(unit)
         current.extend(unit)
         seen.update(unit)
         cur_len += unit_len
@@ -192,20 +204,65 @@ def _workspace_diff_git(project_root: Path, paths: list[str] | None, *refs: str)
     if pairs:
         # Batched content diff bounded by count and command-line length (keeps <=150 normal files in
         # ONE subprocess while avoiding Windows CreateProcess 32,767-char overflow on 400+ files).
+        # If a single `(old, new)` pair exceeds `_DIFF_BATCH_MAX_CHARS`, `git diff` does not accept
+        # `--pathspec-from-file`; fall back once to an argv-free `git diff` and select only visible `pairs`.
         by_target: dict[str, str] = {}
-        for batch in _chunk_diff_pathspecs(pairs):
-            batched = _run_git(project_root, [*args, "--ignore-cr-at-eol", *refs, "--", *batch]).stdout or ""
-            for chunk in re.split(r"(?m)^(?=diff --git )", batched):
+        header_to_pairs: dict[str, list[tuple[str, str]]] = {}
+        for old, new in pairs:
+            header_to_pairs.setdefault(f"diff --git a/{old} b/{new}", []).append((old, new))
+        unscoped_loaded = False
+
+        def _parse_diff_into(raw_diff: str) -> None:
+            for chunk in re.split(r"(?m)^(?=diff --git )", raw_diff):
                 if not chunk.startswith("diff --git "):
                     continue
-                pair = re.fullmatch(r"diff --git a/(.+?) b/(.+)", chunk.partition("\n")[0])
+                header = chunk.partition("\n")[0]
+                cands = header_to_pairs.get(header)
+                if cands:
+                    if len(cands) == 1:
+                        by_target[cands[0][1]] = chunk
+                        continue
+                    # Disambiguate colliding headers (e.g. `p -> q b/r.py` vs `p b/q -> r.py`)
+                    # using unambiguous single-path metadata headers (`rename/copy to/from`, `---`/`+++`).
+                    meta = chunk.partition("\n@@")[0]
+                    meta_old = set(re.findall(r"(?m)^(?:rename|copy) from (.+)$", meta)) | set(
+                        re.findall(r"(?m)^--- a/([^\t\n]+)", meta)
+                    )
+                    meta_new = set(re.findall(r"(?m)^(?:rename|copy) to (.+)$", meta)) | set(
+                        re.findall(r"(?m)^\+\+\+ b/([^\t\n]+)", meta)
+                    )
+                    matched = [
+                        (o, n) for o, n in cands
+                        if (not meta_old or o in meta_old) and (not meta_new or n in meta_new)
+                    ]
+                    if len(matched) == 1:
+                        by_target[matched[0][1]] = chunk
+                    continue
+                pair = re.fullmatch(r"diff --git a/(.+?) b/(.+)", header)
                 if pair:
                     by_target[pair.group(2)] = chunk
+
+        for batch in _chunk_diff_pathspecs(pairs):
+            if _pathspec_batch_len(batch) > _DIFF_BATCH_MAX_CHARS:
+                if not unscoped_loaded:
+                    _parse_diff_into(_run_git(project_root, [*args, "--ignore-cr-at-eol", *refs]).stdout or "")
+                    unscoped_loaded = True
+                continue
+            batched = _run_git(project_root, [*args, "--ignore-cr-at-eol", *refs, "--", *batch]).stdout or ""
+            _parse_diff_into(batched)
         for old, new in pairs:
             section = by_target.get(new)
             if section is None:
-                section = _run_git(project_root, [*args, "--ignore-cr-at-eol", *refs, "--", *dict.fromkeys((old, new))]).stdout
-            sections.append(section)
+                pair_specs = list(dict.fromkeys((old, new)))
+                if _pathspec_batch_len(pair_specs) > _DIFF_BATCH_MAX_CHARS:
+                    if not unscoped_loaded:
+                        _parse_diff_into(_run_git(project_root, [*args, "--ignore-cr-at-eol", *refs]).stdout or "")
+                        unscoped_loaded = True
+                    section = by_target.get(new)
+                else:
+                    section = _run_git(project_root, [*args, "--ignore-cr-at-eol", *refs, "--", *pair_specs]).stdout or None
+            if section:
+                sections.append(section)
     if len(refs) > 1:
         return "\n".join(sections), files
     untracked_raw = _run_git(
@@ -375,17 +432,49 @@ def build_blind_review_pack(
     reported = diff_files
     diff_files = {name for name in reported if _visible(name, review_paths)}
     patches: dict[str, str] = {}
+    ordered_diff_files = sorted(diff_files, key=len, reverse=True)
     for chunk in re.split(r"(?m)^(?=diff --git )", diff_text):
-        pair = re.fullmatch(r"diff --git a/(.+?) b/(.+)", chunk.partition("\n")[0])
-        if pair:
-            old, new = pair.groups()
-            metadata = chunk.partition("\n@@")[0]
-            aliases = re.findall(r"(?m)^(?:rename|copy) (?:from|to) (.+)$", metadata)
-            if re.search(r"[^\n]diff --git [^\n]+\n(?:--- |Binary file )", chunk):
-                continue  # Legacy snapshot patch with a missing file boundary.
-            aliases.extend(re.findall(r"(?m)^(?:--- a/|\+\+\+ b/)([^\t\n]+)", metadata))
-            if new in diff_files and _visible(old, review_paths) and all(name in (old, new) for name in aliases):
-                patches[new] = chunk
+        header = chunk.partition("\n")[0]
+        if not header.startswith("diff --git a/"):
+            continue
+        if re.search(r"[^\n]diff --git [^\n]+\n(?:--- |Binary file )", chunk):
+            continue  # Legacy snapshot patch with a missing file boundary.
+        metadata = chunk.partition("\n@@")[0]
+        meta_old = set(re.findall(r"(?m)^(?:rename|copy) from (.+)$", metadata)) | set(
+            re.findall(r"(?m)^--- a/([^\t\n]+)", metadata)
+        )
+        meta_new = set(re.findall(r"(?m)^(?:rename|copy) to (.+)$", metadata)) | set(
+            re.findall(r"(?m)^\+\+\+ b/([^\t\n]+)", metadata)
+        )
+        aliases = [*meta_old, *meta_new]
+        candidates: list[tuple[str, str]] = []
+        for cand in ordered_diff_files:
+            suffix = f" b/{cand}"
+            if header.endswith(suffix) and len(header) > len("diff --git a/") + len(suffix):
+                cand_old = header[len("diff --git a/") : -len(suffix)]
+                if (
+                    _visible(cand_old, review_paths)
+                    and (not meta_old or cand_old in meta_old)
+                    and (not meta_new or cand in meta_new)
+                    and all(name in (cand_old, cand) for name in aliases)
+                ):
+                    candidates.append((cand_old, cand))
+        if not candidates:
+            pair = re.fullmatch(r"diff --git a/(.+?) b/(.+)", header)
+            if pair:
+                cand_old, cand_new = pair.groups()
+                if (
+                    cand_new in diff_files
+                    and _visible(cand_old, review_paths)
+                    and all(name in (cand_old, cand_new) for name in aliases)
+                ):
+                    candidates.append((cand_old, cand_new))
+        if len(candidates) > 1 and not aliases:
+            self_matches = [c for c in candidates if c[0] == c[1]]
+            if len(self_matches) == 1:
+                candidates = self_matches
+        if len(candidates) == 1:
+            patches[candidates[0][1]] = chunk
     # No unlabeled `+`-only fallback: raw text is never attached without a verified `diff --git` /
     # `+++ b/<file>` boundary matching the target file.
     diff_parts = []

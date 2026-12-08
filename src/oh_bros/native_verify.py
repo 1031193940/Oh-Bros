@@ -16,7 +16,7 @@ from uuid import uuid4
 
 from oh_bros.contracts import FailureKind, ObservedReport, TaskBrief, TaskState
 from oh_bros.paths import OhBrosPaths, resolve_worktree_root
-from oh_bros.quality.baseline import baseline_cache_key, baseline_identity, effective_allowlist_env, ensure_baseline
+from oh_bros.quality.baseline import baseline_cache_key, baseline_identity, compute_frozen_dir_digest, effective_allowlist_env, ensure_baseline
 from oh_bros.quality.verifier import detect_test_tampering, freeze_test_paths, resolve_freeze_dir, verify_with_frozen_overlay
 from oh_bros.runner import (
     _budget_violations, _collect_all_checks_and_frozen, _ensure_run_baseline_snapshot, _file_mutex, _integrated_upstream_tip,
@@ -243,10 +243,11 @@ def prepare_native_write_workspace(task_row: dict, run_row: dict, brief: TaskBri
         checks, patterns = _collect_all_checks_and_frozen(brief, contract)
         ws.allowed_reparse_targets.update(hydration.allowed_reparse_targets)
         with _file_mutex(paths.data_dir / "workspace_locks" / f"freeze-{run_id}.sqlite"):
-            freeze_test_paths(source_root=work, run_dir=run_dir, frozen_paths=patterns, base_commit=ws.base_commit)
+            freeze_dir = freeze_test_paths(source_root=work, run_dir=run_dir, frozen_paths=patterns, base_commit=ws.base_commit)
         if contract.verification.baseline_required:
             ensure_baseline(ledger=ledger, project_root=project, base_commit=base, baseline_cwd=work,
-                            checks=checks, contract=contract, extra_env=hydration.extra_env)
+                            checks=checks, contract=contract, extra_env=hydration.extra_env,
+                            frozen_digest=compute_frozen_dir_digest(freeze_dir))
         if base and brief.handoff_mode == "carry_diff" and brief.carry_patch_path:
             _git(work, "apply", "--3way", "--whitespace=nowarn", brief.carry_patch_path)
         hints = dict(mode=ws.mode, base_commit=base, copied_env_files=hydration.copied_env_files,
@@ -438,11 +439,12 @@ def verify_native_write_submission(task_row: dict, run_row: dict, brief: TaskBri
             repo_hash = hashlib.sha256(str(project.resolve()).encode()).hexdigest()[:12]
             key = base or baseline_identity(snapshot, None)[0]
             eff_env = effective_allowlist_env(project, contract.verification.env_allowlist, extra_env=extra_env)
+            frozen_digest = compute_frozen_dir_digest(freeze_dir)
             for ac in checks:
                 cached = ledger.get_baseline(
                     repo_hash=repo_hash,
                     base_commit=key,
-                    check_id=baseline_cache_key(ac, contract, project_root=project, effective_env=eff_env),
+                    check_id=baseline_cache_key(ac, contract, project_root=project, effective_env=eff_env, frozen_digest=frozen_digest),
                 )
                 if cached is not None:
                     baseline_map[ac.id] = cached

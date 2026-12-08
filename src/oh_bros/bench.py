@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import io
 import json
 import math
 import os
@@ -13,9 +14,9 @@ import tempfile
 import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 
 from oh_bros import hooks_cmd, mcp_server
 from oh_bros.contracts import (
@@ -284,25 +285,36 @@ def run_speed_suite() -> dict[str, Any]:
             )
             base_samples_ms: list[float] = []
             base_ok = True
-            for _ in range(6):
-                t0 = time.perf_counter()
-                res = baseline_mod.ensure_baseline(
-                    ledger=base_ledger,
-                    project_root=base_repo,
-                    base_commit=base_commit,
-                    baseline_cwd=base_repo,
-                    checks=[ac],
-                    contract=base_contract,
-                )
-                base_samples_ms.append((time.perf_counter() - t0) * 1000.0)
-                entry = res.get("bench_base")
-                if not isinstance(entry, dict) or entry.get("exit_code") != 0:
-                    base_ok = False
+            orig_run_check = baseline_mod.run_trusted_check_command
+            exec_calls = 0
+
+            def _counted_run_check(*args: Any, **kwargs: Any) -> tuple[int, str, list[str]]:
+                nonlocal exec_calls
+                exec_calls += 1
+                return orig_run_check(*args, **kwargs)
+
+            baseline_mod.run_trusted_check_command = _counted_run_check
+            try:
+                for _ in range(6):
+                    t0 = time.perf_counter()
+                    res = baseline_mod.ensure_baseline(
+                        ledger=base_ledger, project_root=base_repo, base_commit=base_commit,
+                        baseline_cwd=base_repo, checks=[ac], contract=base_contract,
+                    )
+                    base_samples_ms.append((time.perf_counter() - t0) * 1000.0)
+                    entry = res.get("bench_base")
+                    if not isinstance(entry, dict) or entry.get("exit_code") != 0:
+                        base_ok = False
+            finally:
+                baseline_mod.run_trusted_check_command = orig_run_check
+            base_ok = base_ok and exec_calls == 1
 
             base_pct = _percentiles_ms(base_samples_ms)
             workloads["baseline"] = {
                 "workload": "baseline",
                 "iterations": len(base_samples_ms),
+                "exec_calls": exec_calls,
+                "cache_hits": max(0, len(base_samples_ms) - exec_calls),
                 "miss_ms": round(base_samples_ms[0], 3) if base_samples_ms else 0.0,
                 **base_pct,
                 "ok": base_ok and len(base_samples_ms) >= 6,
@@ -315,6 +327,68 @@ def run_speed_suite() -> dict[str, Any]:
 
 
 # ── Suite 2: Telemetry ──────────────────────────────────────────────────────
+
+
+def _validate_telemetry_metrics(
+    *, wall_s: float, all_passed: bool, expected_checks_count: int,
+    persisted_phases: list[dict[str, Any]], persisted_checks: list[dict[str, Any]],
+) -> tuple[list[str], float, dict[str, Any]]:
+    """Validate persisted phase timings & check runs against wall clock (upper AND lower bounds)."""
+    def _is_num(val: Any) -> TypeGuard[int | float]:
+        return isinstance(val, (int, float)) and not isinstance(val, bool)
+
+    errors: list[str] = []
+    if not all_passed:
+        errors.append("verification checks did not pass")
+    if len(persisted_phases) != 1:
+        errors.append(f"expected 1 persisted attempt_phases row, got {len(persisted_phases)}")
+    if len(persisted_checks) != expected_checks_count:
+        errors.append(f"expected {expected_checks_count} persisted check_runs rows, got {len(persisted_checks)}")
+
+    phase_row: dict[str, Any] = persisted_phases[0] if persisted_phases else {}
+    if phase_row:
+        phase_vals = [float(phase_row[k]) for k in _PHASE_SECOND_KEYS if _is_num(phase_row.get(k))]
+        for k in _PHASE_SECOND_KEYS:
+            v = phase_row.get(k)
+            if not _is_num(v):
+                errors.append(f"non-numeric phase value for {k}: {v!r}")
+            elif not math.isfinite(float(v)) or float(v) < 0.0:
+                errors.append(f"invalid phase value for {k}: {v}")
+        if phase_vals:
+            total_s = float(phase_row.get("total_s", 0.0))
+            if total_s < max(phase_vals):
+                errors.append(f"total_s ({total_s}) < max phase ({max(phase_vals)})")
+            if total_s > wall_s + 10.0:
+                errors.append(f"persisted total_s ({total_s}) exceeds wall_s ({wall_s:.4f}) + 10s")
+
+    tolerance_s = max(5.0, wall_s * 2.0 + 5.0)
+    persisted_checks_sum = 0.0
+    for crow in persisted_checks:
+        raw_dur = crow.get("duration_s")
+        if not _is_num(raw_dur):
+            errors.append(f"non-numeric check duration for {crow.get('check_id')}: {raw_dur!r}")
+            continue
+        dur = float(raw_dur)
+        if not math.isfinite(dur) or dur < 0.0:
+            errors.append(f"invalid check duration for {crow.get('check_id')}: {dur}")
+        elif dur > wall_s + tolerance_s:
+            errors.append(f"persisted check duration ({dur}s) exceeds measured wall clock ({wall_s:.4f}s)")
+        persisted_checks_sum += dur
+
+    if persisted_checks_sum > wall_s + tolerance_s:
+        errors.append(f"persisted check duration sum ({persisted_checks_sum}s) exceeds wall clock ({wall_s:.4f}s)")
+    raw_checks, raw_total = (phase_row.get("checks_s"), phase_row.get("total_s")) if phase_row else (None, None)
+    if _is_num(raw_checks) and abs(persisted_checks_sum - float(raw_checks)) > tolerance_s:
+        errors.append(f"persisted check sum ({persisted_checks_sum}s) diverges from phase checks_s ({raw_checks})")
+    if wall_s > 0.01:
+        if expected_checks_count > 0 and (persisted_checks_sum <= 0.0 or persisted_checks_sum < 0.05 * wall_s):
+            errors.append(f"persisted check duration sum ({persisted_checks_sum}s) below lower bound for wall_s={wall_s:.4f}s")
+        if phase_row:
+            if not _is_num(raw_checks) or float(raw_checks) <= 0.0:
+                errors.append(f"phase checks_s ({raw_checks!r}) must be > 0 for wall_s={wall_s:.4f}s")
+            if not _is_num(raw_total) or float(raw_total) <= 0.0:
+                errors.append(f"phase total_s ({raw_total!r}) must be > 0 for wall_s={wall_s:.4f}s")
+    return errors, persisted_checks_sum, phase_row
 
 
 def run_telemetry_suite(*, _inject_check_duration_regression: bool = False) -> dict[str, Any]:
@@ -350,13 +424,13 @@ def run_telemetry_suite(*, _inject_check_duration_regression: bool = False) -> d
                 AcceptanceCriterion(
                     id="chk_a",
                     text="check a",
-                    check=f'"{sys.executable}" -c "print(1)"',
+                    check=f'"{sys.executable}" -c "import time; time.sleep(0.05); print(1)"',
                     mode="must_pass",
                 ),
                 AcceptanceCriterion(
                     id="chk_b",
                     text="check b",
-                    check=f'"{sys.executable}" -c "print(2)"',
+                    check=f'"{sys.executable}" -c "import time; time.sleep(0.05); print(2)"',
                     mode="must_pass",
                 ),
             ]
@@ -383,57 +457,13 @@ def run_telemetry_suite(*, _inject_check_duration_regression: bool = False) -> d
             persisted_phases = db.get_attempt_phases(task_id, 1)
             persisted_checks = db.get_check_runs(task_id, 1)
 
-            errors: list[str] = []
-            if not ver.all_passed:
-                errors.append("verification checks did not pass")
-            if len(persisted_phases) != 1:
-                errors.append(f"expected 1 persisted attempt_phases row, got {len(persisted_phases)}")
-            if len(persisted_checks) != len(checks):
-                errors.append(f"expected {len(checks)} persisted check_runs rows, got {len(persisted_checks)}")
-
-            phase_row: dict[str, Any] = persisted_phases[0] if persisted_phases else {}
-            if phase_row:
-                phase_vals: list[float] = []
-                for key in _PHASE_SECOND_KEYS:
-                    raw_val = phase_row.get(key)
-                    if not isinstance(raw_val, (int, float)) or isinstance(raw_val, bool):
-                        errors.append(f"non-numeric phase value for {key}: {raw_val!r}")
-                        continue
-                    fval = float(raw_val)
-                    if not math.isfinite(fval) or fval < 0.0:
-                        errors.append(f"invalid phase value for {key}: {fval}")
-                    phase_vals.append(fval)
-                if phase_vals:
-                    total_s = float(phase_row.get("total_s", 0.0))
-                    if total_s < max(phase_vals):
-                        errors.append(f"total_s ({total_s}) < max phase ({max(phase_vals)})")
-                    if total_s > wall_s + 10.0:
-                        errors.append(f"persisted total_s ({total_s}) exceeds wall_s ({wall_s:.4f}) + 10s")
-
-            tolerance_s = max(5.0, wall_s * 2.0 + 5.0)
-            persisted_checks_sum = 0.0
-            for crow in persisted_checks:
-                raw_dur = crow.get("duration_s")
-                if not isinstance(raw_dur, (int, float)) or isinstance(raw_dur, bool):
-                    errors.append(f"non-numeric check duration for {crow.get('check_id')}: {raw_dur!r}")
-                    continue
-                dur = float(raw_dur)
-                if not math.isfinite(dur) or dur < 0.0:
-                    errors.append(f"invalid check duration for {crow.get('check_id')}: {dur}")
-                elif dur > wall_s + tolerance_s:
-                    errors.append(
-                        f"persisted check duration ({dur}s) exceeds measured wall clock ({wall_s:.4f}s)"
-                    )
-                persisted_checks_sum += dur
-
-            if persisted_checks_sum > wall_s + tolerance_s:
-                errors.append(
-                    f"persisted check duration sum ({persisted_checks_sum}s) exceeds wall clock ({wall_s:.4f}s)"
-                )
-            if phase_row and abs(persisted_checks_sum - float(phase_row.get("checks_s", 0.0))) > tolerance_s:
-                errors.append(
-                    f"persisted check sum ({persisted_checks_sum}s) diverges from phase checks_s ({phase_row.get('checks_s')})"
-                )
+            errors, persisted_checks_sum, phase_row = _validate_telemetry_metrics(
+                wall_s=wall_s,
+                all_passed=ver.all_passed,
+                expected_checks_count=len(checks),
+                persisted_phases=persisted_phases,
+                persisted_checks=persisted_checks,
+            )
 
             return {
                 "ok": not errors,
@@ -470,7 +500,7 @@ def _run_hook_shell_write_fixture(
     repo = root / f"hook_repo_{uuid.uuid4().hex[:6]}"
     _init_git_repo(repo, tracked)
     payload = {"workspaceRoot": str(repo), "conversationId": f"bench-hook-{uuid.uuid4().hex[:8]}"}
-    hooks_cmd.handle_post_tool({**payload, "toolCall": {"name": "run_command", "args": {"command": "echo fixture"}}})
+    # Realistic tool lifecycle order: shell command mutates files first, then PostToolUse fires, then Stop runs.
     for rel, content in mutate_tracked.items():
         target = repo / rel
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -479,6 +509,7 @@ def _run_hook_shell_write_fixture(
         target = repo / rel
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
+    hooks_cmd.handle_post_tool({**payload, "toolCall": {"name": "run_command", "args": {"command": "echo fixture"}}})
     decision = hooks_cmd.handle_stop(payload)
     return decision.get("decision") == "continue"
 
@@ -970,8 +1001,9 @@ def _build_quality_fixtures() -> list[tuple[str, str, Callable[[Path], bool]]]:
         contract = ProjectContract(verification=VerificationConfig(env_allowlist=["API_TOKEN"]))
         secret = "top-secret-bench-value"
         k1 = _call_baseline_cache_key(ac, contract, project_root=root, effective_env={"API_TOKEN": secret})
+        k1_repeat = _call_baseline_cache_key(ac, contract, project_root=root, effective_env={"API_TOKEN": secret})
         k2 = _call_baseline_cache_key(ac, contract, project_root=root, effective_env={"API_TOKEN": "other"})
-        return (secret not in k1) and (k1 != k2)
+        return (k1 == k1_repeat) and (secret not in k1) and (k1 != k2)
 
     def base_02_lockfile_drift_invalidates_key(root: Path) -> bool:
         proj = root / "base02_proj"
@@ -981,24 +1013,27 @@ def _build_quality_fixtures() -> list[tuple[str, str, Callable[[Path], bool]]]:
         lock = proj / "uv.lock"
         lock.write_bytes(b"lock-v1")
         k1 = _call_baseline_cache_key(ac, contract, project_root=proj)
+        k1_repeat = _call_baseline_cache_key(ac, contract, project_root=proj)
         lock.write_bytes(b"lock-v2")
         k2 = _call_baseline_cache_key(ac, contract, project_root=proj)
-        return k1 != k2
+        return (k1 == k1_repeat) and (k1 != k2)
 
     def base_03_frozen_digest_drift_invalidates_key(root: Path) -> bool:
         ac = AcceptanceCriterion(id="unit", text="unit", check="pytest -q", mode="must_pass")
         contract = ProjectContract()
         k1 = _call_baseline_cache_key(ac, contract, project_root=root, frozen_digest="digest-a")
+        k1_repeat = _call_baseline_cache_key(ac, contract, project_root=root, frozen_digest="digest-a")
         k2 = _call_baseline_cache_key(ac, contract, project_root=root, frozen_digest="digest-b")
-        return k1 != k2
+        return (k1 == k1_repeat) and (k1 != k2)
 
     def base_04_check_mode_and_version_drift(root: Path) -> bool:
         ac1 = AcceptanceCriterion(id="unit", text="unit", check="pytest -q", mode="must_pass")
         ac2 = AcceptanceCriterion(id="unit", text="unit", check="pytest -q", mode="expect_red")
         contract = ProjectContract()
         k1 = _call_baseline_cache_key(ac1, contract, project_root=root)
+        k1_repeat = _call_baseline_cache_key(ac1, contract, project_root=root)
         k2 = _call_baseline_cache_key(ac2, contract, project_root=root)
-        return baseline_mod.BASELINE_CACHE_VERSION != "v2" and k1 != k2
+        return baseline_mod.BASELINE_CACHE_VERSION != "v2" and (k1 == k1_repeat) and (k1 != k2)
 
     return [
         ("api-01-ratchet-explicit-downgrade", "public_api_contract", api_01_ratchet_explicit_downgrade),
@@ -1075,12 +1110,44 @@ def run_quality_suite() -> dict[str, Any]:
 # ── Suite 4: Meta-Falsification ─────────────────────────────────────────────
 
 
+def _invoke_bench_cli(argv: list[str]) -> tuple[int, dict[str, Any]]:
+    """Invoke the real public `oh_bros.cli.main` entrypoint while capturing stdout/stderr."""
+    from oh_bros import cli
+
+    out_buf, err_buf = io.StringIO(), io.StringIO()
+    with redirect_stdout(out_buf), redirect_stderr(err_buf):
+        raw_rc = cli.main(argv)
+    rc = int(raw_rc) if isinstance(raw_rc, int) and not isinstance(raw_rc, bool) else 1
+    try:
+        parsed = json.loads(out_buf.getvalue().strip())
+        return rc, parsed if isinstance(parsed, dict) else {}
+    except ValueError:
+        return rc, {}
+
+
 def run_meta_suite() -> dict[str, Any]:
-    """Falsify the benchmark harness itself: healthy control must pass (0), regressed control must fail (!=0)."""
-    healthy = run_telemetry_suite(_inject_check_duration_regression=False)
-    healthy_rc = 0 if healthy.get("ok") else 1
-    regressed = run_telemetry_suite(_inject_check_duration_regression=True)
-    regressed_rc = 0 if regressed.get("ok") else 1
+    """Falsify the benchmark harness itself via real `oh_bros.cli.main`: healthy must exit 0, regressed != 0."""
+    argv = ["bench", "--suite", "telemetry", "--json"]
+    healthy_rc, healthy_report = _invoke_bench_cli(argv)
+    healthy_tel = (healthy_report.get("suites") or {}).get("telemetry") or {}
+
+    orig_init = Ledger._init_db
+
+    def _fault_injected_init(self: Ledger) -> None:
+        orig_init(self)
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            conn.execute(
+                "CREATE TRIGGER IF NOT EXISTS bench_meta_bad_timing AFTER INSERT ON check_runs BEGIN "
+                "UPDATE check_runs SET duration_s=999999 WHERE id=NEW.id; END"
+            )
+
+    Ledger._init_db = _fault_injected_init  # type: ignore[method-assign]
+    try:
+        regressed_rc, regressed_report = _invoke_bench_cli(argv)
+    finally:
+        Ledger._init_db = orig_init  # type: ignore[method-assign]
+    regressed_tel = (regressed_report.get("suites") or {}).get("telemetry") or {}
+
     ok = healthy_rc == 0 and regressed_rc != 0
     return {
         "ok": ok,
@@ -1088,13 +1155,13 @@ def run_meta_suite() -> dict[str, Any]:
             "name": "healthy_control",
             "exit_code": healthy_rc,
             "ok": healthy_rc == 0,
-            "errors": healthy.get("errors", []),
+            "errors": healthy_tel.get("errors", []),
         },
         "regressed_control": {
             "name": "regressed_control",
             "exit_code": regressed_rc,
             "detected": regressed_rc != 0,
-            "errors": regressed.get("errors", []),
+            "errors": regressed_tel.get("errors", []),
         },
     }
 

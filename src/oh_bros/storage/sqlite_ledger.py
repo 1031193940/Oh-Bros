@@ -539,7 +539,7 @@ class Ledger:
                 self._backfill_norm_project_roots(conn)
                 if prior_version is not None and prior_version < 5:
                     self._backfill_v5_tasks(conn)
-                if prior_version != SCHEMA_VERSION:
+                if prior_version is None or prior_version < SCHEMA_VERSION:
                     conn.execute(
                         "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('version', ?)",
                         (str(SCHEMA_VERSION),),
@@ -2548,7 +2548,21 @@ class Ledger:
                     )
                 raised = new_rank > current_rank
             else:
-                raised = new_rank > old_rank
+                task_row = conn.execute(
+                    "SELECT brief_json FROM tasks WHERE task_id = ?",
+                    (task_id,),
+                ).fetchone()
+                initial_risk = RiskLevel.MEDIUM.value
+                if task_row is not None:
+                    brief = _brief_from_json(task_row["brief_json"])
+                    if brief is not None:
+                        initial_risk = _normalize_risk(brief.risk)
+                initial_rank = _RISK_RANK[initial_risk]
+                if new_rank < initial_rank:
+                    raise ValueError(
+                        f"Risk ratchet cannot downgrade task '{task_id}' below initial risk '{initial_risk}' (new='{new_norm}')."
+                    )
+                raised = new_rank > max(old_rank, initial_rank)
             conn.execute(
                 """
                 INSERT INTO risk_ratchet(

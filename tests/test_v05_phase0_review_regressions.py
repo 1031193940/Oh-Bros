@@ -152,7 +152,6 @@ def test_f02_post_review_shell_write_and_delete_invalidate_stale_pass(tmp_path: 
 
     t1 = datetime.now(timezone.utc) - timedelta(seconds=120)
     t2 = t1 + timedelta(seconds=60)
-    t3 = t2 + timedelta(seconds=30)
 
     (repo / "a.py").write_text("a = 2\n", encoding="utf-8")
     (repo / "b.py").write_text("b = 2\n", encoding="utf-8")
@@ -168,23 +167,41 @@ def test_f02_post_review_shell_write_and_delete_invalidate_stale_pass(tmp_path: 
     session_file.write_text(json.dumps(state), encoding="utf-8")
 
     db = Ledger(resolve_paths().db_path)
+    db.save_agent_record(
+        AgentRecord(
+            agent_id="codex",
+            adapter="codex",
+            display_name="Codex",
+            vendor="openai",
+            family="openai",
+            selected_binary=sys.executable,
+            version="1.0.0",
+            health="L3",
+            auth_state="verified",
+            capabilities=["code_read"],
+        )
+    )
     _record_external_review(db, repo, created_at=t2.isoformat())
     assert hooks_cmd.handle_stop(payload)["decision"] == "allow"
 
-    # Post-review shell modification of tracked core file invalidates stale pass.
+    # (a) Post-review shell edit of b.py WITH mtime restored back to old t1 STILL blocks Stop!
     (repo / "b.py").write_text("b = 3\n", encoding="utf-8")
-    os.utime(repo / "b.py", (t3.timestamp(), t3.timestamp()))
+    os.utime(repo / "b.py", (t1.timestamp(), t1.timestamp()))
     assert hooks_cmd.handle_stop(payload)["decision"] == "continue"
 
-    # Reset block count and mtime -> passes again; then post-review deletion of tracked file invalidates pass.
-    state = json.loads(session_file.read_text(encoding="utf-8"))
-    state["stop_review_blocks"] = 0
-    session_file.write_text(json.dumps(state), encoding="utf-8")
-    os.utime(repo / "b.py", (t1.timestamp(), t1.timestamp()))
+    # Fresh passing review after the content-hash bump allows Stop again.
+    t_rev2 = datetime.now(timezone.utc)
+    _record_external_review(db, repo, created_at=t_rev2.isoformat())
     assert hooks_cmd.handle_stop(payload)["decision"] == "allow"
 
+    # (b) Post-review deletion of tracked file invalidates pass, and re-reviewing deletion cleanly allows!
+    time.sleep(0.02)
     (repo / "a.py").unlink()
     assert hooks_cmd.handle_stop(payload)["decision"] == "continue"
+
+    t_rev3 = datetime.now(timezone.utc)
+    _record_external_review(db, repo, created_at=t_rev3.isoformat())
+    assert hooks_cmd.handle_stop(payload)["decision"] == "allow"
 
 
 def test_f03_git_scan_failure_and_timeout_fail_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -723,3 +740,528 @@ def test_f09b_runner_early_hydration_failure_persists_phase_timings(
     assert persisted["worktree_s"] == timings["worktree_s"]
     assert persisted["hydrate_s"] == timings["hydrate_s"]
     assert persisted["total_s"] == timings["total_s"]
+
+
+# ── Round-2 blind review regression tests ───────────────────────────────────
+
+
+def test_r2_f02_shell_first_without_session_start_caught_by_stop(tmp_path: Path) -> None:
+    # Subcase A: shell writes two files then PostToolUse(run_command) fires without SessionStart.
+    repo_a = tmp_path / "shell_first_a"
+    _init_repo(repo_a, {"a.py": "a = 1\n", "b.py": "b = 1\n"})
+    payload_a = {"workspaceRoot": str(repo_a), "conversationId": "shell-first-a"}
+    (repo_a / "a.py").write_text("a = 2\n", encoding="utf-8")
+    (repo_a / "b.py").write_text("b = 2\n", encoding="utf-8")
+    hooks_cmd.handle_post_tool({**payload_a, "toolCall": {"name": "run_command", "args": {"command": "sed -i ..."}}})
+    session_a = json.loads((resolve_paths().data_dir / "hook_sessions" / "shell-first-a.json").read_text("utf-8"))
+    assert session_a["preexisting_dirty"] == {}
+    assert hooks_cmd.handle_stop(payload_a)["decision"] == "continue"
+
+    # Subcase B: shell writes b.py silently, then 1-line edit_file on a.py without SessionStart.
+    repo_b = tmp_path / "shell_first_b"
+    _init_repo(repo_b, {"a.py": "a = 1\n", "b.py": "b = 1\n"})
+    payload_b = {"workspaceRoot": str(repo_b), "conversationId": "shell-first-b"}
+    (repo_b / "b.py").write_text("b = 2\n", encoding="utf-8")
+    (repo_b / "a.py").write_text("a = 2\n", encoding="utf-8")
+    hooks_cmd.handle_post_tool({**payload_b, "toolCall": {"name": "edit_file", "args": {"Path": "a.py"}}})
+    session_b = json.loads((resolve_paths().data_dir / "hook_sessions" / "shell-first-b.json").read_text("utf-8"))
+    assert session_b["preexisting_dirty"] == {}
+    assert hooks_cmd.handle_stop(payload_b)["decision"] == "continue"
+
+
+def test_r2_f03_first_ratchet_write_enforces_initial_brief_risk(tmp_path: Path) -> None:
+    db = Ledger(resolve_paths().db_path)
+    med_row, _ = db.prepare_task(
+        run_id=RUN, request_id="rat-med", project_root=str(tmp_path),
+        brief=TaskBrief(goal="Medium task", risk="medium"),
+        agent_id="codex", family="openai", model=None, effort=None,
+    )
+    med_tid = str(med_row["task_id"])
+    with pytest.raises(ValueError, match="initial risk"):
+        db.append_risk_ratchet(RUN, med_tid, "T0", "low", "low")
+    assert db.get_risk_ratchet(med_tid) == []
+
+    # Missing task row also defaults to medium (fail-closed).
+    with pytest.raises(ValueError, match="initial risk"):
+        db.append_risk_ratchet(RUN, "t-unknown-task", "T0", "low", "low")
+
+    # Explicit low-risk task allows low->low audit and low->medium upgrade.
+    low_row, _ = db.prepare_task(
+        run_id=RUN, request_id="rat-low", project_root=str(tmp_path),
+        brief=TaskBrief(goal="Low task", risk="low"),
+        agent_id="codex", family="openai", model=None, effort=None,
+    )
+    low_tid = str(low_row["task_id"])
+    assert db.append_risk_ratchet(RUN, low_tid, "T0", "low", "low") is False
+    assert db.append_risk_ratchet(RUN, low_tid, "T1", "low", "medium") is True
+    assert db.get_effective_risk(low_tid) == "medium"
+
+
+def test_r2_f04_future_schema_v7_not_downgraded(tmp_path: Path) -> None:
+    db_path = tmp_path / "future.sqlite"
+    Ledger(db_path)
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.execute("UPDATE schema_meta SET value = '7' WHERE key = 'version'")
+    Ledger(db_path)
+    with closing(sqlite3.connect(db_path)) as conn:
+        assert conn.execute("SELECT value FROM schema_meta WHERE key = 'version'").fetchone() == ("7",)
+
+
+def test_r2_f05_bench_telemetry_rejects_all_zero_timings() -> None:
+    from oh_bros import bench as bench_mod
+
+    zero_phase = {k: 0.0 for k in bench_mod._PHASE_SECOND_KEYS}
+    errors, checks_sum, _ = bench_mod._validate_telemetry_metrics(
+        wall_s=30.0,
+        all_passed=True,
+        expected_checks_count=1,
+        persisted_phases=[zero_phase],
+        persisted_checks=[{"check_id": "chk_a", "duration_s": 0.0}],
+    )
+    assert checks_sum == 0.0
+    assert any("check duration sum" in e for e in errors)
+    assert any("checks_s" in e for e in errors)
+    assert any("total_s" in e for e in errors)
+
+    real_report = bench_mod.run_telemetry_suite()
+    assert real_report["ok"] is True, real_report
+    assert real_report["wall_s"] >= 0.05
+    assert real_report["persisted_checks_sum_s"] > 0.0
+
+
+def test_r2_f06_bench_meta_uses_real_cli_main_return_code(monkeypatch: pytest.MonkeyPatch) -> None:
+    from oh_bros import bench as bench_mod
+    from oh_bros import cli
+
+    calls: list[list[str]] = []
+
+    def always_zero(argv: list[str] | None = None) -> int:
+        calls.append(list(argv or []))
+        print(json.dumps({"ok": True, "suites": {"telemetry": {"errors": []}}}))
+        return 0
+
+    monkeypatch.setattr(cli, "main", always_zero)
+    broken = bench_mod.run_meta_suite()
+    assert len(calls) == 2
+    assert broken["ok"] is False
+    assert broken["healthy_control"]["exit_code"] == 0
+    assert broken["regressed_control"]["exit_code"] == 0
+
+    codes = iter([0, 7])
+
+    def custom_codes(argv: list[str] | None = None) -> int:
+        code = next(codes)
+        print(json.dumps({"ok": code == 0, "suites": {"telemetry": {"errors": [] if code == 0 else ["boom"]}}}))
+        return code
+
+    monkeypatch.setattr(cli, "main", custom_codes)
+    custom = bench_mod.run_meta_suite()
+    assert custom["ok"] is True
+    assert custom["healthy_control"]["exit_code"] == 0
+    assert custom["regressed_control"]["exit_code"] == 7
+
+
+def test_r2_f07_bench_base_rejects_random_uuid_and_speed_requires_single_exec(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import uuid
+    from oh_bros import bench as bench_mod
+
+    # Random UUID cache keys must fail ALL four base-01..04 quality fixtures.
+    def random_key(ac, contract, *, project_root=None, effective_env=None, frozen_digest=""):
+        return uuid.uuid4().hex
+
+    with monkeypatch.context() as patch:
+        patch.setattr(baseline_mod, "baseline_cache_key", random_key)
+        base_fixtures = [
+            (fid, fn) for fid, _cat, fn in bench_mod._build_quality_fixtures() if fid.startswith("base-")
+        ]
+        assert len(base_fixtures) == 4
+        for fid, fn in base_fixtures:
+            froot = tmp_path / fid
+            froot.mkdir()
+            assert fn(froot) is False, f"{fid} unexpectedly passed with random UUID key"
+
+    # Normal speed suite executes the baseline check exactly once (1 miss + 5 cache hits).
+    speed_ok = bench_mod.run_speed_suite()
+    assert speed_ok["ok"] is True
+    assert speed_ok["workloads"]["baseline"]["exec_calls"] == 1
+
+    # Broken baseline cache (always miss) must fail the speed baseline workload.
+    with monkeypatch.context() as patch:
+        patch.setattr(Ledger, "get_baseline", lambda *a, **kw: None)
+        speed_miss = bench_mod.run_speed_suite()
+        assert speed_miss["workloads"]["baseline"]["exec_calls"] == 6
+        assert speed_miss["workloads"]["baseline"]["ok"] is False
+        assert speed_miss["ok"] is False
+
+
+def test_r2_f08_atomic_hmac_key_o_excl_race_preserves_existing_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data_dir = tmp_path / "hmac_race"
+    monkeypatch.setenv("OH_BROS_DATA_DIR", str(data_dir))
+    baseline_mod._HMAC_KEY_CACHE.clear()
+
+    peer_key = b"\x5a" * 32
+    key_path = data_dir / ".baseline_hmac_key"
+    real_lock = baseline_mod._baseline_lock
+    raced = False
+
+    from contextlib import contextmanager
+
+    @contextmanager
+    def racing_lock(lock_file: Path, *, timeout_s: float = 600.0):
+        nonlocal raced
+        with real_lock(lock_file, timeout_s=timeout_s):
+            if not raced:
+                raced = True
+                # Simulate a peer winning the lock right before us and publishing a full 32-byte key.
+                key_path.write_bytes(peer_key)
+            yield
+
+    monkeypatch.setattr(baseline_mod, "_baseline_lock", racing_lock)
+    got = baseline_mod._get_baseline_env_hmac_key()
+    assert raced is True
+    assert got == peer_key
+    assert key_path.read_bytes() == peer_key
+    assert not list(data_dir.glob(".baseline_hmac_key.*.tmp"))
+
+    # Also verify a corrupt 0-byte leftover file is repaired atomically under the mutex.
+    baseline_mod._HMAC_KEY_CACHE.clear()
+    monkeypatch.setattr(baseline_mod, "_baseline_lock", real_lock)
+    key_path.write_bytes(b"")
+    repaired = baseline_mod._get_baseline_env_hmac_key()
+    assert len(repaired) == 32
+    assert key_path.read_bytes() == repaired
+    assert not list(data_dir.glob(".baseline_hmac_key.*.tmp"))
+
+
+def test_r2_f09_consistent_frozen_digest_across_writer_native_and_integrator(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from oh_bros import native_verify
+    from oh_bros.quality import verifier as verifier_mod
+    from oh_bros.workspace import integrator
+
+    assert baseline_mod.compute_frozen_dir_digest(None) == ""
+    empty_dir = tmp_path / "empty_freeze"
+    empty_dir.mkdir()
+    assert baseline_mod.compute_frozen_dir_digest(empty_dir) == ""
+
+    repo = tmp_path / "repo"
+    base_commit = _init_repo(
+        repo,
+        {
+            "src/app.py": "VAL = 1\n",
+            "tests/test_app.py": "assert True\n",
+            ".oh-bros.yaml": '{"hydration":{"mode":"none"},"verification":{"baseline_required":true,"frozen_paths":["tests/**"]}}',
+        },
+    )
+    f1 = verifier_mod.freeze_test_paths(
+        source_root=repo, run_dir=tmp_path / "run1", frozen_paths=["tests/**"], base_commit=base_commit
+    )
+    f2 = verifier_mod.freeze_test_paths(
+        source_root=repo, run_dir=tmp_path / "run2", frozen_paths=["tests/**"], base_commit=base_commit
+    )
+    d1 = baseline_mod.compute_frozen_dir_digest(f1)
+    assert d1 and d1 == baseline_mod.compute_frozen_dir_digest(f2)
+
+    # ensure_baseline binds frozen_digest into the cache key.
+    db = Ledger(resolve_paths().db_path)
+    contract = ProjectContract(verification=VerificationConfig(baseline_required=True, frozen_paths=["tests/**"]))
+    ac = AcceptanceCriterion(id="unit", text="unit", check=f'"{sys.executable}" -c "print(1)"', mode="must_pass")
+    execs = 0
+    real_run = baseline_mod.run_trusted_check_command
+
+    def counted_run(*args, **kwargs):
+        nonlocal execs
+        execs += 1
+        return real_run(*args, **kwargs)
+
+    monkeypatch.setattr(baseline_mod, "run_trusted_check_command", counted_run)
+    baseline_mod.ensure_baseline(
+        ledger=db, project_root=repo, base_commit=base_commit, baseline_cwd=repo,
+        checks=[ac], contract=contract, frozen_digest=d1,
+    )
+    baseline_mod.ensure_baseline(
+        ledger=db, project_root=repo, base_commit=base_commit, baseline_cwd=repo,
+        checks=[ac], contract=contract, frozen_digest=d1,
+    )
+    assert execs == 1
+    baseline_mod.ensure_baseline(
+        ledger=db, project_root=repo, base_commit=base_commit, baseline_cwd=repo,
+        checks=[ac], contract=contract, frozen_digest="differentdigest0",
+    )
+    assert execs == 2
+
+    # Native prepare -> native verify -> integrator all query the exact same baseline cache key (with frozen_digest).
+    paths = resolve_paths()
+    row, _ = db.prepare_task(
+        run_id=RUN, request_id="native-frozen-key", project_root=str(repo), base_commit=base_commit,
+        brief=TaskBrief(
+            goal="Update app", access=AccessMode.WRITE, write_scope=["src/app.py"],
+            frozen_paths=["tests/**"], acceptance_criteria=[ac],
+        ),
+        agent_id="native:self", family="google", model=None, effort=None,
+    )
+    run_row = db.get_run(RUN)
+    assert run_row is not None
+    brief = TaskBrief.model_validate_json(row["brief_json"])
+    prepped = native_verify.prepare_native_write_workspace(row, run_row, brief, ledger=db, paths=paths)
+    (Path(prepped["worktree_path"]) / "src" / "app.py").write_text("VAL = 2\n", encoding="utf-8")
+
+    lookup_hits: list[tuple[str, bool]] = []
+    orig_get = Ledger.get_baseline
+
+    def spy_get(self: Ledger, *, repo_hash: str, base_commit: str, check_id: str):
+        hit = orig_get(self, repo_hash=repo_hash, base_commit=base_commit, check_id=check_id)
+        lookup_hits.append((check_id, hit is not None))
+        return hit
+
+    monkeypatch.setattr(Ledger, "get_baseline", spy_get)
+    task_fresh = db.get_task(str(row["task_id"]))
+    assert task_fresh is not None
+    state, _obs = native_verify.verify_native_write_submission(
+        task_fresh, run_row, brief, attempt=1, raw_report="done", files_touched=["src/app.py"],
+        duration_s=0.1, claimed_succeeded=True, ledger=db, paths=paths,
+    )
+    assert state == TaskState.SUCCEEDED
+    assert lookup_hits and all(found for _, found in lookup_hits)
+
+    # Mark accepted and integrate: integrator must ALSO hit the cached baseline with the same frozen_digest!
+    res = TaskExecutionResult(
+        run_id=RUN, task_id=str(row["task_id"]), attempt=1, state=TaskState.SUCCEEDED,
+        claimed=ClaimedReport(status="done"), observed=_obs,
+    )
+    db.submit_native_result(res)
+    t_acc = db.get_task(str(row["task_id"]))
+    assert t_acc is not None
+    from oh_bros.contracts import DecisionKind
+
+    db.record_decision(run_id=RUN, task_id=str(row["task_id"]), expected_revision=int(t_acc["revision"]), decision=DecisionKind.ACCEPT)
+    before_int = len(lookup_hits)
+    outcome = integrator.integrate_accepted_tasks(RUN, ledger=db, paths=paths)
+    assert outcome.verification_passed is True
+    assert len(lookup_hits) > before_int
+    assert all(found for _, found in lookup_hits[before_int:])
+
+
+def test_r2_f10_runner_preserves_checks_s_on_verification_exception(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from test_windows_sandbox_policy import _RecordedWorker
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / ".oh-bros.yaml").write_text('{"hydration":{"mode":"none"},"verification":{"baseline_required":false}}')
+    db = Ledger(resolve_paths().db_path)
+    agent = AgentRecord(
+        agent_id="codex", adapter="codex", display_name="Codex", vendor="openai", family="openai",
+        selected_binary=sys.executable, version="1.2.3", health="L2", auth_state="verified",
+        default_model="default", capabilities=["code_read", "code_write"],
+    )
+    db.save_agent_record(agent)
+    ac = AcceptanceCriterion(id="unit", text="unit", check="echo ok", mode="must_pass")
+    row, _ = db.prepare_task(
+        run_id=RUN, request_id="req-ver-exc", project_root=str(repo),
+        brief=TaskBrief(goal="Crash during verify", access=AccessMode.WRITE, write_scope=["app.py"], acceptance_criteria=[ac]),
+        agent_id="codex", family="openai", model="default", effort="high",
+    )
+    tid = str(row["task_id"])
+    events = [{"type": "item.completed", "item": {"type": "agent_message", "text": "## Status\ndone\n"}}]
+    monkeypatch.setattr(runner, "spawn_managed_process", lambda *a, **kw: _RecordedWorker(events))
+
+    real_clock = time.monotonic
+    offset = [0.0]
+    monkeypatch.setattr(time, "monotonic", lambda: real_clock() + offset[0])
+
+    def exploding_verify(**kwargs):
+        offset[0] += 1.75
+        raise RuntimeError("simulated verification crash")
+
+    monkeypatch.setattr(runner, "verify_with_frozen_overlay", exploding_verify)
+    with pytest.raises(RuntimeError, match="simulated verification crash"):
+        runner.execute_task(tid, paths=resolve_paths())
+
+    (persisted,) = db.get_attempt_phases(tid, 1)
+    assert persisted["checks_s"] >= 1.75
+    assert persisted["total_s"] >= persisted["checks_s"]
+
+
+def test_r2_f11_blind_review_oversized_single_rename_pair_avoids_argv_overflow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    deep_a = "src/" + "/".join(["seg_old_" + "a" * 24] * 250) + "/old.py"
+    deep_b = "src/" + "/".join(["seg_new_" + "b" * 24] * 250) + "/new.py"
+    assert len(deep_a) + len(deep_b) > review_mod._DIFF_BATCH_MAX_CHARS
+
+    name_status_out = "\0".join(["R100", deep_a, deep_b, "M", ".env"]) + "\0"
+    diff_calls: list[list[str]] = []
+
+    def fake_run_git(root: Path, args: list[str], **kwargs) -> subprocess.CompletedProcess[str]:
+        if "--name-status" in args:
+            return subprocess.CompletedProcess(["git", *args], 0, name_status_out, "")
+        if "ls-files" in args:
+            return subprocess.CompletedProcess(["git", *args], 0, "", "")
+        if "diff" in args:
+            diff_calls.append(list(args))
+            assert "--" not in args, "oversized rename pair must not be placed on argv"
+            assert sum(len(a) + 1 for a in args) < 1024
+            out = (
+                f"diff --git a/{deep_a} b/{deep_b}\nrename from {deep_a}\nrename to {deep_b}\n"
+                "diff --git a/.env b/.env\n+SECRET_TOKEN=leaked\n"
+            )
+            return subprocess.CompletedProcess(["git", *args], 0, out, "")
+        raise AssertionError(f"Unexpected git call: {args}")
+
+    monkeypatch.setattr(review_mod, "_run_git", fake_run_git)
+    diff_text, files = review_mod._workspace_diff_git(tmp_path, None, "HEAD")
+    assert files == {deep_b}
+    assert len(diff_calls) == 1
+    assert f"diff --git a/{deep_a} b/{deep_b}" in diff_text
+    assert "SECRET_TOKEN" not in diff_text
+
+
+def test_r3_f01_reverting_one_of_reviewed_files_invalidates_review(tmp_path: Path) -> None:
+    repo = tmp_path / "repo_revert"
+    _init_repo(repo, {"a.py": "a = 1\n", "b.py": "b = 1\n", "c.py": "c = 1\n"})
+    payload = {"workspaceRoot": str(repo), "conversationId": "r3-revert-check"}
+    hooks_cmd.handle_session_start(payload)
+    t1 = datetime.now(timezone.utc) - timedelta(seconds=120)
+    t2 = t1 + timedelta(seconds=60)
+    for fname in ("a.py", "b.py", "c.py"):
+        (repo / fname).write_text(f"{fname[0]} = 2\n", encoding="utf-8")
+        hooks_cmd.handle_post_tool({**payload, "toolCall": {"name": "edit_file", "args": {"Path": fname}}})
+    session_file = resolve_paths().data_dir / "hook_sessions" / "r3-revert-check.json"
+    state = json.loads(session_file.read_text(encoding="utf-8"))
+    state["started_at"] = t1.isoformat()
+    state["last_edit_at"] = t1.isoformat()
+    session_file.write_text(json.dumps(state), encoding="utf-8")
+
+    db = Ledger(resolve_paths().db_path)
+    db.save_agent_record(
+        AgentRecord(
+            agent_id="codex",
+            adapter="codex",
+            display_name="Codex",
+            vendor="openai",
+            family="openai",
+            selected_binary=sys.executable,
+            version="1.0.0",
+            health="L3",
+            auth_state="verified",
+            capabilities=["code_read"],
+        )
+    )
+    _record_external_review(db, repo, created_at=t2.isoformat())
+    assert hooks_cmd.handle_stop(payload)["decision"] == "allow"
+
+    # Revert a.py back to HEAD via shell: remaining b.py and c.py are unchanged, but the diff changed!
+    (repo / "a.py").write_text("a = 1\n", encoding="utf-8")
+    assert hooks_cmd.handle_stop(payload)["decision"] == "continue"
+
+    # Re-reviewing the reduced diff (b.py + c.py) converges cleanly back to allow.
+    t_rev2 = datetime.now(timezone.utc)
+    _record_external_review(db, repo, created_at=t_rev2.isoformat())
+    assert hooks_cmd.handle_stop(payload)["decision"] == "allow"
+
+
+def test_r3_f02_blind_review_path_with_space_b_slash_and_missing_omission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    old_tricky = "old b/" + "/".join(["seg_old_" + "a" * 24] * 250) + "/module.py"
+    new_tricky = "new/" + "/".join(["seg_new_" + "b" * 24] * 250) + "/module.py"
+    assert len(old_tricky) + len(new_tricky) > review_mod._DIFF_BATCH_MAX_CHARS
+    name_status_out = "\0".join(["R100", old_tricky, new_tricky]) + "\0"
+
+    def fake_run_git(root: Path, args: list[str], **kwargs) -> subprocess.CompletedProcess[str]:
+        if "--name-status" in args:
+            return subprocess.CompletedProcess(["git", *args], 0, name_status_out, "")
+        if "ls-files" in args:
+            return subprocess.CompletedProcess(["git", *args], 0, "", "")
+        if "diff" in args:
+            out = (
+                f"diff --git a/{old_tricky} b/{new_tricky}\n"
+                f"rename from {old_tricky}\nrename to {new_tricky}\n"
+                f"--- a/{old_tricky}\n+++ b/{new_tricky}\n@@ -1 +1 @@\n-old\n+new\n"
+            )
+            return subprocess.CompletedProcess(["git", *args], 0, out, "")
+        raise AssertionError(f"Unexpected git call: {args}")
+
+    monkeypatch.setattr(review_mod, "_run_git", fake_run_git)
+    diff_text, files = review_mod._workspace_diff_git(tmp_path, None, "HEAD")
+    assert files == {new_tricky}
+    assert f"diff --git a/{old_tricky} b/{new_tricky}" in diff_text
+
+    # Also verify build_blind_review_pack matches `a/old b/... b/new/...` accurately without silently dropping it.
+    db = Ledger(resolve_paths().db_path)
+    row, _ = db.prepare_task(
+        run_id=RUN, request_id="r3-tricky-pack", project_root=str(tmp_path),
+        brief=TaskBrief(goal="Rename tricky path"),
+        agent_id="codex", family="openai", model=None, effort=None,
+    )
+    tid = str(row["task_id"])
+    patch_file = tmp_path / "tricky.patch"
+    patch_file.write_text(diff_text, encoding="utf-8")
+    with closing(sqlite3.connect(db.db_path)) as conn, conn:
+        conn.execute(
+            "UPDATE tasks SET result_json=? WHERE task_id=?",
+            (json.dumps({"observed": {"diff_files": [new_tricky], "diff_artifact_ref": str(patch_file)}}), tid),
+        )
+    built = review_mod.build_blind_review_pack(RUN, target=tid, ledger=db, paths=resolve_paths())
+    assert built.omitted_files == []
+    assert built.truncated is False
+    assert f"diff --git a/{old_tricky} b/{new_tricky}" in built.pack_path.read_text(encoding="utf-8")
+
+
+def test_r4_f01_blind_review_disambiguates_colliding_space_b_slash_headers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Case 1: colliding targets `p b/q.py` and `q.py b/p b/q.py` in build_blind_review_pack.
+    f1, f2 = "p b/q.py", "q.py b/p b/q.py"
+    patch_both = (
+        f"diff --git a/{f1} b/{f1}\n--- a/{f1}\n+++ b/{f1}\n@@ -1 +1 @@\n-a\n+MARKER_F1\n"
+        f"diff --git a/{f2} b/{f2}\n--- a/{f2}\n+++ b/{f2}\n@@ -1 +1 @@\n-b\n+MARKER_F2\n"
+    )
+    db = Ledger(resolve_paths().db_path)
+    row, _ = db.prepare_task(
+        run_id=RUN, request_id="r4-collide-pack", project_root=str(tmp_path),
+        brief=TaskBrief(goal="Disambiguate colliding paths"),
+        agent_id="codex", family="openai", model=None, effort=None,
+    )
+    tid = str(row["task_id"])
+    pfile = tmp_path / "collide.patch"
+    pfile.write_text(patch_both, encoding="utf-8")
+    with closing(sqlite3.connect(db.db_path)) as conn, conn:
+        conn.execute(
+            "UPDATE tasks SET result_json=? WHERE task_id=?",
+            (json.dumps({"observed": {"diff_files": [f1, f2], "diff_artifact_ref": str(pfile)}}), tid),
+        )
+    built = review_mod.build_blind_review_pack(RUN, target=tid, ledger=db, paths=resolve_paths())
+    text = built.pack_path.read_text(encoding="utf-8")
+    assert built.omitted_files == [] and built.truncated is False
+    assert "MARKER_F1" in text and "MARKER_F2" in text
+
+    # Case 2: two renames sharing exact same `diff --git a/p b/q b/r.py` header line!
+    name_status = "\0".join(["R100", "p", "q b/r.py", "R100", "p b/q", "r.py"]) + "\0"
+    raw_diff = (
+        "diff --git a/p b/q b/r.py\nrename from p\nrename to q b/r.py\n"
+        "--- a/p\n+++ b/q b/r.py\n@@ -1 +1 @@\n-1\n+FIRST_RENAME\n"
+        "diff --git a/p b/q b/r.py\nrename from p b/q\nrename to r.py\n"
+        "--- a/p b/q\n+++ b/r.py\n@@ -1 +1 @@\n-2\n+SECOND_RENAME\n"
+    )
+
+    def fake_git(root: Path, args: list[str], **kwargs) -> subprocess.CompletedProcess[str]:
+        if "--name-status" in args:
+            return subprocess.CompletedProcess(["git", *args], 0, name_status, "")
+        if "ls-files" in args:
+            return subprocess.CompletedProcess(["git", *args], 0, "", "")
+        if "diff" in args:
+            return subprocess.CompletedProcess(["git", *args], 0, raw_diff, "")
+        raise AssertionError(args)
+
+    monkeypatch.setattr(review_mod, "_run_git", fake_git)
+    out_diff, out_files = review_mod._workspace_diff_git(tmp_path, None, "HEAD")
+    assert out_files == {"q b/r.py", "r.py"}
+    assert "FIRST_RENAME" in out_diff and "SECOND_RENAME" in out_diff

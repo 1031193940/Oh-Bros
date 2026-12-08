@@ -256,10 +256,11 @@ def test_one_touched_file_diff_outside_lock(paths, tmp_path, tracked, lines, bin
     repo = tmp_path / "repo"
     _init_git_repo(repo)
     name = "src/other.py" if tracked else "untracked file.py"
-    with (repo / name).open("ab") as stream:
-        stream.write((b"\x00x\n" if binary else b"x\n") * lines)
     (repo / "unrelated.py").write_bytes(b"x\n" * 100)
     payload = dict(SESSION, cwd=str(repo))
+    hooks.handle_session_start(payload)
+    with (repo / name).open("ab") as stream:
+        stream.write((b"\x00x\n" if binary else b"x\n") * lines)
     edit(payload, name)
     lock, run, diffs, held = hooks._session_lock, subprocess.run, [], []
 
