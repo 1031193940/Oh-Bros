@@ -1561,7 +1561,19 @@ def _run_benchmark1_live(*, agent: str | None = None) -> dict[str, Any]:
                     "error": f"Requested live agent '{target_agent}' is not installed or discovered.",
                 }
             flagship = next((m for m in rec.model_options if m.tier == ModelTier.FLAGSHIP), None)
-            model_slug = flagship.slug if flagship else rec.default_model
+            if flagship is None:
+                return {
+                    "ok": False,
+                    "measurement_valid": False,
+                    "comparable": False,
+                    "mode": "live",
+                    "agent": target_agent,
+                    "error": (
+                        f"Requested live agent '{target_agent}' has no flagship model option "
+                        "(AC-P1.5 requires flagship tier)."
+                    ),
+                }
+            model_slug = flagship.slug
             head = _init_git_repo(repo, _build_benchmark1_live_files())
 
         check = AcceptanceCriterion(

@@ -212,8 +212,9 @@ def _compute_venv_manifest_digest(work_dir: Path) -> str:
     """Fast, deterministic fingerprint of the hydrated `.venv` contents.
 
     Hashes `pyvenv.cfg`, the venv `bin`/`Scripts` entry names+sizes, and every regular file inside
-    `site-packages` recursively by `(rel_path, size, mtime_ns)`. The warm-hydration stamp itself,
-    every `__pycache__` directory, and `.pyc`/`.pyo` bytecode files are excluded.
+    `site-packages` recursively by `(rel_path, size, mtime_ns)`. The warm-hydration stamp itself
+    and `__pycache__` directories (and their contents) are excluded; standalone `.pyc`/`.pyo`
+    modules outside `__pycache__` remain hashed so sourceless bytecode changes invalidate warm hits.
     """
     hasher = hashlib.sha256()
     venv = work_dir / ".venv"
@@ -289,8 +290,6 @@ def _compute_venv_manifest_digest(work_dir: Path) -> str:
                 elif stat.S_ISLNK(st.st_mode):
                     _entry_signature(hasher, rel_label, st)
                 elif stat.S_ISREG(st.st_mode):
-                    if name.lower().endswith((".pyc", ".pyo")):
-                        continue
                     _entry_signature(hasher, rel_label, st)
                     hasher.update(str(int(st.st_mtime_ns)).encode("ascii"))
                     hasher.update(b"\0")

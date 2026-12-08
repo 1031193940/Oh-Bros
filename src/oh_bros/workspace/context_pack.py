@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import stat
 import subprocess
 import sys
@@ -231,9 +232,11 @@ def _read_file_bytes_safe(
 
     if sys.platform != "win32":
         cloexec = getattr(os, "O_CLOEXEC", 0)
-        root_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | cloexec
-        dir_flags = root_flags | getattr(os, "O_NOFOLLOW", 0)
-        file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | cloexec
+        nofollow = getattr(os, "O_NOFOLLOW", 0)
+        nonblock = getattr(os, "O_NONBLOCK", 0)
+        root_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | nofollow | cloexec
+        dir_flags = root_flags
+        file_flags = os.O_RDONLY | nofollow | nonblock | cloexec
         cur_fd: int | None = None
         fd: int | None = None
         try:
@@ -526,6 +529,70 @@ def _render_sections(
     return rendered, truncated
 
 
+def _extract_check_referenced_files(
+    work_dir: Path,
+    work_resolved: Path,
+    all_checks: Sequence[AcceptanceCriterion] | None,
+    *,
+    exclude: set[str],
+) -> list[str]:
+    """Extract safe, non-secret, non-binary relative repo files referenced by grading check commands."""
+    if not all_checks:
+        return []
+    found: set[str] = set()
+    for check in all_checks:
+        cmd = str(check.check or "").strip()
+        if not cmd:
+            continue
+        try:
+            tokens = shlex.split(cmd, posix=False)
+        except ValueError:
+            tokens = cmd.split()
+        for raw_tok in tokens:
+            tok = raw_tok.strip()
+            if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ("'", '"'):
+                tok = tok[1:-1].strip()
+            tok = tok.lstrip("(").rstrip(";,)")
+            if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ("'", '"'):
+                tok = tok[1:-1].strip()
+            if not tok or tok.startswith("-"):
+                continue
+            if "::" in tok:
+                tok = tok.split("::", 1)[0]
+            if not tok or tok.startswith(("/", "\\")) or (len(tok) >= 2 and tok[1] == ":"):
+                continue
+            if any(ch in tok for ch in ("*", "?", "[")):
+                continue
+            norm = _normalize_rel(tok)
+            if norm is None or norm in exclude or norm in found:
+                continue
+            if _safe_entry(work_dir, work_resolved, norm) is None:
+                continue
+            if _read_text_safe(work_dir, work_resolved, norm) is None:
+                continue
+            found.add(norm)
+    return sorted(found)
+
+
+def _resolve_extra_files(
+    work_dir: Path,
+    work_resolved: Path,
+    brief_files: Sequence[str],
+    ws_files: Sequence[str],
+    all_checks: Sequence[AcceptanceCriterion] | None,
+    walk_cache: list[str] | None,
+) -> tuple[list[str], list[str] | None]:
+    raw_extra, walk_cache = _resolve_patterns(work_dir, work_resolved, brief_files, walk_cache)
+    ws_set = set(ws_files)
+    extra_files = [f for f in raw_extra if f not in ws_set]
+    check_files = _extract_check_referenced_files(
+        work_dir, work_resolved, all_checks, exclude=ws_set | set(extra_files)
+    )
+    if check_files:
+        extra_files = [*extra_files, *check_files]
+    return extra_files, walk_cache
+
+
 def build_context_pack(
     *, work_dir: Path, project_root: Path, base_commit: str | None, brief: TaskBrief, contract: ProjectContract,
     all_checks: Sequence[AcceptanceCriterion] | None = None, baseline_map: Mapping[str, Mapping[str, Any]] | None = None,
@@ -549,16 +616,18 @@ def build_context_pack(
             # Dirty / unreadable worktree: NEVER trust `base_commit` alone, or carried/uncommitted edits would
             # reuse a stale pack. Fold the dirty file contents plus the resolved targets into the key.
             ws_files, walk_cache = _resolve_patterns(work_dir, work_resolved, brief.write_scope, walk_cache)
-            raw_extra, walk_cache = _resolve_patterns(work_dir, work_resolved, brief.files, walk_cache)
-            extra_files = [f for f in raw_extra if f not in set(ws_files)]
+            extra_files, walk_cache = _resolve_extra_files(
+                work_dir, work_resolved, brief.files, ws_files, all_checks, walk_cache
+            )
             dirty_fp = _content_fingerprint(
                 work_dir, work_resolved, [*dirty_paths, *ws_files, *extra_files]
             )
             commit_or_fp = f"{base_commit}:dirty:{dirty_fp}"
     else:
         ws_files, walk_cache = _resolve_patterns(work_dir, work_resolved, brief.write_scope, walk_cache)
-        raw_extra, walk_cache = _resolve_patterns(work_dir, work_resolved, brief.files, walk_cache)
-        extra_files = [f for f in raw_extra if f not in set(ws_files)]
+        extra_files, walk_cache = _resolve_extra_files(
+            work_dir, work_resolved, brief.files, ws_files, all_checks, walk_cache
+        )
         walk_cache = walk_cache if walk_cache is not None else _safe_walk_files(work_dir, work_resolved)
         commit_or_fp = _content_fingerprint(work_dir, work_resolved, [*ws_files, *extra_files, *walk_cache])
 
@@ -579,8 +648,9 @@ def build_context_pack(
     if ws_files is None:
         ws_files, walk_cache = _resolve_patterns(work_dir, work_resolved, brief.write_scope, walk_cache)
     if extra_files is None:
-        raw_extra, walk_cache = _resolve_patterns(work_dir, work_resolved, brief.files, walk_cache)
-        extra_files = [f for f in raw_extra if f not in set(ws_files)]
+        extra_files, walk_cache = _resolve_extra_files(
+            work_dir, work_resolved, brief.files, ws_files, all_checks, walk_cache
+        )
 
     included_files = [*ws_files, *extra_files]
     file_texts: dict[str, str] = {}

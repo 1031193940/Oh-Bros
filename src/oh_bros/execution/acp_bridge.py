@@ -331,21 +331,21 @@ def _extract_partial_json_object_paths(
 
 
 def _extract_top_level_json_paths(text: str, allowed_keys: frozenset[str]) -> list[str]:
-    """Extract path fields from ALL consecutive complete or trailing-partial top-level JSON objects."""
-    dec, paths, idx, n = json.JSONDecoder(), [], 0, len(text)
-    while idx < n:
-        while idx < n and text[idx] in " \t\r\n,;":
-            idx += 1
-        if idx >= n or text[idx] != "{":
+    """Extract path fields from ALL embedded complete or partial JSON objects (even after prose)."""
+    dec, paths, pos, n = json.JSONDecoder(), [], 0, len(text)
+    while pos < n:
+        idx = text.find("{", pos)
+        if idx == -1:
             break
         try:
             obj, end_idx = dec.raw_decode(text, idx)
         except (ValueError, RecursionError):
             paths.extend(_extract_partial_json_object_paths(text, idx, allowed_keys))
-            break
+            pos = idx + 1
+            continue
         if isinstance(obj, dict):
             paths.extend(_extract_mapping_paths(obj, allowed_keys))
-        idx = end_idx
+        pos = max(end_idx, idx + 1)
     return paths
 
 
@@ -369,7 +369,7 @@ _DESTRUCTIVE_WRITE_KINDS = frozenset({"delete", "move"})
 
 def _extract_raw_input_paths(tool_call: dict[str, Any], allowed_keys: frozenset[str]) -> list[str]:
     raw_input = tool_call.get("rawInput")
-    if isinstance(raw_input, str) and raw_input.lstrip().startswith("{"):
+    if isinstance(raw_input, str) and "{" in raw_input:
         return _extract_top_level_json_paths(raw_input, allowed_keys)
     if isinstance(raw_input, dict):
         return _extract_mapping_paths(raw_input, allowed_keys)
@@ -421,8 +421,8 @@ def _merge_tool_call_record(base: dict[str, Any], incoming: dict[str, Any]) -> d
     if isinstance(prev_stream, str) and prev_stream:
         stream_buf = prev_stream
     else:
-        stream_buf = _extract_content_text(base.get("content"))[:_MAX_STREAMED_CONTENT_CHARS]
-    inc_chunk = _extract_content_text(incoming.get("content"))
+        stream_buf = "".join(_extract_content_item_texts(base.get("content")))[:_MAX_STREAMED_CONTENT_CHARS]
+    inc_chunk = "".join(_extract_content_item_texts(incoming.get("content")))
     if inc_chunk and len(stream_buf) < _MAX_STREAMED_CONTENT_CHARS:
         stream_buf = (stream_buf + inc_chunk)[:_MAX_STREAMED_CONTENT_CHARS]
 

@@ -29,6 +29,7 @@ import math
 import os
 import sqlite3
 import stat
+import sys
 import threading
 import time
 import uuid
@@ -74,6 +75,7 @@ from oh_bros.setup_cmd import _agent_is_usable
 from oh_bros.storage.artifacts import MCP_MAX_BYTES, cap_mcp_json, read_artifact_slice, write_bytes_atomic, write_text_atomic
 from oh_bros.storage.mission_view import update_mission_file
 from oh_bros.storage.sqlite_ledger import ACTIVE_SCOPE_STATES, ConflictError, Ledger, ScopeConflictError
+from oh_bros.workspace.context_pack import _win32_final_path_for_fd
 from oh_bros.workspace.integrator import _evaluate_release_gate, integrate_accepted_tasks
 from oh_bros.workspace.isolation import (
     WorkspaceSnapshotError,
@@ -1544,40 +1546,137 @@ def _has_any_reparse_component(path: Path) -> bool:
     return False
 
 
-def _resolve_auto_handoff(
+_MAX_AUTO_HANDOFF_PATCH_BYTES = 64 * 1024 * 1024
+
+
+def _read_fd_all_bounded(fd: int, max_bytes: int = _MAX_AUTO_HANDOFF_PATCH_BYTES) -> bytes | None:
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            return None
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _read_auto_handoff_bytes_safe(
+    runs_dir: Path,
+    rel_parts: tuple[str, ...],
+    expected_raw: Path,
+    diff_path: Path,
+) -> bytes | None:
+    """Open + read `diff.patch` ONCE with descriptor-bound containment proof (eliminates double-read TOCTOU)."""
+    # Walk EVERY component of BOTH expected and supplied paths BEFORE `.resolve()`.
+    if _has_any_reparse_component(expected_raw) or _has_any_reparse_component(diff_path):
+        return None
+    if diff_path.resolve() != expected_raw.resolve():
+        return None
+
+    if sys.platform != "win32":
+        cloexec = getattr(os, "O_CLOEXEC", 0)
+        nofollow = getattr(os, "O_NOFOLLOW", 0)
+        nonblock = getattr(os, "O_NONBLOCK", 0)
+        dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | nofollow | cloexec
+        file_flags = os.O_RDONLY | nofollow | nonblock | cloexec
+        cur_fd: int | None = None
+        fd: int | None = None
+        try:
+            runs_resolved = runs_dir.resolve()
+            cur_fd = os.open(runs_resolved, dir_flags)
+            for part in rel_parts[:-1]:
+                next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+                os.close(cur_fd)
+                cur_fd = next_fd
+            fd = os.open(rel_parts[-1], file_flags, dir_fd=cur_fd)
+            os.close(cur_fd)
+            cur_fd = None
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                return None
+            return _read_fd_all_bounded(fd)
+        except OSError:
+            return None
+        finally:
+            if cur_fd is not None:
+                try:
+                    os.close(cur_fd)
+                except OSError:
+                    pass
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(expected_raw, flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        handle_final_path = _win32_final_path_for_fd(fd)
+        if not handle_final_path:
+            return None
+        expected_resolved = expected_raw.resolve()
+        if Path(handle_final_path).resolve() != expected_resolved:
+            return None
+        if _has_any_reparse_component(expected_raw) or _has_any_reparse_component(diff_path):
+            return None
+        if not os.path.samestat(st, os.lstat(expected_raw)):
+            return None
+        if not os.path.samestat(st, os.lstat(diff_path)):
+            return None
+        return _read_fd_all_bounded(fd)
+    except (OSError, ValueError):
+        return None
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _resolve_auto_handoff_bytes(
     task_row: dict[str, Any], *, paths: OhBrosPaths | None = None
-) -> tuple[Literal["clean_base", "carry_diff"], Path | None]:
-    """Resolve `handoff_mode='auto'` from the previous attempt's observed evidence.
+) -> tuple[Literal["clean_base", "carry_diff"], Path | None, bytes | None]:
+    """Resolve `handoff_mode='auto'` from the previous attempt's observed evidence in a single verified read.
 
     Fails closed (`clean_base`) unless the evidence is from THIS attempt, every safety field is explicitly
-    present and clean, and the diff artifact is a regular non-reparse file at the exact attempt path with
-    no symlink/reparse point anywhere along the expected or supplied path.
+    present and clean, and the diff artifact is opened ONCE as a regular non-reparse file at the exact
+    attempt path with descriptor-bound containment proof.
     """
     raw_task_attempt = task_row.get("attempt")
     if not isinstance(raw_task_attempt, int) or isinstance(raw_task_attempt, bool):
-        return "clean_base", None
+        return "clean_base", None, None
     task_attempt = raw_task_attempt
     if task_attempt < 1:
-        return "clean_base", None
+        return "clean_base", None, None
     raw = task_row.get("result_json")
     if not isinstance(raw, str) or not raw.strip():
-        return "clean_base", None
+        return "clean_base", None, None
     try:
         parsed = json.loads(raw)
     except (TypeError, ValueError, RecursionError):
-        return "clean_base", None
+        return "clean_base", None, None
     if not isinstance(parsed, dict):
-        return "clean_base", None
+        return "clean_base", None, None
     raw_parsed_attempt = parsed.get("attempt")
     if not isinstance(raw_parsed_attempt, int) or isinstance(raw_parsed_attempt, bool):
-        return "clean_base", None
+        return "clean_base", None, None
     if raw_parsed_attempt != task_attempt:
-        return "clean_base", None
+        return "clean_base", None, None
     if "task_id" in parsed and parsed.get("task_id") != task_row.get("task_id"):
-        return "clean_base", None
+        return "clean_base", None, None
     obs = parsed.get("observed")
     if not isinstance(obs, dict):
-        return "clean_base", None
+        return "clean_base", None, None
     if (
         obs.get("test_tampering_detected") is not False
         or obs.get("head_moved") is not False
@@ -1585,40 +1684,34 @@ def _resolve_auto_handoff(
         or obs.get("revert_failures") != []
         or obs.get("scope_violations") != []
     ):
-        return "clean_base", None
+        return "clean_base", None, None
     diff_ref = obs.get("diff_artifact_ref")
     if not isinstance(diff_ref, str) or not diff_ref.strip():
-        return "clean_base", None
+        return "clean_base", None, None
     eff_paths = paths or resolve_paths()
     try:
         run_id_seg = str(task_row["run_id"])
         task_id_seg = str(task_row["task_id"])
         for seg in (run_id_seg, task_id_seg):
             if not seg or seg in (".", "..") or "/" in seg or "\\" in seg:
-                return "clean_base", None
-        expected_raw = (
-            eff_paths.runs_dir
-            / run_id_seg
-            / "tasks"
-            / task_id_seg
-            / f"a{task_attempt}"
-            / "diff.patch"
-        )
+                return "clean_base", None, None
+        rel_parts = (run_id_seg, "tasks", task_id_seg, f"a{task_attempt}", "diff.patch")
+        expected_raw = eff_paths.runs_dir.joinpath(*rel_parts)
         diff_path = Path(diff_ref)
-        # Walk EVERY component of BOTH expected and supplied paths BEFORE `.resolve()`.
-        if _has_any_reparse_component(expected_raw) or _has_any_reparse_component(diff_path):
-            return "clean_base", None
-        if diff_path.resolve() != expected_raw.resolve():
-            return "clean_base", None
-        st = os.lstat(diff_path)
-        if not stat.S_ISREG(st.st_mode):
-            return "clean_base", None
-        raw_bytes = diff_path.read_bytes()
+        raw_bytes = _read_auto_handoff_bytes_safe(eff_paths.runs_dir, rel_parts, expected_raw, diff_path)
     except (KeyError, OSError, ValueError):
-        return "clean_base", None
-    if not raw_bytes.strip():
-        return "clean_base", None
-    return "carry_diff", diff_path
+        return "clean_base", None, None
+    if raw_bytes is None or not raw_bytes.strip():
+        return "clean_base", None, None
+    return "carry_diff", diff_path, raw_bytes
+
+
+def _resolve_auto_handoff(
+    task_row: dict[str, Any], *, paths: OhBrosPaths | None = None
+) -> tuple[Literal["clean_base", "carry_diff"], Path | None]:
+    """Backward-compatible 2-tuple wrapper over `_resolve_auto_handoff_bytes`."""
+    mode, diff_path, _raw_bytes = _resolve_auto_handoff_bytes(task_row, paths=paths)
+    return mode, diff_path
 
 
 @mcp.tool()
@@ -1716,11 +1809,13 @@ def oh_bros_decide(
         prev_family = str(task_row["family"])
         caller_excluded = set(brief.exclude_families)
 
-        auto_diff_path: Path | None = None
+        verified_auto_bytes: bytes | None = None
         norm_handoff = str(handoff_mode or "clean_base").strip().lower()
         safe_handoff_mode: Literal["clean_base", "carry_diff"]
         if norm_handoff == "auto":
-            safe_handoff_mode, auto_diff_path = _resolve_auto_handoff(task_row, paths=paths)
+            safe_handoff_mode, _auto_diff_path, verified_auto_bytes = _resolve_auto_handoff_bytes(
+                task_row, paths=paths
+            )
         elif norm_handoff == "carry_diff":
             safe_handoff_mode = "carry_diff"
         else:
@@ -1728,28 +1823,44 @@ def oh_bros_decide(
         token = uuid.uuid4().hex[:8]
         handoff_kwargs = _supported_kwargs(build_reroute_handoff, unique_token=token)
         handoff_unique = "unique_token" in handoff_kwargs
+        handoff_task_row = task_row
+        if norm_handoff == "auto":
+            # Prevent `build_reroute_handoff` from re-reading `diff_artifact_ref` on disk:
+            # `_resolve_auto_handoff_bytes` already performed the single descriptor-bound read.
+            handoff_task_row = dict(task_row)
+            raw_res = handoff_task_row.get("result_json")
+            if isinstance(raw_res, str) and raw_res.strip():
+                try:
+                    parsed_res = json.loads(raw_res)
+                    if isinstance(parsed_res, dict) and isinstance(parsed_res.get("observed"), dict):
+                        obs_copy = dict(parsed_res["observed"])
+                        obs_copy.pop("diff_artifact_ref", None)
+                        parsed_res["observed"] = obs_copy
+                        handoff_task_row["result_json"] = json.dumps(parsed_res)
+                except (TypeError, ValueError, RecursionError):
+                    pass
         try:
             handoff = build_reroute_handoff(
                 run_id=run_id,
-                task_row=task_row,
+                task_row=handoff_task_row,
                 feedback=feedback,
-                handoff_mode=safe_handoff_mode,
+                handoff_mode="clean_base" if norm_handoff == "auto" else safe_handoff_mode,
                 base_commit=run_row.get("base_commit") if run_row else None,
                 paths=paths,
                 **handoff_kwargs,
             )
         except (OSError, ValueError, RuntimeError) as exc:
             return _err(f"Failed to build reroute handoff: {exc}")
-        if safe_handoff_mode == "carry_diff" and not handoff.carry_patch_path and auto_diff_path is not None:
-            try:
-                patch_bytes = auto_diff_path.read_bytes()
-                if patch_bytes.strip():
+        if norm_handoff == "auto" and safe_handoff_mode == "carry_diff":
+            if verified_auto_bytes is not None and verified_auto_bytes.strip():
+                try:
                     carry_copy = handoff.handoff_doc_path.with_name(f"{handoff.handoff_doc_path.stem}-carry.patch")
-                    write_bytes_atomic(carry_copy, patch_bytes)
+                    write_bytes_atomic(carry_copy, verified_auto_bytes)
                     handoff.carry_patch_path = str(carry_copy)
-                else:
+                except OSError:
                     safe_handoff_mode = "clean_base"
-            except OSError:
+                    handoff.carry_patch_path = None
+            else:
                 safe_handoff_mode = "clean_base"
                 handoff.carry_patch_path = None
         if safe_handoff_mode == "clean_base":

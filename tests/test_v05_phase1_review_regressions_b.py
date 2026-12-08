@@ -1411,3 +1411,355 @@ def test_r2_f8_benchmark1_live_validity_host_config_and_arm_isolation(
     assert r_ok["cold_passed"] is True
     assert r_ok["warm_passed"] is True
     assert r_ok["comparison"] == {"tool_use_reduction_pct": 70.0, "agent_exec_speedup": 2.0}
+
+
+# ── Codex Round-3 Regressions (Track B) ─────────────────────────────────────
+
+
+def test_r3_f1_selfcheck_join_timeout_respects_absolute_deadline(
+    lab: SimpleNamespace, stub_worker: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Direct unit checks: NEVER inflate beyond `brief_timeout_s` (no 60s floor!).
+    assert runner._selfcheck_join_timeout_s(100.0, 95.0) == pytest.approx(5.0)
+    assert runner._selfcheck_join_timeout_s(30.0, 30.0) == 0.0
+    assert runner._selfcheck_join_timeout_s(30.0, 45.0) == 0.0
+    assert runner._selfcheck_join_timeout_s(120.0, 10.0) == pytest.approx(110.0)
+
+    # 2. End-to-end: when remaining deadline <= 0 and selfcheck is still alive, fail closed immediately!
+    check = _criterion("unit", f'"{sys.executable}" tests/check.py')
+    tid = _prepare_task(
+        lab,
+        "r3-selfcheck-deadline",
+        access="write",
+        write_scope=["core.py"],
+        frozen_paths=["tests/**"],
+        acceptance_criteria=[check],
+        max_inner_heal=1,
+        timeout_s=10,
+    )
+    selfcheck_started = threading.Event()
+    release_selfcheck = threading.Event()
+    verify_calls: list[Any] = []
+
+    def slow_poll(self: SelfCheckPortal, **kw: Any) -> dict[str, Any] | None:
+        req = self.attempt_dir / SELFCHECK_REQUEST_NAME
+        if not req.exists():
+            return None
+        req.unlink(missing_ok=True)
+        selfcheck_started.set()
+        release_selfcheck.wait(timeout=10.0)
+        return {"seq": 1, "all_passed": True, "test_tampering_detected": False, "tampered_files": []}
+
+    monkeypatch.setattr(SelfCheckPortal, "poll_and_run", slow_poll)
+    monkeypatch.setattr(
+        runner,
+        "verify_with_frozen_overlay",
+        lambda **kw: verify_calls.append(kw) or VerificationSummary(all_passed=True, checks=[]),
+    )
+    # Simulate absolute task deadline already expired by the time worker exits.
+    orig_join_budget = runner._selfcheck_join_timeout_s
+    monkeypatch.setattr(
+        runner,
+        "_selfcheck_join_timeout_s",
+        lambda brief_t, elapsed: orig_join_budget(brief_t, float(brief_t) + 1.0),
+    )
+
+    stub_worker.scripts["r3-selfcheck-deadline"] = (
+        "Path('core.py').write_text('answer = 42\\n', encoding='utf-8')\n"
+        "(attempt / 'SELFCHECK_REQUEST').touch()\n"
+        "deadline = time.monotonic() + 3.0\n"
+        "while (attempt / 'SELFCHECK_REQUEST').exists() and time.monotonic() < deadline:\n"
+        "    time.sleep(0.02)\n"
+    )
+
+    t0 = time.monotonic()
+    try:
+        res = runner.execute_task(tid, paths=lab.paths)
+        elapsed = time.monotonic() - t0
+    finally:
+        release_selfcheck.set()
+
+    assert selfcheck_started.is_set()
+    assert elapsed < 5.0
+    assert res.state == TaskState.FAILED
+    assert res.observed.failure_kind == FailureKind.TIMEOUT
+    assert verify_calls == []
+
+
+def test_r3_f2_active_selfcheck_blocks_worktree_reuse_on_immediate_continue(
+    lab: SimpleNamespace, stub_worker: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    check = _criterion("unit", f'"{sys.executable}" tests/check.py')
+    tid = _prepare_task(
+        lab,
+        "r3-no-reuse-live-selfcheck",
+        access="write",
+        write_scope=["core.py"],
+        frozen_paths=["tests/**"],
+        acceptance_criteria=[check],
+        max_inner_heal=0,
+        timeout_s=30,
+    )
+    selfcheck_started = threading.Event()
+    release_selfcheck = threading.Event()
+    selfcheck_done = threading.Event()
+    poll_count = 0
+
+    def slow_first_poll(self: SelfCheckPortal, **kw: Any) -> dict[str, Any] | None:
+        nonlocal poll_count
+        req = self.attempt_dir / SELFCHECK_REQUEST_NAME
+        if not req.exists():
+            return None
+        req.unlink(missing_ok=True)
+        poll_count += 1
+        if poll_count == 1:
+            selfcheck_started.set()
+            try:
+                release_selfcheck.wait(timeout=10.0)
+            finally:
+                selfcheck_done.set()
+        return {"seq": poll_count, "all_passed": True, "test_tampering_detected": False, "tampered_files": []}
+
+    monkeypatch.setattr(SelfCheckPortal, "poll_and_run", slow_first_poll)
+    monkeypatch.setattr(runner, "_selfcheck_join_timeout_s", lambda brief_t, elapsed: 0.05)
+
+    stub_worker.scripts["r3-no-reuse-live-selfcheck"] = (
+        "(attempt / 'SELFCHECK_REQUEST').touch()\n"
+        "deadline = time.monotonic() + 3.0\n"
+        "while (attempt / 'SELFCHECK_REQUEST').exists() and time.monotonic() < deadline:\n"
+        "    time.sleep(0.02)\n"
+    )
+
+    wt1_resolved: Path | None = None
+    try:
+        res1 = runner.execute_task(tid, paths=lab.paths)
+        assert selfcheck_started.is_set()
+        assert res1.state == TaskState.FAILED
+        assert res1.observed.failure_kind == FailureKind.TIMEOUT
+        wt1 = Path(res1.observed.cwd)
+        wt1_resolved = wt1.resolve()
+
+        # 1. Active guard set MUST contain wt1 AND ledger worktree_path MUST be cleared to "".
+        with runner._ACTIVE_SELFCHECK_WORKTREES_LOCK:
+            assert wt1_resolved in runner._ACTIVE_SELFCHECK_WORKTREES
+        row_after_a1 = lab.db.get_task(tid)
+        assert row_after_a1 is not None
+        assert row_after_a1["worktree_path"] == ""
+
+        # 2. Even if `worktree_path` were populated with wt1 AND orchestrator calls `continue`
+        #    immediately while Attempt 1's selfcheck thread is STILL alive, Attempt 2 MUST NOT reuse wt1!
+        lab.db.set_task_paths(tid, worktree_path=str(wt1))
+        receipt = json.loads(
+            lab.server.oh_bros_decide("p1fix", tid, int(row_after_a1["revision"]), "continue", feedback="retry")
+        )
+        assert receipt["ok"] is True, receipt
+        stub_worker.scripts["r3-no-reuse-live-selfcheck"] = (
+            "Path('core.py').write_text('answer = 42\\n', encoding='utf-8')\n"
+        )
+        res2 = runner.execute_task(tid, paths=lab.paths)
+        assert res2.state == TaskState.SUCCEEDED
+        assert Path(res2.observed.cwd).resolve() != wt1_resolved
+    finally:
+        release_selfcheck.set()
+
+    # Wait briefly for Attempt 1's background thread `finally:` to discard wt1 from the guard set.
+    assert selfcheck_done.wait(timeout=5.0)
+    deadline = time.monotonic() + 3.0
+    while wt1_resolved is not None and time.monotonic() < deadline:
+        with runner._ACTIVE_SELFCHECK_WORKTREES_LOCK:
+            if wt1_resolved not in runner._ACTIVE_SELFCHECK_WORKTREES:
+                break
+        time.sleep(0.02)
+    assert wt1_resolved is not None
+    with runner._ACTIVE_SELFCHECK_WORKTREES_LOCK:
+        assert wt1_resolved not in runner._ACTIVE_SELFCHECK_WORKTREES
+
+
+def test_r3_f3_commit_queue_timeout_uses_initial_attempt_not_fresh(
+    lab: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tid = _prepare_task(lab, "r3-stale-queue-timeout", access="write", write_scope=["core.py"])
+    before = lab.db.get_task(tid)
+    assert before is not None and int(before["attempt"]) == 0
+
+    # Simulate stale Runner A starting at attempt=0, timing out AFTER a replacement attempt ran and
+    # the task was moved back to `prepared` at attempt=1 (e.g., via `continue`/`reroute`).
+    def _timeout_after_replacement_prepared(
+        ledger: Ledger, *, task_id: str, timeout_s: float, max_parallel_writers: int | None = None
+    ) -> tuple[None, float]:
+        import sqlite3
+
+        conn = sqlite3.connect(str(ledger.db_path))
+        try:
+            conn.execute(
+                "UPDATE tasks SET attempt = 1, state = ?, revision = revision + 1 WHERE task_id = ?",
+                (TaskState.PREPARED.value, task_id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        return None, 0.05
+
+    monkeypatch.setattr(runner, "_wait_for_attempt_fence", _timeout_after_replacement_prepared)
+    res = runner.execute_task(tid, paths=lab.paths)
+    assert res.attempt == 0  # Pre-wait `initial_attempt`, NEVER `fresh["attempt"] == 1`!
+    assert res.observed.failure_kind == FailureKind.LEASE_TIMEOUT
+    after = lab.db.get_task(tid)
+    assert after is not None
+    assert after["state"] == TaskState.PREPARED.value
+    assert int(after["attempt"]) == 1
+
+
+def test_r3_f7_acp_prose_and_split_json_in_content_list(tmp_path: Path) -> None:
+    work = tmp_path / "work"
+    work.mkdir()
+    _put(work, "ok.py", "x = 1\n")
+    _put(tmp_path, "escape.py", "secret = 1\n")
+
+    def eval_perm(tc: dict[str, Any], *, sandbox: str = SANDBOX_NATIVE, no_shell: bool = True) -> bool:
+        return evaluate_acp_permission(
+            tc,
+            access=AccessMode.WRITE,
+            work_dir=work,
+            attempt_dir=tmp_path / "attempt",
+            sandbox_mode=sandbox,
+            disable_shell_tools=no_shell,
+        )
+
+    # 1. Leading prose + JSON split across `content` list items.
+    tc_prose_split = {
+        "name": "WriteFile",
+        "kind": "edit",
+        "content": ["Writing file: ", '{"path":', '"../escape.py"}'],
+    }
+    assert "../escape.py" in _collect_target_paths(tc_prose_split)
+    assert eval_perm(tc_prose_split) is False
+
+    # 2. Leading prose + split `cwd` JSON in `content` list items.
+    tc_prose_cwd = {
+        "name": "Bash",
+        "kind": "execute",
+        "content": [
+            {"type": "text", "text": "Running command: "},
+            {"type": "text", "text": '{"cwd":'},
+            {"type": "text", "text": '"../escape_dir"}'},
+        ],
+    }
+    assert "../escape_dir" in _collect_context_paths(tc_prose_cwd)
+    assert eval_perm(tc_prose_cwd, sandbox=SANDBOX_WORKTREE_UNCONFINED, no_shell=False) is False
+
+    # 3. Stray non-JSON `{brace}` in prose + complete JSON + partial trailing unclosed JSON.
+    tc_mixed_braces = {
+        "name": "WriteFile",
+        "kind": "edit",
+        "content": 'Note {ignored} prefix {"path":"ok.py"} tail {"path":"../escape.py", "body":"unclosed',
+    }
+    paths = _collect_target_paths(tc_mixed_braces)
+    assert "ok.py" in paths and "../escape.py" in paths
+    assert eval_perm(tc_mixed_braces) is False
+
+    # 4. Split prose + JSON across multiple streamed updates merged via `_merge_tool_call_record`.
+    u1 = {
+        "toolCallId": "c-r3",
+        "name": "Edit",
+        "kind": "edit",
+        "locations": [{"path": "ok.py"}],
+        "content": ["Applying edit: ", '{"path": "../esc'],
+    }
+    u2 = {
+        "toolCallId": "c-r3",
+        "content": ['ape', '.py", "cwd": "../outside_cwd"}'],
+    }
+    merged = _merge_tool_call_record(u1, u2)
+    assert "../escape.py" in merged.get("_historical_target_paths", [])
+    assert "../outside_cwd" in merged.get("_historical_context_paths", [])
+    assert eval_perm(
+        {"toolCallId": "c-r3", "name": "Edit", "kind": "edit", "rawInput": {"file_path": "ok.py"}},
+        sandbox=SANDBOX_NATIVE,
+        no_shell=True,
+    ) is True
+    assert evaluate_acp_permission(
+        {"toolCallId": "c-r3", "name": "Edit", "kind": "edit", "rawInput": {"file_path": "ok.py"}},
+        access=AccessMode.WRITE,
+        work_dir=work,
+        attempt_dir=tmp_path / "attempt",
+        sandbox_mode=SANDBOX_NATIVE,
+        disable_shell_tools=True,
+        cached_tool_call=merged,
+    ) is False
+
+    # 5. Benign WriteFile whose complete JSON string payload mentions `"path": "../escape.py"` stays allowed!
+    tc_benign = {
+        "name": "WriteFile",
+        "kind": "edit",
+        "rawInput": {"file_path": "ok.py", "content": '{"path": "../escape.py"}'},
+        "content": '{"file_path": "ok.py", "content": "{\\"path\\": \\"../escape.py\\"}"}',
+    }
+    assert _collect_target_paths(tc_benign) == ["ok.py"]
+    assert eval_perm(tc_benign) is True
+
+
+def test_r3_f8_benchmark1_live_fails_closed_without_flagship_option(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from oh_bros.discovery.engine import DiscoveryEngine
+
+    non_flagship_agent = AgentRecord(
+        agent_id="codex",
+        adapter="codex",
+        display_name="Codex",
+        vendor="openai",
+        family="openai",
+        selected_binary=sys.executable,
+        health=HealthLevel.L3,
+        default_model="workhorse-default",
+        capabilities=["code_read", "code_write"],
+        model_options=[
+            ModelOption(
+                slug="workhorse-default",
+                provider="openai",
+                provider_channel="codex:default",
+                family="openai",
+                tier=ModelTier.WORKHORSE,
+                efforts=["high"],
+            )
+        ],
+    )
+    monkeypatch.setattr(DiscoveryEngine, "discover", lambda self, mode="quick", **kw: [non_flagship_agent])
+    monkeypatch.setattr(
+        runner,
+        "execute_task",
+        lambda *a, **kw: pytest.fail("execute_task must not run when agent lacks flagship option"),
+    )
+
+    out = bench._run_benchmark1_live(agent="codex")
+    assert out == {
+        "ok": False,
+        "measurement_valid": False,
+        "comparable": False,
+        "mode": "live",
+        "agent": "codex",
+        "error": "Requested live agent 'codex' has no flagship model option (AC-P1.5 requires flagship tier).",
+    }
+
+
+def test_r3_f10_prompt_includes_context_pack_anti_reread_directive() -> None:
+    from oh_bros.quality.report_parser import render_worker_prompt
+
+    directive = (
+        "The files, symbols, 1-hop callers, and grading checks below were captured verbatim from your exact "
+        "workspace HEAD right before this turn. Do NOT waste tool calls running directory scans (ls/find/rg) "
+        "or re-reading embedded files unless marked [truncated] or absent — edit write_scope directly."
+    )
+    brief = TaskBrief(goal="fix pricing", access=AccessMode.WRITE, write_scope=["src/pricing.py"])
+    without_pack = render_worker_prompt(brief, task_id="t1", attempt=1, workspace_dir=".")
+    assert directive not in without_pack
+
+    pack_body = "### Write-Scope Files\n#### `src/pricing.py`\n```python\nx = 1\n```"
+    with_pack = render_worker_prompt(
+        brief, task_id="t1", attempt=1, workspace_dir=".", context_pack_markdown=pack_body
+    )
+    heading = "## Pre-Hydrated Workspace Context (Host-Verified)"
+    assert heading in with_pack
+    assert directive in with_pack
+    assert with_pack.index(heading) < with_pack.index(directive) < with_pack.index(pack_body)

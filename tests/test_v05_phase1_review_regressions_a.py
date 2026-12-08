@@ -862,10 +862,9 @@ def test_r2_venv_manifest_digest_detects_nested_py_edit_and_deletion(tmp_path: P
     assert hydrate._hydrate_stamp_matches(work, cfg)
     base_digest = hydrate._compute_venv_manifest_digest(work)
 
-    # Bytecode files (`__pycache__`, `.pyc`, `.pyo`) must NOT perturb the digest.
+    # Files inside `__pycache__` must NOT perturb the digest.
     put(work, ".venv/site-packages/pkg/sub/__pycache__/helper.cpython-312.pyc", b"\x00\x01")
-    put(work, ".venv/site-packages/pkg/sub/helper.pyc", b"\x00\x02")
-    put(work, ".venv/site-packages/pkg/sub/helper.pyo", b"\x00\x03")
+    put(work, ".venv/site-packages/pkg/sub/__pycache__/helper.cpython-312.pyo", b"\x00\x02")
     assert hydrate._compute_venv_manifest_digest(work) == base_digest
     assert hydrate._hydrate_stamp_matches(work, cfg)
 
@@ -1028,3 +1027,416 @@ def test_r2_commit_queue_timeout_preserves_lease_queue_when_returning_false(tmp_
     assert sql_rows(ledger.db_path, "SELECT * FROM lease_queue WHERE task_id = ?", (task_id,)) != []
     assert ledger.commit_queue_timeout(_mk_timeout(attempt), queue_waited_s=0.1) is False
     assert sql_rows(ledger.db_path, "SELECT * FROM lease_queue WHERE task_id = ?", (task_id,)) != []
+
+
+# ── Codex Round-3 Regressions (Track A) ─────────────────────────────────────
+
+
+def test_r3_release_blocks_same_pid_repeat_and_cross_instance_live_locks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ledger = make_ledger(tmp_path)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    bucket = tmp_path / "pool" / "bucket"
+    bucket.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(worktree_pool, "_pool_bucket", lambda *a, **kw: bucket)
+    monkeypatch.setattr(worktree_pool, "pid_is_alive", lambda pid: True)
+
+    slot = bucket / "slot-same-pid"
+    marker = put(slot, "keep.txt", "keep")
+    pool1 = worktree_pool.WorktreePool(ledger=ledger)
+    pool2 = worktree_pool.WorktreePool(ledger=ledger)
+    pool3 = worktree_pool.WorktreePool(ledger=ledger)
+
+    lock = pool1._lock_path(bucket, slot)
+    # 1. Same-PID repeat release: pool1 acquires + releases, then pool2 acquires in the SAME PID.
+    gen1 = pool1._write_lock(lock, "t1", lease_mode="pid")
+    pool1._acquired[pool1._slot_key(slot)] = ("t1", gen1)
+
+    resets: list[str] = []
+    destroys: list[str] = []
+    for p in (pool1, pool2, pool3):
+        monkeypatch.setattr(p, "_reset_pooled_worktree", lambda *a, **kw: resets.append("reset") or True)
+        monkeypatch.setattr(p, "_destroy_worktree", lambda *a, **kw: destroys.append("destroy"))
+
+    pool1.release(repo_root=repo, work_dir=slot, base_commit="base")
+    assert resets == ["reset"] and not lock.exists()
+    resets.clear()
+
+    # pool2 now holds a live same-PID lock on the same slot.
+    gen2 = pool2._write_lock(lock, "t2", lease_mode="pid")
+    pool2._acquired[pool2._slot_key(slot)] = ("t2", gen2)
+
+    # Repeat release from pool1 (recorded popped!) MUST refuse while pool2's lock is live!
+    pool1.release(repo_root=repo, work_dir=slot, base_commit="base")
+    # Unowned release from fresh pool3 (same PID, never acquired slot) MUST also refuse!
+    pool3.release(repo_root=repo, work_dir=slot, base_commit="base")
+    assert resets == [] and destroys == []
+    assert marker.read_text(encoding="utf-8") == "keep"
+    assert json.loads(lock.read_text(encoding="utf-8"))["generation"] == gen2
+
+    # 2. Same-PID task-mode live lock: cross-instance unowned release MUST refuse while task is active.
+    tid = prep(ledger, repo, "active-task")
+    gen3 = pool2._write_lock(lock, tid, lease_mode="task")
+    pool2._acquired[pool2._slot_key(slot)] = (tid, gen3)
+    pool3.release(repo_root=repo, work_dir=slot, base_commit="base")
+    assert resets == [] and destroys == []
+    assert json.loads(lock.read_text(encoding="utf-8"))["generation"] == gen3
+
+    # 3. Once the task is finalized (`cancelled`), the lock is NO LONGER live -> unowned release may reclaim.
+    sql_exec(ledger.db_path, "UPDATE tasks SET state = 'cancelled' WHERE task_id = ?", (tid,))
+    pool3.release(repo_root=repo, work_dir=slot, base_commit="base")
+    assert resets == ["reset"] and not lock.exists()
+
+    # 4. Dead PID lock -> unowned release may reclaim.
+    resets.clear()
+    put_lock(lock, pid=999999, task_id="dead-t", lease_mode="pid", generation="dead-gen")
+    monkeypatch.setattr(worktree_pool, "pid_is_alive", lambda pid: False)
+    pool3.release(repo_root=repo, work_dir=slot, base_commit="base")
+    assert resets == ["reset"] and not lock.exists()
+
+
+def test_r3_context_pack_posix_flags_nofollow_root_and_nonblock_leaf(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import stat as stat_mod
+
+    work = tmp_path / "work"
+    work.mkdir()
+    put(work, "sub/file.py", "x = 1\n")
+    work_resolved = work.resolve()
+
+    fake_nofollow = 0x20000
+    fake_nonblock = 0x800
+    fake_dir = 0x10000
+    monkeypatch.setattr(context_pack.sys, "platform", "linux")
+    monkeypatch.setattr(os, "O_NOFOLLOW", fake_nofollow, raising=False)
+    monkeypatch.setattr(os, "O_NONBLOCK", fake_nonblock, raising=False)
+    monkeypatch.setattr(os, "O_DIRECTORY", fake_dir, raising=False)
+
+    open_calls: list[tuple[Any, int, Any]] = []
+    closed_fds: list[int] = []
+    read_calls: list[int] = []
+    fd_seq = iter([101, 102, 103, 201, 202, 203])
+
+    def fake_open(path: Any, flags: int, *args: Any, dir_fd: Any = None) -> int:
+        open_calls.append((path, flags, dir_fd))
+        return next(fd_seq)
+
+    def fake_close(fd: int) -> None:
+        closed_fds.append(fd)
+
+    # First run: regular file -> succeeds and passes O_NOFOLLOW on root + O_NOFOLLOW|O_NONBLOCK on leaf.
+    reg_stat = os.stat_result((stat_mod.S_IFREG | 0o644, 0, 0, 1, 0, 0, 6, 0, 0, 0))
+    monkeypatch.setattr(os, "open", fake_open)
+    monkeypatch.setattr(os, "close", fake_close)
+    monkeypatch.setattr(os, "fstat", lambda fd: reg_stat)
+    chunks = iter([b"x = 1\n", b""])
+    monkeypatch.setattr(os, "read", lambda fd, n: read_calls.append(fd) or next(chunks))
+
+    assert context_pack._read_file_bytes_safe(work, work_resolved, "sub/file.py") == b"x = 1\n"
+    assert len(open_calls) == 3
+    root_path, root_flags, root_dir_fd = open_calls[0]
+    assert root_path == work_resolved and root_dir_fd is None
+    assert (root_flags & fake_nofollow) == fake_nofollow
+    assert (root_flags & fake_dir) == fake_dir
+    leaf_name, leaf_flags, leaf_dir_fd = open_calls[2]
+    assert leaf_name == "file.py" and leaf_dir_fd == 102
+    assert (leaf_flags & fake_nofollow) == fake_nofollow
+    assert (leaf_flags & fake_nonblock) == fake_nonblock
+    assert set(closed_fds) == {101, 102, 103}
+
+    # Second run: swapped-in FIFO -> fstat rejects immediately without calling os.read!
+    read_calls.clear()
+    fifo_stat = os.stat_result((stat_mod.S_IFIFO | 0o600, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+    monkeypatch.setattr(os, "fstat", lambda fd: fifo_stat)
+    assert context_pack._read_file_bytes_safe(work, work_resolved, "sub/file.py") is None
+    assert read_calls == []
+    assert 203 in closed_fds
+
+
+def test_r3_context_pack_auto_embeds_check_referenced_test_files_safely(tmp_path: Path) -> None:
+    import sys as sys_mod
+
+    from oh_bros.contracts import AcceptanceCriterion
+
+    repo = tmp_path / "repo"
+    head = init_repo(repo)
+    put(repo, "tests/test_invoice.py", "def test_total():\n    assert 1 == 1  # CHECK_TEST_SENTINEL\n")
+    put(repo, "tests/test_nodeid.py", "def test_case():\n    assert True  # NODEID_SENTINEL\n")
+    put(repo, "tests/blob.bin", b"\x00\x01\x02BINARY_SENTINEL\x00")
+    put(repo, ".env", "SECRET_TOKEN=NEVER_EMBED\n")
+    outside = put(tmp_path / "outside", "leak.py", "OUTSIDE_LEAK_SENTINEL\n")
+    assert git(repo, "add", "tests/test_invoice.py", "tests/test_nodeid.py", "tests/blob.bin").returncode == 0
+    assert git(
+        repo, "-c", "user.name=Review", "-c", "user.email=review@example.invalid", "commit", "-m", "tests"
+    ).returncode == 0
+    head = git(repo, "rev-parse", "HEAD").stdout.strip()
+
+    # 1. Check commands with no real repo files leave included_files untouched.
+    cache = tmp_path / "packs"
+    brief = TaskBrief(goal="fix", write_scope=["core.py"], files=[])
+    no_file_pack = context_pack.build_context_pack(
+        work_dir=repo,
+        project_root=repo,
+        base_commit=head,
+        brief=brief,
+        contract=ProjectContract(),
+        all_checks=[AcceptanceCriterion(id="echo", text="echo", check="echo locked")],
+        cache_dir=cache,
+    )
+    assert no_file_pack.included_files == ["core.py"]
+
+    # 2. Check commands referencing real repo test files auto-embed them, while skipping secrets/binary/outside.
+    checks = [
+        AcceptanceCriterion(id="unit", text="unit", check=f'"{sys_mod.executable}" tests/test_invoice.py'),
+        AcceptanceCriterion(id="node", text="node", check="pytest -q tests/test_nodeid.py::test_case"),
+        AcceptanceCriterion(
+            id="unsafe",
+            text="unsafe",
+            check=f'python .env tests/blob.bin ../outside/leak.py "{outside}" core.py',
+        ),
+    ]
+    pack = context_pack.build_context_pack(
+        work_dir=repo,
+        project_root=repo,
+        base_commit=head,
+        brief=brief,
+        contract=ProjectContract(),
+        all_checks=checks,
+        cache_dir=cache,
+    )
+    assert pack.included_files == ["core.py", "tests/test_invoice.py", "tests/test_nodeid.py"]
+    assert "CHECK_TEST_SENTINEL" in pack.rendered_markdown
+    assert "NODEID_SENTINEL" in pack.rendered_markdown
+    assert "NEVER_EMBED" not in pack.model_dump_json()
+    assert "BINARY_SENTINEL" not in pack.model_dump_json()
+    assert "OUTSIDE_LEAK_SENTINEL" not in pack.model_dump_json()
+
+    # 3. Mutating check-referenced file on dirty / non-git tree invalidates cache key and updates body.
+    put(repo, "tests/test_invoice.py", "def test_total():\n    assert 2 == 2  # UPDATED_TEST_SENTINEL\n")
+    dirty_pack = context_pack.build_context_pack(
+        work_dir=repo,
+        project_root=repo,
+        base_commit=head,
+        brief=brief,
+        contract=ProjectContract(),
+        all_checks=checks,
+        cache_dir=cache,
+    )
+    assert not dirty_pack.cache_hit and dirty_pack.pack_id != pack.pack_id
+    assert "UPDATED_TEST_SENTINEL" in dirty_pack.rendered_markdown
+
+    nongit_p1 = context_pack.build_context_pack(
+        work_dir=repo,
+        project_root=repo,
+        base_commit=None,
+        brief=brief,
+        contract=ProjectContract(),
+        all_checks=checks,
+        cache_dir=cache,
+    )
+    put(repo, "tests/test_invoice.py", "def test_total():\n    assert 3 == 3  # NONGIT_SENTINEL\n")
+    nongit_p2 = context_pack.build_context_pack(
+        work_dir=repo,
+        project_root=repo,
+        base_commit=None,
+        brief=brief,
+        contract=ProjectContract(),
+        all_checks=checks,
+        cache_dir=cache,
+    )
+    assert nongit_p2.pack_id != nongit_p1.pack_id
+    assert "NONGIT_SENTINEL" in nongit_p2.rendered_markdown
+
+
+def test_r3_venv_manifest_digest_tracks_standalone_pyc_outside_pycache(tmp_path: Path) -> None:
+    work = fake_venv(tmp_path / "work", pyvenv="version = 3.12.1\n")
+    cfg = ProjectContract()
+    hydrate._write_hydrate_stamp(work, cfg)
+    assert hydrate._hydrate_stamp_matches(work, cfg)
+    base_digest = hydrate._compute_venv_manifest_digest(work)
+
+    # `__pycache__` contents remain ignored so normal interpreter bytecode writes keep warm hits.
+    put(work, ".venv/site-packages/pkg/__pycache__/__init__.cpython-312.pyc", b"\x00\x01\x02")
+    assert hydrate._compute_venv_manifest_digest(work) == base_digest
+    assert hydrate._hydrate_stamp_matches(work, cfg)
+
+    # Standalone sourceless `.pyc` / `.pyo` outside `__pycache__` MUST invalidate on add, edit, and delete!
+    standalone = put(work, ".venv/site-packages/vendor_only.pyc", b"PYC_V1")
+    assert hydrate._compute_venv_manifest_digest(work) != base_digest
+    assert not hydrate._hydrate_stamp_matches(work, cfg)
+
+    hydrate._write_hydrate_stamp(work, cfg)
+    assert hydrate._hydrate_stamp_matches(work, cfg)
+    with_pyc_digest = hydrate._compute_venv_manifest_digest(work)
+
+    standalone.write_bytes(b"PYC_V2")
+    st = standalone.stat()
+    os.utime(standalone, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+    assert hydrate._compute_venv_manifest_digest(work) != with_pyc_digest
+    assert not hydrate._hydrate_stamp_matches(work, cfg)
+
+    hydrate._write_hydrate_stamp(work, cfg)
+    assert hydrate._hydrate_stamp_matches(work, cfg)
+    standalone.unlink()
+    assert not hydrate._hydrate_stamp_matches(work, cfg)
+
+    standalone_pyo = put(work, ".venv/site-packages/vendor_opt.pyo", b"PYO_V1")
+    hydrate._write_hydrate_stamp(work, cfg)
+    assert hydrate._hydrate_stamp_matches(work, cfg)
+    standalone_pyo.unlink()
+    assert not hydrate._hydrate_stamp_matches(work, cfg)
+
+
+def test_r3_auto_handoff_single_fd_verified_bytes_no_double_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from oh_bros import mcp_server
+    from oh_bros.contracts import (
+        AgentRecord,
+        ClaimedReport,
+        HealthLevel,
+        ModelOption,
+        ModelTier,
+        ObservedReport,
+        TaskExecutionResult,
+        TaskState,
+    )
+    from oh_bros.paths import ensure_dirs
+
+    paths = resolve_paths()
+    ensure_dirs(paths)
+    task_id = "t-r3-single-fd"
+    patch = auto_patch(tmp_path, task_id, 1)
+    expected_bytes = patch.read_bytes()
+    row = row_for(task_id, 1, {"task_id": task_id, "attempt": 1, "observed": obs_for(patch)})
+
+    # 1. `_resolve_auto_handoff_bytes` returns verified bytes; `_resolve_auto_handoff` remains 2-tuple.
+    mode, diff_p, raw_bytes = mcp_server._resolve_auto_handoff_bytes(row, paths=paths)
+    assert mode == "carry_diff" and diff_p == patch and raw_bytes == expected_bytes
+    assert mcp_server._resolve_auto_handoff(row, paths=paths) == ("carry_diff", patch)
+
+    # 2. Descriptor-bound TOCTOU swap rejection on Windows (or POSIX O_NOFOLLOW|O_NONBLOCK check).
+    if os.name == "nt":
+        outside = put(tmp_path / "outside", "secret.patch", b"OUTSIDE_SECRET_PATCH\n")
+        real_open = os.open
+
+        def _swapped_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+            if Path(path).resolve() == patch.resolve():
+                return real_open(outside, flags, *args, **kwargs)
+            return real_open(path, flags, *args, **kwargs)
+
+        with monkeypatch.context() as m:
+            m.setattr(os, "open", _swapped_open)
+            assert mcp_server._resolve_auto_handoff_bytes(row, paths=paths) == ("clean_base", None, None)
+
+    # 3. Verify POSIX dir_fd + O_NOFOLLOW + O_NONBLOCK + FIFO rejection.
+    import stat as stat_mod
+
+    with monkeypatch.context() as m:
+        fake_nofollow = 0x20000
+        fake_nonblock = 0x800
+        fake_dir = 0x10000
+        m.setattr(mcp_server.sys, "platform", "linux")
+        m.setattr(os, "O_NOFOLLOW", fake_nofollow, raising=False)
+        m.setattr(os, "O_NONBLOCK", fake_nonblock, raising=False)
+        m.setattr(os, "O_DIRECTORY", fake_dir, raising=False)
+        calls: list[tuple[Any, int, Any]] = []
+        fds = iter(range(300, 320))
+        m.setattr(os, "open", lambda p, f, *a, dir_fd=None: calls.append((p, f, dir_fd)) or next(fds))
+        m.setattr(os, "close", lambda fd: None)
+        fifo_stat = os.stat_result((stat_mod.S_IFIFO | 0o600, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+        m.setattr(os, "fstat", lambda fd: fifo_stat)
+        assert mcp_server._resolve_auto_handoff_bytes(row, paths=paths) == ("clean_base", None, None)
+        assert calls[0][0] == paths.runs_dir.resolve()
+        assert (calls[0][1] & fake_nofollow) == fake_nofollow
+        assert calls[-1][0] == "diff.patch"
+        assert (calls[-1][1] & (fake_nofollow | fake_nonblock)) == (fake_nofollow | fake_nonblock)
+
+    # 4. End-to-end `oh_bros_decide(..., handoff_mode="auto")` MUST NEVER re-read `diff.patch` after
+    #    `_resolve_auto_handoff_bytes` returns (simulating a disk swap right after verification!).
+    ledger = Ledger(paths.db_path)
+    repo = tmp_path / "decide_repo"
+    init_repo(repo)
+    agent = AgentRecord(
+        agent_id="codex",
+        adapter="codex",
+        display_name="Codex",
+        vendor="openai",
+        family="openai",
+        selected_binary="codex",
+        health=HealthLevel.L3,
+        default_model="flagship-model",
+        capabilities=["code_read", "code_write"],
+        model_options=[
+            ModelOption(
+                slug="flagship-model",
+                provider="openai",
+                provider_channel="codex:default",
+                family="openai",
+                tier=ModelTier.FLAGSHIP,
+                efforts=["high"],
+            )
+        ],
+    )
+    ledger.save_agent_record(agent)
+    monkeypatch.setattr(mcp_server.DiscoveryEngine, "discover", lambda *a, **kw: [agent])
+
+    tid = prep(ledger, repo, "decide-auto-toctou", write_scope=["core.py"])
+    ledger.enqueue_task_wait(task_id=tid, bucket_key="codex:default", pid=os.getpid())
+    claim = ledger.try_claim_queued_attempt(task_id=tid, bucket_key="codex:default", pid=os.getpid())
+    assert claim is not None
+    att, slot = claim
+    real_patch = auto_patch(tmp_path, tid, att)
+    clean_bytes = real_patch.read_bytes()
+    result = TaskExecutionResult(
+        run_id=RUN,
+        task_id=tid,
+        attempt=att,
+        state=TaskState.FAILED,
+        claimed=ClaimedReport(status="failed"),
+        observed=ObservedReport(
+            agent_id="codex",
+            family="openai",
+            cwd=str(repo),
+            exit_code=1,
+            duration_s=1.0,
+            diff_artifact_ref=str(real_patch),
+        ),
+    )
+    assert ledger.commit_attempt_result(result=result, slot_id=slot)
+
+    orig_resolve_bytes = mcp_server._resolve_auto_handoff_bytes
+    resolve_calls = 0
+
+    def _swap_after_single_verified_read(
+        t_row: dict[str, Any], *, paths: Any = None
+    ) -> tuple[Any, Path | None, bytes | None]:
+        nonlocal resolve_calls
+        resolve_calls += 1
+        out = orig_resolve_bytes(t_row, paths=paths)
+        # Immediately poison `diff.patch` on disk after the single verified read completes!
+        real_patch.write_bytes(b"POISONED_SECOND_READ_PAYLOAD\n")
+        return out
+
+    monkeypatch.setattr(mcp_server, "_resolve_auto_handoff_bytes", _swap_after_single_verified_read)
+    fresh_row = ledger.get_task(tid)
+    assert fresh_row is not None
+    receipt = json.loads(
+        mcp_server.oh_bros_decide(
+            RUN, tid, int(fresh_row["revision"]), "reroute", handoff_mode="auto", reroute_agent="codex"
+        )
+    )
+    assert receipt["ok"] is True, receipt
+    assert resolve_calls == 1
+    updated = ledger.get_task(tid)
+    assert updated is not None
+    brief_out = json.loads(updated["brief_json"])
+    assert brief_out["handoff_mode"] == "carry_diff"
+    carry_path = Path(brief_out["carry_patch_path"])
+    assert carry_path.read_bytes() == clean_bytes
+    assert b"POISONED_SECOND_READ_PAYLOAD" not in carry_path.read_bytes()
+    handoff_doc = Path(brief_out["upstream_refs"][-1])
+    assert "POISONED_SECOND_READ_PAYLOAD" not in handoff_doc.read_text(encoding="utf-8")

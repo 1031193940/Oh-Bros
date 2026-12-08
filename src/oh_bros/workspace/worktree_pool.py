@@ -349,10 +349,10 @@ class WorktreePool:
                 bucket = cur_bucket_resolved
 
         if in_bucket:
-            self._release_pooled(
+            if self._release_pooled(
                 bucket, repo_root, work_dir, base_commit, poisoned, task_id, generation, recorded
-            )
-            self._acquired.pop(key, None)
+            ):
+                self._acquired.pop(key, None)
             return
 
         self._acquired.pop(key, None)
@@ -425,7 +425,7 @@ class WorktreePool:
         task_id: str | None,
         generation: str | None,
         recorded: tuple[str | None, str] | None,
-    ) -> None:
+    ) -> bool:
         """Verify lock ownership, pin the slot with a maintenance lock, then reset/destroy OUTSIDE the mutex."""
         lock = self._lock_path(bucket, work_dir)
         maint_gen: str | None = None
@@ -435,34 +435,32 @@ class WorktreePool:
                 # No lock: only an unowned legacy release may proceed (and caller-recorded state is proof of a
                 # lock that vanished unexpectedly -> fail closed instead of clobbering the slot).
                 if task_id is not None or generation is not None or recorded is not None:
-                    return
+                    return False
                 mant = self._write_lock(lock, None, lease_mode="pid")
             else:
-                if generation is not None and info.get("generation") != generation:
-                    return
                 if task_id is not None and info.get("task_id") not in (None, task_id):
-                    return
-                if recorded is not None and generation is None and info.get("generation") != recorded[1]:
-                    return
-                pid = int(info.get("pid", 0) or 0)
-                live = self._lock_is_live(lock)
-                if pid not in (0, os.getpid()) and live:
-                    proved = (
-                        task_id is not None
-                        and task_id == info.get("task_id")
-                        and generation is not None
-                        and generation == info.get("generation")
-                    )
-                    if not proved:
-                        return
-                if (
-                    info.get("lease_mode") == "task"
-                    and live
-                    and task_id is None
-                    and recorded is None
-                    and pid != os.getpid()
-                ):
-                    return
+                    return False
+                if generation is not None:
+                    if info.get("generation") != generation:
+                        return False
+                    pid = int(info.get("pid", 0) or 0)
+                    if pid not in (0, os.getpid()) and self._lock_is_live(lock):
+                        if info.get("task_id") is not None and task_id != info.get("task_id"):
+                            return False
+                elif recorded is not None:
+                    if info.get("generation") != recorded[1]:
+                        return False
+                    if task_id is not None and recorded[0] not in (None, task_id):
+                        return False
+                    pid = int(info.get("pid", 0) or 0)
+                    if pid not in (0, os.getpid()) and self._lock_is_live(lock):
+                        return False
+                else:
+                    # Unowned release (this pool instance never acquired the slot or already released it):
+                    # refuse whenever the slot lock is live (same-PID repeat release, cross-instance live lock,
+                    # or live foreign PID/task lease). Only non-live locks may be reclaimed.
+                    if self._lock_is_live(lock):
+                        return False
                 mant = self._write_lock(lock, None, lease_mode="pid")
             maint_gen = mant
 
@@ -484,6 +482,7 @@ class WorktreePool:
             if current is not None and maint_gen is not None and current.get("generation") == maint_gen:
                 if not destroyed or not os.path.lexists(work_dir):
                     lock.unlink(missing_ok=True)
+        return True
 
     def _reset_pooled_worktree(self, wt: Path, base_commit: str) -> bool:
         r1 = _run_git(wt, ["checkout", "--force", "--detach", base_commit])

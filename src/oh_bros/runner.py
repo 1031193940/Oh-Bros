@@ -133,7 +133,8 @@ logger = logging.getLogger(__name__)
 HEARTBEAT_INTERVAL_S = 15.0
 LEASE_TTL_S = 120
 QUEUE_TTL_S = 60
-_SELFCHECK_JOIN_MIN_S = 60.0
+_ACTIVE_SELFCHECK_WORKTREES_LOCK = threading.Lock()
+_ACTIVE_SELFCHECK_WORKTREES: set[Path] = set()
 _HOST_TAMPERING_DETAIL = "Critical host metadata modified under worktree_unconfined: "
 _SHELL_TOOLS = frozenset({"command_execution", "pwsh", "bash", "shell"})
 _FILE_INSPECTION_TOOLS = frozenset({"read", "grep", "glob"})
@@ -876,10 +877,21 @@ def _non_neg_s(value: float) -> float:
     return round(float(value), 4)
 
 
+def _resolve_worktree_guard_key(path: Path) -> Path:
+    try:
+        return path.resolve()
+    except OSError:
+        return Path(os.path.abspath(os.fspath(path)))
+
+
+def _is_selfcheck_worktree_active(path: Path) -> bool:
+    key = _resolve_worktree_guard_key(path)
+    with _ACTIVE_SELFCHECK_WORKTREES_LOCK:
+        return key in _ACTIVE_SELFCHECK_WORKTREES
+
+
 def _selfcheck_join_timeout_s(brief_timeout_s: float, elapsed_s: float) -> float:
-    remaining = max(0.0, float(brief_timeout_s) - max(0.0, float(elapsed_s)))
-    floor = min(max(0.0, float(brief_timeout_s)), _SELFCHECK_JOIN_MIN_S)
-    return max(floor, remaining)
+    return max(0.0, float(brief_timeout_s) - max(0.0, float(elapsed_s)))
 
 
 def _build_phase_timings(
@@ -1122,6 +1134,7 @@ def execute_task(
         agent = ledger.get_agent_record(agent_id)
 
     # ── Step 1: Per-attempt execution fence (decoupled from model-channel quota) ─
+    initial_attempt = int(task_row.get("attempt") or 0)
     cfg = load_concurrency_config(paths)
     bucket_key = resolve_bucket_key(task_row, agent, agent_id)
     chan_limit = effective_channel_limit(cfg, bucket_key, agent.max_concurrency if agent else None)
@@ -1150,11 +1163,10 @@ def execute_task(
                 task_id,
                 **_supported_kwargs(
                     ledger.dequeue_task,
-                    attempt=int(task_row.get("attempt") or 0),
+                    attempt=initial_attempt,
                     pid=os.getpid(),
                 ),
             )
-        fresh = ledger.get_task(task_id) or task_row
         obs = _observed(
             agent_id=agent.agent_id if agent else agent_id,
             family=agent.family if agent else str(task_row["family"]),
@@ -1176,7 +1188,7 @@ def execute_task(
         res = TaskExecutionResult(
             run_id=task_row["run_id"],
             task_id=task_id,
-            attempt=int(fresh["attempt"]),
+            attempt=initial_attempt,
             state=TaskState.INTERRUPTED,
             claimed=ClaimedReport(status="failed", summary=obs.failure_detail),
             observed=obs,
@@ -1394,6 +1406,30 @@ def _run_claimed_attempt(
     project_root = Path(run_row["project_root"])
     run_dir = paths.runs_dir / task_row["run_id"]
     attempt_dir = run_dir / "tasks" / task_id / f"a{attempt}"
+    prompt_file = attempt_dir / "prompt.md"
+    ws: PreparedWorkspace | None = None
+    selfcheck_lock = threading.Lock()
+    selfcheck_thread: threading.Thread | None = None
+
+    def _selfcheck_is_alive() -> bool:
+        with selfcheck_lock:
+            worker_t = selfcheck_thread
+        return worker_t is not None and worker_t.is_alive()
+
+    def _clear_active_selfcheck_worktree_path() -> None:
+        if ws is None:
+            return
+        try:
+            current = ledger.get_task(task_id)
+            if (
+                current is None
+                or int(current.get("attempt") or 0) == attempt
+                or current.get("worktree_path") == str(ws.work_dir)
+            ):
+                ledger.set_task_paths(task_id, prompt_path=str(prompt_file), worktree_path="")
+        except Exception:
+            pass
+
     tracker = LiveActivityTracker(
         attempt_dir, run_id=task_row["run_id"], task_id=task_row["task_id"], attempt=attempt,
         agent_id=agent_id, family=task_row["family"], model=task_row.get("model"),
@@ -1417,6 +1453,8 @@ def _run_claimed_attempt(
     def finish_attempt(
         *, state: TaskState, obs: ObservedReport, claimed: ClaimedReport | None = None
     ) -> TaskExecutionResult:
+        if _selfcheck_is_alive():
+            _clear_active_selfcheck_worktree_path()
         if not obs.phase_timings:
             obs = obs.model_copy(update={"phase_timings": _current_phase_timings()})
         return _finish(
@@ -1435,7 +1473,6 @@ def _run_claimed_attempt(
     stderr_file = attempt_dir / "stderr.log"
     report_file = attempt_dir / "report.md"
     diff_file = attempt_dir / "diff.patch"
-    prompt_file = attempt_dir / "prompt.md"
     provider = task_row.get("provider") or (agent.vendor if agent else None)
     common_obs: dict[str, Any] = {
         "model": task_row.get("model"),
@@ -1484,11 +1521,13 @@ def _run_claimed_attempt(
                 **common_obs,
             )
             return finish_attempt(state=TaskState.FAILED, obs=obs)
+    if reuse_dir is not None and _is_selfcheck_worktree_active(reuse_dir):
+        # Never reuse a worktree while an older attempt's background SelfCheckPortal thread is still running on it.
+        reuse_dir = None
     is_git, toplevel, head_commit = detect_git_repo(project_root)
     host_root = toplevel or project_root
     base_commit = run_row.get("base_commit") or head_commit
 
-    ws: PreparedWorkspace | None = None
     slot_generation: str | None = None
     wt_start = time.monotonic()
     phase_state["_wt_start"] = wt_start
@@ -1593,18 +1632,12 @@ def _run_claimed_attempt(
 
     poisoned_workspace = True
     hydrated_baseline_dir: Path | None = None
-    selfcheck_lock = threading.Lock()
-    selfcheck_thread: threading.Thread | None = None
-
-    def _selfcheck_is_alive() -> bool:
-        with selfcheck_lock:
-            worker_t = selfcheck_thread
-        return worker_t is not None and worker_t.is_alive()
 
     def release_workspace() -> None:
         nonlocal poisoned_workspace
         if _selfcheck_is_alive():
             poisoned_workspace = True
+            _clear_active_selfcheck_worktree_path()
             # Never reset, reuse, or destroy `ws.work_dir` synchronously while an in-flight
             # background SelfCheckPortal frozen overlay is still active on it.
             if ws is not None and ws.disposable and ws.mode == "git_worktree" and ws.base_commit:
@@ -1932,7 +1965,7 @@ def _run_claimed_attempt(
     portal_tampering_detected = False
     portal_tampered_files: set[str] = set()
 
-    def _run_selfcheck_worker() -> None:
+    def _run_selfcheck_worker(guard_key: Path) -> None:
         nonlocal selfcheck_thread, portal_tampering_detected
         assert selfcheck_portal is not None
         try:
@@ -1954,6 +1987,8 @@ def _run_claimed_attempt(
         except Exception:
             logger.debug("Background SelfCheckPortal run failed", exc_info=True)
         finally:
+            with _ACTIVE_SELFCHECK_WORKTREES_LOCK:
+                _ACTIVE_SELFCHECK_WORKTREES.discard(guard_key)
             with selfcheck_lock:
                 if selfcheck_thread is threading.current_thread():
                     selfcheck_thread = None
@@ -1969,24 +2004,32 @@ def _run_claimed_attempt(
                 return
             if lease_lost.is_set() or not (attempt_dir / SELFCHECK_REQUEST_NAME).exists():
                 return
+            guard_key = _resolve_worktree_guard_key(ws.work_dir)
             worker_t = threading.Thread(
                 target=_run_selfcheck_worker,
+                args=(guard_key,),
                 name=f"oh-bros-selfcheck-{task_id}-a{attempt}",
                 daemon=True,
             )
             selfcheck_thread = worker_t
+            with _ACTIVE_SELFCHECK_WORKTREES_LOCK:
+                _ACTIVE_SELFCHECK_WORKTREES.add(guard_key)
             try:
                 worker_t.start()
             except Exception:
+                with _ACTIVE_SELFCHECK_WORKTREES_LOCK:
+                    _ACTIVE_SELFCHECK_WORKTREES.discard(guard_key)
                 selfcheck_thread = None
                 raise
 
-    def _join_in_flight_selfcheck(timeout_s: float = _SELFCHECK_JOIN_MIN_S) -> bool:
+    def _join_in_flight_selfcheck(timeout_s: float = 0.0) -> bool:
         with selfcheck_lock:
             worker_t = selfcheck_thread
         if worker_t is None or not worker_t.is_alive():
             return True
-        deadline = time.monotonic() + max(0.0, timeout_s)
+        if timeout_s <= 0.0:
+            return not worker_t.is_alive()
+        deadline = time.monotonic() + timeout_s
         while worker_t.is_alive() and not lease_lost.is_set():
             remaining = deadline - time.monotonic()
             if remaining <= 0.0:
@@ -2356,6 +2399,9 @@ def _run_claimed_attempt(
                 # Avoid Git and verification commands after the worker changes Git configuration or hooks.
                 return finish_attempt(state=TaskState.FAILED, obs=obs)
         if worker_error is not None:
+            if _selfcheck_is_alive():
+                poisoned_workspace = True
+                _clear_active_selfcheck_worktree_path()
             raise worker_error
 
         if lease_lost.is_set():
@@ -2496,6 +2542,7 @@ def _run_claimed_attempt(
             # a background SelfCheckPortal frozen overlay is still active on it, and never allow
             # SUCCEEDED or inner-heal while selfcheck is still running.
             poisoned_workspace = True
+            _clear_active_selfcheck_worktree_path()
             with selfcheck_lock:
                 portal_tampered_now = portal_tampering_detected
                 portal_tampered_files_now = set(portal_tampered_files)
