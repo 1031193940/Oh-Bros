@@ -68,6 +68,13 @@ _FILE_TARGET_INPUT_KEYS = frozenset({
 })
 _CONTEXT_PATH_INPUT_KEYS = frozenset({"cwd", "workdir", "work_dir"})
 _TERMINAL_TOOL_STATUSES = frozenset({"completed", "failed", "error", "cancelled", "canceled"})
+_TTFT_SESSION_UPDATES = frozenset({
+    "agent_thought_chunk",
+    "agent_message_chunk",
+    "tool_call",
+    "tool_call_update",
+    "usage_update",
+})
 _FILE_INSPECTION_TOOLS = frozenset({"read", "grep", "glob"})
 _CONTENT_PATH_RE = re.compile(
     r"^\s*(?:writing|editing|reading|modifying|creating|deleting|removing|listing|searching)"
@@ -466,6 +473,7 @@ class ACPTurnResult:
     cost_usd: float | None = None
     context_used: int | None = None
     context_size: int | None = None
+    first_event_ts: float | None = None
 
 
 class ACPClientSession:
@@ -537,6 +545,7 @@ class ACPClientSession:
         self._cost_usd: float | None = None
         self._context_used: int | None = None
         self._context_size: int | None = None
+        self._first_event_ts: float | None = None
         self._eof_seen = False
 
     def _next_request_id(self) -> int:
@@ -755,6 +764,9 @@ class ACPClientSession:
         if not track_turn:
             self._write_event_json({"type": "acp.update", "sessionUpdate": update_type, "update": update})
             return
+
+        if self._first_event_ts is None and update_type in _TTFT_SESSION_UPDATES:
+            self._first_event_ts = time.monotonic()
 
         if update_type == "agent_thought_chunk":
             text = _extract_content_text(update.get("content"))
@@ -1232,7 +1244,9 @@ class ACPClientSession:
 
                     # 3. session/set_config_option (model, thinking, mode — refreshing configOptions each step)
                     config_options = open_result.get("configOptions")
-                    for config_id, candidates in self._desired_config_steps(model=model, effort=effort):
+                    desired_steps = self._desired_config_steps(model=model, effort=effort)
+                    requested_configs: list[tuple[str, str]] = []
+                    for config_id, candidates in desired_steps:
                         value = self._pick_config_value(config_options, config_id, candidates)
                         if value is None:
                             if strict and self._config_option_present(config_options, config_id):
@@ -1290,6 +1304,7 @@ class ACPClientSession:
                                     f"strict_config: ACP {config_id} not confirmed as {value!r} "
                                     f"(currentValue={confirmed!r})"
                                 )
+                            requested_configs.append((config_id, value))
                         elif config_id == "mode":
                             # Mode update returned empty/non-matching result without updated configOptions.
                             _, cur_mode = self._current_config_value(config_options, "mode")
@@ -1297,6 +1312,30 @@ class ACPClientSession:
                                 should_force_kill = True
                                 return self._fallback_result(
                                     f"session/set_config_option(mode={value}) returned unconfirmed result"
+                                )
+                            requested_configs.append((config_id, value))
+
+                    # Final strict_config verification against the final configOptions snapshot so a later
+                    # set_config_option (e.g. mode=default) can never silently revert an earlier model/thinking.
+                    if strict:
+                        for cfg_id, expected_val in requested_configs:
+                            present, final_val = self._current_config_value(config_options, cfg_id)
+                            if not present or final_val != expected_val:
+                                should_force_kill = True
+                                return self._fallback_result(
+                                    f"strict_config: final ACP {cfg_id} drifted from {expected_val!r} "
+                                    f"(present={present}, currentValue={final_val!r})"
+                                )
+                        applied_ids = {cfg_id for cfg_id, _ in requested_configs}
+                        for cfg_id, candidates in desired_steps:
+                            if cfg_id in applied_ids:
+                                continue
+                            present, final_val = self._current_config_value(config_options, cfg_id)
+                            if present and final_val not in candidates:
+                                should_force_kill = True
+                                return self._fallback_result(
+                                    f"strict_config: final ACP {cfg_id} is {final_val!r}, "
+                                    f"expected one of {candidates!r}"
                                 )
 
                     # Confirm permission-enforcing mode is active before crossing turn-dispatch boundary.
@@ -1504,6 +1543,7 @@ class ACPClientSession:
                 cost_usd=self._cost_usd,
                 context_used=self._context_used,
                 context_size=self._context_size,
+                first_event_ts=self._first_event_ts,
             )
         except Exception as exc:
             if self._turn_dispatched:

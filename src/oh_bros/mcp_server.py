@@ -165,6 +165,7 @@ _QUICK_DISCOVERY_TTL_S = 30.0
 _QUICK_DISCOVERY_MAX_ENTRIES = 16
 _quick_discovery_lock = threading.Lock()
 _quick_discovery_cache: dict[str, tuple[float, list[AgentRecord]]] = {}
+_DISCOVERY_CACHE_GEN: int = 0
 
 
 def _quick_discovery_cache_key(paths: OhBrosPaths) -> str:
@@ -183,16 +184,20 @@ def _quick_discovery_cached(ledger: Ledger, paths: OhBrosPaths) -> list[AgentRec
         hit = _quick_discovery_cache.get(key)
         if hit is not None and 0 <= now - hit[0] < _QUICK_DISCOVERY_TTL_S:
             return list(hit[1])
+        gen = _DISCOVERY_CACHE_GEN
     records = DiscoveryEngine(ledger, paths=paths).discover(mode="quick")
     with _quick_discovery_lock:
-        if len(_quick_discovery_cache) >= _QUICK_DISCOVERY_MAX_ENTRIES:
-            _quick_discovery_cache.clear()
-        _quick_discovery_cache[key] = (now, list(records))
+        if _DISCOVERY_CACHE_GEN == gen:
+            if len(_quick_discovery_cache) >= _QUICK_DISCOVERY_MAX_ENTRIES:
+                _quick_discovery_cache.clear()
+            _quick_discovery_cache[key] = (now, list(records))
     return records
 
 
 def _invalidate_quick_discovery_cache() -> None:
+    global _DISCOVERY_CACHE_GEN
     with _quick_discovery_lock:
+        _DISCOVERY_CACHE_GEN += 1
         _quick_discovery_cache.clear()
 
 
@@ -692,9 +697,11 @@ def oh_bros_discover(
     ledger = Ledger(paths.db_path)
     engine = DiscoveryEngine(ledger, paths=paths)
     mode = "probe" if probe else ("full" if refresh else "quick")
-    if refresh or reset_breaker:
+    if refresh or probe or reset_breaker:
         _invalidate_quick_discovery_cache()
     records = engine.discover(mode=mode, reset_breaker=reset_breaker)
+    if refresh or probe or reset_breaker:
+        _invalidate_quick_discovery_cache()
 
     policy, prefs, policy_err = load_routing_policy_safe(paths)
     roster_path = _persist_full_roster(paths, records, mode, policy, policy_err)
@@ -1836,6 +1843,7 @@ def oh_bros_decide(
         if handoff is not None and handoff_unique:
             _discard_handoff(handoff)
         return _err(str(exc))
+    _invalidate_quick_discovery_cache()
 
     integration_info: dict[str, Any] | None = None
     if dec_kind == DecisionKind.ACCEPT:

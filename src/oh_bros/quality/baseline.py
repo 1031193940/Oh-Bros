@@ -24,6 +24,7 @@ import hashlib
 import hmac
 import os
 import re
+import secrets
 import shutil
 import signal
 import sqlite3
@@ -39,8 +40,10 @@ from typing import IO
 
 from oh_bros.contracts import AcceptanceCriterion
 from oh_bros.execution.process_tree import IS_WINDOWS, ManagedProcess, spawn_managed_process
+from oh_bros.paths import resolve_paths
 from oh_bros.storage.sqlite_ledger import Ledger
 from oh_bros.workspace.hydrate import (
+    ENV_SELECTION_KEYS,
     build_isolated_env,
     build_shell_invocation,
     is_path_within,
@@ -57,7 +60,9 @@ TIMEOUT_EXIT_CODE = 124
 TIMEOUT_CASE = "<timeout>"
 BASELINE_CACHE_VERSION = "v3"
 BASELINE_LOCKFILES = ("uv.lock", "pyproject.toml", "package-lock.json", "Cargo.lock", "go.sum")
-_BASELINE_ENV_HMAC_KEY = b"oh-bros/baseline-cache/env/v3"
+_HMAC_KEY_LOCK = threading.Lock()
+_HMAC_KEY_CACHE: dict[str, bytes] = {}
+_HMAC_KEY_FALLBACK: bytes | None = None
 DEFAULT_CHECK_TIMEOUT_S = 600.0
 LAUNCH_FAILURE_EXIT_CODES = frozenset({126, 127, 9009})
 _LAUNCH_FAILURE_MARKERS = (
@@ -421,9 +426,103 @@ def restore_tree_state(state: TreeState) -> tuple[list[str], list[str]]:
 # ── Baseline cache ──────────────────────────────────────────────────────────
 
 
+def _get_baseline_env_hmac_key() -> bytes:
+    """Return a lazily persisted local 32-byte HMAC key scoped to `resolve_paths().data_dir`."""
+    global _HMAC_KEY_FALLBACK
+    data_dir = resolve_paths().data_dir
+    cache_key = os.path.normcase(os.path.abspath(str(data_dir)))
+    with _HMAC_KEY_LOCK:
+        cached = _HMAC_KEY_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+        key_path = data_dir / ".baseline_hmac_key"
+        try:
+            existing = key_path.read_bytes()
+            if len(existing) == 32:
+                _HMAC_KEY_CACHE[cache_key] = existing
+                return existing
+        except OSError:
+            pass
+        key = secrets.token_bytes(32)
+        tmp_path: Path | None = None
+        try:
+            data_dir.mkdir(parents=True, exist_ok=True)
+            staged = data_dir / f".baseline_hmac_key.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+            tmp_path = staged
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+            fd = os.open(str(staged), flags, 0o600)
+            try:
+                os.write(fd, key)
+            finally:
+                os.close(fd)
+            if not IS_WINDOWS:
+                try:
+                    os.chmod(staged, 0o600)
+                except OSError:
+                    pass
+            try:
+                existing = key_path.read_bytes()
+                if len(existing) == 32:
+                    key = existing
+                else:
+                    os.replace(staged, key_path)
+                    tmp_path = None
+            except OSError:
+                os.replace(staged, key_path)
+                tmp_path = None
+            if not IS_WINDOWS:
+                try:
+                    os.chmod(key_path, 0o600)
+                except OSError:
+                    pass
+            _HMAC_KEY_CACHE[cache_key] = key
+            return key
+        except OSError:
+            if _HMAC_KEY_FALLBACK is None:
+                _HMAC_KEY_FALLBACK = secrets.token_bytes(32)
+            _HMAC_KEY_CACHE[cache_key] = _HMAC_KEY_FALLBACK
+            return _HMAC_KEY_FALLBACK
+        finally:
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+
+def effective_allowlist_env(
+    project_root: Path,
+    env_allowlist: list[str],
+    extra_env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Compute effective allowlisted env values matching `run_trusted_check_command` precedence:
+    inherited `os.environ` (minus `ENV_SELECTION_KEYS` & `PYTHONDONTWRITEBYTECODE`; `PYTHONUTF8="1"`)
+    < `extra_env` < `<project_root>/.env` allowlisted values."""
+    if not env_allowlist:
+        return {}
+    allowed = set(env_allowlist)
+    eff: dict[str, str] = {}
+    for name in env_allowlist:
+        if name == "PYTHONUTF8":
+            eff[name] = "1"
+            continue
+        if name in ENV_SELECTION_KEYS or name.upper() in ENV_SELECTION_KEYS or name == "PYTHONDONTWRITEBYTECODE":
+            continue
+        val = os.environ.get(name)
+        if val is not None:
+            eff[name] = val
+    if extra_env:
+        for k, v in extra_env.items():
+            if k in allowed:
+                eff[k] = str(v)
+    injected = load_allowed_verification_env(project_root, env_allowlist)
+    eff.update(injected)
+    return eff
+
+
 def _effective_env_digest(allowlist: list[str], effective_env: Mapping[str, str] | None) -> str:
     """Keyed HMAC digest of the allowlisted env values (raw secret values never appear in the key)."""
-    mac = hmac.new(_BASELINE_ENV_HMAC_KEY, digestmod=hashlib.sha256)
+    mac = hmac.new(_get_baseline_env_hmac_key(), digestmod=hashlib.sha256)
     env = effective_env or {}
     for name in allowlist:
         value = env.get(name)
@@ -555,7 +654,7 @@ def ensure_baseline(
     lock_timeout = max(60.0, _resolve_timeout(None) + 30.0)
     db_path = getattr(ledger, "db_path", None)
     lock_dir = Path(db_path).parent / "workspace_locks" if db_path is not None else None
-    effective_env = load_allowed_verification_env(project_root, contract.verification.env_allowlist)
+    effective_env = effective_allowlist_env(project_root, contract.verification.env_allowlist, extra_env=extra_env)
 
     for ac in runnable:
         check_key = baseline_cache_key(ac, contract, project_root=project_root, effective_env=effective_env)

@@ -159,6 +159,7 @@ def _default_session() -> dict[str, Any]:
         "started_at": _utc_now_iso(),
         "core_files": [],
         "edit_workspaces": [],
+        "preexisting_dirty": {},
         "reminded_delegate": False,
         "reminded_stop_pending": [],
         "reminded_stop_review": False,
@@ -413,13 +414,26 @@ def handle_session_start(payload: dict[str, Any]) -> dict[str, Any]:
     trusted_subagent = _is_trusted_subagent(payload)
     has_token = _has_oh_bros_task_token(payload)
     session_path = _session_path(payload, paths.data_dir)
+    ws_root = _workspace_root(payload)
     already_subagent = False
+    preexisting_dirty: dict[str, list[Any]] | None = None
+    if session_path is not None and not session_path.exists() and ws_root and _is_git_workspace(Path(ws_root)):
+        dirty_now, scan_ok = _discover_dirty_core_files(ws_root)
+        if scan_ok:
+            preexisting_dirty = {_normalize_root(fp): _file_fingerprint(fp) for fp in dirty_now}
 
     if session_path is not None:
         with suppress(OSError, ValueError), _session_lock(session_path):
-            state = _load_session(session_path, _workspace_root(payload))
+            existed = session_path.exists()
+            state = _load_session(session_path, ws_root)
+            changed = False
+            if not existed and preexisting_dirty is not None:
+                state["preexisting_dirty"] = preexisting_dirty
+                changed = True
             if trusted_subagent and state.get("is_subagent") is not True:
                 state["is_subagent"] = True
+                changed = True
+            if changed:
                 _write_session(session_path, state)
             already_subagent = state.get("is_subagent") is True
 
@@ -938,12 +952,30 @@ def handle_post_tool(payload: dict[str, Any]) -> dict[str, Any]:
         if workspace_root is not None or source_path is not None:
             session_path = _session_path(payload, resolve_paths().data_dir)
             if session_path is not None:
+                preexisting_dirty: dict[str, list[Any]] | None = None
+                if not session_path.exists() and workspace_root and _is_git_workspace(Path(workspace_root)):
+                    dirty_now, scan_ok = _discover_dirty_core_files(workspace_root)
+                    if scan_ok:
+                        source_norm = _normalize_root(source_path) if source_path else None
+                        preexisting_dirty = {
+                            _normalize_root(fp): _file_fingerprint(fp)
+                            for fp in dirty_now
+                            if _normalize_root(fp) != source_norm
+                        }
                 with _session_lock(session_path):
+                    existed = session_path.exists()
                     state = _load_session(session_path, workspace_root)
+                    changed = False
+                    if not existed and preexisting_dirty is not None:
+                        state["preexisting_dirty"] = preexisting_dirty
+                        changed = True
                     if source_path is not None:
                         core_files = set(state["core_files"])
                         if source_path not in core_files:
                             state["core_files"] = sorted(core_files | {source_path})
+                        raw_pre = state.get("preexisting_dirty")
+                        if isinstance(raw_pre, dict):
+                            raw_pre.pop(_normalize_root(source_path), None)
                         edit_ws = workspace_root or state.get("workspace_root")
                         if isinstance(edit_ws, str) and edit_ws:
                             raw_ews = state.get("edit_workspaces")
@@ -955,6 +987,8 @@ def handle_post_tool(payload: dict[str, Any]) -> dict[str, Any]:
                         state["edit_seq"] = _int_field(state.get("edit_seq")) + 1
                         state["stop_review_blocks"] = 0
                         state["reminded_stop_review"] = False
+                        changed = True
+                    if changed:
                         _write_session(session_path, state)
     return {}
 
@@ -1195,24 +1229,79 @@ def _count_git_changed_lines(core_files: list[str], workspace_root: str | None) 
     return total_lines
 
 
-def _discover_dirty_core_files(workspace_root: str | None) -> list[str]:
+def _is_git_workspace(root: Path) -> bool:
+    """True when `root` (or an ancestor up to `GIT_CEILING_DIRECTORIES` / fs root) contains `.git`."""
+    try:
+        cur = Path(os.path.realpath(str(root)))
+    except OSError:
+        return False
+    if not cur.is_dir():
+        return False
+    raw_ceilings = os.environ.get("GIT_CEILING_DIRECTORIES", "")
+    ceilings: set[str] = set()
+    for entry in raw_ceilings.split(os.pathsep):
+        entry = entry.strip()
+        if entry:
+            with suppress(OSError):
+                ceilings.add(os.path.normcase(os.path.realpath(entry)))
+    while True:
+        with suppress(OSError):
+            if (cur / ".git").exists():
+                return True
+        if os.path.normcase(str(cur)) in ceilings:
+            return False
+        parent = cur.parent
+        if parent == cur or os.path.normcase(str(parent)) in ceilings:
+            return False
+        cur = parent
+
+
+def _file_fingerprint(raw_path: str) -> list[Any]:
+    """Compact fingerprint `(size, mtime_ns, sha256_prefix)` for detecting post-session mutations."""
+    try:
+        st = os.stat(raw_path)
+    except OSError:
+        return ["missing"]
+    digest = ""
+    if st.st_size <= 1_048_576:
+        try:
+            digest = sha256(Path(raw_path).read_bytes()).hexdigest()[:16]
+        except OSError:
+            return ["unreadable"]
+    return [int(st.st_size), int(st.st_mtime_ns), digest]
+
+
+def _max_dirty_mtime_iso(dirty_files: list[str]) -> str | None:
+    """Return max UTC ISO mtime across `dirty_files`, or `_utc_now_iso()` when a tracked file was deleted."""
+    max_dt: datetime | None = None
+    for raw_path in dirty_files:
+        try:
+            st = os.stat(raw_path)
+            dt = datetime.fromtimestamp(st.st_mtime, tz=timezone.utc)
+        except OSError:
+            return _utc_now_iso()
+        if max_dt is None or dt > max_dt:
+            max_dt = dt
+    return max_dt.isoformat() if max_dt is not None else None
+
+
+def _discover_dirty_core_files(workspace_root: str | None) -> tuple[list[str], bool]:
     """Git-truth dirty/untracked core files (bounded by `_STOP_GIT_TIMEOUT_S`).
 
-    Shell-command writes (`run_command` redirection, `sed -i`, inline Python writes) never pass through
-    `handle_post_tool`, so the Stop gate must also consult the workspace itself instead of trusting only
-    session-tracked edits.
+    Returns `(dirty_core_files, scan_ok)`. Outside a Git workspace returns `([], True)`;
+    inside a Git workspace, git timeout or non-zero `git status` returns `([], False)` so Stop fails closed.
     """
     if not workspace_root:
-        return []
+        return [], True
     root = Path(workspace_root)
-    if not root.is_dir():
-        return []
+    if not root.is_dir() or not _is_git_workspace(root):
+        return [], True
     try:
         top_res = _run_git_stop(root, ["rev-parse", "--show-toplevel"])
     except (OSError, subprocess.SubprocessError):
-        return []
+        return [], False
     if top_res.returncode != 0 or not top_res.stdout.strip():
-        return []
+        return [], False
     repo_top = Path(top_res.stdout.strip())
 
     names: set[str] = set()
@@ -1222,9 +1311,9 @@ def _discover_dirty_core_files(workspace_root: str | None) -> list[str]:
             ["-c", "core.quotePath=false", "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames"],
         )
     except (OSError, subprocess.SubprocessError):
-        return []
+        return [], False
     if status_res.returncode != 0:
-        return []
+        return [], False
     for record in (status_res.stdout or "").split("\0"):
         if len(record) > 3:
             names.add(record[3:])
@@ -1232,6 +1321,8 @@ def _discover_dirty_core_files(workspace_root: str | None) -> list[str]:
         diff_res = _run_git_stop(repo_top, ["-c", "core.quotePath=false", "diff", "--name-only", "-z", "HEAD"])
         if diff_res.returncode == 0:
             names.update(entry for entry in (diff_res.stdout or "").split("\0") if entry)
+    except subprocess.TimeoutExpired:
+        return [], False
     except (OSError, subprocess.SubprocessError):
         pass
 
@@ -1243,7 +1334,7 @@ def _discover_dirty_core_files(workspace_root: str | None) -> list[str]:
         if any(part.lower() in _IGNORED_DIRS for part in candidate.parts[:-1]):
             continue
         found.append(os.path.normcase(str(repo_top / rel)))
-    return found
+    return found, True
 
 
 def _has_fresh_passing_external_review(
@@ -1411,6 +1502,8 @@ def handle_stop(payload: dict[str, Any]) -> dict[str, Any]:
                     _write_session(session_path, state)
                     return _pending_reminder(new_ids)
             core_files = list(state["core_files"])
+            raw_pre = state.get("preexisting_dirty")
+            preexisting_dirty = raw_pre if isinstance(raw_pre, dict) else {}
             raw_ews = state.get("edit_workspaces")
             if isinstance(raw_ews, list) and raw_ews:
                 review_workspaces = [ws if isinstance(ws, str) else "" for ws in raw_ews]
@@ -1420,28 +1513,55 @@ def handle_stop(payload: dict[str, Any]) -> dict[str, Any]:
             raw_last_edit = state.get("last_edit_at")
             last_edit_at = raw_last_edit if isinstance(raw_last_edit, str) and raw_last_edit else state["started_at"]
 
-        # Phase 2: Out of lock — git-truth core-file discovery (shell writes leave no hook trace),
-        # then git diff / untracked line counting + read-only SQLite checks.
-        if not core_files and isinstance(effective_root, str) and effective_root:
-            core_files = _discover_dirty_core_files(effective_root)
+        # Phase 2: Out of lock — ALWAYS union session core_files with git-truth dirty/untracked core files
+        # (mixed tool+shell edits & post-review shell writes), then count lines + verify external review.
+        dirty_core_files: list[str] = []
+        git_scan_ok = True
+        if isinstance(effective_root, str) and effective_root:
+            discovered, git_scan_ok = _discover_dirty_core_files(effective_root)
+            for fp in discovered:
+                fp_norm = _normalize_root(fp)
+                if fp_norm in preexisting_dirty and _file_fingerprint(fp) == preexisting_dirty[fp_norm]:
+                    continue
+                dirty_core_files.append(fp)
+            if (dirty_core_files or not git_scan_ok) and effective_root not in review_workspaces:
+                review_workspaces.append(effective_root)
+
+        seen_core = {_normalize_root(p) for p in core_files}
+        merged_core_files = list(core_files)
+        for fp in dirty_core_files:
+            fp_norm = _normalize_root(fp)
+            if fp_norm not in seen_core:
+                seen_core.add(fp_norm)
+                merged_core_files.append(fp)
+
         candidate_allow: dict[str, Any] | None = None
-        needs_review = len(core_files) >= 2
+        needs_review = (not git_scan_ok) or len(merged_core_files) >= 2
         if not needs_review:
             diff_root = (
                 review_workspaces[0]
                 if len(review_workspaces) == 1 and review_workspaces[0]
                 else effective_root
             )
-            changed_lines = _count_git_changed_lines(core_files, diff_root)
+            changed_lines = _count_git_changed_lines(merged_core_files, diff_root)
             needs_review = changed_lines > _STOP_FAST_PATH_LINE_LIMIT
         if not needs_review:
             candidate_allow = {"decision": "allow"}
         else:
             from oh_bros.discovery.engine import resolve_host_native_family
 
+            effective_last_edit_at = last_edit_at
+            if dirty_core_files:
+                dirty_mtime_iso = _max_dirty_mtime_iso(dirty_core_files)
+                if dirty_mtime_iso is not None:
+                    base_dt = _parse_utc_dt(effective_last_edit_at)
+                    dirty_dt = _parse_utc_dt(dirty_mtime_iso)
+                    if dirty_dt is not None and (base_dt is None or dirty_dt > base_dt):
+                        effective_last_edit_at = dirty_mtime_iso
+
             host_family = resolve_host_native_family(paths)[0]
-            review_passed = bool(review_workspaces) and all(
-                bool(ws) and _has_fresh_passing_external_review(paths.db_path, ws, last_edit_at, host_family)
+            review_passed = git_scan_ok and bool(review_workspaces) and all(
+                bool(ws) and _has_fresh_passing_external_review(paths.db_path, ws, effective_last_edit_at, host_family)
                 for ws in review_workspaces
             )
             if review_passed:

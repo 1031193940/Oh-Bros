@@ -28,6 +28,8 @@ WORKSPACE_DIFF_IMPLICIT_FAMILY = "google"
 BLIND_REVIEW_MAX_DIFF_CHARS = 64_000
 _MAX_UNTRACKED_FILE_BYTES = BLIND_REVIEW_MAX_DIFF_CHARS
 _MAX_DIFF_CHARS = BLIND_REVIEW_MAX_DIFF_CHARS
+_DIFF_BATCH_MAX_PATHS = 150
+_DIFF_BATCH_MAX_CHARS = 12_000
 _SKIP_DIRS = {".git", ".venv", "node_modules", "__pycache__", ".oh-bros-cargo-target"}
 _TARGET_SAFE_RE = re.compile(r"[^A-Za-z0-9._-]")
 
@@ -144,6 +146,37 @@ def _add_file_section(rel: str, data: bytes) -> str:
     return header + f"@@ -0,0 +1,{len(lines)} @@\n" + body + truncated
 
 
+def _chunk_diff_pathspecs(
+    pairs: list[tuple[str, str]],
+    *,
+    max_paths: int = _DIFF_BATCH_MAX_PATHS,
+    max_chars: int = _DIFF_BATCH_MAX_CHARS,
+) -> list[list[str]]:
+    """Group `(old, new)` pairs into argv-safe pathspec batches bounded by count and total char/byte length."""
+    batches: list[list[str]] = []
+    current: list[str] = []
+    seen: set[str] = set()
+    cur_len = 0
+    for old, new in pairs:
+        unit = [p for p in dict.fromkeys((old, new)) if p not in seen]
+        if not unit:
+            continue
+        unit_len = sum(max(len(p), len(p.encode("utf-8", errors="replace"))) + 3 for p in unit)
+        if current and (len(current) + len(unit) > max_paths or cur_len + unit_len > max_chars):
+            batches.append(current)
+            current = []
+            seen = set()
+            cur_len = 0
+            unit = list(dict.fromkeys((old, new)))
+            unit_len = sum(max(len(p), len(p.encode("utf-8", errors="replace"))) + 3 for p in unit)
+        current.extend(unit)
+        seen.update(unit)
+        cur_len += unit_len
+    if current:
+        batches.append(current)
+    return batches
+
+
 def _workspace_diff_git(project_root: Path, paths: list[str] | None, *refs: str) -> tuple[str, set[str]]:
     args = ["--literal-pathspecs", "-c", "core.quotePath=false", "diff", "--no-ext-diff", "--no-textconv", "--find-renames"]
     fields = iter(_run_git(project_root, [*args, "--name-status", "-z", *refs]).stdout.split("\0"))
@@ -157,18 +190,17 @@ def _workspace_diff_git(project_root: Path, paths: list[str] | None, *refs: str)
             pairs.append((old, new))
     sections: list[str] = []
     if pairs:
-        # ONE batched content diff over every visible changed file (no O(N) subprocess storm), split
-        # back into per-file sections on `diff --git` boundaries; only a file the batch failed to
-        # resolve falls back to an individual diff.
-        specs = list(dict.fromkeys(p for pair in pairs for p in pair))
-        batched = _run_git(project_root, [*args, "--ignore-cr-at-eol", *refs, "--", *specs]).stdout or ""
+        # Batched content diff bounded by count and command-line length (keeps <=150 normal files in
+        # ONE subprocess while avoiding Windows CreateProcess 32,767-char overflow on 400+ files).
         by_target: dict[str, str] = {}
-        for chunk in re.split(r"(?m)^(?=diff --git )", batched):
-            if not chunk.startswith("diff --git "):
-                continue
-            pair = re.fullmatch(r"diff --git a/(.+?) b/(.+)", chunk.partition("\n")[0])
-            if pair:
-                by_target[pair.group(2)] = chunk
+        for batch in _chunk_diff_pathspecs(pairs):
+            batched = _run_git(project_root, [*args, "--ignore-cr-at-eol", *refs, "--", *batch]).stdout or ""
+            for chunk in re.split(r"(?m)^(?=diff --git )", batched):
+                if not chunk.startswith("diff --git "):
+                    continue
+                pair = re.fullmatch(r"diff --git a/(.+?) b/(.+)", chunk.partition("\n")[0])
+                if pair:
+                    by_target[pair.group(2)] = chunk
         for old, new in pairs:
             section = by_target.get(new)
             if section is None:

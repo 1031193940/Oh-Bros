@@ -20,7 +20,7 @@ import re
 import sqlite3
 import sys
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
@@ -1323,10 +1323,13 @@ class Ledger:
         *,
         result: TaskExecutionResult,
         slot_id: str | None = None,
+        phase_timings: dict[str, Any] | AttemptPhaseTimings | None = None,
+        checks: list[VerificationCheckResult] | None = None,
+        cache_hits: dict[str, bool] | None = None,
     ) -> bool:
-        """Commit terminal attempt state only if fencing token (`attempt`) matches!
+        """Commit terminal attempt state, telemetry, phase timings, and check runs atomically.
 
-        Prevents stale/disconnected runners from overwriting newer attempts.
+        Fenced by `attempt` so stale/disconnected runners can never overwrite newer attempts.
         """
         now = utc_now_iso()
         with self._tx(immediate=True) as conn:
@@ -1421,6 +1424,14 @@ class Ledger:
                     result.observed.output_tokens,
                 ),
             )
+            if phase_timings:
+                self.record_attempt_phases(
+                    result.run_id, result.task_id, result.attempt, phase_timings, _conn=conn, _now=now
+                )
+            if checks:
+                self.record_check_runs(
+                    result.run_id, result.task_id, result.attempt, checks, cache_hits=cache_hits, _conn=conn, _now=now
+                )
             conn.execute(
                 "UPDATE runs SET updated_at = ? WHERE run_id = ?", (now, result.run_id)
             )
@@ -2395,12 +2406,15 @@ class Ledger:
         task_id: str,
         attempt: int,
         timings: dict[str, Any] | AttemptPhaseTimings,
+        *,
+        _conn: sqlite3.Connection | None = None,
+        _now: str | None = None,
     ) -> None:
         raw = timings.model_dump() if isinstance(timings, AttemptPhaseTimings) else dict(timings or {})
-        now = utc_now_iso()
+        now = _now or utc_now_iso()
         sec_vals = [float(raw.get(k, 0.0) or 0.0) for k in _PHASE_SECOND_KEYS]
         hit_vals = [1 if raw.get(k) else 0 for k in _PHASE_HIT_KEYS]
-        with self._tx(immediate=True) as conn:
+        with nullcontext(_conn) if _conn is not None else self._tx(immediate=True) as conn:
             conn.execute(
                 """
                 INSERT INTO attempt_phases(
@@ -2452,11 +2466,13 @@ class Ledger:
         checks: list[VerificationCheckResult],
         *,
         cache_hits: dict[str, bool] | None = None,
+        _conn: sqlite3.Connection | None = None,
+        _now: str | None = None,
     ) -> None:
         if not checks:
             return
-        now = utc_now_iso()
-        with self._tx(immediate=True) as conn:
+        now = _now or utc_now_iso()
+        with nullcontext(_conn) if _conn is not None else self._tx(immediate=True) as conn:
             for chk in checks:
                 is_cached = bool(cache_hits.get(chk.id)) if cache_hits is not None else False
                 conn.execute(

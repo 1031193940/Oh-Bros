@@ -38,7 +38,6 @@ import uuid
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, field
-from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -977,16 +976,21 @@ def _finish(
         observed=obs,
     )
     res.digest = _build_digest(res)
-    committed = ledger.commit_attempt_result(result=res, slot_id=slot_id)
+    commit_extra = _supported_kwargs(
+        ledger.commit_attempt_result,
+        phase_timings=obs.phase_timings or None,
+        checks=list(obs.checks) if obs.checks else None,
+    )
+    committed = ledger.commit_attempt_result(result=res, slot_id=slot_id, **commit_extra)
     if committed:
-        if obs.phase_timings and hasattr(ledger, "record_attempt_phases"):
+        if "phase_timings" not in commit_extra and obs.phase_timings and hasattr(ledger, "record_attempt_phases"):
             ledger.record_attempt_phases(
                 run_id=task_row["run_id"],
                 task_id=task_row["task_id"],
                 attempt=attempt,
                 timings=obs.phase_timings,
             )
-        if obs.checks and hasattr(ledger, "record_check_runs"):
+        if "checks" not in commit_extra and obs.checks and hasattr(ledger, "record_check_runs"):
             ledger.record_check_runs(
                 run_id=task_row["run_id"],
                 task_id=task_row["task_id"],
@@ -1098,6 +1102,7 @@ def execute_task(
     start_ts = time.monotonic()
     attempt_cleanup = ExitStack()
     crash_context = {"sandbox_mode_used": SANDBOX_NATIVE, "cwd": str(project_root)}
+    phase_state: dict[str, Any] = {}
     try:
         # A decision (e.g. `reroute`) may have changed brief/agent/model while we waited in the queue:
         # everything below must use the POST-claim row, never the pre-queue snapshot.
@@ -1129,6 +1134,7 @@ def execute_task(
             lease_lost=lease_lost,
             attempt_cleanup=attempt_cleanup,
             crash_context=crash_context,
+            phase_state=phase_state,
         )
     except Exception as exc:
         # Crash-safe state machine: never strand the task in RUNNING with no live runner.
@@ -1136,6 +1142,22 @@ def execute_task(
             current = ledger.get_task(task_id)
             # Only repair an attempt that is still ours and uncommitted (a decision may have fenced it out).
             if current is not None and current["state"] == TaskState.RUNNING.value and int(current["attempt"]) == attempt:
+                now_crash = time.monotonic()
+                wt_s = float(phase_state.get("worktree_s", 0.0))
+                if "_wt_start" in phase_state:
+                    wt_s = _non_neg_s(now_crash - float(phase_state["_wt_start"]))
+                hyd_s = float(phase_state.get("hydrate_s", 0.0))
+                if "_hyd_start" in phase_state:
+                    hyd_s = _non_neg_s(now_crash - float(phase_state["_hyd_start"]))
+                crash_timings = _build_phase_timings(
+                    start_ts=start_ts,
+                    worktree_s=wt_s,
+                    hydrate_s=hyd_s,
+                    ttft_s=float(phase_state.get("ttft_s", 0.0)),
+                    agent_exec_s=float(phase_state.get("agent_exec_s", 0.0)),
+                    checks_s=float(phase_state.get("checks_s", 0.0)),
+                    session_resume_hit=bool(phase_state.get("session_resume_hit", False)),
+                )
                 obs = _observed(
                     agent_id=agent.agent_id if agent else agent_id,
                     family=agent.family if agent else str(task_row["family"]),
@@ -1149,6 +1171,7 @@ def execute_task(
                     failure_kind=FailureKind.CRASH,
                     **crash_context,
                     failure_detail=f"Runner crashed: {type(exc).__name__}: {exc}"[:600],
+                    phase_timings=crash_timings,
                 )
                 _finish(
                     ledger, task_row=task_row, attempt=attempt, state=TaskState.INTERRUPTED, obs=obs, slot_id=slot_id
@@ -1239,8 +1262,10 @@ def _run_claimed_attempt(
     attempt_cleanup: ExitStack,
     crash_context: dict[str, str],
     lease_lost: threading.Event | None = None,
+    phase_state: dict[str, Any] | None = None,
 ) -> TaskExecutionResult:
     lease_lost = lease_lost or threading.Event()
+    phase_state = phase_state if phase_state is not None else {}
     task_id = str(task_row["task_id"])
     project_root = Path(run_row["project_root"])
     run_dir = paths.runs_dir / task_row["run_id"]
@@ -1253,7 +1278,33 @@ def _run_claimed_attempt(
     # An exception before a result is committed must still close the attempt's live view.
     attempt_cleanup.callback(tracker.finish, state=TaskState.INTERRUPTED.value)
     tracker.set_phase("worktree", "Preparing workspace")
-    finish_attempt = partial(_finish, ledger, task_row=task_row, attempt=attempt, slot_id=slot_id, tracker=tracker)
+
+    def _current_phase_timings() -> dict[str, Any]:
+        return _build_phase_timings(
+            start_ts=start_ts,
+            worktree_s=float(phase_state.get("worktree_s", 0.0)),
+            hydrate_s=float(phase_state.get("hydrate_s", 0.0)),
+            ttft_s=float(phase_state.get("ttft_s", 0.0)),
+            agent_exec_s=float(phase_state.get("agent_exec_s", 0.0)),
+            checks_s=float(phase_state.get("checks_s", 0.0)),
+            session_resume_hit=bool(phase_state.get("session_resume_hit", False)),
+        )
+
+    def finish_attempt(
+        *, state: TaskState, obs: ObservedReport, claimed: ClaimedReport | None = None
+    ) -> TaskExecutionResult:
+        if not obs.phase_timings:
+            obs = obs.model_copy(update={"phase_timings": _current_phase_timings()})
+        return _finish(
+            ledger,
+            task_row=task_row,
+            attempt=attempt,
+            state=state,
+            obs=obs,
+            slot_id=slot_id,
+            claimed=claimed,
+            tracker=tracker,
+        )
     contract = load_project_contract(project_root)
     attempt_dir.mkdir(parents=True, exist_ok=True)
     events_file = attempt_dir / "events.ndjson"
@@ -1315,6 +1366,7 @@ def _run_claimed_attempt(
 
     ws: PreparedWorkspace | None = None
     wt_start = time.monotonic()
+    phase_state["_wt_start"] = wt_start
     if reuse_dir and reuse_dir.exists():
         resume_baseline = attempt_dir.parent / "baselines" / reuse_dir.name
         if not resume_baseline.is_dir():
@@ -1379,6 +1431,8 @@ def _run_claimed_attempt(
                 ),
             )
         except WorkspaceSnapshotError as exc:
+            phase_state.pop("_wt_start", None)
+            phase_state["worktree_s"] = _non_neg_s(time.monotonic() - wt_start)
             obs = _observed(
                 agent_id=agent.agent_id,
                 family=agent.family,
@@ -1390,7 +1444,9 @@ def _run_claimed_attempt(
                 **common_obs,
             )
             return finish_attempt(state=TaskState.FAILED, obs=obs)
+    phase_state.pop("_wt_start", None)
     worktree_s = _non_neg_s(time.monotonic() - wt_start)
+    phase_state["worktree_s"] = worktree_s
 
     if ws.mode == "git_worktree" and ws.base_commit and hasattr(ledger, "set_task_base_commit_used"):
         ledger.set_task_base_commit_used(task_id, ws.base_commit, attempt=attempt)
@@ -1444,6 +1500,7 @@ def _run_claimed_attempt(
         # Step 4: Project Dependency Hydration (with Python false-green guard & reparse whitelist!)
         tracker.set_phase("hydrating", "Hydrating workspace", sandbox_mode=sandbox_mode, worktree_path=str(ws.work_dir))
         hyd_start = time.monotonic()
+        phase_state["_hyd_start"] = hyd_start
         if ws.mode == "direct":
             tracker.set_phase("direct", "Using direct read-only workspace", sandbox_mode=sandbox_mode, worktree_path=str(ws.work_dir))
             hydration = HydrationResult(ok=True)
@@ -1455,7 +1512,9 @@ def _run_claimed_attempt(
                 attempt_dir=attempt_dir,
                 contract=contract,
             )
+        phase_state.pop("_hyd_start", None)
         hydrate_s = _non_neg_s(time.monotonic() - hyd_start)
+        phase_state["hydrate_s"] = hydrate_s
         ws.allowed_reparse.update(hydration.allowed_reparse)
         ws.allowed_reparse_targets.update(hydration.allowed_reparse_targets)
         if not hydration.ok:
@@ -1628,6 +1687,7 @@ def _run_claimed_attempt(
             else None
         )
         session_resume_hit = bool(resume_sid)
+        phase_state["session_resume_hit"] = session_resume_hit
         env_overrides: dict[str, str] | None = None
         if _resolve_custom_env_overrides is not None:
             try:
@@ -1783,13 +1843,19 @@ def _run_claimed_attempt(
                 if acp_result is not None and not acp_result.fallback_to_cli:
                     acp_round_s = _non_neg_s(time.monotonic() - acp_spawn_ts)
                     agent_exec_s = _non_neg_s(agent_exec_s + acp_round_s)
-                    if not ttft_recorded and acp_result.events:
+                    phase_state["agent_exec_s"] = agent_exec_s
+                    if not ttft_recorded and (acp_result.first_event_ts is not None or acp_result.events):
                         acp_first_ts = getattr(acp_result, "first_event_ts", None)
-                        if isinstance(acp_first_ts, (int, float)):
+                        if isinstance(acp_first_ts, (int, float)) and not isinstance(acp_first_ts, bool):
                             ttft_s = _non_neg_s(float(acp_first_ts) - acp_spawn_ts)
                         else:
                             ttft_s = acp_round_s
+                        phase_state["ttft_s"] = ttft_s
                         ttft_recorded = True
+                elif worker_error is not None:
+                    acp_round_s = _non_neg_s(time.monotonic() - acp_spawn_ts)
+                    agent_exec_s = _non_neg_s(agent_exec_s + acp_round_s)
+                    phase_state["agent_exec_s"] = agent_exec_s
 
             if worker_error is None and acp_result is not None and acp_result.fallback_to_cli:
                 if lease_lost.is_set():
@@ -1923,8 +1989,10 @@ def _run_claimed_attempt(
             finally:
                 cli_round_s = _non_neg_s(time.monotonic() - cli_spawn_ts)
                 agent_exec_s = _non_neg_s(agent_exec_s + cli_round_s)
+                phase_state["agent_exec_s"] = agent_exec_s
                 if not ttft_recorded and io_state is not None and io_state.first_event_ts is not None:
                     ttft_s = _non_neg_s(io_state.first_event_ts - cli_spawn_ts)
+                    phase_state["ttft_s"] = ttft_s
                     ttft_recorded = True
 
         if acp_result is not None:
@@ -2161,6 +2229,7 @@ def _run_claimed_attempt(
             checks_span_s = _non_neg_s(time.monotonic() - checks_start)
             checks_sum_s = sum(max(0.0, float(c.duration_s)) for c in ver_summary.checks)
             checks_s = _non_neg_s(checks_s + max(checks_span_s, checks_sum_s))
+            phase_state["checks_s"] = checks_s
 
         claimed = parse_claimed_report(final_text)
         breaker_reason = failure_detail

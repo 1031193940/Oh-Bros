@@ -18,7 +18,7 @@ from typing import Any
 
 from oh_bros.contracts import AccessMode, AcceptanceCriterion, RiskLevel, TaskBrief, TaskRole, TaskState
 from oh_bros.paths import OhBrosPaths, resolve_paths, resolve_worktree_root
-from oh_bros.quality.baseline import baseline_cache_key, baseline_identity
+from oh_bros.quality.baseline import baseline_cache_key, baseline_identity, effective_allowlist_env
 from oh_bros.quality.blind_review import compute_spec_digest
 from oh_bros.quality.verifier import (
     freeze_test_paths,
@@ -573,11 +573,13 @@ def _drain(run: dict[str, Any], ledger: Ledger, paths: OhBrosPaths) -> Integrati
                 if outcome.verification_passed:
                     baseline_map: dict[str, dict[str, object]] = {}
                     if contract.verification.baseline_required and (base or (run_dir / "baseline_snapshot").is_dir()):
-                        from oh_bros.workspace.hydrate import load_allowed_verification_env
-
                         repo_hash = hashlib.sha256(str(project_root.resolve()).encode("utf-8")).hexdigest()[:12]
                         commit_key = base or baseline_identity(run_dir / "baseline_snapshot", None)[0]
-                        eff_env = load_allowed_verification_env(project_root, contract.verification.env_allowlist)
+                        eff_env = effective_allowlist_env(
+                            project_root,
+                            contract.verification.env_allowlist,
+                            extra_env=hydration.extra_env or None,
+                        )
                         for check in effective_checks:
                             cached = ledger.get_baseline(
                                 repo_hash=repo_hash,

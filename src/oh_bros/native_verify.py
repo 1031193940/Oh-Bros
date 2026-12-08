@@ -16,14 +16,14 @@ from uuid import uuid4
 
 from oh_bros.contracts import FailureKind, ObservedReport, TaskBrief, TaskState
 from oh_bros.paths import OhBrosPaths, resolve_worktree_root
-from oh_bros.quality.baseline import baseline_cache_key, baseline_identity, ensure_baseline
+from oh_bros.quality.baseline import baseline_cache_key, baseline_identity, effective_allowlist_env, ensure_baseline
 from oh_bros.quality.verifier import detect_test_tampering, freeze_test_paths, resolve_freeze_dir, verify_with_frozen_overlay
 from oh_bros.runner import (
     _budget_violations, _collect_all_checks_and_frozen, _ensure_run_baseline_snapshot, _file_mutex, _integrated_upstream_tip,
 )
 from oh_bros.storage.artifacts import write_bytes_atomic, write_text_atomic
 from oh_bros.storage.sqlite_ledger import Ledger
-from oh_bros.workspace.hydrate import hydrate_workspace, load_allowed_verification_env
+from oh_bros.workspace.hydrate import hydrate_workspace
 from oh_bros.workspace.integrator import _checked_worktree, _git, export_task_patch_git
 from oh_bros.workspace.isolation import (
     DEFAULT_MAX_SNAPSHOT_BYTES, DEFAULT_MAX_SNAPSHOT_FILES, IS_WINDOWS, PreparedWorkspace, WorkspaceSnapshotError,
@@ -427,11 +427,17 @@ def verify_native_write_submission(task_row: dict, run_row: dict, brief: TaskBri
         manifest = attempt_dir / "hydration_manifest.json"
         if copied and not manifest.is_file():
             write_text_atomic(manifest, json.dumps({"copied_env_files": sorted(copied)}))
+        extra_env = {}
+        if (contract.hydration.mode != "none" and contract.hydration.rust.isolated_target_dir
+                and (work / "Cargo.toml").is_file()):
+            extra_env["CARGO_TARGET_DIR"] = str(work / ".oh-bros-cargo-target")
+            if shutil.which("sccache"):
+                extra_env["RUSTC_WRAPPER"] = "sccache"
         baseline_map = {}
         if contract.verification.baseline_required and checks:
             repo_hash = hashlib.sha256(str(project.resolve()).encode()).hexdigest()[:12]
             key = base or baseline_identity(snapshot, None)[0]
-            eff_env = load_allowed_verification_env(project, contract.verification.env_allowlist)
+            eff_env = effective_allowlist_env(project, contract.verification.env_allowlist, extra_env=extra_env)
             for ac in checks:
                 cached = ledger.get_baseline(
                     repo_hash=repo_hash,
@@ -440,12 +446,6 @@ def verify_native_write_submission(task_row: dict, run_row: dict, brief: TaskBri
                 )
                 if cached is not None:
                     baseline_map[ac.id] = cached
-        extra_env = {}
-        if (contract.hydration.mode != "none" and contract.hydration.rust.isolated_target_dir
-                and (work / "Cargo.toml").is_file()):
-            extra_env["CARGO_TARGET_DIR"] = str(work / ".oh-bros-cargo-target")
-            if shutil.which("sccache"):
-                extra_env["RUSTC_WRAPPER"] = "sccache"
         result = verify_with_frozen_overlay(work_dir=work, project_root=project, checks=checks, contract=contract,
                                             freeze_dir=freeze_dir, baseline_map=baseline_map, extra_env=extra_env)
         obs.checks = result.checks
