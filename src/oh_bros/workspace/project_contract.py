@@ -85,6 +85,9 @@ class ProjectContract(BaseModel):
     verification: VerificationConfig = Field(default_factory=VerificationConfig)
     env_files_copy_allowlist: list[str] = Field(default_factory=list)
     protected_paths: list[str] = Field(default_factory=lambda: list(DEFAULT_PROTECTED_PATHS))
+    snapshot_exclude: list[str] = Field(default_factory=list)
+    max_snapshot_bytes: int | None = None
+    max_snapshot_files: int | None = None
     source_path: str | None = None
 
 
