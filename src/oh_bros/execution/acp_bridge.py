@@ -64,9 +64,10 @@ _BLOCKED_TOOLS = frozenset({
 })
 _FILE_TARGET_INPUT_KEYS = frozenset({
     "file_path", "filepath", "path", "paths", "directory", "dir",
-    "target", "target_path", "source", "destination", "dest", "root",
+    "target", "target_file", "target_path", "source", "destination", "dest", "root",
 })
 _CONTEXT_PATH_INPUT_KEYS = frozenset({"cwd", "workdir", "work_dir"})
+_MAX_STREAMED_CONTENT_CHARS = 16 * 1024
 _TERMINAL_TOOL_STATUSES = frozenset({"completed", "failed", "error", "cancelled", "canceled"})
 _TTFT_SESSION_UPDATES = frozenset({
     "agent_thought_chunk",
@@ -280,37 +281,84 @@ def _extract_fallback_content_paths(content: Any) -> list[str]:
     return found
 
 
-def _extract_raw_input_paths(tool_call: dict[str, Any], allowed_keys: frozenset[str]) -> list[str]:
+def _extract_mapping_paths(mapping: dict[str, Any], allowed_keys: frozenset[str]) -> list[str]:
     paths: list[str] = []
+    for key, value in mapping.items():
+        if not isinstance(key, str) or key.casefold() not in allowed_keys:
+            continue
+        if isinstance(value, str) and value.strip():
+            paths.append(value.strip())
+        elif isinstance(value, list):
+            paths.extend(item.strip() for item in value if isinstance(item, str) and item.strip())
+    return paths
+
+
+def _extract_top_level_json_paths(text: str, allowed_keys: frozenset[str]) -> list[str]:
+    """Extract path fields from complete or partially streamed top-level JSON tool-call arguments."""
+    s = text.lstrip()
+    if not s.startswith("{"):
+        return []
+    try:
+        parsed = json.loads(s)
+        if isinstance(parsed, dict):
+            return _extract_mapping_paths(parsed, allowed_keys)
+    except (ValueError, RecursionError):
+        pass
+    dec, paths, idx, n = json.JSONDecoder(), [], 1, len(s)
+    while idx < n:
+        while idx < n and s[idx] in " \t\r\n,":
+            idx += 1
+        if idx >= n or s[idx] != '"':
+            break
+        try:
+            key, idx = dec.raw_decode(s, idx)
+            while idx < n and s[idx] in " \t\r\n":
+                idx += 1
+            if idx >= n or s[idx] != ":":
+                break
+            idx += 1
+            while idx < n and s[idx] in " \t\r\n":
+                idx += 1
+            val, idx = dec.raw_decode(s, idx)
+        except (ValueError, RecursionError):
+            break
+        if isinstance(key, str) and key.casefold() in allowed_keys:
+            paths.extend(_extract_mapping_paths({key: val}, allowed_keys))
+    return paths
+
+
+def _extract_raw_input_paths(tool_call: dict[str, Any], allowed_keys: frozenset[str]) -> list[str]:
     raw_input = tool_call.get("rawInput")
     if isinstance(raw_input, str) and raw_input.lstrip().startswith("{"):
         with suppress(ValueError, RecursionError):
             raw_input = json.loads(raw_input)
     if isinstance(raw_input, dict):
-        for key, value in raw_input.items():
-            if not isinstance(key, str) or key.casefold() not in allowed_keys:
-                continue
-            if isinstance(value, str) and value.strip():
-                paths.append(value.strip())
-            elif isinstance(value, list):
-                for item in value:
-                    if isinstance(item, str) and item.strip():
-                        paths.append(item.strip())
-    return paths
+        return _extract_mapping_paths(raw_input, allowed_keys)
+    return []
 
 
 def _collect_target_paths(tool_call: dict[str, Any]) -> list[str]:
     """Extract ALL target path candidates from locations, rawInput file keys, and content text."""
-    paths: list[str] = []
+    direct: list[str] = []
     locations = tool_call.get("locations")
     if isinstance(locations, list):
         for loc in locations:
             if isinstance(loc, dict):
                 raw_path = loc.get("path")
                 if isinstance(raw_path, str) and raw_path.strip():
-                    paths.append(raw_path.strip())
-    paths.extend(_extract_raw_input_paths(tool_call, _FILE_TARGET_INPUT_KEYS))
+                    direct.append(raw_path.strip())
+    direct.extend(_extract_raw_input_paths(tool_call, _FILE_TARGET_INPUT_KEYS))
+
+    paths: list[str] = list(direct)
     paths.extend(_extract_fallback_content_paths(tool_call.get("content")))
+    if not direct:
+        streamed = tool_call.get("_streamed_content_text")
+        if isinstance(streamed, str) and streamed:
+            paths.extend(_extract_top_level_json_paths(streamed, _FILE_TARGET_INPUT_KEYS))
+        else:
+            raw_text = _extract_content_text(tool_call.get("content"))
+            if raw_text:
+                paths.extend(_extract_top_level_json_paths(raw_text, _FILE_TARGET_INPUT_KEYS))
     historical = tool_call.get("_historical_target_paths")
     if isinstance(historical, list):
         paths.extend(p for p in historical if isinstance(p, str) and p.strip())
@@ -318,22 +366,44 @@ def _collect_target_paths(tool_call: dict[str, Any]) -> list[str]:
 
 
 def _collect_context_paths(tool_call: dict[str, Any]) -> list[str]:
-    return _extract_raw_input_paths(tool_call, _CONTEXT_PATH_INPUT_KEYS)
+    direct = _extract_raw_input_paths(tool_call, _CONTEXT_PATH_INPUT_KEYS)
+    if direct:
+        return direct
+    streamed = tool_call.get("_streamed_content_text")
+    if isinstance(streamed, str) and streamed:
+        return _extract_top_level_json_paths(streamed, _CONTEXT_PATH_INPUT_KEYS)
+    raw_text = _extract_content_text(tool_call.get("content"))
+    if raw_text:
+        return _extract_top_level_json_paths(raw_text, _CONTEXT_PATH_INPUT_KEYS)
+    return []
 
 
 def _merge_tool_call_record(base: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
     prev_paths = _collect_target_paths(base)
     inc_paths = _collect_target_paths(incoming)
+    prev_stream = base.get("_streamed_content_text")
+    stream_buf = prev_stream if isinstance(prev_stream, str) else ""
+    inc_chunk = _extract_content_text(incoming.get("content"))
+    if inc_chunk and len(stream_buf) < _MAX_STREAMED_CONTENT_CHARS:
+        stream_buf = (stream_buf + inc_chunk)[:_MAX_STREAMED_CONTENT_CHARS]
+
     merged = dict(base)
     for key, value in incoming.items():
-        if key == "_historical_target_paths":
+        if key in ("_historical_target_paths", "_streamed_content_text"):
             continue
         if value is None or value == "" or value == [] or value == {}:
             if key not in merged:
                 merged[key] = value
         else:
             merged[key] = value
-    combined_paths = list(dict.fromkeys([*prev_paths, *inc_paths]))
+    if stream_buf:
+        merged["_streamed_content_text"] = stream_buf
+    stream_paths = (
+        _extract_top_level_json_paths(stream_buf, _FILE_TARGET_INPUT_KEYS)
+        if stream_buf and not (merged.get("locations") or merged.get("rawInput"))
+        else []
+    )
+    combined_paths = list(dict.fromkeys([*prev_paths, *inc_paths, *stream_paths]))
     if combined_paths:
         merged["_historical_target_paths"] = combined_paths
     return merged

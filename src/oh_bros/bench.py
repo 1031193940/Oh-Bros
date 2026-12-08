@@ -40,14 +40,18 @@ from oh_bros.execution.sandbox_policy import SANDBOX_NATIVE, SANDBOX_WORKTREE_UN
 from oh_bros.paths import ensure_dirs, resolve_paths, save_yaml_file
 from oh_bros.quality import baseline as baseline_mod
 from oh_bros.quality import blind_review as blind_review_mod
+from oh_bros.quality import selfcheck_portal as selfcheck_portal_mod
 from oh_bros.quality import verifier as verifier_mod
 from oh_bros.storage.artifacts import write_text_atomic
 from oh_bros.storage.sqlite_ledger import ConflictError, Ledger, ScopeConflictError, validate_run_id
+from oh_bros.workspace import context_pack as context_pack_mod
+from oh_bros.workspace import hydrate as hydrate_mod
+from oh_bros.workspace import worktree_pool as worktree_pool_mod
 from oh_bros.workspace.isolation import PreparedWorkspace, observe_workspace_changes
 from oh_bros.workspace.project_contract import ProjectContract, VerificationConfig
 from oh_bros.workspace.scope_guard import enforce_and_revert_out_of_scope
 
-VALID_SUITES: tuple[str, ...] = ("speed", "telemetry", "quality", "meta")
+VALID_SUITES: tuple[str, ...] = ("speed", "telemetry", "quality", "meta", "benchmark1")
 _PHASE_SECOND_KEYS: tuple[str, ...] = (
     "prepare_s",
     "worktree_s",
@@ -1166,18 +1170,267 @@ def run_meta_suite() -> dict[str, Any]:
     }
 
 
-# ── Suite 5: Benchmark #1 (Wave 2 placeholder) ──────────────────────────────
+# ── Suite 5: Benchmark #1 (Phase 1 High-FPY Engine) ─────────────────────────
+
+
+def _run_benchmark1_offline() -> dict[str, Any]:
+    """Deterministically exercise ContextPack, fixed-path warm write pool, and SelfCheckPortal offline."""
+    with tempfile.TemporaryDirectory(prefix="ohbros-bench-b1-", ignore_cleanup_errors=True) as tmp:
+        root = Path(tmp)
+        with _isolated_bench_env(root):
+            paths = resolve_paths()
+            ensure_dirs(paths)
+
+            # 1. ContextPack: determinism, cache hit, secret exclusion, rubric/symbols/callers, strict budget
+            pack_repo = root / "pack_repo"
+            pack_head = _init_git_repo(pack_repo, {
+                "src/pricing.py": 'def compute_total(subtotal: int, tax: int = 10) -> int:\n    """Compute total."""\n    return subtotal + tax\n',
+                "src/consumer.py": "from src.pricing import compute_total\n\ndef render_bill() -> int:\n    return compute_total(100, 5)\n",
+                "notes.txt": "EXTRA_CONTEXT_START\n" + ("secondary\n" * 400) + "EXTRA_CONTEXT_END\n",
+                ".env": "BENCH_SECRET=never_embed_this_value\n",
+            })
+            pack_brief = TaskBrief(
+                goal="Update compute_total tax handling", access=AccessMode.WRITE,
+                write_scope=["src/pricing.py"], files=["notes.txt", ".env"],
+            )
+            pack_checks = [
+                AcceptanceCriterion(id="frozen_unit", text="unit", check="echo frozen-unit", mode="must_pass"),
+                AcceptanceCriterion(id="path_gate", text="gate", check="echo path-gate", mode="must_pass"),
+            ]
+            pack_baseline = {"frozen_unit": {"exit_code": 1, "failed_cases": ["tests/test_old.py::test_debt"]}}
+            pack_kw: dict[str, Any] = dict(
+                work_dir=pack_repo, project_root=pack_repo, base_commit=pack_head, brief=pack_brief,
+                contract=ProjectContract(), all_checks=pack_checks, baseline_map=pack_baseline,
+                cache_dir=paths.cache_dir / "context_packs",
+            )
+            t0 = time.perf_counter()
+            cold_pack = context_pack_mod.build_context_pack(**pack_kw)
+            cold_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+            t1 = time.perf_counter()
+            warm_pack = context_pack_mod.build_context_pack(**pack_kw)
+            warm_ms = round((time.perf_counter() - t1) * 1000.0, 3)
+            capped_pack = context_pack_mod.build_context_pack(**(pack_kw | {"cache_dir": None, "max_chars": 240}))
+
+            pack_ok = (
+                not cold_pack.cache_hit and warm_pack.cache_hit
+                and cold_pack.pack_id == warm_pack.pack_id and cold_pack.rendered_markdown == warm_pack.rendered_markdown
+                and ".env" not in cold_pack.included_files and "never_embed_this_value" not in cold_pack.model_dump_json()
+                and any(d.get("name") == "compute_total" for d in cold_pack.symbol_definitions)
+                and any(c.get("file") == "src/consumer.py" for c in cold_pack.symbol_callers)
+                and all(tok in cold_pack.rendered_markdown for tok in ("frozen_unit", "echo path-gate", "test_debt"))
+                and capped_pack.truncated and capped_pack.char_count == len(capped_pack.rendered_markdown) <= 240
+            )
+
+            # 2. Fixed-path warm write pool + task-lease protection + warm hydration stamp
+            pool_repo = root / "pool_repo"
+            pool_head = _init_git_repo(pool_repo, {
+                "pyproject.toml": "[project]\nname = 'bench-pool'\nversion = '0.1.0'\n",
+                "uv.lock": "version = 1\n", "app.py": "x = 1\n",
+            })
+            db = Ledger(paths.db_path)
+            _seed_agent(db, "codex")
+            tid1 = str(db.prepare_task(
+                run_id="r-b1", request_id="w1", project_root=str(pool_repo),
+                brief=TaskBrief(goal="write 1", access=AccessMode.WRITE, write_scope=["app.py"]),
+                agent_id="codex", family="codex", model="flagship-model", effort="high",
+            )[0]["task_id"])
+            tid2 = str(db.prepare_task(
+                run_id="r-b1", request_id="w2", project_root=str(pool_repo),
+                brief=TaskBrief(goal="write 2", access=AccessMode.WRITE, write_scope=["other.py"]),
+                agent_id="codex", family="codex", model="flagship-model", effort="high",
+            )[0]["task_id"])
+
+            pool = worktree_pool_mod.WorktreePool(ledger=db, paths=paths)
+            pool.max_pool = 1
+            bucket = worktree_pool_mod._pool_bucket(pool_repo, paths=paths)
+            slot1, from_pool1 = pool.acquire(
+                repo_root=pool_repo, base_commit=pool_head, target_dir=root / "wt1",
+                task_id=tid1, allow_pool=True, lease_mode="task",
+            )
+            cfg = ProjectContract()
+            cfg.hydration.python.verify_editable_root = False
+            sync_calls = 0
+            orig_which, orig_run_cmd = hydrate_mod.shutil.which, hydrate_mod._run_cmd
+
+            def _bench_which(cmd: str, *a: Any, **kw: Any) -> str | None:
+                return "bench-uv" if cmd == "uv" else orig_which(cmd, *a, **kw)
+
+            def _bench_run_cmd(argv: list[str] | str, *, cwd: Path, **kw: Any) -> subprocess.CompletedProcess[str]:
+                nonlocal sync_calls
+                if isinstance(argv, list) and argv[:2] == ["bench-uv", "sync"]:
+                    sync_calls += 1
+                    bindir = hydrate_mod.worktree_venv_bin(cwd)
+                    bindir.mkdir(parents=True, exist_ok=True)
+                    (bindir / ("python.exe" if os.name == "nt" else "python")).write_text("", encoding="utf-8")
+                    return subprocess.CompletedProcess(argv, 0, "", "")
+                return orig_run_cmd(argv, cwd=cwd, **kw)
+
+            hydrate_mod.shutil.which = _bench_which  # type: ignore[assignment]
+            hydrate_mod._run_cmd = _bench_run_cmd
+            try:
+                att1, att2 = root / "att_b1_1", root / "att_b1_2"
+                att1.mkdir(parents=True, exist_ok=True)
+                att2.mkdir(parents=True, exist_ok=True)
+                hyd1 = hydrate_mod.hydrate_workspace(
+                    project_root=pool_repo, work_dir=slot1, read_only=False, attempt_dir=att1, contract=cfg,
+                )
+                sentinel = slot1 / ".venv" / "bench_sentinel.txt"
+                sentinel.write_text("warm-venv", encoding="utf-8")
+                lease_blocked_active = pool._lock_is_live(pool._lock_path(bucket, slot1))
+                with closing(sqlite3.connect(paths.db_path)) as conn, conn:
+                    conn.execute("UPDATE tasks SET state='accepted', integrated=1 WHERE task_id=?", (tid1,))
+                pool.release(repo_root=pool_repo, work_dir=slot1, base_commit=pool_head, poisoned=False)
+                venv_preserved = sentinel.is_file() and sentinel.read_text(encoding="utf-8") == "warm-venv"
+                slot2, from_pool2 = pool.acquire(
+                    repo_root=pool_repo, base_commit=pool_head, target_dir=root / "wt2",
+                    task_id=tid2, allow_pool=True, lease_mode="task",
+                )
+                hyd2 = hydrate_mod.hydrate_workspace(
+                    project_root=pool_repo, work_dir=slot2, read_only=False, attempt_dir=att2, contract=cfg,
+                )
+                pool.release(repo_root=pool_repo, work_dir=slot2, base_commit=pool_head, poisoned=True)
+            finally:
+                hydrate_mod.shutil.which = orig_which
+                hydrate_mod._run_cmd = orig_run_cmd
+
+            pool_ok = (
+                not from_pool1 and from_pool2 and slot2 == slot1 and lease_blocked_active
+                and venv_preserved and hyd1.ok and hyd2.ok and hyd2.steps_run == ["uv_sync:warm_hit"] and sync_calls == 1
+            )
+
+            # 3. SelfCheckPortal: normal failure, frozen tampering detection, and request cap
+            portal_repo, portal_attempt = root / "portal_repo", root / "portal_attempt"
+            portal_attempt.mkdir(parents=True, exist_ok=True)
+            frozen_test = portal_repo / "tests" / "test_check.py"
+            frozen_test.parent.mkdir(parents=True, exist_ok=True)
+            frozen_test.write_text("print('FAILED tests/test_check.py::test_fail')\nraise SystemExit(1)\n", encoding="utf-8")
+            freeze_dir = verifier_mod.freeze_test_paths(
+                source_root=portal_repo, run_dir=root / "portal_run", frozen_paths=["tests/**"],
+            )
+            portal = selfcheck_portal_mod.SelfCheckPortal(attempt_dir=portal_attempt, max_requests=2)
+            req_marker = portal_attempt / selfcheck_portal_mod.SELFCHECK_REQUEST_NAME
+            portal_kw: dict[str, Any] = dict(
+                work_dir=portal_repo, project_root=portal_repo, contract=ProjectContract(),
+                checks=[AcceptanceCriterion(id="unit", text="unit", check=f'"{sys.executable}" tests/test_check.py', mode="must_pass")],
+                freeze_dir=freeze_dir, baseline_map={}, extra_env={},
+            )
+            req_marker.touch()
+            res1 = portal.poll_and_run(**portal_kw)
+            frozen_test.write_text("raise SystemExit(0)\n", encoding="utf-8")
+            req_marker.touch()
+            res2 = portal.poll_and_run(**portal_kw)
+            req_marker.touch()
+            res3 = portal.poll_and_run(**portal_kw)
+            portal_ok = (
+                bool(res1 and not res1["all_passed"] and not res1["test_tampering_detected"])
+                and bool(res2 and res2["test_tampering_detected"] and not res2["all_passed"])
+                and bool(res3 and res3.get("capped") and res3.get("error") == "selfcheck_request_limit_exceeded")
+            )
+            return {
+                "ok": pack_ok and pool_ok and portal_ok,
+                "mode": "offline",
+                "context_pack": {
+                    "ok": pack_ok, "pack_id": cold_pack.pack_id, "cold_ms": cold_ms, "warm_ms": warm_ms,
+                    "cache_hit_on_repeat": warm_pack.cache_hit, "included_files": cold_pack.included_files,
+                    "symbol_count": len(cold_pack.symbol_definitions), "caller_count": len(cold_pack.symbol_callers),
+                    "budget_capped": capped_pack.truncated and capped_pack.char_count <= 240,
+                },
+                "warm_write_pool": {
+                    "ok": pool_ok, "cold_from_pool": from_pool1, "warm_from_pool": from_pool2,
+                    "same_fixed_path": slot2 == slot1, "task_lease_blocked_active": lease_blocked_active,
+                    "venv_preserved": venv_preserved, "warm_steps_run": hyd2.steps_run, "uv_sync_calls": sync_calls,
+                },
+                "selfcheck_portal": {
+                    "ok": portal_ok, "normal_fail_caught": bool(res1 and not res1["all_passed"]),
+                    "tampering_detected": bool(res2 and res2["test_tampering_detected"]),
+                    "cap_enforced": bool(res3 and res3.get("capped")),
+                },
+            }
+
+
+def _run_benchmark1_live(*, agent: str | None = None) -> dict[str, Any]:
+    """Run a paired live flagship benchmark (cold bare-path prompt vs ContextPack pre-hydrated prompt)."""
+    from oh_bros import runner as runner_mod
+    from oh_bros.discovery.engine import DiscoveryEngine
+
+    target_agent = agent or "codex"
+    with tempfile.TemporaryDirectory(prefix="ohbros-bench-b1-live-", ignore_cleanup_errors=True) as tmp:
+        root = Path(tmp)
+        with _isolated_bench_env(root):
+            paths = resolve_paths()
+            ensure_dirs(paths)
+            db = Ledger(paths.db_path)
+            records = DiscoveryEngine(db, paths=paths).discover(mode="quick")
+            rec = next((r for r in records if r.agent_id == target_agent), None)
+            if rec is None or not rec.selected_binary:
+                return {"ok": False, "mode": "live", "agent": target_agent,
+                        "error": f"Requested live agent '{target_agent}' is not installed or discovered."}
+            flagship = next((m for m in rec.model_options if m.tier == ModelTier.FLAGSHIP), None)
+            model_slug = flagship.slug if flagship else rec.default_model
+            repo = root / "live_repo"
+            head = _init_git_repo(repo, {
+                ".oh-bros.yaml": "hydration:\n  mode: none\nverification:\n  baseline_required: true\n",
+                "src/__init__.py": "",
+                "src/pricing.py": 'def compute_discounted_total(price: int, pct: int) -> int:\n    """Apply pct discount."""\n    return price + (price * pct // 100)\n',
+                "src/invoice.py": "from src.pricing import compute_discounted_total\n\ndef build_invoice(subtotal: int, discount_pct: int) -> dict[str, int]:\n    return {'subtotal': subtotal, 'total': compute_discounted_total(subtotal, discount_pct)}\n",
+                "tests/test_invoice.py": "from src.invoice import build_invoice\ninv = build_invoice(200, 15)\nassert inv['total'] == 170, inv\nprint('OK')\n",
+            })
+            check = AcceptanceCriterion(
+                id="invoice_unit", text="discount check", check=f'"{sys.executable}" tests/test_invoice.py', mode="must_pass",
+            )
+
+            def _run_arm(arm_name: str, *, enable_pack: bool) -> dict[str, Any]:
+                brief = TaskBrief(
+                    goal="Fix compute_discounted_total in src/pricing.py so tests/test_invoice.py passes.",
+                    access=AccessMode.WRITE, write_scope=["src/pricing.py"], files=["src/invoice.py"],
+                    frozen_paths=["tests/**"], acceptance_criteria=[check], max_inner_heal=0, timeout_s=240,
+                )
+                row, _ = db.prepare_task(
+                    run_id=f"r-live-{arm_name}", request_id=arm_name, project_root=str(repo), brief=brief,
+                    agent_id=rec.agent_id, family=rec.family, model=model_slug, effort="high",
+                    base_commit=head, provider_channel=rec.provider_channel,
+                )
+                orig_builder = runner_mod.build_context_pack
+                if not enable_pack:
+                    runner_mod.build_context_pack = lambda **kw: context_pack_mod.ContextPack(
+                        pack_id="0" * 24, base_commit=str(kw.get("base_commit") or ""), rendered_markdown="",
+                    )
+                try:
+                    res = runner_mod.execute_task(str(row["task_id"]), paths=paths)
+                finally:
+                    runner_mod.build_context_pack = orig_builder
+                obs = res.observed
+                return {
+                    "arm": arm_name, "state": res.state.value, "passed": res.state == TaskState.SUCCEEDED,
+                    "tool_use_count": obs.tool_use_count, "input_tokens": obs.input_tokens,
+                    "output_tokens": obs.output_tokens, "context_pack_cache_hit": obs.context_pack_cache_hit,
+                    "agent_exec_s": obs.phase_timings.get("agent_exec_s", obs.duration_s),
+                    "ttft_s": obs.phase_timings.get("ttft_s", 0.0),
+                    "total_s": obs.phase_timings.get("total_s", obs.duration_s),
+                    "failure_detail": obs.failure_detail,
+                }
+
+            cold_arm, warm_arm = _run_arm("cold_bare", enable_pack=False), _run_arm("hydrated_pack", enable_pack=True)
+            cold_tools, warm_tools = int(cold_arm["tool_use_count"] or 0), int(warm_arm["tool_use_count"] or 0)
+            cold_exec, warm_exec = float(cold_arm["agent_exec_s"] or 0.0), float(warm_arm["agent_exec_s"] or 0.0)
+            return {
+                "ok": bool(warm_arm["passed"]), "mode": "live", "agent": target_agent, "model": model_slug,
+                "effort": "high", "arms": {"cold_bare": cold_arm, "hydrated_pack": warm_arm},
+                "comparison": {
+                    "tool_use_reduction_pct": round(((cold_tools - warm_tools) / cold_tools) * 100.0, 2) if cold_tools > 0 else 0.0,
+                    "agent_exec_speedup": round(cold_exec / warm_exec, 3) if warm_exec > 0 else 0.0,
+                },
+            }
 
 
 def run_benchmark1_suite(*, live: bool = False, agent: str | None = None) -> dict[str, Any]:
-    """Structured placeholder for Benchmark #1; Wave 2 wires real Track A components."""
-    return {
-        "ok": False,
-        "status": "pending_wave2_integration",
-        "mode": "live" if live else "offline",
-        "agent": agent,
-        "error": "benchmark1 requires Track A components (context_pack, worktree_pool, selfcheck_portal) in Wave 2.",
-    }
+    """Run Benchmark #1 offline component falsification (and optional live paired flagship arm)."""
+    offline = _run_benchmark1_offline()
+    if not live:
+        return offline
+    live_res = _run_benchmark1_live(agent=agent)
+    return {"ok": bool(offline["ok"]) and bool(live_res["ok"]), "mode": "live", "agent": agent or "codex",
+            "offline": offline, "live": live_res}
 
 
 # ── Entry point ─────────────────────────────────────────────────────────────

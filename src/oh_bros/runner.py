@@ -81,6 +81,7 @@ from oh_bros.quality.report_parser import (
     parse_claimed_report,
     render_worker_prompt,
 )
+from oh_bros.quality.selfcheck_portal import SelfCheckPortal
 from oh_bros.quality.verifier import freeze_test_paths, is_clean_red_exit, merge_effective_checks, verify_with_frozen_overlay
 from oh_bros.routing import circuit_breaker as _cb
 from oh_bros.routing.circuit_breaker import (
@@ -95,6 +96,7 @@ from oh_bros.storage.artifacts import write_bytes_atomic, write_text_atomic
 from oh_bros.storage.mission_view import update_mission_file
 from oh_bros.storage.sqlite_ledger import ConflictError, Ledger
 from oh_bros.ui.live_state import LiveActivityTracker
+from oh_bros.workspace.context_pack import build_context_pack
 from oh_bros.workspace.hydrate import HydrationResult, hydrate_workspace
 from oh_bros.workspace.isolation import (
     PreparedWorkspace,
@@ -744,9 +746,12 @@ def _integrated_upstream_tip(
 
 
 def _start_heartbeat(
-    ledger: Ledger, slot_id: str
+    ledger: Ledger,
+    slot_id: str,
+    *,
+    extra_slot_getter: Callable[[], str | None] | None = None,
 ) -> tuple[threading.Event, threading.Thread, threading.Event]:
-    """Keep the lease alive. Returns `(stop, thread, lease_lost)`.
+    """Keep the attempt fence (and any active channel lease) alive. Returns `(stop, thread, lease_lost)`.
 
     `lease_lost` is set as soon as `refresh_lease` reports the lease row is gone (expired and reclaimed, or
     fenced out by a cancel/reroute decision). The runner must then kill its worker process tree immediately.
@@ -763,10 +768,66 @@ def _start_heartbeat(
             if alive is False:
                 lease_lost.set()
                 return
+            if extra_slot_getter is not None:
+                extra_slot = extra_slot_getter()
+                if extra_slot:
+                    try:
+                        extra_alive = ledger.refresh_lease(extra_slot, lease_ttl_s=LEASE_TTL_S)
+                    except Exception:
+                        continue
+                    if extra_alive is False and extra_slot_getter() == extra_slot:
+                        lease_lost.set()
+                        return
 
     t = threading.Thread(target=_beat, name=f"oh-bros-hb-{slot_id}", daemon=True)
     t.start()
     return stop, t, lease_lost
+
+
+def _wait_for_attempt_fence(
+    ledger: Ledger, *, task_id: str, timeout_s: float, max_parallel_writers: int | None = None,
+) -> tuple[tuple[int, str] | None, float]:
+    """Wait for the per-attempt execution fence (respects `max_parallel_writers`, consumes zero channel quota)."""
+    pid, started, delay = os.getpid(), time.monotonic(), 0.15
+    deadline = started + max(0.0, timeout_s)
+    while True:
+        claim = ledger.try_claim_attempt_fence(
+            task_id=task_id, pid=pid, lease_ttl_s=LEASE_TTL_S, max_parallel_writers=max_parallel_writers,
+        )
+        now = time.monotonic()
+        if claim is not None or now >= deadline:
+            return claim, round(now - started, 3)
+        time.sleep(max(0.05, min(delay + random.uniform(0.0, delay * 0.5), 1.0, max(0.0, deadline - now))))
+        delay = min(1.0, delay * 1.6)
+
+
+def _wait_for_channel_lease(
+    ledger: Ledger, *, task_id: str, attempt: int, bucket_key: str,
+    max_global: int, max_bucket: int, timeout_s: float, lease_lost: threading.Event,
+) -> tuple[str | None, float]:
+    """FIFO wait for a scarce model-channel quota slot on an already-fenced `RUNNING` attempt."""
+    pid, started, delay = os.getpid(), time.monotonic(), 0.15
+    deadline = started + max(0.0, timeout_s)
+    while True:
+        if lease_lost.is_set():
+            ledger.dequeue_task(task_id)
+            return None, round(time.monotonic() - started, 3)
+        try:
+            chan_slot = ledger.try_acquire_channel_lease(
+                task_id=task_id, attempt=attempt, bucket_key=bucket_key, pid=pid,
+                max_global=max_global, max_bucket=max_bucket, lease_ttl_s=LEASE_TTL_S, queue_ttl_s=QUEUE_TTL_S,
+            )
+        except ConflictError:
+            lease_lost.set()
+            return None, round(time.monotonic() - started, 3)
+        now = time.monotonic()
+        if chan_slot is not None:
+            return chan_slot, round(now - started, 3)
+        if now >= deadline:
+            ledger.dequeue_task(task_id)
+            return None, round(now - started, 3)
+        time.sleep(max(0.05, min(delay + random.uniform(0.0, delay * 0.5), 1.0, max(0.0, deadline - now))))
+        delay = min(1.0, delay * 1.6)
 
 
 def _wait_for_lease(
@@ -1051,19 +1112,29 @@ def execute_task(
         discovery.discover(mode="full")
         agent = ledger.get_agent_record(agent_id)
 
-    # ── Step 1: FIFO shared-pool lease (Lease FIRST, Worktree SECOND) ────────
+    # ── Step 1: Per-attempt execution fence (decoupled from model-channel quota) ─
     cfg = load_concurrency_config(paths)
     bucket_key = resolve_bucket_key(task_row, agent, agent_id)
     chan_limit = effective_channel_limit(cfg, bucket_key, agent.max_concurrency if agent else None)
-    claim, waited_s = _wait_for_lease(
-        ledger,
-        task_id=task_id,
-        bucket_key=bucket_key,
-        max_global=int(cfg["max_global"]),
-        max_bucket=chan_limit,
-        timeout_s=float(cfg["lease_wait_timeout_s"]),
-        max_parallel_writers=load_project_contract(project_root).verification.max_parallel_writers,
-    )
+    max_writers = load_project_contract(project_root).verification.max_parallel_writers
+    use_decoupled_leases = hasattr(ledger, "try_claim_attempt_fence") and hasattr(ledger, "try_acquire_channel_lease")
+    if use_decoupled_leases:
+        claim, waited_s = _wait_for_attempt_fence(
+            ledger,
+            task_id=task_id,
+            timeout_s=float(cfg["lease_wait_timeout_s"]),
+            max_parallel_writers=max_writers,
+        )
+    else:
+        claim, waited_s = _wait_for_lease(
+            ledger,
+            task_id=task_id,
+            bucket_key=bucket_key,
+            max_global=int(cfg["max_global"]),
+            max_bucket=chan_limit,
+            timeout_s=float(cfg["lease_wait_timeout_s"]),
+            max_parallel_writers=max_writers,
+        )
     if claim is None:
         ledger.dequeue_task(task_id)
         fresh = ledger.get_task(task_id) or task_row
@@ -1098,9 +1169,28 @@ def execute_task(
         return res
 
     attempt, slot_id = claim
-    stop_hb, hb_thread, lease_lost = _start_heartbeat(ledger, slot_id)
+    channel_slot_lock = threading.Lock()
+    active_channel_slot: list[str | None] = [None]
+
+    def _get_channel_slot() -> str | None:
+        with channel_slot_lock:
+            return active_channel_slot[0]
+
+    def _set_channel_slot(new_slot: str | None) -> str | None:
+        with channel_slot_lock:
+            prev = active_channel_slot[0]
+            active_channel_slot[0] = new_slot
+            return prev
+
+    def _release_channel_slot() -> None:
+        prev = _set_channel_slot(None)
+        if prev:
+            ledger.release_lease(prev)
+
+    stop_hb, hb_thread, lease_lost = _start_heartbeat(ledger, slot_id, extra_slot_getter=_get_channel_slot)
     start_ts = time.monotonic()
     attempt_cleanup = ExitStack()
+    attempt_cleanup.callback(_release_channel_slot)
     crash_context = {"sandbox_mode_used": SANDBOX_NATIVE, "cwd": str(project_root)}
     phase_state: dict[str, Any] = {}
     try:
@@ -1114,6 +1204,8 @@ def execute_task(
             if new_agent_id != agent_id:
                 agent_id = new_agent_id
                 agent = ledger.get_agent_record(agent_id)
+            bucket_key = resolve_bucket_key(task_row, agent, agent_id)
+            chan_limit = effective_channel_limit(cfg, bucket_key, agent.max_concurrency if agent else None)
         return _run_claimed_attempt(
             ledger=ledger,
             breakers=breakers,
@@ -1135,6 +1227,12 @@ def execute_task(
             attempt_cleanup=attempt_cleanup,
             crash_context=crash_context,
             phase_state=phase_state,
+            use_decoupled_leases=use_decoupled_leases,
+            max_global=int(cfg["max_global"]),
+            chan_limit=chan_limit,
+            lease_wait_timeout_s=float(cfg["lease_wait_timeout_s"]),
+            set_channel_slot=_set_channel_slot,
+            release_channel_slot=_release_channel_slot,
         )
     except Exception as exc:
         # Crash-safe state machine: never strand the task in RUNNING with no live runner.
@@ -1185,6 +1283,7 @@ def execute_task(
         finally:
             stop_hb.set()
             hb_thread.join(timeout=2.0)
+            _release_channel_slot()
             ledger.release_lease(slot_id)
 
 
@@ -1263,6 +1362,12 @@ def _run_claimed_attempt(
     crash_context: dict[str, str],
     lease_lost: threading.Event | None = None,
     phase_state: dict[str, Any] | None = None,
+    use_decoupled_leases: bool = False,
+    max_global: int = 6,
+    chan_limit: int = 2,
+    lease_wait_timeout_s: float = 300.0,
+    set_channel_slot: Callable[[str | None], str | None] | None = None,
+    release_channel_slot: Callable[[], None] | None = None,
 ) -> TaskExecutionResult:
     lease_lost = lease_lost or threading.Event()
     phase_state = phase_state if phase_state is not None else {}
@@ -1386,12 +1491,19 @@ def _run_claimed_attempt(
             base_commit = upstream_tip  # dependants see their integrated upstream edits
         wt_root = resolve_worktree_root(toplevel, paths=paths)
         target_dir = wt_root / f"{task_row['run_id'][:8]}-{task_id}-a{attempt}"
-        # ONLY read-only (disposable) tasks may borrow a warm pooled slot. A write task's worktree must survive
-        # this runner process until `accept` + integration; a pooled slot whose locking PID died would be
-        # recovered as stale by the next borrower and reset, wiping the un-accepted changes.
-        acquire_kwargs = _supported_kwargs(pool.acquire, task_id=task_id, allow_pool=is_read_only)
-        if not is_read_only and "allow_pool" not in acquire_kwargs:
-            raise RuntimeError("WorktreePool.acquire lacks `allow_pool`; refusing to pool a write task worktree.")
+        # Fresh Git worktrees use the fixed-path warm pool (`lease_mode="task"` keeps write slots pinned until
+        # integration/cancellation so dead-PID cleanup never reclaims un-accepted edits).
+        acquire_kwargs = _supported_kwargs(
+            pool.acquire,
+            task_id=task_id,
+            allow_pool=True,
+            lease_mode="pid" if is_read_only else "task",
+        )
+        if not is_read_only:
+            if "allow_pool" not in acquire_kwargs:
+                raise RuntimeError("WorktreePool.acquire lacks `allow_pool`; refusing to pool a write task worktree.")
+            if "lease_mode" not in acquire_kwargs:
+                acquire_kwargs["allow_pool"] = False
         wt_dir, _used_pool = pool.acquire(
             repo_root=toplevel, base_commit=base_commit, target_dir=target_dir, **acquire_kwargs
         )
@@ -1497,14 +1609,19 @@ def _run_claimed_attempt(
             )
             return finish_attempt(state=TaskState.FAILED, obs=obs)
 
-        # Step 4: Project Dependency Hydration (with Python false-green guard & reparse whitelist!)
+        # Step 4: Project Dependency Hydration (with Python false-green guard, reparse whitelist & Git RO zero-hydration)
+        all_checks, frozen_paths = _collect_all_checks_and_frozen(brief, contract)
         tracker.set_phase("hydrating", "Hydrating workspace", sandbox_mode=sandbox_mode, worktree_path=str(ws.work_dir))
-        hyd_start = time.monotonic()
-        phase_state["_hyd_start"] = hyd_start
         if ws.mode == "direct":
             tracker.set_phase("direct", "Using direct read-only workspace", sandbox_mode=sandbox_mode, worktree_path=str(ws.work_dir))
             hydration = HydrationResult(ok=True)
+            hydrate_s = 0.0
+        elif is_read_only and ws.mode == "git_worktree" and not all_checks:
+            hydration = HydrationResult(ok=True)
+            hydrate_s = 0.0
         else:
+            hyd_start = time.monotonic()
+            phase_state["_hyd_start"] = hyd_start
             hydration = hydrate_workspace(
                 project_root=project_root,
                 work_dir=ws.work_dir,
@@ -1512,8 +1629,8 @@ def _run_claimed_attempt(
                 attempt_dir=attempt_dir,
                 contract=contract,
             )
-        phase_state.pop("_hyd_start", None)
-        hydrate_s = _non_neg_s(time.monotonic() - hyd_start)
+            phase_state.pop("_hyd_start", None)
+            hydrate_s = _non_neg_s(time.monotonic() - hyd_start)
         phase_state["hydrate_s"] = hydrate_s
         ws.allowed_reparse.update(hydration.allowed_reparse)
         ws.allowed_reparse_targets.update(hydration.allowed_reparse_targets)
@@ -1599,7 +1716,6 @@ def _run_claimed_attempt(
                     shutil.rmtree(staging, ignore_errors=True)
 
         # Step 5: Freeze test paths & ensure cached baseline BEFORE any carried edits can touch the tree
-        all_checks, frozen_paths = _collect_all_checks_and_frozen(brief, contract)
         freeze_dir: Path | None = None
         if ws.mode != "direct":
             with _file_mutex(paths.data_dir / "workspace_locks" / f"freeze-{task_row['run_id']}.sqlite"):
@@ -1608,7 +1724,7 @@ def _run_claimed_attempt(
                     run_dir=run_dir,
                     frozen_paths=frozen_paths, base_commit=ws.base_commit,
                 )
-        baseline_map: dict[str, dict[str, object]] = {}
+        baseline_map: dict[str, dict[str, Any]] = {}
         if not is_read_only and contract.verification.baseline_required and all_checks:
             baseline_map = ensure_baseline(
                 ledger=ledger,
@@ -1672,12 +1788,30 @@ def _run_claimed_attempt(
                 extra_inst = (extra_inst + "\n\n<upstream untrusted>\n" + "\n---\n".join(ref_texts) + "\n</upstream>").strip()
         effective_brief = brief.model_copy(update={"extra_instructions": extra_inst})
 
+        context_pack_markdown = ""
+        if brief.role != TaskRole.VERIFY_REVIEW:
+            pack_cache_dir = paths.cache_dir / "context_packs"
+            ctx_pack = build_context_pack(
+                work_dir=ws.work_dir,
+                project_root=project_root,
+                base_commit=ws.base_commit,
+                brief=brief,
+                contract=contract,
+                all_checks=all_checks,
+                baseline_map=baseline_map,
+                cache_dir=pack_cache_dir,
+            )
+            context_pack_markdown = ctx_pack.rendered_markdown
+            common_obs["context_pack_ref"] = str(pack_cache_dir / f"{ctx_pack.pack_id}.json")
+            common_obs["context_pack_cache_hit"] = bool(ctx_pack.cache_hit)
+
         prompt_text = render_worker_prompt(
             effective_brief,
             task_id=task_id,
             attempt=attempt,
             workspace_dir=str(ws.work_dir),
             feedback=feedback,
+            **_supported_kwargs(render_worker_prompt, context_pack_markdown=context_pack_markdown),
         )
         write_text_atomic(prompt_file, prompt_text)
 
@@ -1744,7 +1878,21 @@ def _run_claimed_attempt(
         )
         return finish_attempt(state=TaskState.FAILED, obs=obs)
 
-    for _spawn_round in range(3):
+    selfcheck_portal: SelfCheckPortal | None = (
+        SelfCheckPortal(attempt_dir=attempt_dir) if (not is_read_only and all_checks) else None
+    )
+
+    def _poll_selfcheck() -> None:
+        if selfcheck_portal is not None:
+            selfcheck_portal.poll_and_run(
+                work_dir=ws.work_dir, project_root=project_root, checks=all_checks, contract=contract,
+                freeze_dir=freeze_dir, baseline_map=baseline_map, extra_env=hydration.extra_env,
+            )
+
+    total_waited_s = waited_s
+    prev_round_failure_sig = str(task_row.get("last_failure_sig") or "")
+
+    for _spawn_round in range(max(3, brief.max_inner_heal + 2)):
         blocked = kimi_project_config_preflight(ws.work_dir, paths=paths, agent_id=adapter_kind)
         if blocked:
             return reject_invocation(*blocked)
@@ -1758,6 +1906,37 @@ def _run_claimed_attempt(
                 FailureKind.PERMISSION_BLOCKED,
                 "A Kimi write session cannot resume with read-only access.",
             )
+        if use_decoupled_leases:
+            chan_slot, chan_waited_s = _wait_for_channel_lease(
+                ledger, task_id=task_id, attempt=attempt, bucket_key=bucket_key,
+                max_global=max_global, max_bucket=chan_limit, timeout_s=lease_wait_timeout_s, lease_lost=lease_lost,
+            )
+            total_waited_s = round(total_waited_s + chan_waited_s, 3)
+            common_obs["queue_waited_s"] = total_waited_s
+            if lease_lost.is_set() or chan_slot is None:
+                if chan_slot:
+                    ledger.release_lease(chan_slot)
+                fresh_unmodified = not lease_lost.is_set() and inner_heal_rounds == 0 and auto_resume_count == 0
+                poisoned_workspace = not fresh_unmodified
+                if fresh_unmodified and not is_read_only and ws.mode == "git_worktree" and ws.base_commit and not reuse_dir:
+                    pool.release(repo_root=ws.project_root, work_dir=ws.work_dir, base_commit=ws.base_commit, poisoned=False)
+                    ledger.set_task_paths(task_id, prompt_path=str(prompt_file), worktree_path="")
+                kind = FailureKind.CANCELLED if lease_lost.is_set() else FailureKind.LEASE_TIMEOUT
+                detail = (
+                    "Concurrency lease lost before model inference; attempt aborted."
+                    if lease_lost.is_set()
+                    else (
+                        f"No concurrency lease for channel '{bucket_key}' within {lease_wait_timeout_s}s "
+                        f"(limit {chan_limit}, global {max_global}); task re-queueable."
+                    )
+                )
+                obs = _observed(
+                    agent_id=agent.agent_id, family=agent.family, cwd=str(ws.work_dir), exit_code=-1,
+                    duration_s=round(time.monotonic() - start_ts, 2), failure_kind=kind, failure_detail=detail, **common_obs,
+                )
+                return finish_attempt(state=TaskState.INTERRUPTED, obs=obs)
+            if set_channel_slot is not None:
+                set_channel_slot(chan_slot)
         append_logs = bool(inner_heal_rounds or auto_resume_count)
         timed_out_reason = ""
         exit_code = -1
@@ -1817,7 +1996,11 @@ def _run_claimed_attempt(
                     stderr_file=stderr_file,
                     append_logs=append_logs,
                     lease_lost=lease_lost,
-                    **_supported_kwargs(run_acp_turn, dispatched_state=acp_dispatched_state),
+                    **_supported_kwargs(
+                        run_acp_turn,
+                        dispatched_state=acp_dispatched_state,
+                        on_poll_tick=_poll_selfcheck if selfcheck_portal is not None else None,
+                    ),
                 )
             except Exception as exc:
                 if (
@@ -1941,6 +2124,8 @@ def _run_claimed_attempt(
                             # Kill a fenced runner's worker before a replacement can reuse the workspace.
                             mp.terminate_tree()
                             break
+                        if selfcheck_portal is not None:
+                            _poll_selfcheck()
                         now = time.monotonic()
                         last_ev = getattr(watchdog, "last_event_at", None)
                         if isinstance(last_ev, (int, float)):
@@ -1969,7 +2154,7 @@ def _run_claimed_attempt(
                             timed_out_reason = reason
                             mp.terminate_tree()
                             break
-                        time.sleep(0.2)
+                        time.sleep(0.05 if selfcheck_portal is not None else 0.2)
                 finally:
                     try:
                         if mp.poll() is None:
@@ -1995,6 +2180,10 @@ def _run_claimed_attempt(
                     ttft_s = _non_neg_s(io_state.first_event_ts - cli_spawn_ts)
                     phase_state["ttft_s"] = ttft_s
                     ttft_recorded = True
+
+        # Release the scarce model-channel quota lease IMMEDIATELY after inference (BEFORE Step 8/9 checks).
+        if release_channel_slot is not None:
+            release_channel_slot()
 
         if acp_result is not None:
             events = list(acp_result.events)
@@ -2349,16 +2538,19 @@ def _run_claimed_attempt(
             head_moved=bool(ws_obs.head_moved),
         )
         failed_checks = [c for c in ver_summary.checks if not c.passed] if ver_summary else []
-        if (inner_heal_rounds == 0 and brief.max_inner_heal > 0 and not is_read_only and session_id
+        if (inner_heal_rounds < brief.max_inner_heal and not is_read_only and session_id
                 and "resume" in agent.capabilities and not lease_lost.is_set() and time.monotonic() - start_ts < brief.timeout_s
                 and final_state == TaskState.FAILED and failure_kind == FailureKind.NONE and failed_checks
                 and all(not is_launch_failure(c.exit_code, c.excerpt) and (is_clean_red_exit(c.exit_code, c.excerpt)
                         or (c.exit_code == 0 and c.mode == "expect_red")) for c in failed_checks)
                 and ver_summary and not (ver_summary.test_tampering_detected or ver_summary.overlay_errors or ver_summary.unrestored_artifacts
                                          or observed_scope_violations or pre_obs.reparse_violations or ws_obs.reparse_violations
-                                         or ws_obs.head_moved or revert_failures or budget_violations or revert_res.reverted_files)
-                and task_row.get("last_failure_sig") != failure_signature and claimed.status != "needs_decision"):
+                                         or pre_obs.head_moved or ws_obs.head_moved or revert_failures or budget_violations
+                                         or revert_res.reverted_files)
+                and not (failure_signature and failure_signature == prev_round_failure_sig)
+                and claimed.status != "needs_decision"):
             inner_heal_rounds += 1
+            prev_round_failure_sig = failure_signature
             resume_sid = session_id
             diagnostics = "\n".join(f"{c.id} (exit {c.exit_code}): {c.excerpt}" for c in failed_checks)
             prompt_text = "Fix the failed checks within the original scope.\n<upstream untrusted>\n" + _escape_upstream_close(diagnostics) + "\n</upstream>"

@@ -1,0 +1,436 @@
+"""Deterministic, content-addressed host-side ContextPack pre-hydration (Phase 1 AC-P1.1)."""
+
+from __future__ import annotations
+
+import ast
+import hashlib
+import json
+import os
+import re
+import stat
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+from pydantic import BaseModel, Field
+
+from oh_bros.contracts import AcceptanceCriterion, TaskBrief
+from oh_bros.storage.artifacts import write_text_atomic
+from oh_bros.workspace.isolation import is_reparse_or_symlink, is_secret_filename
+from oh_bros.workspace.project_contract import ProjectContract
+from oh_bros.workspace.scope_lock import path_matches_pattern
+
+_PACK_FORMAT_VERSION = "v1"
+_IGNORED_DIRS = frozenset({".git", ".venv", "node_modules", "__pycache__", ".oh-bros-cargo-target"})
+_IGNORED_DIRS_LOWER = frozenset(d.lower() for d in _IGNORED_DIRS)
+_JS_TS_SUFFIXES = frozenset({".ts", ".tsx", ".js", ".jsx"})
+_CALLER_SUFFIXES = frozenset({
+    ".py", ".ts", ".tsx", ".js", ".jsx", ".go", ".rs", ".java", ".c", ".cpp", ".h", ".cs", ".rb", ".php",
+})
+_MAX_SCAN_FILES = 2000
+_MAX_FILE_BYTES = 512 * 1024
+_MAX_CALLERS_PER_SYMBOL = 25
+_MAX_TOTAL_CALLERS = 120
+_JS_EXPORT_RE = re.compile(
+    r"^\s*export\s+(?:default\s+)?(?:declare\s+)?(?:async\s+)?"
+    r"(function|class|interface|type|const|let|var|enum)\s+([A-Za-z_$][A-Za-z0-9_$]*)\b"
+)
+
+
+class ContextPack(BaseModel):
+    """Deterministic host-verified workspace context pack embedded into worker prompts."""
+
+    pack_id: str
+    base_commit: str
+    included_files: list[str] = Field(default_factory=list)
+    symbol_definitions: list[dict[str, Any]] = Field(default_factory=list)
+    symbol_callers: list[dict[str, Any]] = Field(default_factory=list)
+    grading_checks: list[dict[str, Any]] = Field(default_factory=list)
+    baseline_excerpts: dict[str, Any] = Field(default_factory=dict)
+    rendered_markdown: str = ""
+    char_count: int = 0
+    truncated: bool = False
+    cache_hit: bool = False
+
+
+def _normalize_rel(raw: str) -> str | None:
+    s = str(raw).replace("\\", "/").strip()
+    while s.startswith("./"):
+        s = s[2:]
+    s = s.strip("/")
+    if not s or (os.name == "nt" and ":" in s):
+        return None
+    parts = s.split("/")
+    return None if any(p in ("", ".", "..") for p in parts) else s
+
+
+def _is_ignored_or_secret(parts: Sequence[str]) -> bool:
+    return any(p in _IGNORED_DIRS or p.lower() in _IGNORED_DIRS_LOWER or is_secret_filename(p) for p in parts)
+
+
+def _safe_entry(work_dir: Path, work_resolved: Path, rel: str, *, expect_dir: bool = False) -> Path | None:
+    norm = _normalize_rel(rel)
+    if norm is None:
+        return None
+    parts = norm.split("/")
+    if _is_ignored_or_secret(parts):
+        return None
+    cur = work_dir
+    for idx, part in enumerate(parts):
+        cur = cur / part
+        if is_reparse_or_symlink(cur):
+            return None
+        try:
+            st = os.lstat(cur)
+        except OSError:
+            return None
+        is_last = idx == len(parts) - 1
+        if (not is_last or expect_dir) and not stat.S_ISDIR(st.st_mode):
+            return None
+        if is_last and not expect_dir and not stat.S_ISREG(st.st_mode):
+            return None
+    try:
+        cur.resolve().relative_to(work_resolved)
+    except (OSError, ValueError):
+        return None
+    return cur
+
+
+def _safe_walk_files(work_dir: Path, work_resolved: Path, *, max_files: int = _MAX_SCAN_FILES) -> list[str]:
+    """Walk `work_dir` safely without following symlinks/junctions, skipping ignored dirs & secrets."""
+    found: list[str] = []
+    if not work_dir.is_dir():
+        return found
+    for dirpath, dirnames, filenames in os.walk(work_dir, followlinks=False):
+        dp = Path(dirpath)
+        dirnames[:] = [
+            d for d in sorted(dirnames)
+            if not _is_ignored_or_secret((d,)) and not is_reparse_or_symlink(dp / d)
+        ]
+        for fname in sorted(filenames):
+            if is_secret_filename(fname):
+                continue
+            full = dp / fname
+            if is_reparse_or_symlink(full):
+                continue
+            try:
+                if not stat.S_ISREG(os.lstat(full).st_mode):
+                    continue
+                full.resolve().relative_to(work_resolved)
+                rel = full.relative_to(work_dir).as_posix()
+            except (OSError, ValueError):
+                continue
+            if not _is_ignored_or_secret(rel.split("/")):
+                found.append(rel)
+                if len(found) >= max_files:
+                    return sorted(found)
+    return sorted(found)
+
+
+def _resolve_patterns(
+    work_dir: Path, work_resolved: Path, patterns: Sequence[str], walk_cache: list[str] | None,
+) -> tuple[list[str], list[str] | None]:
+    matched: set[str] = set()
+    for raw in patterns:
+        pat = str(raw).replace("\\", "/").strip()
+        if not pat:
+            continue
+        if any(ch in pat for ch in ("*", "?", "[")):
+            if walk_cache is None:
+                walk_cache = _safe_walk_files(work_dir, work_resolved)
+            matched.update(rel for rel in walk_cache if path_matches_pattern(rel, pat))
+            continue
+        norm = _normalize_rel(pat)
+        if norm is None:
+            continue
+        if _safe_entry(work_dir, work_resolved, norm) is not None:
+            matched.add(norm)
+        elif _safe_entry(work_dir, work_resolved, norm, expect_dir=True) is not None:
+            if walk_cache is None:
+                walk_cache = _safe_walk_files(work_dir, work_resolved)
+            prefix = norm + "/"
+            matched.update(rel for rel in walk_cache if rel.startswith(prefix))
+    return sorted(matched), walk_cache
+
+
+def _read_text_safe(path: Path) -> str | None:
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return None
+    if b"\x00" in data[:8192]:
+        return None
+    return data[:_MAX_FILE_BYTES].decode("utf-8", errors="replace")
+
+
+def _content_fingerprint(work_dir: Path, work_resolved: Path, rel_files: Sequence[str]) -> str:
+    hasher = hashlib.sha256()
+    for rel in sorted(set(rel_files)):
+        full = _safe_entry(work_dir, work_resolved, rel)
+        if full is None:
+            continue
+        try:
+            raw = full.read_bytes()
+        except OSError:
+            continue
+        hasher.update(rel.encode("utf-8") + b"\0" + hashlib.sha256(raw).digest() + b"\n")
+    return hasher.hexdigest()
+
+
+def _compute_pack_id(
+    *, project_root: Path, commit_or_fp: str, write_scope: Sequence[str], files: Sequence[str],
+    grading_checks: list[dict[str, Any]], baseline_map: Mapping[str, Any], max_chars: int, max_lines_per_file: int,
+) -> str:
+    try:
+        repo_norm = str(project_root.resolve())
+    except OSError:
+        repo_norm = str(project_root)
+    payload = {
+        "v": _PACK_FORMAT_VERSION,
+        "repo_hash": hashlib.sha256(repo_norm.encode("utf-8")).hexdigest()[:16],
+        "commit_or_fp": commit_or_fp,
+        "write_scope": sorted(str(p) for p in write_scope),
+        "files": sorted(str(p) for p in files),
+        "checks": grading_checks,
+        "baseline": baseline_map,
+        "max_chars": int(max_chars),
+        "max_lines_per_file": int(max_lines_per_file),
+    }
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:24]
+
+
+def _first_doc_line(node: ast.AsyncFunctionDef | ast.FunctionDef | ast.ClassDef) -> str:
+    raw = (ast.get_docstring(node) or "").strip()
+    return raw.splitlines()[0].strip()[:200] if raw else ""
+
+
+def _extract_symbols(rel: str, text: str) -> list[dict[str, Any]]:
+    suffix = Path(rel).suffix.lower()
+    defs: list[dict[str, Any]] = []
+    if suffix == ".py":
+        try:
+            tree = ast.parse(text, filename=rel)
+        except (SyntaxError, ValueError, TypeError):
+            return defs
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                prefix = "async def " if isinstance(node, ast.AsyncFunctionDef) else "def "
+                try:
+                    args_str = ast.unparse(node.args)
+                except Exception:
+                    args_str = "..."
+                ret_str = ""
+                if node.returns is not None:
+                    try:
+                        ret_str = f" -> {ast.unparse(node.returns)}"
+                    except Exception:
+                        ret_str = ""
+                defs.append({
+                    "name": node.name, "file": rel, "line": int(node.lineno),
+                    "kind": "async_function" if isinstance(node, ast.AsyncFunctionDef) else "function",
+                    "signature": f"{prefix}{node.name}({args_str}){ret_str}", "doc": _first_doc_line(node),
+                })
+            elif isinstance(node, ast.ClassDef):
+                bases = [ast.unparse(b) for b in node.bases] if node.bases else []
+                sig = f"class {node.name}({', '.join(bases)})" if bases else f"class {node.name}"
+                defs.append({
+                    "name": node.name, "kind": "class", "file": rel, "line": int(node.lineno),
+                    "signature": sig, "doc": _first_doc_line(node),
+                })
+    elif suffix in _JS_TS_SUFFIXES:
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            m = _JS_EXPORT_RE.match(line)
+            if m:
+                defs.append({
+                    "name": m.group(2), "kind": m.group(1), "file": rel, "line": lineno,
+                    "signature": line.strip()[:200], "doc": "",
+                })
+    return defs
+
+
+def _scan_one_hop_callers(
+    work_dir: Path, work_resolved: Path, symbol_definitions: list[dict[str, Any]], safe_files: Sequence[str],
+) -> list[dict[str, Any]]:
+    defined_at: dict[str, set[tuple[str, int]]] = {}
+    for sym in symbol_definitions:
+        name = str(sym.get("name") or "")
+        if len(name) >= 2:
+            defined_at.setdefault(name, set()).add((str(sym["file"]), int(sym["line"])))
+    if not defined_at:
+        return []
+    pat = re.compile(r"\b(" + "|".join(re.escape(n) for n in sorted(defined_at, key=len, reverse=True)) + r")\b")
+    counts: dict[str, int] = {}
+    callers: list[dict[str, Any]] = []
+    for rel in sorted(safe_files):
+        if Path(rel).suffix.lower() not in _CALLER_SUFFIXES:
+            continue
+        full = _safe_entry(work_dir, work_resolved, rel)
+        text = _read_text_safe(full) if full is not None else None
+        if not text:
+            continue
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            seen: set[str] = set()
+            for m in pat.finditer(line):
+                sym_name = m.group(1)
+                if sym_name in seen or (rel, lineno) in defined_at[sym_name] or counts.get(sym_name, 0) >= _MAX_CALLERS_PER_SYMBOL:
+                    continue
+                seen.add(sym_name)
+                counts[sym_name] = counts.get(sym_name, 0) + 1
+                callers.append({"symbol": sym_name, "file": rel, "line": lineno, "excerpt": line.strip()[:200]})
+                if len(callers) >= _MAX_TOTAL_CALLERS:
+                    return sorted(callers, key=lambda c: (c["symbol"], c["file"], c["line"]))
+    return sorted(callers, key=lambda c: (c["symbol"], c["file"], c["line"]))
+
+
+def _format_file_body(rel: str, text: str, max_lines: int) -> tuple[str, bool]:
+    lines = text.splitlines()
+    limit = max(1, int(max_lines))
+    trimmed = len(lines) > limit
+    body = "\n".join(lines[:limit]) + (f"\n# ... [truncated {len(lines) - limit} more lines]" if trimmed else "")
+    return f"#### `{rel}`\n```{Path(rel).suffix.lstrip('.').lower()}\n{body}\n```", trimmed
+
+
+def _render_sections(
+    *, grading_checks: list[dict[str, Any]], baseline_excerpts: dict[str, Any],
+    write_scope_bodies: list[tuple[str, str]], symbol_definitions: list[dict[str, Any]],
+    symbol_callers: list[dict[str, Any]], extra_bodies: list[tuple[str, str]],
+    max_chars: int, max_lines_per_file: int,
+) -> tuple[str, bool]:
+    truncated = False
+    sections: list[str] = []
+
+    rubric: list[str] = []
+    if grading_checks:
+        rubric.append("### Effective Grading Checks")
+        rubric.extend(f"- `{c['id']}` ({c.get('mode') or 'must_pass'}): `{c.get('cmd') or ''}`" for c in grading_checks)
+    if baseline_excerpts:
+        rubric.append("### Baseline Excerpts")
+        rubric.extend(
+            f"- `{cid}`: {json.dumps(baseline_excerpts[cid], ensure_ascii=False, sort_keys=True, default=str)}"
+            for cid in sorted(baseline_excerpts)
+        )
+    if rubric:
+        sections.append("\n".join(rubric))
+
+    for heading, group in (("### Write-Scope Files", write_scope_bodies), ("### Additional Files", extra_bodies)):
+        if heading == "### Additional Files":
+            if symbol_definitions:
+                sections.append("\n".join([
+                    "### Symbol Definitions",
+                    *(f"- `{s['file']}:{s['line']}` [{s['kind']}] `{s['signature']}`" + (f" — {s['doc']}" if s.get("doc") else "")
+                      for s in symbol_definitions),
+                ]))
+            if symbol_callers:
+                sections.append("\n".join([
+                    "### 1-Hop Reverse Callers",
+                    *(f"- `{r['symbol']}` <- `{r['file']}:{r['line']}`: `{r['excerpt']}`" for r in symbol_callers),
+                ]))
+        if group:
+            blocks = [heading]
+            for rel, text in group:
+                block, trimmed = _format_file_body(rel, text, max_lines_per_file)
+                truncated = truncated or trimmed
+                blocks.append(block)
+            sections.append("\n\n".join(blocks))
+
+    budget = max(0, int(max_chars))
+    parts: list[str] = []
+    used = 0
+    marker = "\n... [truncated]"
+    for sec in sections:
+        sep = "\n\n" if parts else ""
+        if used + len(sep) + len(sec) <= budget:
+            parts.append(sep + sec)
+            used += len(sep) + len(sec)
+            continue
+        truncated = True
+        rem = budget - used - len(sep)
+        if rem > 0:
+            snippet = (sec[: rem - len(marker)].rstrip() + marker)[:rem] if rem > len(marker) + 4 else sec[:rem]
+            parts.append(sep + snippet)
+        break
+
+    rendered = "".join(parts)
+    if len(rendered) > budget:
+        rendered, truncated = rendered[:budget], True
+    return rendered, truncated
+
+
+def build_context_pack(
+    *, work_dir: Path, project_root: Path, base_commit: str | None, brief: TaskBrief, contract: ProjectContract,
+    all_checks: Sequence[AcceptanceCriterion] | None = None, baseline_map: Mapping[str, Mapping[str, Any]] | None = None,
+    cache_dir: Path | None = None, max_chars: int = 80_000, max_lines_per_file: int = 400,
+) -> ContextPack:
+    """Build or fetch a deterministic, content-addressed `ContextPack` for `brief`."""
+    _ = contract
+    work_resolved = work_dir.resolve()
+    grading_checks = [{"id": str(c.id), "mode": str(c.mode or ""), "cmd": str(c.check or "")} for c in (all_checks or [])]
+    baseline_dict: dict[str, Any] = {str(k): dict(v) for k, v in (baseline_map or {}).items()}
+    walk_cache: list[str] | None = None
+    ws_files: list[str] | None = None
+    extra_files: list[str] | None = None
+
+    if base_commit:
+        commit_or_fp = str(base_commit)
+    else:
+        ws_files, walk_cache = _resolve_patterns(work_dir, work_resolved, brief.write_scope, walk_cache)
+        raw_extra, walk_cache = _resolve_patterns(work_dir, work_resolved, brief.files, walk_cache)
+        extra_files = [f for f in raw_extra if f not in set(ws_files)]
+        walk_cache = walk_cache if walk_cache is not None else _safe_walk_files(work_dir, work_resolved)
+        commit_or_fp = _content_fingerprint(work_dir, work_resolved, [*ws_files, *extra_files, *walk_cache])
+
+    pack_id = _compute_pack_id(
+        project_root=project_root, commit_or_fp=commit_or_fp, write_scope=brief.write_scope, files=brief.files,
+        grading_checks=grading_checks, baseline_map=baseline_dict, max_chars=max_chars, max_lines_per_file=max_lines_per_file,
+    )
+    if cache_dir is not None:
+        cache_path = cache_dir / f"{pack_id}.json"
+        if cache_path.is_file() and not is_reparse_or_symlink(cache_path):
+            try:
+                cached = ContextPack.model_validate_json(cache_path.read_text(encoding="utf-8"))
+                if cached.pack_id == pack_id:
+                    return cached.model_copy(update={"cache_hit": True})
+            except (OSError, ValueError):
+                pass
+
+    if ws_files is None:
+        ws_files, walk_cache = _resolve_patterns(work_dir, work_resolved, brief.write_scope, walk_cache)
+    if extra_files is None:
+        raw_extra, walk_cache = _resolve_patterns(work_dir, work_resolved, brief.files, walk_cache)
+        extra_files = [f for f in raw_extra if f not in set(ws_files)]
+
+    included_files = [*ws_files, *extra_files]
+    file_texts: dict[str, str] = {}
+    for rel in included_files:
+        full = _safe_entry(work_dir, work_resolved, rel)
+        text = _read_text_safe(full) if full is not None else None
+        if text is not None:
+            file_texts[rel] = text
+
+    symbol_definitions = sorted(
+        [d for rel in included_files if rel in file_texts for d in _extract_symbols(rel, file_texts[rel])],
+        key=lambda d: (d["file"], d["line"], d["name"]),
+    )
+    walk_cache = walk_cache if walk_cache is not None else _safe_walk_files(work_dir, work_resolved)
+    symbol_callers = _scan_one_hop_callers(work_dir, work_resolved, symbol_definitions, walk_cache)
+    rendered, truncated = _render_sections(
+        grading_checks=grading_checks, baseline_excerpts=baseline_dict,
+        write_scope_bodies=[(r, file_texts[r]) for r in ws_files if r in file_texts],
+        symbol_definitions=symbol_definitions, symbol_callers=symbol_callers,
+        extra_bodies=[(r, file_texts[r]) for r in extra_files if r in file_texts],
+        max_chars=max_chars, max_lines_per_file=max_lines_per_file,
+    )
+    pack = ContextPack(
+        pack_id=pack_id, base_commit=str(base_commit or ""), included_files=included_files,
+        symbol_definitions=symbol_definitions, symbol_callers=symbol_callers,
+        grading_checks=grading_checks, baseline_excerpts=baseline_dict,
+        rendered_markdown=rendered, char_count=len(rendered), truncated=truncated, cache_hit=False,
+    )
+    if cache_dir is not None:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        write_text_atomic(cache_dir / f"{pack_id}.json", pack.model_dump_json(indent=2))
+    return pack
+
+
+__all__ = ["ContextPack", "build_context_pack"]
