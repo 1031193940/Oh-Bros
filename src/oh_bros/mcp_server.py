@@ -72,7 +72,7 @@ from oh_bros.storage.artifacts import MCP_MAX_BYTES, cap_mcp_json, read_artifact
 from oh_bros.storage.mission_view import update_mission_file
 from oh_bros.storage.sqlite_ledger import ACTIVE_SCOPE_STATES, ConflictError, Ledger, ScopeConflictError
 from oh_bros.workspace.integrator import _evaluate_release_gate, integrate_accepted_tasks
-from oh_bros.workspace.isolation import _run_git, detect_git_repo
+from oh_bros.workspace.isolation import WorkspaceSnapshotError, _run_git, detect_git_repo, preflight_snapshot_budget
 from oh_bros.workspace.project_contract import ProjectContract, load_project_contract
 from oh_bros.workspace.scope_lock import normalize_pattern, scopes_overlap
 
@@ -1028,6 +1028,21 @@ def oh_bros_prepare(
 
     chosen = decision.selected_agent
     meta = _route_meta(decision)
+
+    if not is_git and access_enum == AccessMode.WRITE:
+        snap_contract = load_project_contract(contract_root)
+        needed_copies = 1 if (paths.runs_dir / run_id / "baseline_snapshot").is_dir() else 2
+        try:
+            preflight_snapshot_budget(
+                proj,
+                paths.runs_dir,
+                extra_excludes=snap_contract.snapshot_exclude,
+                max_bytes=snap_contract.max_snapshot_bytes,
+                max_files=snap_contract.max_snapshot_files,
+                copies=needed_copies,
+            )
+        except WorkspaceSnapshotError as exc:
+            return _err(str(exc))
 
     cross_run_warnings: list[Any] = []
     if access_enum == AccessMode.WRITE and hasattr(ledger, "find_cross_run_scope_overlaps"):

@@ -23,7 +23,8 @@ from oh_bros.workspace.hydrate import hydrate_workspace
 from oh_bros.workspace.integrator import _checked_worktree, _git, export_task_patch_git
 from oh_bros.workspace.isolation import (
     PreparedWorkspace, cleanup_workspace, copy_tree_without_links, detect_git_repo,
-    compute_diff_budget_stats, compute_workspace_diff_sha256, observe_workspace_changes, snapshot_directory_hashes,
+    compute_diff_budget_stats, compute_workspace_diff_sha256, observe_workspace_changes, preflight_snapshot_budget,
+    snapshot_directory_hashes,
 )
 from oh_bros.workspace.project_contract import ProjectContract, load_project_contract
 from oh_bros.workspace.scope_guard import enforce_and_revert_out_of_scope
@@ -54,11 +55,33 @@ def prepare_native_write_workspace(task_row: dict, run_row: dict, brief: TaskBri
         _git(top or project, "worktree", "add", "--detach", str(work), base)
     ws = PreparedWorkspace("git_worktree" if base else "dir_snapshot", work, top or project, base, disposable=False)
     try:
+        contract = load_project_contract(project)
         if not base:
             if run_dir.resolve().is_relative_to(project.resolve()):
                 raise ValueError("Native snapshot storage must be outside the project.")
-            copy_tree_without_links(_ensure_run_baseline_snapshot(run_dir, project), work)
-        contract = load_project_contract(project)
+            baseline_snap = _ensure_run_baseline_snapshot(
+                run_dir,
+                project,
+                paths=paths,
+                extra_excludes=contract.snapshot_exclude,
+                max_bytes=contract.max_snapshot_bytes,
+                max_files=contract.max_snapshot_files,
+            )
+            preflight_snapshot_budget(
+                baseline_snap,
+                work.parent,
+                extra_excludes=contract.snapshot_exclude,
+                max_bytes=contract.max_snapshot_bytes,
+                max_files=contract.max_snapshot_files,
+                copies=1,
+            )
+            copy_tree_without_links(
+                baseline_snap,
+                work,
+                extra_excludes=contract.snapshot_exclude,
+                max_bytes=contract.max_snapshot_bytes,
+                max_files=contract.max_snapshot_files,
+            )
         hydration = hydrate_workspace(project_root=project, work_dir=work, read_only=False,
                                       attempt_dir=task_dir / f"a{attempt}", contract=contract)
         if not hydration.ok:

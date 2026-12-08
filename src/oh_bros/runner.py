@@ -30,7 +30,7 @@ import subprocess
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import ExitStack, closing, contextmanager
 from functools import partial
 from pathlib import Path
@@ -86,9 +86,10 @@ from oh_bros.storage.artifacts import write_bytes_atomic, write_text_atomic
 from oh_bros.storage.mission_view import update_mission_file
 from oh_bros.storage.sqlite_ledger import ConflictError, Ledger
 from oh_bros.ui.live_state import LiveActivityTracker
-from oh_bros.workspace.hydrate import hydrate_workspace
+from oh_bros.workspace.hydrate import HydrationResult, hydrate_workspace
 from oh_bros.workspace.isolation import (
     PreparedWorkspace,
+    WorkspaceSnapshotError,
     _run_git,
     cleanup_workspace,
     compute_diff_budget_stats,
@@ -96,6 +97,8 @@ from oh_bros.workspace.isolation import (
     copy_tree_without_links,
     detect_git_repo,
     observe_workspace_changes,
+    preflight_snapshot_budget,
+    prepare_direct_workspace,
     prepare_isolated_workspace,
     snapshot_directory_hashes,
 )
@@ -354,24 +357,84 @@ def _file_mutex(lock_file: Path) -> Iterator[None]:
                 pass
 
 
-def _ensure_run_baseline_snapshot(run_dir: Path, project_root: Path) -> Path:
-    """Atomically create the run's immutable non-Git baseline (temp dir + rename; links/junctions skipped)."""
+def _ensure_run_baseline_snapshot(
+    run_dir: Path,
+    project_root: Path,
+    *,
+    paths: OhBrosPaths | None = None,
+    extra_excludes: Iterable[str] | None = None,
+    max_bytes: int | None = None,
+    max_files: int | None = None,
+    min_free_bytes: int | None = None,
+) -> Path:
+    """Atomically create the run's immutable non-Git baseline (cross-process locked + preflight guarded)."""
     baseline = run_dir / "baseline_snapshot"
     if baseline.is_dir():
         return baseline
-    run_dir.mkdir(parents=True, exist_ok=True)
-    tmp = run_dir / f".baseline_snapshot.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+    lock_file = (
+        paths.data_dir / "workspace_locks" / f"baseline-{run_dir.name}.sqlite"
+        if paths is not None
+        else run_dir / ".baseline.lock.sqlite"
+    )
     try:
-        copy_tree_without_links(project_root, tmp)
-        try:
-            os.rename(tmp, baseline)
-        except OSError:
-            if not baseline.is_dir():
-                raise
-    finally:
-        if tmp.exists():
-            shutil.rmtree(tmp, ignore_errors=True)
+        with _file_mutex(lock_file):
+            if baseline.is_dir():
+                return baseline
+            preflight_snapshot_budget(
+                project_root,
+                run_dir,
+                extra_excludes=extra_excludes,
+                max_bytes=max_bytes,
+                max_files=max_files,
+                min_free_bytes=min_free_bytes,
+                copies=2,
+            )
+            run_dir.mkdir(parents=True, exist_ok=True)
+            tmp = run_dir / f".baseline_snapshot.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+            try:
+                copy_tree_without_links(
+                    project_root,
+                    tmp,
+                    extra_excludes=extra_excludes,
+                    max_bytes=max_bytes,
+                    max_files=max_files,
+                )
+                try:
+                    os.rename(tmp, baseline)
+                except OSError:
+                    if not baseline.is_dir():
+                        raise
+            finally:
+                if tmp.exists():
+                    shutil.rmtree(tmp, ignore_errors=True)
+    except sqlite3.OperationalError as exc:
+        raise WorkspaceSnapshotError(
+            f"Timed out or failed acquiring baseline snapshot lock '{lock_file}': {exc}"
+        ) from exc
     return baseline
+
+
+def _adapter_supports_direct_read_only(agent: AgentRecord, paths: OhBrosPaths) -> tuple[bool, str]:
+    """True when the CLI adapter enforces read-only mode without needing an isolated directory copy.
+
+    Built-in adapters (`claude-code`, `codex`, `deepseek-harness`) always enforce native read-only
+    sandboxes. Custom `generic_cli` agents qualify only when `read_only_args` is explicitly declared
+    in `custom_agents.yaml`; unsandboxed custom CLIs fall back to the budget-guarded snapshot path.
+    """
+    kind = str(agent.adapter or agent.agent_id)
+    if kind in ("claude-code", "codex", "deepseek-harness"):
+        return True, f"builtin_readonly_sandbox:{kind}"
+    custom_cfg = load_yaml_file(paths.config_dir / "custom_agents.yaml")
+    agents_map = custom_cfg.get("agents", {})
+    entry = agents_map.get(agent.agent_id) if isinstance(agents_map, dict) else None
+    if isinstance(entry, dict):
+        entry_adapter = entry.get("adapter")
+        if isinstance(entry_adapter, str) and entry_adapter in ("claude-code", "codex", "deepseek-harness"):
+            return True, f"custom_builtin_readonly_sandbox:{entry_adapter}"
+        if isinstance(entry.get("read_only_args"), list) and len(entry["read_only_args"]) > 0:
+            return True, "generic_cli_explicit_read_only_args"
+        return False, "generic_cli_without_read_only_args"
+    return False, f"unsupported_adapter:{kind}"
 
 
 def _integrated_upstream_tip(
@@ -778,17 +841,46 @@ def _run_claimed_attempt(
             base_commit=base_commit,
             disposable=is_read_only,
         )
+    elif not is_git and is_read_only and project_root.is_dir() and _adapter_supports_direct_read_only(agent, paths)[0]:
+        # Non-Git read-only task on a read-only-capable adapter: run directly against `project_root` (zero copy).
+        ws = prepare_direct_workspace(project_root)
     else:
-        baseline_copy = _ensure_run_baseline_snapshot(run_dir, project_root)
-        ws = prepare_isolated_workspace(
-            project_root=project_root,
-            run_id=task_row["run_id"],
-            task_id=task_id,
-            attempt=attempt,
-            disposable=is_read_only,
-            paths=paths,
-            **_supported_kwargs(prepare_isolated_workspace, snapshot_source=baseline_copy),
-        )
+        try:
+            baseline_copy = _ensure_run_baseline_snapshot(
+                run_dir,
+                project_root,
+                paths=paths,
+                extra_excludes=contract.snapshot_exclude,
+                max_bytes=contract.max_snapshot_bytes,
+                max_files=contract.max_snapshot_files,
+            )
+            ws = prepare_isolated_workspace(
+                project_root=project_root,
+                run_id=task_row["run_id"],
+                task_id=task_id,
+                attempt=attempt,
+                disposable=is_read_only,
+                paths=paths,
+                **_supported_kwargs(
+                    prepare_isolated_workspace,
+                    snapshot_source=baseline_copy,
+                    extra_excludes=contract.snapshot_exclude,
+                    max_snapshot_bytes=contract.max_snapshot_bytes,
+                    max_snapshot_files=contract.max_snapshot_files,
+                ),
+            )
+        except WorkspaceSnapshotError as exc:
+            obs = _observed(
+                agent_id=agent.agent_id,
+                family=agent.family,
+                cwd=str(project_root),
+                exit_code=-1,
+                duration_s=round(time.monotonic() - start_ts, 2),
+                failure_kind=FailureKind.CRASH,
+                failure_detail=str(exc)[:600],
+                **common_obs,
+            )
+            return finish_attempt(state=TaskState.FAILED, obs=obs)
 
     if ws.mode == "git_worktree" and ws.base_commit and hasattr(ledger, "set_task_base_commit_used"):
         ledger.set_task_base_commit_used(task_id, ws.base_commit, attempt=attempt)
@@ -801,7 +893,7 @@ def _run_claimed_attempt(
     poisoned_workspace = True
 
     def release_workspace() -> None:
-        if ws is not None and ws.disposable:
+        if ws is not None and ws.disposable and ws.mode != "direct":
             if ws.mode == "git_worktree" and ws.base_commit:
                 pool.release(repo_root=ws.project_root, work_dir=ws.work_dir, base_commit=ws.base_commit, poisoned=poisoned_workspace)
             else:
@@ -832,13 +924,17 @@ def _run_claimed_attempt(
 
         # Step 4: Project Dependency Hydration (with Python false-green guard & reparse whitelist!)
         tracker.set_phase("hydrating", "Hydrating workspace", sandbox_mode=sandbox_mode, worktree_path=str(ws.work_dir))
-        hydration = hydrate_workspace(
-            project_root=project_root,
-            work_dir=ws.work_dir,
-            read_only=is_read_only,
-            attempt_dir=attempt_dir,
-            contract=contract,
-        )
+        if ws.mode == "direct":
+            tracker.set_phase("direct", "Using direct read-only workspace", sandbox_mode=sandbox_mode, worktree_path=str(ws.work_dir))
+            hydration = HydrationResult(ok=True)
+        else:
+            hydration = hydrate_workspace(
+                project_root=project_root,
+                work_dir=ws.work_dir,
+                read_only=is_read_only,
+                attempt_dir=attempt_dir,
+                contract=contract,
+            )
         ws.allowed_reparse.update(hydration.allowed_reparse)
         ws.allowed_reparse_targets.update(hydration.allowed_reparse_targets)
         if not hydration.ok:
@@ -858,17 +954,25 @@ def _run_claimed_attempt(
         if ws.mode == "dir_snapshot" and hydration.steps_run and not reuse_dir:
             # Hydration output is part of the starting point, never a worker edit.
             ws.baseline_dir = attempt_dir.parent / "baselines" / ws.work_dir.name
-            copy_tree_without_links(ws.work_dir, ws.baseline_dir)
+            copy_tree_without_links(
+                ws.work_dir,
+                ws.baseline_dir,
+                extra_excludes=contract.snapshot_exclude,
+                max_bytes=contract.max_snapshot_bytes,
+                max_files=contract.max_snapshot_files,
+            )
             ws.baseline_hashes = snapshot_directory_hashes(ws.baseline_dir)
 
         # Step 5: Freeze test paths & ensure cached baseline BEFORE any carried edits can touch the tree
         all_checks, frozen_paths = _collect_all_checks_and_frozen(brief, contract)
-        with _file_mutex(paths.data_dir / "workspace_locks" / f"freeze-{task_row['run_id']}.sqlite"):
-            freeze_dir = freeze_test_paths(
-                source_root=ws.work_dir,
-                run_dir=run_dir,
-                frozen_paths=frozen_paths, base_commit=ws.base_commit,
-            )
+        freeze_dir: Path | None = None
+        if ws.mode != "direct":
+            with _file_mutex(paths.data_dir / "workspace_locks" / f"freeze-{task_row['run_id']}.sqlite"):
+                freeze_dir = freeze_test_paths(
+                    source_root=ws.work_dir,
+                    run_dir=run_dir,
+                    frozen_paths=frozen_paths, base_commit=ws.base_commit,
+                )
         baseline_map: dict[str, dict[str, object]] = {}
         if not is_read_only and contract.verification.baseline_required and all_checks:
             baseline_map = ensure_baseline(
@@ -1252,6 +1356,7 @@ def _run_claimed_attempt(
                 freeze_dir=freeze_dir,
                 baseline_map=baseline_map,
                 extra_env=hydration.extra_env,
+                **_supported_kwargs(verify_with_frozen_overlay, direct_workspace=(ws.mode == "direct")),
             )
 
         claimed = parse_claimed_report(final_text)
