@@ -25,9 +25,11 @@ def _extract_text_content(content: Any) -> str | None:
 
 def _write_agent_file(attempt_dir: Path, access: AccessMode, *, block_shell: bool) -> Path:
     readonly = access == AccessMode.READ_ONLY
-    name = "kimi_readonly_agent" if readonly else "kimi_write_agent"
-    path = attempt_dir / f"{name}.md"
-    front = ["---", f"name: {name}"]
+    filename = "kimi_readonly_agent.md" if readonly else "kimi_write_agent.md"
+    agent_name = "oh-bros-readonly" if readonly else "oh-bros-write"
+    description = "Oh-Bros managed read-only worker" if readonly else "Oh-Bros managed write worker"
+    path = attempt_dir / filename
+    front = ["---", f"name: {agent_name}", f"description: {description}"]
     disallowed = ["AskUserQuestion", "mcp__*"]
     if readonly:
         front.append("tools: [Read, Glob, Grep]")
