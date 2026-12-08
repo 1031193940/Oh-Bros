@@ -113,7 +113,10 @@ _SECRET_REDACTIONS: list[tuple[re.Pattern[str], str]] = [
 _SECRET_ASSIGNMENT_RE = re.compile(
     r"(?i)\b((?:[a-z0-9]+_)*(?:password|secret|api[_-]?key|private[_-]?key|token))\b"
     r"(\s*(?::\s*[A-Za-z_][\w\[\], |.]*\s*)?[:=]\s*)"
-    r"(['\"])([^'\"\n]{4,})\3"
+    r"(?P<value>"
+    r"\"(?:[^\"\\\n]|\\.){4,}\""
+    r"|'(?:[^'\\\n]|\\.){4,}'"
+    r")"
 )
 # Dict/JSON literals: `{"password": "fixture-value-1234"}`, `{'api_key': '...'}`, etc.
 # Double- and single-quoted values are matched separately: a `'` inside `"..."` (and vice versa)
@@ -130,7 +133,7 @@ _SECRET_QUOTED_KEY_RE = re.compile(
 
 
 def _redact_secret_assignment(match: re.Match[str]) -> str:
-    quote = match.group(3)
+    quote = match.group("value")[:1]
     return f"{match.group(1)}{match.group(2)}{quote}[REDACTED_SECRET]{quote}"
 
 

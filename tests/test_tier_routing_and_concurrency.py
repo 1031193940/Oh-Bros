@@ -494,7 +494,11 @@ def test_high_risk_refuses_silent_tier_downgrade(oh_env: OhBrosPaths) -> None:
     assert allowed.degraded_reason  # downgrade is never silent
 
     medium = router.route(_brief(TaskRole.DESIGN, RiskLevel.MEDIUM), [mid])
-    assert medium.selected_agent is not None and medium.degraded_reason
+    assert medium.selected_agent is None
+    downgraded = router.route(
+        _brief(TaskRole.DESIGN, RiskLevel.MEDIUM, allow_tier_downgrade=True), [mid],
+    )
+    assert downgraded.selected_agent is not None and downgraded.degraded_reason
 
 
 def test_escalate_tier_ladder_and_lease_timeout_never_trips_breakers(oh_env: OhBrosPaths) -> None:
@@ -559,8 +563,8 @@ def test_model_breaker_blocks_only_that_slug_on_shared_channel(oh_env: OhBrosPat
         "codex",
         "openai",
         [
-            _opt("gpt-bad-1-sol", provider="openai", channel="openai:default", family="openai", tier=ModelTier.WORKHORSE),
-            _opt("gpt-9.1-sol", provider="openai", channel="openai:default", family="openai", tier=ModelTier.WORKHORSE),
+            _opt("gpt-bad-1-sol", provider="openai", channel="openai:default", family="openai", tier=ModelTier.FLAGSHIP),
+            _opt("gpt-9.1-sol", provider="openai", channel="openai:default", family="openai", tier=ModelTier.FLAGSHIP),
         ],
     )
     ledger.save_breaker(

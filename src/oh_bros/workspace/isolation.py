@@ -342,39 +342,63 @@ def scan_reparse_points(
     return sorted(violations)
 
 
-def _sha256_regular_file_at(root_fd: int, rel: Path) -> str:
-    """Hash a regular file by opening every component relative to an already-open root fd.
+def _snapshot_directory_hashes_fd(root_fd: int) -> dict[str, str]:
+    """Hash every regular file reachable from ``root_fd`` without re-resolving any path.
 
-    POSIX-only: `O_NOFOLLOW` plus `dir_fd` means a parent directory swapped for a symlink after
-    enumeration cannot redirect the read outside the snapshot root.
+    POSIX-only: every ``listdir``/``lstat``/``open`` is relative to an already-open directory
+    descriptor, so renaming or replacing the snapshot root after ``root_fd`` was opened cannot drop
+    files from the result or redirect a read outside the originally enumerated tree.
     """
-    parts = rel.parts
-    if not parts:
-        raise OSError(errno.EINVAL, "empty relative path", os.fspath(rel))
+    hashes: dict[str, str] = {}
     cloexec = getattr(os, "O_CLOEXEC", 0)
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     directory = getattr(os, "O_DIRECTORY", 0)
     dir_flags = os.O_RDONLY | directory | nofollow | cloexec
     file_flags = os.O_RDONLY | nofollow | getattr(os, "O_NONBLOCK", 0) | cloexec
-    cur_fd = os.dup(root_fd)
-    fd: int | None = None
-    try:
-        for part in parts[:-1]:
-            next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
-            os.close(cur_fd)
-            cur_fd = next_fd
-        fd = os.open(parts[-1], file_flags, dir_fd=cur_fd)
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise OSError(errno.EINVAL, "not a regular file", os.fspath(rel))
-        digest = hashlib.sha256()
-        while chunk := os.read(fd, 1024 * 1024):
-            digest.update(chunk)
-        return digest.hexdigest()
-    finally:
-        if fd is not None:
-            os.close(fd)
-        os.close(cur_fd)
+
+    def walk(dir_fd: int, prefix: tuple[str, ...]) -> None:
+        try:
+            names = sorted(os.listdir(dir_fd))
+        except OSError:
+            return
+        for name in names:
+            if name in _SNAPSHOT_SKIP_TOP:
+                continue
+            try:
+                st = os.lstat(name, dir_fd=dir_fd)
+            except OSError:
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                continue
+            rel = "/".join((*prefix, name))
+            if stat.S_ISDIR(st.st_mode):
+                try:
+                    child_fd = os.open(name, dir_flags, dir_fd=dir_fd)
+                except OSError:
+                    continue
+                try:
+                    walk(child_fd, (*prefix, name))
+                finally:
+                    os.close(child_fd)
+            elif stat.S_ISREG(st.st_mode):
+                fd: int | None = None
+                try:
+                    fd = os.open(name, file_flags, dir_fd=dir_fd)
+                    if not stat.S_ISREG(os.fstat(fd).st_mode):
+                        hashes[rel] = "<unreadable>"
+                        continue
+                    digest = hashlib.sha256()
+                    while chunk := os.read(fd, 1024 * 1024):
+                        digest.update(chunk)
+                    hashes[rel] = digest.hexdigest()
+                except OSError:
+                    hashes[rel] = "<unreadable>"
+                finally:
+                    if fd is not None:
+                        os.close(fd)
+
+    walk(root_fd, ())
+    return hashes
 
 
 def snapshot_directory_hashes(root: Path) -> dict[str, str]:
@@ -386,7 +410,6 @@ def snapshot_directory_hashes(root: Path) -> dict[str, str]:
         root_resolved = root.resolve()
     except OSError:
         root_resolved = root
-    root_fd: int | None = None
     if sys.platform != "win32":
         # Bind every read to the directory we actually enumerated; never re-resolve the path.
         root_fd = os.open(
@@ -394,27 +417,24 @@ def snapshot_directory_hashes(root: Path) -> dict[str, str]:
             os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
             | getattr(os, "O_CLOEXEC", 0),
         )
-    try:
-        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-            dp = Path(dirpath)
-            for d in list(dirnames):
-                if d in _SNAPSHOT_SKIP_TOP or is_reparse_or_symlink(dp / d):
-                    dirnames.remove(d)
-            for f in filenames:
-                full = dp / f
-                if is_reparse_or_symlink(full):
-                    continue
-                rel = full.relative_to(root).as_posix()
-                try:
-                    if root_fd is None:
-                        hashes[rel] = _sha256_regular_file_nofollow(full, root_resolved)
-                    else:
-                        hashes[rel] = _sha256_regular_file_at(root_fd, full.relative_to(root))
-                except OSError:
-                    hashes[rel] = "<unreadable>"
-    finally:
-        if root_fd is not None:
+        try:
+            return _snapshot_directory_hashes_fd(root_fd)
+        finally:
             os.close(root_fd)
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dp = Path(dirpath)
+        for d in list(dirnames):
+            if d in _SNAPSHOT_SKIP_TOP or is_reparse_or_symlink(dp / d):
+                dirnames.remove(d)
+        for f in filenames:
+            full = dp / f
+            if is_reparse_or_symlink(full):
+                continue
+            rel = full.relative_to(root).as_posix()
+            try:
+                hashes[rel] = _sha256_regular_file_nofollow(full, root_resolved)
+            except OSError:
+                hashes[rel] = "<unreadable>"
     return hashes
 
 

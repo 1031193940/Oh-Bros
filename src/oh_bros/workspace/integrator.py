@@ -1279,6 +1279,19 @@ def apply_run_to_main(
                                     "independent passing review; missing verification proof cannot be overridden."
                                 ),
                             }
+                elif not gate["proof_ok"]:
+                    return {
+                        "ok": False,
+                        "error": "release_gate_blocked",
+                        "reasons": ["missing_integration_verification"],
+                        "risk_effective_final": gate["risk_effective_final"],
+                        "required_review_families": gate["required_review_families"],
+                        "delivered_review_families": gate["delivered_review_families"],
+                        "missing_requirements": ["full verification did not pass"],
+                        "integration_state_id": gate["state_id"],
+                        "spec_digest": gate["spec_digest"],
+                        "message": "Release gate requires current integration verification proof; missing verification proof cannot be overridden.",
+                    }
                 if override:
                     try:
                         ledger.record_apply_override(run_id, reason=override, detail="; ".join(waived))

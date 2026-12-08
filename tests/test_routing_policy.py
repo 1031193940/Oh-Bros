@@ -109,7 +109,12 @@ def test_tier_downgrade_policy(oh_env, action, allow, reason, tier, overridden):
     decision = route(oh_env, [agent], risk="high", allow_tier_downgrade=allow, override_reason=reason)
     assert (decision.selected_tier, decision.policy_override) == (tier, overridden)
     if action == "fallback":
-        assert route(oh_env, [agent], risk="medium").selected_tier == "workhorse"
+        # Non-deliverable roles keep the legacy fallback; automatic deliverables fail closed unless
+        # the caller explicitly opts into a tier downgrade.
+        assert route(oh_env, [agent], role="explore", risk="medium").selected_tier == "workhorse"
+        assert route(oh_env, [agent], role="implement", risk="medium").selected_agent is None
+        downgraded = route(oh_env, [agent], role="implement", risk="medium", allow_tier_downgrade=True)
+        assert downgraded.selected_tier == "workhorse"
 
 
 @pytest.mark.parametrize(("preset", "requested", "available", "action", "reason", "selected", "overridden"), [

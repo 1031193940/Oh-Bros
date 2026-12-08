@@ -360,6 +360,30 @@ def test_topological_merge_blind_review_apply_rollback_and_native_submit(tmp_pat
     assert "mock-a" not in pack_text
     assert "return a + b" in pack_text
 
+    # Complete an independent native integration blind review (v0.5 S5 ratchets checkless writes to medium).
+    rev_nat = json.loads(
+        mcp_server.oh_bros_prepare(
+            run_id=run_id,
+            request_id="rev-int-native",
+            project_root=str(repo),
+            goal="Complete cross-family integration review",
+            role="verify_review",
+            risk="medium",
+            access="read_only",
+            review_target="integration",
+            agent="native:self",
+        )
+    )
+    assert rev_nat["ok"] is True
+    rev_sub = json.loads(
+        mcp_server.oh_bros_report_submit(
+            run_id=run_id,
+            task_id=rev_nat["task_id"],
+            raw_report="## Status\ndone\n## Summary\nInspected src/math_mod.py:1 and src/other.py:1.\nVerdict: pass",
+        )
+    )
+    assert rev_sub["ok"] is True
+
     # Test 6th MCP tool: oh_bros_report_submit for native subagent!
     p_nat = json.loads(
         mcp_server.oh_bros_prepare(
@@ -420,6 +444,22 @@ def test_non_git_sha256_preflight_abort_and_rollback(tmp_path: Path, monkeypatch
     st = json.loads(mcp_server.oh_bros_status(run_id))
     d = json.loads(mcp_server.oh_bros_decide(run_id, p["task_id"], st["tasks"][0]["rev"], "accept"))
     assert p["task_id"] in d["integration"]["merged"]
+
+    # v0.5 S5/S6 ratchets checkless write + new unbaselined file to medium -> complete 1 independent review.
+    rev_ng = json.loads(
+        mcp_server.oh_bros_prepare(
+            run_id=run_id, request_id="ng-rev", project_root=str(proj), goal="Review non-git integration",
+            role="verify_review", risk="medium", access="read_only", review_target="integration",
+            agent="native:research",
+        )
+    )
+    assert rev_ng["ok"] is True
+    assert json.loads(
+        mcp_server.oh_bros_report_submit(
+            run_id=run_id, task_id=rev_ng["task_id"],
+            raw_report="## Status\ndone\n## Summary\nInspected app.txt:1 and new.txt:1.\nVerdict: pass",
+        )
+    )["ok"] is True
 
     from oh_bros.paths import resolve_paths
     paths = resolve_paths()

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sqlite3
 import sys
 from contextlib import closing
@@ -1710,9 +1711,10 @@ def test_r3_6_reverted_untracked_large_and_capped_python_files_escalate_to_high(
     monkeypatch.setattr(mcp.DiscoveryEngine, "discover", lambda self, **kwargs: [codex_writer])
     check = {"id": "unit", "text": "unit check", "check": f"{PY} check.py"}
 
-    # Part A: ~600 KiB untracked .py (> old 512 KiB limit, < new 4 MiB limit) with trailing subprocess.run -> A3 HIGH!
-    pad_600k = ("# " + ("x" * 98) + "\n") * 6_200
+    # Part A: ~600 KiB untracked .py (> old 512 KiB limit, < new 4 MiB limit; <500 lines so T3 does NOT mask A3).
+    pad_600k = ("# " + ("x" * 1998) + "\n") * 300
     assert len(pad_600k.encode("utf-8")) > 512_000
+    assert len(pad_600k.splitlines()) < 500
 
     def spawn_600k(argv, **kwargs):
         work = Path(kwargs["cwd"])
@@ -1746,14 +1748,17 @@ def test_r3_6_reverted_untracked_large_and_capped_python_files_escalate_to_high(
     res_a = runner.execute_task(tid_a)
     assert "pkg/_big_sneaky.py" in res_a.observed.reverted_violations
     assert res_a.observed.risk_effective == "high"
-    assert any(ev["trigger_id"] == "A3" for ev in _db().get_risk_ratchet(tid_a))
+    ratchet_a = _db().get_risk_ratchet(tid_a)
+    assert any(ev["trigger_id"] == "A3" for ev in ratchet_a), ratchet_a
+    assert not any(ev["trigger_id"] == "T3" for ev in ratchet_a), ratchet_a
 
     # Cancel tid_a so the second write task can use the same scope cleanly.
     _query("UPDATE tasks SET state='cancelled' WHERE task_id=?", (tid_a,))
 
-    # Part B: >4 MiB untracked .py exceeding the scan cap -> truncated=True -> conservative A3 HIGH escalation!
-    pad_4m = ("# " + ("y" * 998) + "\n") * 4_300
+    # Part B: >4 MiB untracked .py exceeding the scan cap (<500 lines so T3 does NOT mask A3) -> truncated=True -> A3 HIGH!
+    pad_4m = ("# " + ("y" * 21_998) + "\n") * 200
     assert len(pad_4m.encode("utf-8")) > 4 * 1024 * 1024
+    assert len(pad_4m.splitlines()) < 500
 
     def spawn_over_cap(argv, **kwargs):
         work = Path(kwargs["cwd"])
@@ -1792,6 +1797,7 @@ def test_r3_6_reverted_untracked_large_and_capped_python_files_escalate_to_high(
         ev["trigger_id"] == "A3" and "exceeded scan cap" in ev["detail"]
         for ev in ratchet_b
     ), ratchet_b
+    assert not any(ev["trigger_id"] == "T3" for ev in ratchet_b), ratchet_b
 
     # Direct helper check: unreadable file also returns truncated=True (fail-closed).
     attempt_dir = tmp_path / "attempt_unreadable"
@@ -1809,3 +1815,228 @@ def test_r3_6_reverted_untracked_large_and_capped_python_files_escalate_to_high(
     diff_out, was_truncated = runner._synthesize_reverted_untracked_diffs(attempt_dir, ["pkg/_err.py"])
     assert diff_out == ""
     assert was_truncated is True
+
+
+# ── Round-4 Part B Finding 1: cleanup never strips claimed RUNNING task ───────
+
+
+def test_r4_1_cleanup_aborted_prepared_task_preserves_claimed_running_task(
+    env_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Concurrent runner claim PREPARED -> RUNNING before triage OSError MUST keep tasks/leases/ratchet intact."""
+    captured: dict[str, str] = {}
+
+    def claim_then_fail_triage(run_dir: Path, task_id: str, snapshot: dict) -> Path:
+        captured["task_id"] = task_id
+        attempt, _slot = _db().claim_task_attempt(
+            task_id=task_id,
+            account_key="writer:default",
+            pid=os.getpid(),
+        )
+        assert attempt == 1
+        raise OSError("simulated disk full after concurrent claim")
+
+    monkeypatch.setattr(mcp, "write_task_triage_snapshot", claim_then_fail_triage)
+    check = {"id": "unit", "text": "unit check", "check": f"{PY} check.py"}
+    reply = json.loads(
+        mcp.oh_bros_prepare(
+            RUN,
+            "r4-claimed-race",
+            str(env_repo),
+            "Rotate auth token",
+            risk="low",
+            access="write",
+            agent="writer",
+            write_scope=["pkg/auth.py"],
+            acceptance_criteria=[check],
+        )
+    )
+    assert reply["ok"] is False
+    assert "simulated disk full" in reply["error"]
+    tid = captured["task_id"]
+
+    # Task was already claimed (RUNNING, attempt=1, revision=2) -> tasks, scope_leases, risk_ratchet MUST stay intact!
+    task_row = _db().get_task(tid)
+    assert task_row is not None
+    assert task_row["state"] == TaskState.RUNNING.value
+    assert task_row["attempt"] == 1
+    assert task_row["revision"] == 2
+    leases = _query("SELECT * FROM scope_leases WHERE task_id = ?", (tid,))
+    assert len(leases) >= 1, leases
+    ratchets = _db().get_risk_ratchet(tid)
+    assert any(ev["trigger_id"] == "S1" for ev in ratchets), ratchets
+
+    # Direct invocation of _cleanup_aborted_prepared_task MUST also be a no-op on the claimed task.
+    mcp._cleanup_aborted_prepared_task(_db(), tid, resolve_paths().runs_dir / RUN)
+    assert _db().get_task(tid) is not None
+    assert len(_query("SELECT * FROM scope_leases WHERE task_id = ?", (tid,))) == len(leases)
+    assert len(_db().get_risk_ratchet(tid)) == len(ratchets)
+
+
+# ── Round-4 Part B Finding 2: missing backup dir or file escalates to HIGH ────
+
+
+@pytest.mark.parametrize("missing_mode", ["missing_dir", "missing_file"])
+def test_r4_2_missing_reverted_untracked_backup_dir_or_file_escalates_to_high(
+    env_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, missing_mode: str
+) -> None:
+    """Missing reverted_untracked dir OR missing backed .py file MUST return truncated=True and escalate LOW -> HIGH."""
+    # Direct helper verification first.
+    direct_dir = tmp_path / f"direct_{missing_mode}"
+    direct_dir.mkdir(parents=True, exist_ok=True)
+    if missing_mode == "missing_file":
+        (direct_dir / "reverted_untracked").mkdir(parents=True, exist_ok=True)
+    diff_out, was_truncated = runner._synthesize_reverted_untracked_diffs(direct_dir, ["extra.py"])
+    assert diff_out == ""
+    assert was_truncated is True
+
+    # End-to-end runner verification: LOW task with T1 MUST escalate all the way to HIGH (never stop at MEDIUM).
+    codex_writer = _agent(f"codex-missing-{missing_mode}", "openai", adapter="codex")
+    _db().save_agent_record(codex_writer)
+    monkeypatch.setattr(mcp.DiscoveryEngine, "discover", lambda self, **kwargs: [codex_writer])
+    check = {"id": "unit", "text": "unit check", "check": f"{PY} check.py"}
+
+    def spawn_extra(argv, **kwargs):
+        work = Path(kwargs["cwd"])
+        (work / "pkg" / "amount.py").write_text("VALUE = 2\n", encoding="utf-8")
+        (work / "extra.py").write_text("HARMLESS = 1\n", encoding="utf-8")
+        return _RecordedWorker([
+            {"type": "item.completed", "item": {"type": "agent_message", "text": "## Status\ndone\n## Summary\ndone"}},
+            {"type": "turn.completed"},
+        ])
+
+    real_enforce = runner.enforce_and_revert_out_of_scope
+
+    def enforce_and_drop_backup(*args, **kwargs):
+        res = real_enforce(*args, **kwargs)
+        backup_dir = Path(kwargs["attempt_dir"]) / "reverted_untracked"
+        if missing_mode == "missing_dir":
+            if backup_dir.exists():
+                shutil.rmtree(backup_dir)
+        else:
+            backed = backup_dir / "extra.py"
+            if backed.exists():
+                backed.unlink()
+            assert backup_dir.is_dir()
+        return res
+
+    monkeypatch.setattr(runner, "spawn_managed_process", spawn_extra)
+    monkeypatch.setattr(runner, "enforce_and_revert_out_of_scope", enforce_and_drop_backup)
+
+    prep = json.loads(
+        mcp.oh_bros_prepare(
+            RUN,
+            f"r4-missing-{missing_mode}",
+            str(env_repo),
+            "Adjust amount only",
+            risk="low",
+            access="write",
+            agent=codex_writer.agent_id,
+            write_scope=["pkg/amount.py"],
+            acceptance_criteria=[check],
+            max_inner_heal=0,
+        )
+    )
+    assert prep["ok"], prep
+    tid = prep["task_id"]
+    res = runner.execute_task(tid)
+    assert "extra.py" in res.observed.reverted_violations
+    assert res.observed.risk_effective == "high"
+    assert _db().get_effective_risk(tid, default_risk="low") == "high"
+    ratchet = _db().get_risk_ratchet(tid)
+    triggers = {ev["trigger_id"] for ev in ratchet}
+    assert {"T1", "A3"} <= triggers, ratchet
+    assert "T3" not in triggers, ratchet
+
+
+# ── Round-4 Part B Finding 3: spaced diff --git never suppresses root file ────
+
+
+def test_r4_3_spaced_diff_git_header_never_suppresses_reverted_untracked_root_file(
+    env_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`diff --git a/src b/extra.py b/src b/extra.py` MUST NOT mark root `extra.py` as already scanned."""
+    pad_4m = ("# " + ("z" * 21_998) + "\n") * 200
+    assert len(pad_4m.encode("utf-8")) > 4 * 1024 * 1024
+    assert len(pad_4m.splitlines()) < 500
+
+    # Direct helper check: spaced header records `src b/extra.py`, NEVER root `extra.py`.
+    direct_attempt = tmp_path / "attempt_spaced"
+    backed_root = direct_attempt / "reverted_untracked" / "extra.py"
+    backed_root.parent.mkdir(parents=True, exist_ok=True)
+    backed_root.write_text(pad_4m + "ROOT_MARKER = 1\n", encoding="utf-8")
+    existing_diff = (
+        "diff --git a/src b/extra.py b/src b/extra.py\n"
+        "--- a/src b/extra.py\n"
+        "+++ b/src b/extra.py\n"
+        "@@ -1 +1 @@\n"
+        "-X = 1\n"
+        "+X = 2\n"
+    )
+    diff_out, was_truncated = runner._synthesize_reverted_untracked_diffs(
+        direct_attempt,
+        ["extra.py"],
+        existing_diff_text=existing_diff,
+    )
+    assert was_truncated is True
+    assert "+++ b/extra.py" in diff_out
+    # Conversely, the actual tracked spaced path `src b/extra.py` IS recognized as already scanned.
+    spaced_diff, spaced_trunc = runner._synthesize_reverted_untracked_diffs(
+        direct_attempt,
+        ["src b/extra.py"],
+        existing_diff_text=existing_diff,
+    )
+    assert spaced_diff == ""
+    assert spaced_trunc is False
+
+    # End-to-end runner check: tracked `src b/extra.py` + >4 MiB untracked root `extra.py` -> HIGH via A3!
+    spaced_file = env_repo / "src b" / "extra.py"
+    spaced_file.parent.mkdir(parents=True, exist_ok=True)
+    spaced_file.write_text("X = 1\n", encoding="utf-8")
+    git(env_repo, "add", "src b/extra.py")
+    git(env_repo, "commit", "-m", "add tracked file with space and b/ in path")
+
+    codex_writer = _agent("codex-spaced-diff", "openai", adapter="codex")
+    _db().save_agent_record(codex_writer)
+    monkeypatch.setattr(mcp.DiscoveryEngine, "discover", lambda self, **kwargs: [codex_writer])
+    check = {"id": "unit", "text": "unit check", "check": f"{PY} check.py"}
+
+    def spawn_spaced_and_root(argv, **kwargs):
+        work = Path(kwargs["cwd"])
+        (work / "pkg" / "amount.py").write_text("VALUE = 2\n", encoding="utf-8")
+        (work / "src b" / "extra.py").write_text("X = 2\n", encoding="utf-8")
+        (work / "extra.py").write_text(pad_4m + "ROOT_VAL = 1\n", encoding="utf-8")
+        return _RecordedWorker([
+            {"type": "item.completed", "item": {"type": "agent_message", "text": "## Status\ndone\n## Summary\ndone"}},
+            {"type": "turn.completed"},
+        ])
+
+    monkeypatch.setattr(runner, "spawn_managed_process", spawn_spaced_and_root)
+    prep = json.loads(
+        mcp.oh_bros_prepare(
+            RUN,
+            "r4-spaced-diff-header",
+            str(env_repo),
+            "Adjust amount only",
+            risk="low",
+            access="write",
+            agent="codex-spaced-diff",
+            write_scope=["pkg/amount.py"],
+            acceptance_criteria=[check],
+            max_inner_heal=0,
+        )
+    )
+    assert prep["ok"], prep
+    tid = prep["task_id"]
+    res = runner.execute_task(tid)
+    assert "src b/extra.py" in res.observed.reverted_violations
+    assert "extra.py" in res.observed.reverted_violations
+    assert res.observed.reverted_patch_ref is not None
+    patch_text = Path(res.observed.reverted_patch_ref).read_text(encoding="utf-8", errors="replace")
+    assert "diff --git a/src b/extra.py b/src b/extra.py" in patch_text
+    assert "+++ b/src b/extra.py" in patch_text
+    assert res.observed.risk_effective == "high"
+    assert _db().get_effective_risk(tid, default_risk="low") == "high"
+    ratchet = _db().get_risk_ratchet(tid)
+    assert any(ev["trigger_id"] == "A3" and "exceeded scan cap" in ev["detail"] for ev in ratchet), ratchet
+    assert not any(ev["trigger_id"] == "T3" for ev in ratchet), ratchet

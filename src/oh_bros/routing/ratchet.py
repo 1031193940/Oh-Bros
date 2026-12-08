@@ -89,7 +89,7 @@ _PARAM_TRAILING_COMMA_RE = re.compile(
 _PARAM_SEPARATOR_RE = re.compile(r"^\s*(?:\*|/)\s*,\s*(?:#.*)?$")
 _PARAM_CLOSE_RE = re.compile(r"^\s*\)\s*(?:->\s*[^:]+)?\s*:\s*$")
 _SUBPROCESS_EXEC_KWARG_RE = re.compile(
-    r"^\s*(?:cwd|executable|shell|preexec_fn|creationflags|startupinfo)\s*="
+    r"(?<![A-Za-z0-9_.])(?:cwd|executable|shell|preexec_fn|creationflags|startupinfo)\s*=(?!=)"
 )
 _SUBPROCESS_CALL_NAMES = frozenset({"run", "Popen", "check_output", "check_call", "call", "check"})
 _DANGEROUS_NAME_CALLS = frozenset({"eval", "exec"})
@@ -672,7 +672,7 @@ def evaluate_diff_ast_ratchet(
     # even when the opening call line is far above the hunk).
     if (
         any(_A3_RE.search(text) for _, text in changed)
-        or any(_SUBPROCESS_EXEC_KWARG_RE.match(text) for _, text in changed)
+        or any(_SUBPROCESS_EXEC_KWARG_RE.search(text.split("#", 1)[0]) for _, text in changed)
         or _changed_within_multiline(diff_text, _SUBPROCESS_CALL_RE)
         or _ast_line_change_hits(project_root, added, _dangerous_call_lines)
         or _ast_line_change_hits(project_root, removed, _dangerous_call_lines)

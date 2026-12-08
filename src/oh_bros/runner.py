@@ -28,6 +28,7 @@ import logging
 import math
 import os
 import random
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -194,6 +195,9 @@ _AUTO_RESUME_PROMPT = (
 _MODE_LIVENESS_VERDICTS = frozenset({"dead_tool_hang", "tool_spin"})
 
 
+_SYMMETRIC_DIFF_GIT_RE = re.compile(r"^diff --git a/(?P<path>.+) b/(?P=path)$")
+
+
 def _synthesize_reverted_untracked_diffs(
     attempt_dir: Path,
     reverted_files: Sequence[str],
@@ -204,11 +208,11 @@ def _synthesize_reverted_untracked_diffs(
 ) -> tuple[str, bool]:
     """Synthesize unified add-file diff sections for backed-up reverted untracked `.py` files.
 
-    Returns `(diff_text, truncated)`. If any backed-up `.py` file exceeds the read cap or cannot
-    be read cleanly, `truncated=True` so the caller can conservatively escalate risk to `HIGH`.
+    Returns `(diff_text, truncated)`. If any backed-up `.py` file is missing, exceeds the read
+    cap, or cannot be read cleanly, `truncated=True` so the caller can conservatively escalate
+    risk to `HIGH`.
     """
-    backup_dir = attempt_dir / "reverted_untracked"
-    if not reverted_files or not backup_dir.is_dir():
+    if not reverted_files:
         return "", False
     existing_paths: set[str] = set()
     for line in existing_diff_text.splitlines():
@@ -218,27 +222,41 @@ def _synthesize_reverted_untracked_diffs(
                 cand = cand[1:-1]
             if cand.startswith("b/"):
                 existing_paths.add(cand[2:].replace("\\", "/").lstrip("/"))
-        elif line.startswith("diff --git "):
-            parts = line.split()
-            if len(parts) >= 4 and parts[3].startswith("b/"):
-                existing_paths.add(parts[3][2:].replace("\\", "/").lstrip("/"))
+        else:
+            match = _SYMMETRIC_DIFF_GIT_RE.match(line)
+            if match is not None:
+                existing_paths.add(match.group("path").replace("\\", "/").lstrip("/"))
+    pending_py = sorted(
+        {
+            rel
+            for raw_rel in reverted_files
+            if (rel := str(raw_rel).replace("\\", "/").lstrip("/"))
+            and "\n" not in rel
+            and "\r" not in rel
+            and rel.lower().endswith(".py")
+            and rel not in existing_paths
+        }
+    )
+    if not pending_py:
+        return "", False
+    backup_dir = attempt_dir / "reverted_untracked"
+    try:
+        backup_dir_ok = backup_dir.is_dir() and not is_reparse_or_symlink(backup_dir)
+    except OSError:
+        backup_dir_ok = False
+    if not backup_dir_ok:
+        return "", True
     sections: list[str] = []
     total_bytes = 0
     truncated = False
-    for raw_rel in sorted({str(p) for p in reverted_files}):
-        rel = raw_rel.replace("\\", "/").lstrip("/")
-        if not rel or "\n" in rel or "\r" in rel or not rel.lower().endswith(".py"):
-            continue
-        if rel in existing_paths:
-            continue
+    for rel in pending_py:
         backed = resolve_inside(backup_dir, rel)
-        if backed is None:
-            continue
-        if is_reparse_or_symlink(backed):
-            if os.path.lexists(backed):
-                truncated = True
-            continue
-        if not backed.is_file():
+        try:
+            backed_ok = backed is not None and not is_reparse_or_symlink(backed) and backed.is_file()
+        except OSError:
+            backed_ok = False
+        if not backed_ok or backed is None:
+            truncated = True
             continue
         remaining_total = max_total_bytes - total_bytes
         if remaining_total <= 0:

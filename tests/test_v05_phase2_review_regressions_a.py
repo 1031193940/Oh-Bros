@@ -13,6 +13,7 @@ import pytest
 
 from oh_bros.contracts import (
     AgentRecord,
+    ExecutorKind,
     ModeProbeResult,
     ModelOption,
     ModelTier,
@@ -92,6 +93,8 @@ def _agent(
     agent_id: str = "solo",
     family: str = "openai",
     options: list[ModelOption] | None = None,
+    *,
+    executor: ExecutorKind = ExecutorKind.CLI,
 ) -> AgentRecord:
     options = options or [_opt(f"{family}-flagship", ModelTier.FLAGSHIP, family=family)]
     return AgentRecord(
@@ -99,6 +102,7 @@ def _agent(
         display_name=agent_id,
         family=family,
         vendor=family,
+        executor=executor,
         selected_binary=sys.executable,
         health="L3",
         auth_state="verified",
@@ -888,27 +892,37 @@ def test_r3_dict_secret_quoting_does_not_block_redaction(literal):
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="dir_fd/O_NOFOLLOW are POSIX semantics")
-def test_r3_snapshot_parent_symlink_swap_cannot_escape_root(tmp_path, monkeypatch):
+def test_r3_snapshot_walk_is_fd_bound_and_survives_root_rename(tmp_path, monkeypatch):
     import hashlib
 
     from oh_bros.workspace import isolation
 
     root = tmp_path / "root"
-    outside = tmp_path / "outside"
+    moved = tmp_path / "moved"
     put(root, "pkg/sub/amount.py", "inside = 1\n")
-    put(outside, "amount.py", "outside = 1\n")
+    put(root, "top.txt", "top = 1\n")
+    put(root, "pkg/__pycache__/cached.pyc", "bytecode\n")
+    original_listdir = isolation.os.listdir
+    renamed = False
 
-    def hostile_walk(top, followlinks=False):
-        # The directory was enumerated while real; the attacker swaps it for a symlink before the
-        # file is read.  A path-based read follows the parent link outside the root.
-        shutil.rmtree(root / "pkg" / "sub")
-        (root / "pkg" / "sub").symlink_to(outside, target_is_directory=True)
-        yield (str(root / "pkg" / "sub"), [], ["amount.py"])
+    def listdir_then_rename(directory):
+        nonlocal renamed
+        names = original_listdir(directory)
+        if not renamed:
+            renamed = True
+            # Rename the real root after `root_fd` is open, then put a hostile replacement tree at
+            # the old path.  A path-based walk drops or redirects; the open descriptor must not.
+            isolation.os.rename(root, moved)
+            put(tmp_path / "root", "pkg/sub/amount.py", "outside = 1\n")
+        return names
 
-    monkeypatch.setattr(isolation.os, "walk", hostile_walk)
+    monkeypatch.setattr(isolation.os, "listdir", listdir_then_rename)
     hashes = isolation.snapshot_directory_hashes(root)
-    assert hashes["pkg/sub/amount.py"] == "<unreadable>"
-    assert hashes["pkg/sub/amount.py"] != hashlib.sha256(b"outside = 1\n").hexdigest()
+    assert renamed
+    assert hashes["pkg/sub/amount.py"] == hashlib.sha256(b"inside = 1\n").hexdigest()
+    assert hashes["top.txt"] == hashlib.sha256(b"top = 1\n").hexdigest()
+    assert "pkg/__pycache__/cached.pyc" not in hashes
+    assert hashlib.sha256(b"outside = 1\n").hexdigest() not in hashes.values()
 
 
 # ── R3 Finding 5: `diff --git` paths with spaces are never tokenized ─────────
@@ -980,3 +994,142 @@ def test_r3_subprocess_exec_kwarg_edit_beyond_hunk_triggers_a3(kwarg):
     # The opening `subprocess.run(` line is outside the hunk and project_root is None.
     outcome = ratchet(patch)
     assert outcome.risk_after == RiskLevel.HIGH and "A3" in triggers(outcome)
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Codex Round-4 Part A regressions (t-6b8eee7fe3): findings 1-6.
+# ═══════════════════════════════════════════════════════════════════════════════
+
+
+def _configure(paths, **routing):
+    from oh_bros.paths import save_yaml_file
+
+    save_yaml_file(paths.config_dir / "preferences.yaml", {"routing": routing})
+
+
+# ── R4 Finding 1: `on_tier_floor_unmet=fallback` never waives the R-IQ tier floor ─
+
+
+@pytest.mark.parametrize("role", ["design", "implement", "verify_review"])
+@pytest.mark.parametrize("risk", ["low", "medium", "high"])
+def test_r4_unpinned_deliverable_fallback_fails_closed(paths, role, risk):
+    from oh_bros.routing.router import Router
+
+    _configure(paths, preset="flagship", on_tier_floor_unmet="fallback")
+    router = Router(ledger_for(paths), paths=paths)
+    agent = _agent(options=[_opt("solo-workhorse", ModelTier.WORKHORSE, efforts=("high",))])
+    decision = router.route(brief(role=role, risk=risk), [agent])
+    assert decision.selected_agent is None
+
+
+def test_r4_explore_fallback_and_pinned_fallback_still_work(paths):
+    from oh_bros.routing.router import Router
+
+    _configure(paths, preset="flagship", on_tier_floor_unmet="fallback")
+    router = Router(ledger_for(paths), paths=paths)
+    agent = _agent("codex", options=[_opt("solo-workhorse", ModelTier.WORKHORSE, efforts=("high",))])
+
+    explore = router.route(brief(role="explore", risk="medium"), [agent])
+    assert explore.selected_agent is not None and explore.selected_tier == ModelTier.WORKHORSE.value
+
+    pinned = router.route(brief(role="implement", risk="medium", agent="codex"), [agent])
+    assert pinned.selected_agent is not None and pinned.selected_tier == ModelTier.WORKHORSE.value
+
+    explicit = router.route(
+        brief(role="implement", risk="medium", allow_tier_downgrade=True), [agent],
+    )
+    assert explicit.selected_agent is not None and explicit.selected_tier == ModelTier.WORKHORSE.value
+
+
+# ── R4 Finding 2: explicit global min_effort=high outranks a lower effort ladder ─
+
+
+def test_r4_global_min_effort_high_outranks_sub_high_ladder(paths):
+    from oh_bros.routing.router import Router
+
+    _configure(paths, min_effort="high", effort_ladder={"design": {"medium": "medium"}})
+    router = Router(ledger_for(paths), paths=paths)
+    agent = _agent(options=[_opt("solo-flagship", ModelTier.FLAGSHIP, efforts=("medium",))])
+    decision = router.route(brief(role="design", risk="medium"), [agent])
+    assert decision.selected_agent is None
+    assert any("min_effort" in reason for reason in decision.filtered_out.values())
+
+
+# ── R4 Finding 3: native exemption never hides an explicit sub-high declared maximum ─
+
+
+def test_r4_native_flagship_with_explicit_medium_max_effort_is_rejected(paths):
+    from oh_bros.routing.router import Router
+
+    router = Router(ledger_for(paths), paths=paths)
+    native = _agent(
+        "native:self",
+        options=[_opt("native-flagship", ModelTier.FLAGSHIP, efforts=("medium",))],
+        executor=ExecutorKind.NATIVE,
+    )
+    decision = router.route(brief(role="design", risk="medium"), [native])
+    assert decision.selected_agent is None
+    assert any("min_effort" in reason for reason in decision.filtered_out.values())
+
+
+def test_r4_native_default_efforts_still_pass_the_effort_floor(paths):
+    from oh_bros.routing.router import Router
+
+    router = Router(ledger_for(paths), paths=paths)
+    native = _agent(
+        "native:self",
+        options=[_opt("native-flagship", ModelTier.FLAGSHIP, efforts=("default",))],
+        executor=ExecutorKind.NATIVE,
+    )
+    decision = router.route(brief(role="design", risk="medium"), [native])
+    assert decision.selected_agent is not None and decision.selected_effort == "default"
+
+
+# ── R4 Finding 4: inline subprocess exec kwargs escalate; comments do not ─────
+
+
+@pytest.mark.parametrize(
+    "kwarg", ["cwd", "executable", "shell", "preexec_fn", "creationflags", "startupinfo"],
+)
+def test_r4_inline_subprocess_exec_kwarg_triggers_a3_without_project_root(kwarg):
+    patch = (
+        f"diff --git a/{SOURCE} b/{SOURCE}\n"
+        f"--- a/{SOURCE}\n+++ b/{SOURCE}\n"
+        "@@ -4,3 +4,3 @@\n"
+        "         text=True,\n"
+        f"-        check=True, {kwarg}=old_value,\n"
+        f"+        check=True, {kwarg}=new_value,\n"
+        "         capture_output=True,\n"
+    )
+    # The opening `subprocess.run(` line and the project root are both unavailable.
+    outcome = ratchet(patch)
+    assert outcome.risk_after == RiskLevel.HIGH and "A3" in triggers(outcome)
+
+
+def test_r4_subprocess_exec_kwarg_in_comment_does_not_trigger_a3():
+    patch = (
+        f"diff --git a/{SOURCE} b/{SOURCE}\n"
+        f"--- a/{SOURCE}\n+++ b/{SOURCE}\n"
+        "@@ -4,3 +4,3 @@\n"
+        "         text=True,\n"
+        "-        timeout=1,\n"
+        "+        timeout=2,  # cwd=documented-only, shell=not-real\n"
+        "         capture_output=True,\n"
+    )
+    outcome = ratchet(patch)
+    assert "A3" not in triggers(outcome)
+
+
+# ── R4 Finding 5: bare secret assignments handle the opposite embedded quote ──
+
+
+@pytest.mark.parametrize(("literal", "secret"), [
+    ('password = "fixture\'s-value"', "fixture's-value"),
+    ("password = 'fixture\"s-value'", 'fixture"s-value'),
+])
+def test_r4_bare_secret_assignment_redacts_opposite_quote(literal, secret):
+    from oh_bros.quality import blind_review as blind
+
+    rendered = blind._sanitize_text(f"before\n{literal}\nafter")
+    assert secret not in rendered
+    assert "[REDACTED_SECRET]" in rendered

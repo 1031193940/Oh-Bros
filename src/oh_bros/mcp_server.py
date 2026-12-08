@@ -1000,6 +1000,12 @@ def _cleanup_aborted_prepared_task(ledger: Ledger, task_id: str, run_dir: Path) 
     """Delete a freshly inserted PREPARED task row (plus its leases/ratchet) when triage persistence fails."""
     try:
         with ledger._tx(immediate=True) as conn:
+            unclaimed = conn.execute(
+                "SELECT 1 FROM tasks WHERE task_id = ? AND state = ? AND revision = 1 AND attempt = 0",
+                (task_id, TaskState.PREPARED.value),
+            ).fetchone()
+            if unclaimed is None:
+                return
             conn.execute("DELETE FROM risk_ratchet WHERE task_id = ?", (task_id,))
             conn.execute("DELETE FROM scope_leases WHERE task_id = ?", (task_id,))
             conn.execute(

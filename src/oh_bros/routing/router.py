@@ -105,7 +105,14 @@ def _configured_lower_tier(policy: RoutingPolicy, role: TaskRole, risk: RiskLeve
 
 
 def _configured_lower_effort(policy: RoutingPolicy, role: TaskRole, risk: RiskLevel) -> bool:
-    """True when preferences explicitly configure a sub-`high` effort floor for this role/risk."""
+    """True when preferences explicitly configure a sub-`high` effort floor for this role/risk.
+
+    An explicit global (or per-role) `min_effort >= high` wins over any lower ladder entry: the R-IQ
+    hard floor must stay active so the operator's explicit minimum is never waived by a matrix row.
+    """
+    effective = policy.effective_min_effort(role)
+    if effective is not None and EFFORT_RANK.get(effective, -1) >= EFFORT_RANK["high"]:
+        return False
     role_override = policy.per_role.get(role)
     if role_override is not None and role_override.min_effort is not None:
         return EFFORT_RANK.get(role_override.min_effort, -1) < EFFORT_RANK["high"]
@@ -455,7 +462,10 @@ class Router:
             if hard_tier_floor and not pinned:
                 floor = ModelTier.FLAGSHIP
             pin_override = bool(pinned and brief.model and override)
-            fallback = (not is_critical and not brief.model and (
+            # A non-pinned deliverable under the R-IQ hard tier floor must fail closed: the generic
+            # `on_tier_floor_unmet="fallback"` action may never silently waive that floor.  Pinned
+            # requests and non-deliverable roles keep the legacy fallback behavior.
+            fallback = (not is_critical and not brief.model and not (hard_tier_floor and not pinned) and (
                 tier_action == "fallback" or (brief.allow_tier_downgrade and bool(override))
             ) and (brief.risk != RiskLevel.HIGH or brief.allow_tier_downgrade))
             for entry_index, (agent_id, *providers) in enumerate(entries):
@@ -512,7 +522,7 @@ class Router:
                             EFFORT_RANK[effort] for effort in declared_efforts if effort in EFFORT_RANK
                         ]
                         if (
-                            hard_effort_floor and not is_critical and not effort_met
+                            hard_effort_floor and not is_critical
                             and known_effort_ranks and max(known_effort_ranks) < EFFORT_RANK["high"]
                         ):
                             reason = f"cannot meet min_effort '{effort_floor}'"
