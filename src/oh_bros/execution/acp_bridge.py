@@ -18,6 +18,7 @@ import logging
 import os
 import queue
 import re
+import stat
 import subprocess
 import threading
 import time
@@ -32,7 +33,9 @@ from oh_bros.contracts import AccessMode
 from oh_bros.execution.liveness import sample_process_tree
 from oh_bros.execution.process_tree import ManagedProcess, spawn_managed_process
 from oh_bros.execution.sandbox_policy import SANDBOX_NATIVE, SANDBOX_WORKTREE_UNCONFINED
+from oh_bros.quality.selfcheck_portal import SELFCHECK_REQUEST_NAME, SELFCHECK_RESULT_NAME
 from oh_bros.ui.live_state import LiveActivityTracker
+from oh_bros.workspace.isolation import is_reparse_or_symlink
 
 logger = logging.getLogger(__name__)
 
@@ -327,69 +330,76 @@ def _extract_top_level_json_paths(text: str, allowed_keys: frozenset[str]) -> li
     return paths
 
 
+_DESTRUCTIVE_WRITE_TOOLS = frozenset({"delete", "remove", "move", "rename", "mkdir"})
+_DESTRUCTIVE_WRITE_KINDS = frozenset({"delete", "move"})
+
+
 def _extract_raw_input_paths(tool_call: dict[str, Any], allowed_keys: frozenset[str]) -> list[str]:
     raw_input = tool_call.get("rawInput")
     if isinstance(raw_input, str) and raw_input.lstrip().startswith("{"):
-        with suppress(ValueError, RecursionError):
-            raw_input = json.loads(raw_input)
+        return _extract_top_level_json_paths(raw_input, allowed_keys)
     if isinstance(raw_input, dict):
         return _extract_mapping_paths(raw_input, allowed_keys)
     return []
 
 
 def _collect_target_paths(tool_call: dict[str, Any]) -> list[str]:
-    """Extract ALL target path candidates from locations, rawInput file keys, and content text."""
-    direct: list[str] = []
+    """Extract ALL target path candidates from locations, rawInput, content, streamed JSON, and history."""
+    paths: list[str] = []
     locations = tool_call.get("locations")
     if isinstance(locations, list):
         for loc in locations:
             if isinstance(loc, dict):
                 raw_path = loc.get("path")
                 if isinstance(raw_path, str) and raw_path.strip():
-                    direct.append(raw_path.strip())
-    direct.extend(_extract_raw_input_paths(tool_call, _FILE_TARGET_INPUT_KEYS))
-
-    paths: list[str] = list(direct)
+                    paths.append(raw_path.strip())
+    paths.extend(_extract_raw_input_paths(tool_call, _FILE_TARGET_INPUT_KEYS))
     paths.extend(_extract_fallback_content_paths(tool_call.get("content")))
-    if not direct:
-        streamed = tool_call.get("_streamed_content_text")
-        if isinstance(streamed, str) and streamed:
-            paths.extend(_extract_top_level_json_paths(streamed, _FILE_TARGET_INPUT_KEYS))
-        else:
-            raw_text = _extract_content_text(tool_call.get("content"))
-            if raw_text:
-                paths.extend(_extract_top_level_json_paths(raw_text, _FILE_TARGET_INPUT_KEYS))
+    streamed = tool_call.get("_streamed_content_text")
+    if isinstance(streamed, str) and streamed:
+        paths.extend(_extract_top_level_json_paths(streamed, _FILE_TARGET_INPUT_KEYS))
+    raw_text = _extract_content_text(tool_call.get("content"))
+    if raw_text:
+        paths.extend(_extract_top_level_json_paths(raw_text, _FILE_TARGET_INPUT_KEYS))
     historical = tool_call.get("_historical_target_paths")
     if isinstance(historical, list):
         paths.extend(p for p in historical if isinstance(p, str) and p.strip())
-    return paths
+    return list(dict.fromkeys(paths))
 
 
 def _collect_context_paths(tool_call: dict[str, Any]) -> list[str]:
-    direct = _extract_raw_input_paths(tool_call, _CONTEXT_PATH_INPUT_KEYS)
-    if direct:
-        return direct
+    """Extract ALL context/cwd path candidates across rawInput, streamed JSON, raw content, and history."""
+    paths: list[str] = []
+    paths.extend(_extract_raw_input_paths(tool_call, _CONTEXT_PATH_INPUT_KEYS))
     streamed = tool_call.get("_streamed_content_text")
     if isinstance(streamed, str) and streamed:
-        return _extract_top_level_json_paths(streamed, _CONTEXT_PATH_INPUT_KEYS)
+        paths.extend(_extract_top_level_json_paths(streamed, _CONTEXT_PATH_INPUT_KEYS))
     raw_text = _extract_content_text(tool_call.get("content"))
     if raw_text:
-        return _extract_top_level_json_paths(raw_text, _CONTEXT_PATH_INPUT_KEYS)
-    return []
+        paths.extend(_extract_top_level_json_paths(raw_text, _CONTEXT_PATH_INPUT_KEYS))
+    historical = tool_call.get("_historical_context_paths")
+    if isinstance(historical, list):
+        paths.extend(p for p in historical if isinstance(p, str) and p.strip())
+    return list(dict.fromkeys(paths))
 
 
 def _merge_tool_call_record(base: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
     prev_paths = _collect_target_paths(base)
     inc_paths = _collect_target_paths(incoming)
+    prev_ctx_paths = _collect_context_paths(base)
+    inc_ctx_paths = _collect_context_paths(incoming)
     prev_stream = base.get("_streamed_content_text")
-    stream_buf = prev_stream if isinstance(prev_stream, str) else ""
+    if isinstance(prev_stream, str) and prev_stream:
+        stream_buf = prev_stream
+    else:
+        stream_buf = _extract_content_text(base.get("content"))[:_MAX_STREAMED_CONTENT_CHARS]
     inc_chunk = _extract_content_text(incoming.get("content"))
     if inc_chunk and len(stream_buf) < _MAX_STREAMED_CONTENT_CHARS:
         stream_buf = (stream_buf + inc_chunk)[:_MAX_STREAMED_CONTENT_CHARS]
 
     merged = dict(base)
     for key, value in incoming.items():
-        if key in ("_historical_target_paths", "_streamed_content_text"):
+        if key in ("_historical_target_paths", "_historical_context_paths", "_streamed_content_text"):
             continue
         if value is None or value == "" or value == [] or value == {}:
             if key not in merged:
@@ -398,15 +408,78 @@ def _merge_tool_call_record(base: dict[str, Any], incoming: dict[str, Any]) -> d
             merged[key] = value
     if stream_buf:
         merged["_streamed_content_text"] = stream_buf
-    stream_paths = (
-        _extract_top_level_json_paths(stream_buf, _FILE_TARGET_INPUT_KEYS)
-        if stream_buf and not (merged.get("locations") or merged.get("rawInput"))
-        else []
+    stream_target_paths = (
+        _extract_top_level_json_paths(stream_buf, _FILE_TARGET_INPUT_KEYS) if stream_buf else []
     )
-    combined_paths = list(dict.fromkeys([*prev_paths, *inc_paths, *stream_paths]))
+    stream_ctx_paths = (
+        _extract_top_level_json_paths(stream_buf, _CONTEXT_PATH_INPUT_KEYS) if stream_buf else []
+    )
+    combined_paths = list(dict.fromkeys([*prev_paths, *inc_paths, *stream_target_paths]))
     if combined_paths:
         merged["_historical_target_paths"] = combined_paths
+    combined_ctx_paths = list(dict.fromkeys([*prev_ctx_paths, *inc_ctx_paths, *stream_ctx_paths]))
+    if combined_ctx_paths:
+        merged["_historical_context_paths"] = combined_ctx_paths
     return merged
+
+
+def _has_symlink_component_under(base: Path, target: Path) -> bool:
+    """True if `target` (lexically normalized) descends from `base` through any symlink/reparse point."""
+    try:
+        base_norm = Path(os.path.normpath(os.path.abspath(os.fspath(base))))
+        target_norm = Path(os.path.normpath(os.path.abspath(os.fspath(target))))
+        rel = target_norm.relative_to(base_norm)
+    except (OSError, ValueError):
+        return False
+    cur = base_norm
+    for part in rel.parts:
+        cur = cur / part
+        if is_reparse_or_symlink(cur):
+            return True
+    return False
+
+
+def _match_selfcheck_handshake_file(
+    *,
+    raw_candidate: Path,
+    resolved: Path,
+    work_dir: Path,
+    attempt_dir: Path,
+    attempt_dir_resolved: Path,
+    req_resolved: Path,
+    res_resolved: Path,
+) -> str | None:
+    """Return 'request' or 'result' iff `raw_candidate` safely addresses the exact handshake file."""
+    if resolved != req_resolved and resolved != res_resolved:
+        return None
+    if is_reparse_or_symlink(attempt_dir):
+        return None
+    expected_name = SELFCHECK_REQUEST_NAME if resolved == req_resolved else SELFCHECK_RESULT_NAME
+    expected_raw = attempt_dir / expected_name
+    if is_reparse_or_symlink(expected_raw):
+        return None
+    try:
+        st = os.lstat(expected_raw)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return None
+    norm_candidate = Path(os.path.normpath(os.path.abspath(os.fspath(raw_candidate))))
+    if is_reparse_or_symlink(norm_candidate) or is_reparse_or_symlink(norm_candidate.parent):
+        return None
+    if _has_symlink_component_under(work_dir, norm_candidate):
+        return None
+    if _has_symlink_component_under(attempt_dir, norm_candidate):
+        return None
+    allowed_lexical = {
+        Path(os.path.normpath(os.path.abspath(os.fspath(expected_raw)))),
+        Path(os.path.normpath(os.path.abspath(os.fspath(attempt_dir_resolved / expected_name)))),
+    }
+    if norm_candidate not in allowed_lexical:
+        return None
+    return "request" if resolved == req_resolved else "result"
 
 
 def evaluate_acp_permission(
@@ -450,21 +523,47 @@ def evaluate_acp_permission(
 
     token = _canonical_tool_token(title, name)
 
+    is_shell = any(
+        str(rec.get("kind") or "").strip().casefold() == "execute"
+        or _canonical_tool_token(str(rec.get("title") or ""), str(rec.get("name") or "")) in _SHELL_TOOLS
+        for rec in records
+    )
+    is_write = any(
+        str(rec.get("kind") or "").strip().casefold() in ("edit", "delete", "move")
+        or _canonical_tool_token(str(rec.get("title") or ""), str(rec.get("name") or "")) in _WRITE_TOOLS
+        for rec in records
+    )
+    is_destructive_write = any(
+        str(rec.get("kind") or "").strip().casefold() in _DESTRUCTIVE_WRITE_KINDS
+        or _canonical_tool_token(str(rec.get("title") or ""), str(rec.get("name") or "")) in _DESTRUCTIVE_WRITE_TOOLS
+        for rec in records
+    )
+    is_read = (not is_shell and not is_write) and (kind in ("read", "search") or token in _READ_TOOLS)
+
+    handshake_targets: tuple[Path, Path, Path] | None = None
     try:
         allowed_roots = [work_dir.resolve()]
         if access == AccessMode.READ_ONLY and attempt_dir is not None:
             allowed_roots.append((attempt_dir / "prompt_in").resolve())
+        elif access == AccessMode.WRITE and attempt_dir is not None and not is_reparse_or_symlink(attempt_dir):
+            attempt_dir_resolved = attempt_dir.resolve()
+            req_resolved = (attempt_dir / SELFCHECK_REQUEST_NAME).resolve()
+            res_resolved = (attempt_dir / SELFCHECK_RESULT_NAME).resolve()
+            if (
+                req_resolved == attempt_dir_resolved / SELFCHECK_REQUEST_NAME
+                and res_resolved == attempt_dir_resolved / SELFCHECK_RESULT_NAME
+            ):
+                handshake_targets = (attempt_dir_resolved, req_resolved, res_resolved)
     except (OSError, RuntimeError, ValueError):
         return False
 
-    # Union ALL target and context paths across current request + cached tool_call record.
-    target_paths: list[str] = []
-    context_paths: list[str] = []
-    for rec in records:
-        target_paths.extend(_collect_target_paths(rec))
-        context_paths.extend(_collect_context_paths(rec))
+    # Union ALL target and context paths across current request, cached record, and merged stream state.
+    path_sources = [*records, merged] if isinstance(cached_tool_call, dict) else records
+    target_paths = list(dict.fromkeys(p for rec in path_sources for p in _collect_target_paths(rec)))
+    context_paths = list(dict.fromkeys(p for rec in path_sources for p in _collect_context_paths(rec)))
 
-    for raw_path in (*target_paths, *context_paths):
+    # Context paths (`cwd`/`workdir`) are NEVER allowed to point into `attempt_dir` in WRITE mode.
+    for raw_path in context_paths:
         if _is_unc_or_device_path(raw_path):
             return False
         try:
@@ -475,11 +574,38 @@ def evaluate_acp_permission(
         if not any(resolved.is_relative_to(root) for root in allowed_roots):
             return False
 
-    is_shell = any(
-        str(rec.get("kind") or "").strip().casefold() == "execute"
-        or _canonical_tool_token(str(rec.get("title") or ""), str(rec.get("name") or "")) in _SHELL_TOOLS
-        for rec in records
-    )
+    for raw_path in target_paths:
+        if _is_unc_or_device_path(raw_path):
+            return False
+        try:
+            candidate = Path(raw_path)
+            abs_candidate = candidate if candidate.is_absolute() else (work_dir / candidate)
+            resolved = abs_candidate.resolve()
+        except (OSError, RuntimeError, ValueError):
+            return False
+        if any(resolved.is_relative_to(root) for root in allowed_roots):
+            continue
+        if handshake_targets is not None and attempt_dir is not None:
+            attempt_dir_resolved, req_resolved, res_resolved = handshake_targets
+            matched = _match_selfcheck_handshake_file(
+                raw_candidate=abs_candidate,
+                resolved=resolved,
+                work_dir=work_dir,
+                attempt_dir=attempt_dir,
+                attempt_dir_resolved=attempt_dir_resolved,
+                req_resolved=req_resolved,
+                res_resolved=res_resolved,
+            )
+            if matched == "request":
+                if is_read or (is_write and not is_shell and not is_destructive_write):
+                    continue
+                return False
+            if matched == "result":
+                if is_read and not is_write and not is_shell:
+                    continue
+                return False
+        return False
+
     if is_shell:
         return (
             access == AccessMode.WRITE
@@ -487,15 +613,9 @@ def evaluate_acp_permission(
             and not disable_shell_tools
         )
 
-    is_write = any(
-        str(rec.get("kind") or "").strip().casefold() in ("edit", "delete", "move")
-        or _canonical_tool_token(str(rec.get("title") or ""), str(rec.get("name") or "")) in _WRITE_TOOLS
-        for rec in records
-    )
     if is_write:
         return access == AccessMode.WRITE and bool(target_paths)
 
-    is_read = kind in ("read", "search") or token in _READ_TOOLS
     if is_read:
         if not target_paths:
             return False

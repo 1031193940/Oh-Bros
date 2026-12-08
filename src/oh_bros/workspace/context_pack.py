@@ -8,6 +8,7 @@ import json
 import os
 import re
 import stat
+import subprocess
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -16,7 +17,7 @@ from pydantic import BaseModel, Field
 
 from oh_bros.contracts import AcceptanceCriterion, TaskBrief
 from oh_bros.storage.artifacts import write_text_atomic
-from oh_bros.workspace.isolation import is_reparse_or_symlink, is_secret_filename
+from oh_bros.workspace.isolation import _run_git, is_reparse_or_symlink, is_secret_filename
 from oh_bros.workspace.project_contract import ProjectContract
 from oh_bros.workspace.scope_lock import path_matches_pattern
 
@@ -153,28 +154,94 @@ def _resolve_patterns(
     return sorted(matched), walk_cache
 
 
-def _read_text_safe(path: Path) -> str | None:
+def _read_file_bytes_safe(
+    work_dir: Path, work_resolved: Path, rel: str, *, max_bytes: int = _MAX_FILE_BYTES,
+) -> bytes | None:
+    """Open + read `rel` exactly once, refusing symlinks/reparse points and paths outside `work_dir`.
+
+    The old check-then-`read_bytes()` pattern could be raced: the path was validated, then reopened by name.
+    Here the fd is opened with `O_NOFOLLOW`, `fstat`ed for regular-file-ness, and the path is re-verified while
+    that exact descriptor is open; reads are bounded to `max_bytes + 1` (truncated to `max_bytes`).
+    """
+    norm = _normalize_rel(rel)
+    if norm is None:
+        return None
+    parts = norm.split("/")
+    if _is_ignored_or_secret(parts):
+        return None
+    # Lexical/structural validation first (rejects ignored dirs, escapes, symlinked components).
+    validated = _safe_entry(work_dir, work_resolved, norm)
+    if validated is None:
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     try:
-        data = path.read_bytes()
+        fd = os.open(validated, flags)
     except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        # Re-verify containment / non-reparse while the descriptor is open. Never reopen by raw path.
+        if is_reparse_or_symlink(validated):
+            return None
+        try:
+            Path(os.path.realpath(validated)).relative_to(work_resolved)
+        except (OSError, ValueError):
+            return None
+        data = os.read(fd, max(0, int(max_bytes)) + 1)
+        if len(data) > max_bytes:
+            data = data[:max_bytes]
+        return data
+    except OSError:
+        return None
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _read_text_safe(work_dir: Path, work_resolved: Path, rel: str) -> str | None:
+    data = _read_file_bytes_safe(work_dir, work_resolved, rel)
+    if data is None:
         return None
     if b"\x00" in data[:8192]:
         return None
-    return data[:_MAX_FILE_BYTES].decode("utf-8", errors="replace")
+    return data.decode("utf-8", errors="replace")
 
 
 def _content_fingerprint(work_dir: Path, work_resolved: Path, rel_files: Sequence[str]) -> str:
     hasher = hashlib.sha256()
     for rel in sorted(set(rel_files)):
-        full = _safe_entry(work_dir, work_resolved, rel)
-        if full is None:
-            continue
-        try:
-            raw = full.read_bytes()
-        except OSError:
+        raw = _read_file_bytes_safe(work_dir, work_resolved, rel)
+        if raw is None:
             continue
         hasher.update(rel.encode("utf-8") + b"\0" + hashlib.sha256(raw).digest() + b"\n")
     return hasher.hexdigest()
+
+
+def _git_dirty_paths(work_dir: Path) -> tuple[list[str], bool]:
+    """Return `(changed_paths, status_ok)` for uncommitted tracked/untracked changes in `work_dir`."""
+    try:
+        res = _run_git(work_dir, ["status", "--porcelain=v1", "-z"])
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return [], False
+    if res.returncode != 0:
+        return [], False
+    tokens = (res.stdout or "").split("\0")
+    paths: list[str] = []
+    idx = 0
+    while idx < len(tokens):
+        token = tokens[idx]
+        idx += 1
+        if not token or len(token) < 4:
+            continue
+        paths.append(token[3:])
+        if token[0] in ("R", "C") and idx < len(tokens) and tokens[idx]:
+            paths.append(tokens[idx])
+            idx += 1
+    return paths, True
 
 
 def _compute_pack_id(
@@ -265,8 +332,7 @@ def _scan_one_hop_callers(
     for rel in sorted(safe_files):
         if Path(rel).suffix.lower() not in _CALLER_SUFFIXES:
             continue
-        full = _safe_entry(work_dir, work_resolved, rel)
-        text = _read_text_safe(full) if full is not None else None
+        text = _read_text_safe(work_dir, work_resolved, rel)
         if not text:
             continue
         for lineno, line in enumerate(text.splitlines(), start=1):
@@ -372,7 +438,20 @@ def build_context_pack(
     extra_files: list[str] | None = None
 
     if base_commit:
-        commit_or_fp = str(base_commit)
+        dirty_paths, status_ok = _git_dirty_paths(work_dir)
+        if status_ok and not dirty_paths:
+            # Clean worktree: the commit alone is a safe cache key (warm hits survive identical clean trees).
+            commit_or_fp = str(base_commit)
+        else:
+            # Dirty / unreadable worktree: NEVER trust `base_commit` alone, or carried/uncommitted edits would
+            # reuse a stale pack. Fold the dirty file contents plus the resolved targets into the key.
+            ws_files, walk_cache = _resolve_patterns(work_dir, work_resolved, brief.write_scope, walk_cache)
+            raw_extra, walk_cache = _resolve_patterns(work_dir, work_resolved, brief.files, walk_cache)
+            extra_files = [f for f in raw_extra if f not in set(ws_files)]
+            dirty_fp = _content_fingerprint(
+                work_dir, work_resolved, [*dirty_paths, *ws_files, *extra_files]
+            )
+            commit_or_fp = f"{base_commit}:dirty:{dirty_fp}"
     else:
         ws_files, walk_cache = _resolve_patterns(work_dir, work_resolved, brief.write_scope, walk_cache)
         raw_extra, walk_cache = _resolve_patterns(work_dir, work_resolved, brief.files, walk_cache)
@@ -403,8 +482,7 @@ def build_context_pack(
     included_files = [*ws_files, *extra_files]
     file_texts: dict[str, str] = {}
     for rel in included_files:
-        full = _safe_entry(work_dir, work_resolved, rel)
-        text = _read_text_safe(full) if full is not None else None
+        text = _read_text_safe(work_dir, work_resolved, rel)
         if text is not None:
             file_texts[rel] = text
 

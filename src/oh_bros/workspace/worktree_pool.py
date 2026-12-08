@@ -59,12 +59,22 @@ class WorktreePool:
         self.ledger = ledger
         self.paths = paths
         self.max_pool = load_max_worktree_pool(paths)
+        # resolved slot -> (task_id, generation) recorded when THIS pool instance acquired it. `release`
+        # uses this to refuse resetting/destroying a slot that was re-borrowed by another task.
+        self._acquired: dict[str, tuple[str | None, str]] = {}
 
     # ── Lock helpers (outside the worktree) ───────────────────────────────────
 
     @staticmethod
     def _locks_dir(bucket: Path) -> Path:
         return bucket / _LOCKS_DIRNAME
+
+    @staticmethod
+    def _slot_key(slot: Path) -> str:
+        try:
+            return os.path.normcase(str(slot.resolve()))
+        except OSError:
+            return os.path.normcase(os.path.abspath(str(slot)))
 
     def _lock_path(self, bucket: Path, slot: Path) -> Path:
         return self._locks_dir(bucket) / f"{slot.name}.lock"
@@ -129,7 +139,7 @@ class WorktreePool:
         return pid_is_alive(pid)
 
     @staticmethod
-    def _write_lock(lock: Path, task_id: str | None, lease_mode: Literal["pid", "task"] = "pid") -> None:
+    def _write_lock(lock: Path, task_id: str | None, lease_mode: Literal["pid", "task"] = "pid") -> str:
         payload = {
             "pid": os.getpid(),
             "task_id": task_id,
@@ -138,14 +148,16 @@ class WorktreePool:
             "generation": uuid.uuid4().hex,
         }
         tmp = lock.with_name(f"{lock.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
+        lock.parent.mkdir(parents=True, exist_ok=True)
         tmp.write_bytes(json.dumps(payload).encode("utf-8"))
         tmp.replace(lock)
+        return str(payload["generation"])
 
     def _claim_free_slot(
         self, bucket: Path, task_id: str | None, lease_mode: Literal["pid", "task"] = "pid"
-    ) -> list[Path]:
-        """Return pooled slots this process now owns (locked), in preference order."""
-        claimed: list[Path] = []
+    ) -> list[tuple[Path, str]]:
+        """Return pooled slots this process now owns (locked, with generation), in preference order."""
+        claimed: list[tuple[Path, str]] = []
         with self._bucket_mutex(bucket):
             for entry in sorted(bucket.iterdir()):
                 if entry.name == _LOCKS_DIRNAME or not entry.is_dir():
@@ -153,8 +165,8 @@ class WorktreePool:
                 lock = self._lock_path(bucket, entry)
                 if lock.exists() and self._lock_is_live(lock):
                     continue
-                self._write_lock(lock, task_id, lease_mode)
-                claimed.append(entry)
+                generation = self._write_lock(lock, task_id, lease_mode)
+                claimed.append((entry, generation))
                 break
         return claimed
 
@@ -199,16 +211,20 @@ class WorktreePool:
                         break
                     if not claimed:
                         break
-                    entry = claimed[0]
+                    entry, generation = claimed[0]
                     (entry / _LEGACY_MARKER).unlink(missing_ok=True)
                     if self._reset_pooled_worktree(entry, base_commit):
+                        self._acquired[self._slot_key(entry)] = (task_id, generation)
                         return entry, True
                     # Dirty/broken pooled entry -> destroy (while still locked) and continue
+                    self._acquired.pop(self._slot_key(entry), None)
                     self._destroy_worktree(repo_root, entry)
                     self._lock_path(bucket, entry).unlink(missing_ok=True)
             # No reusable slot: mint a fresh fixed-path slot directly under the bucket when capacity remains.
-            slot = self._create_fixed_path_slot(bucket, repo_root, base_commit, task_id, lease_mode)
-            if slot is not None:
+            created = self._create_fixed_path_slot(bucket, repo_root, base_commit, task_id, lease_mode)
+            if created is not None:
+                slot, generation = created
+                self._acquired[self._slot_key(slot)] = (task_id, generation)
                 return slot, False
 
         # Cold path: create fresh detached worktree
@@ -230,7 +246,7 @@ class WorktreePool:
         base_commit: str,
         task_id: str | None,
         lease_mode: Literal["pid", "task"],
-    ) -> Path | None:
+    ) -> tuple[Path, str] | None:
         """Create a new pooled slot at a fixed `bucket/slot-<hex>` path; returns `None` when capacity is full.
 
         The lock (with `lease_mode` + `task_id`) is written BEFORE `git worktree add` so a concurrent borrower can
@@ -245,7 +261,7 @@ class WorktreePool:
                     return None
                 slot = bucket / f"slot-{uuid.uuid4().hex[:10]}"
                 lock = self._lock_path(bucket, slot)
-                self._write_lock(lock, task_id, lease_mode)
+                generation = self._write_lock(lock, task_id, lease_mode)
                 try:
                     wt_args = ["worktree", "add", "--detach", str(slot), base_commit]
                     if IS_WINDOWS:
@@ -254,43 +270,53 @@ class WorktreePool:
                     if res.returncode != 0:
                         lock.unlink(missing_ok=True)
                         raise RuntimeError(f"git worktree add failed: {res.stderr.strip()}")
-                    return slot
+                    return slot, generation
                 except Exception:
                     lock.unlink(missing_ok=True)
                     raise
         except (OSError, sqlite3.Error):
             return None
 
-    def release(self, *, repo_root: Path, work_dir: Path, base_commit: str, poisoned: bool = False) -> None:
-        """Return a clean worktree to the warm pool (up to `max_worktree_pool`), else destroy it."""
+    def release(
+        self,
+        *,
+        repo_root: Path,
+        work_dir: Path,
+        base_commit: str,
+        poisoned: bool = False,
+        task_id: str | None = None,
+        generation: str | None = None,
+    ) -> None:
+        """Return a clean worktree to the warm pool (up to `max_worktree_pool`), else destroy it.
+
+        For pooled slots, ownership is verified under the bucket mutex BEFORE any reset/destroy/unlock. This
+        prevents a slow attempt from clobbering a slot that was re-borrowed by a newer task after its lock was
+        reclaimed (the review's `release` generation/ownership finding).
+        """
         bucket = _pool_bucket(repo_root, paths=self.paths)
+        key = self._slot_key(work_dir)
+        recorded = self._acquired.get(key)
         try:
             work_dir.resolve().relative_to(bucket.resolve())
             in_bucket = True
-        except ValueError:
+        except (OSError, ValueError):
             in_bucket = False
 
+        if in_bucket:
+            self._release_pooled(
+                bucket, repo_root, work_dir, base_commit, poisoned, task_id, generation, recorded
+            )
+            self._acquired.pop(key, None)
+            return
+
+        self._acquired.pop(key, None)
         if not work_dir.exists():
-            if in_bucket:
-                self._unlock(bucket, work_dir)
             return
         if poisoned:
             self._destroy_worktree(repo_root, work_dir)
-            if in_bucket and not os.path.lexists(work_dir):
-                self._unlock(bucket, work_dir)
             return
 
         bucket.mkdir(parents=True, exist_ok=True)
-
-        # Already inside bucket? Just reset & clear busy lock
-        if in_bucket:
-            if self._reset_pooled_worktree(work_dir, base_commit):
-                self._unlock(bucket, work_dir)
-                return
-            self._destroy_worktree(repo_root, work_dir)
-            if not os.path.lexists(work_dir):
-                self._unlock(bucket, work_dir)
-            return
 
         # Move fresh hydrated worktree into pool if capacity remains (serialized under bucket mutex;
         # dest is locked BEFORE the move and unlocked ONLY after `.venv` cleanup or destruction finishes).
@@ -343,6 +369,80 @@ class WorktreePool:
 
         self._destroy_worktree(repo_root, work_dir)
 
+    def _release_pooled(
+        self,
+        bucket: Path,
+        repo_root: Path,
+        work_dir: Path,
+        base_commit: str,
+        poisoned: bool,
+        task_id: str | None,
+        generation: str | None,
+        recorded: tuple[str | None, str] | None,
+    ) -> None:
+        """Verify lock ownership, pin the slot with a maintenance lock, then reset/destroy OUTSIDE the mutex."""
+        lock = self._lock_path(bucket, work_dir)
+        maint_gen: str | None = None
+        with self._bucket_mutex(bucket):
+            info = self._read_lock(lock)
+            if info is None:
+                # No lock: only an unowned legacy release may proceed (and caller-recorded state is proof of a
+                # lock that vanished unexpectedly -> fail closed instead of clobbering the slot).
+                if task_id is not None or generation is not None or recorded is not None:
+                    return
+                mant = self._write_lock(lock, None, lease_mode="pid")
+            else:
+                if generation is not None and info.get("generation") != generation:
+                    return
+                if task_id is not None and info.get("task_id") not in (None, task_id):
+                    return
+                if (
+                    recorded is not None
+                    and generation is None
+                    and task_id is None
+                    and info.get("generation") != recorded[1]
+                ):
+                    return
+                pid = int(info.get("pid", 0) or 0)
+                live = self._lock_is_live(lock)
+                if pid not in (0, os.getpid()) and live:
+                    proved = (
+                        task_id is not None
+                        and task_id == info.get("task_id")
+                        and (generation is None or generation == info.get("generation"))
+                    )
+                    if not proved:
+                        return
+                if (
+                    info.get("lease_mode") == "task"
+                    and live
+                    and task_id is None
+                    and recorded is None
+                    and pid != os.getpid()
+                ):
+                    return
+                mant = self._write_lock(lock, None, lease_mode="pid")
+            maint_gen = mant
+
+        # From here on a concurrent borrower cannot claim the slot: its lock is a live maintenance PID lock.
+        destroyed = False
+        reset_ok = False
+        if os.path.lexists(work_dir):
+            if poisoned:
+                self._destroy_worktree(repo_root, work_dir)
+                destroyed = True
+            else:
+                reset_ok = self._reset_pooled_worktree(work_dir, base_commit)
+                if not reset_ok:
+                    self._destroy_worktree(repo_root, work_dir)
+                    destroyed = True
+
+        with self._bucket_mutex(bucket):
+            current = self._read_lock(lock)
+            if current is not None and maint_gen is not None and current.get("generation") == maint_gen:
+                if not destroyed or not os.path.lexists(work_dir):
+                    lock.unlink(missing_ok=True)
+
     def _reset_pooled_worktree(self, wt: Path, base_commit: str) -> bool:
         r1 = _run_git(wt, ["checkout", "--force", "--detach", base_commit])
         if r1.returncode != 0:
@@ -367,7 +467,11 @@ class WorktreePool:
                     self.ledger.enqueue_cleanup(str(work_dir), "git_worktree", str(exc))
 
     def drain_cleanup_queue(self, repo_root: Path | None = None) -> int:
-        """Retry removing any previously locked worktrees in `cleanup_queue`."""
+        """Retry removing any previously locked worktrees in `cleanup_queue`.
+
+        A queued path may have been re-borrowed from the warm pool since it was enqueued; a live slot lock
+        means a real task owns it now, so the stale cleanup item is dropped WITHOUT deleting the slot.
+        """
         if self.ledger is None:
             return 0
         cleaned = 0
@@ -376,6 +480,24 @@ class WorktreePool:
             if not p.exists():
                 self.ledger.remove_cleanup_item(int(item["id"]))
                 cleaned += 1
+                continue
+            bucket: Path | None = None
+            if (p.parent / _LOCKS_DIRNAME).is_dir():
+                bucket = p.parent
+            elif self.paths is not None:
+                try:
+                    pool_root = (
+                        resolve_worktree_root(repo_root, paths=self.paths)
+                        if repo_root is not None
+                        else self.paths.default_worktree_root
+                    )
+                    p.resolve().relative_to((pool_root / "pool").resolve())
+                    bucket = p.parent
+                except (OSError, ValueError):
+                    bucket = None
+            if bucket is not None:
+                if self._drain_pooled_cleanup_item(repo_root, bucket, p, item):
+                    cleaned += 1
                 continue
             if repo_root and item.get("mode") == "git_worktree":
                 _run_git(repo_root, ["worktree", "remove", "--force", str(p)])
@@ -387,3 +509,33 @@ class WorktreePool:
             except OSError:
                 self.ledger.bump_cleanup_retry(int(item["id"]))
         return cleaned
+
+    def _drain_pooled_cleanup_item(
+        self, repo_root: Path | None, bucket: Path, slot: Path, item: dict[str, Any]
+    ) -> bool:
+        """Remove one queued pooled slot under a maintenance lock; returns True when the item was cleared."""
+        ledger = self.ledger
+        if ledger is None:
+            return False
+        lock = self._lock_path(bucket, slot)
+        with self._bucket_mutex(bucket):
+            if lock.exists() and self._lock_is_live(lock):
+                # Re-borrowed by a live task: the queued cleanup is stale, the slot is NOT garbage.
+                ledger.remove_cleanup_item(int(item["id"]))
+                return True
+            maint_gen = self._write_lock(lock, None, lease_mode="pid")
+        try:
+            if repo_root and item.get("mode") == "git_worktree":
+                _run_git(repo_root, ["worktree", "remove", "--force", str(slot)])
+            if slot.exists():
+                shutil.rmtree(slot)
+            ledger.remove_cleanup_item(int(item["id"]))
+            return True
+        except OSError:
+            ledger.bump_cleanup_retry(int(item["id"]))
+            return False
+        finally:
+            with self._bucket_mutex(bucket):
+                current = self._read_lock(lock)
+                if current is not None and current.get("generation") == maint_gen:
+                    lock.unlink(missing_ok=True)

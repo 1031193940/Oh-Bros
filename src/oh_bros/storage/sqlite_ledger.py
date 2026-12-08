@@ -1177,6 +1177,7 @@ class Ledger:
         max_bucket: int = 2,
         lease_ttl_s: int = 90,
         queue_ttl_s: int = 60,
+        max_parallel_writers: int | None = None,
     ) -> str | None:
         """Atomically acquire a scarce model-channel lease for an already-fenced `RUNNING` attempt.
 
@@ -1204,7 +1205,9 @@ class Ledger:
                 or int(task["attempt"]) != int(attempt)
                 or task["run_status"] == "cancelled"
             ):
-                conn.execute("DELETE FROM lease_queue WHERE task_id = ?", (task_id,))
+                # A stale attempt must NEVER delete a newer attempt's queue ticket (attempt fencing).
+                if int(task["attempt"]) == int(attempt):
+                    conn.execute("DELETE FROM lease_queue WHERE task_id = ?", (task_id,))
                 refusal = ConflictError(
                     f"Task '{task_id}' attempt {attempt} is no longer active "
                     f"(state='{task['state']}', attempt={task['attempt']})."
@@ -1219,14 +1222,34 @@ class Ledger:
                         "UPDATE lease_queue SET bucket_key = ?, pid = ?, heartbeat_at = ?, expires_at = ? WHERE task_id = ?",
                         (bucket_key, pid, now_iso, q_exp_iso, task_id),
                     )
-                head = conn.execute(
-                    """SELECT q.task_id FROM lease_queue q
+                # Pick the first ELIGIBLE FIFO candidate. An already-fenced `running` writer is always eligible;
+                # a non-running writer that would exceed the per-repo writer cap is skipped so it can never
+                # head-of-line deadlock an already-running fenced writer holding the only writer slot.
+                candidates = conn.execute(
+                    """SELECT q.task_id, t.run_id, t.access, t.state FROM lease_queue q
                        JOIN tasks t ON t.task_id = q.task_id
                        WHERE q.bucket_key = ?
                          AND t.state IN ('prepared', 'queued', 'interrupted', 'failed', 'running')
-                       ORDER BY q.ticket ASC LIMIT 1""",
+                       ORDER BY q.ticket ASC""",
                     (bucket_key,),
-                ).fetchone()
+                ).fetchall()
+                head = None
+                for cand in candidates:
+                    if cand["state"] == TaskState.RUNNING.value:
+                        head = cand
+                        break
+                    if max_parallel_writers is not None:
+                        if self._writer_cap_reached(conn, cand, max_parallel_writers):
+                            continue
+                    elif (
+                        cand["access"] == AccessMode.WRITE.value
+                        and self._writer_cap_reached(conn, cand, 1)
+                    ):
+                        # Legacy default: unconditionally break the hold-and-wait deadlock between an
+                        # already-fenced running writer and this queued non-running writer on the same repo.
+                        continue
+                    head = cand
+                    break
                 at_head = head is None or str(head["task_id"]) == task_id
                 effective_bucket_limit = max(1, min(max_global, max_bucket))
                 global_count = self._active_channel_lease_count(conn)
@@ -1398,9 +1421,24 @@ class Ledger:
         finally:
             conn.close()
 
-    def dequeue_task(self, task_id: str) -> None:
+    def dequeue_task(
+        self, task_id: str, *, attempt: int | None = None, pid: int | None = None
+    ) -> None:
+        """Remove this task's FIFO ticket, optionally fenced by `attempt` and owning `pid`.
+
+        A stale attempt (or a different process) must never delete a newer attempt's queue ticket.
+        """
         with self._tx(immediate=True) as conn:
-            conn.execute("DELETE FROM lease_queue WHERE task_id = ?", (task_id,))
+            if attempt is not None:
+                row = conn.execute("SELECT attempt FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+                if row is not None and int(row["attempt"]) != int(attempt):
+                    return
+            if pid is not None:
+                conn.execute(
+                    "DELETE FROM lease_queue WHERE task_id = ? AND pid = ?", (task_id, pid)
+                )
+            else:
+                conn.execute("DELETE FROM lease_queue WHERE task_id = ?", (task_id,))
 
     def commit_queue_timeout(self, result: TaskExecutionResult, *, queue_waited_s: float = 0.0) -> bool:
         """Record a lease-wait timeout WITHOUT consuming an attempt or polluting agent telemetry."""
@@ -1440,11 +1478,29 @@ class Ledger:
         now_iso = _iso(now_dt)
         exp_iso = _iso(now_dt + timedelta(seconds=effective_ttl))
         with self._tx(immediate=True) as conn:
-            lease = conn.execute(
-                "SELECT task_id, attempt FROM leases WHERE slot_id = ?",
-                (slot_id,),
-            ).fetchone()
+            lease = conn.execute("SELECT * FROM leases WHERE slot_id = ?", (slot_id,)).fetchone()
             if lease is None:
+                return False
+            if self._lease_is_stale(lease, now_dt):
+                # NEVER resurrect an expired/reaped lease: reap it here exactly like the zombie reaper.
+                if str(lease["account_key"]).startswith(FENCE_LEASE_PREFIX):
+                    conn.execute(
+                        "DELETE FROM leases WHERE task_id = ? AND attempt = ?",
+                        (lease["task_id"], lease["attempt"]),
+                    )
+                else:
+                    conn.execute("DELETE FROM leases WHERE slot_id = ?", (slot_id,))
+                conn.execute(
+                    """UPDATE tasks SET state = ?, attempt = attempt + 1, revision = revision + 1, updated_at = ?
+                       WHERE task_id = ? AND state = ?
+                         AND NOT EXISTS (SELECT 1 FROM leases WHERE task_id = tasks.task_id)""",
+                    (
+                        TaskState.INTERRUPTED.value,
+                        now_iso,
+                        lease["task_id"],
+                        TaskState.RUNNING.value,
+                    ),
+                )
                 return False
             task = conn.execute(
                 """SELECT t.state, t.attempt, r.status AS run_status

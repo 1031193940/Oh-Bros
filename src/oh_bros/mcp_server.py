@@ -74,7 +74,13 @@ from oh_bros.storage.artifacts import MCP_MAX_BYTES, cap_mcp_json, read_artifact
 from oh_bros.storage.mission_view import update_mission_file
 from oh_bros.storage.sqlite_ledger import ACTIVE_SCOPE_STATES, ConflictError, Ledger, ScopeConflictError
 from oh_bros.workspace.integrator import _evaluate_release_gate, integrate_accepted_tasks
-from oh_bros.workspace.isolation import WorkspaceSnapshotError, _run_git, detect_git_repo, preflight_snapshot_budget
+from oh_bros.workspace.isolation import (
+    WorkspaceSnapshotError,
+    _run_git,
+    detect_git_repo,
+    is_reparse_or_symlink,
+    preflight_snapshot_budget,
+)
 from oh_bros.workspace.project_contract import ProjectContract, load_project_contract
 from oh_bros.workspace.scope_lock import normalize_pattern, scopes_overlap
 
@@ -1522,8 +1528,20 @@ def _discard_handoff(handoff: Any) -> None:
             pass
 
 
-def _resolve_auto_handoff(task_row: dict[str, Any]) -> tuple[Literal["clean_base", "carry_diff"], Path | None]:
-    """Resolve `handoff_mode='auto'` from the previous attempt's observed evidence."""
+def _resolve_auto_handoff(
+    task_row: dict[str, Any], *, paths: OhBrosPaths | None = None
+) -> tuple[Literal["clean_base", "carry_diff"], Path | None]:
+    """Resolve `handoff_mode='auto'` from the previous attempt's observed evidence.
+
+    Fails closed (`clean_base`) unless the evidence is from THIS attempt, every safety field is explicitly
+    present and clean, and the diff artifact is a regular non-reparse file at the exact attempt path.
+    """
+    try:
+        task_attempt = int(task_row.get("attempt", 0))
+    except (TypeError, ValueError):
+        return "clean_base", None
+    if task_attempt < 1:
+        return "clean_base", None
     raw = task_row.get("result_json")
     if not isinstance(raw, str) or not raw.strip():
         return "clean_base", None
@@ -1531,26 +1549,49 @@ def _resolve_auto_handoff(task_row: dict[str, Any]) -> tuple[Literal["clean_base
         parsed = json.loads(raw)
     except (TypeError, ValueError, RecursionError):
         return "clean_base", None
-    obs = parsed.get("observed") if isinstance(parsed, dict) else None
+    if not isinstance(parsed, dict):
+        return "clean_base", None
+    try:
+        parsed_attempt = int(parsed.get("attempt", -1))
+    except (TypeError, ValueError):
+        return "clean_base", None
+    if parsed_attempt != task_attempt:
+        return "clean_base", None
+    if "task_id" in parsed and parsed.get("task_id") != task_row.get("task_id"):
+        return "clean_base", None
+    obs = parsed.get("observed")
     if not isinstance(obs, dict):
         return "clean_base", None
     if (
-        obs.get("test_tampering_detected")
-        or obs.get("head_moved")
-        or obs.get("reparse_violations")
-        or obs.get("revert_failures")
-        or obs.get("scope_violations")
+        obs.get("test_tampering_detected") is not False
+        or obs.get("head_moved") is not False
+        or obs.get("reparse_violations") != []
+        or obs.get("revert_failures") != []
+        or obs.get("scope_violations") != []
     ):
         return "clean_base", None
     diff_ref = obs.get("diff_artifact_ref")
     if not isinstance(diff_ref, str) or not diff_ref.strip():
         return "clean_base", None
+    eff_paths = paths or resolve_paths()
     try:
+        expected = (
+            eff_paths.runs_dir
+            / str(task_row["run_id"])
+            / "tasks"
+            / str(task_row["task_id"])
+            / f"a{task_attempt}"
+            / "diff.patch"
+        ).resolve()
         diff_path = Path(diff_ref)
+        if is_reparse_or_symlink(diff_path):
+            return "clean_base", None
+        if diff_path.resolve() != expected:
+            return "clean_base", None
         if not diff_path.is_file():
             return "clean_base", None
         raw_bytes = diff_path.read_bytes()
-    except OSError:
+    except (KeyError, OSError, ValueError):
         return "clean_base", None
     if not raw_bytes.strip():
         return "clean_base", None
@@ -1656,7 +1697,7 @@ def oh_bros_decide(
         norm_handoff = str(handoff_mode or "clean_base").strip().lower()
         safe_handoff_mode: Literal["clean_base", "carry_diff"]
         if norm_handoff == "auto":
-            safe_handoff_mode, auto_diff_path = _resolve_auto_handoff(task_row)
+            safe_handoff_mode, auto_diff_path = _resolve_auto_handoff(task_row, paths=paths)
         elif norm_handoff == "carry_diff":
             safe_handoff_mode = "carry_diff"
         else:

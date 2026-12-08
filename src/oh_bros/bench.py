@@ -1173,6 +1173,160 @@ def run_meta_suite() -> dict[str, Any]:
 # ── Suite 5: Benchmark #1 (Phase 1 High-FPY Engine) ─────────────────────────
 
 
+def _estimate_pack_discovery_calls(
+    pack: context_pack_mod.ContextPack,
+    *,
+    expected_target_files: list[str],
+    expected_symbols: list[str],
+    expected_caller_files: list[str],
+    expected_check_ids: list[str],
+    expected_baseline_ids: list[str],
+) -> tuple[int, int, float]:
+    """Compute simulated cold vs hydrated discovery calls strictly from `ContextPack` contents."""
+    md = pack.rendered_markdown or ""
+    included = set(pack.included_files)
+    defined_symbols = {str(d.get("name") or "") for d in pack.symbol_definitions}
+    caller_files = {str(c.get("file") or "") for c in pack.symbol_callers}
+    check_ids = {str(c.get("id") or "") for c in pack.grading_checks}
+    baseline_ids = set(pack.baseline_excerpts)
+
+    cold_calls = 0
+    hydrated_calls = 0
+
+    # 1. Workspace/directory discovery listing
+    cold_calls += 1
+    if not (included and md):
+        hydrated_calls += 1
+
+    # 2. Target file reads (write_scope + non-secret files)
+    for rel in expected_target_files:
+        cold_calls += 1
+        if not (rel in included and f"#### `{rel}`" in md):
+            hydrated_calls += 1
+
+    # 3. Symbol definition lookup
+    if expected_symbols:
+        cold_calls += 1
+        if not (
+            all(sym in defined_symbols for sym in expected_symbols)
+            and "### Symbol Definitions" in md
+        ):
+            hydrated_calls += 1
+
+    # 4. Reverse caller lookup (1-hop grep) + caller file read
+    if expected_caller_files:
+        cold_calls += 1
+        if not (
+            all(cf in caller_files for cf in expected_caller_files)
+            and "### 1-Hop Reverse Callers" in md
+        ):
+            hydrated_calls += 1
+        for cf in expected_caller_files:
+            cold_calls += 1
+            if not (cf in included and f"#### `{cf}`" in md):
+                hydrated_calls += 1
+
+    # 5. Grading rubric inspection
+    if expected_check_ids:
+        cold_calls += 1
+        if not (
+            all(cid in check_ids and cid in md for cid in expected_check_ids)
+            and "### Effective Grading Checks" in md
+        ):
+            hydrated_calls += 1
+
+    # 6. Baseline failure inspection
+    if expected_baseline_ids:
+        cold_calls += 1
+        if not (
+            all(bid in baseline_ids and bid in md for bid in expected_baseline_ids)
+            and "### Baseline Excerpts" in md
+        ):
+            hydrated_calls += 1
+
+    reduction_pct = (
+        round(((cold_calls - hydrated_calls) / cold_calls) * 100.0, 2) if cold_calls > 0 else 0.0
+    )
+    return cold_calls, hydrated_calls, reduction_pct
+
+
+def _build_benchmark1_live_files() -> dict[str, str]:
+    """Return a runnable multi-module Python repo fixture for live Benchmark #1 paired runs."""
+    return {
+        ".oh-bros.yaml": "hydration:\n  mode: none\nverification:\n  baseline_required: true\n",
+        "src/__init__.py": "",
+        "src/models.py": (
+            "MAX_DISCOUNT_PCT = 50\n\n\n"
+            "def clamp_discount_pct(pct: int) -> int:\n"
+            '    """Clamp discount percentage to [0, MAX_DISCOUNT_PCT]."""\n'
+            "    return max(0, min(int(pct), MAX_DISCOUNT_PCT))\n"
+        ),
+        "src/coupon.py": (
+            "from src.models import clamp_discount_pct\n\n"
+            'COUPON_BONUSES: dict[str, int] = {"SAVE5": 5, "VIP10": 10}\n\n\n'
+            "def resolve_effective_discount_pct(base_pct: int, coupon_code: str | None = None) -> int:\n"
+            '    """Combine base discount and optional coupon bonus, clamped to policy max."""\n'
+            '    bonus = COUPON_BONUSES.get((coupon_code or "").strip().upper(), 0)\n'
+            "    return clamp_discount_pct(base_pct + bonus)\n"
+        ),
+        "src/tax.py": (
+            "DEFAULT_TAX_PCT = 10\n\n\n"
+            "def compute_tax(net_amount: int, tax_pct: int = DEFAULT_TAX_PCT) -> int:\n"
+            '    """Compute integer tax on the post-discount net amount."""\n'
+            "    if net_amount <= 0 or tax_pct <= 0:\n"
+            "        return 0\n"
+            "    return (net_amount * tax_pct) // 100\n"
+        ),
+        "src/pricing.py": (
+            "from src.coupon import resolve_effective_discount_pct\n"
+            "from src.tax import compute_tax\n\n\n"
+            "def compute_discounted_total(\n"
+            "    price: int,\n"
+            "    pct: int,\n"
+            "    *,\n"
+            "    coupon_code: str | None = None,\n"
+            "    tax_pct: int = 0,\n"
+            ") -> int:\n"
+            '    """Apply effective discount percentage (base + coupon) and then tax on net subtotal."""\n'
+            "    effective_pct = resolve_effective_discount_pct(pct, coupon_code)\n"
+            "    net = price + (price * effective_pct // 100)\n"
+            "    return net + compute_tax(net, tax_pct)\n"
+        ),
+        "src/invoice.py": (
+            "from src.pricing import compute_discounted_total\n\n\n"
+            "def build_invoice(\n"
+            "    subtotal: int,\n"
+            "    discount_pct: int,\n"
+            "    *,\n"
+            "    coupon_code: str | None = None,\n"
+            "    tax_pct: int = 0,\n"
+            ") -> dict[str, int]:\n"
+            '    """Build an invoice summary dictionary using `compute_discounted_total`."""\n'
+            "    total = compute_discounted_total(\n"
+            "        subtotal,\n"
+            "        discount_pct,\n"
+            "        coupon_code=coupon_code,\n"
+            "        tax_pct=tax_pct,\n"
+            "    )\n"
+            '    return {"subtotal": subtotal, "total": total}\n'
+        ),
+        "tests/test_invoice.py": (
+            "import pathlib\n"
+            "import sys\n\n"
+            "sys.dont_write_bytecode = True\n"
+            "sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))\n\n"
+            "from src.invoice import build_invoice\n\n"
+            "inv_basic = build_invoice(200, 15)\n"
+            'assert inv_basic["total"] == 170, inv_basic\n\n'
+            'inv_coupon_tax = build_invoice(200, 10, coupon_code="SAVE5", tax_pct=10)\n'
+            'assert inv_coupon_tax["total"] == 187, inv_coupon_tax\n\n'
+            'inv_clamped = build_invoice(100, 45, coupon_code="VIP10")\n'
+            'assert inv_clamped["total"] == 50, inv_clamped\n'
+            'print("OK")\n'
+        ),
+    }
+
+
 def _run_benchmark1_offline() -> dict[str, Any]:
     """Deterministically exercise ContextPack, fixed-path warm write pool, and SelfCheckPortal offline."""
     with tempfile.TemporaryDirectory(prefix="ohbros-bench-b1-", ignore_cleanup_errors=True) as tmp:
@@ -1211,6 +1365,17 @@ def _run_benchmark1_offline() -> dict[str, Any]:
             warm_ms = round((time.perf_counter() - t1) * 1000.0, 3)
             capped_pack = context_pack_mod.build_context_pack(**(pack_kw | {"cache_dir": None, "max_chars": 240}))
 
+            cold_discovery_calls, hydrated_discovery_calls, simulated_discovery_call_reduction_pct = (
+                _estimate_pack_discovery_calls(
+                    cold_pack,
+                    expected_target_files=["src/pricing.py", "notes.txt"],
+                    expected_symbols=["compute_total"],
+                    expected_caller_files=["src/consumer.py"],
+                    expected_check_ids=["frozen_unit", "path_gate"],
+                    expected_baseline_ids=["frozen_unit"],
+                )
+            )
+
             pack_ok = (
                 not cold_pack.cache_hit and warm_pack.cache_hit
                 and cold_pack.pack_id == warm_pack.pack_id and cold_pack.rendered_markdown == warm_pack.rendered_markdown
@@ -1219,6 +1384,7 @@ def _run_benchmark1_offline() -> dict[str, Any]:
                 and any(c.get("file") == "src/consumer.py" for c in cold_pack.symbol_callers)
                 and all(tok in cold_pack.rendered_markdown for tok in ("frozen_unit", "echo path-gate", "test_debt"))
                 and capped_pack.truncated and capped_pack.char_count == len(capped_pack.rendered_markdown) <= 240
+                and simulated_discovery_call_reduction_pct >= 60.0
             )
 
             # 2. Fixed-path warm write pool + task-lease protection + warm hydration stamp
@@ -1334,6 +1500,9 @@ def _run_benchmark1_offline() -> dict[str, Any]:
                     "cache_hit_on_repeat": warm_pack.cache_hit, "included_files": cold_pack.included_files,
                     "symbol_count": len(cold_pack.symbol_definitions), "caller_count": len(cold_pack.symbol_callers),
                     "budget_capped": capped_pack.truncated and capped_pack.char_count <= 240,
+                    "cold_discovery_calls": cold_discovery_calls,
+                    "hydrated_discovery_calls": hydrated_discovery_calls,
+                    "simulated_discovery_call_reduction_pct": simulated_discovery_call_reduction_pct,
                 },
                 "warm_write_pool": {
                     "ok": pool_ok, "cold_from_pool": from_pool1, "warm_from_pool": from_pool2,
@@ -1368,13 +1537,7 @@ def _run_benchmark1_live(*, agent: str | None = None) -> dict[str, Any]:
             flagship = next((m for m in rec.model_options if m.tier == ModelTier.FLAGSHIP), None)
             model_slug = flagship.slug if flagship else rec.default_model
             repo = root / "live_repo"
-            head = _init_git_repo(repo, {
-                ".oh-bros.yaml": "hydration:\n  mode: none\nverification:\n  baseline_required: true\n",
-                "src/__init__.py": "",
-                "src/pricing.py": 'def compute_discounted_total(price: int, pct: int) -> int:\n    """Apply pct discount."""\n    return price + (price * pct // 100)\n',
-                "src/invoice.py": "from src.pricing import compute_discounted_total\n\ndef build_invoice(subtotal: int, discount_pct: int) -> dict[str, int]:\n    return {'subtotal': subtotal, 'total': compute_discounted_total(subtotal, discount_pct)}\n",
-                "tests/test_invoice.py": "from src.invoice import build_invoice\ninv = build_invoice(200, 15)\nassert inv['total'] == 170, inv\nprint('OK')\n",
-            })
+            head = _init_git_repo(repo, _build_benchmark1_live_files())
             check = AcceptanceCriterion(
                 id="invoice_unit", text="discount check", check=f'"{sys.executable}" tests/test_invoice.py', mode="must_pass",
             )
@@ -1382,8 +1545,13 @@ def _run_benchmark1_live(*, agent: str | None = None) -> dict[str, Any]:
             def _run_arm(arm_name: str, *, enable_pack: bool) -> dict[str, Any]:
                 brief = TaskBrief(
                     goal="Fix compute_discounted_total in src/pricing.py so tests/test_invoice.py passes.",
-                    access=AccessMode.WRITE, write_scope=["src/pricing.py"], files=["src/invoice.py"],
-                    frozen_paths=["tests/**"], acceptance_criteria=[check], max_inner_heal=0, timeout_s=240,
+                    access=AccessMode.WRITE,
+                    write_scope=["src/pricing.py"],
+                    files=["src/invoice.py", "src/coupon.py", "src/tax.py", "src/models.py"],
+                    frozen_paths=["tests/**"],
+                    acceptance_criteria=[check],
+                    max_inner_heal=0,
+                    timeout_s=240,
                 )
                 row, _ = db.prepare_task(
                     run_id=f"r-live-{arm_name}", request_id=arm_name, project_root=str(repo), brief=brief,
@@ -1400,25 +1568,69 @@ def _run_benchmark1_live(*, agent: str | None = None) -> dict[str, Any]:
                 finally:
                     runner_mod.build_context_pack = orig_builder
                 obs = res.observed
-                return {
-                    "arm": arm_name, "state": res.state.value, "passed": res.state == TaskState.SUCCEEDED,
-                    "tool_use_count": obs.tool_use_count, "input_tokens": obs.input_tokens,
-                    "output_tokens": obs.output_tokens, "context_pack_cache_hit": obs.context_pack_cache_hit,
+                passed = res.state == TaskState.SUCCEEDED
+                arm_out: dict[str, Any] = {
+                    "arm": arm_name,
+                    "state": res.state.value,
+                    "passed": passed,
+                    "tool_use_count": obs.tool_use_count,
+                    "input_tokens": obs.input_tokens,
+                    "output_tokens": obs.output_tokens,
+                    "context_pack_cache_hit": obs.context_pack_cache_hit,
                     "agent_exec_s": obs.phase_timings.get("agent_exec_s", obs.duration_s),
                     "ttft_s": obs.phase_timings.get("ttft_s", 0.0),
                     "total_s": obs.phase_timings.get("total_s", obs.duration_s),
                     "failure_detail": obs.failure_detail,
                 }
+                if not passed:
+                    arm_out["check_failures"] = [
+                        {
+                            "id": c.id,
+                            "exit_code": c.exit_code,
+                            "excerpt": (c.excerpt or "")[:400],
+                        }
+                        for c in obs.checks
+                        if not c.passed
+                    ]
+                return arm_out
 
-            cold_arm, warm_arm = _run_arm("cold_bare", enable_pack=False), _run_arm("hydrated_pack", enable_pack=True)
-            cold_tools, warm_tools = int(cold_arm["tool_use_count"] or 0), int(warm_arm["tool_use_count"] or 0)
-            cold_exec, warm_exec = float(cold_arm["agent_exec_s"] or 0.0), float(warm_arm["agent_exec_s"] or 0.0)
+            cold_arm = _run_arm("cold_bare", enable_pack=False)
+            warm_arm = _run_arm("hydrated_pack", enable_pack=True)
+            cold_raw_tools = cold_arm.get("tool_use_count")
+            warm_raw_tools = warm_arm.get("tool_use_count")
+            cold_exec = float(cold_arm.get("agent_exec_s") or 0.0)
+            warm_exec = float(warm_arm.get("agent_exec_s") or 0.0)
+            comparable = bool(
+                cold_raw_tools is not None
+                and warm_raw_tools is not None
+                and cold_exec > 0.0
+                and warm_exec > 0.0
+            )
+            measurement_valid = bool(comparable and cold_arm["passed"] and warm_arm["passed"])
+            tool_use_reduction_pct: float | None = None
+            agent_exec_speedup: float | None = None
+            if comparable and cold_raw_tools is not None and warm_raw_tools is not None:
+                cold_tools = int(cold_raw_tools)
+                warm_tools = int(warm_raw_tools)
+                tool_use_reduction_pct = (
+                    round(((cold_tools - warm_tools) / cold_tools) * 100.0, 2)
+                    if cold_tools > 0
+                    else None
+                )
+                agent_exec_speedup = round(cold_exec / warm_exec, 3)
             return {
-                "ok": bool(warm_arm["passed"]), "mode": "live", "agent": target_agent, "model": model_slug,
-                "effort": "high", "arms": {"cold_bare": cold_arm, "hydrated_pack": warm_arm},
+                "ok": measurement_valid,
+                "comparable": comparable,
+                "cold_passed": bool(cold_arm["passed"]),
+                "warm_passed": bool(warm_arm["passed"]),
+                "mode": "live",
+                "agent": target_agent,
+                "model": model_slug,
+                "effort": "high",
+                "arms": {"cold_bare": cold_arm, "hydrated_pack": warm_arm},
                 "comparison": {
-                    "tool_use_reduction_pct": round(((cold_tools - warm_tools) / cold_tools) * 100.0, 2) if cold_tools > 0 else 0.0,
-                    "agent_exec_speedup": round(cold_exec / warm_exec, 3) if warm_exec > 0 else 0.0,
+                    "tool_use_reduction_pct": tool_use_reduction_pct,
+                    "agent_exec_speedup": agent_exec_speedup,
                 },
             }
 

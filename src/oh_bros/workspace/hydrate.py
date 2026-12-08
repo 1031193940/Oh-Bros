@@ -28,6 +28,7 @@ import os
 import platform
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import urllib.parse
@@ -76,7 +77,7 @@ class HydrationResult:
 
 
 def compute_lockfile_digest(project_root: Path) -> str:
-    """Hash dependency lockfiles to key the pre-warmed worktree pool."""
+    """Hash dependency lockfiles (and the pinned interpreter selection) to key the pre-warmed pool."""
     hasher = hashlib.sha256()
     lockfiles = (
         "uv.lock",
@@ -84,6 +85,7 @@ def compute_lockfile_digest(project_root: Path) -> str:
         "pnpm-lock.yaml",
         "package-lock.json",
         "Cargo.lock",
+        ".python-version",
         ".oh-bros.yaml",
     )
     for name in lockfiles:
@@ -105,7 +107,8 @@ def _hydrate_stamp_payload(work_dir: Path, contract: ProjectContract) -> dict[st
     return {
         "lockfile_digest": compute_lockfile_digest(work_dir),
         "work_dir": str(work_dir.resolve()),
-        "python_version": f"{sys.version_info.major}.{sys.version_info.minor}",
+        "python_version": _venv_python_version(work_dir),
+        "venv_manifest_digest": _compute_venv_manifest_digest(work_dir),
         "contract_digest": compute_hydration_contract_digest(contract),
     }
 
@@ -157,6 +160,132 @@ def is_path_within(child: str | os.PathLike[str], parent: str | os.PathLike[str]
 
 def worktree_venv_bin(work_dir: Path) -> Path:
     return work_dir / ".venv" / ("Scripts" if IS_WINDOWS else "bin")
+
+
+def _short_python_version(raw: str) -> str:
+    """Normalize a version string (`3.12.1`, `3.12.1.final.0`) to `major.minor` when parseable."""
+    m = re.match(r"^\s*(\d+)\.(\d+)", str(raw))
+    return f"{m.group(1)}.{m.group(2)}" if m else str(raw).strip()
+
+
+def _venv_python_version(work_dir: Path) -> str:
+    """Actual interpreter version of the worktree venv (pyvenv.cfg -> `.python-version` -> host)."""
+    cfg = work_dir / ".venv" / "pyvenv.cfg"
+    if cfg.is_file() and not is_reparse_or_symlink(cfg):
+        try:
+            lines = cfg.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            lines = []
+        parsed: dict[str, str] = {}
+        for line in lines:
+            key, sep, value = line.partition("=")
+            if sep:
+                parsed[key.strip().lower()] = value.strip()
+        for key in ("version", "version_info"):
+            if parsed.get(key):
+                return _short_python_version(parsed[key])
+    pinned = work_dir / ".python-version"
+    if pinned.is_file() and not is_reparse_or_symlink(pinned):
+        try:
+            for line in pinned.read_text(encoding="utf-8", errors="replace").splitlines():
+                if line.strip() and not line.lstrip().startswith("#"):
+                    return _short_python_version(line)
+        except OSError:
+            pass
+    return f"{sys.version_info.major}.{sys.version_info.minor}"
+
+
+def _entry_signature(hasher: Any, label: str, st: os.stat_result) -> None:
+    hasher.update(label.encode("utf-8", "surrogateescape"))
+    hasher.update(b"\0")
+    if stat.S_ISDIR(st.st_mode):
+        hasher.update(b"dir\0")
+    elif stat.S_ISLNK(st.st_mode):
+        hasher.update(b"link\0")
+    else:
+        hasher.update(b"file\0")
+        hasher.update(str(int(st.st_size)).encode("ascii"))
+        hasher.update(b"\0")
+
+
+def _compute_venv_manifest_digest(work_dir: Path) -> str:
+    """Fast, deterministic fingerprint of the hydrated `.venv` contents.
+
+    Hashes `pyvenv.cfg`, the venv `bin`/`Scripts` entry names+sizes, and `site-packages` top-level entries
+    plus `.dist-info/{METADATA,RECORD}` path/size/mtime. The warm-hydration stamp itself and every
+    `__pycache__` are excluded, so writing the stamp can never invalidate its own digest.
+    """
+    hasher = hashlib.sha256()
+    venv = work_dir / ".venv"
+    if not venv.is_dir() or is_reparse_or_symlink(venv):
+        return hasher.hexdigest()
+
+    cfg = venv / "pyvenv.cfg"
+    hasher.update(b"pyvenv.cfg\0")
+    if cfg.is_file() and not is_reparse_or_symlink(cfg):
+        try:
+            hasher.update(cfg.read_bytes())
+        except OSError:
+            hasher.update(b"unreadable")
+    else:
+        hasher.update(b"missing")
+    hasher.update(b"\0")
+
+    bindir = worktree_venv_bin(work_dir)
+    if bindir.is_dir() and not is_reparse_or_symlink(bindir):
+        try:
+            entries = sorted(bindir.iterdir(), key=lambda p: p.name)
+        except OSError:
+            entries = []
+        for entry in entries:
+            if entry.name == "__pycache__":
+                continue
+            try:
+                st = os.lstat(entry)
+            except OSError:
+                continue
+            _entry_signature(hasher, f"bin/{entry.name}", st)
+
+    site_packages_dirs: list[Path] = [venv / "site-packages", venv / "Lib" / "site-packages", venv / "lib" / "site-packages"]
+    try:
+        site_packages_dirs.extend(sorted((venv / "lib").glob("python*/site-packages")))
+    except OSError:
+        pass
+    seen_site: set[str] = set()
+    for site_packages in site_packages_dirs:
+        try:
+            site_key = os.path.normcase(str(site_packages.resolve()))
+        except OSError:
+            site_key = os.path.normcase(str(site_packages))
+        if site_key in seen_site:
+            continue
+        seen_site.add(site_key)
+        if not site_packages.is_dir() or is_reparse_or_symlink(site_packages):
+            continue
+        try:
+            entries = sorted(site_packages.iterdir(), key=lambda p: p.name)
+        except OSError:
+            entries = []
+        for entry in entries:
+            if entry.name == "__pycache__" or entry.name == ".oh-bros-hydrate.stamp":
+                continue
+            try:
+                st = os.lstat(entry)
+            except OSError:
+                continue
+            label = site_packages.relative_to(venv).as_posix()
+            _entry_signature(hasher, f"{label}/{entry.name}", st)
+            if entry.name.endswith(".dist-info") and stat.S_ISDIR(st.st_mode):
+                for dist_name in ("METADATA", "RECORD"):
+                    dist_file = entry / dist_name
+                    try:
+                        dst = os.lstat(dist_file)
+                    except OSError:
+                        continue
+                    _entry_signature(hasher, f"{label}/{entry.name}/{dist_name}", dst)
+                    hasher.update(str(int(dst.st_mtime_ns)).encode("ascii"))
+                    hasher.update(b"\0")
+    return hasher.hexdigest()
 
 
 def _is_unsafe_rel(rel: str) -> bool:

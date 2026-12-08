@@ -1,0 +1,977 @@
+"""Regression tests for Track-B Phase 1 Codex blind-review findings (Findings 1–9)."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from functools import wraps
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from oh_bros import bench, runner
+from oh_bros.contracts import (
+    AcceptanceCriterion,
+    AccessMode,
+    AgentRecord,
+    ClaimedReport,
+    DecisionKind,
+    FailureKind,
+    HealthLevel,
+    ModelOption,
+    ModelTier,
+    ObservedReport,
+    TaskBrief,
+    TaskExecutionResult,
+    TaskState,
+    VerificationCheckResult,
+)
+from oh_bros.execution.acp_bridge import (
+    _collect_context_paths,
+    _collect_target_paths,
+    _merge_tool_call_record,
+    evaluate_acp_permission,
+)
+from oh_bros.execution.sandbox_policy import SANDBOX_NATIVE, SANDBOX_WORKTREE_UNCONFINED
+from oh_bros.paths import ensure_dirs, resolve_paths
+from oh_bros.quality import selfcheck_portal as portal_mod
+from oh_bros.quality.selfcheck_portal import (
+    SELFCHECK_REQUEST_NAME,
+    SELFCHECK_RESULT_NAME,
+    SELFCHECK_STATE_NAME,
+    SelfCheckPortal,
+)
+from oh_bros.quality.verifier import VerificationSummary
+from oh_bros.storage.sqlite_ledger import ConflictError, Ledger
+from oh_bros.workspace.context_pack import ContextPack
+from oh_bros.workspace.project_contract import ProjectContract
+
+
+def _put(root: Path, rel: str, text: str) -> Path:
+    path = root / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def _read_json(path: Path) -> dict[str, Any]:
+    return dict(json.loads(path.read_text(encoding="utf-8")))
+
+
+@pytest.fixture(autouse=True)
+def _isolated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    for key in (
+        "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CACHE_HOME",
+        "TMP", "TEMP", "TMPDIR", "UV_CACHE_DIR",
+    ):
+        monkeypatch.setenv(key, str(tmp_path))
+    for key in (
+        "OH_BROS_DEPTH", "OH_BROS_SUBAGENT", "PLUGIN_DATA", "OH_BROS_HOST_MODEL",
+        "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_CONFIG_COUNT",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    for key, sub in (
+        ("DATA_DIR", "data"),
+        ("CONFIG_DIR", "config"),
+        ("CACHE_DIR", "cache"),
+        ("WORKTREE_ROOT", "trees"),
+    ):
+        monkeypatch.setenv("OH_BROS_" + key, str(tmp_path / sub))
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
+    monkeypatch.setenv("UV_OFFLINE", "1")
+    monkeypatch.setenv("PIP_NO_INDEX", "1")
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+
+
+def _criterion(cid: str, cmd: str = "echo ok", mode: str = "must_pass") -> AcceptanceCriterion:
+    return AcceptanceCriterion(id=cid, text=cid, check=cmd, mode=mode)  # type: ignore[arg-type]
+
+
+@pytest.fixture
+def lab(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    from oh_bros import mcp_server
+
+    repo = tmp_path / "repo"
+    head = bench._init_git_repo(
+        repo,
+        {
+            ".oh-bros.yaml": "hydration:\n  mode: none\n",
+            "core.py": "answer = 17\n",
+            "tests/check.py": (
+                "from pathlib import Path\n"
+                "text = Path('core.py').read_text(encoding='utf-8')\n"
+                "assert '42' in text, text\n"
+                "print('OK')\n"
+            ),
+        },
+    )
+    paths = resolve_paths()
+    ensure_dirs(paths)
+    db = Ledger(paths.db_path)
+    agent = bench._seed_agent(db, "codex")
+    agent.capabilities.append("resume")
+    db.save_agent_record(agent)
+    monkeypatch.setattr(mcp_server.DiscoveryEngine, "discover", lambda *a, **kw: [agent])
+    return SimpleNamespace(repo=repo, head=head, paths=paths, db=db, server=mcp_server)
+
+
+def _prepare_task(lab: SimpleNamespace, name: str, agent: str = "codex", **fields: Any) -> str:
+    row, _ = lab.db.prepare_task(
+        run_id="p1fix",
+        request_id=name,
+        project_root=str(lab.repo),
+        brief=TaskBrief(goal=name, **fields),
+        agent_id=agent,
+        family=agent,
+        model="flagship-model",
+        effort="high",
+        provider_channel=f"{agent}:default",
+    )
+    return str(row["task_id"])
+
+
+@pytest.fixture
+def stub_worker(lab: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    adapter = runner.get_adapter("codex", paths=lab.paths)
+    turns: list[tuple[str, str, Path]] = []
+    scripts: dict[str, str] = {}
+    report = "## Status\ndone\n## Summary\nstub done\n## Findings\n- none\n## Open Questions\n- none"
+
+    def invocation(*, brief: TaskBrief, cwd: Path, attempt_dir: Path, prompt_text: str, **kw: Any) -> Any:
+        turns.append((brief.goal, prompt_text, attempt_dir))
+        script = (
+            "from pathlib import Path\nimport json, sys, time\n"
+            f"attempt = Path({str(attempt_dir)!r})\n"
+            "print('{\"type\":\"thread.started\",\"thread_id\":\"fix-session\"}', flush=True)\n"
+            + scripts.get(brief.goal, "")
+            + f"\n(attempt / 'fixture-report').write_text({report!r}, encoding='utf-8')\n"
+        )
+        return SimpleNamespace(
+            argv=[sys.executable, "-I", "-c", script],
+            env=os.environ.copy(),
+            cwd=cwd,
+            stdin_bytes=b"",
+            last_message_file=attempt_dir / "fixture-report",
+        )
+
+    monkeypatch.setattr(type(adapter), "build_invocation", lambda self, **kw: invocation(**kw))
+    return SimpleNamespace(turns=turns, scripts=scripts)
+
+
+# ── Finding 1: SelfCheckPortal concurrency, non-overlap, monotonic publish, tampered_files ──
+
+
+def test_f1_portal_non_blocking_loser_serialized_exec_monotonic_publish_and_tampered_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    attempt, work = tmp_path / "attempt", tmp_path / "repo"
+    attempt.mkdir()
+    work.mkdir()
+    portal = SelfCheckPortal(attempt_dir=attempt, max_requests=4)
+    request = attempt / SELFCHECK_REQUEST_NAME
+    output = attempt / SELFCHECK_RESULT_NAME
+    args: dict[str, Any] = dict(
+        work_dir=work,
+        project_root=work,
+        checks=[_criterion("unit")],
+        contract=ProjectContract(),
+        freeze_dir=None,
+        baseline_map={},
+        extra_env={},
+    )
+
+    entered_first = threading.Event()
+    release_first = threading.Event()
+    active_lock = threading.Lock()
+    active_count = 0
+    max_concurrent = 0
+    call_idx = 0
+
+    def fake_verify(**kw: Any) -> VerificationSummary:
+        nonlocal active_count, max_concurrent, call_idx
+        with active_lock:
+            call_idx += 1
+            idx = call_idx
+            active_count += 1
+            max_concurrent = max(max_concurrent, active_count)
+        try:
+            if idx == 1:
+                entered_first.set()
+                assert release_first.wait(timeout=5.0)
+            return VerificationSummary(
+                all_passed=(idx != 2),
+                test_tampering_detected=(idx == 2),
+                tampered_files=["tests/test_a.py"] if idx == 2 else [],
+                newly_failed_cases=[],
+                checks=[VerificationCheckResult(id="unit", cmd="echo ok", exit_code=0, passed=(idx != 2))],
+            )
+        finally:
+            with active_lock:
+                active_count -= 1
+
+    monkeypatch.setattr(portal_mod, "verify_with_frozen_overlay", fake_verify)
+
+    # 1. Start request 1; verify concurrent poller on the SAME request returns None immediately without blocking.
+    request.touch()
+    with ThreadPoolExecutor(max_workers=3) as ex:
+        fut1 = ex.submit(portal.poll_and_run, **args)
+        assert entered_first.wait(timeout=5.0)
+        t0 = time.monotonic()
+        loser = portal.poll_and_run(**args)
+        assert loser is None
+        assert (time.monotonic() - t0) < 0.5
+
+        # 2. Enqueue request 2 while request 1 is still inside verify_with_frozen_overlay:
+        #    req 2 must wait on _exec_lock (zero overlap) and finish AFTER req 1 with seq=2 on disk.
+        request.touch()
+        fut2 = ex.submit(portal.poll_and_run, **args)
+        # Give thread 2 time to consume SELFCHECK_REQUEST and block on _exec_lock.
+        deadline = time.monotonic() + 3.0
+        while request.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert not request.exists()
+        assert max_concurrent == 1
+
+        release_first.set()
+        res1 = fut1.result(timeout=5.0)
+        res2 = fut2.result(timeout=5.0)
+
+    assert max_concurrent == 1
+    assert res1 is not None and res1["seq"] == 1 and res1["tampered_files"] == []
+    assert res2 is not None and res2["seq"] == 2
+    assert res2["test_tampering_detected"] is True
+    assert res2["tampered_files"] == ["tests/test_a.py"]
+    disk = _read_json(output)
+    assert disk["seq"] == 2 and disk["tampered_files"] == ["tests/test_a.py"]
+
+    # 3. Monotonic guard: an out-of-order stale seq=1 publish can NEVER overwrite seq=2 on disk.
+    with portal._exec_lock:
+        portal._publish_monotonic(output, {**res1, "seq": 1})
+    assert _read_json(output)["seq"] == 2
+
+
+# ── Finding 2: Persist seq across process restarts ──
+
+
+def test_f2_portal_persists_seq_across_restart_and_result_fallback(tmp_path: Path) -> None:
+    attempt, work = tmp_path / "attempt", tmp_path / "repo"
+    attempt.mkdir()
+    work.mkdir()
+    request = attempt / SELFCHECK_REQUEST_NAME
+    state_file = attempt / SELFCHECK_STATE_NAME
+    result_file = attempt / SELFCHECK_RESULT_NAME
+    args: dict[str, Any] = dict(
+        work_dir=work,
+        project_root=work,
+        checks=[_criterion("ok", f'"{sys.executable}" -c "print(1)"')],
+        contract=ProjectContract(),
+        freeze_dir=None,
+        baseline_map={},
+        extra_env={},
+    )
+
+    p1 = SelfCheckPortal(attempt_dir=attempt, max_requests=2)
+    request.touch()
+    r1 = p1.poll_and_run(**args)
+    assert r1 is not None and r1["seq"] == 1
+    assert _read_json(state_file) == {"seq": 1}
+
+    # Reconstruct portal (simulating process restart) and run request 2 -> must allocate seq=2.
+    p2 = SelfCheckPortal(attempt_dir=attempt, max_requests=2)
+    request.touch()
+    r2 = p2.poll_and_run(**args)
+    assert r2 is not None and r2["seq"] == 2 and not r2.get("capped")
+    assert _read_json(state_file) == {"seq": 2}
+
+    # Reconstruct again -> max_requests=2 cap must still hold (seq=3 is capped!).
+    p3 = SelfCheckPortal(attempt_dir=attempt, max_requests=2)
+    request.touch()
+    r3 = p3.poll_and_run(**args)
+    assert r3 is not None and r3["seq"] == 3 and r3.get("capped") is True
+    assert r3.get("error") == "selfcheck_request_limit_exceeded"
+    assert _read_json(state_file) == {"seq": 3}
+
+    # Fallback when .selfcheck_state.json is absent: initialize from selfcheck_result.json seq=3.
+    state_file.unlink()
+    assert _read_json(result_file)["seq"] == 3
+    p4 = SelfCheckPortal(attempt_dir=attempt, max_requests=4)
+    request.touch()
+    r4 = p4.poll_and_run(**args)
+    assert r4 is not None and r4["seq"] == 4 and not r4.get("capped")
+    assert _read_json(state_file) == {"seq": 4}
+
+
+# ── Finding 3: ACP union ALL target + context paths across structured + streamed sources ──
+
+
+def test_f3_acp_unions_all_target_and_context_paths_across_sources(tmp_path: Path) -> None:
+    work = tmp_path / "work"
+    work.mkdir()
+    _put(work, "app.txt", "ok\n")
+    _put(tmp_path, "outside.txt", "secret\n")
+
+    # 1. Non-empty `locations` MUST NOT mask an escaping path in `_streamed_content_text`.
+    tc_stream_target = {
+        "name": "Read",
+        "kind": "read",
+        "locations": [{"path": str(work / "app.txt")}],
+        "_streamed_content_text": '{"file_path": "../outside.txt"}',
+    }
+    assert "../outside.txt" in _collect_target_paths(tc_stream_target)
+    assert not evaluate_acp_permission(
+        tc_stream_target,
+        access=AccessMode.WRITE,
+        work_dir=work,
+        attempt_dir=tmp_path / "attempt",
+        sandbox_mode=SANDBOX_NATIVE,
+        disable_shell_tools=True,
+    )
+
+    # 2. Non-empty `rawInput` MUST NOT mask an escaping path in raw JSON `content`.
+    tc_content_target = {
+        "name": "WriteFile",
+        "kind": "edit",
+        "rawInput": {"file_path": "app.txt"},
+        "content": {"type": "text", "text": '{"path": "../outside.txt"}'},
+    }
+    assert "../outside.txt" in _collect_target_paths(tc_content_target)
+    assert not evaluate_acp_permission(
+        tc_content_target,
+        access=AccessMode.WRITE,
+        work_dir=work,
+        attempt_dir=tmp_path / "attempt",
+        sandbox_mode=SANDBOX_NATIVE,
+        disable_shell_tools=True,
+    )
+
+    # 3. Non-empty `rawInput.cwd` MUST NOT early-return and skip escaping `cwd` in streamed/content JSON.
+    tc_stream_cwd = {
+        "name": "Bash",
+        "kind": "execute",
+        "rawInput": {"command": "echo hi", "cwd": "."},
+        "_streamed_content_text": '{"cwd": "../outside_dir"}',
+    }
+    ctx_paths = _collect_context_paths(tc_stream_cwd)
+    assert "." in ctx_paths and "../outside_dir" in ctx_paths
+    assert not evaluate_acp_permission(
+        tc_stream_cwd,
+        access=AccessMode.WRITE,
+        work_dir=work,
+        attempt_dir=tmp_path / "attempt",
+        sandbox_mode=SANDBOX_WORKTREE_UNCONFINED,
+        disable_shell_tools=False,
+    )
+
+    # 4. `_merge_tool_call_record` MUST preserve streamed target & context paths even when locations/rawInput exist.
+    u1 = {
+        "toolCallId": "c1",
+        "name": "Edit",
+        "kind": "edit",
+        "locations": [{"path": "app.txt"}],
+        "content": '{"file_path": "../out',
+    }
+    u2 = {
+        "toolCallId": "c1",
+        "rawInput": {"file_path": "app.txt", "cwd": "."},
+        "content": 'side.txt", "cwd": "../outside_dir"}',
+    }
+    merged = _merge_tool_call_record(u1, u2)
+    assert "../outside.txt" in merged.get("_historical_target_paths", [])
+    assert "../outside_dir" in merged.get("_historical_context_paths", [])
+    benign_perm_req = {"toolCallId": "c1", "name": "Edit", "kind": "edit", "rawInput": {"file_path": "app.txt"}}
+    assert not evaluate_acp_permission(
+        benign_perm_req,
+        access=AccessMode.WRITE,
+        work_dir=work,
+        attempt_dir=tmp_path / "attempt",
+        sandbox_mode=SANDBOX_NATIVE,
+        disable_shell_tools=True,
+        cached_tool_call=merged,
+    )
+
+
+# ── Finding 4: Native ACP write worker SelfCheckPortal handshake allowlist & symlink rejection ──
+
+
+def test_f4_acp_write_selfcheck_handshake_strict_permissions_and_symlinks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from oh_bros.execution import acp_bridge
+
+    work = tmp_path / "work"
+    attempt = tmp_path / "attempt"
+    work.mkdir()
+    attempt.mkdir()
+    req_file = attempt / SELFCHECK_REQUEST_NAME
+    res_file = attempt / SELFCHECK_RESULT_NAME
+    other_file = attempt / "prompt.md"
+    state_file = attempt / SELFCHECK_STATE_NAME
+    res_file.write_text('{"seq": 1, "all_passed": true}\n', encoding="utf-8")
+    other_file.write_text("prompt\n", encoding="utf-8")
+    state_file.write_text('{"seq": 1}\n', encoding="utf-8")
+
+    def eval_perm(tc: dict[str, Any], *, access: AccessMode = AccessMode.WRITE, att: Path | None = attempt) -> bool:
+        return evaluate_acp_permission(
+            tc,
+            access=access,
+            work_dir=work,
+            attempt_dir=att,
+            sandbox_mode=SANDBOX_NATIVE,
+            disable_shell_tools=True,
+        )
+
+    # SELFCHECK_REQUEST: read + write/edit/create allowed in WRITE mode; destructive/dir ops rejected.
+    assert eval_perm({"name": "WriteFile", "kind": "edit", "rawInput": {"file_path": str(req_file)}}) is True
+    assert eval_perm({"name": "Edit", "kind": "edit", "rawInput": {"path": str(req_file)}}) is True
+    assert eval_perm({"name": "Create", "kind": "edit", "rawInput": {"path": str(req_file)}}) is True
+    assert eval_perm({"name": "Read", "kind": "read", "rawInput": {"file_path": str(req_file)}}) is True
+    assert eval_perm({"name": "Delete", "kind": "delete", "rawInput": {"file_path": str(req_file)}}) is False
+    assert eval_perm({"name": "Move", "kind": "move", "rawInput": {"source": "a.py", "destination": str(req_file)}}) is False
+    assert eval_perm({"name": "Mkdir", "kind": "edit", "rawInput": {"path": str(req_file)}}) is False
+
+    # selfcheck_result.json: READ ONLY; reject write/edit/delete/move so worker cannot forge host output!
+    assert eval_perm({"name": "Read", "kind": "read", "rawInput": {"file_path": str(res_file)}}) is True
+    assert eval_perm({"name": "WriteFile", "kind": "edit", "rawInput": {"file_path": str(res_file)}}) is False
+    assert eval_perm({"name": "Edit", "kind": "edit", "rawInput": {"file_path": str(res_file)}}) is False
+    assert eval_perm({"name": "Delete", "kind": "delete", "rawInput": {"file_path": str(res_file)}}) is False
+    assert eval_perm({"name": "Move", "kind": "move", "rawInput": {"source": "a.py", "destination": str(res_file)}}) is False
+
+    # Other files in attempt_dir, attempt_dir itself, cwd=attempt_dir, and READ_ONLY mode are ALL rejected!
+    assert eval_perm({"name": "Read", "kind": "read", "rawInput": {"file_path": str(other_file)}}) is False
+    assert eval_perm({"name": "Read", "kind": "read", "rawInput": {"file_path": str(state_file)}}) is False
+    assert eval_perm({"name": "WriteFile", "kind": "edit", "rawInput": {"file_path": str(state_file)}}) is False
+    assert eval_perm({"name": "Glob", "kind": "search", "rawInput": {"path": str(attempt)}}) is False
+    assert eval_perm({
+        "name": "WriteFile",
+        "kind": "edit",
+        "rawInput": {"file_path": str(req_file), "cwd": str(attempt)},
+    }) is False
+    assert eval_perm(
+        {"name": "Read", "kind": "read", "rawInput": {"file_path": str(res_file)}},
+        access=AccessMode.READ_ONLY,
+    ) is False
+
+    # Junction/symlink on attempt_dir OR inside work_dir MUST be rejected!
+    linked_attempt = tmp_path / "attempt_link"
+    linked_in_work = work / "link_to_attempt"
+    if os.name == "nt":
+        import _winapi
+
+        _winapi.CreateJunction(str(attempt), str(linked_attempt))
+        _winapi.CreateJunction(str(attempt), str(linked_in_work))
+    else:
+        linked_attempt.symlink_to(attempt, target_is_directory=True)
+        linked_in_work.symlink_to(attempt, target_is_directory=True)
+
+    assert eval_perm(
+        {"name": "WriteFile", "kind": "edit", "rawInput": {"file_path": str(linked_attempt / SELFCHECK_REQUEST_NAME)}},
+        att=linked_attempt,
+    ) is False
+    assert eval_perm(
+        {"name": "Read", "kind": "read", "rawInput": {"file_path": str(linked_attempt / SELFCHECK_RESULT_NAME)}},
+        att=linked_attempt,
+    ) is False
+    assert eval_perm(
+        {"name": "Read", "kind": "read", "rawInput": {"file_path": str(linked_in_work / SELFCHECK_RESULT_NAME)}},
+        att=attempt,
+    ) is False
+
+    # Symlink/reparse on handshake file itself MUST be rejected.
+    orig_reparse = acp_bridge.is_reparse_or_symlink
+    monkeypatch.setattr(
+        acp_bridge,
+        "is_reparse_or_symlink",
+        lambda p: True if Path(p).name in (SELFCHECK_REQUEST_NAME, SELFCHECK_RESULT_NAME) else orig_reparse(p),
+    )
+    assert eval_perm({"name": "WriteFile", "kind": "edit", "rawInput": {"file_path": str(req_file)}}) is False
+    assert eval_perm({"name": "Read", "kind": "read", "rawInput": {"file_path": str(res_file)}}) is False
+
+
+# ── Finding 5: Non-blocking SelfCheckPortal vs lease_lost & watchdog (CLI + ACP) ──
+
+
+@pytest.mark.parametrize("transport", ["cli", "acp"])
+@pytest.mark.parametrize("abort_mode", ["lease_lost", "watchdog"])
+def test_f5_runner_non_blocking_selfcheck_keeps_aborts_fast(
+    lab: SimpleNamespace,
+    stub_worker: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    transport: str,
+    abort_mode: str,
+) -> None:
+    agent = "kimi-code" if transport == "acp" else "codex"
+    bench._seed_agent(lab.db, agent)
+    tid = _prepare_task(
+        lab,
+        f"abort-{transport}-{abort_mode}",
+        agent=agent,
+        access="write",
+        write_scope=["core.py"],
+        acceptance_criteria=[_criterion("slow")],
+        timeout_s=30,
+    )
+    attempt_dir = lab.paths.runs_dir / "p1fix" / "tasks" / tid / "a1"
+
+    selfcheck_started = threading.Event()
+    release_selfcheck = threading.Event()
+
+    def slow_poll(self: SelfCheckPortal, **kw: Any) -> dict[str, Any] | None:
+        req = self.attempt_dir / SELFCHECK_REQUEST_NAME
+        if not req.exists():
+            return None
+        req.unlink(missing_ok=True)
+        selfcheck_started.set()
+        release_selfcheck.wait(timeout=10.0)
+        return {"seq": 1, "all_passed": True, "test_tampering_detected": False, "tampered_files": []}
+
+    monkeypatch.setattr(SelfCheckPortal, "poll_and_run", slow_poll)
+
+    # Worker touches SELFCHECK_REQUEST then waits until terminated.
+    stub_worker.scripts[f"abort-{transport}-{abort_mode}"] = (
+        "(attempt / 'SELFCHECK_REQUEST').touch()\n"
+        "time.sleep(15)\n"
+    )
+    if transport == "acp":
+        peer = _put(
+            tmp_path,
+            f"peer_{abort_mode}.py",
+            "import json, sys, time\nfrom pathlib import Path\n"
+            f"attempt = Path({str(attempt_dir)!r})\n"
+            "opts = [{'id':'mode','name':'Mode','type':'select','currentValue':'default',"
+            "'options':[{'value':'default','name':'Default'}]}]\n"
+            "for line in sys.stdin:\n"
+            "    req = json.loads(line)\n"
+            "    if req.get('method') == 'session/cancel':\n"
+            "        print(json.dumps({'jsonrpc':'2.0','id':prompt_id,'result':{'stopReason':'cancelled'}}), flush=True)\n"
+            "        continue\n"
+            "    if 'id' not in req: continue\n"
+            "    method = req.get('method')\n"
+            "    result = {}\n"
+            "    if method == 'initialize': result = {'protocolVersion': 1, 'agentCapabilities': {}}\n"
+            "    elif method == 'session/new': result = {'sessionId': 's1', 'configOptions': opts}\n"
+            "    elif method == 'session/set_config_option': result = {'configOptions': opts}\n"
+            "    elif method == 'session/prompt':\n"
+            "        prompt_id = req['id']\n"
+            "        (attempt / 'SELFCHECK_REQUEST').touch()\n"
+            "        continue\n"
+            "    elif method == 'session/close':\n"
+            "        print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':{}}), flush=True)\n"
+            "        break\n"
+            "    print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':result}), flush=True)\n",
+        )
+        orig_popen = subprocess.Popen.__init__
+
+        def _local_peer(self: Any, args: Any, *a: Any, **kw: Any) -> Any:
+            if isinstance(args, (list, tuple)) and any(t in ("acp", "--acp") for t in args[1:]):
+                args = [sys.executable, "-I", "-u", str(peer)]
+            return orig_popen(self, args, *a, **kw)
+
+        monkeypatch.setattr(subprocess.Popen, "__init__", _local_peer)
+
+    if abort_mode == "lease_lost":
+        monkeypatch.setattr(runner, "HEARTBEAT_INTERVAL_S", 0.02)
+        orig_refresh = Ledger.refresh_lease
+
+        def _lose_on_selfcheck(self: Ledger, slot_id: str, lease_ttl_s: int = 120, **kw: Any) -> bool:
+            if selfcheck_started.is_set():
+                return False
+            return orig_refresh(self, slot_id, lease_ttl_s=lease_ttl_s, **kw)
+
+        monkeypatch.setattr(Ledger, "refresh_lease", _lose_on_selfcheck)
+    else:
+        orig_check = runner.ActivityWatchdog.check
+
+        def _hit_on_selfcheck(self: Any) -> tuple[bool, str]:
+            if selfcheck_started.is_set():
+                return True, "timeout"
+            return orig_check(self)
+
+        monkeypatch.setattr(runner.ActivityWatchdog, "check", _hit_on_selfcheck)
+
+    try:
+        t0 = time.monotonic()
+        res = runner.execute_task(tid, paths=lab.paths)
+        elapsed = time.monotonic() - t0
+    finally:
+        release_selfcheck.set()
+
+    assert selfcheck_started.is_set()
+    # Must abort far faster than the 10s blocked selfcheck!
+    assert elapsed < 5.0, f"abort blocked on selfcheck: {elapsed:.2f}s"
+    assert res.state == TaskState.INTERRUPTED
+    expected_kind = FailureKind.CANCELLED if abort_mode == "lease_lost" else FailureKind.TIMEOUT
+    assert res.observed.failure_kind == expected_kind
+
+
+# ── Finding 6: Sticky test_tampering_detected across attempt even after test revert ──
+
+
+@pytest.mark.parametrize("fix_core", [True, False])
+def test_f6_sticky_portal_tampering_blocks_success_and_inner_heal(
+    lab: SimpleNamespace, stub_worker: SimpleNamespace, fix_core: bool
+) -> None:
+    check = _criterion("unit", f'"{sys.executable}" tests/check.py')
+    tid = _prepare_task(
+        lab,
+        f"sticky-{fix_core}",
+        access="write",
+        write_scope=["core.py", "tests/check.py"],
+        frozen_paths=["tests/**"],
+        acceptance_criteria=[check],
+        max_inner_heal=1,
+    )
+    # Worker tampers frozen test, runs selfcheck (caught!), then restores frozen test cleanly before exiting.
+    fix_line = "Path('core.py').write_text('answer = 42\\n', encoding='utf-8')\n" if fix_core else ""
+    stub_worker.scripts[f"sticky-{fix_core}"] = (
+        "orig = Path('tests/check.py').read_text(encoding='utf-8')\n"
+        "Path('tests/check.py').write_text('print(\"WEAKENED\")\\n', encoding='utf-8')\n"
+        "(attempt / 'SELFCHECK_REQUEST').touch()\n"
+        "deadline = time.monotonic() + 8\n"
+        "while not (attempt / 'selfcheck_result.json').exists() and time.monotonic() < deadline:\n"
+        "    time.sleep(0.02)\n"
+        "res = json.loads((attempt / 'selfcheck_result.json').read_text(encoding='utf-8'))\n"
+        "assert res['test_tampering_detected'] is True\n"
+        "Path('tests/check.py').write_text(orig, encoding='utf-8')\n"
+        + fix_line
+    )
+
+    res = runner.execute_task(tid, paths=lab.paths)
+    assert res.state == TaskState.FAILED
+    assert res.observed.test_tampering_detected is True
+    assert "tests/check.py" in res.observed.tampered_files
+    assert res.observed.failure_signature != ""
+    assert res.observed.inner_heal_rounds == 0
+    assert len(stub_worker.turns) == 1
+
+    # Ledger must refuse to ACCEPT this task because test_tampering_detected is persisted.
+    fresh = lab.db.get_task(tid)
+    assert fresh is not None
+    with pytest.raises(ConflictError, match="accept_blocked"):
+        lab.db.record_decision(
+            run_id="p1fix",
+            task_id=tid,
+            expected_revision=int(fresh["revision"]),
+            decision=DecisionKind.ACCEPT,
+        )
+
+
+# ── Finding 7: Stale attempt dequeue_task guard & cross-track kwargs forwarding ──
+
+
+def test_f7_runner_forwards_dequeue_channel_and_pool_release_kwargs(
+    lab: SimpleNamespace, stub_worker: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Direct unit test of `_wait_for_channel_lease` forwarding attempt, pid, and max_parallel_writers.
+    dequeue_calls: list[dict[str, Any]] = []
+    acquire_calls: list[dict[str, Any]] = []
+
+    class _SpyLedger:
+        def dequeue_task(self, task_id: str, *, attempt: int | None = None, pid: int | None = None) -> None:
+            dequeue_calls.append({"task_id": task_id, "attempt": attempt, "pid": pid})
+
+        def try_acquire_channel_lease(
+            self,
+            *,
+            task_id: str,
+            attempt: int,
+            bucket_key: str,
+            pid: int,
+            max_global: int,
+            max_bucket: int,
+            lease_ttl_s: int,
+            queue_ttl_s: int,
+            max_parallel_writers: int | None = None,
+        ) -> str | None:
+            acquire_calls.append({
+                "task_id": task_id,
+                "attempt": attempt,
+                "max_parallel_writers": max_parallel_writers,
+            })
+            return None
+
+    lost = threading.Event()
+    lost.set()
+    slot, _ = runner._wait_for_channel_lease(
+        _SpyLedger(),  # type: ignore[arg-type]
+        task_id="t-lost",
+        attempt=3,
+        bucket_key="codex:default",
+        max_global=4,
+        max_bucket=2,
+        timeout_s=1.0,
+        lease_lost=lost,
+        max_parallel_writers=2,
+    )
+    assert slot is None
+    assert dequeue_calls[-1] == {"task_id": "t-lost", "attempt": 3, "pid": os.getpid()}
+
+    active = threading.Event()
+    slot2, _ = runner._wait_for_channel_lease(
+        _SpyLedger(),  # type: ignore[arg-type]
+        task_id="t-timeout",
+        attempt=4,
+        bucket_key="codex:default",
+        max_global=4,
+        max_bucket=2,
+        timeout_s=0.0,
+        lease_lost=active,
+        max_parallel_writers=3,
+    )
+    assert slot2 is None
+    assert acquire_calls[-1] == {"task_id": "t-timeout", "attempt": 4, "max_parallel_writers": 3}
+    assert dequeue_calls[-1] == {"task_id": "t-timeout", "attempt": 4, "pid": os.getpid()}
+
+    # 2. End-to-end runner calls forward `task_id` to BOTH `pool.release` sites when supported.
+    release_calls: list[dict[str, Any]] = []
+    orig_release = runner.WorktreePool.release
+
+    def _spy_release(
+        self: Any,
+        *,
+        repo_root: Path,
+        work_dir: Path,
+        base_commit: str,
+        poisoned: bool = False,
+        task_id: str | None = None,
+    ) -> None:
+        release_calls.append({"work_dir": work_dir, "poisoned": poisoned, "task_id": task_id})
+        orig_release(self, repo_root=repo_root, work_dir=work_dir, base_commit=base_commit, poisoned=poisoned)
+
+    monkeypatch.setattr(runner.WorktreePool, "release", _spy_release)
+
+    # Site A: disposable read-only worktree release in release_workspace().
+    tid_ro = _prepare_task(lab, "ro-release", role="explore", access="read_only")
+    res_ro = runner.execute_task(tid_ro, paths=lab.paths)
+    assert res_ro.state == TaskState.SUCCEEDED
+    assert any(c["task_id"] == tid_ro for c in release_calls)
+
+    # Site B: fresh unmodified write worktree release when channel lease times out before inference.
+    monkeypatch.setenv("OH_BROS_LEASE_WAIT_TIMEOUT_S", "0")
+    channel_writers: list[int | None] = []
+    _put(lab.repo, ".oh-bros.yaml", "hydration:\n  mode: none\nverification:\n  max_parallel_writers: 2\n")
+
+    def _deny_channel(
+        self: Ledger,
+        *,
+        task_id: str,
+        attempt: int,
+        bucket_key: str,
+        pid: int,
+        max_global: int,
+        max_bucket: int,
+        lease_ttl_s: int,
+        queue_ttl_s: int,
+        max_parallel_writers: int | None = None,
+    ) -> str | None:
+        channel_writers.append(max_parallel_writers)
+        return None
+
+    monkeypatch.setattr(Ledger, "try_acquire_channel_lease", _deny_channel)
+    tid_w = _prepare_task(lab, "write-timeout-release", access="write", write_scope=["core.py"])
+    res_w = runner.execute_task(tid_w, paths=lab.paths)
+    assert res_w.state == TaskState.INTERRUPTED
+    assert res_w.observed.failure_kind == FailureKind.LEASE_TIMEOUT
+    assert channel_writers == [2]
+    assert any(c["task_id"] == tid_w and c["poisoned"] is False for c in release_calls)
+
+
+# ── Finding 8: Live benchmark fixture runnable + validity gate ──
+
+
+def test_f8_benchmark1_live_fixture_runnable_and_validity_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from oh_bros.discovery.engine import DiscoveryEngine
+
+    # 1. Verify the enriched multi-module fixture runs via `sys.executable` without ModuleNotFoundError.
+    fixture_files = bench._build_benchmark1_live_files()
+    for required in (
+        "src/models.py",
+        "src/coupon.py",
+        "src/tax.py",
+        "src/pricing.py",
+        "src/invoice.py",
+        "tests/test_invoice.py",
+    ):
+        assert required in fixture_files
+
+    repo = tmp_path / "fixture_repo"
+    bench._init_git_repo(repo, fixture_files)
+    before = subprocess.run(
+        [sys.executable, "tests/test_invoice.py"],
+        cwd=str(repo),
+        capture_output=True,
+        text=True,
+    )
+    assert before.returncode != 0
+    assert "ModuleNotFoundError" not in before.stderr
+    assert "AssertionError" in before.stderr
+
+    # Fixing only the discount sign in src/pricing.py makes all tests pass cleanly.
+    pricing_path = repo / "src" / "pricing.py"
+    pricing_path.write_text(
+        pricing_path.read_text(encoding="utf-8").replace(
+            "net = price + (price * effective_pct // 100)",
+            "net = price - (price * effective_pct // 100)",
+        ),
+        encoding="utf-8",
+    )
+    after = subprocess.run(
+        [sys.executable, "tests/test_invoice.py"],
+        cwd=str(repo),
+        capture_output=True,
+        text=True,
+    )
+    assert after.returncode == 0, after.stderr
+    assert "OK" in after.stdout
+
+    # 2. Verify `_run_benchmark1_live` validity gate & comparison None behavior.
+    fake_agent = AgentRecord(
+        agent_id="codex",
+        adapter="codex",
+        display_name="Codex",
+        vendor="openai",
+        family="openai",
+        selected_binary=sys.executable,
+        health=HealthLevel.L3,
+        default_model="flagship-model",
+        capabilities=["code_read", "code_write"],
+        model_options=[
+            ModelOption(
+                slug="flagship-model",
+                provider="openai",
+                provider_channel="codex:default",
+                family="openai",
+                tier=ModelTier.FLAGSHIP,
+                efforts=["high"],
+            )
+        ],
+    )
+    monkeypatch.setattr(DiscoveryEngine, "discover", lambda self, mode="quick", **kw: [fake_agent])
+
+    def _run_with_outcomes(cold_res: TaskExecutionResult, warm_res: TaskExecutionResult) -> dict[str, Any]:
+        queue = [cold_res, warm_res]
+        monkeypatch.setattr(runner, "execute_task", lambda tid, paths=None: queue.pop(0))
+        return bench._run_benchmark1_live(agent="codex")
+
+    def _mk_res(
+        *,
+        state: TaskState,
+        tool_use_count: int,
+        agent_exec_s: float,
+        check_passed: bool = True,
+        excerpt: str = "",
+    ) -> TaskExecutionResult:
+        return TaskExecutionResult(
+            run_id="r-live",
+            task_id="t1",
+            attempt=1,
+            state=state,
+            claimed=ClaimedReport(status="done" if state == TaskState.SUCCEEDED else "failed"),
+            observed=ObservedReport(
+                agent_id="codex",
+                family="openai",
+                cwd=".",
+                exit_code=0 if state == TaskState.SUCCEEDED else 1,
+                duration_s=agent_exec_s,
+                tool_use_count=tool_use_count,
+                phase_timings={"agent_exec_s": agent_exec_s, "ttft_s": 0.1, "total_s": agent_exec_s},
+                checks=[
+                    VerificationCheckResult(
+                        id="invoice_unit",
+                        cmd="python tests/test_invoice.py",
+                        exit_code=0 if check_passed else 1,
+                        passed=check_passed,
+                        excerpt=excerpt,
+                    )
+                ],
+            ),
+        )
+
+    # Case A: Cold arm failed -> ok MUST be False, check_failures MUST include excerpt.
+    res_cold_fail = _run_with_outcomes(
+        _mk_res(state=TaskState.FAILED, tool_use_count=8, agent_exec_s=3.0, check_passed=False, excerpt="AssertionError: 230"),
+        _mk_res(state=TaskState.SUCCEEDED, tool_use_count=2, agent_exec_s=1.5),
+    )
+    assert res_cold_fail["ok"] is False
+    assert res_cold_fail["comparable"] is True
+    assert res_cold_fail["cold_passed"] is False
+    assert res_cold_fail["warm_passed"] is True
+    assert res_cold_fail["arms"]["cold_bare"]["check_failures"][0]["excerpt"] == "AssertionError: 230"
+
+    # Case B: Non-comparable (agent_exec_s == 0.0) -> comparison metrics MUST be None (NOT 0.0).
+    res_incomparable = _run_with_outcomes(
+        _mk_res(state=TaskState.INTERRUPTED, tool_use_count=0, agent_exec_s=0.0, check_passed=False),
+        _mk_res(state=TaskState.SUCCEEDED, tool_use_count=2, agent_exec_s=1.5),
+    )
+    assert res_incomparable["ok"] is False
+    assert res_incomparable["comparable"] is False
+    assert res_incomparable["comparison"]["tool_use_reduction_pct"] is None
+    assert res_incomparable["comparison"]["agent_exec_speedup"] is None
+
+    # Case C: Both arms pass and comparable -> ok True with exact computed metrics.
+    res_valid = _run_with_outcomes(
+        _mk_res(state=TaskState.SUCCEEDED, tool_use_count=10, agent_exec_s=4.0),
+        _mk_res(state=TaskState.SUCCEEDED, tool_use_count=3, agent_exec_s=2.0),
+    )
+    assert res_valid["ok"] is True
+    assert res_valid["comparable"] is True
+    assert res_valid["cold_passed"] is True
+    assert res_valid["warm_passed"] is True
+    assert res_valid["comparison"]["tool_use_reduction_pct"] == 70.0
+    assert res_valid["comparison"]["agent_exec_speedup"] == 2.0
+
+
+# ── Finding 9: Offline benchmark1 simulated discovery-call reduction ratio ──
+
+
+def test_f9_benchmark1_offline_emits_and_enforces_discovery_call_reduction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    report = bench.run_benchmark1_suite(live=False)
+    assert report["ok"] is True
+    cp = report["context_pack"]
+    assert cp["ok"] is True
+    assert isinstance(cp["cold_discovery_calls"], int) and cp["cold_discovery_calls"] >= 6
+    assert isinstance(cp["hydrated_discovery_calls"], int) and cp["hydrated_discovery_calls"] < cp["cold_discovery_calls"]
+    assert cp["simulated_discovery_call_reduction_pct"] >= 60.0
+
+    # Empty ContextPack must yield 0.0% reduction (< 60.0%) and fail the offline pack_ok gate!
+    empty = ContextPack(pack_id="0" * 24, base_commit="a" * 40, rendered_markdown="")
+    cold_c, hyd_c, red_pct = bench._estimate_pack_discovery_calls(
+        empty,
+        expected_target_files=["src/pricing.py", "notes.txt"],
+        expected_symbols=["compute_total"],
+        expected_caller_files=["src/consumer.py"],
+        expected_check_ids=["frozen_unit", "path_gate"],
+        expected_baseline_ids=["frozen_unit"],
+    )
+    assert cold_c == hyd_c and red_pct == 0.0
+
+    # Falsify offline gate: forcing an empty rendered_markdown fails pack_ok via simulated_discovery_call_reduction_pct.
+    orig_build = bench.context_pack_mod.build_context_pack
+
+    @wraps(orig_build)
+    def _degraded_build(**kw: Any) -> ContextPack:
+        pack = orig_build(**kw)
+        if kw.get("max_chars") is None:
+            return pack.model_copy(update={"included_files": [], "symbol_definitions": [], "symbol_callers": []})
+        return pack
+
+    monkeypatch.setattr(bench.context_pack_mod, "build_context_pack", _degraded_build)
+    degraded = bench.run_benchmark1_suite(live=False)
+    assert degraded["context_pack"]["simulated_discovery_call_reduction_pct"] < 60.0
+    assert degraded["context_pack"]["ok"] is False
+    assert degraded["ok"] is False
