@@ -9273,6 +9273,174 @@ def test_r13_runner_normalize_bounded_rel_preserves_posix_backslash_and_manifest
             runner._pre_upgrade_baseline_matches_integration(run_dir, int_snap, resume_base)
 
 
+# ── Codex Part B Round-14 Blind Review Regressions ───────────────────────────
+
+
+def test_r14_checkout_no_overwrite_ignore_rejection_preserves_appended_build_log(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+
+    from oh_bros import native_verify
+
+    hydrate_cmd = (
+        f'"{sys.executable}" -c '
+        '"from pathlib import Path; '
+        "v = Path('version.txt').read_text(encoding='utf-8').strip(); "
+        "Path('generated.txt').write_text('gen-' + v + '\\n', encoding='utf-8')\""
+    )
+    paths, ledger, git_repo, h1_sha, h2_sha, tid_b, work_b, meta_b = _setup_r12_git_h1_h2(
+        tmp_path,
+        monkeypatch,
+        name="git_r14_no_ow_live_log",
+        run_id="r-r14-no-ow-log",
+        gitignore="config.local\n*.log\n",
+        hydrate_cmd=hydrate_cmd,
+        baseline_required=False,
+    )
+    run_row = ledger.get_run("r-r14-no-ow-log")
+    assert run_row is not None
+    int_branch = str(run_row["integration_branch"])
+    blob_sha = subprocess.run(
+        ["git", "hash-object", "-w", "--stdin"],
+        cwd=git_repo,
+        input="h2-tracked-config\n",
+        text=True,
+        check=True,
+        capture_output=True,
+    ).stdout.strip()
+    tmp_idx = tmp_path / "r14_h2_idx"
+    idx_env = {**os.environ, "GIT_INDEX_FILE": str(tmp_idx)}
+    subprocess.run(["git", "read-tree", h2_sha], cwd=git_repo, env=idx_env, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "update-index", "--add", "--cacheinfo", f"100644,{blob_sha},config.local"],
+        cwd=git_repo,
+        env=idx_env,
+        check=True,
+        capture_output=True,
+    )
+    tree_sha = subprocess.run(
+        ["git", "write-tree"], cwd=git_repo, env=idx_env, check=True, capture_output=True, text=True
+    ).stdout.strip()
+    h2_with_cfg = subprocess.run(
+        ["git", "commit-tree", tree_sha, "-p", h2_sha, "-m", "H2 tracks config.local"],
+        cwd=git_repo,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    subprocess.run(
+        ["git", "update-ref", f"refs/heads/{int_branch}", h2_with_cfg],
+        cwd=git_repo,
+        check=True,
+        capture_output=True,
+    )
+
+    (work_b / "config.local").write_text("local-secret-h1\n", encoding="utf-8")
+    build_log = work_b / "build.log"
+    build_log.write_text("line-1\n", encoding="utf-8")
+
+    git_calls: list[tuple[Any, ...]] = []
+    real_git = native_verify._git
+
+    def _spy_git_append_before_checkout(cwd: Path, *args: str) -> bytes:
+        git_calls.append((Path(cwd), *args))
+        if Path(cwd) == work_b and args[:3] == ("checkout", "--detach", "--no-overwrite-ignore"):
+            # Concurrent writer appends to build.log AFTER pre-refresh backup, right before checkout rejects.
+            with build_log.open("a", encoding="utf-8") as fh:
+                fh.write("line-2-live\n")
+        return real_git(cwd, *args)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(native_verify, "_git", _spy_git_append_before_checkout)
+        ledger.ack_native_task("r-r14-no-ow-log", tid_b)
+        status, detail = native_verify.refresh_native_worktree_from_integration(
+            "r-r14-no-ow-log", tid_b, ledger, paths
+        )
+
+    assert status == "error", detail
+    assert "config.local" in detail
+    assert any(
+        cwd == work_b and args[:3] == ["checkout", "--detach", "--no-overwrite-ignore"]
+        for cwd, *args in git_calls
+    )
+    assert not any(
+        cwd == work_b and len(args) >= 2 and args[:2] == ["reset", "--hard"]
+        for cwd, *args in git_calls
+    )
+    head_after = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=work_b, check=True, capture_output=True, text=True
+    ).stdout.strip()
+    assert head_after == h1_sha
+    assert (work_b / "config.local").read_text(encoding="utf-8") == "local-secret-h1\n"
+    assert (work_b / "generated.txt").read_text(encoding="utf-8") == "gen-v1\n"
+    assert build_log.read_text(encoding="utf-8") == "line-1\nline-2-live\n"
+    assert json.loads(meta_b.read_text(encoding="utf-8"))["base_commit"] == h1_sha
+
+
+def test_r14_pre_upgrade_baseline_matches_preserves_posix_backslash_manifest_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+
+    run_dir = tmp_path / "run_r14_posix_bs"
+    int_dir = run_dir / "integration"
+    int_snap = int_dir / "snapshot"
+    resume_base = tmp_path / "resume_r14_posix_bs"
+    int_snap.mkdir(parents=True, exist_ok=True)
+    resume_base.mkdir(parents=True, exist_ok=True)
+    manifest_path = int_dir / "manifest.json"
+
+    h_bs = hashlib.sha256(b"posix-backslash-file").hexdigest()
+    h_sl = hashlib.sha256(b"posix-slash-file").hexdigest()
+
+    # 1. Exact POSIX match: manifest key `a\b` matches `{r"a\b": h_bs, "a/b": h_sl}` in both snapshots.
+    manifest_path.write_text(
+        json.dumps({"files": {r"a\b": {"new_sha256": h_bs}, "a/b": {"new_sha256": h_sl}}}),
+        encoding="utf-8",
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(runner, "IS_WINDOWS", False)
+        mp.setattr(os, "name", "posix")
+        mp.setattr(
+            runner,
+            "_bounded_filtered_snapshot_hashes",
+            lambda _root, **_kw: {r"a\b": h_bs, "a/b": h_sl},
+        )
+        assert runner._pre_upgrade_baseline_matches_integration(run_dir, int_snap, resume_base) is True
+
+    # 2. Non-aliasing: manifest key `a\b` MUST NOT match an unrelated `a/b` entry on POSIX.
+    manifest_path.write_text(
+        json.dumps({"files": {r"a\b": {"new_sha256": h_sl}}}),
+        encoding="utf-8",
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(runner, "IS_WINDOWS", False)
+        mp.setattr(os, "name", "posix")
+        mp.setattr(
+            runner,
+            "_bounded_filtered_snapshot_hashes",
+            lambda _root, **_kw: {"a/b": h_sl},
+        )
+        assert runner._pre_upgrade_baseline_matches_integration(run_dir, int_snap, resume_base) is False
+
+    # 3. Deletion entry `a\b: None` MUST NOT falsely collide with live `a/b` on POSIX.
+    manifest_path.write_text(
+        json.dumps({"files": {r"a\b": {"new_sha256": None}, "a/b": {"new_sha256": h_sl}}}),
+        encoding="utf-8",
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(runner, "IS_WINDOWS", False)
+        mp.setattr(os, "name", "posix")
+        mp.setattr(
+            runner,
+            "_bounded_filtered_snapshot_hashes",
+            lambda _root, **_kw: {"a/b": h_sl},
+        )
+        assert runner._pre_upgrade_baseline_matches_integration(run_dir, int_snap, resume_base) is True
+
+
+
 
 
 

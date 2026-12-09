@@ -2078,6 +2078,7 @@ def _refresh_git_native_worktree_from_integration(
     pre_refresh_existing_dirs = _collect_existing_rel_dirs(work) | _ancestor_rel_dirs(untouched_norms)
     removed_hydrated: list[tuple[str, _BackupRecord]] = []
     pre_refresh_backups: dict[str, _BackupRecord] = {}
+    checkout_started = False
     checked_out = False
     meta_written = False
     pre_refresh_extra_files: set[str] | None = None
@@ -2136,8 +2137,9 @@ def _refresh_git_native_worktree_from_integration(
         recheck_dirty = _check_git_clean_head_and_index(work, expected_head=work_head)
         if recheck_dirty is not None:
             raise _RefreshDirtyConflict(recheck_dirty)
-        checked_out = True
+        checkout_started = True
         _git(work, "checkout", "--detach", "--no-overwrite-ignore", target_tip)
+        checked_out = True
         _git(work, "reset", "--hard", target_tip)
         pre_extra_post_co = _git_untracked_and_ignored_files(work)
         hydration = hydrate_workspace(
@@ -2245,6 +2247,13 @@ def _refresh_git_native_worktree_from_integration(
                     rollback_errors.append(f"failed to remove H2 artifact '{rel}': {rm_exc}")
 
         rollback_head_ok = True
+        if checkout_started and not checked_out and work_head:
+            try:
+                cur_head = _git(work, "rev-parse", "HEAD").decode("utf-8", "replace").strip()
+            except (OSError, ValueError, RuntimeError, SubprocessError):
+                cur_head = ""
+            if cur_head and cur_head != work_head:
+                checked_out = True
         if checked_out and work_head:
             rollback_head_ok = False
             try:

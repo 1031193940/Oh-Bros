@@ -1819,7 +1819,7 @@ def _pre_upgrade_baseline_matches_integration(
             for raw_rel, info in files_map.items():
                 if not isinstance(raw_rel, str) or not isinstance(info, dict) or "new_sha256" not in info:
                     return False
-                rel = raw_rel.replace("\\", "/")
+                rel = _normalize_bounded_rel(raw_rel)
                 expected_sha = info.get("new_sha256")
                 if expected_sha is None:
                     if rel in resume_hashes or rel in int_hashes:

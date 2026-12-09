@@ -6489,6 +6489,122 @@ def test_r13_restore_respects_git_working_tree_encoding_utf16le(tmp_path):
     assert git(int_wt, "status", "--porcelain=v1") == b""
 
 
+# ── R14 Part A: multiline dangerous-call arg deletion (A3) & tracked `.venv/.gitkeep`
+
+
+def test_r14_ratchet_deleting_arg_in_multiline_subprocess_call_fires_a3(tmp_path):
+    deploy_old = (
+        "import subprocess\n"
+        "\n"
+        "def deploy() -> None:\n"
+        "    subprocess.run(\n"
+        "        [\n"
+        '            "deploy-tool",\n'
+        '            "--env",\n'
+        '            "prod",\n'
+        '            "--region",\n'
+        '            "us-east-1",\n'
+        '            "--dry-run",\n'
+        '            "--verbose",\n'
+        "        ],\n"
+        "        check=True,\n"
+        "    )\n"
+    )
+    deploy_new = deploy_old.replace('            "--dry-run",\n', "")
+    deploy_diff = diff(deploy_old, deploy_new, "pkg/deploy.py")
+    assert "subprocess.run" not in deploy_diff
+    _write(tmp_path, "pkg/deploy.py", deploy_new)
+    out_del = evaluate_diff_ast_ratchet(
+        current_risk=RiskLevel.LOW,
+        diff_text=deploy_diff,
+        project_root=tmp_path,
+    )
+    assert out_del.risk_after == RiskLevel.HIGH
+    assert out_del.matched_triggers == ["A3"]
+
+    # Negative control: deleting comments above an untouched `subprocess.run(args)` stays LOW [].
+    comment_old = (
+        "import subprocess\n"
+        "\n"
+        "def run_tool(args: list[str]) -> None:\n"
+        "    # comment one\n"
+        "    # comment two\n"
+        "    subprocess.run(args, check=True)\n"
+    )
+    comment_new = (
+        "import subprocess\n"
+        "\n"
+        "def run_tool(args: list[str]) -> None:\n"
+        "    subprocess.run(args, check=True)\n"
+    )
+    _write(tmp_path, "pkg/run_tool.py", comment_new)
+    out_comments = evaluate_diff_ast_ratchet(
+        current_risk=RiskLevel.LOW,
+        diff_text=diff(comment_old, comment_new, "pkg/run_tool.py"),
+        project_root=tmp_path,
+    )
+    assert out_comments.risk_after == RiskLevel.LOW
+    assert out_comments.matched_triggers == []
+
+
+def test_r14_isolated_verify_rehydrates_real_venv_when_git_tracks_venv_gitkeep(
+    tmp_path, monkeypatch
+):
+    from oh_bros.workspace.hydrate import HydrationResult
+
+    git_proj = tmp_path / "r14-git-venv-gitkeep"
+    git_proj.mkdir()
+    (git_proj / ".gitignore").write_text(".venv/*\n!.venv/.gitkeep\n", encoding="utf-8")
+    (git_proj / ".venv").mkdir()
+    (git_proj / ".venv" / ".gitkeep").write_text("", encoding="utf-8")
+    (git_proj / "app.txt").write_text("v1\n", encoding="utf-8")
+    git(git_proj, "init")
+    git(git_proj, "config", "user.name", "Test")
+    git(git_proj, "config", "user.email", "test@local")
+    git(git_proj, "config", "core.autocrlf", "false")
+    git(git_proj, "add", ".gitignore", ".venv/.gitkeep", "app.txt")
+    git(git_proj, "commit", "-m", "init with tracked venv gitkeep")
+    head = git(git_proj, "rev-parse", "HEAD").decode("ascii").strip()
+
+    git_int = tmp_path / "r14-git-int"
+    git(git_proj, "worktree", "add", "--detach", str(git_int), head)
+    assert (git_int / ".venv" / ".gitkeep").is_file()
+    (git_int / ".venv" / "Scripts").mkdir(parents=True, exist_ok=True)
+    (git_int / ".venv" / "pyvenv.cfg").write_text("home = C:/Python\n", encoding="utf-8")
+    (git_int / ".venv" / "Scripts" / "python.exe").write_bytes(b"fake-int-python")
+    (git_int / ".venv" / "Scripts" / "pytest.exe").write_bytes(b"HARDCODED_INT_WT_PATH")
+
+    rehydrated_dirs: list[Path] = []
+    real_hydrate = integrator.hydrate_workspace
+
+    def fake_hydrate_real_venv(**kwargs: object) -> HydrationResult:
+        work_dir = Path(str(kwargs["work_dir"]))
+        rehydrated_dirs.append(work_dir)
+        # `.venv/.gitkeep` exists from `git worktree add`, yet hydrate_workspace MUST still run.
+        assert (work_dir / ".venv" / ".gitkeep").is_file()
+        (work_dir / ".venv" / "Scripts").mkdir(parents=True, exist_ok=True)
+        (work_dir / ".venv" / "pyvenv.cfg").write_text("home = C:/Python\n", encoding="utf-8")
+        (work_dir / ".venv" / "Scripts" / "pytest.exe").write_bytes(b"FRESH_VERIFY_WT_PATH")
+        return HydrationResult(ok=True, steps_run=["python:fresh_venv"])
+
+    monkeypatch.setattr(integrator, "hydrate_workspace", fake_hydrate_real_venv)
+    with integrator._isolated_verify_worktree(
+        int_wt_path=git_int,
+        project_root=git_proj,
+        base_commit=head,
+        expected_head=head,
+        copied_env_files=set(),
+        allowed_reparse_targets={},
+        allowed_reparse_identities={},
+        contract=ProjectContract(),
+    ) as verify_wt:
+        assert rehydrated_dirs == [verify_wt]
+        assert (verify_wt / ".venv" / ".gitkeep").is_file()
+        assert (verify_wt / ".venv" / "Scripts" / "pytest.exe").read_bytes() == b"FRESH_VERIFY_WT_PATH"
+    monkeypatch.setattr(integrator, "hydrate_workspace", real_hydrate)
+
+
+
 
 
 

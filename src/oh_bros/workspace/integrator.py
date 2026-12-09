@@ -4147,7 +4147,7 @@ def _isolated_verify_worktree(
                     elif env_name == ".venv" and src_env.is_dir():
                         has_stamp = (src_env / ".oh-bros-hydrate.stamp").is_file()
                         is_real_venv = _is_real_python_venv(src_env)
-                        if (has_stamp or is_real_venv) and not dst_exists:
+                        if (has_stamp or is_real_venv) and not _is_real_python_venv(dst_env):
                             hy = hydrate_workspace(
                                 project_root=project_root,
                                 work_dir=verify_wt,

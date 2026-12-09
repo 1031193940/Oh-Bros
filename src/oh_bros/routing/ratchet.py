@@ -743,11 +743,15 @@ def _public_signature_lines(tree: ast.AST, source: str | None = None) -> set[int
     }
 
 
-def _hunk_deletion_anchors(hunks: Sequence[_Hunk]) -> dict[str, list[tuple[int, int]]]:
+def _hunk_deletion_anchors(
+    hunks: Sequence[_Hunk],
+    *,
+    include_test_files: bool = False,
+) -> dict[str, list[tuple[int, int]]]:
     """Post-edit `(before_line, after_line)` context pairs bracketing deleted code runs in hunks."""
     anchors: dict[str, list[tuple[int, int]]] = {}
     for hunk in hunks:
-        if not hunk.path or _is_test_file(hunk.path):
+        if not hunk.path or (not include_test_files and _is_test_file(hunk.path)):
             continue
         cur_new = hunk.new_start
         idx = 0
@@ -838,12 +842,18 @@ def _is_dangerous_call(node: ast.Call) -> bool:
     return False
 
 
-def _dangerous_call_lines(tree: ast.AST) -> set[int]:
-    line_numbers: set[int] = set()
+def _dangerous_call_spans(tree: ast.AST) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Call) and _is_dangerous_call(node):
-            end = node.end_lineno or node.lineno
-            line_numbers.update(range(node.lineno, end + 1))
+            spans.append((node.lineno, node.end_lineno or node.lineno))
+    return spans
+
+
+def _dangerous_call_lines(tree: ast.AST) -> set[int]:
+    line_numbers: set[int] = set()
+    for start, end in _dangerous_call_spans(tree):
+        line_numbers.update(range(start, end + 1))
     return line_numbers
 
 
@@ -862,6 +872,34 @@ def _ast_line_change_hits(
         else:
             tree = _parse_python_tree(project_root, rel)
         if tree is not None and line_numbers & selector(tree):
+            return True
+    return False
+
+
+def _ast_dangerous_call_change_hits(
+    project_root: Path | None,
+    lines: Sequence[tuple[str, str, int | None]],
+    *,
+    hunks: Sequence[_Hunk] = (),
+    ast_cache: _AstFileCache | None = None,
+) -> bool:
+    if project_root is None:
+        return False
+    if _ast_line_change_hits(project_root, lines, _dangerous_call_lines, ast_cache=ast_cache):
+        return True
+    for rel, pairs in _hunk_deletion_anchors(hunks, include_test_files=True).items():
+        if ast_cache is not None:
+            _source, tree = ast_cache.get_source_and_tree(project_root, rel)
+        else:
+            tree = _parse_python_tree(project_root, rel)
+        if tree is None:
+            continue
+        spans = _dangerous_call_spans(tree)
+        if any(
+            start <= before <= end and start <= after <= end
+            for before, after in pairs
+            for start, end in spans
+        ):
             return True
     return False
 
@@ -1682,7 +1720,9 @@ def evaluate_diff_ast_ratchet(
         any(_A3_RE.search(text) for _, text in changed)
         or any(_SUBPROCESS_EXEC_KWARG_RE.search(_strip_inline_comment(text)) for _, text in changed)
         or _changed_within_multiline(diff_text, _SUBPROCESS_CALL_RE)
-        or _ast_line_change_hits(project_root, added, _dangerous_call_lines, ast_cache=ast_cache)
+        or _ast_dangerous_call_change_hits(
+            project_root, added, hunks=parsed.hunks, ast_cache=ast_cache
+        )
     ):
         matched_triggers.append("A3")
         risk = _raise_to(risk, "A3", events, floor=RiskLevel.HIGH, detail="security/execution surface changed")
