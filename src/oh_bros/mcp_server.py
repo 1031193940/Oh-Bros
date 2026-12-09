@@ -80,13 +80,16 @@ from oh_bros.routing.policy import EFFORT_RANK, RoutingPolicy, load_routing_poli
 from oh_bros.routing.router import Router
 from oh_bros.routing.triage import triage_task_brief
 from oh_bros.runner import _file_mutex
+from oh_bros.runtime import load_runtime_checkpoint_readonly
 from oh_bros.setup_cmd import _agent_is_usable
 from oh_bros.storage.artifacts import MCP_MAX_BYTES, cap_mcp_json, read_artifact_slice, write_bytes_atomic, write_text_atomic
 from oh_bros.storage.mission_view import (
+    build_human_decisions_projection,
     build_run_task_risk_meta,
     compact_ratchet_events,
     compute_task_risk_meta,
     read_task_triage_snapshot,
+    split_open_questions,
     update_mission_file,
     write_task_triage_snapshot,
 )
@@ -201,6 +204,18 @@ _SENSITIVE_NAMES = frozenset(
 )
 _ROSTER_FILE = "_roster_full.json"
 _SLUG_SHORT = 32
+# Pending-decision / per-task question bounds are UTF-8 BYTE budgets: CJK chars are 3 bytes, so
+# char bounds silently overflow the 4 KiB envelope. Full text stays in MISSION.md.
+_MAX_DECISION_DETAIL_BYTES = 300
+_MAX_DECISION_QUESTION_BYTES = 240
+_MAX_DECISION_QUESTIONS = 6
+_MAX_DECISION_QUESTIONS_TOTAL_BYTES = 700
+_MAX_DECISION_SCOPE_ITEMS = 8
+_MAX_DECISION_SCOPE_ITEM_BYTES = 160
+_MAX_DECISION_SCOPE_TOTAL_BYTES = 600
+_MAX_TASK_QUESTION_BYTES = 240
+_MAX_TASK_QUESTIONS = 4
+_MAX_TASK_QUESTIONS_TOTAL_BYTES = 600
 
 # Bounded in-process TTL cache for `DiscoveryEngine.discover(mode="quick")` inside `oh_bros_prepare` so
 # back-to-back prepares skip redundant binary/auth scans. Keyed by ledger path (+ custom agent catalog
@@ -2610,14 +2625,234 @@ def _compute_ready_tasks(tasks: list[dict[str, Any]]) -> list[str]:
     return ready
 
 
-def _truncate_utf8(text: str, max_bytes: int) -> str:
-    """Truncate text to at most `max_bytes` UTF-8 bytes without splitting multi-byte chars or emitting U+FFFD."""
+def _truncate_utf8_bytes(text: str, max_bytes: int) -> tuple[str, bool]:
+    """UTF-8-safe truncation at a BYTE budget (never splits a multi-byte char or emits U+FFFD)."""
     if max_bytes <= 0:
-        return ""
-    raw = text.encode("utf-8", errors="ignore")
+        return ("", bool(text))
+    raw = text.encode("utf-8", errors="replace")
     if len(raw) <= max_bytes:
-        return raw.decode("utf-8", errors="ignore")
-    return raw[:max_bytes].decode("utf-8", errors="ignore")
+        return (text, False)
+    clipped = raw[:max_bytes]
+    while clipped:
+        try:
+            return (clipped.decode("utf-8"), True)
+        except UnicodeDecodeError:
+            clipped = clipped[:-1]
+    return ("", True)
+
+
+def _json_str_content_bytes(text: str) -> int:
+    """Serialized JSON content bytes of `text` (JSON escapes counted, surrounding quotes excluded)."""
+    return len(json.dumps(text, ensure_ascii=False).encode("utf-8", errors="replace")) - 2
+
+
+def _truncate_json_bytes(text: str, max_bytes: int) -> tuple[str, bool]:
+    """Truncate to a serialized-JSON content BYTE budget via binary search.
+
+    Counts multi-byte UTF-8 AND JSON escapes (`\\x1f` -> `\\u001f`, `"`, `\\`), which can expand a
+    short string 6x in the emitted envelope. Plain ASCII keeps exact character-budget parity.
+    """
+    if max_bytes <= 0:
+        return ("", bool(text))
+    text = text.encode("utf-8", errors="replace").decode("utf-8")
+    if _json_str_content_bytes(text) <= max_bytes:
+        return (text, False)
+    lo, hi, best = 0, len(text), ""
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        if _json_str_content_bytes(text[:mid]) <= max_bytes:
+            best = text[:mid]
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return (best, True)
+
+
+def _bound_question_previews(
+    questions: list[str], *, max_items: int, max_item_bytes: int, max_total_bytes: int
+) -> tuple[list[str], bool]:
+    """Bound a question preview list by COUNT and JSON CONTENT BYTES; report any loss."""
+    kept: list[str] = []
+    total_bytes = 0
+    truncated = False
+    for raw in questions:
+        if len(kept) >= max_items:
+            truncated = True
+            break
+        text, clipped = _truncate_json_bytes(str(raw), max_item_bytes)
+        truncated = truncated or clipped
+        text_bytes = _json_str_content_bytes(text)
+        if total_bytes + text_bytes > max_total_bytes:
+            truncated = True
+            break
+        kept.append(text)
+        total_bytes += text_bytes
+    return (kept, truncated)
+
+
+def _bound_decision_questions(item: dict[str, Any]) -> dict[str, Any]:
+    """Bound a pending decision's free text so verbose prose can never evict the whole door.
+
+    `detail` <= 300 JSON content bytes; scope <= 8 items / 160 bytes each / 600 bytes total;
+    questions <= 240 bytes each, 6 items, 700 bytes total. Full text stays in `MISSION.md`;
+    `detail_truncated` / `scope_truncated` / `questions_truncated` flag any loss.
+    """
+    bounded = dict(item)
+    detail = item.get("detail")
+    if isinstance(detail, str) and detail:
+        bounded_detail, detail_truncated = _truncate_json_bytes(detail, _MAX_DECISION_DETAIL_BYTES)
+        bounded["detail"] = bounded_detail
+        if detail_truncated:
+            bounded["detail_truncated"] = True
+    raw_scope = item.get("scope")
+    if isinstance(raw_scope, list):
+        # CJK paths are 3 bytes/char: a char cap silently overflows the 4 KiB envelope and lets
+        # `cap_mcp_json` evict the whole blocking decision. Bound every scope entry by UTF-8 bytes.
+        kept_scope, scope_truncated = _bound_question_previews(
+            [str(raw) for raw in raw_scope],
+            max_items=_MAX_DECISION_SCOPE_ITEMS,
+            max_item_bytes=_MAX_DECISION_SCOPE_ITEM_BYTES,
+            max_total_bytes=_MAX_DECISION_SCOPE_TOTAL_BYTES,
+        )
+        bounded["scope"] = kept_scope
+        if scope_truncated:
+            bounded["scope_truncated"] = True
+    raw_questions = item.get("questions")
+    if not isinstance(raw_questions, list):
+        return bounded
+    kept, truncated = _bound_question_previews(
+        [str(raw) for raw in raw_questions],
+        max_items=_MAX_DECISION_QUESTIONS,
+        max_item_bytes=_MAX_DECISION_QUESTION_BYTES,
+        max_total_bytes=_MAX_DECISION_QUESTIONS_TOTAL_BYTES,
+    )
+    bounded["questions"] = kept
+    if truncated:
+        bounded["questions_truncated"] = True
+    return bounded
+
+
+def _truncate_utf8(text: str, max_bytes: int) -> str:
+    """Truncate text to at most `max_bytes` UTF-8 bytes without splitting multi-byte chars."""
+    return _truncate_utf8_bytes(text, max_bytes)[0]
+
+
+# Keys `cap_mcp_json` may shed entirely before it ever trims `pending_human_decisions`.
+_STATUS_SHEDDABLE_KEYS: frozenset[str] = frozenset(
+    {"assumptions", "tasks", "ready_tasks", "review_pending", "active_breakers"}
+)
+
+
+def _fit_first_pending_decision(payload: dict[str, Any], *, max_bytes: int = MCP_MAX_BYTES) -> None:
+    """Guarantee `pending_human_decisions[0]` survives `cap_mcp_json` byte trimming.
+
+    JSON-escaped previews serialize far larger than their UTF-8 text, and the cap sheds decisions
+    before metadata such as `mission_ref`. Measure the untrimmable shell (identity, reason,
+    options, refs) plus the first door with a trim-metadata margin; only if that is still
+    oversized, drop previews in priority order: questions, scope, then detail (binary-searched).
+    """
+    pending = payload.get("pending_human_decisions")
+    if not isinstance(pending, list) or not pending or not isinstance(pending[0], dict):
+        return
+    decision: dict[str, Any] = pending[0]
+
+    def shell(*, with_trim_meta: bool) -> dict[str, Any]:
+        frame: dict[str, Any] = {}
+        for key, value in payload.items():
+            if key == "pending_human_decisions":
+                continue
+            if key in _STATUS_SHEDDABLE_KEYS and isinstance(value, list):
+                # `cap_mcp_json` empties trimmable lists in place (it never pops the key).
+                frame[key] = []
+            else:
+                frame[key] = value
+        frame["pending_human_decisions"] = [decision]
+        frame["_truncated"] = True  # Realistic `cap_mcp_json` metadata: per-key `_trimmed_count` too.
+        if with_trim_meta:
+            frame["_trimmed_count"] = {
+                **{key: 99 for key in _STATUS_SHEDDABLE_KEYS if key in payload},
+                "pending_human_decisions": 99,
+            }
+        return frame
+
+    def shell_bytes() -> int:
+        # `cap_mcp_json` checks BOTH before and after adding `_trimmed_count`; stay >= both.
+        return max(_json_bytes(shell(with_trim_meta=True)), _json_bytes(shell(with_trim_meta=False)))
+
+    def fits() -> bool:
+        # An already-fitting payload is returned verbatim by `cap_mcp_json` (no trim metadata).
+        return _json_bytes(payload) <= max_bytes or shell_bytes() <= max_bytes
+
+    if fits():
+        return
+    if decision.get("questions"):
+        decision["questions"] = []
+        decision["questions_truncated"] = True
+        if fits():
+            return
+    if decision.get("scope"):
+        decision["scope"] = []
+        decision["scope_truncated"] = True
+        if fits():
+            return
+    detail = decision.get("detail")
+    if isinstance(detail, str) and detail:
+        # The flag adds `,"detail_truncated":true` to EVERY measured shell, so set it before the search.
+        decision["detail_truncated"] = True
+        lo, hi, best = 0, len(detail), ""
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            decision["detail"] = detail[:mid]
+            if fits():
+                best = detail[:mid]
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        decision["detail"] = best
+        if fits():
+            return
+    # Last resort: compact verbose option effects and drop empty preview placeholders.
+    options = decision.get("options")
+    if isinstance(options, list):
+        decision["options"] = [
+            {"action": opt["action"]} for opt in options if isinstance(opt, dict) and opt.get("action")
+        ]
+    for key in ("detail", "scope", "questions"):
+        if key in decision and not decision[key]:
+            decision.pop(key, None)
+    if fits():
+        return
+    # Shed non-blocking lists entirely (so the cap need not serialize empty placeholders or
+    # `_trimmed_count`) and drop optional `None` metadata.
+    for key in _STATUS_SHEDDABLE_KEYS:
+        if key in payload:
+            payload.pop(key, None)
+            payload["_truncated"] = True
+    for key in ("base_commit", "integration_branch"):
+        if payload.get(key) is None:
+            payload.pop(key, None)
+    if fits():
+        return
+    # Both refs are preserved in MISSION.md (`mission_ref`): a real 40-char commit or integration
+    # branch must never push the ONE surviving door over the cap. Drop them before `*_truncated`.
+    for key in ("base_commit", "integration_branch"):
+        if key in payload:
+            payload.pop(key, None)
+            payload["_truncated"] = True
+    if fits():
+        return
+    # Absolute final step: drop the door's truncation flags (the cap may not add them anyway).
+    for key in [key for key in decision if key.endswith("_truncated")]:
+        decision.pop(key, None)
+    if fits():
+        return
+    # Pigeonhole: an oversized `mission_ref` (~4 KiB) alone can consume the envelope. The one
+    # surviving door is authoritative, so omit the redundant ref (derivable from the run dir)
+    # instead of letting `cap_mcp_json` shed the only blocking decision.
+    if "mission_ref" in payload:
+        payload.pop("mission_ref")
+        payload["mission_ref_omitted"] = True
+        payload["_truncated"] = True
 
 
 @mcp.tool()
@@ -2656,6 +2891,14 @@ def oh_bros_status(run_id: str | None = None) -> str:
         return _err(f"Run '{run_id}' not found.")
 
     tasks = ledger.list_tasks(run_id)
+    run_dir = paths.runs_dir / run_id
+    # Strictly read-only: viewing status must never mutate the runtime checkpoint or authorize apply.
+    runtime_checkpoint = load_runtime_checkpoint_readonly(run_dir)
+    decisions = build_human_decisions_projection(
+        run=run_row,
+        tasks=tasks,
+        runtime_checkpoint=runtime_checkpoint,
+    )
     breakers = [b.model_dump() for b in ledger.list_breakers() if b.state.value != "closed"]
     status_policy, _, _ = load_routing_policy_safe(paths)
     status_root = _resolve_run_project_root(run_row)
@@ -2666,14 +2909,17 @@ def oh_bros_status(run_id: str | None = None) -> str:
         project_root=status_root,
         contract=status_contract,
         min_lane=status_policy.min_lane,
-        run_dir=paths.runs_dir / run_id,
+        run_dir=run_dir,
     )
     mission_path = update_mission_file(
-        paths.runs_dir / run_id,
+        run_dir,
         run=run_row,
         tasks=tasks,
         breakers=breakers,
         task_risk_meta=risk_meta_map,
+        # Explicit (possibly None) so MISSION.md rendering never re-reads the checkpoint and
+        # races the one-shot read above.
+        runtime_checkpoint=runtime_checkpoint,
     )
 
     compact_tasks = []
@@ -2684,7 +2930,7 @@ def oh_bros_status(run_id: str | None = None) -> str:
             project_root=status_root,
             contract=status_contract,
             min_lane=status_policy.min_lane,
-            run_dir=paths.runs_dir / run_id,
+            run_dir=run_dir,
         )
         entry: dict[str, Any] = {
             "id": t["task_id"],
@@ -2719,7 +2965,19 @@ def oh_bros_status(run_id: str | None = None) -> str:
                 if obs.get("reverted_violations"):
                     entry["reverted"] = obs["reverted_violations"][:5]
                 if res.get("claimed", {}).get("open_questions"):
-                    entry["open_questions"] = res["claimed"]["open_questions"][:3]
+                    questions, _ = split_open_questions(res["claimed"]["open_questions"])
+                    if questions:
+                        # Bound count + per-item/total UTF-8 bytes: verbose CJK prose must never
+                        # blow the 4 KiB envelope (the full text stays in MISSION.md).
+                        preview, questions_truncated = _bound_question_previews(
+                            questions,
+                            max_items=_MAX_TASK_QUESTIONS,
+                            max_item_bytes=_MAX_TASK_QUESTION_BYTES,
+                            max_total_bytes=_MAX_TASK_QUESTIONS_TOTAL_BYTES,
+                        )
+                        entry["open_questions"] = preview
+                        if questions_truncated:
+                            entry["open_questions_truncated"] = True
                 claimed_status = str(res.get("claimed", {}).get("status") or "")[:24]
                 if claimed_status not in ("done", "unknown", ""):
                     entry["cs"] = claimed_status
@@ -2744,11 +3002,28 @@ def oh_bros_status(run_id: str | None = None) -> str:
     pending_review = _review_pending(tasks)
     if pending_review:
         payload["review_pending"] = pending_review
+    payload["pending_human_decisions"] = [
+        _bound_decision_questions(item)
+        for item in decisions["pending_human_decisions"]
+        if isinstance(item, dict)
+    ]
+    if decisions["assumptions"]:
+        # Re-bound at the MCP boundary: a single huge assumption must never starve the
+        # blocking decisions while `cap_mcp_json` trims to 4 KiB.
+        payload["assumptions"] = [
+            {
+                "task_id": str(item.get("task_id") or "")[:80],
+                "text": str(item.get("text") or "")[:240],
+            }
+            for item in decisions["assumptions"]
+            if isinstance(item, dict)
+        ]
     payload["tasks"] = compact_tasks
     payload["active_breakers"] = [
         {"key": b["key"], "state": b["state"], "kind": b["failure_kind"]}
         for b in breakers
     ]
+    _fit_first_pending_decision(payload)
     return cap_mcp_json(payload)
 
 

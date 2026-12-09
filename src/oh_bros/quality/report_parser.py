@@ -5,9 +5,36 @@ from __future__ import annotations
 import json
 import re
 
-from oh_bros.contracts import AccessMode, ClaimedReport, ParsedFinding, TaskBrief, TaskRole
+from oh_bros.contracts import (
+    AccessMode,
+    ClaimedReport,
+    ParsedFinding,
+    TaskBrief,
+    TaskProfile,
+    TaskRole,
+    normalize_task_profile,
+)
 
 _TOOL_DEGRADED_RE = re.compile(r"<\s*(?:invoke|function_calls|antml:invoke)\b", re.IGNORECASE)
+# Minimal evidence expectations for canonical profiles; custom/unknown profiles emit NO extra hint.
+_TASK_PROFILE_HINTS: dict[str, str] = {
+    TaskProfile.BUGFIX.value: (
+        "Bugfix profile: reproduce the failing behavior first, then add/update a regression test so the "
+        "fix satisfies `red_to_green` or a regression-test guard."
+    ),
+    TaskProfile.REFACTOR.value: (
+        "Refactor profile: lock existing observable behavior with tests before structural changes and keep "
+        "behavior unchanged."
+    ),
+    TaskProfile.PERF.value: (
+        "Perf profile: measure before/after on the same workload and report sample spread/variance alongside "
+        "functional test results."
+    ),
+    TaskProfile.INVESTIGATION.value: (
+        "Investigation profile: state hypotheses, primary-source evidence (`path:line`/output), and "
+        "falsification conditions without modifying behavior."
+    ),
+}
 # Only level 1-2 headings delimit report sections; `### ...` stays inside its parent body.
 _SECTION_RE = re.compile(
     r"^[ ]{0,3}(?:#{1,2})[ \t]+([A-Za-z][A-Za-z0-9 _\-/]{1,40})[ \t\r]*$",
@@ -309,6 +336,10 @@ def render_worker_prompt(
             "list inspected coverage and unverified gaps."
         )
         finding_kind = "gate"
+
+    profile_hint = _TASK_PROFILE_HINTS.get(normalize_task_profile(brief.task_profile) or "")
+    if profile_hint:
+        lines.append(profile_hint)
 
     lines.append(f"\n## Goal\n{brief.goal}")
 

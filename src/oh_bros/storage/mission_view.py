@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import re
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -10,6 +12,7 @@ from oh_bros.contracts import AccessMode, RiskLevel, TaskBrief
 from oh_bros.quality.verifier import merge_effective_checks
 from oh_bros.routing.lanes import ProcessLane, select_lane
 from oh_bros.routing.triage import triage_task_brief
+from oh_bros.runtime import load_runtime_checkpoint_readonly
 from oh_bros.storage.artifacts import write_text_atomic
 from oh_bros.workspace.project_contract import ProjectContract, load_project_contract
 
@@ -32,6 +35,84 @@ _WHITEBOX_KEYS: tuple[str, ...] = (
     "risk_effective",
     "ratchet_events",
     "friction_removed",
+)
+# Markdown emphasis/backticks may wrap the prefix (`` `assumption: ...` ``, ``**Assumption**: ...``).
+_ASSUMPTION_RE = re.compile(
+    r"^(?:[`*_]+)?\s*assumption\s*(?:[`*_]+)?\s*:\s*(?:[`*_]+)?",
+    re.IGNORECASE,
+)
+# Task states that mean a decision was already resolved interactively: a stale persisted
+# `runtime_interrupt` for such a task must never resurface as a blocking one-way door.
+_RESOLVED_INTERRUPT_TASK_STATES: frozenset[str] = frozenset(
+    {"accepted", "cancelled", "prepared", "queued", "running"}
+)
+# Terminal states whose `claimed.status` may still legitimately be a live `needs_decision`.
+_CLAIMED_BLOCKING_STATES: frozenset[str] = frozenset({"succeeded", "failed", "interrupted"})
+_SCOPE_PAYLOAD_KEYS: tuple[str, ...] = (
+    "affected_files",
+    "affected_paths",
+    "scope",
+    "write_scope",
+    "scope_violations",
+    "tampered_files",
+    "reverted_violations",
+    "reparse_violations",
+    "observed_paths",
+    "observed_files",
+    "diff_files",
+    "untracked_files",
+    "uncontracted_paths",
+    "uncovered_paths",
+    "uninspectable_binary_paths",
+    "files",
+    "paths",
+    "target",
+    "targets",
+    "conflicts",
+)
+_ONE_WAY_DOOR_OPTIONS: dict[str, tuple[tuple[str, str], ...]] = {
+    "needs_decision": (
+        ("continue", "send explicit guidance and re-run the same task"),
+        ("reroute", "start a fresh attempt (clean_base by default) with a revised brief or agent"),
+        ("cancel", "abandon the task without integrating its work"),
+    ),
+    "uncontracted_api_or_security": (
+        ("accept", "explicitly accept the API/schema/security boundary change and integrate the verified work"),
+        ("reroute", "revise the contract/scope and retry before any integration"),
+        ("cancel", "reject the boundary change and abandon the task"),
+    ),
+    "merge_conflict": (
+        ("continue", "resolve the conflict and re-verify the merged tree"),
+        ("reroute", "start a clean-base attempt against the latest integration head"),
+        ("cancel", "abandon the conflicting task"),
+    ),
+    "scope_or_tampering_violation": (
+        ("reroute", "retry from a clean base with the contracted scope enforced"),
+        ("cancel", "discard the evidence and abandon the task"),
+    ),
+    "same_cause_halt": (
+        ("reroute", "retry with a new agent/tier or revised instructions"),
+        ("cancel", "stop retrying and abandon the task"),
+    ),
+    "delivery_gate_unmet": (
+        ("continue", "provide the missing verification evidence and re-run the gate"),
+        ("reroute", "retry with the required checks explicitly in scope"),
+        ("cancel", "abandon the run without applying"),
+    ),
+    "apply_confirmation_required": (
+        ("apply", "operator explicitly applies the verified run to the main workspace"),
+        ("cancel", "keep the main workspace untouched and abandon the run"),
+    ),
+    "execution_failed": (
+        ("continue", "retry the same task with explicit guidance"),
+        ("reroute", "start a fresh attempt with a different agent or tier"),
+        ("cancel", "abandon the failed task"),
+    ),
+}
+_DEFAULT_DECISION_OPTIONS: tuple[tuple[str, str], ...] = (
+    ("continue", "send explicit guidance and re-run the same task"),
+    ("reroute", "start a fresh attempt with a revised brief or agent"),
+    ("cancel", "abandon the task without integrating its work"),
 )
 
 
@@ -323,8 +404,18 @@ def build_run_task_risk_meta(
     }
 
 
-def _clean_cell(value: str, limit: int = 120) -> str:
-    return value.replace("\n", " ").replace("|", "/").strip()[:limit]
+def _clean_cell(value: str, limit: int | None = 120) -> str:
+    # Markdown TABLE cells only: a literal `|` would break column alignment, so replace it.
+    # Collapse whitespace; `limit=None` keeps full text (MISSION.md is the unclipped source).
+    text = " ".join(value.replace("|", "/").split())
+    return text if limit is None else text[:limit]
+
+
+def _clean_prose(value: str, limit: int | None = None) -> str:
+    # Bullet-list/prose rendering: flatten ONLY line breaks (a literal `|`, internal spaces, and
+    # double spaces are meaningful shell text and must survive verbatim into MISSION.md).
+    text = re.sub(r"[\r\n]+", " ", value).strip()
+    return text if limit is None else text[:limit]
 
 
 def _format_ratchet_events(events: Any) -> str:
@@ -367,12 +458,456 @@ def _format_friction_removed(items: Any) -> str:
     return "; ".join(parts) if parts else "*(none)*"
 
 
+def split_open_questions(raw: Any) -> tuple[list[str], list[str]]:
+    """Split reported open questions into real questions and ``assumption:`` entries."""
+    if raw is None:
+        return [], []
+    items: list[Any]
+    if isinstance(raw, (list, tuple)):
+        items = list(raw)
+    else:
+        items = [raw]
+    questions: list[str] = []
+    assumptions: list[str] = []
+    for item in items:
+        if item is None:
+            continue
+        text = str(item).strip()
+        if not text:
+            continue
+        if _ASSUMPTION_RE.match(text):
+            assumptions.append(text)
+        else:
+            questions.append(text)
+    return questions, assumptions
+
+
+def _task_claimed(task: Mapping[str, Any]) -> dict[str, Any]:
+    raw = task.get("result_json")
+    if not isinstance(raw, (str, bytes, bytearray)) or not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError, RecursionError):
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    claimed = parsed.get("claimed")
+    return claimed if isinstance(claimed, dict) else {}
+
+
+def _task_questions(task: Mapping[str, Any]) -> tuple[list[str], list[str]]:
+    claimed = _task_claimed(task)
+    raw = claimed.get("open_questions")
+    if not isinstance(raw, list):
+        alt = task.get("open_questions")
+        raw = alt if isinstance(alt, list) else []
+    return split_open_questions(raw)
+
+
+def _task_state(task: Mapping[str, Any]) -> str:
+    return str(task.get("state") or "").strip().lower()
+
+
+def _claimed_status(task: Mapping[str, Any]) -> str:
+    return str(_task_claimed(task).get("status") or "").strip().lower()
+
+
+def _is_blocking_task_row(task: Mapping[str, Any]) -> bool:
+    """A task blocks only while it is actively waiting for a decision.
+
+    Active/resolved states (`prepared`, `queued`, `running`, `accepted`, `cancelled`) must never
+    resurrect a stale ``claimed.needs_decision`` left in `result_json` after `oh_bros_decide`.
+    """
+    state = _task_state(task)
+    return state == "needs_decision" or (
+        state in _CLAIMED_BLOCKING_STATES and _claimed_status(task) == "needs_decision"
+    )
+
+
+_APPLY_RESOLVED_STATES: frozenset[str] = frozenset({"applied", "applying"})
+_APPLY_STATUSES: frozenset[str] = frozenset({"applied", "cancelled"})
+_MERGE_CONFLICT_RESOLVED_STATES: frozenset[str] = frozenset({"prepared", "queued", "running", "cancelled"})
+
+
+def _apply_confirmation_resolved(run: Mapping[str, Any]) -> bool:
+    """True once the run is applied/applying (or already terminated)."""
+    applied_state = str(run.get("applied_state") or "").strip().lower()
+    return applied_state in _APPLY_RESOLVED_STATES or str(run.get("status") or "").strip().lower() in _APPLY_STATUSES
+
+
+def _conflicting_task_ids(interrupt: Mapping[str, Any]) -> list[str] | None:
+    """Conflicting task IDs (`task_id` + `conflicts` entries); `None` when malformed."""
+    tid = str(interrupt.get("task_id") or "").strip()
+    conflict_tids = [tid] if tid else []
+    payload = interrupt.get("escalation_payload")
+    if not isinstance(payload, Mapping) or "conflicts" not in payload:
+        return conflict_tids
+    raw_conflicts = payload.get("conflicts")
+    if raw_conflicts is None:
+        return conflict_tids
+    if not isinstance(raw_conflicts, list):
+        return None
+    for entry in raw_conflicts:
+        raw_ctid = entry.get("task_id") if isinstance(entry, Mapping) else entry
+        ctid = raw_ctid.strip() if isinstance(raw_ctid, str) else ""
+        if not ctid:
+            return None
+        if ctid not in conflict_tids:
+            conflict_tids.append(ctid)
+    return conflict_tids
+
+
+def _merge_conflict_resolved(
+    interrupt: Mapping[str, Any], tasks_by_id: Mapping[str, Mapping[str, Any]]
+) -> bool:
+    """Run-level merge conflict resolves once every conflicting task is active/resolved+integrated."""
+    conflict_tids = _conflicting_task_ids(interrupt)
+    if not conflict_tids:
+        return False
+    return all(
+        (row := tasks_by_id.get(ctid)) is not None
+        and (
+            _task_state(row) in _MERGE_CONFLICT_RESOLVED_STATES
+            or (_task_state(row) == "accepted" and bool(row.get("integrated")))
+        )
+        for ctid in conflict_tids
+    )
+
+
+def _collect_scope_values(raw: Any, out: list[str]) -> None:
+    if isinstance(raw, str):
+        # Flatten line breaks ONLY: internal, leading and trailing spaces are part of the real path.
+        text = re.sub(r"[\r\n]+", " ", raw)
+        if text.strip() and text not in out:
+            out.append(text)
+        return
+    if isinstance(raw, Mapping):
+        # Task/slice IDs are diagnostics, never file scope: never lift `task_id` into the scope.
+        for key in ("path", "file", "target", "overlaps"):
+            if key in raw:
+                _collect_scope_values(raw[key], out)
+        return
+    if isinstance(raw, (set, frozenset)):
+        sequence: list[Any] = sorted(raw, key=str)
+    elif isinstance(raw, (list, tuple)):
+        sequence = list(raw)
+    else:
+        return
+    for item in sequence:
+        _collect_scope_values(item, out)
+
+
+def _compact_scope(values: list[str]) -> list[str]:
+    """Deduplicate + flatten line breaks only: MISSION.md carries the full, unclipped scope."""
+    compact: list[str] = []
+    for value in values:
+        text = re.sub(r"[\r\n]+", " ", str(value))
+        if text.strip() and text not in compact:
+            compact.append(text)
+    return compact
+
+
+def _load_task_json(task: Mapping[str, Any], key: str) -> dict[str, Any]:
+    raw = task.get(key)
+    if not isinstance(raw, (str, bytes, bytearray)) or not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError, RecursionError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _task_concrete_scope(task: Mapping[str, Any]) -> list[str]:
+    """Concrete file paths/inspection targets declared by a task (never coarse review metadata)."""
+    values: list[str] = []
+    brief = _load_task_json(task, "brief_json")
+    observed = _load_task_json(task, "result_json").get("observed")
+    # Concrete write/observed paths outrank coarse `review_target`: an integration reviewer that
+    # reported `diff_files` must show those files, never the literal "integration" target.
+    for key in ("write_scope", "files"):
+        _collect_scope_values(brief.get(key), values)
+    for key in ("write_scope", "files"):
+        _collect_scope_values(task.get(key), values)
+    if isinstance(observed, Mapping):
+        for key in ("diff_files", "untracked_files"):
+            _collect_scope_values(observed.get(key), values)
+    if not values:
+        # Reviewer-declared/observed concrete paths: `review_paths` outranks the coarse target.
+        _collect_scope_values(brief.get("review_paths"), values)
+        _collect_scope_values(task.get("review_paths"), values)
+        if isinstance(observed, Mapping):
+            for key in ("scope_violations", "reverted_violations"):
+                _collect_scope_values(observed.get(key), values)
+    return _compact_scope(values)
+
+
+def _task_coarse_scope(task: Mapping[str, Any]) -> list[str]:
+    """Coarse review metadata (`review_target`: "integration" / a task ID), the last resort."""
+    values: list[str] = []
+    _collect_scope_values(_load_task_json(task, "brief_json").get("review_target"), values)
+    _collect_scope_values(task.get("review_target"), values)
+    return _compact_scope(values)
+
+
+def _task_scope(task: Mapping[str, Any]) -> list[str]:
+    concrete = _task_concrete_scope(task)
+    return concrete if concrete else _task_coarse_scope(task)
+
+
+def _collect_conflict_scope(
+    raw: Any,
+    out: list[str],
+    *,
+    tasks_by_id: Mapping[str, Mapping[str, Any]] | None,
+    task_ids_only: bool,
+) -> None:
+    """Resolve conflict entries: concrete paths win, conflicting task IDs expand to their scope.
+
+    `merge_conflict` payloads carry conflicting TASK IDs (never file paths) in `conflicts`; a raw
+    task ID must therefore never leak into the projected file scope, even when its row is absent.
+    """
+    if isinstance(raw, Mapping):
+        for key in ("path", "file", "target", "overlaps", "files", "affected_files"):
+            if key in raw:
+                _collect_scope_values(raw[key], out)
+        ctid = raw.get("task_id")
+        if isinstance(ctid, str) and tasks_by_id is not None:
+            conflicted = tasks_by_id.get(ctid.strip())
+            if conflicted is not None:
+                out.extend(_task_concrete_scope(conflicted))
+        return
+    if isinstance(raw, str):
+        conflicted = tasks_by_id.get(raw.strip()) if tasks_by_id is not None else None
+        if conflicted is not None:
+            out.extend(_task_concrete_scope(conflicted))
+        elif not task_ids_only:
+            _collect_scope_values(raw, out)
+        return
+    if isinstance(raw, (set, frozenset)):
+        sequence: list[Any] = sorted(raw, key=str)
+    elif isinstance(raw, (list, tuple)):
+        sequence = list(raw)
+    else:
+        _collect_scope_values(raw, out)
+        return
+    for item in sequence:
+        _collect_conflict_scope(item, out, tasks_by_id=tasks_by_id, task_ids_only=task_ids_only)
+
+
+def _interrupt_scope(
+    interrupt: Mapping[str, Any],
+    task: Mapping[str, Any] | None,
+    *,
+    tasks_by_id: Mapping[str, Mapping[str, Any]] | None = None,
+) -> list[str]:
+    values: list[str] = []
+    payload = interrupt.get("escalation_payload")
+    task_ids_only = str(interrupt.get("reason") or "").strip().lower() == "merge_conflict"
+    if isinstance(payload, Mapping):
+        # Only explicit path-bearing keys are scope. Arbitrary list payloads (`violations`,
+        # `trigger_ids`, `contract_paths`, task/slice IDs, ...) are diagnostics, never file scope.
+        for key in _SCOPE_PAYLOAD_KEYS:
+            if key not in payload:
+                continue
+            if key == "conflicts":
+                _collect_conflict_scope(
+                    payload[key], values, tasks_by_id=tasks_by_id, task_ids_only=task_ids_only
+                )
+            else:
+                _collect_scope_values(payload[key], values)
+    if task is not None:
+        # Union interrupt paths with the task's CONCRETE scope first. Coarse `review_target`
+        # ("integration" / a task ID) is only used when nothing concrete exists anywhere.
+        values.extend(_task_concrete_scope(task))
+    compact = _compact_scope(values)
+    if not compact and task is not None:
+        compact = _task_coarse_scope(task)
+    return compact
+
+
+def _decision_options(reason: str) -> list[dict[str, str]]:
+    effects = _ONE_WAY_DOOR_OPTIONS.get(reason, _DEFAULT_DECISION_OPTIONS)
+    return [{"action": action, "effect": effect} for action, effect in effects]
+
+
+def _task_revision(task: Mapping[str, Any] | None) -> int:
+    if task is None:
+        return 0
+    try:
+        return int(task.get("revision") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def build_human_decisions_projection(
+    *,
+    run: dict[str, Any],
+    tasks: list[dict[str, Any]],
+    runtime_checkpoint: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build a deterministic, read-only view of human-blocking doors and worker assumptions.
+
+    Only ``needs_decision`` states (and the persisted runtime interrupt) become blocking entries.
+    ``assumption:`` questions are always segregated and never enter ``pending_human_decisions``.
+    The ``run`` argument is accepted for a stable public signature; this projection performs no I/O.
+    """
+    task_rows = [task for task in tasks if isinstance(task, dict)]
+    by_id: dict[str, dict[str, Any]] = {}
+    for row in task_rows:
+        tid = str(row.get("task_id") or "").strip()
+        if tid and tid not in by_id:
+            by_id[tid] = row
+
+    pending: list[dict[str, Any]] = []
+    assumptions: list[dict[str, Any]] = []
+    non_blocking: list[dict[str, Any]] = []
+    needs_decision_interrupt_tids: set[str] = set()
+
+    # A checkpoint from a different run must be ignored entirely (never cross-project a door).
+    # Validate BOTH the top-level and nested `state.run_id`: either may be present, and they must
+    # both agree with the run (and each other) before any interrupt is trusted.
+    expected_run_id = str(run.get("run_id") or "")
+    if isinstance(runtime_checkpoint, dict):
+        declared_run_ids: list[str] = []
+        top_level_run_id = runtime_checkpoint.get("run_id")
+        if top_level_run_id is not None and str(top_level_run_id).strip():
+            declared_run_ids.append(str(top_level_run_id).strip())
+        checkpoint_state = runtime_checkpoint.get("state")
+        if isinstance(checkpoint_state, Mapping):
+            nested_run_id = checkpoint_state.get("run_id")
+            if nested_run_id is not None and str(nested_run_id).strip():
+                declared_run_ids.append(str(nested_run_id).strip())
+        mismatched = any(candidate != expected_run_id for candidate in declared_run_ids)
+        if mismatched or len(set(declared_run_ids)) > 1:
+            runtime_checkpoint = None
+
+    raw_state = runtime_checkpoint.get("state") if isinstance(runtime_checkpoint, dict) else None
+    if isinstance(raw_state, Mapping) and raw_state.get("status") == "interrupted_one_way_door":
+        interrupt = raw_state.get("interrupt")
+        if isinstance(interrupt, Mapping):
+            reason = str(interrupt.get("reason") or "").strip()
+            if reason:
+                tid = str(interrupt.get("task_id") or "").strip()
+                task_row = by_id.get(tid)
+                # Dispatch run-level reasons FIRST: the generic task-state shortcut would hide an
+                # apply door once the run was applied and a merge door on ONE resolved task.
+                if reason == "apply_confirmation_required":
+                    resolved = _apply_confirmation_resolved(run)
+                elif reason == "merge_conflict":
+                    resolved = _merge_conflict_resolved(interrupt, by_id)
+                else:
+                    # A task-level interrupt is stale once the task moved on to an active/resolved
+                    # state (continue/reroute/accept/cancel already happened). A `needs_decision`
+                    # interrupt is additionally resolved by a successful finish whose claim no longer
+                    # asks for a decision; other reasons (`uncontracted_api_or_security`, ...) stay
+                    # visible on `succeeded` until the operator explicitly resolves them.
+                    task_state = _task_state(task_row) if task_row is not None else ""
+                    resolved = bool(tid) and task_row is not None and (
+                        task_state in _RESOLVED_INTERRUPT_TASK_STATES
+                        or (
+                            reason == "needs_decision"
+                            and task_state == "succeeded"
+                            and _claimed_status(task_row) != "needs_decision"
+                        )
+                    )
+                if not resolved:
+                    entry: dict[str, Any] = {
+                        "source": "runtime_interrupt",
+                        "reason": reason,
+                        "task_id": tid,
+                        "detail": str(interrupt.get("detail") or ""),
+                        "scope": _interrupt_scope(interrupt, task_row, tasks_by_id=by_id),
+                        "options": _decision_options(reason),
+                        "revision": _task_revision(task_row),
+                    }
+                    if (
+                        reason == "needs_decision"
+                        and tid
+                        and task_row is not None
+                        and _is_blocking_task_row(task_row)
+                    ):
+                        # Dedup below drops the duplicate task entry: carry its questions here so
+                        # the human still sees every non-assumption question before deciding.
+                        needs_decision_interrupt_tids.add(tid)
+                        merged_questions, _ = _task_questions(task_row)
+                        if merged_questions:
+                            entry["questions"] = merged_questions
+                    pending.append(entry)
+
+    seen_task_ids: set[str] = set()
+    for row in task_rows:
+        tid = str(row.get("task_id") or "").strip()
+        if not tid or tid in seen_task_ids:
+            continue
+        seen_task_ids.add(tid)
+        questions, task_assumptions = _task_questions(row)
+        for text in task_assumptions:
+            assumptions.append({"task_id": tid, "text": text})
+        if _is_blocking_task_row(row):
+            if tid in needs_decision_interrupt_tids:
+                continue
+            pending.append(
+                {
+                    "source": "task_needs_decision",
+                    "reason": "needs_decision",
+                    "task_id": tid,
+                    "revision": _task_revision(row),
+                    "scope": _task_scope(row),
+                    "questions": questions,
+                    "options": _decision_options("needs_decision"),
+                }
+            )
+        else:
+            for text in questions:
+                non_blocking.append({"task_id": tid, "text": text})
+
+    return {
+        "pending_human_decisions": pending,
+        "assumptions": assumptions,
+        "non_blocking_questions": non_blocking,
+    }
+
+
+def _format_projection_scope(scope: Any) -> str:
+    if not isinstance(scope, list) or not scope:
+        return "*(unspecified)*"
+    parts: list[str] = []
+    for item in scope:
+        # Preserve leading/trailing spaces: `"  notes.md"` and `"notes.md"` are distinct files.
+        text = re.sub(r"[\r\n]+", " ", str(item))
+        if text.strip():
+            parts.append(f"`{text}`")
+    return ", ".join(parts) if parts else "*(unspecified)*"
+
+
+def _format_projection_options(options: Any) -> str:
+    if not isinstance(options, list) or not options:
+        return "*(none)*"
+    parts: list[str] = []
+    for option in options:
+        if not isinstance(option, Mapping):
+            continue
+        action = _clean_prose(str(option.get("action") or "?"), 32)
+        effect = _clean_prose(str(option.get("effect") or ""), 200)
+        parts.append(f"`{action}` — {effect}" if effect else f"`{action}`")
+    return "; ".join(parts) if parts else "*(none)*"
+
+
+def _format_projection_task(question: Mapping[str, Any], limit: int | None = 300) -> str:
+    tid = _clean_prose(str(question.get("task_id") or ""), 80)
+    text = _clean_prose(str(question.get("text") or ""), limit)
+    return f"- [`{tid}`] {text}"
+
+
 def render_mission_markdown(
     *,
     run: dict[str, Any],
     tasks: list[dict[str, Any]],
     breakers: list[dict[str, Any]] | None = None,
     task_risk_meta: dict[str, dict[str, Any]] | None = None,
+    runtime_checkpoint: dict[str, Any] | None = None,
 ) -> str:
     lines: list[str] = [
         f"# Oh-Bros Mission: `{run['run_id']}`",
@@ -380,15 +915,20 @@ def render_mission_markdown(
         f"- **Objective**: {run.get('objective') or '(unspecified)'}",
         f"- **Project**: `{run.get('project_root')}`",
         f"- **Base Commit**: `{run.get('base_commit') or 'non-git'}`",
-        f"- **Status**: `{run.get('status')}` (Updated: `{run.get('updated_at')}`)",
-        "",
-        "## 1. Tasks & Verification",
-        "",
-        "| Task | Role | Agent (Family) | State | Attempt | Digest |",
-        "| :--- | :--- | :--- | :--- | :---: | :--- |",
     ]
+    if run.get("integration_branch"):
+        lines.append(f"- **Integration Branch**: `{_clean_prose(str(run['integration_branch']))}`")
+    lines.extend(
+        [
+            f"- **Status**: `{run.get('status')}` (Updated: `{run.get('updated_at')}`)",
+            "",
+            "## 1. Tasks & Verification",
+            "",
+            "| Task | Role | Agent (Family) | State | Attempt | Digest |",
+            "| :--- | :--- | :--- | :--- | :---: | :--- |",
+        ]
+    )
 
-    open_questions: list[str] = []
     changed_files: set[str] = set()
     risk_rows: list[tuple[str, dict[str, Any]]] = []
 
@@ -401,8 +941,6 @@ def render_mission_markdown(
         if t.get("result_json"):
             try:
                 res = json.loads(t["result_json"])
-                for q in res.get("claimed", {}).get("open_questions", []):
-                    open_questions.append(f"- [`{t['task_id']}`] {q}")
                 obs = res.get("observed", {})
                 if isinstance(obs, dict):
                     res_observed = obs
@@ -459,11 +997,61 @@ def render_mission_markdown(
     else:
         lines.append("- *(none yet)*")
 
-    lines.extend(["", "## 3. Open Questions / Decisions Needed", ""])
-    if open_questions:
-        lines.extend(open_questions)
+    projection = build_human_decisions_projection(
+        run=run,
+        tasks=tasks,
+        runtime_checkpoint=runtime_checkpoint,
+    )
+    pending_decisions = projection["pending_human_decisions"]
+    assumptions = projection["assumptions"]
+    non_blocking_questions = projection["non_blocking_questions"]
+
+    lines.extend(
+        [
+            "",
+            "## 3. Open Questions / Decisions Needed",
+            "",
+            "### Pending Human Decisions (One-Way Doors)",
+            "",
+        ]
+    )
+    if not pending_decisions:
+        lines.append("- *(none)*")
+    else:
+        for decision in pending_decisions:
+            reason = _clean_prose(str(decision.get("reason") or "unknown"), 64)
+            tid = str(decision.get("task_id") or "")
+            revision = decision.get("revision")
+            header = f"- **`{reason}`**"
+            if tid:
+                header += f" — task `{tid}` (revision {revision})"
+            lines.append(header)
+            detail = str(decision.get("detail") or "")
+            if detail:
+                # MISSION.md is the full-text source behind `mission_ref`: never clip the door.
+                lines.append(f"  - Detail: {_clean_prose(detail, None)}")
+            if decision.get("scope"):
+                lines.append(f"  - Scope: {_format_projection_scope(decision.get('scope'))}")
+            questions = decision.get("questions")
+            if isinstance(questions, list) and questions:
+                lines.append("  - Questions:")
+                for question in questions:
+                    lines.append(f"    - {_clean_prose(str(question), None)}")
+            lines.append(f"  - Options: {_format_projection_options(decision.get('options'))}")
+
+    lines.extend(["", "### Worker Assumptions (Reversible / Non-Blocking)", ""])
+    if assumptions:
+        for assumption in assumptions:
+            # MISSION.md is the full-text source: never clip worker assumptions here.
+            lines.append(_format_projection_task(assumption, None))
     else:
         lines.append("- *(none)*")
+
+    if non_blocking_questions:
+        lines.extend(["", "### Other Open Questions", ""])
+        for question in non_blocking_questions:
+            # Non-blocking questions are likewise preserved in full (status only previews them).
+            lines.append(_format_projection_task(question, None))
 
     if breakers:
         open_b = [b for b in breakers if b.get("state") != "closed"]
@@ -478,6 +1066,9 @@ def render_mission_markdown(
     return "\n".join(lines) + "\n"
 
 
+_UNSET: Any = object()
+
+
 def update_mission_file(
     run_dir: Path,
     *,
@@ -485,11 +1076,21 @@ def update_mission_file(
     tasks: list[dict[str, Any]],
     breakers: list[dict[str, Any]] | None = None,
     task_risk_meta: dict[str, dict[str, Any]] | None = None,
+    runtime_checkpoint: Any = _UNSET,
 ) -> Path:
+    """Write MISSION.md, reading `runtime_state.json` only when the caller did not supply it.
+
+    Passing ``runtime_checkpoint=None`` means the caller already checked the disk and found no
+    checkpoint, so this helper must not perform a second (racy) read.
+    """
+    checkpoint = (
+        load_runtime_checkpoint_readonly(run_dir) if runtime_checkpoint is _UNSET else runtime_checkpoint
+    )
     content = render_mission_markdown(
         run=run,
         tasks=tasks,
         breakers=breakers,
         task_risk_meta=task_risk_meta,
+        runtime_checkpoint=checkpoint if isinstance(checkpoint, dict) else None,
     )
     return write_text_atomic(run_dir / "MISSION.md", content)

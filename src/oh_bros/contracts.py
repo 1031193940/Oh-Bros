@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import datetime, timezone
 from enum import StrEnum
 from typing import Any, Literal
@@ -86,6 +87,58 @@ class TaskRole(StrEnum):
     IMPLEMENT = "implement"
     VERIFY_REVIEW = "verify_review"
     VERIFY_UI = "verify_ui"
+
+
+class TaskProfile(StrEnum):
+    """Canonical task profiles.
+
+    ``TaskBrief.task_profile`` intentionally stays a free-form ``str`` so custom profiles such as
+    ``backend-heavy`` or ``core`` remain valid; this enum only names the aliases the host normalizes.
+    """
+
+    DEFAULT = "default"
+    BUGFIX = "bugfix"
+    REFACTOR = "refactor"
+    PERF = "perf"
+    INVESTIGATION = "investigation"
+
+
+_PROFILE_SEPARATORS_RE = re.compile(r"[\s_-]+")
+_TASK_PROFILE_ALIASES: dict[str, str] = {
+    "bugfix": TaskProfile.BUGFIX.value,
+    "bug-fix": TaskProfile.BUGFIX.value,
+    "fix-bug": TaskProfile.BUGFIX.value,
+    "refactor": TaskProfile.REFACTOR.value,
+    "refactoring": TaskProfile.REFACTOR.value,
+    "perf": TaskProfile.PERF.value,
+    "performance": TaskProfile.PERF.value,
+    "perf-issue": TaskProfile.PERF.value,
+    "hillclimb": TaskProfile.PERF.value,
+    "investigation": TaskProfile.INVESTIGATION.value,
+    "investigate": TaskProfile.INVESTIGATION.value,
+    "forensics": TaskProfile.INVESTIGATION.value,
+    "default": TaskProfile.DEFAULT.value,
+}
+
+
+def normalize_task_profile(raw: str | None) -> str | None:
+    """Canonicalize known task-profile aliases without narrowing custom free-form profiles.
+
+    Matching is case-insensitive and collapses ``-``, ``_`` and whitespace runs to a single ``-``,
+    so ``bugfix`` / ``bug-fix`` / ``BUG_FIX`` / ``bug fix`` all normalize to ``bugfix`` while
+    malformed strings such as ``p-erf`` never collide with a canonical alias. Leading/trailing
+    separators are preserved and never trimmed after collapsing, so legacy custom profiles such as
+    ``-bugfix-`` or ``_bugfix_`` pass through unchanged instead of colliding with ``bugfix``.
+    Unknown/custom profiles (for example ``backend-heavy`` or ``core``) are returned trimmed and
+    unchanged; blank input normalizes to ``None``.
+    """
+    if raw is None:
+        return None
+    stripped = raw.strip()
+    if not stripped:
+        return None
+    key = _PROFILE_SEPARATORS_RE.sub("-", stripped.casefold())
+    return _TASK_PROFILE_ALIASES.get(key, stripped)
 
 
 class RiskLevel(StrEnum):

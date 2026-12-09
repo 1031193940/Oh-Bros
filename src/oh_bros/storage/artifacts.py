@@ -11,8 +11,21 @@ from typing import Any
 MCP_MAX_BYTES = 4096
 ARTIFACT_PAGE_JSON_BYTES = 3600
 
-# List-valued keys that may be progressively trimmed to honour the byte cap.
-_TRIMMABLE_KEYS = ("agents", "tasks", "runs", "items", "candidates", "findings")
+# List-valued keys that may be progressively trimmed to honour the byte cap. `assumptions` is
+# first: non-blocking reversible assumptions must be shed before tasks/decisions are touched.
+_TRIMMABLE_KEYS = (
+    "assumptions",
+    "agents",
+    "tasks",
+    "ready_tasks",
+    "review_pending",
+    "active_breakers",
+    "pending_human_decisions",
+    "runs",
+    "items",
+    "candidates",
+    "findings",
+)
 # Reference fields that must survive even the last-resort envelope (they point to the full data on disk).
 _PRESERVED_REF_KEYS = (
     "error",

@@ -1,0 +1,136 @@
+"""Offline constant-anchored drift tests for the README/CLI/SKILL public surfaces.
+
+These tests read repository files directly (zero network / LLM / daemon) and assert the
+documented surface stays in lock-step with the code constants that define it, so future
+refactors cannot silently re-introduce README/CLI/SKILL drift.
+"""
+
+from __future__ import annotations
+
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from oh_bros import bench_suites
+from oh_bros.bench import VALID_SUITES
+from oh_bros.cli import build_parser
+from oh_bros.storage.sqlite_ledger import SCHEMA_VERSION
+from oh_bros.ui.app_tools import UI_TOOL_NAMES
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+README = REPO_ROOT / "README.md"
+MCP_SERVER_PY = REPO_ROOT / "src" / "oh_bros" / "mcp_server.py"
+APP_TOOLS_PY = REPO_ROOT / "src" / "oh_bros" / "ui" / "app_tools.py"
+PLUGIN_DIR = REPO_ROOT / "plugins" / "oh-bros"
+PACKAGED_PLUGIN_DIR = REPO_ROOT / "src" / "oh_bros" / "assets" / "plugin"
+DOC_SURFACES = ("rules/AGENTS.md", "skills/orchestrate/SKILL.md", "skills/review/SKILL.md")
+OH_BROS_TOKEN_RE = re.compile(r"\boh_bros_[a-z0-9_]+\b")
+
+
+def _registered_server_tools() -> set[str]:
+    """Model-visible tool names defined via `@mcp.tool()` in `mcp_server.py`."""
+    src = MCP_SERVER_PY.read_text(encoding="utf-8")
+    names = set(re.findall(r"@mcp\.tool\(\)\s*(?:@[\w.]+\s*)*def\s+(oh_bros_\w+)", src))
+    assert names, f"no @mcp.tool definitions found in {MCP_SERVER_PY}"
+    return names
+
+
+def _registered_ui_entrypoint() -> str:
+    src = APP_TOOLS_PY.read_text(encoding="utf-8")
+    names = set(re.findall(r'name="(oh_bros_\w+)"', src))
+    assert "oh_bros_dashboard" in names, "oh_bros_dashboard entrypoint missing from app_tools.py"
+    return "oh_bros_dashboard"
+
+
+SERVER_TOOLS = _registered_server_tools()
+DASHBOARD_TOOL = _registered_ui_entrypoint()
+MODEL_VISIBLE_TOOLS = SERVER_TOOLS | {DASHBOARD_TOOL}
+# Concrete app-only tool identifiers (the `oh_bros_ui_*` wildcard is prose, not an identifier).
+CONCRETE_UI_TOOLS = set(UI_TOOL_NAMES)
+
+
+def test_readme_anchors_schema_version_and_tool_surface() -> None:
+    readme = README.read_text(encoding="utf-8")
+    assert f"Schema v{SCHEMA_VERSION}" in readme
+    assert f"{len(SERVER_TOOLS)}-tool MCP server" in readme
+    missing = sorted(name for name in MODEL_VISIBLE_TOOLS if name not in readme)
+    assert not missing, f"README omits registered model-visible MCP tools: {missing}"
+
+
+def test_bench_suite_choices_track_valid_suites() -> None:
+    assert "phase3" in VALID_SUITES
+    assert VALID_SUITES is bench_suites.VALID_SUITES, "bench.VALID_SUITES must re-export the leaf tuple"
+    parser = build_parser()
+    for suite in ("all", *VALID_SUITES):
+        assert parser.parse_args(["bench", "--suite", suite]).suite == suite
+    with pytest.raises(SystemExit):
+        parser.parse_args(["bench", "--suite", "not-a-registered-suite"])
+
+
+def test_build_parser_accepts_phase3_without_importing_bench_or_mcp_server() -> None:
+    """Fresh interpreter: the latency-sensitive `hook` path must not pull the heavy bench/MCP stack."""
+    script = (
+        "import sys\n"
+        "from oh_bros.cli import build_parser\n"
+        "parser = build_parser()\n"
+        "assert parser.parse_args(['bench', '--suite', 'phase3']).suite == 'phase3'\n"
+        "heavy = sorted(name for name in ('oh_bros.bench', 'oh_bros.mcp_server') if name in sys.modules)\n"
+        "assert not heavy, heavy\n"
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    assert completed.returncode == 0, f"fresh import failed:\n{completed.stdout}\n{completed.stderr}"
+
+
+@pytest.mark.parametrize("rel", DOC_SURFACES)
+def test_packaged_plugin_files_stay_byte_identical(rel: str) -> None:
+    source = PLUGIN_DIR / rel
+    packaged = PACKAGED_PLUGIN_DIR / rel
+    assert source.read_bytes() == packaged.read_bytes(), f"packaged plugin drift: {rel}"
+
+
+@pytest.mark.parametrize("rel", DOC_SURFACES)
+def test_plugin_docs_tool_identifiers_registered_and_integrate_batch_not_promised(rel: str) -> None:
+    text = (PLUGIN_DIR / rel).read_text(encoding="utf-8")
+    # Scan EVERY `oh_bros_*` token, not just identifiers wrapped in backticks, so prose or table drift fails too.
+    identifiers = {m.group(0) for m in OH_BROS_TOKEN_RE.finditer(text)}
+    non_ui = {name for name in identifiers if not name.startswith("oh_bros_ui_")}
+    unregistered = sorted(non_ui - MODEL_VISIBLE_TOOLS)
+    assert not unregistered, f"{rel} references unregistered model-visible tools: {unregistered}"
+    assert "oh_bros_integrate_batch" not in text, f"{rel} promises a standalone oh_bros_integrate_batch tool"
+
+
+@pytest.mark.parametrize("rel", DOC_SURFACES)
+def test_plugin_docs_concrete_ui_tool_identifiers_registered(rel: str) -> None:
+    text = (PLUGIN_DIR / rel).read_text(encoding="utf-8")
+    identifiers = {m.group(0) for m in OH_BROS_TOKEN_RE.finditer(text)}
+    # The `oh_bros_ui_*` wildcard is matched by the token regex as the bare prefix `oh_bros_ui_`:
+    # it is prose, not a concrete app tool. Any other `oh_bros_ui_<name>` (e.g. a typo) must be
+    # registered in `UI_TOOL_NAMES`, so doc drift can never advertise a non-existent UI tool.
+    concrete_ui = {
+        name
+        for name in identifiers
+        if name.startswith("oh_bros_ui_") and name != "oh_bros_ui_"
+    }
+    unregistered = sorted(concrete_ui - CONCRETE_UI_TOOLS)
+    assert not unregistered, f"{rel} references unregistered app-only UI tools: {unregistered}"
+
+
+def test_orchestrate_skill_documents_non_deferred_write_task_finalization() -> None:
+    """Reverting the Item 1 clarification (read-only accept is a no-op) must fail this drift test."""
+    text = (PLUGIN_DIR / "skills/orchestrate/SKILL.md").read_text(encoding="utf-8")
+    assert "`integrate_batch` is NOT a standalone interactive MCP tool" in text
+    assert "non-deferred final **write-task**" in text
+    assert 'oh_bros_decide(decision="accept", defer_integration_verify=False)' in text
+    assert (
+        "accepting a read-only task produces no new merge and triggers 0 integration checks per `integrator.py`"
+        in text
+    )

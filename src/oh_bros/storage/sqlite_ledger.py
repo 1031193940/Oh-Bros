@@ -14,8 +14,10 @@ Schema history:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import posixpath
 import re
 import sqlite3
 import sys
@@ -36,8 +38,11 @@ from oh_bros.contracts import (
     RiskLevel,
     TaskBrief,
     TaskExecutionResult,
+    TaskProfile,
+    TaskRole,
     TaskState,
     VerificationCheckResult,
+    normalize_task_profile,
     utc_now_iso,
 )
 from oh_bros.workspace.project_contract import VerificationConfig
@@ -520,6 +525,191 @@ def _write_patterns(brief: TaskBrief) -> list[str]:
         if norm not in out:
             out.append(norm)
     return out
+
+
+# Review findings with these (sanitized) kinds are style nits and never become recurring patterns.
+_STYLE_FINDING_KINDS = frozenset(
+    {"style", "style_nit", "nit", "nits", "nitpick", "cosmetic", "format", "formatting", "naming"}
+)
+# Common line/column/range/GitHub-anchor suffixes: `:12`, `:12:4`, `:10-25`, `:10:1-25:4`,
+# `#L10`, `#L10-L25`, `:L10`, `:L10-L25`.
+_LOCATION_SUFFIX_RE = re.compile(
+    r"(?:#L\d+(?:C\d+)?(?:-L\d+(?:C\d+)?)?"
+    r"|:L?\d+(?::\d+)?(?:-L?\d+(?::\d+)?)?)$",
+    re.IGNORECASE,
+)
+_FINDING_KIND_RE = re.compile(r"[^a-z0-9_-]+")
+# Monotonic severity ranking: blocker > high > medium > low > info/other (unknown == lowest).
+_FINDING_SEVERITY_RANK: dict[str, int] = {
+    "blocker": 4,
+    "high": 3,
+    "medium": 2,
+    "low": 1,
+    "info": 0,
+}
+# Only high/blocker review findings become recurring advisory patterns.
+_TRACKED_FINDING_SEVERITIES: frozenset[str] = frozenset({"high", "blocker"})
+
+
+def _sanitize_finding_kind(kind: str) -> str:
+    sanitized = _FINDING_KIND_RE.sub("_", (kind or "").strip().casefold()).strip("_-")
+    # `ParsedFinding.kind` defaults to `note`; a coarse pattern needs a meaningful fallback.
+    return "issue" if sanitized in ("", "note") else sanitized
+
+
+def _normalize_finding_target(location: str, detail: str) -> str:
+    """Coarse, stable target: repo-relative POSIX path with any location suffix stripped."""
+    raw = (location or "").strip().strip("`").strip()
+    target = _LOCATION_SUFFIX_RE.sub("", raw).replace("\\", "/").strip()
+    # Collapse `src/./a.py` / `./src/a.py` (and redundant separators) to `src/a.py`.
+    target = posixpath.normpath(target) if target else ""
+    if target in ("", "."):
+        target = ""
+    if target:
+        return target
+    normalized_detail = " ".join((detail or "").split()).casefold() or "unspecified"
+    return hashlib.sha256(normalized_detail.encode("utf-8")).hexdigest()[:12]
+
+
+def _record_finding_pattern_in_tx(
+    conn: sqlite3.Connection,
+    *,
+    norm_project_root: str,
+    pattern_key: str,
+    event_key: str,
+    category: str,
+    severity: str,
+    summary: str,
+    suggested_check: str,
+    run_id: str,
+    now: str,
+) -> None:
+    """Idempotently record one pattern event and bump its aggregate row inside an open transaction.
+
+    Severity is monotonic and case-insensitive across BOTH the event bump and duplicate events
+    (`blocker > high > medium > low > info/other`): commit/reviewer order can never downgrade a
+    stored severity. Ranking is computed in Python for both paths so ANY Unicode whitespace
+    (e.g. U+00A0) is normalized identically instead of by SQLite's ASCII-only `trim()`.
+    """
+    severity_norm = severity.strip().casefold() or "info"
+    incoming_rank = _FINDING_SEVERITY_RANK.get(severity_norm, 0)
+    event = conn.execute(
+        "INSERT OR IGNORE INTO finding_pattern_events(norm_project_root, pattern_key, event_key, created_at) "
+        "VALUES (?, ?, ?, ?)",
+        (norm_project_root, pattern_key, event_key, now),
+    )
+    existing = conn.execute(
+        "SELECT severity FROM finding_patterns WHERE norm_project_root = ? AND pattern_key = ?",
+        (norm_project_root, pattern_key),
+    ).fetchone()
+    existing_severity = str(existing["severity"]).strip().casefold() if existing is not None else ""
+    stored_rank = _FINDING_SEVERITY_RANK.get(existing_severity, 0)
+    effective_severity = severity_norm
+    if existing is not None and incoming_rank < stored_rank:
+        effective_severity = existing_severity or str(existing["severity"])
+    if event.rowcount:
+        if existing is None:
+            conn.execute(
+                "INSERT INTO finding_patterns(norm_project_root, pattern_key, category, severity, summary, "
+                "suggested_check, last_run_id, last_seen_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (norm_project_root, pattern_key, category, severity_norm, summary, suggested_check,
+                 run_id, now, now),
+            )
+        else:
+            conn.execute(
+                "UPDATE finding_patterns SET occurrences = occurrences + 1, category = ?, severity = ?, "
+                "summary = ?, suggested_check = ?, last_run_id = ?, last_seen_at = ? "
+                "WHERE norm_project_root = ? AND pattern_key = ?",
+                (category, effective_severity, summary, suggested_check, run_id, now,
+                 norm_project_root, pattern_key),
+            )
+        return
+    # Duplicate event (a second cross-family reviewer on the same target): never bump
+    # `occurrences`, but take the max severity so cross-reviewer commit order is commutative.
+    if existing is not None and incoming_rank >= stored_rank:
+        conn.execute(
+            "UPDATE finding_patterns SET severity = ?, summary = ?, last_seen_at = ? "
+            "WHERE norm_project_root = ? AND pattern_key = ?",
+            (severity_norm, summary, now, norm_project_root, pattern_key),
+        )
+
+
+def _record_review_finding_patterns_in_tx(
+    conn: sqlite3.Connection,
+    *,
+    task_row: sqlite3.Row,
+    result: TaskExecutionResult,
+    now: str,
+) -> int:
+    """Record high/blocker review findings as recurring, advisory-only patterns.
+
+    Runs inside the caller's result-commit transaction. Every lookup and event key is anchored on
+    the *authoritative* ``tasks.run_id`` (never the caller-supplied ``result.run_id``); a mismatched
+    ``result.run_id`` fails closed so a CLI commit can never write findings into another run's
+    project. The event key is anchored on the *reviewed target* (never the attempt or reviewer), so
+    retries and multiple cross-family reviewers that flag the same defect on the same write task /
+    integration target contribute at most one occurrence. Findings sharing one ``(kind, target)``
+    pattern within a single review are deduplicated to the highest severity (``blocker`` > ``high``)
+    rather than first-input order. Returns the number of distinct patterns touched.
+    """
+    if str(task_row["role"]) != TaskRole.VERIFY_REVIEW.value:
+        return 0
+    if result.state != TaskState.SUCCEEDED:
+        return 0
+    run_id = str(task_row["run_id"])
+    if result.run_id and str(result.run_id) != run_id:
+        return 0
+    selected = [
+        finding
+        for finding in result.claimed.findings
+        if finding.severity.strip().casefold() in _TRACKED_FINDING_SEVERITIES
+        and re.sub(r"[-_]+", "_", _sanitize_finding_kind(finding.kind)) not in _STYLE_FINDING_KINDS
+    ]
+    if not selected:
+        return 0
+    run_row = conn.execute(
+        "SELECT project_root, norm_project_root FROM runs WHERE run_id = ?", (run_id,)
+    ).fetchone()
+    if run_row is None:
+        return 0
+    norm_root = str(run_row["norm_project_root"] or "").strip()
+    if not norm_root:
+        project_root = str(run_row["project_root"] or "").strip()
+        if not project_root:
+            return 0
+        norm_root = normalize_project_root(project_root)
+
+    brief = _brief_from_json(task_row["brief_json"])
+    review_target = ((brief.review_target if brief is not None else None) or "").strip()
+    event_key = f"{run_id}:{review_target or str(task_row['task_id'])}"
+    # pattern_key -> (severity rank, severity, summary); a later finding upgrades only on higher severity.
+    best: dict[str, tuple[int, str, str]] = {}
+    for finding in selected:
+        severity = finding.severity.strip().casefold()
+        pattern_key = (
+            f"finding:{_sanitize_finding_kind(finding.kind)}:"
+            f"{_normalize_finding_target(finding.location, finding.detail)}"
+        )
+        rank = _FINDING_SEVERITY_RANK[severity]
+        current = best.get(pattern_key)
+        if current is not None and current[0] >= rank:
+            continue
+        best[pattern_key] = (rank, severity, " ".join((finding.detail or "").split())[:300])
+
+    for pattern_key, (_, severity, summary) in best.items():
+        _record_finding_pattern_in_tx(
+            conn,
+            norm_project_root=norm_root,
+            pattern_key=pattern_key,
+            event_key=event_key,
+            category="review_finding",
+            severity=severity,
+            summary=summary,
+            suggested_check="",
+            run_id=run_id,
+            now=now,
+        )
+    return len(best)
 
 
 class Ledger:
@@ -1718,12 +1908,18 @@ class Ledger:
         with self._tx(immediate=True) as conn:
             task = conn.execute(
                 """
-                SELECT attempt, state, role, last_failure_sig, failure_streak, last_counted_attempt
+                SELECT task_id, run_id, attempt, state, role, brief_json,
+                       last_failure_sig, failure_streak, last_counted_attempt
                 FROM tasks WHERE task_id = ?
                 """,
                 (result.task_id,),
             ).fetchone()
             if task is None:
+                return False
+            if str(task["run_id"]) != str(result.run_id or ""):
+                # Ownership is checked before ANY task/telemetry/lease mutation, mirroring
+                # `submit_native_result`: a result for run B — including one with an EMPTY caller
+                # run_id — can never commit into run A.
                 return False
             if int(task["attempt"]) != result.attempt:
                 # Stale runner fenced out!
@@ -1827,6 +2023,8 @@ class Ledger:
                 self.record_check_runs(
                     result.run_id, result.task_id, result.attempt, checks, cache_hits=cache_hits, _conn=conn, _now=now
                 )
+            if task["role"] == TaskRole.VERIFY_REVIEW.value and result.state == TaskState.SUCCEEDED:
+                _record_review_finding_patterns_in_tx(conn, task_row=task, result=result, now=now)
             conn.execute(
                 "UPDATE runs SET updated_at = ? WHERE run_id = ?", (now, result.run_id)
             )
@@ -2070,7 +2268,11 @@ class Ledger:
         required = {ac.id for ac in brief.acceptance_criteria if (ac.check or "").strip()} if brief else set()
         required.update(expected_check_ids or [])
         is_write = brief.access == AccessMode.WRITE if brief is not None else task["access"] == AccessMode.WRITE.value
-        bugfix = is_write and brief is not None and brief.task_profile == "bugfix"
+        bugfix = (
+            is_write
+            and brief is not None
+            and normalize_task_profile(brief.task_profile) == TaskProfile.BUGFIX.value
+        )
         if state == TaskState.PREPARED.value and not (
             task["worktree_path"] and not task["prompt_path"] and not raw and brief and not required
         ):
@@ -2658,20 +2860,18 @@ class Ledger:
         root = normalize_project_root(project_root)
         with self._tx(immediate=True) as conn:
             now = utc_now_iso()
-            event = conn.execute(
-                "INSERT OR IGNORE INTO finding_pattern_events(norm_project_root, pattern_key, event_key, created_at) "
-                "VALUES (?, ?, ?, ?)", (root, pattern_key, event_key, now),
+            _record_finding_pattern_in_tx(
+                conn,
+                norm_project_root=root,
+                pattern_key=pattern_key,
+                event_key=event_key,
+                category=category,
+                severity=severity,
+                summary=summary,
+                suggested_check=suggested_check,
+                run_id=run_id,
+                now=now,
             )
-            if event.rowcount:
-                conn.execute(
-                    """INSERT INTO finding_patterns(norm_project_root, pattern_key, category, severity, summary,
-                               suggested_check, last_run_id, last_seen_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                       ON CONFLICT(norm_project_root, pattern_key) DO UPDATE SET occurrences=occurrences+1,
-                           category=excluded.category, severity=excluded.severity, summary=excluded.summary,
-                           suggested_check=excluded.suggested_check, last_run_id=excluded.last_run_id,
-                           last_seen_at=excluded.last_seen_at""",
-                    (root, pattern_key, category, severity, summary, suggested_check, run_id, now, now),
-                )
             row = conn.execute("SELECT * FROM finding_patterns WHERE norm_project_root = ? AND pattern_key = ?",
                                (root, pattern_key)).fetchone()
             return dict(row)
@@ -2983,6 +3183,8 @@ class Ledger:
                     result_fixed.observed.output_tokens,
                 ),
             )
+            if task["role"] == TaskRole.VERIFY_REVIEW.value and result_fixed.state == TaskState.SUCCEEDED:
+                _record_review_finding_patterns_in_tx(conn, task_row=task, result=result_fixed, now=now)
             conn.execute("UPDATE runs SET updated_at = ? WHERE run_id = ?", (now, result.run_id))
             row = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (result.task_id,)).fetchone()
             return dict(row)

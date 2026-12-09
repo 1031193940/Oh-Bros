@@ -51,6 +51,7 @@ from oh_bros.routing.ratchet import evaluate_diff_ast_ratchet
 from oh_bros.routing.triage import triage_task_brief
 from oh_bros.storage.artifacts import write_text_atomic
 from oh_bros.storage.sqlite_ledger import Ledger, normalize_project_root
+from oh_bros.workspace.context_pack import _open_file_fd_safe
 from oh_bros.workspace.feature_partitioner import PartitionPlan, validate_and_partition_feature
 from oh_bros.workspace.integrator import (
     _DEFERRED_MARKER,
@@ -100,6 +101,7 @@ ONE_WAY_DOOR_TRIGGERS: frozenset[str] = frozenset(
 # Ratchet triggers that represent API/schema/security boundary movement.
 _CONTRACT_RATCHET_TRIGGERS = frozenset({"S7", "A1", "A3"})
 _CHECKPOINT_NAME = "runtime_state.json"
+_MAX_CHECKPOINT_READ_BYTES = 16 * 1024 * 1024
 _INTERRUPT_PRIORITY: dict[str, int] = {
     "needs_decision": 0,
     "scope_or_tampering_violation": 1,
@@ -365,6 +367,49 @@ def _assert_no_checkpoint_collision(
                         f"run_id {stored_id!r}, refusing to overwrite for {safe_run_id!r}"
                     )
     return resolved_cp
+
+
+def _reject_json_constant(value: str) -> None:
+    """Reject non-standard JSON constants (`NaN`, `Infinity`, `-Infinity`) from checkpoints."""
+    raise ValueError(f"non-standard JSON constant in runtime checkpoint: {value}")
+
+
+def load_runtime_checkpoint_readonly(run_dir: Path) -> dict[str, Any] | None:
+    """Read `<run_dir>/runtime_state.json` without creating or mutating anything on disk.
+
+    The payload is read through a descriptor-bound open (POSIX ``O_NOFOLLOW`` + ``dir_fd``,
+    Windows ``GetFinalPathNameByHandleW`` containment) so a symlink/reparse swap between the
+    lexical checks and the read cannot escape ``run_dir``. Returns ``None`` when the run
+    directory or checkpoint is a symlink/reparse point, the checkpoint is missing, unreadable,
+    not strict UTF-8 JSON, or not a JSON object. This helper intentionally never creates
+    directories and never writes any file.
+    """
+    try:
+        run_path = Path(run_dir)
+        if _is_symlink_or_reparse(run_path):
+            return None
+        checkpoint = run_path / _CHECKPOINT_NAME
+        if _is_symlink_or_reparse(checkpoint):
+            return None
+        run_resolved = run_path.resolve()
+        with _open_file_fd_safe(run_path, run_resolved, _CHECKPOINT_NAME) as fd:
+            if fd is None:
+                return None
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > _MAX_CHECKPOINT_READ_BYTES:
+                    return None
+                chunks.append(chunk)
+            raw = b"".join(chunks)
+        payload = json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant)
+    except (OSError, UnicodeError, ValueError, TypeError, RecursionError):
+        return None
+    return payload if isinstance(payload, dict) else None
 
 
 @contextmanager
@@ -5370,4 +5415,5 @@ __all__ = [
     "ONE_WAY_DOOR_TRIGGERS",
     "OneWayDoorInterrupt",
     "detect_one_way_door",
+    "load_runtime_checkpoint_readonly",
 ]

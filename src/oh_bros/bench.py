@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, TypeGuard
 
 from oh_bros import hooks_cmd, mcp_server
+from oh_bros.bench_suites import VALID_SUITES
 from oh_bros.contracts import (
     AcceptanceCriterion,
     AccessMode,
@@ -68,7 +69,6 @@ from oh_bros.workspace.isolation import PreparedWorkspace, observe_workspace_cha
 from oh_bros.workspace.project_contract import ProjectContract, VerificationConfig
 from oh_bros.workspace.scope_guard import enforce_and_revert_out_of_scope
 
-VALID_SUITES: tuple[str, ...] = ("speed", "telemetry", "quality", "meta", "benchmark1", "phase3")
 _PHASE_SECOND_KEYS: tuple[str, ...] = (
     "prepare_s",
     "worktree_s",

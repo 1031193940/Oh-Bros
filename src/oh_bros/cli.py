@@ -415,10 +415,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_clean.add_argument("--project-dir", type=Path, default=None)
 
     # bench
+    from oh_bros.bench_suites import VALID_SUITES  # zero-dependency leaf: never pull `bench`/`mcp_server` into `hook`
+
     p_bench = sub.add_parser("bench", help="Run offline speed, telemetry, quality, and meta regression benchmarks.")
     p_bench.add_argument(
         "--suite",
-        choices=["all", "speed", "quality", "telemetry", "meta", "benchmark1"],
+        choices=["all", *VALID_SUITES],
         default="all",
         help="Benchmark suite to run (default: all).",
     )
