@@ -1717,8 +1717,16 @@ def evaluate_diff_ast_ratchet(
     # A3: security-execution surface change (including arguments inside a multiline subprocess call,
     # even when the opening call line is far above the hunk).
     if (
-        any(_A3_RE.search(_strip_inline_comment(text)) for _, text in changed)
-        or any(_SUBPROCESS_EXEC_KWARG_RE.search(_strip_inline_comment(text)) for _, text in changed)
+        any(
+            _A3_RE.search(_strip_inline_comment(text) if path.lower().endswith((".py", ".pyi")) else text)
+            for path, text in changed
+        )
+        or any(
+            _SUBPROCESS_EXEC_KWARG_RE.search(
+                _strip_inline_comment(text) if path.lower().endswith((".py", ".pyi")) else text
+            )
+            for path, text in changed
+        )
         or _changed_within_multiline(diff_text, _SUBPROCESS_CALL_RE)
         or _ast_dangerous_call_change_hits(
             project_root, added, hunks=parsed.hunks, ast_cache=ast_cache

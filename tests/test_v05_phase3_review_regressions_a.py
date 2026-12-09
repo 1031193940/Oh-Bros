@@ -6562,6 +6562,17 @@ def test_r14_ratchet_deleting_arg_in_multiline_subprocess_call_fires_a3(tmp_path
     assert out_subproc_comment.risk_after == RiskLevel.LOW
     assert out_subproc_comment.matched_triggers == []
 
+    # C preprocessor directives (`#define`) MUST NOT be stripped as Python `#` comments!
+    c_old = "#define FILE_FLAGS (O_RDONLY | O_NOFOLLOW)\n"
+    c_new = "#define FILE_FLAGS O_RDONLY\n"
+    out_c_define = evaluate_diff_ast_ratchet(
+        current_risk=RiskLevel.LOW,
+        diff_text=diff(c_old, c_new, "src/io.c"),
+        project_root=tmp_path,
+    )
+    assert out_c_define.risk_after == RiskLevel.HIGH
+    assert "A3" in out_c_define.matched_triggers
+
 
 def test_r14_isolated_verify_rehydrates_real_venv_when_git_tracks_venv_gitkeep(
     tmp_path, monkeypatch
