@@ -521,7 +521,7 @@ def test_pool_release_deduplicates_and_rejects_wrong_key() -> None:
 
     # 2. Releasing a checked-out session under a DIFFERENT key closes/discards it and refuses cross-bucket insert.
     s1_again, hit2 = pool.acquire(key_a, _make_mock)
-    assert hit2 is True and s1_again is s1
+    assert hit2 is True and s1_again == s1 and s1_again is not s1
     assert pool.release(key_b, s1_again, healthy=True) is False
     assert pool.size() == 0
     assert s1.close.called is True
@@ -540,7 +540,7 @@ def test_pool_release_deduplicates_and_rejects_wrong_key() -> None:
 
 
 def _prepare_cli_resume_task(tmp_path: Path, *, request_id: str) -> tuple[Any, Ledger, str]:
-    project = tmp_path / f"proj_{request_id}"
+    project = tmp_path / "proj"
     project.mkdir(parents=True, exist_ok=True)
     (project / "app.txt").write_text("hello", encoding="utf-8")
     (project / ".oh-bros.yaml").write_text(
@@ -719,7 +719,7 @@ def test_pool_lease_token_and_owner_thread_prevent_stale_release_steal() -> None
     assert pool.size() == 1
 
     s2, hit2, tok_b = pool.acquire_with_lease(key, _make_mock)
-    assert hit2 is True and s2 is s1 and tok_b > tok_a
+    assert hit2 is True and s2 == s1 and s2 is not s1 and tok_b > tok_a
     assert pool.size() == 0
 
     # Stale caller A retries release with tok_a (unhealthy AND healthy AND wrong key).
@@ -757,7 +757,7 @@ def test_pool_lease_token_and_owner_thread_prevent_stale_release_steal() -> None
     t_b.start()
     try:
         assert acquired_by_b.wait(timeout=5.0)
-        assert b_holder["hit"] is True and b_holder["session"] is s1
+        assert b_holder["hit"] is True and b_holder["session"] == s1 and b_holder["session"] is not s1
         # Main thread (NOT owner thread) attempts stale duplicate release without lease_token.
         assert pool.release(key, s1, healthy=False) is False
         assert pool.release(key, s1, healthy=True) is False
@@ -771,13 +771,13 @@ def test_pool_lease_token_and_owner_thread_prevent_stale_release_steal() -> None
 
     # 3. Context-manager checkout releases healthy on clean exit and unhealthy on exception.
     with pool.checkout(key, _make_mock) as (s_ctx, hit_ctx, tok_ctx):
-        assert hit_ctx is True and s_ctx is s1 and tok_ctx > tok_b
+        assert hit_ctx is True and s_ctx == s1 and s_ctx is not s1 and tok_ctx > tok_b
         assert pool.size() == 0
     assert pool.size() == 1 and s1.close.called is False
 
     with pytest.raises(RuntimeError, match="boom"):
         with pool.checkout(key, _make_mock) as (s_fail, hit_fail, _tok_fail):
-            assert hit_fail is True and s_fail is s1
+            assert hit_fail is True and s_fail == s1 and s_fail is not s1
             raise RuntimeError("boom")
     assert pool.size() == 0 and s1.close.called is True
 
@@ -1007,10 +1007,12 @@ def test_non_git_stage1_workspace_copies_from_integration_worktree_skipping_mark
                     ".oh-bros-verify-deferred.json",
                     ".oh-bros-proof.json",
                     ".oh-bros-failed.json",
-                    "manifest.json",
+                    ".oh-bros-hydrate.stamp",
                 )
                 if (cwd / m).exists()
             ]
+            seen_in_stage1["root_manifest"] = (cwd / "manifest.json").is_file()
+            seen_in_stage1["plugin_manifest"] = (cwd / "plugin" / "manifest.json").is_file()
             script = (
                 "from pathlib import Path\n"
                 "assert Path('contracts.py').read_text(encoding='utf-8').strip() == 'CONTRACT = \"v1\"'\n"
@@ -1047,16 +1049,26 @@ def test_non_git_stage1_workspace_copies_from_integration_worktree_skipping_mark
     int_wt = Path(outcome0.integration_worktree)
     assert (int_wt / "contracts.py").is_file()
 
-    # Drop synthetic internal markers inside integration_worktree to verify runner skips them.
-    for marker in (".oh-bros-verify-deferred.json", ".oh-bros-proof.json", ".oh-bros-failed.json", "manifest.json"):
+    # Drop real project manifest files AND synthetic internal markers inside integration_worktree.
+    (int_wt / "manifest.json").write_text('{"name":"root"}\n', encoding="utf-8")
+    (int_wt / "plugin").mkdir(parents=True, exist_ok=True)
+    (int_wt / "plugin" / "manifest.json").write_text('{"name":"plugin"}\n', encoding="utf-8")
+    for marker in (
+        ".oh-bros-verify-deferred.json",
+        ".oh-bros-proof.json",
+        ".oh-bros-failed.json",
+        ".oh-bros-hydrate.stamp",
+    ):
         (int_wt / marker).write_text("{}", encoding="utf-8")
 
-    # Stage 1: MUST copy from integration_worktree (seeing contracts.py) and skip internal markers.
+    # Stage 1: MUST copy from integration_worktree (seeing contracts.py + project manifest.json) and skip markers.
     res1 = runner.execute_task(tid1, paths=paths)
     assert res1.state == TaskState.SUCCEEDED, res1.observed.failure_detail
     assert seen_in_stage1["has_contract"] is True
     assert seen_in_stage1["contract_text"].strip() == 'CONTRACT = "v1"'
     assert seen_in_stage1["markers_present"] == []
+    assert seen_in_stage1["root_manifest"] is True
+    assert seen_in_stage1["plugin_manifest"] is True
     assert res1.observed.scope_violations == []
     assert res1.observed.reverted_violations == []
     touched1 = set(res1.observed.diff_files) | set(res1.observed.untracked_files)
@@ -1254,3 +1266,523 @@ def test_ui_service_ignores_stale_attempt1_result_json_phase_timings_on_attempt2
     timings1 = service.task_view(view, row1, {})["phase_timings"]
     assert timings1["worktree_s"] == 2.0
     assert timings1["process_warm_hit"] is True
+
+
+# ── Codex Part B Round-3 Blind Review Regressions ────────────────────────────
+
+
+def test_r3_same_thread_legacy_stale_release_proxy_does_not_steal_live_borrower() -> None:
+    pool = ACPTransportPool(max_idle=4, idle_ttl_s=120.0)
+    key = ACPTransportKey("bin", "/dir/same-thread", "env-1", "read_only", "native", True)
+    raw_created: list[Mock] = []
+
+    def _make_mock() -> Mock:
+        m = Mock(is_transport_alive=Mock(return_value=True), close=Mock())
+        raw_created.append(m)
+        return m
+
+    # Borrower A acquires lease1 and releases it back to idle.
+    lease1, hit1 = pool.acquire(key, _make_mock)
+    assert hit1 is False
+    assert len(raw_created) == 1
+    assert lease1 == raw_created[0]
+    assert pool.release(key, lease1, healthy=True) is True
+    assert pool.size() == 1
+
+    # Borrower B acquires lease2 on the EXACT SAME THREAD (reusing underlying raw_created[0]).
+    lease2, hit2 = pool.acquire(key, _make_mock)
+    assert hit2 is True
+    assert len(raw_created) == 1
+    assert lease2 == lease1
+    assert lease2 == raw_created[0]
+    assert lease2 is not lease1
+    assert pool.size() == 0
+
+    # Borrower A calls stale legacy release(key, lease1) WITHOUT lease_token on the SAME THREAD.
+    assert pool.release(key, lease1, healthy=False) is False
+    assert pool.release(key, lease1, healthy=True) is False
+    assert raw_created[0].close.called is False
+    assert pool.size() == 0
+
+    # Passing the raw unwrapped session directly without proxy or matching lease_token MUST also be refused.
+    assert pool.release(key, raw_created[0], healthy=False) is False
+    assert pool.release(key, raw_created[0], healthy=True) is False
+    assert raw_created[0].close.called is False
+    assert pool.size() == 0
+
+    # Borrower B releases lease2 cleanly and returns the underlying transport to the idle pool.
+    assert pool.release(key, lease2, healthy=True) is True
+    assert pool.size() == 1
+    assert raw_created[0].close.called is False
+
+    # Stale duplicate release of lease2 after release MUST also fail cleanly.
+    assert pool.release(key, lease2, healthy=False) is False
+    assert pool.size() == 1
+    assert raw_created[0].close.called is False
+
+    pool.close_all()
+    assert pool.size() == 0
+    assert raw_created[0].close.called is True
+
+
+def test_r3_stderr_chunk_read_before_io_lock_during_rebind_does_not_leak(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    attempt_a = tmp_path / "attempt_a"
+    attempt_b = tmp_path / "attempt_b"
+    attempt_a.mkdir()
+    attempt_b.mkdir()
+    log_a = attempt_a / "stderr.log"
+    log_b = attempt_b / "stderr.log"
+
+    wd_a = ActivityWatchdog(15.0)
+    wd_b = ActivityWatchdog(15.0)
+    wd_b_lines: list[str] = []
+    orig_mark_b = wd_b.mark_stderr
+
+    def _record_b(line: str) -> None:
+        wd_b_lines.append(line)
+        orig_mark_b(line)
+
+    wd_b.mark_stderr = _record_b  # type: ignore[method-assign]
+
+    sess = ACPClientSession(
+        binary="fixture",
+        work_dir=tmp_path,
+        attempt_dir=attempt_a,
+        env={},
+        access=AccessMode.READ_ONLY,
+        sandbox_mode=SANDBOX_NATIVE,
+        disable_shell_tools=True,
+        watchdog=wd_a,
+        tracker=_tracker(attempt_a, 1),
+        events_file=attempt_a / "events.ndjson",
+        stderr_file=log_a,
+        append_logs=False,
+        lease_lost=threading.Event(),
+    )
+    sess._transport_opened = True
+    sess._mp = Mock(poll=Mock(return_value=None), popen=Mock(pid=1234, stderr=object()))
+    sess._open_attempt_io(append=False)
+
+    # Verify detach_session() sets _io_detached=True and advances _rebound_at_ns.
+    rebound_initial = sess._rebound_at_ns
+    assert sess.detach_session() is True
+    assert sess._io_detached is True
+    assert sess._rebound_at_ns > rebound_initial
+
+    # Re-open Attempt A so we can deterministically pause _stderr_reader AFTER _read_chunk + timestamp
+    # and BEFORE acquiring _io_lock, then run rebind_attempt() to Attempt B.
+    sess._open_attempt_io(append=False)
+    assert sess._io_detached is False
+
+    chunk_ts_captured = threading.Event()
+    allow_stale_chunk_lock = threading.Event()
+    allow_b_chunk = threading.Event()
+    read_step = 0
+
+    def _fake_read_chunk(_stream: Any, _size: int) -> bytes:
+        nonlocal read_step
+        read_step += 1
+        if read_step == 1:
+            return b"stale-from-attempt-A\n"
+        if read_step == 2:
+            assert allow_b_chunk.wait(timeout=5.0)
+            return b"fresh-from-attempt-B\n"
+        return b""
+
+    real_next_io_ns = sess._next_io_ns
+    stale_blocked_once = False
+
+    def _hooked_next_io_ns() -> int:
+        nonlocal stale_blocked_once
+        ts = real_next_io_ns()
+        if not stale_blocked_once and threading.current_thread() is reader_thread:
+            stale_blocked_once = True
+            chunk_ts_captured.set()
+            assert allow_stale_chunk_lock.wait(timeout=5.0)
+        return ts
+
+    monkeypatch.setattr(acp, "_read_chunk", _fake_read_chunk)
+    monkeypatch.setattr(sess, "_next_io_ns", _hooked_next_io_ns)
+
+    reader_thread = threading.Thread(target=sess._stderr_reader, daemon=True)
+    reader_thread.start()
+    try:
+        # 1. Wait until _stderr_reader has read Attempt A's chunk & recorded chunk_ts, paused before _io_lock.
+        assert chunk_ts_captured.wait(timeout=5.0)
+
+        # 2. Main thread rebinds to Attempt B (advancing _rebound_at_ns past stale chunk_ts).
+        sess.rebind_attempt(
+            attempt_dir=attempt_b,
+            watchdog=wd_b,
+            tracker=_tracker(attempt_b, 2),
+            events_file=attempt_b / "events.ndjson",
+            stderr_file=log_b,
+            append_logs=False,
+            lease_lost=threading.Event(),
+        )
+
+        # 3. Unblock the stale reader chunk and then deliver Attempt B's fresh chunk.
+        allow_stale_chunk_lock.set()
+        allow_b_chunk.set()
+        reader_thread.join(timeout=5.0)
+        assert not reader_thread.is_alive()
+
+        assert log_b.read_bytes() == b"fresh-from-attempt-B\n"
+        assert b"stale-from-attempt-A" not in log_b.read_bytes()
+        assert wd_b_lines == ["fresh-from-attempt-B\n"]
+        assert sess._snapshot_stderr_chunks() == ["fresh-from-attempt-B\n"]
+    finally:
+        allow_stale_chunk_lock.set()
+        allow_b_chunk.set()
+        sess._stop_delivery.set()
+        reader_thread.join(timeout=5.0)
+        sess._detach_attempt_io()
+
+
+def test_r3_non_git_integration_worktree_fails_closed_when_missing_symlink_or_outside(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = tmp_path / "nongit_failclosed"
+    project.mkdir()
+    (project / "app.py").write_text("BASE = 1\n", encoding="utf-8")
+    (project / ".oh-bros.yaml").write_text(
+        "version: 1\nhydration:\n  mode: none\nverification:\n  baseline_required: false\n",
+        encoding="utf-8",
+    )
+
+    paths = resolve_paths()
+    ensure_dirs(paths)
+    ledger = Ledger(paths.db_path)
+    agent = AgentRecord(
+        agent_id="codex",
+        adapter="codex",
+        display_name="Codex",
+        family="openai",
+        vendor="openai",
+        selected_binary=sys.executable,
+        capabilities=["code_read", "code_write"],
+    )
+    ledger.save_agent_record(agent)
+
+    def _run_with_int_wt(case_name: str, int_wt_value: str) -> Any:
+        run_id = f"r-fc-{case_name}"
+        brief = TaskBrief(goal="Stage 1", access=AccessMode.WRITE, write_scope=["impl.py"])
+        row, _ = ledger.prepare_task(
+            run_id=run_id,
+            request_id=f"req-{case_name}",
+            project_root=str(project),
+            brief=brief,
+            agent_id=agent.agent_id,
+            family=agent.family,
+            model="gpt-5",
+            effort="high",
+        )
+        ledger.set_run_integration_info(run_id, worktree=int_wt_value)
+        return runner.execute_task(str(row["task_id"]), paths=paths)
+
+    # 1. Missing integration_worktree directory -> MUST fail closed (NOT fall back to baseline_snapshot).
+    missing_path = paths.runs_dir / "r-fc-missing" / "integration" / "snapshot"
+    res_missing = _run_with_int_wt("missing", str(missing_path))
+    assert res_missing.state == TaskState.FAILED
+    assert res_missing.observed.failure_kind == FailureKind.CRASH
+    assert "integration_worktree" in (res_missing.observed.failure_detail or "")
+
+    # 2. Directory outside run_dir/integration/snapshot -> MUST fail closed.
+    outside_dir = tmp_path / "outside_snapshot"
+    outside_dir.mkdir()
+    (outside_dir / "app.py").write_text("EVIL = 1\n", encoding="utf-8")
+    res_outside = _run_with_int_wt("outside", str(outside_dir))
+    assert res_outside.state == TaskState.FAILED
+    assert res_outside.observed.failure_kind == FailureKind.CRASH
+    assert "does not match run snapshot" in (res_outside.observed.failure_detail or "")
+
+    # 3. Reparse / symlink integration_worktree -> MUST fail closed (simulated deterministically via is_reparse_or_symlink).
+    real_snap = paths.runs_dir / "r-fc-reparse" / "integration" / "snapshot"
+    real_snap.mkdir(parents=True, exist_ok=True)
+    (real_snap / "app.py").write_text("OK = 1\n", encoding="utf-8")
+    orig_is_reparse = runner.is_reparse_or_symlink
+    monkeypatch.setattr(
+        runner,
+        "is_reparse_or_symlink",
+        lambda p: True if Path(p) == real_snap else orig_is_reparse(p),
+    )
+    res_reparse = _run_with_int_wt("reparse", str(real_snap))
+    assert res_reparse.state == TaskState.FAILED
+    assert res_reparse.observed.failure_kind == FailureKind.CRASH
+    assert "symlink/reparse" in (res_reparse.observed.failure_detail or "")
+
+
+def test_r3_non_git_native_stage1_refresh_and_prepare_from_integration_snapshot(
+    tmp_path: Path,
+) -> None:
+    from oh_bros import native_verify
+    from oh_bros.contracts import DecisionKind
+    from oh_bros.workspace.integrator import integrate_accepted_tasks
+
+    project = tmp_path / "nongit_native_dag"
+    project.mkdir()
+    (project / "app.py").write_text("BASE = 1\n", encoding="utf-8")
+    (project / "plugin").mkdir()
+    (project / "plugin" / "manifest.json").write_text('{"plugin": true}\n', encoding="utf-8")
+    (project / ".oh-bros.yaml").write_text(
+        "version: 1\nhydration:\n  mode: none\nverification:\n  baseline_required: false\n",
+        encoding="utf-8",
+    )
+
+    paths = resolve_paths()
+    ensure_dirs(paths)
+    ledger = Ledger(paths.db_path)
+    run_id = "r-nongit-native"
+
+    # Prepare BOTH Stage 0 and Stage 1 upfront at DAG prepare time (before Stage 0 integrates).
+    brief0 = TaskBrief(goal="Stage 0 native contracts", access=AccessMode.WRITE, write_scope=["contracts.py"])
+    row0, _ = ledger.prepare_task(
+        run_id=run_id,
+        request_id="req-n0",
+        project_root=str(project),
+        brief=brief0,
+        agent_id="native:self",
+        family="google",
+        model="gemini",
+        effort="high",
+    )
+    tid0 = str(row0["task_id"])
+    run_row0 = ledger.get_run(run_id)
+    assert run_row0 is not None
+    prepped0 = native_verify.prepare_native_write_workspace(row0, run_row0, brief0, ledger=ledger, paths=paths)
+
+    brief1 = TaskBrief(
+        goal="Stage 1 native impl",
+        access=AccessMode.WRITE,
+        write_scope=["impl.py"],
+        depends_on=[tid0],
+    )
+    row1, _ = ledger.prepare_task(
+        run_id=run_id,
+        request_id="req-n1",
+        project_root=str(project),
+        brief=brief1,
+        agent_id="native:self",
+        family="google",
+        model="gemini",
+        effort="high",
+    )
+    tid1 = str(row1["task_id"])
+    prepped1 = native_verify.prepare_native_write_workspace(row1, run_row0, brief1, ledger=ledger, paths=paths)
+    work1 = Path(prepped1["worktree_path"])
+    assert not (work1 / "contracts.py").exists()
+    assert (work1 / "plugin" / "manifest.json").is_file()
+
+    # Stage 0 writes contracts.py, submits, gets accepted, and integrates into integration/snapshot.
+    work0 = Path(prepped0["worktree_path"])
+    (work0 / "contracts.py").write_text('API_VERSION = "v1"\n', encoding="utf-8")
+    ledger.ack_native_task(run_id, tid0)
+    t0_running = ledger.get_task(tid0)
+    assert t0_running is not None
+    state0, obs0 = native_verify.verify_native_write_submission(
+        t0_running,
+        run_row0,
+        brief0,
+        attempt=int(t0_running["attempt"]),
+        raw_report="done",
+        files_touched=["contracts.py"],
+        duration_s=0.1,
+        claimed_succeeded=True,
+        ledger=ledger,
+        paths=paths,
+    )
+    assert state0 == TaskState.SUCCEEDED, obs0.failure_detail
+    from oh_bros.contracts import ClaimedReport, TaskExecutionResult
+
+    assert ledger.commit_attempt_result(
+        result=TaskExecutionResult(
+            run_id=run_id,
+            task_id=tid0,
+            attempt=int(t0_running["attempt"]),
+            state=state0,
+            observed=obs0,
+            claimed=ClaimedReport(status="done"),
+        ),
+        slot_id=str(next(x for x in ledger.list_active_leases() if x["task_id"] == tid0)["slot_id"]),
+    )
+    t0_done = ledger.get_task(tid0)
+    assert t0_done is not None
+    ledger.record_decision(
+        run_id=run_id,
+        task_id=tid0,
+        expected_revision=int(t0_done["revision"]),
+        decision=DecisionKind.ACCEPT,
+        feedback="accept stage 0",
+    )
+    outcome0 = integrate_accepted_tasks(run_id, ledger=ledger, paths=paths, defer_verification=True)
+    assert tid0 in outcome0.merged_tasks
+    int_snap = Path(str(outcome0.integration_worktree))
+    assert (int_snap / "contracts.py").is_file()
+    (int_snap / ".oh-bros-verify-deferred.json").write_text("{}", encoding="utf-8")
+
+    # Stage 1 transitions prepared -> running and calls refresh_non_git_native_worktree_from_integration.
+    ledger.ack_native_task(run_id, tid1)
+    assert native_verify.refresh_non_git_native_worktree_from_integration(run_id, tid1, ledger, paths) is True
+    # Worktree AND its per-task baseline snapshot MUST now contain contracts.py and plugin/manifest.json, NOT markers.
+    assert (work1 / "contracts.py").read_text(encoding="utf-8").strip() == 'API_VERSION = "v1"'
+    assert (work1 / "plugin" / "manifest.json").is_file()
+    assert not (work1 / ".oh-bros-verify-deferred.json").exists()
+    snap1 = paths.runs_dir / run_id / "tasks" / tid1 / "snapshots" / work1.name
+    assert (snap1 / "contracts.py").read_text(encoding="utf-8").strip() == 'API_VERSION = "v1"'
+    assert (snap1 / "plugin" / "manifest.json").is_file()
+
+    # Calling refresh a second time when already synced is an idempotent no-op.
+    assert native_verify.refresh_non_git_native_worktree_from_integration(run_id, tid1, ledger, paths) is False
+
+    # Stage 1 edits impl.py: refresh MUST refuse to overwrite dirty edits, and submission MUST pass cleanly.
+    (work1 / "impl.py").write_text("from contracts import API_VERSION\n", encoding="utf-8")
+    assert native_verify.refresh_non_git_native_worktree_from_integration(run_id, tid1, ledger, paths) is False
+    assert (work1 / "impl.py").is_file()
+
+    t1_running = ledger.get_task(tid1)
+    run_row1 = ledger.get_run(run_id)
+    assert t1_running is not None and run_row1 is not None
+    state1, obs1 = native_verify.verify_native_write_submission(
+        t1_running,
+        run_row1,
+        brief1,
+        attempt=int(t1_running["attempt"]),
+        raw_report="done",
+        files_touched=["impl.py"],
+        duration_s=0.1,
+        claimed_succeeded=True,
+        ledger=ledger,
+        paths=paths,
+    )
+    assert state1 == TaskState.SUCCEEDED, obs1.failure_detail
+    assert obs1.scope_violations == []
+    assert obs1.reverted_violations == []
+    assert set(obs1.diff_files) | set(obs1.untracked_files) == {"impl.py"}
+
+    # Preparing a brand-new Stage 2 native task AFTER integration MUST copy directly from integration/snapshot.
+    brief2 = TaskBrief(goal="Stage 2 native", access=AccessMode.WRITE, write_scope=["extra.py"], depends_on=[tid0])
+    row2, _ = ledger.prepare_task(
+        run_id=run_id,
+        request_id="req-n2",
+        project_root=str(project),
+        brief=brief2,
+        agent_id="native:self",
+        family="google",
+        model="gemini",
+        effort="high",
+    )
+    prepped2 = native_verify.prepare_native_write_workspace(row2, run_row1, brief2, ledger=ledger, paths=paths)
+    work2 = Path(prepped2["worktree_path"])
+    snap2 = paths.runs_dir / run_id / "tasks" / str(row2["task_id"]) / "snapshots" / work2.name
+    assert (work2 / "contracts.py").read_text(encoding="utf-8").strip() == 'API_VERSION = "v1"'
+    assert (work2 / "plugin" / "manifest.json").is_file()
+    assert not (work2 / ".oh-bros-verify-deferred.json").exists()
+    assert (snap2 / "contracts.py").is_file()
+
+
+def test_r3_runner_conflicting_final_session_id_without_started_sets_resume_hit_false(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from oh_bros.adapters.base import NormalizedEvent
+
+    # Direct unit checks on _has_valid_resumed_session_event: any conflicting session_id rejects resume hit.
+    assert runner._has_valid_resumed_session_event(
+        [NormalizedEvent(kind="final", session_id="brand-new-sid")],
+        "sid-resume-1",
+    ) is False
+    assert runner._has_valid_resumed_session_event(
+        [
+            NormalizedEvent(kind="session_started", session_id="sid-resume-1"),
+            NormalizedEvent(kind="final", session_id="brand-new-sid"),
+        ],
+        "sid-resume-1",
+    ) is False
+    assert runner._has_valid_resumed_session_event(
+        [NormalizedEvent(kind="final", session_id="sid-resume-1")],
+        "sid-resume-1",
+    ) is True
+
+    # End-to-end runner check: Codex CLI emits NO thread.started (started_sids is empty),
+    # emits turn.completed (kind="final") with a DIFFERENT thread_id, and exits 0 -> session_resume_hit MUST be False.
+    paths, ledger, tid = _prepare_cli_resume_task(tmp_path, request_id="final-conflict-sid")
+    script_file = tmp_path / "stub_final_conflict.py"
+    script_file.write_text(
+        'import json\n'
+        'print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", '
+        '"text": "## Status\\ndone\\n## Summary\\nok"}}), flush=True)\n'
+        'print(json.dumps({"type": "turn.completed", "thread_id": "new-different-sid"}), flush=True)\n',
+        encoding="utf-8",
+    )
+    real_spawn = runner.spawn_managed_process
+
+    def _wrapped_spawn(argv: Any, *, cwd: Any, env: Any, stdin_bytes: bytes = b"", **kw: Any) -> Any:
+        assert isinstance(argv, list) and "resume" in argv and "sid-resume-1" in argv
+        return real_spawn(
+            [sys.executable, "-I", str(script_file)],
+            cwd=cwd,
+            env=env,
+            stdin_bytes=stdin_bytes,
+            **kw,
+        )
+
+    monkeypatch.setattr(runner, "spawn_managed_process", _wrapped_spawn)
+    res = runner.execute_task(tid, paths=paths)
+    assert res.state == TaskState.SUCCEEDED, res.observed.failure_detail
+    assert res.observed.exit_code == 0
+    assert res.observed.phase_timings.get("session_resume_hit") is False
+    (phase_row,) = ledger.get_attempt_phases(tid, res.attempt)
+    assert phase_row["session_resume_hit"] == 0
+
+
+def test_r3_ui_service_ignores_json_float_attempt_1_0_on_attempt2(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(service.DiscoveryEngine, "discover", lambda *args, **kwargs: [])
+    paths, ledger, tid = _prepare_cli_resume_task(tmp_path, request_id="ui-float-attempt")
+    view = service._View(paths, ledger)
+
+    for raw_attempt in (1.0, "1.0"):
+        stale_result = {
+            "run_id": "r-cli-resume",
+            "task_id": tid,
+            "attempt": raw_attempt,
+            "state": "failed",
+            "observed": {
+                "phase_timings": {
+                    "worktree_s": 9.5,
+                    "process_warm_hit": True,
+                    "session_resume_hit": True,
+                }
+            },
+        }
+        with ledger._tx(immediate=True) as conn:
+            conn.execute(
+                "UPDATE tasks SET attempt=2, state='running', result_json=? WHERE task_id=?",
+                (json.dumps(stale_result), tid),
+            )
+        row2 = ledger.get_task(tid)
+        assert row2 is not None
+        assert service.task_view(view, row2, {})["phase_timings"] == {}, raw_attempt
+        assert service.task_detail("r-cli-resume", tid, paths=paths)["task"]["phase_timings"] == {}, raw_attempt
+
+    # Matching whole-number float attempt (2.0 on attempt 2) IS accepted cleanly.
+    matching_result = {
+        "run_id": "r-cli-resume",
+        "task_id": tid,
+        "attempt": 2.0,
+        "state": "succeeded",
+        "observed": {"phase_timings": {"worktree_s": 0.75, "process_warm_hit": False}},
+    }
+    with ledger._tx(immediate=True) as conn:
+        conn.execute(
+            "UPDATE tasks SET attempt=2, state='succeeded', result_json=? WHERE task_id=?",
+            (json.dumps(matching_result), tid),
+        )
+    row2_ok = ledger.get_task(tid)
+    assert row2_ok is not None
+    assert service.task_view(view, row2_ok, {})["phase_timings"] == {
+        "worktree_s": 0.75,
+        "process_warm_hit": False,
+    }

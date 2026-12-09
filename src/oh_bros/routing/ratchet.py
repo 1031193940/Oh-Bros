@@ -497,15 +497,152 @@ def _ast_line_change_hits(
 
 
 def _is_test_file(path: str) -> bool:
+    """True only for real test paths, never for production names containing "test"."""
     normalized = path.replace("\\", "/").lower()
-    basename = normalized.rsplit("/", 1)[-1]
+    parts = [part for part in normalized.split("/") if part]
+    if not parts:
+        return False
+    if any(part in {"tests", "test", "__tests__"} for part in parts[:-1]):
+        return True
+    basename = parts[-1]
+    if basename == "conftest.py":
+        return True
     return (
-        normalized.startswith("tests/")
-        or "/tests/" in normalized
-        or bool(re.fullmatch(r"test.*\.py", basename))
+        basename.startswith("test_")
         or bool(re.fullmatch(r".*_test\.py", basename))
-        or bool(re.fullmatch(r".*test.*\.py", basename))
+        or bool(re.fullmatch(r".*\.test\.[^/]+", basename))
+        or bool(re.fullmatch(r".*\.spec\.[^/]+", basename))
     )
+
+
+def _decl_scope_from_ast(
+    project_root: Path, rel: str, name: str, lineno: int | None
+) -> str | None:
+    """`class` / `function` / `module` for a declaration at `lineno`, when the file is available."""
+    tree = _parse_python_tree(project_root, rel)
+    if tree is None or lineno is None:
+        return None
+    stack: list[tuple[ast.AST, ast.AST | None]] = [(tree, None)]
+    while stack:
+        node, scope = stack.pop()
+        if (
+            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.name == name
+            and node.lineno == lineno
+        ):
+            if isinstance(scope, ast.ClassDef):
+                return "class"
+            if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                return "function"
+            return "module"
+        child_scope = node if isinstance(
+            node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+        ) else scope
+        for child in ast.iter_child_nodes(node):
+            stack.append((child, child_scope))
+    return None
+
+
+def _diff_decl_scopes(diff_text: str, *, fallback_path: str | None = None) -> dict[tuple[str, int, str], str | None]:
+    """Map changed declarations to their nearest lesser-indented enclosing declaration kind.
+
+    Diff-only fallback for the class-method vs local-nested-function distinction: the hunk body and
+    `@@ ... @@` context name the enclosing `class`/`def`, and indentation identifies the nearest parent.
+    """
+    scopes: dict[tuple[str, int, str], str | None] = {}
+    current = fallback_path or ""
+    stack: list[tuple[int, str]] = []
+    old_lineno = new_lineno = 0
+    old_rem = new_rem = 0
+    in_hunk = False
+    for raw in _diff_lines(diff_text):
+        if in_hunk and (old_rem > 0 or new_rem > 0):
+            if raw.startswith("\\"):
+                continue
+            prefix, text = raw[:1], raw[1:]
+            if prefix not in ("+", "-", " ", ""):
+                in_hunk = False
+                old_rem = new_rem = 0
+            else:
+                declaration = _DECL_RE.match(text)
+                kind = (
+                    "class" if declaration is not None and declaration.group("kind") == "class"
+                    else "function" if declaration is not None else None
+                )
+                if prefix in "+-" and kind is not None:
+                    line = new_lineno if prefix == "+" else old_lineno
+                    indent = len(text) - len(text.lstrip())
+                    while stack and stack[-1][0] >= indent:
+                        stack.pop()
+                    scopes[(current, line, "added" if prefix == "+" else "removed")] = (
+                        stack[-1][1] if stack else None
+                    )
+                if kind is not None:
+                    indent = len(text) - len(text.lstrip())
+                    while stack and stack[-1][0] >= indent:
+                        stack.pop()
+                    stack.append((indent, kind))
+                if prefix == "+":
+                    new_lineno += 1
+                    new_rem -= 1
+                elif prefix == "-":
+                    old_lineno += 1
+                    old_rem -= 1
+                else:
+                    old_lineno += 1
+                    new_lineno += 1
+                    old_rem -= 1
+                    new_rem -= 1
+                if old_rem <= 0 and new_rem <= 0:
+                    in_hunk = False
+                continue
+        if raw.startswith("diff --git "):
+            match = _DIFF_GIT_PATH_RE.match(raw)
+            current = _clean_diff_path(match.group("path"), strip_ab=False) if match else current
+            stack, in_hunk = [], False
+            old_rem = new_rem = 0
+            continue
+        if raw.startswith("+++ "):
+            target = raw[4:].strip()
+            if target and target != "/dev/null":
+                current = _clean_diff_path(target)
+            continue
+        if raw.startswith("--- "):
+            continue
+        header = _HUNK_HEADER_RE.match(raw)
+        if header:
+            old_lineno = int(header.group("old_start"))
+            new_lineno = int(header.group("new_start"))
+            old_rem = int(header.group("old_count") or 1)
+            new_rem = int(header.group("new_count") or 1)
+            stack = []
+            context = header.group("context").strip()
+            context_match = _DECL_RE.match(context)
+            if context_match is not None:
+                stack.append((
+                    len(context) - len(context.lstrip()),
+                    "class" if context_match.group("kind") == "class" else "function",
+                ))
+            in_hunk = True
+            continue
+    return scopes
+
+
+def _is_indented_public_method(path: str, text: str, scope: str | None = None) -> bool:
+    """True for an indented CLASS-BODY public `def`/`async def` declaration outside test files.
+
+    An indented `def` nested inside another function (`def helper()` inside `def compute()`) is a
+    local helper, not a public API surface change.  `scope=None` preserves the conservative legacy
+    behavior when neither the AST nor diff context can identify the encloser.
+    """
+    if _is_test_file(path):
+        return False
+    match = _DECL_RE.match(text)
+    if match is None or match.group("kind") != "def" or not text[:1].isspace():
+        return False
+    if scope == "function":
+        return False
+    return _is_public_member_name(match.group("name"))
 
 
 def _is_code_line(text: str) -> bool:
@@ -528,16 +665,6 @@ def _is_public_name(name: str) -> bool:
 def _is_public_member_name(name: str) -> bool:
     """Public method/attribute name: normal public names plus the conventional public dunders."""
     return _is_public_name(name) or name in {"__init__", "__call__"}
-
-
-def _is_indented_public_method(path: str, text: str) -> bool:
-    """True for an indented (class-body) public `def`/`async def` declaration outside test files."""
-    if _is_test_file(path):
-        return False
-    match = _DECL_RE.match(text)
-    if match is None or match.group("kind") != "def" or not text[:1].isspace():
-        return False
-    return _is_public_member_name(match.group("name"))
 
 
 def _changed_within_multiline(
@@ -688,9 +815,14 @@ def evaluate_diff_ast_ratchet(
     events: list[RatchetEvent] = []
     matched_triggers: list[str] = []
     parsed = _parse_diff(diff_text)
-    if not parsed.files and changed_files is not None and len(changed_files) == 1:
+    fallback_path = (
+        changed_files[0]
+        if not parsed.files and changed_files is not None and len(changed_files) == 1
+        else None
+    )
+    if fallback_path is not None:
         # Single-file headerless diff: attribute every changed line to the one known file.
-        fallback = changed_files[0]
+        fallback = fallback_path
         parsed = _ParsedDiff(
             files=[fallback],
             added=[(fallback, text, lineno) for _path, text, lineno in parsed.added],
@@ -703,6 +835,19 @@ def evaluate_diff_ast_ratchet(
     test_files = {path for path, _ in changed if _is_test_file(path)} | {
         path for path in files if _is_test_file(path)
     }
+    diff_scopes = _diff_decl_scopes(diff_text, fallback_path=fallback_path)
+
+    def _scope_for_decl(path: str, text: str, lineno: int | None, *, added_line: bool) -> str | None:
+        match = _DECL_RE.match(text)
+        if match is None:
+            return None
+        if project_root is not None:
+            scope = _decl_scope_from_ast(project_root, path, match.group("name"), lineno)
+            if scope is not None:
+                return scope
+        if lineno is None:
+            return None
+        return diff_scopes.get((path, lineno, "added" if added_line else "removed"))
 
     # A1: public API / signature / exports / route / CLI registration change.
     removed_defs: dict[str, str] = {}
@@ -714,7 +859,7 @@ def evaluate_diff_ast_ratchet(
         match = _DECL_RE.match(text)
         if match:
             removed_defs[match.group("name")] = text.strip()
-            if _is_indented_public_method(path, text):
+            if _is_indented_public_method(path, text, _scope_for_decl(path, text, _lineno, added_line=False)):
                 removed_method_names.add(match.group("name"))
     for path, text, _lineno in added:
         match = _DECL_RE.match(text)
@@ -722,7 +867,7 @@ def evaluate_diff_ast_ratchet(
             added_defs[match.group("name")] = text.strip()
             if not text[:1].isspace() and not match.group("name").startswith("_"):
                 added_public_def = True
-            if _is_indented_public_method(path, text):
+            if _is_indented_public_method(path, text, _scope_for_decl(path, text, _lineno, added_line=True)):
                 added_public_method = True
     # Any public declaration that disappeared (and was not re-added) is a breaking API change.
     removed_public_def = any(

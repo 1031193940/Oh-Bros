@@ -335,11 +335,24 @@ def _task_phase_timings(view: _View, row: dict[str, Any], obs: dict[str, Any]) -
     res_attempt: int | None = None
     if isinstance(raw_res_attempt, int) and not isinstance(raw_res_attempt, bool):
         res_attempt = raw_res_attempt
+    elif (
+        isinstance(raw_res_attempt, float)
+        and math.isfinite(raw_res_attempt)
+        and raw_res_attempt.is_integer()
+    ):
+        res_attempt = int(raw_res_attempt)
     elif isinstance(raw_res_attempt, str):
+        stripped = raw_res_attempt.strip()
         try:
-            res_attempt = int(raw_res_attempt.strip())
+            res_attempt = int(stripped)
         except ValueError:
-            res_attempt = None
+            try:
+                parsed_float = float(stripped)
+            except ValueError:
+                res_attempt = None
+            else:
+                if math.isfinite(parsed_float) and parsed_float.is_integer():
+                    res_attempt = int(parsed_float)
     stale_obs = (
         res_attempt is not None
         and ((attempt >= 1 and res_attempt != attempt) or (attempt == 0 and res_attempt >= 1))

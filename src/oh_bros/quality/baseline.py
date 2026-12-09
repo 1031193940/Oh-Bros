@@ -285,18 +285,29 @@ def run_trusted_check_command(
     injected = load_allowed_verification_env(project_root, env_allowlist)
     allowed = set(env_allowlist)
     allowed_folded = {name.casefold() for name in allowed} if os.name == "nt" else set()
-    # Effective secret map for redaction: an override of an allowlisted/injected variable must also
-    # be redacted, otherwise echoing the slot value leaks what the `.env` value would have leaked.
-    redaction_env = dict(injected)
+    # Effective secret table for redaction.  It must retain EVERY value that could leak, not just the
+    # winning value for a key name: the original `.env` token (overridden by a slot), the overriding
+    # `extra_env` token, and inherited `os.environ` tokens for allowlisted names.  Values are stored
+    # under synthetic unique keys so one source never overwrites another.
+    redaction_values: list[str] = []
+    seen_redaction: set[str] = set()
+
+    def _add_redaction(value: str | None) -> None:
+        if value and value not in seen_redaction:
+            seen_redaction.add(value)
+            redaction_values.append(value)
+
+    for value in injected.values():
+        _add_redaction(value)
     if extra_env:
-        _set_env_ci(
-            redaction_env,
-            {
-                key: value
-                for key, value in extra_env.items()
-                if _env_contains(injected, key) or _env_allowed(key, allowed, allowed_folded)
-            },
-        )
+        for key, value in extra_env.items():
+            if _env_contains(injected, key) or _env_allowed(key, allowed, allowed_folded):
+                _add_redaction(value)
+    for name in env_allowlist:
+        if name in ENV_SELECTION_KEYS or name.upper() in ENV_SELECTION_KEYS or name == "PYTHONDONTWRITEBYTECODE":
+            continue
+        _add_redaction(_env_get(os.environ, name))
+    redaction_env = {f"secret_{index}": value for index, value in enumerate(redaction_values)}
     pyc_dir = Path(tempfile.mkdtemp(prefix="ohbros-pyc-"))
     try:
         env = build_isolated_env(work_dir=cwd, project_root=project_root, pycache_prefix=pyc_dir)

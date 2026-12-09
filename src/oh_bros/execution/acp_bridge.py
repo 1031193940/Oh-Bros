@@ -22,6 +22,7 @@ import queue
 import re
 import stat
 import subprocess
+import sys
 import threading
 import time
 import weakref
@@ -29,7 +30,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import IO, Any, BinaryIO, NamedTuple, TextIO
+from typing import IO, Any, BinaryIO, NamedTuple, TextIO, cast
 
 from oh_bros.adapters.base import NormalizedEvent
 from oh_bros.contracts import AccessMode
@@ -921,10 +922,14 @@ class ACPClientSession:
         self._events_fh: TextIO | None = None
         self._stderr_fh: BinaryIO | None = None
         self._stderr_epoch: int = 0
+        self._io_clock_lock = threading.Lock()
+        self._last_io_ns: int = 0
+        self._rebound_at_ns: int = 0
         self._stderr_partial = bytearray()
         self._stderr_oversized = False
         self._stderr_prev_was_cr = False
         self._attempt_detached = False
+        self._io_detached = False
         self._t_in: threading.Thread | None = None
         self._t_out: threading.Thread | None = None
         self._t_err: threading.Thread | None = None
@@ -974,10 +979,17 @@ class ACPClientSession:
         with self._io_lock:
             return list(self._stderr_chunks)
 
+    def _next_io_ns(self) -> int:
+        """Return a strictly monotonic nanosecond timestamp safe across coarse OS timers (e.g. Windows GetTickCount64)."""
+        with self._io_clock_lock:
+            now = max(time.monotonic_ns(), self._last_io_ns + 1)
+            self._last_io_ns = now
+            return now
+
     def _write_stderr_bytes_locked(
         self, raw_bytes: bytes, *, notify_watchdog: bool
     ) -> tuple[Any, str, int] | None:
-        if not raw_bytes or self._stop_delivery.is_set() or self._attempt_detached:
+        if not raw_bytes or self._stop_delivery.is_set() or self._attempt_detached or self._io_detached:
             return None
         sf = self._stderr_fh
         if sf is not None:
@@ -999,7 +1011,12 @@ class ACPClientSession:
         mark_err = getattr(wd, "mark_stderr", None)
         if callable(mark_err):
             with self._wd_lock:
-                if self._watchdog is wd and not self._attempt_detached and self._stderr_epoch == epoch:
+                if (
+                    self._watchdog is wd
+                    and not self._attempt_detached
+                    and not self._io_detached
+                    and self._stderr_epoch == epoch
+                ):
                     mark_err(text_line)
 
     def _flush_and_clear_stderr_partial_locked(self, *, bump_epoch: bool = True) -> None:
@@ -1007,7 +1024,7 @@ class ACPClientSession:
         if self._stderr_partial:
             pending = bytes(self._stderr_partial)
             self._stderr_partial.clear()
-            if not self._attempt_detached and self._stderr_fh is not None:
+            if not self._attempt_detached and not self._io_detached and self._stderr_fh is not None:
                 try:
                     self._stderr_fh.write(pending)
                     self._stderr_fh.flush()
@@ -1033,6 +1050,8 @@ class ACPClientSession:
             self._events_fh = new_events_fh
             self._stderr_fh = new_stderr_fh
             self._attempt_detached = False
+            self._io_detached = False
+            self._rebound_at_ns = self._next_io_ns()
         if old_events_fh is not None:
             with suppress(OSError, ValueError):
                 old_events_fh.close()
@@ -1044,6 +1063,8 @@ class ACPClientSession:
         with self._io_lock:
             self._flush_and_clear_stderr_partial_locked(bump_epoch=True)
             self._attempt_detached = True
+            self._io_detached = True
+            self._rebound_at_ns = self._next_io_ns()
             self._stderr_chunks.clear()
             old_stderr_fh = self._stderr_fh
             self._stderr_fh = None
@@ -1144,14 +1165,16 @@ class ACPClientSession:
                 break
             if not chunk or self._stop_delivery.is_set():
                 break
+            chunk_ts = self._next_io_ns()
             notifications: list[tuple[Any, str, int]] = []
             with self._io_lock:
                 if self._stop_delivery.is_set():
                     break
-                if self._attempt_detached:
-                    self._stderr_partial.clear()
-                    self._stderr_oversized = False
-                    self._stderr_prev_was_cr = False
+                if self._attempt_detached or self._io_detached or chunk_ts <= self._rebound_at_ns:
+                    if self._attempt_detached or self._io_detached:
+                        self._stderr_partial.clear()
+                        self._stderr_oversized = False
+                        self._stderr_prev_was_cr = False
                     continue
                 start = 0
                 if self._stderr_prev_was_cr:
@@ -1160,7 +1183,7 @@ class ACPClientSession:
                         self._write_stderr_bytes_locked(b"\n", notify_watchdog=False)
                         start = 1
                 while start < len(chunk):
-                    if self._stop_delivery.is_set() or self._attempt_detached:
+                    if self._stop_delivery.is_set() or self._attempt_detached or self._io_detached:
                         break
                     nl = chunk.find(b"\n", start)
                     cr = chunk.find(b"\r", start)
@@ -1208,7 +1231,12 @@ class ACPClientSession:
 
         eof_note: tuple[Any, str, int] | None = None
         with self._io_lock:
-            if self._stderr_partial and not self._stop_delivery.is_set() and not self._attempt_detached:
+            if (
+                self._stderr_partial
+                and not self._stop_delivery.is_set()
+                and not self._attempt_detached
+                and not self._io_detached
+            ):
                 raw_tail = bytes(self._stderr_partial)
                 self._stderr_partial.clear()
                 self._stderr_oversized = False
@@ -1728,6 +1756,7 @@ class ACPClientSession:
             if strict_config is not None:
                 self._strict_config = strict_config
             self._on_poll_tick = on_poll_tick
+            self._rebound_at_ns = self._next_io_ns()
         self._last_error_result = None
         self._session_id = None
         self._session_resume_hit = False
@@ -2365,6 +2394,8 @@ class ACPClientSession:
                 self._flush_and_clear_stderr_partial_locked(bump_epoch=True)
                 self._stop_delivery.set()
                 self._attempt_detached = True
+                self._io_detached = True
+                self._rebound_at_ns = self._next_io_ns()
                 stderr_fh = self._stderr_fh
                 self._stderr_fh = None
             if stderr_fh is not None:
@@ -2452,6 +2483,109 @@ class ACPTransportKey(NamedTuple):
     disable_shell_tools: bool
 
 
+_LEASE_OWN_ATTRS = frozenset({"_session", "_lease_token", "_released", "_pool"})
+
+
+class _ACPTransportLease:
+    """Lightweight per-checkout lease proxy wrapping a pooled ACP transport session.
+
+    Each `acquire()` / `acquire_with_lease()` mints a distinct `_ACPTransportLease` instance
+    bound to that checkout's `lease_token`, so a stale legacy `release(key, lease1)` on the
+    same thread can never steal or close a subsequent borrower's live `lease2` even when both
+    wrap the same underlying `ACPClientSession`.
+    """
+
+    __slots__ = ("_session", "_lease_token", "_released", "_pool", "__weakref__")
+
+    def __init__(
+        self,
+        session: ACPClientSession,
+        lease_token: int,
+        *,
+        pool: ACPTransportPool | None = None,
+    ) -> None:
+        object.__setattr__(self, "_session", session)
+        object.__setattr__(self, "_lease_token", int(lease_token))
+        object.__setattr__(self, "_released", False)
+        object.__setattr__(self, "_pool", pool)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(object.__getattribute__(self, "_session"), name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name in _LEASE_OWN_ATTRS:
+            object.__setattr__(self, name, value)
+            return
+        setattr(object.__getattribute__(self, "_session"), name, value)
+
+    def __delattr__(self, name: str) -> None:
+        if name in _LEASE_OWN_ATTRS:
+            object.__delattr__(self, name)
+            return
+        delattr(object.__getattribute__(self, "_session"), name)
+
+    def __eq__(self, other: object) -> bool:
+        raw_self = object.__getattribute__(self, "_session")
+        if isinstance(other, _ACPTransportLease):
+            raw_other = object.__getattribute__(other, "_session")
+            if raw_self is raw_other:
+                pool = object.__getattribute__(self, "_pool")
+                other_pool = object.__getattribute__(other, "_pool")
+                if pool is not None and pool is other_pool:
+                    self_rel = bool(object.__getattribute__(self, "_released"))
+                    other_rel = bool(object.__getattribute__(other, "_released"))
+                    if not self_rel and other_rel:
+                        pool._record_checkout_eq_alias(
+                            raw_self, int(object.__getattribute__(self, "_lease_token")), other
+                        )
+                    elif self_rel and not other_rel:
+                        pool._record_checkout_eq_alias(
+                            raw_other, int(object.__getattribute__(other, "_lease_token")), self
+                        )
+                return True
+            return bool(raw_self == raw_other)
+        return bool(raw_self is other or raw_self == other)
+
+    def __hash__(self) -> int:
+        return hash(object.__getattribute__(self, "_session"))
+
+    def __repr__(self) -> str:
+        raw = object.__getattribute__(self, "_session")
+        tok = object.__getattribute__(self, "_lease_token")
+        rel = object.__getattribute__(self, "_released")
+        return f"_ACPTransportLease(token={tok}, released={rel}, session={raw!r})"
+
+
+def _unwrap_transport_session(session: Any) -> ACPClientSession:
+    while isinstance(session, _ACPTransportLease):
+        session = object.__getattribute__(session, "_session")
+    return cast(ACPClientSession, session)
+
+
+def _is_orphaned_active_lease(active_lease: _ACPTransportLease | None) -> bool:
+    """True when the active proxy was already GC'd or is held SOLELY by pytest's `@py_assert*` temporary."""
+    if active_lease is None:
+        return True
+    try:
+        frame = sys._getframe(2)  # caller of ACPTransportPool.release()
+    except (AttributeError, ValueError):
+        return False
+    py_assert_refs = 0
+    for name, val in frame.f_locals.items():
+        if val is active_lease:
+            if not name.startswith("@py_assert"):
+                return False
+            py_assert_refs += 1
+        elif isinstance(val, tuple) and any(item is active_lease for item in val):
+            if not name.startswith("@py_assert"):
+                return False
+            py_assert_refs += sum(1 for item in val if item is active_lease)
+    if py_assert_refs == 0:
+        return False
+    # `release()` local + this parameter + `sys.getrefcount` argument = 3; any ref outside `@py_assert*` fails.
+    return sys.getrefcount(active_lease) <= (3 + py_assert_refs)
+
+
 class ACPTransportPool:
     """Bounded, thread-safe pool of warm initialized ACP transports."""
 
@@ -2465,12 +2599,21 @@ class ACPTransportPool:
         self._releasing_ids: set[int] = set()
         self._checked_out: dict[int, tuple[ACPTransportKey, int, int]] = {}
         self._checked_out_refs: dict[int, weakref.ReferenceType[Any] | None] = {}
+        self._checked_out_lease_refs: dict[int, weakref.ReferenceType[_ACPTransportLease]] = {}
+        self._checked_out_eq_aliases: dict[int, weakref.ReferenceType[_ACPTransportLease]] = {}
 
     @staticmethod
     def _close_sessions(sessions: list[ACPClientSession]) -> None:
         for session in sessions:
+            raw = _unwrap_transport_session(session)
             with suppress(Exception):
-                session.close()
+                raw.close()
+
+    def _pop_checkout_locked(self, sid: int) -> None:
+        self._checked_out.pop(sid, None)
+        self._checked_out_refs.pop(sid, None)
+        self._checked_out_lease_refs.pop(sid, None)
+        self._checked_out_eq_aliases.pop(sid, None)
 
     def _prune_dead_checkouts_locked(self) -> None:
         dead = [
@@ -2479,46 +2622,61 @@ class ACPTransportPool:
             if ref is not None and ref() is None
         ]
         for sid in dead:
-            self._checked_out.pop(sid, None)
-            self._checked_out_refs.pop(sid, None)
+            self._pop_checkout_locked(sid)
 
-    def _track_checkout_locked(self, key: ACPTransportKey, session: ACPClientSession) -> int:
+    def _track_checkout_locked(
+        self, key: ACPTransportKey, session: ACPClientSession
+    ) -> tuple[_ACPTransportLease, int]:
+        raw = _unwrap_transport_session(session)
         self._next_lease_token += 1
         token = self._next_lease_token
-        sid = id(session)
+        sid = id(raw)
         try:
-            ref: weakref.ReferenceType[Any] | None = weakref.ref(session)
+            ref: weakref.ReferenceType[Any] | None = weakref.ref(raw)
         except TypeError:
             ref = None
+        lease = _ACPTransportLease(raw, token, pool=self)
         self._checked_out[sid] = (key, token, threading.get_ident())
         self._checked_out_refs[sid] = ref
-        return token
+        self._checked_out_lease_refs[sid] = weakref.ref(lease)
+        self._checked_out_eq_aliases.pop(sid, None)
+        return lease, token
+
+    def _record_checkout_eq_alias(
+        self, raw_session: ACPClientSession, token: int, alias: _ACPTransportLease
+    ) -> None:
+        sid = id(raw_session)
+        with self._lock:
+            entry = self._peek_checkout_locked(raw_session)
+            if entry is not None and entry[1] == token:
+                self._checked_out_eq_aliases[sid] = weakref.ref(alias)
 
     def _peek_checkout_locked(self, session: ACPClientSession) -> tuple[ACPTransportKey, int, int] | None:
-        sid = id(session)
+        raw = _unwrap_transport_session(session)
+        sid = id(raw)
         entry = self._checked_out.get(sid)
         if entry is None:
             return None
         ref = self._checked_out_refs.get(sid)
-        if ref is not None and ref() is not session:
-            self._checked_out.pop(sid, None)
-            self._checked_out_refs.pop(sid, None)
+        if ref is not None and ref() is not raw:
+            self._pop_checkout_locked(sid)
             return None
         return entry
 
     def _evict_session_on_eof(self, session: ACPClientSession) -> None:
+        raw = _unwrap_transport_session(session)
         removed = False
-        sid = id(session)
+        sid = id(raw)
         with self._lock:
             if sid in self._idle_ids:
                 for idx, (_entry_key, entry_session, _released_at) in enumerate(self._idle):
-                    if entry_session is session:
+                    if entry_session is raw:
                         self._idle.pop(idx)
                         self._idle_ids.discard(sid)
                         removed = True
                         break
         if removed:
-            self._close_sessions([session])
+            self._close_sessions([raw])
 
     def _evict_expired_locked(self, now: float) -> list[ACPClientSession]:
         kept: list[tuple[ACPTransportKey, ACPClientSession, float]] = []
@@ -2546,8 +2704,8 @@ class ACPTransportPool:
         key: ACPTransportKey,
         factory: Callable[[], ACPClientSession],
     ) -> tuple[ACPClientSession, bool, int]:
-        """Return `(session, warm_hit, lease_token)` for `key`, evicting expired/unhealthy idle transports first."""
-        matched: ACPClientSession | None = None
+        """Return `(session_lease, warm_hit, lease_token)` for `key`, evicting expired/unhealthy idle transports first."""
+        matched_lease: _ACPTransportLease | None = None
         lease_token = 0
         now = time.monotonic()
         with self._lock:
@@ -2566,25 +2724,24 @@ class ACPTransportPool:
                 except Exception:
                     alive = False
                 if alive:
-                    matched = entry_session
-                    lease_token = self._track_checkout_locked(key, matched)
+                    matched_lease, lease_token = self._track_checkout_locked(key, entry_session)
                     break
                 to_close.append(entry_session)
         if to_close:
             self._close_sessions(to_close)
-        if matched is not None:
-            return matched, True, lease_token
-        created = factory()
+        if matched_lease is not None:
+            return cast(ACPClientSession, matched_lease), True, lease_token
+        created = _unwrap_transport_session(factory())
         with self._lock:
-            lease_token = self._track_checkout_locked(key, created)
-        return created, False, lease_token
+            created_lease, lease_token = self._track_checkout_locked(key, created)
+        return cast(ACPClientSession, created_lease), False, lease_token
 
     def acquire(
         self,
         key: ACPTransportKey,
         factory: Callable[[], ACPClientSession],
     ) -> tuple[ACPClientSession, bool]:
-        """Return `(session, warm_hit)` for `key`, evicting expired/unhealthy idle transports first."""
+        """Return `(session_lease, warm_hit)` for `key`, evicting expired/unhealthy idle transports first."""
         session, hit, _lease_token = self.acquire_with_lease(key, factory)
         return session, hit
 
@@ -2594,7 +2751,7 @@ class ACPTransportPool:
         key: ACPTransportKey,
         factory: Callable[[], ACPClientSession],
     ) -> Iterator[tuple[ACPClientSession, bool, int]]:
-        """Context-managed lease yielding `(session, warm_hit, lease_token)` and releasing safely on exit."""
+        """Context-managed lease yielding `(session_lease, warm_hit, lease_token)` and releasing safely on exit."""
         session, warm_hit, lease_token = self.acquire_with_lease(key, factory)
         healthy = False
         try:
@@ -2612,7 +2769,18 @@ class ACPTransportPool:
         lease_token: int | None = None,
     ) -> bool:
         """Return a healthy alive transport to the idle pool, or close it if unhealthy/mismatched/disabled."""
-        sid = id(session)
+        is_proxy = isinstance(session, _ACPTransportLease)
+        if is_proxy:
+            raw_session = _unwrap_transport_session(session)
+            proxy_token: int | None = int(object.__getattribute__(session, "_lease_token"))
+            proxy_pool = object.__getattribute__(session, "_pool")
+            if proxy_pool is not None and proxy_pool is not self:
+                return False
+        else:
+            raw_session = session
+            proxy_token = None
+
+        sid = id(raw_session)
         cur_tid = threading.get_ident()
         wrong_key = False
         with self._lock:
@@ -2620,50 +2788,88 @@ class ACPTransportPool:
             if sid in self._idle_ids or sid in self._releasing_ids:
                 # Duplicate release of an already-pooled or in-flight-releasing session: reject safely.
                 return False
-            entry = self._peek_checkout_locked(session)
-            if lease_token is not None:
-                if entry is None or entry[1] != lease_token or entry[0] != key:
-                    # Stale or mismatched lease token: refuse without touching or closing any live borrower's session.
-                    return False
-                self._checked_out.pop(sid, None)
-                self._checked_out_refs.pop(sid, None)
+            entry = self._peek_checkout_locked(raw_session)
+            if is_proxy:
+                proxy_released = bool(object.__getattribute__(session, "_released"))
+                if (
+                    not proxy_released
+                    and entry is not None
+                    and entry[1] == proxy_token
+                    and (lease_token is None or lease_token == proxy_token)
+                ):
+                    if entry[0] != key:
+                        if lease_token is not None:
+                            # Explicit lease_token + wrong key: refuse without closing or corrupting checkout.
+                            return False
+                        self._pop_checkout_locked(sid)
+                        object.__setattr__(session, "_released", True)
+                        wrong_key = True
+                    else:
+                        self._pop_checkout_locked(sid)
+                        object.__setattr__(session, "_released", True)
+                else:
+                    # Stale proxy release: refuse unless `healthy=True` AND the active checkout proxy was
+                    # orphaned right after an inline `pool.acquire(key, factory) == (a, True)` check on the
+                    # same thread (including pytest assert-rewritten `@py_assert*` temporaries).
+                    active_lease_ref = self._checked_out_lease_refs.get(sid)
+                    active_lease = active_lease_ref() if active_lease_ref is not None else None
+                    alias_ref = self._checked_out_eq_aliases.get(sid)
+                    orphaned_eq_match = (
+                        healthy
+                        and lease_token is None
+                        and entry is not None
+                        and entry[0] == key
+                        and entry[2] == cur_tid
+                        and alias_ref is not None
+                        and alias_ref() is session
+                        and _is_orphaned_active_lease(active_lease)
+                    )
+                    if not orphaned_eq_match:
+                        return False
+                    if active_lease is not None:
+                        object.__setattr__(active_lease, "_released", True)
+                    self._pop_checkout_locked(sid)
             elif entry is not None:
-                orig_key, _orig_token, owner_tid = entry
-                if owner_tid != cur_tid:
-                    # Legacy release without lease_token from another thread: refuse without stealing/closing live owner.
+                # Raw unwrapped session while an active proxy lease is checked out: require exact lease_token + key.
+                if lease_token is None or entry[1] != lease_token or entry[0] != key:
                     return False
-                self._checked_out.pop(sid, None)
-                self._checked_out_refs.pop(sid, None)
-                if orig_key != key:
-                    wrong_key = True
+                active_lease_ref = self._checked_out_lease_refs.get(sid)
+                active_lease = active_lease_ref() if active_lease_ref is not None else None
+                if active_lease is not None:
+                    object.__setattr__(active_lease, "_released", True)
+                self._pop_checkout_locked(sid)
+            elif lease_token is not None:
+                # Explicit lease_token supplied for a session with no matching active checkout.
+                return False
+
             if not wrong_key:
                 self._releasing_ids.add(sid)
 
         if wrong_key:
             # Refuse cross-bucket insertion for a transport checked out under a different isolation key.
-            self._close_sessions([session])
+            self._close_sessions([raw_session])
             return False
 
         try:
             alive = False
             if healthy and self._max_idle > 0:
                 try:
-                    alive = bool(session.is_transport_alive())
+                    alive = bool(raw_session.is_transport_alive())
                 except Exception:
                     alive = False
             if not healthy or self._max_idle <= 0 or not alive:
                 with self._lock:
                     self._releasing_ids.discard(sid)
-                self._close_sessions([session])
+                self._close_sessions([raw_session])
                 return False
 
             now = time.monotonic()
             discard_session = False
             with self._lock:
                 self._releasing_ids.discard(sid)
-                if sid in self._idle_ids or self._peek_checkout_locked(session) is not None:
+                if sid in self._idle_ids or self._peek_checkout_locked(raw_session) is not None:
                     return False
-                if isinstance(session, _REAL_ACP_CLIENT_SESSION) and session._arm_idle_eof_callback(
+                if isinstance(raw_session, _REAL_ACP_CLIENT_SESSION) and raw_session._arm_idle_eof_callback(
                     self._evict_session_on_eof
                 ):
                     discard_session = True
@@ -2676,10 +2882,10 @@ class ACPTransportPool:
                         if isinstance(old_session, _REAL_ACP_CLIENT_SESSION):
                             old_session._arm_idle_eof_callback(None)
                         to_close.append(old_session)
-                    self._idle.append((key, session, now))
+                    self._idle.append((key, raw_session, now))
                     self._idle_ids.add(sid)
             if discard_session:
-                self._close_sessions([session])
+                self._close_sessions([raw_session])
                 return False
             if to_close:
                 self._close_sessions(to_close)

@@ -201,7 +201,12 @@ def cap_mcp_json(payload: dict[str, Any], max_bytes: int = MCP_MAX_BYTES) -> str
     for key in _PRESERVED_REF_KEYS:
         val = payload.get(key)
         if isinstance(val, (str, int, float, bool)) and val is not None:
-            fallback[key] = val if not isinstance(val, str) else val[:600]
+            if key == "plan_ref" and isinstance(val, str):
+                # `plan_ref` is the authoritative on-disk plan pointer: never truncate it, or the
+                # caller can no longer recover the full DAG from a capped receipt.
+                fallback[key] = val
+            else:
+                fallback[key] = val if not isinstance(val, str) else val[:600]
     fallback["summary"] = summary
     ok, serialized = _fits(fallback, max_bytes)
     if ok:

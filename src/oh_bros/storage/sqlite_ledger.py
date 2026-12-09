@@ -631,6 +631,26 @@ class Ledger:
                 f"Case-insensitive run_id collision: '{run_id}' conflicts with existing run '{existing_id}'"
             )
 
+    @staticmethod
+    def _assert_run_project_root(run_row: sqlite3.Row, norm_root: str) -> None:
+        """Reject reusing a `run_id` from a different project root inside the caller's IMMEDIATE tx.
+
+        This check must stay atomic with the run lookup: two concurrent first-time preparations for
+        the same `run_id` from different repositories would otherwise both observe "no run" and race
+        to bind the id. `norm_project_root` is backfilled for pre-v3 rows.
+        """
+        stored = run_row["norm_project_root"]
+        if stored is None:
+            try:
+                stored = normalize_project_root(str(run_row["project_root"]))
+            except (OSError, RuntimeError, TypeError, ValueError):
+                stored = str(run_row["project_root"])
+        if str(stored) != norm_root:
+            raise ValueError(
+                f"project_root_mismatch: run '{run_row['run_id']}' is bound to "
+                f"{run_row['project_root']!r}, not the requested project root."
+            )
+
     def ensure_run(
         self,
         run_id: str,
@@ -644,6 +664,7 @@ class Ledger:
         with self._tx(immediate=True) as conn:
             row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
             if row is not None:
+                self._assert_run_project_root(row, norm_root)
                 return dict(row)
             self._assert_no_case_collision(conn, run_id)
             conn.execute(
@@ -684,7 +705,7 @@ class Ledger:
         placeholders = ",".join("?" for _ in ACTIVE_SCOPE_STATES)
         rows = conn.execute(
             f"""
-            SELECT sl.task_id, sl.pattern, t.depends_on_json, t.competing_group
+            SELECT sl.task_id, sl.pattern, t.depends_on_json, t.competing_group, t.state
             FROM scope_leases sl
             JOIN tasks t ON t.task_id = sl.task_id
             WHERE sl.run_id = ?
@@ -698,7 +719,15 @@ class Ledger:
             tid = str(r["task_id"])
             if exclude_task_id is not None and tid == exclude_task_id:
                 continue
-            entry = holders.setdefault(tid, {"patterns": [], "depends_on": [], "competing_group": r["competing_group"]})
+            entry = holders.setdefault(
+                tid,
+                {
+                    "patterns": [],
+                    "depends_on": [],
+                    "competing_group": r["competing_group"],
+                    "state": str(r["state"]),
+                },
+            )
             entry["patterns"].append(str(r["pattern"]))
             if not entry["depends_on"]:
                 try:
@@ -769,6 +798,20 @@ class Ledger:
             stack.extend(children.get(child, []))
         return descendants
 
+    def _holder_actively_running(
+        self, conn: sqlite3.Connection, holder_id: str, info: dict[str, Any]
+    ) -> bool:
+        """True when a write holder is executing now (RUNNING state or a non-stale execution lease).
+
+        A transitive descendant is only exempt from a retry's overlap check while it is *not*
+        actively running: retrying `A` must never reuse scope concurrently with a live `C`.
+        """
+        if str(info.get("state")) == TaskState.RUNNING.value:
+            return True
+        rows = conn.execute("SELECT * FROM leases WHERE task_id = ?", (holder_id,)).fetchall()
+        now = _now()
+        return any(not self._lease_is_stale(row, now) for row in rows)
+
     def _check_same_run_overlaps(
         self,
         conn: sqlite3.Connection,
@@ -788,9 +831,12 @@ class Ledger:
         )
         conflicts: list[dict[str, Any]] = []
         for holder_id, info in holders.items():
+            exempt_descendant = holder_id in descendants and not self._holder_actively_running(
+                conn, holder_id, info
+            )
             if (
                 holder_id in dep_set
-                or holder_id in descendants
+                or exempt_descendant
                 or (competing_group and competing_group == info["competing_group"])
             ):
                 continue
@@ -839,6 +885,8 @@ class Ledger:
                     """,
                     (run_id, project_root, objective or brief.goal, base_commit, now, now, norm_root),
                 )
+            else:
+                self._assert_run_project_root(run_row, norm_root)
 
             existing = conn.execute(
                 "SELECT * FROM tasks WHERE run_id = ? AND request_id = ?",
@@ -2307,6 +2355,61 @@ class Ledger:
 
     # ── M2: Dependencies, Baselines, Integration Log, Cleanup Queue ─────────
 
+    @staticmethod
+    def _unmet_dependencies_in_tx(conn: sqlite3.Connection, task_id: str) -> list[str]:
+        """Transitive unmet-dependency walk over an already-open connection/tx."""
+        row = conn.execute(
+            "SELECT run_id, depends_on_json FROM tasks WHERE task_id = ?", (task_id,)
+        ).fetchone()
+        if not row:
+            return []
+        run_id = str(row["run_id"])
+        all_rows = conn.execute("SELECT * FROM tasks WHERE run_id = ?", (run_id,)).fetchall()
+        by_id = {str(r["task_id"]): r for r in all_rows}
+        parents: dict[str, list[str]] = {}
+        for r in all_rows:
+            try:
+                raw = json.loads(r["depends_on_json"] or "[]")
+            except (TypeError, ValueError):
+                raw = []
+            parents[str(r["task_id"])] = [str(dep) for dep in raw] if isinstance(raw, list) else []
+
+        try:
+            direct = json.loads(row["depends_on_json"] or "[]")
+        except (TypeError, ValueError):
+            direct = []
+        pending: list[str] = [str(dep) for dep in direct] if isinstance(direct, list) else []
+        ancestors: list[str] = []
+        seen: set[str] = set()
+        for dep_id in pending:  # list grows while iterating -> breadth-first transitive closure
+            if dep_id in seen:
+                continue
+            seen.add(dep_id)
+            ancestors.append(dep_id)
+            pending.extend(parents.get(dep_id, []))
+
+        unmet: list[str] = []
+        for dep_id in ancestors:
+            dep = by_id.get(dep_id)
+            if dep is None or dep["state"] != TaskState.ACCEPTED.value:
+                unmet.append(dep_id)
+                continue
+            dep_brief = _brief_from_json(dep["brief_json"])
+            if dep_brief is None or dep_brief.access != AccessMode.WRITE or dep["integrated"]:
+                continue
+            # An accepted WRITE dependency is only usable once its edits are integrated. Integration runs on
+            # every accept; when the run has integration activity (or the dependency is itself serialized behind
+            # other tasks) a non-integrated dependency means "conflict / still pending" -> unmet.
+            integration_active = conn.execute(
+                "SELECT 1 FROM integration_log WHERE run_id = ? LIMIT 1", (dep["run_id"],)
+            ).fetchone() is not None or conn.execute(
+                "SELECT 1 FROM runs WHERE run_id = ? AND integration_branch IS NOT NULL", (dep["run_id"],)
+            ).fetchone() is not None
+            has_own_deps = bool(json.loads(dep["depends_on_json"] or "[]"))
+            if integration_active or has_own_deps:
+                unmet.append(dep_id)
+        return unmet
+
     def get_unmet_dependencies(self, task_id: str) -> list[str]:
         """Return prerequisite task_ids that are missing, not accepted, or (write tasks) not yet integrated.
 
@@ -2316,59 +2419,7 @@ class Ledger:
         """
         conn = self._connect()
         try:
-            row = conn.execute(
-                "SELECT run_id, depends_on_json FROM tasks WHERE task_id = ?", (task_id,)
-            ).fetchone()
-            if not row:
-                return []
-            run_id = str(row["run_id"])
-            all_rows = conn.execute(
-                "SELECT * FROM tasks WHERE run_id = ?", (run_id,)
-            ).fetchall()
-            by_id = {str(r["task_id"]): r for r in all_rows}
-            parents: dict[str, list[str]] = {}
-            for r in all_rows:
-                try:
-                    raw = json.loads(r["depends_on_json"] or "[]")
-                except (TypeError, ValueError):
-                    raw = []
-                parents[str(r["task_id"])] = [str(dep) for dep in raw] if isinstance(raw, list) else []
-
-            try:
-                direct = json.loads(row["depends_on_json"] or "[]")
-            except (TypeError, ValueError):
-                direct = []
-            pending: list[str] = [str(dep) for dep in direct] if isinstance(direct, list) else []
-            ancestors: list[str] = []
-            seen: set[str] = set()
-            for dep_id in pending:  # list grows while iterating -> breadth-first transitive closure
-                if dep_id in seen:
-                    continue
-                seen.add(dep_id)
-                ancestors.append(dep_id)
-                pending.extend(parents.get(dep_id, []))
-
-            unmet: list[str] = []
-            for dep_id in ancestors:
-                dep = by_id.get(dep_id)
-                if dep is None or dep["state"] != TaskState.ACCEPTED.value:
-                    unmet.append(dep_id)
-                    continue
-                dep_brief = _brief_from_json(dep["brief_json"])
-                if dep_brief is None or dep_brief.access != AccessMode.WRITE or dep["integrated"]:
-                    continue
-                # An accepted WRITE dependency is only usable once its edits are integrated. Integration runs on
-                # every accept; when the run has integration activity (or the dependency is itself serialized behind
-                # other tasks) a non-integrated dependency means "conflict / still pending" -> unmet.
-                integration_active = conn.execute(
-                    "SELECT 1 FROM integration_log WHERE run_id = ? LIMIT 1", (dep["run_id"],)
-                ).fetchone() is not None or conn.execute(
-                    "SELECT 1 FROM runs WHERE run_id = ? AND integration_branch IS NOT NULL", (dep["run_id"],)
-                ).fetchone() is not None
-                has_own_deps = bool(json.loads(dep["depends_on_json"] or "[]"))
-                if integration_active or has_own_deps:
-                    unmet.append(dep_id)
-            return unmet
+            return self._unmet_dependencies_in_tx(conn, task_id)
         finally:
             conn.close()
 
@@ -2652,6 +2703,11 @@ class Ledger:
                 if not refreshed.rowcount:
                     raise ConflictError("native lease is no longer active for this attempt")
             elif task["state"] == TaskState.PREPARED.value:
+                unmet = self._unmet_dependencies_in_tx(conn, task_id)
+                if unmet:
+                    raise ConflictError(
+                        f"Task '{task_id}' has unmet dependencies: {unmet}"
+                    )
                 if self._writer_cap_reached(conn, task, max_parallel_writers):
                     raise ConflictError("writer_cap_reached")
                 self._insert_claim(
@@ -2685,6 +2741,11 @@ class Ledger:
             run = conn.execute("SELECT status FROM runs WHERE run_id = ?", (task["run_id"],)).fetchone()
             if run is not None and run["status"] == "cancelled":
                 raise ConflictError(f"Run '{task['run_id']}' was cancelled")
+            unmet = self._unmet_dependencies_in_tx(conn, result.task_id)
+            if unmet:
+                raise ConflictError(
+                    f"Task '{result.task_id}' has unmet dependencies: {unmet}"
+                )
             next_attempt = int(task["attempt"])
             if task["state"] == TaskState.PREPARED.value:
                 next_attempt += 1

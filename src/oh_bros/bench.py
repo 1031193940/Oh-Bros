@@ -152,13 +152,20 @@ def _run_git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
 
 
 def _bench_temp_base() -> Path:
-    """Keep bench temp DBs/worktrees under the configured Oh-Bros data dir (off the system C-drive TEMP)."""
+    """Keep bench temp DBs/worktrees under the configured Oh-Bros data dir (off the system C-drive TEMP).
+
+    When the operator explicitly configured `OH_BROS_DATA_DIR` / `PLUGIN_DATA`, failure to create the
+    configured temp base is fatal (fail closed): silently falling back to the C-drive system TEMP
+    would defeat the operator's storage/isolation intent.
+    """
     configured = os.environ.get("OH_BROS_DATA_DIR", "").strip() or os.environ.get("PLUGIN_DATA", "").strip()
     try:
         base = (Path(configured).expanduser().resolve() if configured else resolve_paths().data_dir) / "_bench_tmp"
         base.mkdir(parents=True, exist_ok=True)
         return base
     except OSError:
+        if configured:
+            raise
         fallback = Path(tempfile.gettempdir()) / "oh-bros-bench"
         fallback.mkdir(parents=True, exist_ok=True)
         return fallback
@@ -1416,6 +1423,29 @@ def _invoke_bench_cli(argv: list[str]) -> tuple[int, dict[str, Any]]:
         return rc, {}
 
 
+def _control_temp_cleanup_errors(report: Mapping[str, Any], suite: str) -> list[str]:
+    """Collect temp-cleanup failures from the top-level report and the named suite (never ignored)."""
+    raw: list[Any] = []
+    top = report.get("temp_cleanup_errors")
+    if isinstance(top, list):
+        raw.extend(top)
+    suites = report.get("suites")
+    section = suites.get(suite) if isinstance(suites, Mapping) else None
+    if isinstance(section, Mapping):
+        nested = section.get("temp_cleanup_errors")
+        if isinstance(nested, list):
+            raw.extend(nested)
+    return [str(item) for item in raw if str(item)]
+
+
+def _is_injected_defect_error(error: object) -> bool:
+    """True only for the telemetry timing defect, never for temp-cleanup noise."""
+    text = str(error).strip().lower()
+    if not text or "temp_cleanup" in text or "cleanup" in text:
+        return False
+    return any(marker in text for marker in ("duration", "wall clock", "diverges"))
+
+
 def run_meta_suite() -> dict[str, Any]:
     """Falsify the benchmark harness itself via real `oh_bros.cli.main`: healthy must exit 0, regressed != 0."""
     argv = ["bench", "--suite", "telemetry", "--json"]
@@ -1439,20 +1469,33 @@ def run_meta_suite() -> dict[str, Any]:
         Ledger._init_db = orig_init  # type: ignore[method-assign]
     regressed_tel = (regressed_report.get("suites") or {}).get("telemetry") or {}
 
-    ok = healthy_rc == 0 and regressed_rc != 0
+    healthy_cleanup = _control_temp_cleanup_errors(healthy_report, "telemetry")
+    regressed_cleanup = _control_temp_cleanup_errors(regressed_report, "telemetry")
+    healthy_errors = [str(e) for e in (healthy_tel.get("errors") or [])]
+    regressed_errors = [str(e) for e in (regressed_tel.get("errors") or [])]
+    defect_errors = [e for e in regressed_errors if _is_injected_defect_error(e)]
+    # The regressed control must fail for the INJECTED reason, not because a temp dir leaked.
+    regressed_detected = bool(
+        regressed_rc != 0 and not regressed_cleanup and defect_errors
+    )
+    healthy_ok = bool(healthy_rc == 0 and not healthy_errors and not healthy_cleanup)
+    ok = healthy_ok and regressed_detected
     return {
         "ok": ok,
         "healthy_control": {
             "name": "healthy_control",
             "exit_code": healthy_rc,
-            "ok": healthy_rc == 0,
-            "errors": healthy_tel.get("errors", []),
+            "ok": healthy_ok,
+            "errors": healthy_errors,
+            "cleanup_errors": healthy_cleanup,
         },
         "regressed_control": {
             "name": "regressed_control",
             "exit_code": regressed_rc,
-            "detected": regressed_rc != 0,
-            "errors": regressed_tel.get("errors", []),
+            "detected": regressed_detected,
+            "errors": regressed_errors,
+            "defect_errors": defect_errors,
+            "cleanup_errors": regressed_cleanup,
         },
     }
 
@@ -2453,7 +2496,7 @@ def _bench_warm_acp(root: Path) -> dict[str, Any]:
     ok = bool(
         not hit1
         and hit2
-        and s2 is s1
+        and s2 == s1
         and released1
         and closed_cleanly
         and res1.exit_code == 0
@@ -2831,38 +2874,40 @@ def _bench_paired_summary(
 
     # [estimate] Replay model anchored strictly by observed Phase 0-3 component measurements above.
     small_v04_s = 2400.0  # 40m v0.4 serial loop (cold setup, discovery thrash, serial checks, cold review, dead air)
-    small_v05_s = round(
+    # Keep the raw duration for threshold math; round only the display field. `240.000554s` is
+    # `9.999976x`, which must FAIL the >=10x threshold even though it displays as 10.0.
+    small_v05_raw = (
         2.0  # fixed-path warm write pool (uv_sync:warm_hit)
         + 90.0  # ContextPack pre-hydrated flagship execution + SelfCheckPortal
         + (120.0 / parallel_factor)  # parallel frozen-overlay verification
         + _warm_review_component(90.0, 2)  # 64KB+64KB self-contained blind review over 2 warm ACP turns
-        + (15.0 + 180.0 * dead_air_ratio),  # autonomous orchestration overhead
-        2,
+        + (15.0 + 180.0 * dead_air_ratio)  # autonomous orchestration overhead
     )
-    small_raw, small_speedup = _speedup_pair(small_v04_s, small_v05_s)
+    small_raw, small_speedup = _speedup_pair(small_v04_s, small_v05_raw)
+    small_v05_s = round(small_v05_raw, 2)
 
     medium_v04_s = 3600.0  # 60m v0.4 multi-file feature (per-accept checks, unhedged slow review, host polling)
-    medium_v05_s = round(
+    medium_v05_raw = (
         4.0  # warm write pool slots
         + 140.0  # ContextPack pre-hydrated execution + lease-decoupled channels
         + ((480.0 / batch_factor) / parallel_factor)  # batched topological verify + parallel checks
         + _warm_review_component(130.0, 2)  # STANDARD hedged 2nd family + stateless delta re-review, 2 warm turns
-        + (20.0 + 300.0 * dead_air_ratio),
-        2,
+        + (20.0 + 300.0 * dead_air_ratio)
     )
-    medium_raw, medium_speedup = _speedup_pair(medium_v04_s, medium_v05_s)
+    medium_raw, medium_speedup = _speedup_pair(medium_v04_s, medium_v05_raw)
+    medium_v05_s = round(medium_v05_raw, 2)
 
     large_v04_s = 14400.0  # 240m v0.4 sequential multi-module implementation & review
     large_verify_s = (960.0 / batch_factor) / parallel_factor
     large_review_s = _warm_review_component(540.0, 4)  # 2-family blind review over 4 warm ACP turns
-    large_v05_s = round(
+    large_v05_raw = (
         300.0  # Stage 0 contract freeze (flagship + xhigh)
         + 720.0  # Stage 1 flat parallel 4-slice fan-out (ContextPack + warm pool)
         + max(large_verify_s, large_review_s)  # Stage 2 batch integrate || 2-family blind review
-        + (120.0 + 1200.0 * dead_air_ratio),  # Autonomous DAG waves
-        2,
+        + (120.0 + 1200.0 * dead_air_ratio)  # Autonomous DAG waves
     )
-    large_raw, large_speedup = _speedup_pair(large_v04_s, large_v05_s)
+    large_raw, large_speedup = _speedup_pair(large_v04_s, large_v05_raw)
+    large_v05_s = round(large_v05_raw, 2)
 
     ok = bool(
         quality.get("ok")

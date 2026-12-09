@@ -175,7 +175,7 @@ def _validate_dependencies(
 
 def _topological_levels(
     by_id: dict[str, ModuleSlice], dependencies: dict[str, list[str]]
-) -> dict[str, int]:
+) -> tuple[dict[str, int], list[str]]:
     """Kahn level assignment over slice-to-slice edges; raises `dag_cycle_detected` on any cycle."""
     for slice_id, deps in dependencies.items():
         if slice_id in deps:
@@ -189,39 +189,35 @@ def _topological_levels(
             children[dep].append(slice_id)
     levels = {slice_id: 0 for slice_id in by_id}
     queue = deque(slice_id for slice_id, degree in indegree.items() if degree == 0)
-    processed = 0
+    topo_order: list[str] = []
     while queue:
         slice_id = queue.popleft()
-        processed += 1
+        topo_order.append(slice_id)
         for child in children[slice_id]:
             levels[child] = max(levels[child], levels[slice_id] + 1)
             indegree[child] -= 1
             if indegree[child] == 0:
                 queue.append(child)
-    if processed != len(by_id):
+    if len(topo_order) != len(by_id):
         cyclic = sorted(slice_id for slice_id, degree in indegree.items() if degree > 0)
         raise ValueError("dag_cycle_detected: " + ", ".join(cyclic))
-    return levels
+    return levels, topo_order
 
 
-def _ancestors(by_id: dict[str, ModuleSlice], dependencies: dict[str, list[str]]) -> dict[str, set[str]]:
-    memo: dict[str, set[str]] = {}
-
-    def collect(slice_id: str) -> set[str]:
-        if slice_id in memo:
-            return memo[slice_id]
-        found: set[str] = set()
-        for dep in dependencies.get(slice_id, []):
-            if dep not in by_id:
-                continue
-            found.add(dep)
-            found.update(collect(dep))
-        memo[slice_id] = found
-        return found
-
-    for slice_id in by_id:
-        collect(slice_id)
-    return memo
+def _ancestors(
+    by_id: dict[str, ModuleSlice],
+    dependencies: dict[str, list[str]],
+    topo_order: Sequence[str],
+) -> dict[str, set[str]]:
+    """Compute transitive ancestor sets iteratively in topological order (no recursion limit)."""
+    anc: dict[str, set[str]] = {}
+    for node in topo_order:
+        internal_deps = [dep for dep in dependencies.get(node, ()) if dep in by_id]
+        found: set[str] = set(internal_deps)
+        for dep in internal_deps:
+            found |= anc[dep]
+        anc[node] = found
+    return anc
 
 
 def _reject_parallel_scope_overlaps(
@@ -262,8 +258,8 @@ def validate_and_partition_feature(
     contract_slice = validated_contract.slice_id if validated_contract is not None else None
     normalized_scopes = _normalize_slice_scopes(slices)
     dependencies = _validate_dependencies(by_id, contract_slice=contract_slice)
-    levels = _topological_levels(by_id, dependencies)
-    ancestors = _ancestors(by_id, dependencies)
+    levels, topo_order = _topological_levels(by_id, dependencies)
+    ancestors = _ancestors(by_id, dependencies, topo_order)
     _reject_parallel_scope_overlaps(slices, by_id, ancestors, normalized_scopes)
 
     stage_offset = 1 if validated_contract is not None else 0

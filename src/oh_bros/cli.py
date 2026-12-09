@@ -53,6 +53,22 @@ def _validate_cli_run_id(run_id: object) -> str:
         raise ValueError(str(exc)) from exc
 
 
+def _declared_wrapper_run_id(raw: dict[str, Any], path: Path) -> str | None:
+    """Return an explicitly declared wrapper `run_id`, rejecting non-strings and empty values.
+
+    A present-but-invalid value must never be treated as absent: silently ignoring `run_id: 7`,
+    `run_id: ""`, or `run_id: null` would let a mismatched plan run under the wrong identity.
+    """
+    if "run_id" not in raw:
+        return None
+    value = raw["run_id"]
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(
+            f"invalid_run_id: run_id in '{path}' must be a non-empty string (got {value!r})"
+        )
+    return value
+
+
 def _load_plan_document(path: Path, *, depth: int = 0) -> tuple[dict[str, Any], list[str]]:
     """Load a raw `PartitionPlan`, a nested-`plan` receipt, or a receipt containing `plan_ref`.
 
@@ -67,11 +83,11 @@ def _load_plan_document(path: Path, *, depth: int = 0) -> tuple[dict[str, Any], 
         raise ValueError(f"Unable to read plan file '{path}': {exc}") from exc
     if not isinstance(raw, dict):
         raise ValueError(f"Plan file '{path}' must contain a JSON object.")
-    declared_run_id = raw.get("run_id") if isinstance(raw.get("run_id"), str) else None
+    declared_run_id = _declared_wrapper_run_id(raw, path)
     declared_ids = [declared_run_id] if declared_run_id else []
     nested = raw.get("plan")
     if isinstance(nested, dict):
-        nested_run_id = nested.get("run_id") if isinstance(nested.get("run_id"), str) else None
+        nested_run_id = _declared_wrapper_run_id(nested, path)
         return nested, [*declared_ids, *([nested_run_id] if nested_run_id else [])]
     ref = raw.get("plan_ref")
     if isinstance(ref, str) and ref.strip():

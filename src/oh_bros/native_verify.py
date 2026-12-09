@@ -14,12 +14,13 @@ from pathlib import Path
 from subprocess import SubprocessError
 from uuid import uuid4
 
-from oh_bros.contracts import FailureKind, ObservedReport, TaskBrief, TaskState
+from oh_bros.contracts import AccessMode, FailureKind, ObservedReport, TaskBrief, TaskState
 from oh_bros.paths import OhBrosPaths, resolve_worktree_root
 from oh_bros.quality.baseline import baseline_cache_key, baseline_identity, compute_frozen_dir_digest, effective_allowlist_env, ensure_baseline
 from oh_bros.quality.verifier import detect_test_tampering, freeze_test_paths, resolve_freeze_dir, verify_with_frozen_overlay
 from oh_bros.runner import (
-    _budget_violations, _collect_all_checks_and_frozen, _ensure_run_baseline_snapshot, _file_mutex, _integrated_upstream_tip,
+    _NON_GIT_INTEGRATION_EXCLUDES, _budget_violations, _collect_all_checks_and_frozen, _ensure_run_baseline_snapshot,
+    _file_mutex, _integrated_upstream_tip, _resolve_non_git_integration_snapshot,
 )
 from oh_bros.storage.artifacts import write_bytes_atomic, write_text_atomic
 from oh_bros.storage.sqlite_ledger import Ledger
@@ -28,7 +29,8 @@ from oh_bros.workspace.integrator import _checked_worktree, _git, export_task_pa
 from oh_bros.workspace.isolation import (
     DEFAULT_MAX_SNAPSHOT_BYTES, DEFAULT_MAX_SNAPSHOT_FILES, IS_WINDOWS, PreparedWorkspace, WorkspaceSnapshotError,
     cleanup_workspace, copy_tree_without_links, detect_git_repo, compute_diff_budget_stats,
-    compute_workspace_diff_sha256, observe_workspace_changes, preflight_snapshot_budget, snapshot_directory_hashes,
+    compute_workspace_diff_sha256, is_reparse_or_symlink, is_secret_filename, observe_workspace_changes,
+    preflight_snapshot_budget, snapshot_directory_hashes,
 )
 from oh_bros.workspace.project_contract import ProjectContract, load_project_contract
 from oh_bros.workspace.scope_guard import enforce_and_revert_out_of_scope
@@ -159,6 +161,64 @@ def _snapshot_copy_function(work: Path, max_files: int, max_bytes: int) -> Calla
     return _copy
 
 
+def _integration_snapshot_excludes(contract: ProjectContract) -> list[str]:
+    excludes = list(contract.snapshot_exclude)
+    for marker in _NON_GIT_INTEGRATION_EXCLUDES:
+        if marker not in excludes:
+            excludes.append(marker)
+    return excludes
+
+
+def _copy_work_to_baseline_snapshot(
+    work: Path,
+    target_snap: Path,
+    *,
+    contract: ProjectContract,
+    excludes: list[str],
+) -> None:
+    preflight_snapshot_budget(
+        work,
+        target_snap.parent,
+        extra_excludes=excludes,
+        max_bytes=contract.max_snapshot_bytes,
+        max_files=contract.max_snapshot_files,
+        copies=1,
+    )
+    eff_max_files = _snapshot_limit(
+        contract.max_snapshot_files, "OH_BROS_MAX_SNAPSHOT_FILES", DEFAULT_MAX_SNAPSHOT_FILES
+    )
+    eff_max_bytes = _snapshot_limit(
+        contract.max_snapshot_bytes, "OH_BROS_MAX_SNAPSHOT_BYTES", DEFAULT_MAX_SNAPSHOT_BYTES
+    )
+    ignore = _snapshot_ignore(work, _normalized_exclude_patterns(excludes))
+    copy_function = _snapshot_copy_function(work, eff_max_files, eff_max_bytes)
+    try:
+        shutil.copytree(work, target_snap, symlinks=True, ignore=ignore, copy_function=copy_function)
+    except (OSError, shutil.Error) as exc:
+        if _is_disk_full_error(exc):
+            raise WorkspaceSnapshotError(
+                f"Disk full while snapshotting hydrated workspace '{work}': {exc}"
+            ) from exc
+        raise
+
+
+def _filtered_snapshot_hashes(root: Path, excludes: list[str]) -> dict[str, str]:
+    patterns = _normalized_exclude_patterns(excludes)
+    raw_hashes = snapshot_directory_hashes(root)
+    filtered: dict[str, str] = {}
+    for rel, digest in raw_hashes.items():
+        parts = Path(rel).parts
+        name = parts[-1] if parts else rel
+        if any((part.casefold() if IS_WINDOWS else part) in _SNAPSHOT_ENV_DIRS for part in parts):
+            continue
+        if is_secret_filename(name):
+            continue
+        if _matches_snapshot_exclude(name, rel, patterns):
+            continue
+        filtered[rel] = digest
+    return filtered
+
+
 def prepare_native_write_workspace(task_row: dict, run_row: dict, brief: TaskBrief, *,
                                    ledger: Ledger, paths: OhBrosPaths) -> dict:
     run_id, tid = task_row["run_id"], task_row["task_id"]
@@ -183,6 +243,8 @@ def prepare_native_write_workspace(task_row: dict, run_row: dict, brief: TaskBri
     hydrated_snapshot_dir: Path | None = None
     try:
         contract = load_project_contract(project)
+        int_snap: Path | None = None
+        snapshot_excludes = list(contract.snapshot_exclude)
         if not base:
             if run_dir.resolve().is_relative_to(project.resolve()):
                 raise ValueError("Native snapshot storage must be outside the project.")
@@ -194,18 +256,23 @@ def prepare_native_write_workspace(task_row: dict, run_row: dict, brief: TaskBri
                 max_bytes=contract.max_snapshot_bytes,
                 max_files=contract.max_snapshot_files,
             )
+            int_snap = _resolve_non_git_integration_snapshot(run_row, run_dir)
+            snapshot_source = baseline_snap
+            if int_snap is not None:
+                snapshot_source = int_snap
+                snapshot_excludes = _integration_snapshot_excludes(contract)
             preflight_snapshot_budget(
-                baseline_snap,
+                snapshot_source,
                 work.parent,
-                extra_excludes=contract.snapshot_exclude,
+                extra_excludes=snapshot_excludes,
                 max_bytes=contract.max_snapshot_bytes,
                 max_files=contract.max_snapshot_files,
                 copies=1,
             )
             copy_tree_without_links(
-                baseline_snap,
+                snapshot_source,
                 work,
-                extra_excludes=contract.snapshot_exclude,
+                extra_excludes=snapshot_excludes,
                 max_bytes=contract.max_snapshot_bytes,
                 max_files=contract.max_snapshot_files,
             )
@@ -213,33 +280,17 @@ def prepare_native_write_workspace(task_row: dict, run_row: dict, brief: TaskBri
                                       attempt_dir=task_dir / f"a{attempt}", contract=contract)
         if not hydration.ok:
             raise ValueError(f"Native workspace hydration failed: {hydration.error}")
-        if not base and (hydration.steps_run or hydration.copied_env_files):
-            # Preserve the hydrated starting files for non-Git diffs, reverts and baseline identity.
+        if not base and (int_snap is not None or hydration.steps_run or hydration.copied_env_files):
+            # Preserve the starting tree (integration snapshot and/or hydrated files) for non-Git diffs & reverts.
             snapshots_root = task_dir / "snapshots"
             target_snap = snapshots_root / work.name
-            preflight_snapshot_budget(
-                work,
-                snapshots_root,
-                extra_excludes=contract.snapshot_exclude,
-                max_bytes=contract.max_snapshot_bytes,
-                max_files=contract.max_snapshot_files,
-                copies=1,
-            )
             hydrated_snapshot_dir = target_snap
-            eff_max_files = _snapshot_limit(
-                contract.max_snapshot_files, "OH_BROS_MAX_SNAPSHOT_FILES", DEFAULT_MAX_SNAPSHOT_FILES)
-            eff_max_bytes = _snapshot_limit(
-                contract.max_snapshot_bytes, "OH_BROS_MAX_SNAPSHOT_BYTES", DEFAULT_MAX_SNAPSHOT_BYTES)
-            ignore = _snapshot_ignore(work, _normalized_exclude_patterns(contract.snapshot_exclude))
-            copy_function = _snapshot_copy_function(work, eff_max_files, eff_max_bytes)
-            try:
-                shutil.copytree(work, target_snap, symlinks=True, ignore=ignore, copy_function=copy_function)
-            except (OSError, shutil.Error) as exc:
-                if _is_disk_full_error(exc):
-                    raise WorkspaceSnapshotError(
-                        f"Disk full while snapshotting hydrated workspace '{work}': {exc}"
-                    ) from exc
-                raise
+            _copy_work_to_baseline_snapshot(
+                work,
+                target_snap,
+                contract=contract,
+                excludes=snapshot_excludes,
+            )
         checks, patterns = _collect_all_checks_and_frozen(brief, contract)
         ws.allowed_reparse_targets.update(hydration.allowed_reparse_targets)
         with _file_mutex(paths.data_dir / "workspace_locks" / f"freeze-{run_id}.sqlite"):
@@ -261,6 +312,193 @@ def prepare_native_write_workspace(task_row: dict, run_row: dict, brief: TaskBri
             shutil.rmtree(hydrated_snapshot_dir, ignore_errors=True)
         raise
     return dict(task_row, worktree_path=str(work), prompt_path=str(meta), base_commit_used=base)
+
+
+def refresh_non_git_native_worktree_from_integration(
+    run_id: str,
+    task_id: str,
+    ledger: Ledger,
+    paths: OhBrosPaths,
+) -> bool:
+    """Atomically refresh an untouched non-Git native write worktree and its baseline from `integration/snapshot`.
+
+    Intended to run when a DAG-prepared Stage 1 native task transitions `prepared -> running` (via
+    `oh_bros_native_ack`) after Stage 0 has integrated new files into the run's non-Git snapshot.
+    Returns True iff the worktree and its baseline snapshot were refreshed.
+    """
+    task_row = ledger.get_task(task_id)
+    run_row = ledger.get_run(run_id)
+    if task_row is None or run_row is None or task_row.get("run_id") != run_id:
+        return False
+    if str(task_row.get("agent_id") or "") != "native:self":
+        return False
+    if task_row.get("state") not in (TaskState.PREPARED.value, TaskState.RUNNING.value):
+        return False
+    if run_row.get("base_commit") or task_row.get("base_commit_used"):
+        return False
+    brief = TaskBrief.model_validate_json(task_row["brief_json"])
+    if brief.access != AccessMode.WRITE:
+        return False
+
+    run_dir = paths.runs_dir / run_id
+    task_dir = run_dir / "tasks" / task_id
+    meta = task_dir / "native_workspace.json"
+    work_str = str(task_row.get("worktree_path") or "").strip()
+    prompt_str = str(task_row.get("prompt_path") or "").strip()
+    if not work_str or not prompt_str or Path(prompt_str) != meta or not meta.is_file():
+        return False
+
+    project = Path(run_row["project_root"])
+    work = Path(work_str)
+    if (
+        is_reparse_or_symlink(work)
+        or not work.is_dir()
+        or work.resolve() != work
+        or work.is_relative_to(project.resolve())
+    ):
+        return False
+
+    # Validate integration snapshot first (fails closed if integration_worktree is missing/reparse/outside).
+    int_snap = _resolve_non_git_integration_snapshot(run_row, run_dir)
+    if int_snap is None:
+        return False
+
+    hints = json.loads(meta.read_text("utf-8"))
+    if not isinstance(hints, dict):
+        return False
+
+    contract = load_project_contract(project)
+    snapshot_excludes = _integration_snapshot_excludes(contract)
+    snapshots_root = task_dir / "snapshots"
+    target_snap = snapshots_root / work.name
+    current_baseline = target_snap if target_snap.is_dir() else (run_dir / "baseline_snapshot")
+    if is_reparse_or_symlink(current_baseline) or not current_baseline.is_dir():
+        return False
+
+    # Refuse to overwrite if the worker has already made any edits relative to its current baseline.
+    ws = PreparedWorkspace(
+        "dir_snapshot",
+        work,
+        project,
+        None,
+        baseline_dir=current_baseline,
+        baseline_hashes=snapshot_directory_hashes(current_baseline),
+    )
+    raw_targets = hints.get("allowed_reparse_targets", {})
+    if isinstance(raw_targets, dict):
+        ws.allowed_reparse_targets.update(raw_targets)
+    copied = set(hints.get("copied_env_files", [])).intersection(
+        p.strip().replace("\\", "/").lstrip("/") for p in contract.env_files_copy_allowlist
+    )
+    changes = observe_workspace_changes(ws, read_only=False, write_scope=brief.write_scope)
+    touched_names = set(changes.diff_files) | set(changes.untracked_files)
+    ignored = copied | {p for p in touched_names if _SNAPSHOT_ENV_DIRS.intersection(Path(p).parts[:-1])}
+    dirty_diffs = [p for p in changes.diff_files if p not in ignored]
+    dirty_untracked = [p for p in changes.untracked_files if p not in ignored]
+    if dirty_diffs or dirty_untracked or changes.reparse_violations:
+        return False
+
+    # Skip redundant refresh when the worktree baseline already matches integration/snapshot.
+    cur_filtered = _filtered_snapshot_hashes(current_baseline, snapshot_excludes)
+    int_filtered = _filtered_snapshot_hashes(int_snap, snapshot_excludes)
+    if target_snap.is_dir() and cur_filtered == int_filtered:
+        return False
+
+    snapshots_root.mkdir(parents=True, exist_ok=True)
+    token = uuid4().hex[:8]
+    staged_work = work.parent / f".{work.name}.refresh-{token}"
+    staged_snap = snapshots_root / f".{work.name}.refresh-{token}"
+    backup_work = work.parent / f".{work.name}.old-{token}"
+    backup_snap = snapshots_root / f".{work.name}.old-{token}"
+
+    work_moved = False
+    work_swapped = False
+    snap_moved = False
+    snap_swapped = False
+    try:
+        preflight_snapshot_budget(
+            int_snap,
+            work.parent,
+            extra_excludes=snapshot_excludes,
+            max_bytes=contract.max_snapshot_bytes,
+            max_files=contract.max_snapshot_files,
+            copies=1,
+        )
+        copy_tree_without_links(
+            int_snap,
+            staged_work,
+            extra_excludes=snapshot_excludes,
+            max_bytes=contract.max_snapshot_bytes,
+            max_files=contract.max_snapshot_files,
+        )
+        cur_attempt = int(task_row.get("attempt") or 0)
+        eff_attempt = max(1, cur_attempt if task_row.get("state") == TaskState.RUNNING.value else cur_attempt + 1)
+        hydration = hydrate_workspace(
+            project_root=project,
+            work_dir=staged_work,
+            read_only=False,
+            attempt_dir=task_dir / f"a{eff_attempt}",
+            contract=contract,
+        )
+        if not hydration.ok:
+            raise ValueError(f"Native workspace hydration failed during refresh: {hydration.error}")
+        _copy_work_to_baseline_snapshot(
+            staged_work,
+            staged_snap,
+            contract=contract,
+            excludes=snapshot_excludes,
+        )
+
+        # Atomic directory swap with rollback on any rename/write failure.
+        os.rename(work, backup_work)
+        work_moved = True
+        os.rename(staged_work, work)
+        work_swapped = True
+
+        if target_snap.exists() or is_reparse_or_symlink(target_snap):
+            os.rename(target_snap, backup_snap)
+            snap_moved = True
+        os.rename(staged_snap, target_snap)
+        snap_swapped = True
+
+        new_hints = dict(
+            mode="dir_snapshot",
+            base_commit=None,
+            copied_env_files=hydration.copied_env_files,
+            allowed_reparse=sorted(hydration.allowed_reparse),
+            allowed_reparse_targets=dict(hydration.allowed_reparse_targets),
+        )
+        write_text_atomic(meta, json.dumps(new_hints))
+    except Exception:
+        if snap_swapped and target_snap.exists():
+            try:
+                os.rename(target_snap, staged_snap)
+            except OSError:
+                pass
+        if snap_moved and backup_snap.exists() and not target_snap.exists():
+            try:
+                os.rename(backup_snap, target_snap)
+            except OSError:
+                pass
+        if work_swapped and work.exists():
+            try:
+                os.rename(work, staged_work)
+            except OSError:
+                pass
+        if work_moved and backup_work.exists() and not work.exists():
+            try:
+                os.rename(backup_work, work)
+            except OSError:
+                pass
+        for leftover in (staged_work, staged_snap):
+            if leftover.exists():
+                shutil.rmtree(leftover, ignore_errors=True)
+        raise
+
+    for old_dir in (backup_work, backup_snap):
+        if old_dir.exists():
+            shutil.rmtree(old_dir, ignore_errors=True)
+    return True
 
 
 def _snapshot_diff(snapshot: Path, work: Path, names: list[str]) -> bytes:

@@ -1795,7 +1795,7 @@ def test_r2_rt10_incremental_midwave_timing_and_final_checkpoint_timing(repo, tm
     assert float(mid_cp["active_worker_s"]) >= 0.045
     assert str(t_crash["task_id"]) not in mid_cp["state"]["completed_tasks"]
 
-    # (b) Final checkpoint save duration is included in returned state.wall_clock_s & dead_air_s.
+    # (b) Checkpoint I/O duration is counted in dead_air_s AND persisted JSON matches returned DagRunState.
     run_fin = "r-r2-rt10-final-io"
     s_one = _slice("one", write_scope=["one.txt"])
     plan_fin = validate_and_partition_feature(
@@ -1806,12 +1806,12 @@ def test_r2_rt10_incremental_midwave_timing_and_final_checkpoint_timing(repo, tm
 
     orig_write = runtime_mod.write_text_atomic
 
-    def slow_final_write(path: Path, text: str) -> Path:
-        if '"completed_ready_for_apply"' in text:
+    def slow_checkpoint_write(path: Path, text: str) -> Path:
+        if '"running"' in text:
             time.sleep(0.05)
         return orig_write(path, text)
 
-    monkeypatch.setattr(runtime_mod, "write_text_atomic", slow_final_write)
+    monkeypatch.setattr(runtime_mod, "write_text_atomic", slow_checkpoint_write)
 
     def exec_fin(tid: str) -> TaskExecutionResult:
         worker = tmp_path / f"wt-fin-{tid}"
@@ -1824,7 +1824,773 @@ def test_r2_rt10_incremental_midwave_timing_and_final_checkpoint_timing(repo, tm
         plan_fin, ledger=db, paths=paths, executor_fn=exec_fin, max_workers=1
     )
     on_disk = json.loads((paths.runs_dir / run_fin / "runtime_state.json").read_text(encoding="utf-8"))
-    on_disk_wall = float(on_disk["state"]["wall_clock_s"])
     assert final_state.status == "completed_ready_for_apply" and final_state.batch_verified is True
-    assert final_state.wall_clock_s >= on_disk_wall + 0.04
     assert final_state.dead_air_s >= 0.04
+    assert on_disk["state"]["wall_clock_s"] == final_state.wall_clock_s
+    assert on_disk["state"]["active_worker_s"] == final_state.active_worker_s
+    assert on_disk["state"]["dead_air_s"] == final_state.dead_air_s
+    assert on_disk["state"]["dead_air_ratio"] == final_state.dead_air_ratio
+
+
+# ── R3 #0: 1,100-node reverse-topological chain validates iteratively ────────
+
+
+def test_r3_fp_1100_node_reverse_topological_chain_no_recursion_error(tmp_path):
+    n = 1100
+    # Reverse topological order: n1099 depends on n1098 ... -> n1 depends on n0; all share one scope
+    # (legal because every pair in a linear chain is transitively ordered!).
+    slices = [
+        _slice(
+            f"n{i}",
+            *([f"n{i - 1}"] if i > 0 else []),
+            write_scope=["shared.py"],
+        )
+        for i in range(n - 1, -1, -1)
+    ]
+    plan = validate_and_partition_feature(
+        run_id="r-r3-chain-1100",
+        project_root=str(tmp_path),
+        objective="deep reverse chain",
+        slices=slices,
+    )
+    assert plan.wave_count == n
+    assert plan.max_parallelism == 1
+    assert len(plan.stage1_slices) == n
+
+    # Ordered slices in runtime must also stay iterative on the 1,100-node reverse chain.
+    ordered = AutonomousDagRuntime._ordered_slices(plan)
+    assert [sid for sid, _ in ordered] == [f"n{i}" for i in range(n)]
+
+    # Adding an unlinked parallel slice with the same scope still fails with overlapping_write_scope.
+    with pytest.raises(ValueError, match="overlapping_write_scope"):
+        validate_and_partition_feature(
+            run_id="r-r3-chain-overlap",
+            project_root=str(tmp_path),
+            objective="deep chain parallel overlap",
+            slices=[*slices, _slice("parallel_clash", write_scope=["shared.py"])],
+        )
+
+
+# ── R3 #1: Partial diff covering only README.md fails closed on pkg/api.py ───
+
+
+def test_r3_rt1_partial_readme_only_diff_fails_closed_on_uncovered_code_file(tmp_path):
+    brief = TaskBrief(
+        goal="update api and docs",
+        risk=RiskLevel.LOW,
+        write_scope=["pkg/**", "README.md"],
+        access=AccessMode.WRITE,
+    )
+    row = {"task_id": "t-r3-1", "state": "succeeded"}
+    readme_only_diff = (
+        "diff --git a/README.md b/README.md\n"
+        "--- a/README.md\n"
+        "+++ b/README.md\n"
+        "@@ -1,1 +1,2 @@\n"
+        " # Docs\n"
+        "+More docs\n"
+    )
+    # Direct diff_text covering ONLY README.md while observed.diff_files includes pkg/api.py -> fail closed!
+    res_partial = detect_one_way_door(
+        task_row=row,
+        observed=_obs(diff_files=["pkg/api.py", "README.md"]),
+        brief=brief,
+        contract_paths=["pkg/other.py"],
+        diff_text=readme_only_diff,
+    )
+    assert res_partial is not None and res_partial.reason == "uncontracted_api_or_security"
+    assert res_partial.escalation_payload.get("missing_diff_evidence") is True
+    assert "pkg/api.py" in res_partial.escalation_payload.get("uncovered_paths", [])
+
+    # Same via diff_artifact_ref file on disk.
+    patch_file = tmp_path / "partial.patch"
+    patch_file.write_text(readme_only_diff, encoding="utf-8")
+    res_artifact = detect_one_way_door(
+        task_row=row,
+        observed=_obs(diff_files=["./pkg\\api.py", "README.md"], diff_artifact_ref=str(patch_file)),
+        brief=brief,
+        contract_paths=["pkg/other.py"],
+    )
+    assert res_artifact is not None and res_artifact.reason == "uncontracted_api_or_security"
+    assert res_artifact.escalation_payload.get("missing_diff_evidence") is True
+    assert "pkg/api.py" in res_artifact.escalation_payload.get("uncovered_paths", [])
+
+    # Full diff covering BOTH pkg/api.py (safe internal change) and README.md passes cleanly.
+    full_safe_diff = (
+        readme_only_diff
+        + "diff --git a/pkg/api.py b/pkg/api.py\n"
+        + "--- a/pkg/api.py\n"
+        + "+++ b/pkg/api.py\n"
+        + "@@ -1,2 +1,2 @@\n"
+        + " def _internal():\n"
+        + "-    return 1\n"
+        + "+    return 2\n"
+    )
+    res_complete = detect_one_way_door(
+        task_row=row,
+        observed=_obs(diff_files=["pkg/api.py", "README.md"]),
+        brief=brief,
+        contract_paths=["pkg/other.py"],
+        diff_text=full_safe_diff,
+    )
+    assert res_complete is None
+
+
+# ── R3 #2: _bind_existing_task checks role, risk, frozen_paths, project_root ─
+
+
+def test_r3_rt2_task_binding_rejects_risk_downgrade_role_frozen_and_cross_project(repo, tmp_path):
+    db, paths = harness.db(), resolve_paths()
+    runtime = AutonomousDagRuntime()
+
+    # (a) LOW task MUST be rejected for a CRITICAL slice; HIGH task IS accepted for MEDIUM slice.
+    run_risk = "r-r3-rt2-risk"
+    s_low = _slice("sec", write_scope=["sec.py"], risk=RiskLevel.LOW)
+    s_crit = _slice("sec", write_scope=["sec.py"], risk=RiskLevel.CRITICAL)
+    _prepare_slice_task(db, run_id=run_risk, request_id="sec", project_root=repo, module=s_low)
+    plan_crit = validate_and_partition_feature(
+        run_id=run_risk, project_root=str(repo), objective="critical slice", slices=[s_crit]
+    )
+    with pytest.raises(ValueError, match="task_binding_mismatch.*risk downgrade"):
+        runtime._resolve_task_map(plan_crit, db)
+
+    run_up = "r-r3-rt2-risk-up"
+    s_high = _slice("up", write_scope=["up.py"], risk=RiskLevel.HIGH)
+    s_med = _slice("up", write_scope=["up.py"], risk=RiskLevel.MEDIUM)
+    t_high = _prepare_slice_task(db, run_id=run_up, request_id="up", project_root=repo, module=s_high)
+    plan_med = validate_and_partition_feature(
+        run_id=run_up, project_root=str(repo), objective="ratcheted risk ok", slices=[s_med]
+    )
+    assert runtime._resolve_task_map(plan_med, db) == {"up": str(t_high["task_id"])}
+
+    # (b) Role mismatch rejected.
+    run_role = "r-r3-rt2-role"
+    s_explore = _slice("r1", access=AccessMode.READ_ONLY, role=TaskRole.EXPLORE)
+    s_design = _slice("r1", access=AccessMode.READ_ONLY, role=TaskRole.DESIGN)
+    _prepare_slice_task(db, run_id=run_role, request_id="r1", project_root=repo, module=s_explore)
+    plan_design = validate_and_partition_feature(
+        run_id=run_role, project_root=str(repo), objective="role check", slices=[s_design]
+    )
+    with pytest.raises(ValueError, match="task_binding_mismatch.*role mismatch"):
+        runtime._resolve_task_map(plan_design, db)
+
+    # (c) Missing frozen_paths rejected; superset with normalized path accepted.
+    run_frozen = "r-r3-rt2-frozen"
+    s_no_frozen = ModuleSlice(
+        slice_id="f1", goal="f1", write_scope=["a.py"], acceptance_criteria=[AC], frozen_paths=[]
+    )
+    s_need_frozen = ModuleSlice(
+        slice_id="f1",
+        goal="f1",
+        write_scope=["a.py"],
+        acceptance_criteria=[AC],
+        frozen_paths=["tests/test_a.py"],
+    )
+    db.prepare_task(
+        run_id=run_frozen,
+        request_id="f1",
+        project_root=str(repo),
+        brief=TaskBrief(
+            role=s_no_frozen.role,
+            risk=s_no_frozen.risk,
+            goal=s_no_frozen.goal,
+            access=s_no_frozen.access,
+            write_scope=list(s_no_frozen.write_scope),
+            acceptance_criteria=list(s_no_frozen.acceptance_criteria),
+            frozen_paths=[],
+        ),
+        agent_id="codex",
+        family="openai",
+        model="gpt-5",
+        effort="high",
+    )
+    plan_frozen = validate_and_partition_feature(
+        run_id=run_frozen, project_root=str(repo), objective="frozen check", slices=[s_need_frozen]
+    )
+    with pytest.raises(ValueError, match="task_binding_mismatch.*frozen_paths"):
+        runtime._resolve_task_map(plan_frozen, db)
+
+    run_frozen_ok = "r-r3-rt2-frozen-ok"
+    t_fok, _ = db.prepare_task(
+        run_id=run_frozen_ok,
+        request_id="f1",
+        project_root=str(repo),
+        brief=TaskBrief(
+            role=s_need_frozen.role,
+            risk=s_need_frozen.risk,
+            goal=s_need_frozen.goal,
+            access=s_need_frozen.access,
+            write_scope=list(s_need_frozen.write_scope),
+            acceptance_criteria=list(s_need_frozen.acceptance_criteria),
+            frozen_paths=[".\\tests\\test_a.py", "tests/extra.py"],
+        ),
+        agent_id="codex",
+        family="openai",
+        model="gpt-5",
+        effort="high",
+    )
+    plan_frozen_ok = validate_and_partition_feature(
+        run_id=run_frozen_ok, project_root=str(repo), objective="frozen superset ok", slices=[s_need_frozen]
+    )
+    assert runtime._resolve_task_map(plan_frozen_ok, db) == {"f1": str(t_fok["task_id"])}
+
+    # (d) Cross-project run_id rejected EVEN WHEN all tasks already exist and _prepare_plan is skipped!
+    other_repo = tmp_path / "other_project"
+    other_repo.mkdir()
+    run_proj = "r-r3-rt2-proj"
+    s_proj = _slice("only", write_scope=["only.txt"])
+    _prepare_slice_task(db, run_id=run_proj, request_id="only", project_root=repo, module=s_proj)
+    plan_wrong_proj = validate_and_partition_feature(
+        run_id=run_proj, project_root=str(other_repo), objective="wrong repo", slices=[s_proj]
+    )
+    with pytest.raises(ValueError, match="project_root_mismatch"):
+        runtime.run_plan(plan_wrong_proj, ledger=db, paths=paths)
+
+
+# ── R3 #3: Untracked source file invalidates Git resume (scratch ignored) ────
+
+
+def test_r3_rt3_untracked_source_file_invalidates_git_resume_while_scratch_allowed(repo, tmp_path):
+    base = _init_git_repo(repo)
+    db, paths = harness.db(), resolve_paths()
+    run_id = "r-r3-rt3-git-untracked"
+    s1 = _slice("one", write_scope=["one.txt"])
+    plan = validate_and_partition_feature(
+        run_id=run_id, project_root=str(repo), objective="git untracked", slices=[s1]
+    )
+    _prepare_slice_task(
+        db, run_id=run_id, request_id="one", project_root=repo, module=s1, base_commit=base
+    )
+
+    def execute(tid: str) -> TaskExecutionResult:
+        wt = tmp_path / f"git-wt-r3-{tid}"
+        subprocess.run(
+            ["git", "worktree", "add", "--detach", str(wt), base],
+            cwd=repo,
+            check=True,
+            capture_output=True,
+        )
+        return _commit_worker_result(
+            db, run_id=run_id, task_id=tid, worker_dir=wt, write_files={"one.txt": "hello\n"}
+        )
+
+    runtime = AutonomousDagRuntime()
+    done = runtime.run_plan(plan, ledger=db, paths=paths, executor_fn=execute, max_workers=1)
+    assert done.status == "completed_ready_for_apply" and done.batch_verified is True
+
+    checkpoint = paths.runs_dir / run_id / "runtime_state.json"
+    clean_cp = checkpoint.read_text(encoding="utf-8")
+    run_row = db.get_run(run_id)
+    assert run_row is not None and run_row["integration_worktree"]
+    int_wt = Path(str(run_row["integration_worktree"]))
+
+    # (a) Untracked scratch/hydration entries are tolerated.
+    (int_wt / ".venv" / "lib").mkdir(parents=True, exist_ok=True)
+    (int_wt / ".venv" / "lib" / "marker.py").write_text("# scratch\n", encoding="utf-8")
+    (int_wt / "__pycache__").mkdir(parents=True, exist_ok=True)
+    (int_wt / "__pycache__" / "mod.pyc").write_bytes(b"pyc")
+    (int_wt / ".oh-bros-hydrate.stamp").write_text("ok\n", encoding="utf-8")
+    still_clean = runtime.resume_run(run_id, ledger=db, paths=paths)
+    assert still_clean.status == "completed_ready_for_apply" and still_clean.batch_verified is True
+
+    # (b) Ordinary untracked source file added after verification MUST invalidate resume!
+    untracked_src = int_wt / "injected_untracked.py"
+    untracked_src.write_text("raise RuntimeError('unverified')\n", encoding="utf-8")
+    dirty_resume = runtime.resume_run(run_id, ledger=db, paths=paths)
+    assert dirty_resume.batch_verified is False
+    assert dirty_resume.status == "interrupted_one_way_door"
+    assert dirty_resume.interrupt is not None and dirty_resume.interrupt.reason == "delivery_gate_unmet"
+    untracked_src.unlink()
+
+    # (c) Tracked modification is NEVER ignored.
+    checkpoint.write_text(clean_cp, encoding="utf-8")
+    (int_wt / "one.txt").write_text("tampered tracked content\n", encoding="utf-8")
+    tracked_dirty = runtime.resume_run(run_id, ledger=db, paths=paths)
+    assert tracked_dirty.batch_verified is False
+    assert tracked_dirty.status == "interrupted_one_way_door"
+    assert tracked_dirty.interrupt is not None and tracked_dirty.interrupt.reason == "delivery_gate_unmet"
+
+
+# ── R3 #4: Tightened mode=must_pass rejects legacy exit_code=1 proof ─────────
+
+
+def test_r3_rt4_legacy_checkpoint_tightened_must_pass_rejects_nonzero_exit_proof(repo, tmp_path):
+    harness.contract(
+        repo,
+        baseline_required=False,
+        require_checks="all",
+        frozen_checks=[{"id": "probe", "cmd": AC.check, "mode": "no_regression"}],
+    )
+    db, paths = harness.db(), resolve_paths()
+    run_id = "r-r3-rt4-mustpass"
+    ac_noreg = AcceptanceCriterion(id="probe", text="Run local probe", check=AC.check, mode="no_regression")
+    s1 = ModuleSlice(
+        slice_id="one", goal="one", write_scope=["one.txt"], risk=RiskLevel.LOW, acceptance_criteria=[ac_noreg]
+    )
+    plan = validate_and_partition_feature(
+        run_id=run_id, project_root=str(repo), objective="legacy must_pass", slices=[s1]
+    )
+    _prepare_slice_task(db, run_id=run_id, request_id="one", project_root=repo, module=s1)
+    shutil.copytree(repo, paths.runs_dir / run_id / "baseline_snapshot", dirs_exist_ok=True)
+
+    def execute(tid: str) -> TaskExecutionResult:
+        worker = tmp_path / f"wt-r3-4-{tid}"
+        shutil.copytree(repo, worker)
+        return _commit_worker_result(
+            db, run_id=run_id, task_id=tid, worker_dir=worker, write_files={"one.txt": "ok\n"}
+        )
+
+    runtime = AutonomousDagRuntime()
+    done = runtime.run_plan(plan, ledger=db, paths=paths, executor_fn=execute, max_workers=1)
+    assert done.status == "completed_ready_for_apply" and done.batch_verified is True
+
+    # Simulate a legacy checkpoint (no `effective_spec_digest`) + old `no_regression` proof with exit_code=1, passed=True.
+    checkpoint = paths.runs_dir / run_id / "runtime_state.json"
+    saved = json.loads(checkpoint.read_text(encoding="utf-8"))
+    saved.pop("effective_spec_digest", None)
+    legacy_cp_text = json.dumps(saved)
+    checkpoint.write_text(legacy_cp_text, encoding="utf-8")
+
+    with db._tx(immediate=True) as conn:
+        conn.execute(
+            "UPDATE integration_verifications SET checks_json = ? WHERE run_id = ?",
+            (json.dumps([{"id": "probe", "cmd": AC.check, "passed": True, "exit_code": 1}]), run_id),
+        )
+
+    # Tighten `.oh-bros.yaml` to add a `must_pass` gate on the same check cmd/id (or tightened separate check).
+    harness.contract(
+        repo,
+        baseline_required=False,
+        require_checks="all",
+        frozen_checks=[
+            {"id": "probe", "cmd": AC.check, "mode": "no_regression"},
+            {"id": "strict_gate", "cmd": AC.check, "mode": "must_pass"},
+        ],
+    )
+    with db._tx(immediate=True) as conn:
+        conn.execute(
+            "UPDATE integration_verifications SET checks_json = ? WHERE run_id = ?",
+            (
+                json.dumps(
+                    [
+                        {"id": "probe", "cmd": AC.check, "passed": True, "exit_code": 0},
+                        {"id": "strict_gate", "cmd": AC.check, "passed": True, "exit_code": 1},
+                    ]
+                ),
+                run_id,
+            ),
+        )
+
+    rejected = runtime.resume_run(run_id, ledger=db, paths=paths)
+    assert rejected.batch_verified is False
+    assert rejected.status == "interrupted_one_way_door"
+    assert rejected.interrupt is not None and rejected.interrupt.reason == "delivery_gate_unmet"
+    assert "exit_code==0" in rejected.interrupt.detail
+
+    # Once `strict_gate` has BOTH passed=True AND exit_code=0, legacy checkpoint verifies cleanly.
+    checkpoint.write_text(legacy_cp_text, encoding="utf-8")
+    with db._tx(immediate=True) as conn:
+        conn.execute(
+            "UPDATE integration_verifications SET checks_json = ? WHERE run_id = ?",
+            (
+                json.dumps(
+                    [
+                        {"id": "probe", "cmd": AC.check, "passed": True, "exit_code": 0},
+                        {"id": "strict_gate", "cmd": AC.check, "passed": True, "exit_code": 0},
+                    ]
+                ),
+                run_id,
+            ),
+        )
+    accepted = runtime.resume_run(run_id, ledger=db, paths=paths)
+    assert accepted.status == "completed_ready_for_apply" and accepted.batch_verified is True
+
+
+# ── R3 #5: Daemon worker threads do not hang on OWD or execution_failed ──────
+
+
+@pytest.mark.parametrize("failure_mode", ["exception", "failed_state"])
+def test_r3_rt5_execution_failed_does_not_hang_on_stalled_peer(repo, tmp_path, failure_mode):
+    db, paths = harness.db(), resolve_paths()
+    run_id = f"r-r3-rt5-{failure_mode.replace('_', '-')}"
+    s_fail = _slice("failing", write_scope=["fail.txt"])
+    s_slow = _slice("stalled", write_scope=["slow.txt"])
+    plan = validate_and_partition_feature(
+        run_id=run_id, project_root=str(repo), objective="bounded fail stop", slices=[s_fail, s_slow]
+    )
+    t_fail = _prepare_slice_task(db, run_id=run_id, request_id="failing", project_root=repo, module=s_fail)
+    t_slow = _prepare_slice_task(db, run_id=run_id, request_id="stalled", project_root=repo, module=s_slow)
+    tid_fail, tid_slow = str(t_fail["task_id"]), str(t_slow["task_id"])
+
+    peer_started = Event()
+    release_peer = Event()
+
+    def execute(tid: str) -> TaskExecutionResult:
+        if tid == tid_slow:
+            peer_started.set()
+            release_peer.wait(timeout=15.0)
+            return _commit_worker_result(db, run_id=run_id, task_id=tid, worker_dir=repo)
+        assert peer_started.wait(timeout=5.0)
+        if failure_mode == "exception":
+            raise RuntimeError("boom in worker")
+        return _commit_worker_result(
+            db, run_id=run_id, task_id=tid, worker_dir=repo, state=TaskState.FAILED, claimed_status="failed"
+        )
+
+    try:
+        t0 = time.monotonic()
+        state = AutonomousDagRuntime().run_plan(
+            plan, ledger=db, paths=paths, executor_fn=execute, max_workers=2
+        )
+        elapsed = time.monotonic() - t0
+        assert elapsed < 3.0, f"execution_failed blocked {elapsed:.2f}s waiting on stalled peer!"
+        assert not release_peer.is_set()
+        assert state.status == "interrupted_one_way_door"
+        assert state.interrupt is not None and state.interrupt.reason == "execution_failed"
+        assert state.interrupt.task_id == tid_fail
+        saved = json.loads((paths.runs_dir / run_id / "runtime_state.json").read_text(encoding="utf-8"))
+        assert saved["state"]["status"] == "interrupted_one_way_door"
+        assert saved["state"]["interrupt"]["reason"] == "execution_failed"
+    finally:
+        release_peer.set()
+
+
+@pytest.mark.parametrize("trigger_mode", ["needs_decision", "execution_failed"])
+def test_r3_rt5_daemon_worker_never_blocks_python_process_exit(tmp_path, trigger_mode):
+    """Subprocess with a permanently hung peer exits cleanly (rc=0) because wave workers are daemon threads."""
+    script = f"""
+import json, os, threading
+from pathlib import Path
+from oh_bros.contracts import (
+    AccessMode, ClaimedReport, ObservedReport, RiskLevel, TaskBrief,
+    TaskExecutionResult, TaskRole, TaskState,
+)
+from oh_bros.paths import OhBrosPaths, ensure_dirs
+from oh_bros.runtime import AutonomousDagRuntime
+from oh_bros.storage.sqlite_ledger import Ledger
+from oh_bros.workspace.feature_partitioner import ModuleSlice, validate_and_partition_feature
+
+root = Path({str(tmp_path)!r}) / "sub_{trigger_mode}"
+repo = root / "repo"
+repo.mkdir(parents=True, exist_ok=True)
+paths = OhBrosPaths(
+    data_dir=root / "data",
+    config_dir=root / "config",
+    cache_dir=root / "cache",
+    db_path=root / "data" / "oh-bros.sqlite",
+    runs_dir=root / "data" / "runs",
+    default_worktree_root=root / "wt",
+    global_plugin_dir=root / "plugin",
+)
+ensure_dirs(paths)
+db = Ledger(paths.db_path)
+run_id = "r-sub-{trigger_mode.replace('_', '-')}"
+s_fast = ModuleSlice(slice_id="fast", goal="fast", write_scope=["fast.txt"], risk=RiskLevel.LOW)
+s_hung = ModuleSlice(slice_id="hung", goal="hung", write_scope=["hung.txt"], risk=RiskLevel.LOW)
+plan = validate_and_partition_feature(run_id=run_id, project_root=str(repo), objective="exit", slices=[s_fast, s_hung])
+t_fast, _ = db.prepare_task(
+    run_id=run_id, request_id="fast", project_root=str(repo),
+    brief=TaskBrief(role=TaskRole.IMPLEMENT, risk=RiskLevel.LOW, goal="fast", access=AccessMode.WRITE, write_scope=["fast.txt"]),
+    agent_id="codex", family="openai", model="gpt-5", effort="high",
+)
+t_hung, _ = db.prepare_task(
+    run_id=run_id, request_id="hung", project_root=str(repo),
+    brief=TaskBrief(role=TaskRole.IMPLEMENT, risk=RiskLevel.LOW, goal="hung", access=AccessMode.WRITE, write_scope=["hung.txt"]),
+    agent_id="codex", family="openai", model="gpt-5", effort="high",
+)
+tid_fast, tid_hung = str(t_fast["task_id"]), str(t_hung["task_id"])
+hung_started = threading.Event()
+forever = threading.Event()
+
+def execute(tid: str) -> TaskExecutionResult:
+    if tid == tid_hung:
+        hung_started.set()
+        forever.wait()  # Never released — non-daemon pool would hang interpreter shutdown!
+        raise AssertionError("unreachable")
+    assert hung_started.wait(timeout=5.0)
+    if {trigger_mode!r} == "execution_failed":
+        raise RuntimeError("fast worker crash")
+    attempt, slot = db.claim_task_attempt(task_id=tid, account_key=tid, pid=os.getpid())
+    res = TaskExecutionResult(
+        run_id=run_id, task_id=tid, attempt=attempt, state=TaskState.NEEDS_DECISION,
+        observed=ObservedReport(agent_id="codex", family="openai", cwd=str(repo), exit_code=0, duration_s=0.01),
+        claimed=ClaimedReport(status="needs_decision"),
+    )
+    assert db.commit_attempt_result(result=res, slot_id=slot)
+    return res
+
+st = AutonomousDagRuntime().run_plan(plan, ledger=db, paths=paths, executor_fn=execute, max_workers=2)
+print(json.dumps({{"status": st.status, "reason": st.interrupt.reason if st.interrupt else None}}))
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Subprocess failed/hung: stdout={proc.stdout!r} stderr={proc.stderr!r}"
+    out = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert out["status"] == "interrupted_one_way_door"
+    assert out["reason"] == trigger_mode
+
+
+# ── R3 #6: resume_run recovers from delivery_gate_unmet after fresh proof ────
+
+
+def test_r3_rt6_resume_recovers_from_delivery_gate_unmet_after_fresh_batch_proof(repo, tmp_path):
+    db, paths = harness.db(), resolve_paths()
+    run_id = "r-r3-rt6-recover"
+    s1 = _slice("one", write_scope=["one.txt"])
+    plan = validate_and_partition_feature(
+        run_id=run_id, project_root=str(repo), objective="recover delivery gate", slices=[s1]
+    )
+    _prepare_slice_task(db, run_id=run_id, request_id="one", project_root=repo, module=s1)
+    shutil.copytree(repo, paths.runs_dir / run_id / "baseline_snapshot", dirs_exist_ok=True)
+
+    def execute(tid: str) -> TaskExecutionResult:
+        worker = tmp_path / f"wt-r3-6-{tid}"
+        shutil.copytree(repo, worker)
+        return _commit_worker_result(
+            db, run_id=run_id, task_id=tid, worker_dir=worker, write_files={"one.txt": "ok\n"}
+        )
+
+    runtime = AutonomousDagRuntime()
+    done = runtime.run_plan(plan, ledger=db, paths=paths, executor_fn=execute, max_workers=1)
+    assert done.status == "completed_ready_for_apply" and done.batch_verified is True
+
+    # Trigger delivery_gate_unmet via deferred marker + new required check in .oh-bros.yaml.
+    deferred_marker = paths.runs_dir / run_id / "integration" / _DEFERRED_MARKER
+    deferred_marker.write_text(json.dumps({"run_id": run_id, "deferred": True}), encoding="utf-8")
+    harness.contract(
+        repo,
+        baseline_required=False,
+        require_checks="all",
+        frozen_checks=[
+            {"id": "extra_gate", "cmd": f"{harness.PY} probe.py extra_gate", "mode": "must_pass"},
+        ],
+    )
+    interrupted = runtime.resume_run(run_id, ledger=db, paths=paths)
+    assert interrupted.status == "interrupted_one_way_door"
+    assert interrupted.batch_verified is False
+    assert interrupted.interrupt is not None and interrupted.interrupt.reason == "delivery_gate_unmet"
+
+    # Before operator re-verifies batch, resume_run MUST stay interrupted.
+    still_blocked = runtime.resume_run(run_id, ledger=db, paths=paths)
+    assert still_blocked.status == "interrupted_one_way_door"
+    assert still_blocked.batch_verified is False
+
+    # Operator re-verifies batch (clears deferred marker & produces fresh valid proof for both checks).
+    batch_out = runtime_mod.integrate_batch(run_id, ledger=db, paths=paths)
+    assert batch_out.verification_passed and batch_out.verification_runs_count == 1
+    assert not deferred_marker.exists()
+
+    # Now resume_run MUST detect the fresh valid proof and transition cleanly to completed_ready_for_apply!
+    recovered = runtime.resume_run(run_id, ledger=db, paths=paths)
+    assert recovered.status == "completed_ready_for_apply"
+    assert recovered.batch_verified is True
+    assert recovered.interrupt is None
+    assert recovered.applied_to_main is False
+
+    # Persisted checkpoint reflects recovery and a second resume stays completed_ready_for_apply.
+    saved = json.loads((paths.runs_dir / run_id / "runtime_state.json").read_text(encoding="utf-8"))
+    assert saved["state"]["status"] == "completed_ready_for_apply"
+    assert saved["state"]["batch_verified"] is True
+    assert saved.get("effective_spec_digest")
+    again = runtime.resume_run(run_id, ledger=db, paths=paths)
+    assert again.status == "completed_ready_for_apply" and again.batch_verified is True
+
+
+# ── R3 #7: Symlinked runtime_state.json -> dag_plan.json rejected ────────────
+
+
+def test_r3_rt7_symlinked_checkpoint_to_dag_plan_rejected_for_read_and_write(repo, monkeypatch):
+    db, paths = harness.db(), resolve_paths()
+    runtime = AutonomousDagRuntime()
+    run_id = "r-r3-rt7-sym"
+    run_dir = paths.runs_dir / run_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+    dag_plan = run_dir / "dag_plan.json"
+    sentinel_text = json.dumps({"run_id": run_id, "sentinel": "preserve_dag_plan"})
+    dag_plan.write_text(sentinel_text, encoding="utf-8")
+    cp = run_dir / "runtime_state.json"
+
+    plan = PartitionPlan(run_id=run_id, project_root=str(repo), objective="sym guard", stage1_slices=[])
+
+    # Try real OS symlink first; if platform lacks symlink privilege (e.g. non-admin Windows without Dev Mode),
+    # test both resolved-target redirection (name != runtime_state.json) and is_symlink detection.
+    real_symlink_created = False
+    try:
+        os.symlink(dag_plan, cp)
+        real_symlink_created = True
+    except OSError:
+        real_symlink_created = False
+
+    if real_symlink_created:
+        with pytest.raises(ValueError, match="run_id_checkpoint_collision"):
+            runtime.run_plan(plan, ledger=db, paths=paths)
+        with pytest.raises(ValueError, match="run_id_checkpoint_collision"):
+            runtime.resume_run(run_id, ledger=db, paths=paths)
+        assert dag_plan.read_text(encoding="utf-8") == sentinel_text
+        cp.unlink()
+
+    # Always also verify resolved-path guard (catches any alias resolving runtime_state.json -> dag_plan.json).
+    orig_resolve = Path.resolve
+
+    def alias_to_dag_plan(self: Path, strict: bool = False) -> Path:
+        if self.name == "runtime_state.json" and self.parent.name == run_id:
+            return orig_resolve(dag_plan, strict=False)
+        return orig_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", alias_to_dag_plan)
+    with pytest.raises(ValueError, match="run_id_checkpoint_collision"):
+        runtime.run_plan(plan, ledger=db, paths=paths)
+    with pytest.raises(ValueError, match="run_id_checkpoint_collision"):
+        runtime.resume_run(run_id, ledger=db, paths=paths)
+    assert dag_plan.read_text(encoding="utf-8") == sentinel_text
+
+    # Also verify symlinked parent `run_dir` is rejected before read or write.
+    monkeypatch.setattr(Path, "resolve", orig_resolve)
+    orig_is_symlink = Path.is_symlink
+
+    def fake_parent_symlink(self: Path) -> bool:
+        if self.name == run_id and self.parent.resolve() == paths.runs_dir.resolve():
+            return True
+        return orig_is_symlink(self)
+
+    monkeypatch.setattr(Path, "is_symlink", fake_parent_symlink)
+    with pytest.raises(ValueError, match="run_id_checkpoint_collision"):
+        runtime.run_plan(plan, ledger=db, paths=paths)
+    with pytest.raises(ValueError, match="run_id_checkpoint_collision"):
+        runtime.resume_run(run_id, ledger=db, paths=paths)
+    assert dag_plan.read_text(encoding="utf-8") == sentinel_text
+
+
+# ── R3 #8: Custom db_path / runs_dir outside data_dir honored in _prepare_plan
+
+
+def test_r3_rt8_prepare_plan_honors_custom_db_path_and_runs_dir_outside_data_dir(
+    repo, tmp_path, monkeypatch
+):
+    unrelated_data = tmp_path / "unrelated_data"
+    custom_db_path = tmp_path / "custom_db_dir" / "separate.sqlite"
+    custom_runs_dir = tmp_path / "custom_runs_dir"
+    custom_paths = OhBrosPaths(
+        data_dir=unrelated_data,
+        config_dir=tmp_path / "cfg",
+        cache_dir=tmp_path / "cache",
+        db_path=custom_db_path,
+        runs_dir=custom_runs_dir,
+        default_worktree_root=tmp_path / "wt",
+        global_plugin_dir=tmp_path / "plugin",
+    )
+    ensure_dirs(custom_paths)
+    custom_db_path.parent.mkdir(parents=True, exist_ok=True)
+    custom_db = Ledger(custom_db_path)
+
+    fake_agent = AgentRecord(
+        agent_id="codex",
+        adapter="codex",
+        display_name="codex",
+        vendor="openai",
+        family="openai",
+        selected_binary=sys.executable,
+        version="1.2.3",
+        health=HealthLevel.L3,
+        auth_state=AuthState.VERIFIED,
+        default_model="flagship-model",
+        efforts=["high", "xhigh"],
+        capabilities=["code_read", "code_write"],
+        model_options=[
+            ModelOption(
+                slug="flagship-model",
+                provider="openai",
+                provider_channel="openai:default",
+                family="openai",
+                tier=ModelTier.FLAGSHIP,
+                credential=CredentialStatus.VERIFIED,
+                efforts=["high", "xhigh"],
+            )
+        ],
+    )
+    custom_db.save_agent_record(fake_agent)
+    monkeypatch.setattr(mcp_server.DiscoveryEngine, "discover", lambda self, **kw: [fake_agent])
+
+    orig_mcp_resolve = mcp_server.resolve_paths
+    run_id = "r-r3-rt8-custom-paths"
+    s1 = _slice("alpha", write_scope=["alpha.txt"])
+    plan = validate_and_partition_feature(
+        run_id=run_id, project_root=str(repo), objective="custom db and runs", slices=[s1]
+    )
+
+    mapping = AutonomousDagRuntime()._resolve_task_map(plan, custom_db, paths=custom_paths)
+    assert set(mapping.keys()) == {"alpha"}
+    assert len(custom_db.list_tasks(run_id)) == 1
+    assert (custom_runs_dir / run_id / "dag_plan.json").is_file()
+    # Neither default data_dir/oh-bros.sqlite nor data_dir/runs should have been written!
+    assert not (unrelated_data / "oh-bros.sqlite").exists()
+    assert not (unrelated_data / "runs" / run_id / "dag_plan.json").exists()
+    # resolve_paths binding restored cleanly.
+    assert mcp_server.resolve_paths is orig_mcp_resolve
+
+
+# ── R3 #9: Clock covers setup before _resolve_task_map & matches disk JSON ───
+
+
+def test_r3_rt9_clock_covers_setup_and_persisted_checkpoint_matches_returned_state(
+    repo, tmp_path, monkeypatch
+):
+    db, paths = harness.db(), resolve_paths()
+    run_id = "r-r3-rt9-clock-setup"
+    s1, s2 = _slice("first", write_scope=["first.txt"]), _slice("second", "first", write_scope=["second.txt"])
+    plan = validate_and_partition_feature(
+        run_id=run_id, project_root=str(repo), objective="setup clock", slices=[s1, s2]
+    )
+    t1 = _prepare_slice_task(db, run_id=run_id, request_id="first", project_root=repo, module=s1)
+    t2 = _prepare_slice_task(
+        db, run_id=run_id, request_id="second", project_root=repo, module=s2, depends_on_task_ids=[str(t1["task_id"])]
+    )
+    shutil.copytree(repo, paths.runs_dir / run_id / "baseline_snapshot", dirs_exist_ok=True)
+
+    orig_resolve_map = AutonomousDagRuntime._resolve_task_map
+    resolve_delay_enabled = True
+
+    def slow_resolve_map(self, *args, **kwargs):
+        if resolve_delay_enabled:
+            time.sleep(0.05)
+        return orig_resolve_map(self, *args, **kwargs)
+
+    monkeypatch.setattr(AutonomousDagRuntime, "_resolve_task_map", slow_resolve_map)
+
+    crash_second = True
+
+    def execute(tid: str) -> TaskExecutionResult:
+        if tid == str(t2["task_id"]) and crash_second:
+            raise SystemExit("crash before second")
+        worker = tmp_path / f"wt-r3-9-{tid}"
+        shutil.copytree(repo, worker)
+        fname = "first.txt" if tid == str(t1["task_id"]) else "second.txt"
+        return _commit_worker_result(
+            db, run_id=run_id, task_id=tid, worker_dir=worker, write_files={fname: "ok\n"}
+        )
+
+    runtime = AutonomousDagRuntime()
+    with pytest.raises(SystemExit, match="crash before second"):
+        runtime.run_plan(plan, ledger=db, paths=paths, executor_fn=execute, max_workers=1)
+
+    cp_path = paths.runs_dir / run_id / "runtime_state.json"
+    pre_disk = json.loads(cp_path.read_text(encoding="utf-8"))
+    # The 50ms setup delay in `_resolve_task_map` BEFORE execution MUST be captured in dead_air_s!
+    assert float(pre_disk["state"]["dead_air_s"]) >= 0.04
+
+    # On resume_run, another 50ms setup delay MUST ALSO accumulate, and final disk JSON MUST match returned state.
+    crash_second = False
+    final_state = runtime.resume_run(run_id, ledger=db, paths=paths, executor_fn=execute, max_workers=1)
+    final_disk = json.loads(cp_path.read_text(encoding="utf-8"))
+    assert final_state.status == "completed_ready_for_apply" and final_state.batch_verified is True
+    assert final_state.dead_air_s >= 0.08
+    assert final_disk["state"]["wall_clock_s"] == final_state.wall_clock_s
+    assert final_disk["state"]["active_worker_s"] == final_state.active_worker_s
+    assert final_disk["state"]["dead_air_s"] == final_state.dead_air_s
+    assert final_disk["state"]["dead_air_ratio"] == final_state.dead_air_ratio
+    assert final_disk["active_worker_s"] == final_state.active_worker_s

@@ -159,7 +159,7 @@ _NON_GIT_INTEGRATION_EXCLUDES: tuple[str, ...] = (
     ".oh-bros-verify-deferred.json",
     ".oh-bros-proof.json",
     ".oh-bros-failed.json",
-    "manifest.json",
+    ".oh-bros-hydrate.stamp",
 )
 
 CONCURRENCY_DEFAULTS: dict[str, Any] = {
@@ -887,15 +887,78 @@ def _cli_spec_emits_resume_args(adapter: Any, spec: Any, resume_sid: str | None)
     return False
 
 
+def _resolve_non_git_integration_snapshot(run_row: dict[str, Any], run_dir: Path) -> Path | None:
+    """Validate and return the run's non-Git `integration/snapshot` directory, or `None` if unset.
+
+    Fails closed (`WorkspaceSnapshotError`, a `RuntimeError` subclass) whenever `integration_worktree`
+    is set on the run but is missing, is a symlink/reparse point, is not a directory, or resolves
+    outside `(run_dir / "integration" / "snapshot").resolve()`.
+    """
+    raw_int_wt = run_row.get("integration_worktree")
+    if raw_int_wt is None:
+        return None
+    raw_str = str(raw_int_wt).strip()
+    if not raw_str:
+        return None
+    int_wt_path = Path(raw_str)
+    integration_dir = run_dir / "integration"
+    expected_snapshot = integration_dir / "snapshot"
+    try:
+        has_link = any(
+            is_reparse_or_symlink(candidate)
+            for candidate in (int_wt_path, int_wt_path.parent, integration_dir, expected_snapshot)
+        )
+    except OSError as exc:
+        raise WorkspaceSnapshotError(
+            f"Unable to inspect non-Git integration_worktree '{int_wt_path}': {exc}"
+        ) from exc
+    if has_link:
+        raise WorkspaceSnapshotError(
+            f"Refusing non-Git integration_worktree '{int_wt_path}': path or parent is a symlink/reparse point."
+        )
+    if not int_wt_path.is_dir():
+        raise WorkspaceSnapshotError(
+            f"Missing non-Git integration_worktree directory '{int_wt_path}'; refusing fallback to stale baseline_snapshot."
+        )
+    try:
+        resolved_int = int_wt_path.resolve(strict=True)
+        resolved_expected = expected_snapshot.resolve(strict=False)
+    except OSError as exc:
+        raise WorkspaceSnapshotError(
+            f"Unable to resolve non-Git integration_worktree '{int_wt_path}': {exc}"
+        ) from exc
+    if Path(os.path.normcase(str(resolved_int))) != Path(os.path.normcase(str(resolved_expected))):
+        raise WorkspaceSnapshotError(
+            f"Refusing non-Git integration_worktree '{int_wt_path}': resolved path '{resolved_int}' "
+            f"does not match run snapshot '{resolved_expected}'."
+        )
+    if not resolved_expected.is_dir():
+        raise WorkspaceSnapshotError(
+            f"Missing non-Git integration snapshot directory '{resolved_expected}'."
+        )
+    return expected_snapshot
+
+
+def _emitted_session_ids(events: Sequence[NormalizedEvent]) -> list[str]:
+    """Return non-empty session IDs emitted by `session_started` or `final` events."""
+    emitted: list[str] = []
+    for ev in events:
+        if ev.kind in ("session_started", "final") and isinstance(ev.session_id, str):
+            stripped = ev.session_id.strip()
+            if stripped:
+                emitted.append(stripped)
+    return emitted
+
+
 def _has_valid_resumed_session_event(events: Sequence[NormalizedEvent], resume_sid: str | None) -> bool:
-    """True iff the CLI stream explicitly confirmed resuming `resume_sid` via a non-error session event."""
+    """True iff the CLI stream explicitly confirmed resuming `resume_sid` with no conflicting session ID."""
     sid = (resume_sid or "").strip() if isinstance(resume_sid, str) else ""
     if not sid:
         return False
-    return any(
-        ev.kind in ("session_started", "final") and ev.session_id == sid
-        for ev in events
-    )
+    emitted = _emitted_session_ids(events)
+    if not emitted or any(esid != sid for esid in emitted):
+        return False
+    return sid in emitted
 
 
 def _start_heartbeat(
@@ -1791,14 +1854,12 @@ def _run_claimed_attempt(
             snapshot_source = baseline_copy
             snapshot_excludes: list[str] = list(contract.snapshot_exclude)
             if not is_read_only:
-                raw_int_wt = run_row.get("integration_worktree")
-                if raw_int_wt:
-                    int_wt_path = Path(str(raw_int_wt))
-                    if int_wt_path.is_dir() and not is_reparse_or_symlink(int_wt_path):
-                        snapshot_source = int_wt_path
-                        for marker in _NON_GIT_INTEGRATION_EXCLUDES:
-                            if marker not in snapshot_excludes:
-                                snapshot_excludes.append(marker)
+                int_snapshot = _resolve_non_git_integration_snapshot(run_row, run_dir)
+                if int_snapshot is not None:
+                    snapshot_source = int_snapshot
+                    for marker in _NON_GIT_INTEGRATION_EXCLUDES:
+                        if marker not in snapshot_excludes:
+                            snapshot_excludes.append(marker)
             ws = prepare_isolated_workspace(
                 project_root=project_root,
                 run_id=task_row["run_id"],
@@ -2611,18 +2672,16 @@ def _run_claimed_attempt(
                 and cli_process_started
                 and not prestart_lease_lost
             ):
-                started_sids = [
-                    ev.session_id
-                    for ev in events
-                    if ev.kind == "session_started" and ev.session_id
-                ]
-                resumed_event_ok = _has_valid_resumed_session_event(events, resume_sid)
+                req_sid = resume_sid.strip()
+                emitted_sids = _emitted_session_ids(events)
+                has_conflicting_sid = any(sid != req_sid for sid in emitted_sids)
+                resumed_event_ok = _has_valid_resumed_session_event(events, req_sid)
                 clean_zero_exit = (
                     exit_code == 0
                     and not event_errors
-                    and (not started_sids or resume_sid in started_sids)
+                    and not has_conflicting_sid
                 )
-                if clean_zero_exit or resumed_event_ok:
+                if not has_conflicting_sid and (clean_zero_exit or resumed_event_ok):
                     session_resume_hit = True
                     phase_state["session_resume_hit"] = True
 

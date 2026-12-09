@@ -15,10 +15,25 @@ import pytest
 
 import test_wave2b_integrator_mcp_spec as harness
 from oh_bros import bench, cli, mcp_server
-from oh_bros.contracts import AcceptanceCriterion, AccessMode, DecisionKind, RiskLevel, TaskBrief
+from oh_bros.contracts import (
+    AcceptanceCriterion,
+    AccessMode,
+    ClaimedReport,
+    DecisionKind,
+    ObservedReport,
+    RiskLevel,
+    TaskBrief,
+    TaskExecutionResult,
+    TaskState,
+)
 from oh_bros.paths import resolve_paths, resolve_worktree_root
 from oh_bros.storage.artifacts import cap_mcp_json
-from oh_bros.storage.sqlite_ledger import Ledger, ScopeConflictError, validate_run_id
+from oh_bros.storage.sqlite_ledger import (
+    ConflictError,
+    Ledger,
+    ScopeConflictError,
+    validate_run_id,
+)
 
 
 @pytest.fixture(name="repo")
@@ -518,8 +533,7 @@ def test_prepare_dag_rollback_removes_created_native_worktree(repo, monkeypatch)
     paths = resolve_paths()
     ledger = Ledger(paths.db_path)
     worktree_root = resolve_worktree_root(repo, paths=paths)
-    fake_worktree = worktree_root / f"native-{os.getpid()}-rollback"
-    fake_worktree.mkdir(parents=True, exist_ok=True)
+    created_worktrees: list[Path] = []
 
     def fake_prepare(run_id: str, request_id: str, project_root: str, **kwargs: object) -> str:
         if request_id == "two":
@@ -540,7 +554,10 @@ def test_prepare_dag_rollback_removes_created_native_worktree(repo, monkeypatch)
             model="gpt",
             effort="high",
         )
-        ledger.set_task_paths(str(row["task_id"]), worktree_path=str(fake_worktree))
+        worktree = worktree_root / f"native-{os.getpid()}-{row['task_id']}"
+        worktree.mkdir(parents=True, exist_ok=True)
+        created_worktrees.append(worktree)
+        ledger.set_task_paths(str(row["task_id"]), worktree_path=str(worktree))
         return json.dumps({"ok": True, "task_id": row["task_id"], "created": True})
 
     monkeypatch.setattr(mcp_server, "oh_bros_prepare", fake_prepare)
@@ -550,7 +567,8 @@ def test_prepare_dag_rollback_removes_created_native_worktree(repo, monkeypatch)
         )
     )
     assert result["ok"] is False
-    assert not fake_worktree.exists()
+    assert created_worktrees
+    assert all(not worktree.exists() for worktree in created_worktrees)
     assert ledger.find_task_by_request("r-dag-native", "one") is None
 
 
@@ -559,8 +577,6 @@ def test_rollback_created_tasks_cancels_concurrently_claimed_and_removes_safe_wo
     ledger = Ledger(paths.db_path)
     run_id = "r-rollback-claimed"
     worktree_root = resolve_worktree_root(repo, paths=paths)
-    worktree = worktree_root / f"claimed-{os.getpid()}"
-    worktree.mkdir(parents=True, exist_ok=True)
     row, _ = ledger.prepare_task(
         run_id=run_id,
         request_id="claimed",
@@ -572,6 +588,8 @@ def test_rollback_created_tasks_cancels_concurrently_claimed_and_removes_safe_wo
         effort="high",
     )
     task_id = str(row["task_id"])
+    worktree = worktree_root / f"claimed-{os.getpid()}-{task_id}"
+    worktree.mkdir(parents=True, exist_ok=True)
     ledger.set_task_paths(task_id, worktree_path=str(worktree))
     ledger.claim_task_attempt(task_id=task_id, account_key="openai:default", pid=os.getpid())
 
@@ -1004,3 +1022,777 @@ def test_bench_speedup_pair_large_threshold_uses_unrounded_value():
     raw, display = bench._speedup_pair(14400.0, 2880.05)
     assert raw < 5.0
     assert display == 5.0
+
+
+# ── R3 Part B: rollback always re-reads live state and cleans DB before disk ──
+
+
+def test_rollback_rereads_state_and_cancels_even_when_cleanup_skips(repo, monkeypatch):
+    paths = resolve_paths()
+    ledger = Ledger(paths.db_path)
+    run_id = "r-rollback-reread"
+    row, _ = ledger.prepare_task(
+        run_id=run_id,
+        request_id="reread",
+        project_root=str(repo),
+        brief=TaskBrief(goal="reread", access=AccessMode.WRITE, write_scope=["x.txt"]),
+        agent_id="writer",
+        family="openai",
+        model="gpt",
+        effort="high",
+    )
+    task_id = str(row["task_id"])
+    called = {"cleanup": False}
+
+    def skip_cleanup(*args: object, **kwargs: object) -> bool:
+        called["cleanup"] = True
+        return False
+
+    monkeypatch.setattr(mcp_server, "_cleanup_aborted_prepared_task", skip_cleanup)
+    problems = mcp_server._rollback_created_tasks(
+        ledger, [task_id], run_id=run_id, project_root=repo, paths=paths
+    )
+    assert called["cleanup"] is True
+    assert problems == []
+    row_after = ledger.get_task(task_id)
+    assert row_after is not None and row_after["state"] == "cancelled"
+
+
+def test_rollback_records_incomplete_when_cancel_fails(repo, monkeypatch):
+    paths = resolve_paths()
+    ledger = Ledger(paths.db_path)
+    run_id = "r-rollback-cancel-fail"
+    row, _ = ledger.prepare_task(
+        run_id=run_id,
+        request_id="cancel-fail",
+        project_root=str(repo),
+        brief=TaskBrief(goal="cancel-fail"),
+        agent_id="writer",
+        family="openai",
+        model=None,
+        effort=None,
+    )
+    task_id = str(row["task_id"])
+    monkeypatch.setattr(mcp_server, "_cleanup_aborted_prepared_task", lambda *a, **k: False)
+
+    def refuse_cancel(**kwargs: object) -> dict[str, object]:
+        raise ConflictError("simulated concurrent cancellation guard")
+
+    monkeypatch.setattr(ledger, "record_decision", refuse_cancel)
+    problems = mcp_server._rollback_created_tasks(
+        ledger, [task_id], run_id=run_id, project_root=repo, paths=paths
+    )
+    assert any("rollback_incomplete" in problem for problem in problems)
+    assert any("cancel failed" in problem for problem in problems)
+    assert ledger.get_task(task_id) is not None
+
+
+def test_rollback_removes_worktree_only_after_db_cancel(repo, monkeypatch):
+    paths = resolve_paths()
+    ledger = Ledger(paths.db_path)
+    run_id = "r-rollback-order"
+    worktree_root = resolve_worktree_root(repo, paths=paths)
+    row, _ = ledger.prepare_task(
+        run_id=run_id,
+        request_id="order",
+        project_root=str(repo),
+        brief=TaskBrief(goal="order", access=AccessMode.WRITE, write_scope=["order.txt"]),
+        agent_id="native:self",
+        family="google",
+        model="gpt",
+        effort="high",
+    )
+    task_id = str(row["task_id"])
+    worktree = worktree_root / f"order-{task_id}"
+    worktree.mkdir(parents=True, exist_ok=True)
+    ledger.set_task_paths(task_id, worktree_path=str(worktree))
+    ledger.claim_task_attempt(task_id=task_id, account_key="openai:default", pid=os.getpid())
+
+    observed_states: list[str | None] = []
+    real_remove = mcp_server._remove_created_native_worktree
+
+    def recording_remove(worktree_path: object, project_root: Path, paths_arg: object, **kwargs: object) -> list[str]:
+        current = ledger.get_task(task_id)
+        observed_states.append(None if current is None else str(current["state"]))
+        return real_remove(worktree_path, project_root, paths_arg, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(mcp_server, "_remove_created_native_worktree", recording_remove)
+    problems = mcp_server._rollback_created_tasks(
+        ledger, [task_id], run_id=run_id, project_root=repo, paths=paths
+    )
+    assert problems == []
+    assert observed_states == ["cancelled"]
+    assert not worktree.exists()
+
+
+def test_cleanup_requires_rowcount_one_and_keeps_children(repo):
+    paths = resolve_paths()
+    ledger = Ledger(paths.db_path)
+    run_id = "r-cleanup-rowcount"
+    row, _ = ledger.prepare_task(
+        run_id=run_id,
+        request_id="rowcount",
+        project_root=str(repo),
+        brief=TaskBrief(goal="rowcount", access=AccessMode.WRITE, write_scope=["row.txt"]),
+        agent_id="writer",
+        family="openai",
+        model=None,
+        effort=None,
+    )
+    task_id = str(row["task_id"])
+    ledger.append_risk_ratchet(run_id, task_id, "S1", "low", "high", "evidence", "reason")
+    task_dir = paths.runs_dir / run_id / "tasks" / task_id
+    task_dir.mkdir(parents=True)
+    sentinel = task_dir / "keep.txt"
+    sentinel.write_text("keep", encoding="utf-8")
+
+    with ledger._tx(immediate=True) as conn:
+        conn.execute(
+            "CREATE TRIGGER IF NOT EXISTS test_skip_task_delete BEFORE DELETE ON tasks "
+            "BEGIN SELECT RAISE(IGNORE); END"
+        )
+    try:
+        assert (
+            mcp_server._cleanup_aborted_prepared_task(
+                ledger, task_id, paths.runs_dir / run_id, runs_root=paths.runs_dir
+            )
+            is False
+        )
+    finally:
+        with ledger._tx(immediate=True) as conn:
+            conn.execute("DROP TRIGGER IF EXISTS test_skip_task_delete")
+
+    assert ledger.get_task(task_id) is not None
+    assert ledger.list_scope_leases(run_id)
+    assert ledger.get_risk_ratchet(task_id)
+    assert sentinel.read_text(encoding="utf-8") == "keep"
+
+
+def _create_dir_link(link: Path, target: Path) -> bool:
+    try:
+        os.symlink(target, link, target_is_directory=True)
+        return True
+    except (OSError, NotImplementedError):
+        pass
+    try:
+        created = subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+            capture_output=True,
+            text=True,
+        )
+    except OSError:
+        return False
+    return created.returncode == 0
+
+
+def test_cleanup_refuses_symlinked_run_dir(repo):
+    paths = resolve_paths()
+    ledger = Ledger(paths.db_path)
+    run_id = "r-cleanup-link-run"
+    row, _ = ledger.prepare_task(
+        run_id=run_id,
+        request_id="link-run",
+        project_root=str(repo),
+        brief=TaskBrief(goal="link-run"),
+        agent_id="writer",
+        family="openai",
+        model=None,
+        effort=None,
+    )
+    task_id = str(row["task_id"])
+    target = paths.runs_dir.parent / f"{run_id}-target"
+    target_task = target / "tasks" / task_id
+    target_task.mkdir(parents=True)
+    sentinel = target_task / "keep.txt"
+    sentinel.write_text("keep", encoding="utf-8")
+    run_dir = paths.runs_dir / run_id
+    if not _create_dir_link(run_dir, target):
+        pytest.skip("directory symlinks/junctions are not supported on this platform")
+
+    assert mcp_server._cleanup_aborted_prepared_task(
+        ledger, task_id, run_dir, runs_root=paths.runs_dir
+    ) is True
+    assert sentinel.read_text(encoding="utf-8") == "keep"
+    assert ledger.get_task(task_id) is None
+
+
+def test_cleanup_refuses_symlinked_tasks_dir(repo):
+    paths = resolve_paths()
+    ledger = Ledger(paths.db_path)
+    run_id = "r-cleanup-link-tasks"
+    row, _ = ledger.prepare_task(
+        run_id=run_id,
+        request_id="link-tasks",
+        project_root=str(repo),
+        brief=TaskBrief(goal="link-tasks"),
+        agent_id="writer",
+        family="openai",
+        model=None,
+        effort=None,
+    )
+    task_id = str(row["task_id"])
+    run_dir = paths.runs_dir / run_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+    target = paths.runs_dir.parent / f"{run_id}-tasks-target"
+    target_task = target / task_id
+    target_task.mkdir(parents=True)
+    sentinel = target_task / "keep.txt"
+    sentinel.write_text("keep", encoding="utf-8")
+    if not _create_dir_link(run_dir / "tasks", target):
+        pytest.skip("directory symlinks/junctions are not supported on this platform")
+
+    assert mcp_server._cleanup_aborted_prepared_task(
+        ledger, task_id, run_dir, runs_root=paths.runs_dir
+    ) is True
+    assert sentinel.read_text(encoding="utf-8") == "keep"
+    assert ledger.get_task(task_id) is None
+
+
+# ── R3 Part B: worktree cleanup safety and Git deregistration ───────────────
+
+
+def test_remove_created_worktree_refuses_symlinked_parent_before_resolve(repo, tmp_path, monkeypatch):
+    paths = resolve_paths()
+    root = tmp_path / "wt-root"
+    root.mkdir()
+    monkeypatch.setattr(mcp_server, "resolve_worktree_root", lambda *a, **k: root)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    task_id = "t-symlink-parent"
+    outside_task = outside / task_id
+    outside_task.mkdir()
+    sentinel = outside_task / "keep.txt"
+    sentinel.write_text("keep", encoding="utf-8")
+    link = root / "linkdir"
+    if not _create_dir_link(link, outside):
+        pytest.skip("directory symlinks/junctions are not supported on this platform")
+
+    problems = mcp_server._remove_created_native_worktree(
+        link / task_id, repo, paths, task_id=task_id
+    )
+    assert sentinel.read_text(encoding="utf-8") == "keep"
+    assert any("symlink" in problem or "reparse" in problem for problem in problems)
+
+
+def test_remove_created_worktree_rejects_basename_not_matching_task(repo, tmp_path, monkeypatch):
+    paths = resolve_paths()
+    root = tmp_path / "wt-root"
+    root.mkdir()
+    monkeypatch.setattr(mcp_server, "resolve_worktree_root", lambda *a, **k: root)
+    worktree = root / "run-t-other-a1"
+    worktree.mkdir()
+    sentinel = worktree / "keep.txt"
+    sentinel.write_text("keep", encoding="utf-8")
+
+    problems = mcp_server._remove_created_native_worktree(
+        worktree, repo, paths, task_id="t-expected"
+    )
+    assert problems == []
+    assert sentinel.read_text(encoding="utf-8") == "keep"
+
+
+def test_remove_created_worktree_uses_git_worktree_remove(repo, tmp_path, monkeypatch):
+    paths = resolve_paths()
+    project = tmp_path / "git-project"
+    bench._init_git_repo(project, {"tracked.txt": "v1"})
+    root = tmp_path / "wt-root"
+    root.mkdir()
+    monkeypatch.setattr(mcp_server, "resolve_worktree_root", lambda *a, **k: root)
+    task_id = "t-git-worktree"
+    worktree = root / f"run-{task_id}-a1"
+    subprocess.run(
+        ["git", "-C", str(project), "worktree", "add", "--detach", str(worktree), "HEAD"],
+        check=True,
+        capture_output=True,
+    )
+    assert (worktree / ".git").exists()
+
+    problems = mcp_server._remove_created_native_worktree(worktree, project, paths, task_id=task_id)
+    assert problems == []
+    assert not worktree.exists()
+    listing = subprocess.run(
+        ["git", "-C", str(project), "worktree", "list", "--porcelain"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.replace("\\", "/")
+    assert str(worktree).replace("\\", "/") not in listing
+
+
+def test_remove_created_worktree_reports_unresolved_cleanup_failure(repo, tmp_path, monkeypatch):
+    paths = resolve_paths()
+    root = tmp_path / "wt-root"
+    root.mkdir()
+    monkeypatch.setattr(mcp_server, "resolve_worktree_root", lambda *a, **k: root)
+    task_id = "t-locked"
+    worktree = root / f"run-{task_id}-a1"
+    worktree.mkdir()
+
+    def locked_rmtree(path: object, *args: object, **kwargs: object) -> None:
+        raise OSError("fixture locked worktree")
+
+    monkeypatch.setattr(mcp_server.shutil, "rmtree", locked_rmtree)
+    problems = mcp_server._remove_created_native_worktree(worktree, repo, paths, task_id=task_id)
+    assert any("removal failed" in problem for problem in problems)
+
+
+# ── R3 Part B: run_id/project_root atomic binding and created-task tracking ──
+
+
+def test_ensure_run_and_prepare_task_reject_project_root_reuse(repo):
+    ledger = Ledger(resolve_paths().db_path)
+    run_id = "r-root-binding"
+    ledger.ensure_run(run_id, str(repo))
+    other = repo.parent / "other-root-binding"
+    other.mkdir(exist_ok=True)
+    with pytest.raises(ValueError, match="project_root_mismatch"):
+        ledger.ensure_run(run_id, str(other))
+
+    row, _ = ledger.prepare_task(
+        run_id=run_id,
+        request_id="root-one",
+        project_root=str(repo),
+        brief=TaskBrief(goal="root-one"),
+        agent_id="writer",
+        family="openai",
+        model=None,
+        effort=None,
+    )
+    assert row["run_id"] == run_id
+    with pytest.raises(ValueError, match="project_root_mismatch"):
+        ledger.prepare_task(
+            run_id=run_id,
+            request_id="root-two",
+            project_root=str(other),
+            brief=TaskBrief(goal="root-two"),
+            agent_id="writer",
+            family="openai",
+            model=None,
+            effort=None,
+        )
+
+
+def test_concurrent_first_prepare_same_run_different_roots_has_one_winner(repo):
+    from concurrent.futures import ThreadPoolExecutor
+
+    other = repo.parent / "other-concurrent-root"
+    other.mkdir(exist_ok=True)
+    db_path = resolve_paths().db_path
+    start = __import__("threading").Barrier(2)
+
+    def attempt(root: Path, request_id: str) -> str:
+        ledger = Ledger(db_path)
+        start.wait(timeout=10)
+        try:
+            ledger.prepare_task(
+                run_id="r-root-race",
+                request_id=request_id,
+                project_root=str(root),
+                brief=TaskBrief(goal=request_id),
+                agent_id="writer",
+                family="openai",
+                model=None,
+                effort=None,
+            )
+        except ValueError as exc:
+            return "ValueError" if "project_root_mismatch" in str(exc) else f"other:{exc}"
+        return "ok"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(attempt, repo, "race-a")
+        second = pool.submit(attempt, other, "race-b")
+        outcomes = sorted([first.result(timeout=30), second.result(timeout=30)])
+    assert outcomes == ["ValueError", "ok"]
+
+
+def test_prepare_dag_tracks_created_task_even_when_receipt_is_capped(repo, monkeypatch):
+    real_cap = mcp_server.cap_mcp_json
+
+    def stripping_cap(payload: dict[str, object], max_bytes: int = 4096) -> str:
+        if payload.get("created") is True:
+            payload = {k: v for k, v in payload.items() if k not in ("created", "task_id")}
+        return real_cap(payload, max_bytes)
+
+    monkeypatch.setattr(mcp_server, "cap_mcp_json", stripping_cap)
+    result = json.loads(
+        mcp_server.oh_bros_prepare_dag("r-dag-capped", str(repo), "capped", [_slice("only")])
+    )
+    assert result["ok"] is False
+    ledger = Ledger(resolve_paths().db_path)
+    assert ledger.list_tasks("r-dag-capped") == []
+    assert ledger.list_scope_leases("r-dag-capped") == []
+
+
+def test_prepare_rolls_back_row_when_risk_ratchet_write_fails(repo, monkeypatch):
+    def boom(*args: object, **kwargs: object) -> None:
+        raise sqlite3.OperationalError("fixture ratchet write failure")
+
+    monkeypatch.setattr(Ledger, "append_risk_ratchet", boom)
+    reply = json.loads(
+        mcp_server.oh_bros_prepare(
+            "r-ratchet-fail",
+            "ratchet-fail",
+            str(repo),
+            "harden auth boundary",
+            role="implement",
+            risk="low",
+            access="write",
+            agent="writer",
+            write_scope=["auth.py"],
+            acceptance_criteria=[harness.CHECK],
+        )
+    )
+    assert reply["ok"] is False
+    assert "risk ratchet" in reply["error"]
+    ledger = Ledger(resolve_paths().db_path)
+    assert ledger.find_task_by_request("r-ratchet-fail", "ratchet-fail") is None
+    assert ledger.list_scope_leases("r-ratchet-fail") == []
+
+
+def test_prepare_dag_acquires_run_scoped_batch_lock(repo, monkeypatch):
+    real_mutex = mcp_server._file_mutex
+    seen: list[Path] = []
+
+    def recording_mutex(path: Path) -> object:
+        seen.append(Path(path))
+        return real_mutex(path)
+
+    monkeypatch.setattr(mcp_server, "_file_mutex", recording_mutex)
+    result = json.loads(
+        mcp_server.oh_bros_prepare_dag("r-dag-lock", str(repo), "lock", [_slice("only")])
+    )
+    assert result["ok"], result
+    assert any(path.name == "prepare-dag-r-dag-lock.sqlite" for path in seen)
+
+
+# ── R3 Part B: transitive readiness and native gating ───────────────────────
+
+
+def _ready_task(
+    task_id: str, state: str, deps: list[str], *, access: str = "write", integrated: bool = False
+) -> dict[str, object]:
+    return {
+        "task_id": task_id,
+        "state": state,
+        "depends_on_json": json.dumps(deps),
+        "access": access,
+        "integrated": 1 if integrated else 0,
+        "brief_json": "",
+    }
+
+
+def test_compute_ready_tasks_checks_all_transitive_ancestors():
+    tasks = [
+        _ready_task("A", TaskState.PREPARED.value, [], access="read_only"),
+        _ready_task("B", TaskState.ACCEPTED.value, ["A"], access="read_only"),
+        _ready_task("C", TaskState.PREPARED.value, ["B"], access="read_only"),
+    ]
+    assert mcp_server._compute_ready_tasks(tasks) == ["A"]  # type: ignore[arg-type]
+
+    tasks[0]["state"] = TaskState.ACCEPTED.value
+    assert mcp_server._compute_ready_tasks(tasks) == ["C"]  # type: ignore[arg-type]
+
+
+def test_native_ack_and_submit_block_on_reopened_transitive_ancestor(repo):
+    ledger = Ledger(resolve_paths().db_path)
+    run_id = "r-native-transitive"
+
+    def native_task(
+        request_id: str, deps: list[str], path: str, access: AccessMode = AccessMode.WRITE
+    ) -> str:
+        row, _ = ledger.prepare_task(
+            run_id=run_id,
+            request_id=request_id,
+            project_root=str(repo),
+            brief=TaskBrief(
+                goal=request_id,
+                risk=RiskLevel.LOW,
+                access=access,
+                write_scope=[path] if access == AccessMode.WRITE else [],
+                depends_on=deps,
+                acceptance_criteria=[CHECK],
+            ),
+            agent_id="native:self",
+            family="google",
+            model="gpt",
+            effort="high",
+        )
+        return str(row["task_id"])
+
+    a = native_task("a", [], "a.txt")
+    b = native_task("b", [a], "", access=AccessMode.READ_ONLY)
+    c = native_task("c", [b], "c.txt")
+    for task_id in (a, b, c):
+        ledger.set_task_paths(task_id, worktree_path=str(repo.parent / f"wt-{task_id}"))
+    for task_id in (a, b):
+        _accept(ledger, run_id, task_id)
+    assert ledger.get_unmet_dependencies(c) == []
+
+    ledger.record_decision(
+        run_id=run_id,
+        task_id=a,
+        expected_revision=int(ledger.get_task(a)["revision"]),  # type: ignore[index]
+        decision=DecisionKind.CONTINUE,
+        feedback="reopen transitive ancestor",
+        override_reason="deterministic test evidence",
+    )
+    assert ledger.get_unmet_dependencies(c) == [a]
+    with pytest.raises(ConflictError, match="unmet dependencies"):
+        ledger.ack_native_task(run_id, c, max_parallel_writers=None)
+
+    result = TaskExecutionResult(
+        run_id=run_id,
+        task_id=c,
+        attempt=0,
+        state=TaskState.SUCCEEDED,
+        claimed=ClaimedReport(status="done", summary="done"),
+        observed=ObservedReport(
+            agent_id="native:self",
+            family="google",
+            cwd=str(repo),
+            exit_code=0,
+            duration_s=0.1,
+        ),
+    )
+    with pytest.raises(ConflictError, match="unmet dependencies"):
+        ledger.submit_native_result(result)
+
+
+def test_native_ack_refreshes_non_git_write_worktree_when_helper_available(repo, monkeypatch):
+    paths = resolve_paths()
+    ledger = Ledger(paths.db_path)
+    run_id = "r-native-refresh"
+    row, _ = ledger.prepare_task(
+        run_id=run_id,
+        request_id="refresh",
+        project_root=str(repo),
+        brief=TaskBrief(
+            goal="refresh",
+            risk=RiskLevel.LOW,
+            access=AccessMode.WRITE,
+            write_scope=["refresh.txt"],
+            acceptance_criteria=[CHECK],
+        ),
+        agent_id="native:self",
+        family="google",
+        model="gpt",
+        effort="high",
+    )
+    task_id = str(row["task_id"])
+    ledger.set_task_paths(task_id, worktree_path=str(repo.parent / f"refresh-{task_id}"))
+    calls: list[dict[str, object]] = []
+
+    def refresh(**kwargs: object) -> None:
+        calls.append(dict(kwargs))
+
+    monkeypatch.setattr(
+        mcp_server.native_verify,
+        "refresh_non_git_native_worktree_from_integration",
+        refresh,
+        raising=False,
+    )
+    reply = json.loads(mcp_server.oh_bros_native_ack(run_id, task_id))
+    assert reply["ok"], reply
+    assert len(calls) == 1
+    assert calls[0]["task_id"] == task_id
+
+
+# ── R3 Part B: integration review gate and ack refresh ──────────────────────
+
+
+def test_integration_review_gate_blocks_deferred_even_without_effective_checks(repo, monkeypatch):
+    paths = resolve_paths()
+    ledger = Ledger(paths.db_path)
+    run_id = "r-review-gate-deferred"
+    ledger.ensure_run(run_id, str(repo))
+    monkeypatch.setattr(
+        mcp_server,
+        "_evaluate_release_gate",
+        lambda *args, **kwargs: {
+            "active_failures": [],
+            "effective_checks": [],
+            "proof_ok": False,
+            "verification_deferred": True,
+        },
+    )
+    assert mcp_server._check_review_target_verified(run_id, "integration", repo, ledger, paths) is not None
+    assert (
+        mcp_server._check_review_target_verified(
+            run_id, "integration", repo, ledger, paths, allow_deferred_integration=True
+        )
+        is None
+    )
+
+
+def test_integration_review_gate_blocks_unproven_integrated_writer_without_checks(repo, monkeypatch):
+    paths = resolve_paths()
+    ledger = Ledger(paths.db_path)
+    run_id = "r-review-gate-writer"
+    ledger.ensure_run(run_id, str(repo))
+    row, _ = ledger.prepare_task(
+        run_id=run_id,
+        request_id="gate-writer",
+        project_root=str(repo),
+        brief=TaskBrief(goal="gate-writer", access=AccessMode.WRITE, write_scope=["gate.txt"]),
+        agent_id="writer",
+        family="openai",
+        model=None,
+        effort=None,
+    )
+    with ledger._tx(immediate=True) as conn:
+        conn.execute("UPDATE tasks SET integrated = 1 WHERE task_id = ?", (row["task_id"],))
+    monkeypatch.setattr(
+        mcp_server,
+        "_evaluate_release_gate",
+        lambda *args, **kwargs: {
+            "active_failures": [],
+            "effective_checks": [],
+            "proof_ok": False,
+            "verification_deferred": False,
+        },
+    )
+    assert mcp_server._check_review_target_verified(run_id, "integration", repo, ledger, paths) is not None
+
+
+# ── R3 Part B: artifact cap, CLI wrapper run_id, and bench hardening ────────
+
+
+def test_cap_mcp_json_fallback_preserves_long_plan_ref():
+    plan_ref = "/runs/r-1/" + ("nested/" * 100) + "dag_plan.json"
+    assert len(plan_ref) > 600
+    payload = {
+        "ok": True,
+        "plan_ref": plan_ref,
+        "objective": "large",
+        "blob": "X" * 8000,
+    }
+    parsed = json.loads(cap_mcp_json(payload))
+    assert len(json.dumps(parsed, ensure_ascii=False).encode("utf-8")) <= 4096
+    assert parsed["plan_ref"] == plan_ref
+
+
+@pytest.mark.parametrize("value", [7, "", None])
+def test_cli_rejects_explicit_invalid_wrapper_run_id(tmp_path, monkeypatch, capsys, value):
+    import oh_bros.runtime as runtime_mod
+
+    runtime_cls = Mock()
+    monkeypatch.setattr(runtime_mod, "AutonomousDagRuntime", runtime_cls)
+    plan_file = _write_json(tmp_path / "plan.json", {**_plan_payload("r-ok"), "run_id": value})
+    rc = cli.main(["run", str(plan_file), "--json"])
+    assert rc != 0
+    assert runtime_cls.call_count == 0
+    error = json.loads(capsys.readouterr().err.strip().splitlines()[-1])
+    assert error["ok"] is False
+    assert "invalid_run_id" in error["message"]
+
+
+@pytest.mark.parametrize("value", [7, "", None])
+def test_load_plan_document_rejects_explicit_invalid_nested_run_id(tmp_path, value):
+    plan_file = _write_json(
+        tmp_path / "plan.json",
+        {"run_id": "r-wrapper", "plan": {**_plan_payload("r-nested"), "run_id": value}},
+    )
+    with pytest.raises(ValueError, match="invalid_run_id"):
+        cli._load_plan_document(plan_file)
+
+
+def test_bench_paired_summary_uses_exact_raw_duration_for_small_threshold(monkeypatch):
+    monkeypatch.setattr(
+        bench, "run_quality_suite", lambda: {"ok": True, "total_fixtures": 30, "caught": 30}
+    )
+    report = bench._bench_paired_summary(  # type: ignore[arg-type]
+        parallel_checks={"parallel_speedup": 120.0 / 43.000554},
+        batch_integration={"verification_reduction_x": 4.0},
+        warm_acp={"process_warm_hit": False, "cold_turn_ms": 0.0, "warm_turn_ms": 0.0},
+        dag_runtime={"dead_air_ratio": 0.0},
+        shadow_guard={"unquarantined_misses": 0},
+    )
+    assert report["replay_estimates"]["small"]["v05_s"] == 240.0  # rounded display only
+    assert report["small_speedup"] == 10.0
+    assert report["ok"] is False  # raw 2400 / 240.000554 = 9.999976x
+
+
+def test_run_meta_suite_rejects_cleanup_only_regression(monkeypatch):
+    reports = [
+        (0, {"ok": True, "suites": {"telemetry": {"ok": True, "errors": []}}}),
+        (
+            1,
+            {
+                "ok": False,
+                "suites": {
+                    "telemetry": {
+                        "ok": False,
+                        "errors": ["persisted check duration (999999s) exceeds measured wall clock (0.2s)"],
+                        "temp_cleanup_errors": ["leftover temp tree"],
+                    }
+                },
+            },
+        ),
+    ]
+    monkeypatch.setattr(bench, "_invoke_bench_cli", lambda argv: reports.pop(0))
+    result = bench.run_meta_suite()
+    assert result["ok"] is False
+    assert result["regressed_control"]["detected"] is False
+    assert result["regressed_control"]["cleanup_errors"] == ["leftover temp tree"]
+
+
+def test_run_meta_suite_accepts_defect_detected_without_cleanup_errors(monkeypatch):
+    reports = [
+        (0, {"ok": True, "suites": {"telemetry": {"ok": True, "errors": []}}}),
+        (
+            1,
+            {
+                "ok": False,
+                "suites": {
+                    "telemetry": {
+                        "ok": False,
+                        "errors": ["persisted check duration (999999s) exceeds measured wall clock (0.2s)"],
+                    }
+                },
+            },
+        ),
+    ]
+    monkeypatch.setattr(bench, "_invoke_bench_cli", lambda argv: reports.pop(0))
+    result = bench.run_meta_suite()
+    assert result["ok"] is True
+    assert result["regressed_control"]["detected"] is True
+    assert result["regressed_control"]["cleanup_errors"] == []
+
+
+def test_run_meta_suite_fails_when_healthy_control_has_cleanup_errors(monkeypatch):
+    reports = [
+        (
+            0,
+            {
+                "ok": False,
+                "suites": {"telemetry": {"ok": False, "errors": [], "temp_cleanup_errors": ["leak"]}},
+            },
+        ),
+        (
+            1,
+            {
+                "ok": False,
+                "suites": {
+                    "telemetry": {
+                        "ok": False,
+                        "errors": ["persisted check duration (999999s) exceeds measured wall clock (0.2s)"],
+                    }
+                },
+            },
+        ),
+    ]
+    monkeypatch.setattr(bench, "_invoke_bench_cli", lambda argv: reports.pop(0))
+    result = bench.run_meta_suite()
+    assert result["ok"] is False
+    assert result["healthy_control"]["cleanup_errors"] == ["leak"]
+
+
+@pytest.mark.parametrize("env_name", ["OH_BROS_DATA_DIR", "PLUGIN_DATA"])
+def test_bench_temp_base_fails_closed_when_configured_dir_uncreatable(tmp_path, monkeypatch, env_name):
+    blocker = tmp_path / "blocker"
+    blocker.write_text("not a directory", encoding="utf-8")
+    monkeypatch.delenv("OH_BROS_DATA_DIR", raising=False)
+    monkeypatch.delenv("PLUGIN_DATA", raising=False)
+    monkeypatch.setenv(env_name, str(blocker))
+    with pytest.raises(OSError):
+        bench._bench_temp_base()

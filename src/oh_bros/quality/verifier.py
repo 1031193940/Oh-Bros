@@ -41,6 +41,7 @@ from oh_bros.contracts import AcceptanceCriterion, CheckMode, RiskLevel, Verific
 from oh_bros.quality.baseline import (
     TIMEOUT_CASE,
     TIMEOUT_EXIT_CODE,
+    _set_env_ci,
     capture_tree_state,
     is_launch_failure,
     restore_tree_state,
@@ -207,7 +208,7 @@ def detect_force_full_triggers(
         # A changed module that no longer exists on disk was deleted or renamed; reverse-import
         # traversal cannot see it, so affected-only selection must never be trusted.
         for rel in rels:
-            if not rel.endswith(".py"):
+            if not _is_python_path(rel):
                 continue
             candidate = project_root.joinpath(*rel.split("/"))
             if rel.startswith("../") or not candidate.is_file() or is_reparse_or_symlink(candidate):
@@ -227,6 +228,11 @@ def detect_force_full_triggers(
 
 def _fold(s: str) -> str:
     return s.lower() if _IS_WINDOWS else s
+
+
+def _is_python_path(rel: str) -> bool:
+    """`.py` suffix test that is case-insensitive on Windows filesystems."""
+    return _fold(rel).endswith(".py")
 
 
 def _lookup_key(rel: str) -> str:
@@ -360,12 +366,18 @@ def resolve_freeze_dir(
     *,
     base_commit: str | None = None,
     frozen_paths: list[str] | None = None,
-) -> Path:
-    """Resolve the freeze directory for a run; keys by `(base_commit, sorted frozen_paths)` when given."""
+) -> Path | None:
+    """Resolve the freeze directory for a run; `None` when no frozen paths were requested.
+
+    Returning `None` for an empty request keeps callers from passing a non-existent "default"
+    freeze directory to verification, where a missing explicit snapshot must fail closed.
+    """
+    sorted_pats = sorted({p.strip() for p in (frozen_paths or []) if p and p.strip()})
+    if not sorted_pats:
+        return None
     base_root = run_dir / "frozen_tests"
     if not base_commit:
         return base_root
-    sorted_pats = sorted({p.strip() for p in (frozen_paths or []) if p and p.strip()})
     material = base_commit + "\0" + "\0".join(sorted_pats)
     digest = hashlib.sha256(material.encode("utf-8")).hexdigest()[:16]
     return base_root / digest
@@ -386,6 +398,7 @@ def freeze_test_paths(
     if not frozen_paths:
         return None
     freeze_dir = resolve_freeze_dir(run_dir, base_commit=base_commit, frozen_paths=frozen_paths)
+    assert freeze_dir is not None
     manifest_file = freeze_dir / "manifest.json"
     files_dir = freeze_dir / "files"
     manifest = _load_manifest(freeze_dir)
@@ -422,6 +435,7 @@ def freeze_test_paths(
 class _FrozenInspection:
     manifest: dict[str, Any] | None = None
     manifest_corrupt: bool = False
+    manifest_missing: bool = False
     changed: list[str] = field(default_factory=list)  # bytes differ (incl. EOL-only) -> overlay needed
     modified: list[str] = field(default_factory=list)  # content tampering
     deleted: list[str] = field(default_factory=list)
@@ -431,10 +445,12 @@ class _FrozenInspection:
 
 def _inspect_frozen_tree(work_dir: Path, freeze_dir: Path | None) -> _FrozenInspection:
     manifest = _load_manifest(freeze_dir)
-    # An explicitly supplied freeze directory that exists but has no readable/valid manifest cannot
-    # be verified: silently skipping frozen checks would let tampered tests run unopposed.
-    corrupt = freeze_dir is not None and freeze_dir.exists() and manifest is None
-    insp = _FrozenInspection(manifest=manifest, manifest_corrupt=corrupt)
+    # An explicitly supplied freeze directory that EXISTS but has no readable/valid manifest cannot
+    # be verified: silently skipping frozen checks would let tampered tests run unopposed.  An
+    # explicitly supplied directory that has VANISHED is just as unverifiable and must fail closed.
+    missing = freeze_dir is not None and not freeze_dir.exists()
+    corrupt = not missing and freeze_dir is not None and manifest is None
+    insp = _FrozenInspection(manifest=manifest, manifest_corrupt=corrupt, manifest_missing=missing)
     if manifest is None or freeze_dir is None:
         return insp
     frozen_hashes: dict[str, str] = manifest["files"]
@@ -472,6 +488,8 @@ def _inspect_frozen_tree(work_dir: Path, freeze_dir: Path | None) -> _FrozenInsp
 def detect_test_tampering(*, work_dir: Path, freeze_dir: Path | None) -> list[str]:
     """Compare current `work_dir` files against frozen pre-dispatch hashes (see module docstring)."""
     insp = _inspect_frozen_tree(work_dir, freeze_dir)
+    if insp.manifest_missing:
+        return ["<frozen-snapshot-missing>"]
     return sorted(
         insp.modified
         + [f"{rel} (deleted)" for rel in insp.deleted]
@@ -847,10 +865,12 @@ def merge_effective_checks(
 
 def _module_name(rel: str) -> str:
     parts = rel.split("/")
-    if parts[-1] == "__init__.py":
+    last = parts[-1]
+    folded_last = _fold(last)
+    if folded_last == "__init__.py":
         parts = parts[:-1]
-    else:
-        parts[-1] = parts[-1][:-3] if parts[-1].endswith(".py") else parts[-1]
+    elif folded_last.endswith(".py"):
+        parts[-1] = last[:-3]
     return ".".join(part for part in parts if part)
 
 
@@ -859,13 +879,19 @@ def _module_aliases(rel: str) -> set[str]:
 
     `src/` layout packages are importable as both `src.pkg.mod` (filesystem path) and `pkg.mod`
     (the installed/`sys.path` view), so tests importing the latter must still map back to the file.
+    On Windows both the `src/` prefix and the `.py` suffix are case-insensitive.
     """
     names: set[str] = set()
+    rel = rel.replace("\\", "/")
     direct = _module_name(rel)
     if direct:
         names.add(direct)
-    if rel.startswith("src/"):
-        stripped = _module_name(rel[len("src/"):])
+    src_len = len("src/")
+    has_src_prefix = (
+        rel[:src_len].casefold() == "src/" if _IS_WINDOWS else rel.startswith("src/")
+    )
+    if has_src_prefix:
+        stripped = _module_name(rel[src_len:])
         if stripped:
             names.add(stripped)
     return names
@@ -875,7 +901,7 @@ def _is_test_module(rel: str) -> bool:
     normalized = _normalize_rel(rel)
     if _IS_WINDOWS:
         normalized = normalized.casefold()
-    return normalized.endswith(".py") and normalized.startswith(_AFFECTED_TEST_ROOTS)
+    return _is_python_path(normalized) and normalized.startswith(_AFFECTED_TEST_ROOTS)
 
 
 def _add_import_with_prefixes(targets: set[str], name: str) -> None:
@@ -896,7 +922,7 @@ def _parse_import_targets(rel: str, source: str) -> set[str]:
     except (SyntaxError, ValueError):
         return set()
     module = _module_name(rel)
-    is_package = rel.endswith("__init__.py")
+    is_package = _fold(rel).endswith("__init__.py")
     package_parts = module.split(".") if module else []
     if not is_package and package_parts:
         package_parts = package_parts[:-1]
@@ -932,7 +958,7 @@ def _build_import_graph(project_root: Path) -> tuple[set[str], dict[str, set[str
     module_files: dict[str, set[str]] = {}
     rels: list[str] = []
     for rel in _walk_files(project_root):
-        if not rel.endswith(".py"):
+        if not _is_python_path(rel):
             continue
         rels.append(rel)
         for alias in _module_aliases(rel):
@@ -1373,6 +1399,20 @@ def verify_with_frozen_overlay(
         return summary
 
     insp = _inspect_frozen_tree(work_dir, freeze_dir)
+    if insp.manifest_missing:
+        summary.all_passed = False
+        summary.diagnostics.append("Explicit frozen snapshot directory is missing")
+        summary.checks.append(
+            VerificationCheckResult(
+                id="frozen_snapshot",
+                cmd="frozen_snapshot",
+                exit_code=-1,
+                passed=False,
+                excerpt="Explicit frozen snapshot directory is missing",
+                mode="must_pass",
+            )
+        )
+        return summary
     if insp.manifest_corrupt:
         summary.all_passed = False
         summary.diagnostics.append("Corrupt or unreadable frozen manifest")
@@ -1445,14 +1485,18 @@ def verify_with_frozen_overlay(
                     assert slot_root is not None
                     slot_dir = slot_root / f"slot-{index}"
                     slot_dir.mkdir(parents=True, exist_ok=True)
-                    slot_env = {
-                        **(extra_env or {}),
+                    # Build via `_set_env_ci` so slot isolation values always win even when the
+                    # caller supplied a case-variant key (`COVERAGE_FILE` vs `coverage_file`).
+                    slot_env: dict[str, str] = {}
+                    if extra_env:
+                        _set_env_ci(slot_env, extra_env)
+                    _set_env_ci(slot_env, {
                         "TMPDIR": str(slot_dir),
                         "TEMP": str(slot_dir),
                         "TMP": str(slot_dir),
                         "OH_BROS_CHECK_SLOT": str(index),
                         "COVERAGE_FILE": str(slot_dir / ".coverage"),
-                    }
+                    })
                     return _execute_check(
                         ac,
                         work_dir=work_dir,
