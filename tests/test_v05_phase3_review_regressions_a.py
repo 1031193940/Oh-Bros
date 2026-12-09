@@ -2612,3 +2612,340 @@ def test_r7_git_unjournaled_external_commit_still_rejected(repo):
     with pytest.raises(ValueError, match="unlogged commits"):
         integrator.integrate_accepted_tasks(RUN, ledger=ledger)
 
+
+# ── R8 Part A integrator.py: journal tree_sha, apply->commit crash, snapshot symlinks, apply_git redirect
+
+
+def test_r8_pending_git_merge_missing_tree_sha_refuses_recovery(repo, monkeypatch):
+    harness.init_git(repo)
+    task = _git_checked_task(repo, "r8-missing-tree-sha")
+    task_id = str(task["task_id"])
+    (_worker_tree(task) / "value.txt").write_bytes(b"green\n")
+    assert harness.submit(task_id)["state"] == "succeeded"
+    harness.query(
+        "UPDATE tasks SET state=? WHERE task_id=?",
+        (TaskState.ACCEPTED.value, task_id),
+    )
+
+    ledger = harness.db()
+    paths = resolve_paths()
+    run = ledger.get_run(RUN)
+    assert run is not None
+    base_commit = str(run["base_commit"])
+    _branch, int_wt = integrator._ensure_git_integration_env(run, ledger=ledger, paths=paths)
+
+    task_row = ledger.get_task(task_id)
+    assert task_row is not None
+    brief = TaskBrief.model_validate_json(task_row["brief_json"])
+    goal_summary = " ".join(brief.goal[:72].splitlines()).strip()
+    commit_subject = f"oh-bros({task_id}): {goal_summary}".strip()
+
+    # Create an unlogged commit on top of `base_commit` with the EXACT expected subject and parent.
+    (int_wt / "rogue.txt").write_text("arbitrary tree payload\n", encoding="utf-8")
+    git(int_wt, "add", "rogue.txt")
+    git(
+        int_wt,
+        "-c",
+        "user.name=Rogue",
+        "-c",
+        "user.email=rogue@local",
+        "commit",
+        "-m",
+        commit_subject,
+    )
+    actual_tree = git(int_wt, "rev-parse", "--verify", "HEAD^{tree}").decode("ascii").strip()
+
+    mark_calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
+    real_mark = ledger.mark_task_integrated
+
+    def spy_mark(*args: object, **kwargs: object) -> None:
+        mark_calls.append((args, dict(kwargs)))
+        real_mark(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(ledger, "mark_task_integrated", spy_mark)
+
+    journal = paths.runs_dir / RUN / "integration" / "pending_git_merge.json"
+    journal.parent.mkdir(parents=True, exist_ok=True)
+    invalid_journals: list[dict[str, object]] = [
+        # Missing `tree_sha` entirely
+        {
+            "run_id": RUN,
+            "task_id": task_id,
+            "parent_sha": base_commit,
+            "commit_subject": commit_subject,
+        },
+        # Empty `tree_sha`
+        {
+            "stage": "committing",
+            "run_id": RUN,
+            "task_id": task_id,
+            "parent_sha": base_commit,
+            "commit_subject": commit_subject,
+            "tree_sha": "",
+        },
+        # Invalid (short / non-hex) `tree_sha`
+        {
+            "stage": "committing",
+            "run_id": RUN,
+            "task_id": task_id,
+            "parent_sha": base_commit,
+            "commit_subject": commit_subject,
+            "tree_sha": "not-a-valid-hex-sha",
+        },
+        # Valid-length hex `tree_sha` that does not match `HEAD^{tree}`
+        {
+            "stage": "committing",
+            "run_id": RUN,
+            "task_id": task_id,
+            "parent_sha": base_commit,
+            "commit_subject": commit_subject,
+            "tree_sha": "0" * len(actual_tree),
+        },
+        # `stage="applying"` must NEVER reconcile an unlogged commit even if `tree_sha` matches
+        {
+            "stage": "applying",
+            "run_id": RUN,
+            "task_id": task_id,
+            "parent_sha": base_commit,
+            "commit_subject": commit_subject,
+            "tree_sha": actual_tree,
+        },
+    ]
+    for payload in invalid_journals:
+        journal.write_text(json.dumps(payload), encoding="utf-8")
+        with pytest.raises(ValueError, match="unlogged commits"):
+            integrator.integrate_batch(RUN, ledger=ledger)
+        with pytest.raises(ValueError, match="unlogged commits"):
+            integrator.integrate_accepted_tasks(RUN, ledger=ledger)
+        assert mark_calls == []
+        row = ledger.get_task(task_id)
+        assert row is not None and not bool(row["integrated"])
+
+
+def test_r8_git_merge_recovers_after_crash_between_apply_index_and_commit(repo, monkeypatch):
+    class _SimulatedCrash(BaseException):
+        pass
+
+    harness.init_git(repo)
+    task1 = _git_checked_task(repo, "r8-crash-apply-1")
+    task1_id = str(task1["task_id"])
+    (_worker_tree(task1) / "value.txt").write_bytes(b"green\n")
+    assert harness.submit(task1_id)["state"] == "succeeded"
+    harness.query(
+        "UPDATE tasks SET state=? WHERE task_id=?",
+        (TaskState.ACCEPTED.value, task1_id),
+    )
+
+    ledger = harness.db()
+    run_dir = resolve_paths().runs_dir / RUN
+    journal = run_dir / "integration" / "pending_git_merge.json"
+    real_git = integrator._git
+    apply_seen = False
+    crashed_once = False
+
+    def crash_after_apply(
+        cwd: Path, *args: str, index: Path | None = None, stdin: bytes | None = None
+    ) -> bytes:
+        nonlocal apply_seen, crashed_once
+        if args and args[0] == "apply" and "--index" in args:
+            apply_seen = True
+            return real_git(cwd, *args, index=index, stdin=stdin)
+        if apply_seen and not crashed_once and args[:2] == ("diff", "--cached"):
+            crashed_once = True
+            raise _SimulatedCrash("simulated kill after git apply --3way --index")
+        return real_git(cwd, *args, index=index, stdin=stdin)
+
+    monkeypatch.setattr(integrator, "_git", crash_after_apply)
+    with pytest.raises(_SimulatedCrash, match="simulated kill after git apply"):
+        integrator.integrate_accepted_tasks(RUN, ledger=ledger)
+    monkeypatch.setattr(integrator, "_git", real_git)
+
+    # Confirm the crash genuinely left a dirty index + stage="applying" journal at `base_commit`.
+    assert journal.is_file()
+    doc1 = json.loads(journal.read_text(encoding="utf-8"))
+    run1 = ledger.get_run(RUN)
+    assert run1 is not None and run1.get("integration_worktree")
+    int_wt = Path(str(run1["integration_worktree"]))
+    assert doc1["stage"] == "applying"
+    assert doc1["run_id"] == RUN
+    assert doc1["task_id"] == task1_id
+    assert doc1["parent_sha"] == run1["base_commit"]
+    assert git(int_wt, "rev-parse", "HEAD").decode("ascii").strip() == run1["base_commit"]
+    assert git(int_wt, "status", "--porcelain=v1", "--untracked-files=no")
+    assert not bool(ledger.get_task(task1_id)["integrated"])
+
+    # Retrying must cleanly reset the interrupted staging area, merge without conflict, and verify.
+    recovered1 = integrator.integrate_accepted_tasks(RUN, ledger=ledger)
+    assert recovered1.conflicts == []
+    assert task1_id in recovered1.merged_tasks
+    assert recovered1.verification_passed is True, recovered1.verification_detail
+    assert not journal.exists()
+    assert bool(ledger.get_task(task1_id)["integrated"]) is True
+    assert git(int_wt, "status", "--porcelain=v1", "--untracked-files=no") == b""
+    assert (run_dir / "integration" / "proof.json").is_file()
+
+    # Also simulate a crash after writing stage="committing" journal and before `git commit` runs.
+    task2 = harness.ok(
+        harness.prepare(
+            repo,
+            "r8-crash-apply-2",
+            risk="low",
+            agent="native:self",
+            depends_on=[task1_id],
+            write_scope=["extra.txt"],
+            acceptance_criteria=[],
+        )
+    )
+    task2_id = str(task2["task_id"])
+    (_worker_tree(task2) / "extra.txt").write_bytes(b"second\n")
+    assert harness.submit(task2_id)["state"] == "succeeded"
+    harness.query(
+        "UPDATE tasks SET state=? WHERE task_id=?",
+        (TaskState.ACCEPTED.value, task2_id),
+    )
+
+    crashed_commit = False
+
+    def crash_before_commit(
+        cwd: Path, *args: str, index: Path | None = None, stdin: bytes | None = None
+    ) -> bytes:
+        nonlocal crashed_commit
+        if not crashed_commit and "commit" in args:
+            crashed_commit = True
+            raise _SimulatedCrash("simulated kill right before git commit")
+        return real_git(cwd, *args, index=index, stdin=stdin)
+
+    monkeypatch.setattr(integrator, "_git", crash_before_commit)
+    with pytest.raises(_SimulatedCrash, match="simulated kill right before git commit"):
+        integrator.integrate_batch(RUN, ledger=ledger)
+    monkeypatch.setattr(integrator, "_git", real_git)
+
+    assert journal.is_file()
+    doc2 = json.loads(journal.read_text(encoding="utf-8"))
+    assert doc2["stage"] == "committing" and doc2.get("tree_sha")
+    assert git(int_wt, "status", "--porcelain=v1", "--untracked-files=no")
+
+    recovered2 = integrator.integrate_batch(RUN, ledger=ledger)
+    assert recovered2.conflicts == []
+    assert task2_id in recovered2.merged_tasks
+    assert recovered2.verification_passed is True, recovered2.verification_detail
+    assert not journal.exists()
+    assert bool(ledger.get_task(task2_id)["integrated"]) is True
+    assert (int_wt / "extra.txt").read_bytes() == b"second\n"
+
+    # Without a journal, unexpected local edits in `int_wt` must STILL fail closed as dirty index.
+    task3 = harness.ok(
+        harness.prepare(
+            repo,
+            "r8-dirty-no-journal",
+            risk="low",
+            agent="native:self",
+            depends_on=[task2_id],
+            write_scope=["third.txt"],
+            acceptance_criteria=[],
+        )
+    )
+    task3_id = str(task3["task_id"])
+    (_worker_tree(task3) / "third.txt").write_bytes(b"third\n")
+    assert harness.submit(task3_id)["state"] == "succeeded"
+    harness.query(
+        "UPDATE tasks SET state=? WHERE task_id=?",
+        (TaskState.ACCEPTED.value, task3_id),
+    )
+    assert not journal.exists()
+    (int_wt / "value.txt").write_text("unexpected local edit\n", encoding="utf-8")
+    dirty_outcome = integrator.integrate_accepted_tasks(RUN, ledger=ledger)
+    assert dirty_outcome.conflicts
+    assert any(
+        "Integration index or tracked files have local changes" in str(c.get("error"))
+        for c in dirty_outcome.conflicts
+    )
+
+
+def test_r8_non_git_verify_rejects_unlisted_symlink_in_integration_snapshot(repo, tmp_path):
+    task = _low_risk_task(repo, "r8-nongit-snapshot-link", checked=True)
+    task_id = str(task["task_id"])
+    (_worker_tree(task) / "value.txt").write_bytes(b"green\n")
+    assert harness.submit(task_id)["state"] == "succeeded"
+    _defer_accept(task)
+
+    ledger = harness.db()
+    run_dir = resolve_paths().runs_dir / RUN
+    snapshot = Path(str(ledger.get_run(RUN)["integration_worktree"]))
+    clean_state = integrator._integration_state_id(run_dir, snapshot, git=False)
+
+    outside = tmp_path / "outside-linked-payload"
+    outside.mkdir()
+    (outside / "secret.txt").write_text("outside-only\n", encoding="utf-8")
+    link_path = snapshot / "linked_extra"
+    _make_directory_link(link_path, outside)
+
+    # State identity must reflect the added link too, and verification must fail closed without proof.
+    linked_state = integrator._integration_state_id(run_dir, snapshot, git=False)
+    assert linked_state != clean_state
+
+    result = integrator.integrate_batch(RUN, ledger=ledger)
+    assert result.verification_passed is False
+    assert "drift" in result.verification_detail.lower()
+    assert "symlink" in result.verification_detail.lower()
+    assert "linked_extra" in result.verification_detail
+    assert not (harness.area() / "proof.json").exists()
+    assert not any(bool(row["passed"]) for row in ledger.list_integration_verifications(RUN))
+    assert integrator.apply_run_to_main(RUN, ledger=ledger, mode="apply")["ok"] is False
+
+    # Removing the unauthorized symlink restores clean verification.
+    _remove_directory_link(link_path)
+    clean_result = integrator.integrate_batch(RUN, ledger=ledger)
+    assert clean_result.verification_passed is True, clean_result.verification_detail
+    assert (harness.area() / "proof.json").is_file()
+
+
+def test_r8_apply_git_branch_and_patch_reject_redirected_integration_dir(repo, tmp_path, monkeypatch):
+    harness.init_git(repo)
+    task = _git_checked_task(repo, "r8-apply-git-redirect")
+    task_id = str(task["task_id"])
+    (_worker_tree(task) / "value.txt").write_bytes(b"green\n")
+    assert harness.submit(task_id)["state"] == "succeeded"
+    accepted = harness.accept(task_id)
+    assert accepted["integration"]["verification_passed"] is True
+
+    run_dir = resolve_paths().runs_dir / RUN
+    integration = run_dir / "integration"
+    existing_proof = integration / "proof.json"
+    if existing_proof.exists():
+        os.chmod(existing_proof, 0o644)
+    shutil.rmtree(integration)
+
+    outside = tmp_path / "outside-apply-git"
+    outside.mkdir(parents=True)
+    _make_directory_link(integration, outside)
+
+    ledger = harness.db()
+    for mode in ("patch", "branch"):
+        res = integrator.apply_run_to_main(RUN, mode=mode, ledger=ledger)
+        assert res["ok"] is False, res
+        assert "symlink or reparse point" in str(res.get("error") or "")
+        assert not (outside / "final.patch").exists()
+        assert list(outside.rglob("*")) == []
+        run_after = ledger.get_run(RUN)
+        assert run_after is not None and run_after["applied_state"] == "unapplied"
+
+    # Also verify a redirected `final.patch` path inside a non-redirected `integration/` fails closed.
+    _remove_directory_link(integration)
+    integration.mkdir(parents=True)
+    real_is_reparse = integrator.is_reparse_or_symlink
+
+    def flag_final_patch(path: Path) -> bool:
+        if Path(path).name == "final.patch":
+            return True
+        return real_is_reparse(path)
+
+    monkeypatch.setattr(integrator, "is_reparse_or_symlink", flag_final_patch)
+    for mode in ("patch", "branch"):
+        res = integrator.apply_run_to_main(RUN, mode=mode, ledger=ledger)
+        assert res["ok"] is False, res
+        assert "symlink or reparse point" in str(res.get("error") or "")
+        assert not (integration / "final.patch").exists()
+        run_after = ledger.get_run(RUN)
+        assert run_after is not None and run_after["applied_state"] == "unapplied"
+

@@ -3818,6 +3818,18 @@ def oh_bros_report_submit(
             )
         task_row = ledger.get_task(task_id) or task_row
         run_row = ledger.get_run(run_id) or run_row
+    elif str(task_row["state"]) == TaskState.RUNNING.value:
+        stale_err = _check_running_native_upstream_stale(
+            task_row, run_row, brief, ledger=ledger, paths=paths
+        )
+        if stale_err is not None:
+            current = ledger.get_task(task_id) or task_row
+            return _err(
+                stale_err,
+                task_id=task_id,
+                state=current["state"],
+                revision=current["revision"],
+            )
 
     claimed = parse_claimed_report(raw_report)
     observed = ObservedReport(
@@ -3838,6 +3850,18 @@ def oh_bros_report_submit(
             task_row, run_row, brief, attempt=attempt_num, raw_report=raw_report, files_touched=touched,
             duration_s=duration, claimed_succeeded=succeeded, ledger=ledger, paths=paths,
         )
+        fresh_task = ledger.get_task(task_id) or task_row
+        fresh_run = ledger.get_run(run_id) or run_row
+        post_stale_err = _check_running_native_upstream_stale(
+            fresh_task, fresh_run, brief, ledger=ledger, paths=paths
+        )
+        if post_stale_err is not None:
+            return _err(
+                post_stale_err,
+                task_id=task_id,
+                state=fresh_task["state"],
+                revision=fresh_task["revision"],
+            )
         if state == TaskState.SUCCEEDED and observed.cwd == run_row["project_root"] and touched:
             self_edit = _verify_self_edits(Path(run_row["project_root"]), observed.diff_files)
 
@@ -4081,6 +4105,218 @@ def _non_git_worktree_has_edits(
         if work_hashes.get(rel) != baseline_hashes.get(rel):
             return True
     return False
+
+
+def _check_running_native_upstream_stale(
+    task_row: dict[str, Any],
+    run_row: dict[str, Any],
+    brief: TaskBrief,
+    *,
+    ledger: Ledger,
+    paths: OhBrosPaths,
+) -> str | None:
+    """Fail-closed read-only staleness check for an in-flight `native:self` write task.
+
+    Rejects verification/submission when an upstream write ancestor re-integrated a newer Git
+    commit or non-Git integration snapshot after this task's worktree was prepared/refreshed.
+    """
+    if brief.access != AccessMode.WRITE or str(task_row.get("agent_id") or "") != "native:self":
+        return None
+    if not _has_integrated_write_ancestor(ledger, task_row):
+        return None
+
+    run_id = str(task_row.get("run_id") or "")
+    task_id = str(task_row.get("task_id") or "")
+    run_dir = paths.runs_dir / run_id
+    task_dir = run_dir / "tasks" / task_id
+    project = Path(str(run_row["project_root"]))
+    work_str = str(task_row.get("worktree_path") or "").strip()
+    work = Path(work_str) if work_str else None
+    meta = task_dir / "native_workspace.json"
+
+    hints: dict[str, Any] = {}
+    if is_reparse_or_symlink(meta):
+        return (
+            f"stale_upstream_integration: refusing symlink/reparse native workspace metadata "
+            f"'{meta}' for task '{task_id}'."
+        )
+    if meta.is_file():
+        try:
+            raw_hints = json.loads(meta.read_text("utf-8"))
+        except (OSError, ValueError) as exc:
+            return (
+                f"stale_upstream_integration: unable to read native workspace metadata for "
+                f"task '{task_id}': {exc}"
+            )
+        if not isinstance(raw_hints, dict):
+            return (
+                f"stale_upstream_integration: invalid native workspace metadata for task '{task_id}'."
+            )
+        hints = raw_hints
+
+    is_git_task = bool(
+        run_row.get("base_commit")
+        or task_row.get("base_commit_used")
+        or hints.get("mode") == "git_worktree"
+    )
+    if is_git_task:
+        try:
+            is_git, toplevel, _ = detect_git_repo(project)
+        except (OSError, RuntimeError, SubprocessError, ValueError) as exc:
+            return (
+                f"stale_upstream_integration: unable to inspect Git repository '{project}' for "
+                f"task '{task_id}': {exc}"
+            )
+        if not is_git or toplevel is None:
+            return (
+                f"stale_upstream_integration: project '{project}' is not a Git repository; "
+                f"unable to verify upstream integration tip for task '{task_id}'."
+            )
+
+        target_tip = ""
+        raw_branch = str(run_row.get("integration_branch") or "").strip()
+        if raw_branch:
+            try:
+                res = _run_git(
+                    toplevel,
+                    ["rev-parse", "--verify", "--quiet", f"refs/heads/{raw_branch}^{{commit}}"],
+                )
+            except (OSError, RuntimeError, SubprocessError, ValueError) as exc:
+                return (
+                    f"stale_upstream_integration: unable to resolve integration branch "
+                    f"'{raw_branch}' for task '{task_id}': {exc}"
+                )
+            target_tip = res.stdout.strip() if res.returncode == 0 else ""
+            if not target_tip:
+                return (
+                    f"stale_upstream_integration: unable to resolve integration branch "
+                    f"'{raw_branch}' for task '{task_id}'."
+                )
+        elif brief.depends_on:
+            dep_ids = native_verify._expand_dependency_ancestors(ledger, run_id, brief.depends_on)
+            upstream = ledger.get_latest_integrated_commit(run_id, dep_ids)
+            if upstream:
+                try:
+                    res = _run_git(
+                        toplevel,
+                        ["rev-parse", "--verify", "--quiet", f"{upstream}^{{commit}}"],
+                    )
+                except (OSError, RuntimeError, SubprocessError, ValueError) as exc:
+                    return (
+                        f"stale_upstream_integration: unable to resolve upstream integrated commit "
+                        f"'{upstream}' for task '{task_id}': {exc}"
+                    )
+                target_tip = res.stdout.strip() if res.returncode == 0 else ""
+                if not target_tip:
+                    return (
+                        f"stale_upstream_integration: unable to resolve upstream integrated commit "
+                        f"'{upstream}' for task '{task_id}'."
+                    )
+
+        if not target_tip:
+            return None
+
+        current_base = str(task_row.get("base_commit_used") or hints.get("base_commit") or "").strip()
+        if current_base != target_tip:
+            return (
+                f"stale_upstream_integration: upstream Git integration advanced from "
+                f"'{current_base[:12] or 'none'}' to '{target_tip[:12]}' while task '{task_id}' was running; "
+                "rework or re-run against the latest integration before submitting."
+            )
+        hint_base = str(hints.get("base_commit") or "").strip()
+        if hint_base and hint_base != target_tip:
+            return (
+                f"stale_upstream_integration: native workspace base '{hint_base[:12]}' "
+                f"does not match upstream Git integration '{target_tip[:12]}' for task '{task_id}'; "
+                "rework or re-run against the latest integration before submitting."
+            )
+        if work is not None and (work.exists() or is_reparse_or_symlink(work)):
+            if is_reparse_or_symlink(work) or not work.is_dir():
+                return (
+                    f"stale_upstream_integration: invalid native Git worktree '{work}' for task '{task_id}'."
+                )
+            try:
+                native_verify._checked_worktree(work, project)
+                head_res = _run_git(work, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
+            except (OSError, RuntimeError, SubprocessError, ValueError) as exc:
+                return (
+                    f"stale_upstream_integration: unable to inspect HEAD of native Git worktree "
+                    f"'{work}' for task '{task_id}': {exc}"
+                )
+            work_head = head_res.stdout.strip() if head_res.returncode == 0 else ""
+            if not work_head or work_head != target_tip:
+                return (
+                    f"stale_upstream_integration: native Git worktree HEAD '{work_head[:12] or 'none'}' "
+                    f"does not match latest Git integration '{target_tip[:12]}' for task '{task_id}'; "
+                    "rework or re-run against the latest integration before submitting."
+                )
+        return None
+
+    try:
+        int_snap = native_verify._resolve_non_git_integration_snapshot(run_row, run_dir, paths=paths)
+    except (WorkspaceSnapshotError, OSError, ValueError) as exc:
+        return (
+            f"stale_upstream_integration: unable to resolve non-Git integration snapshot "
+            f"for task '{task_id}': {exc}"
+        )
+    if int_snap is None:
+        return None
+
+    contract = load_project_contract(project)
+    snapshot_excludes = native_verify._integration_snapshot_excludes(contract)
+    try:
+        preflight_snapshot_budget(
+            int_snap,
+            int_snap.parent,
+            extra_excludes=snapshot_excludes,
+            max_bytes=contract.max_snapshot_bytes,
+            max_files=contract.max_snapshot_files,
+            min_free_bytes=0,
+            copies=1,
+        )
+    except (WorkspaceSnapshotError, OSError, ValueError) as exc:
+        return (
+            f"stale_upstream_integration: unable to inspect non-Git integration snapshot "
+            f"for task '{task_id}': {exc}"
+        )
+
+    current_int_digest = native_verify._non_git_snapshot_digest(int_snap, snapshot_excludes)
+    if "integration_snapshot_digest" in hints:
+        recorded_digest = hints.get("integration_snapshot_digest")
+        if not isinstance(recorded_digest, str) or recorded_digest != current_int_digest:
+            return (
+                f"stale_upstream_integration: upstream non-Git integration snapshot changed "
+                f"while task '{task_id}' was running; rework or re-run against the latest integration "
+                "before submitting."
+            )
+        if work is not None:
+            target_baseline = task_dir / "baselines" / work.name
+            if is_reparse_or_symlink(target_baseline) or not target_baseline.is_dir():
+                return (
+                    f"stale_upstream_integration: missing or invalid non-Git task baseline "
+                    f"'{target_baseline}' for task '{task_id}'."
+                )
+        return None
+
+    current_baseline = (
+        native_verify._resolve_non_git_task_baseline(task_dir, run_dir, work)
+        if work is not None
+        else run_dir / "baseline_snapshot"
+    )
+    if is_reparse_or_symlink(current_baseline) or not current_baseline.is_dir():
+        return (
+            f"stale_upstream_integration: missing or invalid non-Git baseline "
+            f"'{current_baseline}' for task '{task_id}'."
+        )
+    cur_filtered = native_verify._filtered_snapshot_hashes(current_baseline, snapshot_excludes)
+    int_filtered = native_verify._filtered_snapshot_hashes(int_snap, snapshot_excludes)
+    if cur_filtered != int_filtered:
+        return (
+            f"stale_upstream_integration: upstream non-Git integration snapshot changed "
+            f"while task '{task_id}' was running; rework or re-run against the latest integration "
+            "before submitting."
+        )
+    return None
 
 
 def _refresh_native_worktree_on_ack(

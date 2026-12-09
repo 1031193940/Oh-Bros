@@ -3091,3 +3091,421 @@ def test_prepare_dag_retry_rejects_cancelled_slice_and_rolls_back_new_slices(rep
     assert not plan_ref.exists()
     one_still = ledger.find_task_by_request(run_id, "one")
     assert one_still is not None and one_still["state"] == TaskState.CANCELLED.value
+
+
+# ── R8 Part B: running native write submit rejects stale upstream integration ─
+
+
+def test_report_submit_running_native_git_task_rejects_stale_upstream_reintegration(
+    repo, monkeypatch
+):
+    (repo / "app.py").write_text("APP = 'v0'\n", encoding="utf-8")
+    (repo / "other.py").write_text("OTHER = 'v0'\n", encoding="utf-8")
+    (repo / "check_no_extra.py").write_text(
+        "from pathlib import Path\n"
+        "assert not Path('extra.py').exists(), 'extra.py appeared in H2'\n",
+        encoding="utf-8",
+    )
+    harness.init_git(repo)
+
+    paths = resolve_paths()
+    ledger = Ledger(paths.db_path)
+    check_no_extra = {
+        "id": "no-extra",
+        "text": "extra.py absent",
+        "check": f"{harness.PY} check_no_extra.py",
+    }
+
+    # 1. Stale pre-verify: A integrates H1 -> B acks on H1 (RUNNING) -> A continues & re-integrates H2 ->
+    #    B edits app.py and submits -> MUST fail closed with `stale_upstream_integration` and stay RUNNING.
+    run_stale = "r-r8-running-git-stale"
+    up_prep = harness.ok(
+        json.loads(
+            mcp_server.oh_bros_prepare(
+                run_stale,
+                "upstream-a",
+                str(repo),
+                "update other.py and optional extra.py",
+                role="implement",
+                risk="low",
+                access="write",
+                agent="native:self",
+                write_scope=["other.py", "extra.py"],
+                acceptance_criteria=[],
+            )
+        )
+    )
+    upstream = str(up_prep["task_id"])
+    up_wt = Path(str(up_prep["worktree_path"]))
+    (up_wt / "other.py").write_text("OTHER = 'H1'\n", encoding="utf-8")
+    harness.ok(
+        json.loads(mcp_server.oh_bros_report_submit(run_stale, upstream, "## Status\ndone\n## Summary\nh1"))
+    )
+    up_rev1 = int(ledger.get_task(upstream)["revision"])  # type: ignore[index]
+    dec1 = harness.ok(json.loads(mcp_server.oh_bros_decide(run_stale, upstream, up_rev1, "accept")))
+    assert dec1["integration"]["merged"] == [upstream], dec1
+    h1 = str(ledger.get_task(upstream)["integration_commit"])  # type: ignore[index]
+    assert h1
+
+    b_prep = harness.ok(
+        json.loads(
+            mcp_server.oh_bros_prepare(
+                run_stale,
+                "downstream-b",
+                str(repo),
+                "edit app.py on H1",
+                role="implement",
+                risk="low",
+                access="write",
+                agent="native:self",
+                write_scope=["app.py"],
+                depends_on=[upstream],
+                acceptance_criteria=[check_no_extra],
+            )
+        )
+    )
+    task_b = str(b_prep["task_id"])
+    b_wt = Path(str(b_prep["worktree_path"]))
+    ack_b = harness.ok(json.loads(mcp_server.oh_bros_native_ack(run_stale, task_b)))
+    assert ack_b["state"] == TaskState.RUNNING.value
+    b_running = ledger.get_task(task_b)
+    assert b_running is not None and b_running["base_commit_used"] == h1
+
+    # Continue upstream A and re-integrate H2 != H1 while B is RUNNING.
+    up_rev2 = int(ledger.get_task(upstream)["revision"])  # type: ignore[index]
+    harness.ok(
+        json.loads(
+            mcp_server.oh_bros_decide(run_stale, upstream, up_rev2, "continue", feedback="add extra.py")
+        )
+    )
+    (up_wt / "extra.py").write_text("EXTRA = 'H2'\n", encoding="utf-8")
+    harness.ok(
+        json.loads(mcp_server.oh_bros_report_submit(run_stale, upstream, "## Status\ndone\n## Summary\nh2"))
+    )
+    up_rev3 = int(ledger.get_task(upstream)["revision"])  # type: ignore[index]
+    dec2 = harness.ok(json.loads(mcp_server.oh_bros_decide(run_stale, upstream, up_rev3, "accept")))
+    assert dec2["integration"]["merged"] == [upstream], dec2
+    h2 = str(ledger.get_task(upstream)["integration_commit"])  # type: ignore[index]
+    assert h2 and h2 != h1
+    assert ledger.get_unmet_dependencies(task_b) == []
+
+    (b_wt / "app.py").write_text("APP = 'b-on-h1'\n", encoding="utf-8")
+    stale_reply = json.loads(
+        mcp_server.oh_bros_report_submit(
+            run_stale, task_b, "## Status\ndone\n## Summary\nstale git submit", files_touched=["app.py"]
+        )
+    )
+    assert stale_reply["ok"] is False
+    assert "stale_upstream_integration" in stale_reply["error"]
+    b_after_stale = ledger.get_task(task_b)
+    assert b_after_stale is not None and b_after_stale["state"] == TaskState.RUNNING.value
+
+    # 2. Mid-verification race: upstream re-integrates H2 DURING `verify_native_write_submission` ->
+    #    post-verify staleness re-check MUST also reject and keep B out of `succeeded`.
+    run_mid = "r-r8-running-git-mid-verify"
+    up_mid_prep = harness.ok(
+        json.loads(
+            mcp_server.oh_bros_prepare(
+                run_mid,
+                "upstream-a",
+                str(repo),
+                "mid-verify upstream",
+                role="implement",
+                risk="low",
+                access="write",
+                agent="native:self",
+                write_scope=["other.py", "extra.py"],
+                acceptance_criteria=[],
+            )
+        )
+    )
+    up_mid = str(up_mid_prep["task_id"])
+    up_mid_wt = Path(str(up_mid_prep["worktree_path"]))
+    (up_mid_wt / "other.py").write_text("OTHER = 'H1'\n", encoding="utf-8")
+    harness.ok(json.loads(mcp_server.oh_bros_report_submit(run_mid, up_mid, "## Status\ndone\n## Summary\nh1")))
+    up_mid_rev1 = int(ledger.get_task(up_mid)["revision"])  # type: ignore[index]
+    harness.ok(json.loads(mcp_server.oh_bros_decide(run_mid, up_mid, up_mid_rev1, "accept")))
+
+    b_mid_prep = harness.ok(
+        json.loads(
+            mcp_server.oh_bros_prepare(
+                run_mid,
+                "downstream-b",
+                str(repo),
+                "mid-verify downstream",
+                role="implement",
+                risk="low",
+                access="write",
+                agent="native:self",
+                write_scope=["app.py"],
+                depends_on=[up_mid],
+                acceptance_criteria=[check_no_extra],
+            )
+        )
+    )
+    b_mid = str(b_mid_prep["task_id"])
+    b_mid_wt = Path(str(b_mid_prep["worktree_path"]))
+    harness.ok(json.loads(mcp_server.oh_bros_native_ack(run_mid, b_mid)))
+    (b_mid_wt / "app.py").write_text("APP = 'mid-race'\n", encoding="utf-8")
+
+    real_verify = mcp_server.verify_native_write_submission
+    reintegrated_mid = {"done": False}
+
+    def verify_with_mid_reintegration(*args: object, **kwargs: object) -> object:
+        res = real_verify(*args, **kwargs)  # type: ignore[arg-type]
+        task_arg = args[0] if args else kwargs.get("task_row")
+        if isinstance(task_arg, dict) and task_arg.get("task_id") == b_mid and not reintegrated_mid["done"]:
+            reintegrated_mid["done"] = True
+            rev = int(ledger.get_task(up_mid)["revision"])  # type: ignore[index]
+            harness.ok(
+                json.loads(mcp_server.oh_bros_decide(run_mid, up_mid, rev, "continue", feedback="mid race"))
+            )
+            (up_mid_wt / "extra.py").write_text("EXTRA = 'H2-mid'\n", encoding="utf-8")
+            harness.ok(
+                json.loads(mcp_server.oh_bros_report_submit(run_mid, up_mid, "## Status\ndone\n## Summary\nh2"))
+            )
+            rev2 = int(ledger.get_task(up_mid)["revision"])  # type: ignore[index]
+            dec_mid = harness.ok(json.loads(mcp_server.oh_bros_decide(run_mid, up_mid, rev2, "accept")))
+            assert dec_mid["integration"]["merged"] == [up_mid], dec_mid
+        return res
+
+    with monkeypatch.context() as mp:
+        mp.setattr(mcp_server, "verify_native_write_submission", verify_with_mid_reintegration)
+        mid_reply = json.loads(
+            mcp_server.oh_bros_report_submit(
+                run_mid, b_mid, "## Status\ndone\n## Summary\nmid verify race", files_touched=["app.py"]
+            )
+        )
+    assert reintegrated_mid["done"] is True
+    assert mid_reply["ok"] is False
+    assert "stale_upstream_integration" in mid_reply["error"]
+    b_mid_after = ledger.get_task(b_mid)
+    assert b_mid_after is not None and b_mid_after["state"] == TaskState.RUNNING.value
+
+    # 3. Fresh upstream (H1 == H1, A did NOT re-integrate) -> RUNNING B submits cleanly!
+    run_fresh = "r-r8-running-git-fresh"
+    up_ok_prep = harness.ok(
+        json.loads(
+            mcp_server.oh_bros_prepare(
+                run_fresh,
+                "upstream-a",
+                str(repo),
+                "fresh upstream",
+                role="implement",
+                risk="low",
+                access="write",
+                agent="native:self",
+                write_scope=["other.py"],
+                acceptance_criteria=[],
+            )
+        )
+    )
+    up_ok = str(up_ok_prep["task_id"])
+    (Path(str(up_ok_prep["worktree_path"])) / "other.py").write_text("OTHER = 'H1'\n", encoding="utf-8")
+    harness.ok(json.loads(mcp_server.oh_bros_report_submit(run_fresh, up_ok, "## Status\ndone\n## Summary\nh1")))
+    up_ok_rev = int(ledger.get_task(up_ok)["revision"])  # type: ignore[index]
+    harness.ok(json.loads(mcp_server.oh_bros_decide(run_fresh, up_ok, up_ok_rev, "accept")))
+
+    b_ok_prep = harness.ok(
+        json.loads(
+            mcp_server.oh_bros_prepare(
+                run_fresh,
+                "downstream-b",
+                str(repo),
+                "fresh downstream",
+                role="implement",
+                risk="low",
+                access="write",
+                agent="native:self",
+                write_scope=["app.py"],
+                depends_on=[up_ok],
+                acceptance_criteria=[check_no_extra],
+            )
+        )
+    )
+    b_ok = str(b_ok_prep["task_id"])
+    b_ok_wt = Path(str(b_ok_prep["worktree_path"]))
+    harness.ok(json.loads(mcp_server.oh_bros_native_ack(run_fresh, b_ok)))
+    (b_ok_wt / "app.py").write_text("APP = 'fresh-h1'\n", encoding="utf-8")
+    fresh_reply = json.loads(
+        mcp_server.oh_bros_report_submit(
+            run_fresh, b_ok, "## Status\ndone\n## Summary\nfresh git submit", files_touched=["app.py"]
+        )
+    )
+    assert fresh_reply["ok"] is True, fresh_reply
+    assert fresh_reply["state"] == TaskState.SUCCEEDED.value
+
+
+def test_report_submit_running_native_non_git_task_rejects_stale_upstream_snapshot(tmp_path, monkeypatch):
+    # Ensure isolated data/config/cache/worktree dirs and non-Git project root.
+    harness.repo.__wrapped__(tmp_path, monkeypatch)  # type: ignore[attr-defined]
+    project = tmp_path / "nongit-r8-project"
+    project.mkdir()
+    (project / ".oh-bros.yaml").write_text(
+        "version: 1\nhydration:\n  mode: none\nverification:\n  baseline_required: false\n",
+        encoding="utf-8",
+    )
+    (project / "app.py").write_text("APP = 'v0'\n", encoding="utf-8")
+    (project / "other.py").write_text("OTHER = 'v0'\n", encoding="utf-8")
+    (project / "check_no_extra.py").write_text(
+        "from pathlib import Path\n"
+        "assert not Path('extra.py').exists(), 'extra.py appeared in S2'\n",
+        encoding="utf-8",
+    )
+
+    paths = resolve_paths()
+    ledger = Ledger(paths.db_path)
+    check_no_extra = {
+        "id": "no-extra",
+        "text": "extra.py absent",
+        "check": f"{harness.PY} check_no_extra.py",
+    }
+
+    # 1. Stale non-Git snapshot: A integrates S1 -> B acks on S1 (RUNNING) -> A continues & re-integrates S2 ->
+    #    B edits app.py and submits -> MUST fail closed with `stale_upstream_integration` and stay RUNNING.
+    run_stale = "r-r8-running-nongit-stale"
+    up_prep = harness.ok(
+        json.loads(
+            mcp_server.oh_bros_prepare(
+                run_stale,
+                "upstream-a",
+                str(project),
+                "non-git upstream",
+                role="implement",
+                risk="low",
+                access="write",
+                agent="native:self",
+                write_scope=["other.py", "extra.py"],
+                acceptance_criteria=[],
+            )
+        )
+    )
+    upstream = str(up_prep["task_id"])
+    up_wt = Path(str(up_prep["worktree_path"]))
+    (up_wt / "other.py").write_text("OTHER = 'S1'\n", encoding="utf-8")
+    harness.ok(
+        json.loads(mcp_server.oh_bros_report_submit(run_stale, upstream, "## Status\ndone\n## Summary\ns1"))
+    )
+    up_rev1 = int(ledger.get_task(upstream)["revision"])  # type: ignore[index]
+    dec1 = harness.ok(json.loads(mcp_server.oh_bros_decide(run_stale, upstream, up_rev1, "accept")))
+    assert dec1["integration"]["merged"] == [upstream], dec1
+
+    b_prep = harness.ok(
+        json.loads(
+            mcp_server.oh_bros_prepare(
+                run_stale,
+                "downstream-b",
+                str(project),
+                "non-git downstream on S1",
+                role="implement",
+                risk="low",
+                access="write",
+                agent="native:self",
+                write_scope=["app.py"],
+                depends_on=[upstream],
+                acceptance_criteria=[check_no_extra],
+            )
+        )
+    )
+    task_b = str(b_prep["task_id"])
+    b_wt = Path(str(b_prep["worktree_path"]))
+    ack_b = harness.ok(json.loads(mcp_server.oh_bros_native_ack(run_stale, task_b)))
+    assert ack_b["state"] == TaskState.RUNNING.value
+
+    meta_b = paths.runs_dir / run_stale / "tasks" / task_b / "native_workspace.json"
+    hints_b = json.loads(meta_b.read_text(encoding="utf-8"))
+    assert hints_b.get("integration_snapshot_digest")
+
+    # Continue A and re-integrate S2 != S1 while B is RUNNING.
+    up_rev2 = int(ledger.get_task(upstream)["revision"])  # type: ignore[index]
+    harness.ok(
+        json.loads(
+            mcp_server.oh_bros_decide(run_stale, upstream, up_rev2, "continue", feedback="add extra.py")
+        )
+    )
+    (up_wt / "extra.py").write_text("EXTRA = 'S2'\n", encoding="utf-8")
+    harness.ok(
+        json.loads(mcp_server.oh_bros_report_submit(run_stale, upstream, "## Status\ndone\n## Summary\ns2"))
+    )
+    up_rev3 = int(ledger.get_task(upstream)["revision"])  # type: ignore[index]
+    dec2 = harness.ok(json.loads(mcp_server.oh_bros_decide(run_stale, upstream, up_rev3, "accept")))
+    assert dec2["integration"]["merged"] == [upstream], dec2
+    assert ledger.get_unmet_dependencies(task_b) == []
+
+    (b_wt / "app.py").write_text("APP = 'b-on-s1'\n", encoding="utf-8")
+    stale_reply = json.loads(
+        mcp_server.oh_bros_report_submit(
+            run_stale, task_b, "## Status\ndone\n## Summary\nstale non-git submit", files_touched=["app.py"]
+        )
+    )
+    assert stale_reply["ok"] is False
+    assert "stale_upstream_integration" in stale_reply["error"]
+    b_after = ledger.get_task(task_b)
+    assert b_after is not None and b_after["state"] == TaskState.RUNNING.value
+
+    # Legacy hints without `integration_snapshot_digest` MUST ALSO reject S2 != S1 via baseline hash fallback.
+    hints_legacy = dict(hints_b)
+    hints_legacy.pop("integration_snapshot_digest", None)
+    meta_b.write_text(json.dumps(hints_legacy), encoding="utf-8")
+    legacy_reply = json.loads(
+        mcp_server.oh_bros_report_submit(
+            run_stale, task_b, "## Status\ndone\n## Summary\nlegacy stale non-git", files_touched=["app.py"]
+        )
+    )
+    assert legacy_reply["ok"] is False
+    assert "stale_upstream_integration" in legacy_reply["error"]
+    b_after_legacy = ledger.get_task(task_b)
+    assert b_after_legacy is not None and b_after_legacy["state"] == TaskState.RUNNING.value
+
+    # 2. Fresh non-Git snapshot (S1 == S1) -> RUNNING B submits cleanly!
+    run_fresh = "r-r8-running-nongit-fresh"
+    up_ok_prep = harness.ok(
+        json.loads(
+            mcp_server.oh_bros_prepare(
+                run_fresh,
+                "upstream-a",
+                str(project),
+                "fresh non-git upstream",
+                role="implement",
+                risk="low",
+                access="write",
+                agent="native:self",
+                write_scope=["other.py"],
+                acceptance_criteria=[],
+            )
+        )
+    )
+    up_ok = str(up_ok_prep["task_id"])
+    (Path(str(up_ok_prep["worktree_path"])) / "other.py").write_text("OTHER = 'S1'\n", encoding="utf-8")
+    harness.ok(json.loads(mcp_server.oh_bros_report_submit(run_fresh, up_ok, "## Status\ndone\n## Summary\ns1")))
+    up_ok_rev = int(ledger.get_task(up_ok)["revision"])  # type: ignore[index]
+    harness.ok(json.loads(mcp_server.oh_bros_decide(run_fresh, up_ok, up_ok_rev, "accept")))
+
+    b_ok_prep = harness.ok(
+        json.loads(
+            mcp_server.oh_bros_prepare(
+                run_fresh,
+                "downstream-b",
+                str(project),
+                "fresh non-git downstream",
+                role="implement",
+                risk="low",
+                access="write",
+                agent="native:self",
+                write_scope=["app.py"],
+                depends_on=[up_ok],
+                acceptance_criteria=[check_no_extra],
+            )
+        )
+    )
+    b_ok = str(b_ok_prep["task_id"])
+    b_ok_wt = Path(str(b_ok_prep["worktree_path"]))
+    harness.ok(json.loads(mcp_server.oh_bros_native_ack(run_fresh, b_ok)))
+    (b_ok_wt / "app.py").write_text("APP = 'fresh-s1'\n", encoding="utf-8")
+    fresh_reply = json.loads(
+        mcp_server.oh_bros_report_submit(
+            run_fresh, b_ok, "## Status\ndone\n## Summary\nfresh non-git submit", files_touched=["app.py"]
+        )
+    )
+    assert fresh_reply["ok"] is True, fresh_reply
+    assert fresh_reply["state"] == TaskState.SUCCEEDED.value

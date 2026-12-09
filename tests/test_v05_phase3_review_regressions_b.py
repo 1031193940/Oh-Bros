@@ -3991,3 +3991,369 @@ def test_r7_rt2_full_task_execution_result_rejects_bool_exit_code_blank_cwd_nega
     assert viol_state.interrupt.reason == "scope_or_tampering_violation"
     assert viol_state.interrupt.task_id == tid_viol
     assert called == []
+
+
+# ── R8 #1: Bare / truncated GIT binary patch without payload fails closed ────
+
+
+def test_r8_rt1_bare_git_binary_patch_without_payload_fails_closed():
+    brief = TaskBrief(
+        goal="update binary or module file",
+        risk=RiskLevel.LOW,
+        write_scope=["x.py"],
+        access=AccessMode.WRITE,
+    )
+
+    invalid_binary_sections = [
+        # Bare header with zero stanzas
+        "diff --git a/x.py b/x.py\nGIT binary patch\n",
+        # Bare header followed by blank line only
+        "diff --git a/x.py b/x.py\nGIT binary patch\n\n",
+        # Header with trailing garbage
+        "diff --git a/x.py b/x.py\nGIT binary patch trailing\n",
+        # Truncated right after stanza header (0 payload lines)
+        "diff --git a/x.py b/x.py\nGIT binary patch\nliteral 12\n",
+        # Stanza header immediately terminated by blank line (0 payload lines)
+        "diff --git a/x.py b/x.py\nGIT binary patch\nliteral 12\n\n",
+        # Zero-size stanza missing its zlib payload line
+        "diff --git a/x.py b/x.py\nGIT binary patch\nliteral 0\n\n",
+        # Mid-line truncated base85 payload (K declares 11 bytes = 15 chars, only 5 present)
+        "diff --git a/x.py b/x.py\nGIT binary patch\nliteral 3\nKcmZQz\n\n",
+        # Mid-stanza truncated multi-line patch (only line 1 of 6, incomplete zlib stream)
+        (
+            "diff --git a/x.py b/x.py\n"
+            "GIT binary patch\n"
+            "literal 256\n"
+            "zcmV+b0ssC00RjUA1qKHQ2?`4g4Gs?w5fT#=6&4p585$cL9UdPbAtECrB_<~*DJm;0\n"
+        ),
+        # First stanza complete, reverse stanza truncated right after header
+        (
+            "diff --git a/x.py b/x.py\n"
+            "GIT binary patch\n"
+            "literal 3\n"
+            "KcmZQzWC8#H2LJ>B\n"
+            "\n"
+            "literal 0\n"
+        ),
+        # Declared size mismatch (payload inflates to 0 bytes, stanza claims 12)
+        "diff --git a/x.py b/x.py\nGIT binary patch\nliteral 12\nHcmV?d00001\n\n",
+        # Truncated Binary files marker
+        "diff --git a/x.py b/x.py\nBinary files \n",
+    ]
+    for section in invalid_binary_sections:
+        assert runtime_mod._diff_section_has_body(section) is False, section
+        owd = detect_one_way_door(
+            task_row={"task_id": "t-r8-1-bad", "state": "succeeded"},
+            observed=_obs(diff_files=["x.py"]),
+            brief=brief,
+            contract_paths=["other.py"],
+            diff_text=section,
+        )
+        assert owd is not None and owd.reason == "uncontracted_api_or_security", section
+        assert owd.escalation_payload.get("missing_diff_evidence") is True
+        assert "x.py" in owd.escalation_payload.get("uncovered_paths", [])
+
+    valid_binary_sections = [
+        # Real git literal 0 stanza with zlib payload + blank terminator
+        "diff --git a/x.py b/x.py\nGIT binary patch\nliteral 0\nHcmV?d00001\n\n",
+        # Real 2-stanza git diff --binary (literal 3 forward + literal 0 reverse)
+        (
+            "diff --git a/x.py b/x.py\n"
+            "new file mode 100644\n"
+            "index 0000000..8352675\n"
+            "GIT binary patch\n"
+            "literal 3\n"
+            "KcmZQzWC8#H2LJ>B\n"
+            "\n"
+            "literal 0\n"
+            "HcmV?d00001\n"
+            "\n"
+        ),
+        # Real delta binary patch emitted by git diff --binary
+        (
+            "diff --git a/x.py b/x.py\n"
+            "index 18a43fa..f9ecc02 100644\n"
+            "GIT binary patch\n"
+            "delta 21\n"
+            "dcmZorXi(U2ft`in|Ekc<8~OYhHwN5g0{~n?2yg%Z\n"
+            "\n"
+            "delta 22\n"
+            "XcmZorXi(U2fqnCRmXAy@!jB06bT|pX\n"
+            "\n"
+        ),
+        # Standard git binary summary line
+        "diff --git a/x.py b/x.py\nBinary files a/x.py and b/x.py differ\n",
+    ]
+    for section in valid_binary_sections:
+        assert runtime_mod._diff_section_has_body(section) is True, section
+        owd = detect_one_way_door(
+            task_row={"task_id": "t-r8-1-ok", "state": "succeeded"},
+            observed=_obs(diff_files=["x.py"]),
+            brief=brief,
+            contract_paths=["other.py"],
+            diff_text=section,
+        )
+        assert owd is None, section
+
+
+# ── R8 #2: _parse_stored_result rejects mismatched task_id or run_id ─────────
+
+
+def test_r8_rt2_parse_stored_result_rejects_mismatched_task_id_or_run_id(repo, tmp_path):
+    db, paths = harness.db(), resolve_paths()
+    runtime = AutonomousDagRuntime()
+
+    def _result_json(run_id: str, task_id: str, *, attempt: int = 1) -> str:
+        return TaskExecutionResult(
+            run_id=run_id,
+            task_id=task_id,
+            attempt=attempt,
+            state=TaskState.SUCCEEDED,
+            observed=_obs(
+                "/wt",
+                diff_files=["a.txt"],
+                checks=[VerificationCheckResult(id="probe", cmd=AC.check or "", passed=True, exit_code=0)],
+            ),
+            claimed=ClaimedReport(status="done"),
+        ).model_dump_json()
+
+    # Unit checks: task B's result or a foreign run's result MUST be rejected for task A's row.
+    row_a = {
+        "task_id": "t-A",
+        "run_id": "r-r8-2-unit",
+        "agent_id": "codex",
+        "family": "openai",
+        "attempt": 1,
+    }
+    wrong_task_json = _result_json("r-r8-2-unit", "t-B", attempt=1)
+    wrong_run_json = _result_json("r-foreign", "t-A", attempt=1)
+    matching_json = _result_json("r-r8-2-unit", "t-A", attempt=1)
+
+    assert runtime_mod._parse_stored_result({**row_a, "result_json": wrong_task_json}) == (None, None)
+    assert runtime_mod._parse_stored_result({**row_a, "result_json": wrong_run_json}) == (None, None)
+    for bad_partial in (
+        {"task_id": "t-B", "attempt": 1, "observed": {"exit_code": 0, "cwd": "/wt", "duration_s": 0.1}},
+        {"run_id": "r-foreign", "attempt": 1, "observed": {"exit_code": 0, "cwd": "/wt", "duration_s": 0.1}},
+        {"task_id": 123, "attempt": 1, "observed": {"exit_code": 0, "cwd": "/wt", "duration_s": 0.1}},
+        {"run_id": "", "attempt": 1, "observed": {"exit_code": 0, "cwd": "/wt", "duration_s": 0.1}},
+    ):
+        assert runtime_mod._parse_stored_result({**row_a, "result_json": json.dumps(bad_partial)}) == (
+            None,
+            None,
+        )
+
+    ok_res, ok_obs = runtime_mod._parse_stored_result({**row_a, "result_json": matching_json})
+    assert ok_res is not None and ok_res.task_id == "t-A" and ok_res.run_id == "r-r8-2-unit"
+    assert ok_obs is not None
+
+    # End-to-end (a): Task B's full TaskExecutionResult copied into Task A's row MUST NOT auto-accept A.
+    run_id = "r-r8-rt2-cross-task"
+    s_a = _slice("slice_a", write_scope=["a.txt"])
+    s_b = _slice("slice_b", write_scope=["b.txt"])
+    plan = validate_and_partition_feature(
+        run_id=run_id, project_root=str(repo), objective="cross-task result guard", slices=[s_a, s_b]
+    )
+    t_a = _prepare_slice_task(db, run_id=run_id, request_id="slice_a", project_root=repo, module=s_a)
+    t_b = _prepare_slice_task(db, run_id=run_id, request_id="slice_b", project_root=repo, module=s_b)
+    tid_a, tid_b = str(t_a["task_id"]), str(t_b["task_id"])
+    shutil.copytree(repo, paths.runs_dir / run_id / "baseline_snapshot", dirs_exist_ok=True)
+
+    wt_b = tmp_path / "wt-r8-2-b"
+    shutil.copytree(repo, wt_b)
+    _commit_worker_result(db, run_id=run_id, task_id=tid_b, worker_dir=wt_b, write_files={"b.txt": "ok\n"})
+    row_b_saved = db.get_task(tid_b)
+    assert row_b_saved is not None and isinstance(row_b_saved["result_json"], str)
+
+    with db._tx(immediate=True) as conn:
+        conn.execute(
+            "UPDATE tasks SET state = ?, attempt = ?, result_json = ? WHERE task_id = ?",
+            (TaskState.SUCCEEDED.value, 1, row_b_saved["result_json"], tid_a),
+        )
+
+    cp = paths.runs_dir / run_id / "runtime_state.json"
+    cp.parent.mkdir(parents=True, exist_ok=True)
+    cp.write_text(
+        json.dumps(
+            {
+                "run_id": run_id,
+                "plan": plan.model_dump(mode="json"),
+                "task_map": {"slice_a": tid_a, "slice_b": tid_b},
+                "state": DagRunState(run_id=run_id, status="running").model_dump(mode="json"),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    called: list[str] = []
+
+    def execute(tid: str) -> TaskExecutionResult:
+        called.append(tid)
+        raise AssertionError("executor should not be called on mismatched stored result")
+
+    interrupted = runtime.resume_run(run_id, ledger=db, paths=paths, executor_fn=execute, max_workers=1)
+    assert interrupted.status == "interrupted_one_way_door"
+    assert interrupted.batch_verified is False
+    assert interrupted.interrupt is not None
+    assert interrupted.interrupt.reason == "delivery_gate_unmet"
+    assert interrupted.interrupt.task_id == tid_a
+    assert called == []
+    assert db.get_task(tid_a)["state"] == TaskState.SUCCEEDED.value
+
+    # End-to-end (b): Foreign run_id result placed into Task A's row MUST also interrupt with delivery_gate_unmet.
+    run_foreign = "r-r8-rt2-cross-run"
+    plan_foreign = validate_and_partition_feature(
+        run_id=run_foreign, project_root=str(repo), objective="cross-run result guard", slices=[s_a]
+    )
+    t_fa = _prepare_slice_task(db, run_id=run_foreign, request_id="slice_a", project_root=repo, module=s_a)
+    tid_fa = str(t_fa["task_id"])
+    with db._tx(immediate=True) as conn:
+        conn.execute(
+            "UPDATE tasks SET state = ?, attempt = ?, result_json = ? WHERE task_id = ?",
+            (TaskState.SUCCEEDED.value, 1, _result_json("r-other-run", tid_fa, attempt=1), tid_fa),
+        )
+    cp_foreign = paths.runs_dir / run_foreign / "runtime_state.json"
+    cp_foreign.parent.mkdir(parents=True, exist_ok=True)
+    cp_foreign.write_text(
+        json.dumps(
+            {
+                "run_id": run_foreign,
+                "plan": plan_foreign.model_dump(mode="json"),
+                "task_map": {"slice_a": tid_fa},
+                "state": DagRunState(run_id=run_foreign, status="running").model_dump(mode="json"),
+            }
+        ),
+        encoding="utf-8",
+    )
+    foreign_state = runtime.resume_run(run_foreign, ledger=db, paths=paths, executor_fn=execute, max_workers=1)
+    assert foreign_state.status == "interrupted_one_way_door"
+    assert foreign_state.batch_verified is False
+    assert foreign_state.interrupt is not None
+    assert foreign_state.interrupt.reason == "delivery_gate_unmet"
+    assert foreign_state.interrupt.task_id == tid_fa
+    assert called == []
+    assert db.get_task(tid_fa)["state"] == TaskState.SUCCEEDED.value
+
+
+# ── R8 #3: merge_conflict resolves when task is accepted & integrated=1 ──────
+
+
+def test_r8_rt3_resume_clears_merge_conflict_when_task_is_accepted_and_integrated(repo, tmp_path):
+    base = _init_git_repo(repo)
+    db, paths = harness.db(), resolve_paths()
+    runtime = AutonomousDagRuntime()
+    run_id = "r-r8-rt3-merge-resolved"
+
+    s_first = _slice("first", write_scope=["shared.txt"])
+    s_conflict = _slice("slice_a", "first", write_scope=["shared.txt"])
+    s_after = _slice("after", "slice_a", write_scope=["after.txt"])
+    plan = validate_and_partition_feature(
+        run_id=run_id,
+        project_root=str(repo),
+        objective="manual merge conflict resolution",
+        slices=[s_first, s_conflict, s_after],
+    )
+    t_first = _prepare_slice_task(
+        db, run_id=run_id, request_id="first", project_root=repo, module=s_first, base_commit=base
+    )
+    t_conflict = _prepare_slice_task(
+        db,
+        run_id=run_id,
+        request_id="slice_a",
+        project_root=repo,
+        module=s_conflict,
+        depends_on_task_ids=[str(t_first["task_id"])],
+        base_commit=base,
+    )
+    t_after = _prepare_slice_task(
+        db,
+        run_id=run_id,
+        request_id="after",
+        project_root=repo,
+        module=s_after,
+        depends_on_task_ids=[str(t_conflict["task_id"])],
+        base_commit=base,
+    )
+    tid_first = str(t_first["task_id"])
+    tid_conflict = str(t_conflict["task_id"])
+    tid_after = str(t_after["task_id"])
+
+    executed: list[str] = []
+
+    def execute(tid: str) -> TaskExecutionResult:
+        executed.append(tid)
+        wt = tmp_path / f"git-wt-r8-3-{tid}-{len(executed)}"
+        subprocess.run(
+            ["git", "worktree", "add", "--detach", str(wt), base],
+            cwd=repo,
+            check=True,
+            capture_output=True,
+        )
+        if tid == tid_first:
+            files = {"shared.txt": "line from first\n"}
+        elif tid == tid_conflict:
+            files = {"shared.txt": "conflicting line from slice_a\n"}
+        else:
+            files = {"after.txt": "downstream done\n"}
+        return _commit_worker_result(db, run_id=run_id, task_id=tid, worker_dir=wt, write_files=files)
+
+    # Wave 1 integrates `first`; Wave 2 hits a real Git merge conflict integrating `slice_a`.
+    interrupted = runtime.run_plan(plan, ledger=db, paths=paths, executor_fn=execute, max_workers=1)
+    assert interrupted.status == "interrupted_one_way_door"
+    assert interrupted.interrupt is not None
+    assert interrupted.interrupt.reason == "merge_conflict"
+    assert executed == [tid_first, tid_conflict]
+    conflict_row = db.get_task(tid_conflict)
+    assert conflict_row is not None
+    assert conflict_row["state"] == TaskState.ACCEPTED.value
+    assert not bool(conflict_row["integrated"])
+
+    task_map = {"first": tid_first, "slice_a": tid_conflict, "after": tid_after}
+    # Before operator resolution, `_one_way_door_resolved` is False and `resume_run` stays blocked.
+    assert AutonomousDagRuntime._one_way_door_resolved(interrupted, db.list_tasks(run_id), task_map) is False
+    still_blocked = runtime.resume_run(run_id, ledger=db, paths=paths, executor_fn=execute, max_workers=1)
+    assert still_blocked.status == "interrupted_one_way_door"
+    assert still_blocked.interrupt is not None and still_blocked.interrupt.reason == "merge_conflict"
+    assert executed == [tid_first, tid_conflict]
+
+    # Operator manually resolves the conflict in the real integration worktree and marks `slice_a` integrated=1.
+    run_row = db.get_run(run_id)
+    assert run_row is not None and run_row["integration_worktree"]
+    int_wt = Path(str(run_row["integration_worktree"]))
+    (int_wt / "shared.txt").write_text("line from first\nconflicting line from slice_a\n", encoding="utf-8")
+    subprocess.run(["git", "add", "shared.txt"], cwd=int_wt, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "commit", "-m", "manual merge conflict resolution for slice_a"],
+        cwd=int_wt,
+        check=True,
+        capture_output=True,
+    )
+    resolved_sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=int_wt, check=True, capture_output=True, text=True
+    ).stdout.strip()
+    db.mark_task_integrated(
+        run_id=run_id,
+        task_id=tid_conflict,
+        status="merged",
+        commit_sha=resolved_sha,
+        detail="manual merge conflict resolution",
+    )
+
+    resolved_row = db.get_task(tid_conflict)
+    assert resolved_row is not None
+    assert resolved_row["state"] == TaskState.ACCEPTED.value
+    assert bool(resolved_row["integrated"]) is True
+    assert AutonomousDagRuntime._one_way_door_resolved(interrupted, db.list_tasks(run_id), task_map) is True
+
+    # `resume_run` MUST clear the old merge_conflict, execute `after`, verify batch, and finish cleanly.
+    resumed = runtime.resume_run(run_id, ledger=db, paths=paths, executor_fn=execute, max_workers=1)
+    assert resumed.status == "completed_ready_for_apply"
+    assert resumed.batch_verified is True
+    assert resumed.interrupt is None
+    assert resumed.applied_to_main is False
+    assert executed == [tid_first, tid_conflict, tid_after]
+    assert (int_wt / "shared.txt").read_text(encoding="utf-8") == "line from first\nconflicting line from slice_a\n"
+    assert (int_wt / "after.txt").read_text(encoding="utf-8") == "downstream done\n"
+
+    # Subsequent resume stays completed_ready_for_apply.
+    stable = runtime.resume_run(run_id, ledger=db, paths=paths, executor_fn=execute, max_workers=1)
+    assert stable.status == "completed_ready_for_apply" and stable.batch_verified is True

@@ -2201,9 +2201,18 @@ def _run_claimed_attempt(
                 if ro_dep_int_snapshot is not None:
                     # Non-Git read-only dependant: run against an isolated copy of `integration/snapshot`
                     # excluding only internal integration markers, never pre-apply `project_root` or stale baseline.
-                    prep_non_git_int_digest = _non_git_integration_snapshot_digest(run_dir, ro_dep_int_snapshot)
                     snapshot_source = ro_dep_int_snapshot
                     snapshot_excludes: list[str] = list(_NON_GIT_INTEGRATION_EXCLUDES)
+                    work_parent = resolve_worktree_root(project_root, paths=paths)
+                    preflight_snapshot_budget(
+                        ro_dep_int_snapshot,
+                        work_parent,
+                        extra_excludes=snapshot_excludes,
+                        max_bytes=contract.max_snapshot_bytes,
+                        max_files=contract.max_snapshot_files,
+                        copies=1,
+                    )
+                    prep_non_git_int_digest = _non_git_integration_snapshot_digest(run_dir, ro_dep_int_snapshot)
                 else:
                     baseline_copy = _ensure_run_baseline_snapshot(
                         run_dir,
@@ -2218,12 +2227,21 @@ def _run_claimed_attempt(
                     if not is_read_only:
                         int_snapshot = _resolve_non_git_integration_snapshot(run_row, run_dir, paths=paths)
                         if int_snapshot is not None:
-                            if brief.depends_on:
-                                prep_non_git_int_digest = _non_git_integration_snapshot_digest(run_dir, int_snapshot)
                             snapshot_source = int_snapshot
                             for marker in _NON_GIT_INTEGRATION_EXCLUDES:
                                 if marker not in snapshot_excludes:
                                     snapshot_excludes.append(marker)
+                            if brief.depends_on:
+                                work_parent = resolve_worktree_root(project_root, paths=paths)
+                                preflight_snapshot_budget(
+                                    int_snapshot,
+                                    work_parent,
+                                    extra_excludes=snapshot_excludes,
+                                    max_bytes=contract.max_snapshot_bytes,
+                                    max_files=contract.max_snapshot_files,
+                                    copies=1,
+                                )
+                                prep_non_git_int_digest = _non_git_integration_snapshot_digest(run_dir, int_snapshot)
                 ws = prepare_isolated_workspace(
                     project_root=project_root,
                     run_id=task_row["run_id"],

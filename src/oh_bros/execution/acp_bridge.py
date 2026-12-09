@@ -27,7 +27,7 @@ import sys
 import threading
 import time
 import weakref
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from enum import Enum
@@ -1011,7 +1011,8 @@ class ACPClientSession:
         self._binary = binary
         self._work_dir = work_dir
         self._attempt_dir = attempt_dir
-        self._env = env
+        self._env: dict[str, str] = dict(env) if env is not None else {}
+        self._env_digest: str = _env_digest(self._env)
         self._access = access
         self._sandbox_mode = sandbox_mode
         self._disable_shell_tools = disable_shell_tools
@@ -1988,11 +1989,14 @@ class ACPClientSession:
         with self._stdin_state_lock:
             self._stdin_writing_since = None
 
+        spawn_env = dict(self._env)
+        self._env = spawn_env
+        self._env_digest = _env_digest(spawn_env)
         try:
             mp = spawn_managed_process(
                 [self._binary, "acp"],
                 cwd=self._work_dir,
-                env=self._env,
+                env=dict(spawn_env),
                 keep_stdin_open=True,
                 stdout_target=subprocess.PIPE,
                 stderr_target=subprocess.PIPE,
@@ -2641,7 +2645,7 @@ class ACPClientSession:
 _REAL_ACP_CLIENT_SESSION = ACPClientSession
 
 
-def _env_digest(env: dict[str, str]) -> str:
+def _env_digest(env: Mapping[str, str]) -> str:
     payload = json.dumps(
         sorted((str(k), str(v)) for k, v in env.items()),
         ensure_ascii=False,
@@ -2747,19 +2751,22 @@ def _session_matches_key(raw: Any, key: ACPTransportKey) -> bool:
         if str(val) != str(key.binary):
             return False
 
+    checked_env_digest = False
     for env_fp_attr in ("env_digest", "_env_digest", "env_fingerprint", "_env_fingerprint"):
         val = _get_explicit_attr(raw, env_fp_attr)
         if val is _ATTR_MISSING or val is None:
             continue
+        checked_env_digest = True
         if str(val) != str(key.env_digest):
             return False
 
-    for env_attr in ("env", "_env"):
-        val = _get_explicit_attr(raw, env_attr)
-        if val is _ATTR_MISSING or val is None:
-            continue
-        if isinstance(val, dict) and _env_digest(val) != str(key.env_digest):
-            return False
+    if not checked_env_digest:
+        for env_attr in ("env", "_env"):
+            val = _get_explicit_attr(raw, env_attr)
+            if val is _ATTR_MISSING or val is None:
+                continue
+            if isinstance(val, Mapping) and _env_digest(val) != str(key.env_digest):
+                return False
 
     key_access_norm = _normalize_scalar_for_key_match(key.access_mode)
     for access_attr in ("access", "_access", "access_mode", "_access_mode"):
@@ -3340,13 +3347,15 @@ def run_acp_turn(
 ) -> ACPTurnResult:
     """Execute one real-time streaming ACP turn, reusing warm pooled transports by default."""
 
+    env_snapshot = dict(env) if env is not None else {}
+
     def _make_session() -> ACPClientSession:
         if ACPClientSession is _REAL_ACP_CLIENT_SESSION:
             return ACPClientSession(
                 binary=binary,
                 work_dir=work_dir,
                 attempt_dir=attempt_dir,
-                env=env,
+                env=env_snapshot,
                 access=access,
                 sandbox_mode=sandbox_mode,
                 disable_shell_tools=disable_shell_tools,
@@ -3400,7 +3409,7 @@ def run_acp_turn(
     key = ACPTransportKey(
         binary=str(binary),
         resolved_work_dir=_resolve_work_dir_key(work_dir),
-        env_digest=_env_digest(env),
+        env_digest=_env_digest(env_snapshot),
         access_mode=access.value if isinstance(access, AccessMode) else str(access),
         sandbox_mode=str(sandbox_mode),
         disable_shell_tools=bool(disable_shell_tools),

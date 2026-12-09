@@ -9,9 +9,12 @@ import hashlib
 import json
 import os
 import shutil
+import stat
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from subprocess import SubprocessError
+from typing import Any
 from uuid import uuid4
 
 from oh_bros.contracts import AcceptanceCriterion, AccessMode, FailureKind, ObservedReport, TaskBrief, TaskState
@@ -24,7 +27,7 @@ from oh_bros.runner import (
 )
 from oh_bros.storage.artifacts import write_bytes_atomic, write_text_atomic
 from oh_bros.storage.sqlite_ledger import Ledger
-from oh_bros.workspace.hydrate import hydrate_workspace
+from oh_bros.workspace.hydrate import hydrate_workspace, prune_empty_parents, resolve_inside
 from oh_bros.workspace.integrator import _checked_worktree, _git, export_task_patch_git
 from oh_bros.workspace.isolation import (
     DEFAULT_MAX_SNAPSHOT_BYTES, DEFAULT_MAX_SNAPSHOT_FILES, IS_WINDOWS, PreparedWorkspace, WorkspaceSnapshotError,
@@ -213,43 +216,190 @@ def _matches_excluded_dir(name: str, rel_posix: str, patterns: tuple[str, ...]) 
     return False
 
 
-def _filtered_snapshot_hashes(root: Path, excludes: list[str]) -> dict[str, str]:
+def _filtered_snapshot_hashes_posix(root: Path, patterns: tuple[str, ...]) -> dict[str, str]:
     hashes: dict[str, str] = {}
-    if not root.exists() or is_reparse_or_symlink(root):
-        return hashes
-    patterns = _normalized_exclude_patterns(excludes)
-    try:
-        root_resolved = root.resolve()
-    except OSError:
-        root_resolved = root
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    o_directory = getattr(os, "O_DIRECTORY", 0)
+    o_cloexec = getattr(os, "O_CLOEXEC", 0)
+    o_nonblock = getattr(os, "O_NONBLOCK", 0)
+    dir_flags = os.O_RDONLY | o_directory | o_nofollow | o_cloexec
+    file_flags = os.O_RDONLY | o_nofollow | o_nonblock | o_cloexec
     skip_dirs = _SNAPSHOT_ENV_DIRS | {".git"}
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-        dp = Path(dirpath)
-        for name in list(dirnames):
-            name_cmp = name.casefold() if IS_WINDOWS else name
-            full = dp / name
-            rel = full.relative_to(root).as_posix()
-            if (
-                name_cmp in skip_dirs
-                or is_secret_filename(name)
-                or _matches_excluded_dir(name, rel, patterns)
-                or is_reparse_or_symlink(full)
-            ):
-                dirnames.remove(name)
-        for name in filenames:
-            full = dp / name
-            rel = full.relative_to(root).as_posix()
-            if (
-                is_secret_filename(name)
-                or _matches_snapshot_exclude(name, rel, patterns)
-                or is_reparse_or_symlink(full)
-            ):
+    scandir_fn: Any = os.scandir
+
+    def _walk_fd(dir_fd: int, rel_prefix: str) -> None:
+        with scandir_fn(dir_fd) as it:
+            names = sorted(entry.name for entry in it)
+        for name in names:
+            rel = f"{rel_prefix}/{name}" if rel_prefix else name
+            st = os.lstat(name, dir_fd=dir_fd)
+            if stat.S_ISLNK(st.st_mode):
                 continue
-            try:
-                hashes[rel] = _sha256_regular_file_nofollow(full, root_resolved)
-            except OSError:
-                hashes[rel] = "<unreadable>"
+            if stat.S_ISDIR(st.st_mode):
+                if (
+                    name in skip_dirs
+                    or is_secret_filename(name)
+                    or _matches_excluded_dir(name, rel, patterns)
+                ):
+                    continue
+                child_fd = os.open(name, dir_flags, dir_fd=dir_fd)
+                try:
+                    _walk_fd(child_fd, rel)
+                finally:
+                    os.close(child_fd)
+            elif stat.S_ISREG(st.st_mode):
+                if is_secret_filename(name) or _matches_snapshot_exclude(name, rel, patterns):
+                    continue
+                fd = os.open(name, file_flags, dir_fd=dir_fd)
+                try:
+                    fst = os.fstat(fd)
+                    if not stat.S_ISREG(fst.st_mode):
+                        continue
+                    digest = hashlib.sha256()
+                    while chunk := os.read(fd, 1024 * 1024):
+                        digest.update(chunk)
+                    hashes[rel] = digest.hexdigest()
+                finally:
+                    os.close(fd)
+
+    root_fd = os.open(root, dir_flags)
+    try:
+        _walk_fd(root_fd, "")
+    finally:
+        os.close(root_fd)
     return hashes
+
+
+def _filtered_snapshot_hashes_windows(root: Path, patterns: tuple[str, ...]) -> dict[str, str]:
+    hashes: dict[str, str] = {}
+    if is_reparse_or_symlink(root):
+        return hashes
+    root_resolved = root.resolve(strict=True)
+    skip_dirs = _SNAPSHOT_ENV_DIRS | {".git"}
+
+    def _walk_dir(cur_dir: Path, rel_prefix: str) -> None:
+        with os.scandir(cur_dir) as it:
+            items = sorted(((entry.name, Path(entry.path)) for entry in it), key=lambda pair: pair[0])
+        for name, entry_path in items:
+            name_cmp = name.casefold() if IS_WINDOWS else name
+            rel = f"{rel_prefix}/{name}" if rel_prefix else name
+            if is_reparse_or_symlink(entry_path):
+                continue
+            st = os.lstat(entry_path)
+            if stat.S_ISLNK(st.st_mode):
+                continue
+            if stat.S_ISDIR(st.st_mode):
+                if (
+                    name_cmp in skip_dirs
+                    or is_secret_filename(name)
+                    or _matches_excluded_dir(name, rel, patterns)
+                ):
+                    continue
+                if not entry_path.resolve(strict=True).is_relative_to(root_resolved):
+                    raise OSError(errno.EPERM, "directory escapes snapshot root", os.fspath(entry_path))
+                _walk_dir(entry_path, rel)
+            elif stat.S_ISREG(st.st_mode):
+                if is_secret_filename(name) or _matches_snapshot_exclude(name, rel, patterns):
+                    continue
+                if not entry_path.resolve(strict=True).is_relative_to(root_resolved):
+                    raise OSError(errno.EPERM, "file escapes snapshot root", os.fspath(entry_path))
+                hashes[rel] = _sha256_regular_file_nofollow(entry_path, root_resolved)
+
+    _walk_dir(root, "")
+    return hashes
+
+
+def _filtered_snapshot_hashes(root: Path, excludes: list[str]) -> dict[str, str]:
+    if not os.path.lexists(root) or is_reparse_or_symlink(root):
+        return {}
+    if not root.is_dir():
+        return {}
+    patterns = _normalized_exclude_patterns(excludes)
+    if (
+        sys.platform != "win32"
+        and os.name != "nt"
+        and hasattr(os, "O_NOFOLLOW")
+        and hasattr(os, "O_DIRECTORY")
+    ):
+        return _filtered_snapshot_hashes_posix(root, patterns)
+    return _filtered_snapshot_hashes_windows(root, patterns)
+
+
+def _is_hydration_env_or_stamp(rel: str) -> bool:
+    parts = Path(rel).parts
+    if not parts:
+        return True
+    if parts[-1] == ".oh-bros-hydrate.stamp":
+        return True
+    return bool(_SNAPSHOT_ENV_DIRS.intersection(parts))
+
+
+def _git_untracked_files(work: Path) -> set[str]:
+    raw = _git(work, "-c", "core.quotePath=false", "status", "--porcelain=v1", "-z", "-uall")
+    untracked: set[str] = set()
+    fields = raw.decode("utf-8", "surrogateescape").split("\0")
+    i = 0
+    while i < len(fields):
+        rec = fields[i]
+        i += 1
+        if len(rec) < 4:
+            continue
+        xy, path = rec[:2], rec[3:]
+        if xy[0] in ("R", "C") or xy[1] in ("R", "C"):
+            i += 1
+            continue
+        if xy == "??" and path:
+            norm = path.replace("\\", "/").lstrip("/")
+            if norm and norm != ".oh-bros-cargo-target" and not norm.startswith(".oh-bros-cargo-target/"):
+                untracked.add(norm)
+    return untracked
+
+
+def _hash_git_hydrated_files(
+    work: Path,
+    new_untracked: set[str],
+    *,
+    copied_env_files: list[str],
+) -> dict[str, str]:
+    if not new_untracked:
+        return {}
+    copied_norm = {p.strip().replace("\\", "/").lstrip("/") for p in copied_env_files}
+    work_resolved = work.resolve(strict=True)
+    hashes: dict[str, str] = {}
+    for rel in sorted(new_untracked):
+        norm = rel.replace("\\", "/").lstrip("/")
+        if not norm or norm in copied_norm or _is_hydration_env_or_stamp(norm):
+            continue
+        full = resolve_inside(work, norm)
+        if full is None or is_reparse_or_symlink(full):
+            continue
+        try:
+            st = os.lstat(full)
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        try:
+            hashes[norm] = _sha256_regular_file_nofollow(full, work_resolved)
+        except OSError:
+            continue
+    return hashes
+
+
+def _is_untouched_hydrated_file(work: Path, work_resolved: Path, rel: str, expected_hash: Any) -> bool:
+    if not isinstance(expected_hash, str) or not expected_hash:
+        return False
+    norm = rel.replace("\\", "/").lstrip("/")
+    full = resolve_inside(work, norm)
+    if full is None or is_reparse_or_symlink(full):
+        return False
+    try:
+        st = os.lstat(full)
+        if not stat.S_ISREG(st.st_mode):
+            return False
+        return _sha256_regular_file_nofollow(full, work_resolved) == expected_hash
+    except OSError:
+        return False
 
 
 def _non_git_snapshot_digest(snap_dir: Path, excludes: list[str]) -> str:
@@ -372,10 +522,20 @@ def prepare_native_write_workspace(task_row: dict, run_row: dict, brief: TaskBri
                 max_bytes=contract.max_snapshot_bytes,
                 max_files=contract.max_snapshot_files,
             )
+        pre_git_untracked = _git_untracked_files(work) if base else set()
         hydration = hydrate_workspace(project_root=project, work_dir=work, read_only=False,
                                       attempt_dir=task_dir / f"a{attempt}", contract=contract)
         if not hydration.ok:
             raise ValueError(f"Native workspace hydration failed: {hydration.error}")
+        hydrated_file_hashes = (
+            _hash_git_hydrated_files(
+                work,
+                _git_untracked_files(work) - pre_git_untracked,
+                copied_env_files=hydration.copied_env_files,
+            )
+            if base
+            else {}
+        )
         if not base and (int_snap is not None or hydration.steps_run or hydration.copied_env_files):
             # Preserve the starting tree (integration snapshot and/or hydrated files) under `baselines/`
             # AND sibling `{work.name}.baseline` so integrator + verifier always share the exact baseline.
@@ -417,6 +577,8 @@ def prepare_native_write_workspace(task_row: dict, run_row: dict, brief: TaskBri
             allowed_reparse=sorted(hydration.allowed_reparse),
             allowed_reparse_targets=ws.allowed_reparse_targets,
         )
+        if base:
+            hints["hydrated_file_hashes"] = hydrated_file_hashes
         if int_snap_digest is not None:
             hints["integration_snapshot_digest"] = int_snap_digest
         write_text_atomic(meta, json.dumps(hints))
@@ -505,7 +667,22 @@ def _refresh_git_native_worktree_from_integration(
         p.strip().replace("\\", "/").lstrip("/") for p in contract.env_files_copy_allowlist
     )
     changes = observe_workspace_changes(ws, read_only=False, write_scope=brief.write_scope)
-    ignored = copied.intersection(changes.untracked_files)
+    raw_hydrated = hints.get("hydrated_file_hashes")
+    hydrated_hashes: dict[str, str] = {}
+    if isinstance(raw_hydrated, dict):
+        for k, v in raw_hydrated.items():
+            if isinstance(k, str) and isinstance(v, str) and v:
+                norm_k = k.replace("\\", "/").lstrip("/")
+                if norm_k:
+                    hydrated_hashes[norm_k] = v
+    work_resolved = work.resolve(strict=True)
+    untouched_hydrated: set[str] = {
+        p
+        for p in changes.untracked_files
+        if (norm := p.replace("\\", "/").lstrip("/")) in hydrated_hashes
+        and _is_untouched_hydrated_file(work, work_resolved, norm, hydrated_hashes[norm])
+    }
+    ignored = copied.intersection(changes.untracked_files) | untouched_hydrated
     dirty_diffs = [p for p in changes.diff_files if p not in ignored]
     dirty_untracked = [p for p in changes.untracked_files if p not in ignored]
     if dirty_diffs or dirty_untracked or changes.reparse_violations or changes.head_moved:
@@ -517,11 +694,21 @@ def _refresh_git_native_worktree_from_integration(
     old_meta_text = meta.read_text("utf-8")
     cur_attempt = int(task_row.get("attempt") or 0)
     eff_attempt = max(1, cur_attempt if task_row.get("state") == TaskState.RUNNING.value else cur_attempt + 1)
+    removed_hydrated: list[tuple[Path, bytes]] = []
     checked_out = False
     try:
+        for rel in sorted(untouched_hydrated):
+            norm = rel.replace("\\", "/").lstrip("/")
+            full = resolve_inside(work, norm)
+            if full is None or is_reparse_or_symlink(full) or not full.is_file():
+                continue
+            removed_hydrated.append((full, full.read_bytes()))
+            full.unlink()
+            prune_empty_parents(full, work)
         _git(work, "checkout", "--detach", target_tip)
         _git(work, "reset", "--hard", target_tip)
         checked_out = True
+        pre_untracked = _git_untracked_files(work)
         hydration = hydrate_workspace(
             project_root=project,
             work_dir=work,
@@ -531,6 +718,12 @@ def _refresh_git_native_worktree_from_integration(
         )
         if not hydration.ok:
             raise ValueError(f"Native workspace hydration failed during refresh: {hydration.error}")
+        post_untracked = _git_untracked_files(work)
+        new_hydrated_hashes = _hash_git_hydrated_files(
+            work,
+            post_untracked - pre_untracked,
+            copied_env_files=hydration.copied_env_files,
+        )
         checks, patterns = _collect_all_checks_and_frozen(brief, contract)
         with _file_mutex(paths.data_dir / "workspace_locks" / f"freeze-{run_id}.sqlite"):
             freeze_dir = freeze_test_paths(
@@ -557,12 +750,13 @@ def _refresh_git_native_worktree_from_integration(
                 extra_env=hydration.extra_env,
                 frozen_digest=frozen_digest,
             )
-        new_hints = dict(
+        new_hints: dict[str, object] = dict(
             mode="git_worktree",
             base_commit=target_tip,
             copied_env_files=hydration.copied_env_files,
             allowed_reparse=sorted(hydration.allowed_reparse),
             allowed_reparse_targets=dict(hydration.allowed_reparse_targets),
+            hydrated_file_hashes=new_hydrated_hashes,
         )
         write_text_atomic(meta, json.dumps(new_hints))
         ledger.set_task_base_commit_used(task_id, target_tip)
@@ -572,6 +766,13 @@ def _refresh_git_native_worktree_from_integration(
                 _git(work, "checkout", "--detach", work_head)
                 _git(work, "reset", "--hard", work_head)
             except (OSError, ValueError, RuntimeError, SubprocessError):
+                pass
+        for orig_path, orig_bytes in removed_hydrated:
+            try:
+                if not os.path.lexists(orig_path):
+                    orig_path.parent.mkdir(parents=True, exist_ok=True)
+                    orig_path.write_bytes(orig_bytes)
+            except OSError:
                 pass
         try:
             write_text_atomic(meta, old_meta_text)
@@ -693,26 +894,26 @@ def refresh_native_worktree_from_integration(
             min_free_bytes=0,
             copies=1,
         )
+        current_int_digest = _non_git_snapshot_digest(int_snap, snapshot_excludes)
+        if "integration_snapshot_digest" in hints:
+            recorded_int_digest = hints.get("integration_snapshot_digest")
+            if (
+                isinstance(recorded_int_digest, str)
+                and recorded_int_digest == current_int_digest
+                and target_baseline.is_dir()
+                and not is_reparse_or_symlink(target_baseline)
+            ):
+                return ("already_synced", "Native non-Git worktree already matches integration/snapshot.")
+        else:
+            cur_filtered = _filtered_snapshot_hashes(current_baseline, snapshot_excludes)
+            int_filtered = _filtered_snapshot_hashes(int_snap, snapshot_excludes)
+            if cur_filtered == int_filtered and (
+                (target_baseline.is_dir() and not is_reparse_or_symlink(target_baseline))
+                or current_baseline == run_dir / "baseline_snapshot"
+            ):
+                return ("already_synced", "Native non-Git worktree already matches integration/snapshot.")
     except (WorkspaceSnapshotError, OSError, ValueError) as exc:
         return ("error", str(exc))
-    current_int_digest = _non_git_snapshot_digest(int_snap, snapshot_excludes)
-    if "integration_snapshot_digest" in hints:
-        recorded_int_digest = hints.get("integration_snapshot_digest")
-        if (
-            isinstance(recorded_int_digest, str)
-            and recorded_int_digest == current_int_digest
-            and target_baseline.is_dir()
-            and not is_reparse_or_symlink(target_baseline)
-        ):
-            return ("already_synced", "Native non-Git worktree already matches integration/snapshot.")
-    else:
-        cur_filtered = _filtered_snapshot_hashes(current_baseline, snapshot_excludes)
-        int_filtered = _filtered_snapshot_hashes(int_snap, snapshot_excludes)
-        if cur_filtered == int_filtered and (
-            (target_baseline.is_dir() and not is_reparse_or_symlink(target_baseline))
-            or current_baseline == run_dir / "baseline_snapshot"
-        ):
-            return ("already_synced", "Native non-Git worktree already matches integration/snapshot.")
 
     # Refuse to overwrite if the worker has already made any edits relative to its current baseline.
     ws = PreparedWorkspace(

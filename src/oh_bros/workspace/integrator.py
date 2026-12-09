@@ -204,6 +204,15 @@ def _ensure_git_integration_env(
 
 
 _PENDING_GIT_MERGE_JOURNAL = "pending_git_merge.json"
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+
+
+def _is_valid_git_hex_sha(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) in (40, 64)
+        and all(ch in _HEX_DIGITS for ch in value)
+    )
 
 
 class _PostCommitLedgerError(Exception):
@@ -237,47 +246,70 @@ def _reconcile_pending_git_merge(
     except OSError:
         return expected_head, None
 
-    if actual_head == expected_head:
-        # Crashed before `git commit` completed (or after `mark_task_integrated` before cleanup).
-        # If the index still holds the exact journaled staged tree from an interrupted apply, reset it.
-        try:
-            doc = json.loads(journal_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            doc = None
-        if (
-            isinstance(doc, dict)
-            and doc.get("run_id") == run_id
-            and doc.get("parent_sha") == expected_head
-            and isinstance(doc.get("tree_sha"), str)
-            and doc["tree_sha"]
-        ):
-            try:
-                dirty = bool(_git(worktree, "status", "--porcelain=v1", "--untracked-files=no"))
-                if dirty and _git(worktree, "write-tree").decode("ascii").strip() == doc["tree_sha"]:
-                    _git(worktree, "reset", "--hard", expected_head)
-            except (OSError, RuntimeError, subprocess.TimeoutExpired):
-                pass
-        try:
-            journal_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        return expected_head, None
-
     try:
         doc = json.loads(journal_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
+        doc = None
+
+    if actual_head == expected_head:
+        # Crashed during `git apply --3way --index` / before `git commit` completed (or after
+        # `mark_task_integrated` before cleanup). Reset an interrupted staging area cleanly, and
+        # only unlink the journal after any needed reset succeeds.
+        reset_ok = True
+        if isinstance(doc, dict):
+            stage = doc.get("stage")
+            journal_task_id = doc.get("task_id")
+            parent_sha = doc.get("parent_sha")
+            valid_stage = (
+                stage == "applying"
+                or (stage == "committing" and _is_valid_git_hex_sha(doc.get("tree_sha")))
+                or (stage is None and _is_valid_git_hex_sha(doc.get("tree_sha")))
+            )
+            if (
+                doc.get("run_id") == run_id
+                and isinstance(parent_sha, str)
+                and _is_valid_git_hex_sha(parent_sha)
+                and parent_sha.lower() == expected_head.lower()
+                and isinstance(journal_task_id, str)
+                and bool(journal_task_id)
+                and valid_stage
+            ):
+                try:
+                    dirty = bool(_git(worktree, "status", "--porcelain=v1", "--untracked-files=no"))
+                    if dirty:
+                        _git(worktree, "reset", "--hard", expected_head)
+                except (OSError, RuntimeError, subprocess.TimeoutExpired):
+                    reset_ok = False
+        if reset_ok:
+            try:
+                journal_path.unlink(missing_ok=True)
+            except OSError:
+                pass
         return expected_head, None
+
     if not isinstance(doc, dict):
         return expected_head, None
-    if doc.get("run_id") != run_id or doc.get("parent_sha") != expected_head:
+    stage = doc.get("stage")
+    if stage is not None and stage != "committing":
+        return expected_head, None
+    parent_sha = doc.get("parent_sha")
+    if (
+        doc.get("run_id") != run_id
+        or not isinstance(parent_sha, str)
+        or not _is_valid_git_hex_sha(parent_sha)
+        or parent_sha.lower() != expected_head.lower()
+    ):
         return expected_head, None
     journal_task_id = doc.get("task_id")
     expected_subject = doc.get("commit_subject")
+    expected_tree = doc.get("tree_sha")
     if (
         not isinstance(journal_task_id, str)
         or not journal_task_id
         or not isinstance(expected_subject, str)
         or not expected_subject
+        or not isinstance(expected_tree, str)
+        or not _is_valid_git_hex_sha(expected_tree)
     ):
         return expected_head, None
 
@@ -301,7 +333,7 @@ def _reconcile_pending_git_merge(
         return expected_head, None
     if actual_subject != expected_subject:
         return expected_head, None
-    if "tree_sha" in doc and (not isinstance(doc.get("tree_sha"), str) or actual_tree != doc["tree_sha"]):
+    if not _is_valid_git_hex_sha(actual_tree) or actual_tree.lower() != expected_tree.lower():
         return expected_head, None
 
     task_row = ledger.get_task(journal_task_id)
@@ -852,12 +884,30 @@ def _integrate_single_git_task(
     if changed:
         if _git(int_wt, "status", "--porcelain=v1", "--untracked-files=no"):
             raise ValueError(f"Integration index or tracked files have local changes: {int_wt}")
+        if _integration_dir_reparse_error(run_dir) is not None or is_reparse_or_symlink(journal_path):
+            raise ValueError(
+                f"Refusing to write pending Git merge journal into redirected path: {journal_path}"
+            )
+        write_text_atomic(
+            journal_path,
+            json.dumps(
+                {
+                    "stage": "applying",
+                    "run_id": task["run_id"],
+                    "task_id": task_id,
+                    "parent_sha": head,
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+        )
         try:
             _git(int_wt, "apply", "--3way", "--index", "--whitespace=nowarn", str(patch))
         except (RuntimeError, subprocess.TimeoutExpired) as exc:
             unmerged = _git(int_wt, "ls-files", "--unmerged").decode("utf-8", errors="replace")
             # Reset only the integration worktree/index. Unrelated untracked files stay in place.
             _git(int_wt, "reset", "--hard", head)
+            journal_path.unlink(missing_ok=True)
             try:
                 _git(int_wt, "apply", "--reverse", "--check", "--cached", str(patch))
             except RuntimeError:
@@ -872,10 +922,21 @@ def _integrate_single_git_task(
                                         f"## Unmerged index entries\n~~~text\n{unmerged}\n~~~\n"
                                         f"## Incoming task patch\n~~~diff\n{incoming}\n~~~\n"
                                         f"## Current integration diff\n~~~diff\n{current}\n~~~")
-        if _git(int_wt, "diff", "--cached", "--name-only", "-z"):
+        try:
+            has_staged = bool(_git(int_wt, "diff", "--cached", "--name-only", "-z"))
+        except (RuntimeError, subprocess.TimeoutExpired):
+            _git(int_wt, "reset", "--hard", head)
+            journal_path.unlink(missing_ok=True)
+            raise
+        if has_staged:
             goal_summary = " ".join(brief.goal[:72].splitlines()).strip()
             commit_subject = f"oh-bros({task_id}): {goal_summary}".strip()
-            staged_tree = _git(int_wt, "write-tree").decode("ascii").strip()
+            try:
+                staged_tree = _git(int_wt, "write-tree").decode("ascii").strip()
+            except (RuntimeError, subprocess.TimeoutExpired):
+                _git(int_wt, "reset", "--hard", head)
+                journal_path.unlink(missing_ok=True)
+                raise
             if _integration_dir_reparse_error(run_dir) is not None or is_reparse_or_symlink(journal_path):
                 _git(int_wt, "reset", "--hard", head)
                 raise ValueError(
@@ -886,6 +947,7 @@ def _integrate_single_git_task(
                     journal_path,
                     json.dumps(
                         {
+                            "stage": "committing",
                             "run_id": task["run_id"],
                             "task_id": task_id,
                             "parent_sha": head,
@@ -898,6 +960,11 @@ def _integrate_single_git_task(
                 )
             except Exception:
                 _git(int_wt, "reset", "--hard", head)
+                try:
+                    if not is_reparse_or_symlink(journal_path):
+                        journal_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
                 raise
             try:
                 _git(
@@ -916,6 +983,8 @@ def _integrate_single_git_task(
                 raise
             head = _git_revision(int_wt)
             committed = True
+        else:
+            journal_path.unlink(missing_ok=True)
     try:
         ledger.mark_task_integrated(
             run_id=task["run_id"],
@@ -1423,6 +1492,90 @@ def _remove_proof_file(proof_path: Path) -> None:
         pass
 
 
+def _hydration_manifest_allowed_reparse(run_dir: Path) -> set[str]:
+    """Reparse-point relative paths explicitly recorded in `hydration_manifest.json`."""
+    manifest = run_dir / "integration" / "hydration" / "hydration_manifest.json"
+    try:
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return set()
+    if not isinstance(data, dict):
+        return set()
+    allowed: set[str] = set()
+    entries = data.get("allowed_reparse")
+    if isinstance(entries, list):
+        for item in entries:
+            raw = item.get("rel_path") if isinstance(item, dict) else item
+            if isinstance(raw, str) and raw.strip():
+                clean = _clean_relative_path(raw.strip())
+                if clean:
+                    allowed.add(clean)
+    targets = data.get("allowed_reparse_targets")
+    if isinstance(targets, dict):
+        for raw in targets:
+            if isinstance(raw, str) and raw.strip():
+                clean = _clean_relative_path(raw.strip())
+                if clean:
+                    allowed.add(clean)
+    return allowed
+
+
+def _non_git_snapshot_symlinks(int_wt: Path, managed_paths: set[str]) -> list[str]:
+    """Find symlinks/junctions inside a non-Git integration snapshot outside hydration-managed paths.
+
+    `snapshot_directory_hashes` and `tree_fingerprint` ignore links, so a symlink/junction created
+    inside `integration/snapshot` would otherwise be invisible to drift/state checks while letting
+    verification read files that `apply_run_to_main` will never deliver.
+    """
+    found: list[str] = []
+    if not int_wt.is_dir():
+        return found
+
+    def _on_walk_error(exc: OSError) -> None:
+        raw = exc.filename
+        if isinstance(raw, (str, bytes)):
+            try:
+                rel_err = Path(os.fsdecode(raw)).relative_to(int_wt).as_posix()
+            except ValueError:
+                rel_err = os.fsdecode(raw)
+        else:
+            rel_err = "<walk-error>"
+        if not _is_hydration_generated(rel_err, managed_paths):
+            found.append(f"{rel_err} (unreadable)")
+
+    for dirpath, dirnames, filenames in os.walk(int_wt, followlinks=False, onerror=_on_walk_error):
+        directory = Path(dirpath)
+        for name in list(dirnames):
+            if name in _NON_GIT_BASELINE_SKIP_DIRS:
+                dirnames.remove(name)
+                continue
+            full = directory / name
+            rel = full.relative_to(int_wt).as_posix()
+            try:
+                is_link = is_reparse_or_symlink(full)
+            except OSError:
+                dirnames.remove(name)
+                if not _is_hydration_generated(rel, managed_paths):
+                    found.append(f"{rel} (symlink)")
+                continue
+            if is_link:
+                dirnames.remove(name)  # never descend into a redirected directory
+                if not _is_hydration_generated(rel, managed_paths):
+                    found.append(f"{rel} (symlink)")
+        for name in filenames:
+            full = directory / name
+            rel = full.relative_to(int_wt).as_posix()
+            try:
+                is_link = is_reparse_or_symlink(full)
+            except OSError:
+                if not _is_hydration_generated(rel, managed_paths):
+                    found.append(f"{rel} (symlink)")
+                continue
+            if is_link and not _is_hydration_generated(rel, managed_paths):
+                found.append(f"{rel} (symlink)")
+    return sorted(found)
+
+
 def _non_git_unlisted_drift(run_dir: Path, int_wt: Path) -> list[str]:
     """Files the manifest does not list that drifted between the baseline and integration snapshot.
 
@@ -1450,6 +1603,7 @@ def _non_git_unlisted_drift(run_dir: Path, int_wt: Path) -> list[str]:
     # Hydration output is not candidate evidence: the stamp and `copied_env_files` only exist after
     # the pre-dispatch baseline was captured, so a second batch must still treat them as managed.
     hydration_managed = _hydration_manifest_copied_files(run_dir)
+    symlink_managed = hydration_managed | _hydration_manifest_allowed_reparse(run_dir)
     drift: list[str] = []
     for rel, digest in baseline_hashes.items():
         if (
@@ -1465,6 +1619,8 @@ def _non_git_unlisted_drift(run_dir: Path, int_wt: Path) -> list[str]:
             and not _is_hydration_generated(rel, hydration_managed)
         ):
             drift.append(rel)
+    # `snapshot_directory_hashes` ignores symlinks/junctions; fail closed on any non-hydration link.
+    drift.extend(_non_git_snapshot_symlinks(int_wt, symlink_managed))
     return sorted(drift)
 
 
@@ -1672,8 +1828,14 @@ def _verify_integration(
                 if rel not in pre_hydrate
                 and not _is_hydration_generated(rel, hydration_managed)
             )
-            if mutated or created:
-                unexpected = [*mutated, *created]
+            symlink_managed = (
+                hydration_managed
+                | _hydration_manifest_allowed_reparse(run_dir)
+                | set(hydration.allowed_reparse)
+            )
+            created_symlinks = _non_git_snapshot_symlinks(int_wt_path, symlink_managed)
+            if mutated or created or created_symlinks:
+                unexpected = [*mutated, *created, *created_symlinks]
                 post_state = _integration_state_id(run_dir, int_wt_path, git=False)
                 if post_state != "unknown":
                     state_id = post_state
@@ -1886,6 +2048,11 @@ def _verify_integration(
             try:
                 final_isolation_error = _non_git_worktree_error(project_root, run_dir, int_wt_path)
                 final_state_id = _integration_state_id(run_dir, int_wt_path, git=False)
+                final_symlinks = _non_git_snapshot_symlinks(
+                    int_wt_path,
+                    _hydration_manifest_copied_files(run_dir)
+                    | _hydration_manifest_allowed_reparse(run_dir),
+                )
             except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
                 outcome.verification_passed = False
                 outcome.verification_detail = (
@@ -1898,6 +2065,14 @@ def _verify_integration(
                     outcome.verification_detail = (
                         "Integration parallel hook redirected or invalidated the non-Git integration "
                         "snapshot after checks; refusing to sign the proof: " + final_isolation_error
+                    )
+                elif final_symlinks:
+                    outcome.verification_passed = False
+                    outcome.verification_detail = (
+                        "Integration checks or parallel hook added symlinks/reparse points to the "
+                        "non-Git integration snapshot; refusing to sign the proof: "
+                        + ", ".join(final_symlinks[:10])
+                        + (" ..." if len(final_symlinks) > 10 else "")
                     )
                 elif final_state_id == "unknown" or final_state_id != state_id:
                     outcome.verification_passed = False
@@ -2185,7 +2360,35 @@ def _integration_state_id(run_dir: Path, integration_worktree: Path, *, git: boo
         manifest = run_dir / "integration" / "manifest.json"
         manifest_digest = _sha256(manifest) or "missing"
         snapshot_digest = tree_fingerprint(integration_worktree)
-        return f"manifest-sha256:{manifest_digest}:tree-sha256:{snapshot_digest}"
+        state = f"manifest-sha256:{manifest_digest}:tree-sha256:{snapshot_digest}"
+        if (
+            _integration_dir_reparse_error(run_dir) is None
+            and not is_reparse_or_symlink(integration_worktree)
+        ):
+            managed = (
+                _hydration_manifest_copied_files(run_dir)
+                | _hydration_manifest_allowed_reparse(run_dir)
+            )
+            links = _non_git_snapshot_symlinks(integration_worktree, managed)
+            if links:
+                link_hash = hashlib.sha256()
+                for entry in links:
+                    target = ""
+                    if entry.endswith(" (symlink)"):
+                        rel = entry.removesuffix(" (symlink)")
+                        try:
+                            target = (
+                                _readlink_or_marker(integration_worktree.joinpath(*rel.split("/")))
+                                or ""
+                            )
+                        except OSError:
+                            target = "<error>"
+                    link_hash.update(entry.encode("utf-8", "surrogateescape"))
+                    link_hash.update(b"\0")
+                    link_hash.update(target.encode("utf-8", "surrogateescape"))
+                    link_hash.update(b"\0")
+                return f"{state}:links-sha256:{link_hash.hexdigest()}"
+        return state
     except (OSError, RuntimeError, subprocess.TimeoutExpired):
         return "unknown"
 
@@ -2506,6 +2709,34 @@ def _apply_git(run: dict[str, Any], run_dir: Path, mode: str, ledger: Ledger) ->
     branch = run.get("integration_branch")
     if not branch or not run.get("integration_worktree"):
         raise ValueError("No integrated Git branch exists for this run yet.")
+    dir_error = _integration_dir_reparse_error(run_dir)
+    if dir_error is not None:
+        raise ValueError(dir_error)
+    patch = run_dir / "integration" / "final.patch"
+    try:
+        patch_redirected = is_reparse_or_symlink(patch)
+    except OSError as exc:
+        raise ValueError(
+            f"Unable to inspect the integration patch path {patch} for symlink/reparse points: {exc}"
+        ) from exc
+    if patch_redirected:
+        raise ValueError(
+            f"The integration patch path {patch} is a symlink or reparse point; refusing to write "
+            "into a redirected path."
+        )
+    receipt = patch.parent / "applied-git.json"
+    if mode == "apply":
+        try:
+            receipt_redirected = is_reparse_or_symlink(receipt)
+        except OSError as exc:
+            raise ValueError(
+                f"Unable to inspect the Git apply receipt path {receipt} for symlink/reparse points: {exc}"
+            ) from exc
+        if receipt_redirected:
+            raise ValueError(
+                f"The Git apply receipt path {receipt} is a symlink or reparse point; refusing to touch "
+                "a redirected path."
+            )
     project = Path(run["project_root"])
     worktree = Path(run["integration_worktree"])
     base = run["base_commit"]
@@ -2514,7 +2745,6 @@ def _apply_git(run: dict[str, Any], run_dir: Path, mode: str, ledger: Ledger) ->
         raise ValueError(f"Integration worktree is not on {branch}.")
     tip = _git_revision(worktree)
     _git(worktree, "merge-base", "--is-ancestor", base, tip)
-    patch = run_dir / "integration" / "final.patch"
     _write_git_diff(worktree, patch, base, tip)
     if mode != "apply":
         if run["applied_state"] in ("unapplied", "branch_ready", "patch_exported"):
@@ -2526,7 +2756,6 @@ def _apply_git(run: dict[str, Any], run_dir: Path, mode: str, ledger: Ledger) ->
 
     current = _git_revision(project)
     branch_ref = _branch_ref(project)
-    receipt = patch.parent / "applied-git.json"
     reply = {"ok": True, "mode": "apply", "applied_branch": branch, "rollback_ref": base}
     if run["applied_state"] in ("applied", "applying"):
         previous = json.loads(receipt.read_text("utf-8"))

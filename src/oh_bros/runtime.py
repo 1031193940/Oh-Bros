@@ -16,6 +16,7 @@ import posixpath
 import queue
 import re
 import subprocess
+import zlib
 from collections import deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, wait
@@ -135,6 +136,13 @@ _HUNK_COUNT_RE = re.compile(
     r"^@@ -(?P<old_start>\d+)(?:,(?P<old_count>\d+))? "
     r"\+(?P<new_start>\d+)(?:,(?P<new_count>\d+))? @@"
 )
+_BINARY_FILES_RE = re.compile(r"^Binary files .+ and .+ differ$")
+_BINARY_STANZA_RE = re.compile(r"^(?:literal|delta) (?P<size>\d+)$")
+_GIT_BASE85_ALPHABET = (
+    "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%&()*+-;<=>?@^_`{|}~"
+)
+_GIT_BASE85_DECODE: dict[str, int] = {ch: idx for idx, ch in enumerate(_GIT_BASE85_ALPHABET)}
+_MAX_BINARY_STANZA_INFLATED_BYTES = 64 * 1024 * 1024
 _DOC_ONLY_SUFFIXES = frozenset({".md", ".markdown", ".rst", ".txt", ".adoc"})
 _PATHS_OVERRIDE_LOCK = RLock()
 _PREPARE_ENV_LOCK = _PATHS_OVERRIDE_LOCK
@@ -471,6 +479,60 @@ def _is_paired_file_header(old_line: str, new_line: str) -> bool:
     return old_path == "/dev/null" or new_path == "/dev/null" or old_path == new_path
 
 
+def _decode_git_base85_line(line: str) -> bytes | None:
+    """Decode one `GIT binary patch` base85 payload line or return None if malformed/truncated."""
+    if len(line) < 6 or len(line) > 66:
+        return None
+    length_ch = line[0]
+    if "A" <= length_ch <= "Z":
+        raw_len = ord(length_ch) - ord("A") + 1
+    elif "a" <= length_ch <= "z":
+        raw_len = ord(length_ch) - ord("a") + 27
+    else:
+        return None
+    payload = line[1:]
+    if len(payload) != ((raw_len + 3) // 4) * 5:
+        return None
+    out = bytearray()
+    for offset in range(0, len(payload), 5):
+        acc = 0
+        for ch in payload[offset : offset + 5]:
+            digit = _GIT_BASE85_DECODE.get(ch)
+            if digit is None:
+                return None
+            acc = acc * 85 + digit
+        if acc > 0xFFFFFFFF:
+            return None
+        out.extend(acc.to_bytes(4, "big"))
+    return bytes(out[:raw_len])
+
+
+def _verify_git_binary_stanza(compressed: bytes, expected_size: int) -> bool:
+    """Return True iff `compressed` is a complete zlib stream inflating to exact `expected_size` bytes."""
+    if not compressed or expected_size < 0 or expected_size > _MAX_BINARY_STANZA_INFLATED_BYTES:
+        return False
+    decomp = zlib.decompressobj()
+    total = 0
+    buf = compressed
+    try:
+        while buf and not decomp.eof:
+            chunk = decomp.decompress(buf, 65536)
+            total += len(chunk)
+            if total > expected_size:
+                return False
+            next_buf = decomp.unconsumed_tail
+            if not next_buf:
+                break
+            if not chunk and len(next_buf) >= len(buf):
+                return False
+            buf = next_buf
+        tail = decomp.flush()
+        total += len(tail)
+    except zlib.error:
+        return False
+    return decomp.eof and not decomp.unused_data and not decomp.unconsumed_tail and total == expected_size
+
+
 def _diff_section_has_body(section: str) -> bool:
     """Return True iff a per-file diff section has complete, untruncated hunk/body content."""
     if not section:
@@ -492,7 +554,12 @@ def _diff_section_has_body(section: str) -> bool:
     index_old = ""
     index_new = ""
     has_binary_body = False
-    in_binary_payload = False
+    in_binary_patch = False
+    in_binary_stanza = False
+    binary_stanzas_complete = 0
+    binary_payload_lines = 0
+    binary_stanza_size = 0
+    binary_stanza_buf = bytearray()
 
     saw_hunk_header = False
     complete_hunks = 0
@@ -514,11 +581,51 @@ def _diff_section_has_body(section: str) -> bool:
         in_hunk = False
         return True
 
+    def _finish_active_binary_stanza() -> bool:
+        nonlocal in_binary_stanza, binary_stanzas_complete, binary_payload_lines, binary_stanza_size
+        if not in_binary_stanza:
+            return True
+        if binary_payload_lines <= 0:
+            return False
+        if not _verify_git_binary_stanza(bytes(binary_stanza_buf), binary_stanza_size):
+            return False
+        binary_stanzas_complete += 1
+        in_binary_stanza = False
+        binary_payload_lines = 0
+        binary_stanza_size = 0
+        binary_stanza_buf.clear()
+        return True
+
     for idx, raw in enumerate(lines):
-        if in_binary_payload:
+        if in_binary_patch:
             if raw.startswith("diff --git "):
-                in_binary_payload = False
+                if in_binary_stanza or binary_stanzas_complete <= 0:
+                    return False
+                has_binary_body = False
+                in_binary_patch = False
+            elif in_binary_stanza:
+                if raw == "":
+                    if not _finish_active_binary_stanza():
+                        return False
+                    continue
+                decoded = _decode_git_base85_line(raw)
+                if decoded is None:
+                    return False
+                binary_stanza_buf.extend(decoded)
+                binary_payload_lines += 1
+                continue
             else:
+                if raw == "":
+                    if binary_stanzas_complete <= 0:
+                        return False
+                    continue
+                stanza_m = _BINARY_STANZA_RE.match(raw)
+                if stanza_m is None:
+                    return False
+                in_binary_stanza = True
+                binary_stanza_size = int(stanza_m.group("size"))
+                binary_payload_lines = 0
+                binary_stanza_buf.clear()
                 continue
 
         if in_hunk:
@@ -561,10 +668,23 @@ def _diff_section_has_body(section: str) -> bool:
             continue
         if raw.startswith("@@"):
             return False
-        if raw.startswith(("Binary files ", "GIT binary patch")):
+        if raw.startswith("Binary files "):
+            if _BINARY_FILES_RE.match(raw) is None:
+                return False
             has_binary_body = True
             pending_file_markers = False
-            in_binary_payload = raw.startswith("GIT binary patch")
+            continue
+        if raw.startswith("GIT binary patch"):
+            if raw != "GIT binary patch":
+                return False
+            has_binary_body = False
+            pending_file_markers = False
+            in_binary_patch = True
+            in_binary_stanza = False
+            binary_stanzas_complete = 0
+            binary_payload_lines = 0
+            binary_stanza_size = 0
+            binary_stanza_buf.clear()
             continue
         if raw.startswith(("--- ", "+++ ")):
             has_file_markers = True
@@ -596,6 +716,12 @@ def _diff_section_has_body(section: str) -> bool:
 
     if not _finish_active_hunk():
         return False
+    if in_binary_patch:
+        if not _finish_active_binary_stanza():
+            return False
+        if binary_stanzas_complete <= 0:
+            return False
+        has_binary_body = True
     if pending_file_markers:
         return False
     if saw_hunk_header:
@@ -944,6 +1070,16 @@ def _load_current_attempt_result_dict(
                 return None
         elif require_attempt_key:
             return None
+    row_task_id = str(row.get("task_id") or "").strip()
+    if row_task_id and "task_id" in data:
+        data_task_id = data.get("task_id")
+        if not isinstance(data_task_id, str) or data_task_id.strip() != row_task_id:
+            return None
+    row_run_id = str(row.get("run_id") or "").strip()
+    if row_run_id and "run_id" in data:
+        data_run_id = data.get("run_id")
+        if not isinstance(data_run_id, str) or data_run_id.strip() != row_run_id:
+            return None
     return data
 
 
@@ -1044,6 +1180,16 @@ def _parse_stored_result(
     data = _load_current_attempt_result_dict(row, require_attempt_key=True)
     if data is None or isinstance(data.get("attempt"), bool):
         return None, None
+    row_task_id = str(row.get("task_id") or "").strip()
+    row_run_id = str(row.get("run_id") or "").strip()
+    if row_task_id and "task_id" in data:
+        data_task_id = data.get("task_id")
+        if not isinstance(data_task_id, str) or data_task_id.strip() != row_task_id:
+            return None, None
+    if row_run_id and "run_id" in data:
+        data_run_id = data.get("run_id")
+        if not isinstance(data_run_id, str) or data_run_id.strip() != row_run_id:
+            return None, None
     raw_obs = data.get("observed")
     if not isinstance(raw_obs, dict) or not _is_valid_raw_observed(raw_obs):
         return None, None
@@ -1061,6 +1207,10 @@ def _parse_stored_result(
         parsed_result = None
     if parsed_result is not None:
         if row_attempt is not None and parsed_result.attempt != row_attempt:
+            return None, None
+        if row_task_id and parsed_result.task_id != row_task_id:
+            return None, None
+        if row_run_id and parsed_result.run_id != row_run_id:
             return None, None
         return parsed_result, parsed_result.observed
     obs_dict: dict[str, Any] = dict(raw_obs)
@@ -1539,8 +1689,14 @@ class AutonomousDagRuntime:
                 return False
             return any(
                 (row := by_tid.get(ctid)) is not None
-                and str(row.get("state") or "")
-                in (TaskState.PREPARED.value, TaskState.QUEUED.value, TaskState.RUNNING.value)
+                and (
+                    str(row.get("state") or "")
+                    in (TaskState.PREPARED.value, TaskState.QUEUED.value, TaskState.RUNNING.value)
+                    or (
+                        str(row.get("state") or "") == TaskState.ACCEPTED.value
+                        and bool(row.get("integrated"))
+                    )
+                )
                 for ctid in conflict_tids
             )
 

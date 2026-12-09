@@ -4431,16 +4431,591 @@ def test_r7_native_prepare_checks_snapshot_budget_before_hashing_and_skips_exclu
     (tree / "sub" / "ignored.skip").write_text("skip\n", encoding="utf-8")
     (tree / ".env").write_text("SECRET=1\n", encoding="utf-8")
 
-    hashed_paths: list[str] = []
-    real_hasher = native_verify._sha256_regular_file_nofollow
+    if sys.platform == "win32":
+        hashed_paths: list[str] = []
+        real_hasher = native_verify._sha256_regular_file_nofollow
 
-    def _spy_hasher(path: Path, root_resolved: Path) -> str:
-        hashed_paths.append(path.relative_to(tree).as_posix())
-        return real_hasher(path, root_resolved)
+        def _spy_hasher(path: Path, root_resolved: Path) -> str:
+            hashed_paths.append(path.relative_to(tree).as_posix())
+            return real_hasher(path, root_resolved)
 
-    monkeypatch.setattr(native_verify, "_sha256_regular_file_nofollow", _spy_hasher)
-    filtered = native_verify._filtered_snapshot_hashes(tree, ["excluded_dir/**", "*.skip"])
-    assert list(filtered.keys()) == ["keep.py"]
-    assert hashed_paths == ["keep.py"]
+        monkeypatch.setattr(native_verify, "_sha256_regular_file_nofollow", _spy_hasher)
+        filtered = native_verify._filtered_snapshot_hashes(tree, ["excluded_dir/**", "*.skip"])
+        assert list(filtered.keys()) == ["keep.py"]
+        assert hashed_paths == ["keep.py"]
+    else:
+        opened_names: list[str] = []
+        real_open = os.open
+
+        def _spy_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+            if kwargs.get("dir_fd") is not None:
+                opened_names.append(os.fspath(path))
+            return real_open(path, flags, *args, **kwargs)
+
+        monkeypatch.setattr(os, "open", _spy_open)
+        filtered = native_verify._filtered_snapshot_hashes(tree, ["excluded_dir/**", "*.skip"])
+        assert list(filtered.keys()) == ["keep.py"]
+        assert "keep.py" in opened_names
+        assert "excluded_dir" not in opened_names
+        assert "big.bin" not in opened_names
+        assert "ignored.skip" not in opened_names
+        assert ".env" not in opened_names
+
+
+def test_r8_acp_session_copies_and_freezes_env_against_caller_mutation(tmp_path: Path) -> None:
+    pool = ACPTransportPool(max_idle=4, idle_ttl_s=60.0)
+    work_dir = tmp_path / "acp_env_mut"
+    work_dir.mkdir()
+    try:
+        caller_env = {"FORMAT": "plain"}
+        key_plain = ACPTransportKey(
+            "bin",
+            str(work_dir.resolve()),
+            acp._env_digest({"FORMAT": "plain"}),
+            AccessMode.READ_ONLY.value,
+            SANDBOX_NATIVE,
+            True,
+        )
+        key_json = key_plain._replace(env_digest=acp._env_digest({"FORMAT": "json"}))
+
+        def _make_alive_session(env_ref: dict[str, str]) -> ACPClientSession:
+            s = ACPClientSession(
+                binary="bin",
+                work_dir=work_dir,
+                attempt_dir=tmp_path / "attempt",
+                env=env_ref,
+                access=AccessMode.READ_ONLY,
+                sandbox_mode=SANDBOX_NATIVE,
+                disable_shell_tools=True,
+                watchdog=Mock(),
+                tracker=Mock(),
+                events_file=tmp_path / "events.ndjson",
+                stderr_file=tmp_path / "stderr.log",
+                append_logs=False,
+                lease_lost=threading.Event(),
+            )
+            s._transport_opened = True
+            s._mp = Mock(poll=Mock(return_value=None))
+            s.close = Mock()  # type: ignore[method-assign]
+            return s
+
+        # 1. Mutating caller's `env` dict after construction must NOT alter `session._env` or `_env_digest`,
+        #    and releasing under `key_json` MUST be rejected (closed, never pooled).
+        sess_bad = _make_alive_session(caller_env)
+        caller_env["FORMAT"] = "json"
+        assert sess_bad._env == {"FORMAT": "plain"}
+        assert sess_bad._env_digest == key_plain.env_digest
+        assert pool.release(key_json, sess_bad, healthy=True) is False
+        assert sess_bad.close.called is True  # type: ignore[attr-defined]
+        assert pool.size() == 0
+
+        # 2. A session created with FORMAT=plain still matches `key_plain` after caller mutates `env`.
+        caller_env2 = {"FORMAT": "plain"}
+        sess_good = _make_alive_session(caller_env2)
+        caller_env2["FORMAT"] = "json"
+        assert pool.release(key_plain, sess_good, healthy=True) is True
+        assert sess_good.close.called is False  # type: ignore[attr-defined]
+        assert pool.size() == 1
+        pool.close_all()
+
+        # 3. Even direct mutation of `session._env` cannot bypass frozen `_env_digest`.
+        sess_tampered = _make_alive_session({"FORMAT": "plain"})
+        sess_tampered._env["FORMAT"] = "json"
+        assert pool.release(key_json, sess_tampered, healthy=True) is False
+        assert sess_tampered.close.called is True  # type: ignore[attr-defined]
+        assert pool.size() == 0
+
+        # 4. External fake session exposing only `env` (without `env_digest`) falls back to hashing `env`.
+        fake_plain = Mock(
+            work_dir=work_dir,
+            env={"FORMAT": "plain"},
+            is_transport_alive=Mock(return_value=True),
+            close=Mock(),
+        )
+        assert pool.release(key_json, fake_plain, healthy=True) is False
+        assert fake_plain.close.called is True
+        fake_plain_ok = Mock(
+            work_dir=work_dir,
+            env={"FORMAT": "plain"},
+            is_transport_alive=Mock(return_value=True),
+            close=Mock(),
+        )
+        assert pool.release(key_plain, fake_plain_ok, healthy=True) is True
+        assert fake_plain_ok.close.called is False
+    finally:
+        pool.close_all()
+
+
+def test_r8_filtered_snapshot_hashes_propagates_scandir_oserror_and_uses_posix_dir_fd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import errno
+    import hashlib
+    import stat
+
+    from oh_bros import native_verify
+
+    tree = tmp_path / "scan_err_tree"
+    (tree / "sub").mkdir(parents=True)
+    (tree / "keep.py").write_text("X = 1\n", encoding="utf-8")
+
+    # 1. `os.scandir` OSError (e.g. EMFILE) MUST propagate — NEVER return `{}`!
+    def _boom_scandir(_path: Any) -> Any:
+        raise OSError(errno.EMFILE, "Too many open files")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "scandir", _boom_scandir)
+        with pytest.raises(OSError) as exc_info:
+            native_verify._filtered_snapshot_hashes(tree, [])
+    assert exc_info.value.errno == errno.EMFILE
+
+    # 2. Unit-test the POSIX dir-fd helper directly to verify `O_NOFOLLOW | O_DIRECTORY`, `dir_fd`,
+    #    exclusion/secret/symlink pruning before open, fd cleanup, and OSError propagation.
+    fake_o_nofollow = 0x20000
+    fake_o_directory = 0x10000
+    fake_o_cloexec = 0x80000
+    fake_o_nonblock = 0x00800
+
+    # Virtual tree under root:
+    #   keep.py (file, b"KEEP")
+    #   .env (file, secret -> never opened)
+    #   excluded_dir/ (dir -> pruned before open)
+    #   .git/ (dir -> pruned before open)
+    #   escape_link (symlink -> skipped before open)
+    #   sub/ (dir -> opened with dir_fd=root_fd + O_DIRECTORY | O_NOFOLLOW)
+    #     nested.py (file, b"NESTED")
+    #     ignored.skip (file -> excluded before open)
+    #     fifo_swap (lstat=REG, fstat=FIFO -> skipped safely)
+    fake_root = Path("/virtual/snap")
+    dir_entries: dict[str, dict[str, tuple[int, bytes]]] = {
+        "": {
+            "keep.py": (stat.S_IFREG | 0o644, b"KEEP"),
+            ".env": (stat.S_IFREG | 0o600, b"SECRET=1"),
+            "excluded_dir": (stat.S_IFDIR | 0o755, b""),
+            ".git": (stat.S_IFDIR | 0o755, b""),
+            "escape_link": (stat.S_IFLNK | 0o777, b""),
+            "sub": (stat.S_IFDIR | 0o755, b""),
+        },
+        "sub": {
+            "nested.py": (stat.S_IFREG | 0o644, b"NESTED"),
+            "ignored.skip": (stat.S_IFREG | 0o644, b"SKIP"),
+            "fifo_swap": (stat.S_IFREG | 0o644, b""),
+        },
+    }
+
+    open_calls: list[tuple[str, int, int | None]] = []
+    open_fds: dict[int, tuple[str, str, int, bytes, int]] = {}  # fd -> (kind, key, mode, payload, pos)
+    closed_fds: set[int] = set()
+    next_fd = 10000
+
+    real_open = os.open
+    real_scandir = os.scandir
+    real_lstat = os.lstat
+    real_fstat = os.fstat
+    real_read = os.read
+    real_close = os.close
+
+    class _FakeDirEntry:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+    class _FakeScandirCtx:
+        def __init__(self, names: list[str]) -> None:
+            self._entries = [_FakeDirEntry(n) for n in names]
+
+        def __enter__(self) -> list[_FakeDirEntry]:
+            return self._entries
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+    def _fake_open(path: Any, flags: int, *args: Any, dir_fd: int | None = None, **kwargs: Any) -> int:
+        nonlocal next_fd
+        p_str = os.fspath(path)
+        if dir_fd is None and Path(p_str) != fake_root:
+            return real_open(path, flags, *args, **kwargs)
+        open_calls.append((p_str, flags, dir_fd))
+        fd = next_fd
+        next_fd += 1
+        if dir_fd is None:
+            assert (flags & fake_o_directory) == fake_o_directory
+            assert (flags & fake_o_nofollow) == fake_o_nofollow
+            open_fds[fd] = ("dir", "", stat.S_IFDIR | 0o755, b"", 0)
+            return fd
+        assert dir_fd in open_fds and dir_fd not in closed_fds
+        parent_kind, parent_key, _, _, _ = open_fds[dir_fd]
+        assert parent_kind == "dir"
+        assert (flags & fake_o_nofollow) == fake_o_nofollow
+        mode, payload = dir_entries[parent_key][p_str]
+        child_key = f"{parent_key}/{p_str}" if parent_key else p_str
+        if stat.S_ISDIR(mode):
+            assert (flags & fake_o_directory) == fake_o_directory
+            open_fds[fd] = ("dir", child_key, mode, b"", 0)
+        else:
+            fstat_mode = (stat.S_IFIFO | 0o644) if p_str == "fifo_swap" else mode
+            open_fds[fd] = ("file", child_key, fstat_mode, payload, 0)
+        return fd
+
+    def _fake_scandir(fd_or_path: Any) -> Any:
+        if not isinstance(fd_or_path, int) or fd_or_path not in open_fds:
+            return real_scandir(fd_or_path)
+        assert fd_or_path not in closed_fds
+        kind, key, _, _, _ = open_fds[fd_or_path]
+        assert kind == "dir"
+        return _FakeScandirCtx(list(dir_entries[key].keys()))
+
+    def _fake_lstat(name: Any, *, dir_fd: int | None = None) -> os.stat_result:
+        if dir_fd is None or dir_fd not in open_fds:
+            return real_lstat(name)
+        assert dir_fd not in closed_fds
+        _, key, _, _, _ = open_fds[dir_fd]
+        mode, payload = dir_entries[key][os.fspath(name)]
+        return os.stat_result((mode, 0, 0, 1, 0, 0, len(payload), 0, 0, 0))
+
+    def _fake_fstat(fd: int) -> os.stat_result:
+        if fd not in open_fds:
+            return real_fstat(fd)
+        assert fd not in closed_fds
+        _, _, mode, payload, _ = open_fds[fd]
+        return os.stat_result((mode, 0, 0, 1, 0, 0, len(payload), 0, 0, 0))
+
+    def _fake_read(fd: int, size: int) -> bytes:
+        if fd not in open_fds:
+            return real_read(fd, size)
+        assert fd not in closed_fds
+        kind, key, mode, payload, pos = open_fds[fd]
+        chunk = payload[pos : pos + size]
+        open_fds[fd] = (kind, key, mode, payload, pos + len(chunk))
+        return chunk
+
+    def _fake_close(fd: int) -> None:
+        if fd not in open_fds:
+            real_close(fd)
+            return
+        assert fd not in closed_fds
+        closed_fds.add(fd)
+
+    patterns = native_verify._normalized_exclude_patterns(["excluded_dir/**", "*.skip"])
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "O_NOFOLLOW", fake_o_nofollow, raising=False)
+        mp.setattr(os, "O_DIRECTORY", fake_o_directory, raising=False)
+        mp.setattr(os, "O_CLOEXEC", fake_o_cloexec, raising=False)
+        mp.setattr(os, "O_NONBLOCK", fake_o_nonblock, raising=False)
+        mp.setattr(os, "open", _fake_open)
+        mp.setattr(os, "scandir", _fake_scandir)
+        mp.setattr(os, "lstat", _fake_lstat)
+        mp.setattr(os, "fstat", _fake_fstat)
+        mp.setattr(os, "read", _fake_read)
+        mp.setattr(os, "close", _fake_close)
+
+        out = native_verify._filtered_snapshot_hashes_posix(fake_root, patterns)
+
+    assert out == {
+        "keep.py": hashlib.sha256(b"KEEP").hexdigest(),
+        "sub/nested.py": hashlib.sha256(b"NESTED").hexdigest(),
+    }
+    # Every opened fd must be closed.
+    assert set(open_fds.keys()) == closed_fds
+    # Excluded / secret / symlink entries must NEVER be opened.
+    opened_child_names = [name for name, _flags, dfd in open_calls if dfd is not None]
+    assert set(opened_child_names) == {"keep.py", "sub", "nested.py", "fifo_swap"}
+    for forbidden in ("excluded_dir", ".git", ".env", "escape_link", "ignored.skip"):
+        assert forbidden not in opened_child_names
+
+    # 3. POSIX scandir OSError propagates AND closes `root_fd` cleanly.
+    open_fds.clear()
+    closed_fds.clear()
+
+    def _boom_fd_scandir(fd_or_path: Any) -> Any:
+        if isinstance(fd_or_path, int) and fd_or_path in open_fds:
+            raise OSError(errno.EACCES, "denied")
+        return real_scandir(fd_or_path)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "O_NOFOLLOW", fake_o_nofollow, raising=False)
+        mp.setattr(os, "O_DIRECTORY", fake_o_directory, raising=False)
+        mp.setattr(os, "O_CLOEXEC", fake_o_cloexec, raising=False)
+        mp.setattr(os, "O_NONBLOCK", fake_o_nonblock, raising=False)
+        mp.setattr(os, "open", _fake_open)
+        mp.setattr(os, "scandir", _boom_fd_scandir)
+        mp.setattr(os, "close", _fake_close)
+        with pytest.raises(OSError) as posix_exc:
+            native_verify._filtered_snapshot_hashes_posix(fake_root, patterns)
+    assert posix_exc.value.errno == errno.EACCES
+    assert len(open_fds) == 1 and set(open_fds.keys()) == closed_fds
+
+
+def test_r8_git_native_refresh_allows_untouched_hydrated_files_and_rejects_edits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+
+    from oh_bros import native_verify
+
+    monkeypatch.delenv("OH_BROS_WORKER_DEPTH", raising=False)
+    paths = resolve_paths()
+    ensure_dirs(paths)
+    ledger = Ledger(paths.db_path)
+
+    git_repo = tmp_path / "git_r8_hydrated"
+    git_repo.mkdir()
+    for cmd in (
+        ["git", "init"],
+        ["git", "config", "user.email", "test@example.com"],
+        ["git", "config", "user.name", "Test"],
+    ):
+        subprocess.run(cmd, cwd=git_repo, check=True, capture_output=True)
+    (git_repo / "base.txt").write_text("v0\n", encoding="utf-8")
+    hydrate_cmd = (
+        f'"{sys.executable}" -c '
+        '"from pathlib import Path; Path(\'generated.txt\').write_text(\'hydrated-v1\\n\', encoding=\'utf-8\')"'
+    )
+    (git_repo / ".oh-bros.yaml").write_text(
+        "version: 1\n"
+        "hydration:\n"
+        "  mode: custom\n"
+        "  custom_commands:\n"
+        f"    - {json.dumps(hydrate_cmd)}\n"
+        "verification:\n"
+        "  baseline_required: false\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", "."], cwd=git_repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "H1"], cwd=git_repo, check=True, capture_output=True)
+    h1_sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=git_repo, check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+    run_id = "r-r8-git-hydrated"
+    brief_a = TaskBrief(goal="Git Upstream A", access=AccessMode.WRITE, write_scope=["contracts.py"])
+    row_a, _ = ledger.prepare_task(
+        run_id=run_id,
+        request_id="r8-git-a",
+        project_root=str(git_repo),
+        brief=brief_a,
+        agent_id="native:self",
+        family="google",
+        model="gemini",
+        effort="high",
+        base_commit=h1_sha,
+    )
+    tid_a = str(row_a["task_id"])
+    r0 = ledger.get_run(run_id)
+    assert r0 is not None
+    prep_a = native_verify.prepare_native_write_workspace(row_a, r0, brief_a, ledger=ledger, paths=paths)
+
+    # Prepare two downstream tasks B_clean and B_edited on H1; custom hydration creates unignored `generated.txt`.
+    brief_b = TaskBrief(goal="Git Downstream B clean", access=AccessMode.WRITE, write_scope=["b.py"], depends_on=[tid_a])
+    row_b, _ = ledger.prepare_task(
+        run_id=run_id,
+        request_id="r8-git-b",
+        project_root=str(git_repo),
+        brief=brief_b,
+        agent_id="native:self",
+        family="google",
+        model="gemini",
+        effort="high",
+        base_commit=h1_sha,
+    )
+    tid_b = str(row_b["task_id"])
+    prep_b = native_verify.prepare_native_write_workspace(row_b, r0, brief_b, ledger=ledger, paths=paths)
+    work_b = Path(prep_b["worktree_path"])
+    assert (work_b / "generated.txt").read_text(encoding="utf-8") == "hydrated-v1\n"
+    meta_b = json.loads(Path(prep_b["prompt_path"]).read_text(encoding="utf-8"))
+    assert "generated.txt" in meta_b.get("hydrated_file_hashes", {})
+
+    brief_b2 = TaskBrief(
+        goal="Git Downstream B edited", access=AccessMode.WRITE, write_scope=["b2.py"], depends_on=[tid_a]
+    )
+    row_b2, _ = ledger.prepare_task(
+        run_id=run_id,
+        request_id="r8-git-b2",
+        project_root=str(git_repo),
+        brief=brief_b2,
+        agent_id="native:self",
+        family="google",
+        model="gemini",
+        effort="high",
+        base_commit=h1_sha,
+    )
+    tid_b2 = str(row_b2["task_id"])
+    prep_b2 = native_verify.prepare_native_write_workspace(row_b2, r0, brief_b2, ledger=ledger, paths=paths)
+    work_b2 = Path(prep_b2["worktree_path"])
+    assert (work_b2 / "generated.txt").is_file()
+
+    # Upstream A integrates to H2 on the integration branch.
+    out_a = _complete_and_integrate_native_writer(
+        ledger,
+        paths,
+        run_id=run_id,
+        task_id=tid_a,
+        brief=brief_a,
+        work_dir=Path(prep_a["worktree_path"]),
+        rel_file="contracts.py",
+        content='VER = "H2"\n',
+    )
+    assert tid_a in out_a.merged_tasks
+
+    # 1. Clean B_clean (untouched `generated.txt`) MUST refresh cleanly to H2 (NOT `dirty_conflict`!).
+    ledger.ack_native_task(run_id, tid_b)
+    status_b, detail_b = native_verify.refresh_native_worktree_from_integration(run_id, tid_b, ledger, paths)
+    assert status_b == "refreshed", detail_b
+    assert (work_b / "contracts.py").read_text(encoding="utf-8").strip() == 'VER = "H2"'
+    assert (work_b / "generated.txt").read_text(encoding="utf-8") == "hydrated-v1\n"
+    meta_b_after = json.loads(Path(prep_b["prompt_path"]).read_text(encoding="utf-8"))
+    assert "generated.txt" in meta_b_after.get("hydrated_file_hashes", {})
+
+    # 2. A second upstream integration (H2 -> H3) ALSO refreshes cleanly on B_clean (fresh hashes persisted!).
+    brief_a2 = TaskBrief(
+        goal="Git Upstream A2", access=AccessMode.WRITE, write_scope=["contracts.py"], depends_on=[tid_a]
+    )
+    row_a2, _ = ledger.prepare_task(
+        run_id=run_id,
+        request_id="r8-git-a2",
+        project_root=str(git_repo),
+        brief=brief_a2,
+        agent_id="native:self",
+        family="google",
+        model="gemini",
+        effort="high",
+        base_commit=h1_sha,
+    )
+    tid_a2 = str(row_a2["task_id"])
+    r1 = ledger.get_run(run_id)
+    assert r1 is not None
+    prep_a2 = native_verify.prepare_native_write_workspace(row_a2, r1, brief_a2, ledger=ledger, paths=paths)
+    out_a2 = _complete_and_integrate_native_writer(
+        ledger,
+        paths,
+        run_id=run_id,
+        task_id=tid_a2,
+        brief=brief_a2,
+        work_dir=Path(prep_a2["worktree_path"]),
+        rel_file="contracts.py",
+        content='VER = "H3"\n',
+    )
+    assert tid_a2 in out_a2.merged_tasks
+    status_b_h3, detail_b_h3 = native_verify.refresh_native_worktree_from_integration(run_id, tid_b, ledger, paths)
+    assert status_b_h3 == "refreshed", detail_b_h3
+    assert (work_b / "contracts.py").read_text(encoding="utf-8").strip() == 'VER = "H3"'
+    assert (work_b / "generated.txt").read_text(encoding="utf-8") == "hydrated-v1\n"
+
+    # 3. Edited B_edited (worker modified `generated.txt`) MUST STILL reject with `dirty_conflict`!
+    (work_b2 / "generated.txt").write_text("worker-edited\n", encoding="utf-8")
+    ledger.ack_native_task(run_id, tid_b2)
+    status_b2, detail_b2 = native_verify.refresh_native_worktree_from_integration(run_id, tid_b2, ledger, paths)
+    assert status_b2 == "dirty_conflict", detail_b2
+
+    # 4. Restoring `generated.txt` but creating a brand-new untracked file MUST STILL reject with `dirty_conflict`!
+    (work_b2 / "generated.txt").write_text("hydrated-v1\n", encoding="utf-8")
+    (work_b2 / "stray.txt").write_text("new-untracked\n", encoding="utf-8")
+    status_b2_stray, detail_b2_stray = native_verify.refresh_native_worktree_from_integration(
+        run_id, tid_b2, ledger, paths
+    )
+    assert status_b2_stray == "dirty_conflict", detail_b2_stray
+
+
+def test_r8_non_git_cli_dependants_check_snapshot_budget_before_hashing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from oh_bros import native_verify
+
+    paths = resolve_paths()
+    ensure_dirs(paths)
+    ledger = Ledger(paths.db_path)
+
+    ng_proj = tmp_path / "ng_r8_cli_budget"
+    ng_proj.mkdir()
+    (ng_proj / "base.txt").write_text("v0\n", encoding="utf-8")
+    (ng_proj / ".oh-bros.yaml").write_text(
+        "version: 1\n"
+        "max_snapshot_bytes: 2048\n"
+        "hydration:\n"
+        "  mode: none\n"
+        "verification:\n"
+        "  baseline_required: false\n",
+        encoding="utf-8",
+    )
+
+    run_id = "r-r8-cli-ng-budget"
+    brief_a = TaskBrief(goal="NG Upstream A", access=AccessMode.WRITE, write_scope=["contracts.py"])
+    row_a, _ = ledger.prepare_task(
+        run_id=run_id,
+        request_id="r8-cli-bud-a",
+        project_root=str(ng_proj),
+        brief=brief_a,
+        agent_id="native:self",
+        family="google",
+        model="gemini",
+        effort="high",
+    )
+    tid_a = str(row_a["task_id"])
+    r0 = ledger.get_run(run_id)
+    assert r0 is not None
+    prep_a = native_verify.prepare_native_write_workspace(row_a, r0, brief_a, ledger=ledger, paths=paths)
+    out_a = _complete_and_integrate_native_writer(
+        ledger,
+        paths,
+        run_id=run_id,
+        task_id=tid_a,
+        brief=brief_a,
+        work_dir=Path(prep_a["worktree_path"]),
+        rel_file="contracts.py",
+        content='VER = "v1"\n',
+    )
+    assert tid_a in out_a.merged_tasks
+    int_snap = Path(str(out_a.integration_worktree))
+
+    # Grow `integration/snapshot` beyond `max_snapshot_bytes` (2048 bytes).
+    (int_snap / "huge.dat").write_bytes(b"X" * 4096)
+
+    agent = AgentRecord(
+        agent_id="codex",
+        adapter="codex",
+        display_name="Codex",
+        family="openai",
+        vendor="openai",
+        selected_binary=sys.executable,
+        capabilities=["code_read", "code_write"],
+    )
+    ledger.save_agent_record(agent)
+
+    digest_spy = Mock(wraps=runner._non_git_integration_snapshot_digest)
+    monkeypatch.setattr(runner, "_non_git_integration_snapshot_digest", digest_spy)
+
+    # 1. Read-only CLI dependant MUST fail on snapshot budget BEFORE `_non_git_integration_snapshot_digest` is called.
+    row_ro, _ = ledger.prepare_task(
+        run_id=run_id,
+        request_id="r8-cli-bud-ro",
+        project_root=str(ng_proj),
+        brief=TaskBrief(goal="RO Dependant", access=AccessMode.READ_ONLY, depends_on=[tid_a]),
+        agent_id=agent.agent_id,
+        family=agent.family,
+        model="gpt-5",
+        effort="high",
+    )
+    res_ro = runner.execute_task(str(row_ro["task_id"]), paths=paths)
+    assert res_ro.state == TaskState.FAILED
+    assert res_ro.observed.failure_kind == FailureKind.CRASH
+    assert "size exceeds limit" in (res_ro.observed.failure_detail or "")
+    assert digest_spy.call_count == 0
+
+    # 2. Write CLI dependant MUST ALSO fail on snapshot budget BEFORE `_non_git_integration_snapshot_digest` is called.
+    row_wr, _ = ledger.prepare_task(
+        run_id=run_id,
+        request_id="r8-cli-bud-wr",
+        project_root=str(ng_proj),
+        brief=TaskBrief(goal="Write Dependant", access=AccessMode.WRITE, write_scope=["app.py"], depends_on=[tid_a]),
+        agent_id=agent.agent_id,
+        family=agent.family,
+        model="gpt-5",
+        effort="high",
+    )
+    res_wr = runner.execute_task(str(row_wr["task_id"]), paths=paths)
+    assert res_wr.state == TaskState.FAILED
+    assert res_wr.observed.failure_kind == FailureKind.CRASH
+    assert "size exceeds limit" in (res_wr.observed.failure_detail or "")
+    assert digest_spy.call_count == 0
+
 
 
