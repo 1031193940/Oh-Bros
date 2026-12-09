@@ -27,16 +27,17 @@ from oh_bros.runner import (
 )
 from oh_bros.storage.artifacts import write_bytes_atomic, write_text_atomic
 from oh_bros.storage.sqlite_ledger import Ledger
-from oh_bros.workspace.hydrate import hydrate_workspace, prune_empty_parents, remove_entry, resolve_inside
+from oh_bros.workspace.hydrate import hydrate_workspace, remove_entry
 from oh_bros.workspace.integrator import _checked_worktree, _git, export_task_patch_git
 from oh_bros.workspace.isolation import (
     DEFAULT_MAX_SNAPSHOT_BYTES, DEFAULT_MAX_SNAPSHOT_FILES, IS_WINDOWS, PreparedWorkspace, WorkspaceObservation,
-    WorkspaceSnapshotError, _sha256_regular_file_nofollow, cleanup_workspace, copy_tree_without_links, detect_git_repo,
+    WorkspaceSnapshotError, _diff_line_counts, _parse_porcelain_z, _read_regular_file_bytes,
+    _sha256_regular_file_nofollow, cleanup_workspace, copy_tree_without_links, detect_git_repo,
     compute_diff_budget_stats, compute_workspace_diff_sha256, is_reparse_or_symlink, is_secret_filename,
     observe_workspace_changes, preflight_snapshot_budget, snapshot_directory_hashes,
 )
 from oh_bros.workspace.project_contract import ProjectContract, load_project_contract
-from oh_bros.workspace.scope_guard import enforce_and_revert_out_of_scope
+from oh_bros.workspace.scope_guard import _explicitly_allowed, _matches_protected, enforce_and_revert_out_of_scope
 from oh_bros.workspace.scope_lock import path_matches_pattern
 
 
@@ -325,8 +326,144 @@ def _filtered_snapshot_hashes(root: Path, excludes: list[str]) -> dict[str, str]
     return _filtered_snapshot_hashes_windows(root, patterns)
 
 
+def _win32_verbatim_path(path: Path) -> Path:
+    """Use extended-length `\\\\?\\` prefix on Windows when any segment has trailing spaces/dots."""
+    if not IS_WINDOWS:
+        return path
+    raw = os.fspath(path)
+    if raw.startswith("\\\\?\\"):
+        return path
+    if not any(part != part.rstrip(" .") for part in path.parts):
+        return path
+    norm = os.path.normpath(raw)
+    if norm.startswith("\\\\"):
+        return Path("\\\\?\\UNC\\" + norm[2:])
+    return Path("\\\\?\\" + norm)
+
+
+def _lexists_exact(path: Path, root: Path | None = None) -> bool:
+    """True iff `path` exists with exact segment names (prevents Win32 trailing-space/dot aliasing)."""
+    if not IS_WINDOWS:
+        return os.path.lexists(path)
+    if root is not None:
+        try:
+            rel_parts = path.relative_to(root).parts
+        except ValueError:
+            rel_parts = (path.name,)
+        cur = root
+        for part in rel_parts:
+            if part != part.rstrip(" ."):
+                try:
+                    with os.scandir(_win32_verbatim_path(cur)) as it:
+                        if not any(entry.name == part for entry in it):
+                            return False
+                except OSError:
+                    return False
+            cur = cur / part
+            if not os.path.lexists(_win32_verbatim_path(cur)):
+                return False
+        return True
+    if not os.path.lexists(_win32_verbatim_path(path)):
+        return False
+    name = path.name
+    if not name or name == name.rstrip(" ."):
+        return True
+    try:
+        with os.scandir(_win32_verbatim_path(path.parent)) as it:
+            return any(entry.name == name for entry in it)
+    except OSError:
+        return False
+
+
+def _resolve_raw_inside(root: Path, raw_rel: str) -> Path | None:
+    """Join `raw_rel` beneath `root` verbatim (NO `.strip()`), rejecting unsafe paths and symlink parents.
+
+    Verifies containment via `os.path.commonpath` without following symlinks on the leaf component.
+    """
+    if not isinstance(raw_rel, str) or not raw_rel or "\x00" in raw_rel:
+        return None
+    rel = raw_rel.replace("\\", "/") if IS_WINDOWS else raw_rel
+    if rel.startswith("/"):
+        return None
+    if len(rel) >= 2 and rel[0].isalpha() and rel[1] == ":":
+        return None
+    if IS_WINDOWS and ":" in rel:
+        return None
+    parts = rel.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        return None
+    try:
+        root_real = os.path.realpath(root)
+    except OSError:
+        return None
+    root_norm = os.path.normcase(root_real)
+    cur = root
+    cur_real_parent = root_real
+    for part in parts[:-1]:
+        cur = cur / part
+        if _lexists_exact(cur, root):
+            if is_reparse_or_symlink(_win32_verbatim_path(cur)):
+                return None
+            try:
+                resolved_part = os.path.realpath(_win32_verbatim_path(cur))
+            except OSError:
+                return None
+            try:
+                if os.path.commonpath([root_norm, os.path.normcase(resolved_part)]) != root_norm:
+                    return None
+            except ValueError:
+                return None
+            cur_real_parent = resolved_part
+        else:
+            cur_real_parent = os.path.normpath(os.path.join(cur_real_parent, part))
+    candidate_norm = os.path.normcase(os.path.normpath(os.path.join(cur_real_parent, parts[-1])))
+    try:
+        if os.path.commonpath([root_norm, candidate_norm]) != root_norm or candidate_norm == root_norm:
+            return None
+    except ValueError:
+        return None
+    return root.joinpath(*parts)
+
+
+def _remove_raw_entry(path: Path) -> None:
+    """Remove a file, directory tree, or link verbatim without Win32 trailing-space aliasing."""
+    remove_entry(_win32_verbatim_path(path))
+
+
+def _prune_raw_empty_parents(path: Path, stop_at: Path, *, keep_rel_dirs: set[str] | None = None) -> None:
+    """Remove now-empty parent directories up to (excluding) `stop_at` without aliasing trailing spaces."""
+    try:
+        stop_norm = os.path.normcase(os.path.realpath(stop_at))
+    except OSError:
+        stop_norm = os.path.normcase(os.path.abspath(stop_at))
+    cur = path.parent
+    while True:
+        try:
+            rel_parts = cur.relative_to(stop_at).parts
+        except ValueError:
+            return
+        if not rel_parts:
+            return
+        rel_key = "/".join(rel_parts)
+        if keep_rel_dirs and rel_key in keep_rel_dirs:
+            return
+        if not _lexists_exact(cur, stop_at) or is_reparse_or_symlink(_win32_verbatim_path(cur)):
+            return
+        try:
+            cur_norm = os.path.normcase(os.path.realpath(_win32_verbatim_path(cur)))
+        except OSError:
+            return
+        if cur_norm == stop_norm:
+            return
+        try:
+            _win32_verbatim_path(cur).rmdir()
+        except OSError:
+            return
+        cur = cur.parent
+
+
 def _is_hydration_env_or_stamp(rel: str) -> bool:
-    parts = Path(rel).parts
+    parts = tuple(rel.split("/")) if rel else ()
     if not parts:
         return True
     if parts[-1] == ".oh-bros-hydrate.stamp":
@@ -335,24 +472,99 @@ def _is_hydration_env_or_stamp(rel: str) -> bool:
 
 
 def _git_untracked_files(work: Path) -> set[str]:
-    raw = _git(work, "-c", "core.quotePath=false", "status", "--porcelain=v1", "-z", "-uall")
+    raw = _git(
+        work,
+        "-c",
+        "core.quotePath=false",
+        "status",
+        "--porcelain=v1",
+        "--untracked-files=all",
+        "--no-renames",
+        "-z",
+    )
     untracked: set[str] = set()
-    fields = raw.decode("utf-8", "surrogateescape").split("\0")
-    i = 0
-    while i < len(fields):
-        rec = fields[i]
-        i += 1
-        if len(rec) < 4:
-            continue
-        xy, path = rec[:2], rec[3:]
-        if xy[0] in ("R", "C") or xy[1] in ("R", "C"):
-            i += 1
-            continue
+    for xy, path in _parse_porcelain_z(raw.decode("utf-8", "surrogateescape")):
         if xy == "??" and path:
-            norm = path.replace("\\", "/").lstrip("/")
+            norm = path.replace("\\", "/") if IS_WINDOWS else path
             if norm and norm != ".oh-bros-cargo-target" and not norm.startswith(".oh-bros-cargo-target/"):
                 untracked.add(norm)
     return untracked
+
+
+def _walk_raw_extra_dir(work: Path, dir_rel: str, out: set[str]) -> None:
+    """Walk a collapsed Git ignored/untracked directory verbatim without following symlinks."""
+    dir_path = _resolve_raw_inside(work, dir_rel)
+    if dir_path is None or not _lexists_exact(dir_path, work):
+        out.add(dir_rel)
+        return
+    verb_dir = _win32_verbatim_path(dir_path)
+    if is_reparse_or_symlink(verb_dir) or not verb_dir.is_dir():
+        out.add(dir_rel)
+        return
+    stack: list[tuple[Path, str]] = [(dir_path, dir_rel)]
+    while stack:
+        cur_dir, cur_rel = stack.pop()
+        try:
+            with os.scandir(_win32_verbatim_path(cur_dir)) as it:
+                entries = sorted(it, key=lambda e: e.name)
+        except OSError:
+            out.add(cur_rel)
+            continue
+        if not entries:
+            out.add(cur_rel)
+            continue
+        had_non_skipped = False
+        for entry in entries:
+            name = entry.name
+            if name == ".git" or name in _SNAPSHOT_ENV_DIRS:
+                continue
+            had_non_skipped = True
+            child_rel = f"{cur_rel}/{name}"
+            child_path = cur_dir / name
+            if is_reparse_or_symlink(_win32_verbatim_path(child_path)):
+                out.add(child_rel)
+                continue
+            try:
+                is_dir = entry.is_dir(follow_symlinks=False)
+            except OSError:
+                out.add(child_rel)
+                continue
+            if is_dir:
+                stack.append((child_path, child_rel))
+            else:
+                out.add(child_rel)
+        if not had_non_skipped:
+            out.add(cur_rel)
+
+
+def _git_untracked_and_ignored_files(work: Path) -> set[str]:
+    """Return exact raw NUL-delimited untracked (`??`) and gitignored (`!!`) paths in `work`."""
+    raw = _git(
+        work,
+        "-c",
+        "core.quotePath=false",
+        "status",
+        "--porcelain=v1",
+        "--untracked-files=all",
+        "--ignored=matching",
+        "--no-renames",
+        "-z",
+    )
+    extra: set[str] = set()
+    for xy, path in _parse_porcelain_z(raw.decode("utf-8", "surrogateescape")):
+        if xy not in ("??", "!!") or not path:
+            continue
+        norm = path.replace("\\", "/") if IS_WINDOWS else path
+        if norm.endswith("/"):
+            dir_rel = norm[:-1]
+            if not dir_rel or _SNAPSHOT_ENV_DIRS.intersection(dir_rel.split("/")):
+                continue
+            _walk_raw_extra_dir(work, dir_rel, extra)
+        else:
+            if _SNAPSHOT_ENV_DIRS.intersection(norm.split("/")):
+                continue
+            extra.add(norm)
+    return extra
 
 
 def _hash_git_hydrated_files(
@@ -367,39 +579,121 @@ def _hash_git_hydrated_files(
     work_resolved = work.resolve(strict=True)
     hashes: dict[str, str] = {}
     for rel in sorted(new_untracked):
-        norm = rel.replace("\\", "/").lstrip("/")
+        norm = rel.replace("\\", "/") if IS_WINDOWS else rel
         if not norm or norm in copied_norm or _is_hydration_env_or_stamp(norm):
             continue
-        full = resolve_inside(work, norm)
-        if full is None or is_reparse_or_symlink(full):
+        full = _resolve_raw_inside(work, norm)
+        if full is None or not _lexists_exact(full, work):
+            continue
+        verb_full = _win32_verbatim_path(full)
+        if is_reparse_or_symlink(verb_full):
             continue
         try:
-            st = os.lstat(full)
+            st = os.lstat(verb_full)
         except OSError:
             continue
         if not stat.S_ISREG(st.st_mode):
             continue
         try:
-            hashes[norm] = _sha256_regular_file_nofollow(full, work_resolved)
+            hashes[norm] = _sha256_regular_file_nofollow(verb_full, work_resolved)
         except OSError:
             continue
     return hashes
 
 
+def _recorded_hydrated_file_hashes(hints: Mapping[str, Any]) -> dict[str, str]:
+    """Return saved `{rel_path: sha256}` mappings from workspace hydration hints."""
+    hydrated_hashes: dict[str, str] = {}
+    for key in ("hydrated_file_hashes", "hydrated_untracked_hashes"):
+        raw_hydrated = hints.get(key)
+        if not isinstance(raw_hydrated, Mapping):
+            continue
+        for k, v in raw_hydrated.items():
+            if isinstance(k, str) and isinstance(v, str) and v:
+                norm_k = k.replace("\\", "/") if IS_WINDOWS else k
+                norm_k = norm_k.lstrip("/")
+                if norm_k:
+                    hydrated_hashes.setdefault(norm_k, v)
+    return hydrated_hashes
+
+
 def _is_untouched_hydrated_file(work: Path, work_resolved: Path, rel: str, expected_hash: Any) -> bool:
     if not isinstance(expected_hash, str) or not expected_hash:
         return False
-    norm = rel.replace("\\", "/").lstrip("/")
-    full = resolve_inside(work, norm)
-    if full is None or is_reparse_or_symlink(full):
+    norm = (rel.replace("\\", "/") if IS_WINDOWS else rel).lstrip("/")
+    full = _resolve_raw_inside(work, norm)
+    if full is None or not _lexists_exact(full, work):
+        return False
+    verb_full = _win32_verbatim_path(full)
+    if is_reparse_or_symlink(verb_full):
         return False
     try:
-        st = os.lstat(full)
+        st = os.lstat(verb_full)
         if not stat.S_ISREG(st.st_mode):
             return False
-        return _sha256_regular_file_nofollow(full, work_resolved) == expected_hash
+        return _sha256_regular_file_nofollow(verb_full, work_resolved) == expected_hash
     except OSError:
         return False
+
+
+def _inspect_hydrated_baseline(
+    work: Path,
+    hints: Mapping[str, Any],
+    *,
+    visible_paths: set[str],
+) -> tuple[set[str], list[str], list[str]]:
+    """Inspect every recorded hydrated path against `work`.
+
+    Returns `(untouched_norms, missing_or_type_changed_or_hidden, modified_visible)`:
+    - `untouched_norms`: recorded hydrated files still present as regular non-symlink files with exact hash.
+    - `missing_or_type_changed_or_hidden`: recorded hydrated files that were deleted, replaced by a
+      directory/symlink/reparse/non-regular entry, unreadable, or modified while hidden from Git status.
+    - `modified_visible`: recorded hydrated regular files with changed hash already listed in `visible_paths`.
+    """
+    hydrated_hashes = _recorded_hydrated_file_hashes(hints)
+    if not hydrated_hashes:
+        return set(), [], []
+    try:
+        work_resolved = work.resolve(strict=True)
+    except OSError:
+        return set(), sorted(hydrated_hashes), []
+
+    norm_visible = {
+        (p.replace("\\", "/") if IS_WINDOWS else p).lstrip("/")
+        for p in visible_paths
+    }
+    untouched: set[str] = set()
+    missing_or_changed: list[str] = []
+    modified_visible: list[str] = []
+    for norm, expected_hash in sorted(hydrated_hashes.items()):
+        full = _resolve_raw_inside(work, norm)
+        if full is None or not _lexists_exact(full, work):
+            missing_or_changed.append(norm)
+            continue
+        verb_full = _win32_verbatim_path(full)
+        if is_reparse_or_symlink(verb_full):
+            missing_or_changed.append(norm)
+            continue
+        try:
+            st = os.lstat(verb_full)
+        except OSError:
+            missing_or_changed.append(norm)
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            missing_or_changed.append(norm)
+            continue
+        try:
+            actual_hash = _sha256_regular_file_nofollow(verb_full, work_resolved)
+        except OSError:
+            missing_or_changed.append(norm)
+            continue
+        if actual_hash == expected_hash:
+            untouched.add(norm)
+        elif norm in norm_visible:
+            modified_visible.append(norm)
+        else:
+            missing_or_changed.append(norm)
+    return untouched, missing_or_changed, modified_visible
 
 
 def _untouched_hydrated_files(
@@ -408,16 +702,8 @@ def _untouched_hydrated_files(
     untracked: Sequence[str],
 ) -> set[str]:
     """Return untracked paths matching recorded hydration hashes as regular non-symlink files inside `work`."""
-    raw_hydrated = hints.get("hydrated_file_hashes")
-    if not isinstance(raw_hydrated, Mapping) or not raw_hydrated or not untracked:
-        return set()
-    hydrated_hashes: dict[str, str] = {}
-    for k, v in raw_hydrated.items():
-        if isinstance(k, str) and isinstance(v, str) and v:
-            norm_k = k.replace("\\", "/").lstrip("/")
-            if norm_k:
-                hydrated_hashes[norm_k] = v
-    if not hydrated_hashes:
+    hydrated_hashes = _recorded_hydrated_file_hashes(hints)
+    if not hydrated_hashes or not untracked:
         return set()
     try:
         work_resolved = work.resolve(strict=True)
@@ -426,7 +712,7 @@ def _untouched_hydrated_files(
     return {
         p
         for p in untracked
-        if (norm := p.replace("\\", "/").lstrip("/")) in hydrated_hashes
+        if (norm := (p.replace("\\", "/") if IS_WINDOWS else p).lstrip("/")) in hydrated_hashes
         and _is_untouched_hydrated_file(work, work_resolved, norm, hydrated_hashes[norm])
     }
 
@@ -696,11 +982,26 @@ def _refresh_git_native_worktree_from_integration(
         p.strip().replace("\\", "/").lstrip("/") for p in contract.env_files_copy_allowlist
     )
     changes = observe_workspace_changes(ws, read_only=False, write_scope=brief.write_scope)
-    untouched_hydrated = _untouched_hydrated_files(work, hints, changes.untracked_files)
+    untouched_norms, missing_or_changed_hydrated, _ = _inspect_hydrated_baseline(
+        work,
+        hints,
+        visible_paths=set(changes.diff_files) | set(changes.untracked_files),
+    )
+    untouched_hydrated = {
+        p
+        for p in changes.untracked_files
+        if (p.replace("\\", "/") if IS_WINDOWS else p).lstrip("/") in untouched_norms
+    }
     ignored = copied.intersection(changes.untracked_files) | untouched_hydrated
     dirty_diffs = [p for p in changes.diff_files if p not in ignored]
     dirty_untracked = [p for p in changes.untracked_files if p not in ignored]
-    if dirty_diffs or dirty_untracked or changes.reparse_violations or changes.head_moved:
+    if (
+        dirty_diffs
+        or dirty_untracked
+        or missing_or_changed_hydrated
+        or changes.reparse_violations
+        or changes.head_moved
+    ):
         return (
             "dirty_conflict",
             f"Native Git worktree '{work}' has local edits; refusing to overwrite.",
@@ -710,23 +1011,27 @@ def _refresh_git_native_worktree_from_integration(
     cur_attempt = int(task_row.get("attempt") or 0)
     eff_attempt = max(1, cur_attempt if task_row.get("state") == TaskState.RUNNING.value else cur_attempt + 1)
     keep_untracked = {
-        p.replace("\\", "/").lstrip("/")
+        (p.replace("\\", "/") if IS_WINDOWS else p).lstrip("/")
         for p in changes.untracked_files
         if p not in untouched_hydrated
     }
     removed_hydrated: list[tuple[str, bytes]] = []
     checked_out = False
-    pre_untracked: set[str] | None = None
-    post_untracked: set[str] | None = None
+    pre_refresh_extra_files: set[str] | None = None
+    post_refresh_extra_files: set[str] | None = None
     try:
         for rel in sorted(untouched_hydrated):
-            norm = rel.replace("\\", "/").lstrip("/")
-            full = resolve_inside(work, norm)
-            if full is None or is_reparse_or_symlink(full) or not full.is_file():
+            norm = (rel.replace("\\", "/") if IS_WINDOWS else rel).lstrip("/")
+            full = _resolve_raw_inside(work, norm)
+            if full is None or not _lexists_exact(full, work):
                 continue
-            removed_hydrated.append((norm, full.read_bytes()))
-            full.unlink()
-            prune_empty_parents(full, work)
+            verb_full = _win32_verbatim_path(full)
+            if is_reparse_or_symlink(verb_full) or not verb_full.is_file():
+                continue
+            removed_hydrated.append((norm, verb_full.read_bytes()))
+            verb_full.unlink()
+            _prune_raw_empty_parents(full, work)
+        pre_refresh_extra_files = _git_untracked_and_ignored_files(work)
         checked_out = True
         _git(work, "checkout", "--detach", target_tip)
         _git(work, "reset", "--hard", target_tip)
@@ -741,6 +1046,7 @@ def _refresh_git_native_worktree_from_integration(
         if not hydration.ok:
             raise ValueError(f"Native workspace hydration failed during refresh: {hydration.error}")
         post_untracked = _git_untracked_files(work)
+        post_refresh_extra_files = _git_untracked_and_ignored_files(work)
         new_hydrated_hashes = _hash_git_hydrated_files(
             work,
             post_untracked - pre_untracked,
@@ -783,49 +1089,78 @@ def _refresh_git_native_worktree_from_integration(
         write_text_atomic(meta, json.dumps(new_hints))
         ledger.set_task_base_commit_used(task_id, target_tip)
     except Exception as exc:
-        def _cleanup_new_h2_untracked() -> None:
-            if pre_untracked is None:
-                return
+        rollback_errors: list[str] = []
+        if pre_refresh_extra_files is not None:
             try:
-                cur_untracked = _git_untracked_files(work)
-            except (OSError, ValueError, RuntimeError, SubprocessError):
-                cur_untracked = set(post_untracked or ())
-            for rel in sorted(cur_untracked - pre_untracked - keep_untracked):
-                if _SNAPSHOT_ENV_DIRS.intersection(Path(rel).parts):
+                cur_extra_files = _git_untracked_and_ignored_files(work)
+            except (OSError, ValueError, RuntimeError, SubprocessError) as status_exc:
+                cur_extra_files = set(post_refresh_extra_files or ())
+                rollback_errors.append(f"unable to enumerate H2 extra files for cleanup: {status_exc}")
+            newly_created = (
+                (cur_extra_files | set(post_refresh_extra_files or ()))
+                - pre_refresh_extra_files
+                - keep_untracked
+            )
+            for rel in sorted(newly_created, key=lambda item: (-item.count("/"), item)):
+                if _SNAPSHOT_ENV_DIRS.intersection(rel.split("/")):
                     continue
-                target = resolve_inside(work, rel)
-                if target is None or not os.path.lexists(target):
+                target = _resolve_raw_inside(work, rel)
+                if target is None or not _lexists_exact(target, work):
                     continue
                 try:
-                    remove_entry(target)
-                    prune_empty_parents(target, work)
-                except OSError:
-                    pass
+                    _remove_raw_entry(target)
+                    _prune_raw_empty_parents(target, work, keep_rel_dirs=pre_refresh_extra_files)
+                except OSError as rm_exc:
+                    rollback_errors.append(f"failed to remove H2 artifact '{rel}': {rm_exc}")
 
-        _cleanup_new_h2_untracked()
+        rollback_head_ok = True
         if checked_out and work_head:
+            rollback_head_ok = False
             try:
-                _git(work, "checkout", "--detach", work_head)
+                _git(work, "reset", "--hard", "HEAD")
+            except (OSError, ValueError, RuntimeError, SubprocessError) as reset_exc:
+                rollback_errors.append(f"git reset --hard HEAD failed: {reset_exc}")
+            try:
+                _git(work, "checkout", "--force", "--detach", work_head)
                 _git(work, "reset", "--hard", work_head)
-            except (OSError, ValueError, RuntimeError, SubprocessError):
-                pass
-        _cleanup_new_h2_untracked()
-        for orig_rel, orig_bytes in removed_hydrated:
+            except (OSError, ValueError, RuntimeError, SubprocessError) as co_exc:
+                rollback_errors.append(f"git checkout --force --detach {work_head[:12]} failed: {co_exc}")
             try:
-                dst = resolve_inside(work, orig_rel)
-                if dst is None:
-                    continue
-                if os.path.lexists(dst) and (is_reparse_or_symlink(dst) or dst.is_dir()):
-                    remove_entry(dst)
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                dst.write_bytes(orig_bytes)
-            except OSError:
-                pass
-        try:
-            write_text_atomic(meta, old_meta_text)
-        except OSError:
-            pass
-        return ("error", str(exc))
+                actual_head = _git(work, "rev-parse", "HEAD").decode("utf-8", "replace").strip()
+            except (OSError, ValueError, RuntimeError, SubprocessError) as head_exc:
+                actual_head = ""
+                rollback_errors.append(f"unable to verify HEAD after rollback: {head_exc}")
+            if actual_head == work_head:
+                rollback_head_ok = True
+            else:
+                rollback_errors.append(
+                    f"HEAD mismatch after rollback: expected {work_head[:12]}, got {(actual_head or 'unknown')[:12]}"
+                )
+
+        if rollback_head_ok and not rollback_errors:
+            for orig_rel, orig_bytes in removed_hydrated:
+                try:
+                    dst = _resolve_raw_inside(work, orig_rel)
+                    if dst is None:
+                        rollback_errors.append(f"refused unsafe H1 hydrated restore path '{orig_rel}'")
+                        continue
+                    verb_dst = _win32_verbatim_path(dst)
+                    if _lexists_exact(dst, work) and (is_reparse_or_symlink(verb_dst) or verb_dst.is_dir()):
+                        _remove_raw_entry(dst)
+                    verb_dst.parent.mkdir(parents=True, exist_ok=True)
+                    verb_dst.write_bytes(orig_bytes)
+                except OSError as restore_exc:
+                    rollback_errors.append(f"failed to restore H1 hydrated file '{orig_rel}': {restore_exc}")
+            if not rollback_errors:
+                try:
+                    write_text_atomic(meta, old_meta_text)
+                except OSError as meta_exc:
+                    rollback_errors.append(f"failed to restore H1 metadata: {meta_exc}")
+
+        detail = str(exc)
+        if rollback_errors:
+            detail = f"{detail}; rollback failed: {'; '.join(rollback_errors)}"
+        return ("error", detail)
     return ("refreshed", f"Refreshed native Git worktree to integration tip {target_tip[:12]}.")
 
 
@@ -1268,25 +1603,70 @@ def verify_native_write_submission(task_row: dict, run_row: dict, brief: TaskBri
 
         ws.allowed_reparse_targets.update(hints.get("allowed_reparse_targets", {}))
 
-        def observe() -> tuple[WorkspaceObservation, set[str]]:
-            changes = observe_workspace_changes(ws, read_only=False, write_scope=brief.write_scope)
-            untouched_hydrated = (
-                _untouched_hydrated_files(work, hints, changes.untracked_files) if base else set()
+        def _is_hydrated_violation(rel: str) -> bool:
+            out_of_scope = bool(brief.write_scope) and not any(
+                path_matches_pattern(rel, pat) for pat in brief.write_scope
             )
+            protected = (
+                not brief.allow_dependency_changes
+                and bool(contract.protected_paths)
+                and _matches_protected(rel, contract.protected_paths)
+                and not _explicitly_allowed(rel, brief.write_scope)
+            )
+            return out_of_scope or protected
+
+        def observe(*, check_hydrated_baseline: bool = False) -> tuple[WorkspaceObservation, set[str], list[str]]:
+            changes = observe_workspace_changes(ws, read_only=False, write_scope=brief.write_scope)
+            missing_or_changed_hydrated: list[str] = []
+            if base:
+                untouched_norms, missing_or_changed_hydrated, _ = _inspect_hydrated_baseline(
+                    work,
+                    hints,
+                    visible_paths=set(changes.diff_files) | set(changes.untracked_files),
+                )
+                untouched_hydrated = {
+                    p
+                    for p in changes.untracked_files
+                    if (p.replace("\\", "/") if IS_WINDOWS else p).lstrip("/") in untouched_norms
+                }
+            else:
+                untouched_hydrated = set()
             ignored = copied.intersection(changes.untracked_files) | untouched_hydrated
             if not base:
                 names = set(changes.diff_files) | set(changes.untracked_files)
                 ignored = copied | {p for p in names if _SNAPSHOT_ENV_DIRS.intersection(Path(p).parts[:-1])}
-            changes.diff_files = [p for p in changes.diff_files if p not in ignored]
-            changes.untracked_files = [p for p in changes.untracked_files if p not in ignored]
+            orig_diff_files = list(changes.diff_files)
+            orig_untracked_files = list(changes.untracked_files)
+            excluded_untracked = [p for p in orig_untracked_files if p in ignored]
+            excluded_diffs = [p for p in orig_diff_files if p in ignored]
+            for rel in excluded_untracked:
+                raw_bytes = _read_regular_file_bytes(work, rel)
+                add_n, _ = _diff_line_counts(None, raw_bytes)
+                changes.added_lines = max(0, changes.added_lines - add_n)
+            if not base and excluded_diffs and ws.baseline_dir is not None:
+                for rel in excluded_diffs:
+                    before_bytes = _read_regular_file_bytes(ws.baseline_dir, rel)
+                    after_bytes = _read_regular_file_bytes(work, rel)
+                    add_n, rem_n = _diff_line_counts(before_bytes, after_bytes)
+                    changes.added_lines = max(0, changes.added_lines - add_n)
+                    changes.removed_lines = max(0, changes.removed_lines - rem_n)
+            changes.diff_files = [p for p in orig_diff_files if p not in ignored]
+            changes.untracked_files = [p for p in orig_untracked_files if p not in ignored]
             changes.scope_violations = [p for p in changes.scope_violations if p not in ignored]
-            return changes, untouched_hydrated
+            hydrated_unrestorable: list[str] = []
+            if base and check_hydrated_baseline and missing_or_changed_hydrated:
+                for rel in missing_or_changed_hydrated:
+                    if _is_hydrated_violation(rel):
+                        hydrated_unrestorable.append(rel)
+                if hydrated_unrestorable:
+                    changes.scope_violations = sorted(set(changes.scope_violations) | set(hydrated_unrestorable))
+            return changes, untouched_hydrated, sorted(set(hydrated_unrestorable))
 
         freeze_dir = resolve_freeze_dir(run_dir, base_commit=ws.base_commit, frozen_paths=patterns)
-        before, _ = observe()
+        before, _, hydrated_unrestorable_violations = observe(check_hydrated_baseline=True)
         tampered = detect_test_tampering(work_dir=work, freeze_dir=freeze_dir)
         if (files_touched and not (before.diff_files or before.untracked_files or before.reparse_violations
-                                  or before.head_moved or tampered)):
+                                  or before.head_moved or before.scope_violations or tampered)):
             claimed_paths = {Path(p).as_posix() for p in files_touched}
             if base:
                 _, top, _ = detect_git_repo(project)
@@ -1319,11 +1699,12 @@ def verify_native_write_submission(task_row: dict, run_row: dict, brief: TaskBri
             protected_paths=contract.protected_paths, allow_dependency_changes=brief.allow_dependency_changes,
             baseline_snapshot_dir=snapshot,
         )
-        after, after_untouched_hydrated = observe()
+        after, after_untouched_hydrated, _ = observe(check_hydrated_baseline=False)
         obs.diff_files, obs.untracked_files = after.diff_files, after.untracked_files
         obs.added_lines, obs.removed_lines = after.added_lines, after.removed_lines
         obs.scope_violations = sorted(set(before.scope_violations) | set(reverted.protected_violations))
-        obs.reverted_violations, obs.revert_failures = reverted.reverted_files, reverted.revert_failures
+        obs.reverted_violations = reverted.reverted_files
+        obs.revert_failures = sorted(set(reverted.revert_failures) | set(hydrated_unrestorable_violations))
         obs.reverted_patch_ref = reverted.reverted_patch_ref
         obs.reparse_violations = sorted(set(before.reparse_violations) | set(after.reparse_violations))
         obs.head_moved = before.head_moved or after.head_moved

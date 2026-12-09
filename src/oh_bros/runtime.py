@@ -15,7 +15,9 @@ import os
 import posixpath
 import queue
 import re
+import stat
 import subprocess
+import sys
 import zlib
 from collections import deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -28,7 +30,7 @@ from threading import RLock, Thread
 from time import perf_counter
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from oh_bros.contracts import (
     AcceptanceCriterion,
@@ -55,8 +57,6 @@ from oh_bros.workspace.integrator import (
     IntegrationOutcome,
     _collect_integration_checks,
     _git,
-    _hydration_manifest_allowed_reparse,
-    _hydration_manifest_copied_files,
     _integrated_changed_files,
     _integrated_write_tasks,
     _integration_state_id,
@@ -65,7 +65,11 @@ from oh_bros.workspace.integrator import (
     integrate_accepted_tasks,
     integrate_batch,
 )
-from oh_bros.workspace.isolation import is_reparse_or_symlink
+from oh_bros.workspace.isolation import (
+    _norm_link_target,
+    _strip_extended_fs_prefix,
+    is_reparse_or_symlink,
+)
 from oh_bros.workspace.project_contract import load_project_contract
 from oh_bros.workspace.scope_lock import path_matches_pattern
 
@@ -146,6 +150,21 @@ _GIT_BASE85_ALPHABET = (
 _GIT_BASE85_DECODE: dict[str, int] = {ch: idx for idx, ch in enumerate(_GIT_BASE85_ALPHABET)}
 _MAX_BINARY_STANZA_INFLATED_BYTES = 64 * 1024 * 1024
 _DOC_ONLY_SUFFIXES = frozenset({".md", ".markdown", ".rst", ".txt", ".adoc"})
+_BUILD_OR_DEPENDENCY_FILENAMES = frozenset(
+    {
+        "cmakelists.txt",
+        "requirements.txt",
+        "constraints.txt",
+        "pip.conf",
+        "pyproject.toml",
+        "setup.cfg",
+        "makefile",
+        "gnumakefile",
+    }
+)
+_BUILD_OR_DEPENDENCY_TXT_RE = re.compile(
+    r"^(?:requirements|constraints)[._-].+\.txt$|^.+[._-](?:requirements|constraints)\.txt$"
+)
 _BINARY_ASSET_SUFFIXES = frozenset(
     {
         ".png",
@@ -163,16 +182,6 @@ _BINARY_ASSET_SUFFIXES = frozenset(
         ".ttf",
         ".otf",
         ".eot",
-        ".bin",
-        ".raw",
-        ".dat",
-        ".zip",
-        ".gz",
-        ".tar",
-        ".tgz",
-        ".bz2",
-        ".xz",
-        ".7z",
         ".mp3",
         ".mp4",
         ".wav",
@@ -180,23 +189,6 @@ _BINARY_ASSET_SUFFIXES = frozenset(
         ".webm",
         ".avi",
         ".mov",
-        ".wasm",
-        ".pyc",
-        ".pyo",
-        ".so",
-        ".dll",
-        ".dylib",
-        ".exe",
-        ".sqlite",
-        ".db",
-        ".parquet",
-        ".feather",
-        ".arrow",
-        ".npy",
-        ".npz",
-        ".pkl",
-        ".onnx",
-        ".pt",
     }
 )
 _PATHS_OVERRIDE_LOCK = RLock()
@@ -401,12 +393,48 @@ def _override_paths_env(
                     os.environ[key] = old
 
 
+def _has_git_segment(rel_path: str) -> bool:
+    """Return True if any path component resolves to `.git` (case-insensitive, trailing dots/spaces stripped)."""
+    return any(
+        part.rstrip(". ").lower() == ".git"
+        for part in rel_path.replace("\\", "/").split("/")
+        if part
+    )
+
+
+def _clean_raw_rel(path: str, *, strip_trailing_slash: bool = False) -> str:
+    """Normalize path separators and leading `./` WITHOUT stripping leading/trailing spaces or literal quotes."""
+    if not path or "\0" in path:
+        return ""
+    text = path.replace("\\", "/")
+    had_trailing_slash = text.endswith("/")
+    while text.startswith("./"):
+        text = text[2:]
+    if not text or text.startswith("/"):
+        return ""
+    if len(text) >= 2 and text[1] == ":":
+        return ""
+    parts: list[str] = []
+    for part in text.split("/"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            return ""
+        parts.append(part)
+    if not parts:
+        return ""
+    joined = "/".join(parts)
+    if had_trailing_slash and not strip_trailing_slash:
+        return joined + "/"
+    return joined
+
+
 def _is_untracked_scratch_path(path: str) -> bool:
-    """Return True only for exact untracked hydration/harness scratch entries (never `.oh-bros.yaml`, deferred marker, or arbitrary `.oh-bros-*` paths)."""
-    rel = path.replace("\\", "/").strip().strip('"')
+    """Return True only for exact untracked hydration/harness scratch entries (preserving raw spaces/quotes)."""
+    rel = path.replace("\\", "/")
     parts = [part for part in rel.split("/") if part not in ("", ".")]
     if not parts:
-        return True
+        return False
     if parts[-1] == _DEFERRED_MARKER:
         return False
     if any(part in _GIT_UNTRACKED_SCRATCH_DIRS for part in parts):
@@ -414,74 +442,241 @@ def _is_untracked_scratch_path(path: str) -> bool:
     return parts[-1] in _GIT_UNTRACKED_SCRATCH_FILES
 
 
-def _load_hydration_managed_paths(run_dir: Path | None) -> tuple[set[str], set[str]]:
-    """Return `(copied_files, allowed_reparse_paths)` recorded in `hydration_manifest.json`."""
+def _scratch_path_is_unapproved_reparse(worktree: Path, rel_path: str) -> bool:
+    """Return True if a scratch path or its scratch directory itself is an unapproved symlink/reparse point."""
+    clean = _clean_raw_rel(rel_path, strip_trailing_slash=True)
+    if not clean:
+        return False
+    cur = worktree
+    for part in clean.split("/"):
+        cur = cur / part
+        if part in _GIT_UNTRACKED_SCRATCH_DIRS:
+            return _is_symlink_or_reparse(cur)
+        if _is_symlink_or_reparse(cur):
+            return True
+    return False
+
+
+def _load_hydration_managed_paths(run_dir: Path | None) -> tuple[set[str], dict[str, str]]:
+    """Return `(copied_files, allowed_reparse_targets)` recorded in `hydration_manifest.json`."""
     if run_dir is None:
-        return set(), set()
-    copied = {
-        norm
-        for raw in _hydration_manifest_copied_files(run_dir)
-        if (norm := _normalize_rel(raw).rstrip("/")) and Path(norm).name != _DEFERRED_MARKER
-    }
-    reparse = {
-        norm
-        for raw in _hydration_manifest_allowed_reparse(run_dir)
-        if (norm := _normalize_rel(raw).rstrip("/")) and Path(norm).name != _DEFERRED_MARKER
-    }
-    return copied, reparse
+        return set(), {}
+    integration_dir = run_dir / "integration"
+    hydration_dir = integration_dir / "hydration"
+    manifest = hydration_dir / "hydration_manifest.json"
+    if (
+        _is_symlink_or_reparse(run_dir)
+        or _is_symlink_or_reparse(integration_dir)
+        or _is_symlink_or_reparse(hydration_dir)
+        or _is_symlink_or_reparse(manifest)
+    ):
+        return set(), {}
+    try:
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return set(), {}
+    if not isinstance(data, dict):
+        return set(), {}
+
+    copied: set[str] = set()
+    for key in ("copied_env_files", "copied_files"):
+        entries = data.get(key)
+        if not isinstance(entries, list):
+            continue
+        for item in entries:
+            if not isinstance(item, str):
+                continue
+            clean = _clean_raw_rel(item, strip_trailing_slash=True)
+            if clean and not _has_git_segment(clean) and clean.rsplit("/", 1)[-1] != _DEFERRED_MARKER:
+                copied.add(clean)
+
+    approved_targets: dict[str, str] = {}
+    reparse_entries = data.get("allowed_reparse")
+    if isinstance(reparse_entries, list):
+        for item in reparse_entries:
+            if not isinstance(item, Mapping):
+                continue
+            raw_rel = item.get("rel_path")
+            raw_target = item.get("normalized_target") or item.get("resolved_target")
+            if not isinstance(raw_rel, str) or not isinstance(raw_target, str) or not raw_target.strip():
+                continue
+            clean = _clean_raw_rel(raw_rel, strip_trailing_slash=True)
+            norm_target = _norm_link_target(raw_target.strip())
+            if (
+                clean
+                and norm_target
+                and not _has_git_segment(clean)
+                and clean.rsplit("/", 1)[-1] != _DEFERRED_MARKER
+            ):
+                approved_targets[clean] = norm_target
+
+    targets_map = data.get("allowed_reparse_targets")
+    if isinstance(targets_map, Mapping):
+        for raw_rel, raw_target in targets_map.items():
+            if not isinstance(raw_rel, str):
+                continue
+            clean = _clean_raw_rel(raw_rel, strip_trailing_slash=True)
+            if not clean or _has_git_segment(clean) or clean.rsplit("/", 1)[-1] == _DEFERRED_MARKER:
+                continue
+            if not isinstance(raw_target, str) or not raw_target.strip():
+                approved_targets.pop(clean, None)
+                continue
+            norm_target = _norm_link_target(raw_target.strip())
+            if norm_target:
+                approved_targets[clean] = norm_target
+            else:
+                approved_targets.pop(clean, None)
+
+    return copied, approved_targets
+
+
+def _is_approved_reparse_link(
+    worktree: Path,
+    rel_path: str,
+    approved_targets: Mapping[str, str],
+) -> bool:
+    """Return True iff `worktree / rel_path` is an actual reparse/symlink matching its approved target and type."""
+    raw_norm = _clean_raw_rel(rel_path, strip_trailing_slash=False)
+    if not raw_norm:
+        return False
+    require_dir = raw_norm.endswith("/")
+    clean_rel = raw_norm.rstrip("/")
+    if not clean_rel or _has_git_segment(clean_rel) or clean_rel.rsplit("/", 1)[-1] == _DEFERRED_MARKER:
+        return False
+    expected = approved_targets.get(clean_rel)
+    if not isinstance(expected, str) or not expected.strip():
+        return False
+    expected_norm = _norm_link_target(expected.strip())
+    if not expected_norm:
+        return False
+    parts = clean_rel.split("/")
+    cur = worktree
+    for ancestor in parts[:-1]:
+        cur = cur / ancestor
+        try:
+            if is_reparse_or_symlink(cur):
+                return False
+        except OSError:
+            return False
+    full = cur / parts[-1]
+    try:
+        if not is_reparse_or_symlink(full):
+            return False
+        raw_target = os.readlink(full)
+        link_st = os.lstat(full)
+    except (OSError, NotImplementedError):
+        return False
+    actual_norm = _norm_link_target(raw_target)
+    if actual_norm != expected_norm:
+        clean_actual = _strip_extended_fs_prefix(raw_target)
+        matched = False
+        if os.path.isabs(clean_actual):
+            cand = os.path.normpath(clean_actual)
+            if _norm_link_target(cand) == expected_norm:
+                matched = True
+        else:
+            parent_abs = os.path.abspath(os.fspath(full.parent))
+            parent_real = os.path.realpath(os.fspath(full.parent))
+            for base_dir in (parent_abs, parent_real):
+                cand = os.path.normpath(os.path.join(base_dir, clean_actual))
+                if _norm_link_target(cand) == expected_norm:
+                    matched = True
+                    break
+        if not matched:
+            return False
+    try:
+        target_st = os.stat(full)
+    except OSError:
+        return False
+    target_is_dir = stat.S_ISDIR(target_st.st_mode)
+    target_is_file = stat.S_ISREG(target_st.st_mode)
+    if not (target_is_dir or target_is_file):
+        return False
+    if require_dir and not target_is_dir:
+        return False
+    if sys.platform == "win32":
+        link_attrs = int(getattr(link_st, "st_file_attributes", 0))
+        link_is_dir = bool(link_attrs & 0x10) or stat.S_ISDIR(link_st.st_mode)
+        if link_is_dir != target_is_dir:
+            return False
+    return True
 
 
 def _is_hydration_managed_path(
     worktree: Path,
     rel_path: str,
     copied_files: set[str],
-    allowed_reparse: set[str],
+    allowed_reparse: Mapping[str, str],
 ) -> bool:
     if not copied_files and not allowed_reparse:
         return False
-    norm = _normalize_rel(rel_path)
+    norm = _clean_raw_rel(rel_path, strip_trailing_slash=False)
     if not norm:
         return False
     is_dir_entry = norm.endswith("/")
     clean = norm.rstrip("/")
-    if not clean or clean == ".." or clean.startswith("../") or Path(clean).name == _DEFERRED_MARKER:
+    if not clean or _has_git_segment(clean) or clean.rsplit("/", 1)[-1] == _DEFERRED_MARKER:
         return False
-    if clean in allowed_reparse or any(clean.startswith(f"{d}/") for d in allowed_reparse):
-        return True
+    if clean in allowed_reparse:
+        return _is_approved_reparse_link(worktree, norm, allowed_reparse)
+    matching_ancestors = [d for d in allowed_reparse if clean.startswith(f"{d}/")]
+    if matching_ancestors:
+        return all(_is_approved_reparse_link(worktree, f"{d}/", allowed_reparse) for d in matching_ancestors)
     if not is_dir_entry:
-        return clean in copied_files and not _is_symlink_or_reparse(worktree / clean)
+        return clean in copied_files and not _is_symlink_or_reparse(worktree.joinpath(*clean.split("/")))
     prefix = f"{clean}/"
     has_managed_child = any(p.startswith(prefix) for p in copied_files) or any(
         d.startswith(prefix) for d in allowed_reparse
     )
     if not has_managed_child:
         return False
-    dir_path = worktree / clean
-    if not dir_path.is_dir():
+    dir_path = worktree.joinpath(*clean.split("/"))
+    if _is_symlink_or_reparse(dir_path) or not dir_path.is_dir():
         return False
     found_any = False
-    for root, dirs, files in os.walk(dir_path, followlinks=False):
+    walk_failed = False
+
+    def _on_walk_error(_exc: OSError) -> None:
+        nonlocal walk_failed
+        walk_failed = True
+
+    for root, dirs, files in os.walk(dir_path, followlinks=False, onerror=_on_walk_error):
+        if walk_failed:
+            return False
         root_p = Path(root)
         kept_dirs: list[str] = []
         for dname in dirs:
             dpath = root_p / dname
             drel = dpath.relative_to(worktree).as_posix()
-            if _is_untracked_scratch_path(drel) or drel in allowed_reparse:
+            if drel in allowed_reparse:
+                if not _is_approved_reparse_link(worktree, f"{drel}/", allowed_reparse):
+                    return False
                 found_any = True
                 continue
             if _is_symlink_or_reparse(dpath):
                 return False
+            if _is_untracked_scratch_path(drel):
+                found_any = True
+                continue
             kept_dirs.append(dname)
         dirs[:] = kept_dirs
         for fname in files:
             fpath = root_p / fname
             frel = fpath.relative_to(worktree).as_posix()
             found_any = True
-            if _is_untracked_scratch_path(frel) or frel in allowed_reparse:
+            if frel in allowed_reparse:
+                if not _is_approved_reparse_link(worktree, frel, allowed_reparse):
+                    return False
                 continue
-            if frel in copied_files and not _is_symlink_or_reparse(fpath):
+            if _is_symlink_or_reparse(fpath):
+                return False
+            if _is_untracked_scratch_path(frel):
+                continue
+            if frel in copied_files:
                 continue
             return False
+    if walk_failed:
+        return False
     return found_any
 
 
@@ -502,9 +697,9 @@ def _git_worktree_unclean(worktree: Path, *, run_dir: Path | None = None) -> lis
         if not entry_bytes:
             continue
         entry = os.fsdecode(entry_bytes)
-        if len(entry) < 4:
-            if entry.strip():
-                unclean.append(entry.strip())
+        if len(entry) < 4 or entry[2] != " ":
+            if entry:
+                unclean.append(entry)
             continue
         status_code = entry[:2]
         rel_path = entry[3:]
@@ -512,7 +707,19 @@ def _git_worktree_unclean(worktree: Path, *, run_dir: Path | None = None) -> lis
         if status_code not in ("??", "!!"):
             unclean.append(entry)
             continue
-        if _is_untracked_scratch_path(rel_path):
+        norm_rel = _clean_raw_rel(rel_path, strip_trailing_slash=False)
+        clean_rel = norm_rel.rstrip("/")
+        if clean_rel and (
+            clean_rel in allowed_reparse
+            or any(clean_rel.startswith(f"{cand}/") for cand in allowed_reparse)
+        ):
+            if _is_hydration_managed_path(worktree, rel_path, copied_files, allowed_reparse):
+                continue
+            unclean.append(entry)
+            continue
+        if _is_untracked_scratch_path(rel_path) and not _scratch_path_is_unapproved_reparse(
+            worktree, rel_path
+        ):
             continue
         if _is_hydration_managed_path(worktree, rel_path, copied_files, allowed_reparse):
             continue
@@ -578,9 +785,27 @@ def _strip_inline_comment(line: str) -> str:
     return line
 
 
-def _is_doc_only_path(rel: str) -> bool:
+def _is_build_or_dependency_path(rel: str) -> bool:
     norm = _normalize_rel(rel).lower()
     if not norm:
+        return False
+    parts = [part for part in norm.split("/") if part]
+    if not parts:
+        return False
+    name = parts[-1]
+    if name in _BUILD_OR_DEPENDENCY_FILENAMES:
+        return True
+    if name.endswith(".txt"):
+        if _BUILD_OR_DEPENDENCY_TXT_RE.match(name) is not None:
+            return True
+        if any(seg in ("requirements", "constraints") for seg in parts[:-1]):
+            return True
+    return False
+
+
+def _is_doc_only_path(rel: str) -> bool:
+    norm = _normalize_rel(rel).lower()
+    if not norm or _is_build_or_dependency_path(norm):
         return False
     return Path(norm).suffix in _DOC_ONLY_SUFFIXES
 
@@ -1481,15 +1706,14 @@ def detect_one_way_door(
                     "head_moved": observed.head_moved,
                 },
             )
-    else:
-        raw_violations, raw_payload = _extract_raw_observed_violations(task_row)
-        if raw_violations:
-            return OneWayDoorInterrupt(
-                reason="scope_or_tampering_violation",
-                task_id=task_id,
-                detail="Observed scope/tampering violation: " + ", ".join(raw_violations),
-                escalation_payload=raw_payload,
-            )
+    raw_violations, raw_payload = _extract_raw_observed_violations(task_row)
+    if raw_violations:
+        return OneWayDoorInterrupt(
+            reason="scope_or_tampering_violation",
+            task_id=task_id,
+            detail="Observed scope/tampering violation: " + ", ".join(raw_violations),
+            escalation_payload=raw_payload,
+        )
 
     if same_cause_halt or _is_same_cause_halt(task_row, observed):
         return OneWayDoorInterrupt(
@@ -3515,6 +3739,348 @@ class AutonomousDagRuntime:
         return interrupt
 
     @classmethod
+    def _inspect_persisted_row_interrupt(
+        cls,
+        *,
+        task_id: str,
+        row: Mapping[str, Any],
+        contract_paths: Sequence[str],
+        expected_run_id: str,
+        row_attempt: int | None,
+        live_attempt: int | None,
+        live_state: TaskState | None,
+    ) -> OneWayDoorInterrupt | None:
+        """Independently inspect persisted ledger evidence (`result_json` / `observed_json`) for this attempt.
+
+        Ensures a clean live `TaskExecutionResult` can NEVER mask persisted tampering, scope,
+        security, failed-check, or corrupt-ledger violations recorded for the same attempt.
+        """
+        candidates: list[OneWayDoorInterrupt] = []
+        row_state = str(row.get("state") or "")
+        committed_states = (
+            TaskState.SUCCEEDED.value,
+            TaskState.FAILED.value,
+            TaskState.NEEDS_DECISION.value,
+            TaskState.INTERRUPTED.value,
+            TaskState.ACCEPTED.value,
+        )
+        is_committed_row = row_state in committed_states
+        effective_attempt = row_attempt if row_attempt is not None else live_attempt
+
+        def _has_failed_raw_checks(raw_obs_obj: Mapping[str, Any]) -> bool:
+            raw_checks = raw_obs_obj.get("checks")
+            if not isinstance(raw_checks, list):
+                return False
+            return any(isinstance(item, Mapping) and item.get("passed") is False for item in raw_checks)
+
+        def _extract_raw_obs_dict_violations(
+            raw_obs_obj: Mapping[str, Any],
+        ) -> tuple[list[str], dict[str, Any]]:
+            def _str_list(key: str) -> list[str]:
+                val = raw_obs_obj.get(key)
+                if isinstance(val, list):
+                    return [str(item) for item in val if item is not None]
+                return []
+
+            test_tampering = bool(raw_obs_obj.get("test_tampering_detected"))
+            scope_violations = _str_list("scope_violations")
+            reverted_violations = _str_list("reverted_violations")
+            reparse_violations = _str_list("reparse_violations")
+            head_moved = bool(raw_obs_obj.get("head_moved"))
+            revert_failures = _str_list("revert_failures")
+            tampered_files = _str_list("tampered_files")
+            violations: list[str] = []
+            if test_tampering:
+                violations.append("test_tampering_detected")
+            if scope_violations:
+                violations.append("scope_violations")
+            if reverted_violations:
+                violations.append("reverted_violations")
+            if reparse_violations:
+                violations.append("reparse_violations")
+            if head_moved:
+                violations.append("head_moved")
+            if revert_failures:
+                violations.append("revert_failures")
+            if not violations:
+                return [], {}
+            return violations, {
+                "violations": violations,
+                "scope_violations": scope_violations,
+                "reverted_violations": reverted_violations,
+                "tampered_files": tampered_files,
+                "reparse_violations": reparse_violations,
+                "revert_failures": revert_failures,
+                "head_moved": head_moved,
+            }
+
+        def _inspect_observed_mapping(
+            raw_obs_obj: Any,
+            *,
+            source_label: str,
+            persisted_state: TaskState | None = None,
+            persisted_claimed: Any = None,
+        ) -> None:
+            if not isinstance(raw_obs_obj, Mapping):
+                candidates.append(
+                    OneWayDoorInterrupt(
+                        reason="delivery_gate_unmet",
+                        task_id=task_id,
+                        detail=f"Persisted ledger {source_label} is invalid; refusing auto-accept.",
+                        escalation_payload={
+                            "source": source_label,
+                            "row_state": row_state,
+                            "attempt": effective_attempt,
+                        },
+                    )
+                )
+                return
+            raw_violations, raw_payload = _extract_raw_obs_dict_violations(raw_obs_obj)
+            if raw_violations:
+                candidates.append(
+                    OneWayDoorInterrupt(
+                        reason="scope_or_tampering_violation",
+                        task_id=task_id,
+                        detail="Persisted ledger observed scope/tampering violation: " + ", ".join(raw_violations),
+                        escalation_payload=raw_payload,
+                    )
+                )
+            if bool(raw_obs_obj.get("same_cause_triggered")):
+                candidates.append(
+                    OneWayDoorInterrupt(
+                        reason="same_cause_halt",
+                        task_id=task_id,
+                        detail="Persisted ledger observed report triggered same-cause halt.",
+                    )
+                )
+            raw_map = dict(raw_obs_obj)
+            obs_model: ObservedReport | None = None
+            if _is_valid_raw_observed(raw_map):
+                obs_for_model = dict(raw_map)
+                if "agent_id" not in obs_for_model and row.get("agent_id"):
+                    obs_for_model["agent_id"] = str(row["agent_id"])
+                if "family" not in obs_for_model and row.get("family"):
+                    obs_for_model["family"] = str(row["family"])
+                try:
+                    obs_model = ObservedReport.model_validate(obs_for_model)
+                except (ValidationError, TypeError, ValueError):
+                    obs_model = None
+            if obs_model is None:
+                if live_state == TaskState.SUCCEEDED or is_committed_row:
+                    candidates.append(
+                        OneWayDoorInterrupt(
+                            reason="delivery_gate_unmet",
+                            task_id=task_id,
+                            detail=f"Persisted ledger {source_label} failed observed validation; refusing auto-accept.",
+                            escalation_payload={
+                                "source": source_label,
+                                "row_state": row_state,
+                                "attempt": effective_attempt,
+                            },
+                        )
+                    )
+                return
+            owd = cls._inspect_row_for_interrupt(
+                task_id=task_id,
+                row=row,
+                observed=obs_model,
+                contract_paths=contract_paths,
+                result_state=persisted_state,
+                claimed=persisted_claimed,
+            )
+            if owd is not None:
+                candidates.append(owd)
+            if live_state == TaskState.SUCCEEDED and (
+                any(not chk.passed for chk in obs_model.checks) or _has_failed_raw_checks(raw_map)
+            ):
+                failed_ids = [chk.id for chk in obs_model.checks if not chk.passed]
+                candidates.append(
+                    OneWayDoorInterrupt(
+                        reason="delivery_gate_unmet",
+                        task_id=task_id,
+                        detail=(
+                            f"Persisted ledger {source_label} recorded failed verification check(s); "
+                            "refusing auto-accept despite clean live result."
+                        ),
+                        escalation_payload={
+                            "source": source_label,
+                            "failed_checks": failed_ids,
+                            "row_state": row_state,
+                            "attempt": effective_attempt,
+                        },
+                    )
+                )
+
+        # 1. Inspect persisted `result_json` (canonical SQLite ledger column).
+        raw_result = row.get("result_json")
+        if isinstance(raw_result, str) and raw_result.strip():
+            try:
+                persisted_doc = json.loads(raw_result)
+            except ValueError:
+                persisted_doc = None
+            if not isinstance(persisted_doc, dict):
+                if is_committed_row or live_state == TaskState.SUCCEEDED:
+                    candidates.append(
+                        OneWayDoorInterrupt(
+                            reason="delivery_gate_unmet",
+                            task_id=task_id,
+                            detail="Persisted ledger result_json is malformed JSON; refusing auto-accept.",
+                            escalation_payload={"row_state": row_state, "attempt": effective_attempt},
+                        )
+                    )
+            else:
+                skip_stale_result = False
+                if effective_attempt is not None and "attempt" in persisted_doc:
+                    p_attempt = persisted_doc.get("attempt")
+                    if (
+                        isinstance(p_attempt, int)
+                        and not isinstance(p_attempt, bool)
+                        and p_attempt < effective_attempt
+                        and not is_committed_row
+                    ):
+                        skip_stale_result = True
+                    elif (
+                        not isinstance(p_attempt, int)
+                        or isinstance(p_attempt, bool)
+                        or p_attempt != effective_attempt
+                    ):
+                        if is_committed_row or live_state == TaskState.SUCCEEDED:
+                            candidates.append(
+                                OneWayDoorInterrupt(
+                                    reason="delivery_gate_unmet",
+                                    task_id=task_id,
+                                    detail=(
+                                        "Persisted ledger result_json attempt mismatches current attempt "
+                                        f"(expected {effective_attempt!r}, got {p_attempt!r})."
+                                    ),
+                                    escalation_payload={
+                                        "expected_attempt": effective_attempt,
+                                        "persisted_attempt": p_attempt,
+                                        "row_state": row_state,
+                                    },
+                                )
+                            )
+                        skip_stale_result = True
+                if not skip_stale_result:
+                    if "task_id" in persisted_doc:
+                        p_tid = persisted_doc.get("task_id")
+                        if not isinstance(p_tid, str) or p_tid.strip() != task_id:
+                            candidates.append(
+                                OneWayDoorInterrupt(
+                                    reason="delivery_gate_unmet",
+                                    task_id=task_id,
+                                    detail=(
+                                        "Persisted ledger result_json task_id mismatch "
+                                        f"(expected {task_id!r}, got {p_tid!r})."
+                                    ),
+                                )
+                            )
+                            skip_stale_result = True
+                    if not skip_stale_result and expected_run_id and "run_id" in persisted_doc:
+                        p_rid = persisted_doc.get("run_id")
+                        if not isinstance(p_rid, str) or p_rid.strip() != expected_run_id:
+                            candidates.append(
+                                OneWayDoorInterrupt(
+                                    reason="delivery_gate_unmet",
+                                    task_id=task_id,
+                                    detail=(
+                                        "Persisted ledger result_json run_id mismatch "
+                                        f"(expected {expected_run_id!r}, got {p_rid!r})."
+                                    ),
+                                )
+                            )
+                            skip_stale_result = True
+                if not skip_stale_result:
+                    raw_p_state = persisted_doc.get("state")
+                    persisted_state: TaskState | None = None
+                    if isinstance(raw_p_state, str) and raw_p_state.strip():
+                        try:
+                            persisted_state = TaskState(raw_p_state.strip())
+                        except ValueError:
+                            if live_state == TaskState.SUCCEEDED or is_committed_row:
+                                candidates.append(
+                                    OneWayDoorInterrupt(
+                                        reason="delivery_gate_unmet",
+                                        task_id=task_id,
+                                        detail=f"Persisted ledger result_json has invalid state {raw_p_state!r}.",
+                                    )
+                                )
+                    if str(persisted_doc.get("halt") or "").strip().lower() == "same_cause":
+                        candidates.append(
+                            OneWayDoorInterrupt(
+                                reason="same_cause_halt",
+                                task_id=task_id,
+                                detail="Persisted ledger result_json recorded same_cause halt.",
+                            )
+                        )
+                    persisted_claimed = persisted_doc.get("claimed")
+                    if "observed" in persisted_doc or is_committed_row:
+                        _inspect_observed_mapping(
+                            persisted_doc.get("observed"),
+                            source_label="result_json.observed",
+                            persisted_state=persisted_state,
+                            persisted_claimed=persisted_claimed,
+                        )
+                    if (
+                        live_state == TaskState.SUCCEEDED
+                        and persisted_state is not None
+                        and persisted_state != TaskState.SUCCEEDED
+                    ):
+                        candidates.append(
+                            OneWayDoorInterrupt(
+                                reason="delivery_gate_unmet",
+                                task_id=task_id,
+                                detail=(
+                                    f"Persisted ledger result_json recorded state {persisted_state.value!r} "
+                                    "while live result claimed 'succeeded'."
+                                ),
+                                escalation_payload={"persisted_state": persisted_state.value, "row_state": row_state},
+                            )
+                        )
+
+        # 2. Inspect persisted `observed_json` if present on the row.
+        raw_obs_json = row.get("observed_json")
+        if isinstance(raw_obs_json, str) and raw_obs_json.strip():
+            try:
+                parsed_obs_json = json.loads(raw_obs_json)
+            except ValueError:
+                parsed_obs_json = None
+            if not isinstance(parsed_obs_json, dict):
+                if is_committed_row or live_state == TaskState.SUCCEEDED:
+                    candidates.append(
+                        OneWayDoorInterrupt(
+                            reason="delivery_gate_unmet",
+                            task_id=task_id,
+                            detail="Persisted ledger observed_json is malformed JSON; refusing auto-accept.",
+                            escalation_payload={"row_state": row_state, "attempt": effective_attempt},
+                        )
+                    )
+            else:
+                _inspect_observed_mapping(parsed_obs_json, source_label="observed_json")
+
+        # 3. Persisted row state contradicts a live SUCCEEDED claim.
+        if live_state == TaskState.SUCCEEDED and row_state in (
+            TaskState.FAILED.value,
+            TaskState.CANCELLED.value,
+            TaskState.INTERRUPTED.value,
+        ):
+            candidates.append(
+                OneWayDoorInterrupt(
+                    reason="delivery_gate_unmet",
+                    task_id=task_id,
+                    detail=(
+                        f"Persisted ledger task state is {row_state!r} "
+                        "while live result claimed 'succeeded'."
+                    ),
+                    escalation_payload={"row_state": row_state, "attempt": effective_attempt},
+                )
+            )
+
+        if not candidates:
+            return None
+        return min(candidates, key=lambda item: _INTERRUPT_PRIORITY.get(item.reason, 99))
+
+    @classmethod
     def _run_wave_bounded(
         cls,
         ready: Sequence[str],
@@ -3542,6 +4108,7 @@ class AutonomousDagRuntime:
         immediate_owd = False
         failure_deadline: float | None = None
         wave_mark = clock.mark() if clock is not None else 0.0
+        in_on_task_complete = False
 
         work_queue: queue.SimpleQueue[tuple[Future[TaskExecutionResult], str] | None] = queue.SimpleQueue()
 
@@ -3568,176 +4135,204 @@ class AutonomousDagRuntime:
             worker_thread.start()
 
         try:
-            while in_flight or (pending and not stop_dispatch):
-                while not stop_dispatch and pending and len(in_flight) < workers:
-                    sid = pending.popleft()
-                    fut: Future[TaskExecutionResult] = Future()
-                    in_flight[fut] = sid
-                    work_queue.put((fut, task_map[sid]))
-                if not in_flight:
-                    break
-                wait_timeout: float | None = None
-                if failure_deadline is not None:
-                    wait_timeout = max(0.0, failure_deadline - perf_counter())
-                done, _ = wait(in_flight, timeout=wait_timeout, return_when=FIRST_COMPLETED)
-                if not done:
-                    # Grace window expired while a peer remains stalled after an earlier failure.
-                    pending.clear()
-                    for pending_fut in list(in_flight):
-                        if pending_fut.cancel():
-                            in_flight.pop(pending_fut, None)
-                    break
-
-                completed_cleanly = False
-                newly_failed = False
-                for future in done:
-                    sid = in_flight.pop(future)
-                    tid = task_map[sid]
-                    idx = order_index[sid]
-                    try:
-                        res = future.result()
-                    except Exception as exc:
-                        errors.append((idx, tid, exc))
-                        stop_dispatch = True
-                        newly_failed = True
+            try:
+                while in_flight or (pending and not stop_dispatch):
+                    while not stop_dispatch and pending and len(in_flight) < workers:
+                        sid = pending.popleft()
+                        fut: Future[TaskExecutionResult] = Future()
+                        in_flight[fut] = sid
+                        work_queue.put((fut, task_map[sid]))
+                    if not in_flight:
+                        break
+                    wait_timeout: float | None = None
+                    if failure_deadline is not None:
+                        wait_timeout = max(0.0, failure_deadline - perf_counter())
+                    done, _ = wait(in_flight, timeout=wait_timeout, return_when=FIRST_COMPLETED)
+                    if not done:
+                        # Grace window expired while a peer remains stalled after an earlier failure.
                         pending.clear()
                         for pending_fut in list(in_flight):
                             if pending_fut.cancel():
                                 in_flight.pop(pending_fut, None)
-                        continue
-                    except BaseException:
-                        pending.clear()
-                        for pending_fut in list(in_flight):
-                            if pending_fut.cancel():
-                                in_flight.pop(pending_fut, None)
-                        if in_flight:
-                            settled, _ = wait(in_flight, timeout=min(0.5, _FAILURE_PEER_GRACE_S))
-                            for settled_fut in settled:
-                                in_flight.pop(settled_fut, None)
-                        if clock is not None:
-                            clock.add(wave_mark)
-                            wave_mark = clock.mark()
-                        if on_task_complete is not None:
-                            on_task_complete()
-                        raise
+                        break
 
-                    row = ledger.get_task(tid) or {}
-                    rows_by_tid[tid] = row
-                    expected_run_id = (run_id or str(row.get("run_id") or "")).strip()
-                    res_task_id = str(getattr(res, "task_id", "") or "").strip() if res is not None else ""
-                    res_run_id = str(getattr(res, "run_id", "") or "").strip() if res is not None else ""
-                    res_attempt = getattr(res, "attempt", None) if res is not None else None
-                    raw_row_attempt = row.get("attempt")
-                    row_attempt: int | None = (
-                        raw_row_attempt
-                        if isinstance(raw_row_attempt, int)
-                        and not isinstance(raw_row_attempt, bool)
-                        and raw_row_attempt > 0
-                        else None
-                    )
-                    res_obs = getattr(res, "observed", None) if res is not None else None
-                    raw_obs_dict: Any = (
-                        res_obs.model_dump(mode="python")
-                        if isinstance(res_obs, ObservedReport)
-                        else res_obs
-                    )
-                    obs_valid = _is_valid_raw_observed(raw_obs_dict)
-                    row_state = str(row.get("state") or "")
-                    row_claimed_status = _extract_claimed_status(row, None)
+                    completed_cleanly = False
+                    newly_failed = False
+                    for future in done:
+                        sid = in_flight.pop(future)
+                        tid = task_map[sid]
+                        idx = order_index[sid]
+                        try:
+                            res = future.result()
+                        except Exception as exc:
+                            errors.append((idx, tid, exc))
+                            stop_dispatch = True
+                            newly_failed = True
+                            pending.clear()
+                            for pending_fut in list(in_flight):
+                                if pending_fut.cancel():
+                                    in_flight.pop(pending_fut, None)
+                            continue
 
-                    if res is None or res_task_id != tid or (expected_run_id and res_run_id != expected_run_id):
-                        interrupts.append(
-                            (
-                                idx,
-                                OneWayDoorInterrupt(
-                                    reason="delivery_gate_unmet",
-                                    task_id=tid,
-                                    detail=(
-                                        "Executor returned mismatched result identity "
-                                        f"(expected task_id={tid!r} run_id={expected_run_id!r}, "
-                                        f"got task_id={res_task_id!r} run_id={res_run_id!r})."
-                                    ),
-                                    escalation_payload={
-                                        "expected_task_id": tid,
-                                        "expected_run_id": expected_run_id,
-                                        "got_task_id": res_task_id,
-                                        "got_run_id": res_run_id,
-                                        "row_state": row_state,
-                                        "row_claimed_status": row_claimed_status,
-                                    },
-                                ),
-                            )
+                        row = ledger.get_task(tid) or {}
+                        rows_by_tid[tid] = row
+                        expected_run_id = (run_id or str(row.get("run_id") or "")).strip()
+                        res_task_id = str(getattr(res, "task_id", "") or "").strip() if res is not None else ""
+                        res_run_id = str(getattr(res, "run_id", "") or "").strip() if res is not None else ""
+                        res_attempt = getattr(res, "attempt", None) if res is not None else None
+                        live_attempt: int | None = (
+                            res_attempt
+                            if isinstance(res_attempt, int)
+                            and not isinstance(res_attempt, bool)
+                            and res_attempt > 0
+                            else None
                         )
-                        stop_dispatch = True
-                        immediate_owd = True
-                        pending.clear()
-                        for pending_fut in list(in_flight):
-                            if pending_fut.cancel():
-                                in_flight.pop(pending_fut, None)
-                        continue
-
-                    if row_state == TaskState.NEEDS_DECISION.value or row_claimed_status == "needs_decision":
-                        nd_payload: dict[str, Any] = {"state": row_state}
-                        if row_claimed_status == "needs_decision":
-                            nd_payload["claimed_status"] = "needs_decision"
-                        interrupts.append(
-                            (
-                                idx,
-                                OneWayDoorInterrupt(
-                                    reason="needs_decision",
-                                    task_id=tid,
-                                    detail=(
-                                        "Task reported needs_decision; explicit operator input is required."
-                                        if row_state == TaskState.NEEDS_DECISION.value
-                                        else "Task claimed.status is needs_decision; explicit operator input is required."
-                                    ),
-                                    escalation_payload=nd_payload,
-                                ),
-                            )
+                        raw_row_attempt = row.get("attempt")
+                        row_attempt: int | None = (
+                            raw_row_attempt
+                            if isinstance(raw_row_attempt, int)
+                            and not isinstance(raw_row_attempt, bool)
+                            and raw_row_attempt > 0
+                            else None
                         )
-                        stop_dispatch = True
-                        immediate_owd = True
-                        pending.clear()
-                        for pending_fut in list(in_flight):
-                            if pending_fut.cancel():
-                                in_flight.pop(pending_fut, None)
-                        continue
+                        raw_res_state = getattr(res, "state", None) if res is not None else None
+                        res_state: TaskState | None = None
+                        if isinstance(raw_res_state, TaskState):
+                            res_state = raw_res_state
+                        elif isinstance(raw_res_state, str) and raw_res_state.strip():
+                            try:
+                                res_state = TaskState(raw_res_state.strip())
+                            except ValueError:
+                                res_state = None
+                        res_obs = getattr(res, "observed", None) if res is not None else None
+                        validated_obs: ObservedReport | None = None
+                        obs_valid = False
+                        if isinstance(res_obs, ObservedReport):
+                            if _is_valid_raw_observed(res_obs.model_dump(mode="python")):
+                                validated_obs = res_obs
+                                obs_valid = True
+                        elif isinstance(res_obs, Mapping):
+                            raw_obs_map = dict(res_obs)
+                            if _is_valid_raw_observed(raw_obs_map):
+                                obs_for_model = dict(raw_obs_map)
+                                if "agent_id" not in obs_for_model and row.get("agent_id"):
+                                    obs_for_model["agent_id"] = str(row["agent_id"])
+                                if "family" not in obs_for_model and row.get("family"):
+                                    obs_for_model["family"] = str(row["family"])
+                                try:
+                                    validated_obs = ObservedReport.model_validate(obs_for_model)
+                                    obs_valid = True
+                                except (ValidationError, TypeError, ValueError):
+                                    validated_obs = None
+                                    obs_valid = False
+                        row_state = str(row.get("state") or "")
+                        row_claimed_status = _extract_claimed_status(row, None)
 
-                    if row_attempt is not None and (
-                        not isinstance(res_attempt, int)
-                        or isinstance(res_attempt, bool)
-                        or res_attempt != row_attempt
-                    ):
-                        interrupts.append(
-                            (
-                                idx,
-                                OneWayDoorInterrupt(
-                                    reason="delivery_gate_unmet",
-                                    task_id=tid,
-                                    detail=(
-                                        "Executor returned mismatched attempt "
-                                        f"(expected attempt={row_attempt!r}, got attempt={res_attempt!r})."
+                        if res is None or res_task_id != tid or (expected_run_id and res_run_id != expected_run_id):
+                            interrupts.append(
+                                (
+                                    idx,
+                                    OneWayDoorInterrupt(
+                                        reason="delivery_gate_unmet",
+                                        task_id=tid,
+                                        detail=(
+                                            "Executor returned mismatched result identity "
+                                            f"(expected task_id={tid!r} run_id={expected_run_id!r}, "
+                                            f"got task_id={res_task_id!r} run_id={res_run_id!r})."
+                                        ),
+                                        escalation_payload={
+                                            "expected_task_id": tid,
+                                            "expected_run_id": expected_run_id,
+                                            "got_task_id": res_task_id,
+                                            "got_run_id": res_run_id,
+                                            "row_state": row_state,
+                                            "row_claimed_status": row_claimed_status,
+                                        },
                                     ),
-                                    escalation_payload={
-                                        "expected_attempt": row_attempt,
-                                        "got_attempt": res_attempt,
-                                        "row_state": row_state,
-                                    },
-                                ),
+                                )
                             )
-                        )
-                        stop_dispatch = True
-                        immediate_owd = True
-                        pending.clear()
-                        for pending_fut in list(in_flight):
-                            if pending_fut.cancel():
-                                in_flight.pop(pending_fut, None)
-                        continue
+                            stop_dispatch = True
+                            immediate_owd = True
+                            pending.clear()
+                            for pending_fut in list(in_flight):
+                                if pending_fut.cancel():
+                                    in_flight.pop(pending_fut, None)
+                            continue
 
-                    if not obs_valid:
-                        interrupts.append(
-                            (
-                                idx,
+                        if row_state == TaskState.NEEDS_DECISION.value or row_claimed_status == "needs_decision":
+                            nd_payload: dict[str, Any] = {"state": row_state}
+                            if row_claimed_status == "needs_decision":
+                                nd_payload["claimed_status"] = "needs_decision"
+                            interrupts.append(
+                                (
+                                    idx,
+                                    OneWayDoorInterrupt(
+                                        reason="needs_decision",
+                                        task_id=tid,
+                                        detail=(
+                                            "Task reported needs_decision; explicit operator input is required."
+                                            if row_state == TaskState.NEEDS_DECISION.value
+                                            else "Task claimed.status is needs_decision; explicit operator input is required."
+                                        ),
+                                        escalation_payload=nd_payload,
+                                    ),
+                                )
+                            )
+                            stop_dispatch = True
+                            immediate_owd = True
+                            pending.clear()
+                            for pending_fut in list(in_flight):
+                                if pending_fut.cancel():
+                                    in_flight.pop(pending_fut, None)
+                            continue
+
+                        if row_attempt is not None and (
+                            not isinstance(res_attempt, int)
+                            or isinstance(res_attempt, bool)
+                            or res_attempt != row_attempt
+                        ):
+                            interrupts.append(
+                                (
+                                    idx,
+                                    OneWayDoorInterrupt(
+                                        reason="delivery_gate_unmet",
+                                        task_id=tid,
+                                        detail=(
+                                            "Executor returned mismatched attempt "
+                                            f"(expected attempt={row_attempt!r}, got attempt={res_attempt!r})."
+                                        ),
+                                        escalation_payload={
+                                            "expected_attempt": row_attempt,
+                                            "got_attempt": res_attempt,
+                                            "row_state": row_state,
+                                        },
+                                    ),
+                                )
+                            )
+                            stop_dispatch = True
+                            immediate_owd = True
+                            pending.clear()
+                            for pending_fut in list(in_flight):
+                                if pending_fut.cancel():
+                                    in_flight.pop(pending_fut, None)
+                            continue
+
+                        persisted_owd = cls._inspect_persisted_row_interrupt(
+                            task_id=tid,
+                            row=row,
+                            contract_paths=contract_paths,
+                            expected_run_id=expected_run_id,
+                            row_attempt=row_attempt,
+                            live_attempt=live_attempt,
+                            live_state=res_state,
+                        )
+
+                        task_interrupts: list[OneWayDoorInterrupt] = []
+                        if persisted_owd is not None:
+                            task_interrupts.append(persisted_owd)
+
+                        if not obs_valid or validated_obs is None:
+                            task_interrupts.append(
                                 OneWayDoorInterrupt(
                                     reason="delivery_gate_unmet",
                                     task_id=tid,
@@ -3749,75 +4344,116 @@ class AutonomousDagRuntime:
                                         "row_state": row_state,
                                         "attempt": row_attempt,
                                     },
-                                ),
+                                )
                             )
-                        )
-                        stop_dispatch = True
-                        immediate_owd = True
+                        elif res_state is None:
+                            task_interrupts.append(
+                                OneWayDoorInterrupt(
+                                    reason="delivery_gate_unmet",
+                                    task_id=tid,
+                                    detail=(
+                                        f"Executor returned invalid task state {raw_res_state!r}; "
+                                        "refusing auto-accept."
+                                    ),
+                                    escalation_payload={
+                                        "row_state": row_state,
+                                        "attempt": row_attempt,
+                                    },
+                                )
+                            )
+                        else:
+                            results[tid] = res
+                            live_owd = cls._inspect_row_for_interrupt(
+                                task_id=tid,
+                                row=row,
+                                observed=validated_obs,
+                                contract_paths=contract_paths,
+                                result_state=res_state,
+                                claimed=getattr(res, "claimed", None),
+                            )
+                            if live_owd is not None:
+                                task_interrupts.append(live_owd)
+
+                        if task_interrupts:
+                            best_task_owd = min(
+                                task_interrupts,
+                                key=lambda item: _INTERRUPT_PRIORITY.get(item.reason, 99),
+                            )
+                            interrupts.append((idx, best_task_owd))
+                            stop_dispatch = True
+                            immediate_owd = True
+                            pending.clear()
+                            for pending_fut in list(in_flight):
+                                if pending_fut.cancel():
+                                    in_flight.pop(pending_fut, None)
+                        elif res_state != TaskState.SUCCEEDED:
+                            non_succeeded.append((idx, tid, f"Task finished in state {res_state!r}."))
+                            stop_dispatch = True
+                            newly_failed = True
+                            pending.clear()
+                            for pending_fut in list(in_flight):
+                                if pending_fut.cancel():
+                                    in_flight.pop(pending_fut, None)
+                        else:
+                            completed_cleanly = True
+
+                    if immediate_owd:
+                        # Cancel unstarted futures and exit without waiting on stalled peers so
+                        # One-Way-Door decisions reach the operator immediately.
                         pending.clear()
                         for pending_fut in list(in_flight):
                             if pending_fut.cancel():
                                 in_flight.pop(pending_fut, None)
+                        break
+
+                    if newly_failed:
+                        if failure_deadline is None:
+                            failure_deadline = perf_counter() + _FAILURE_PEER_GRACE_S
+                        if in_flight:
+                            if clock is not None:
+                                clock.add(wave_mark)
+                                wave_mark = clock.mark()
+                            if on_task_complete is not None:
+                                in_on_task_complete = True
+                                try:
+                                    on_task_complete()
+                                finally:
+                                    in_on_task_complete = False
                         continue
 
-                    results[tid] = res
-                    owd = cls._inspect_row_for_interrupt(
-                        task_id=tid,
-                        row=row,
-                        observed=res.observed,
-                        contract_paths=contract_paths,
-                        result_state=res.state,
-                        claimed=res.claimed,
-                    )
-                    if owd is not None:
-                        interrupts.append((idx, owd))
-                        stop_dispatch = True
-                        immediate_owd = True
-                        pending.clear()
-                        for pending_fut in list(in_flight):
-                            if pending_fut.cancel():
-                                in_flight.pop(pending_fut, None)
-                    elif res.state != TaskState.SUCCEEDED:
-                        non_succeeded.append((idx, tid, f"Task finished in state {res.state!r}."))
-                        stop_dispatch = True
-                        newly_failed = True
-                        pending.clear()
-                        for pending_fut in list(in_flight):
-                            if pending_fut.cancel():
-                                in_flight.pop(pending_fut, None)
-                    else:
-                        completed_cleanly = True
-
-                if immediate_owd:
-                    # Cancel unstarted futures and exit without waiting on stalled peers so
-                    # One-Way-Door decisions reach the operator immediately.
-                    pending.clear()
-                    for pending_fut in list(in_flight):
-                        if pending_fut.cancel():
-                            in_flight.pop(pending_fut, None)
-                    break
-
-                if newly_failed:
-                    if failure_deadline is None:
-                        failure_deadline = perf_counter() + _FAILURE_PEER_GRACE_S
-                    if in_flight:
+                    if completed_cleanly and (in_flight or (pending and not stop_dispatch)):
                         if clock is not None:
                             clock.add(wave_mark)
                             wave_mark = clock.mark()
                         if on_task_complete is not None:
-                            on_task_complete()
-                    continue
-
-                if completed_cleanly and (in_flight or (pending and not stop_dispatch)):
-                    if clock is not None:
-                        clock.add(wave_mark)
-                        wave_mark = clock.mark()
-                    if on_task_complete is not None:
-                        on_task_complete()
-                    # While peers are still running in `in_flight`, worker execution overlaps this
-                    # save (zero dead air); only reset `wave_mark` after the save when no worker runs.
-                    if clock is not None and not in_flight:
-                        wave_mark = clock.mark()
+                            in_on_task_complete = True
+                            try:
+                                on_task_complete()
+                            finally:
+                                in_on_task_complete = False
+                        # While peers are still running in `in_flight`, worker execution overlaps this
+                        # save (zero dead air); only reset `wave_mark` after the save when no worker runs.
+                        if clock is not None and not in_flight:
+                            wave_mark = clock.mark()
+            except BaseException:
+                stop_dispatch = True
+                pending.clear()
+                for pending_fut in list(in_flight):
+                    if pending_fut.cancel():
+                        in_flight.pop(pending_fut, None)
+                if in_flight:
+                    try:
+                        settled, _ = wait(in_flight, timeout=min(0.5, _FAILURE_PEER_GRACE_S))
+                    except BaseException:
+                        settled = set()
+                    for settled_fut in settled:
+                        in_flight.pop(settled_fut, None)
+                if clock is not None:
+                    clock.add(wave_mark)
+                    wave_mark = clock.mark()
+                if on_task_complete is not None and not in_on_task_complete:
+                    on_task_complete()
+                raise
         finally:
             detach_workers = bool(in_flight)
             for _ in threads:
@@ -3883,9 +4519,36 @@ class AutonomousDagRuntime:
         ):
             return False, {}, "deferred verification marker is still pending"
 
+        def _non_git_manifest_error(state_id_val: str) -> str | None:
+            if not state_id_val.startswith("git:"):
+                tokens = [tok.lower() for tok in state_id_val.split(":")]
+                if "missing" in tokens:
+                    return f"non-Git integration manifest is missing in state_id: {state_id_val}"
+            integration_dir = run_dir / "integration"
+            manifest_path = integration_dir / "manifest.json"
+            if (
+                _is_symlink_or_reparse(run_dir)
+                or _is_symlink_or_reparse(integration_dir)
+                or _is_symlink_or_reparse(manifest_path)
+            ):
+                return f"non-Git integration manifest path is a symlink or reparse point: {manifest_path}"
+            if not manifest_path.is_file():
+                return f"missing non-Git integration manifest.json: {manifest_path}"
+            try:
+                manifest_doc = json.loads(manifest_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                return f"unreadable non-Git integration manifest.json: {exc}"
+            if not isinstance(manifest_doc, dict) or not isinstance(manifest_doc.get("files"), dict):
+                return "invalid non-Git integration manifest.json: missing dict 'files' field"
+            return None
+
         current_state_id = _integration_state_id(run_dir, int_wt, git=is_git)
         if current_state_id == "unknown" or current_state_id.endswith(":missing"):
             return False, {}, f"unreadable integration state: {current_state_id}"
+        if (not is_git or not current_state_id.startswith("git:")) and require_writers:
+            manifest_err = _non_git_manifest_error(current_state_id)
+            if manifest_err is not None:
+                return False, {}, manifest_err
 
         failure_marker = _read_verification_failure_marker(run_dir)
         if failure_marker is not None and (
@@ -3923,6 +4586,10 @@ class AutonomousDagRuntime:
         integrated_writers = _integrated_write_tasks(ledger.list_tasks(run_id))
         if require_writers and not integrated_writers:
             return False, {}, "no integrated write tasks found"
+        if (not is_git or not current_state_id.startswith("git:")) and integrated_writers:
+            manifest_err = _non_git_manifest_error(current_state_id)
+            if manifest_err is not None:
+                return False, {}, manifest_err
         if expected_write_task_ids is not None:
             integrated_ids = {str(task["task_id"]) for task, _ in integrated_writers}
             missing_writers = [tid for tid in expected_write_task_ids if tid not in integrated_ids]

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import ast
+import io
 import re
+import tokenize
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -40,7 +42,7 @@ _A1_MARKERS = re.compile(
 )
 _API_DECORATOR_RE = re.compile(
     r"^\s*@\s*(?:(?:functools\.)?cached_property|property|classmethod|staticmethod"
-    r"|(?:abc\.)?abstractmethod|[A-Za-z_]\w*\.(?:setter|deleter))\b"
+    r"|(?:abc\.)?abstractmethod|[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*\.(?:setter|deleter))\b"
 )
 _A2_RE = re.compile(
     r"(\b(?:threading|asyncio|multiprocessing)\s*\."
@@ -431,6 +433,8 @@ def _looks_like_parameter_line(text: str) -> bool:
 def _hunk_header_signature_changed(hunks: Sequence[_Hunk]) -> bool:
     """A public decl named by the hunk header plus a changed parameter line is an A1 signature edit."""
     for hunk in hunks:
+        if _is_test_file(hunk.path):
+            continue
         match = _HUNK_PUBLIC_DECL_RE.match(hunk.context)
         if match is None or not _is_public_name(match.group("name")):
             continue
@@ -439,7 +443,7 @@ def _hunk_header_signature_changed(hunks: Sequence[_Hunk]) -> bool:
     return False
 
 
-def _parse_python_tree(project_root: Path, rel: str) -> ast.AST | None:
+def _read_python_source(project_root: Path, rel: str) -> str | None:
     if not rel.endswith(".py"):
         return None
     try:
@@ -449,8 +453,18 @@ def _parse_python_tree(project_root: Path, rel: str) -> ast.AST | None:
     except (OSError, ValueError):
         return None
     try:
-        return ast.parse(candidate.read_text(encoding="utf-8", errors="ignore"))
-    except (OSError, SyntaxError, ValueError):
+        return candidate.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return None
+
+
+def _parse_python_tree(project_root: Path, rel: str) -> ast.AST | None:
+    source = _read_python_source(project_root, rel)
+    if source is None:
+        return None
+    try:
+        return ast.parse(source)
+    except (SyntaxError, ValueError):
         return None
 
 
@@ -462,16 +476,118 @@ def _changed_lines_by_file(lines: Sequence[tuple[str, str, int | None]]) -> dict
     return grouped
 
 
-def _public_signature_lines(tree: ast.AST) -> set[int]:
+def _header_colon_end_line(
+    tokens: Sequence[tokenize.TokenInfo],
+    start_lineno: int,
+    start_col: int,
+) -> int:
+    """Return the line number of the `:` token closing a `def`/`async def`/`class` header."""
+    depth = 0
+    for tok in tokens:
+        if tok.start < (start_lineno, start_col):
+            continue
+        if tok.type == tokenize.OP:
+            if tok.string in "([{":
+                depth += 1
+            elif tok.string in ")]}":
+                depth = max(0, depth - 1)
+            elif tok.string == ":" and depth == 0:
+                return tok.start[0]
+    return start_lineno
+
+
+def _public_signature_lines(tree: ast.AST, source: str | None = None) -> set[int]:
+    """Line numbers belonging strictly to multiline headers of public classes/functions/methods.
+
+    Truncates every `ClassDef` and `FunctionDef`/`AsyncFunctionDef` span strictly at its header
+    closing `:` (never extending into the first member's decorators or body), excludes private
+    members and classes, and excludes function-local nested declarations.
+    """
+    tokens: list[tokenize.TokenInfo] = []
+    if source is not None:
+        try:
+            tokens = list(tokenize.generate_tokens(io.StringIO(source).readline))
+        except (tokenize.TokenError, IndentationError):
+            tokens = []
+
     line_numbers: set[int] = set()
-    for node in ast.walk(tree):
-        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            continue
-        if not _is_public_name(node.name):
-            continue
-        body_line = node.body[0].lineno if node.body else (node.end_lineno or node.lineno)
-        line_numbers.update(range(node.lineno + 1, body_line))
+
+    def _visit(stmts: Sequence[ast.stmt], *, in_class: bool) -> None:
+        for node in stmts:
+            if isinstance(node, ast.ClassDef):
+                if not _is_public_name(node.name):
+                    continue
+                if tokens:
+                    header_end = _header_colon_end_line(tokens, node.lineno, node.col_offset)
+                else:
+                    header_nodes: list[ast.AST] = [
+                        *node.bases,
+                        *node.keywords,
+                        *getattr(node, "type_params", ()),
+                    ]
+                    header_end = node.lineno
+                    for h in header_nodes:
+                        end = getattr(h, "end_lineno", None) or getattr(h, "lineno", None)
+                        if isinstance(end, int) and end > header_end:
+                            header_end = end
+                line_numbers.update(range(node.lineno + 1, header_end + 1))
+                _visit(node.body, in_class=True)
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                is_public = _is_public_member_name(node.name) if in_class else _is_public_name(node.name)
+                if not is_public:
+                    continue
+                if tokens:
+                    header_end = _header_colon_end_line(tokens, node.lineno, node.col_offset)
+                else:
+                    func_header_nodes: list[ast.AST] = [node.args]
+                    if node.returns is not None:
+                        func_header_nodes.append(node.returns)
+                    func_header_nodes.extend(getattr(node, "type_params", ()))
+                    header_end = node.lineno
+                    for h in func_header_nodes:
+                        for sub in ast.walk(h):
+                            end = getattr(sub, "end_lineno", None) or getattr(sub, "lineno", None)
+                            if end is not None and end > header_end:
+                                header_end = end
+                line_numbers.update(range(node.lineno + 1, header_end + 1))
+                # Never recurse into function bodies: nested `def`/`class` are function-local.
+            else:
+                for attr in ("body", "orelse", "finalbody"):
+                    sub_body = getattr(node, attr, None)
+                    if isinstance(sub_body, list):
+                        _visit(sub_body, in_class=in_class)
+                for handler in getattr(node, "handlers", ()):
+                    if isinstance(handler, ast.ExceptHandler):
+                        _visit(handler.body, in_class=in_class)
+                for case in getattr(node, "cases", ()):
+                    case_body = getattr(case, "body", None)
+                    if isinstance(case_body, list):
+                        _visit(case_body, in_class=in_class)
+
+    if isinstance(tree, ast.Module):
+        _visit(tree.body, in_class=False)
     return line_numbers
+
+
+def _ast_public_signature_change_hits(
+    project_root: Path | None,
+    lines: Sequence[tuple[str, str, int | None]],
+) -> bool:
+    if project_root is None:
+        return False
+    for rel, line_numbers in _changed_lines_by_file(lines).items():
+        if _is_test_file(rel):
+            continue
+        source = _read_python_source(project_root, rel)
+        if source is None:
+            continue
+        try:
+            tree = ast.parse(source)
+        except (SyntaxError, ValueError):
+            continue
+        if line_numbers & _public_signature_lines(tree, source):
+            return True
+    return False
 
 
 def _is_dangerous_call(node: ast.Call) -> bool:
@@ -696,8 +812,34 @@ def _changed_within_multiline(
     """
     active = False
     depth = 0
+    current_path = ""
+    pending_old = ""
     for raw in _diff_lines(diff_text):
-        if raw.startswith(("diff --git ", "--- ", "+++ ", "@@", "\\")):
+        if raw.startswith("diff --git "):
+            active, depth = False, 0
+            m = _DIFF_GIT_PATH_RE.match(raw)
+            if m is not None:
+                current_path = _clean_diff_path(m.group("path"), strip_ab=False)
+            elif " b/" in raw:
+                current_path = _clean_diff_path(raw.rsplit(" b/", 1)[1], strip_ab=False)
+            else:
+                current_path = ""
+            pending_old = ""
+            continue
+        if raw.startswith("--- "):
+            active, depth = False, 0
+            cand = _clean_diff_path(raw[4:])
+            pending_old = "" if cand in ("", "/dev/null") else cand
+            continue
+        if raw.startswith("+++ "):
+            active, depth = False, 0
+            cand = _clean_diff_path(raw[4:])
+            current_path = pending_old if cand in ("", "/dev/null") else cand
+            continue
+        if raw.startswith(("@@", "\\")):
+            active, depth = False, 0
+            continue
+        if public_only and _is_test_file(current_path):
             active, depth = False, 0
             continue
         prefix = raw[:1] if raw[:1] in "+- " else " "
@@ -1107,8 +1249,8 @@ def evaluate_diff_ast_ratchet(
     multiline_signature_changed = (
         _changed_within_multiline(diff_text, _PUBLIC_MULTILINE_SIG_RE, public_only=True)
         or _hunk_header_signature_changed(parsed.hunks)
-        or _ast_line_change_hits(project_root, added, _public_signature_lines)
-        or _ast_line_change_hits(project_root, removed, _public_signature_lines)
+        or _ast_public_signature_change_hits(project_root, added)
+        or _ast_public_signature_change_hits(project_root, removed)
     )
     a1 = (
         added_public_def

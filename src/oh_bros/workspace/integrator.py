@@ -8,10 +8,11 @@ import math
 import os
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
-from collections.abc import Callable, Iterator
-from contextlib import closing, contextmanager
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
@@ -38,9 +39,11 @@ from oh_bros.quality.verifier import (
 from oh_bros.routing.ratchet import check_delivery_gate
 from oh_bros.storage.artifacts import write_text_atomic
 from oh_bros.storage.sqlite_ledger import Ledger
-from oh_bros.workspace.hydrate import hydrate_workspace
+from oh_bros.workspace.hydrate import _create_readonly_link, hydrate_workspace
 from oh_bros.workspace.isolation import (
     _matches_scope,
+    _norm_link_target,
+    _strip_extended_fs_prefix,
     detect_git_repo,
     is_reparse_or_symlink,
     is_secret_filename,
@@ -289,12 +292,13 @@ def _extract_patch_paths(worktree: Path, patch: Path) -> list[str]:
     return sorted(paths)
 
 
-def _parse_porcelain_z_paths(raw_status: bytes) -> set[str] | None:
-    """Parse paths from `git status --porcelain=v1 --untracked-files=no --no-renames -z`.
+def _parse_porcelain_z_records(raw_status: bytes) -> list[tuple[str, str, str]] | None:
+    """Parse `(x, y, rel)` tuples from `git status --porcelain=v1 --no-renames -z`.
 
-    Returns `None` if any record is malformed or unexpectedly contains a two-path rename/copy entry.
+    Preserves exact spaces and literal quotes in raw `-z` paths. Returns `None` if any record is
+    malformed or unexpectedly contains a two-path rename/copy entry.
     """
-    paths: set[str] = set()
+    records: list[tuple[str, str, str]] = []
     for entry in raw_status.split(b"\0"):
         if not entry:
             continue
@@ -302,11 +306,483 @@ def _parse_porcelain_z_paths(raw_status: bytes) -> set[str] | None:
             return None
         if entry[0:1] in (b"R", b"C") or entry[1:2] in (b"R", b"C"):
             return None
+        x = chr(entry[0])
+        y = chr(entry[1])
         rel = os.fsdecode(entry[3:]).replace("\\", "/")
         if not rel:
             return None
-        paths.add(rel)
-    return paths
+        records.append((x, y, rel))
+    return records
+
+
+def _parse_porcelain_z_paths(raw_status: bytes) -> set[str] | None:
+    """Parse paths from `git status --porcelain=v1 --untracked-files=no --no-renames -z`.
+
+    Returns `None` if any record is malformed or unexpectedly contains a two-path rename/copy entry.
+    """
+    records = _parse_porcelain_z_records(raw_status)
+    if records is None:
+        return None
+    return {rel for _x, _y, rel in records}
+
+
+def _is_safe_repo_rel(rel: str) -> bool:
+    if not rel or "\0" in rel or rel.startswith("/"):
+        return False
+    parts = rel.replace("\\", "/").split("/")
+    return all(part not in ("", ".", "..") for part in parts)
+
+
+def _paths_collide(a: str, b: str) -> bool:
+    """True when normalized repo-relative paths `a` and `b` are equal or ancestor/descendant."""
+    a_norm = a.replace("\\", "/").rstrip("/")
+    b_norm = b.replace("\\", "/").rstrip("/")
+    if not a_norm or not b_norm:
+        return False
+    if sys.platform == "win32":
+        a_cmp = a_norm.casefold()
+        b_cmp = b_norm.casefold()
+    else:
+        a_cmp = a_norm
+        b_cmp = b_norm
+    return (
+        a_cmp == b_cmp
+        or a_cmp.startswith(f"{b_cmp}/")
+        or b_cmp.startswith(f"{a_cmp}/")
+    )
+
+
+def _chunked(items: list[str], size: int = 50) -> Iterator[list[str]]:
+    for idx in range(0, len(items), size):
+        yield items[idx : idx + size]
+
+
+def _tree_blobs_for_paths(
+    worktree: Path, commit_ref: str, paths: list[str]
+) -> dict[str, str | None]:
+    result: dict[str, str | None] = {p: None for p in paths}
+    if not paths:
+        return result
+    for chunk in _chunked(paths):
+        raw = _git(worktree, "--literal-pathspecs", "ls-tree", "-r", "-z", commit_ref, "--", *chunk)
+        for entry in raw.split(b"\0"):
+            if not entry or b"\t" not in entry:
+                continue
+            meta_b, rel_b = entry.split(b"\t", 1)
+            parts = meta_b.decode("ascii", errors="replace").split()
+            if len(parts) < 3 or parts[1] != "blob":
+                continue
+            rel = os.fsdecode(rel_b).replace("\\", "/")
+            if rel in result and _is_valid_git_hex_sha(parts[2]):
+                result[rel] = parts[2].lower()
+    return result
+
+
+def _index_entries_for_paths(
+    worktree: Path,
+    paths: list[str],
+    *,
+    index: Path | None = None,
+) -> tuple[dict[str, str], dict[str, dict[str, str]]]:
+    """Return `(stage0_blobs, unmerged_stages)` for `paths` from the specified (or live) Git index."""
+    stage0: dict[str, str] = {}
+    unmerged: dict[str, dict[str, str]] = {}
+    if not paths:
+        return stage0, unmerged
+    wanted = set(paths)
+    for chunk in _chunked(paths):
+        raw = _git(
+            worktree,
+            "--literal-pathspecs",
+            "ls-files",
+            "-s",
+            "-z",
+            "--",
+            *chunk,
+            index=index,
+        )
+        for entry in raw.split(b"\0"):
+            if not entry or b"\t" not in entry:
+                continue
+            meta_b, rel_b = entry.split(b"\t", 1)
+            parts = meta_b.decode("ascii", errors="replace").split()
+            if len(parts) < 3:
+                continue
+            sha = parts[1].lower()
+            stage = parts[2]
+            rel = os.fsdecode(rel_b).replace("\\", "/")
+            if rel not in wanted or not _is_valid_git_hex_sha(sha):
+                continue
+            if stage == "0":
+                stage0[rel] = sha
+            elif stage in ("1", "2", "3"):
+                unmerged.setdefault(rel, {})[stage] = sha
+    return stage0, unmerged
+
+
+def _worktree_blob_sha(worktree: Path, rel: str) -> tuple[bool, str | None]:
+    """Return `(exists, git_blob_sha_or_none)` for `rel` inside `worktree` without following links."""
+    if not _is_safe_repo_rel(rel):
+        return True, None
+    full = worktree.joinpath(*rel.split("/"))
+    try:
+        st = os.lstat(full)
+    except (FileNotFoundError, NotADirectoryError):
+        return False, None
+    except OSError:
+        return True, None
+    if stat.S_ISLNK(st.st_mode):
+        try:
+            target_bytes = os.fsencode(os.readlink(full))
+            sha = _git(worktree, "hash-object", "--stdin", stdin=target_bytes).decode("ascii").strip().lower()
+        except (OSError, RuntimeError, subprocess.TimeoutExpired):
+            return True, None
+        return True, sha if _is_valid_git_hex_sha(sha) else None
+    if is_reparse_or_symlink(full) or stat.S_ISDIR(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return True, None
+    try:
+        sha = _git(worktree, "hash-object", "--", rel).decode("ascii").strip().lower()
+    except (OSError, RuntimeError, subprocess.TimeoutExpired):
+        return True, None
+    return True, sha if _is_valid_git_hex_sha(sha) else None
+
+
+def _worktree_has_conflict_markers(worktree: Path, rel: str) -> bool:
+    """True when `rel` is a regular non-reparse file containing Git 3-way conflict markers."""
+    if not _is_safe_repo_rel(rel):
+        return False
+    full = worktree.joinpath(*rel.split("/"))
+    try:
+        st = os.lstat(full)
+        if is_reparse_or_symlink(full) or not stat.S_ISREG(st.st_mode):
+            return False
+        raw = full.read_bytes()
+    except OSError:
+        return False
+    has_start = any(line.startswith(b"<<<<<<<") for line in raw.splitlines())
+    has_mid = any(line.startswith(b"=======") for line in raw.splitlines())
+    has_end = any(line.startswith(b">>>>>>>") for line in raw.splitlines())
+    return has_start and has_mid and has_end
+
+
+@dataclass(frozen=True)
+class _PatchAttribution:
+    patch_paths: list[str]
+    preimage_blobs: dict[str, str | None]
+    expected_blobs: dict[str, str | None]
+    expected_tree_sha: str | None
+    partial_expected_blobs: dict[str, str | None] = field(default_factory=dict)
+    expected_unmerged: dict[str, dict[str, str]] = field(default_factory=dict)
+
+
+def _compute_patch_attribution(
+    worktree: Path,
+    base_head: str,
+    patch: Path,
+    patch_paths: list[str],
+) -> _PatchAttribution:
+    """Precompute exact preimage/postimage blob SHAs for `patch` using an isolated temp index."""
+    if not patch_paths:
+        return _PatchAttribution(
+            patch_paths=[],
+            preimage_blobs={},
+            expected_blobs={},
+            expected_tree_sha=None,
+            partial_expected_blobs={},
+            expected_unmerged={},
+        )
+    preimage_blobs = _tree_blobs_for_paths(worktree, base_head, patch_paths)
+    expected_blobs: dict[str, str | None] = {}
+    expected_tree_sha: str | None = None
+    partial_expected_blobs: dict[str, str | None] = {}
+    expected_unmerged: dict[str, dict[str, str]] = {}
+    with TemporaryDirectory() as scratch:
+        temp_index = Path(scratch).resolve() / "index"
+        _git(worktree, "read-tree", base_head, index=temp_index)
+        try:
+            _git(worktree, "apply", "--3way", "--cached", "--whitespace=nowarn", str(patch), index=temp_index)
+            cached_ok = True
+        except (RuntimeError, subprocess.TimeoutExpired):
+            cached_ok = False
+        try:
+            stage0, unmerged = _index_entries_for_paths(worktree, patch_paths, index=temp_index)
+        except (RuntimeError, subprocess.TimeoutExpired):
+            stage0, unmerged = {}, {}
+        if cached_ok:
+            expected_blobs = {p: stage0.get(p) for p in patch_paths}
+            partial_expected_blobs = dict(expected_blobs)
+            try:
+                raw_tree = _git(worktree, "write-tree", index=temp_index).decode("ascii").strip().lower()
+                if _is_valid_git_hex_sha(raw_tree):
+                    expected_tree_sha = raw_tree
+            except (RuntimeError, subprocess.TimeoutExpired):
+                expected_tree_sha = None
+        else:
+            expected_unmerged = {p: stages for p, stages in unmerged.items() if p in preimage_blobs}
+            for p in patch_paths:
+                if p in expected_unmerged:
+                    continue
+                post_sha = stage0.get(p)
+                if post_sha != preimage_blobs.get(p):
+                    partial_expected_blobs[p] = post_sha
+    return _PatchAttribution(
+        patch_paths=list(patch_paths),
+        preimage_blobs=preimage_blobs,
+        expected_blobs=expected_blobs,
+        expected_tree_sha=expected_tree_sha,
+        partial_expected_blobs=partial_expected_blobs,
+        expected_unmerged=expected_unmerged,
+    )
+
+
+def _parse_blob_map(raw: object) -> dict[str, str | None] | None:
+    if not isinstance(raw, dict):
+        return None
+    out: dict[str, str | None] = {}
+    for key, val in raw.items():
+        if not isinstance(key, str) or not key or "\0" in key:
+            return None
+        clean_key = key.replace("\\", "/")
+        if val is None:
+            out[clean_key] = None
+        elif isinstance(val, str) and _is_valid_git_hex_sha(val):
+            out[clean_key] = val.lower()
+        else:
+            return None
+    return out
+
+
+def _parse_unmerged_map(raw: object) -> dict[str, dict[str, str]] | None:
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        return None
+    out: dict[str, dict[str, str]] = {}
+    for key, stages in raw.items():
+        if not isinstance(key, str) or not key or "\0" in key or not isinstance(stages, dict) or not stages:
+            return None
+        parsed_stages: dict[str, str] = {}
+        for st_key, st_sha in stages.items():
+            if st_key not in ("1", "2", "3") or not isinstance(st_sha, str) or not _is_valid_git_hex_sha(st_sha):
+                return None
+            parsed_stages[st_key] = st_sha.lower()
+        out[key.replace("\\", "/")] = parsed_stages
+    return out
+
+
+def _is_dirty_path_attributable(
+    worktree: Path,
+    *,
+    x: str,
+    y: str,
+    rel: str,
+    stage0: Mapping[str, str],
+    unmerged: Mapping[str, dict[str, str]],
+    preimage_blobs: Mapping[str, str | None],
+    expected_blobs: Mapping[str, str | None],
+    partial_expected_blobs: Mapping[str, str | None],
+    expected_unmerged: Mapping[str, dict[str, str]],
+) -> bool:
+    """Prove BOTH index state and working-tree bytes for dirty path `rel` came from this patch."""
+    actual_unmerged = unmerged.get(rel)
+    actual_stage0 = stage0.get(rel)
+    pre_blob = preimage_blobs.get(rel)
+    wt_exists, wt_blob = _worktree_blob_sha(worktree, rel)
+
+    if actual_unmerged or x == "U" or y == "U" or (x, y) in {("A", "A"), ("D", "D")}:
+        if not actual_unmerged:
+            return False
+        exp_stages = expected_unmerged.get(rel)
+        if exp_stages is None or actual_unmerged != exp_stages:
+            return False
+        if not wt_exists:
+            return actual_unmerged.get("2") is None or actual_unmerged.get("3") is None
+        allowed_blobs = {
+            sha for sha in (pre_blob, actual_unmerged.get("2"), actual_unmerged.get("3")) if sha is not None
+        }
+        return (wt_blob is not None and wt_blob in allowed_blobs) or _worktree_has_conflict_markers(worktree, rel)
+
+    if rel in expected_blobs:
+        has_expected = True
+        exp_blob = expected_blobs[rel]
+    elif rel in partial_expected_blobs:
+        has_expected = True
+        exp_blob = partial_expected_blobs[rel]
+    else:
+        has_expected = False
+        exp_blob = None
+
+    if not has_expected:
+        return False
+
+    # Pure worktree-only modification (` M`, ` D`): `git apply --3way --index` only produces this if
+    # killed between writing the working tree and writing the index; fail closed unless the exact
+    # post-image bytes match `expected_blobs[rel]` (and differ from `preimage_blobs[rel]`).
+    if x == " " and y != " ":
+        if actual_stage0 != pre_blob or exp_blob == pre_blob:
+            return False
+        if exp_blob is None:
+            return not wt_exists and y == "D"
+        return wt_exists and wt_blob == exp_blob
+
+    # Staged entry (`x != " "`): index MUST strictly match `exp_blob`, and worktree MUST match
+    # `exp_blob` (or exact `pre_blob` if killed between updating index and updating worktree).
+    if exp_blob is None:
+        if actual_stage0 is not None:
+            return False
+        if not wt_exists:
+            return True
+        return pre_blob is not None and wt_blob == pre_blob
+
+    if actual_stage0 != exp_blob:
+        return False
+    if wt_exists and wt_blob == exp_blob:
+        return True
+    if pre_blob is None:
+        return not wt_exists
+    return wt_exists and wt_blob == pre_blob
+
+
+def _has_untracked_or_ignored_collision(
+    worktree: Path,
+    *,
+    untracked_or_ignored: list[str],
+    restore_paths: set[str],
+    allow_added_expected: bool,
+    preimage_blobs: Mapping[str, str | None],
+    expected_blobs: Mapping[str, str | None],
+    partial_expected_blobs: Mapping[str, str | None],
+) -> bool:
+    """True if any untracked (`??`) or ignored (`!!`) entry collides with a path reset would restore."""
+    if not untracked_or_ignored or not restore_paths:
+        return False
+    for u in untracked_or_ignored:
+        if not any(_paths_collide(u, r) for r in restore_paths):
+            continue
+        if allow_added_expected and not u.endswith("/"):
+            exp_blob = expected_blobs.get(u) if u in expected_blobs else partial_expected_blobs.get(u)
+            if (
+                (u in expected_blobs or u in partial_expected_blobs)
+                and preimage_blobs.get(u) is None
+                and exp_blob is not None
+            ):
+                wt_exists, wt_blob = _worktree_blob_sha(worktree, u)
+                if wt_exists and wt_blob == exp_blob:
+                    continue
+        return True
+    return False
+
+
+def _remove_empty_parents_up_to(root: Path, leaf: Path) -> None:
+    parent = leaf.parent
+    while parent != root:
+        try:
+            if is_reparse_or_symlink(parent) or not parent.is_dir():
+                break
+            if any(parent.iterdir()):
+                break
+            parent.rmdir()
+        except OSError:
+            break
+        parent = parent.parent
+
+
+def _rollback_git_merge_safely(
+    worktree: Path,
+    base_head: str,
+    attribution: _PatchAttribution,
+) -> None:
+    """Undo ONLY changes provably attributable to `attribution`, preserving unrelated operator edits."""
+    raw_all = _git(
+        worktree,
+        "status",
+        "--porcelain=v1",
+        "--untracked-files=all",
+        "--ignored=matching",
+        "--no-renames",
+        "-z",
+    )
+    records = _parse_porcelain_z_records(raw_all)
+    if records is None:
+        return
+    tracked_records = [(x, y, rel) for x, y, rel in records if (x, y) not in {("?", "?"), ("!", "!")}]
+    untracked_or_ignored = [rel for x, y, rel in records if (x, y) in {("?", "?"), ("!", "!")}]
+    if not tracked_records:
+        return
+
+    allowed_paths = set(attribution.patch_paths)
+    dirty_paths = sorted({rel for _x, _y, rel in tracked_records})
+    stage0, unmerged = _index_entries_for_paths(worktree, dirty_paths)
+
+    attributable: list[tuple[str, str, str]] = []
+    unattributable: list[tuple[str, str, str]] = []
+    for x, y, rel in tracked_records:
+        if rel in allowed_paths and _is_dirty_path_attributable(
+            worktree,
+            x=x,
+            y=y,
+            rel=rel,
+            stage0=stage0,
+            unmerged=unmerged,
+            preimage_blobs=attribution.preimage_blobs,
+            expected_blobs=attribution.expected_blobs,
+            partial_expected_blobs=attribution.partial_expected_blobs,
+            expected_unmerged=attribution.expected_unmerged,
+        ):
+            attributable.append((x, y, rel))
+        else:
+            unattributable.append((x, y, rel))
+
+    # Separate attributable paths that collide with a non-attributable untracked/ignored file.
+    safe_attributable: list[str] = []
+    colliding: list[str] = []
+    for _x, _y, rel in attributable:
+        if _has_untracked_or_ignored_collision(
+            worktree,
+            untracked_or_ignored=untracked_or_ignored,
+            restore_paths={rel},
+            allow_added_expected=True,
+            preimage_blobs=attribution.preimage_blobs,
+            expected_blobs=attribution.expected_blobs,
+            partial_expected_blobs=attribution.partial_expected_blobs,
+        ):
+            colliding.append(rel)
+        else:
+            safe_attributable.append(rel)
+
+    if not unattributable and not colliding:
+        restore_paths = set(dirty_paths) | allowed_paths
+        if not _has_untracked_or_ignored_collision(
+            worktree,
+            untracked_or_ignored=untracked_or_ignored,
+            restore_paths=restore_paths,
+            allow_added_expected=True,
+            preimage_blobs=attribution.preimage_blobs,
+            expected_blobs=attribution.expected_blobs,
+            partial_expected_blobs=attribution.partial_expected_blobs,
+        ):
+            _git(worktree, "reset", "--hard", base_head)
+            return
+
+    safe_paths = sorted(set(safe_attributable))
+    if not safe_paths:
+        return
+    # Selective rollback: reset ONLY attributable non-colliding paths in the index and working tree.
+    for chunk in _chunked(safe_paths):
+        _git(worktree, "--literal-pathspecs", "reset", "-q", base_head, "--", *chunk)
+    in_base = [p for p in safe_paths if attribution.preimage_blobs.get(p) is not None]
+    added_only = [p for p in safe_paths if attribution.preimage_blobs.get(p) is None]
+    for chunk in _chunked(in_base):
+        _git(worktree, "--literal-pathspecs", "checkout", base_head, "--", *chunk)
+    for rel in added_only:
+        if not _is_safe_repo_rel(rel):
+            continue
+        full = worktree.joinpath(*rel.split("/"))
+        try:
+            full.unlink(missing_ok=True)
+        except OSError:
+            pass
+        _remove_empty_parents_up_to(worktree, full)
 
 
 class _PostCommitLedgerError(Exception):
@@ -331,8 +807,8 @@ def _reconcile_pending_git_merge(
     Never accepts unjournaled or mismatched commits: if any invariant fails while
     `actual_head != expected_head`, returns `(expected_head, None)` so the caller rejects HEAD.
     When `actual_head == expected_head`, refuses destructive `git reset --hard` unless dirty
-    tracked/staged changes strictly match the journaled tree (`stage="committing"`) or
-    `patch_paths` (`stage="applying"`).
+    tracked/staged changes strictly match the journaled tree (`stage="committing"`) or exact
+    content attribution (`stage="applying"`) AND zero untracked/ignored collisions exist.
     """
     if _integration_dir_reparse_error(run_dir) is not None:
         return expected_head, None
@@ -351,8 +827,8 @@ def _reconcile_pending_git_merge(
     if actual_head == expected_head:
         # Crashed during `git apply --3way --index` / before `git commit` completed (or after
         # `mark_task_integrated` before cleanup). Reset an interrupted staging area ONLY after
-        # proving every dirty tracked/staged change belongs to the journaled merge; refuse to
-        # discard independent operator edits.
+        # proving every dirty tracked/staged change belongs to the journaled merge and no
+        # untracked/ignored file collides with reset; refuse to discard independent operator edits.
         reset_ok = True
         if isinstance(doc, dict):
             stage = doc.get("stage")
@@ -369,19 +845,55 @@ def _reconcile_pending_git_merge(
                 and valid_stage
             ):
                 try:
-                    raw_status = _git(
+                    raw_all_status = _git(
                         worktree,
                         "status",
                         "--porcelain=v1",
-                        "--untracked-files=no",
+                        "--untracked-files=all",
+                        "--ignored=matching",
                         "--no-renames",
                         "-z",
                     )
                 except (OSError, RuntimeError, subprocess.TimeoutExpired):
                     return expected_head, None
-                if raw_status:
+                all_records = _parse_porcelain_z_records(raw_all_status)
+                if all_records is None:
+                    raise ValueError(
+                        "Integration worktree status is malformed or contains unexpected renames; "
+                        "refusing reset."
+                    )
+                tracked_records = [
+                    (x, y, rel)
+                    for x, y, rel in all_records
+                    if (x, y) not in {("?", "?"), ("!", "!")}
+                ]
+                untracked_or_ignored = [
+                    rel for x, y, rel in all_records if (x, y) in {("?", "?"), ("!", "!")}
+                ]
+                if tracked_records:
+                    dirty_paths = {rel for _x, _y, rel in tracked_records}
+                    try:
+                        cached_raw = _git(
+                            worktree, "diff", "--cached", "--name-only", "--no-renames", "-z", expected_head
+                        )
+                    except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+                        raise ValueError(
+                            "Unable to inspect staged paths before pending merge reset; refusing reset."
+                        ) from exc
+                    cached_paths = {
+                        os.fsdecode(item).replace("\\", "/")
+                        for item in cached_raw.split(b"\0")
+                        if item
+                    }
+                    restore_paths = dirty_paths | cached_paths
+                    raw_patch_paths = doc.get("patch_paths")
+                    if (
+                        isinstance(raw_patch_paths, list)
+                        and all(isinstance(p, str) and bool(p) and "\0" not in p for p in raw_patch_paths)
+                    ):
+                        restore_paths |= {p.replace("\\", "/") for p in raw_patch_paths}
+
                     if stage == "applying":
-                        raw_patch_paths = doc.get("patch_paths")
                         if (
                             not isinstance(raw_patch_paths, list)
                             or not raw_patch_paths
@@ -395,15 +907,67 @@ def _reconcile_pending_git_merge(
                                 "pending merge patch paths; refusing reset."
                             )
                         allowed_paths = {p.replace("\\", "/") for p in raw_patch_paths}
-                        dirty_paths = _parse_porcelain_z_paths(raw_status)
-                        if (
-                            dirty_paths is None
-                            or not dirty_paths
-                            or not dirty_paths.issubset(allowed_paths)
-                        ):
+                        if not dirty_paths.issubset(allowed_paths):
                             raise ValueError(
                                 "Integration worktree has unjournaled local edits differing from "
                                 "pending merge patch paths; refusing reset."
+                            )
+                        expected_blobs = _parse_blob_map(doc.get("expected_blobs"))
+                        raw_preimage = doc.get("preimage_blobs")
+                        preimage_blobs = (
+                            _parse_blob_map(raw_preimage)
+                            if raw_preimage is not None
+                            else _tree_blobs_for_paths(worktree, expected_head, sorted(allowed_paths))
+                        )
+                        raw_partial = doc.get("partial_expected_blobs")
+                        partial_expected_blobs = (
+                            _parse_blob_map(raw_partial) if raw_partial is not None else {}
+                        )
+                        expected_unmerged = _parse_unmerged_map(doc.get("expected_unmerged"))
+                        if (
+                            expected_blobs is None
+                            or preimage_blobs is None
+                            or partial_expected_blobs is None
+                            or expected_unmerged is None
+                        ):
+                            raise ValueError(
+                                "Pending merge journal lacks valid blob attribution; refusing reset."
+                            )
+                        try:
+                            stage0, unmerged = _index_entries_for_paths(worktree, sorted(dirty_paths))
+                        except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+                            raise ValueError(
+                                "Unable to verify index blob attribution for pending merge; refusing reset."
+                            ) from exc
+                        for x, y, rel in tracked_records:
+                            if not _is_dirty_path_attributable(
+                                worktree,
+                                x=x,
+                                y=y,
+                                rel=rel,
+                                stage0=stage0,
+                                unmerged=unmerged,
+                                preimage_blobs=preimage_blobs,
+                                expected_blobs=expected_blobs,
+                                partial_expected_blobs=partial_expected_blobs,
+                                expected_unmerged=expected_unmerged,
+                            ):
+                                raise ValueError(
+                                    "Integration worktree has unjournaled local edits differing from "
+                                    "pending merge patch attribution; refusing reset."
+                                )
+                        if _has_untracked_or_ignored_collision(
+                            worktree,
+                            untracked_or_ignored=untracked_or_ignored,
+                            restore_paths=restore_paths,
+                            allow_added_expected=True,
+                            preimage_blobs=preimage_blobs,
+                            expected_blobs=expected_blobs,
+                            partial_expected_blobs=partial_expected_blobs,
+                        ):
+                            raise ValueError(
+                                "Integration worktree has untracked or ignored file colliding with "
+                                "pending merge reset; refusing reset."
                             )
                     else:
                         expected_tree = doc.get("tree_sha")
@@ -430,6 +994,19 @@ def _reconcile_pending_git_merge(
                             raise ValueError(
                                 "Integration worktree has unjournaled local edits differing from "
                                 "pending merge tree; refusing reset."
+                            )
+                        if _has_untracked_or_ignored_collision(
+                            worktree,
+                            untracked_or_ignored=untracked_or_ignored,
+                            restore_paths=restore_paths,
+                            allow_added_expected=False,
+                            preimage_blobs={},
+                            expected_blobs={},
+                            partial_expected_blobs={},
+                        ):
+                            raise ValueError(
+                                "Integration worktree has untracked or ignored file colliding with "
+                                "pending merge reset; refusing reset."
                             )
                     try:
                         _git(worktree, "reset", "--hard", expected_head)
@@ -849,8 +1426,67 @@ def _new_unlisted_symlinks(
 
 
 
+def _is_dot_git_segment(seg: str) -> bool:
+    """True for `.git` in any case or with Windows trailing dots/spaces (`.GIT`, `.git.`, `.git `)."""
+    return seg.rstrip(". ").casefold() == ".git"
+
+
+def _has_dot_git_segment(rel: str) -> bool:
+    return any(_is_dot_git_segment(part) for part in rel.replace("\\", "/").split("/"))
+
+
+def _is_approved_reparse_link(
+    worktree: Path,
+    rel_path: str,
+    approved_targets: Mapping[str, str],
+) -> bool:
+    """True iff `rel_path` in `worktree` is STILL an actual reparse/symlink matching its approved target and type."""
+    clean_rel = _clean_relative_path(rel_path).rstrip("/")
+    if not clean_rel or _has_dot_git_segment(clean_rel) or not _is_safe_repo_rel(clean_rel):
+        return False
+    expected_raw = approved_targets.get(clean_rel)
+    if not isinstance(expected_raw, str) or not expected_raw.strip():
+        return False
+    expected_norm = _norm_link_target(expected_raw.strip())
+    if not expected_norm:
+        return False
+    full = worktree.joinpath(*clean_rel.split("/"))
+    try:
+        if not is_reparse_or_symlink(full):
+            return False
+        raw_target = os.readlink(full)
+    except (OSError, NotImplementedError):
+        return False
+    direct_norm = _norm_link_target(raw_target)
+    clean_target = _strip_extended_fs_prefix(raw_target)
+    is_abs = os.path.isabs(clean_target)
+    target_path = Path(clean_target) if is_abs else (full.parent / clean_target)
+    try:
+        resolved_norm = _norm_link_target(str(target_path.resolve()))
+    except OSError:
+        return False
+    if direct_norm != expected_norm and resolved_norm != expected_norm:
+        return False
+    try:
+        if not target_path.exists():
+            return False
+        target_is_dir = target_path.is_dir()
+        link_is_dir = full.is_dir()
+        if link_is_dir != target_is_dir:
+            return False
+        if sys.platform == "win32":
+            lstat_attrs = int(getattr(os.lstat(full), "st_file_attributes", 0))
+            if bool(lstat_attrs & 0x10) != target_is_dir:
+                return False
+        if not os.path.samestat(os.stat(full), os.stat(target_path)):
+            return False
+    except OSError:
+        return False
+    return True
+
+
 def _git_status_path_is_scratch(path: str) -> bool:
-    rel = path.replace("\\", "/").strip().strip('"')
+    rel = path.replace("\\", "/")
     parts = [part for part in rel.split("/") if part not in ("", ".")]
     if not parts:
         return True
@@ -859,16 +1495,117 @@ def _git_status_path_is_scratch(path: str) -> bool:
     return parts[-1] in _GIT_STATUS_IGNORED_NAMES
 
 
+def _scratch_dir_reparse_issues(
+    worktree: Path,
+    dir_rel: str,
+    status_code: str,
+    approved_targets: Mapping[str, str],
+) -> list[str]:
+    """Scan a real ignored/untracked scratch directory for unapproved links or replaced approved links."""
+    dir_clean = _clean_relative_path(dir_rel).rstrip("/")
+    if not dir_clean or not _is_safe_repo_rel(dir_clean):
+        return [f"{status_code} {dir_rel}"]
+    root_dir = worktree.joinpath(*dir_clean.split("/"))
+    try:
+        if is_reparse_or_symlink(root_dir):
+            if _is_approved_reparse_link(worktree, dir_clean, approved_targets):
+                return []
+            return [f"{status_code} {dir_rel}"]
+        if not root_dir.is_dir():
+            return []
+    except OSError:
+        return [f"{status_code} {dir_rel}"]
+    if dir_clean in approved_targets:
+        return [f"{status_code} {dir_rel}"]
+
+    issues: list[str] = []
+
+    def _on_error(_exc: OSError) -> None:
+        issues.append(f"{status_code} {dir_rel}")
+
+    for dirpath, dirnames, filenames in os.walk(root_dir, followlinks=False, onerror=_on_error):
+        directory = Path(dirpath)
+        for name in list(dirnames):
+            full = directory / name
+            rel = full.relative_to(worktree).as_posix()
+            clean_rel = _clean_relative_path(rel)
+            try:
+                is_link = is_reparse_or_symlink(full)
+            except OSError:
+                dirnames.remove(name)
+                issues.append(f"{status_code} {rel}/")
+                continue
+            if is_link:
+                dirnames.remove(name)
+                if not _is_approved_reparse_link(worktree, clean_rel, approved_targets):
+                    issues.append(f"{status_code} {rel}/")
+                continue
+            if clean_rel in approved_targets:
+                issues.append(f"{status_code} {rel}/")
+        for name in filenames:
+            full = directory / name
+            rel = full.relative_to(worktree).as_posix()
+            clean_rel = _clean_relative_path(rel)
+            try:
+                is_link = is_reparse_or_symlink(full)
+            except OSError:
+                issues.append(f"{status_code} {rel}")
+                continue
+            if is_link:
+                if not _is_approved_reparse_link(worktree, clean_rel, approved_targets):
+                    issues.append(f"{status_code} {rel}")
+            elif clean_rel in approved_targets:
+                issues.append(f"{status_code} {rel}")
+    return issues
+
+
+def _scratch_entry_reparse_issues(
+    worktree: Path,
+    path: str,
+    status_code: str,
+    approved_targets: Mapping[str, str],
+) -> list[str]:
+    """Verify a scratch-classified `??`/`!!` entry has no unapproved or tampered reparse links."""
+    clean_no_slash = _clean_relative_path(path).rstrip("/")
+    if not clean_no_slash or not _is_safe_repo_rel(clean_no_slash):
+        return []
+    parts = clean_no_slash.split("/")
+    for idx in range(1, len(parts) + 1):
+        prefix_rel = "/".join(parts[:idx])
+        full = worktree.joinpath(*parts[:idx])
+        try:
+            is_link = is_reparse_or_symlink(full)
+        except OSError:
+            return [f"{status_code} {path}"]
+        if is_link:
+            if _is_approved_reparse_link(worktree, prefix_rel, approved_targets):
+                return []
+            return [f"{status_code} {path}"]
+        if prefix_rel in approved_targets:
+            # An approved reparse point was replaced by a regular directory or regular file.
+            return [f"{status_code} {path}"]
+    if path.endswith("/"):
+        return _scratch_dir_reparse_issues(worktree, path, status_code, approved_targets)
+    return []
+
+
 def _managed_ignored_dir_unexpected(
-    worktree: Path, dir_rel: str, status_code: str, managed: set[str]
+    worktree: Path,
+    dir_rel: str,
+    status_code: str,
+    managed: set[str],
+    approved_targets: Mapping[str, str] | None = None,
 ) -> list[str]:
     """Verify an ignored directory reported by `--ignored=matching` holds ONLY scratch/managed files."""
+    approved = approved_targets or {}
     dir_clean = dir_rel.rstrip("/")
     root_dir = worktree.joinpath(*dir_clean.split("/"))
     try:
         if is_reparse_or_symlink(root_dir) or not root_dir.is_dir():
             return [f"{status_code} {dir_rel}"]
     except OSError:
+        return [f"{status_code} {dir_rel}"]
+    if _clean_relative_path(dir_clean) in approved:
         return [f"{status_code} {dir_rel}"]
     unexpected: list[str] = []
     saw_managed = False
@@ -881,6 +1618,7 @@ def _managed_ignored_dir_unexpected(
         for name in list(dirnames):
             full = directory / name
             rel = full.relative_to(worktree).as_posix()
+            clean_rel = _clean_relative_path(rel)
             try:
                 is_link = is_reparse_or_symlink(full)
             except OSError:
@@ -889,11 +1627,17 @@ def _managed_ignored_dir_unexpected(
                 continue
             if is_link:
                 dirnames.remove(name)
-                if not _git_status_path_is_scratch(rel):
+                if not _is_approved_reparse_link(worktree, clean_rel, approved):
                     unexpected.append(f"{status_code} {rel}/")
+                continue
+            if clean_rel in approved:
+                unexpected.append(f"{status_code} {rel}/")
                 continue
             if _git_status_path_is_scratch(rel):
                 dirnames.remove(name)
+                unexpected.extend(
+                    _scratch_dir_reparse_issues(worktree, f"{rel}/", status_code, approved)
+                )
         for name in filenames:
             full = directory / name
             rel = full.relative_to(worktree).as_posix()
@@ -903,9 +1647,16 @@ def _managed_ignored_dir_unexpected(
             except OSError:
                 unexpected.append(f"{status_code} {rel}")
                 continue
-            if not is_link and _git_status_path_is_scratch(rel):
+            if is_link:
+                if not _is_approved_reparse_link(worktree, clean, approved):
+                    unexpected.append(f"{status_code} {rel}")
                 continue
-            if not is_link and clean in managed:
+            if clean in approved:
+                unexpected.append(f"{status_code} {rel}")
+                continue
+            if _git_status_path_is_scratch(rel):
+                continue
+            if clean in managed:
                 saw_managed = True
                 continue
             unexpected.append(f"{status_code} {rel}")
@@ -915,7 +1666,10 @@ def _managed_ignored_dir_unexpected(
 
 
 def _unexpected_git_status(
-    worktree: Path, *, managed_files: set[str] | None = None
+    worktree: Path,
+    *,
+    managed_files: set[str] | None = None,
+    allowed_reparse_targets: Mapping[str, str] | None = None,
 ) -> list[str]:
     """Unexpected dirty/untracked/ignored entries, so a proof never vouches for a tree differing from HEAD.
 
@@ -924,7 +1678,8 @@ def _unexpected_git_status(
     directory) is still code the proof would vouch for, so its modification/add/delete/rename must
     always be rejected.  Arbitrary gitignored files (e.g. a leftover `generated/version.py`) are
     reported unless they are genuine scratch paths or explicitly recorded in `managed_files`
-    (hydration-copied config/env files from `hydration_manifest.json`).
+    (hydration-copied config/env files from `hydration_manifest.json`).  Reparse points/symlinks
+    inside scratch/ignored paths are never exempted unless they strictly match `allowed_reparse_targets`.
     """
     raw = _git(
         worktree,
@@ -940,19 +1695,30 @@ def _unexpected_git_status(
         for item in (managed_files or set())
         if (clean := _clean_relative_path(item))
     }
+    approved_targets: dict[str, str] = {
+        clean: _norm_link_target(target.strip())
+        for raw_rel, target in (allowed_reparse_targets or {}).items()
+        if (clean := _clean_relative_path(raw_rel).rstrip("/"))
+        and not _has_dot_git_segment(clean)
+        and isinstance(target, str)
+        and target.strip()
+    }
     unexpected: list[str] = []
     for entry in raw.split(b"\0"):
         if not entry:
             continue
         line = os.fsdecode(entry)
-        if len(line) < 4:
-            if line.strip():
-                unexpected.append(line.strip())
+        if len(line) < 4 or line[2] != " ":
+            if line:
+                unexpected.append(line)
             continue
         status_code = line[:2]
         path = line[3:].replace("\\", "/")
         if status_code in ("??", "!!"):
             if _git_status_path_is_scratch(path):
+                issues = _scratch_entry_reparse_issues(worktree, path, status_code, approved_targets)
+                if issues:
+                    unexpected.extend(issues)
                 continue
             clean = _clean_relative_path(path)
             if managed:
@@ -965,10 +1731,25 @@ def _unexpected_git_status(
                         pass
                 elif clean.endswith("/") and any(m.startswith(clean) for m in managed):
                     unexpected.extend(
-                        _managed_ignored_dir_unexpected(worktree, clean, status_code, managed)
+                        _managed_ignored_dir_unexpected(
+                            worktree, clean, status_code, managed, approved_targets
+                        )
                     )
                     continue
         unexpected.append(f"{status_code} {path}")
+    # Also verify every approved reparse target that exists on disk still matches its approved link
+    # target and type (catches an approved junction replaced by an empty regular directory, which
+    # `git status` does not list).
+    for rel in sorted(approved_targets):
+        if not _is_safe_repo_rel(rel):
+            continue
+        full = worktree.joinpath(*rel.split("/"))
+        if os.path.lexists(full) and not _is_approved_reparse_link(worktree, rel, approved_targets):
+            if not any(
+                entry.endswith(f" {rel}") or entry.endswith(f" {rel}/") or f" {rel}/" in entry
+                for entry in unexpected
+            ):
+                unexpected.append(f"!! {rel} (reparse mismatch)")
     return unexpected
 
 
@@ -1137,6 +1918,7 @@ def _integrate_single_git_task(
                 f"Refusing to write pending Git merge journal into redirected path: {journal_path}"
             )
         patch_paths = _extract_patch_paths(int_wt, patch)
+        attribution = _compute_patch_attribution(int_wt, head, patch, patch_paths)
         write_text_atomic(
             journal_path,
             json.dumps(
@@ -1146,6 +1928,11 @@ def _integrate_single_git_task(
                     "task_id": task_id,
                     "parent_sha": head,
                     "patch_paths": patch_paths,
+                    "preimage_blobs": attribution.preimage_blobs,
+                    "expected_blobs": attribution.expected_blobs,
+                    "expected_tree_sha": attribution.expected_tree_sha,
+                    "partial_expected_blobs": attribution.partial_expected_blobs,
+                    "expected_unmerged": attribution.expected_unmerged,
                 },
                 ensure_ascii=False,
                 indent=2,
@@ -1155,8 +1942,8 @@ def _integrate_single_git_task(
             _git(int_wt, "apply", "--3way", "--index", "--whitespace=nowarn", str(patch))
         except (RuntimeError, subprocess.TimeoutExpired) as exc:
             unmerged = _git(int_wt, "ls-files", "--unmerged").decode("utf-8", errors="replace")
-            # Reset only the integration worktree/index. Unrelated untracked files stay in place.
-            _git(int_wt, "reset", "--hard", head)
+            # Roll back only changes provably attributable to this patch, preserving operator edits.
+            _rollback_git_merge_safely(int_wt, head, attribution)
             journal_path.unlink(missing_ok=True)
             try:
                 _git(int_wt, "apply", "--reverse", "--check", "--cached", str(patch))
@@ -1175,7 +1962,7 @@ def _integrate_single_git_task(
         try:
             has_staged = bool(_git(int_wt, "diff", "--cached", "--name-only", "-z"))
         except (RuntimeError, subprocess.TimeoutExpired):
-            _git(int_wt, "reset", "--hard", head)
+            _rollback_git_merge_safely(int_wt, head, attribution)
             journal_path.unlink(missing_ok=True)
             raise
         if has_staged:
@@ -1184,11 +1971,11 @@ def _integrate_single_git_task(
             try:
                 staged_tree = _git(int_wt, "write-tree").decode("ascii").strip()
             except (RuntimeError, subprocess.TimeoutExpired):
-                _git(int_wt, "reset", "--hard", head)
+                _rollback_git_merge_safely(int_wt, head, attribution)
                 journal_path.unlink(missing_ok=True)
                 raise
             if _integration_dir_reparse_error(run_dir) is not None or is_reparse_or_symlink(journal_path):
-                _git(int_wt, "reset", "--hard", head)
+                _rollback_git_merge_safely(int_wt, head, attribution)
                 raise ValueError(
                     f"Refusing to write pending Git merge journal into redirected path: {journal_path}"
                 )
@@ -1203,13 +1990,14 @@ def _integrate_single_git_task(
                             "parent_sha": head,
                             "tree_sha": staged_tree,
                             "commit_subject": commit_subject,
+                            "patch_paths": patch_paths,
                         },
                         ensure_ascii=False,
                         indent=2,
                     ),
                 )
             except Exception:
-                _git(int_wt, "reset", "--hard", head)
+                _rollback_git_merge_safely(int_wt, head, attribution)
                 try:
                     if not is_reparse_or_symlink(journal_path):
                         journal_path.unlink(missing_ok=True)
@@ -1228,7 +2016,7 @@ def _integrate_single_git_task(
                     commit_subject,
                 )
             except (RuntimeError, subprocess.TimeoutExpired):
-                _git(int_wt, "reset", "--hard", head)
+                _rollback_git_merge_safely(int_wt, head, attribution)
                 journal_path.unlink(missing_ok=True)
                 raise
             head = _git_revision(int_wt)
@@ -1742,62 +2530,105 @@ def _remove_proof_file(proof_path: Path) -> None:
         pass
 
 
-def _hydration_manifest_allowed_reparse(run_dir: Path) -> set[str]:
-    """Reparse-point relative paths explicitly recorded in `hydration_manifest.json`."""
+def _hydration_manifest_allowed_reparse_targets(run_dir: Path) -> dict[str, str]:
+    """Approved reparse-point relative paths mapped to normalized targets from `hydration_manifest.json`."""
     manifest = run_dir / "integration" / "hydration" / "hydration_manifest.json"
     try:
+        if is_reparse_or_symlink(manifest) or not manifest.is_file():
+            return {}
         data = json.loads(manifest.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return set()
+        return {}
     if not isinstance(data, dict):
-        return set()
-    allowed: set[str] = set()
+        return {}
+    allowed: dict[str, str] = {}
+    targets = data.get("allowed_reparse_targets")
+    if isinstance(targets, dict):
+        for raw_rel, raw_target in targets.items():
+            if (
+                isinstance(raw_rel, str)
+                and raw_rel.strip()
+                and isinstance(raw_target, str)
+                and raw_target.strip()
+            ):
+                clean = _clean_relative_path(raw_rel.strip()).rstrip("/")
+                norm_target = _norm_link_target(raw_target.strip())
+                if clean and norm_target and not _has_dot_git_segment(clean):
+                    allowed[clean] = norm_target
     entries = data.get("allowed_reparse")
     if isinstance(entries, list):
         for item in entries:
-            raw = item.get("rel_path") if isinstance(item, dict) else item
-            if isinstance(raw, str) and raw.strip():
-                clean = _clean_relative_path(raw.strip())
-                if clean:
-                    allowed.add(clean)
-    targets = data.get("allowed_reparse_targets")
-    if isinstance(targets, dict):
-        for raw in targets:
-            if isinstance(raw, str) and raw.strip():
-                clean = _clean_relative_path(raw.strip())
-                if clean:
-                    allowed.add(clean)
+            if not isinstance(item, dict):
+                continue
+            raw_rel = item.get("rel_path")
+            raw_target = item.get("normalized_target") or item.get("resolved_target")
+            if (
+                isinstance(raw_rel, str)
+                and raw_rel.strip()
+                and isinstance(raw_target, str)
+                and raw_target.strip()
+            ):
+                clean = _clean_relative_path(raw_rel.strip()).rstrip("/")
+                norm_target = _norm_link_target(raw_target.strip())
+                if clean and norm_target and not _has_dot_git_segment(clean):
+                    allowed.setdefault(clean, norm_target)
     return allowed
+
+
+def _hydration_manifest_allowed_reparse(run_dir: Path) -> set[str]:
+    """Reparse-point relative paths explicitly recorded in `hydration_manifest.json`."""
+    return set(_hydration_manifest_allowed_reparse_targets(run_dir).keys())
 
 
 def _non_git_snapshot_symlinks(
     int_wt: Path,
-    allowed_reparse: set[str],
+    allowed_reparse: Mapping[str, str] | set[str],
     *,
     listed: set[str] | None = None,
 ) -> list[str]:
     """Find symlinks/junctions (and unlisted `.git` dirs) inside a non-Git integration snapshot.
 
     `snapshot_directory_hashes` and `tree_fingerprint` ignore links and `.git` directories, so a
-    symlink/junction (including one named `.git` or `.venv`) or an unlisted `.git` directory inside
-    `integration/snapshot` would otherwise be invisible to drift/state checks while letting
-    verification read files that `apply_run_to_main` will never deliver.
+    symlink/junction (including one named `.git`, `.GIT`, `.venv`, or nested inside a real
+    `node_modules/` / `.venv/`) or an unlisted `.git` directory inside `integration/snapshot`
+    would otherwise be invisible to drift/state checks while letting verification read files that
+    `apply_run_to_main` will never deliver.
     """
     found: list[str] = []
     if not int_wt.is_dir():
         return found
-    # Only paths explicitly recorded in `hydration_manifest.json` (`allowed_reparse`) may be
-    # symlinks/junctions, and `.git` is never allowed as a symlink.
-    allowed = {
-        clean
-        for raw in allowed_reparse
-        if (clean := _clean_relative_path(raw)) and ".git" not in clean.split("/")
-    }
+    approved_targets: dict[str, str] | None = None
+    if isinstance(allowed_reparse, Mapping):
+        approved_targets = {
+            clean: _norm_link_target(target.strip())
+            for raw, target in allowed_reparse.items()
+            if (clean := _clean_relative_path(raw).rstrip("/"))
+            and not _has_dot_git_segment(clean)
+            and isinstance(target, str)
+            and target.strip()
+        }
+        allowed: set[str] = set(approved_targets.keys())
+    else:
+        allowed = {
+            clean
+            for raw in allowed_reparse
+            if (clean := _clean_relative_path(raw).rstrip("/")) and not _has_dot_git_segment(clean)
+        }
     listed_clean = (
         {clean for raw in listed if (clean := _clean_relative_path(raw))}
         if listed is not None
         else None
     )
+
+    def _is_link_exempt(clean_rel: str) -> bool:
+        if approved_targets is not None:
+            return _is_approved_reparse_link(int_wt, clean_rel, approved_targets)
+        return clean_rel in allowed
+
+    def _link_issue_label(rel: str, clean_rel: str) -> str:
+        if approved_targets is not None and clean_rel in approved_targets:
+            return f"{rel} (symlink target mismatch)"
+        return f"{rel} (symlink)"
 
     def _on_walk_error(exc: OSError) -> None:
         raw = exc.filename
@@ -1817,22 +2648,25 @@ def _non_git_snapshot_symlinks(
         for name in list(dirnames):
             full = directory / name
             rel = full.relative_to(int_wt).as_posix()
-            clean_rel = _clean_relative_path(rel)
-            # Check reparse/symlink FIRST — before `_NON_GIT_BASELINE_SKIP_DIRS` so a symlink or
-            # junction named `.git`, `.venv`, `node_modules`, or `__pycache__` is never skipped.
+            clean_rel = _clean_relative_path(rel).rstrip("/")
+            # Check reparse/symlink FIRST — before `.git` and without pruning real `node_modules`/`.venv`
+            # so nested unauthorized symlinks/junctions inside hydrated directories are always caught.
             try:
                 is_link = is_reparse_or_symlink(full)
             except OSError:
                 dirnames.remove(name)
-                if clean_rel not in allowed:
+                if not _is_link_exempt(clean_rel):
                     found.append(f"{rel} (symlink)")
                 continue
             if is_link:
                 dirnames.remove(name)  # never descend into a redirected directory
-                if clean_rel not in allowed:
-                    found.append(f"{rel} (symlink)")
+                if not _is_link_exempt(clean_rel):
+                    found.append(_link_issue_label(rel, clean_rel))
                 continue
-            if name == ".git":
+            if approved_targets is not None and clean_rel in approved_targets:
+                # An approved reparse link was replaced by a regular directory.
+                found.append(f"{rel} (symlink replaced)")
+            if _is_dot_git_segment(name):
                 dirnames.remove(name)
                 if listed_clean is None or not any(
                     item == clean_rel or item.startswith(f"{clean_rel}/")
@@ -1840,25 +2674,27 @@ def _non_git_snapshot_symlinks(
                 ):
                     found.append(f"{rel} (unlisted .git)")
                 continue
-            if name in _NON_GIT_BASELINE_SKIP_DIRS:
-                dirnames.remove(name)
-                continue
         for name in filenames:
             full = directory / name
             rel = full.relative_to(int_wt).as_posix()
-            clean_rel = _clean_relative_path(rel)
+            clean_rel = _clean_relative_path(rel).rstrip("/")
             try:
                 is_link = is_reparse_or_symlink(full)
             except OSError:
-                if clean_rel not in allowed:
+                if not _is_link_exempt(clean_rel):
                     found.append(f"{rel} (symlink)")
                 continue
-            if is_link and clean_rel not in allowed:
-                found.append(f"{rel} (symlink)")
+            if is_link:
+                if not _is_link_exempt(clean_rel):
+                    found.append(_link_issue_label(rel, clean_rel))
+            elif approved_targets is not None and clean_rel in approved_targets:
+                found.append(f"{rel} (symlink replaced)")
     return sorted(found)
 
 
-def _non_git_manifest_postimage_drift(run_dir: Path, int_wt: Path) -> list[str]:
+def _non_git_manifest_postimage_drift(
+    run_dir: Path, int_wt: Path, *, require_manifest: bool = False
+) -> list[str]:
     """Verify every file listed in `integration/manifest.json` matches its recorded `new_sha256`."""
     manifest_path = run_dir / "integration" / "manifest.json"
     try:
@@ -1867,7 +2703,7 @@ def _non_git_manifest_postimage_drift(run_dir: Path, int_wt: Path) -> list[str]:
     except OSError:
         return ["<manifest-unreadable>"]
     if not manifest_path.is_file():
-        return []
+        return ["<manifest-missing>"] if require_manifest else []
     try:
         data = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -1920,7 +2756,7 @@ def _non_git_unlisted_drift(run_dir: Path, int_wt: Path) -> list[str]:
     # Hydration output is not candidate evidence: the stamp and `copied_env_files` only exist after
     # the pre-dispatch baseline was captured, so a second batch must still treat them as managed.
     hydration_managed = _hydration_manifest_copied_files(run_dir)
-    allowed_reparse = _hydration_manifest_allowed_reparse(run_dir)
+    allowed_reparse = _hydration_manifest_allowed_reparse_targets(run_dir)
     drift: list[str] = []
     for rel, digest in baseline_hashes.items():
         if (
@@ -1984,6 +2820,151 @@ def _non_git_apply_unlisted_drift(run_dir: Path, project_root: Path, listed: set
         )
     )
     return sorted(set(drift))
+
+
+def _unlink_reparse_dir(link_path: Path) -> None:
+    try:
+        link_path.unlink()
+    except OSError:
+        try:
+            os.rmdir(link_path)
+        except OSError:
+            pass
+
+
+@contextmanager
+def _isolated_verify_worktree(
+    *,
+    int_wt_path: Path,
+    project_root: Path,
+    base_commit: str | None,
+    expected_head: str | None,
+    copied_env_files: set[str],
+    allowed_reparse_targets: Mapping[str, str],
+    contract: ProjectContract,
+) -> Iterator[Path]:
+    """Snapshot `int_wt_path` into an isolated verification directory before `parallel_hook` starts.
+
+    Prevents a concurrent `parallel_hook` from mutating source files in `int_wt_path` while checks
+    run and restoring them before join (TOCTOU poisoning of verification reads).
+    """
+    created_dir_links: list[Path] = []
+    with TemporaryDirectory(prefix="oh-bros-verify-", ignore_cleanup_errors=True) as scratch:
+        scratch_dir = Path(scratch).resolve()
+        verify_wt = scratch_dir / "wt"
+        git_worktree_added = False
+        try:
+            if base_commit and expected_head:
+                _git(int_wt_path, "worktree", "add", "--detach", str(verify_wt), expected_head)
+                git_worktree_added = True
+                for rel in sorted(copied_env_files):
+                    clean = _clean_relative_path(rel).rstrip("/")
+                    if not clean or not _is_safe_repo_rel(clean):
+                        continue
+                    src = int_wt_path.joinpath(*clean.split("/"))
+                    dst = verify_wt.joinpath(*clean.split("/"))
+                    if src.is_file() and not is_reparse_or_symlink(src) and not os.path.lexists(dst):
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(src, dst)
+                for env_name in _HYDRATION_DIRS:
+                    src_env = int_wt_path / env_name
+                    dst_env = verify_wt / env_name
+                    if not os.path.lexists(src_env) or os.path.lexists(dst_env):
+                        continue
+                    if is_reparse_or_symlink(src_env):
+                        if _is_approved_reparse_link(int_wt_path, env_name, allowed_reparse_targets):
+                            try:
+                                raw_target = os.readlink(src_env)
+                                clean_t = _strip_extended_fs_prefix(raw_target)
+                                t_path = Path(clean_t) if os.path.isabs(clean_t) else (src_env.parent / clean_t)
+                                if _create_readonly_link(dst_env, t_path.resolve()):
+                                    created_dir_links.append(dst_env)
+                            except OSError:
+                                pass
+                    elif env_name == ".venv":
+                        if (src_env / ".oh-bros-hydrate.stamp").is_file():
+                            hy = hydrate_workspace(
+                                project_root=project_root,
+                                work_dir=verify_wt,
+                                read_only=False,
+                                attempt_dir=scratch_dir / "hydration",
+                                contract=contract,
+                            )
+                            if not hy.ok:
+                                raise RuntimeError(
+                                    f"Isolated verification worktree hydration failed: {hy.error}"
+                                )
+                    elif src_env.is_dir():
+                        shutil.copytree(src_env, dst_env, symlinks=True)
+            else:
+                verify_wt.mkdir(parents=True, exist_ok=True)
+                hydrate_venv = (
+                    (int_wt_path / ".venv" / ".oh-bros-hydrate.stamp").is_file()
+                    and not is_reparse_or_symlink(int_wt_path / ".venv")
+                )
+                for dirpath, dirnames, filenames in os.walk(int_wt_path, followlinks=False):
+                    directory = Path(dirpath)
+                    for name in list(dirnames):
+                        src = directory / name
+                        rel = src.relative_to(int_wt_path).as_posix()
+                        dst = verify_wt.joinpath(*rel.split("/"))
+                        if hydrate_venv and rel == ".venv":
+                            dirnames.remove(name)
+                            continue
+                        if is_reparse_or_symlink(src):
+                            dirnames.remove(name)
+                            try:
+                                raw_target = os.readlink(src)
+                                clean_t = _strip_extended_fs_prefix(raw_target)
+                                t_path = Path(clean_t) if os.path.isabs(clean_t) else (src.parent / clean_t)
+                                dst.parent.mkdir(parents=True, exist_ok=True)
+                                if _create_readonly_link(dst, t_path.resolve()):
+                                    created_dir_links.append(dst)
+                            except OSError:
+                                pass
+                            continue
+                        dst.mkdir(parents=True, exist_ok=True)
+                    for name in filenames:
+                        src = directory / name
+                        rel = src.relative_to(int_wt_path).as_posix()
+                        dst = verify_wt.joinpath(*rel.split("/"))
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        if is_reparse_or_symlink(src):
+                            try:
+                                os.symlink(os.readlink(src), dst)
+                            except OSError:
+                                try:
+                                    if src.is_file():
+                                        shutil.copy2(src, dst)
+                                except OSError:
+                                    pass
+                        else:
+                            shutil.copy2(src, dst)
+                if hydrate_venv:
+                    hy = hydrate_workspace(
+                        project_root=project_root,
+                        work_dir=verify_wt,
+                        read_only=False,
+                        attempt_dir=scratch_dir / "hydration",
+                        contract=contract,
+                    )
+                    if not hy.ok:
+                        raise RuntimeError(
+                            f"Isolated verification snapshot hydration failed: {hy.error}"
+                        )
+            yield verify_wt
+        finally:
+            for link_path in reversed(created_dir_links):
+                _unlink_reparse_dir(link_path)
+            if git_worktree_added:
+                try:
+                    _git(int_wt_path, "worktree", "remove", "--force", str(verify_wt))
+                except (OSError, RuntimeError, subprocess.TimeoutExpired):
+                    pass
+                try:
+                    _git(int_wt_path, "worktree", "prune")
+                except (OSError, RuntimeError, subprocess.TimeoutExpired):
+                    pass
 
 
 def _verify_integration(
@@ -2081,16 +3062,26 @@ def _verify_integration(
     preflight_error: str | None = changed_files_error
     hydration_extra_env: dict[str, str] | None = None
     git_managed_files: set[str] = _hydration_manifest_copied_files(run_dir) if base else set()
+    git_allowed_reparse_targets: dict[str, str] = (
+        _hydration_manifest_allowed_reparse_targets(run_dir) if base else {}
+    )
 
-    def _check_git_dirty() -> list[str]:
+    def _check_git_dirty(target_wt: Path = int_wt_path) -> list[str]:
+        kwargs: dict[str, Any] = {}
         if git_managed_files:
-            return _unexpected_git_status(int_wt_path, managed_files=git_managed_files)
-        return _unexpected_git_status(int_wt_path)
+            kwargs["managed_files"] = git_managed_files
+        if git_allowed_reparse_targets:
+            kwargs["allowed_reparse_targets"] = git_allowed_reparse_targets
+        if kwargs:
+            return _unexpected_git_status(target_wt, **kwargs)
+        return _unexpected_git_status(target_wt)
 
     if preflight_error is None:
         if not base:
             drift = _non_git_unlisted_drift(run_dir, int_wt_path)
-            postimage_drift = _non_git_manifest_postimage_drift(run_dir, int_wt_path)
+            postimage_drift = _non_git_manifest_postimage_drift(
+                run_dir, int_wt_path, require_manifest=bool(integrated_writers)
+            )
             if drift or postimage_drift:
                 combined = [*drift, *postimage_drift]
                 label = (
@@ -2130,6 +3121,17 @@ def _verify_integration(
                 for item in hydration.copied_env_files
                 if (clean := _clean_relative_path(item))
             }
+            git_allowed_reparse_targets = {
+                **_hydration_manifest_allowed_reparse_targets(run_dir),
+                **{
+                    clean: _norm_link_target(target.strip())
+                    for raw_rel, target in hydration.allowed_reparse_targets.items()
+                    if (clean := _clean_relative_path(raw_rel).rstrip("/"))
+                    and not _has_dot_git_segment(clean)
+                    and isinstance(target, str)
+                    and target.strip()
+                },
+            }
             # Hydration must never move HEAD: checks would then run against a different commit than
             # the `state_id` this proof is keyed to.
             try:
@@ -2167,10 +3169,17 @@ def _verify_integration(
                 if rel not in pre_hydrate
                 and not _is_hydration_generated(rel, hydration_managed)
             )
-            allowed_reparse = (
-                _hydration_manifest_allowed_reparse(run_dir)
-                | set(hydration.allowed_reparse)
-            )
+            allowed_reparse: dict[str, str] = {
+                **_hydration_manifest_allowed_reparse_targets(run_dir),
+                **{
+                    clean: _norm_link_target(target.strip())
+                    for raw_rel, target in hydration.allowed_reparse_targets.items()
+                    if (clean := _clean_relative_path(raw_rel).rstrip("/"))
+                    and not _has_dot_git_segment(clean)
+                    and isinstance(target, str)
+                    and target.strip()
+                },
+            }
             created_symlinks = _non_git_snapshot_symlinks(int_wt_path, allowed_reparse)
             if mutated or created or created_symlinks:
                 unexpected = [*mutated, *created, *created_symlinks]
@@ -2205,7 +3214,9 @@ def _verify_integration(
     proof_effective_checks: list[AcceptanceCriterion] = []
     proof_frozen_paths: list[str] = []
 
-    def _attempt_verification(extra_env: dict[str, str] | None) -> list[dict[str, Any]]:
+    def _attempt_verification(
+        extra_env: dict[str, str] | None, *, verify_wt: Path = int_wt_path
+    ) -> list[dict[str, Any]]:
         nonlocal proof_effective_checks, proof_frozen_paths
         checks_dicts: list[dict[str, Any]] = []
         try:
@@ -2261,7 +3272,7 @@ def _verify_integration(
                     baseline_map[check.id] = cached
         outcome.verification_runs_count = 1
         ver = verify_with_frozen_overlay(
-            work_dir=int_wt_path, project_root=project_root, checks=effective_checks,
+            work_dir=verify_wt, project_root=project_root, checks=effective_checks,
             contract=contract, freeze_dir=freeze_dir, baseline_map=baseline_map,
             extra_env=extra_env, max_parallel_checks=max_parallel_checks,
         )
@@ -2276,7 +3287,7 @@ def _verify_integration(
                 details.append(f"unrestored_artifacts={ver.unrestored_artifacts}")
             outcome.verification_detail = "Integration verification failed (" + ", ".join(details) + ")"
         if outcome.verification_passed and base:
-            dirty_after = _check_git_dirty()
+            dirty_after = _check_git_dirty(verify_wt)
             if dirty_after:
                 outcome.verification_passed = False
                 outcome.verification_detail = (
@@ -2290,37 +3301,54 @@ def _verify_integration(
     hook_error: BaseException | None = None
     verification_error: BaseException | None = None
     checks_dicts: list[dict[str, Any]] = []
+    # NEVER wait forever while verifying/holding the workspace lock.  Normal hooks finish well within
+    # the bound; a stuck hook is recorded as a failure but never masks a verification exception.
+    timeout = _hook_join_timeout()
     if preflight_error is not None:
         outcome.verification_passed = False
         outcome.verification_detail = preflight_error
     else:
         outcome.verification_passed = True
-
-        if parallel_hook is not None:
-            def _run_hook() -> None:
-                nonlocal hook_error
-                try:
-                    parallel_hook(int_wt_path, state_id, spec_digest)
-                except BaseException as exc:
-                    hook_error = exc
-
-            hook_thread = Thread(target=_run_hook, name="oh-bros-integration-hook", daemon=True)
-            hook_thread.start()
-
+        verify_cm = (
+            _isolated_verify_worktree(
+                int_wt_path=int_wt_path,
+                project_root=project_root,
+                base_commit=base,
+                expected_head=state_id.removeprefix("git:") if base else None,
+                copied_env_files=git_managed_files if base else _hydration_manifest_copied_files(run_dir),
+                allowed_reparse_targets=(
+                    git_allowed_reparse_targets
+                    if base
+                    else _hydration_manifest_allowed_reparse_targets(run_dir)
+                ),
+                contract=contract,
+            )
+            if parallel_hook is not None
+            else nullcontext(int_wt_path)
+        )
         try:
-            checks_dicts = _attempt_verification(hydration_extra_env)
+            with verify_cm as verify_wt:
+                if parallel_hook is not None:
+                    def _run_hook() -> None:
+                        nonlocal hook_error
+                        try:
+                            parallel_hook(int_wt_path, state_id, spec_digest)
+                        except BaseException as exc:
+                            hook_error = exc
+
+                    hook_thread = Thread(target=_run_hook, name="oh-bros-integration-hook", daemon=True)
+                    hook_thread.start()
+                try:
+                    checks_dicts = _attempt_verification(hydration_extra_env, verify_wt=verify_wt)
+                finally:
+                    if hook_thread is not None:
+                        hook_thread.join(timeout=timeout)
+                        if hook_thread.is_alive() and hook_error is None:
+                            hook_error = TimeoutError(f"parallel_hook did not finish within {timeout:.1f}s")
         except BaseException as exc:  # verification must still persist a fail-closed marker, then re-raise
             verification_error = exc
             outcome.verification_passed = False
             outcome.verification_detail = f"Integration verification raised: {exc}"
-
-    # NEVER wait forever while verifying/holding the workspace lock.  Normal hooks finish well within
-    # the bound; a stuck hook is recorded as a failure but never masks a verification exception.
-    timeout = _hook_join_timeout()
-    if hook_thread is not None:
-        hook_thread.join(timeout=timeout)
-        if hook_thread.is_alive() and hook_error is None:
-            hook_error = TimeoutError(f"parallel_hook did not finish within {timeout:.1f}s")
 
     if verification_error is not None or hook_error is not None:
         detail = outcome.verification_detail or "Integration verification failed"
@@ -2389,9 +3417,11 @@ def _verify_integration(
                 final_state_id = _integration_state_id(run_dir, int_wt_path, git=False)
                 final_symlinks = _non_git_snapshot_symlinks(
                     int_wt_path,
-                    _hydration_manifest_allowed_reparse(run_dir),
+                    _hydration_manifest_allowed_reparse_targets(run_dir),
                 )
-                final_postimage_drift = _non_git_manifest_postimage_drift(run_dir, int_wt_path)
+                final_postimage_drift = _non_git_manifest_postimage_drift(
+                    run_dir, int_wt_path, require_manifest=bool(integrated_writers)
+                )
             except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
                 outcome.verification_passed = False
                 outcome.verification_detail = (
@@ -2713,21 +3743,23 @@ def _integration_state_id(run_dir: Path, integration_worktree: Path, *, git: boo
             and not is_reparse_or_symlink(integration_worktree)
         ):
             links = _non_git_snapshot_symlinks(
-                integration_worktree, _hydration_manifest_allowed_reparse(run_dir)
+                integration_worktree, _hydration_manifest_allowed_reparse_targets(run_dir)
             )
             if links:
                 link_hash = hashlib.sha256()
                 for entry in links:
                     target = ""
-                    if entry.endswith(" (symlink)"):
-                        rel = entry.removesuffix(" (symlink)")
-                        try:
-                            target = (
-                                _readlink_or_marker(integration_worktree.joinpath(*rel.split("/")))
-                                or ""
-                            )
-                        except OSError:
-                            target = "<error>"
+                    for suffix in (" (symlink)", " (symlink target mismatch)"):
+                        if entry.endswith(suffix):
+                            rel = entry.removesuffix(suffix)
+                            try:
+                                target = (
+                                    _readlink_or_marker(integration_worktree.joinpath(*rel.split("/")))
+                                    or ""
+                                )
+                            except OSError:
+                                target = "<error>"
+                            break
                     link_hash.update(entry.encode("utf-8", "surrogateescape"))
                     link_hash.update(b"\0")
                     link_hash.update(target.encode("utf-8", "surrogateescape"))

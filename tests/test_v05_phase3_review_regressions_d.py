@@ -3652,17 +3652,23 @@ def test_submit_native_result_atomically_rejects_concurrent_upstream_reintegrati
     task_c = str(c_row["task_id"])
     ledger.set_task_base_commit_used(task_c, h3)
     acked_c = ledger.ack_native_task(run_direct, task_c)
-    sub_c = ledger.submit_native_result(
-        TaskExecutionResult(
-            run_id=run_direct,
-            task_id=task_c,
-            attempt=int(acked_c["attempt"]),
-            state=TaskState.SUCCEEDED,
-            claimed=ClaimedReport(status="done", summary="fresh c on h3"),
-            observed=ObservedReport(
-                agent_id="native:self", family="google", cwd=str(repo), exit_code=0, duration_s=0.1
-            ),
+    res_c = TaskExecutionResult(
+        run_id=run_direct,
+        task_id=task_c,
+        attempt=int(acked_c["attempt"]),
+        state=TaskState.SUCCEEDED,
+        claimed=ClaimedReport(status="done", summary="fresh c on h3"),
+        observed=ObservedReport(
+            agent_id="native:self", family="google", cwd=str(repo), exit_code=0, duration_s=0.1
         ),
+    )
+    # Matching base commit (`h3 == h3`) with stale `expected_integration_seq` still fails on seq guard.
+    with pytest.raises(ConflictError, match="integration_log advanced from seq 2 to 3"):
+        ledger.submit_native_result(res_c, expected_upstream_commit=h3, expected_integration_seq=2)
+    c_check = ledger.get_task(task_c)
+    assert c_check is not None and c_check["state"] == TaskState.RUNNING.value
+    sub_c = ledger.submit_native_result(
+        res_c,
         expected_upstream_commit=h3,
         expected_integration_seq=3,
     )
@@ -3983,3 +3989,190 @@ def test_report_submit_running_non_git_scandir_permission_error_returns_structur
     assert reply_legacy["revision"] == rev_before
     b_after_legacy = ledger.get_task(task_b)
     assert b_after_legacy is not None and b_after_legacy["state"] == TaskState.RUNNING.value
+
+
+def test_r10_submit_native_result_rejects_mismatched_expected_upstream_commit_even_with_current_seq(
+    repo: Path,
+) -> None:
+    """R10 MEDIUM: caller-supplied `expected_upstream_commit` must never override `base_commit_used`."""
+    paths = resolve_paths()
+    ledger = Ledger(paths.db_path)
+    run_id = "r-r10-expected-upstream-commit-consistency"
+    h1 = "a" * 40
+    h2 = "b" * 40
+
+    a_row, _ = ledger.prepare_task(
+        run_id=run_id,
+        request_id="up-a",
+        project_root=str(repo),
+        brief=TaskBrief(
+            goal="upstream write A",
+            risk=RiskLevel.LOW,
+            access=AccessMode.WRITE,
+            write_scope=["a.py"],
+            acceptance_criteria=[],
+        ),
+        agent_id="native:self",
+        family="google",
+        model="gemini",
+        effort="high",
+    )
+    task_a = str(a_row["task_id"])
+    ledger.submit_native_result(
+        TaskExecutionResult(
+            run_id=run_id,
+            task_id=task_a,
+            attempt=1,
+            state=TaskState.SUCCEEDED,
+            claimed=ClaimedReport(status="done", summary="a h1"),
+            observed=ObservedReport(
+                agent_id="native:self", family="google", cwd=str(repo), exit_code=0, duration_s=0.1
+            ),
+        )
+    )
+    a_rev = int(ledger.get_task(task_a)["revision"])  # type: ignore[index]
+    ledger.record_decision(
+        run_id=run_id,
+        task_id=task_a,
+        expected_revision=a_rev,
+        decision=DecisionKind.ACCEPT,
+        feedback="ok",
+    )
+    ledger.mark_task_integrated(run_id=run_id, task_id=task_a, status="merged", commit_sha=h1)
+
+    b_row, _ = ledger.prepare_task(
+        run_id=run_id,
+        request_id="down-b-stale",
+        project_root=str(repo),
+        brief=TaskBrief(
+            goal="downstream B based on H1",
+            risk=RiskLevel.LOW,
+            access=AccessMode.WRITE,
+            write_scope=["b.py"],
+            depends_on=[task_a],
+            acceptance_criteria=[],
+        ),
+        agent_id="native:self",
+        family="google",
+        model="gemini",
+        effort="high",
+    )
+    task_b = str(b_row["task_id"])
+    ledger.set_task_base_commit_used(task_b, h1)
+    acked_b = ledger.ack_native_task(run_id, task_b)
+    assert acked_b["state"] == TaskState.RUNNING.value
+
+    # Upstream A re-integrates to H2, advancing integration_log seq 1 -> 2.
+    ledger.mark_task_integrated(run_id=run_id, task_id=task_a, status="merged", commit_sha=h2)
+    current_seq = int(ledger.list_integrations(run_id)[-1]["seq"])
+    assert current_seq == 2
+
+    res_b = TaskExecutionResult(
+        run_id=run_id,
+        task_id=task_b,
+        attempt=int(acked_b["attempt"]),
+        state=TaskState.SUCCEEDED,
+        claimed=ClaimedReport(status="done", summary="stale b trying to spoof H2 + current seq"),
+        observed=ObservedReport(
+            agent_id="native:self", family="google", cwd=str(repo), exit_code=0, duration_s=0.1
+        ),
+    )
+
+    # Direct caller passes BOTH the NEW upstream commit H2 AND the CURRENT seq N:
+    # must fail closed because task's recorded base_commit_used is still H1!
+    with pytest.raises(
+        ConflictError,
+        match=r"stale_upstream_integration: expected_upstream_commit .* does not match task base_commit_used",
+    ):
+        ledger.submit_native_result(
+            res_b,
+            expected_upstream_commit=h2,
+            expected_integration_seq=current_seq,
+        )
+    b_after = ledger.get_task(task_b)
+    assert b_after is not None and b_after["state"] == TaskState.RUNNING.value
+
+    # Valid submission where base_commit_used == H2, expected_upstream_commit == H2,
+    # and expected_integration_seq == current_seq still succeeds cleanly.
+    fresh_row, _ = ledger.prepare_task(
+        run_id=run_id,
+        request_id="down-fresh-h2",
+        project_root=str(repo),
+        brief=TaskBrief(
+            goal="downstream fresh based on H2",
+            risk=RiskLevel.LOW,
+            access=AccessMode.WRITE,
+            write_scope=["fresh.py"],
+            depends_on=[task_a],
+            acceptance_criteria=[],
+        ),
+        agent_id="native:self",
+        family="google",
+        model="gemini",
+        effort="high",
+    )
+    task_fresh = str(fresh_row["task_id"])
+    ledger.set_task_base_commit_used(task_fresh, h2)
+    acked_fresh = ledger.ack_native_task(run_id, task_fresh)
+    sub_fresh = ledger.submit_native_result(
+        TaskExecutionResult(
+            run_id=run_id,
+            task_id=task_fresh,
+            attempt=int(acked_fresh["attempt"]),
+            state=TaskState.SUCCEEDED,
+            claimed=ClaimedReport(status="done", summary="fresh on h2"),
+            observed=ObservedReport(
+                agent_id="native:self", family="google", cwd=str(repo), exit_code=0, duration_s=0.1
+            ),
+        ),
+        expected_upstream_commit=h2,
+        expected_integration_seq=current_seq,
+    )
+    assert sub_fresh["state"] == TaskState.SUCCEEDED.value
+
+    # Backward compatibility: when recorded base_commit_used is empty, expected_upstream_commit
+    # is still validated against latest integrated commit (rejects stale H1, accepts fresh H2).
+    empty_row, _ = ledger.prepare_task(
+        run_id=run_id,
+        request_id="down-empty-base",
+        project_root=str(repo),
+        brief=TaskBrief(
+            goal="downstream without recorded base_commit_used",
+            risk=RiskLevel.LOW,
+            access=AccessMode.WRITE,
+            write_scope=["empty_base.py"],
+            depends_on=[task_a],
+            acceptance_criteria=[],
+        ),
+        agent_id="native:self",
+        family="google",
+        model="gemini",
+        effort="high",
+    )
+    task_empty = str(empty_row["task_id"])
+    acked_empty = ledger.ack_native_task(run_id, task_empty)
+    res_empty = TaskExecutionResult(
+        run_id=run_id,
+        task_id=task_empty,
+        attempt=int(acked_empty["attempt"]),
+        state=TaskState.SUCCEEDED,
+        claimed=ClaimedReport(status="done", summary="empty base_commit_used"),
+        observed=ObservedReport(
+            agent_id="native:self", family="google", cwd=str(repo), exit_code=0, duration_s=0.1
+        ),
+    )
+    with pytest.raises(ConflictError, match="stale_upstream_integration"):
+        ledger.submit_native_result(
+            res_empty,
+            expected_upstream_commit=h1,
+            expected_integration_seq=current_seq,
+        )
+    empty_mid = ledger.get_task(task_empty)
+    assert empty_mid is not None and empty_mid["state"] == TaskState.RUNNING.value
+
+    sub_empty = ledger.submit_native_result(
+        res_empty,
+        expected_upstream_commit=h2,
+        expected_integration_seq=current_seq,
+    )
+    assert sub_empty["state"] == TaskState.SUCCEEDED.value

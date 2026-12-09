@@ -2824,10 +2824,17 @@ class Ledger:
                 raise ConflictError(
                     f"Task '{result.task_id}' has unmet dependencies: {unmet}"
                 )
+            recorded_base = str(task["base_commit_used"] or "").strip()
+            supplied_base = str(expected_upstream_commit or "").strip()
+            if supplied_base and recorded_base and supplied_base != recorded_base:
+                raise ConflictError(
+                    f"stale_upstream_integration: expected_upstream_commit ({supplied_base[:12]}) "
+                    f"does not match task base_commit_used ({recorded_base[:12]})"
+                )
             if self._row_is_write(task):
                 dep_ids = self._parse_dependency_ids(task["depends_on_json"]) or []
                 if dep_ids:
-                    task_base = (expected_upstream_commit or str(task["base_commit_used"] or "")).strip()
+                    task_base = recorded_base or supplied_base
                     if task_base:
                         run_id_str = str(task["run_id"])
                         latest_commit = self._latest_integrated_commit_in_tx(conn, run_id_str, dep_ids)

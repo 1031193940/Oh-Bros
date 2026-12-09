@@ -30,7 +30,9 @@ import os
 import random
 import shutil
 import sqlite3
+import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -109,9 +111,15 @@ from oh_bros.ui.live_state import LiveActivityTracker
 from oh_bros.workspace.context_pack import build_context_pack
 from oh_bros.workspace.hydrate import HydrationResult, hydrate_workspace, resolve_inside
 from oh_bros.workspace.isolation import (
+    DEFAULT_MAX_SNAPSHOT_BYTES,
+    DEFAULT_MAX_SNAPSHOT_FILES,
     PreparedWorkspace,
     WorkspaceSnapshotError,
+    _env_int,
+    _is_excluded,
+    _normalize_excludes,
     _run_git,
+    _win32_final_path_for_fd,
     cleanup_workspace,
     compute_diff_budget_stats,
     compute_workspace_diff_sha256,
@@ -127,7 +135,7 @@ from oh_bros.workspace.isolation import (
 from oh_bros.workspace.integrator import export_task_patch_git
 from oh_bros.workspace.project_contract import ProjectContract, load_project_contract
 from oh_bros.workspace.scope_guard import enforce_and_revert_out_of_scope
-from oh_bros.workspace.scope_lock import path_matches_any
+from oh_bros.workspace.scope_lock import path_matches_any, path_matches_pattern
 from oh_bros.workspace.worktree_pool import (
     WorktreePool,
     acquire_selfcheck_worktree_guard,
@@ -980,7 +988,280 @@ def _non_git_integration_budget_excludes(
     return excludes
 
 
-def _non_git_integration_snapshot_digest(run_dir: Path, int_snap: Path) -> str:
+def _matches_excluded_snapshot_entry(
+    name: str,
+    rel_posix: str,
+    patterns: tuple[str, ...],
+    *,
+    is_top: bool,
+    is_dir: bool,
+) -> bool:
+    if is_dir:
+        name_cmp = name.casefold() if IS_WINDOWS else name
+        if name_cmp in _NON_GIT_BASELINE_SKIP_DIRS:
+            return True
+    if _is_excluded(name, rel_posix, patterns, is_top=is_top):
+        return True
+    if is_dir:
+        for pat in patterns:
+            if pat.endswith("/**"):
+                prefix = pat[:-3].rstrip("/")
+                if prefix and path_matches_pattern(rel_posix, prefix):
+                    return True
+    return False
+
+
+def _sha256_regular_file_nofollow_bounded(
+    path: Path,
+    root_resolved: Path,
+    *,
+    max_remaining_bytes: int,
+    root_for_error: Path,
+    eff_max_bytes: int,
+) -> tuple[str, int]:
+    """Hash a regular file via nofollow/handle-bound open while enforcing a byte budget during reads."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    if sys.platform != "win32":
+        flags |= getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, "not a regular file", os.fspath(path))
+        if sys.platform == "win32":
+            final_path = _win32_final_path_for_fd(fd)
+            if not final_path:
+                raise OSError(errno.EPERM, "cannot resolve the open handle path", os.fspath(path))
+            try:
+                contained = Path(final_path).resolve().is_relative_to(root_resolved)
+            except (OSError, ValueError):
+                contained = False
+            if not contained:
+                raise OSError(errno.EPERM, "file escapes the snapshot root", os.fspath(path))
+            if not os.path.samestat(st, os.lstat(path)):
+                raise OSError(errno.EPERM, "descriptor no longer matches the path", os.fspath(path))
+        digest = hashlib.sha256()
+        read_total = 0
+        while True:
+            remaining = max_remaining_bytes - read_total
+            chunk_size = min(1024 * 1024, max(1, remaining + 1))
+            chunk = os.read(fd, chunk_size)
+            if not chunk:
+                break
+            read_total += len(chunk)
+            if read_total > max_remaining_bytes:
+                raise WorkspaceSnapshotError(
+                    f"Aborted non-Git snapshot hash of '{root_for_error}': size exceeded limit "
+                    f"({eff_max_bytes} bytes)."
+                )
+            digest.update(chunk)
+        return digest.hexdigest(), read_total
+    finally:
+        os.close(fd)
+
+
+def _bounded_filtered_snapshot_hashes_posix(
+    root: Path,
+    patterns: tuple[str, ...],
+    *,
+    eff_max_files: int,
+    eff_max_bytes: int,
+) -> dict[str, str]:
+    hashes: dict[str, str] = {}
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    o_directory = getattr(os, "O_DIRECTORY", 0)
+    o_cloexec = getattr(os, "O_CLOEXEC", 0)
+    o_nonblock = getattr(os, "O_NONBLOCK", 0)
+    dir_flags = os.O_RDONLY | o_directory | o_nofollow | o_cloexec
+    file_flags = os.O_RDONLY | o_nofollow | o_nonblock | o_cloexec
+    scandir_fn: Any = os.scandir
+    file_count = 0
+    total_bytes = 0
+
+    def _walk_fd(dir_fd: int, rel_prefix: str, *, is_top: bool) -> None:
+        nonlocal file_count, total_bytes
+        with scandir_fn(dir_fd) as it:
+            names = sorted(entry.name for entry in it)
+        for name in names:
+            rel = f"{rel_prefix}/{name}" if rel_prefix else name
+            st = os.lstat(name, dir_fd=dir_fd)
+            if stat.S_ISLNK(st.st_mode):
+                continue
+            if stat.S_ISDIR(st.st_mode):
+                if _matches_excluded_snapshot_entry(name, rel, patterns, is_top=is_top, is_dir=True):
+                    continue
+                child_fd = os.open(name, dir_flags, dir_fd=dir_fd)
+                try:
+                    _walk_fd(child_fd, rel, is_top=False)
+                finally:
+                    os.close(child_fd)
+            elif stat.S_ISREG(st.st_mode):
+                if _matches_excluded_snapshot_entry(name, rel, patterns, is_top=is_top, is_dir=False):
+                    continue
+                file_count += 1
+                if file_count > eff_max_files:
+                    raise WorkspaceSnapshotError(
+                        f"Aborted non-Git snapshot hash of '{root}': file count exceeded limit "
+                        f"({eff_max_files} files)."
+                    )
+                if total_bytes + int(st.st_size) > eff_max_bytes:
+                    raise WorkspaceSnapshotError(
+                        f"Aborted non-Git snapshot hash of '{root}': size exceeded limit "
+                        f"({eff_max_bytes} bytes)."
+                    )
+                fd = os.open(name, file_flags, dir_fd=dir_fd)
+                try:
+                    fst = os.fstat(fd)
+                    if not stat.S_ISREG(fst.st_mode):
+                        continue
+                    digest = hashlib.sha256()
+                    while True:
+                        remaining = eff_max_bytes - total_bytes
+                        chunk_size = min(1024 * 1024, max(1, remaining + 1))
+                        chunk = os.read(fd, chunk_size)
+                        if not chunk:
+                            break
+                        total_bytes += len(chunk)
+                        if total_bytes > eff_max_bytes:
+                            raise WorkspaceSnapshotError(
+                                f"Aborted non-Git snapshot hash of '{root}': size exceeded limit "
+                                f"({eff_max_bytes} bytes)."
+                            )
+                        digest.update(chunk)
+                    hashes[rel] = digest.hexdigest()
+                finally:
+                    os.close(fd)
+
+    root_fd = os.open(root, dir_flags)
+    try:
+        _walk_fd(root_fd, "", is_top=True)
+    finally:
+        os.close(root_fd)
+    return hashes
+
+
+def _bounded_filtered_snapshot_hashes_windows(
+    root: Path,
+    patterns: tuple[str, ...],
+    *,
+    eff_max_files: int,
+    eff_max_bytes: int,
+) -> dict[str, str]:
+    hashes: dict[str, str] = {}
+    if is_reparse_or_symlink(root):
+        return hashes
+    root_resolved = root.resolve(strict=True)
+    file_count = 0
+    total_bytes = 0
+    stack: list[tuple[Path, str, bool]] = [(root, "", True)]
+
+    while stack:
+        cur_dir, rel_prefix, is_top = stack.pop()
+        with os.scandir(cur_dir) as it:
+            items = sorted(((entry.name, Path(entry.path)) for entry in it), key=lambda pair: pair[0])
+        subdirs: list[tuple[Path, str, bool]] = []
+        for name, entry_path in items:
+            rel = f"{rel_prefix}/{name}" if rel_prefix else name
+            if is_reparse_or_symlink(entry_path):
+                continue
+            st = os.lstat(entry_path)
+            if stat.S_ISLNK(st.st_mode):
+                continue
+            if stat.S_ISDIR(st.st_mode):
+                if _matches_excluded_snapshot_entry(name, rel, patterns, is_top=is_top, is_dir=True):
+                    continue
+                if not entry_path.resolve(strict=True).is_relative_to(root_resolved):
+                    raise OSError(errno.EPERM, "directory escapes snapshot root", os.fspath(entry_path))
+                subdirs.append((entry_path, rel, False))
+            elif stat.S_ISREG(st.st_mode):
+                if _matches_excluded_snapshot_entry(name, rel, patterns, is_top=is_top, is_dir=False):
+                    continue
+                if not entry_path.resolve(strict=True).is_relative_to(root_resolved):
+                    raise OSError(errno.EPERM, "file escapes snapshot root", os.fspath(entry_path))
+                file_count += 1
+                if file_count > eff_max_files:
+                    raise WorkspaceSnapshotError(
+                        f"Aborted non-Git snapshot hash of '{root}': file count exceeded limit "
+                        f"({eff_max_files} files)."
+                    )
+                if total_bytes + int(st.st_size) > eff_max_bytes:
+                    raise WorkspaceSnapshotError(
+                        f"Aborted non-Git snapshot hash of '{root}': size exceeded limit "
+                        f"({eff_max_bytes} bytes)."
+                    )
+                file_hash, read_bytes = _sha256_regular_file_nofollow_bounded(
+                    entry_path,
+                    root_resolved,
+                    max_remaining_bytes=eff_max_bytes - total_bytes,
+                    root_for_error=root,
+                    eff_max_bytes=eff_max_bytes,
+                )
+                total_bytes += read_bytes
+                hashes[rel] = file_hash
+        for sub in reversed(subdirs):
+            stack.append(sub)
+    return hashes
+
+
+def _bounded_filtered_snapshot_hashes(
+    root: Path,
+    *,
+    exclude_patterns: Sequence[str] = (),
+    max_files: int | None = None,
+    max_bytes: int | None = None,
+) -> dict[str, str]:
+    """Hash non-excluded regular files under `root` while enforcing file-count and byte-read budgets."""
+    if not os.path.lexists(root) or is_reparse_or_symlink(root):
+        return {}
+    if not root.is_dir():
+        return {}
+    eff_max_files = (
+        max_files
+        if (max_files is not None and max_files > 0)
+        else _env_int("OH_BROS_MAX_SNAPSHOT_FILES", DEFAULT_MAX_SNAPSHOT_FILES, minimum=1)
+    )
+    eff_max_bytes = (
+        max_bytes
+        if (max_bytes is not None and max_bytes > 0)
+        else _env_int("OH_BROS_MAX_SNAPSHOT_BYTES", DEFAULT_MAX_SNAPSHOT_BYTES, minimum=1)
+    )
+    patterns = _normalize_excludes(exclude_patterns)
+    if (
+        sys.platform != "win32"
+        and os.name != "nt"
+        and hasattr(os, "O_NOFOLLOW")
+        and hasattr(os, "O_DIRECTORY")
+    ):
+        return _bounded_filtered_snapshot_hashes_posix(
+            root,
+            patterns,
+            eff_max_files=eff_max_files,
+            eff_max_bytes=eff_max_bytes,
+        )
+    return _bounded_filtered_snapshot_hashes_windows(
+        root,
+        patterns,
+        eff_max_files=eff_max_files,
+        eff_max_bytes=eff_max_bytes,
+    )
+
+
+def _merge_integration_snapshot_excludes(exclude_patterns: Sequence[str]) -> list[str]:
+    effective = list(exclude_patterns)
+    for marker in _NON_GIT_INTEGRATION_EXCLUDES:
+        if marker not in effective:
+            effective.append(marker)
+    return effective
+
+
+def _non_git_integration_snapshot_digest(
+    run_dir: Path,
+    int_snap: Path,
+    *,
+    exclude_patterns: Sequence[str] = (),
+    max_files: int | None = None,
+    max_bytes: int | None = None,
+) -> str:
     """Compute a deterministic digest of a non-Git integration snapshot and its manifest."""
     digest = hashlib.sha256()
     manifest_path = run_dir / "integration" / "manifest.json"
@@ -991,7 +1272,13 @@ def _non_git_integration_snapshot_digest(run_dir: Path, int_snap: Path) -> str:
             digest.update(b"\x00")
     except OSError:
         digest.update(b"manifest-unreadable\x00")
-    hashes = snapshot_directory_hashes(int_snap)
+    effective_excludes = _merge_integration_snapshot_excludes(exclude_patterns)
+    hashes = _bounded_filtered_snapshot_hashes(
+        int_snap,
+        exclude_patterns=effective_excludes,
+        max_files=max_files,
+        max_bytes=max_bytes,
+    )
     for rel in sorted(hashes):
         if rel in _NON_GIT_INTEGRATION_EXCLUDES:
             continue
@@ -1003,7 +1290,14 @@ def _non_git_integration_snapshot_digest(run_dir: Path, int_snap: Path) -> str:
 
 
 def _pre_upgrade_baseline_matches_integration(
-    run_dir: Path, fresh_int_snap: Path, resume_baseline: Path
+    run_dir: Path,
+    fresh_int_snap: Path,
+    resume_baseline: Path,
+    *,
+    exclude_patterns: Sequence[str] = (),
+    max_files: int | None = None,
+    max_bytes: int | None = None,
+    preflight_dest_parent: Path | None = None,
 ) -> bool:
     """True when a pre-upgrade (no digest file) non-Git baseline matches the current integration state.
 
@@ -1011,12 +1305,29 @@ def _pre_upgrade_baseline_matches_integration(
     while failing closed on any upstream addition, modification, or deletion in `fresh_int_snap` or
     `run_dir / "integration" / "manifest.json"`.
     """
-    int_hashes = {
-        rel: digest
-        for rel, digest in snapshot_directory_hashes(fresh_int_snap).items()
-        if rel not in _NON_GIT_INTEGRATION_EXCLUDES
-    }
-    resume_hashes = snapshot_directory_hashes(resume_baseline)
+    effective_excludes = _merge_integration_snapshot_excludes(exclude_patterns)
+    dest_parent = preflight_dest_parent if preflight_dest_parent is not None else resume_baseline.parent
+    preflight_snapshot_budget(
+        resume_baseline,
+        dest_parent,
+        extra_excludes=effective_excludes,
+        max_bytes=max_bytes,
+        max_files=max_files,
+        copies=1,
+        min_free_bytes=0,
+    )
+    int_hashes = _bounded_filtered_snapshot_hashes(
+        fresh_int_snap,
+        exclude_patterns=effective_excludes,
+        max_files=max_files,
+        max_bytes=max_bytes,
+    )
+    resume_hashes = _bounded_filtered_snapshot_hashes(
+        resume_baseline,
+        exclude_patterns=effective_excludes,
+        max_files=max_files,
+        max_bytes=max_bytes,
+    )
     if not all(resume_hashes.get(rel) == digest for rel, digest in int_hashes.items()):
         return False
 
@@ -1048,7 +1359,21 @@ def _pre_upgrade_baseline_matches_integration(
 
     run_baseline = run_dir / "baseline_snapshot"
     if run_baseline.is_dir() and not is_reparse_or_symlink(run_baseline):
-        baseline_hashes = snapshot_directory_hashes(run_baseline)
+        preflight_snapshot_budget(
+            run_baseline,
+            dest_parent,
+            extra_excludes=effective_excludes,
+            max_bytes=max_bytes,
+            max_files=max_files,
+            copies=1,
+            min_free_bytes=0,
+        )
+        baseline_hashes = _bounded_filtered_snapshot_hashes(
+            run_baseline,
+            exclude_patterns=effective_excludes,
+            max_files=max_files,
+            max_bytes=max_bytes,
+        )
         for rel in baseline_hashes:
             if rel in _NON_GIT_INTEGRATION_EXCLUDES:
                 continue
@@ -2093,20 +2418,28 @@ def _run_claimed_attempt(
             else:
                 try:
                     fresh_int_snap = _resolve_non_git_integration_snapshot(fresh_run_row, run_dir, paths=paths)
+                    budget_excludes = _non_git_integration_budget_excludes(
+                        contract, is_read_only=is_read_only
+                    )
+                    wt_root_preflight = resolve_worktree_root(project_root, paths=paths)
                     if fresh_int_snap is not None:
                         preflight_snapshot_budget(
                             fresh_int_snap,
-                            resolve_worktree_root(project_root, paths=paths),
-                            extra_excludes=_non_git_integration_budget_excludes(
-                                contract, is_read_only=is_read_only
-                            ),
+                            wt_root_preflight,
+                            extra_excludes=budget_excludes,
                             max_bytes=contract.max_snapshot_bytes,
                             max_files=contract.max_snapshot_files,
                             copies=1,
                             min_free_bytes=0,
                         )
                     current_digest = (
-                        _non_git_integration_snapshot_digest(run_dir, fresh_int_snap)
+                        _non_git_integration_snapshot_digest(
+                            run_dir,
+                            fresh_int_snap,
+                            exclude_patterns=budget_excludes,
+                            max_files=contract.max_snapshot_files,
+                            max_bytes=contract.max_snapshot_bytes,
+                        )
                         if fresh_int_snap is not None
                         else None
                     )
@@ -2123,10 +2456,24 @@ def _run_claimed_attempt(
                         and resume_baseline.is_dir()
                         and not is_reparse_or_symlink(resume_baseline)
                     ):
-                        if _pre_upgrade_baseline_matches_integration(run_dir, fresh_int_snap, resume_baseline):
+                        if _pre_upgrade_baseline_matches_integration(
+                            run_dir,
+                            fresh_int_snap,
+                            resume_baseline,
+                            exclude_patterns=budget_excludes,
+                            max_files=contract.max_snapshot_files,
+                            max_bytes=contract.max_snapshot_bytes,
+                            preflight_dest_parent=wt_root_preflight,
+                        ):
                             saved_digest = current_digest
                         else:
-                            saved_digest = _non_git_integration_snapshot_digest(run_dir, resume_baseline)
+                            saved_digest = _non_git_integration_snapshot_digest(
+                                run_dir,
+                                resume_baseline,
+                                exclude_patterns=budget_excludes,
+                                max_files=contract.max_snapshot_files,
+                                max_bytes=contract.max_snapshot_bytes,
+                            )
                             if saved_digest == current_digest:
                                 saved_digest = "pre-upgrade-mismatch"
                     else:
@@ -2236,7 +2583,13 @@ def _run_claimed_attempt(
                         max_files=contract.max_snapshot_files,
                         copies=1,
                     )
-                    prep_non_git_int_digest = _non_git_integration_snapshot_digest(run_dir, ro_dep_int_snapshot)
+                    prep_non_git_int_digest = _non_git_integration_snapshot_digest(
+                        run_dir,
+                        ro_dep_int_snapshot,
+                        exclude_patterns=snapshot_excludes,
+                        max_files=contract.max_snapshot_files,
+                        max_bytes=contract.max_snapshot_bytes,
+                    )
                 else:
                     baseline_copy = _ensure_run_baseline_snapshot(
                         run_dir,
@@ -2265,7 +2618,13 @@ def _run_claimed_attempt(
                                     max_files=contract.max_snapshot_files,
                                     copies=1,
                                 )
-                                prep_non_git_int_digest = _non_git_integration_snapshot_digest(run_dir, int_snapshot)
+                                prep_non_git_int_digest = _non_git_integration_snapshot_digest(
+                                    run_dir,
+                                    int_snapshot,
+                                    exclude_patterns=snapshot_excludes,
+                                    max_files=contract.max_snapshot_files,
+                                    max_bytes=contract.max_snapshot_bytes,
+                                )
                 ws = prepare_isolated_workspace(
                     project_root=project_root,
                     run_id=task_row["run_id"],
@@ -2871,20 +3230,27 @@ def _run_claimed_attempt(
                 elif not is_git:
                     try:
                         fresh_int_snap = _resolve_non_git_integration_snapshot(fresh_run_row, run_dir, paths=paths)
+                        post_wait_excludes = _non_git_integration_budget_excludes(
+                            contract, is_read_only=is_read_only
+                        )
                         if fresh_int_snap is not None:
                             preflight_snapshot_budget(
                                 fresh_int_snap,
                                 resolve_worktree_root(project_root, paths=paths),
-                                extra_excludes=_non_git_integration_budget_excludes(
-                                    contract, is_read_only=is_read_only
-                                ),
+                                extra_excludes=post_wait_excludes,
                                 max_bytes=contract.max_snapshot_bytes,
                                 max_files=contract.max_snapshot_files,
                                 copies=1,
                                 min_free_bytes=0,
                             )
                         fresh_int_digest = (
-                            _non_git_integration_snapshot_digest(run_dir, fresh_int_snap)
+                            _non_git_integration_snapshot_digest(
+                                run_dir,
+                                fresh_int_snap,
+                                exclude_patterns=post_wait_excludes,
+                                max_files=contract.max_snapshot_files,
+                                max_bytes=contract.max_snapshot_bytes,
+                            )
                             if fresh_int_snap is not None
                             else None
                         )

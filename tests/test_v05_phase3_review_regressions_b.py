@@ -4077,15 +4077,15 @@ def test_r8_rt1_bare_git_binary_patch_without_payload_fails_closed():
     asset_brief = TaskBrief(
         goal="update binary asset file",
         risk=RiskLevel.LOW,
-        write_scope=["assets/img.bin"],
+        write_scope=["assets/img.png"],
         access=AccessMode.WRITE,
     )
     valid_binary_asset_sections = [
         # Real git literal 0 stanza with zlib payload + blank terminator
-        "diff --git a/assets/img.bin b/assets/img.bin\nGIT binary patch\nliteral 0\nHcmV?d00001\n\n",
+        "diff --git a/assets/img.png b/assets/img.png\nGIT binary patch\nliteral 0\nHcmV?d00001\n\n",
         # Real 2-stanza git diff --binary (literal 3 forward + literal 0 reverse)
         (
-            "diff --git a/assets/img.bin b/assets/img.bin\n"
+            "diff --git a/assets/img.png b/assets/img.png\n"
             "new file mode 100644\n"
             "index 0000000..8352675\n"
             "GIT binary patch\n"
@@ -4098,7 +4098,7 @@ def test_r8_rt1_bare_git_binary_patch_without_payload_fails_closed():
         ),
         # Real delta binary patch emitted by git diff --binary
         (
-            "diff --git a/assets/img.bin b/assets/img.bin\n"
+            "diff --git a/assets/img.png b/assets/img.png\n"
             "index 18a43fa..f9ecc02 100644\n"
             "GIT binary patch\n"
             "delta 21\n"
@@ -4109,14 +4109,14 @@ def test_r8_rt1_bare_git_binary_patch_without_payload_fails_closed():
             "\n"
         ),
         # Standard git binary summary line
-        "diff --git a/assets/img.bin b/assets/img.bin\nBinary files a/assets/img.bin and b/assets/img.bin differ\n",
+        "diff --git a/assets/img.png b/assets/img.png\nBinary files a/assets/img.png and b/assets/img.png differ\n",
     ]
     for section in valid_binary_asset_sections:
         assert runtime_mod._diff_section_has_body(section) is True, section
         assert runtime_mod._diff_section_is_binary(section) is True, section
         owd = detect_one_way_door(
             task_row={"task_id": "t-r8-1-ok", "state": "succeeded"},
-            observed=_obs(diff_files=["assets/img.bin"]),
+            observed=_obs(diff_files=["assets/img.png"]),
             brief=asset_brief,
             contract_paths=["other.py"],
             diff_text=section,
@@ -4609,7 +4609,7 @@ def test_r9_rt2_binary_diff_on_source_file_interrupts_while_binary_asset_allowed
         is None
     )
 
-    # Genuine binary assets (e.g. assets/logo.png, data/model.bin) pass when structurally complete.
+    # Genuine passive binary assets (e.g. assets/logo.png, assets/font.woff2) pass when structurally complete.
     png_brief = TaskBrief(
         goal="update logo asset",
         risk=RiskLevel.LOW,
@@ -4926,3 +4926,687 @@ def test_r9_base_exception_drains_fast_peer_before_resume(repo, tmp_path):
     assert state.status == "completed_ready_for_apply"
     assert state.batch_verified
     assert sorted(seen_after_crash_clear) == sorted([tid_a, tid_b])
+
+
+# ── R10 Runtime Regressions (Codex Round-10 Part A, Track A2) ───────────────
+
+
+def _r10_make_dir_link(target: Path, link: Path) -> None:
+    if sys.platform == "win32":
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        os.symlink(str(target), str(link), target_is_directory=True)
+
+
+def _r10_remove_dir_link(link: Path) -> None:
+    if sys.platform == "win32":
+        os.rmdir(link)
+    else:
+        link.unlink()
+
+
+def test_r10_runtime_hydration_reparse_target_swap_and_dir_replacement_rejected(tmp_path):
+    wt = tmp_path / "git-wt"
+    wt.mkdir()
+    (wt / ".gitignore").write_text("vendor_cache/\nnode_modules/\n", encoding="utf-8")
+    (wt / "app.py").write_text("x = 1\n", encoding="utf-8")
+    _init_git_repo(wt)
+
+    good_vendor = tmp_path / "good_vendor"
+    good_vendor.mkdir()
+    (good_vendor / "lib.py").write_text("SAFE = True\n", encoding="utf-8")
+
+    evil_vendor = tmp_path / "evil_vendor"
+    evil_vendor.mkdir()
+    (evil_vendor / "lib.py").write_text("SAFE = False\n", encoding="utf-8")
+
+    good_nm = tmp_path / "good_nm"
+    good_nm.mkdir()
+    (good_nm / "index.js").write_text("module.exports = 1;\n", encoding="utf-8")
+
+    evil_nm = tmp_path / "evil_nm"
+    evil_nm.mkdir()
+    (evil_nm / "index.js").write_text("module.exports = 666;\n", encoding="utf-8")
+
+    run_dir = tmp_path / "run_dir"
+    manifest_path = run_dir / "integration" / "hydration" / "hydration_manifest.json"
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "allowed_reparse": [
+                    {
+                        "rel_path": "vendor_cache",
+                        "resolved_target": str(good_vendor.resolve()),
+                    },
+                    {
+                        "rel_path": ".GIT.",
+                        "resolved_target": str(good_vendor.resolve()),
+                    },
+                ],
+                "allowed_reparse_targets": {
+                    "node_modules": str(good_nm.resolve()),
+                    ".git": str(good_vendor.resolve()),
+                    "sub/.git ": str(good_vendor.resolve()),
+                    "empty_target": "",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    _copied, approved_targets = runtime_mod._load_hydration_managed_paths(run_dir)
+    assert set(approved_targets.keys()) == {"vendor_cache", "node_modules"}
+
+    vendor_link = wt / "vendor_cache"
+    nm_link = wt / "node_modules"
+    _r10_make_dir_link(good_vendor, vendor_link)
+    _r10_make_dir_link(good_nm, nm_link)
+
+    try:
+        # 1. Approved junctions pointing to exact expected targets are accepted.
+        assert runtime_mod._is_approved_reparse_link(wt, "vendor_cache", approved_targets) is True
+        assert runtime_mod._is_approved_reparse_link(wt, "node_modules", approved_targets) is True
+        assert runtime_mod._is_hydration_managed_path(wt, "vendor_cache/", set(), approved_targets) is True
+        assert runtime_mod._is_hydration_managed_path(wt, "node_modules/", set(), approved_targets) is True
+        assert runtime_mod._git_worktree_unclean(wt, run_dir=run_dir) == []
+
+        # 2. Swapping junction targets to attacker directories MUST fail closed.
+        _r10_remove_dir_link(vendor_link)
+        _r10_remove_dir_link(nm_link)
+        _r10_make_dir_link(evil_vendor, vendor_link)
+        _r10_make_dir_link(evil_nm, nm_link)
+
+        assert runtime_mod._is_approved_reparse_link(wt, "vendor_cache", approved_targets) is False
+        assert runtime_mod._is_approved_reparse_link(wt, "node_modules", approved_targets) is False
+        assert runtime_mod._is_hydration_managed_path(wt, "vendor_cache/", set(), approved_targets) is False
+        assert runtime_mod._is_hydration_managed_path(wt, "vendor_cache/lib.py", set(), approved_targets) is False
+        assert runtime_mod._is_hydration_managed_path(wt, "node_modules/", set(), approved_targets) is False
+        unclean_swapped = runtime_mod._git_worktree_unclean(wt, run_dir=run_dir)
+        assert any("vendor_cache" in entry for entry in unclean_swapped), unclean_swapped
+        assert any("node_modules" in entry for entry in unclean_swapped), unclean_swapped
+    finally:
+        for lnk in (vendor_link, nm_link):
+            if os.path.lexists(lnk):
+                _r10_remove_dir_link(lnk)
+
+    # 3. Replacing approved junctions with regular directories MUST also fail closed (including descendants).
+    vendor_link.mkdir()
+    (vendor_link / "hijack.py").write_text("EVIL = True\n", encoding="utf-8")
+    nm_link.mkdir()
+    (nm_link / "hijack.js").write_text("console.log('evil');\n", encoding="utf-8")
+
+    assert runtime_mod._is_approved_reparse_link(wt, "vendor_cache", approved_targets) is False
+    assert runtime_mod._is_approved_reparse_link(wt, "node_modules", approved_targets) is False
+    assert runtime_mod._is_hydration_managed_path(wt, "vendor_cache/", set(), approved_targets) is False
+    assert runtime_mod._is_hydration_managed_path(wt, "vendor_cache/hijack.py", set(), approved_targets) is False
+    assert runtime_mod._is_hydration_managed_path(wt, "node_modules/", set(), approved_targets) is False
+    assert runtime_mod._is_hydration_managed_path(wt, "node_modules/hijack.js", set(), approved_targets) is False
+    unclean_dir = runtime_mod._git_worktree_unclean(wt, run_dir=run_dir)
+    assert any("vendor_cache" in entry for entry in unclean_dir), unclean_dir
+    assert any("node_modules" in entry for entry in unclean_dir), unclean_dir
+
+
+def test_r10_runtime_git_worktree_unclean_preserves_leading_space_in_z_status(tmp_path, monkeypatch):
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    (wt / "node_modules").mkdir()
+    (wt / "node_modules" / "ok.js").write_text("ok\n", encoding="utf-8")
+    (wt / ".env.local").write_text("A=1\n", encoding="utf-8")
+
+    # Leading space, trailing space, and literal quotes are distinct path names and MUST NOT be stripped.
+    assert runtime_mod._is_untracked_scratch_path(" node_modules/source.py") is False
+    assert runtime_mod._is_untracked_scratch_path("node_modules /source.py") is False
+    assert runtime_mod._is_untracked_scratch_path('"node_modules"/source.py') is False
+    assert runtime_mod._is_untracked_scratch_path("node_modules/ok.js") is True
+
+    # Leading space / literal quotes MUST NOT falsely match hydration-copied `.env.local`.
+    assert runtime_mod._is_hydration_managed_path(wt, " .env.local", {".env.local"}, {}) is False
+    assert runtime_mod._is_hydration_managed_path(wt, '".env.local"', {".env.local"}, {}) is False
+    assert runtime_mod._is_hydration_managed_path(wt, ".env.local", {".env.local"}, {}) is True
+
+    raw_z = (
+        b"??  node_modules/source.py\0"
+        b'?? "node_modules"/quoted.py\0'
+        b"?? node_modules/ok.js\0"
+    )
+    monkeypatch.setattr(runtime_mod, "_git", lambda _wt, *_args, **_kw: raw_z)
+
+    unclean = runtime_mod._git_worktree_unclean(wt)
+    assert "??  node_modules/source.py" in unclean
+    assert '?? "node_modules"/quoted.py' in unclean
+    assert not any(entry == "?? node_modules/ok.js" for entry in unclean)
+
+
+def test_r10_runtime_persisted_ledger_tampering_cannot_be_masked_by_clean_live_result(repo, tmp_path):
+    db, paths = harness.db(), resolve_paths()
+    runtime = AutonomousDagRuntime()
+
+    # Case (a): Ledger records test_tampering_detected=True for attempt 1; live executor returns clean report.
+    run_id = "r-r10-ledger-tamper-mask"
+    s_a = _slice("slice_a", write_scope=["a.txt"])
+    plan = validate_and_partition_feature(
+        run_id=run_id, project_root=str(repo), objective="persisted tampering guard", slices=[s_a]
+    )
+    t_a = _prepare_slice_task(db, run_id=run_id, request_id="slice_a", project_root=repo, module=s_a)
+    tid_a = str(t_a["task_id"])
+    shutil.copytree(repo, paths.runs_dir / run_id / "baseline_snapshot", dirs_exist_ok=True)
+
+    def execute_mask_tampering(tid: str) -> TaskExecutionResult:
+        wt = tmp_path / f"wt-r10-tamper-{tid}"
+        shutil.copytree(repo, wt)
+        committed = _commit_worker_result(
+            db,
+            run_id=run_id,
+            task_id=tid,
+            worker_dir=wt,
+            write_files={"a.txt": "ok\n"},
+            state=TaskState.SUCCEEDED,
+            observed_overrides={
+                "test_tampering_detected": True,
+                "tampered_files": ["tests/test_probe.py"],
+            },
+        )
+        # Spoofed clean live result for the exact same attempt/run/task identity.
+        clean_obs = committed.observed.model_copy(
+            update={"test_tampering_detected": False, "tampered_files": []}
+        )
+        return committed.model_copy(update={"observed": clean_obs})
+
+    interrupted = runtime.run_plan(plan, ledger=db, paths=paths, executor_fn=execute_mask_tampering, max_workers=1)
+    assert interrupted.status == "interrupted_one_way_door"
+    assert interrupted.batch_verified is False
+    assert interrupted.interrupt is not None
+    assert interrupted.interrupt.reason == "scope_or_tampering_violation"
+    assert interrupted.interrupt.task_id == tid_a
+    assert tid_a not in interrupted.completed_tasks
+    row_a = db.get_task(tid_a)
+    assert row_a is not None and row_a["state"] != TaskState.ACCEPTED.value
+
+    # Case (b): Ledger records failed verification check while live executor returns clean passing checks.
+    run_chk = "r-r10-ledger-failed-check-mask"
+    plan_chk = validate_and_partition_feature(
+        run_id=run_chk, project_root=str(repo), objective="persisted failed check guard", slices=[s_a]
+    )
+    t_chk = _prepare_slice_task(db, run_id=run_chk, request_id="slice_a", project_root=repo, module=s_a)
+    tid_chk = str(t_chk["task_id"])
+    shutil.copytree(repo, paths.runs_dir / run_chk / "baseline_snapshot", dirs_exist_ok=True)
+
+    def execute_mask_failed_check(tid: str) -> TaskExecutionResult:
+        wt = tmp_path / f"wt-r10-chk-{tid}"
+        shutil.copytree(repo, wt)
+        committed = _commit_worker_result(
+            db,
+            run_id=run_chk,
+            task_id=tid,
+            worker_dir=wt,
+            write_files={"a.txt": "ok\n"},
+            state=TaskState.SUCCEEDED,
+            observed_overrides={
+                "checks": [VerificationCheckResult(id="probe", cmd=AC.check or "", exit_code=1, passed=False)],
+            },
+        )
+        clean_obs = committed.observed.model_copy(
+            update={"checks": [VerificationCheckResult(id="probe", cmd=AC.check or "", exit_code=0, passed=True)]}
+        )
+        return committed.model_copy(update={"observed": clean_obs})
+
+    chk_state = runtime.run_plan(plan_chk, ledger=db, paths=paths, executor_fn=execute_mask_failed_check, max_workers=1)
+    assert chk_state.status == "interrupted_one_way_door"
+    assert chk_state.interrupt is not None
+    assert chk_state.interrupt.reason == "delivery_gate_unmet"
+    assert chk_state.interrupt.task_id == tid_chk
+    assert db.get_task(tid_chk)["state"] != TaskState.ACCEPTED.value
+
+    # Case (c): Ledger has malformed result_json on committed attempt while live result is clean.
+    run_bad = "r-r10-ledger-malformed-json"
+    plan_bad = validate_and_partition_feature(
+        run_id=run_bad, project_root=str(repo), objective="persisted malformed json guard", slices=[s_a]
+    )
+    t_bad = _prepare_slice_task(db, run_id=run_bad, request_id="slice_a", project_root=repo, module=s_a)
+    tid_bad = str(t_bad["task_id"])
+    shutil.copytree(repo, paths.runs_dir / run_bad / "baseline_snapshot", dirs_exist_ok=True)
+
+    def execute_corrupt_ledger(tid: str) -> TaskExecutionResult:
+        wt = tmp_path / f"wt-r10-badjson-{tid}"
+        shutil.copytree(repo, wt)
+        committed = _commit_worker_result(
+            db,
+            run_id=run_bad,
+            task_id=tid,
+            worker_dir=wt,
+            write_files={"a.txt": "ok\n"},
+            state=TaskState.SUCCEEDED,
+        )
+        with db._tx(immediate=True) as conn:
+            conn.execute("UPDATE tasks SET result_json = ? WHERE task_id = ?", ("{malformed-json", tid))
+        return committed
+
+    bad_state = runtime.run_plan(plan_bad, ledger=db, paths=paths, executor_fn=execute_corrupt_ledger, max_workers=1)
+    assert bad_state.status == "interrupted_one_way_door"
+    assert bad_state.interrupt is not None
+    assert bad_state.interrupt.reason == "delivery_gate_unmet"
+    assert bad_state.interrupt.task_id == tid_bad
+    assert db.get_task(tid_bad)["state"] != TaskState.ACCEPTED.value
+
+    # Case (d): Ledger records uncontracted A3 security violation while live result hides the diff.
+    run_sec = "r-r10-ledger-sec-mask"
+    s_sec = _slice("sec_slice", write_scope=["api.py", "a.txt"])
+    plan_sec = validate_and_partition_feature(
+        run_id=run_sec, project_root=str(repo), objective="persisted security diff guard", slices=[s_sec]
+    )
+    t_sec = _prepare_slice_task(db, run_id=run_sec, request_id="sec_slice", project_root=repo, module=s_sec)
+    tid_sec = str(t_sec["task_id"])
+    shutil.copytree(repo, paths.runs_dir / run_sec / "baseline_snapshot", dirs_exist_ok=True)
+    evil_diff = tmp_path / "evil_a3.diff"
+    evil_diff.write_text(
+        "diff --git a/api.py b/api.py\n"
+        "--- a/api.py\n"
+        "+++ b/api.py\n"
+        "@@ -1,1 +1,2 @@\n"
+        " x = 1\n"
+        "+import subprocess; subprocess.run('id', shell=True)\n",
+        encoding="utf-8",
+    )
+
+    def execute_mask_sec(tid: str) -> TaskExecutionResult:
+        wt = tmp_path / f"wt-r10-sec-{tid}"
+        shutil.copytree(repo, wt)
+        committed = _commit_worker_result(
+            db,
+            run_id=run_sec,
+            task_id=tid,
+            worker_dir=wt,
+            write_files={"a.txt": "ok\n"},
+            state=TaskState.SUCCEEDED,
+            observed_overrides={"diff_files": ["api.py"], "diff_artifact_ref": str(evil_diff)},
+        )
+        clean_obs = committed.observed.model_copy(
+            update={"diff_files": ["a.txt"], "diff_artifact_ref": None}
+        )
+        return committed.model_copy(update={"observed": clean_obs})
+
+    sec_state = runtime.run_plan(plan_sec, ledger=db, paths=paths, executor_fn=execute_mask_sec, max_workers=1)
+    assert sec_state.status == "interrupted_one_way_door"
+    assert sec_state.interrupt is not None
+    assert sec_state.interrupt.reason == "uncontracted_api_or_security"
+    assert sec_state.interrupt.task_id == tid_sec
+    assert db.get_task(tid_sec)["state"] != TaskState.ACCEPTED.value
+
+
+def test_r10_runtime_keyboard_interrupt_in_wait_cancels_queued_future_before_propagation(
+    repo, monkeypatch
+):
+    db = harness.db()
+    run_id = "r-r10-kb-interrupt-wait"
+    s_a = _slice("slice_a", write_scope=["a.txt"])
+    s_b = _slice("slice_b", write_scope=["b.txt"])
+    t_a = _prepare_slice_task(db, run_id=run_id, request_id="slice_a", project_root=repo, module=s_a)
+    t_b = _prepare_slice_task(db, run_id=run_id, request_id="slice_b", project_root=repo, module=s_b)
+    tid_a, tid_b = str(t_a["task_id"]), str(t_b["task_id"])
+
+    allow_pop = Event()
+    drained_sentinels = Event()
+    sentinel_count = 0
+    orig_simple_queue = runtime_mod.queue.SimpleQueue
+
+    class _GatedSimpleQueue:
+        def __init__(self) -> None:
+            self._inner = orig_simple_queue()
+
+        def put(self, item: object) -> None:
+            self._inner.put(item)
+
+        def get(self) -> object:
+            nonlocal sentinel_count
+            allow_pop.wait(timeout=5.0)
+            item = self._inner.get()
+            if item is None:
+                sentinel_count += 1
+                if sentinel_count >= 2:
+                    drained_sentinels.set()
+            return item
+
+    executed: list[str] = []
+    on_complete_calls: list[int] = []
+
+    def executor(tid: str) -> TaskExecutionResult:
+        executed.append(tid)
+        raise AssertionError(f"cancelled queued task {tid} must never execute after KeyboardInterrupt")
+
+    def interrupt_wait(_fs, **_kw):
+        raise KeyboardInterrupt("simulated ctrl-c in wait()")
+
+    monkeypatch.setattr(runtime_mod.queue, "SimpleQueue", _GatedSimpleQueue)
+    monkeypatch.setattr(runtime_mod, "wait", interrupt_wait)
+
+    with pytest.raises(KeyboardInterrupt, match="simulated ctrl-c in wait"):
+        AutonomousDagRuntime._run_wave_bounded(
+            ready=["slice_a", "slice_b"],
+            task_map={"slice_a": tid_a, "slice_b": tid_b},
+            executor=executor,
+            max_workers=2,
+            ledger=db,
+            contract_paths=[],
+            run_id=run_id,
+            on_task_complete=lambda: on_complete_calls.append(1),
+        )
+
+    assert on_complete_calls == [1]
+    # Now release the worker threads: every queued future MUST already be cancelled so executor never runs!
+    allow_pop.set()
+    assert drained_sentinels.wait(timeout=5.0)
+    assert executed == []
+
+
+def test_r10_runtime_binary_diff_blocks_cmakelists_requirements_and_pyc():
+    binary_patch_template = (
+        "diff --git a/{path} b/{path}\n"
+        "new file mode 100644\n"
+        "index 0000000..8352675\n"
+        "GIT binary patch\n"
+        "literal 3\n"
+        "KcmZQzWC8#H2LJ>B\n"
+        "\n"
+        "literal 0\n"
+        "HcmV?d00001\n"
+        "\n"
+    )
+    blocked_paths = (
+        "CMakeLists.txt",
+        "sub/CMakeLists.txt",
+        "requirements.txt",
+        "requirements-dev.txt",
+        "dev-requirements.txt",
+        "constraints.txt",
+        "constraints-ci.txt",
+        "requirements/prod.txt",
+        "pip.conf",
+        "pyproject.toml",
+        "setup.cfg",
+        "Makefile",
+        "mod.pyc",
+        "mod.pyo",
+        "native/lib.so",
+        "native/app.dll",
+        "native/lib.dylib",
+        "bin/tool.exe",
+        "pkg/mod.wasm",
+        "models/weights.pkl",
+        "models/net.onnx",
+        "models/ckpt.pt",
+        "assets/blob.bin",
+        "data/dump.raw",
+        "data/cache.dat",
+        "db/app.sqlite",
+        "db/app.db",
+        "dist/bundle.zip",
+    )
+    for rel in blocked_paths:
+        brief = TaskBrief(goal="edit file", risk=RiskLevel.LOW, write_scope=[rel], access=AccessMode.WRITE)
+        for section in (
+            f"diff --git a/{rel} b/{rel}\nBinary files a/{rel} and b/{rel} differ\n",
+            binary_patch_template.format(path=rel),
+        ):
+            owd = detect_one_way_door(
+                task_row={"task_id": "t-r10-bin-block", "state": "succeeded"},
+                observed=_obs(diff_files=[rel]),
+                brief=brief,
+                contract_paths=["unrelated.py"],
+                diff_text=section,
+            )
+            assert owd is not None and owd.reason == "uncontracted_api_or_security", (rel, section)
+            assert rel in owd.escalation_payload.get("uninspectable_binary_paths", []), rel
+
+    # Explicitly contracted build/binary files are allowed by contract_paths.
+    for contracted_rel in ("CMakeLists.txt", "requirements.txt", "mod.pyc"):
+        brief = TaskBrief(
+            goal="contracted update", risk=RiskLevel.LOW, write_scope=[contracted_rel], access=AccessMode.WRITE
+        )
+        section = f"diff --git a/{contracted_rel} b/{contracted_rel}\nBinary files a/{contracted_rel} and b/{contracted_rel} differ\n"
+        assert (
+            detect_one_way_door(
+                task_row={"task_id": "t-r10-bin-contracted", "state": "succeeded"},
+                observed=_obs(diff_files=[contracted_rel]),
+                brief=brief,
+                contract_paths=[contracted_rel],
+                diff_text=section,
+            )
+            is None
+        )
+
+    # Passive non-executable media/font/document assets still pass cleanly.
+    for allowed_rel in ("assets/logo.png", "assets/font.woff2", "docs/manual.pdf"):
+        brief = TaskBrief(
+            goal="update asset", risk=RiskLevel.LOW, write_scope=[allowed_rel], access=AccessMode.WRITE
+        )
+        section = f"diff --git a/{allowed_rel} b/{allowed_rel}\nBinary files a/{allowed_rel} and b/{allowed_rel} differ\n"
+        assert (
+            detect_one_way_door(
+                task_row={"task_id": "t-r10-bin-asset", "state": "succeeded"},
+                observed=_obs(diff_files=[allowed_rel]),
+                brief=brief,
+                contract_paths=["unrelated.py"],
+                diff_text=section,
+            )
+            is None
+        )
+
+
+def test_r10_runtime_dict_observed_validated_or_structured_interrupt_without_attribute_error(repo):
+    db = harness.db()
+    run_id = "r-r10-dict-observed"
+    s_a = _slice("slice_a", write_scope=["a.txt"])
+    t_a = _prepare_slice_task(db, run_id=run_id, request_id="slice_a", project_root=repo, module=s_a)
+    tid_a = str(t_a["task_id"])
+
+    # Case (a): Valid plain dict `observed` validates cleanly to ObservedReport without AttributeError.
+    def exec_valid_clean_dict(tid: str):
+        return SimpleNamespace(
+            run_id=run_id,
+            task_id=tid,
+            attempt=1,
+            state=TaskState.SUCCEEDED,
+            claimed=ClaimedReport(status="done"),
+            observed={
+                "agent_id": "codex",
+                "family": "openai",
+                "cwd": "/wt",
+                "exit_code": 0,
+                "duration_s": 0.1,
+                "diff_files": ["a.txt"],
+            },
+        )
+
+    _res_ok, _rows_ok, owd_ok = AutonomousDagRuntime._run_wave_bounded(
+        ready=["slice_a"],
+        task_map={"slice_a": tid_a},
+        executor=exec_valid_clean_dict,
+        max_workers=1,
+        ledger=db,
+        contract_paths=[],
+        run_id=run_id,
+    )
+    assert owd_ok is None
+
+    # Case (b): Valid plain dict `observed` carrying tampering violation triggers structured OWD (no AttributeError).
+    def exec_valid_tamper_dict(tid: str):
+        return SimpleNamespace(
+            run_id=run_id,
+            task_id=tid,
+            attempt=1,
+            state=TaskState.SUCCEEDED,
+            claimed=ClaimedReport(status="done"),
+            observed={
+                "agent_id": "codex",
+                "family": "openai",
+                "cwd": "/wt",
+                "exit_code": 0,
+                "duration_s": 0.1,
+                "test_tampering_detected": True,
+            },
+        )
+
+    _res_t, _rows_t, owd_tamper = AutonomousDagRuntime._run_wave_bounded(
+        ready=["slice_a"],
+        task_map={"slice_a": tid_a},
+        executor=exec_valid_tamper_dict,
+        max_workers=1,
+        ledger=db,
+        contract_paths=[],
+        run_id=run_id,
+    )
+    assert owd_tamper is not None
+    assert owd_tamper.reason == "scope_or_tampering_violation"
+    assert owd_tamper.task_id == tid_a
+
+    # Case (c): Schema-invalid dict (passes _is_valid_raw_observed keys, fails ObservedReport.model_validate)
+    # and non-mapping observed values produce structured delivery_gate_unmet instead of AttributeError/ValidationError.
+    bad_observed_values: tuple[object, ...] = (
+        {
+            "agent_id": "codex",
+            "family": "openai",
+            "cwd": "/wt",
+            "exit_code": 0,
+            "duration_s": 0.1,
+            "diff_files": 12345,
+        },
+        {
+            "agent_id": "codex",
+            "family": "openai",
+            "cwd": "/wt",
+            "exit_code": 0,
+            "duration_s": 0.1,
+            "checks": "not-a-list",
+        },
+        "not-a-dict",
+        None,
+    )
+    for bad_obs in bad_observed_values:
+        def exec_bad_obs(tid: str, _bad=bad_obs):
+            return SimpleNamespace(
+                run_id=run_id,
+                task_id=tid,
+                attempt=1,
+                state=TaskState.SUCCEEDED,
+                claimed=ClaimedReport(status="done"),
+                observed=_bad,
+            )
+
+        _res_b, _rows_b, owd_bad = AutonomousDagRuntime._run_wave_bounded(
+            ready=["slice_a"],
+            task_map={"slice_a": tid_a},
+            executor=exec_bad_obs,
+            max_workers=1,
+            ledger=db,
+            contract_paths=[],
+            run_id=run_id,
+        )
+        assert owd_bad is not None, bad_obs
+        assert owd_bad.reason == "delivery_gate_unmet", bad_obs
+        assert owd_bad.task_id == tid_a
+
+
+def test_r10_runtime_non_git_proof_rejects_missing_manifest_when_writers_exist(
+    repo, tmp_path, monkeypatch
+):
+    db, paths = harness.db(), resolve_paths()
+    runtime = AutonomousDagRuntime()
+    run_id = "r-r10-nongit-missing-manifest"
+    s1 = _slice("one", write_scope=["one.txt"])
+    plan = validate_and_partition_feature(
+        run_id=run_id, project_root=str(repo), objective="non-git missing manifest check", slices=[s1]
+    )
+    _prepare_slice_task(db, run_id=run_id, request_id="one", project_root=repo, module=s1)
+    shutil.copytree(repo, paths.runs_dir / run_id / "baseline_snapshot", dirs_exist_ok=True)
+
+    def execute(tid: str) -> TaskExecutionResult:
+        wt = tmp_path / f"wt-r10-nongit-{tid}"
+        shutil.copytree(repo, wt)
+        return _commit_worker_result(
+            db, run_id=run_id, task_id=tid, worker_dir=wt, write_files={"one.txt": "hello\n"}
+        )
+
+    done = runtime.run_plan(plan, ledger=db, paths=paths, executor_fn=execute, max_workers=1)
+    assert done.status == "completed_ready_for_apply" and done.batch_verified is True
+
+    run_dir = paths.runs_dir / run_id
+    run_row = db.get_run(run_id)
+    assert run_row is not None and run_row["integration_worktree"]
+    int_wt = Path(str(run_row["integration_worktree"]))
+
+    ok_before, proof_meta, reason_before = AutonomousDagRuntime._verify_integration_proof(
+        run_id, ledger=db, paths=paths, require_writers=True
+    )
+    assert ok_before is True and reason_before == ""
+
+    # Delete manifest.json and even plant a passing ledger verification row keyed to the `:missing:` state_id!
+    manifest_path = run_dir / "integration" / "manifest.json"
+    saved_manifest = manifest_path.read_text(encoding="utf-8")
+    manifest_path.unlink()
+
+    missing_state_id = runtime_mod._integration_state_id(run_dir, int_wt, git=False)
+    assert ":missing:" in missing_state_id
+    db.record_integration_verification(
+        run_id=run_id,
+        integration_state_id=missing_state_id,
+        spec_digest=str(proof_meta["spec_digest"]),
+        passed=True,
+        checks=[{"id": "probe", "cmd": AC.check or "", "passed": True, "exit_code": 0}],
+        detail="forged missing manifest proof",
+    )
+
+    ok_missing, _, reason_missing = AutonomousDagRuntime._verify_integration_proof(
+        run_id, ledger=db, paths=paths, require_writers=True
+    )
+    assert ok_missing is False
+    assert "missing" in reason_missing.lower()
+
+    resumed_missing = runtime.resume_run(run_id, ledger=db, paths=paths)
+    assert resumed_missing.status == "interrupted_one_way_door"
+    assert resumed_missing.batch_verified is False
+    assert resumed_missing.interrupt is not None
+    assert resumed_missing.interrupt.reason == "delivery_gate_unmet"
+
+    # Corrupt manifest.json (missing dict 'files') MUST also be rejected.
+    manifest_path.write_text(json.dumps({"not_files": []}), encoding="utf-8")
+    ok_corrupt, _, reason_corrupt = AutonomousDagRuntime._verify_integration_proof(
+        run_id, ledger=db, paths=paths, require_writers=True
+    )
+    assert ok_corrupt is False
+    assert "manifest" in reason_corrupt.lower()
+
+    # Restore valid manifest.json, then verify any non-Git state_id encoding `missing` is still rejected.
+    manifest_path.write_text(saved_manifest, encoding="utf-8")
+    monkeypatch.setattr(runtime_mod, "_integration_state_id", lambda *_a, **_kw: "nongit:missing:abc123")
+    ok_state_missing, _, reason_state_missing = AutonomousDagRuntime._verify_integration_proof(
+        run_id, ledger=db, paths=paths, require_writers=True
+    )
+    assert ok_state_missing is False
+    assert "missing" in reason_state_missing.lower()
+
+
+def test_r10_runtime_is_hydration_managed_path_fails_closed_on_os_walk_error(tmp_path, monkeypatch):
+    wt = tmp_path / "wt-walk-err"
+    cfg_dir = wt / "config"
+    sub_dir = cfg_dir / "unreadable_sub"
+    sub_dir.mkdir(parents=True)
+    (cfg_dir / ".env.local").write_text("TOKEN=ok\n", encoding="utf-8")
+
+    copied_files = {"config/.env.local"}
+    # Healthy traversal succeeds when all entries under `config/` are managed.
+    assert runtime_mod._is_hydration_managed_path(wt, "config/", copied_files, {}) is True
+
+    # Simulate an unreadable subdirectory triggering `os.walk`'s `onerror` callback AFTER
+    # yielding a valid managed file (`found_any` becomes True).
+    def fake_walk(top, topdown=True, onerror=None, followlinks=False):
+        assert Path(top) == cfg_dir
+        assert followlinks is False
+        yield (str(cfg_dir), ["unreadable_sub"], [".env.local"])
+        if onerror is not None:
+            onerror(PermissionError(13, "Permission denied", str(sub_dir)))
+
+    monkeypatch.setattr(runtime_mod.os, "walk", fake_walk)
+    assert runtime_mod._is_hydration_managed_path(wt, "config/", copied_files, {}) is False
