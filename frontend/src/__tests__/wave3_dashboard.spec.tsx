@@ -21,6 +21,7 @@ const selected = {run, tasks:[task], integrations:[], decisions:[], can_apply:tr
 const snapshot: Snapshot = {paths:{}, policy:{}, concurrency:{}, summary_counts:{queued:0}, active_workers:[],
   selected_run:selected, runs:[run], agents:[], telemetry:{totals:{}, by_agent:[], worktrees:{}}};
 const detail = {task, events:[], last_seq:0, files:[], checks:[], findings:[], open_questions:[]};
+
 function mount(initial: Snapshot = snapshot, replies: Record<string, Data> = {}) {
   const call = vi.fn(async (name:string, _args?:Data) => name === "snapshot" ? initial : replies[name] ?? {});
   const transport = new MockTransport(call as MockTransport["call"], initial);
@@ -30,6 +31,10 @@ function mount(initial: Snapshot = snapshot, replies: Record<string, Data> = {})
 }
 const button = (name:string | RegExp) => screen.getByRole("button", {name});
 const click = (name:string | RegExp) => fireEvent.click(button(name));
+function expandHistory() {
+  const summary = document.querySelector("details.history > summary");
+  if (summary && !summary.parentElement?.hasAttribute("open")) fireEvent.click(summary);
+}
 
 it("never delivers compact host text as a snapshot through either transport entry point", async () => {
   const compact = {content:[{text:JSON.stringify({ok:true, compact:true, run_id:"r1", counts:{}, runs_count:1})}]};
@@ -49,23 +54,25 @@ it("never delivers compact host text as a snapshot through either transport entr
   expect((await transport.call("snapshot")).selected_run?.run.run_id).toBe(run.run_id);
 });
 
-it("distinguishes all three worker buckets even when the activity text is identical", () => {
-  const buckets = ["cli_running", "native_dispatched", "prepared_pending"] as const;
-  const active_workers = buckets.map((worker_bucket, index) => ({...worker, task_id:"worker-"+index,
-    agent_id:index ? "native:self" : "codex", is_native:index !== 0, state:index === 2 ? "queued" : "running",
-    live_state:{phase:"running", activity:"same activity"}, worker_bucket}));
+it("distinguishes running CLI/native worker buckets and routes queued workers to the attention strip without duplication", () => {
+  const active_workers = [
+    {...worker, task_id:"worker-0", agent_id:"codex", is_native:false, state:"running",
+      summary:"执行后端重构", live_state:{phase:"running", activity:"same activity"}, worker_bucket:"cli_running"},
+    {...worker, task_id:"worker-1", agent_id:"native:self", is_native:true, state:"running",
+      summary:"执行原生分析", live_state:{phase:"running", activity:"same activity"}, worker_bucket:"native_dispatched"},
+    {...worker, task_id:"worker-2", agent_id:"native:self", is_native:true, state:"queued",
+      summary:"排队等待任务", live_state:{phase:"running", activity:"same activity"}, worker_bucket:"prepared_pending"},
+  ];
   mount({...snapshot, active_workers});
+  // Only the two genuinely running workers appear in active cards
   const cards = screen.getAllByRole("article");
-  expect(cards).toHaveLength(buckets.length);
-  const labels = cards.map((card, index) => {
-    const fields = new Set(Object.values(active_workers[index]).filter(value => typeof value === "string"));
-    fields.delete(buckets[index]);
-    return within(card).queryAllByText(text => Boolean(text) && !fields.has(text))
-      .map(el => getNodeText(el).trim()).filter(Boolean);
-  });
-  // Each card must have a distinct visible label beyond its existing identity, state and activity.
-  labels.forEach((card, index) => expect(card.some(label =>
-    labels.every((other, j) => index === j || !other.includes(label)))).toBe(true));
+  expect(cards).toHaveLength(2);
+  expect(within(cards[0]).getByText("CLI 执行中")).toBeTruthy();
+  expect(within(cards[1]).getByText("原生执行中")).toBeTruthy();
+  // Queued item appears cleanly in the attention strip, not duplicated in running cards
+  const attention = screen.getByRole("region", {name:"待处理与排期任务"});
+  expect(within(attention).getByText("排队等待任务")).toBeTruthy();
+  expect(within(attention).getByText("排队中")).toBeTruthy();
 });
 
 function openPreview(overridable:boolean, needsOverride:boolean) {
@@ -88,7 +95,8 @@ it.each(["branch", "patch"])("keeps %s deliverable during a non-overridable fail
   expect(button("确认应用").matches(":disabled")).toBe(true);
   const select = screen.getByLabelText("交付模式");
   expect(select.matches(":disabled")).toBe(false);
-  expect(within(select).getByRole("option", {name:mode}).matches(":disabled")).toBe(false);
+  const opt = within(select).getByRole("option", {name:new RegExp("^" + mode)});
+  expect(opt.matches(":disabled")).toBe(false);
   fireEvent.change(select, {target:{value:mode}});
   expect(button("确认应用").matches(":disabled")).toBe(false);
   click("确认应用");
@@ -108,11 +116,12 @@ it.each(["", "manual sign-off"])("forwards only a supplied apply override (%j)",
 it("shows observed review, budget, diff and usage values in the Inspector", async () => {
   mount(snapshot, {task_detail:{...detail, review_verdict:"fail", budget_violations:["max_changed_lines: 91"],
     diff_sha256:"deadbeef".repeat(8), input_tokens:317, output_tokens:83, cost_usd:0.25}});
+  expandHistory();
   click(/Review changes/);
-  await screen.findByRole("button", {name:"accept"});
+  await screen.findByRole("button", {name:"接受通过"});
   const dialog = screen.getByRole("dialog");
   const contents = [dialog.textContent];
-  for (const panel of ["Report", "Brief & Locks", "Diff & Files"]) {
+  for (const panel of ["报告与诊断", "任务说明", "代码变更"]) {
     fireEvent.click(within(dialog).getByRole("button", {name:panel}));
     contents.push(dialog.textContent);
   }
@@ -125,15 +134,15 @@ it.each(["unsupported", "rejected"])("retries only the notification after a %s s
   if (failure === "unsupported") send.mockResolvedValueOnce(false);
   else send.mockRejectedValueOnce(Error("host offline"));
   send.mockResolvedValueOnce(true);
+  expandHistory();
   click(/Review changes/);
-  fireEvent.click(await screen.findByRole("button", {name:"accept"}));
+  fireEvent.click(await screen.findByRole("button", {name:"接受通过"}));
   click("提交决定");
   const notify = /notify orchestrator|通知编排/i;
   const action = await screen.findByRole("button", {name:notify});
   const decisions = () => call.mock.calls.filter(([name]) => name === "task_decide");
   expect(decisions()).toHaveLength(1);
   expect(send).not.toHaveBeenCalled();
-  // A failed send must add visible feedback even if the retry button keeps its original label.
   const messages = () => screen.queryAllByText((text, el) =>
     Boolean(text.trim()) && !el?.closest("button, option, [hidden], [aria-hidden=true]")).map(el => getNodeText(el).trim());
   const before = new Set(messages());

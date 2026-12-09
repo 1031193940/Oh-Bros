@@ -74,6 +74,9 @@ For non-trivial bugfix work, run a disciplined three-stage loop:
    - **`SelfCheckPortal`**: write tasks default to `max_inner_heal=2` and allow workers to request host-executed frozen-overlay verification via `SELFCHECK_REQUEST` → `selfcheck_result.json` (zero MCP recursion, bounded `max_requests=4`).
 
 ## 4. Prepare, Autonomous DAGs & Execute (Zero-Polling Wakeup)
+
+调用 `oh_bros_prepare` 时，用 10–30 字的中文短句概括任务要做的事，填入 `summary` 供仪表盘展示。调用 `oh_bros_prepare_dag` 时，为 `contract_stage` 和每个切片分别填写，例如“修复任务重试时摘要被覆盖的问题”。
+
 1. **Single-task path**: call `oh_bros_prepare(run_id, request_id, project_root, goal, role, risk, access, write_scope, depends_on, frozen_paths, ...)` — echoes `lane`, `risk_static`, `risk_effective`, `ratchet_events`, and `friction_removed`.
    - If `executor == "cli"`, execute the exact returned `exec_command` (`oh-bros exec <task_id>`) using background `run_command` (`WaitMsBeforeAsync: 500`). Stop calling tools to let the host wake you automatically with zero polling tokens.
    - If `executor == "native"`, call `oh_bros_native_ack(run_id, task_id)` to transition `prepared → running` and acquire its live lease, include `[oh-bros task=<task_id>]` and the allocated `worktree_path` when invoking the built-in subagent, then submit its results via `oh_bros_report_submit(...)` so verification, telemetry, and `MISSION.md` stay unified.

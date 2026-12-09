@@ -11,10 +11,11 @@ import posixpath
 import re
 from collections import Counter, deque
 from collections.abc import Sequence
+from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
-from oh_bros.contracts import AcceptanceCriterion, AccessMode, RiskLevel, TaskRole
+from oh_bros.contracts import AcceptanceCriterion, AccessMode, RiskLevel, TaskRole, normalize_task_summary
 from oh_bros.workspace.scope_lock import scopes_overlap
 
 _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
@@ -26,6 +27,7 @@ class ModuleSlice(BaseModel):
 
     slice_id: str
     goal: str
+    summary: str = ""
     write_scope: list[str]
     risk: RiskLevel = RiskLevel.MEDIUM
     depends_on: list[str] = Field(default_factory=list)
@@ -34,15 +36,26 @@ class ModuleSlice(BaseModel):
     role: TaskRole = TaskRole.IMPLEMENT
     access: AccessMode = AccessMode.WRITE
 
+    @field_validator("summary", mode="before")
+    @classmethod
+    def _normalize_summary(cls, value: Any) -> str:
+        return normalize_task_summary(value)
+
 
 class ContractStageSpec(BaseModel):
     """Stage 0 contract slice every Stage 1 slice depends on."""
 
     slice_id: str = "stage0-contract"
     goal: str
+    summary: str = ""
     contract_paths: list[str]
     acceptance_criteria: list[AcceptanceCriterion] = Field(default_factory=list)
     risk: RiskLevel = RiskLevel.HIGH
+
+    @field_validator("summary", mode="before")
+    @classmethod
+    def _normalize_summary(cls, value: Any) -> str:
+        return normalize_task_summary(value)
 
 
 class PartitionPlan(BaseModel):

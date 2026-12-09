@@ -13,6 +13,7 @@ description: >-
 
 1. **Shift-Left Pre-Gate & Target Selection**: First enforce the Shift-Left pre-gate (`should_dispatch_blind_review`) — do NOT dispatch a blind review while deterministic checks are red or while scope, revert, reparse, head-moved, or test-tampering violations remain unresolved. Once deterministic verification is clean (or overlapped with `integrate_batch`), prepare read-only review task(s) via `oh_bros_prepare` with:
    - `role="verify_review"`
+   - 准备盲审任务时，在 `summary` 中用 10–30 字的中文短句说明要审查的内容，例如“审查任务重试时的摘要保留逻辑”。
    - `access="read_only"`
    - `review_target`:
      - `"integration"` — review the integrated total diff across accepted write tasks (recommended default, overlapped with batch verification);

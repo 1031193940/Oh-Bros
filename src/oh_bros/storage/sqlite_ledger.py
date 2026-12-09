@@ -909,7 +909,9 @@ class Ledger:
             if existing is not None:
                 # Semantic (not byte) comparison: a pre-upgrade serialization lacks newer default fields.
                 stored = _brief_from_json(existing["brief_json"])
-                if stored is None or stored.model_dump(mode="json") != brief.model_dump(mode="json"):
+                if stored is None or stored.model_dump(mode="json", exclude={"summary"}) != brief.model_dump(
+                    mode="json", exclude={"summary"}
+                ):
                     raise ConflictError(
                         f"Idempotency conflict: request_id '{request_id}' already exists in run '{run_id}' with different brief."
                     )
@@ -2306,6 +2308,16 @@ class Ledger:
                 "DELETE FROM circuit_breakers WHERE breaker_key = ?", (breaker_key,)
             )
             return cur.rowcount > 0
+
+    def delete_breaker_if_matches(self, key: str, *, failure_kind: str, opened_at: str | None = None) -> bool:
+        """Remove only the observed failure, even if a probe raced with another writer."""
+        sql = "DELETE FROM circuit_breakers WHERE breaker_key = ? AND json_extract(record_json, '$.failure_kind') = ?"
+        params = [key, failure_kind]
+        if opened_at is not None:
+            sql += " AND COALESCE(json_extract(record_json, '$.opened_at'), '') = ?"
+            params.append(opened_at)
+        with self._tx(immediate=True) as conn:
+            return conn.execute(sql, params).rowcount > 0
 
     # ── Raw Telemetry Scorecards (No black-box math!) ───────────────────────
 

@@ -11,7 +11,7 @@ agents:
     efforts: [low, medium, high, xhigh, max]
     default_effort: high
     tested_versions: ">=2.0.0,<3.0.0"
-    remediation_auth: "Run `claude login` (or refresh your Claude/Bedrock credentials)."
+    remediation_auth: "Run `claude auth login` (or refresh your Claude/Bedrock credentials)."
 
   codex:
     display_name: Codex CLI

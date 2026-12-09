@@ -2,6 +2,7 @@ export type Data = Record<string, any>; // Arbitrary YAML documents and extensib
 export type Tab = "monitor" | "agents" | "config" | "ops";
 export type Rows = Data[];
 export type WorkerBucket = "cli_running" | "native_dispatched" | "prepared_pending";
+
 export type DecisionReceipt = {
   run_id: string;
   task_id: string;
@@ -9,6 +10,53 @@ export type DecisionReceipt = {
   revision: number;
   message: string;
 };
+
+export type IssueAgentBrief = {
+  agent_id: string;
+  display_name?: string | null;
+  status: string;
+  label_zh: string;
+  action_kind?: string | null;
+};
+
+export type OverviewSummary = {
+  running_count: number;
+  queued_count: number;
+  selected_attention_count: number;
+  global_attention_count: number;
+  agents_ready: number;
+  agents_total: number;
+  agents_issue_count: number;
+  issue_agents: IssueAgentBrief[];
+};
+
+export type AgentStatusCode =
+  | "ready"
+  | "needs_login"
+  | "quota_exhausted"
+  | "rate_limited"
+  | "breaker_open"
+  | "degraded"
+  | "disabled"
+  | "absent";
+
+export type AgentStatusSummary = {
+  status: AgentStatusCode | string;
+  severity: "ok" | "warning" | "error" | "muted" | string;
+  label_zh: string;
+  reason_zh: string;
+  secondary_reasons_zh: string[];
+  cooldown_until: string | null;
+  action_kind: "login" | "configure_auth" | "reset_breaker" | "enable" | "probe" | "refresh" | null | string;
+  login_supported: boolean;
+  login_command_display: string | null;
+  config_guide_zh: string;
+  config_paths: string[];
+  env_keys: string[];
+  is_native: boolean;
+  auth_unverified: boolean;
+};
+
 export type ReleaseGateView = {
   strict: boolean;
   proof_ok: boolean;
@@ -25,6 +73,7 @@ export type ReleaseGateView = {
     patch: { allowed: boolean };
   };
 };
+
 export type AuditMetrics = {
   total_runs: number;
   total_executed_tasks: number;
@@ -36,6 +85,7 @@ export type AuditMetrics = {
   budget_exceeded_rate: number | null;
   repeated_finding_count: number;
 };
+
 export type AuditPromotionAlert = {
   pattern_key: string;
   norm_project_root: string;
@@ -48,6 +98,7 @@ export type AuditPromotionAlert = {
   last_run_id: string;
   advisory_only: boolean;
 };
+
 export type AuditReport = {
   ok: boolean;
   db_exists: boolean;
@@ -56,6 +107,7 @@ export type AuditReport = {
   promotion_alerts: AuditPromotionAlert[];
   error: string | null;
 };
+
 export type LivenessSnapshot = {
   phase?: string;
   state?: string;
@@ -66,22 +118,55 @@ export type LivenessSnapshot = {
   attribution?: string | null;
   auto_resumed?: boolean;
 };
+
+export type LoginJobState = {
+  status:
+    | "launching"
+    | "running"
+    | "verifying"
+    | "verified"
+    | "exited_unchanged"
+    | "still_blocked"
+    | "expired"
+    | "manual_guide"
+    | "error";
+  job_id?: string;
+  command_display?: string | null;
+  message_zh?: string;
+  guide_zh?: string;
+  config_paths?: string[];
+  env_keys?: string[];
+  verifying?: boolean;
+  verify_note_zh?: string;
+  poll_failures?: number;
+  poll_error_zh?: string;
+};
+
 export type Worker = {
   run_id: string;
+  project_root?: string | null;
+  run_objective?: string | null;
   task_id: string;
+  role?: string | null;
   agent_id: string;
   family: string;
   state: string;
+  revision?: number;
+  attempt?: number;
   is_native: boolean;
   worker_bucket?: WorkerBucket | string;
   lease_active?: boolean;
+  queue_position?: number | null;
   model: string | null;
   tier: string | null;
   effort: string | null;
   sandbox_mode: string;
+  goal?: string;
+  summary?: string;
   write_scope: string[];
   live_state: (Data & { liveness?: LivenessSnapshot | null }) | null;
 };
+
 export type PhaseTimings = {
   prepare_s?: number;
   worktree_s?: number;
@@ -95,6 +180,7 @@ export type PhaseTimings = {
   process_warm_hit?: boolean;
   session_resume_hit?: boolean;
 };
+
 export type RatchetEvent = {
   trigger_id: string;
   old_risk?: string;
@@ -102,10 +188,17 @@ export type RatchetEvent = {
   evidence_ref?: string;
   detail?: string;
 };
+
 export type Task = Pick<Worker, "task_id" | "agent_id" | "write_scope"> & {
   goal: string;
+  summary?: string;
   role: string;
   state: string;
+  model?: string | null;
+  effort?: string | null;
+  tier?: string | null;
+  duration_s?: number | null;
+  failure_kind?: string | null;
   revision: number;
   attempt?: number;
   allowed_actions: string[];
@@ -117,6 +210,7 @@ export type Task = Pick<Worker, "task_id" | "agent_id" | "write_scope"> & {
   depends_on?: string[];
   phase_timings?: PhaseTimings | null;
 };
+
 export type TaskCheck = {
   id: string;
   command: string;
@@ -126,6 +220,7 @@ export type TaskCheck = {
   mode?: string;
   baseline_exit_code?: number | null;
 };
+
 export type TaskDetail = {
   ok?: boolean;
   task: Task;
@@ -156,6 +251,7 @@ export type TaskDetail = {
   task_profile?: string | null;
   competing_group?: string | null;
 };
+
 export type Run = {
   run_id: string;
   project_root: string;
@@ -164,7 +260,9 @@ export type Run = {
   mission_ref: string;
   updated_at: string;
   integration_branch: string;
+  task_counts?: Record<string, number>;
 };
+
 export type Agent = {
   agent_id: string;
   display_name: string;
@@ -179,9 +277,13 @@ export type Agent = {
   breakers: Rows;
   tiers: Rows;
   scorecard: Record<string, Data>;
+  status_summary?: AgentStatusSummary | null;
+  login_job?: Data | null;
 };
+
 export type Snapshot = {
   initial_tab?: Tab;
+  overview_summary?: OverviewSummary | null;
   paths: Record<string, string>;
   policy: Data;
   concurrency: Data;
@@ -201,6 +303,7 @@ export type Snapshot = {
     release_gate?: ReleaseGateView | null;
   } | null;
 };
+
 export type Replies = {
   snapshot: Snapshot;
   task_detail: TaskDetail;

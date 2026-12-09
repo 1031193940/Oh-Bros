@@ -63,10 +63,11 @@ it("keeps the activity visible without a badge when the worker has no liveness d
 
 async function openReport(reportFields: Pick<TaskDetail, "liveness_diagnostics">) {
   mount([], reportFields);
+  const historySummary = document.querySelector("details.history > summary")!;
+  fireEvent.click(historySummary);
   fireEvent.click(await screen.findByRole("button", {name:/Inspect worker report/}));
   const dialog = screen.getByRole("dialog");
-  fireEvent.click(within(dialog).getByRole("button", {name:"Report"}));
-  // Wait for the report-specific reply, including when metadata should be absent.
+  fireEvent.click(within(dialog).getByRole("button", {name:"报告与诊断"}));
   await within(dialog).findByText(reportText);
   return dialog.querySelector<HTMLDListElement>("dl.meta");
 }
@@ -87,14 +88,14 @@ it("pairs each reported liveness diagnostic with its formatted value", async () 
     tcp_established:false, auto_resumed:true, stop_reason:"idle_timeout",
   }});
   expectMetadata(meta, {
-    liveness_verdict:"dead_tool_hang", liveness_attribution:"local tool", liveness_phase:"tool_wait",
-    liveness_silent_s:"47s", tcp_established:"false", auto_resumed:"true", stop_reason:"idle_timeout",
+    "活性判定":"dead_tool_hang", "异常归因":"local tool", "停顿阶段":"tool_wait",
+    "静默时长":"47s", "TCP 连接":"false", "自动恢复":"true", "停止原因":"idle_timeout",
   });
 });
 
 it("shows context usage even when it is the only report metadata", async () => {
   const meta = await openReport({liveness_diagnostics:{context_used:0, context_size:131072}});
-  expectMetadata(meta, {context_used:"0", context_size:"131072"});
+  expectMetadata(meta, {"已用上下文":"0", "上下文上限":"131072"});
 });
 
 it.each([

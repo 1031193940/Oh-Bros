@@ -16,7 +16,13 @@ function decode(result:Data) {
   const first = result.content?.[0]?.text;
   if (result.isError) throw Error(result.structuredContent?.error || first || "工具调用失败");
   const value = envelope.parse(result.structuredContent ?? JSON.parse(first));
-  if (!value.ok) throw Error(value.error || "请求未完成");
+  if (!value.ok) {
+    const err = Object.assign(Error(value.error || "请求未完成"), {
+      conflict: Boolean(value.conflict),
+      payload: value,
+    });
+    throw err;
+  }
   return value;
 }
 function theme(context?:McpUiHostContext) {

@@ -1526,6 +1526,7 @@ def oh_bros_prepare(
     allow_dependency_changes: bool = False,
     safety_override_reason: str | None = None,
     allow_deferred_integration: bool = False,
+    summary: str = "",
 ) -> str:
     """Idempotently prepare and route a task (`run_id + request_id`).
     Omit `agent`/`model`/`tier` for automatic `role x risk -> tier` routing; pin with `agent`/`model`/`tier`
@@ -1620,6 +1621,7 @@ def oh_bros_prepare(
             role=role_enum,
             risk=risk_enum,
             goal=goal,
+            summary=summary,
             background=background,
             files=files or [],
             upstream_refs=upstream_refs,
@@ -1660,7 +1662,10 @@ def oh_bros_prepare(
         return _err(f"Invalid task brief: {exc}")
 
     if existing and stored:
-        if (existing["revision"] == 1 and stored != brief) or _spec_view(stored) != _spec_view(brief):
+        if (
+            existing["revision"] == 1
+            and stored.model_dump(mode="json", exclude={"summary"}) != brief.model_dump(mode="json", exclude={"summary"})
+        ) or _spec_view(stored) != _spec_view(brief):
             return _err(f"Idempotency conflict: request_id '{request_id}' already exists with a different brief.")
         # A replay is only valid when the caller is in the SAME project the run is bound to.
         # Project B replaying Project A's `(run_id, request_id)` must never receive A's task ID
@@ -2330,6 +2335,10 @@ def oh_bros_prepare_dag(
     waves: list[list[str]] = []
     plan_ref = paths.runs_dir / run_id / "dag_plan.json"
 
+    plan_slices: dict[str, ModuleSlice | ContractStageSpec] = {s.slice_id: s for s in plan.stage1_slices}
+    if plan.stage0_contract is not None:
+        plan_slices[plan.stage0_contract.slice_id] = plan.stage0_contract
+
     def prepare_one(request_id: str, **kwargs: Any) -> dict[str, Any]:
         # `created` is passed INTO the implementation and populated at the exact moment
         # `ledger.prepare_task` returns `created=True` (and by the ledger creation sink for
@@ -2363,6 +2372,9 @@ def oh_bros_prepare_dag(
                 f"slice_cancelled: task {existing_row['task_id']} for slice {request_id!r} "
                 "is cancelled and cannot be reused"
             )
+        if existing_row is not None:
+            # A replay may supply a new label. Publish the summary the ledger kept.
+            plan_slices[request_id].summary = json.loads(existing_row["brief_json"]).get("summary", "")
         return receipt
 
     try:
@@ -2371,6 +2383,7 @@ def oh_bros_prepare_dag(
             receipt = prepare_one(
                 stage_id,
                 goal=stage.goal,
+                summary=stage.summary,
                 role=TaskRole.IMPLEMENT.value,
                 risk=stage.risk.value,
                 access=AccessMode.WRITE.value,
@@ -2393,6 +2406,7 @@ def oh_bros_prepare_dag(
             receipt = prepare_one(
                 slice_id,
                 goal=module.goal,
+                summary=module.summary,
                 role=module.role.value,
                 risk=module.risk.value,
                 access=module.access.value,

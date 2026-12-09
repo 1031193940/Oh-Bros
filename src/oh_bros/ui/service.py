@@ -16,6 +16,8 @@ import re
 import shutil
 import sqlite3
 import stat
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -31,15 +33,24 @@ from pydantic import ValidationError
 from oh_bros import __version__
 from oh_bros import audit as audit_module
 from oh_bros import setup_cmd
-from oh_bros.contracts import AccessMode, AgentRecord, BreakerState, ExecutorKind, RiskLevel, TaskBrief, TaskRole, utc_now_iso
-from oh_bros.discovery.engine import DiscoveryEngine, resolve_host_native_family
+from oh_bros.adapters.base import ADAPTER_AUTH_ENV_KEYS, apply_safe_env_overrides, env_override_has_value, is_auth_env_key, is_identity_env_key
+from oh_bros.contracts import (
+    AccessMode, AgentRecord, AuthState, BreakerState, CredentialStatus, ExecutorKind, FailureKind, HealthLevel, ModelOption, RiskLevel, TaskBrief,
+    TaskRole, normalize_task_summary, utc_now_iso,
+)
+from oh_bros.discovery.credentials import _DEFAULT_IDENTITY_ENV_KEYS, capture_credential_fingerprint
+from oh_bros.discovery.engine import (
+    DiscoveryEngine, _configured_env, _credential_paths, resolve_host_native_family,
+)
 from oh_bros.execution.sandbox_policy import (
     SANDBOX_NATIVE, SANDBOX_WORKTREE_UNCONFINED, VALID_SANDBOX_MODES, get_configured_agent_sandbox_mode,
 )
 from oh_bros.paths import OhBrosPaths, ensure_dirs, load_yaml_file, resolve_paths, resolve_worktree_root
+from oh_bros.routing.circuit_breaker import account_breaker_key, channel_breaker_key, mode_breaker_key, model_breaker_key
 from oh_bros.routing.lanes import ProcessLane, select_lane
 from oh_bros.routing.policy import ROUTING_PRESETS, RoutingPolicy, _PreferencesLoader, load_routing_policy_safe
 from oh_bros.routing.router import Router
+from oh_bros.runner import _file_mutex
 from oh_bros.setup_cmd import _agent_is_usable, run_doctor
 from oh_bros.storage.artifacts import write_bytes_atomic, write_text_atomic
 from oh_bros.storage.mission_view import compact_ratchet_events, compute_task_risk_meta
@@ -78,6 +89,38 @@ _RISK_RANK: dict[RiskLevel, int] = {
     RiskLevel.HIGH: 2,
     RiskLevel.CRITICAL: 3,
 }
+_ROLE_LABEL_ZH = {
+    "explore": "代码调研",
+    "design": "方案设计",
+    "implement": "代码实现",
+    "verify_review": "独立评审",
+    "verify_ui": "界面验证",
+}
+_SUMMARY_ROLE_FALLBACK_ZH = "任务执行"
+_MD_LEADING_RE = re.compile(r"^(?:(?:#{1,6}|\*|-|\+|>|\d+[.)])\s*)+")
+# Interactive CLI login allowlist: official commands only, keyed by adapter.
+_LOGIN_ARGV: dict[str, tuple[list[str], str]] = {
+    "claude-code": (["auth", "login"], "claude auth login"),
+    "codex": (["login"], "codex login"),
+    "kimi-code": (["login"], "kimi login"),
+}
+_NPM_LOGIN_ENTRIES = {
+    "codex": {"@openai/codex/bin/codex.js", "codex/bin/codex.js"},
+    "claude-code": {"@anthropic-ai/claude-code/cli.js", "claude-code/cli.js"},
+    "kimi-code": {"kimi/bin/kimi.js"},
+}
+_TRUSTED_SHIM_SOURCES = frozenset({"path", "localappdata", "known", "msix", "registry"})
+_ISSUE_STATUSES = ("needs_login", "quota_exhausted", "rate_limited", "breaker_open", "degraded")
+_LOGIN_JOB_TTL_S = 600.0
+_MAX_FINISHED_LOGIN_JOBS = 16
+_PREFERENCES_LOCK = threading.Lock()
+_LOGIN_WRAPPER_PY = (
+    "import subprocess, sys\n"
+    "code = subprocess.call(sys.argv[1:])\n"
+    "print()\n"
+    "print('登录命令已结束（退出码 %d）。' % code)\n"
+    "input('按回车键关闭本窗口…')\n"
+)
 
 _WORKTREE_CACHE_LOCK = threading.Lock()
 _WORKTREE_ROOTS_CACHE: dict[Any, tuple[float, list[Path]]] = {}
@@ -479,6 +522,24 @@ def _task_risk_projection(
     return lane, risk_eff_str, ratchet_events
 
 
+def _derive_task_summary(brief: TaskBrief | None, role: str | None) -> str:
+    """Unified one-line task summary: explicit `brief.summary`, first Markdown line of `goal`, else role label."""
+    if brief is not None and brief.summary.strip():
+        return normalize_task_summary(brief.summary)
+    if brief is not None and brief.goal.strip():
+        for line in brief.goal.splitlines():
+            text = _MD_LEADING_RE.sub("", line.strip()).replace("`", "").strip()
+            text = " ".join(text.split())
+            if not text:
+                continue
+            encoded = text.encode("utf-8")
+            if len(encoded) <= 96:
+                return text
+            cut = _utf8_cut(encoded[:93])  # reserve 3 bytes for the ellipsis
+            return cut.decode("utf-8", "ignore") + "…"
+    return _ROLE_LABEL_ZH.get(str(role or ""), _SUMMARY_ROLE_FALLBACK_ZH)
+
+
 def task_view(view: _View, row: dict[str, Any], scope_map: dict[str, list[str]]) -> dict[str, Any]:
     brief = _brief(row)
     obs, claimed = _result_parts(row)
@@ -501,6 +562,7 @@ def task_view(view: _View, row: dict[str, Any], scope_map: dict[str, list[str]])
         "phase_timings": phase_timings,
         "access": _val(brief.access) if brief else None,
         "goal": (brief.goal if brief else "")[:4000],
+        "summary": _derive_task_summary(brief, row.get("role")),
         "agent_id": row.get("agent_id"),
         "family": row.get("family"),
         "is_native": is_native,
@@ -637,6 +699,231 @@ def _agent_breakers(r: AgentRecord, channels: set[str], breakers: list[Any]) -> 
     return list(out.values())
 
 
+_FAILURE_KIND_ZH = {
+    FailureKind.AUTH_EXPIRED: "凭证已过期",
+    FailureKind.QUOTA_EXHAUSTED: "额度已用尽",
+    FailureKind.RATE_LIMITED: "触发限流冷却",
+    FailureKind.SANDBOX_BROKEN: "沙箱不可用",
+    FailureKind.UNINSTALLED: "CLI 已被卸载",
+    FailureKind.TOOL_DEGRADED: "工具能力降级",
+    FailureKind.PERMISSION_BLOCKED: "权限被阻止",
+}
+
+
+def _agent_env_config(agent_id: str, paths: OhBrosPaths) -> dict[str, Any]:
+    """`custom_agents.yaml` entry for `agent_id` (built-in adapters have no entry)."""
+    custom = load_yaml_file(paths.config_dir / "custom_agents.yaml").get("agents")
+    if isinstance(custom, dict):
+        entry = custom.get(agent_id)
+        if isinstance(entry, dict):
+            return entry
+    return {}
+
+
+def _agent_api_key_mode(env: dict[str, str]) -> bool:
+    """Custom env overrides configuring API keys / Bedrock force the manual credential guide (no interactive login)."""
+    for key, value in env.items():
+        if key.upper() == "CLAUDE_CODE_USE_BEDROCK" and str(value).strip().lower() in (
+                "1", "true", "yes", "on"):
+            return True
+        if is_auth_env_key(key) and env_override_has_value(key, value):
+            return True
+    return False
+
+
+def _manual_binding_reason(adapter: str | None, config: dict[str, Any], env: dict[str, str]) -> str | None:
+    if _agent_api_key_mode(env):
+        return "api_key_or_unsupported"
+    home_key = {"codex": "CODEX_HOME", "kimi-code": "KIMI_CODE_HOME", "claude-code": "CLAUDE_CONFIG_DIR"}.get(adapter or "")
+    if _credential_paths(config) and not any(
+        key.upper() == home_key and env_override_has_value(key, value) for key, value in env.items()
+    ):
+        return "credential_paths_without_cli_home"
+    return None
+
+
+def _merged_agent_breakers(r: AgentRecord, channels: set[str], breakers: list[Any]) -> list[Any]:
+    """Latest ledger breakers deduplicated by key (ledger wins over the stale cached `r.breaker`).
+
+    Mode breakers are scoped to the record's *current* version so stale old-version mode breakers do not false-alarm.
+    """
+    merged: dict[str, Any] = {}
+    if r.breaker is not None and _agent_owns_breaker(r, channels, r.breaker.key):
+        merged[r.breaker.key] = r.breaker
+    for b in breakers:
+        if _agent_owns_breaker(r, channels, b.key):
+            merged[b.key] = b
+    version_prefix = f"mode:{r.agent_id}:{r.version or 'unknown'}:"
+    out = []
+    for b in merged.values():
+        if b.key.startswith(f"mode:{r.agent_id}:") and not b.key.startswith(version_prefix):
+            continue  # stale old-version mode breaker
+        if b.state != BreakerState.CLOSED:
+            out.append(b)
+    return out
+
+
+def _outage_breakers(r: AgentRecord, options: list[ModelOption], blocking: list[Any], write_sandbox: str) -> list[Any]:
+    """Find breakers that exhaust the agent's routes across models or access modes."""
+    keyed = {b.key: b for b in blocking}
+    channels = {o.provider_channel for o in options}
+    account = account_breaker_key(r.vendor, r.account_fingerprint)
+    if len(channels) <= 1 and account in keyed:
+        return [keyed[account]]
+
+    version = r.version or "unknown"
+    modes = []
+    if "code_read" in r.capabilities:
+        modes.append(mode_breaker_key(r.agent_id, version, "read_only"))
+    if "code_write" in r.capabilities:
+        modes.append(mode_breaker_key(r.agent_id, version, "write", sandbox_mode=write_sandbox))
+    if modes and all(key in keyed for key in modes):
+        return [keyed[key] for key in modes]
+
+    causes = set()
+    for option in options:
+        keys = (channel_breaker_key(option.provider_channel), model_breaker_key(option.provider_channel, option.slug))
+        blocked = keyed.keys() & keys
+        if not blocked and (option.credential in (CredentialStatus.PRESENT, CredentialStatus.VERIFIED) or not r.model_options):
+            return []
+        causes.update(blocked)
+    return [b for b in blocking if b.key in causes]
+
+
+def _breaker_zh(breaker: Any) -> str:
+    kind = _FAILURE_KIND_ZH.get(breaker.failure_kind, "熔断已打开")
+    return f"{kind}（{breaker.key}）"
+
+
+def _config_guide_zh(adapter: str | None) -> str:
+    if adapter == "claude-code":
+        return ("请在独立终端运行 claude auth login 完成登录；使用 Bedrock 时配置 CLAUDE_CODE_USE_BEDROCK，"
+                "或使用 API Key 时配置 ANTHROPIC_API_KEY。")
+    if adapter == "codex":
+        return "请在独立终端运行 codex login 完成登录；也可配置 OPENAI_API_KEY。"
+    if adapter == "kimi-code":
+        return "请在独立终端运行 kimi login 完成登录；也可配置 KIMI_API_KEY。"
+    if adapter == "deepseek-harness":
+        return "请配置 DEEPSEEK_API_KEY 或完善 deepseek-harness 桌面配置后重新检测。"
+    return "请在 custom_agents.yaml 中为该智能体配置凭证环境变量后重新检测。"
+
+
+def _agent_status_summary(r: AgentRecord, *, options: list[ModelOption], write_sandbox: str, breakers: list[Any], disabled: set[str],
+                          paths: OhBrosPaths) -> dict[str, Any]:
+    """Canonical 8-state agent status projection (labels/config hints only — never secret values)."""
+    is_native = r.executor == ExecutorKind.NATIVE or r.agent_id.startswith("native:")
+    adapter = r.adapter if r.adapter else None
+    config = _agent_env_config(r.agent_id, paths)
+    env = _configured_env(config)
+    login_supported = adapter in _LOGIN_ARGV and not _manual_binding_reason(adapter, config, env)
+    login_command_display = _LOGIN_ARGV.get(adapter or "", (None, None))[1] if login_supported else None
+    env_keys = sorted(set(r.env_keys) | set(ADAPTER_AUTH_ENV_KEYS.get(adapter or "", ()))
+                      | set(_DEFAULT_IDENTITY_ENV_KEYS.get(adapter or "", ())))
+    config_paths = [str(p) for p in (r.credential_fingerprint.paths or [])]
+
+    applicable = _merged_agent_breakers(r, {o.provider_channel for o in options}, breakers)
+    open_breakers = [b for b in applicable if b.state == BreakerState.OPEN]
+    half_open_breakers = [b for b in applicable if b.state == BreakerState.HALF_OPEN]
+    blocking = [b for b in applicable if b.state == BreakerState.OPEN or b.failure_kind == FailureKind.AUTH_EXPIRED]
+    blocking_open = _outage_breakers(r, options, blocking, write_sandbox)
+    auth_expired = [b for b in blocking_open if b.failure_kind == FailureKind.AUTH_EXPIRED]
+    quota_open = [b for b in blocking_open if b.failure_kind == FailureKind.QUOTA_EXHAUSTED]
+    rate_open = [b for b in blocking_open if b.failure_kind == FailureKind.RATE_LIMITED]
+    partial_open = [b for b in open_breakers if b not in blocking_open]
+
+    write_probe = r.mode_probes.get("write")
+    write_broken = write_probe is not None and not write_probe.passed
+    sandbox_broken = [b for b in applicable if b.failure_kind == FailureKind.SANDBOX_BROKEN]
+
+    status = "ready"
+    severity = "ok"
+    label_zh = "内置可用" if is_native else "可用"
+    reason_zh = "状态正常，可直接路由任务。"
+    cooldown_until: str | None = None
+    action_kind: str | None = None
+    auth_unverified = False
+    secondary: set[str] = set()
+
+    if r.agent_id in disabled:
+        status, severity, label_zh = "disabled", "muted", "已手动停用"
+        reason_zh = "已在 preferences.yaml 中手动停用，不参与任务路由。"
+        action_kind = "enable"
+        secondary = {_breaker_zh(b) for b in applicable}  # surface breakers/auth issues underneath
+    elif r.health == HealthLevel.ABSENT:
+        status, severity, label_zh = "absent", "muted", "未安装"
+        reason_zh = "未在本机检测到该 CLI，可尝试刷新或安装后重试。"
+        action_kind = "refresh"
+    elif not is_native and (auth_expired or r.auth_state in (AuthState.REQUIRED, AuthState.FAILED)):
+        status, severity = "needs_login", "error"
+        label_zh = "需要登录" if login_supported else "需要配置凭证"
+        action_kind = "login" if login_supported else "configure_auth"
+        primary = auth_expired[0] if auth_expired else None
+        if r.auth_state == AuthState.FAILED:
+            reason_zh = "凭证校验失败，请重新登录或更新凭证。"
+        elif r.auth_state == AuthState.REQUIRED and primary is None:
+            reason_zh = "该 CLI 需要登录授权后才能使用。"
+        else:
+            reason_zh = "登录凭证已过期或缺失，需要重新认证。"
+        cooldown_until = primary.cooldown_until if primary is not None else None
+        secondary = {_breaker_zh(b) for b in auth_expired[1:]}
+    elif quota_open:
+        status, severity, label_zh, action_kind = "quota_exhausted", "error", "额度已用尽", "reset_breaker"
+        cooldown_until = quota_open[0].cooldown_until
+        reason_zh = "API 额度已用尽，等待冷却或重置熔断后恢复。"
+        secondary = {_breaker_zh(b) for b in quota_open[1:]}
+    elif rate_open:
+        status, severity, label_zh, action_kind = "rate_limited", "warning", "限流冷却中", "reset_breaker"
+        cooldown_until = rate_open[0].cooldown_until
+        reason_zh = "触发 API 限流，冷却结束后自动恢复。"
+        secondary = {_breaker_zh(b) for b in rate_open[1:]}
+    elif blocking_open:
+        status, severity, label_zh, action_kind = "breaker_open", "error", "已熔断断开", "reset_breaker"
+        cooldown_until = blocking_open[0].cooldown_until
+        reason_zh = f"熔断器打开：{blocking_open[0].reason or _breaker_zh(blocking_open[0])}"
+        secondary = {_breaker_zh(b) for b in blocking_open[1:]}
+    elif partial_open or half_open_breakers or write_broken or sandbox_broken:
+        status, severity = "degraded", "warning"
+        action_kind = "reset_breaker" if applicable else "probe"
+        if half_open_breakers:
+            label_zh = "待验证恢复"
+            cooldown_until = half_open_breakers[0].cooldown_until
+            reason_zh = "熔断器半开，等待探测验证恢复。"
+        else:
+            label_zh = "能力受限"
+            if sandbox_broken and all(b in sandbox_broken for b in partial_open):
+                cooldown_until = sandbox_broken[0].cooldown_until
+                reason_zh = "写入沙箱不可用，只读能力仍可使用。"
+            elif partial_open:
+                cooldown_until = partial_open[0].cooldown_until
+                reason_zh = "部分模型或通道暂不可用，其余能力仍可路由。"
+            else:
+                reason_zh = "写入模式探测未通过，只读能力仍可使用。"
+        secondary = {_breaker_zh(b) for b in applicable}
+        if write_broken and not sandbox_broken:
+            secondary.add("写入模式探测未通过")
+    if r.auth_state == AuthState.UNKNOWN and status in ("ready", "degraded") and not is_native:
+        # Never misclassify an unverified agent as needs_login: surface an actionable note instead.
+        auth_unverified = True
+        secondary.add("尚未验证凭据，可点击深度检测确认")
+
+    return {
+        "status": status,
+        "severity": severity,
+        "label_zh": label_zh,
+        "reason_zh": reason_zh,
+        "secondary_reasons_zh": sorted(secondary),
+        "cooldown_until": cooldown_until,
+        "action_kind": action_kind,
+        "login_supported": login_supported,
+        "login_command_display": login_command_display,
+        "config_guide_zh": _config_guide_zh(adapter),
+        "config_paths": config_paths,
+        "env_keys": env_keys,
+        "is_native": is_native,
+        "auth_unverified": auth_unverified,
+    }
+
+
 def agent_view(view: _View, r: AgentRecord, *, policy: RoutingPolicy, prefs: dict[str, Any], router: Router | None,
                breakers: list[Any], disabled: set[str]) -> dict[str, Any]:
     core = _core()
@@ -644,6 +931,8 @@ def agent_view(view: _View, r: AgentRecord, *, policy: RoutingPolicy, prefs: dic
     open_keys = {b.key for b in breakers if b.state == BreakerState.OPEN}
     exempt = policy.is_native_tier_exempt(r.agent_id, r.executor)
     floor = _TIERS.index(_val(policy.min_tier))
+    channels = {o.provider_channel for o in options}
+    write_sandbox = view.machine_mode(r.agent_id)
     tiers = []
     for tier in _TIERS:
         models = [{"slug": o.slug, "channel": o.provider_channel, "family": o.family, "credential": _val(o.credential),
@@ -661,14 +950,16 @@ def agent_view(view: _View, r: AgentRecord, *, policy: RoutingPolicy, prefs: dic
         "default_model": r.default_model,
         "provider_channel": r.provider_channel,
         "disabled": r.agent_id in disabled,
-        "sandbox_mode": view.machine_mode(r.agent_id),
+        "sandbox_mode": write_sandbox,
         "capabilities": list(r.capabilities),
         "efforts": list(r.efforts),
         "channels": core._channel_health(r, open_keys, options),
         "tiers": tiers,
         "probes": {mode: {"passed": p.passed, "status": core._compact_probe(p), "sandbox_mode": p.sandbox_mode,
                           "reason": p.reason, "remediation": p.remediation} for mode, p in r.mode_probes.items()},
-        "breakers": _agent_breakers(r, {o.provider_channel for o in options}, breakers),
+        "breakers": _agent_breakers(r, channels, breakers),
+        "status_summary": _agent_status_summary(r, options=options, write_sandbox=write_sandbox, breakers=breakers, disabled=disabled,
+                                                paths=view.paths),
         "scorecard": r.scorecard,
     }
 
@@ -686,7 +977,8 @@ def _concurrency(paths: OhBrosPaths, leases: list[dict[str, Any]], queue: list[d
 
 def _active_rows(ledger: Ledger) -> list[dict[str, Any]]:
     return _rows(ledger, """
-        SELECT t.*, r.project_root AS run_project_root FROM tasks t LEFT JOIN runs r ON r.run_id = t.run_id
+        SELECT t.*, r.project_root AS run_project_root, r.objective AS run_objective
+        FROM tasks t LEFT JOIN runs r ON r.run_id = t.run_id
         WHERE t.state IN ('running', 'queued') OR (t.state = 'prepared' AND t.agent_id LIKE 'native:%')
         ORDER BY t.updated_at DESC LIMIT 200""")
 
@@ -716,7 +1008,9 @@ def _worker_view(view: _View, row: dict[str, Any], leases: dict[tuple[str, int],
         "model": row.get("model"),
         "effort": row.get("effort"), "tier": row.get("tier"), "provider_channel": row.get("provider_channel"),
         "state": state, "revision": int(row.get("revision") or 0), "attempt": attempt,
-        "goal": (brief.goal if brief else "")[:600], "write_scope": list(brief.write_scope) if brief else [],
+        "goal": (brief.goal if brief else "")[:600], "summary": _derive_task_summary(brief, row.get("role")),
+        "run_objective": str(row.get("run_objective") or "")[:160],
+        "write_scope": list(brief.write_scope) if brief else [],
         "sandbox_mode": view.sandbox_mode(row, brief, live, obs),
         "lease": {k: lease.get(k) for k in ("slot_id", "pid", "heartbeat_at", "expires_at")} if lease else None,
         "lease_active": lease is not None,
@@ -1105,7 +1399,7 @@ def _truncate_utf8(text: str, max_bytes: int) -> str:
 _PROTECTED_ID_KEYS = frozenset({
     "run_id", "task_id", "agent_id", "slot_id", "state_id", "spec_digest",
     "pattern_key", "worker_bucket", "state", "role", "access", "family",
-    "lane", "risk_effective",
+    "lane", "risk_effective", "status", "severity", "action_kind",
     "review_verdict", "review_target", "review_independence", "mode",
     "request_id", "integration_branch", "base_commit", "rollback_ref",
 })
@@ -1262,6 +1556,8 @@ def _fit_snapshot(payload: dict[str, Any], limit: int = SNAPSHOT_MAX_BYTES) -> d
                     safe_counts[k] = v
         raw_version = payload.get("version")
         safe_version = _truncate_utf8(str(raw_version), 32) if raw_version is not None else __version__
+        raw_overview = payload.get("overview_summary")
+        safe_overview = raw_overview if isinstance(raw_overview, dict) else {}
         minimal: dict[str, Any] = {
             "ok": bool(payload.get("ok", True)),
             "version": safe_version,
@@ -1270,6 +1566,7 @@ def _fit_snapshot(payload: dict[str, Any], limit: int = SNAPSHOT_MAX_BYTES) -> d
             "policy": {},
             "concurrency": {},
             "summary_counts": safe_counts,
+            "overview_summary": _shrink_strings(safe_overview, 256, max_list=20),
             "active_workers": [],
             "selected_run": None,
             "runs": [],
@@ -1333,6 +1630,35 @@ def _peek_selected_project_root(db_path: Path, wanted: str | None, project_root:
             return str(matched[0]["project_root"]) or None
     except (sqlite3.Error, OSError, ValueError):
         return None
+
+
+def _overview_summary(state_totals: dict[str, int], *, native_prepared: int,
+                      selected_counts: dict[str, int], agents: list[dict[str, Any]]) -> dict[str, Any]:
+    """Pre-truncation authoritative counts for the dashboard overview header.
+
+    `running_count` counts strictly `state == "running"` ledger tasks — queued CLI work is never double-counted.
+    """
+    installed_cli = [
+        a for a in agents
+        if a.get("executor") == "cli" and not str(a.get("agent_id") or "").startswith("native:")
+        and a.get("health") != "absent" and not a.get("disabled")
+    ]
+    issue_agents = [
+        {"agent_id": a["agent_id"], "display_name": a.get("display_name"), "status": ss.get("status"),
+         "label_zh": ss.get("label_zh"), "action_kind": ss.get("action_kind")}
+        for a in installed_cli
+        if (ss := a.get("status_summary") or {}).get("status") in _ISSUE_STATUSES
+    ]
+    return {
+        "running_count": state_totals.get("running", 0),
+        "queued_count": state_totals.get("queued", 0) + native_prepared,
+        "selected_attention_count": selected_counts.get("needs_decision", 0) + selected_counts.get("failed", 0),
+        "global_attention_count": state_totals.get("needs_decision", 0) + state_totals.get("failed", 0),
+        "agents_ready": sum(1 for a in installed_cli if (a.get("status_summary") or {}).get("status") == "ready"),
+        "agents_total": len(installed_cli),
+        "agents_issue_count": len(issue_agents),
+        "issue_agents": issue_agents[:20],
+    }
 
 
 def build_snapshot(run_id: str | None = None, project_root: str | None = None, *,
@@ -1407,11 +1733,16 @@ def build_snapshot(run_id: str | None = None, project_root: str | None = None, *
     cli_running = sum(1 for w in workers if w["worker_bucket"] == "cli_running")
     native_dispatched = sum(1 for w in workers if w["worker_bucket"] == "native_dispatched")
     prepared_pending = sum(1 for w in workers if w["worker_bucket"] == "prepared_pending")
+    native_prepared = _rows(ledger, "SELECT COUNT(*) AS n FROM tasks WHERE state = 'prepared' AND agent_id LIKE 'native:%'")[0]["n"]
+    selected_counts = selected["run"]["task_counts"] if selected else {}
+    overview_summary = _overview_summary(state_totals, native_prepared=native_prepared,
+                                         selected_counts=selected_counts, agents=agents)
     payload = {
         "ok": True,
         "version": __version__,
         "server_time": utc_now_iso(),
         "initial_tab": "monitor",
+        "overview_summary": overview_summary,
         "paths": {"data_dir": str(paths.data_dir), "config_dir": str(paths.config_dir),
                   "worktree_root": str(roots[0])},
         "policy": {"compact": {} if policy_err else policy.compact_dict(), "full": policy.model_dump(mode="json"),
@@ -1809,16 +2140,17 @@ def toggle_disabled(agent_id: Any, *, paths: OhBrosPaths) -> dict[str, Any]:
     try:
         agent = _clean_agent_id(agent_id)
         path = paths.config_dir / "preferences.yaml"
-        data = parse_yaml_strict(read_config_text(path), "preferences.yaml")
-        current = data.get("disabled_agents")
-        if current is not None and not isinstance(current, list):
-            raise ValueError("preferences.yaml: disabled_agents must be a list.")
-        items = [str(a) for a in current or []]
-        disabled = agent not in items
-        data["disabled_agents"] = [*items, agent] if disabled else [a for a in items if a != agent]
-        backup = _backup(path)
-        write_text_atomic(path, yaml.safe_dump(data, allow_unicode=True, sort_keys=False))
-    except (ValueError, OSError) as exc:
+        with _PREFERENCES_LOCK, _file_mutex(paths.config_dir / ".preferences.lock"):
+            data = parse_yaml_strict(read_config_text(path), "preferences.yaml")
+            current = data.get("disabled_agents")
+            if current is not None and not isinstance(current, list):
+                raise ValueError("preferences.yaml: disabled_agents must be a list.")
+            items = [str(a) for a in current or []]
+            disabled = agent not in items
+            data["disabled_agents"] = [*items, agent] if disabled else [a for a in items if a != agent]
+            backup = _backup(path)
+            write_text_atomic(path, yaml.safe_dump(data, allow_unicode=True, sort_keys=False))
+    except (ValueError, OSError, sqlite3.Error) as exc:
         return {"ok": False, "error": str(exc)}
     return {"ok": True, "agent_id": agent, "disabled": disabled, "backup_path": backup}
 
@@ -1836,6 +2168,310 @@ def reset_agent_breakers(ledger: Ledger, paths: OhBrosPaths, agent_id: str) -> d
     return {"ok": True, "reset": agent_id, "cleared_keys": cleared}
 
 
+# ── Interactive login (allowlisted CLIs only, fail-closed binary trust) ─────
+
+_LOGIN_JOBS: dict[str, dict[str, Any]] = {}
+_LOGIN_JOBS_LOCK = threading.Lock()
+
+
+_LOGIN_MESSAGES = {
+    "unchanged": "登录窗口已打开，等待完成认证…",
+    "exited_unchanged": "登录窗口已关闭，未检测到凭据变更。如已完成登录，请点击“我已登录，立即检测”。",
+    "expired": "登录任务已过期，请重新发起登录。",
+    "verified": "登录验证成功，凭证已恢复可用。",
+    "still_blocked": "凭证校验仍未通过，请重新检测。",
+}
+_NATIVE_LOGIN_ERROR = "Native built-in agents do not require (or support) interactive login."
+
+
+def _login_status(job: dict[str, Any]) -> str:
+    """Read or expire a job while holding _LOGIN_JOBS_LOCK."""
+    if job["status"] == "running" and time.time() >= job["expires_at"]:
+        job["status"] = "expired"
+    return str(job["status"])
+
+
+def _login_reply(job: dict[str, Any], status: str) -> dict[str, Any]:
+    return {"ok": True, "job_id": job["job_id"], "agent_id": job["agent_id"], "status": status,
+            "message_zh": _LOGIN_MESSAGES[status]}
+
+
+def _find_login_job(agent_id: str, job_id: str | None) -> dict[str, Any] | None:
+    if job_id is not None:
+        job = _LOGIN_JOBS.get(job_id)
+        return job if job is not None and job["agent_id"] == agent_id else None
+    return next((j for j in reversed(_LOGIN_JOBS.values()) if j["agent_id"] == agent_id), None)
+
+
+def _login_binding_matches(job: dict[str, Any], record: AgentRecord) -> bool:
+    return (job["agent_id"] == record.agent_id and job["adapter_kind"] == (record.adapter or record.agent_id)
+            and job["account_fingerprint"] == record.account_fingerprint and job["active_channel"] == record.provider_channel)
+
+
+def _prune_login_jobs() -> None:
+    finished = [k for k, j in _LOGIN_JOBS.items() if _login_status(j) != "running"]
+    for key in finished[:-_MAX_FINISHED_LOGIN_JOBS]:
+        del _LOGIN_JOBS[key]
+
+
+def _manual_login_guide(r: AgentRecord, adapter: str | None, env: dict[str, str], paths: OhBrosPaths,
+                        reason: str) -> dict[str, Any]:
+    bound_identity = sorted({key for key in env if key in _DEFAULT_IDENTITY_ENV_KEYS.get(adapter or "", ())})
+    guide = _config_guide_zh(adapter)
+    if bound_identity:
+        guide += f" 当前已绑定独立配置目录：{', '.join(bound_identity)}。"
+    return {
+        "ok": True,
+        "mode": "manual_guide",
+        "agent_id": r.agent_id,
+        "reason": reason,
+        "guide_zh": guide,
+        "config_paths": [str(p) for p in (r.credential_fingerprint.paths or [])],
+        "env_keys": sorted(set(env) | set(bound_identity) | set(ADAPTER_AUTH_ENV_KEYS.get(adapter or "", ()))),
+        "login_command_display": _LOGIN_ARGV.get(adapter or "", (None, None))[1],
+    }
+
+
+_NPM_SHIM_ENTRY_RE = re.compile(
+    r"%\~?dp0%?[\\/]+([^\"\r\n]+?\.(?:js|mjs|cjs))", re.IGNORECASE,
+)
+
+
+def _resolve_node_exe(cmd_dir: Path) -> Path | None:
+    local = cmd_dir / "node.exe"
+    with suppress(OSError):
+        if local.is_file():
+            return local
+    which = shutil.which("node")
+    if which:
+        resolved = Path(which)
+        with suppress(OSError):
+            if resolved.is_file() and resolved.name.lower() == "node.exe":
+                return resolved
+    return None
+
+
+def _resolve_login_argv(r: AgentRecord, login_args: list[str]) -> list[str] | None:
+    """Fail-closed argv resolution: verified `.exe`, or a verified npm `.cmd` shim -> `[node_exe, entry_js]`.
+
+    Returns `None` when the binary is not safely resolvable (caller falls back to the manual guide).
+    """
+    binary = (r.selected_binary or "").strip()
+    if not binary:
+        return None
+    candidate = next((c for c in r.candidates if c.path == binary), None)
+    if os.name != "nt" or candidate is None or candidate.source not in _TRUSTED_SHIM_SOURCES:
+        return None
+    try:
+        path = Path(binary).expanduser()
+        if not path.is_absolute() or not path.is_file():
+            return None
+        if path.suffix.lower() == ".exe" and path.resolve().suffix.lower() == ".exe":
+            return [str(path), *login_args]
+        if path.suffix.lower() not in (".cmd", ".bat"):
+            return None
+        cmd_dir = path.parent.resolve()
+        match = _NPM_SHIM_ENTRY_RE.search(path.read_text(encoding="utf-8", errors="replace"))
+        if match is None:
+            return None
+        entry = (cmd_dir / match.group(1)).resolve()
+        modules = cmd_dir / "node_modules"
+        if not entry.is_relative_to(cmd_dir) or not entry.is_relative_to(modules) or not entry.is_file():
+            return None
+        if entry.relative_to(modules).as_posix().lower() not in _NPM_LOGIN_ENTRIES.get(r.adapter or r.agent_id, set()):
+            return None
+        node = _resolve_node_exe(cmd_dir)
+        if node is None:
+            return None
+        node = node.resolve(strict=True)
+        if node.suffix.lower() != ".exe" or not node.is_file():
+            return None
+        return [str(node), str(entry), *login_args]
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def launch_agent_login(agent_id: Any, *, paths: OhBrosPaths | None = None) -> dict[str, Any]:
+    """Launch an allowlisted interactive CLI login in an isolated console window (or a manual guide)."""
+    paths = _paths(paths)
+    try:
+        agent = _clean_agent_id(agent_id)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+    ledger = Ledger(paths.db_path)
+    record = next((r for r in _discover(ledger, paths) if r.agent_id == agent), None)
+    if record is None:
+        return {"ok": False, "error": f"Agent '{agent}' not found in the current roster."}
+    if record.executor == ExecutorKind.NATIVE or agent.startswith("native:"):
+        return {"ok": False, "error": _NATIVE_LOGIN_ERROR}
+    adapter = record.adapter or agent
+    config = _agent_env_config(agent, paths)
+    env = _configured_env(config)
+    reason = "unsupported_adapter" if adapter not in _LOGIN_ARGV else _manual_binding_reason(adapter, config, env)
+    if reason:
+        return _manual_login_guide(record, adapter, env, paths, reason)
+    login_args, display = _LOGIN_ARGV[adapter]
+    credential_paths = _credential_paths(config)
+    fingerprint = capture_credential_fingerprint(agent, adapter_kind=adapter, credential_paths=credential_paths,
+                                                 env_overrides=env)
+    with _LOGIN_JOBS_LOCK:
+        _prune_login_jobs()
+        for job in _LOGIN_JOBS.values():
+            if job["status"] == "running" and _login_binding_matches(job, record):
+                proc = job["proc"]
+                if proc is None or proc.poll() is None:
+                    return {"ok": True, "mode": "launched", "job_id": job["job_id"], "agent_id": agent,
+                            "command_display": display, "status": "running", "deduplicated": True,
+                            "message_zh": "该账号的登录窗口已在运行中。"}
+                job["status"] = "exited_unchanged"
+        argv = _resolve_login_argv(record, login_args)
+        if argv is None:
+            return _manual_login_guide(record, adapter, env, paths, "binary_not_trusted")
+        child_env = apply_safe_env_overrides(dict(os.environ), env, adapter_kind=adapter,
+                                             strip_inherited_auth=bool(credential_paths) or any(is_identity_env_key(k) for k in env))
+        cwd = paths.data_dir if paths.data_dir.is_dir() else Path(tempfile.gettempdir())
+        try:
+            if os.name == "nt":
+                new_console = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
+                proc = subprocess.Popen(
+                    [sys.executable, "-c", _LOGIN_WRAPPER_PY, *argv],
+                    cwd=str(cwd), env=child_env, stdin=None, stdout=None, stderr=None,
+                    creationflags=new_console, close_fds=True,
+                )
+            else:
+                proc = None
+        except OSError as exc:
+            return {"ok": False, "error": f"Failed to launch login console: {exc}"}
+        if proc is None:
+            return _manual_login_guide(record, adapter, env, paths, "no_verified_terminal")
+        job_id = f"login-{uuid.uuid4().hex[:12]}"
+        _LOGIN_JOBS[job_id] = {
+            "job_id": job_id, "agent_id": agent, "adapter_kind": adapter,
+            "account_fingerprint": record.account_fingerprint, "active_channel": record.provider_channel,
+            "credential_paths": credential_paths, "before_digest": fingerprint.digest,
+            "status": "running", "proc": proc, "started_at": utc_now_iso(), "expires_at": time.time() + _LOGIN_JOB_TTL_S,
+        }
+    return {"ok": True, "mode": "launched", "job_id": job_id, "agent_id": agent, "command_display": display,
+            "status": "running", "pid": proc.pid, "message_zh": "已在新窗口打开登录命令，请在其中完成认证。"}
+
+
+def check_agent_login(agent_id: Any, job_id: str | None = None, *, paths: OhBrosPaths | None = None) -> dict[str, Any]:
+    """Lightweight login poll: unchanged / exited_unchanged / expired / (digest change -> verify)."""
+    paths = _paths(paths)
+    try:
+        agent = _clean_agent_id(agent_id)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+    if agent.startswith("native:"):
+        return {"ok": False, "error": _NATIVE_LOGIN_ERROR}
+    record = Ledger(paths.db_path).get_agent_record(agent)
+    if record and record.executor == ExecutorKind.NATIVE:
+        return {"ok": False, "error": _NATIVE_LOGIN_ERROR}
+    with _LOGIN_JOBS_LOCK:
+        job = _find_login_job(agent, job_id)
+        if job is None:
+            return {"ok": False, "error": f"No login job found for agent '{agent}'."}
+        if record and not _login_binding_matches(job, record):
+            return {"ok": False, "error": "Login job no longer matches the active credential binding."}
+        status = _login_status(job)
+        if status != "running":
+            return _login_reply(job, status)
+        config = _agent_env_config(agent, paths)
+        current = capture_credential_fingerprint(agent, adapter_kind=job["adapter_kind"],
+                                                 credential_paths=_credential_paths(config),
+                                                 env_overrides=_configured_env(config)).digest
+        if current == job["before_digest"]:
+            proc = job["proc"]
+            if proc is None or proc.poll() is None:
+                return _login_reply(job, "unchanged")
+            job["status"] = "exited_unchanged"
+            return _login_reply(job, job["status"])
+    return verify_agent_login(agent, job_id=job["job_id"], paths=paths)
+
+
+def verify_agent_login(agent_id: Any, job_id: str | None = None, *, paths: OhBrosPaths | None = None) -> dict[str, Any]:
+    """Targeted AUTH_EXPIRED-only recovery for one agent: probe it, clear only its auth-expired breakers."""
+    paths = _paths(paths)
+    try:
+        agent = _clean_agent_id(agent_id)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+    if agent.startswith("native:"):
+        return {"ok": False, "error": _NATIVE_LOGIN_ERROR}
+
+    ledger = Ledger(paths.db_path)
+    cached = ledger.get_agent_record(agent)
+    if cached and cached.executor == ExecutorKind.NATIVE:
+        return {"ok": False, "error": _NATIVE_LOGIN_ERROR}
+    with _LOGIN_JOBS_LOCK:
+        job = _find_login_job(agent, job_id) if job_id is not None else None
+        if job_id is not None and job is None:
+            return {"ok": False, "error": f"No login job found for agent '{agent}'."}
+        if job is not None and (status := _login_status(job)) != "running":
+            return _login_reply(job, status)
+
+    # Even quick discovery evaluates cooldowns. Keep discovery passes and their caches
+    # private until the probe proves the active binding, then publish only the target record.
+    with tempfile.TemporaryDirectory(dir=paths.cache_dir) as tmp:
+        shadow = Ledger(Path(tmp) / "login.sqlite")
+        target = next((r for r in _discover(shadow, paths) if r.agent_id == agent), None)
+        if target is None:
+            return {"ok": False, "error": f"Agent '{agent}' not found in the current roster."}
+        if target.executor == ExecutorKind.NATIVE:
+            return {"ok": False, "error": _NATIVE_LOGIN_ERROR}
+        if job is not None and not _login_binding_matches(job, target):
+            return {"ok": False, "error": "Login job no longer matches the active credential binding."}
+        keys = {account_breaker_key(target.vendor, target.account_fingerprint), channel_breaker_key(target.provider_channel)}
+        observed = [b for b in ledger.list_breakers() if b.key in keys and b.failure_kind == FailureKind.AUTH_EXPIRED]
+        if job is not None:
+            with _LOGIN_JOBS_LOCK:
+                if (status := _login_status(job)) != "running":
+                    return _login_reply(job, status)
+        records = DiscoveryEngine(shadow, paths=paths).discover(mode="probe", probe_agents=[agent])
+        record = next((r for r in records if r.agent_id == agent), None)
+        if (record is None or record.executor == ExecutorKind.NATIVE or record.adapter != target.adapter
+                or record.vendor != target.vendor or record.account_fingerprint != target.account_fingerprint
+                or record.provider_channel != target.provider_channel):
+            return {"ok": False, "error": "Agent binding changed during login verification."}
+        probe_breakers = shadow.list_breakers()
+        if record.breaker is not None:
+            probe_breakers.append(record.breaker)
+        open_auth = [b for b in probe_breakers if b.key in keys and b.state != BreakerState.CLOSED
+                     and b.failure_kind == FailureKind.AUTH_EXPIRED]
+        verified = record.auth_state == AuthState.VERIFIED and not open_auth and any(
+            o.provider_channel == record.provider_channel and o.credential == CredentialStatus.VERIFIED
+            for o in record.model_options
+        )
+        with _LOGIN_JOBS_LOCK:
+            if job is not None and (status := _login_status(job)) != "running":
+                return _login_reply(job, status)
+            if not verified:
+                if job is not None:
+                    job["status"] = "still_blocked"
+                blocked = {b.key for b in [*open_auth, *observed] if b.state != BreakerState.CLOSED}
+                reason = "登录尚未生效，请在登录窗口中完成授权后再检测。"
+                if blocked:
+                    reason = "仍存在凭证过期熔断：" + "、".join(sorted(blocked))
+                elif record.auth_state == AuthState.FAILED:
+                    reason = "凭证校验仍未通过，请检查账号状态或网络后重试。"
+                return {"ok": True, "agent_id": agent, "status": "still_blocked", "auth_state": _val(record.auth_state),
+                        "reason_zh": reason}
+            deleted = sorted(b.key for b in observed if ledger.delete_breaker_if_matches(
+                b.key, failure_kind=FailureKind.AUTH_EXPIRED.value, opened_at=b.opened_at or "",
+            ))
+            if job is not None:
+                job["status"] = "verified"
+
+        for breaker in ledger.list_breakers():
+            shadow.save_breaker(breaker)
+        refreshed = next((r for r in _discover(shadow, paths) if r.agent_id == agent), None)
+        if refreshed is not None:
+            ledger.save_agent_record(refreshed.model_copy(update={"scorecard": ledger.get_scorecard(agent)}))
+        _core()._invalidate_quick_discovery_cache()
+        return {"ok": True, "agent_id": agent, "status": "verified", "auth_state": _val(record.auth_state),
+                "cleared_breakers": deleted, "message_zh": _LOGIN_MESSAGES["verified"]}
+
+
 def agent_action(action: str, agent_id: str | None = None, job_id: str | None = None, *,
                  paths: OhBrosPaths | None = None) -> dict[str, Any]:
     paths = _paths(paths)
@@ -1845,6 +2481,12 @@ def agent_action(action: str, agent_id: str | None = None, job_id: str | None = 
         return start_probe_job(paths)
     if action == "toggle_disabled":
         return toggle_disabled(agent_id, paths=paths)
+    if action == "launch_login":
+        return launch_agent_login(agent_id, paths=paths)
+    if action == "check_login":
+        return check_agent_login(agent_id, job_id, paths=paths)
+    if action == "verify_login":
+        return verify_agent_login(agent_id, job_id, paths=paths)
     ledger = Ledger(paths.db_path)
     if action == "refresh":
         return {"ok": True, "count": len(_discover(ledger, paths, "full"))}
@@ -1855,7 +2497,7 @@ def agent_action(action: str, agent_id: str | None = None, job_id: str | None = 
             return {"ok": True, "reset": target}
         return reset_agent_breakers(ledger, paths, target)
     return {"ok": False, "error": f"Unknown action '{action}'. Allowed: refresh, reset_breaker, toggle_disabled, "
-                                  "start_probe, poll_job."}
+                                  "start_probe, poll_job, launch_login, check_login, verify_login."}
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1863,12 +2505,23 @@ def agent_action(action: str, agent_id: str | None = None, job_id: str | None = 
 # ─────────────────────────────────────────────────────────────────────────────
 
 
-def read_config_text(path: Path) -> str:
-    if not path.exists():
-        return ""
-    if path.stat().st_size > _MAX_CONFIG_BYTES:
+def _read_config_bytes(path: Path) -> bytes:
+    try:
+        with path.open("rb") as stream:
+            raw = stream.read(_MAX_CONFIG_BYTES + 1)
+    except FileNotFoundError:
+        return b""
+    if len(raw) > _MAX_CONFIG_BYTES:
         raise ValueError(f"{path.name} exceeds {_MAX_CONFIG_BYTES} bytes.")
-    return path.read_text(encoding="utf-8-sig")
+    return raw
+
+
+def _config_text(raw: bytes) -> str:
+    return raw.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
+
+
+def read_config_text(path: Path) -> str:
+    return _config_text(_read_config_bytes(path))
 
 
 def parse_yaml_strict(text: str, label: str) -> dict[str, Any]:
@@ -1999,9 +2652,11 @@ def active_unconfined_task_ids(ledger: Ledger, paths: OhBrosPaths) -> list[str]:
 def config_get(*, paths: OhBrosPaths | None = None) -> dict[str, Any]:
     paths = _paths(paths)
     pref_path, machine_path = paths.config_dir / "preferences.yaml", paths.config_dir / "machine.yaml"
-    prefs: dict[str, Any] = {"raw_yaml": "", "parsed": None, "routing_policy": None, "error": None}
+    prefs: dict[str, Any] = {"raw_yaml": "", "parsed": None, "routing_policy": None, "error": None, "raw_sha256": None}
     try:
-        prefs["raw_yaml"] = read_config_text(pref_path)
+        raw = _read_config_bytes(pref_path)
+        prefs["raw_sha256"] = hashlib.sha256(raw).hexdigest()
+        prefs["raw_yaml"] = _config_text(raw)
         prefs["parsed"] = parse_yaml_strict(prefs["raw_yaml"], "preferences.yaml")
         prefs["routing_policy"] = validate_preferences(prefs["parsed"]).model_dump(mode="json")
     except (ValueError, OSError) as exc:
@@ -2082,22 +2737,41 @@ def validate_machine(data: dict[str, Any]) -> list[str]:
 
 
 def config_save(target: str, data: dict[str, Any] | None = None, raw_yaml: str | None = None,
-                confirm_unconfined: bool = False, *, paths: OhBrosPaths | None = None) -> dict[str, Any]:
+                confirm_unconfined: bool = False, preset: str | None = None,
+                expected_sha256: str | None = None, *, paths: OhBrosPaths | None = None) -> dict[str, Any]:
     paths = _paths(paths)
     if target == "preferences":
-        if raw_yaml is None and data is None:
+        if raw_yaml is None and data is None and preset is None:
             return {"ok": False, "error": "Provide preferences.yaml content via data (mapping) or raw_yaml."}
-        preview = config_preview(data, raw_yaml, paths=paths)
-        if not preview.get("valid"):
-            return {"ok": False, "error": preview.get("error") or "Invalid preferences.", "preview": preview}
+        if preset is not None and (data is not None or raw_yaml is not None):
+            return {"ok": False, "error": "preset cannot be combined with data or raw_yaml."}
         path = paths.config_dir / "preferences.yaml"
-        text = raw_yaml if raw_yaml is not None else yaml.safe_dump(data, allow_unicode=True, sort_keys=False)
         try:
-            backup = _backup(path)
-            write_text_atomic(path, text)
-        except OSError as exc:
+            with _PREFERENCES_LOCK, _file_mutex(paths.config_dir / ".preferences.lock"):
+                if preset is not None and preset not in ROUTING_PRESETS:
+                    return {"ok": False, "error": f"Unknown routing preset '{preset}'. "
+                                                  f"Allowed: {', '.join(sorted(ROUTING_PRESETS))}."}
+                raw = _read_config_bytes(path) if expected_sha256 is not None or preset is not None else b""
+                if expected_sha256 is not None and expected_sha256 != hashlib.sha256(raw).hexdigest():
+                    return {"ok": False, "conflict": True, "error": "配置文件已被其他操作更新，请刷新后重试。"}
+                if preset is not None:
+                    data = parse_yaml_strict(raw.decode("utf-8-sig"), "preferences.yaml")
+                    routing = data.get("routing")
+                    routing = dict(routing) if isinstance(routing, dict) else {}
+                    routing.pop("min_tier", None)
+                    routing.pop("min_effort", None)
+                    routing["preset"] = preset
+                    data["routing"] = routing
+                preview = config_preview(data, raw_yaml, paths=paths)
+                if not preview.get("valid"):
+                    return {"ok": False, "error": preview.get("error") or "Invalid preferences.", "preview": preview}
+                text = raw_yaml if raw_yaml is not None else yaml.safe_dump(data, allow_unicode=True, sort_keys=False)
+                backup = _backup(path)
+                write_text_atomic(path, text)
+                new_sha256 = hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
+        except (ValueError, OSError, sqlite3.Error) as exc:
             return {"ok": False, "error": f"Failed to save preferences.yaml: {exc}"}
-        return {"ok": True, "path": str(path), "backup_path": backup, "preview": preview}
+        return {"ok": True, "path": str(path), "backup_path": backup, "preview": preview, "raw_sha256": new_sha256}
     if target != "machine":
         return {"ok": False, "error": f"Unknown target '{target}'. Allowed: preferences, machine."}
     try:

@@ -6,11 +6,19 @@ from datetime import datetime, timezone
 from enum import StrEnum
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def normalize_task_summary(value: Any, max_bytes: int = 192) -> str:
+    """Return a single line that fits the dashboard's UTF-8 byte budget."""
+    if value is None or max_bytes <= 0:
+        return ""
+    line = " ".join(str(value).split())
+    return line.encode("utf-8", errors="replace")[:max_bytes].decode("utf-8", errors="ignore").rstrip()
 
 
 class ExecutorKind(StrEnum):
@@ -220,6 +228,7 @@ class TaskBrief(BaseModel):
     role: TaskRole = TaskRole.IMPLEMENT
     risk: RiskLevel = RiskLevel.MEDIUM
     goal: str
+    summary: str = ""
     background: str = ""
     files: list[str] = Field(default_factory=list)
     upstream_refs: list[str] = Field(default_factory=list)
@@ -258,6 +267,11 @@ class TaskBrief(BaseModel):
     requires_shell: bool | None = None
     competing_group: str | None = None
     review_paths: list[str] = Field(default_factory=list)
+
+    @field_validator("summary", mode="before")
+    @classmethod
+    def _normalize_summary(cls, value: Any) -> str:
+        return normalize_task_summary(value)
 
 
 class ParsedFinding(BaseModel):

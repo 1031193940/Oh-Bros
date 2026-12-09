@@ -20,6 +20,13 @@ function task(id: string): Task {
     revision: 3, write_scope: [], allowed_actions: ["accept"], scope_leases: [] };
 }
 
+function ensureHistoryOpen() {
+  const details = document.querySelector("details.history");
+  if (details && !details.hasAttribute("open")) {
+    fireEvent.click(details.querySelector("summary")!);
+  }
+}
+
 it("keeps Run B independently notifiable when Run A's notification resolves late", async () => {
   const runA = run("run-A"), runB = run("run-B");
   const taskA = task("task-A"), taskB = task("task-B");
@@ -48,8 +55,9 @@ it("keeps Run B independently notifiable when Run A's notification resolves late
 
   const notify = () => screen.getByRole("button", { name: "通知编排器" });
   async function submit(selected: Run, item: Task) {
+    ensureHistoryOpen();
     fireEvent.click(await screen.findByRole("button", { name: new RegExp(item.task_id) }));
-    fireEvent.click(await screen.findByRole("button", { name: "accept" }));
+    fireEvent.click(await screen.findByRole("button", { name: "接受通过" }));
     fireEvent.click(screen.getByRole("button", { name: "提交决定" }));
     await screen.findByRole("heading", { name: new RegExp(selected.run_id + " / " + item.task_id) });
     expect(call).toHaveBeenCalledWith("task_decide", expect.objectContaining({

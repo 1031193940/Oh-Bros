@@ -40,7 +40,9 @@ UI_TOOL_NAMES: tuple[str, ...] = (
     "oh_bros_ui_config_save",
 )
 _MUTATING_RUN_ACTIONS = frozenset({"apply", "rollback", "clean_worktrees"})
-_MUTATING_AGENT_ACTIONS = frozenset({"refresh", "reset_breaker", "toggle_disabled", "start_probe"})
+_MUTATING_AGENT_ACTIONS = frozenset(
+    {"refresh", "reset_breaker", "toggle_disabled", "start_probe", "launch_login", "check_login", "verify_login"},
+)
 _STRUCTURED_FIELD = "structured_content" if "structured_content" in CallToolResult.model_fields else "structuredContent"
 
 
@@ -176,7 +178,8 @@ def oh_bros_ui_run_action(
 
 
 def oh_bros_ui_agent_action(action: str, agent_id: str | None = None, job_id: str | None = None) -> CallToolResult:
-    """[app-only] refresh | reset_breaker | toggle_disabled | start_probe | poll_job."""
+    """[app-only] refresh | reset_breaker | toggle_disabled | start_probe | poll_job |
+    launch_login | check_login | verify_login."""
     return _run(lambda: svc.agent_action(action, agent_id=agent_id, job_id=job_id),
                 guarded=action in _MUTATING_AGENT_ACTIONS)
 
@@ -199,9 +202,16 @@ def oh_bros_ui_config_save(
     data: dict[str, Any] | None = None,
     raw_yaml: str | None = None,
     confirm_unconfined: bool = False,
+    preset: str | None = None,
+    expected_sha256: str | None = None,
 ) -> CallToolResult:
-    """[app-only] Validate + back up (`.bak`) + atomically save preferences.yaml or machine.yaml."""
-    return _run(lambda: svc.config_save(target, data, raw_yaml, confirm_unconfined), guarded=True)
+    """[app-only] Validate + back up (`.bak`) + atomically save preferences.yaml or machine.yaml.
+
+    `preset` switches `routing.preset` conflict-safely (stale global min_tier/min_effort removed, everything else
+    preserved); `expected_sha256` (from `config_get`) turns concurrent edits into a clean `conflict: True` response.
+    """
+    return _run(lambda: svc.config_save(target, data, raw_yaml, confirm_unconfined, preset, expected_sha256),
+                guarded=True)
 
 
 _APP_ONLY_TOOLS: tuple[Callable[..., CallToolResult], ...] = (
