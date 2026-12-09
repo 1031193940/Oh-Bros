@@ -153,6 +153,7 @@ _DOC_ONLY_SUFFIXES = frozenset({".md", ".markdown", ".rst", ".txt", ".adoc"})
 _BUILD_OR_DEPENDENCY_FILENAMES = frozenset(
     {
         "cmakelists.txt",
+        "cmakecache.txt",
         "requirements.txt",
         "constraints.txt",
         "pip.conf",
@@ -181,7 +182,7 @@ _BUILD_OR_DEPENDENCY_FILENAMES = frozenset(
     }
 )
 _BUILD_OR_DEPENDENCY_TXT_RE = re.compile(
-    r"^(?:requirements|constraints)[._-].+\.txt$|^.+[._-](?:requirements|constraints)\.txt$"
+    r"^(?:requirements|constraints)[._-].+\.txt$|^.+[._-](?:requirements|constraints)\.txt$|^cmake.*\.txt$"
 )
 _BINARY_ASSET_SUFFIXES = frozenset(
     {
@@ -576,6 +577,12 @@ def _scratch_dir_has_unapproved_entries(
                     return True
                 continue
             if frel in approved:
+                return True
+            try:
+                st = os.lstat(fpath)
+            except OSError:
+                return True
+            if not stat.S_ISREG(st.st_mode):
                 return True
             if not _is_untracked_scratch_path(frel, preserve_backslashes=True):
                 return True
@@ -1103,14 +1110,18 @@ def _git_worktree_unclean(worktree: Path, *, run_dir: Path | None = None) -> lis
             clean_rel in allowed_reparse
             or any(clean_rel.startswith(f"{cand}/") for cand in allowed_reparse)
         ):
-            if _is_hydration_managed_path(
-                worktree,
-                rel_path,
-                copied_files,
-                allowed_reparse,
-                target_identities,
-                preserve_backslashes=True,
-            ):
+            try:
+                is_managed = _is_hydration_managed_path(
+                    worktree,
+                    rel_path,
+                    copied_files,
+                    allowed_reparse,
+                    target_identities,
+                    preserve_backslashes=True,
+                )
+            except OSError:
+                is_managed = False
+            if is_managed:
                 continue
             unclean.append(entry)
             continue
@@ -1123,25 +1134,33 @@ def _git_worktree_unclean(worktree: Path, *, run_dir: Path | None = None) -> lis
             checked_scratch_dirs=checked_scratch_dirs,
         ):
             continue
-        if _is_hydration_managed_path(
-            worktree,
-            rel_path,
-            copied_files,
-            allowed_reparse,
-            target_identities,
-            preserve_backslashes=True,
-        ):
+        try:
+            is_managed = _is_hydration_managed_path(
+                worktree,
+                rel_path,
+                copied_files,
+                allowed_reparse,
+                target_identities,
+                preserve_backslashes=True,
+            )
+        except OSError:
+            is_managed = False
+        if is_managed:
             continue
         unclean.append(entry)
     for rel in sorted(allowed_reparse):
         full = _safe_worktree_join(worktree, rel.split("/"))
         if full is None:
-            unclean.append(f"{rel} (unapproved reparse/replacement)")
+            unclean.append(f"{rel} (missing or unapproved reparse)")
             continue
-        if os.path.lexists(full) and not _is_approved_reparse_link(
-            worktree, rel, allowed_reparse, target_identities
-        ):
-            unclean.append(f"{rel} (unapproved reparse/replacement)")
+        try:
+            approved_ok = os.path.lexists(full) and _is_approved_reparse_link(
+                worktree, rel, allowed_reparse, target_identities
+            )
+        except OSError:
+            approved_ok = False
+        if not approved_ok:
+            unclean.append(f"{rel} (missing or unapproved reparse)")
     return unclean
 
 
@@ -4915,7 +4934,7 @@ class AutonomousDagRuntime:
                         # save (zero dead air); only reset `wave_mark` after the save when no worker runs.
                         if clock is not None and not in_flight:
                             wave_mark = clock.mark()
-            except BaseException:
+            except BaseException as orig_exc:
                 stop_dispatch = True
                 pending.clear()
                 for pending_fut in list(in_flight):
@@ -4934,9 +4953,9 @@ class AutonomousDagRuntime:
                 if on_task_complete is not None and not on_task_complete_failed:
                     try:
                         on_task_complete()
-                    except Exception:
+                    except BaseException:
                         pass
-                raise
+                raise orig_exc
         finally:
             detach_workers = bool(in_flight)
             for _ in threads:

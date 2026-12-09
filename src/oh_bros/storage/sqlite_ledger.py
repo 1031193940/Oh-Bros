@@ -2826,72 +2826,74 @@ class Ledger:
                 )
             recorded_base = str(task["base_commit_used"] or "").strip()
             supplied_base = str(expected_upstream_commit or "").strip()
-            if supplied_base and recorded_base and supplied_base != recorded_base:
-                raise ConflictError(
-                    f"stale_upstream_integration: expected_upstream_commit ({supplied_base[:12]}) "
-                    f"does not match task base_commit_used ({recorded_base[:12]})"
-                )
+            latest_commit: str | None = None
+            dep_ids: list[str] = []
+            run_id_str = str(task["run_id"])
             if self._row_is_write(task):
                 dep_ids = self._parse_dependency_ids(task["depends_on_json"]) or []
                 if dep_ids:
-                    run_id_str = str(task["run_id"])
-                    task_base = recorded_base or supplied_base
                     latest_commit = self._latest_integrated_commit_in_tx(conn, run_id_str, dep_ids)
                     # Managed `native:self` writers (and any seq-fenced native write submission)
-                    # must prove which Git commit they were based on once an upstream dependency
-                    # has an integrated Git commit; legacy unmanaged `native:*` test fixtures
-                    # without `expected_integration_seq` remain exempt.
+                    # must have a persisted `base_commit_used` once an upstream dependency has an
+                    # integrated Git commit; caller-supplied `expected_upstream_commit` cannot
+                    # substitute for missing persisted state. Legacy unmanaged `native:*` test
+                    # fixtures without `expected_integration_seq` remain exempt.
                     if (
                         latest_commit
-                        and not task_base
+                        and not recorded_base
                         and (
                             str(task["agent_id"]) == "native:self"
                             or expected_integration_seq is not None
                         )
                     ):
                         raise ConflictError(
-                            "stale_upstream_integration: missing base_commit_used for write task "
+                            "stale_upstream_integration: missing persisted base_commit_used for write task "
                             f"with integrated Git upstream commit ({latest_commit[:12]})"
                         )
-                    if task_base and latest_commit and latest_commit != task_base:
-                        all_dep_ids = self._expand_dependency_ids_in_tx(conn, run_id_str, dep_ids)
-                        dep_seq: int | None = None
-                        if all_dep_ids:
-                            placeholders = ",".join("?" for _ in all_dep_ids)
-                            dep_log_row = conn.execute(
-                                f"""
-                                SELECT seq, commit_sha FROM integration_log
-                                WHERE run_id = ? AND status = 'merged' AND commit_sha IS NOT NULL
-                                  AND task_id IN ({placeholders})
-                                ORDER BY seq DESC LIMIT 1
-                                """,
-                                (run_id_str, *all_dep_ids),
-                            ).fetchone()
-                            if dep_log_row and str(dep_log_row["commit_sha"] or "") == latest_commit:
-                                dep_seq = int(dep_log_row["seq"])
-                        run_log_row = (
-                            conn.execute(
-                                """
-                                SELECT seq, commit_sha FROM integration_log
-                                WHERE run_id = ? AND status = 'merged' AND commit_sha IS NOT NULL
-                                ORDER BY seq DESC LIMIT 1
-                                """,
-                                (run_id_str,),
-                            ).fetchone()
-                            if dep_seq is not None
-                            else None
-                        )
-                        subsumed_by_run_tip = (
-                            dep_seq is not None
-                            and run_log_row is not None
-                            and str(run_log_row["commit_sha"] or "") == task_base
-                            and int(run_log_row["seq"]) >= dep_seq
-                        )
-                        if not subsumed_by_run_tip:
-                            raise ConflictError(
-                                f"stale_upstream_integration: upstream integrated commit advanced from "
-                                f"'{task_base[:12]}' to '{latest_commit[:12]}' before result commit"
-                            )
+            if supplied_base and supplied_base != recorded_base:
+                raise ConflictError(
+                    f"stale_upstream_integration: expected_upstream_commit ({supplied_base[:12]}) "
+                    f"does not match task base_commit_used ({recorded_base[:12] or 'none'})"
+                )
+            if dep_ids and recorded_base and latest_commit and latest_commit != recorded_base:
+                all_dep_ids = self._expand_dependency_ids_in_tx(conn, run_id_str, dep_ids)
+                dep_seq: int | None = None
+                if all_dep_ids:
+                    placeholders = ",".join("?" for _ in all_dep_ids)
+                    dep_log_row = conn.execute(
+                        f"""
+                        SELECT seq, commit_sha FROM integration_log
+                        WHERE run_id = ? AND status = 'merged' AND commit_sha IS NOT NULL
+                          AND task_id IN ({placeholders})
+                        ORDER BY seq DESC LIMIT 1
+                        """,
+                        (run_id_str, *all_dep_ids),
+                    ).fetchone()
+                    if dep_log_row and str(dep_log_row["commit_sha"] or "") == latest_commit:
+                        dep_seq = int(dep_log_row["seq"])
+                run_log_row = (
+                    conn.execute(
+                        """
+                        SELECT seq, commit_sha FROM integration_log
+                        WHERE run_id = ? AND status = 'merged' AND commit_sha IS NOT NULL
+                        ORDER BY seq DESC LIMIT 1
+                        """,
+                        (run_id_str,),
+                    ).fetchone()
+                    if dep_seq is not None
+                    else None
+                )
+                subsumed_by_run_tip = (
+                    dep_seq is not None
+                    and run_log_row is not None
+                    and str(run_log_row["commit_sha"] or "") == recorded_base
+                    and int(run_log_row["seq"]) >= dep_seq
+                )
+                if not subsumed_by_run_tip:
+                    raise ConflictError(
+                        f"stale_upstream_integration: upstream integrated commit advanced from "
+                        f"'{recorded_base[:12]}' to '{latest_commit[:12]}' before result commit"
+                    )
             if expected_integration_seq is not None:
                 seq_row = conn.execute(
                     """

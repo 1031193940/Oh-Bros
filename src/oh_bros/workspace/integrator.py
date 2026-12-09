@@ -372,9 +372,9 @@ _GIT_MODE_OBJ_TYPE: dict[str, str] = {
 
 @dataclass(frozen=True)
 class _GitEntry:
-    """Git tree/index entry recording BOTH file mode/type and object SHA (`mode=None` for legacy journals)."""
+    """Git tree/index entry recording BOTH file mode/type and object SHA (never wildcard mode)."""
 
-    mode: str | None
+    mode: str
     blob: str
 
 
@@ -383,16 +383,16 @@ def _entries_equal(actual: _GitEntry | None, expected: _GitEntry | None) -> bool
         return actual is expected
     if actual.blob != expected.blob:
         return False
-    if actual.mode is None or expected.mode is None:
-        return True
+    if actual.mode not in _VALID_GIT_MODES or expected.mode not in _VALID_GIT_MODES:
+        return False
     return actual.mode == expected.mode
 
 
 def _worktree_entry_matches(wt_entry: _GitEntry | None, expected: _GitEntry) -> bool:
     if wt_entry is None or wt_entry.blob != expected.blob:
         return False
-    if expected.mode is None or wt_entry.mode is None:
-        return True
+    if expected.mode not in _VALID_GIT_MODES or wt_entry.mode not in _VALID_GIT_MODES:
+        return False
     if expected.mode == "120000" or wt_entry.mode == "120000":
         return wt_entry.mode == expected.mode
     if expected.mode == "160000" or wt_entry.mode == "160000":
@@ -405,8 +405,6 @@ def _worktree_entry_matches(wt_entry: _GitEntry | None, expected: _GitEntry) -> 
 def _serialize_entry(entry: _GitEntry | None) -> dict[str, str] | None:
     if entry is None:
         return None
-    if entry.mode is None:
-        return {"blob": entry.blob}
     return {"mode": entry.mode, "blob": entry.blob}
 
 
@@ -420,7 +418,7 @@ def _serialize_unmerged_entries(
     out: dict[str, dict[str, dict[str, str]]] = {}
     for path, stages in unmerged.items():
         out[path] = {
-            stage: ({"mode": entry.mode, "blob": entry.blob} if entry.mode is not None else {"blob": entry.blob})
+            stage: {"mode": entry.mode, "blob": entry.blob}
             for stage, entry in stages.items()
         }
     return out
@@ -563,21 +561,22 @@ class _PatchAttribution:
     expected_entries: dict[str, _GitEntry | None] | None = field(default_factory=dict)
     partial_expected_entries: dict[str, _GitEntry | None] = field(default_factory=dict)
     expected_unmerged_entries: dict[str, dict[str, _GitEntry]] = field(default_factory=dict)
+    expected_conflict_wt: dict[str, dict[str, Any]] = field(default_factory=dict)
     expected_conflict_wt_sha256: dict[str, str | None] = field(default_factory=dict)
 
 
-def _simulate_expected_conflict_worktree_hashes(
+def _simulate_expected_conflict_worktree_state(
     worktree: Path,
     base_head: str,
     patch: Path,
     patch_paths: list[str],
     preimage_entries: Mapping[str, _GitEntry | None],
     expected_unmerged_entries: Mapping[str, Mapping[str, _GitEntry]],
-) -> dict[str, str | None]:
-    """Compute exact deterministic conflict working-tree SHA-256 bytes without touching `worktree`."""
+) -> dict[str, dict[str, Any]]:
+    """Compute exact deterministic conflict working-tree `(exists, mode, sha256)` without touching `worktree`."""
     if not expected_unmerged_entries:
         return {}
-    expected_hashes: dict[str, str | None] = {}
+    expected_wt: dict[str, dict[str, Any]] = {}
     try:
         git_dir = os.fsdecode(
             _git(worktree, "rev-parse", "--path-format=absolute", "--git-dir").removesuffix(b"\n")
@@ -658,24 +657,29 @@ def _simulate_expected_conflict_worktree_hashes(
                 try:
                     st = os.lstat(sim_full)
                 except (FileNotFoundError, NotADirectoryError):
-                    expected_hashes[rel] = None
+                    expected_wt[rel] = {"exists": False, "mode": None, "sha256": None}
                     continue
                 except OSError:
                     continue
                 if stat.S_ISLNK(st.st_mode):
                     try:
-                        expected_hashes[rel] = hashlib.sha256(
+                        digest = hashlib.sha256(
                             os.fsencode(os.readlink(sim_full))
                         ).hexdigest()
                     except OSError:
                         continue
+                    expected_wt[rel] = {"exists": True, "mode": "120000", "sha256": digest}
                 elif not is_reparse_or_symlink(sim_full) and stat.S_ISREG(st.st_mode):
-                    digest = _sha256(sim_full)
-                    if digest is not None:
-                        expected_hashes[rel] = digest
+                    file_digest = _sha256(sim_full)
+                    if file_digest is not None:
+                        if sys.platform == "win32":
+                            mode = "100644"
+                        else:
+                            mode = "100755" if bool(st.st_mode & 0o111) else "100644"
+                        expected_wt[rel] = {"exists": True, "mode": mode, "sha256": file_digest}
     except (OSError, RuntimeError, subprocess.TimeoutExpired):
         return {}
-    return expected_hashes
+    return expected_wt
 
 
 def _compute_patch_attribution(
@@ -698,6 +702,7 @@ def _compute_patch_attribution(
             expected_entries={},
             partial_expected_entries={},
             expected_unmerged_entries={},
+            expected_conflict_wt={},
             expected_conflict_wt_sha256={},
         )
     try:
@@ -720,6 +725,7 @@ def _compute_patch_attribution(
     partial_expected_blobs: dict[str, str | None] = {}
     expected_unmerged_entries: dict[str, dict[str, _GitEntry]] = {}
     expected_unmerged: dict[str, dict[str, str]] = {}
+    expected_conflict_wt: dict[str, dict[str, Any]] = {}
     expected_conflict_wt_sha256: dict[str, str | None] = {}
     with TemporaryDirectory() as scratch:
         temp_index = Path(scratch).resolve() / "index"
@@ -797,7 +803,7 @@ def _compute_patch_attribution(
                 if not _entries_equal(post_entry, preimage_entries.get(p)):
                     partial_expected_entries[p] = post_entry
                     partial_expected_blobs[p] = post_entry.blob if post_entry is not None else None
-            expected_conflict_wt_sha256 = _simulate_expected_conflict_worktree_hashes(
+            expected_conflict_wt = _simulate_expected_conflict_worktree_state(
                 worktree,
                 base_head,
                 patch,
@@ -805,6 +811,10 @@ def _compute_patch_attribution(
                 preimage_entries,
                 expected_unmerged_entries,
             )
+            expected_conflict_wt_sha256 = {
+                rel: (entry["sha256"] if entry.get("exists") else None)
+                for rel, entry in expected_conflict_wt.items()
+            }
     return _PatchAttribution(
         patch_paths=list(patch_paths),
         preimage_blobs=preimage_blobs,
@@ -817,11 +827,14 @@ def _compute_patch_attribution(
         expected_entries=expected_entries,
         partial_expected_entries=partial_expected_entries,
         expected_unmerged_entries=expected_unmerged_entries,
+        expected_conflict_wt=expected_conflict_wt,
         expected_conflict_wt_sha256=expected_conflict_wt_sha256,
     )
 
 
-def _parse_entry_value(val: object, *, allow_legacy_sha: bool = True) -> tuple[bool, _GitEntry | None]:
+def _parse_entry_value(
+    val: object, *, fallback_mode: str | None = None
+) -> tuple[bool, _GitEntry | None]:
     if val is None:
         return True, None
     if isinstance(val, dict):
@@ -830,9 +843,9 @@ def _parse_entry_value(val: object, *, allow_legacy_sha: bool = True) -> tuple[b
         if not isinstance(raw_blob, str) or not _is_valid_git_hex_sha(raw_blob):
             return False, None
         if raw_mode is None:
-            if not allow_legacy_sha:
-                return False, None
-            return True, _GitEntry(mode=None, blob=raw_blob.lower())
+            if fallback_mode in ("100644", "100755"):
+                return True, _GitEntry(mode=fallback_mode, blob=raw_blob.lower())
+            return False, None
         if not isinstance(raw_mode, str) or raw_mode not in _VALID_GIT_MODES:
             return False, None
         return True, _GitEntry(mode=raw_mode, blob=raw_blob.lower())
@@ -842,13 +855,13 @@ def _parse_entry_value(val: object, *, allow_legacy_sha: bool = True) -> tuple[b
             if mode_part in _VALID_GIT_MODES and _is_valid_git_hex_sha(sha_part):
                 return True, _GitEntry(mode=mode_part, blob=sha_part.lower())
             return False, None
-        if allow_legacy_sha and _is_valid_git_hex_sha(val):
-            return True, _GitEntry(mode=None, blob=val.lower())
+        if fallback_mode in ("100644", "100755") and _is_valid_git_hex_sha(val):
+            return True, _GitEntry(mode=fallback_mode, blob=val.lower())
     return False, None
 
 
 def _parse_entry_map(
-    raw: object, *, allow_legacy_sha: bool = True
+    raw: object, *, fallback_entries: Mapping[str, _GitEntry | None] | None = None
 ) -> dict[str, _GitEntry | None] | None:
     if not isinstance(raw, dict):
         return None
@@ -856,7 +869,12 @@ def _parse_entry_map(
     for key, val in raw.items():
         if not isinstance(key, str) or not key or "\0" in key:
             return None
-        ok, parsed = _parse_entry_value(val, allow_legacy_sha=allow_legacy_sha)
+        fallback_mode: str | None = None
+        if fallback_entries is not None:
+            fb = fallback_entries.get(key)
+            if fb is not None and fb.mode in ("100644", "100755"):
+                fallback_mode = fb.mode
+        ok, parsed = _parse_entry_value(val, fallback_mode=fallback_mode)
         if not ok:
             return None
         out[key] = parsed
@@ -864,12 +882,14 @@ def _parse_entry_map(
 
 
 def _parse_unmerged_entries_map(
-    raw: object, *, allow_legacy_sha: bool = True
+    raw: object, *, allow_empty_only: bool = False
 ) -> dict[str, dict[str, _GitEntry]] | None:
     if raw is None:
         return {}
     if not isinstance(raw, dict):
         return None
+    if allow_empty_only:
+        return {} if not raw else None
     out: dict[str, dict[str, _GitEntry]] = {}
     for key, stages in raw.items():
         if not isinstance(key, str) or not key or "\0" in key or not isinstance(stages, dict) or not stages:
@@ -878,7 +898,7 @@ def _parse_unmerged_entries_map(
         for st_key, st_val in stages.items():
             if st_key not in ("1", "2", "3"):
                 return None
-            ok, parsed = _parse_entry_value(st_val, allow_legacy_sha=allow_legacy_sha)
+            ok, parsed = _parse_entry_value(st_val)
             if not ok or parsed is None:
                 return None
             parsed_stages[st_key] = parsed
@@ -886,19 +906,32 @@ def _parse_unmerged_entries_map(
     return out
 
 
-def _parse_conflict_wt_sha256_map(raw: object) -> dict[str, str | None] | None:
+def _parse_conflict_wt_map(raw: object) -> dict[str, dict[str, Any]] | None:
     if raw is None:
         return {}
     if not isinstance(raw, dict):
         return None
-    out: dict[str, str | None] = {}
+    out: dict[str, dict[str, Any]] = {}
     for key, val in raw.items():
-        if not isinstance(key, str) or not key or "\0" in key:
+        if not isinstance(key, str) or not key or "\0" in key or not isinstance(val, dict):
             return None
-        if val is None:
-            out[key] = None
-        elif isinstance(val, str) and len(val) == 64 and all(ch in _HEX_DIGITS for ch in val):
-            out[key] = val.lower()
+        exists = val.get("exists")
+        mode = val.get("mode")
+        sha256 = val.get("sha256")
+        if exists is False:
+            if mode is not None or sha256 is not None:
+                return None
+            out[key] = {"exists": False, "mode": None, "sha256": None}
+        elif exists is True:
+            if (
+                not isinstance(mode, str)
+                or mode not in ("100644", "100755", "120000")
+                or not isinstance(sha256, str)
+                or len(sha256) != 64
+                or not all(ch in _HEX_DIGITS for ch in sha256)
+            ):
+                return None
+            out[key] = {"exists": True, "mode": mode, "sha256": sha256.lower()}
         else:
             return None
     return out
@@ -916,7 +949,7 @@ def _is_dirty_path_attributable(
     expected_entries: Mapping[str, _GitEntry | None],
     partial_expected_entries: Mapping[str, _GitEntry | None],
     expected_unmerged_entries: Mapping[str, dict[str, _GitEntry]],
-    expected_conflict_wt_sha256: Mapping[str, str | None] | None = None,
+    expected_conflict_wt: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> bool:
     """Prove BOTH index `(mode, blob)` and working-tree bytes/mode for dirty path `rel` came from this patch."""
     actual_unmerged = unmerged.get(rel)
@@ -932,20 +965,25 @@ def _is_dirty_path_attributable(
             return False
         if not all(_entries_equal(actual_unmerged[st], exp_stages[st]) for st in exp_stages):
             return False
-        conflict_hashes = expected_conflict_wt_sha256 or {}
-        if rel in conflict_hashes:
-            exp_wt_hash = conflict_hashes[rel]
-            if exp_wt_hash is None:
-                if not wt_exists:
-                    return True
-            elif wt_exists and wt_sha256 is not None and wt_sha256 == exp_wt_hash:
-                return True
-        if not wt_exists:
-            return actual_unmerged.get("2") is None or actual_unmerged.get("3") is None
-        allowed_entries = [
-            e for e in (pre_entry, actual_unmerged.get("2"), actual_unmerged.get("3")) if e is not None
-        ]
-        return any(_worktree_entry_matches(wt_entry, e) for e in allowed_entries)
+        conflict_wt = expected_conflict_wt or {}
+        if rel not in conflict_wt:
+            return False
+        exp_wt = conflict_wt[rel]
+        exp_exists = exp_wt.get("exists")
+        exp_mode = exp_wt.get("mode")
+        exp_sha256 = exp_wt.get("sha256")
+        if exp_exists is False:
+            return not wt_exists
+        if exp_exists is not True or not wt_exists or wt_entry is None or wt_sha256 is None:
+            return False
+        if (
+            not isinstance(exp_mode, str)
+            or exp_mode not in ("100644", "100755", "120000")
+            or not isinstance(exp_sha256, str)
+            or wt_sha256 != exp_sha256.lower()
+        ):
+            return False
+        return wt_entry.mode == exp_mode
 
     if rel in expected_entries:
         has_expected = True
@@ -1039,6 +1077,59 @@ def _path_and_ancestors(rel: str) -> list[str]:
     return ["/".join(parts[:i]) for i in range(1, len(parts) + 1)]
 
 
+def _capture_wt_snapshot(worktree: Path, rel: str) -> dict[str, Any] | None:
+    """Capture exact current `(exists, dev, ino, mtime_ns, size, mode, sha256)` without following links."""
+    if not _is_safe_repo_rel(rel) or _has_reparse_parent(worktree, rel):
+        return None
+    full = worktree.joinpath(*rel.split("/"))
+    try:
+        st = os.lstat(full)
+    except (FileNotFoundError, NotADirectoryError):
+        return {
+            "exists": False,
+            "dev": None,
+            "ino": None,
+            "mtime_ns": None,
+            "size": None,
+            "mode": None,
+            "sha256": None,
+        }
+    except OSError:
+        return None
+    if stat.S_ISLNK(st.st_mode):
+        try:
+            digest = hashlib.sha256(os.fsencode(os.readlink(full))).hexdigest()
+        except OSError:
+            return None
+        return {
+            "exists": True,
+            "dev": int(st.st_dev),
+            "ino": int(st.st_ino),
+            "mtime_ns": int(st.st_mtime_ns),
+            "size": int(st.st_size),
+            "mode": "120000",
+            "sha256": digest,
+        }
+    if is_reparse_or_symlink(full) or stat.S_ISDIR(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return None
+    file_digest = _sha256(full)
+    if file_digest is None:
+        return None
+    if sys.platform == "win32":
+        mode = "100644"
+    else:
+        mode = "100755" if bool(st.st_mode & 0o111) else "100644"
+    return {
+        "exists": True,
+        "dev": int(st.st_dev),
+        "ino": int(st.st_ino),
+        "mtime_ns": int(st.st_mtime_ns),
+        "size": int(st.st_size),
+        "mode": mode,
+        "sha256": file_digest,
+    }
+
+
 def _restore_attributable_paths_safely(
     worktree: Path,
     base_head: str,
@@ -1048,14 +1139,15 @@ def _restore_attributable_paths_safely(
     expected_entries: Mapping[str, _GitEntry | None],
     partial_expected_entries: Mapping[str, _GitEntry | None],
     expected_unmerged_entries: Mapping[str, dict[str, _GitEntry]],
-    expected_conflict_wt_sha256: Mapping[str, str | None],
+    expected_conflict_wt: Mapping[str, Mapping[str, Any]],
     allow_added_expected: bool,
     strict: bool,
 ) -> bool:
     """Selectively restore ONLY provably attributable paths, NEVER running whole-tree `reset --hard`.
 
     Re-verifies each path's index `(mode, blob)`, worktree bytes/mode, and untracked/ignored
-    collisions immediately before restoring it, so unrelated tracked files are never touched.
+    collisions immediately before restoring it, and re-verifies the exact pre-reset worktree
+    snapshot after `git reset` and immediately before replacing/unlinking the file.
     """
     restored_all = True
     for rel in sorted(set(paths)):
@@ -1119,7 +1211,7 @@ def _restore_attributable_paths_safely(
                 expected_entries=expected_entries,
                 partial_expected_entries=partial_expected_entries,
                 expected_unmerged_entries=expected_unmerged_entries,
-                expected_conflict_wt_sha256=expected_conflict_wt_sha256,
+                expected_conflict_wt=expected_conflict_wt,
             )
             for x, y, _p in tracked_for_rel
         )
@@ -1131,10 +1223,65 @@ def _restore_attributable_paths_safely(
             restored_all = False
             continue
 
-        # Restore ONLY this single path in the index and working tree.
+        pre_snap = _capture_wt_snapshot(worktree, rel)
+        if pre_snap is None:
+            if strict:
+                raise ValueError(
+                    f"Unable to capture pre-reset worktree snapshot for {rel}; refusing reset."
+                )
+            restored_all = False
+            continue
+
+        # Restore ONLY this single path in the index, then re-verify the worktree snapshot before
+        # modifying the working-tree file so concurrent operator edits are never overwritten.
         _git(worktree, "--literal-pathspecs", "reset", "-q", base_head, "--", rel)
-        if preimage_entries.get(rel) is not None:
-            _git(worktree, "--literal-pathspecs", "checkout", base_head, "--", rel)
+        post_snap = _capture_wt_snapshot(worktree, rel)
+        if post_snap is None or post_snap != pre_snap:
+            raise ValueError(
+                f"Integration worktree path {rel} changed concurrently after git reset; "
+                "refusing to overwrite worktree."
+            )
+
+        pre_entry = preimage_entries.get(rel)
+        if pre_entry is not None:
+            if _has_reparse_parent(worktree, rel):
+                if strict:
+                    raise ValueError(
+                        f"Refusing to restore path {rel} through a symlink/reparse parent."
+                    )
+                restored_all = False
+                continue
+            if pre_entry.mode in ("100644", "100755"):
+                preimage_bytes = _git(worktree, "show", f"{base_head}:{rel}")
+                full = worktree.joinpath(*rel.split("/"))
+                full.parent.mkdir(parents=True, exist_ok=True)
+                with NamedTemporaryFile(dir=full.parent, delete=False) as temporary:
+                    temporary.write(preimage_bytes)
+                    staged = Path(temporary.name)
+                try:
+                    if sys.platform != "win32":
+                        os.chmod(staged, 0o755 if pre_entry.mode == "100755" else 0o644)
+                    if _capture_wt_snapshot(worktree, rel) != pre_snap:
+                        raise ValueError(
+                            f"Integration worktree path {rel} changed concurrently before atomic restore; "
+                            "refusing to overwrite worktree."
+                        )
+                    if sys.platform == "win32" and pre_snap.get("mode") == "120000":
+                        full.unlink(missing_ok=True)
+                    staged.replace(full)
+                finally:
+                    staged.unlink(missing_ok=True)
+                try:
+                    _git(worktree, "update-index", "-q", "--ignore-missing", "--refresh")
+                except (RuntimeError, subprocess.TimeoutExpired):
+                    pass
+            else:
+                if _capture_wt_snapshot(worktree, rel) != pre_snap:
+                    raise ValueError(
+                        f"Integration worktree path {rel} changed concurrently before checkout; "
+                        "refusing to overwrite worktree."
+                    )
+                _git(worktree, "--literal-pathspecs", "checkout", base_head, "--", rel)
         else:
             if _has_reparse_parent(worktree, rel):
                 if strict:
@@ -1150,13 +1297,14 @@ def _restore_attributable_paths_safely(
             )
             wt_exists, wt_entry, _wt_sha = _worktree_entry(worktree, rel)
             if wt_exists:
-                if exp_entry is None or not _worktree_entry_matches(wt_entry, exp_entry):
-                    if strict:
-                        raise ValueError(
-                            f"Added file {rel} changed before removal during recovery; refusing reset."
-                        )
-                    restored_all = False
-                    continue
+                if (
+                    exp_entry is None
+                    or not _worktree_entry_matches(wt_entry, exp_entry)
+                    or _capture_wt_snapshot(worktree, rel) != pre_snap
+                ):
+                    raise ValueError(
+                        f"Added file {rel} changed before removal during recovery; refusing reset."
+                    )
                 full = worktree.joinpath(*rel.split("/"))
                 try:
                     full.unlink(missing_ok=True)
@@ -1213,7 +1361,7 @@ def _rollback_git_merge_safely(
             expected_entries=attribution.expected_entries,
             partial_expected_entries=attribution.partial_expected_entries,
             expected_unmerged_entries=attribution.expected_unmerged_entries,
-            expected_conflict_wt_sha256=attribution.expected_conflict_wt_sha256,
+            expected_conflict_wt=attribution.expected_conflict_wt,
         ):
             continue
         if _has_untracked_or_ignored_collision(
@@ -1238,7 +1386,7 @@ def _rollback_git_merge_safely(
         expected_entries=attribution.expected_entries,
         partial_expected_entries=attribution.partial_expected_entries,
         expected_unmerged_entries=attribution.expected_unmerged_entries,
-        expected_conflict_wt_sha256=attribution.expected_conflict_wt_sha256,
+        expected_conflict_wt=attribution.expected_conflict_wt,
         allow_added_expected=True,
         strict=False,
     )
@@ -1372,53 +1520,62 @@ def _reconcile_pending_git_merge(
                                 "Integration worktree has unjournaled local edits differing from "
                                 "pending merge patch paths; refusing reset."
                             )
-                        if "expected_entries" in doc:
-                            expected_entries = _parse_entry_map(
-                                doc.get("expected_entries"), allow_legacy_sha=False
-                            )
-                        else:
-                            expected_entries = _parse_entry_map(
-                                doc.get("expected_blobs"), allow_legacy_sha=True
-                            )
-                        if "preimage_entries" in doc:
-                            preimage_entries = _parse_entry_map(
-                                doc.get("preimage_entries"), allow_legacy_sha=False
-                            )
-                        elif doc.get("preimage_blobs") is not None:
-                            preimage_entries = _parse_entry_map(
-                                doc.get("preimage_blobs"), allow_legacy_sha=True
-                            )
-                        else:
-                            preimage_entries = _tree_entries_for_paths(
+                        try:
+                            tree_preimage = _tree_entries_for_paths(
                                 worktree, expected_head, sorted(allowed_paths)
                             )
+                        except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+                            raise ValueError(
+                                "Unable to resolve preimage entries for pending merge; refusing reset."
+                            ) from exc
+                        if "expected_entries" in doc:
+                            expected_entries = _parse_entry_map(doc.get("expected_entries"))
+                        else:
+                            expected_entries = _parse_entry_map(
+                                doc.get("expected_blobs"), fallback_entries=tree_preimage
+                            )
+                        if "preimage_entries" in doc:
+                            preimage_entries = _parse_entry_map(doc.get("preimage_entries"))
+                        elif doc.get("preimage_blobs") is not None:
+                            parsed_pre = _parse_entry_map(
+                                doc.get("preimage_blobs"), fallback_entries=tree_preimage
+                            )
+                            if parsed_pre is not None and all(
+                                _entries_equal(entry, tree_preimage.get(rel))
+                                for rel, entry in parsed_pre.items()
+                            ):
+                                preimage_entries = parsed_pre
+                            else:
+                                preimage_entries = None
+                        else:
+                            preimage_entries = tree_preimage
                         if "partial_expected_entries" in doc:
                             partial_expected_entries = _parse_entry_map(
-                                doc.get("partial_expected_entries"), allow_legacy_sha=False
+                                doc.get("partial_expected_entries")
                             )
                         elif doc.get("partial_expected_blobs") is not None:
                             partial_expected_entries = _parse_entry_map(
-                                doc.get("partial_expected_blobs"), allow_legacy_sha=True
+                                doc.get("partial_expected_blobs"), fallback_entries=tree_preimage
                             )
                         else:
                             partial_expected_entries = {}
                         if "expected_unmerged_entries" in doc:
                             expected_unmerged_entries = _parse_unmerged_entries_map(
-                                doc.get("expected_unmerged_entries"), allow_legacy_sha=False
+                                doc.get("expected_unmerged_entries")
                             )
                         else:
                             expected_unmerged_entries = _parse_unmerged_entries_map(
-                                doc.get("expected_unmerged"), allow_legacy_sha=True
+                                doc.get("expected_unmerged"), allow_empty_only=True
                             )
-                        expected_conflict_wt_sha256 = _parse_conflict_wt_sha256_map(
-                            doc.get("expected_conflict_wt_sha256")
+                        expected_conflict_wt = _parse_conflict_wt_map(
+                            doc.get("expected_conflict_wt")
                         )
                         if (
                             expected_entries is None
                             or preimage_entries is None
                             or partial_expected_entries is None
                             or expected_unmerged_entries is None
-                            or expected_conflict_wt_sha256 is None
+                            or expected_conflict_wt is None
                         ):
                             raise ValueError(
                                 "Pending merge journal lacks valid blob attribution; refusing reset."
@@ -1441,7 +1598,7 @@ def _reconcile_pending_git_merge(
                                 expected_entries=expected_entries,
                                 partial_expected_entries=partial_expected_entries,
                                 expected_unmerged_entries=expected_unmerged_entries,
-                                expected_conflict_wt_sha256=expected_conflict_wt_sha256,
+                                expected_conflict_wt=expected_conflict_wt,
                             ):
                                 raise ValueError(
                                     "Integration worktree has unjournaled local edits differing from "
@@ -1515,7 +1672,7 @@ def _reconcile_pending_git_merge(
                             ) from exc
                         partial_expected_entries = dict(expected_entries)
                         expected_unmerged_entries = {}
-                        expected_conflict_wt_sha256 = {}
+                        expected_conflict_wt = {}
                         allow_added = False
                     try:
                         reset_ok = _restore_attributable_paths_safely(
@@ -1526,7 +1683,7 @@ def _reconcile_pending_git_merge(
                             expected_entries=expected_entries,
                             partial_expected_entries=partial_expected_entries,
                             expected_unmerged_entries=expected_unmerged_entries,
-                            expected_conflict_wt_sha256=expected_conflict_wt_sha256,
+                            expected_conflict_wt=expected_conflict_wt,
                             allow_added_expected=allow_added,
                             strict=True,
                         )
@@ -1742,14 +1899,15 @@ def _non_git_worktree_error(project_root: Path, run_dir: Path, integration_workt
 
 def _is_hydration_managed(rel: str) -> bool:
     """True for paths hydration is allowed to create without changing the verified candidate."""
-    parts = [part for part in rel.replace("\\", "/").split("/") if part]
+    normalized = rel.replace("\\", "/") if sys.platform == "win32" else rel
+    parts = [part for part in normalized.split("/") if part]
     if not parts:
         return True
     return any(part in _HYDRATION_DIRS for part in parts) or parts[-1] in _HYDRATION_MANAGED_NAMES
 
 
 def _clean_relative_path(rel: str) -> str:
-    clean = rel.replace("\\", "/")
+    clean = rel.replace("\\", "/") if sys.platform == "win32" else rel
     while clean.startswith("./"):
         clean = clean[2:]
     return clean
@@ -1871,7 +2029,7 @@ def _load_baseline_symlinks(run_dir: Path) -> dict[str, str] | None:
     links: dict[str, str] = {}
     for rel, target in data.items():
         if isinstance(rel, str) and isinstance(target, str):
-            links[rel.replace("\\", "/")] = target
+            links[rel.replace("\\", "/") if sys.platform == "win32" else rel] = target
     return links
 
 
@@ -1962,8 +2120,10 @@ def _is_approved_reparse_link(
     approved_identities: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> bool:
     """True iff `rel_path` in `worktree` is STILL an actual reparse/symlink matching its approved target and identity."""
-    clean_rel = _clean_relative_path(rel_path).rstrip("/")
+    clean_rel = _clean_git_status_rel(rel_path).rstrip("/")
     if not clean_rel or _has_dot_git_segment(clean_rel) or not _is_safe_repo_rel(clean_rel):
+        return False
+    if sys.platform == "win32" and "\\" in clean_rel:
         return False
     expected_raw = approved_targets.get(clean_rel)
     if not isinstance(expected_raw, str) or not expected_raw.strip():
@@ -2110,7 +2270,7 @@ def _scratch_dir_reparse_issues(
         for name in list(dirnames):
             full = directory / name
             rel = full.relative_to(worktree).as_posix()
-            clean_rel = _clean_relative_path(rel)
+            clean_rel = _clean_git_status_rel(rel)
             try:
                 is_link = is_reparse_or_symlink(full)
             except OSError:
@@ -2127,7 +2287,7 @@ def _scratch_dir_reparse_issues(
         for name in filenames:
             full = directory / name
             rel = full.relative_to(worktree).as_posix()
-            clean_rel = _clean_relative_path(rel)
+            clean_rel = _clean_git_status_rel(rel)
             try:
                 is_link = is_reparse_or_symlink(full)
             except OSError:
@@ -2189,7 +2349,7 @@ def _managed_ignored_dir_unexpected(
             return [f"{status_code} {dir_rel}"]
     except OSError:
         return [f"{status_code} {dir_rel}"]
-    if _clean_relative_path(dir_clean) in approved:
+    if _clean_git_status_rel(dir_clean) in approved:
         return [f"{status_code} {dir_rel}"]
     unexpected: list[str] = []
     saw_managed = False
@@ -2202,7 +2362,7 @@ def _managed_ignored_dir_unexpected(
         for name in list(dirnames):
             full = directory / name
             rel = full.relative_to(worktree).as_posix()
-            clean_rel = _clean_relative_path(rel)
+            clean_rel = _clean_git_status_rel(rel)
             try:
                 is_link = is_reparse_or_symlink(full)
             except OSError:
@@ -2227,7 +2387,7 @@ def _managed_ignored_dir_unexpected(
         for name in filenames:
             full = directory / name
             rel = full.relative_to(worktree).as_posix()
-            clean = _clean_relative_path(rel)
+            clean = _clean_git_status_rel(rel)
             try:
                 is_link = is_reparse_or_symlink(full)
             except OSError:
@@ -2280,12 +2440,12 @@ def _unexpected_git_status(
     managed = {
         clean
         for item in (managed_files or set())
-        if (clean := _clean_relative_path(item))
+        if (clean := _clean_git_status_rel(item))
     }
     approved_targets: dict[str, str] = {
         clean: _norm_link_target(target.strip())
         for raw_rel, target in (allowed_reparse_targets or {}).items()
-        if (clean := _clean_relative_path(raw_rel).rstrip("/"))
+        if (clean := _clean_git_status_rel(raw_rel).rstrip("/"))
         and not _has_dot_git_segment(clean)
         and isinstance(target, str)
         and target.strip()
@@ -2293,7 +2453,7 @@ def _unexpected_git_status(
     approved_identities: dict[str, Mapping[str, Any]] = {
         clean: ident
         for raw_rel, ident in (allowed_reparse_identities or {}).items()
-        if (clean := _clean_relative_path(raw_rel).rstrip("/"))
+        if (clean := _clean_git_status_rel(raw_rel).rstrip("/"))
         and not _has_dot_git_segment(clean)
         and isinstance(ident, Mapping)
     }
@@ -2338,14 +2498,10 @@ def _unexpected_git_status(
                     )
                     continue
         unexpected.append(f"{status_code} {path}")
-    # Also verify every approved reparse target that exists on disk still matches its approved link
-    # target and type (catches an approved junction replaced by an empty regular directory, which
-    # `git status` does not list).
+    # Also verify EVERY manifest-approved reparse path is present, readable, and still matches its
+    # approved link target and identity (fail closed on missing, unreadable, replaced, or retargeted).
     for rel in sorted(approved_targets):
-        if not _is_safe_repo_rel(rel):
-            continue
-        full = worktree.joinpath(*rel.split("/"))
-        if os.path.lexists(full) and not _is_approved_reparse_link(
+        if not _is_safe_repo_rel(rel) or not _is_approved_reparse_link(
             worktree, rel, approved_targets, approved_identities
         ):
             if not any(
@@ -2500,11 +2656,29 @@ def _worker_artifacts(task: dict[str, Any], run_dir: Path) -> tuple[str, ...]:
 
 
 def _integrate_single_git_task(
-    task: dict[str, Any], task_wt: Path, base_commit: str, int_wt: Path, run_dir: Path, ledger: Ledger
+    task: dict[str, Any],
+    task_wt: Path,
+    base_commit: str,
+    int_wt: Path,
+    run_dir: Path,
+    ledger: Ledger,
+    *,
+    expected_branch_ref: str | None = None,
 ) -> dict[str, Any] | None:
     dir_error = _integration_dir_reparse_error(run_dir)
     if dir_error is not None:
         raise ValueError(dir_error)
+    target_branch_ref = expected_branch_ref or _branch_ref(int_wt)
+    if not target_branch_ref or not target_branch_ref.startswith("refs/heads/"):
+        raise ValueError(
+            f"Integration worktree {int_wt} is not attached to a verified local branch ref "
+            f"(got {target_branch_ref!r}); refusing to integrate."
+        )
+    if _branch_ref(int_wt) != target_branch_ref:
+        raise ValueError(
+            f"Integration worktree branch switched ({_branch_ref(int_wt)!r} != {target_branch_ref!r}); "
+            "refusing to integrate."
+        )
     task_id = task["task_id"]
     brief = TaskBrief.model_validate_json(task["brief_json"])
     patch = run_dir / "integration" / f"{task_id}.patch"
@@ -2522,6 +2696,10 @@ def _integrate_single_git_task(
             )
         patch_paths = _extract_patch_paths(int_wt, patch)
         attribution = _compute_patch_attribution(int_wt, head, patch, patch_paths)
+        if not attribution.valid:
+            raise ValueError(
+                f"Patch attribution for {task_id} failed; refusing to mutate index or worktree."
+            )
         write_text_atomic(
             journal_path,
             json.dumps(
@@ -2549,6 +2727,7 @@ def _integrate_single_git_task(
                     "expected_unmerged_entries": _serialize_unmerged_entries(
                         attribution.expected_unmerged_entries
                     ),
+                    "expected_conflict_wt": attribution.expected_conflict_wt,
                     "expected_conflict_wt_sha256": attribution.expected_conflict_wt_sha256,
                 },
                 ensure_ascii=False,
@@ -2640,8 +2819,14 @@ def _integrate_single_git_task(
                 except OSError:
                     pass
                 raise
+            if _branch_ref(int_wt) != target_branch_ref:
+                _rollback_git_merge_safely(int_wt, head, attribution)
+                journal_path.unlink(missing_ok=True)
+                raise ValueError(
+                    f"Integration worktree branch switched before commit "
+                    f"({_branch_ref(int_wt)!r} != {target_branch_ref!r}); refusing to update ref."
+                )
             try:
-                branch_ref = _branch_ref(int_wt) or "HEAD"
                 new_commit = (
                     _git(
                         int_wt,
@@ -2666,13 +2851,13 @@ def _integrate_single_git_task(
                     "update-ref",
                     "-m",
                     f"commit: {commit_subject}",
-                    branch_ref,
+                    target_branch_ref,
                     new_commit,
                     head,
                 )
             except (RuntimeError, subprocess.TimeoutExpired):
                 try:
-                    if _git_revision(int_wt) == head:
+                    if _branch_ref(int_wt) == target_branch_ref and _git_revision(int_wt) == head:
                         _rollback_git_merge_safely(int_wt, head, attribution)
                 except (OSError, RuntimeError, subprocess.TimeoutExpired):
                     pass
@@ -2681,6 +2866,23 @@ def _integrate_single_git_task(
             head = new_commit
             committed = True
         else:
+            parent_tree_sha = (
+                _git(int_wt, "rev-parse", "--verify", f"{head}^{{tree}}")
+                .decode("ascii")
+                .strip()
+                .lower()
+            )
+            if (
+                not attribution.valid
+                or not attribution.expected_tree_sha
+                or not _is_valid_git_hex_sha(attribution.expected_tree_sha)
+                or attribution.expected_tree_sha.lower() != parent_tree_sha
+            ):
+                _rollback_git_merge_safely(int_wt, head, attribution)
+                journal_path.unlink(missing_ok=True)
+                raise ValueError(
+                    "Non-empty patch produced empty staged diff while expected tree differs from parent"
+                )
             journal_path.unlink(missing_ok=True)
     try:
         ledger.mark_task_integrated(
@@ -3101,7 +3303,20 @@ def _drain(
                         if task_id in newly_recovered:
                             continue
                     task_base = task.get("base_commit_used") or base
-                    conflict = _integrate_single_git_task(task, worker, task_base, int_wt, run_dir, ledger)
+                    expected_branch_ref = (
+                        f"refs/heads/{outcome.integration_branch}"
+                        if outcome.integration_branch
+                        else None
+                    )
+                    conflict = _integrate_single_git_task(
+                        task,
+                        worker,
+                        task_base,
+                        int_wt,
+                        run_dir,
+                        ledger,
+                        expected_branch_ref=expected_branch_ref,
+                    )
                     if conflict:
                         outcome.conflicts.append(conflict)
                         continue
@@ -3446,6 +3661,16 @@ def _non_git_snapshot_symlinks(
                     found.append(_link_issue_label(rel, clean_rel))
             elif approved_targets is not None and clean_rel in approved_targets:
                 found.append(f"{rel} (symlink replaced)")
+    if approved_targets is not None:
+        for rel in sorted(approved_targets):
+            if not _is_safe_repo_rel(rel) or not _is_approved_reparse_link(
+                int_wt, rel, approved_targets, approved_identities
+            ):
+                if not any(
+                    item.startswith(f"{rel} (")
+                    for item in found
+                ):
+                    found.append(f"{rel} (symlink missing or mismatch)")
     return sorted(found)
 
 
@@ -3591,32 +3816,139 @@ def _raise_walk_error(exc: OSError) -> None:
     raise exc
 
 
-def _copy_dir_strict_no_links(src_dir: Path, dst_dir: Path) -> None:
-    """Materialize an independent real copy of `src_dir` into `dst_dir`, failing closed on any link or error."""
+def _copy_dir_strict_no_links(
+    src_dir: Path,
+    dst_dir: Path,
+    *,
+    worktree_root: Path | None = None,
+    src_rel_prefix: str = "",
+    allowed_reparse_targets: Mapping[str, str] | None = None,
+    allowed_reparse_identities: Mapping[str, Mapping[str, Any]] | None = None,
+    merge_missing: bool = False,
+    _active_ancestors: frozenset[tuple[int, int]] = frozenset(),
+) -> None:
+    """Materialize an independent real copy of `src_dir` into `dst_dir`, failing closed on unapproved links or cycles."""
     if is_reparse_or_symlink(src_dir) or not src_dir.is_dir():
         raise RuntimeError(
             f"Refusing to copy non-directory or reparse source into isolated verification tree: {src_dir}"
         )
-    dst_dir.mkdir(parents=True, exist_ok=True)
+    st_root = os.lstat(src_dir)
+    root_id = (int(st_root.st_dev), int(st_root.st_ino))
+    if root_id in _active_ancestors:
+        raise RuntimeError(f"Cycle detected while copying dependency directory: {src_dir}")
+    active_base = _active_ancestors | {root_id}
+
+    if os.path.lexists(dst_dir):
+        if is_reparse_or_symlink(dst_dir) or not dst_dir.is_dir():
+            raise RuntimeError(
+                f"Refusing to copy dependency directory over non-directory or link destination: {dst_dir}"
+            )
+    else:
+        dst_dir.mkdir(parents=True, exist_ok=True)
+
+    prefix_clean = src_rel_prefix.rstrip("/")
+
+    def _wt_rel_for(src: Path) -> str:
+        if worktree_root is None or not prefix_clean:
+            return ""
+        sub_rel = src.relative_to(src_dir).as_posix()
+        return f"{prefix_clean}/{sub_rel}" if sub_rel and sub_rel != "." else prefix_clean
+
+    def _materialize_nested_link(
+        src: Path, dst: Path, ancestors: frozenset[tuple[int, int]]
+    ) -> None:
+        wt_rel = _wt_rel_for(src)
+        if (
+            worktree_root is None
+            or not allowed_reparse_targets
+            or not wt_rel
+            or not _is_approved_reparse_link(
+                worktree_root, wt_rel, allowed_reparse_targets, allowed_reparse_identities
+            )
+        ):
+            raise RuntimeError(
+                f"Unauthorized nested symlink/reparse entry inside copied dependency dir: {src}"
+            )
+        raw_target = os.readlink(src)
+        clean_t = _strip_extended_fs_prefix(raw_target)
+        t_path = Path(clean_t) if os.path.isabs(clean_t) else (src.parent / clean_t)
+        if is_reparse_or_symlink(t_path):
+            raise RuntimeError(
+                f"Chained symlink/reparse target inside copied dependency dir: {src} -> {t_path}"
+            )
+        st_t = os.lstat(t_path)
+        t_id = (int(st_t.st_dev), int(st_t.st_ino))
+        if t_id in ancestors:
+            raise RuntimeError(
+                f"Cycle detected while materializing approved nested link: {src} -> {t_path}"
+            )
+        if stat.S_ISDIR(st_t.st_mode):
+            next_prefix = wt_rel
+            try:
+                next_prefix = t_path.resolve().relative_to(worktree_root.resolve()).as_posix()
+            except (OSError, ValueError):
+                pass
+            _copy_dir_strict_no_links(
+                t_path,
+                dst,
+                worktree_root=worktree_root,
+                src_rel_prefix=next_prefix,
+                allowed_reparse_targets=allowed_reparse_targets,
+                allowed_reparse_identities=allowed_reparse_identities,
+                merge_missing=merge_missing,
+                _active_ancestors=ancestors,
+            )
+        elif stat.S_ISREG(st_t.st_mode):
+            if merge_missing and os.path.lexists(dst):
+                return
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(t_path, dst)
+        else:
+            raise RuntimeError(
+                f"Approved nested symlink target is neither regular file nor directory: {src} -> {t_path}"
+            )
+
+    dir_ancestors: dict[Path, frozenset[tuple[int, int]]] = {src_dir: active_base}
     for dirpath, dirnames, filenames in os.walk(src_dir, followlinks=False, onerror=_raise_walk_error):
         directory = Path(dirpath)
+        cur_ancestors = dir_ancestors.get(directory, active_base)
         rel_dir = directory.relative_to(src_dir)
         target_dir = dst_dir / rel_dir
-        target_dir.mkdir(parents=True, exist_ok=True)
+        if os.path.lexists(target_dir):
+            if is_reparse_or_symlink(target_dir) or not target_dir.is_dir():
+                raise RuntimeError(
+                    f"Destination directory conflicts with existing non-directory or link: {target_dir}"
+                )
+        else:
+            target_dir.mkdir(parents=True, exist_ok=True)
         for name in list(dirnames):
             src = directory / name
+            dst = target_dir / name
             if is_reparse_or_symlink(src):
-                raise RuntimeError(
-                    f"Unauthorized nested symlink/reparse directory inside copied dependency dir: {src}"
-                )
-            (target_dir / name).mkdir(parents=True, exist_ok=True)
+                dirnames.remove(name)
+                _materialize_nested_link(src, dst, cur_ancestors)
+                continue
+            st_d = os.lstat(src)
+            d_id = (int(st_d.st_dev), int(st_d.st_ino))
+            if d_id in cur_ancestors:
+                raise RuntimeError(f"Cycle detected while copying dependency directory: {src}")
+            dir_ancestors[src] = cur_ancestors | {d_id}
+            if os.path.lexists(dst):
+                if is_reparse_or_symlink(dst) or not dst.is_dir():
+                    raise RuntimeError(
+                        f"Destination subdirectory conflicts with existing non-directory or link: {dst}"
+                    )
+            else:
+                dst.mkdir(parents=True, exist_ok=True)
         for name in filenames:
             src = directory / name
+            dst = target_dir / name
             if is_reparse_or_symlink(src):
-                raise RuntimeError(
-                    f"Unauthorized nested symlink/reparse file inside copied dependency dir: {src}"
-                )
-            shutil.copy2(src, target_dir / name)
+                _materialize_nested_link(src, dst, cur_ancestors)
+                continue
+            if merge_missing and os.path.lexists(dst):
+                continue
+            shutil.copy2(src, dst)
 
 
 @contextmanager
@@ -3664,8 +3996,9 @@ def _isolated_verify_worktree(
                 for env_name in _HYDRATION_DIRS:
                     src_env = int_wt_path / env_name
                     dst_env = verify_wt / env_name
-                    if not os.path.lexists(src_env) or os.path.lexists(dst_env):
+                    if not os.path.lexists(src_env):
                         continue
+                    dst_exists = os.path.lexists(dst_env)
                     if is_reparse_or_symlink(src_env):
                         if not _is_approved_reparse_link(
                             int_wt_path, env_name, allowed_reparse_targets, allowed_reparse_identities
@@ -3676,9 +4009,18 @@ def _isolated_verify_worktree(
                         raw_target = os.readlink(src_env)
                         clean_t = _strip_extended_fs_prefix(raw_target)
                         t_path = Path(clean_t) if os.path.isabs(clean_t) else (src_env.parent / clean_t)
-                        _copy_dir_strict_no_links(t_path, dst_env)
-                    elif env_name == ".venv":
-                        if (src_env / ".oh-bros-hydrate.stamp").is_file():
+                        _copy_dir_strict_no_links(
+                            t_path,
+                            dst_env,
+                            worktree_root=int_wt_path,
+                            src_rel_prefix=env_name,
+                            allowed_reparse_targets=allowed_reparse_targets,
+                            allowed_reparse_identities=allowed_reparse_identities,
+                            merge_missing=dst_exists,
+                        )
+                    elif env_name == ".venv" and src_env.is_dir():
+                        has_stamp = (src_env / ".oh-bros-hydrate.stamp").is_file()
+                        if has_stamp and not dst_exists:
                             hy = hydrate_workspace(
                                 project_root=project_root,
                                 work_dir=verify_wt,
@@ -3690,8 +4032,36 @@ def _isolated_verify_worktree(
                                 raise RuntimeError(
                                     f"Isolated verification worktree hydration failed: {hy.error}"
                                 )
+                        if not os.path.lexists(dst_env):
+                            _copy_dir_strict_no_links(
+                                src_env,
+                                dst_env,
+                                worktree_root=int_wt_path,
+                                src_rel_prefix=env_name,
+                                allowed_reparse_targets=allowed_reparse_targets,
+                                allowed_reparse_identities=allowed_reparse_identities,
+                                merge_missing=False,
+                            )
+                        elif dst_exists or not has_stamp:
+                            _copy_dir_strict_no_links(
+                                src_env,
+                                dst_env,
+                                worktree_root=int_wt_path,
+                                src_rel_prefix=env_name,
+                                allowed_reparse_targets=allowed_reparse_targets,
+                                allowed_reparse_identities=allowed_reparse_identities,
+                                merge_missing=True,
+                            )
                     elif src_env.is_dir():
-                        _copy_dir_strict_no_links(src_env, dst_env)
+                        _copy_dir_strict_no_links(
+                            src_env,
+                            dst_env,
+                            worktree_root=int_wt_path,
+                            src_rel_prefix=env_name,
+                            allowed_reparse_targets=allowed_reparse_targets,
+                            allowed_reparse_identities=allowed_reparse_identities,
+                            merge_missing=dst_exists,
+                        )
             else:
                 verify_wt.mkdir(parents=True, exist_ok=True)
                 hydrate_venv = (
@@ -3705,7 +4075,7 @@ def _isolated_verify_worktree(
                     for name in list(dirnames):
                         src = directory / name
                         rel = src.relative_to(int_wt_path).as_posix()
-                        clean_rel = _clean_relative_path(rel).rstrip("/")
+                        clean_rel = _clean_git_status_rel(rel).rstrip("/")
                         dst = verify_wt.joinpath(*rel.split("/"))
                         if hydrate_venv and rel == ".venv":
                             dirnames.remove(name)
@@ -3724,13 +4094,20 @@ def _isolated_verify_worktree(
                             raw_target = os.readlink(src)
                             clean_t = _strip_extended_fs_prefix(raw_target)
                             t_path = Path(clean_t) if os.path.isabs(clean_t) else (src.parent / clean_t)
-                            _copy_dir_strict_no_links(t_path, dst)
+                            _copy_dir_strict_no_links(
+                                t_path,
+                                dst,
+                                worktree_root=int_wt_path,
+                                src_rel_prefix=clean_rel,
+                                allowed_reparse_targets=allowed_reparse_targets,
+                                allowed_reparse_identities=allowed_reparse_identities,
+                            )
                             continue
                         dst.mkdir(parents=True, exist_ok=True)
                     for name in filenames:
                         src = directory / name
                         rel = src.relative_to(int_wt_path).as_posix()
-                        clean_rel = _clean_relative_path(rel).rstrip("/")
+                        clean_rel = _clean_git_status_rel(rel).rstrip("/")
                         dst = verify_wt.joinpath(*rel.split("/"))
                         dst.parent.mkdir(parents=True, exist_ok=True)
                         if is_reparse_or_symlink(src):
@@ -3765,6 +4142,15 @@ def _isolated_verify_worktree(
                         raise RuntimeError(
                             f"Isolated verification snapshot hydration failed: {hy.error}"
                         )
+                    if not os.path.lexists(verify_wt / ".venv") and (int_wt_path / ".venv").is_dir():
+                        _copy_dir_strict_no_links(
+                            int_wt_path / ".venv",
+                            verify_wt / ".venv",
+                            worktree_root=int_wt_path,
+                            src_rel_prefix=".venv",
+                            allowed_reparse_targets=allowed_reparse_targets,
+                            allowed_reparse_identities=allowed_reparse_identities,
+                        )
             yield verify_wt
         finally:
             if git_worktree_added:
@@ -3776,6 +4162,53 @@ def _isolated_verify_worktree(
                     _git(int_wt_path, "worktree", "prune")
                 except (OSError, RuntimeError, subprocess.TimeoutExpired):
                     pass
+
+
+_PATH_LIST_ENV_KEYS = frozenset(
+    {"PATH", "PYTHONPATH", "NODE_PATH", "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "PKG_CONFIG_PATH"}
+)
+
+
+def _remap_env_for_verify_worktree(
+    extra_env: Mapping[str, str] | None,
+    *,
+    int_wt: Path,
+    verify_wt: Path,
+) -> dict[str, str] | None:
+    """Remap env path values pointing at/under `int_wt` to the corresponding path under `verify_wt`."""
+    if not extra_env or verify_wt == int_wt:
+        return dict(extra_env) if extra_env else None
+    src_bases: list[str] = []
+    for cand in (int_wt, int_wt.resolve()):
+        norm = os.path.normpath(str(cand))
+        if norm not in src_bases:
+            src_bases.append(norm)
+    dst_base = os.path.normpath(str(verify_wt.resolve()))
+
+    def _remap_one(entry: str) -> str:
+        if not entry:
+            return entry
+        norm_entry = os.path.normpath(entry)
+        entry_cf = os.path.normcase(norm_entry)
+        for base in src_bases:
+            base_cf = os.path.normcase(base)
+            if entry_cf == base_cf:
+                return dst_base
+            prefix_cf = base_cf if base_cf.endswith(os.path.normcase(os.sep)) else (
+                base_cf + os.path.normcase(os.sep)
+            )
+            if entry_cf.startswith(prefix_cf):
+                rel = norm_entry[len(prefix_cf) :]
+                return os.path.normpath(os.path.join(dst_base, rel))
+        return entry
+
+    out: dict[str, str] = {}
+    for key, val in extra_env.items():
+        if key.upper() in _PATH_LIST_ENV_KEYS:
+            out[key] = os.pathsep.join(_remap_one(seg) for seg in val.split(os.pathsep))
+        else:
+            out[key] = _remap_one(val)
+    return out
 
 
 def _verify_integration(
@@ -4069,7 +4502,10 @@ def _verify_integration(
     proof_frozen_paths: list[str] = []
 
     def _attempt_verification(
-        extra_env: dict[str, str] | None, *, verify_wt: Path = int_wt_path
+        extra_env: dict[str, str] | None,
+        *,
+        verify_wt: Path = int_wt_path,
+        verify_wt_initial_fp: str | None = None,
     ) -> list[dict[str, Any]]:
         nonlocal proof_effective_checks, proof_frozen_paths
         checks_dicts: list[dict[str, Any]] = []
@@ -4168,6 +4604,39 @@ def _verify_integration(
                             "files; refusing to sign a proof that differs from HEAD: "
                             + "; ".join(dirty_after[:10]) + (" ..." if len(dirty_after) > 10 else "")
                         )
+        elif outcome.verification_passed and not base and verify_wt != int_wt_path:
+            try:
+                after_fp = tree_fingerprint(verify_wt)
+                after_post_drift = _non_git_manifest_postimage_drift(
+                    run_dir, verify_wt, require_manifest=bool(integrated_writers)
+                )
+                after_links = _non_git_snapshot_symlinks(verify_wt, {})
+            except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+                outcome.verification_passed = False
+                outcome.verification_detail = (
+                    "Unable to verify isolated non-Git verification worktree after checks: " + str(exc)
+                )
+            else:
+                if after_links:
+                    outcome.verification_passed = False
+                    outcome.verification_detail = (
+                        "Integration checks added symlinks/reparse points to the isolated non-Git "
+                        "verification worktree; refusing to sign the proof: "
+                        + ", ".join(after_links[:10]) + (" ..." if len(after_links) > 10 else "")
+                    )
+                elif after_post_drift:
+                    outcome.verification_passed = False
+                    outcome.verification_detail = (
+                        "Integration checks mutated manifest-listed files in the isolated non-Git "
+                        "verification worktree; refusing to sign the proof: "
+                        + ", ".join(after_post_drift[:10]) + (" ..." if len(after_post_drift) > 10 else "")
+                    )
+                elif verify_wt_initial_fp is None or after_fp != verify_wt_initial_fp:
+                    outcome.verification_passed = False
+                    outcome.verification_detail = (
+                        "Integration checks modified source files in the isolated non-Git verification "
+                        f"worktree ({verify_wt_initial_fp} -> {after_fp}); refusing to sign the proof."
+                    )
         return checks_dicts
 
     hook_thread: Thread | None = None
@@ -4206,6 +4675,32 @@ def _verify_integration(
         )
         try:
             with verify_cm as verify_wt:
+                verify_wt_initial_fp: str | None = None
+                verify_wt_init_error: str | None = None
+                if not base and verify_wt != int_wt_path:
+                    init_post_drift = _non_git_manifest_postimage_drift(
+                        run_dir, verify_wt, require_manifest=bool(integrated_writers)
+                    )
+                    init_links = _non_git_snapshot_symlinks(verify_wt, {})
+                    if init_links:
+                        verify_wt_init_error = (
+                            "Isolated non-Git verification worktree contained unexpected links before checks: "
+                            + ", ".join(init_links[:10])
+                        )
+                    elif init_post_drift:
+                        verify_wt_init_error = (
+                            "Isolated non-Git verification worktree failed manifest postimage check before checks: "
+                            + ", ".join(init_post_drift[:10])
+                        )
+                    else:
+                        verify_wt_initial_fp = tree_fingerprint(verify_wt)
+                verify_extra_env = (
+                    _remap_env_for_verify_worktree(
+                        hydration_extra_env, int_wt=int_wt_path, verify_wt=verify_wt
+                    )
+                    if verify_wt != int_wt_path
+                    else hydration_extra_env
+                )
                 if parallel_hook is not None:
                     def _run_hook() -> None:
                         nonlocal hook_error
@@ -4217,7 +4712,15 @@ def _verify_integration(
                     hook_thread = Thread(target=_run_hook, name="oh-bros-integration-hook", daemon=True)
                     hook_thread.start()
                 try:
-                    checks_dicts = _attempt_verification(hydration_extra_env, verify_wt=verify_wt)
+                    if verify_wt_init_error is not None:
+                        outcome.verification_passed = False
+                        outcome.verification_detail = verify_wt_init_error
+                    else:
+                        checks_dicts = _attempt_verification(
+                            verify_extra_env,
+                            verify_wt=verify_wt,
+                            verify_wt_initial_fp=verify_wt_initial_fp,
+                        )
                 finally:
                     if hook_thread is not None:
                         hook_thread.join(timeout=timeout)
@@ -4404,7 +4907,7 @@ def _integrated_changed_files(
                     "Unable to determine integrated changed files for path gates"
                 ) from exc
             return []
-        return sorted({os.fsdecode(name).replace("\\", "/") for name in raw.split(b"\0") if name})
+        return sorted({os.fsdecode(name) for name in raw.split(b"\0") if name})
     manifest = run_dir / "integration" / "manifest.json"
     if manifest.is_file():
         try:
@@ -4412,7 +4915,9 @@ def _integrated_changed_files(
             files = parsed.get("files") if isinstance(parsed, dict) else None
             if not isinstance(files, dict):
                 raise ValueError("integration manifest has no 'files' map")
-            return sorted(str(k).replace("\\", "/") for k in files)
+            return sorted(
+                str(k).replace("\\", "/") if sys.platform == "win32" else str(k) for k in files
+            )
         except (OSError, ValueError) as exc:
             if strict:
                 # Fail closed on a corrupt/unreadable manifest: treating it as "no changed files"
@@ -4507,7 +5012,7 @@ def _materialize_git_freeze_dir(
             parts = meta_b.decode("ascii", errors="replace").split()
             if len(parts) < 3 or parts[0] not in ("100644", "100755"):
                 continue
-            rel = os.fsdecode(rel_b).replace("\\", "/")
+            rel = os.fsdecode(rel_b)
             if not any(path_matches_pattern(rel, pat) for pat in cleaned):
                 continue
             dst = staging.joinpath(*rel.split("/"))
@@ -4702,6 +5207,49 @@ def _scoped_write_tasks(
     return out
 
 
+_MAX_NON_GIT_MANIFEST_BYTES = 16 * 1024 * 1024
+
+
+def _read_non_git_manifest_pinned(
+    run_dir: Path,
+) -> tuple[str | None, dict[str, dict[str, Any]] | None, str | None]:
+    """Read `integration/manifest.json` once (bounded, non-symlink) and return `(sha256, files_copy, err)`."""
+    dir_err = _integration_dir_reparse_error(run_dir)
+    if dir_err is not None:
+        return None, None, dir_err
+    manifest = run_dir / "integration" / "manifest.json"
+    try:
+        if is_reparse_or_symlink(manifest):
+            return None, None, f"Integration manifest {manifest} is a symlink or reparse point."
+    except OSError as exc:
+        return None, None, f"Unable to inspect integration manifest: {exc}"
+    if not manifest.is_file():
+        return None, None, None
+    try:
+        st = os.lstat(manifest)
+        if not stat.S_ISREG(st.st_mode):
+            return None, None, f"Integration manifest {manifest} is not a regular file."
+        if st.st_size > _MAX_NON_GIT_MANIFEST_BYTES:
+            return None, None, f"Integration manifest exceeds max size ({st.st_size} bytes)."
+        raw = manifest.read_bytes()
+        if len(raw) > _MAX_NON_GIT_MANIFEST_BYTES:
+            return None, None, f"Integration manifest exceeds max size ({len(raw)} bytes)."
+        digest = hashlib.sha256(raw).hexdigest()
+        data = json.loads(raw.decode("utf-8"))
+    except (OSError, ValueError) as exc:
+        return None, None, f"Unable to parse integration manifest: {exc}"
+    if not isinstance(data, dict) or not isinstance(data.get("files"), dict):
+        return None, None, "Integration manifest is missing a valid 'files' mapping."
+    pinned_files: dict[str, dict[str, Any]] = {}
+    for rel, info in data["files"].items():
+        if not isinstance(rel, str) or not isinstance(info, dict):
+            return None, None, f"Integration manifest has malformed entry for {rel!r}."
+        if "baseline_sha256" not in info or "new_sha256" not in info:
+            return None, None, f"Integration manifest entry for {rel!r} lacks SHA-256 fields."
+        pinned_files[rel] = dict(info)
+    return digest, pinned_files, None
+
+
 def _evaluate_release_gate(run: dict[str, Any], run_dir: Path, ledger: Ledger) -> dict[str, Any]:
     """Compute current verification proof, active failures, and independent review status for a run."""
     run_id, project_root = run["run_id"], Path(run["project_root"])
@@ -4727,7 +5275,26 @@ def _evaluate_release_gate(run: dict[str, Any], run_dir: Path, ledger: Ledger) -
     spec_digest = compute_spec_digest([brief for _, brief in integrated_writers])
     base, int_wt_str = run.get("base_commit"), run.get("integration_worktree")
     int_wt = Path(int_wt_str) if int_wt_str and Path(int_wt_str).is_dir() else None
+    approved_manifest_sha256: str | None = None
+    approved_manifest_files: dict[str, dict[str, Any]] | None = None
+    manifest_pin_error: str | None = None
+    if not base:
+        approved_manifest_sha256, approved_manifest_files, manifest_pin_error = (
+            _read_non_git_manifest_pinned(run_dir)
+        )
+        if manifest_pin_error is not None:
+            active_failures.append(f"manifest_error:{manifest_pin_error}")
     state_id = _integration_state_id(run_dir, int_wt, git=bool(base)) if int_wt is not None else None
+    if (
+        not base
+        and state_id is not None
+        and state_id.startswith("manifest-sha256:")
+        and manifest_pin_error is None
+    ):
+        expected_prefix = f"manifest-sha256:{approved_manifest_sha256 or 'missing'}:"
+        if not state_id.startswith(expected_prefix):
+            manifest_pin_error = "Integration manifest changed during release gate evaluation."
+            active_failures.append("manifest_error:changed_during_gate")
     changed_files_error: str | None = None
     try:
         changed_files = (
@@ -4832,7 +5399,7 @@ def _evaluate_release_gate(run: dict[str, Any], run_dir: Path, ledger: Ledger) -
         proof_ok = proof_passed is not False
     if deferred_pending:
         proof_ok = False
-    if changed_files_error is not None or corrupt_brief_error is not None:
+    if changed_files_error is not None or corrupt_brief_error is not None or manifest_pin_error is not None:
         proof_ok = False
     if proof_ok and scoped_writers:
         # The ledger row alone cannot prove WHICH effective spec was verified: a project contract
@@ -4961,6 +5528,8 @@ def _evaluate_release_gate(run: dict[str, Any], run_dir: Path, ledger: Ledger) -
         "review_ok": passing_review_id is not None and review_sufficient and review_pending is None,
         "review_task_id": passing_review_id,
         "review_pending": review_pending,
+        "approved_manifest_sha256": approved_manifest_sha256,
+        "approved_manifest_files": approved_manifest_files,
     }
 
 
@@ -5081,16 +5650,47 @@ def _apply_git(
             f"Integration branch {branch} moved before apply merge "
             f"(expected {approved_tip[:12]}); refusing to merge unverified commit."
         )
+    pre_merge_ref = _branch_ref(project)
+    pre_merge_head = _git_revision(project)
+    if pre_merge_ref != branch_ref or pre_merge_head != current:
+        raise ValueError(
+            f"Main repository branch or HEAD changed before apply merge "
+            f"({branch_ref}@{current[:12]} -> {pre_merge_ref}@{pre_merge_head[:12]}); refusing to merge."
+        )
     write_text_atomic(receipt, json.dumps({"branch_ref": branch_ref, "applied_commit": target,
                                            "pre_apply_head": current, "tip": approved_tip}))
     ledger.set_run_applied(run["run_id"], applied_state="applying", rollback_ref=current)
     try:
+        if _branch_ref(project) != branch_ref or _git_revision(project) != current:
+            raise ValueError(
+                f"Main repository branch or HEAD switched immediately before git merge "
+                f"(expected {branch_ref}@{current[:12]}); refusing to merge."
+            )
         _git(project, "merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", target)
-    except (RuntimeError, subprocess.TimeoutExpired):
-        if _git_revision(project) == current:
-            ledger.set_run_applied(run["run_id"], applied_state=run["applied_state"],
-                                   rollback_ref=run.get("rollback_ref"))
+    except (RuntimeError, ValueError, subprocess.TimeoutExpired):
+        try:
+            if _branch_ref(project) == branch_ref and _git_revision(project) == current:
+                ledger.set_run_applied(
+                    run["run_id"],
+                    applied_state=run["applied_state"],
+                    rollback_ref=run.get("rollback_ref"),
+                )
+        except (OSError, RuntimeError, subprocess.TimeoutExpired):
+            pass
         raise
+    post_ref = _branch_ref(project)
+    post_head = _git_revision(project)
+    target_ref_commit = (
+        _git(project, "rev-parse", "--verify", f"{branch_ref}^{{commit}}")
+        .decode("ascii")
+        .strip()
+    )
+    if post_ref != branch_ref or post_head != target or target_ref_commit != target:
+        raise ValueError(
+            f"Main repository branch or HEAD mismatch after apply merge "
+            f"(expected {branch_ref}@{target[:12]}, got {post_ref}@{post_head[:12]} / "
+            f"{branch_ref}@{target_ref_commit[:12]}); refusing to mark applied."
+        )
     ledger.set_run_applied(run["run_id"], applied_state="applied", rollback_ref=current)
     return {**reply, "rollback_ref": current, **({"merged_onto": current} if current != base else {})}
 
@@ -5124,11 +5724,24 @@ def _merge_tree(project: Path, base: str, ours: str, theirs: str) -> tuple[str, 
                      f"available ({detail[:160]}). Merge the integration branch manually.")
 
 
-def _apply_snapshot(run: dict[str, Any], run_dir: Path, mode: str, ledger: Ledger) -> dict[str, Any]:
+def _apply_snapshot(
+    run: dict[str, Any],
+    run_dir: Path,
+    mode: str,
+    ledger: Ledger,
+    *,
+    approved_manifest_sha256: str | None = None,
+    approved_manifest_files: Mapping[str, Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
     directory = run_dir / "integration"
     manifest = directory / "manifest.json"
     snapshot = directory / "snapshot"
     project = Path(run["project_root"])
+    dir_err = _non_git_integration_target_error(run_dir)
+    if dir_err is not None:
+        raise ValueError(dir_err)
+    if is_reparse_or_symlink(manifest):
+        raise ValueError(f"Integration manifest {manifest} is a symlink or reparse point; refusing to apply.")
     if not manifest.is_file() or not snapshot.is_dir():
         raise ValueError("No integrated non-Git snapshot exists for this run.")
     if mode == "branch":
@@ -5142,8 +5755,25 @@ def _apply_snapshot(run: dict[str, Any], run_dir: Path, mode: str, ledger: Ledge
         if recovered_run is None:
             return {"ok": False, "error": "run_not_found_after_recovery", "run_id": run["run_id"]}
         run = recovered_run
-    files = json.loads(manifest.read_text("utf-8"))["files"]
+    if approved_manifest_sha256 is not None or approved_manifest_files is not None:
+        if approved_manifest_sha256 is None or approved_manifest_files is None:
+            raise ValueError("Incomplete gate-approved manifest pin for non-Git apply.")
+        current_manifest_sha = _sha256(manifest)
+        if current_manifest_sha != approved_manifest_sha256:
+            raise ValueError(
+                f"Integration manifest changed after release gate evaluation "
+                f"({approved_manifest_sha256[:12]} -> {(current_manifest_sha or 'missing')[:12]}); "
+                "refusing to apply."
+            )
+        files: dict[str, dict[str, Any]] = {
+            rel: dict(info) for rel, info in approved_manifest_files.items()
+        }
+    else:
+        files = json.loads(manifest.read_text("utf-8"))["files"]
     changes = {rel: (info["baseline_sha256"], info["new_sha256"]) for rel, info in files.items()}
+    for rel, (_, expected_after) in changes.items():
+        if _sha256(_file_path(snapshot, rel)) != expected_after:
+            raise _FileConflict([f"{rel} (source differs from pinned manifest SHA-256)"])
     # Non-Git apply must also refuse a main workspace whose unlisted dependency/baseline files
     # drifted after the snapshot was verified, even though only manifest-listed files are written.
     unlisted_drift = _non_git_apply_unlisted_drift(run_dir, project, set(files))
@@ -5152,6 +5782,10 @@ def _apply_snapshot(run: dict[str, Any], run_dir: Path, mode: str, ledger: Ledge
             "Main workspace unlisted dependency drift since baseline: "
             + ", ".join(unlisted_drift[:10])
             + (" ..." if len(unlisted_drift) > 10 else "")
+        )
+    if approved_manifest_sha256 is not None and _sha256(manifest) != approved_manifest_sha256:
+        raise ValueError(
+            "Integration manifest changed before writing snapshot to main; refusing to apply."
         )
     receipt = run_dir / "rollback_manifest.json"
     if run["applied_state"] == "applied":
@@ -5306,7 +5940,27 @@ def apply_run_to_main(
                         expected_tip = str(gate["state_id"]).removeprefix("git:").strip()
                     result = _apply_git(run, run_dir, mode, ledger, expected_tip=expected_tip)
                 else:
-                    result = _apply_snapshot(run, run_dir, mode, ledger)
+                    approved_manifest_sha256: str | None = None
+                    approved_manifest_files: dict[str, dict[str, Any]] | None = None
+                    if mode == "apply" and gate is not None and (
+                        "approved_manifest_sha256" in gate or "approved_manifest_files" in gate
+                    ):
+                        raw_sha = gate.get("approved_manifest_sha256")
+                        raw_files = gate.get("approved_manifest_files")
+                        if not isinstance(raw_sha, str) or not isinstance(raw_files, dict):
+                            raise ValueError(
+                                "Release gate did not approve a pinned non-Git integration manifest."
+                            )
+                        approved_manifest_sha256 = raw_sha
+                        approved_manifest_files = raw_files
+                    result = _apply_snapshot(
+                        run,
+                        run_dir,
+                        mode,
+                        ledger,
+                        approved_manifest_sha256=approved_manifest_sha256,
+                        approved_manifest_files=approved_manifest_files,
+                    )
             except _FileConflict as exc:
                 return _conflict_reply(run_dir, "apply", exc)
             except (KeyError, OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:

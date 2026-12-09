@@ -4308,7 +4308,12 @@ def _check_running_native_upstream_stale(
 
     if "integration_snapshot_digest" in hints:
         try:
-            current_int_digest = native_verify._non_git_snapshot_digest(int_snap, snapshot_excludes)
+            current_int_digest = native_verify._non_git_snapshot_digest(
+                int_snap,
+                snapshot_excludes,
+                max_files=contract.max_snapshot_files,
+                max_bytes=contract.max_snapshot_bytes,
+            )
         except (OSError, RuntimeError, ValueError, WorkspaceSnapshotError) as exc:
             return f"stale_upstream_integration: unable to verify non-Git integration snapshot: {exc}"
         recorded_digest = hints.get("integration_snapshot_digest")

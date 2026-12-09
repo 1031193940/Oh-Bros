@@ -680,6 +680,23 @@ def _capture_reparse_target_identity(target_path: Path) -> dict[str, Any] | None
     }
 
 
+def _has_reparse_component_inside(root: Path, target: Path) -> bool:
+    """True if `target` or any parent component inside `root` is a symlink/reparse point (or unreadable)."""
+    try:
+        rel_parts = target.relative_to(root).parts
+    except ValueError:
+        return True
+    cur = root
+    for part in rel_parts:
+        cur = cur / part
+        try:
+            if is_reparse_or_symlink(cur):
+                return True
+        except OSError:
+            return True
+    return False
+
+
 def _collect_env_reparse_info(work_dir: Path) -> tuple[dict[str, str], dict[str, dict[str, Any]]]:
     """Record normalized link targets and final target identities inside real hydrated env dirs."""
     recorded: dict[str, str] = {}
@@ -696,11 +713,12 @@ def _collect_env_reparse_info(work_dir: Path) -> tuple[dict[str, str], dict[str,
                     rel = full.relative_to(work_dir).as_posix()
                     try:
                         raw_target = os.readlink(full)
-                        recorded[rel] = _norm_link_target(raw_target)
+                        norm_target = _norm_link_target(raw_target)
                         clean_t = _strip_extended_fs_prefix(raw_target)
                         t_path = Path(clean_t) if os.path.isabs(clean_t) else (full.parent / clean_t)
                         ident = _capture_reparse_target_identity(t_path)
-                        if ident is not None:
+                        if norm_target and ident is not None:
+                            recorded[rel] = norm_target
                             identities[rel] = ident
                     except OSError:
                         pass
@@ -711,11 +729,12 @@ def _collect_env_reparse_info(work_dir: Path) -> tuple[dict[str, str], dict[str,
                     rel = full.relative_to(work_dir).as_posix()
                     try:
                         raw_target = os.readlink(full)
-                        recorded[rel] = _norm_link_target(raw_target)
+                        norm_target = _norm_link_target(raw_target)
                         clean_t = _strip_extended_fs_prefix(raw_target)
                         t_path = Path(clean_t) if os.path.isabs(clean_t) else (full.parent / clean_t)
                         ident = _capture_reparse_target_identity(t_path)
-                        if ident is not None:
+                        if norm_target and ident is not None:
+                            recorded[rel] = norm_target
                             identities[rel] = ident
                     except OSError:
                         pass
@@ -843,48 +862,79 @@ def hydrate_workspace(
         node_env = build_isolated_env(work_dir=work_dir, project_root=project_root)
 
         try:
-            if read_only and hcfg.node.readonly_junction and main_nm.is_dir():
-                resolved_nm = Path(os.path.realpath(main_nm))
-                target_identity = _capture_reparse_target_identity(resolved_nm)
-                expected_norm = _norm_link_target(str(resolved_nm))
-                if target_identity is not None and not is_reparse_or_symlink(resolved_nm):
-                    if not os.path.lexists(wt_nm):
-                        if _create_readonly_link(wt_nm, resolved_nm):
-                            try:
-                                norm_target = _norm_link_target(os.readlink(wt_nm))
-                            except OSError:
-                                norm_target = expected_norm
-                            result.allowed_reparse.add("node_modules")
-                            result.allowed_reparse_targets["node_modules"] = norm_target
-                            result.allowed_reparse_target_identities["node_modules"] = dict(target_identity)
-                            result.manifest_entries.append(
-                                {
-                                    "rel_path": "node_modules",
-                                    "resolved_target": str(resolved_nm),
-                                    "normalized_target": norm_target,
-                                    "purpose": "readonly_node_modules_cache",
-                                    **target_identity,
-                                }
-                            )
-                            result.steps_run.append("node:readonly_junction")
-                    elif is_reparse_or_symlink(wt_nm):
-                        try:
-                            actual_norm = _norm_link_target(os.readlink(wt_nm))
-                        except OSError:
-                            actual_norm = ""
-                        if actual_norm == expected_norm:
-                            result.allowed_reparse.add("node_modules")
-                            result.allowed_reparse_targets["node_modules"] = actual_norm
-                            result.allowed_reparse_target_identities["node_modules"] = dict(target_identity)
-                            result.manifest_entries.append(
-                                {
-                                    "rel_path": "node_modules",
-                                    "resolved_target": str(resolved_nm),
-                                    "normalized_target": actual_norm,
-                                    "purpose": "readonly_node_modules_cache",
-                                    **target_identity,
-                                }
-                            )
+            if read_only and hcfg.node.readonly_junction and os.path.lexists(main_nm):
+                main_nm_safe = False
+                try:
+                    main_nm_safe = (
+                        not _has_reparse_component_inside(project_root, main_nm)
+                        and main_nm.is_dir()
+                    )
+                except OSError:
+                    main_nm_safe = False
+                if main_nm_safe:
+                    target_identity = _capture_reparse_target_identity(main_nm)
+                    if target_identity is not None and target_identity.get("target_is_dir") is True:
+                        resolved_nm = Path(os.path.realpath(main_nm))
+                        expected_norm = _norm_link_target(str(resolved_nm))
+                        if expected_norm and not is_reparse_or_symlink(resolved_nm):
+                            if not os.path.lexists(wt_nm):
+                                if _create_readonly_link(wt_nm, resolved_nm):
+                                    try:
+                                        norm_target = _norm_link_target(os.readlink(wt_nm))
+                                        st_link = os.stat(wt_nm)
+                                        link_matches = (
+                                            bool(norm_target)
+                                            and int(st_link.st_dev) == target_identity["target_dev"]
+                                            and int(st_link.st_ino) == target_identity["target_ino"]
+                                            and stat.S_ISDIR(st_link.st_mode)
+                                        )
+                                    except OSError:
+                                        norm_target = ""
+                                        link_matches = False
+                                    if link_matches:
+                                        result.allowed_reparse.add("node_modules")
+                                        result.allowed_reparse_targets["node_modules"] = norm_target
+                                        result.allowed_reparse_target_identities["node_modules"] = dict(
+                                            target_identity
+                                        )
+                                        result.manifest_entries.append(
+                                            {
+                                                "rel_path": "node_modules",
+                                                "resolved_target": str(resolved_nm),
+                                                "normalized_target": norm_target,
+                                                "purpose": "readonly_node_modules_cache",
+                                                **target_identity,
+                                            }
+                                        )
+                                        result.steps_run.append("node:readonly_junction")
+                            elif is_reparse_or_symlink(wt_nm):
+                                try:
+                                    actual_norm = _norm_link_target(os.readlink(wt_nm))
+                                    st_link = os.stat(wt_nm)
+                                    existing_matches = (
+                                        actual_norm == expected_norm
+                                        and int(st_link.st_dev) == target_identity["target_dev"]
+                                        and int(st_link.st_ino) == target_identity["target_ino"]
+                                        and stat.S_ISDIR(st_link.st_mode)
+                                    )
+                                except OSError:
+                                    actual_norm = ""
+                                    existing_matches = False
+                                if existing_matches:
+                                    result.allowed_reparse.add("node_modules")
+                                    result.allowed_reparse_targets["node_modules"] = actual_norm
+                                    result.allowed_reparse_target_identities["node_modules"] = dict(
+                                        target_identity
+                                    )
+                                    result.manifest_entries.append(
+                                        {
+                                            "rel_path": "node_modules",
+                                            "resolved_target": str(resolved_nm),
+                                            "normalized_target": actual_norm,
+                                            "purpose": "readonly_node_modules_cache",
+                                            **target_identity,
+                                        }
+                                    )
             elif not os.path.lexists(wt_nm):
                 if node_strat == "pnpm_offline" or (node_strat == "auto" and has_pnpm):
                     pnpm = shutil.which("pnpm")
@@ -971,11 +1021,16 @@ def hydrate_workspace(
                     result.copied_env_files.append(clean_rel)
 
     # 6. Record all links inside real hydrated `.venv/`, `node_modules/`, `.oh-bros-cargo-target/`
+    #    ONLY when full target identity capture succeeded.
     env_targets, env_identities = _collect_env_reparse_info(work_dir)
     for rel, target_norm in env_targets.items():
-        result.allowed_reparse_targets.setdefault(rel, target_norm)
-    for rel, ident in env_identities.items():
-        result.allowed_reparse_target_identities.setdefault(rel, ident)
+        ident = env_identities.get(rel)
+        if not target_norm or ident is None:
+            continue
+        if rel not in result.allowed_reparse_targets:
+            result.allowed_reparse.add(rel)
+            result.allowed_reparse_targets[rel] = target_norm
+            result.allowed_reparse_target_identities[rel] = ident
 
     # Persist manifest OUTSIDE worktree so it never pollutes git diff
     manifest_path = attempt_dir / "hydration_manifest.json"

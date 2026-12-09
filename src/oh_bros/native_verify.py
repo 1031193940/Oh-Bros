@@ -9,11 +9,13 @@ import hashlib
 import json
 import os
 import shutil
+import sqlite3
 import stat
 import sys
 import tempfile
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from subprocess import SubprocessError
 from typing import Any
@@ -612,10 +614,30 @@ def _posix_prune_empty_parents_inside(
             os.close(grand_fd)
 
 
-def _posix_restore_file_inside(root: Path, raw_rel: str, source: bytes | Path) -> None:
+@dataclass(frozen=True)
+class _BackupRecord:
+    sha256: str
+    backup_file: Path
+    mode: int
+
+
+class _RefreshDirtyConflict(Exception):
+    """Raised when a Git worktree changes concurrently right before destructive checkout/reset."""
+
+
+def _posix_restore_file_inside(
+    root: Path,
+    raw_rel: str,
+    source: bytes | Path,
+    *,
+    mode: int | None = None,
+) -> None:
+    if sys.platform == "win32":
+        raise RuntimeError("_posix_restore_file_inside is POSIX-only")
     parts = _split_raw_rel(raw_rel)
     if parts is None or _resolve_raw_inside(root, raw_rel) is None:
         raise OSError(errno.EPERM, "refused unsafe restore path", raw_rel)
+    eff_mode = (mode & 0o7777) if mode is not None else 0o600
     parent_fd = _posix_open_parent_fd(root, parts[:-1], create_missing=True)
     leaf = parts[-1]
     try:
@@ -623,22 +645,54 @@ def _posix_restore_file_inside(root: Path, raw_rel: str, source: bytes | Path) -
             st = os.lstat(leaf, dir_fd=parent_fd)
         except FileNotFoundError:
             st = None
-        if st is not None and (stat.S_ISLNK(st.st_mode) or stat.S_ISDIR(st.st_mode) or not stat.S_ISREG(st.st_mode)):
+        if st is not None and stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):
             _posix_remove_entry_at(parent_fd, leaf)
-        write_flags = (
+        create_flags = (
             os.O_WRONLY
             | os.O_CREAT
-            | os.O_TRUNC
+            | os.O_EXCL
             | getattr(os, "O_NOFOLLOW", 0)
             | getattr(os, "O_CLOEXEC", 0)
         )
-        fd = os.open(leaf, write_flags, 0o600, dir_fd=parent_fd)
+        tmp_name = ""
+        fd = -1
+        for _ in range(16):
+            candidate = f".oh-bros-restore-{uuid4().hex[:12]}.tmp"
+            try:
+                fd = os.open(candidate, create_flags, eff_mode, dir_fd=parent_fd)
+                tmp_name = candidate
+                break
+            except FileExistsError:
+                continue
+        if not tmp_name:
+            raise OSError(errno.EEXIST, "unable to allocate unique restore temp file", raw_rel)
+        replaced = False
         try:
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
-                raise OSError(errno.EINVAL, "restore target is not a regular file", raw_rel)
-            _write_fd_all(fd, source)
-        finally:
-            os.close(fd)
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise OSError(errno.EINVAL, "restore temp target is not a regular file", raw_rel)
+                _write_fd_all(fd, source)
+                os.fchmod(fd, eff_mode)
+            finally:
+                os.close(fd)
+            os.replace(tmp_name, leaf, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+            replaced = True
+            restored_st = os.lstat(leaf, dir_fd=parent_fd)
+            if stat.S_ISLNK(restored_st.st_mode) or not stat.S_ISREG(restored_st.st_mode):
+                raise OSError(errno.EINVAL, "restored target is not a regular file", raw_rel)
+            if mode is not None and stat.S_IMODE(restored_st.st_mode) != eff_mode:
+                raise OSError(
+                    errno.EPERM,
+                    f"restored mode {oct(stat.S_IMODE(restored_st.st_mode))} != expected {oct(eff_mode)}",
+                    raw_rel,
+                )
+        except BaseException:
+            if not replaced:
+                try:
+                    os.unlink(tmp_name, dir_fd=parent_fd)
+                except OSError:
+                    pass
+            raise
     finally:
         os.close(parent_fd)
 
@@ -649,11 +703,12 @@ def _stream_hash_backup_fd(
     dest_backup: Path,
     *,
     max_remaining_bytes: int,
-) -> tuple[str, int] | None:
+) -> tuple[str, int, int] | None:
     """Stream-copy an open regular file descriptor into `dest_backup`, enforcing `max_remaining_bytes`."""
     fst = os.fstat(fd)
     if not stat.S_ISREG(fst.st_mode):
         return None
+    orig_mode = stat.S_IMODE(fst.st_mode)
     if int(fst.st_size) > max_remaining_bytes:
         raise WorkspaceSnapshotError(
             f"Pre-refresh backup exceeded size budget ({_MAX_REFRESH_BACKUP_BYTES} bytes) at '{raw_rel}'."
@@ -673,12 +728,16 @@ def _stream_hash_backup_fd(
                 )
             digest.update(chunk)
             out_fh.write(chunk)
-    return digest.hexdigest(), total
+    return digest.hexdigest(), total, orig_mode
 
 
-def _fd_matches_sha256(fd: int, expected_sha256: str) -> bool:
-    if not stat.S_ISREG(os.fstat(fd).st_mode):
+def _fd_matches_sha256(fd: int, expected_sha256: str, *, expected_mode: int | None = None) -> bool:
+    fst = os.fstat(fd)
+    if not stat.S_ISREG(fst.st_mode):
         return False
+    if expected_mode is not None and sys.platform != "win32":
+        if stat.S_IMODE(fst.st_mode) != (expected_mode & 0o7777):
+            return False
     digest = hashlib.sha256()
     while chunk := os.read(fd, 65536):
         digest.update(chunk)
@@ -691,19 +750,23 @@ def _posix_backup_regular_file_inside(
     dest_backup: Path,
     *,
     max_remaining_bytes: int,
-) -> tuple[str, int] | None:
+) -> tuple[str, int, int] | None:
     parts = _split_raw_rel(raw_rel)
-    if parts is None or _resolve_raw_inside(root, raw_rel) is None:
+    if parts is None:
         return None
     try:
         parent_fd = _posix_open_parent_fd(root, parts[:-1], create_missing=False)
-    except OSError:
+    except (FileNotFoundError, NotADirectoryError):
         return None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return None
+        raise
     leaf = parts[-1]
     try:
         try:
             st = os.lstat(leaf, dir_fd=parent_fd)
-        except OSError:
+        except FileNotFoundError:
             return None
         if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
             return None
@@ -713,7 +776,14 @@ def _posix_backup_regular_file_inside(
             | getattr(os, "O_NONBLOCK", 0)
             | getattr(os, "O_CLOEXEC", 0)
         )
-        fd = os.open(leaf, read_flags, dir_fd=parent_fd)
+        try:
+            fd = os.open(leaf, read_flags, dir_fd=parent_fd)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.EISDIR):
+                return None
+            raise
         try:
             return _stream_hash_backup_fd(fd, raw_rel, dest_backup, max_remaining_bytes=max_remaining_bytes)
         finally:
@@ -722,7 +792,13 @@ def _posix_backup_regular_file_inside(
         os.close(parent_fd)
 
 
-def _posix_matches_regular_file_hash(root: Path, raw_rel: str, expected_sha256: str) -> bool:
+def _posix_matches_regular_file_hash(
+    root: Path,
+    raw_rel: str,
+    expected_sha256: str,
+    *,
+    expected_mode: int | None = None,
+) -> bool:
     parts = _split_raw_rel(raw_rel)
     if parts is None or _resolve_raw_inside(root, raw_rel) is None:
         return False
@@ -743,7 +819,7 @@ def _posix_matches_regular_file_hash(root: Path, raw_rel: str, expected_sha256: 
         )
         fd = os.open(leaf, read_flags, dir_fd=parent_fd)
         try:
-            return _fd_matches_sha256(fd, expected_sha256)
+            return _fd_matches_sha256(fd, expected_sha256, expected_mode=expected_mode)
         finally:
             os.close(fd)
     except OSError:
@@ -1010,10 +1086,12 @@ def _win32_prune_empty_parents_inside(
     parts = _split_raw_rel(raw_rel)
     if parts is None or len(parts) <= 1:
         return
+    keep_cmp = {d.casefold() for d in keep_rel_dirs} if (keep_rel_dirs and IS_WINDOWS) else keep_rel_dirs
     parent_parts = parts[:-1]
     for depth in range(len(parent_parts), 0, -1):
         dir_rel = "/".join(parent_parts[:depth])
-        if keep_rel_dirs and dir_rel in keep_rel_dirs:
+        dir_cmp = dir_rel.casefold() if IS_WINDOWS else dir_rel
+        if keep_cmp and dir_cmp in keep_cmp:
             return
         try:
             with _win32_pin_parents(root, parent_parts[: depth - 1], create_missing=False) as (
@@ -1051,7 +1129,14 @@ def _win32_open_verified_file_fd(
         raise
 
 
-def _win32_restore_file_inside(root: Path, raw_rel: str, source: bytes | Path) -> None:
+def _win32_restore_file_inside(
+    root: Path,
+    raw_rel: str,
+    source: bytes | Path,
+    *,
+    mode: int | None = None,
+) -> None:
+    _ = mode
     parts = _split_raw_rel(raw_rel)
     if parts is None or _resolve_raw_inside(root, raw_rel) is None:
         raise OSError(errno.EPERM, "refused unsafe restore path", raw_rel)
@@ -1064,14 +1149,37 @@ def _win32_restore_file_inside(root: Path, raw_rel: str, source: bytes | Path) -
             _win32_remove_leaf_under_pinned_parent(
                 parent_path, parts[-1], root, root_real_cmp, root_norm, parts
             )
-        expected_norm = _win32_expected_norm(root_real_cmp, parts)
-        fd = _win32_open_verified_file_fd(verb_leaf, root_norm, expected_norm, write=True)
+        create_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+        verb_tmp: Path | None = None
+        fd = -1
+        for _ in range(16):
+            candidate = f".oh-bros-restore-{uuid4().hex[:12]}.tmp"
+            cand_verb = _win32_verbatim_path(parent_path / candidate)
+            try:
+                fd = os.open(os.fspath(cand_verb), create_flags, 0o600)
+                verb_tmp = cand_verb
+                break
+            except FileExistsError:
+                continue
+        if verb_tmp is None:
+            raise OSError(errno.EEXIST, "unable to allocate unique restore temp file", raw_rel)
+        replaced = False
         try:
-            os.ftruncate(fd, 0)
-            os.lseek(fd, 0, os.SEEK_SET)
-            _write_fd_all(fd, source)
-        finally:
-            os.close(fd)
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise OSError(errno.EINVAL, "restore temp target is not a regular file", raw_rel)
+                _write_fd_all(fd, source)
+            finally:
+                os.close(fd)
+            os.replace(os.fspath(verb_tmp), os.fspath(verb_leaf))
+            replaced = True
+        except BaseException:
+            if not replaced:
+                try:
+                    os.unlink(os.fspath(verb_tmp))
+                except OSError:
+                    pass
+            raise
 
 
 def _win32_backup_regular_file_inside(
@@ -1080,35 +1188,54 @@ def _win32_backup_regular_file_inside(
     dest_backup: Path,
     *,
     max_remaining_bytes: int,
-) -> tuple[str, int] | None:
+) -> tuple[str, int, int] | None:
     parts = _split_raw_rel(raw_rel)
-    if parts is None or _resolve_raw_inside(root, raw_rel) is None:
+    if parts is None:
         return None
+    pin_cm = _win32_pin_parents(root, parts[:-1], create_missing=False)
     try:
-        with _win32_pin_parents(root, parts[:-1], create_missing=False) as (
-            parent_path,
-            root_real_cmp,
-            root_norm,
-        ):
-            leaf = parent_path / parts[-1]
-            if not _lexists_exact(leaf, root):
-                return None
-            verb_leaf = _win32_verbatim_path(leaf)
-            if is_reparse_or_symlink(verb_leaf) or not stat.S_ISREG(os.lstat(verb_leaf).st_mode):
-                return None
-            expected_norm = _win32_expected_norm(root_real_cmp, parts)
-            fd = _win32_open_verified_file_fd(verb_leaf, root_norm, expected_norm, write=False)
-            try:
-                return _stream_hash_backup_fd(fd, raw_rel, dest_backup, max_remaining_bytes=max_remaining_bytes)
-            finally:
-                os.close(fd)
-    except WorkspaceSnapshotError:
-        raise
-    except OSError:
+        parent_path, root_real_cmp, root_norm = pin_cm.__enter__()
+    except (FileNotFoundError, NotADirectoryError):
         return None
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            return None
+        raise
+    try:
+        leaf = parent_path / parts[-1]
+        if not _lexists_exact(leaf, root):
+            return None
+        verb_leaf = _win32_verbatim_path(leaf)
+        try:
+            st = os.lstat(verb_leaf)
+        except FileNotFoundError:
+            return None
+        if is_reparse_or_symlink(verb_leaf) or not stat.S_ISREG(st.st_mode):
+            return None
+        expected_norm = _win32_expected_norm(root_real_cmp, parts)
+        try:
+            fd = _win32_open_verified_file_fd(verb_leaf, root_norm, expected_norm, write=False)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.EISDIR):
+                return None
+            raise
+        try:
+            return _stream_hash_backup_fd(fd, raw_rel, dest_backup, max_remaining_bytes=max_remaining_bytes)
+        finally:
+            os.close(fd)
+    finally:
+        pin_cm.__exit__(None, None, None)
 
 
-def _win32_matches_regular_file_hash(root: Path, raw_rel: str, expected_sha256: str) -> bool:
+def _win32_matches_regular_file_hash(
+    root: Path,
+    raw_rel: str,
+    expected_sha256: str,
+    *,
+    expected_mode: int | None = None,
+) -> bool:
     parts = _split_raw_rel(raw_rel)
     if parts is None or _resolve_raw_inside(root, raw_rel) is None:
         return False
@@ -1127,7 +1254,7 @@ def _win32_matches_regular_file_hash(root: Path, raw_rel: str, expected_sha256: 
             expected_norm = _win32_expected_norm(root_real_cmp, parts)
             fd = _win32_open_verified_file_fd(verb_leaf, root_norm, expected_norm, write=False)
             try:
-                return _fd_matches_sha256(fd, expected_sha256)
+                return _fd_matches_sha256(fd, expected_sha256, expected_mode=expected_mode)
             finally:
                 os.close(fd)
     except OSError:
@@ -1161,12 +1288,18 @@ def _prune_raw_empty_parents_inside(
         _win32_prune_empty_parents_inside(root, raw_rel, keep_rel_dirs=keep_rel_dirs)
 
 
-def _restore_raw_file_inside(root: Path, raw_rel: str, source: bytes | Path) -> None:
+def _restore_raw_file_inside(
+    root: Path,
+    raw_rel: str,
+    source: bytes | Path,
+    *,
+    mode: int | None = None,
+) -> None:
     """Restore a regular file at `raw_rel` beneath `root` bound to verified parent directory handles."""
     if _use_posix_dir_fd():
-        _posix_restore_file_inside(root, raw_rel, source)
+        _posix_restore_file_inside(root, raw_rel, source, mode=mode)
     else:
-        _win32_restore_file_inside(root, raw_rel, source)
+        _win32_restore_file_inside(root, raw_rel, source, mode=mode)
 
 
 def _backup_raw_regular_file_inside(
@@ -1175,8 +1308,8 @@ def _backup_raw_regular_file_inside(
     dest_backup: Path,
     *,
     max_remaining_bytes: int,
-) -> tuple[str, int] | None:
-    """Stream-copy a regular non-symlink file at `raw_rel` to `dest_backup` and return `(sha256, nbytes)`."""
+) -> tuple[str, int, int] | None:
+    """Stream-copy a regular non-symlink file at `raw_rel` to `dest_backup` and return `(sha256, nbytes, mode)`."""
     if _use_posix_dir_fd():
         return _posix_backup_regular_file_inside(
             root, raw_rel, dest_backup, max_remaining_bytes=max_remaining_bytes
@@ -1186,11 +1319,21 @@ def _backup_raw_regular_file_inside(
     )
 
 
-def _matches_raw_regular_file_hash(root: Path, raw_rel: str, expected_sha256: str) -> bool:
-    """Return True iff `raw_rel` beneath `root` is a regular non-symlink file with exact `expected_sha256`."""
+def _matches_raw_regular_file_hash(
+    root: Path,
+    raw_rel: str,
+    expected_sha256: str,
+    *,
+    expected_mode: int | None = None,
+) -> bool:
+    """Return True iff `raw_rel` beneath `root` is a regular non-symlink file with exact `expected_sha256` (and mode on POSIX)."""
     if _use_posix_dir_fd():
-        return _posix_matches_regular_file_hash(root, raw_rel, expected_sha256)
-    return _win32_matches_regular_file_hash(root, raw_rel, expected_sha256)
+        return _posix_matches_regular_file_hash(
+            root, raw_rel, expected_sha256, expected_mode=expected_mode
+        )
+    return _win32_matches_regular_file_hash(
+        root, raw_rel, expected_sha256, expected_mode=expected_mode
+    )
 
 
 def _is_hydration_env_or_stamp(rel: str) -> bool:
@@ -1222,6 +1365,76 @@ def _git_untracked_files(work: Path) -> set[str]:
     return untracked
 
 
+def _ancestor_rel_dirs(rels: Iterable[str]) -> set[str]:
+    """Return every ancestor relative directory path (`a`, `a/b` for `a/b/c.txt`)."""
+    ancestors: set[str] = set()
+    for raw in rels:
+        norm = (raw.replace("\\", "/") if IS_WINDOWS else raw).strip("/")
+        if not norm:
+            continue
+        parts = norm.split("/")
+        for depth in range(1, len(parts)):
+            ancestors.add("/".join(parts[:depth]))
+    return ancestors
+
+
+def _collect_existing_rel_dirs(work: Path) -> set[str]:
+    """Collect all existing non-symlink relative directories in `work`, without descending into managed env dirs."""
+    existing: set[str] = set()
+    if not os.path.lexists(work) or is_reparse_or_symlink(work):
+        return existing
+    stack: list[tuple[Path, str]] = [(work, "")]
+    while stack:
+        cur_dir, cur_rel = stack.pop()
+        try:
+            with os.scandir(_win32_verbatim_path(cur_dir)) as it:
+                entries = list(it)
+        except OSError:
+            continue
+        for entry in entries:
+            name = entry.name
+            name_cmp = name.casefold() if IS_WINDOWS else name
+            if name_cmp in _MANAGED_HYDRATION_SKIP_DIRS:
+                continue
+            child_path = cur_dir / name
+            if is_reparse_or_symlink(_win32_verbatim_path(child_path)):
+                continue
+            try:
+                is_dir = entry.is_dir(follow_symlinks=False)
+            except OSError:
+                continue
+            if is_dir:
+                child_rel = f"{cur_rel}/{name}" if cur_rel else name
+                existing.add(child_rel)
+                stack.append((child_path, child_rel))
+    return existing
+
+
+def _dir_contains_managed_env_dir(dir_path: Path) -> bool:
+    """Return True if `dir_path` contains any managed env/VCS directory (or cannot be scanned)."""
+    stack: list[Path] = [dir_path]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(_win32_verbatim_path(cur)) as it:
+                entries = list(it)
+        except OSError:
+            return True
+        for entry in entries:
+            name_cmp = entry.name.casefold() if IS_WINDOWS else entry.name
+            if name_cmp in _MANAGED_HYDRATION_SKIP_DIRS:
+                return True
+            child_path = cur / entry.name
+            if is_reparse_or_symlink(_win32_verbatim_path(child_path)):
+                continue
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    stack.append(child_path)
+            except OSError:
+                return True
+    return False
+
+
 def _walk_raw_extra_dir(work: Path, dir_rel: str, out: set[str]) -> None:
     """Walk a collapsed Git ignored/untracked directory verbatim without following symlinks."""
     dir_path = _resolve_raw_inside(work, dir_rel)
@@ -1244,13 +1457,11 @@ def _walk_raw_extra_dir(work: Path, dir_rel: str, out: set[str]) -> None:
         if not entries:
             out.add(cur_rel)
             continue
-        had_non_skipped = False
         for entry in entries:
             name = entry.name
             name_cmp = name.casefold() if IS_WINDOWS else name
             if name_cmp in _MANAGED_HYDRATION_SKIP_DIRS:
                 continue
-            had_non_skipped = True
             child_rel = f"{cur_rel}/{name}"
             child_path = cur_dir / name
             if is_reparse_or_symlink(_win32_verbatim_path(child_path)):
@@ -1265,8 +1476,6 @@ def _walk_raw_extra_dir(work: Path, dir_rel: str, out: set[str]) -> None:
                 stack.append((child_path, child_rel))
             else:
                 out.add(child_rel)
-        if not had_non_skipped:
-            out.add(cur_rel)
 
 
 def _git_untracked_and_ignored_files(work: Path) -> set[str]:
@@ -1322,14 +1531,24 @@ def _hash_git_hydrated_files(
             continue
         try:
             st = os.lstat(verb_full)
-        except OSError:
+        except FileNotFoundError:
             continue
+        except OSError as exc:
+            raise OSError(
+                exc.errno,
+                f"Unable to stat hydrated file '{norm}': {exc.strerror or exc}",
+                norm,
+            ) from exc
         if not stat.S_ISREG(st.st_mode):
             continue
         try:
             hashes[norm] = _sha256_regular_file_nofollow(verb_full, work_resolved)
-        except OSError:
-            continue
+        except OSError as exc:
+            raise OSError(
+                exc.errno,
+                f"Unable to hash hydrated file '{norm}': {exc.strerror or exc}",
+                norm,
+            ) from exc
     return hashes
 
 
@@ -1657,6 +1876,99 @@ def prepare_native_write_workspace(task_row: dict, run_row: dict, brief: TaskBri
     return dict(task_row, worktree_path=str(work), prompt_path=str(meta), base_commit_used=base)
 
 
+def _check_git_clean_head_and_index(work: Path, *, expected_head: str | None = None) -> str | None:
+    """Verify HEAD (if given), staged index, and tracked worktree state are clean."""
+    if expected_head is not None:
+        cur_head = _git(work, "rev-parse", "HEAD").decode("utf-8", "replace").strip()
+        if cur_head != expected_head:
+            return (
+                f"Native Git worktree '{work}' HEAD moved concurrently "
+                f"({expected_head[:12]} -> {(cur_head or 'unknown')[:12]}); refusing to overwrite."
+            )
+    staged_raw = _git(
+        work,
+        "-c",
+        "core.quotePath=false",
+        "diff",
+        "--cached",
+        "--name-only",
+        "--no-renames",
+        "-z",
+        "HEAD",
+    )
+    tracked_status_raw = _git(
+        work,
+        "-c",
+        "core.quotePath=false",
+        "status",
+        "--porcelain=v1",
+        "--untracked-files=no",
+        "--no-renames",
+        "-z",
+    )
+    staged_entries = [entry for entry in staged_raw.split(b"\x00") if entry]
+    tracked_entries = [entry for entry in tracked_status_raw.split(b"\x00") if entry]
+    if staged_entries or tracked_entries:
+        return f"Native Git worktree '{work}' has staged or tracked local edits; refusing to overwrite."
+    return None
+
+
+def _persist_git_recovery_backup(
+    *,
+    backup_root: Path,
+    run_dir: Path,
+    run_id: str,
+    task_id: str,
+    work: Path,
+    expected_head: str,
+    rollback_errors: list[str],
+    all_records: dict[str, _BackupRecord],
+    failed_records: dict[str, _BackupRecord],
+    restored_rels: set[str],
+) -> tuple[str, bool]:
+    """Persist backup files + `backup_manifest.json` to a durable directory; return `(dir_str, cleanup_temp)`."""
+    manifest_payload: dict[str, object] = {
+        "run_id": run_id,
+        "task_id": task_id,
+        "worktree_path": str(work),
+        "expected_head": expected_head,
+        "rollback_errors": list(rollback_errors),
+        "failed_files": {
+            rel: {
+                "backup_file": rec.backup_file.name,
+                "sha256": rec.sha256,
+                "mode": rec.mode,
+            }
+            for rel, rec in sorted(failed_records.items())
+        },
+        "files": {
+            rel: {
+                "backup_file": rec.backup_file.name,
+                "sha256": rec.sha256,
+                "mode": rec.mode,
+                "restored": rel in restored_rels,
+            }
+            for rel, rec in sorted(all_records.items())
+        },
+    }
+    manifest_text = json.dumps(manifest_payload, indent=2, sort_keys=True)
+    recovery_parent = run_dir / "recovery_backups"
+    recovery_dir = recovery_parent / f"{task_id}-{uuid4().hex[:8]}"
+    try:
+        if is_reparse_or_symlink(run_dir) or is_reparse_or_symlink(recovery_parent):
+            raise OSError(errno.ELOOP, "refusing symlink/reparse recovery backup directory", str(recovery_parent))
+        recovery_parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(backup_root, recovery_dir)
+        write_text_atomic(recovery_dir / "backup_manifest.json", manifest_text)
+        return str(recovery_dir), True
+    except OSError:
+        try:
+            write_text_atomic(backup_root / "backup_manifest.json", manifest_text)
+        except OSError:
+            pass
+        return str(backup_root), False
+
+
 def _refresh_git_native_worktree_from_integration(
     *,
     run_id: str,
@@ -1731,36 +2043,11 @@ def _refresh_git_native_worktree_from_integration(
         p.strip().replace("\\", "/").lstrip("/") for p in contract.env_files_copy_allowlist
     )
     try:
-        staged_raw = _git(
-            work,
-            "-c",
-            "core.quotePath=false",
-            "diff",
-            "--cached",
-            "--name-only",
-            "--no-renames",
-            "-z",
-            "HEAD",
-        )
-        tracked_status_raw = _git(
-            work,
-            "-c",
-            "core.quotePath=false",
-            "status",
-            "--porcelain=v1",
-            "--untracked-files=no",
-            "--no-renames",
-            "-z",
-        )
+        dirty_reason = _check_git_clean_head_and_index(work, expected_head=work_head)
     except (OSError, ValueError, RuntimeError, SubprocessError) as exc:
         return ("error", f"Unable to inspect Git index/tracked status of '{work}': {exc}")
-    staged_entries = [entry for entry in staged_raw.split(b"\x00") if entry]
-    tracked_entries = [entry for entry in tracked_status_raw.split(b"\x00") if entry]
-    if staged_entries or tracked_entries:
-        return (
-            "dirty_conflict",
-            f"Native Git worktree '{work}' has staged or tracked local edits; refusing to overwrite.",
-        )
+    if dirty_reason is not None:
+        return ("dirty_conflict", dirty_reason)
 
     changes = observe_workspace_changes(ws, read_only=False, write_scope=brief.write_scope)
     untouched_norms, missing_or_changed_hydrated, _ = _inspect_hydrated_baseline(
@@ -1796,13 +2083,16 @@ def _refresh_git_native_worktree_from_integration(
         for p in changes.untracked_files
         if _norm_git_rel(p) not in untouched_norms
     }
-    removed_hydrated: list[tuple[str, tuple[str, Path]]] = []
-    pre_refresh_backups: dict[str, tuple[str, Path]] = {}
+    pre_refresh_existing_dirs = _collect_existing_rel_dirs(work) | _ancestor_rel_dirs(untouched_norms)
+    removed_hydrated: list[tuple[str, _BackupRecord]] = []
+    pre_refresh_backups: dict[str, _BackupRecord] = {}
     checked_out = False
+    meta_written = False
     pre_refresh_extra_files: set[str] | None = None
     post_refresh_extra_files: set[str] | None = None
     backup_td = tempfile.TemporaryDirectory(prefix="oh-bros-refresh-backup-")
     backup_root = Path(backup_td.name)
+    cleanup_backup = True
     remaining_backup_bytes = _MAX_REFRESH_BACKUP_BYTES
     backup_idx = 0
     try:
@@ -1820,15 +2110,24 @@ def _refresh_git_native_worktree_from_integration(
             )
             if backed is None:
                 continue
-            sha, nbytes = backed
+            sha, nbytes, orig_mode = backed
             remaining_backup_bytes -= nbytes
             _remove_raw_entry_inside(work, norm)
-            removed_hydrated.append((norm, (sha, backup_file)))
+            removed_hydrated.append((norm, _BackupRecord(sha256=sha, backup_file=backup_file, mode=orig_mode)))
             _prune_raw_empty_parents_inside(work, norm)
         pre_refresh_extra_files = _git_untracked_and_ignored_files(work)
+        pre_refresh_existing_dirs |= _ancestor_rel_dirs(pre_refresh_extra_files)
         for rel in sorted(pre_refresh_extra_files):
             if _is_managed_env_rel(rel):
                 continue
+            extra_target = _resolve_raw_inside(work, rel)
+            if extra_target is not None and _lexists_exact(extra_target, work):
+                verb_extra = _win32_verbatim_path(extra_target)
+                try:
+                    if not is_reparse_or_symlink(verb_extra) and stat.S_ISDIR(os.lstat(verb_extra).st_mode):
+                        pre_refresh_existing_dirs.add(rel)
+                except OSError:
+                    pass
             backup_file = backup_root / f"pre-{backup_idx}.bak"
             backup_idx += 1
             backed = _backup_raw_regular_file_inside(
@@ -1839,9 +2138,13 @@ def _refresh_git_native_worktree_from_integration(
             )
             if backed is None:
                 continue
-            sha, nbytes = backed
+            sha, nbytes, orig_mode = backed
             remaining_backup_bytes -= nbytes
-            pre_refresh_backups[rel] = (sha, backup_file)
+            pre_refresh_backups[rel] = _BackupRecord(sha256=sha, backup_file=backup_file, mode=orig_mode)
+        # Re-verify HEAD, staged index, and tracked state immediately before destructive checkout/reset.
+        recheck_dirty = _check_git_clean_head_and_index(work, expected_head=work_head)
+        if recheck_dirty is not None:
+            raise _RefreshDirtyConflict(recheck_dirty)
         checked_out = True
         _git(work, "checkout", "--detach", target_tip)
         _git(work, "reset", "--hard", target_tip)
@@ -1896,10 +2199,12 @@ def _refresh_git_native_worktree_from_integration(
             hydrated_file_hashes=new_hydrated_hashes,
         )
         write_text_atomic(meta, json.dumps(new_hints))
+        meta_written = True
         ledger.set_task_base_commit_used(task_id, target_tip)
     except Exception as exc:
+        is_dirty_conflict = isinstance(exc, _RefreshDirtyConflict)
         rollback_errors: list[str] = []
-        if pre_refresh_extra_files is not None:
+        if checked_out and pre_refresh_extra_files is not None:
             try:
                 cur_extra_files = _git_untracked_and_ignored_files(work)
             except (OSError, ValueError, RuntimeError, SubprocessError) as status_exc:
@@ -1910,6 +2215,11 @@ def _refresh_git_native_worktree_from_integration(
                 - pre_refresh_extra_files
                 - keep_untracked
             )
+            keep_dirs = pre_refresh_existing_dirs | pre_refresh_extra_files
+            protected_dirs_cmp = {d.casefold() if IS_WINDOWS else d for d in pre_refresh_existing_dirs}
+            protected_entries_cmp = protected_dirs_cmp | {
+                (p.casefold() if IS_WINDOWS else p) for p in (pre_refresh_extra_files | keep_untracked)
+            }
             for rel in sorted(newly_created, key=lambda item: (-item.count("/"), item)):
                 if _is_managed_env_rel(rel):
                     continue
@@ -1919,9 +2229,26 @@ def _refresh_git_native_worktree_from_integration(
                     continue
                 if not _lexists_exact(target, work):
                     continue
+                verb_target = _win32_verbatim_path(target)
+                try:
+                    is_real_dir = (
+                        not is_reparse_or_symlink(verb_target)
+                        and stat.S_ISDIR(os.lstat(verb_target).st_mode)
+                    )
+                except OSError:
+                    is_real_dir = False
+                if is_real_dir:
+                    rel_cmp = rel.casefold() if IS_WINDOWS else rel
+                    prefix_cmp = rel_cmp + "/"
+                    if (
+                        rel_cmp in protected_dirs_cmp
+                        or any(p.startswith(prefix_cmp) for p in protected_entries_cmp)
+                        or _dir_contains_managed_env_dir(target)
+                    ):
+                        continue
                 try:
                     _remove_raw_entry_inside(work, rel)
-                    _prune_raw_empty_parents_inside(work, rel, keep_rel_dirs=pre_refresh_extra_files)
+                    _prune_raw_empty_parents_inside(work, rel, keep_rel_dirs=keep_dirs)
                 except OSError as rm_exc:
                     rollback_errors.append(f"failed to remove H2 artifact '{rel}': {rm_exc}")
 
@@ -1949,41 +2276,74 @@ def _refresh_git_native_worktree_from_integration(
                     f"HEAD mismatch after rollback: expected {work_head[:12]}, got {(actual_head or 'unknown')[:12]}"
                 )
 
+        all_backup_records: dict[str, _BackupRecord] = dict(pre_refresh_backups)
+        for orig_rel, rec in removed_hydrated:
+            all_backup_records[orig_rel] = rec
+        failed_restore_records: dict[str, _BackupRecord] = {}
+        restored_rels: set[str] = set()
+
         if rollback_head_ok:
-            for orig_rel, (_orig_sha, backup_file) in removed_hydrated:
+            for orig_rel, rec in removed_hydrated:
                 try:
                     dst = _resolve_raw_inside(work, orig_rel)
                     if dst is None:
                         rollback_errors.append(f"refused unsafe H1 hydrated restore path '{orig_rel}'")
+                        failed_restore_records[orig_rel] = rec
                         continue
-                    _restore_raw_file_inside(work, orig_rel, backup_file)
+                    _restore_raw_file_inside(work, orig_rel, rec.backup_file, mode=rec.mode)
+                    restored_rels.add(orig_rel)
                 except OSError as restore_exc:
+                    failed_restore_records[orig_rel] = rec
                     rollback_errors.append(f"failed to restore H1 hydrated file '{orig_rel}': {restore_exc}")
-            for orig_rel, (orig_sha, backup_file) in sorted(pre_refresh_backups.items()):
+            for orig_rel, rec in sorted(pre_refresh_backups.items()):
                 try:
-                    if _matches_raw_regular_file_hash(work, orig_rel, orig_sha):
+                    if _matches_raw_regular_file_hash(work, orig_rel, rec.sha256, expected_mode=rec.mode):
+                        restored_rels.add(orig_rel)
                         continue
                     dst = _resolve_raw_inside(work, orig_rel)
                     if dst is None:
                         rollback_errors.append(f"refused unsafe H1 pre-existing restore path '{orig_rel}'")
+                        failed_restore_records[orig_rel] = rec
                         continue
-                    _restore_raw_file_inside(work, orig_rel, backup_file)
+                    _restore_raw_file_inside(work, orig_rel, rec.backup_file, mode=rec.mode)
+                    restored_rels.add(orig_rel)
                 except OSError as restore_exc:
+                    failed_restore_records[orig_rel] = rec
                     rollback_errors.append(
                         f"failed to restore H1 pre-existing file '{orig_rel}': {restore_exc}"
                     )
-            if not rollback_errors:
+            if not rollback_errors and meta_written:
                 try:
                     write_text_atomic(meta, old_meta_text)
                 except OSError as meta_exc:
                     rollback_errors.append(f"failed to restore H1 metadata: {meta_exc}")
+        else:
+            failed_restore_records.update(all_backup_records)
 
-        detail = str(exc)
         if rollback_errors:
-            detail = f"{detail}; rollback failed: {'; '.join(rollback_errors)}"
-        return ("error", detail)
+            recovery_dir_str, cleanup_backup = _persist_git_recovery_backup(
+                backup_root=backup_root,
+                run_dir=run_dir,
+                run_id=run_id,
+                task_id=task_id,
+                work=work,
+                expected_head=work_head,
+                rollback_errors=rollback_errors,
+                all_records=all_backup_records,
+                failed_records=failed_restore_records,
+                restored_rels=restored_rels,
+            )
+            detail = (
+                f"{exc}; rollback failed: {'; '.join(rollback_errors)}; "
+                f"recovery_backup_dir={recovery_dir_str}"
+            )
+            return ("error", detail)
+        if is_dirty_conflict:
+            return ("dirty_conflict", str(exc))
+        return ("error", str(exc))
     finally:
-        backup_td.cleanup()
+        if cleanup_backup:
+            backup_td.cleanup()
     return ("refreshed", f"Refreshed native Git worktree to integration tip {target_tip[:12]}.")
 
 
@@ -2017,6 +2377,53 @@ def refresh_native_worktree_from_integration(
         return ("already_synced", "Read-only native task does not use a write worktree.")
 
     run_dir = paths.runs_dir / run_id
+    if is_reparse_or_symlink(run_dir):
+        return ("error", f"Refusing symlink/reparse run_dir '{run_dir}' for integration_worktree refresh.")
+    lock_file = run_dir / "locks" / f"refresh-{task_id}.lock"
+    if is_reparse_or_symlink(lock_file.parent) or is_reparse_or_symlink(lock_file):
+        return ("error", f"Refusing symlink/reparse refresh lock '{lock_file}'.")
+
+    try:
+        lock_cm = _file_mutex(lock_file)
+        with lock_cm:
+            return _refresh_native_worktree_from_integration_locked(
+                run_id=run_id,
+                task_id=task_id,
+                fallback_task_row=task_row,
+                fallback_run_row=run_row,
+                run_dir=run_dir,
+                ledger=ledger,
+                paths=paths,
+            )
+    except (sqlite3.Error, OSError) as exc:
+        return ("error", f"Unable to acquire refresh lock '{lock_file}': {exc}")
+
+
+def _refresh_native_worktree_from_integration_locked(
+    *,
+    run_id: str,
+    task_id: str,
+    fallback_task_row: dict,
+    fallback_run_row: dict,
+    run_dir: Path,
+    ledger: Ledger,
+    paths: OhBrosPaths,
+) -> tuple[str, str]:
+    task_row = ledger.get_task(task_id) or fallback_task_row
+    run_row = ledger.get_run(run_id) or fallback_run_row
+    if task_row.get("run_id") != run_id:
+        return ("error", f"Task '{task_id}' not found in run '{run_id}'.")
+    if str(task_row.get("agent_id") or "") != "native:self":
+        return ("already_synced", "Task is not a native:self writer.")
+    if task_row.get("state") not in (TaskState.PREPARED.value, TaskState.RUNNING.value):
+        return ("already_synced", f"Task state '{task_row.get('state')}' is not eligible for refresh.")
+    try:
+        brief = TaskBrief.model_validate_json(task_row["brief_json"])
+    except (ValueError, TypeError) as exc:
+        return ("error", f"Invalid task brief JSON: {exc}")
+    if brief.access != AccessMode.WRITE:
+        return ("already_synced", "Read-only native task does not use a write worktree.")
+
     task_dir = run_dir / "tasks" / task_id
     meta = task_dir / "native_workspace.json"
     work_str = str(task_row.get("worktree_path") or "").strip()
@@ -2089,6 +2496,7 @@ def refresh_native_worktree_from_integration(
     # (so legitimate local edits on an already-synced worktree are never rejected as `dirty_conflict`).
     # Compare against the pre-hydration `integration_snapshot_digest` when recorded so custom hydration
     # outputs in `target_baseline` never trigger a false `dirty_conflict`.
+    cur_filtered: dict[str, str] | None = None
     try:
         preflight_snapshot_budget(
             int_snap,
@@ -2138,25 +2546,52 @@ def refresh_native_worktree_from_integration(
                 or current_baseline == run_dir / "baseline_snapshot"
             ):
                 return ("already_synced", "Native non-Git worktree already matches integration/snapshot.")
+
+        # Reuse bounded filtered hashes for `current_baseline` (computing boundedly if not yet done)
+        # and observe `work` under the exact same exclude rules + file/byte budgets.
+        if cur_filtered is None:
+            preflight_snapshot_budget(
+                current_baseline,
+                work.parent,
+                extra_excludes=snapshot_excludes,
+                max_bytes=contract.max_snapshot_bytes,
+                max_files=contract.max_snapshot_files,
+                min_free_bytes=0,
+                copies=1,
+            )
+            cur_filtered = _runner._bounded_filtered_snapshot_hashes(
+                current_baseline,
+                exclude_patterns=snapshot_excludes,
+                max_files=contract.max_snapshot_files,
+                max_bytes=contract.max_snapshot_bytes,
+            )
+        ws = PreparedWorkspace(
+            "dir_snapshot",
+            work,
+            project,
+            None,
+            baseline_dir=current_baseline,
+            baseline_hashes=cur_filtered,
+        )
+        raw_targets = hints.get("allowed_reparse_targets", {})
+        if isinstance(raw_targets, dict):
+            ws.allowed_reparse_targets.update(raw_targets)
+        copied = set(hints.get("copied_env_files", [])).intersection(
+            p.strip().replace("\\", "/").lstrip("/") for p in contract.env_files_copy_allowlist
+        )
+        changes = _runner._observe_bounded_non_git_workspace(
+            ws,
+            read_only=False,
+            write_scope=brief.write_scope,
+            exclude_patterns=snapshot_excludes,
+            max_files=contract.max_snapshot_files,
+            max_bytes=contract.max_snapshot_bytes,
+            preflight_dest_parent=work.parent,
+        )
     except (WorkspaceSnapshotError, OSError, ValueError) as exc:
         return ("error", str(exc))
 
     # Refuse to overwrite if the worker has already made any edits relative to its current baseline.
-    ws = PreparedWorkspace(
-        "dir_snapshot",
-        work,
-        project,
-        None,
-        baseline_dir=current_baseline,
-        baseline_hashes=snapshot_directory_hashes(current_baseline),
-    )
-    raw_targets = hints.get("allowed_reparse_targets", {})
-    if isinstance(raw_targets, dict):
-        ws.allowed_reparse_targets.update(raw_targets)
-    copied = set(hints.get("copied_env_files", [])).intersection(
-        p.strip().replace("\\", "/").lstrip("/") for p in contract.env_files_copy_allowlist
-    )
-    changes = observe_workspace_changes(ws, read_only=False, write_scope=brief.write_scope)
     touched_names = set(changes.diff_files) | set(changes.untracked_files)
     ignored = copied | {p for p in touched_names if _SNAPSHOT_ENV_DIRS.intersection(Path(p).parts[:-1])}
     dirty_diffs = [p for p in changes.diff_files if p not in ignored]
@@ -2189,6 +2624,7 @@ def refresh_native_worktree_from_integration(
     baseline_swapped = False
     sibling_moved = False
     sibling_swapped = False
+    meta_written = False
     try:
         preflight_snapshot_budget(
             int_snap,
@@ -2287,45 +2723,133 @@ def refresh_native_worktree_from_integration(
             integration_snapshot_digest=current_int_digest,
         )
         write_text_atomic(meta, json.dumps(new_hints))
+        meta_written = True
     except Exception as exc:
-        if sibling_swapped and sibling_baseline.exists():
-            try:
-                os.rename(sibling_baseline, staged_sibling)
-            except OSError:
-                pass
-        if sibling_moved and backup_sibling.exists() and not sibling_baseline.exists():
-            try:
-                os.rename(backup_sibling, sibling_baseline)
-            except OSError:
-                pass
-        if baseline_swapped and target_baseline.exists():
-            try:
-                os.rename(target_baseline, staged_baseline)
-            except OSError:
-                pass
-        if baseline_moved and backup_baseline.exists() and not target_baseline.exists():
-            try:
-                os.rename(backup_baseline, target_baseline)
-            except OSError:
-                pass
-        if work_swapped and work.exists():
-            try:
-                os.rename(work, staged_work)
-            except OSError:
-                pass
-        if work_moved and backup_work.exists() and not work.exists():
-            try:
-                os.rename(backup_work, work)
-            except OSError:
-                pass
-        try:
-            write_text_atomic(meta, old_meta_text)
-        except OSError:
-            pass
-        for leftover in (staged_work, staged_baseline, staged_sibling):
-            if leftover.exists():
-                shutil.rmtree(leftover, ignore_errors=True)
-        return ("error", str(exc))
+        rollback_errors: list[str] = []
+
+        def _restore_swapped_dir(
+            label: str,
+            live_path: Path,
+            staged_path: Path,
+            backup_path: Path,
+            *,
+            was_moved: bool,
+            was_swapped: bool,
+        ) -> bool:
+            if not was_moved and not was_swapped:
+                return True
+            if was_swapped and os.path.lexists(live_path):
+                try:
+                    os.rename(live_path, staged_path)
+                except OSError as rb_exc:
+                    rollback_errors.append(
+                        f"failed to move H2 {label} '{live_path}' back to '{staged_path}': {rb_exc}"
+                    )
+                    return False
+            if was_moved:
+                if os.path.lexists(live_path):
+                    rollback_errors.append(
+                        f"cannot restore H1 {label} '{backup_path}': destination '{live_path}' still occupied"
+                    )
+                    return False
+                if not os.path.lexists(backup_path):
+                    rollback_errors.append(
+                        f"missing H1 {label} backup '{backup_path}' during rollback"
+                    )
+                    return False
+                try:
+                    os.rename(backup_path, live_path)
+                except OSError as rb_exc:
+                    rollback_errors.append(
+                        f"failed to restore H1 {label} '{backup_path}' to '{live_path}': {rb_exc}"
+                    )
+                    return False
+                if (
+                    not live_path.is_dir()
+                    or is_reparse_or_symlink(live_path)
+                    or os.path.lexists(backup_path)
+                ):
+                    rollback_errors.append(f"on-disk verification failed for restored H1 {label} '{live_path}'")
+                    return False
+                return True
+            if os.path.lexists(live_path):
+                rollback_errors.append(f"H2 {label} '{live_path}' still present after rollback")
+                return False
+            return True
+
+        secondary_baseline_restored = _restore_swapped_dir(
+            "secondary_baseline",
+            sibling_baseline,
+            staged_sibling,
+            backup_sibling,
+            was_moved=sibling_moved,
+            was_swapped=sibling_swapped,
+        )
+        baseline_restored = _restore_swapped_dir(
+            "baseline",
+            target_baseline,
+            staged_baseline,
+            backup_baseline,
+            was_moved=baseline_moved,
+            was_swapped=baseline_swapped,
+        )
+        worktree_restored = _restore_swapped_dir(
+            "worktree",
+            work,
+            staged_work,
+            backup_work,
+            was_moved=work_moved,
+            was_swapped=work_swapped,
+        )
+        if worktree_restored and (not work.is_dir() or is_reparse_or_symlink(work)):
+            worktree_restored = False
+            rollback_errors.append(f"restored H1 worktree '{work}' missing or invalid on disk")
+        if baseline_restored and (not current_baseline.is_dir() or is_reparse_or_symlink(current_baseline)):
+            baseline_restored = False
+            rollback_errors.append(f"restored H1 baseline '{current_baseline}' missing or invalid on disk")
+
+        all_restored = (
+            worktree_restored
+            and baseline_restored
+            and secondary_baseline_restored
+            and not rollback_errors
+        )
+        if all_restored:
+            if meta_written:
+                try:
+                    write_text_atomic(meta, old_meta_text)
+                except OSError as meta_exc:
+                    all_restored = False
+                    rollback_errors.append(f"failed to restore H1 metadata: {meta_exc}")
+
+        if all_restored:
+            for leftover in (staged_work, staged_baseline, staged_sibling):
+                if leftover.exists():
+                    shutil.rmtree(leftover, ignore_errors=True)
+            return ("error", str(exc))
+
+        preserved_paths = {
+            label: str(p)
+            for label, p in (
+                ("work", work),
+                ("backup_work", backup_work),
+                ("staged_work", staged_work),
+                ("target_baseline", target_baseline),
+                ("backup_baseline", backup_baseline),
+                ("staged_baseline", staged_baseline),
+                ("sibling_baseline", sibling_baseline),
+                ("backup_sibling", backup_sibling),
+                ("staged_sibling", staged_sibling),
+            )
+            if os.path.lexists(p)
+        }
+        detail = (
+            f"{exc}; workspace unusable/corrupted (rollback failed: {'; '.join(rollback_errors)}); "
+            f"restored={{worktree={worktree_restored}, baseline={baseline_restored}, "
+            f"secondary_baseline={secondary_baseline_restored}}}; "
+            f"preserved_paths={json.dumps(preserved_paths, sort_keys=True)}"
+        )
+        return ("error", detail)
 
     legacy_snap = task_dir / "snapshots" / work.name
     for old_dir in (backup_work, backup_baseline, backup_sibling, legacy_snap):

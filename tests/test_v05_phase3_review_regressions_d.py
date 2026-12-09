@@ -4130,8 +4130,8 @@ def test_r10_submit_native_result_rejects_mismatched_expected_upstream_commit_ev
     )
     assert sub_fresh["state"] == TaskState.SUCCEEDED.value
 
-    # Backward compatibility: when recorded base_commit_used is empty, expected_upstream_commit
-    # is still validated against latest integrated commit (rejects stale H1, accepts fresh H2).
+    # Missing persisted `base_commit_used` fails closed even when caller supplies `expected_upstream_commit`
+    # matching the latest integrated commit H2 (caller input cannot substitute for persisted state).
     empty_row, _ = ledger.prepare_task(
         run_id=run_id,
         request_id="down-empty-base",
@@ -4161,7 +4161,10 @@ def test_r10_submit_native_result_rejects_mismatched_expected_upstream_commit_ev
             agent_id="native:self", family="google", cwd=str(repo), exit_code=0, duration_s=0.1
         ),
     )
-    with pytest.raises(ConflictError, match="stale_upstream_integration"):
+    with pytest.raises(
+        ConflictError,
+        match=rf"stale_upstream_integration: missing persisted base_commit_used.*{h2[:12]}",
+    ):
         ledger.submit_native_result(
             res_empty,
             expected_upstream_commit=h1,
@@ -4170,12 +4173,17 @@ def test_r10_submit_native_result_rejects_mismatched_expected_upstream_commit_ev
     empty_mid = ledger.get_task(task_empty)
     assert empty_mid is not None and empty_mid["state"] == TaskState.RUNNING.value
 
-    sub_empty = ledger.submit_native_result(
-        res_empty,
-        expected_upstream_commit=h2,
-        expected_integration_seq=current_seq,
-    )
-    assert sub_empty["state"] == TaskState.SUCCEEDED.value
+    with pytest.raises(
+        ConflictError,
+        match=rf"stale_upstream_integration: missing persisted base_commit_used.*{h2[:12]}",
+    ):
+        ledger.submit_native_result(
+            res_empty,
+            expected_upstream_commit=h2,
+            expected_integration_seq=current_seq,
+        )
+    empty_after = ledger.get_task(task_empty)
+    assert empty_after is not None and empty_after["state"] == TaskState.RUNNING.value
 
 
 def test_r11_submit_native_result_rejects_missing_base_commit_when_git_upstream_integrated(
@@ -4263,7 +4271,7 @@ def test_r11_submit_native_result_rejects_missing_base_commit_when_git_upstream_
     )
     with pytest.raises(
         ConflictError,
-        match=rf"stale_upstream_integration: missing base_commit_used.*{h1[:12]}",
+        match=rf"stale_upstream_integration: missing persisted base_commit_used.*{h1[:12]}",
     ):
         ledger.submit_native_result(
             res_b,
@@ -4275,7 +4283,7 @@ def test_r11_submit_native_result_rejects_missing_base_commit_when_git_upstream_
 
     with pytest.raises(
         ConflictError,
-        match=rf"stale_upstream_integration: missing base_commit_used.*{h1[:12]}",
+        match=rf"stale_upstream_integration: missing persisted base_commit_used.*{h1[:12]}",
     ):
         ledger.submit_native_result(
             res_b,
@@ -4287,7 +4295,7 @@ def test_r11_submit_native_result_rejects_missing_base_commit_when_git_upstream_
 
     with pytest.raises(
         ConflictError,
-        match=rf"stale_upstream_integration: missing base_commit_used.*{h1[:12]}",
+        match=rf"stale_upstream_integration: missing persisted base_commit_used.*{h1[:12]}",
     ):
         ledger.submit_native_result(
             res_b,
@@ -4558,6 +4566,333 @@ def test_r11_mcp_legacy_non_git_stale_check_preflights_and_excludes_baseline(
     ok_reply = json.loads(
         mcp_server.oh_bros_report_submit(
             run_id, task_b, "## Status\ndone\n## Summary\nexcluded cache ok", files_touched=["app.py"]
+        )
+    )
+    assert ok_reply["ok"] is True, ok_reply
+    assert ok_reply["state"] == TaskState.SUCCEEDED.value
+
+
+def test_r12_submit_native_result_requires_persisted_base_commit_even_when_caller_supplies_sha(
+    repo: Path,
+) -> None:
+    """R12 MEDIUM #9: caller-supplied `expected_upstream_commit` cannot substitute for missing `base_commit_used`."""
+    paths = resolve_paths()
+    ledger = Ledger(paths.db_path)
+    run_id = "r-r12-persisted-base-commit-required"
+    h1 = "d" * 40
+    h2 = "e" * 40
+
+    a_row, _ = ledger.prepare_task(
+        run_id=run_id,
+        request_id="up-a",
+        project_root=str(repo),
+        brief=TaskBrief(
+            goal="upstream git write A",
+            risk=RiskLevel.LOW,
+            access=AccessMode.WRITE,
+            write_scope=["a.py"],
+            acceptance_criteria=[],
+        ),
+        agent_id="native:self",
+        family="google",
+        model="gemini",
+        effort="high",
+    )
+    task_a = str(a_row["task_id"])
+    ledger.submit_native_result(
+        TaskExecutionResult(
+            run_id=run_id,
+            task_id=task_a,
+            attempt=1,
+            state=TaskState.SUCCEEDED,
+            claimed=ClaimedReport(status="done", summary="a h1"),
+            observed=ObservedReport(
+                agent_id="native:self", family="google", cwd=str(repo), exit_code=0, duration_s=0.1
+            ),
+        )
+    )
+    a_rev = int(ledger.get_task(task_a)["revision"])  # type: ignore[index]
+    ledger.record_decision(
+        run_id=run_id,
+        task_id=task_a,
+        expected_revision=a_rev,
+        decision=DecisionKind.ACCEPT,
+        feedback="ok",
+    )
+    ledger.mark_task_integrated(run_id=run_id, task_id=task_a, status="merged", commit_sha=h1)
+    ledger.mark_task_integrated(run_id=run_id, task_id=task_a, status="merged", commit_sha=h2)
+    cur_seq = int(ledger.list_integrations(run_id)[-1]["seq"])
+    assert cur_seq == 2
+
+    # 1. Managed `native:self` write task with empty persisted `base_commit_used=""`:
+    #    passing `expected_upstream_commit=H2` and `expected_integration_seq=cur_seq` MUST fail closed.
+    b_row, _ = ledger.prepare_task(
+        run_id=run_id,
+        request_id="down-b-empty-base",
+        project_root=str(repo),
+        brief=TaskBrief(
+            goal="downstream managed write B without persisted base",
+            risk=RiskLevel.LOW,
+            access=AccessMode.WRITE,
+            write_scope=["b.py"],
+            depends_on=[task_a],
+            acceptance_criteria=[],
+        ),
+        agent_id="native:self",
+        family="google",
+        model="gemini",
+        effort="high",
+    )
+    task_b = str(b_row["task_id"])
+    ledger.set_task_base_commit_used(task_b, "")
+    acked_b = ledger.ack_native_task(run_id, task_b)
+    res_b = TaskExecutionResult(
+        run_id=run_id,
+        task_id=task_b,
+        attempt=int(acked_b["attempt"]),
+        state=TaskState.SUCCEEDED,
+        claimed=ClaimedReport(status="done", summary="spoofed expected_upstream_commit"),
+        observed=ObservedReport(
+            agent_id="native:self", family="google", cwd=str(repo), exit_code=0, duration_s=0.1
+        ),
+    )
+    with pytest.raises(
+        ConflictError,
+        match=rf"stale_upstream_integration: missing persisted base_commit_used.*{h2[:12]}",
+    ):
+        ledger.submit_native_result(
+            res_b,
+            expected_upstream_commit=h2,
+            expected_integration_seq=cur_seq,
+        )
+    b_after = ledger.get_task(task_b)
+    assert b_after is not None and b_after["state"] == TaskState.RUNNING.value
+
+    with pytest.raises(
+        ConflictError,
+        match=rf"stale_upstream_integration: missing persisted base_commit_used.*{h2[:12]}",
+    ):
+        ledger.submit_native_result(
+            res_b,
+            expected_upstream_commit=h2,
+            expected_integration_seq=None,
+        )
+    b_after_noseq = ledger.get_task(task_b)
+    assert b_after_noseq is not None and b_after_noseq["state"] == TaskState.RUNNING.value
+
+    # 2. Seq-fenced non-`native:self` write task with empty `base_commit_used` also fails closed.
+    c_row, _ = ledger.prepare_task(
+        run_id=run_id,
+        request_id="down-c-seq-fenced",
+        project_root=str(repo),
+        brief=TaskBrief(
+            goal="downstream seq-fenced write C without persisted base",
+            risk=RiskLevel.LOW,
+            access=AccessMode.WRITE,
+            write_scope=["c.py"],
+            depends_on=[task_a],
+            acceptance_criteria=[],
+        ),
+        agent_id="native:research",
+        family="google",
+        model="gemini",
+        effort="high",
+    )
+    task_c = str(c_row["task_id"])
+    ledger.set_task_base_commit_used(task_c, "")
+    acked_c = ledger.ack_native_task(run_id, task_c)
+    res_c = TaskExecutionResult(
+        run_id=run_id,
+        task_id=task_c,
+        attempt=int(acked_c["attempt"]),
+        state=TaskState.SUCCEEDED,
+        claimed=ClaimedReport(status="done", summary="seq fenced without persisted base"),
+        observed=ObservedReport(
+            agent_id="native:research", family="google", cwd=str(repo), exit_code=0, duration_s=0.1
+        ),
+    )
+    with pytest.raises(
+        ConflictError,
+        match=rf"stale_upstream_integration: missing persisted base_commit_used.*{h2[:12]}",
+    ):
+        ledger.submit_native_result(
+            res_c,
+            expected_upstream_commit=h2,
+            expected_integration_seq=cur_seq,
+        )
+    c_after = ledger.get_task(task_c)
+    assert c_after is not None and c_after["state"] == TaskState.RUNNING.value
+
+    # Without `expected_integration_seq`, supplying an `expected_upstream_commit` that disagrees with
+    # empty persisted `base_commit_used` is still rejected by the strict consistency check.
+    with pytest.raises(
+        ConflictError,
+        match=r"stale_upstream_integration: expected_upstream_commit .* does not match task base_commit_used",
+    ):
+        ledger.submit_native_result(
+            res_c,
+            expected_upstream_commit=h2,
+            expected_integration_seq=None,
+        )
+
+    # 3. Once persisted `base_commit_used` is set to H2, mismatched `expected_upstream_commit=H1`
+    #    is rejected while matching `expected_upstream_commit=H2` + `expected_integration_seq=cur_seq` succeeds.
+    ledger.set_task_base_commit_used(task_b, h2)
+    with pytest.raises(
+        ConflictError,
+        match=r"stale_upstream_integration: expected_upstream_commit .* does not match task base_commit_used",
+    ):
+        ledger.submit_native_result(
+            res_b,
+            expected_upstream_commit=h1,
+            expected_integration_seq=cur_seq,
+        )
+    sub_b = ledger.submit_native_result(
+        res_b,
+        expected_upstream_commit=h2,
+        expected_integration_seq=cur_seq,
+    )
+    assert sub_b["state"] == TaskState.SUCCEEDED.value
+
+
+def test_r12_mcp_modern_non_git_stale_check_forwards_contract_snapshot_limits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R12 MEDIUM #12: modern non-Git stale check forwards `max_snapshot_files`/`max_snapshot_bytes`."""
+    harness.repo.__wrapped__(tmp_path, monkeypatch)  # type: ignore[attr-defined]
+    project = tmp_path / "nongit-r12-modern-budget"
+    project.mkdir()
+    (project / ".oh-bros.yaml").write_text(
+        (
+            "version: 1\n"
+            "hydration:\n"
+            "  mode: none\n"
+            "verification:\n"
+            "  baseline_required: false\n"
+            "snapshot_exclude:\n"
+            "  - 'cache/**'\n"
+            "max_snapshot_files: 6\n"
+            "max_snapshot_bytes: 512\n"
+        ),
+        encoding="utf-8",
+    )
+    (project / "app.py").write_text("APP = 'v0'\n", encoding="utf-8")
+    (project / "other.py").write_text("OTHER = 'v0'\n", encoding="utf-8")
+
+    paths = resolve_paths()
+    ledger = Ledger(paths.db_path)
+    run_id = "r-r12-modern-nongit-budget"
+
+    up_prep = harness.ok(
+        json.loads(
+            mcp_server.oh_bros_prepare(
+                run_id,
+                "upstream-a",
+                str(project),
+                "non-git upstream",
+                role="implement",
+                risk="low",
+                access="write",
+                agent="native:self",
+                write_scope=["other.py"],
+                acceptance_criteria=[],
+            )
+        )
+    )
+    upstream = str(up_prep["task_id"])
+    (Path(str(up_prep["worktree_path"])) / "other.py").write_text("OTHER = 'S1'\n", encoding="utf-8")
+    harness.ok(json.loads(mcp_server.oh_bros_report_submit(run_id, upstream, "## Status\ndone\n## Summary\ns1")))
+    up_rev = int(ledger.get_task(upstream)["revision"])  # type: ignore[index]
+    harness.ok(json.loads(mcp_server.oh_bros_decide(run_id, upstream, up_rev, "accept")))
+
+    b_prep = harness.ok(
+        json.loads(
+            mcp_server.oh_bros_prepare(
+                run_id,
+                "downstream-b",
+                str(project),
+                "non-git downstream",
+                role="implement",
+                risk="low",
+                access="write",
+                agent="native:self",
+                write_scope=["app.py"],
+                depends_on=[upstream],
+                acceptance_criteria=[],
+            )
+        )
+    )
+    task_b = str(b_prep["task_id"])
+    b_wt = Path(str(b_prep["worktree_path"]))
+    ack_b = harness.ok(json.loads(mcp_server.oh_bros_native_ack(run_id, task_b)))
+    assert ack_b["state"] == TaskState.RUNNING.value
+    (b_wt / "app.py").write_text("APP = 'edited'\n", encoding="utf-8")
+
+    # Confirm the modern hints branch (`integration_snapshot_digest` present) is active.
+    run_dir = paths.runs_dir / run_id
+    meta_b = run_dir / "tasks" / task_b / "native_workspace.json"
+    hints = json.loads(meta_b.read_text(encoding="utf-8"))
+    assert "integration_snapshot_digest" in hints
+
+    run_row = ledger.get_run(run_id)
+    task_row = ledger.get_task(task_b)
+    assert run_row is not None and task_row is not None
+    brief_b = TaskBrief.model_validate_json(str(task_row["brief_json"]))
+    int_snap = mcp_server.native_verify._resolve_non_git_integration_snapshot(run_row, run_dir, paths=paths)
+    assert int_snap is not None
+
+    # 1. Verify `_check_running_native_upstream_stale` forwards `max_files=6` and `max_bytes=512`
+    #    explicitly to `native_verify._non_git_snapshot_digest` (and down to bounded snapshot hashing).
+    digest_spy = Mock(wraps=mcp_server.native_verify._non_git_snapshot_digest)
+    hash_spy = Mock(wraps=mcp_server.runner._bounded_filtered_snapshot_hashes)
+    with monkeypatch.context() as mp:
+        mp.setattr(mcp_server.native_verify, "_non_git_snapshot_digest", digest_spy)
+        mp.setattr(mcp_server.runner, "_bounded_filtered_snapshot_hashes", hash_spy)
+        stale_err = mcp_server._check_running_native_upstream_stale(
+            task_row, run_row, brief_b, ledger=ledger, paths=paths
+        )
+    assert stale_err is None
+    assert digest_spy.call_count == 1
+    assert digest_spy.call_args.kwargs["max_files"] == 6
+    assert digest_spy.call_args.kwargs["max_bytes"] == 512
+    assert hash_spy.call_count == 1
+    assert hash_spy.call_args.kwargs["max_files"] == 6
+    assert hash_spy.call_args.kwargs["max_bytes"] == 512
+
+    # 2. Defense-in-depth (TOCTOU): even when preflight is bypassed, `_non_git_snapshot_digest`
+    #    itself enforces `contract.max_snapshot_bytes` and `contract.max_snapshot_files`.
+    oversized = int_snap / "toctou_huge.bin"
+    try:
+        oversized.write_bytes(b"B" * 1024)
+        with monkeypatch.context() as mp:
+            mp.setattr(mcp_server, "preflight_snapshot_budget", lambda *args, **kwargs: (0, 0))
+            err_bytes = mcp_server._check_running_native_upstream_stale(
+                task_row, run_row, brief_b, ledger=ledger, paths=paths
+            )
+        assert err_bytes is not None
+        assert "stale_upstream_integration: unable to verify non-Git integration snapshot" in err_bytes
+    finally:
+        oversized.unlink(missing_ok=True)
+
+    extra_files = [int_snap / f"toctou_extra_{idx}.txt" for idx in range(7)]
+    try:
+        for path in extra_files:
+            path.write_text("x\n", encoding="utf-8")
+        with monkeypatch.context() as mp:
+            mp.setattr(mcp_server, "preflight_snapshot_budget", lambda *args, **kwargs: (0, 0))
+            err_files = mcp_server._check_running_native_upstream_stale(
+                task_row, run_row, brief_b, ledger=ledger, paths=paths
+            )
+        assert err_files is not None
+        assert "stale_upstream_integration: unable to verify non-Git integration snapshot" in err_files
+    finally:
+        for path in extra_files:
+            path.unlink(missing_ok=True)
+
+    # 3. Normal end-to-end submission still succeeds with the forwarded contract snapshot limits.
+    ok_reply = json.loads(
+        mcp_server.oh_bros_report_submit(
+            run_id, task_b, "## Status\ndone\n## Summary\nmodern budget ok", files_touched=["app.py"]
         )
     )
     assert ok_reply["ok"] is True, ok_reply

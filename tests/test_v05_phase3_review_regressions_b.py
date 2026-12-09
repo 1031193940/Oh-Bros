@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -5749,7 +5750,10 @@ def test_r11_runtime_chained_reparse_target_swap_and_empty_dir_replacement_rejec
         )
         assert raw_status == b""
         unclean_empty = runtime_mod._git_worktree_unclean(wt_unignored, run_dir=run_dir)
-        assert unclean_empty == ["node_modules (unapproved reparse/replacement)"], unclean_empty
+        assert unclean_empty == [
+            "node_modules (missing or unapproved reparse)",
+            "vendor_cache (missing or unapproved reparse)",
+        ], unclean_empty
     finally:
         for lnk in (vendor_link, nm_link, good_vendor):
             if os.path.lexists(lnk):
@@ -6179,3 +6183,219 @@ def test_r11_runtime_on_task_complete_error_not_invoked_twice_and_never_masks_ba
         release_b2.set()
     assert exc_info.value.code == 42
     assert calls_b == [1]
+
+
+# ── R12 Runtime Regressions (Codex Round-12 Part A, Track A2) ───────────────
+
+
+def test_r12_runtime_missing_manifest_approved_reparse_link_flagged_unclean(tmp_path, monkeypatch):
+    wt = tmp_path / "git-wt-r12-missing-reparse"
+    wt.mkdir()
+    (wt / ".gitignore").write_text("node_modules/\n", encoding="utf-8")
+    (wt / "app.py").write_text("x = 1\n", encoding="utf-8")
+    _init_git_repo(wt)
+
+    good_nm = tmp_path / "good_nm"
+    good_nm.mkdir()
+    (good_nm / "index.js").write_text("module.exports = 1;\n", encoding="utf-8")
+    st_nm = os.lstat(good_nm.resolve())
+
+    run_dir = tmp_path / "run_dir_r12_missing"
+    manifest_path = run_dir / "integration" / "hydration" / "hydration_manifest.json"
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "allowed_reparse": [
+                    {
+                        "rel_path": "node_modules",
+                        "resolved_target": str(good_nm.resolve()),
+                        "target_realpath": str(good_nm.resolve()),
+                        "target_dev": st_nm.st_dev,
+                        "target_ino": st_nm.st_ino,
+                        "target_is_dir": True,
+                    }
+                ],
+                "allowed_reparse_targets": {"node_modules": str(good_nm.resolve())},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    nm_link = wt / "node_modules"
+    _r10_make_dir_link(good_nm.resolve(), nm_link)
+    try:
+        # Healthy manifest link passes cleanly.
+        assert runtime_mod._git_worktree_unclean(wt, run_dir=run_dir) == []
+
+        # OSError during inspection while link exists fails closed.
+        orig_check = runtime_mod._is_approved_reparse_link
+
+        def _raise_oserror(*_args, **_kwargs):
+            raise PermissionError(13, "Access denied", str(nm_link))
+
+        monkeypatch.setattr(runtime_mod, "_is_approved_reparse_link", _raise_oserror)
+        unclean_err = runtime_mod._git_worktree_unclean(wt, run_dir=run_dir)
+        assert "node_modules (missing or unapproved reparse)" in unclean_err, unclean_err
+        monkeypatch.setattr(runtime_mod, "_is_approved_reparse_link", orig_check)
+
+        # Delete the manifest-approved link completely -> git status is empty, yet worktree MUST be flagged unclean!
+        _r10_remove_dir_link(nm_link)
+        assert not os.path.lexists(nm_link)
+        raw_status = runtime_mod._git(
+            wt,
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=all",
+            "--ignored=matching",
+            "--no-renames",
+            "-z",
+        )
+        assert raw_status == b""
+        unclean_missing = runtime_mod._git_worktree_unclean(wt, run_dir=run_dir)
+        assert unclean_missing == ["node_modules (missing or unapproved reparse)"], unclean_missing
+    finally:
+        if os.path.lexists(nm_link):
+            if runtime_mod.is_reparse_or_symlink(nm_link):
+                _r10_remove_dir_link(nm_link)
+            elif nm_link.is_dir():
+                shutil.rmtree(nm_link)
+
+
+def test_r12_runtime_cleanup_keyboard_interrupt_never_masks_system_exit(repo, monkeypatch):
+    db = harness.db()
+    run_id = "r-r12-cleanup-ki-guard"
+    s_a = _slice("slice_a", write_scope=["a.txt"])
+    s_b = _slice("slice_b", write_scope=["b.txt"])
+    t_a = _prepare_slice_task(db, run_id=run_id, request_id="slice_a", project_root=repo, module=s_a)
+    t_b = _prepare_slice_task(db, run_id=run_id, request_id="slice_b", project_root=repo, module=s_b)
+    tid_a, tid_b = str(t_a["task_id"]), str(t_b["task_id"])
+
+    calls: list[int] = []
+    release = Event()
+
+    def exec_wait(tid: str) -> TaskExecutionResult:
+        release.wait(timeout=5.0)
+        return TaskExecutionResult(
+            run_id=run_id,
+            task_id=tid,
+            attempt=1,
+            state=TaskState.SUCCEEDED,
+            observed=_obs(str(repo)),
+            claimed=ClaimedReport(status="done"),
+        )
+
+    def raise_system_exit(_fs, **_kw):
+        raise SystemExit(42)
+
+    def cleanup_keyboard_interrupt() -> None:
+        calls.append(1)
+        raise KeyboardInterrupt("ctrl-c during cleanup checkpoint")
+
+    monkeypatch.setattr(runtime_mod, "wait", raise_system_exit)
+    try:
+        with pytest.raises(SystemExit) as exc_info:
+            AutonomousDagRuntime._run_wave_bounded(
+                ready=["slice_a", "slice_b"],
+                task_map={"slice_a": tid_a, "slice_b": tid_b},
+                executor=exec_wait,
+                max_workers=2,
+                ledger=db,
+                contract_paths=[],
+                run_id=run_id,
+                on_task_complete=cleanup_keyboard_interrupt,
+            )
+    finally:
+        release.set()
+    assert exc_info.value.code == 42
+    assert calls == [1]
+
+
+def test_r12_runtime_cmakecache_txt_not_doc_exempt_on_missing_diff():
+    cmake_files = (
+        "CMakeCache.txt",
+        "build/CMakeCache.txt",
+        "cmakecache.txt",
+        "CMakeLists.txt",
+        "CMakeOutput.txt",
+        "cmake_install_manifest.txt",
+        "sub/cmake-toolchain.txt",
+    )
+    for rel in cmake_files:
+        assert runtime_mod._is_build_or_dependency_path(rel) is True, rel
+        assert runtime_mod._is_doc_only_path(rel) is False, rel
+
+    # Regular plain-text documentation remains doc-only.
+    assert runtime_mod._is_doc_only_path("docs/notes.txt") is True
+
+    for rel in ("CMakeCache.txt", "build/CMakeCache.txt", "cmake_install_manifest.txt"):
+        brief = TaskBrief(goal="update cmake cache", risk=RiskLevel.LOW, write_scope=[rel], access=AccessMode.WRITE)
+        owd_missing = detect_one_way_door(
+            task_row={"task_id": "t-r12-cmake-missing", "state": "succeeded"},
+            observed=_obs(diff_files=[rel]),
+            brief=brief,
+            contract_paths=["unrelated.py"],
+            diff_text="",
+        )
+        assert owd_missing is not None and owd_missing.reason == "uncontracted_api_or_security", rel
+        assert owd_missing.escalation_payload.get("missing_diff_evidence") is True
+
+        binary_section = f"diff --git a/{rel} b/{rel}\nBinary files a/{rel} and b/{rel} differ\n"
+        owd_binary = detect_one_way_door(
+            task_row={"task_id": "t-r12-cmake-bin", "state": "succeeded"},
+            observed=_obs(diff_files=[rel]),
+            brief=brief,
+            contract_paths=["unrelated.py"],
+            diff_text=binary_section,
+        )
+        assert owd_binary is not None and owd_binary.reason == "uncontracted_api_or_security", rel
+        assert rel in owd_binary.escalation_payload.get("uninspectable_binary_paths", []), rel
+
+
+def test_r12_runtime_scratch_dir_non_regular_leaf_rejected(tmp_path, monkeypatch):
+    wt = tmp_path / "git-wt-r12-scratch-fifo"
+    wt.mkdir()
+    (wt / ".gitignore").write_text("__pycache__/\n", encoding="utf-8")
+    (wt / "app.py").write_text("x = 1\n", encoding="utf-8")
+    _init_git_repo(wt)
+
+    pycache = wt / "__pycache__"
+    pycache.mkdir()
+    leaf = pycache / "pipe_leaf.pyc"
+    leaf.write_text("regular\n", encoding="utf-8")
+
+    # Regular file leaf inside collapsed gitignored scratch dir is accepted.
+    assert runtime_mod._scratch_dir_has_unapproved_entries(wt, pycache, approved={}) is False
+    assert runtime_mod._git_worktree_unclean(wt) == []
+
+    orig_lstat = os.lstat
+
+    def _matches_leaf(target: object) -> bool:
+        try:
+            return Path(os.fspath(target)) == leaf  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return False
+
+    # Non-regular FIFO and socket leaves inside collapsed `__pycache__/` MUST fail closed.
+    for fake_mode in (stat.S_IFIFO | 0o600, stat.S_IFSOCK | 0o600):
+        def _fake_lstat(path, *, _mode=fake_mode, **kwargs):
+            if _matches_leaf(path):
+                return SimpleNamespace(st_mode=_mode, st_file_attributes=0)
+            return orig_lstat(path, **kwargs)
+
+        monkeypatch.setattr(os, "lstat", _fake_lstat)
+        assert runtime_mod._scratch_dir_has_unapproved_entries(wt, pycache, approved={}) is True
+        unclean = runtime_mod._git_worktree_unclean(wt)
+        assert any("__pycache__" in entry for entry in unclean), unclean
+
+    # OSError during `os.lstat` on leaf inside collapsed `__pycache__/` MUST also fail closed.
+    def _failing_lstat(path, **kwargs):
+        if _matches_leaf(path):
+            raise PermissionError(13, "Permission denied", str(leaf))
+        return orig_lstat(path, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", _failing_lstat)
+    assert runtime_mod._scratch_dir_has_unapproved_entries(wt, pycache, approved={}) is True
+    unclean_err = runtime_mod._git_worktree_unclean(wt)
+    assert any("__pycache__" in entry for entry in unclean_err), unclean_err
+

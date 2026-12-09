@@ -120,7 +120,6 @@ from oh_bros.workspace.isolation import (
     _env_int,
     _is_excluded,
     _normalize_excludes,
-    _read_regular_file_bytes,
     _run_git,
     _win32_final_path_for_fd,
     cleanup_workspace,
@@ -1150,9 +1149,12 @@ def _bounded_filtered_snapshot_hashes_windows(
     *,
     eff_max_files: int,
     eff_max_bytes: int,
+    strict_root: bool = False,
 ) -> dict[str, str]:
     hashes: dict[str, str] = {}
     if is_reparse_or_symlink(root):
+        if strict_root:
+            raise WorkspaceSnapshotError(f"Refusing symlink/reparse snapshot directory '{root}'.")
         return hashes
     root_resolved = root.resolve(strict=True)
     file_count = 0
@@ -1213,11 +1215,16 @@ def _bounded_filtered_snapshot_hashes(
     exclude_patterns: Sequence[str] = (),
     max_files: int | None = None,
     max_bytes: int | None = None,
+    strict_root: bool = False,
 ) -> dict[str, str]:
     """Hash non-excluded regular files under `root` while enforcing file-count and byte-read budgets."""
-    if not os.path.lexists(root) or is_reparse_or_symlink(root):
+    if is_reparse_or_symlink(root):
+        if strict_root:
+            raise WorkspaceSnapshotError(f"Refusing symlink/reparse snapshot directory '{root}'.")
         return {}
-    if not root.is_dir():
+    if not os.path.lexists(root) or not root.is_dir():
+        if strict_root:
+            raise WorkspaceSnapshotError(f"Missing or invalid snapshot directory '{root}'.")
         return {}
     eff_max_files = (
         max_files
@@ -1247,6 +1254,7 @@ def _bounded_filtered_snapshot_hashes(
         patterns,
         eff_max_files=eff_max_files,
         eff_max_bytes=eff_max_bytes,
+        strict_root=strict_root,
     )
 
 
@@ -1270,6 +1278,15 @@ def _read_bounded_manifest_bytes(
     if is_reparse_or_symlink(manifest_path):
         raise WorkspaceSnapshotError(
             f"Refusing symlink/reparse integration manifest '{manifest_path}'."
+        )
+    st_pre = os.lstat(manifest_path)
+    if stat.S_ISLNK(st_pre.st_mode):
+        raise WorkspaceSnapshotError(
+            f"Refusing symlink/reparse integration manifest '{manifest_path}'."
+        )
+    if not stat.S_ISREG(st_pre.st_mode):
+        raise WorkspaceSnapshotError(
+            f"Refusing non-regular integration manifest '{manifest_path}'."
         )
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     if sys.platform != "win32":
@@ -1316,6 +1333,239 @@ def _read_bounded_manifest_bytes(
         os.close(fd)
 
 
+def _normalize_bounded_rel(rel: str) -> str:
+    norm = rel.replace("\\", "/")
+    while norm.startswith("./") or norm.startswith("/"):
+        norm = norm[2:] if norm.startswith("./") else norm[1:]
+    return norm.rstrip("/")
+
+
+def _read_regular_file_bytes_bounded(
+    root: Path,
+    rel: str,
+    *,
+    max_remaining_bytes: int,
+    eff_max_bytes: int,
+) -> tuple[bytes | None, int]:
+    """Read a regular non-symlink file beneath `root` via bounded chunks, enforcing `max_remaining_bytes`."""
+    norm = _normalize_bounded_rel(rel)
+    if not norm:
+        return None, 0
+    parts = norm.split("/")
+    if any(p in ("", ".", "..") for p in parts):
+        return None, 0
+    if max_remaining_bytes < 0:
+        raise WorkspaceSnapshotError(
+            f"Aborted non-Git workspace diff read of '{root}': size exceeded limit ({eff_max_bytes} bytes)."
+        )
+
+    use_posix_dir_fd = (
+        sys.platform != "win32"
+        and os.name != "nt"
+        and hasattr(os, "O_NOFOLLOW")
+        and hasattr(os, "O_DIRECTORY")
+    )
+    fd: int | None = None
+    full: Path | None = None
+    root_resolved: Path | None = None
+    if use_posix_dir_fd:
+        dir_flags = (
+            os.O_RDONLY
+            | getattr(os, "O_DIRECTORY", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        file_flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        try:
+            cur_fd = os.open(root, dir_flags)
+        except (FileNotFoundError, NotADirectoryError):
+            return None, 0
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                return None, 0
+            raise
+        try:
+            for part in parts[:-1]:
+                try:
+                    next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+                except (FileNotFoundError, NotADirectoryError):
+                    return None, 0
+                except OSError as exc:
+                    if exc.errno == errno.ELOOP:
+                        return None, 0
+                    raise
+                os.close(cur_fd)
+                cur_fd = next_fd
+            try:
+                st_leaf = os.lstat(parts[-1], dir_fd=cur_fd)
+            except (FileNotFoundError, NotADirectoryError):
+                return None, 0
+            if stat.S_ISLNK(st_leaf.st_mode) or not stat.S_ISREG(st_leaf.st_mode):
+                return None, 0
+            if int(st_leaf.st_size) > max_remaining_bytes:
+                raise WorkspaceSnapshotError(
+                    f"Aborted non-Git workspace diff read of '{root}': size exceeded limit ({eff_max_bytes} bytes)."
+                )
+            try:
+                fd = os.open(parts[-1], file_flags, dir_fd=cur_fd)
+            except (FileNotFoundError, NotADirectoryError):
+                return None, 0
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    return None, 0
+                raise
+        finally:
+            os.close(cur_fd)
+    else:
+        try:
+            root_resolved = root.resolve(strict=True)
+        except OSError:
+            return None, 0
+        cur = root
+        for part in parts[:-1]:
+            cur = cur / part
+            try:
+                st = os.lstat(cur)
+            except (FileNotFoundError, NotADirectoryError):
+                return None, 0
+            if is_reparse_or_symlink(cur) or not stat.S_ISDIR(st.st_mode):
+                return None, 0
+        full = cur / parts[-1]
+        try:
+            st = os.lstat(full)
+        except (FileNotFoundError, NotADirectoryError):
+            return None, 0
+        if is_reparse_or_symlink(full) or not stat.S_ISREG(st.st_mode):
+            return None, 0
+        if int(st.st_size) > max_remaining_bytes:
+            raise WorkspaceSnapshotError(
+                f"Aborted non-Git workspace diff read of '{root}': size exceeded limit ({eff_max_bytes} bytes)."
+            )
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+        if sys.platform != "win32":
+            flags |= getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+        try:
+            fd = os.open(full, flags)
+        except (FileNotFoundError, NotADirectoryError):
+            return None, 0
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                return None, 0
+            raise
+
+    assert fd is not None
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            return None, 0
+        if sys.platform == "win32" and full is not None and root_resolved is not None:
+            final_path = _win32_final_path_for_fd(fd)
+            if not final_path:
+                raise OSError(errno.EPERM, "cannot resolve the open handle path", os.fspath(full))
+            try:
+                contained = Path(final_path).resolve().is_relative_to(root_resolved)
+            except (OSError, ValueError):
+                contained = False
+            if not contained:
+                raise OSError(errno.EPERM, "file escapes the snapshot root", os.fspath(full))
+            if not os.path.samestat(fst, os.lstat(full)):
+                raise OSError(errno.EPERM, "descriptor no longer matches the path", os.fspath(full))
+        if int(fst.st_size) > max_remaining_bytes:
+            raise WorkspaceSnapshotError(
+                f"Aborted non-Git workspace diff read of '{root}': size exceeded limit ({eff_max_bytes} bytes)."
+            )
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            remaining = max_remaining_bytes - total
+            chunk_size = min(1024 * 1024, max(1, remaining + 1))
+            chunk = os.read(fd, chunk_size)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_remaining_bytes:
+                raise WorkspaceSnapshotError(
+                    f"Aborted non-Git workspace diff read of '{root}': size exceeded limit ({eff_max_bytes} bytes)."
+                )
+            chunks.append(chunk)
+        return b"".join(chunks), total
+    finally:
+        os.close(fd)
+
+
+def _compute_bounded_workspace_diff_sha256(
+    work_dir: Path,
+    digest_paths: Sequence[str],
+    *,
+    hashed_files: dict[str, str],
+    reparse_violations: set[str],
+    remaining_bytes: int,
+    eff_max_bytes: int,
+) -> str:
+    """Compute canonical `compute_workspace_diff_sha256` format without unbounded `read_bytes()`."""
+    hasher = hashlib.sha256()
+    norm_paths = sorted({_normalize_bounded_rel(p) for p in digest_paths if _normalize_bounded_rel(p)})
+    rem = remaining_bytes
+    for rel in norm_paths:
+        parts = rel.split("/")
+        if not rel or any(p in ("", ".", "..") for p in parts):
+            kind, token = "invalid", "<invalid>"
+        elif rel in reparse_violations:
+            kind, token = "reparse", "<reparse>"
+        elif rel in hashed_files:
+            kind, token = "file", hashed_files[rel]
+        else:
+            cur = work_dir
+            kind = ""
+            token = ""
+            for part in parts[:-1]:
+                cur = cur / part
+                try:
+                    os.lstat(cur)
+                except (FileNotFoundError, NotADirectoryError):
+                    kind, token = "deleted", "<deleted>"
+                    break
+                if is_reparse_or_symlink(cur):
+                    kind, token = "reparse", "<reparse>"
+                    break
+            if not kind:
+                full = cur / parts[-1]
+                try:
+                    st = os.lstat(full)
+                except (FileNotFoundError, NotADirectoryError):
+                    kind, token = "deleted", "<deleted>"
+                else:
+                    if is_reparse_or_symlink(full):
+                        kind, token = "reparse", "<reparse>"
+                    elif stat.S_ISREG(st.st_mode):
+                        raw, nbytes = _read_regular_file_bytes_bounded(
+                            work_dir, rel, max_remaining_bytes=rem, eff_max_bytes=eff_max_bytes
+                        )
+                        rem -= nbytes
+                        if raw is None:
+                            kind, token = "deleted", "<deleted>"
+                        else:
+                            kind, token = "file", hashlib.sha256(raw).hexdigest()
+                    elif stat.S_ISDIR(st.st_mode):
+                        kind, token = "dir", "<dir>"
+                    else:
+                        kind, token = "other", "<other>"
+        rel_bytes = rel.encode("utf-8")
+        hasher.update(f"{len(rel_bytes)}:".encode("ascii"))
+        hasher.update(rel_bytes)
+        hasher.update(b"\0")
+        hasher.update(kind.encode("ascii"))
+        hasher.update(b"\0")
+        hasher.update(token.encode("ascii"))
+        hasher.update(b"\n")
+    return hasher.hexdigest()
+
+
 def _observe_bounded_non_git_workspace(
     ws: PreparedWorkspace,
     *,
@@ -1327,6 +1577,11 @@ def _observe_bounded_non_git_workspace(
     preflight_dest_parent: Path,
 ) -> WorkspaceObservation:
     """Observe changes in a resumed non-Git workspace using the exact same exclude rules & budget."""
+    eff_max_bytes = (
+        max_bytes
+        if (max_bytes is not None and max_bytes > 0)
+        else _env_int("OH_BROS_MAX_SNAPSHOT_BYTES", DEFAULT_MAX_SNAPSHOT_BYTES, minimum=1)
+    )
     obs = WorkspaceObservation()
     obs.reparse_violations = scan_reparse_points(
         ws.work_dir,
@@ -1350,18 +1605,37 @@ def _observe_bounded_non_git_workspace(
     )
     before = ws.baseline_hashes
     eff_baseline_dir = ws.baseline_dir
+    remaining_diff_bytes = eff_max_bytes
     for rel, h in after.items():
         if rel not in before:
             obs.untracked_files.append(rel)
-            after_bytes = _read_regular_file_bytes(ws.work_dir, rel)
+            after_bytes, an = _read_regular_file_bytes_bounded(
+                ws.work_dir,
+                rel,
+                max_remaining_bytes=remaining_diff_bytes,
+                eff_max_bytes=eff_max_bytes,
+            )
+            remaining_diff_bytes -= an
             add_n, rem_n = _diff_line_counts(None, after_bytes)
             obs.added_lines += add_n
             obs.removed_lines += rem_n
         elif before[rel] != h:
             obs.diff_files.append(rel)
             if eff_baseline_dir is not None:
-                before_bytes = _read_regular_file_bytes(eff_baseline_dir, rel)
-                after_bytes = _read_regular_file_bytes(ws.work_dir, rel)
+                before_bytes, bn = _read_regular_file_bytes_bounded(
+                    eff_baseline_dir,
+                    rel,
+                    max_remaining_bytes=remaining_diff_bytes,
+                    eff_max_bytes=eff_max_bytes,
+                )
+                remaining_diff_bytes -= bn
+                after_bytes, an = _read_regular_file_bytes_bounded(
+                    ws.work_dir,
+                    rel,
+                    max_remaining_bytes=remaining_diff_bytes,
+                    eff_max_bytes=eff_max_bytes,
+                )
+                remaining_diff_bytes -= an
                 add_n, rem_n = _diff_line_counts(before_bytes, after_bytes)
                 obs.added_lines += add_n
                 obs.removed_lines += rem_n
@@ -1369,14 +1643,27 @@ def _observe_bounded_non_git_workspace(
         if rel not in after:
             obs.diff_files.append(rel)
             if eff_baseline_dir is not None:
-                before_bytes = _read_regular_file_bytes(eff_baseline_dir, rel)
+                before_bytes, bn = _read_regular_file_bytes_bounded(
+                    eff_baseline_dir,
+                    rel,
+                    max_remaining_bytes=remaining_diff_bytes,
+                    eff_max_bytes=eff_max_bytes,
+                )
+                remaining_diff_bytes -= bn
                 add_n, rem_n = _diff_line_counts(before_bytes, None)
                 obs.added_lines += add_n
                 obs.removed_lines += rem_n
 
     all_touched = sorted(set(obs.diff_files) | set(obs.untracked_files))
     digest_paths = sorted(set(all_touched) | set(obs.reparse_violations))
-    obs.diff_sha256 = compute_workspace_diff_sha256(ws.work_dir, digest_paths)
+    obs.diff_sha256 = _compute_bounded_workspace_diff_sha256(
+        ws.work_dir,
+        digest_paths,
+        hashed_files=after,
+        reparse_violations={_normalize_bounded_rel(p) for p in obs.reparse_violations},
+        remaining_bytes=remaining_diff_bytes,
+        eff_max_bytes=eff_max_bytes,
+    )
     if read_only:
         obs.scope_violations = all_touched
     elif write_scope:
@@ -1402,14 +1689,30 @@ def _non_git_integration_snapshot_digest(
             raise WorkspaceSnapshotError(
                 f"Refusing symlink/reparse integration manifest '{manifest_path}'."
             )
-        if manifest_path.is_file():
+        try:
+            st = os.lstat(manifest_path)
+        except FileNotFoundError:
+            st = None
+        except OSError as exc:
+            raise WorkspaceSnapshotError(
+                f"Unable to stat integration manifest '{manifest_path}': {exc}"
+            ) from exc
+        if st is not None:
+            if not stat.S_ISREG(st.st_mode):
+                raise WorkspaceSnapshotError(
+                    f"Refusing non-regular integration manifest '{manifest_path}'."
+                )
             try:
                 manifest_bytes = _read_bounded_manifest_bytes(manifest_path)
+            except FileNotFoundError:
+                manifest_bytes = None
             except WorkspaceSnapshotError:
                 raise
-            except OSError:
-                digest.update(b"manifest-unreadable\x00")
-            else:
+            except OSError as exc:
+                raise WorkspaceSnapshotError(
+                    f"Unable to read integration manifest '{manifest_path}': {exc}"
+                ) from exc
+            if manifest_bytes is not None:
                 digest.update(b"manifest\x00")
                 digest.update(manifest_bytes)
                 digest.update(b"\x00")
@@ -1477,33 +1780,54 @@ def _pre_upgrade_baseline_matches_integration(
         return False
 
     manifest_path = run_dir / "integration" / "manifest.json"
-    if is_reparse_or_symlink(manifest_path):
-        raise WorkspaceSnapshotError(
-            f"Refusing symlink/reparse integration manifest '{manifest_path}'."
-        )
-    if manifest_path.is_file():
+    if os.path.lexists(manifest_path):
+        if is_reparse_or_symlink(manifest_path):
+            raise WorkspaceSnapshotError(
+                f"Refusing symlink/reparse integration manifest '{manifest_path}'."
+            )
         try:
-            manifest_bytes = _read_bounded_manifest_bytes(manifest_path)
-            manifest = json.loads(manifest_bytes.decode("utf-8"))
-        except WorkspaceSnapshotError:
-            raise
-        except (OSError, ValueError):
-            return False
-        if not isinstance(manifest, dict):
-            return False
-        files_map = manifest.get("files")
-        if not isinstance(files_map, dict):
-            return False
-        for raw_rel, info in files_map.items():
-            if not isinstance(raw_rel, str) or not isinstance(info, dict) or "new_sha256" not in info:
-                return False
-            rel = raw_rel.replace("\\", "/")
-            expected_sha = info.get("new_sha256")
-            if expected_sha is None:
-                if rel in resume_hashes or rel in int_hashes:
+            st = os.lstat(manifest_path)
+        except FileNotFoundError:
+            st = None
+        except OSError as exc:
+            raise WorkspaceSnapshotError(
+                f"Unable to stat integration manifest '{manifest_path}': {exc}"
+            ) from exc
+        if st is not None:
+            if not stat.S_ISREG(st.st_mode):
+                raise WorkspaceSnapshotError(
+                    f"Refusing non-regular integration manifest '{manifest_path}'."
+                )
+            try:
+                manifest_bytes = _read_bounded_manifest_bytes(manifest_path)
+            except FileNotFoundError:
+                manifest_bytes = None
+            except WorkspaceSnapshotError:
+                raise
+            except OSError as exc:
+                raise WorkspaceSnapshotError(
+                    f"Unable to read integration manifest '{manifest_path}': {exc}"
+                ) from exc
+            if manifest_bytes is not None:
+                try:
+                    manifest = json.loads(manifest_bytes.decode("utf-8"))
+                except ValueError:
                     return False
-            elif resume_hashes.get(rel) != expected_sha or int_hashes.get(rel) != expected_sha:
-                return False
+                if not isinstance(manifest, dict):
+                    return False
+                files_map = manifest.get("files")
+                if not isinstance(files_map, dict):
+                    return False
+                for raw_rel, info in files_map.items():
+                    if not isinstance(raw_rel, str) or not isinstance(info, dict) or "new_sha256" not in info:
+                        return False
+                    rel = raw_rel.replace("\\", "/")
+                    expected_sha = info.get("new_sha256")
+                    if expected_sha is None:
+                        if rel in resume_hashes or rel in int_hashes:
+                            return False
+                    elif resume_hashes.get(rel) != expected_sha or int_hashes.get(rel) != expected_sha:
+                        return False
 
     run_baseline = run_dir / "baseline_snapshot"
     if run_baseline.is_dir() and not is_reparse_or_symlink(run_baseline):
@@ -2672,22 +2996,28 @@ def _run_claimed_attempt(
                         raise WorkspaceSnapshotError(
                             f"Refusing symlink/reparse resume baseline '{resume_baseline}'."
                         )
-                    if resume_baseline.is_dir():
-                        preflight_snapshot_budget(
-                            resume_baseline,
-                            wt_root_preflight,
-                            extra_excludes=resume_budget_excludes,
-                            max_bytes=contract.max_snapshot_bytes,
-                            max_files=contract.max_snapshot_files,
-                            copies=1,
-                            min_free_bytes=0,
+                    if not resume_baseline.is_dir():
+                        raise WorkspaceSnapshotError(
+                            f"Missing or invalid non-Git resume baseline directory '{resume_baseline}'; "
+                            "refusing to resume worker without a valid baseline."
                         )
-                        reused_resume_hashes = _bounded_filtered_snapshot_hashes(
-                            resume_baseline,
-                            exclude_patterns=resume_budget_excludes,
-                            max_files=contract.max_snapshot_files,
-                            max_bytes=contract.max_snapshot_bytes,
-                        )
+                    preflight_snapshot_budget(
+                        resume_baseline,
+                        wt_root_preflight,
+                        extra_excludes=resume_budget_excludes,
+                        max_bytes=contract.max_snapshot_bytes,
+                        max_files=contract.max_snapshot_files,
+                        copies=1,
+                        min_free_bytes=0,
+                    )
+                    reused_resume_hashes = _bounded_filtered_snapshot_hashes(
+                        resume_baseline,
+                        exclude_patterns=resume_budget_excludes,
+                        max_files=contract.max_snapshot_files,
+                        max_bytes=contract.max_snapshot_bytes,
+                        strict_root=True,
+                    )
+                    has_reused_resume_hashes = True
                 except (WorkspaceSnapshotError, OSError, ValueError) as exc:
                     phase_state.pop("_wt_start", None)
                     phase_state["worktree_s"] = _non_neg_s(time.monotonic() - wt_start)

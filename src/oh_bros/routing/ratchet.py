@@ -433,6 +433,7 @@ def _hunk_header_signature_changed(
     hunks: Sequence[_Hunk],
     *,
     project_root: Path | None = None,
+    ast_cache: _AstFileCache | None = None,
 ) -> bool:
     """A public decl named by an unclosed hunk header plus a changed parameter line is an A1 signature edit."""
     for hunk in hunks:
@@ -452,17 +453,22 @@ def _hunk_header_signature_changed(
             and hunk.path.lower().endswith(".py")
             and len(hunk.raw_context) > len(hunk.raw_context.lstrip())
         ):
-            source = _read_python_source(project_root, hunk.path)
-            if source is not None:
-                try:
-                    tree = ast.parse(source)
-                except (SyntaxError, ValueError):
-                    tree = None
-                if tree is not None:
-                    pub_lines = _public_signature_lines(tree, source)
-                    hunk_end = hunk.new_start + max(hunk.new_count, 1)
-                    if not (set(range(hunk.new_start, hunk_end + 1)) & pub_lines):
-                        continue
+            pub_lines: set[int] | None = None
+            if ast_cache is not None:
+                pub_lines = ast_cache.get_public_sig_lines(project_root, hunk.path)
+            else:
+                source = _read_python_source(project_root, hunk.path)
+                if source is not None:
+                    try:
+                        tree = ast.parse(source)
+                    except (SyntaxError, ValueError):
+                        tree = None
+                    if tree is not None:
+                        pub_lines = _public_signature_lines(tree, source)
+            if pub_lines is not None:
+                hunk_end = hunk.new_start + max(hunk.new_count, 1)
+                if not (set(range(hunk.new_start, hunk_end + 1)) & pub_lines):
+                    continue
         depth = header_depth
         for prefix, text in hunk.lines:
             if depth <= 0:
@@ -497,6 +503,87 @@ def _parse_python_tree(project_root: Path, rel: str) -> ast.AST | None:
         return ast.parse(source)
     except (SyntaxError, ValueError):
         return None
+
+
+def _build_decl_scope_map(tree: ast.AST) -> dict[tuple[str, int], str]:
+    """Single-pass AST walk mapping `(name, lineno)` -> `function`/`private_class`/`class`/`module`."""
+    scopes: dict[tuple[str, int], str] = {}
+    stack: list[tuple[ast.AST, ast.AST | None, bool, bool]] = [(tree, None, False, False)]
+    while stack:
+        node, scope, in_func, in_priv_cls = stack.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if in_func:
+                kind = "function"
+            elif in_priv_cls:
+                kind = "private_class"
+            elif isinstance(scope, ast.ClassDef):
+                kind = "class"
+            else:
+                kind = "module"
+            scopes[(node.name, node.lineno)] = kind
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            child_scope: ast.AST | None = node
+            child_in_func = True
+            child_in_priv_cls = in_priv_cls
+        elif isinstance(node, ast.ClassDef):
+            child_scope = node
+            child_in_func = in_func
+            child_in_priv_cls = in_priv_cls or not _is_public_name(node.name)
+        else:
+            child_scope = scope
+            child_in_func = in_func
+            child_in_priv_cls = in_priv_cls
+        for child in ast.iter_child_nodes(node):
+            stack.append((child, child_scope, child_in_func, child_in_priv_cls))
+    return scopes
+
+
+@dataclass
+class _AstFileCache:
+    """Per-evaluation cache of parsed Python source, AST, public signature lines, and decl scopes."""
+
+    sources: dict[str, tuple[str | None, ast.AST | None]] = field(default_factory=dict)
+    public_sig_lines: dict[str, set[int]] = field(default_factory=dict)
+    decl_scopes: dict[str, dict[tuple[str, int], str]] = field(default_factory=dict)
+
+    def get_source_and_tree(self, project_root: Path, rel: str) -> tuple[str | None, ast.AST | None]:
+        cached = self.sources.get(rel)
+        if cached is not None:
+            return cached
+        source = _read_python_source(project_root, rel)
+        tree: ast.AST | None = None
+        if source is not None:
+            try:
+                tree = ast.parse(source)
+            except (SyntaxError, ValueError):
+                tree = None
+        result = (source, tree)
+        self.sources[rel] = result
+        return result
+
+    def get_public_sig_lines(self, project_root: Path, rel: str) -> set[int] | None:
+        if rel in self.public_sig_lines:
+            return self.public_sig_lines[rel]
+        source, tree = self.get_source_and_tree(project_root, rel)
+        if tree is None:
+            return None
+        lines = _public_signature_lines(tree, source)
+        self.public_sig_lines[rel] = lines
+        return lines
+
+    def get_decl_scope(
+        self, project_root: Path, rel: str, name: str, lineno: int | None
+    ) -> str | None:
+        if lineno is None:
+            return None
+        scope_map = self.decl_scopes.get(rel)
+        if scope_map is None:
+            _source, tree = self.get_source_and_tree(project_root, rel)
+            if tree is None:
+                return None
+            scope_map = _build_decl_scope_map(tree)
+            self.decl_scopes[rel] = scope_map
+        return scope_map.get((name, lineno))
 
 
 def _changed_lines_by_file(lines: Sequence[tuple[str, str, int | None]]) -> dict[str, set[int]]:
@@ -633,11 +720,18 @@ def _public_signature_lines(tree: ast.AST, source: str | None = None) -> set[int
 def _ast_public_signature_change_hits(
     project_root: Path | None,
     lines: Sequence[tuple[str, str, int | None]],
+    *,
+    ast_cache: _AstFileCache | None = None,
 ) -> bool:
     if project_root is None:
         return False
     for rel, line_numbers in _changed_lines_by_file(lines).items():
         if _is_test_file(rel):
+            continue
+        if ast_cache is not None:
+            pub_lines = ast_cache.get_public_sig_lines(project_root, rel)
+            if pub_lines is not None and (line_numbers & pub_lines):
+                return True
             continue
         source = _read_python_source(project_root, rel)
         if source is None:
@@ -679,11 +773,16 @@ def _ast_line_change_hits(
     project_root: Path | None,
     lines: Sequence[tuple[str, str, int | None]],
     selector: "Callable[[ast.AST], set[int]]",
+    *,
+    ast_cache: _AstFileCache | None = None,
 ) -> bool:
     if project_root is None:
         return False
     for rel, line_numbers in _changed_lines_by_file(lines).items():
-        tree = _parse_python_tree(project_root, rel)
+        if ast_cache is not None:
+            _source, tree = ast_cache.get_source_and_tree(project_root, rel)
+        else:
+            tree = _parse_python_tree(project_root, rel)
         if tree is not None and line_numbers & selector(tree):
             return True
     return False
@@ -708,54 +807,44 @@ def _is_test_file(path: str) -> bool:
     )
 
 
+def _is_dedent_statement(text: str) -> bool:
+    """True for a non-blank, non-comment statement line that can close a prior indented block."""
+    stripped = text.strip()
+    if not stripped or stripped.startswith("#"):
+        return False
+    return stripped[0] not in ")]},:."
+
+
 def _decl_scope_from_ast(
-    project_root: Path, rel: str, name: str, lineno: int | None
+    project_root: Path,
+    rel: str,
+    name: str,
+    lineno: int | None,
+    *,
+    ast_cache: _AstFileCache | None = None,
 ) -> str | None:
     """`class` / `private_class` / `function` / `module` for a declaration at `lineno`, when available."""
-    tree = _parse_python_tree(project_root, rel)
-    if tree is None or lineno is None:
+    if lineno is None:
         return None
-    stack: list[tuple[ast.AST, ast.AST | None, bool, bool]] = [(tree, None, False, False)]
-    while stack:
-        node, scope, in_func, in_priv_cls = stack.pop()
-        if (
-            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
-            and node.name == name
-            and node.lineno == lineno
-        ):
-            if in_func:
-                return "function"
-            if in_priv_cls:
-                return "private_class"
-            if isinstance(scope, ast.ClassDef):
-                return "class"
-            return "module"
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            child_scope: ast.AST | None = node
-            child_in_func = True
-            child_in_priv_cls = in_priv_cls
-        elif isinstance(node, ast.ClassDef):
-            child_scope = node
-            child_in_func = in_func
-            child_in_priv_cls = in_priv_cls or not _is_public_name(node.name)
-        else:
-            child_scope = scope
-            child_in_func = in_func
-            child_in_priv_cls = in_priv_cls
-        for child in ast.iter_child_nodes(node):
-            stack.append((child, child_scope, child_in_func, child_in_priv_cls))
-    return None
+    if ast_cache is not None:
+        return ast_cache.get_decl_scope(project_root, rel, name, lineno)
+    tree = _parse_python_tree(project_root, rel)
+    if tree is None:
+        return None
+    return _build_decl_scope_map(tree).get((name, lineno))
 
 
 def _diff_decl_scopes(diff_text: str, *, fallback_path: str | None = None) -> dict[tuple[str, int, str], str | None]:
     """Map changed declarations to their nearest lesser-indented enclosing declaration kind.
 
-    Diff-only fallback for the class-method vs local-nested-function distinction: the hunk body and
-    `@@ ... @@` context name the enclosing `class`/`def`, and indentation identifies the nearest parent.
+    Diff-only fallback for the class-method vs local-nested-function distinction: maintains
+    separate old/new scope stacks and pops frames on ANY dedented non-blank, non-comment statement
+    on the same side so module-level `if enabled:` exits a prior `def` cleanly.
     """
     scopes: dict[tuple[str, int, str], str | None] = {}
     current = fallback_path or ""
-    stack: list[tuple[int, str]] = []
+    old_stack: list[tuple[int, str]] = []
+    new_stack: list[tuple[int, str]] = []
     old_lineno = new_lineno = 0
     old_rem = new_rem = 0
     in_hunk = False
@@ -773,19 +862,27 @@ def _diff_decl_scopes(diff_text: str, *, fallback_path: str | None = None) -> di
                     "class" if declaration is not None and declaration.group("kind") == "class"
                     else "function" if declaration is not None else None
                 )
-                if prefix in "+-" and kind is not None:
-                    line = new_lineno if prefix == "+" else old_lineno
-                    indent = len(text) - len(text.lstrip())
-                    while stack and stack[-1][0] >= indent:
-                        stack.pop()
-                    scopes[(current, line, "added" if prefix == "+" else "removed")] = (
-                        stack[-1][1] if stack else None
+                dedent = _is_dedent_statement(text)
+                indent = len(text) - len(text.lstrip()) if dedent else -1
+                if dedent and prefix in (" ", "-"):
+                    while old_stack and old_stack[-1][0] >= indent:
+                        old_stack.pop()
+                if dedent and prefix in (" ", "+"):
+                    while new_stack and new_stack[-1][0] >= indent:
+                        new_stack.pop()
+                if prefix == "+" and kind is not None:
+                    scopes[(current, new_lineno, "added")] = (
+                        new_stack[-1][1] if new_stack else None
+                    )
+                elif prefix == "-" and kind is not None:
+                    scopes[(current, old_lineno, "removed")] = (
+                        old_stack[-1][1] if old_stack else None
                     )
                 if kind is not None:
-                    indent = len(text) - len(text.lstrip())
-                    while stack and stack[-1][0] >= indent:
-                        stack.pop()
-                    stack.append((indent, kind))
+                    if prefix in (" ", "-"):
+                        old_stack.append((indent, kind))
+                    if prefix in (" ", "+"):
+                        new_stack.append((indent, kind))
                 if prefix == "+":
                     new_lineno += 1
                     new_rem -= 1
@@ -803,7 +900,7 @@ def _diff_decl_scopes(diff_text: str, *, fallback_path: str | None = None) -> di
         if raw.startswith("diff --git "):
             match = _DIFF_GIT_PATH_RE.match(raw)
             current = _clean_diff_path(match.group("path"), strip_ab=False) if match else current
-            stack, in_hunk = [], False
+            old_stack, new_stack, in_hunk = [], [], False
             old_rem = new_rem = 0
             continue
         if raw.startswith("+++ "):
@@ -819,14 +916,16 @@ def _diff_decl_scopes(diff_text: str, *, fallback_path: str | None = None) -> di
             new_lineno = int(header.group("new_start"))
             old_rem = int(header.group("old_count") or 1)
             new_rem = int(header.group("new_count") or 1)
-            stack = []
+            old_stack, new_stack = [], []
             raw_context = (header.group("context") or "").rstrip()
             context_match = _DECL_RE.match(raw_context)
             if context_match is not None:
-                stack.append((
+                ctx_entry = (
                     len(raw_context) - len(raw_context.lstrip()),
                     "class" if context_match.group("kind") == "class" else "function",
-                ))
+                )
+                old_stack.append(ctx_entry)
+                new_stack.append(ctx_entry)
             in_hunk = True
             continue
     return scopes
@@ -878,6 +977,7 @@ def _changed_within_multiline(
     public_only: bool = False,
     project_root: Path | None = None,
     fallback_path: str | None = None,
+    ast_cache: _AstFileCache | None = None,
 ) -> bool:
     """True when an added/removed line sits inside a multiline header/call opened by hunk context.
 
@@ -967,6 +1067,7 @@ def _changed_within_multiline(
         text = raw[1:] if raw[:1] in "+- " else raw
         changed = prefix in "+-" and bool(text.strip())
         skip_for_test = public_only and _is_test_file(current_path)
+        was_active = active
         if skip_for_test:
             active, depth = False, 0
         elif active:
@@ -978,60 +1079,65 @@ def _changed_within_multiline(
         else:
             match = header_re.search(text)
             if match is not None:
-                allow = True
-                if public_only:
-                    decl_m = _DECL_RE.match(text)
-                    name = match.group("name")
-                    indent = len(text) - len(text.lstrip())
-                    is_class = decl_m is not None and decl_m.group("kind") == "class"
-                    scope: str | None = "module" if indent == 0 else None
-                    if scope is None:
-                        if (
-                            project_root is not None
-                            and current_path
-                            and current_path.lower().endswith(".py")
-                            and prefix in (" ", "+")
-                            and in_hunk
-                        ):
-                            scope = _decl_scope_from_ast(
-                                project_root, current_path, name, new_lineno
-                            )
+                delta = _paren_delta(text)
+                if delta > 0:
+                    allow = True
+                    if public_only:
+                        decl_m = _DECL_RE.match(text)
+                        name = match.group("name")
+                        indent = len(text) - len(text.lstrip())
+                        is_class = decl_m is not None and decl_m.group("kind") == "class"
+                        scope: str | None = "module" if indent == 0 else None
                         if scope is None:
-                            active_stack = new_stack if prefix == "+" else old_stack
-                            enclosers = [k for ind, k in active_stack if ind < indent]
-                            if "function" in enclosers:
-                                scope = "function"
-                            elif "private_class" in enclosers:
-                                scope = "private_class"
-                            elif enclosers:
-                                scope = enclosers[-1]
-                    if scope in ("function", "private_class"):
-                        allow = False
-                    else:
-                        is_public = (
-                            _is_public_name(name)
-                            if (is_class or scope == "module")
-                            else _is_public_member_name(name)
-                        )
-                        allow = is_public
-                if allow:
-                    delta = _paren_delta(text)
-                    if delta > 0:
+                            if (
+                                project_root is not None
+                                and current_path
+                                and current_path.lower().endswith(".py")
+                                and prefix in (" ", "+")
+                                and in_hunk
+                            ):
+                                scope = _decl_scope_from_ast(
+                                    project_root,
+                                    current_path,
+                                    name,
+                                    new_lineno,
+                                    ast_cache=ast_cache,
+                                )
+                            if scope is None:
+                                active_stack = new_stack if prefix == "+" else old_stack
+                                enclosers = [k for ind, k in active_stack if ind < indent]
+                                if "function" in enclosers:
+                                    scope = "function"
+                                elif "private_class" in enclosers:
+                                    scope = "private_class"
+                                elif enclosers:
+                                    scope = enclosers[-1]
+                        if scope in ("function", "private_class"):
+                            allow = False
+                        else:
+                            is_public = (
+                                _is_public_name(name)
+                                if (is_class or scope == "module")
+                                else _is_public_member_name(name)
+                            )
+                            allow = is_public
+                    if allow:
                         if changed:
                             return True
                         active, depth = True, delta
-        if not skip_for_test:
+        if not skip_for_test and not was_active and _is_dedent_statement(text):
+            indent_here = len(text) - len(text.lstrip())
             decl_here = _DECL_RE.match(text)
-            if decl_here is not None:
-                indent_here = len(text) - len(text.lstrip())
-                kind_here = _decl_stack_kind(decl_here)
-                if prefix in (" ", "-"):
-                    while old_stack and old_stack[-1][0] >= indent_here:
-                        old_stack.pop()
+            kind_here = _decl_stack_kind(decl_here) if decl_here is not None else None
+            if prefix in (" ", "-"):
+                while old_stack and old_stack[-1][0] >= indent_here:
+                    old_stack.pop()
+                if kind_here is not None:
                     old_stack.append((indent_here, kind_here))
-                if prefix in (" ", "+"):
-                    while new_stack and new_stack[-1][0] >= indent_here:
-                        new_stack.pop()
+            if prefix in (" ", "+"):
+                while new_stack and new_stack[-1][0] >= indent_here:
+                    new_stack.pop()
+                if kind_here is not None:
                     new_stack.append((indent_here, kind_here))
         if is_hunk_body:
             if prefix == "+":
@@ -1189,6 +1295,7 @@ def _api_decorator_changed(
     hunks: Sequence[_Hunk],
     *,
     project_root: Path | None = None,
+    ast_cache: _AstFileCache | None = None,
 ) -> bool:
     """True when a Python descriptor/calling-convention decorator changes on a public method/function.
 
@@ -1278,7 +1385,11 @@ def _api_decorator_changed(
                                 and target_new_lineno is not None
                             ):
                                 scope = _decl_scope_from_ast(
-                                    project_root, hunk.path, target_name, target_new_lineno
+                                    project_root,
+                                    hunk.path,
+                                    target_name,
+                                    target_new_lineno,
+                                    ast_cache=ast_cache,
                                 )
                             if scope is None:
                                 scope = next(
@@ -1299,18 +1410,24 @@ def _api_decorator_changed(
                     if enclosing != "function":
                         return True
 
-            decl_here = _DECL_RE.match(text)
-            if decl_here is not None:
+            if _is_dedent_statement(text):
                 indent_here = len(text) - len(text.lstrip())
-                kind_here = "class" if decl_here.group("kind") == "class" else "function"
+                decl_here = _DECL_RE.match(text)
+                kind_here = (
+                    ("class" if decl_here.group("kind") == "class" else "function")
+                    if decl_here is not None
+                    else None
+                )
                 if prefix in (" ", "-"):
                     while old_stack and old_stack[-1][0] >= indent_here:
                         old_stack.pop()
-                    old_stack.append((indent_here, kind_here))
+                    if kind_here is not None:
+                        old_stack.append((indent_here, kind_here))
                 if prefix in (" ", "+"):
                     while new_stack and new_stack[-1][0] >= indent_here:
                         new_stack.pop()
-                    new_stack.append((indent_here, kind_here))
+                    if kind_here is not None:
+                        new_stack.append((indent_here, kind_here))
             if prefix in (" ", "+"):
                 new_lineno += 1
     return False
@@ -1360,6 +1477,7 @@ def evaluate_diff_ast_ratchet(
         path for path in files if _is_test_file(path)
     }
     diff_scopes = _diff_decl_scopes(diff_text, fallback_path=fallback_path)
+    ast_cache = _AstFileCache()
 
     def _scope_for_decl(path: str, text: str, lineno: int | None, *, added_line: bool) -> str | None:
         match = _DECL_RE.match(text)
@@ -1370,7 +1488,9 @@ def evaluate_diff_ast_ratchet(
         # into a nested local function at the same line number is misread as a local helper and A1
         # is silently skipped.
         if project_root is not None and added_line:
-            scope = _decl_scope_from_ast(project_root, path, match.group("name"), lineno)
+            scope = _decl_scope_from_ast(
+                project_root, path, match.group("name"), lineno, ast_cache=ast_cache
+            )
             if scope is not None:
                 return scope
         if lineno is None:
@@ -1439,9 +1559,12 @@ def evaluate_diff_ast_ratchet(
             public_only=True,
             project_root=project_root,
             fallback_path=fallback_path,
+            ast_cache=ast_cache,
         )
-        or _hunk_header_signature_changed(parsed.hunks, project_root=project_root)
-        or _ast_public_signature_change_hits(project_root, (*added, *removed))
+        or _hunk_header_signature_changed(
+            parsed.hunks, project_root=project_root, ast_cache=ast_cache
+        )
+        or _ast_public_signature_change_hits(project_root, added, ast_cache=ast_cache)
     )
     a1 = (
         added_public_def
@@ -1452,7 +1575,9 @@ def evaluate_diff_ast_ratchet(
         or signature_changed
     )
     a1_detail = "public API surface changed"
-    if not a1 and _api_decorator_changed(parsed.hunks, project_root=project_root):
+    if not a1 and _api_decorator_changed(
+        parsed.hunks, project_root=project_root, ast_cache=ast_cache
+    ):
         a1 = True
         a1_detail = (
             "Public method descriptor/decorator changed "
@@ -1477,8 +1602,8 @@ def evaluate_diff_ast_ratchet(
         any(_A3_RE.search(text) for _, text in changed)
         or any(_SUBPROCESS_EXEC_KWARG_RE.search(_strip_inline_comment(text)) for _, text in changed)
         or _changed_within_multiline(diff_text, _SUBPROCESS_CALL_RE)
-        or _ast_line_change_hits(project_root, added, _dangerous_call_lines)
-        or _ast_line_change_hits(project_root, removed, _dangerous_call_lines)
+        or _ast_line_change_hits(project_root, added, _dangerous_call_lines, ast_cache=ast_cache)
+        or _ast_line_change_hits(project_root, removed, _dangerous_call_lines, ast_cache=ast_cache)
     ):
         matched_triggers.append("A3")
         risk = _raise_to(risk, "A3", events, floor=RiskLevel.HIGH, detail="security/execution surface changed")
