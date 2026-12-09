@@ -6546,6 +6546,22 @@ def test_r14_ratchet_deleting_arg_in_multiline_subprocess_call_fires_a3(tmp_path
     assert out_comments.risk_after == RiskLevel.LOW
     assert out_comments.matched_triggers == []
 
+    # Deleting a `# subprocess call` comment above an untouched `subprocess.run(args)` also stays LOW [].
+    subproc_comment_old = (
+        "import subprocess\n"
+        "\n"
+        "def run_tool(args: list[str]) -> None:\n"
+        "    # subprocess call\n"
+        "    subprocess.run(args, check=True)\n"
+    )
+    out_subproc_comment = evaluate_diff_ast_ratchet(
+        current_risk=RiskLevel.LOW,
+        diff_text=diff(subproc_comment_old, comment_new, "pkg/run_tool.py"),
+        project_root=tmp_path,
+    )
+    assert out_subproc_comment.risk_after == RiskLevel.LOW
+    assert out_subproc_comment.matched_triggers == []
+
 
 def test_r14_isolated_verify_rehydrates_real_venv_when_git_tracks_venv_gitkeep(
     tmp_path, monkeypatch

@@ -9378,6 +9378,140 @@ def test_r14_checkout_no_overwrite_ignore_rejection_preserves_appended_build_log
     assert json.loads(meta_b.read_text(encoding="utf-8"))["base_commit"] == h1_sha
 
 
+def test_r14_checkout_rejection_with_third_commit_h3_preserves_worktree_and_backup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+
+    from oh_bros import native_verify
+
+    hydrate_cmd = (
+        f'"{sys.executable}" -c '
+        '"from pathlib import Path; '
+        "v = Path('version.txt').read_text(encoding='utf-8').strip(); "
+        "Path('generated.txt').write_text('gen-' + v + '\\n', encoding='utf-8')\""
+    )
+    paths, ledger, git_repo, h1_sha, h2_sha, tid_b, work_b, meta_b = _setup_r12_git_h1_h2(
+        tmp_path,
+        monkeypatch,
+        name="git_r14_third_commit_h3",
+        run_id="r-r14-third-h3",
+        gitignore="*.log\n",
+        hydrate_cmd=hydrate_cmd,
+        baseline_required=False,
+    )
+    # Create an unrelated third commit H3 != H1 and H3 != H2 in the repo.
+    tree_h1 = subprocess.run(
+        ["git", "rev-parse", f"{h1_sha}^{{tree}}"],
+        cwd=git_repo,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    h3_sha = subprocess.run(
+        ["git", "commit-tree", tree_h1, "-p", h1_sha, "-m", "concurrent third commit H3"],
+        cwd=git_repo,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    assert h3_sha not in {h1_sha, h2_sha}
+
+    build_log = work_b / "build.log"
+    build_log.write_text("line-1\n", encoding="utf-8")
+
+    # Case 1: Checkout rejects while another process moved HEAD to unexpected third commit H3.
+    git_calls: list[tuple[Any, ...]] = []
+    real_git = native_verify._git
+
+    def _spy_git_concurrent_h3(cwd: Path, *args: str) -> bytes:
+        git_calls.append((Path(cwd), *args))
+        if Path(cwd) == work_b and args[:3] == ("checkout", "--detach", "--no-overwrite-ignore"):
+            with build_log.open("a", encoding="utf-8") as fh:
+                fh.write("line-2-live\n")
+            subprocess.run(
+                ["git", "update-ref", "--no-deref", "HEAD", h3_sha],
+                cwd=work_b,
+                check=True,
+                capture_output=True,
+            )
+            raise RuntimeError("checkout rejected while concurrent process moved HEAD")
+        return real_git(cwd, *args)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(native_verify, "_git", _spy_git_concurrent_h3)
+        ledger.ack_native_task("r-r14-third-h3", tid_b)
+        status, detail = native_verify.refresh_native_worktree_from_integration(
+            "r-r14-third-h3", tid_b, ledger, paths
+        )
+
+    assert status == "error", detail
+    assert (
+        f"concurrent HEAD change to unexpected commit {h3_sha[:12]} "
+        f"(expected {h1_sha[:12]} or {h2_sha[:12]})"
+    ) in detail
+    assert "recovery_backup_dir=" in detail
+    recovery_dir = Path(detail.split("recovery_backup_dir=", 1)[1].strip())
+    assert recovery_dir.is_dir()
+    manifest = json.loads((recovery_dir / "backup_manifest.json").read_text(encoding="utf-8"))
+    assert "generated.txt" in manifest["failed_files"]
+    assert any(h3_sha[:12] in err for err in manifest["rollback_errors"])
+    assert not any(
+        cwd == work_b and len(args) >= 2 and args[:2] == ["reset", "--hard"]
+        for cwd, *args in git_calls
+    )
+    assert not any(
+        cwd == work_b and len(args) >= 2 and args[:2] == ["checkout", "--force"]
+        for cwd, *args in git_calls
+    )
+    head_after = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=work_b, check=True, capture_output=True, text=True
+    ).stdout.strip()
+    assert head_after == h3_sha
+    assert build_log.read_text(encoding="utf-8") == "line-1\nline-2-live\n"
+    assert json.loads(meta_b.read_text(encoding="utf-8"))["base_commit"] == h1_sha
+
+    # Case 2: If reading HEAD after checkout failure fails/returns empty, preserve worktree & backup!
+    subprocess.run(
+        ["git", "update-ref", "--no-deref", "HEAD", h1_sha],
+        cwd=work_b,
+        check=True,
+        capture_output=True,
+    )
+    (work_b / "generated.txt").write_text("gen-v1\n", encoding="utf-8")
+    git_calls_2: list[tuple[Any, ...]] = []
+    checkout_failed = False
+
+    def _spy_git_head_unreadable(cwd: Path, *args: str) -> bytes:
+        nonlocal checkout_failed
+        git_calls_2.append((Path(cwd), *args))
+        if Path(cwd) == work_b and args[:3] == ("checkout", "--detach", "--no-overwrite-ignore"):
+            checkout_failed = True
+            with build_log.open("a", encoding="utf-8") as fh:
+                fh.write("line-3-live\n")
+            raise RuntimeError("checkout aborted")
+        if checkout_failed and Path(cwd) == work_b and args == ("rev-parse", "HEAD"):
+            return b""
+        return real_git(cwd, *args)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(native_verify, "_git", _spy_git_head_unreadable)
+        status2, detail2 = native_verify.refresh_native_worktree_from_integration(
+            "r-r14-third-h3", tid_b, ledger, paths
+        )
+
+    assert status2 == "error", detail2
+    assert "unable to verify HEAD after checkout failure" in detail2
+    assert "recovery_backup_dir=" in detail2
+    recovery_dir2 = Path(detail2.split("recovery_backup_dir=", 1)[1].strip())
+    assert recovery_dir2.is_dir()
+    assert not any(
+        cwd == work_b and len(args) >= 2 and args[:2] == ["reset", "--hard"]
+        for cwd, *args in git_calls_2
+    )
+    assert build_log.read_text(encoding="utf-8") == "line-1\nline-2-live\nline-3-live\n"
+
+
 def test_r14_pre_upgrade_baseline_matches_preserves_posix_backslash_manifest_key(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -9438,6 +9572,22 @@ def test_r14_pre_upgrade_baseline_matches_preserves_posix_backslash_manifest_key
             lambda _root, **_kw: {"a/b": h_sl},
         )
         assert runner._pre_upgrade_baseline_matches_integration(run_dir, int_snap, resume_base) is True
+
+    # 4. Absolute manifest key `/a/b` MUST return False even when both snapshots have `"a/b"` with matching SHA.
+    manifest_path.write_text(
+        json.dumps({"files": {"/a/b": {"new_sha256": h_sl}}}),
+        encoding="utf-8",
+    )
+    for is_win, os_name in ((False, "posix"), (True, "nt")):
+        with monkeypatch.context() as mp:
+            mp.setattr(runner, "IS_WINDOWS", is_win)
+            mp.setattr(os, "name", os_name)
+            mp.setattr(
+                runner,
+                "_bounded_filtered_snapshot_hashes",
+                lambda _root, **_kw: {"a/b": h_sl},
+            )
+            assert runner._pre_upgrade_baseline_matches_integration(run_dir, int_snap, resume_base) is False
 
 
 

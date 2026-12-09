@@ -2250,10 +2250,23 @@ def _refresh_git_native_worktree_from_integration(
         if checkout_started and not checked_out and work_head:
             try:
                 cur_head = _git(work, "rev-parse", "HEAD").decode("utf-8", "replace").strip()
-            except (OSError, ValueError, RuntimeError, SubprocessError):
+            except (OSError, ValueError, RuntimeError, SubprocessError) as head_exc:
                 cur_head = ""
-            if cur_head and cur_head != work_head:
-                checked_out = True
+                rollback_head_ok = False
+                rollback_errors.append(f"unable to verify HEAD after checkout failure: {head_exc}")
+            else:
+                if not cur_head:
+                    rollback_head_ok = False
+                    rollback_errors.append("unable to verify HEAD after checkout failure: empty HEAD")
+                elif cur_head != work_head:
+                    if cur_head == target_tip:
+                        checked_out = True
+                    else:
+                        rollback_head_ok = False
+                        rollback_errors.append(
+                            f"concurrent HEAD change to unexpected commit {cur_head[:12]} "
+                            f"(expected {work_head[:12]} or {target_tip[:12]})"
+                        )
         if checked_out and work_head:
             rollback_head_ok = False
             try:
