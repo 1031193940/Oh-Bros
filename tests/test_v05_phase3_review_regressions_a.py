@@ -5895,6 +5895,7 @@ def test_r12_nongit_apply_pins_gate_manifest_and_git_apply_verifies_target_branc
     git(git_repo, "add", "app.txt")
     git(git_repo, "commit", "-m", "init")
     base_sha = git(git_repo, "rev-parse", "HEAD").decode("ascii").strip()
+    default_ref = git(git_repo, "rev-parse", "--symbolic-full-name", "HEAD").decode("ascii").strip()
     git(git_repo, "branch", "other-branch", base_sha)
 
     int_wt = tmp_path / "git-apply-int"
@@ -5944,9 +5945,9 @@ def test_r12_nongit_apply_pins_gate_manifest_and_git_apply_verifies_target_branc
     assert git(git_repo, "rev-parse", "HEAD").decode("ascii").strip() == base_sha
 
     # Case B2: Branch switches right as `merge --ff-only` executes (post-merge target ref check catches it!).
-    default_ref = git(git_repo, "rev-parse", "--symbolic-full-name", "HEAD").decode("ascii").strip()
-    git(git_repo, "checkout", "master" if default_ref == "refs/heads/other-branch" else default_ref.removeprefix("refs/heads/"))
+    git(git_repo, "checkout", default_ref.removeprefix("refs/heads/"))
     orig_ref = git(git_repo, "rev-parse", "--symbolic-full-name", "HEAD").decode("ascii").strip()
+    assert orig_ref == default_ref
     assert orig_ref != "refs/heads/other-branch"
     applied_states.clear()
     real_git = integrator._git
@@ -6113,6 +6114,380 @@ def test_r12_ratchet_dedent_if_block_separate_deleted_lines_and_single_line_ast_
     assert "A1" not in big_out.matched_triggers
     assert parse_count <= 1, f"Expected <=1 ast.parse call on 250 single-line methods, got {parse_count}"
     assert elapsed_ms < 200.0, f"Expected fast single-pass evaluation on 250 methods, took {elapsed_ms:.1f}ms"
+
+
+def test_r13_ratchet_dunder_init_kwarg_deletion_fires_a1_and_comment_deletion_does_not_fire_a3(
+    tmp_path,
+):
+    # Part A (#1): Deleting a kwarg in the middle of a long public `Widget.__init__` signature
+    # (where `def __init__(` is outside the hunk body and `added` is empty) MUST trigger A1 via
+    # BOTH (1) post-edit AST deletion anchors (even without `@@` context) AND (2) diff-only hunk
+    # header context recognizing dunder methods (`__init__`, `__getitem__`, etc.) as public!
+    widget_old = (
+        "class Widget:\n"
+        "    def __init__(\n"
+        "        self,\n"
+        "        a: int = 0,\n"
+        "        b: int = 0,\n"
+        "        c: int = 0,\n"
+        "        d: int = 0,\n"
+        "        e: int = 0,\n"
+        "        f: int = 0,\n"
+        "        g: int = 0,\n"
+        "    ) -> None:\n"
+        "        pass\n"
+    )
+    widget_new = widget_old.replace("        f: int = 0,\n", "")
+    _write(tmp_path, "pkg/widget.py", widget_new)
+    out_ast = evaluate_diff_ast_ratchet(
+        current_risk=RiskLevel.LOW,
+        diff_text=diff(widget_old, widget_new, "pkg/widget.py"),
+        project_root=tmp_path,
+    )
+    assert "A1" in out_ast.matched_triggers
+    assert out_ast.risk_after == RiskLevel.HIGH
+
+    # Diff-only with Git-style `@@ ... @@ def __init__(` header (no `project_root`).
+    git_style_diff = (
+        "diff --git a/pkg/widget.py b/pkg/widget.py\n"
+        "--- a/pkg/widget.py\n"
+        "+++ b/pkg/widget.py\n"
+        "@@ -6,7 +6,6 @@     def __init__(\n"
+        "         c: int = 0,\n"
+        "         d: int = 0,\n"
+        "         e: int = 0,\n"
+        "-        f: int = 0,\n"
+        "         g: int = 0,\n"
+        "     ) -> None:\n"
+        "         pass\n"
+    )
+    out_header = evaluate_diff_ast_ratchet(
+        current_risk=RiskLevel.LOW,
+        diff_text=git_style_diff,
+    )
+    assert "A1" in out_header.matched_triggers
+    assert out_header.risk_after == RiskLevel.HIGH
+
+    # Negative control: deleting a kwarg in a private class's `__init__` does NOT trigger A1.
+    priv_old = widget_old.replace("class Widget:", "class _PrivateWidget:")
+    priv_new = widget_new.replace("class Widget:", "class _PrivateWidget:")
+    _write(tmp_path, "pkg/priv_widget.py", priv_new)
+    out_priv = evaluate_diff_ast_ratchet(
+        current_risk=RiskLevel.LOW,
+        diff_text=diff(priv_old, priv_new, "pkg/priv_widget.py"),
+        project_root=tmp_path,
+    )
+    assert "A1" not in out_priv.matched_triggers
+    assert out_priv.risk_after == RiskLevel.LOW
+
+    # Part B (#6): Deleting comments above an untouched `subprocess.run(args)` whose old deleted
+    # line numbers overlap the shifted post-edit `subprocess.run(args)` line MUST NOT trigger A3!
+    sub_old = (
+        "import subprocess\n"
+        "\n"
+        "def run_cmd(args: list[str]) -> None:\n"
+        "    # old note 1\n"
+        "    # old note 2\n"
+        "    # old note 3\n"
+        "    subprocess.run(args, check=True)\n"
+    )
+    sub_new = (
+        "import subprocess\n"
+        "\n"
+        "def run_cmd(args: list[str]) -> None:\n"
+        "    subprocess.run(args, check=True)\n"
+    )
+    _write(tmp_path, "pkg/runner.py", sub_new)
+    out_sub = evaluate_diff_ast_ratchet(
+        current_risk=RiskLevel.LOW,
+        diff_text=diff(sub_old, sub_new, "pkg/runner.py"),
+        project_root=tmp_path,
+    )
+    assert "A3" not in out_sub.matched_triggers
+    assert out_sub.matched_triggers == []
+    assert out_sub.risk_after == RiskLevel.LOW
+
+
+def test_r13_isolated_verify_rehydrates_unstamped_real_venv_preserves_internal_bin_symlink_and_nongit_allowed_links(
+    repo, tmp_path, monkeypatch
+):
+    from typing import Any
+
+    from oh_bros.workspace.hydrate import HydrationResult
+
+    # Part A (#2): Unstamped real `.venv` (with `pyvenv.cfg` / `Scripts/python.exe`) MUST be
+    # re-hydrated inside `verify_wt` instead of copied verbatim with hardcoded `int_wt` paths,
+    # while plain non-venv fixture `.venv/lib/marker.txt` continues to copy cleanly.
+    git_proj = tmp_path / "r13-git-proj"
+    git_proj.mkdir()
+    (git_proj / ".gitignore").write_text(".venv/\nnode_modules/\n", encoding="utf-8")
+    (git_proj / "app.txt").write_text("v1\n", encoding="utf-8")
+    git(git_proj, "init")
+    git(git_proj, "config", "user.name", "Test")
+    git(git_proj, "config", "user.email", "test@local")
+    git(git_proj, "config", "core.autocrlf", "false")
+    git(git_proj, "add", ".gitignore", "app.txt")
+    git(git_proj, "commit", "-m", "init")
+    head = git(git_proj, "rev-parse", "HEAD").decode("ascii").strip()
+
+    git_int = tmp_path / "r13-git-int"
+    git(git_proj, "worktree", "add", "--detach", str(git_int), head)
+    (git_int / ".venv" / "Scripts").mkdir(parents=True)
+    (git_int / ".venv" / "pyvenv.cfg").write_text("home = C:/Python\n", encoding="utf-8")
+    (git_int / ".venv" / "Scripts" / "python.exe").write_bytes(b"fake-int-python")
+    (git_int / ".venv" / "Scripts" / "pytest.exe").write_bytes(b"HARDCODED_INT_WT_PATH")
+
+    rehydrated_dirs: list[Path] = []
+    real_hydrate = integrator.hydrate_workspace
+
+    def fake_hydrate_real_venv(**kwargs: object) -> HydrationResult:
+        work_dir = Path(str(kwargs["work_dir"]))
+        rehydrated_dirs.append(work_dir)
+        (work_dir / ".venv" / "Scripts").mkdir(parents=True, exist_ok=True)
+        (work_dir / ".venv" / "pyvenv.cfg").write_text("home = C:/Python\n", encoding="utf-8")
+        (work_dir / ".venv" / "Scripts" / "pytest.exe").write_bytes(b"FRESH_VERIFY_WT_PATH")
+        return HydrationResult(ok=True, steps_run=["python:fresh_venv"])
+
+    monkeypatch.setattr(integrator, "hydrate_workspace", fake_hydrate_real_venv)
+    with integrator._isolated_verify_worktree(
+        int_wt_path=git_int,
+        project_root=git_proj,
+        base_commit=head,
+        expected_head=head,
+        copied_env_files=set(),
+        allowed_reparse_targets={},
+        allowed_reparse_identities={},
+        contract=ProjectContract(),
+    ) as verify_wt:
+        assert rehydrated_dirs == [verify_wt]
+        assert (verify_wt / ".venv" / "Scripts" / "pytest.exe").read_bytes() == b"FRESH_VERIFY_WT_PATH"
+    monkeypatch.setattr(integrator, "hydrate_workspace", real_hydrate)
+
+    # Part B (#3): Approved internal file symlink `node_modules/.bin/tool -> ../tool/bin/cli.js`
+    # is recreated as a relative symlink inside `verify_wt/node_modules` (NEVER pointing to `int_wt`
+    # and NEVER flattened into a standalone file when `os.symlink` is permitted).
+    nm_int = tmp_path / "r13-nm-int"
+    cli_js = nm_int / "node_modules" / "tool" / "bin" / "cli.js"
+    cli_js.parent.mkdir(parents=True)
+    cli_js.write_text("require('../lib/cli');\n", encoding="utf-8")
+    bin_dir = nm_int / "node_modules" / ".bin"
+    bin_dir.mkdir(parents=True)
+    tool_link = bin_dir / "tool"
+    st_cli = os.lstat(cli_js)
+    cli_norm = integrator._norm_link_target(str(cli_js.resolve()))
+    nm_targets = {"node_modules/.bin/tool": integrator._norm_link_target("../tool/bin/cli.js")}
+    nm_identities = {
+        "node_modules/.bin/tool": {
+            "target_realpath": cli_norm,
+            "target_dev": int(st_cli.st_dev),
+            "target_ino": int(st_cli.st_ino),
+            "target_is_dir": False,
+        }
+    }
+    try:
+        os.symlink("../tool/bin/cli.js", tool_link)
+        can_file_symlink = True
+    except (OSError, NotImplementedError):
+        can_file_symlink = False
+
+    if can_file_symlink:
+        dst_nm = tmp_path / "r13-nm-dst" / "node_modules"
+        created_links: dict[str, str] = {}
+        created_identities: dict[str, dict[str, Any]] = {}
+        integrator._copy_dir_strict_no_links(
+            nm_int / "node_modules",
+            dst_nm,
+            worktree_root=nm_int,
+            src_rel_prefix="node_modules",
+            allowed_reparse_targets=nm_targets,
+            allowed_reparse_identities=nm_identities,
+            created_links=created_links,
+            created_identities=created_identities,
+        )
+        dst_tool = dst_nm / ".bin" / "tool"
+        assert os.path.islink(dst_tool)
+        raw_dst_link = os.readlink(dst_tool)
+        assert not os.path.isabs(raw_dst_link)
+        assert dst_tool.resolve() == (dst_nm / "tool" / "bin" / "cli.js").resolve()
+        assert not dst_tool.resolve().is_relative_to(nm_int.resolve())
+        assert "node_modules/.bin/tool" in created_links
+        assert "node_modules/.bin/tool" in created_identities
+    else:
+        # Unprivileged Windows: verify BOTH relative-symlink attempt via monkeypatch AND OSError copy fallback.
+        tool_link.write_text("placeholder", encoding="utf-8")
+        dst_nm = tmp_path / "r13-nm-dst-win" / "node_modules"
+        real_is_link = integrator.is_reparse_or_symlink
+        real_readlink = os.readlink
+        real_approved = integrator._is_approved_reparse_link
+        real_symlink = os.symlink
+        symlink_calls: list[tuple[str, Path]] = []
+
+        def fake_is_link(p: Path) -> bool:
+            if p.resolve(strict=False) == tool_link.resolve(strict=False):
+                return True
+            return real_is_link(p)
+
+        def fake_readlink(p: object) -> str:
+            if Path(str(p)).resolve(strict=False) == tool_link.resolve(strict=False):
+                return "../tool/bin/cli.js"
+            return real_readlink(p)  # type: ignore[arg-type]
+
+        def fake_symlink(src: str, dst: Path, *args: object, **kwargs: object) -> None:
+            symlink_calls.append((src, Path(dst)))
+            raise OSError("WinError 1314 simulated")
+
+        monkeypatch.setattr(integrator, "is_reparse_or_symlink", fake_is_link)
+        monkeypatch.setattr(os, "readlink", fake_readlink)
+        monkeypatch.setattr(
+            integrator,
+            "_is_approved_reparse_link",
+            lambda wt, rel, targets, idents=None: (
+                rel == "node_modules/.bin/tool" or real_approved(wt, rel, targets, idents)
+            ),
+        )
+        monkeypatch.setattr(os, "symlink", fake_symlink)
+        integrator._copy_dir_strict_no_links(
+            nm_int / "node_modules",
+            dst_nm,
+            worktree_root=nm_int,
+            src_rel_prefix="node_modules",
+            allowed_reparse_targets=nm_targets,
+            allowed_reparse_identities=nm_identities,
+        )
+        monkeypatch.setattr(os, "symlink", real_symlink)
+        monkeypatch.setattr(os, "readlink", real_readlink)
+        monkeypatch.setattr(integrator, "is_reparse_or_symlink", real_is_link)
+        monkeypatch.setattr(integrator, "_is_approved_reparse_link", real_approved)
+        assert len(symlink_calls) == 1
+        rel_arg, dst_arg = symlink_calls[0]
+        assert not os.path.isabs(rel_arg)
+        assert rel_arg.replace("\\", "/") == "../tool/bin/cli.js"
+        assert dst_arg == dst_nm / ".bin" / "tool"
+        # Fallback copied target bytes cleanly when `os.symlink` raised OSError.
+        assert (dst_nm / ".bin" / "tool").read_text(encoding="utf-8") == "require('../lib/cli');\n"
+
+    # Part C (#4): Non-Git parallel verify threads `verify_allowed_reparse_targets` (from `verify_wt`
+    # re-hydration) into BOTH pre-check and post-check `_non_git_snapshot_symlinks` so valid
+    # re-hydrated `.venv` links succeed while unauthorized links still fail closed!
+    task = _low_risk_task(repo, "r13-nongit-allowed-links", checked=True)
+    task_id = str(task["task_id"])
+    (_worker_tree(task) / "value.txt").write_bytes(b"green\n")
+    assert harness.submit(task_id)["state"] == "succeeded"
+    _defer_accept(task)
+
+    shared_runtime = tmp_path / "shared-py-runtime"
+    shared_runtime.mkdir()
+    (shared_runtime / "python.txt").write_text("runtime\n", encoding="utf-8")
+    st_rt = os.lstat(shared_runtime)
+    rt_norm = integrator._norm_link_target(str(shared_runtime.resolve()))
+
+    def hydrate_with_venv_link(**kwargs: object) -> HydrationResult:
+        work_dir = Path(str(kwargs["work_dir"]))
+        attempt_dir = Path(str(kwargs["attempt_dir"]))
+        venv_dir = work_dir / ".venv"
+        venv_dir.mkdir(parents=True, exist_ok=True)
+        (venv_dir / "pyvenv.cfg").write_text("home = runtime\n", encoding="utf-8")
+        link_path = venv_dir / "bin"
+        if not os.path.lexists(link_path):
+            _make_directory_link(link_path, shared_runtime)
+        actual_norm = integrator._norm_link_target(os.readlink(link_path))
+        ident = {
+            "target_realpath": rt_norm,
+            "target_dev": int(st_rt.st_dev),
+            "target_ino": int(st_rt.st_ino),
+            "target_is_dir": True,
+        }
+        attempt_dir.mkdir(parents=True, exist_ok=True)
+        (attempt_dir / "hydration_manifest.json").write_text(
+            json.dumps(
+                {
+                    "steps_run": ["python:venv_link"],
+                    "allowed_reparse": [{"rel_path": ".venv/bin", "normalized_target": actual_norm, **ident}],
+                    "allowed_reparse_targets": {".venv/bin": actual_norm},
+                    "allowed_reparse_target_identities": {".venv/bin": ident},
+                    "copied_env_files": [],
+                    "extra_env_keys": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+        return HydrationResult(
+            ok=True,
+            steps_run=["python:venv_link"],
+            allowed_reparse={".venv/bin"},
+            allowed_reparse_targets={".venv/bin": actual_norm},
+            allowed_reparse_target_identities={".venv/bin": ident},
+            manifest_path=attempt_dir / "hydration_manifest.json",
+        )
+
+    def passing_verify(**_kwargs: object) -> verifier.VerificationSummary:
+        return verifier.VerificationSummary(
+            checks=[
+                verifier.VerificationCheckResult(
+                    id="probe-green", cmd="probe", exit_code=0, passed=True, mode="must_pass"
+                )
+            ],
+            all_passed=True,
+        )
+
+    monkeypatch.setattr(integrator, "hydrate_workspace", hydrate_with_venv_link)
+    monkeypatch.setattr(integrator, "verify_with_frozen_overlay", passing_verify)
+    ledger = harness.db()
+    ok_res = integrator.integrate_batch(RUN, ledger=ledger, parallel_hook=lambda *_: None)
+    assert ok_res.verification_passed is True, ok_res.verification_detail
+
+
+def test_r13_restore_respects_git_working_tree_encoding_utf16le(tmp_path):
+    # #5: `_restore_attributable_paths_safely` MUST restore regular files via filtered working-tree
+    # checkout (honoring `.gitattributes` `working-tree-encoding=UTF-16LE`), NOT raw `git show` UTF-8 bytes!
+    repo_dir = tmp_path / "u16-repo"
+    repo_dir.mkdir()
+    git(repo_dir, "init")
+    git(repo_dir, "config", "user.name", "Test")
+    git(repo_dir, "config", "user.email", "test@local")
+    git(repo_dir, "config", "core.autocrlf", "false")
+    orig_u16 = "hello-utf16\n".encode("utf-16-le")
+    updated_u16 = "updated-utf16\n".encode("utf-16-le")
+    (repo_dir / ".gitattributes").write_text(
+        "*.u16 working-tree-encoding=UTF-16LE eol=lf\n", encoding="utf-8"
+    )
+    (repo_dir / "data.u16").write_bytes(orig_u16)
+    git(repo_dir, "add", ".gitattributes", "data.u16")
+    git(repo_dir, "commit", "-m", "init utf16")
+    base_sha = git(repo_dir, "rev-parse", "HEAD").decode("ascii").strip()
+    # Sanity check: Git stores UTF-8 internally while disk uses UTF-16LE!
+    assert git(repo_dir, "show", f"{base_sha}:data.u16") == b"hello-utf16\n"
+
+    worker_wt = tmp_path / "u16-worker"
+    git(repo_dir, "worktree", "add", "--detach", str(worker_wt), base_sha)
+    (worker_wt / "data.u16").write_bytes(updated_u16)
+    patch = tmp_path / "u16.patch"
+    assert integrator.export_task_patch_git(worker_wt, base_sha, patch, write_scope=["data.u16"])
+
+    int_wt = tmp_path / "u16-int"
+    git(repo_dir, "worktree", "add", "-b", "oh-bros/u16/integration", str(int_wt), base_sha)
+    attr = integrator._compute_patch_attribution(int_wt, base_sha, patch, ["data.u16"])
+    assert attr.valid is True and attr.expected_entries is not None
+
+    git(int_wt, "apply", "--3way", "--index", "--whitespace=nowarn", str(patch))
+    assert (int_wt / "data.u16").read_bytes() == updated_u16
+
+    restored = integrator._restore_attributable_paths_safely(
+        int_wt,
+        base_sha,
+        ["data.u16"],
+        preimage_entries=attr.preimage_entries,
+        expected_entries=attr.expected_entries,
+        partial_expected_entries=attr.partial_expected_entries,
+        expected_unmerged_entries=attr.expected_unmerged_entries,
+        expected_conflict_wt=attr.expected_conflict_wt,
+        allow_added_expected=True,
+        strict=True,
+    )
+    assert restored is True
+    assert (int_wt / "data.u16").read_bytes() == orig_u16
+    assert git(int_wt, "status", "--porcelain=v1") == b""
+
 
 
 

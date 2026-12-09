@@ -8814,6 +8814,466 @@ def test_r12_bounded_observe_enforces_byte_budget_on_growth_and_digest_rejects_d
             runner._non_git_integration_snapshot_digest(run_dir, int_snap)
 
 
+# ── Codex Part B Round-13 Blind Review Regressions ───────────────────────────
+
+
+def test_r13_backup_mkdtemp_survives_gc_when_durable_copy_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import gc
+    import hashlib
+    import shutil
+
+    from oh_bros import native_verify
+
+    hydrate_cmd = (
+        f'"{sys.executable}" -c '
+        '"from pathlib import Path; '
+        "v = Path('version.txt').read_text(encoding='utf-8').strip(); "
+        "Path('generated.txt').write_text('gen-' + v + '\\n', encoding='utf-8'); "
+        "(Path('pre.log').write_text('pre-h2\\n', encoding='utf-8') if v == 'v2' else None)\""
+    )
+    paths, ledger, _repo, _h1_sha, _h2_sha, tid_b, work_b, _meta_b = _setup_r12_git_h1_h2(
+        tmp_path,
+        monkeypatch,
+        name="git_r13_mkdtemp_gc",
+        run_id="r-r13-mkdtemp-gc",
+        gitignore="*.log\n",
+        hydrate_cmd=hydrate_cmd,
+        baseline_required=True,
+    )
+    (work_b / "pre.log").write_bytes(b"precious-pre-h1\n")
+
+    real_restore = native_verify._restore_raw_file_inside
+
+    def _fail_pre_restore(root: Path, raw_rel: str, source: bytes | Path, *, mode: int | None = None) -> None:
+        if Path(root) == work_b and raw_rel == "pre.log":
+            raise PermissionError(13, "restore target locked", raw_rel)
+        real_restore(root, raw_rel, source, mode=mode)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(native_verify, "_restore_raw_file_inside", _fail_pre_restore)
+        mp.setattr(
+            native_verify.shutil,
+            "copytree",
+            Mock(side_effect=PermissionError(13, "run_dir read-only")),
+        )
+        mp.setattr(
+            native_verify,
+            "ensure_baseline",
+            lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("baseline boom")),
+        )
+        ledger.ack_native_task("r-r13-mkdtemp-gc", tid_b)
+        status, detail = native_verify.refresh_native_worktree_from_integration(
+            "r-r13-mkdtemp-gc", tid_b, ledger, paths
+        )
+
+    assert status == "error"
+    assert "recovery_backup_dir=" in detail
+    rec_dir = Path(detail.split("recovery_backup_dir=", 1)[1].strip())
+    try:
+        assert rec_dir.name.startswith("oh-bros-refresh-bak-")
+        # Force full GC: mkdtemp fallback dir MUST survive with zero TemporaryDirectory finalizer deletion!
+        gc.collect()
+        gc.collect()
+        assert rec_dir.is_dir(), f"Fallback backup dir vanished after GC: {rec_dir}"
+        manifest = json.loads((rec_dir / "backup_manifest.json").read_text(encoding="utf-8"))
+        assert "pre.log" in manifest["failed_files"]
+        entry = manifest["failed_files"]["pre.log"]
+        assert entry["sha256"] == hashlib.sha256(b"precious-pre-h1\n").hexdigest()
+        assert (rec_dir / entry["backup_file"]).read_bytes() == b"precious-pre-h1\n"
+    finally:
+        shutil.rmtree(rec_dir, ignore_errors=True)
+
+
+def test_r13_git_refresh_checkout_uses_no_overwrite_ignore(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+
+    from oh_bros import native_verify
+
+    hydrate_cmd = (
+        f'"{sys.executable}" -c '
+        '"from pathlib import Path; '
+        "v = Path('version.txt').read_text(encoding='utf-8').strip(); "
+        "Path('generated.txt').write_text('gen-' + v + '\\n', encoding='utf-8')\""
+    )
+    paths, ledger, git_repo, h1_sha, h2_sha, tid_b, work_b, meta_b = _setup_r12_git_h1_h2(
+        tmp_path,
+        monkeypatch,
+        name="git_r13_no_overwrite_ignore",
+        run_id="r-r13-no-ow-ignore",
+        gitignore="config.local\n",
+        hydrate_cmd=hydrate_cmd,
+        baseline_required=False,
+    )
+    # Advance integration branch so H2 starts tracking `config.local` (still ignored at H1).
+    run_row = ledger.get_run("r-r13-no-ow-ignore")
+    assert run_row is not None
+    int_branch = str(run_row["integration_branch"])
+    blob_sha = subprocess.run(
+        ["git", "hash-object", "-w", "--stdin"],
+        cwd=git_repo,
+        input="h2-tracked-default\n",
+        text=True,
+        check=True,
+        capture_output=True,
+    ).stdout.strip()
+    tmp_idx = tmp_path / "r13_h2_idx"
+    idx_env = {**os.environ, "GIT_INDEX_FILE": str(tmp_idx)}
+    subprocess.run(["git", "read-tree", h2_sha], cwd=git_repo, env=idx_env, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "update-index", "--add", "--cacheinfo", f"100644,{blob_sha},config.local"],
+        cwd=git_repo,
+        env=idx_env,
+        check=True,
+        capture_output=True,
+    )
+    tree_sha = subprocess.run(
+        ["git", "write-tree"], cwd=git_repo, env=idx_env, check=True, capture_output=True, text=True
+    ).stdout.strip()
+    h2_with_cfg = subprocess.run(
+        ["git", "commit-tree", tree_sha, "-p", h2_sha, "-m", "H2 tracks config.local"],
+        cwd=git_repo,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    subprocess.run(
+        ["git", "update-ref", f"refs/heads/{int_branch}", h2_with_cfg],
+        cwd=git_repo,
+        check=True,
+        capture_output=True,
+    )
+
+    (work_b / "config.local").write_text("local-secret-h1\n", encoding="utf-8")
+
+    git_calls: list[tuple[Any, ...]] = []
+    real_git = native_verify._git
+
+    def _spy_git(cwd: Path, *args: str) -> bytes:
+        git_calls.append((Path(cwd), *args))
+        return real_git(cwd, *args)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(native_verify, "_git", _spy_git)
+        ledger.ack_native_task("r-r13-no-ow-ignore", tid_b)
+        status, detail = native_verify.refresh_native_worktree_from_integration(
+            "r-r13-no-ow-ignore", tid_b, ledger, paths
+        )
+
+    assert status == "error", detail
+    assert "config.local" in detail
+    assert any(
+        cwd == work_b and args[:3] == ["checkout", "--detach", "--no-overwrite-ignore"]
+        for cwd, *args in git_calls
+    )
+    assert (work_b / "config.local").read_text(encoding="utf-8") == "local-secret-h1\n"
+    assert (work_b / "generated.txt").read_text(encoding="utf-8") == "gen-v1\n"
+    head_after = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=work_b, check=True, capture_output=True, text=True
+    ).stdout.strip()
+    assert head_after == h1_sha
+    assert json.loads(meta_b.read_text(encoding="utf-8"))["base_commit"] == h1_sha
+
+
+def test_r13_pre_checkout_dirty_conflict_does_not_overwrite_appended_ignored_log(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+
+    from oh_bros import native_verify
+
+    hydrate_cmd = (
+        f'"{sys.executable}" -c '
+        '"from pathlib import Path; '
+        "v = Path('version.txt').read_text(encoding='utf-8').strip(); "
+        "Path('generated.txt').write_text('gen-' + v + '\\n', encoding='utf-8')\""
+    )
+    paths, ledger, _repo, _h1_sha, _h2_sha, tid_b, work_b, _meta_b = _setup_r12_git_h1_h2(
+        tmp_path,
+        monkeypatch,
+        name="git_r13_live_log",
+        run_id="r-r13-live-log",
+        gitignore="*.log\n",
+        hydrate_cmd=hydrate_cmd,
+        baseline_required=False,
+    )
+    build_log = work_b / "build.log"
+    build_log.write_text("line-1\n", encoding="utf-8")
+
+    real_check_clean = native_verify._check_git_clean_head_and_index
+    check_calls = 0
+
+    def _append_log_and_stage(work: Path, *, expected_head: str | None = None) -> str | None:
+        nonlocal check_calls
+        if Path(work) == work_b:
+            check_calls += 1
+            if check_calls == 2:
+                # Concurrent writer appends to build.log AFTER backup and stages a tracked edit BEFORE checkout!
+                with build_log.open("a", encoding="utf-8") as fh:
+                    fh.write("line-2-live\n")
+                blob_sha = subprocess.run(
+                    ["git", "hash-object", "-w", "--stdin"],
+                    cwd=work_b,
+                    input="staged-v1\n",
+                    text=True,
+                    check=True,
+                    capture_output=True,
+                ).stdout.strip()
+                subprocess.run(
+                    ["git", "update-index", "--cacheinfo", f"100644,{blob_sha},version.txt"],
+                    cwd=work_b,
+                    check=True,
+                    capture_output=True,
+                )
+        return real_check_clean(work, expected_head=expected_head)
+
+    git_calls: list[tuple[Any, ...]] = []
+    real_git = native_verify._git
+
+    def _spy_git(cwd: Path, *args: str) -> bytes:
+        git_calls.append((Path(cwd), *args))
+        return real_git(cwd, *args)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(native_verify, "_check_git_clean_head_and_index", _append_log_and_stage)
+        mp.setattr(native_verify, "_git", _spy_git)
+        ledger.ack_native_task("r-r13-live-log", tid_b)
+        status, detail = native_verify.refresh_native_worktree_from_integration(
+            "r-r13-live-log", tid_b, ledger, paths
+        )
+
+    assert status == "dirty_conflict", detail
+    assert check_calls == 2
+    assert not any(
+        cwd == work_b and len(args) >= 1 and args[0] == "checkout"
+        for cwd, *args in git_calls
+    )
+    assert build_log.read_text(encoding="utf-8") == "line-1\nline-2-live\n"
+    assert (work_b / "generated.txt").read_text(encoding="utf-8") == "gen-v1\n"
+
+
+def test_r13_keyboard_interrupt_during_h2_hydration_rolls_back_to_h1(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import gc
+    import shutil
+    import subprocess
+    import tempfile
+
+    from oh_bros import native_verify
+
+    hydrate_cmd = (
+        f'"{sys.executable}" -c '
+        '"from pathlib import Path; '
+        "v = Path('version.txt').read_text(encoding='utf-8').strip(); "
+        "Path('generated.txt').write_text('gen-' + v + '\\n', encoding='utf-8')\""
+    )
+    paths, ledger, _repo, h1_sha, _h2_sha, tid_b, work_b, meta_b = _setup_r12_git_h1_h2(
+        tmp_path,
+        monkeypatch,
+        name="git_r13_kb_interrupt",
+        run_id="r-r13-kb-int",
+        gitignore="*.log\n",
+        hydrate_cmd=hydrate_cmd,
+        baseline_required=False,
+    )
+    (work_b / "pre.log").write_text("precious-h1-log\n", encoding="utf-8")
+
+    # Part A: KeyboardInterrupt during H2 hydration rolls back HEAD to H1 and restores overwritten H1 ignored file!
+    def _interrupt_hydration(**kwargs: Any) -> Any:
+        wd = Path(kwargs["work_dir"])
+        (wd / "pre.log").write_text("corrupted-by-h2\n", encoding="utf-8")
+        (wd / "h2_only.log").write_text("h2-junk\n", encoding="utf-8")
+        raise KeyboardInterrupt("interrupted during H2 hydration")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(native_verify, "hydrate_workspace", _interrupt_hydration)
+        ledger.ack_native_task("r-r13-kb-int", tid_b)
+        with pytest.raises(KeyboardInterrupt, match="interrupted during H2 hydration"):
+            native_verify.refresh_native_worktree_from_integration("r-r13-kb-int", tid_b, ledger, paths)
+
+    head_after = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=work_b, check=True, capture_output=True, text=True
+    ).stdout.strip()
+    assert head_after == h1_sha
+    assert (work_b / "pre.log").read_text(encoding="utf-8") == "precious-h1-log\n"
+    assert (work_b / "generated.txt").read_text(encoding="utf-8") == "gen-v1\n"
+    assert not (work_b / "h2_only.log").exists()
+    assert json.loads(meta_b.read_text(encoding="utf-8"))["base_commit"] == h1_sha
+
+    # Part B: If rollback also fails under KeyboardInterrupt, backup dir is preserved (`cleanup_backup=False`)!
+    created_baks: list[Path] = []
+    real_mkdtemp = tempfile.mkdtemp
+    real_restore = native_verify._restore_raw_file_inside
+
+    def _spy_mkdtemp(*args: Any, **kwargs: Any) -> str:
+        d = real_mkdtemp(*args, **kwargs)
+        created_baks.append(Path(d))
+        return d
+
+    def _fail_pre_restore(root: Path, raw_rel: str, source: bytes | Path, *, mode: int | None = None) -> None:
+        if Path(root) == work_b and raw_rel == "pre.log":
+            raise PermissionError(13, "restore locked", raw_rel)
+        real_restore(root, raw_rel, source, mode=mode)
+
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(native_verify.tempfile, "mkdtemp", _spy_mkdtemp)
+            mp.setattr(native_verify, "hydrate_workspace", _interrupt_hydration)
+            mp.setattr(native_verify, "_restore_raw_file_inside", _fail_pre_restore)
+            mp.setattr(
+                native_verify.shutil,
+                "copytree",
+                Mock(side_effect=PermissionError(13, "run_dir read-only")),
+            )
+            with pytest.raises(KeyboardInterrupt, match="interrupted during H2 hydration"):
+                native_verify.refresh_native_worktree_from_integration("r-r13-kb-int", tid_b, ledger, paths)
+        gc.collect()
+        assert len(created_baks) == 1
+        assert created_baks[0].is_dir()
+        manifest = json.loads((created_baks[0] / "backup_manifest.json").read_text(encoding="utf-8"))
+        assert "pre.log" in manifest["failed_files"]
+    finally:
+        for d in created_baks:
+            shutil.rmtree(d, ignore_errors=True)
+
+
+def test_r13_unreadable_ignored_dir_scandir_permission_error_aborts_refresh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+
+    from oh_bros import native_verify
+
+    hydrate_cmd = (
+        f'"{sys.executable}" -c '
+        '"from pathlib import Path; '
+        "v = Path('version.txt').read_text(encoding='utf-8').strip(); "
+        "Path('generated.txt').write_text('gen-' + v + '\\n', encoding='utf-8')\""
+    )
+    paths, ledger, _repo, h1_sha, _h2_sha, tid_b, work_b, _meta_b = _setup_r12_git_h1_h2(
+        tmp_path,
+        monkeypatch,
+        name="git_r13_scandir_perm",
+        run_id="r-r13-scandir-perm",
+        gitignore="secret_dir/\n",
+        hydrate_cmd=hydrate_cmd,
+        baseline_required=False,
+    )
+    secret_dir = work_b / "secret_dir"
+    secret_dir.mkdir()
+    (secret_dir / "precious.txt").write_text("do-not-lose\n", encoding="utf-8")
+
+    real_scandir = os.scandir
+
+    def _deny_secret_dir(path: Any = ".") -> Any:
+        if Path(os.fspath(path)).name == "secret_dir":
+            raise PermissionError(13, "scandir denied on secret_dir", os.fspath(path))
+        return real_scandir(path)
+
+    # Direct `_walk_raw_extra_dir` MUST raise `PermissionError` (never swallow as a dir entry).
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "scandir", _deny_secret_dir)
+        with pytest.raises(PermissionError, match="scandir denied on secret_dir"):
+            native_verify._walk_raw_extra_dir(work_b, "secret_dir", set())
+
+    # Full refresh MUST abort cleanly BEFORE `git checkout` and restore removed H1 hydrated files!
+    git_calls: list[tuple[Any, ...]] = []
+    real_git = native_verify._git
+
+    def _spy_git(cwd: Path, *args: str) -> bytes:
+        git_calls.append((Path(cwd), *args))
+        return real_git(cwd, *args)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "scandir", _deny_secret_dir)
+        mp.setattr(native_verify, "_git", _spy_git)
+        ledger.ack_native_task("r-r13-scandir-perm", tid_b)
+        status, detail = native_verify.refresh_native_worktree_from_integration(
+            "r-r13-scandir-perm", tid_b, ledger, paths
+        )
+
+    assert status == "error"
+    assert "scandir denied on secret_dir" in detail
+    assert not any(
+        cwd == work_b and len(args) >= 1 and args[0] == "checkout"
+        for cwd, *args in git_calls
+    )
+    head_after = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=work_b, check=True, capture_output=True, text=True
+    ).stdout.strip()
+    assert head_after == h1_sha
+    assert (work_b / "generated.txt").read_text(encoding="utf-8") == "gen-v1\n"
+    assert (secret_dir / "precious.txt").read_text(encoding="utf-8") == "do-not-lose\n"
+
+
+def test_r13_runner_normalize_bounded_rel_preserves_posix_backslash_and_manifest_lstat_permission_error_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+
+    from oh_bros.workspace.isolation import WorkspaceSnapshotError
+
+    # Part A: Simulated POSIX MUST preserve literal backslashes in `_normalize_bounded_rel`
+    # and MUST NOT alias or merge `a\b` with `a/b` in `_compute_bounded_workspace_diff_sha256`!
+    h_bs = hashlib.sha256(b"backslash-file").hexdigest()
+    h_sl = hashlib.sha256(b"slash-file").hexdigest()
+    with monkeypatch.context() as mp:
+        mp.setattr(runner, "IS_WINDOWS", False)
+        mp.setattr(os, "name", "posix")
+        assert runner._normalize_bounded_rel(r"a\b") == r"a\b"
+        assert runner._normalize_bounded_rel("a/b") == "a/b"
+        assert runner._normalize_bounded_rel(r"a\b") != runner._normalize_bounded_rel("a/b")
+        d_both = runner._compute_bounded_workspace_diff_sha256(
+            tmp_path,
+            [r"a\b", "a/b"],
+            hashed_files={r"a\b": h_bs, "a/b": h_sl},
+            reparse_violations=set(),
+            remaining_bytes=1024,
+            eff_max_bytes=1024,
+        )
+        d_only_slash = runner._compute_bounded_workspace_diff_sha256(
+            tmp_path,
+            ["a/b"],
+            hashed_files={"a/b": h_sl},
+            reparse_violations=set(),
+            remaining_bytes=1024,
+            eff_max_bytes=1024,
+        )
+        assert d_both != d_only_slash
+
+    # Part B: `PermissionError` from `os.lstat(manifest_path)` MUST raise `WorkspaceSnapshotError`
+    # in BOTH `_non_git_integration_snapshot_digest` and `_pre_upgrade_baseline_matches_integration`!
+    run_dir = tmp_path / "run_r13_lstat_perm"
+    int_dir = run_dir / "integration"
+    int_snap = int_dir / "snapshot"
+    resume_base = tmp_path / "resume_r13_lstat_perm"
+    int_snap.mkdir(parents=True, exist_ok=True)
+    resume_base.mkdir(parents=True, exist_ok=True)
+    (int_snap / "app.py").write_text("X = 1\n", encoding="utf-8")
+    (resume_base / "app.py").write_text("X = 1\n", encoding="utf-8")
+    manifest_path = int_dir / "manifest.json"
+    manifest_path.write_text('{"files": {}}', encoding="utf-8")
+
+    real_lstat = os.lstat
+
+    def _deny_manifest_lstat(path: Any, *args: Any, **kwargs: Any) -> Any:
+        if not args and not kwargs and Path(os.fspath(path)) == manifest_path:
+            raise PermissionError(13, "lstat permission denied", os.fspath(path))
+        return real_lstat(path, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "lstat", _deny_manifest_lstat)
+        with pytest.raises(WorkspaceSnapshotError, match="Unable to stat integration manifest"):
+            runner._non_git_integration_snapshot_digest(run_dir, int_snap)
+        with pytest.raises(WorkspaceSnapshotError, match="Unable to stat integration manifest"):
+            runner._pre_upgrade_baseline_matches_integration(run_dir, int_snap, resume_base)
+
+
+
 
 
 

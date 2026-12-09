@@ -81,7 +81,7 @@ _HUNK_HEADER_RE = re.compile(
 _DIFF_GIT_PATH_RE = re.compile(r"^diff --git a/(?P<path>.+) b/(?P=path)$")
 # The trailing text Git appends after the closing `@@` is the enclosing declaration.
 _HUNK_PUBLIC_DECL_RE = re.compile(
-    r"^\s*(?:async\s+)?(?:def|class)\s+(?P<name>[A-Za-z_]\w*)\b"
+    r"^\s*(?:async\s+)?(?P<kind>def|class)\s+(?P<name>[A-Za-z_]\w*)\b"
 )
 # Signature-only line shapes (used when the hunk header names a public def/class but the opening
 # line itself is outside the hunk).  Body statements such as `return x` / `x = 1` never match.
@@ -440,7 +440,11 @@ def _hunk_header_signature_changed(
         if _is_test_file(hunk.path):
             continue
         match = _HUNK_PUBLIC_DECL_RE.match(hunk.context)
-        if match is None or not _is_public_name(match.group("name")):
+        if match is None:
+            continue
+        name = match.group("name")
+        is_class = match.group("kind") == "class"
+        if not (_is_public_name(name) if is_class else _is_public_member_name(name)):
             continue
         # An already-closed header (e.g. `def outer():` or `class Box:`) cannot continue a
         # multiline parameter list into the hunk body.
@@ -543,6 +547,7 @@ class _AstFileCache:
     """Per-evaluation cache of parsed Python source, AST, public signature lines, and decl scopes."""
 
     sources: dict[str, tuple[str | None, ast.AST | None]] = field(default_factory=dict)
+    public_sig_spans: dict[str, list[tuple[int, int]]] = field(default_factory=dict)
     public_sig_lines: dict[str, set[int]] = field(default_factory=dict)
     decl_scopes: dict[str, dict[tuple[str, int], str]] = field(default_factory=dict)
 
@@ -561,13 +566,23 @@ class _AstFileCache:
         self.sources[rel] = result
         return result
 
-    def get_public_sig_lines(self, project_root: Path, rel: str) -> set[int] | None:
-        if rel in self.public_sig_lines:
-            return self.public_sig_lines[rel]
+    def get_public_sig_spans(self, project_root: Path, rel: str) -> list[tuple[int, int]] | None:
+        if rel in self.public_sig_spans:
+            return self.public_sig_spans[rel]
         source, tree = self.get_source_and_tree(project_root, rel)
         if tree is None:
             return None
-        lines = _public_signature_lines(tree, source)
+        spans = _public_signature_spans(tree, source)
+        self.public_sig_spans[rel] = spans
+        return spans
+
+    def get_public_sig_lines(self, project_root: Path, rel: str) -> set[int] | None:
+        if rel in self.public_sig_lines:
+            return self.public_sig_lines[rel]
+        spans = self.get_public_sig_spans(project_root, rel)
+        if spans is None:
+            return None
+        lines = {lineno for start, end in spans for lineno in range(start + 1, end + 1)}
         self.public_sig_lines[rel] = lines
         return lines
 
@@ -648,15 +663,15 @@ def _header_colon_end_line_from_lines(
     return start_lineno
 
 
-def _public_signature_lines(tree: ast.AST, source: str | None = None) -> set[int]:
-    """Line numbers belonging strictly to multiline headers of public classes/functions/methods.
+def _public_signature_spans(tree: ast.AST, source: str | None = None) -> list[tuple[int, int]]:
+    """Inclusive `(start_lineno, header_end_lineno)` spans of multiline public class/def headers.
 
     Truncates every `ClassDef` and `FunctionDef`/`AsyncFunctionDef` span strictly at its header
     closing `:` (never extending into the first member's decorators or body), excludes private
     members and classes, and excludes function-local nested declarations.
     """
     lines: list[str] | None = source.splitlines(keepends=True) if source is not None else None
-    line_numbers: set[int] = set()
+    spans: list[tuple[int, int]] = []
 
     def _visit(stmts: Sequence[ast.stmt], *, in_class: bool) -> None:
         for node in stmts:
@@ -677,7 +692,8 @@ def _public_signature_lines(tree: ast.AST, source: str | None = None) -> set[int
                         end = getattr(h, "end_lineno", None) or getattr(h, "lineno", None)
                         if isinstance(end, int) and end > header_end:
                             header_end = end
-                line_numbers.update(range(node.lineno + 1, header_end + 1))
+                if header_end > node.lineno:
+                    spans.append((node.lineno, header_end))
                 _visit(node.body, in_class=True)
             elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 is_public = _is_public_member_name(node.name) if in_class else _is_public_name(node.name)
@@ -697,7 +713,8 @@ def _public_signature_lines(tree: ast.AST, source: str | None = None) -> set[int
                             end = getattr(sub, "end_lineno", None) or getattr(sub, "lineno", None)
                             if end is not None and end > header_end:
                                 header_end = end
-                line_numbers.update(range(node.lineno + 1, header_end + 1))
+                if header_end > node.lineno:
+                    spans.append((node.lineno, header_end))
                 # Never recurse into function bodies: nested `def`/`class` are function-local.
             else:
                 for attr in ("body", "orelse", "finalbody"):
@@ -714,17 +731,72 @@ def _public_signature_lines(tree: ast.AST, source: str | None = None) -> set[int
 
     if isinstance(tree, ast.Module):
         _visit(tree.body, in_class=False)
-    return line_numbers
+    return spans
+
+
+def _public_signature_lines(tree: ast.AST, source: str | None = None) -> set[int]:
+    """Line numbers belonging strictly to multiline headers of public classes/functions/methods."""
+    return {
+        lineno
+        for start, end in _public_signature_spans(tree, source)
+        for lineno in range(start + 1, end + 1)
+    }
+
+
+def _hunk_deletion_anchors(hunks: Sequence[_Hunk]) -> dict[str, list[tuple[int, int]]]:
+    """Post-edit `(before_line, after_line)` context pairs bracketing deleted code runs in hunks."""
+    anchors: dict[str, list[tuple[int, int]]] = {}
+    for hunk in hunks:
+        if not hunk.path or _is_test_file(hunk.path):
+            continue
+        cur_new = hunk.new_start
+        idx = 0
+        lines = hunk.lines
+        total = len(lines)
+        while idx < total:
+            prefix, _text = lines[idx]
+            if prefix == "-":
+                prev_is_ctx = idx > 0 and lines[idx - 1][0] == " "
+                run_has_code = False
+                while idx < total and lines[idx][0] == "-":
+                    if _is_code_line(lines[idx][1]):
+                        run_has_code = True
+                    idx += 1
+                next_is_ctx = idx < total and lines[idx][0] == " "
+                if run_has_code:
+                    if prev_is_ctx and next_is_ctx and cur_new > 1:
+                        anchors.setdefault(hunk.path, []).append((cur_new - 1, cur_new))
+                    elif hunk.new_count == 0 and hunk.new_start >= 1 and not prev_is_ctx and not next_is_ctx:
+                        anchors.setdefault(hunk.path, []).append((hunk.new_start, hunk.new_start + 1))
+                continue
+            if prefix in (" ", "+"):
+                cur_new += 1
+            idx += 1
+    return anchors
 
 
 def _ast_public_signature_change_hits(
     project_root: Path | None,
     lines: Sequence[tuple[str, str, int | None]],
     *,
+    hunks: Sequence[_Hunk] = (),
     ast_cache: _AstFileCache | None = None,
 ) -> bool:
     if project_root is None:
         return False
+
+    def _get_spans(rel: str) -> list[tuple[int, int]] | None:
+        if ast_cache is not None:
+            return ast_cache.get_public_sig_spans(project_root, rel)
+        source = _read_python_source(project_root, rel)
+        if source is None:
+            return None
+        try:
+            tree = ast.parse(source)
+        except (SyntaxError, ValueError):
+            return None
+        return _public_signature_spans(tree, source)
+
     for rel, line_numbers in _changed_lines_by_file(lines).items():
         if _is_test_file(rel):
             continue
@@ -733,14 +805,20 @@ def _ast_public_signature_change_hits(
             if pub_lines is not None and (line_numbers & pub_lines):
                 return True
             continue
-        source = _read_python_source(project_root, rel)
-        if source is None:
+        spans = _get_spans(rel)
+        if spans is not None and (
+            line_numbers & {ln for start, end in spans for ln in range(start + 1, end + 1)}
+        ):
+            return True
+    for rel, pairs in _hunk_deletion_anchors(hunks).items():
+        spans = _get_spans(rel)
+        if not spans:
             continue
-        try:
-            tree = ast.parse(source)
-        except (SyntaxError, ValueError):
-            continue
-        if line_numbers & _public_signature_lines(tree, source):
+        if any(
+            start <= before <= end and start <= after <= end
+            for before, after in pairs
+            for start, end in spans
+        ):
             return True
     return False
 
@@ -966,8 +1044,8 @@ def _is_public_name(name: str) -> bool:
 
 
 def _is_public_member_name(name: str) -> bool:
-    """Public method/attribute name: normal public names plus the conventional public dunders."""
-    return _is_public_name(name) or name in {"__init__", "__call__"}
+    """Public method/attribute name: normal public names plus Python dunder methods."""
+    return _is_public_name(name) or (len(name) > 4 and name.startswith("__") and name.endswith("__"))
 
 
 def _changed_within_multiline(
@@ -1564,7 +1642,9 @@ def evaluate_diff_ast_ratchet(
         or _hunk_header_signature_changed(
             parsed.hunks, project_root=project_root, ast_cache=ast_cache
         )
-        or _ast_public_signature_change_hits(project_root, added, ast_cache=ast_cache)
+        or _ast_public_signature_change_hits(
+            project_root, added, hunks=parsed.hunks, ast_cache=ast_cache
+        )
     )
     a1 = (
         added_public_def
@@ -1603,7 +1683,6 @@ def evaluate_diff_ast_ratchet(
         or any(_SUBPROCESS_EXEC_KWARG_RE.search(_strip_inline_comment(text)) for _, text in changed)
         or _changed_within_multiline(diff_text, _SUBPROCESS_CALL_RE)
         or _ast_line_change_hits(project_root, added, _dangerous_call_lines, ast_cache=ast_cache)
-        or _ast_line_change_hits(project_root, removed, _dangerous_call_lines, ast_cache=ast_cache)
     ):
         matched_triggers.append("A3")
         risk = _raise_to(risk, "A3", events, floor=RiskLevel.HIGH, detail="security/execution surface changed")

@@ -1448,12 +1448,8 @@ def _walk_raw_extra_dir(work: Path, dir_rel: str, out: set[str]) -> None:
     stack: list[tuple[Path, str]] = [(dir_path, dir_rel)]
     while stack:
         cur_dir, cur_rel = stack.pop()
-        try:
-            with os.scandir(_win32_verbatim_path(cur_dir)) as it:
-                entries = sorted(it, key=lambda e: e.name)
-        except OSError:
-            out.add(cur_rel)
-            continue
+        with os.scandir(_win32_verbatim_path(cur_dir)) as it:
+            entries = sorted(it, key=lambda e: e.name)
         if not entries:
             out.add(cur_rel)
             continue
@@ -1467,11 +1463,7 @@ def _walk_raw_extra_dir(work: Path, dir_rel: str, out: set[str]) -> None:
             if is_reparse_or_symlink(_win32_verbatim_path(child_path)):
                 out.add(child_rel)
                 continue
-            try:
-                is_dir = entry.is_dir(follow_symlinks=False)
-            except OSError:
-                out.add(child_rel)
-                continue
+            is_dir = entry.is_dir(follow_symlinks=False)
             if is_dir:
                 stack.append((child_path, child_rel))
             else:
@@ -2090,8 +2082,7 @@ def _refresh_git_native_worktree_from_integration(
     meta_written = False
     pre_refresh_extra_files: set[str] | None = None
     post_refresh_extra_files: set[str] | None = None
-    backup_td = tempfile.TemporaryDirectory(prefix="oh-bros-refresh-backup-")
-    backup_root = Path(backup_td.name)
+    backup_root = Path(tempfile.mkdtemp(prefix="oh-bros-refresh-bak-"))
     cleanup_backup = True
     remaining_backup_bytes = _MAX_REFRESH_BACKUP_BYTES
     backup_idx = 0
@@ -2146,7 +2137,7 @@ def _refresh_git_native_worktree_from_integration(
         if recheck_dirty is not None:
             raise _RefreshDirtyConflict(recheck_dirty)
         checked_out = True
-        _git(work, "checkout", "--detach", target_tip)
+        _git(work, "checkout", "--detach", "--no-overwrite-ignore", target_tip)
         _git(work, "reset", "--hard", target_tip)
         pre_extra_post_co = _git_untracked_and_ignored_files(work)
         hydration = hydrate_workspace(
@@ -2201,7 +2192,8 @@ def _refresh_git_native_worktree_from_integration(
         write_text_atomic(meta, json.dumps(new_hints))
         meta_written = True
         ledger.set_task_base_commit_used(task_id, target_tip)
-    except Exception as exc:
+    except BaseException as exc:
+        cleanup_backup = False
         is_dirty_conflict = isinstance(exc, _RefreshDirtyConflict)
         rollback_errors: list[str] = []
         if checked_out and pre_refresh_extra_files is not None:
@@ -2276,7 +2268,7 @@ def _refresh_git_native_worktree_from_integration(
                     f"HEAD mismatch after rollback: expected {work_head[:12]}, got {(actual_head or 'unknown')[:12]}"
                 )
 
-        all_backup_records: dict[str, _BackupRecord] = dict(pre_refresh_backups)
+        all_backup_records: dict[str, _BackupRecord] = dict(pre_refresh_backups) if checked_out else {}
         for orig_rel, rec in removed_hydrated:
             all_backup_records[orig_rel] = rec
         failed_restore_records: dict[str, _BackupRecord] = {}
@@ -2295,23 +2287,24 @@ def _refresh_git_native_worktree_from_integration(
                 except OSError as restore_exc:
                     failed_restore_records[orig_rel] = rec
                     rollback_errors.append(f"failed to restore H1 hydrated file '{orig_rel}': {restore_exc}")
-            for orig_rel, rec in sorted(pre_refresh_backups.items()):
-                try:
-                    if _matches_raw_regular_file_hash(work, orig_rel, rec.sha256, expected_mode=rec.mode):
+            if checked_out:
+                for orig_rel, rec in sorted(pre_refresh_backups.items()):
+                    try:
+                        if _matches_raw_regular_file_hash(work, orig_rel, rec.sha256, expected_mode=rec.mode):
+                            restored_rels.add(orig_rel)
+                            continue
+                        dst = _resolve_raw_inside(work, orig_rel)
+                        if dst is None:
+                            rollback_errors.append(f"refused unsafe H1 pre-existing restore path '{orig_rel}'")
+                            failed_restore_records[orig_rel] = rec
+                            continue
+                        _restore_raw_file_inside(work, orig_rel, rec.backup_file, mode=rec.mode)
                         restored_rels.add(orig_rel)
-                        continue
-                    dst = _resolve_raw_inside(work, orig_rel)
-                    if dst is None:
-                        rollback_errors.append(f"refused unsafe H1 pre-existing restore path '{orig_rel}'")
+                    except OSError as restore_exc:
                         failed_restore_records[orig_rel] = rec
-                        continue
-                    _restore_raw_file_inside(work, orig_rel, rec.backup_file, mode=rec.mode)
-                    restored_rels.add(orig_rel)
-                except OSError as restore_exc:
-                    failed_restore_records[orig_rel] = rec
-                    rollback_errors.append(
-                        f"failed to restore H1 pre-existing file '{orig_rel}': {restore_exc}"
-                    )
+                        rollback_errors.append(
+                            f"failed to restore H1 pre-existing file '{orig_rel}': {restore_exc}"
+                        )
             if not rollback_errors and meta_written:
                 try:
                     write_text_atomic(meta, old_meta_text)
@@ -2321,7 +2314,7 @@ def _refresh_git_native_worktree_from_integration(
             failed_restore_records.update(all_backup_records)
 
         if rollback_errors:
-            recovery_dir_str, cleanup_backup = _persist_git_recovery_backup(
+            recovery_dir_str, persisted_cleanup = _persist_git_recovery_backup(
                 backup_root=backup_root,
                 run_dir=run_dir,
                 run_id=run_id,
@@ -2333,17 +2326,23 @@ def _refresh_git_native_worktree_from_integration(
                 failed_records=failed_restore_records,
                 restored_rels=restored_rels,
             )
-            detail = (
-                f"{exc}; rollback failed: {'; '.join(rollback_errors)}; "
-                f"recovery_backup_dir={recovery_dir_str}"
-            )
-            return ("error", detail)
+            if isinstance(exc, Exception):
+                cleanup_backup = persisted_cleanup
+                detail = (
+                    f"{exc}; rollback failed: {'; '.join(rollback_errors)}; "
+                    f"recovery_backup_dir={recovery_dir_str}"
+                )
+                return ("error", detail)
+            raise
+        cleanup_backup = True
+        if not isinstance(exc, Exception):
+            raise
         if is_dirty_conflict:
             return ("dirty_conflict", str(exc))
         return ("error", str(exc))
     finally:
         if cleanup_backup:
-            backup_td.cleanup()
+            shutil.rmtree(backup_root, ignore_errors=True)
     return ("refreshed", f"Refreshed native Git worktree to integration tip {target_tip[:12]}.")
 
 

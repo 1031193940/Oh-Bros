@@ -1334,7 +1334,7 @@ def _read_bounded_manifest_bytes(
 
 
 def _normalize_bounded_rel(rel: str) -> str:
-    norm = rel.replace("\\", "/")
+    norm = rel.replace("\\", "/") if (IS_WINDOWS and os.name == "nt") else rel
     while norm.startswith("./") or norm.startswith("/"):
         norm = norm[2:] if norm.startswith("./") else norm[1:]
     return norm.rstrip("/")
@@ -1684,38 +1684,37 @@ def _non_git_integration_snapshot_digest(
     """Compute a deterministic digest of a non-Git integration snapshot and its manifest."""
     digest = hashlib.sha256()
     manifest_path = run_dir / "integration" / "manifest.json"
-    if os.path.lexists(manifest_path):
-        if is_reparse_or_symlink(manifest_path):
+    try:
+        st: os.stat_result | None = os.lstat(manifest_path)
+    except FileNotFoundError:
+        st = None
+    except OSError as exc:
+        raise WorkspaceSnapshotError(
+            f"Unable to stat integration manifest '{manifest_path}': {exc}"
+        ) from exc
+    if st is not None:
+        if stat.S_ISLNK(st.st_mode) or is_reparse_or_symlink(manifest_path):
             raise WorkspaceSnapshotError(
                 f"Refusing symlink/reparse integration manifest '{manifest_path}'."
             )
+        if not stat.S_ISREG(st.st_mode):
+            raise WorkspaceSnapshotError(
+                f"Refusing non-regular integration manifest '{manifest_path}'."
+            )
         try:
-            st = os.lstat(manifest_path)
+            manifest_bytes = _read_bounded_manifest_bytes(manifest_path)
         except FileNotFoundError:
-            st = None
+            manifest_bytes = None
+        except WorkspaceSnapshotError:
+            raise
         except OSError as exc:
             raise WorkspaceSnapshotError(
-                f"Unable to stat integration manifest '{manifest_path}': {exc}"
+                f"Unable to read integration manifest '{manifest_path}': {exc}"
             ) from exc
-        if st is not None:
-            if not stat.S_ISREG(st.st_mode):
-                raise WorkspaceSnapshotError(
-                    f"Refusing non-regular integration manifest '{manifest_path}'."
-                )
-            try:
-                manifest_bytes = _read_bounded_manifest_bytes(manifest_path)
-            except FileNotFoundError:
-                manifest_bytes = None
-            except WorkspaceSnapshotError:
-                raise
-            except OSError as exc:
-                raise WorkspaceSnapshotError(
-                    f"Unable to read integration manifest '{manifest_path}': {exc}"
-                ) from exc
-            if manifest_bytes is not None:
-                digest.update(b"manifest\x00")
-                digest.update(manifest_bytes)
-                digest.update(b"\x00")
+        if manifest_bytes is not None:
+            digest.update(b"manifest\x00")
+            digest.update(manifest_bytes)
+            digest.update(b"\x00")
     effective_excludes = _merge_integration_snapshot_excludes(exclude_patterns)
     hashes = _bounded_filtered_snapshot_hashes(
         int_snap,
@@ -1780,54 +1779,53 @@ def _pre_upgrade_baseline_matches_integration(
         return False
 
     manifest_path = run_dir / "integration" / "manifest.json"
-    if os.path.lexists(manifest_path):
-        if is_reparse_or_symlink(manifest_path):
+    try:
+        st: os.stat_result | None = os.lstat(manifest_path)
+    except FileNotFoundError:
+        st = None
+    except OSError as exc:
+        raise WorkspaceSnapshotError(
+            f"Unable to stat integration manifest '{manifest_path}': {exc}"
+        ) from exc
+    if st is not None:
+        if stat.S_ISLNK(st.st_mode) or is_reparse_or_symlink(manifest_path):
             raise WorkspaceSnapshotError(
                 f"Refusing symlink/reparse integration manifest '{manifest_path}'."
             )
+        if not stat.S_ISREG(st.st_mode):
+            raise WorkspaceSnapshotError(
+                f"Refusing non-regular integration manifest '{manifest_path}'."
+            )
         try:
-            st = os.lstat(manifest_path)
+            manifest_bytes = _read_bounded_manifest_bytes(manifest_path)
         except FileNotFoundError:
-            st = None
+            manifest_bytes = None
+        except WorkspaceSnapshotError:
+            raise
         except OSError as exc:
             raise WorkspaceSnapshotError(
-                f"Unable to stat integration manifest '{manifest_path}': {exc}"
+                f"Unable to read integration manifest '{manifest_path}': {exc}"
             ) from exc
-        if st is not None:
-            if not stat.S_ISREG(st.st_mode):
-                raise WorkspaceSnapshotError(
-                    f"Refusing non-regular integration manifest '{manifest_path}'."
-                )
+        if manifest_bytes is not None:
             try:
-                manifest_bytes = _read_bounded_manifest_bytes(manifest_path)
-            except FileNotFoundError:
-                manifest_bytes = None
-            except WorkspaceSnapshotError:
-                raise
-            except OSError as exc:
-                raise WorkspaceSnapshotError(
-                    f"Unable to read integration manifest '{manifest_path}': {exc}"
-                ) from exc
-            if manifest_bytes is not None:
-                try:
-                    manifest = json.loads(manifest_bytes.decode("utf-8"))
-                except ValueError:
+                manifest = json.loads(manifest_bytes.decode("utf-8"))
+            except ValueError:
+                return False
+            if not isinstance(manifest, dict):
+                return False
+            files_map = manifest.get("files")
+            if not isinstance(files_map, dict):
+                return False
+            for raw_rel, info in files_map.items():
+                if not isinstance(raw_rel, str) or not isinstance(info, dict) or "new_sha256" not in info:
                     return False
-                if not isinstance(manifest, dict):
-                    return False
-                files_map = manifest.get("files")
-                if not isinstance(files_map, dict):
-                    return False
-                for raw_rel, info in files_map.items():
-                    if not isinstance(raw_rel, str) or not isinstance(info, dict) or "new_sha256" not in info:
+                rel = raw_rel.replace("\\", "/")
+                expected_sha = info.get("new_sha256")
+                if expected_sha is None:
+                    if rel in resume_hashes or rel in int_hashes:
                         return False
-                    rel = raw_rel.replace("\\", "/")
-                    expected_sha = info.get("new_sha256")
-                    if expected_sha is None:
-                        if rel in resume_hashes or rel in int_hashes:
-                            return False
-                    elif resume_hashes.get(rel) != expected_sha or int_hashes.get(rel) != expected_sha:
-                        return False
+                elif resume_hashes.get(rel) != expected_sha or int_hashes.get(rel) != expected_sha:
+                    return False
 
     run_baseline = run_dir / "baseline_snapshot"
     if run_baseline.is_dir() and not is_reparse_or_symlink(run_baseline):

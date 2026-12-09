@@ -1252,29 +1252,53 @@ def _restore_attributable_paths_safely(
                 restored_all = False
                 continue
             if pre_entry.mode in ("100644", "100755"):
-                preimage_bytes = _git(worktree, "show", f"{base_head}:{rel}")
                 full = worktree.joinpath(*rel.split("/"))
                 full.parent.mkdir(parents=True, exist_ok=True)
-                with NamedTemporaryFile(dir=full.parent, delete=False) as temporary:
-                    temporary.write(preimage_bytes)
-                    staged = Path(temporary.name)
+                with TemporaryDirectory(prefix="oh-bros-restore-") as tmp_root:
+                    tmp_path = Path(tmp_root)
+                    tmp_wt = tmp_path / "wt"
+                    tmp_wt.mkdir()
+                    tmp_index = tmp_path / "index"
+                    git_dir = os.fsdecode(
+                        _git(worktree, "rev-parse", "--path-format=absolute", "--git-dir").rstrip(b"\r\n")
+                    )
+                    _git(worktree, "--git-dir", git_dir, "read-tree", base_head, index=tmp_index)
+                    _git(
+                        worktree,
+                        "--git-dir",
+                        git_dir,
+                        "--work-tree",
+                        str(tmp_wt),
+                        "--literal-pathspecs",
+                        "checkout",
+                        base_head,
+                        "--",
+                        rel,
+                        index=tmp_index,
+                    )
+                    checked_out = tmp_wt.joinpath(*rel.split("/"))
+                    with NamedTemporaryFile(dir=full.parent, delete=False) as temporary:
+                        staged = Path(temporary.name)
+                    try:
+                        shutil.copyfile(checked_out, staged)
+                        if sys.platform != "win32":
+                            os.chmod(staged, 0o755 if pre_entry.mode == "100755" else 0o644)
+                        if _capture_wt_snapshot(worktree, rel) != pre_snap:
+                            raise ValueError(
+                                f"Integration worktree path {rel} changed concurrently before atomic restore; "
+                                "refusing to overwrite worktree."
+                            )
+                        if sys.platform == "win32" and pre_snap.get("mode") == "120000":
+                            full.unlink(missing_ok=True)
+                        staged.replace(full)
+                    finally:
+                        staged.unlink(missing_ok=True)
                 try:
-                    if sys.platform != "win32":
-                        os.chmod(staged, 0o755 if pre_entry.mode == "100755" else 0o644)
-                    if _capture_wt_snapshot(worktree, rel) != pre_snap:
-                        raise ValueError(
-                            f"Integration worktree path {rel} changed concurrently before atomic restore; "
-                            "refusing to overwrite worktree."
-                        )
-                    if sys.platform == "win32" and pre_snap.get("mode") == "120000":
-                        full.unlink(missing_ok=True)
-                    staged.replace(full)
-                finally:
-                    staged.unlink(missing_ok=True)
-                try:
-                    _git(worktree, "update-index", "-q", "--ignore-missing", "--refresh")
+                    _git(worktree, "update-index", "-q", "--unmerged", "--ignore-missing", "--refresh")
                 except (RuntimeError, subprocess.TimeoutExpired):
-                    pass
+                    if strict:
+                        raise
+                    restored_all = False
             else:
                 if _capture_wt_snapshot(worktree, rel) != pre_snap:
                     raise ValueError(
@@ -3816,6 +3840,17 @@ def _raise_walk_error(exc: OSError) -> None:
     raise exc
 
 
+def _is_real_python_venv(venv_dir: Path) -> bool:
+    """True when `venv_dir` is an actual Python virtualenv whose scripts embed hardcoded paths."""
+    return (
+        (venv_dir / "pyvenv.cfg").is_file()
+        or os.path.lexists(venv_dir / "Scripts" / "python.exe")
+        or os.path.lexists(venv_dir / "Scripts" / "python")
+        or os.path.lexists(venv_dir / "bin" / "python")
+        or os.path.lexists(venv_dir / "bin" / "python3")
+    )
+
+
 def _copy_dir_strict_no_links(
     src_dir: Path,
     dst_dir: Path,
@@ -3825,7 +3860,13 @@ def _copy_dir_strict_no_links(
     allowed_reparse_targets: Mapping[str, str] | None = None,
     allowed_reparse_identities: Mapping[str, Mapping[str, Any]] | None = None,
     merge_missing: bool = False,
+    created_links: dict[str, str] | None = None,
+    created_identities: dict[str, dict[str, Any]] | None = None,
     _active_ancestors: frozenset[tuple[int, int]] = frozenset(),
+    _dep_src_root: Path | None = None,
+    _dep_dst_root: Path | None = None,
+    _dep_rel_prefix: str | None = None,
+    _pending_internal_links: list[tuple[str, Path, Path, Path]] | None = None,
 ) -> None:
     """Materialize an independent real copy of `src_dir` into `dst_dir`, failing closed on unapproved links or cycles."""
     if is_reparse_or_symlink(src_dir) or not src_dir.is_dir():
@@ -3847,12 +3888,26 @@ def _copy_dir_strict_no_links(
         dst_dir.mkdir(parents=True, exist_ok=True)
 
     prefix_clean = src_rel_prefix.rstrip("/")
+    is_top_call = _dep_src_root is None
+    dep_src_root = (_dep_src_root or src_dir).resolve()
+    dep_dst_root = (_dep_dst_root or dst_dir).resolve()
+    dep_rel_prefix = prefix_clean if _dep_rel_prefix is None else _dep_rel_prefix
+    pending_links = _pending_internal_links if _pending_internal_links is not None else []
 
     def _wt_rel_for(src: Path) -> str:
         if worktree_root is None or not prefix_clean:
             return ""
         sub_rel = src.relative_to(src_dir).as_posix()
         return f"{prefix_clean}/{sub_rel}" if sub_rel and sub_rel != "." else prefix_clean
+
+    def _dst_rel_for(dst: Path) -> str:
+        if not dep_rel_prefix:
+            return ""
+        try:
+            sub = (dst.parent.resolve() / dst.name).relative_to(dep_dst_root).as_posix()
+        except (OSError, ValueError):
+            return ""
+        return f"{dep_rel_prefix}/{sub}" if sub and sub != "." else dep_rel_prefix
 
     def _materialize_nested_link(
         src: Path, dst: Path, ancestors: frozenset[tuple[int, int]]
@@ -3896,13 +3951,40 @@ def _copy_dir_strict_no_links(
                 allowed_reparse_targets=allowed_reparse_targets,
                 allowed_reparse_identities=allowed_reparse_identities,
                 merge_missing=merge_missing,
+                created_links=created_links,
+                created_identities=created_identities,
                 _active_ancestors=ancestors,
+                _dep_src_root=dep_src_root,
+                _dep_dst_root=dep_dst_root,
+                _dep_rel_prefix=dep_rel_prefix,
+                _pending_internal_links=pending_links,
             )
         elif stat.S_ISREG(st_t.st_mode):
             if merge_missing and os.path.lexists(dst):
                 return
             dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(t_path, dst)
+            recreated_link = False
+            try:
+                t_resolved = t_path.resolve()
+                rel_in_dep = t_resolved.relative_to(dep_src_root)
+            except (OSError, ValueError):
+                rel_in_dep = None
+            if rel_in_dep is not None and rel_in_dep.parts:
+                dst_target = (dep_dst_root / rel_in_dep).resolve(strict=False)
+                try:
+                    dst_target.relative_to(dep_dst_root)
+                    rel_link = os.path.relpath(dst_target, dst.parent.resolve())
+                except (OSError, ValueError):
+                    rel_link = None
+                if rel_link and not os.path.isabs(rel_link):
+                    try:
+                        os.symlink(rel_link, dst)
+                        recreated_link = True
+                        pending_links.append((_dst_rel_for(dst), dst, dst_target, t_path))
+                    except (OSError, NotImplementedError):
+                        recreated_link = False
+            if not recreated_link:
+                shutil.copy2(t_path, dst)
         else:
             raise RuntimeError(
                 f"Approved nested symlink target is neither regular file nor directory: {src} -> {t_path}"
@@ -3950,6 +4032,28 @@ def _copy_dir_strict_no_links(
                 continue
             shutil.copy2(src, dst)
 
+    if is_top_call and pending_links:
+        for link_rel, dst_link, dst_target, orig_t_path in pending_links:
+            try:
+                if is_reparse_or_symlink(dst_target) or not dst_target.is_file():
+                    raise OSError("Internal link target missing or non-regular after dependency copy")
+                st_dst_t = os.lstat(dst_target)
+                norm_target = _norm_link_target(os.readlink(dst_link))
+                target_real = _norm_link_target(os.path.realpath(dst_target))
+            except OSError:
+                dst_link.unlink(missing_ok=True)
+                shutil.copy2(orig_t_path, dst_link)
+                continue
+            if created_links is not None and link_rel and norm_target:
+                created_links[link_rel] = norm_target
+            if created_identities is not None and link_rel and target_real:
+                created_identities[link_rel] = {
+                    "target_realpath": target_real,
+                    "target_dev": int(st_dst_t.st_dev),
+                    "target_ino": int(st_dst_t.st_ino),
+                    "target_is_dir": False,
+                }
+
 
 @contextmanager
 def _isolated_verify_worktree(
@@ -3962,6 +4066,8 @@ def _isolated_verify_worktree(
     allowed_reparse_targets: Mapping[str, str],
     allowed_reparse_identities: Mapping[str, Mapping[str, Any]] | None = None,
     contract: ProjectContract,
+    verify_allowed_reparse_targets: dict[str, str] | None = None,
+    verify_allowed_reparse_identities: dict[str, dict[str, Any]] | None = None,
 ) -> Iterator[Path]:
     """Snapshot `int_wt_path` into an isolated verification directory before `parallel_hook` starts.
 
@@ -3970,6 +4076,24 @@ def _isolated_verify_worktree(
     All approved dependency directories are materialized as independent real copies (never re-linked
     to shared live directories), and any walk/copy/link error fails verification closed.
     """
+    def _record_hydration_links(hy: Any) -> None:
+        if verify_allowed_reparse_targets is not None:
+            for raw_rel, target in getattr(hy, "allowed_reparse_targets", {}).items():
+                clean = _clean_relative_path(raw_rel).rstrip("/")
+                if (
+                    clean
+                    and not _has_dot_git_segment(clean)
+                    and isinstance(target, str)
+                    and target.strip()
+                ):
+                    verify_allowed_reparse_targets[clean] = _norm_link_target(target.strip())
+        if verify_allowed_reparse_identities is not None:
+            for raw_rel, raw_ident in getattr(hy, "allowed_reparse_target_identities", {}).items():
+                clean = _clean_relative_path(raw_rel).rstrip("/")
+                parsed = _parse_reparse_identity(raw_ident)
+                if clean and not _has_dot_git_segment(clean) and parsed is not None:
+                    verify_allowed_reparse_identities[clean] = parsed
+
     with TemporaryDirectory(prefix="oh-bros-verify-", ignore_cleanup_errors=True) as scratch:
         scratch_dir = Path(scratch).resolve()
         verify_wt = scratch_dir / "wt"
@@ -4017,10 +4141,13 @@ def _isolated_verify_worktree(
                             allowed_reparse_targets=allowed_reparse_targets,
                             allowed_reparse_identities=allowed_reparse_identities,
                             merge_missing=dst_exists,
+                            created_links=verify_allowed_reparse_targets,
+                            created_identities=verify_allowed_reparse_identities,
                         )
                     elif env_name == ".venv" and src_env.is_dir():
                         has_stamp = (src_env / ".oh-bros-hydrate.stamp").is_file()
-                        if has_stamp and not dst_exists:
+                        is_real_venv = _is_real_python_venv(src_env)
+                        if (has_stamp or is_real_venv) and not dst_exists:
                             hy = hydrate_workspace(
                                 project_root=project_root,
                                 work_dir=verify_wt,
@@ -4032,7 +4159,8 @@ def _isolated_verify_worktree(
                                 raise RuntimeError(
                                     f"Isolated verification worktree hydration failed: {hy.error}"
                                 )
-                        if not os.path.lexists(dst_env):
+                            _record_hydration_links(hy)
+                        if not is_real_venv and not os.path.lexists(dst_env):
                             _copy_dir_strict_no_links(
                                 src_env,
                                 dst_env,
@@ -4041,8 +4169,10 @@ def _isolated_verify_worktree(
                                 allowed_reparse_targets=allowed_reparse_targets,
                                 allowed_reparse_identities=allowed_reparse_identities,
                                 merge_missing=False,
+                                created_links=verify_allowed_reparse_targets,
+                                created_identities=verify_allowed_reparse_identities,
                             )
-                        elif dst_exists or not has_stamp:
+                        elif not is_real_venv and (dst_exists or not has_stamp):
                             _copy_dir_strict_no_links(
                                 src_env,
                                 dst_env,
@@ -4051,6 +4181,8 @@ def _isolated_verify_worktree(
                                 allowed_reparse_targets=allowed_reparse_targets,
                                 allowed_reparse_identities=allowed_reparse_identities,
                                 merge_missing=True,
+                                created_links=verify_allowed_reparse_targets,
+                                created_identities=verify_allowed_reparse_identities,
                             )
                     elif src_env.is_dir():
                         _copy_dir_strict_no_links(
@@ -4061,12 +4193,20 @@ def _isolated_verify_worktree(
                             allowed_reparse_targets=allowed_reparse_targets,
                             allowed_reparse_identities=allowed_reparse_identities,
                             merge_missing=dst_exists,
+                            created_links=verify_allowed_reparse_targets,
+                            created_identities=verify_allowed_reparse_identities,
                         )
             else:
                 verify_wt.mkdir(parents=True, exist_ok=True)
+                src_venv = int_wt_path / ".venv"
+                is_real_venv = (
+                    src_venv.is_dir()
+                    and not is_reparse_or_symlink(src_venv)
+                    and _is_real_python_venv(src_venv)
+                )
                 hydrate_venv = (
-                    (int_wt_path / ".venv" / ".oh-bros-hydrate.stamp").is_file()
-                    and not is_reparse_or_symlink(int_wt_path / ".venv")
+                    not is_reparse_or_symlink(src_venv)
+                    and ((src_venv / ".oh-bros-hydrate.stamp").is_file() or is_real_venv)
                 )
                 for dirpath, dirnames, filenames in os.walk(
                     int_wt_path, followlinks=False, onerror=_raise_walk_error
@@ -4101,6 +4241,21 @@ def _isolated_verify_worktree(
                                 src_rel_prefix=clean_rel,
                                 allowed_reparse_targets=allowed_reparse_targets,
                                 allowed_reparse_identities=allowed_reparse_identities,
+                                created_links=verify_allowed_reparse_targets,
+                                created_identities=verify_allowed_reparse_identities,
+                            )
+                            continue
+                        if rel in _HYDRATION_DIRS:
+                            dirnames.remove(name)
+                            _copy_dir_strict_no_links(
+                                src,
+                                dst,
+                                worktree_root=int_wt_path,
+                                src_rel_prefix=clean_rel,
+                                allowed_reparse_targets=allowed_reparse_targets,
+                                allowed_reparse_identities=allowed_reparse_identities,
+                                created_links=verify_allowed_reparse_targets,
+                                created_identities=verify_allowed_reparse_identities,
                             )
                             continue
                         dst.mkdir(parents=True, exist_ok=True)
@@ -4142,14 +4297,17 @@ def _isolated_verify_worktree(
                         raise RuntimeError(
                             f"Isolated verification snapshot hydration failed: {hy.error}"
                         )
-                    if not os.path.lexists(verify_wt / ".venv") and (int_wt_path / ".venv").is_dir():
+                    _record_hydration_links(hy)
+                    if not is_real_venv and not os.path.lexists(verify_wt / ".venv") and src_venv.is_dir():
                         _copy_dir_strict_no_links(
-                            int_wt_path / ".venv",
+                            src_venv,
                             verify_wt / ".venv",
                             worktree_root=int_wt_path,
                             src_rel_prefix=".venv",
                             allowed_reparse_targets=allowed_reparse_targets,
                             allowed_reparse_identities=allowed_reparse_identities,
+                            created_links=verify_allowed_reparse_targets,
+                            created_identities=verify_allowed_reparse_identities,
                         )
             yield verify_wt
         finally:
@@ -4325,16 +4483,31 @@ def _verify_integration(
     git_allowed_reparse_identities: dict[str, dict[str, Any]] = (
         _hydration_manifest_allowed_reparse_identities(run_dir) if base else {}
     )
+    non_git_allowed_reparse_targets: dict[str, str] = (
+        {} if base else _hydration_manifest_allowed_reparse_targets(run_dir)
+    )
+    non_git_allowed_reparse_identities: dict[str, dict[str, Any]] = (
+        {} if base else _hydration_manifest_allowed_reparse_identities(run_dir)
+    )
 
-    def _check_git_dirty(target_wt: Path = int_wt_path, *, isolated_copy: bool = False) -> list[str]:
+    def _check_git_dirty(
+        target_wt: Path = int_wt_path,
+        *,
+        isolated_copy: bool = False,
+        verify_allowed_targets: Mapping[str, str] | None = None,
+        verify_allowed_identities: Mapping[str, Mapping[str, Any]] | None = None,
+    ) -> list[str]:
         kwargs: dict[str, Any] = {}
         if git_managed_files:
             kwargs["managed_files"] = git_managed_files
-        if not isolated_copy:
-            if git_allowed_reparse_targets:
-                kwargs["allowed_reparse_targets"] = git_allowed_reparse_targets
-            if git_allowed_reparse_identities:
-                kwargs["allowed_reparse_identities"] = git_allowed_reparse_identities
+        eff_targets = verify_allowed_targets if isolated_copy else git_allowed_reparse_targets
+        eff_identities = (
+            verify_allowed_identities if isolated_copy else git_allowed_reparse_identities
+        )
+        if eff_targets:
+            kwargs["allowed_reparse_targets"] = eff_targets
+        if eff_identities:
+            kwargs["allowed_reparse_identities"] = eff_identities
         if kwargs:
             return _unexpected_git_status(target_wt, **kwargs)
         return _unexpected_git_status(target_wt)
@@ -4463,6 +4636,8 @@ def _verify_integration(
                     and (parsed := _parse_reparse_identity(raw_ident)) is not None
                 },
             }
+            non_git_allowed_reparse_targets = dict(allowed_reparse)
+            non_git_allowed_reparse_identities = dict(allowed_reparse_identities)
             created_symlinks = _non_git_snapshot_symlinks(
                 int_wt_path,
                 allowed_reparse,
@@ -4506,6 +4681,8 @@ def _verify_integration(
         *,
         verify_wt: Path = int_wt_path,
         verify_wt_initial_fp: str | None = None,
+        verify_allowed_targets: Mapping[str, str] | None = None,
+        verify_allowed_identities: Mapping[str, Mapping[str, Any]] | None = None,
     ) -> list[dict[str, Any]]:
         nonlocal proof_effective_checks, proof_frozen_paths
         checks_dicts: list[dict[str, Any]] = []
@@ -4595,7 +4772,10 @@ def _verify_integration(
                     )
                 else:
                     dirty_after = _check_git_dirty(
-                        verify_wt, isolated_copy=(verify_wt != int_wt_path)
+                        verify_wt,
+                        isolated_copy=(verify_wt != int_wt_path),
+                        verify_allowed_targets=verify_allowed_targets,
+                        verify_allowed_identities=verify_allowed_identities,
                     )
                     if dirty_after:
                         outcome.verification_passed = False
@@ -4610,7 +4790,11 @@ def _verify_integration(
                 after_post_drift = _non_git_manifest_postimage_drift(
                     run_dir, verify_wt, require_manifest=bool(integrated_writers)
                 )
-                after_links = _non_git_snapshot_symlinks(verify_wt, {})
+                after_links = _non_git_snapshot_symlinks(
+                    verify_wt,
+                    verify_allowed_targets or {},
+                    allowed_reparse_identities=verify_allowed_identities,
+                )
             except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
                 outcome.verification_passed = False
                 outcome.verification_detail = (
@@ -4651,6 +4835,8 @@ def _verify_integration(
         outcome.verification_detail = preflight_error
     else:
         outcome.verification_passed = True
+        verify_allowed_reparse_targets: dict[str, str] = {}
+        verify_allowed_reparse_identities: dict[str, dict[str, Any]] = {}
         verify_cm = (
             _isolated_verify_worktree(
                 int_wt_path=int_wt_path,
@@ -4661,14 +4847,16 @@ def _verify_integration(
                 allowed_reparse_targets=(
                     git_allowed_reparse_targets
                     if base
-                    else _hydration_manifest_allowed_reparse_targets(run_dir)
+                    else non_git_allowed_reparse_targets
                 ),
                 allowed_reparse_identities=(
                     git_allowed_reparse_identities
                     if base
-                    else _hydration_manifest_allowed_reparse_identities(run_dir)
+                    else non_git_allowed_reparse_identities
                 ),
                 contract=contract,
+                verify_allowed_reparse_targets=verify_allowed_reparse_targets,
+                verify_allowed_reparse_identities=verify_allowed_reparse_identities,
             )
             if parallel_hook is not None
             else nullcontext(int_wt_path)
@@ -4681,7 +4869,11 @@ def _verify_integration(
                     init_post_drift = _non_git_manifest_postimage_drift(
                         run_dir, verify_wt, require_manifest=bool(integrated_writers)
                     )
-                    init_links = _non_git_snapshot_symlinks(verify_wt, {})
+                    init_links = _non_git_snapshot_symlinks(
+                        verify_wt,
+                        verify_allowed_reparse_targets,
+                        allowed_reparse_identities=verify_allowed_reparse_identities,
+                    )
                     if init_links:
                         verify_wt_init_error = (
                             "Isolated non-Git verification worktree contained unexpected links before checks: "
@@ -4720,6 +4912,8 @@ def _verify_integration(
                             verify_extra_env,
                             verify_wt=verify_wt,
                             verify_wt_initial_fp=verify_wt_initial_fp,
+                            verify_allowed_targets=verify_allowed_reparse_targets,
+                            verify_allowed_identities=verify_allowed_reparse_identities,
                         )
                 finally:
                     if hook_thread is not None:
