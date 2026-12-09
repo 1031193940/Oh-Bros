@@ -811,6 +811,8 @@ def test_unmet_dependencies_block_transitive_descendant_after_ancestor_reopen(re
     c = _prep_task(ledger, repo, run_id, "c", access=AccessMode.READ_ONLY, depends_on=[b])
     for tid in (a, b, c):
         _accept(ledger, run_id, tid)
+    # Accepted WRITE ancestors must also be integrated before a descendant is considered ready.
+    ledger.mark_task_integrated(run_id=run_id, task_id=a, status="merged", commit_sha="a" * 40)
     assert ledger.get_unmet_dependencies(c) == []
 
     ledger.record_decision(
@@ -824,6 +826,7 @@ def test_unmet_dependencies_block_transitive_descendant_after_ancestor_reopen(re
     assert ledger.get_unmet_dependencies(c) == [a]
 
     _accept(ledger, run_id, a)
+    ledger.mark_task_integrated(run_id=run_id, task_id=a, status="merged", commit_sha="a" * 40)
     assert ledger.get_unmet_dependencies(c) == []
 
 
@@ -1526,6 +1529,7 @@ def test_native_ack_and_submit_block_on_reopened_transitive_ancestor(repo):
         ledger.set_task_paths(task_id, worktree_path=str(repo.parent / f"wt-{task_id}"))
     for task_id in (a, b):
         _accept(ledger, run_id, task_id)
+    ledger.mark_task_integrated(run_id=run_id, task_id=a, status="merged", commit_sha="a" * 40)
     assert ledger.get_unmet_dependencies(c) == []
 
     ledger.record_decision(
@@ -1582,12 +1586,13 @@ def test_native_ack_refreshes_non_git_write_worktree_when_helper_available(repo,
     ledger.set_task_paths(task_id, worktree_path=str(repo.parent / f"refresh-{task_id}"))
     calls: list[dict[str, object]] = []
 
-    def refresh(**kwargs: object) -> None:
+    def refresh(**kwargs: object) -> tuple[str, str]:
         calls.append(dict(kwargs))
+        return ("refreshed", "synced")
 
     monkeypatch.setattr(
         mcp_server.native_verify,
-        "refresh_non_git_native_worktree_from_integration",
+        "refresh_native_worktree_from_integration",
         refresh,
         raising=False,
     )
@@ -1714,7 +1719,7 @@ def test_bench_paired_summary_uses_exact_raw_duration_for_small_threshold(monkey
 
 def test_run_meta_suite_rejects_cleanup_only_regression(monkeypatch):
     reports = [
-        (0, {"ok": True, "suites": {"telemetry": {"ok": True, "errors": []}}}),
+        (0, {"ok": True, "suites": {"telemetry": {"ok": True, "checks_count": 2, "errors": []}}}),
         (
             1,
             {
@@ -1722,6 +1727,7 @@ def test_run_meta_suite_rejects_cleanup_only_regression(monkeypatch):
                 "suites": {
                     "telemetry": {
                         "ok": False,
+                        "checks_count": 2,
                         "errors": ["persisted check duration (999999s) exceeds measured wall clock (0.2s)"],
                         "temp_cleanup_errors": ["leftover temp tree"],
                     }
@@ -1738,7 +1744,7 @@ def test_run_meta_suite_rejects_cleanup_only_regression(monkeypatch):
 
 def test_run_meta_suite_accepts_defect_detected_without_cleanup_errors(monkeypatch):
     reports = [
-        (0, {"ok": True, "suites": {"telemetry": {"ok": True, "errors": []}}}),
+        (0, {"ok": True, "suites": {"telemetry": {"ok": True, "checks_count": 2, "errors": []}}}),
         (
             1,
             {
@@ -1746,6 +1752,7 @@ def test_run_meta_suite_accepts_defect_detected_without_cleanup_errors(monkeypat
                 "suites": {
                     "telemetry": {
                         "ok": False,
+                        "checks_count": 2,
                         "errors": ["persisted check duration (999999s) exceeds measured wall clock (0.2s)"],
                     }
                 },
@@ -1765,7 +1772,8 @@ def test_run_meta_suite_fails_when_healthy_control_has_cleanup_errors(monkeypatc
             0,
             {
                 "ok": False,
-                "suites": {"telemetry": {"ok": False, "errors": [], "temp_cleanup_errors": ["leak"]}},
+                "suites": {"telemetry": {"ok": False, "checks_count": 2, "errors": [],
+                                          "temp_cleanup_errors": ["leak"]}},
             },
         ),
         (
@@ -1796,3 +1804,524 @@ def test_bench_temp_base_fails_closed_when_configured_dir_uncreatable(tmp_path, 
     monkeypatch.setenv(env_name, str(blocker))
     with pytest.raises(OSError):
         bench._bench_temp_base()
+
+# ── R4 Part B: rollback ownership, atomic cancel and worktree safety ─────────
+
+
+def test_rollback_keeps_running_worktree_when_cancel_hits_revision_conflict(repo, monkeypatch):
+    paths = resolve_paths()
+    ledger = Ledger(paths.db_path)
+    run_id = "r-r4-rollback-running"
+    row, _ = ledger.prepare_task(
+        run_id=run_id,
+        request_id="running",
+        project_root=str(repo),
+        brief=TaskBrief(goal="running", access=AccessMode.WRITE, write_scope=["run.txt"]),
+        agent_id="native:self",
+        family="google",
+        model="gpt",
+        effort="high",
+    )
+    task_id = str(row["task_id"])
+    worktree = repo.parent / f"r4-running-{task_id}"
+    worktree.mkdir()
+    ledger.set_task_paths(task_id, worktree_path=str(worktree))
+    ledger.claim_task_attempt(task_id=task_id, account_key="openai:default", pid=os.getpid())
+    monkeypatch.setattr(mcp_server, "_cleanup_aborted_prepared_task", lambda *a, **k: False)
+
+    def refuse_cancel(**kwargs: object) -> dict[str, object]:
+        raise ConflictError("fixture revision conflict after concurrent claim")
+
+    monkeypatch.setattr(ledger, "record_decision", refuse_cancel)
+    problems = mcp_server._rollback_created_tasks(
+        ledger, [task_id], run_id=run_id, project_root=repo, paths=paths
+    )
+    assert worktree.is_dir(), "a still-running task must never lose its worktree"
+    assert any("cancel failed" in problem for problem in problems)
+    current = ledger.get_task(task_id)
+    assert current is not None and current["state"] == "running"
+
+
+def test_prepare_dag_rolls_back_when_post_commit_ratchet_read_fails(repo, monkeypatch):
+    def boom(self: Ledger, task_id: str) -> list[dict[str, object]]:
+        raise sqlite3.OperationalError("fixture post-commit ratchet read failure")
+
+    monkeypatch.setattr(Ledger, "get_risk_ratchet", boom)
+    result = json.loads(
+        mcp_server.oh_bros_prepare_dag(
+            "r-r4-ratchet-read", str(repo), "ratchet read", [_slice("one")]
+        )
+    )
+    assert result["ok"] is False
+    assert "fixture post-commit ratchet read failure" in str(result["error"])
+    ledger = Ledger(resolve_paths().db_path)
+    assert ledger.list_tasks("r-r4-ratchet-read") == []
+    assert ledger.list_scope_leases("r-r4-ratchet-read") == []
+
+
+def test_prepare_impl_never_claims_preexisting_task_for_rollback(repo):
+    first = harness.ok(
+        harness.prepare(repo, "preexisting-owned", agent="writer", acceptance_criteria=[harness.CHECK])
+    )
+    created: list[str] = []
+    reply = json.loads(
+        mcp_server._oh_bros_prepare_impl(
+            created_out=created,
+            run_id=harness.RUN,
+            request_id="preexisting-owned",
+            project_root=str(repo),
+            goal="preexisting-owned",
+            access="write",
+            agent="writer",
+            write_scope=["value.txt"],
+            acceptance_criteria=[harness.CHECK],
+            risk="medium",
+        )
+    )
+    assert reply["ok"] is True
+    assert reply["created"] is False
+    assert reply["task_id"] == first["task_id"]
+    assert created == [], "an idempotent replay must never be recorded as batch-created"
+
+    ledger = Ledger(resolve_paths().db_path)
+    problems = mcp_server._rollback_created_tasks(
+        ledger, created, run_id=harness.RUN, project_root=repo, paths=resolve_paths()
+    )
+    assert problems == []
+    assert ledger.get_task(first["task_id"]) is not None
+
+
+def test_prepare_ratchet_failure_cancels_task_claimed_after_commit(repo, monkeypatch):
+    claimed: list[str] = []
+
+    def claim_then_fail(self: Ledger, run_id: str, task_id: str, *args: object, **kwargs: object) -> None:
+        self.claim_task_attempt(task_id=task_id, account_key="openai:default", pid=os.getpid())
+        claimed.append(task_id)
+        raise sqlite3.OperationalError("fixture ratchet failure after concurrent claim")
+
+    monkeypatch.setattr(Ledger, "append_risk_ratchet", claim_then_fail)
+    reply = json.loads(
+        mcp_server.oh_bros_prepare(
+            "r-r4-ratchet-claim",
+            "ratchet-claim",
+            str(repo),
+            "harden auth boundary",
+            role="implement",
+            risk="low",
+            access="write",
+            agent="writer",
+            write_scope=["auth.py"],
+            acceptance_criteria=[harness.CHECK],
+        )
+    )
+    assert reply["ok"] is False
+    assert "risk ratchet" in reply["error"]
+    assert claimed
+    row = Ledger(resolve_paths().db_path).get_task(claimed[0])
+    assert row is not None and row["state"] == "cancelled"
+    assert Ledger(resolve_paths().db_path).list_scope_leases("r-r4-ratchet-claim") == []
+
+
+def test_prepare_idempotency_replay_rejects_foreign_project_root(repo):
+    first = harness.ok(
+        harness.prepare(repo, "root-replay", agent="writer", acceptance_criteria=[harness.CHECK])
+    )
+    other = repo.parent / "r4-foreign-root"
+    other.mkdir()
+    reply = json.loads(
+        mcp_server.oh_bros_prepare(
+            harness.RUN,
+            "root-replay",
+            str(other),
+            "root-replay",
+            access="write",
+            agent="writer",
+            write_scope=["value.txt"],
+            acceptance_criteria=[harness.CHECK],
+            risk="medium",
+        )
+    )
+    assert reply["ok"] is False
+    assert str(reply["error"]).startswith("project_root_mismatch")
+    assert "task_id" not in reply
+    ledger = Ledger(resolve_paths().db_path)
+    assert ledger.get_task(first["task_id"]) is not None
+
+
+def test_validated_run_id_rejects_symlinked_run_dir_alias(repo):
+    paths = resolve_paths()
+    paths.runs_dir.mkdir(parents=True, exist_ok=True)
+    target = paths.runs_dir / "r4-real-run"
+    target.mkdir()
+    alias = paths.runs_dir / "r4-alias-run"
+    if not _create_dir_link(alias, target):
+        pytest.skip("directory symlinks/junctions are not supported on this platform")
+    assert mcp_server._validated_run_id("r4-real-run", paths) == "r4-real-run"
+    with pytest.raises(ValueError, match="symlink|reparse|outside"):
+        mcp_server._validated_run_id("r4-alias-run", paths)
+
+
+def test_remove_created_worktree_surfaces_git_failure_even_after_rmtree(repo, tmp_path, monkeypatch):
+    paths = resolve_paths()
+    root = tmp_path / "r4-wt-root"
+    root.mkdir()
+    monkeypatch.setattr(mcp_server, "resolve_worktree_root", lambda *a, **k: root)
+    monkeypatch.setattr(mcp_server, "detect_git_repo", lambda *a, **k: (True, repo, "deadbeef"))
+    task_id = "t-r4-gitfail"
+    worktree = root / f"run-{task_id}-a1"
+    worktree.mkdir()
+    (worktree / ".git").write_text("gitdir: fixture", encoding="utf-8")
+
+    class _Failed:
+        returncode = 1
+        stdout = ""
+        stderr = "fixture git worktree remove failure"
+
+    monkeypatch.setattr(mcp_server, "_run_git", lambda *a, **k: _Failed())
+    problems = mcp_server._remove_created_native_worktree(worktree, repo, paths, task_id=task_id)
+    assert not worktree.exists()
+    assert any("git worktree remove failed" in problem for problem in problems)
+
+
+def test_cleanup_surfaces_task_dir_rmtree_failure(repo, monkeypatch):
+    paths = resolve_paths()
+    ledger = Ledger(paths.db_path)
+    run_id = "r-r4-cleanup-rmtree"
+    row, _ = ledger.prepare_task(
+        run_id=run_id,
+        request_id="rmtree",
+        project_root=str(repo),
+        brief=TaskBrief(goal="rmtree"),
+        agent_id="writer",
+        family="openai",
+        model=None,
+        effort=None,
+    )
+    task_id = str(row["task_id"])
+    task_dir = paths.runs_dir / run_id / "tasks" / task_id
+    task_dir.mkdir(parents=True)
+    (task_dir / "keep.txt").write_text("keep", encoding="utf-8")
+    real_rmtree = mcp_server.shutil.rmtree
+
+    def locked_rmtree(path: object, *args: object, **kwargs: object) -> None:
+        if Path(str(path)).name == task_id:
+            raise OSError("fixture locked task directory")
+        real_rmtree(path, *args, **kwargs)  # type: ignore[arg-type]
+
+    errors: list[str] = []
+    monkeypatch.setattr(mcp_server.shutil, "rmtree", locked_rmtree)
+    assert mcp_server._cleanup_aborted_prepared_task(
+        ledger, task_id, paths.runs_dir / run_id, runs_root=paths.runs_dir, errors=errors
+    ) is True
+    assert errors and "task directory removal failed" in errors[0]
+    assert ledger.get_task(task_id) is None
+
+
+# ── R4 Part B: native refresh gating for ack and direct submit ──────────────
+
+
+def _native_task(
+    ledger: Ledger,
+    repo: Path,
+    run_id: str,
+    request_id: str,
+    *,
+    depends_on: list[str] | None = None,
+    worktree: Path | None = None,
+) -> str:
+    row, _ = ledger.prepare_task(
+        run_id=run_id,
+        request_id=request_id,
+        project_root=str(repo),
+        brief=TaskBrief(
+            goal=request_id,
+            risk=RiskLevel.LOW,
+            access=AccessMode.WRITE,
+            write_scope=[f"{request_id}.txt"],
+            depends_on=depends_on or [],
+            acceptance_criteria=[CHECK],
+        ),
+        agent_id="native:self",
+        family="google",
+        model="gpt",
+        effort="high",
+    )
+    task_id = str(row["task_id"])
+    if worktree is not None:
+        worktree.mkdir(parents=True, exist_ok=True)
+        ledger.set_task_paths(task_id, worktree_path=str(worktree))
+    return task_id
+
+
+def test_native_ack_dirty_refresh_fails_closed_without_running(repo, monkeypatch):
+    paths = resolve_paths()
+    ledger = Ledger(paths.db_path)
+    run_id = "r-r4-native-ack-dirty"
+    worktree = repo.parent / "r4-native-ack-dirty-wt"
+    task_id = _native_task(ledger, repo, run_id, "ack-dirty", worktree=worktree)
+
+    monkeypatch.setattr(
+        mcp_server.native_verify,
+        "refresh_native_worktree_from_integration",
+        lambda **kwargs: "dirty_conflict",
+        raising=False,
+    )
+    reply = json.loads(mcp_server.oh_bros_native_ack(run_id, task_id))
+    assert reply["ok"] is False
+    assert "dirty_conflict" in reply["error"]
+    row = ledger.get_task(task_id)
+    assert row is not None and row["state"] == "prepared"
+    assert ledger.list_active_leases() == []
+
+
+def test_report_submit_direct_from_prepared_refreshes_integrated_upstream(repo, monkeypatch):
+    paths = resolve_paths()
+    ledger = Ledger(paths.db_path)
+    run_id = "r-r4-submit-refresh"
+    upstream = _prep_task(ledger, repo, run_id, "upstream", path="upstream.txt")
+    _accept(ledger, run_id, upstream)
+    ledger.mark_task_integrated(run_id=run_id, task_id=upstream, status="merged", commit_sha="a" * 40)
+    downstream = _native_task(
+        ledger, repo, run_id, "downstream", depends_on=[upstream],
+        worktree=repo.parent / "r4-submit-refresh-wt",
+    )
+    calls: list[dict[str, object]] = []
+
+    def dirty(**kwargs: object) -> str:
+        calls.append(dict(kwargs))
+        return "dirty_conflict"
+
+    monkeypatch.setattr(
+        mcp_server.native_verify, "refresh_native_worktree_from_integration", dirty, raising=False
+    )
+    reply = json.loads(mcp_server.oh_bros_report_submit(run_id, downstream, "## Status\ndone"))
+    assert reply["ok"] is False
+    assert "dirty_conflict" in reply["error"]
+    assert calls and calls[0]["task_id"] == downstream
+    row = ledger.get_task(downstream)
+    assert row is not None and row["state"] == "prepared"
+
+
+def test_legacy_boolean_refresh_false_with_dirty_worktree_fails_closed(repo, monkeypatch):
+    paths = resolve_paths()
+    ledger = Ledger(paths.db_path)
+    run_id = "r-r4-legacy-dirty"
+    worktree = repo.parent / "r4-legacy-dirty-wt"
+    task_id = _native_task(ledger, repo, run_id, "legacy-dirty", worktree=worktree)
+    (worktree / "legacy.txt").write_text("worker edit", encoding="utf-8")
+    snapshot = paths.runs_dir / run_id / "tasks" / task_id / "snapshots" / worktree.name
+    snapshot.mkdir(parents=True)
+    (snapshot / "legacy.txt").write_text("baseline", encoding="utf-8")
+
+    monkeypatch.setattr(
+        mcp_server.native_verify,
+        "refresh_native_worktree_from_integration",
+        None,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        mcp_server.native_verify,
+        "refresh_non_git_native_worktree_from_integration",
+        lambda **kwargs: False,
+        raising=False,
+    )
+    row = ledger.get_task(task_id)
+    assert row is not None
+    error = mcp_server._refresh_native_worktree_on_ack(
+        row, ledger.get_run(run_id), ledger=ledger, paths=paths
+    )
+    assert error is not None and "dirty_conflict" in error
+
+
+# ── R4 Part B: cap_mcp_json plan_ref priority ───────────────────────────────
+
+
+def test_cap_mcp_json_keeps_plan_ref_over_summary_and_run_id():
+    plan_ref = "/runs/r-4/" + ("p" * 3800) + "/dag_plan.json"
+    payload = {
+        "ok": True,
+        "run_id": "r-" + ("x" * 400),
+        "plan_ref": plan_ref,
+        "summary": "S" * 1200,
+        "blob": "X" * 4000,
+    }
+    parsed = json.loads(cap_mcp_json(payload))
+    assert len(json.dumps(parsed, ensure_ascii=False).encode("utf-8")) <= 4096
+    assert parsed["plan_ref"] == plan_ref
+    assert parsed["_truncated"] is True
+    assert "run_id" not in parsed  # run_id is dropped before plan_ref
+
+
+def test_cap_mcp_json_drops_summary_before_short_run_id():
+    plan_ref = "/runs/r-4/" + ("p" * 4005) + "/dag_plan.json"
+    payload = {
+        "ok": True,
+        "run_id": "r-short",
+        "plan_ref": plan_ref,
+        "summary": "S" * 1200,
+        "blob": "X" * 4000,
+    }
+    parsed = json.loads(cap_mcp_json(payload))
+    assert parsed["plan_ref"] == plan_ref
+    assert parsed["run_id"] == "r-short"
+    assert "summary" not in parsed
+
+
+# ── R4 Part B: ledger dependency parity + atomic queued claim ───────────────
+
+
+def test_unmet_write_ancestor_without_integration_log_is_blocked(repo):
+    ledger = Ledger(resolve_paths().db_path)
+    run_id = "r-r4-unmet-nolog"
+    ancestor = _prep_task(ledger, repo, run_id, "ancestor", path="ancestor.txt")
+    child = _prep_task(ledger, repo, run_id, "child", access=AccessMode.READ_ONLY, depends_on=[ancestor])
+    _accept(ledger, run_id, ancestor)
+    assert ledger.list_integrations(run_id) == []
+    assert ledger.get_unmet_dependencies(child) == [ancestor]
+    ledger.mark_task_integrated(run_id=run_id, task_id=ancestor, status="merged", commit_sha="a" * 40)
+    assert ledger.get_unmet_dependencies(child) == []
+
+
+def test_unmet_dependencies_treats_corrupt_depends_on_json_as_fail_closed(repo):
+    ledger = Ledger(resolve_paths().db_path)
+    run_id = "r-r4-corrupt-deps"
+    ancestor = _prep_task(ledger, repo, run_id, "ancestor", path="ancestor.txt")
+    child = _prep_task(ledger, repo, run_id, "child", access=AccessMode.READ_ONLY, depends_on=[ancestor])
+    with ledger._tx(immediate=True) as conn:
+        conn.execute("UPDATE tasks SET depends_on_json = ? WHERE task_id = ?", ('{"bad": 1}', ancestor))
+    assert ledger.get_unmet_dependencies(child) == ["<corrupt_depends_on>"]
+
+    with ledger._tx(immediate=True) as conn:
+        conn.execute("UPDATE tasks SET depends_on_json = ? WHERE task_id = ?", ("[1]", child))
+    assert ledger.get_unmet_dependencies(child) == ["<corrupt_depends_on>"]
+
+
+def test_try_claim_queued_attempt_rechecks_reopened_ancestor_atomically(repo):
+    ledger = Ledger(resolve_paths().db_path)
+    run_id = "r-r4-queued-recheck"
+    ancestor = _prep_task(ledger, repo, run_id, "ancestor", path="ancestor.txt")
+    child = _prep_task(ledger, repo, run_id, "child", access=AccessMode.READ_ONLY, depends_on=[ancestor])
+    _accept(ledger, run_id, ancestor)
+    ledger.mark_task_integrated(run_id=run_id, task_id=ancestor, status="merged", commit_sha="a" * 40)
+    assert ledger.get_unmet_dependencies(child) == []
+    ledger.enqueue_task_wait(task_id=child, bucket_key="openai:default", pid=os.getpid())
+    ledger.record_decision(
+        run_id=run_id,
+        task_id=ancestor,
+        expected_revision=int(ledger.get_task(ancestor)["revision"]),  # type: ignore[index]
+        decision=DecisionKind.CONTINUE,
+        feedback="reopen while child waits",
+    )
+    with pytest.raises(ConflictError, match="unmet dependencies"):
+        ledger.try_claim_queued_attempt(
+            task_id=child, bucket_key="openai:default", pid=os.getpid(), max_global=6, max_bucket=2
+        )
+    current = ledger.get_task(child)
+    assert current is not None and current["state"] == "queued"
+    assert ledger.list_active_leases() == []
+
+
+# ── R4 Part B: bench warm rounding, measured pairing, meta controls ─────────
+
+
+def test_bench_warm_review_component_never_rounds_sub_10x_speedup(monkeypatch):
+    monkeypatch.setattr(
+        bench, "run_quality_suite", lambda: {"ok": True, "total_fixtures": 30, "caught": 30}
+    )
+    monkeypatch.setattr(bench, "_warm_acp_savings_per_turn_s", lambda warm_acp: 8.49999856)
+    report = bench._bench_paired_summary(  # type: ignore[arg-type]
+        parallel_checks={"parallel_speedup": 2.0},
+        batch_integration={"verification_reduction_x": 4.0},
+        warm_acp={"process_warm_hit": True, "cold_turn_ms": 8500.0, "warm_turn_ms": 0.00144},
+        dag_runtime={"dead_air_ratio": 0.0},
+        shadow_guard={"unquarantined_misses": 0},
+    )
+    # Raw 2400 / 240.00000288 = 9.99999988x; intermediate rounding to 240.0 would falsely pass.
+    assert report["small_speedup"] == 10.0  # rounded display only
+    assert report["ok"] is False
+
+
+def test_bench_paired_summary_scales_components_from_measured_workload(monkeypatch):
+    monkeypatch.setattr(
+        bench, "run_quality_suite", lambda: {"ok": True, "total_fixtures": 30, "caught": 30}
+    )
+    common: dict[str, object] = {
+        "parallel_checks": {"parallel_speedup": 4.0},
+        "batch_integration": {"verification_reduction_x": 4.0},
+        "warm_acp": {"process_warm_hit": False, "cold_turn_ms": 0.0, "warm_turn_ms": 0.0},
+        "dag_runtime": {"dead_air_ratio": 0.0},
+        "shadow_guard": {"unquarantined_misses": 0},
+    }
+    nominal = bench._bench_paired_summary(**common)  # type: ignore[arg-type]
+    measured = bench._bench_paired_summary(  # type: ignore[arg-type]
+        **common,
+        measured_workload={
+            "ok": True,
+            "v04_wall_s": 4.0,
+            "v05_wall_s": 1.0,
+            "measured_speedup_x": 4.0,
+            "implementation_speedup_x": 2.0,
+            "orchestration_speedup_x": 2.0,
+        },
+    )
+    assert measured["provenance"] == "observed_components_plus_replay_model"
+    assert measured["replay_scaling"]["source"] == "measured_mini_workload"
+    assert measured["measured_mini_workload"]["measured_speedup_x"] == 4.0
+    assert (
+        measured["replay_estimates"]["small"]["v05_s"]
+        < nominal["replay_estimates"]["small"]["v05_s"]
+    )
+    assert all(est["label"] == "[estimate]" for est in measured["replay_estimates"].values())
+    assert measured["ok"] is True
+
+
+def test_measured_mini_workload_reports_real_serial_vs_optimized_pairing(tmp_path):
+    result = bench.measured_mini_workload(tmp_path)
+    assert result["ok"] is True
+    assert result["provenance"] == "measured_mini_workload"
+    assert result["v04_wall_s"] > result["v05_wall_s"] > 0
+    assert result["measured_speedup_x"] > 1.0
+    assert result["implementation_speedup_x"] > 1.0
+    assert result["orchestration_speedup_x"] > 1.0
+
+
+def test_run_meta_suite_rejects_empty_healthy_control(monkeypatch):
+    reports = [
+        (0, {}),
+        (
+            1,
+            {
+                "ok": False,
+                "suites": {
+                    "telemetry": {
+                        "ok": False,
+                        "checks_count": 2,
+                        "errors": ["persisted check duration (999999s) exceeds measured wall clock (0.2s)"],
+                    }
+                },
+            },
+        ),
+    ]
+    monkeypatch.setattr(bench, "_invoke_bench_cli", lambda argv: reports.pop(0))
+    result = bench.run_meta_suite()
+    assert result["ok"] is False
+    assert result["healthy_control"]["structure_ok"] is False
+
+
+def test_run_meta_suite_rejects_unrelated_negative_control_error(monkeypatch):
+    reports = [
+        (0, {"ok": True, "suites": {"telemetry": {"ok": True, "checks_count": 2, "errors": []}}}),
+        (
+            1,
+            {
+                "ok": False,
+                "suites": {
+                    "telemetry": {"ok": False, "checks_count": 2, "errors": ["None"]}
+                },
+            },
+        ),
+    ]
+    monkeypatch.setattr(bench, "_invoke_bench_cli", lambda argv: reports.pop(0))
+    result = bench.run_meta_suite()
+    assert result["ok"] is False
+    assert result["regressed_control"]["defect_errors"] == []

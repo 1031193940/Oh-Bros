@@ -850,30 +850,56 @@ def evaluate_diff_ast_ratchet(
         return diff_scopes.get((path, lineno, "added" if added_line else "removed"))
 
     # A1: public API / signature / exports / route / CLI registration change.
-    removed_defs: dict[str, str] = {}
-    added_defs: dict[str, str] = {}
-    removed_method_names: set[str] = set()
+    #
+    # Public and function-local declarations MUST stay separate for BOTH the added and removed side:
+    # a `def label()` moved from a class body into a function body is a real API removal (the local
+    # nested def must not mask it), while deleting a pure local `def helper()` is not an API change.
+    removed_public_defs: dict[str, str] = {}
+    added_public_defs: dict[str, str] = {}
+    removed_public_kinds: dict[str, str] = {}
     added_public_def = False
     added_public_method = False
     for path, text, _lineno in removed:
         match = _DECL_RE.match(text)
-        if match:
-            removed_defs[match.group("name")] = text.strip()
-            if _is_indented_public_method(path, text, _scope_for_decl(path, text, _lineno, added_line=False)):
-                removed_method_names.add(match.group("name"))
+        if match is None:
+            continue
+        name = match.group("name")
+        if not text[:1].isspace():
+            if match.group("kind") in ("def", "class") and _is_public_name(name):
+                removed_public_defs[name] = text.strip()
+                removed_public_kinds[name] = "def"
+        elif _is_indented_public_method(
+            path, text, _scope_for_decl(path, text, _lineno, added_line=False)
+        ):
+            removed_public_defs[name] = text.strip()
+            removed_public_kinds[name] = "method"
     for path, text, _lineno in added:
         match = _DECL_RE.match(text)
-        if match:
-            added_defs[match.group("name")] = text.strip()
-            if not text[:1].isspace() and not match.group("name").startswith("_"):
+        if match is None:
+            continue
+        name = match.group("name")
+        if not text[:1].isspace():
+            if match.group("kind") in ("def", "class") and _is_public_name(name):
+                added_public_defs[name] = text.strip()
                 added_public_def = True
-            if _is_indented_public_method(path, text, _scope_for_decl(path, text, _lineno, added_line=True)):
-                added_public_method = True
-    # Any public declaration that disappeared (and was not re-added) is a breaking API change.
+        elif _is_indented_public_method(
+            path, text, _scope_for_decl(path, text, _lineno, added_line=True)
+        ):
+            added_public_defs[name] = text.strip()
+            added_public_method = True
+    # Any public declaration that disappeared (and was not re-added as public) is a breaking change.
     removed_public_def = any(
-        _is_public_name(name) and name not in added_defs for name in removed_defs
+        kind == "def" and name not in added_public_defs
+        for name, kind in removed_public_kinds.items()
     )
-    removed_public_method = any(name not in added_defs for name in removed_method_names)
+    removed_public_method = any(
+        kind == "method" and name not in added_public_defs
+        for name, kind in removed_public_kinds.items()
+    )
+    signature_changed = any(
+        removed_public_defs[name] != added_public_defs[name]
+        for name in added_public_defs.keys() & removed_public_defs.keys()
+    )
     # A changed parameter line inside a multiline public `def`/`async def`/`class` signature is a
     # signature change even when the header itself is unchanged hunk context.  Three independent
     # detectors cover (a) the opening line being inside the hunk, (b) the public declaration being
@@ -890,7 +916,7 @@ def evaluate_diff_ast_ratchet(
         or added_public_method
         or removed_public_method
         or multiline_signature_changed
-        or any(removed_defs[name] != added_defs[name] for name in added_defs.keys() & removed_defs.keys())
+        or signature_changed
     )
     if not a1:
         a1 = any("__all__" in text for _, text in changed) or any(

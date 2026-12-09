@@ -1364,3 +1364,441 @@ def _ratchet_is_test_file(path: str) -> bool:
     from oh_bros.routing import ratchet
 
     return ratchet._is_test_file(path)
+
+
+# ── R4 Part A integrator.py: moved baselines, unresolved links, Git re-checks ─
+
+
+def test_task_starting_baseline_prefers_runner_moved_baselines_directory(tmp_path):
+    run_dir = tmp_path / "run"
+    task_id = "t-r4-baseline"
+    task_dir = run_dir / "tasks" / task_id / "a1" / "work"
+    task_dir.mkdir(parents=True)
+    moved = run_dir / "tasks" / task_id / "baselines" / task_dir.name
+    moved.mkdir(parents=True)
+    (moved / "x.txt").write_text("moved\n", encoding="utf-8")
+    sibling = task_dir.parent / f"{task_dir.name}.baseline"
+    sibling.mkdir()
+    (sibling / "x.txt").write_text("sibling\n", encoding="utf-8")
+
+    assert integrator._task_starting_baseline(
+        task_dir, run_dir=run_dir, task_id=task_id
+    ) == moved
+
+
+def test_task_starting_baseline_rejects_redirected_moved_baseline(tmp_path, monkeypatch):
+    run_dir = tmp_path / "run"
+    task_id = "t-r4-baseline-link"
+    task_dir = run_dir / "tasks" / task_id / "a1" / "work"
+    task_dir.mkdir(parents=True)
+    moved = run_dir / "tasks" / task_id / "baselines" / task_dir.name
+    moved.mkdir(parents=True)
+    sibling = task_dir.parent / f"{task_dir.name}.baseline"
+    sibling.mkdir()
+    monkeypatch.setattr(
+        integrator, "is_reparse_or_symlink", lambda path: Path(path) == moved
+    )
+
+    assert integrator._task_starting_baseline(
+        task_dir, run_dir=run_dir, task_id=task_id
+    ) == sibling
+
+
+@pytest.mark.parametrize(
+    "redirected",
+    ["run_dir", "integration", "snapshot", "worktree", "worktree_parent"],
+)
+def test_non_git_worktree_error_rejects_unresolved_symlink_components(
+    tmp_path, monkeypatch, redirected
+):
+    project = tmp_path / "project"
+    project.mkdir()
+    run_dir = tmp_path / "run"
+    snapshot = run_dir / "integration" / "snapshot"
+    snapshot.mkdir(parents=True)
+    targets = {
+        "run_dir": run_dir,
+        "integration": run_dir / "integration",
+        "snapshot": snapshot,
+        "worktree": snapshot,
+        "worktree_parent": snapshot.parent,
+    }
+    target = targets[redirected]
+    monkeypatch.setattr(
+        integrator, "is_reparse_or_symlink", lambda path: Path(path) == target
+    )
+
+    error = integrator._non_git_worktree_error(project, run_dir, snapshot)
+    assert error is not None
+    assert "symlink or reparse point" in error
+
+
+def test_git_hydration_moving_head_fails_closed(repo, monkeypatch):
+    harness.init_git(repo)
+    task = _git_checked_task(repo, "r4-hydration-head")
+    task_id = str(task["task_id"])
+    (_worker_tree(task) / "value.txt").write_bytes(b"green\n")
+    assert harness.submit(task_id)["state"] == "succeeded"
+    _defer_accept(task)
+
+    real_hydrate = integrator.hydrate_workspace
+
+    def moving_hydrate(**kwargs: object) -> object:
+        result = real_hydrate(**kwargs)  # type: ignore[arg-type]
+        work = Path(str(kwargs["work_dir"]))
+        (work / "hydration-moved.txt").write_text("moved\n", encoding="utf-8")
+        git(work, "add", "hydration-moved.txt")
+        git(
+            work,
+            "-c",
+            "user.name=Spec",
+            "-c",
+            "user.email=spec@example.test",
+            "commit",
+            "-m",
+            "hydration moved HEAD",
+        )
+        return result
+
+    monkeypatch.setattr(integrator, "hydrate_workspace", moving_hydrate)
+    result = integrator.integrate_batch(RUN, ledger=harness.db())
+    assert result.verification_passed is False
+    assert "Hydration moved the integration worktree HEAD" in result.verification_detail
+    assert not any(
+        row["passed"] for row in harness.db().list_integration_verifications(RUN)
+    )
+
+
+def test_git_parallel_hook_dirtying_worktree_fails_before_proof(repo, monkeypatch):
+    harness.init_git(repo)
+    task = _git_checked_task(repo, "r4-hook-dirty")
+    task_id = str(task["task_id"])
+    (_worker_tree(task) / "value.txt").write_bytes(b"green\n")
+    assert harness.submit(task_id)["state"] == "succeeded"
+    _defer_accept(task)
+
+    allow_hook_write = Event()
+    calls = {"n": 0}
+    real_unexpected_status = integrator._unexpected_git_status
+
+    def passing_verify(**_kwargs: object) -> object:
+        return verifier.VerificationSummary(
+            checks=[
+                verifier.VerificationCheckResult(
+                    id="probe-green", cmd="probe", exit_code=0, passed=True, mode="must_pass"
+                )
+            ],
+            all_passed=True,
+        )
+
+    def gated_status(tree: Path) -> list[str]:
+        calls["n"] += 1
+        if calls["n"] == 3:
+            # Call 1 is pre-hydration, 2 is post-hydration, 3 is the in-check cleanliness
+            # validation.  Let the hook dirty the tree only after call 3; the post-join re-check
+            # (call 4) is what must catch it.
+            allow_hook_write.set()
+            return []
+        return real_unexpected_status(tree)
+
+    def hook(tree: Path, _state_id: str, _digest: str) -> None:
+        assert allow_hook_write.wait(timeout=10)
+        (Path(tree) / "hook-created.txt").write_text("dirty\n", encoding="utf-8")
+
+    monkeypatch.setattr(integrator, "verify_with_frozen_overlay", passing_verify)
+    monkeypatch.setattr(integrator, "_unexpected_git_status", gated_status)
+    result = integrator.integrate_batch(
+        RUN, ledger=harness.db(), parallel_hook=hook
+    )
+    assert result.verification_passed is False
+    assert "parallel hook modified" in result.verification_detail.lower()
+    assert not (harness.area() / "proof.json").exists()
+    assert not any(
+        row["passed"] for row in harness.db().list_integration_verifications(RUN)
+    )
+
+
+def test_git_changed_files_failure_fails_closed_before_path_gates(repo, monkeypatch):
+    harness.init_git(repo)
+    task = _git_checked_task(repo, "r4-changed-files")
+    task_id = str(task["task_id"])
+    (_worker_tree(task) / "value.txt").write_bytes(b"green\n")
+    assert harness.submit(task_id)["state"] == "succeeded"
+    _defer_accept(task)
+
+    def boom(*_args: object, **_kwargs: object) -> list[str]:
+        raise RuntimeError("git diff failed")
+
+    monkeypatch.setattr(integrator, "_integrated_changed_files", boom)
+    result = integrator.integrate_batch(RUN, ledger=harness.db())
+    assert result.verification_passed is False
+    assert (
+        "Unable to determine integrated changed files for path gates"
+        in result.verification_detail
+    )
+    state, digest = harness.binding()
+    row = harness.db().get_integration_verification(
+        RUN, integration_state_id=state, spec_digest=digest
+    )
+    assert row is not None and bool(row["passed"]) is False
+
+
+def test_existing_frozen_manifest_expands_new_merged_frozen_paths(tmp_path):
+    run_dir = tmp_path / "run"
+    baseline = run_dir / "baseline_snapshot"
+    _write(baseline, "tests/a.py", "def test_a():\n    assert True\n")
+    _write(baseline, "tests/b.py", "def test_b():\n    assert True\n")
+    freeze = run_dir / "frozen_tests"
+    freeze.mkdir(parents=True)
+    (freeze / "manifest.json").write_text(
+        json.dumps(
+            {
+                "patterns": ["tests/a.py"],
+                "files": {
+                    "tests/a.py": hashlib.sha256(
+                        (baseline / "tests/a.py").read_bytes()
+                    ).hexdigest()
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    project = tmp_path / "project"
+    project.mkdir()
+
+    resolved = integrator._resolve_integration_freeze_dir(
+        run_dir,
+        project_root=project,
+        int_wt=project,
+        base_commit=None,
+        frozen_paths=["tests/a.py", "tests/b.py"],
+    )
+    assert resolved == freeze
+    manifest = json.loads((freeze / "manifest.json").read_text(encoding="utf-8"))
+    assert set(manifest["patterns"]) == {"tests/a.py", "tests/b.py"}
+    assert "tests/b.py" in manifest["files"]
+
+
+def test_non_git_apply_ignores_baseline_excluded_files(tmp_path):
+    run_dir = tmp_path / "run"
+    baseline = run_dir / "baseline_snapshot"
+    contract = json.dumps({"snapshot_exclude": ["cache/"]})
+    _write(baseline, "dep.txt", "stable\n")
+    _write(baseline, ".oh-bros.yaml", contract)
+    project = tmp_path / "project"
+    _write(project, "dep.txt", "stable\n")
+    _write(project, ".oh-bros.yaml", contract)
+    _write(project, ".env", "PIN=731\n")
+    _write(project, ".env.production", "PIN=999\n")
+    _write(project, "cache/entry.txt", "cache\n")
+    _write(project, ".ohbros.tmp", "scratch\n")
+
+    assert integrator._non_git_apply_unlisted_drift(run_dir, project, set()) == []
+
+
+def _make_directory_link(link: Path, target: Path) -> None:
+    try:
+        os.symlink(target, link, target_is_directory=True)
+        return
+    except (OSError, NotImplementedError):
+        pass
+    created = subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+        capture_output=True,
+        text=True,
+    )
+    if created.returncode != 0:
+        pytest.skip("directory symlinks/junctions are not supported on this platform")
+
+
+def test_non_git_apply_detects_new_unlisted_symlink(tmp_path):
+    run_dir = tmp_path / "run"
+    baseline = run_dir / "baseline_snapshot"
+    _write(baseline, "dep.txt", "stable\n")
+    project = tmp_path / "project"
+    _write(project, "dep.txt", "stable\n")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "payload.txt").write_text("outside\n", encoding="utf-8")
+    _make_directory_link(project / "newlink", outside)
+
+    drift = integrator._non_git_apply_unlisted_drift(run_dir, project, set())
+    assert "newlink" in drift
+
+
+def test_hydration_managed_files_never_count_as_unlisted_drift(repo, monkeypatch):
+    task = _low_risk_task(repo, "r4-hydration-managed", checked=True)
+    task_id = str(task["task_id"])
+    (_worker_tree(task) / "value.txt").write_bytes(b"green\n")
+    assert harness.submit(task_id)["state"] == "succeeded"
+    _defer_accept(task)
+
+    real_hydrate = integrator.hydrate_workspace
+
+    def copying_hydrate(**kwargs: object) -> object:
+        result = real_hydrate(**kwargs)  # type: ignore[arg-type]
+        work = Path(str(kwargs["work_dir"]))
+        attempt = Path(str(kwargs["attempt_dir"]))
+        (work / ".env").write_text("PIN=731\n", encoding="utf-8")
+        (work / ".oh-bros-hydrate.stamp").write_text("managed\n", encoding="utf-8")
+        result.copied_env_files.append(".env")  # type: ignore[attr-defined]
+        attempt.mkdir(parents=True, exist_ok=True)
+        (attempt / "hydration_manifest.json").write_text(
+            json.dumps({"copied_env_files": [".env"]}), encoding="utf-8"
+        )
+        return result
+
+    monkeypatch.setattr(integrator, "hydrate_workspace", copying_hydrate)
+    ledger = harness.db()
+    first = integrator.integrate_batch(RUN, ledger=ledger)
+    assert first.verification_passed is True, first.verification_detail
+    second = integrator.integrate_batch(RUN, ledger=ledger)
+    assert second.verification_passed is True, second.verification_detail
+
+
+def test_release_gate_rejects_json_false_must_pass_exit_code(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / ".oh-bros.yaml").write_text(json.dumps({"verification": {}}), encoding="utf-8")
+    run_dir = tmp_path / "run"
+    snapshot = run_dir / "integration" / "snapshot"
+    snapshot.mkdir(parents=True)
+
+    brief = TaskBrief(
+        goal="gate-bool",
+        access=AccessMode.WRITE,
+        write_scope=["value.txt"],
+        risk=RiskLevel.LOW,
+        acceptance_criteria=[
+            AcceptanceCriterion(id="spec-gate", text="gate", check="echo gate", mode="must_pass")
+        ],
+    )
+    task = {
+        "task_id": "task-gate-bool",
+        "run_id": RUN,
+        "brief_json": brief.model_dump_json(),
+        "integrated": 1,
+        "state": TaskState.ACCEPTED.value,
+        "result_json": "{}",
+        "family": "writer",
+        "agent_id": "agent",
+        "attempt": 1,
+        "role": "implement",
+    }
+
+    class GateLedger:
+        def __init__(self, checks: list[dict[str, object]]) -> None:
+            self.checks_json = json.dumps(checks)
+
+        def list_tasks(self, _run_id: str) -> list[dict[str, object]]:
+            return [task]
+
+        def list_integrations(self, _run_id: str) -> list[dict[str, object]]:
+            return [{"task_id": "task-gate-bool", "status": "merged"}]
+
+        def get_integration_verification(self, *_args: object, **_kwargs: object) -> dict[str, object]:
+            return {"passed": True, "checks_json": self.checks_json}
+
+        def get_effective_risk(self, _task_id: str, default_risk: str) -> str:
+            return default_risk
+
+    run = {
+        "run_id": RUN,
+        "project_root": str(project),
+        "base_commit": None,
+        "integration_worktree": str(snapshot),
+    }
+    bool_false = GateLedger(
+        [{"id": "spec-gate", "cmd": "echo gate", "passed": True, "exit_code": False}]
+    )
+    gate = integrator._evaluate_release_gate(run, run_dir, bool_false)  # type: ignore[arg-type]
+    assert gate["proof_ok"] is False
+
+
+# ── R4 Part A ratchet.py: public removal vs function-local nested def ────────
+
+
+def test_a1_fires_when_public_method_moves_into_local_function():
+    moved = diff(
+        "class Box:\n    def keep(self):\n        return 1\n\n    def label(self):\n        return 2",
+        "class Box:\n    def keep(self):\n        def label(self):\n            return 2\n        return 1",
+        "pkg/core.py",
+    )
+    outcome = evaluate_diff_ast_ratchet(current_risk=RiskLevel.LOW, diff_text=moved)
+    assert outcome.matched_triggers == ["A1"]
+    assert outcome.risk_after == RiskLevel.HIGH
+
+
+def test_deleting_pure_local_helper_never_triggers_a1():
+    deleted = diff(
+        "def compute():\n    def helper():\n        pass\n    value = 1\n    return value",
+        "def compute():\n    value = 1\n    return value",
+        "pkg/core.py",
+    )
+    outcome = evaluate_diff_ast_ratchet(current_risk=RiskLevel.LOW, diff_text=deleted)
+    assert outcome.matched_triggers == []
+    assert outcome.risk_after == RiskLevel.LOW
+
+
+# ── R4 Part A verifier.py / baseline.py: direct freeze validation + short secrets
+
+
+def test_direct_workspace_empty_checks_still_validates_explicit_freeze_dir(tmp_path):
+    work = tmp_path / "work"
+    work.mkdir()
+    missing = tmp_path / "freeze-missing"
+    summary = verifier.verify_with_frozen_overlay(
+        work_dir=work,
+        project_root=work,
+        checks=[],
+        contract=ProjectContract(),
+        freeze_dir=missing,
+        direct_workspace=True,
+    )
+    assert summary.all_passed is False
+    assert "Explicit frozen snapshot directory is missing" in summary.diagnostics
+
+    corrupt = tmp_path / "freeze-corrupt"
+    corrupt.mkdir()
+    (corrupt / "manifest.json").write_text("{not json", encoding="utf-8")
+    summary = verifier.verify_with_frozen_overlay(
+        work_dir=work,
+        project_root=work,
+        checks=[],
+        contract=ProjectContract(),
+        freeze_dir=corrupt,
+        direct_workspace=True,
+    )
+    assert summary.all_passed is False
+    assert "Corrupt or unreadable frozen manifest" in summary.diagnostics
+
+
+def test_short_allowlisted_secret_is_redacted_only_in_key_value_context(tmp_path):
+    project, work = tmp_path / "project", tmp_path / "work"
+    project.mkdir()
+    work.mkdir()
+    (project / ".env").write_text("PIN=731\n", encoding="utf-8")
+    _write(
+        work,
+        "probe.py",
+        "print('PIN=731')\n"
+        "print('PIN: 731')\n"
+        "print('\"PIN\": \"731\"')\n"
+        "print(\"'PIN': '731'\")\n"
+        "print('PIN=7312')\n"
+        "print(731)\n",
+    )
+    rc, output, _failed = run_trusted_check_command(
+        f"{PY} probe.py",
+        cwd=work,
+        project_root=project,
+        env_allowlist=["PIN"],
+    )
+    assert rc == 0, output
+    assert "PIN=[REDACTED]" in output
+    assert "PIN: [REDACTED]" in output
+    assert '"PIN": "[REDACTED]"' in output
+    assert "'PIN': '[REDACTED]'" in output
+    # A longer value and an unrelated raw digit must never be partially/globally masked.
+    assert "PIN=7312" in output
+    assert output.splitlines()[-1] == "731"

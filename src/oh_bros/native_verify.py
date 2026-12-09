@@ -14,7 +14,7 @@ from pathlib import Path
 from subprocess import SubprocessError
 from uuid import uuid4
 
-from oh_bros.contracts import AccessMode, FailureKind, ObservedReport, TaskBrief, TaskState
+from oh_bros.contracts import AcceptanceCriterion, AccessMode, FailureKind, ObservedReport, TaskBrief, TaskState
 from oh_bros.paths import OhBrosPaths, resolve_worktree_root
 from oh_bros.quality.baseline import baseline_cache_key, baseline_identity, compute_frozen_dir_digest, effective_allowlist_env, ensure_baseline
 from oh_bros.quality.verifier import detect_test_tampering, freeze_test_paths, resolve_freeze_dir, verify_with_frozen_overlay
@@ -219,6 +219,56 @@ def _filtered_snapshot_hashes(root: Path, excludes: list[str]) -> dict[str, str]
     return filtered
 
 
+def _resolve_non_git_task_baseline(task_dir: Path, run_dir: Path, work: Path) -> Path:
+    """Resolve the starting baseline snapshot for a non-Git native write task."""
+    for candidate in (
+        task_dir / "baselines" / work.name,
+        work.parent / f"{work.name}.baseline",
+        task_dir / "snapshots" / work.name,
+    ):
+        if candidate.is_dir() and not is_reparse_or_symlink(candidate):
+            return candidate
+    return run_dir / "baseline_snapshot"
+
+
+def _invalidate_baseline_cache(
+    ledger: Ledger,
+    *,
+    project_root: Path,
+    base_keys: set[str],
+    checks: list[AcceptanceCriterion],
+    contract: ProjectContract,
+    extra_env: dict[str, str] | None,
+    frozen_digest: str,
+) -> None:
+    """Remove stale cached baseline rows for `base_keys` so `ensure_baseline` recomputes cleanly."""
+    clean_keys = {k for k in base_keys if k}
+    if not clean_keys or not checks:
+        return
+    repo_hash = hashlib.sha256(str(project_root.resolve()).encode("utf-8")).hexdigest()[:12]
+    eff_env = effective_allowlist_env(project_root, contract.verification.env_allowlist, extra_env=extra_env)
+    check_keys = [
+        baseline_cache_key(
+            ac,
+            contract,
+            project_root=project_root,
+            effective_env=eff_env,
+            frozen_digest=frozen_digest,
+        )
+        for ac in checks
+        if ac.check and ac.check.strip()
+    ]
+    if not check_keys:
+        return
+    with ledger._tx(immediate=True) as conn:
+        for base_key in clean_keys:
+            for check_key in check_keys:
+                conn.execute(
+                    "DELETE FROM baselines WHERE repo_hash = ? AND base_commit = ? AND check_id = ?",
+                    (repo_hash, base_key, check_key),
+                )
+
+
 def prepare_native_write_workspace(task_row: dict, run_row: dict, brief: TaskBrief, *,
                                    ledger: Ledger, paths: OhBrosPaths) -> dict:
     run_id, tid = task_row["run_id"], task_row["task_id"]
@@ -240,7 +290,8 @@ def prepare_native_write_workspace(task_row: dict, run_row: dict, brief: TaskBri
         root.mkdir(parents=True, exist_ok=True)
         _git(top or project, "worktree", "add", "--detach", str(work), base)
     ws = PreparedWorkspace("git_worktree" if base else "dir_snapshot", work, top or project, base, disposable=False)
-    hydrated_snapshot_dir: Path | None = None
+    hydrated_baseline_dir: Path | None = None
+    sibling_baseline_dir: Path | None = None
     try:
         contract = load_project_contract(project)
         int_snap: Path | None = None
@@ -256,7 +307,7 @@ def prepare_native_write_workspace(task_row: dict, run_row: dict, brief: TaskBri
                 max_bytes=contract.max_snapshot_bytes,
                 max_files=contract.max_snapshot_files,
             )
-            int_snap = _resolve_non_git_integration_snapshot(run_row, run_dir)
+            int_snap = _resolve_non_git_integration_snapshot(run_row, run_dir, paths=paths)
             snapshot_source = baseline_snap
             if int_snap is not None:
                 snapshot_source = int_snap
@@ -281,13 +332,26 @@ def prepare_native_write_workspace(task_row: dict, run_row: dict, brief: TaskBri
         if not hydration.ok:
             raise ValueError(f"Native workspace hydration failed: {hydration.error}")
         if not base and (int_snap is not None or hydration.steps_run or hydration.copied_env_files):
-            # Preserve the starting tree (integration snapshot and/or hydrated files) for non-Git diffs & reverts.
-            snapshots_root = task_dir / "snapshots"
-            target_snap = snapshots_root / work.name
-            hydrated_snapshot_dir = target_snap
+            # Preserve the starting tree (integration snapshot and/or hydrated files) under `baselines/`
+            # AND sibling `{work.name}.baseline` so integrator + verifier always share the exact baseline.
+            baselines_root = task_dir / "baselines"
+            target_baseline = baselines_root / work.name
+            hydrated_baseline_dir = target_baseline
             _copy_work_to_baseline_snapshot(
                 work,
-                target_snap,
+                target_baseline,
+                contract=contract,
+                excludes=snapshot_excludes,
+            )
+            sibling_baseline = work.parent / f"{work.name}.baseline"
+            if is_reparse_or_symlink(sibling_baseline):
+                raise WorkspaceSnapshotError(
+                    f"Refusing symlink/reparse sibling baseline '{sibling_baseline}'."
+                )
+            sibling_baseline_dir = sibling_baseline
+            _copy_work_to_baseline_snapshot(
+                target_baseline,
+                sibling_baseline,
                 contract=contract,
                 excludes=snapshot_excludes,
             )
@@ -308,37 +372,190 @@ def prepare_native_write_workspace(task_row: dict, run_row: dict, brief: TaskBri
         ledger.set_task_paths(tid, worktree_path=str(work), prompt_path=str(meta))
     except Exception:
         cleanup_workspace(ws)
-        if hydrated_snapshot_dir is not None and hydrated_snapshot_dir.exists():
-            shutil.rmtree(hydrated_snapshot_dir, ignore_errors=True)
+        for leftover in (hydrated_baseline_dir, sibling_baseline_dir):
+            if leftover is not None and leftover.exists():
+                shutil.rmtree(leftover, ignore_errors=True)
         raise
     return dict(task_row, worktree_path=str(work), prompt_path=str(meta), base_commit_used=base)
 
 
-def refresh_non_git_native_worktree_from_integration(
+def _refresh_git_native_worktree_from_integration(
+    *,
+    run_id: str,
+    task_id: str,
+    task_row: dict,
+    run_row: dict,
+    brief: TaskBrief,
+    work: Path,
+    project: Path,
+    run_dir: Path,
+    task_dir: Path,
+    meta: Path,
+    hints: dict,
+    ledger: Ledger,
+    paths: OhBrosPaths,
+) -> tuple[str, str]:
+    is_git, toplevel, _ = detect_git_repo(project)
+    if not is_git or toplevel is None:
+        return ("error", f"Project '{project}' is not a Git repository.")
+    try:
+        _checked_worktree(work, project)
+    except (OSError, ValueError, RuntimeError, SubprocessError) as exc:
+        return ("error", f"Invalid Git native worktree '{work}': {exc}")
+
+    target_tip = ""
+    raw_branch = str(run_row.get("integration_branch") or "").strip()
+    if raw_branch:
+        try:
+            target_tip = _git(
+                toplevel, "rev-parse", "--verify", "--quiet", f"refs/heads/{raw_branch}^{{commit}}"
+            ).decode("utf-8", "replace").strip()
+        except (OSError, ValueError, RuntimeError, SubprocessError) as exc:
+            return ("error", f"Unable to resolve integration branch '{raw_branch}': {exc}")
+        if not target_tip:
+            return ("error", f"Integration branch '{raw_branch}' resolved to an empty commit.")
+    elif brief.depends_on:
+        getter = getattr(ledger, "get_latest_integrated_commit", None)
+        upstream = getter(run_id, list(brief.depends_on)) if callable(getter) else None
+        if upstream:
+            try:
+                target_tip = _git(
+                    toplevel, "rev-parse", "--verify", "--quiet", f"{upstream}^{{commit}}"
+                ).decode("utf-8", "replace").strip()
+            except (OSError, ValueError, RuntimeError, SubprocessError) as exc:
+                return ("error", f"Unable to resolve upstream integrated commit '{upstream}': {exc}")
+
+    if not target_tip:
+        return ("already_synced", "No Git integration branch or upstream integrated commit yet.")
+
+    try:
+        work_head = _git(work, "rev-parse", "HEAD").decode("utf-8", "replace").strip()
+    except (OSError, ValueError, RuntimeError, SubprocessError) as exc:
+        return ("error", f"Unable to read HEAD of native Git worktree '{work}': {exc}")
+
+    current_base = str(task_row.get("base_commit_used") or "").strip()
+    if current_base and work_head != current_base and work_head != target_tip:
+        return (
+            "dirty_conflict",
+            f"Native Git worktree HEAD '{work_head[:12]}' diverged from base '{current_base[:12]}'.",
+        )
+
+    contract = load_project_contract(project)
+    ws = PreparedWorkspace("git_worktree", work, toplevel, current_base or work_head)
+    raw_targets = hints.get("allowed_reparse_targets", {})
+    if isinstance(raw_targets, dict):
+        ws.allowed_reparse_targets.update(raw_targets)
+    copied = set(hints.get("copied_env_files", [])).intersection(
+        p.strip().replace("\\", "/").lstrip("/") for p in contract.env_files_copy_allowlist
+    )
+    changes = observe_workspace_changes(ws, read_only=False, write_scope=brief.write_scope)
+    ignored = copied.intersection(changes.untracked_files)
+    dirty_diffs = [p for p in changes.diff_files if p not in ignored]
+    dirty_untracked = [p for p in changes.untracked_files if p not in ignored]
+    if dirty_diffs or dirty_untracked or changes.reparse_violations or changes.head_moved:
+        return (
+            "dirty_conflict",
+            f"Native Git worktree '{work}' has local edits; refusing to overwrite.",
+        )
+
+    if current_base == target_tip and work_head == target_tip:
+        return ("already_synced", f"Native Git worktree already synced at {target_tip[:12]}.")
+
+    old_meta_text = meta.read_text("utf-8")
+    cur_attempt = int(task_row.get("attempt") or 0)
+    eff_attempt = max(1, cur_attempt if task_row.get("state") == TaskState.RUNNING.value else cur_attempt + 1)
+    checked_out = False
+    try:
+        _git(work, "checkout", "--detach", target_tip)
+        _git(work, "reset", "--hard", target_tip)
+        checked_out = True
+        hydration = hydrate_workspace(
+            project_root=project,
+            work_dir=work,
+            read_only=False,
+            attempt_dir=task_dir / f"a{eff_attempt}",
+            contract=contract,
+        )
+        if not hydration.ok:
+            raise ValueError(f"Native workspace hydration failed during refresh: {hydration.error}")
+        checks, patterns = _collect_all_checks_and_frozen(brief, contract)
+        with _file_mutex(paths.data_dir / "workspace_locks" / f"freeze-{run_id}.sqlite"):
+            freeze_dir = freeze_test_paths(
+                source_root=work, run_dir=run_dir, frozen_paths=patterns, base_commit=target_tip
+            )
+        if contract.verification.baseline_required and checks:
+            frozen_digest = compute_frozen_dir_digest(freeze_dir)
+            _invalidate_baseline_cache(
+                ledger,
+                project_root=project,
+                base_keys={current_base, target_tip},
+                checks=checks,
+                contract=contract,
+                extra_env=hydration.extra_env,
+                frozen_digest=frozen_digest,
+            )
+            ensure_baseline(
+                ledger=ledger,
+                project_root=project,
+                base_commit=target_tip,
+                baseline_cwd=work,
+                checks=checks,
+                contract=contract,
+                extra_env=hydration.extra_env,
+                frozen_digest=frozen_digest,
+            )
+        new_hints = dict(
+            mode="git_worktree",
+            base_commit=target_tip,
+            copied_env_files=hydration.copied_env_files,
+            allowed_reparse=sorted(hydration.allowed_reparse),
+            allowed_reparse_targets=dict(hydration.allowed_reparse_targets),
+        )
+        write_text_atomic(meta, json.dumps(new_hints))
+        ledger.set_task_base_commit_used(task_id, target_tip)
+    except Exception as exc:
+        if checked_out and work_head:
+            try:
+                _git(work, "checkout", "--detach", work_head)
+                _git(work, "reset", "--hard", work_head)
+            except (OSError, ValueError, RuntimeError, SubprocessError):
+                pass
+        try:
+            write_text_atomic(meta, old_meta_text)
+        except OSError:
+            pass
+        return ("error", str(exc))
+    return ("refreshed", f"Refreshed native Git worktree to integration tip {target_tip[:12]}.")
+
+
+def refresh_native_worktree_from_integration(
     run_id: str,
     task_id: str,
     ledger: Ledger,
     paths: OhBrosPaths,
-) -> bool:
-    """Atomically refresh an untouched non-Git native write worktree and its baseline from `integration/snapshot`.
+) -> tuple[str, str]:
+    """Refresh an untouched native write worktree (Git or non-Git) from the run's integration state.
 
-    Intended to run when a DAG-prepared Stage 1 native task transitions `prepared -> running` (via
-    `oh_bros_native_ack`) after Stage 0 has integrated new files into the run's non-Git snapshot.
-    Returns True iff the worktree and its baseline snapshot were refreshed.
+    Returns `(status, detail)` where `status` is one of:
+    - `"refreshed"`: clean worktree was updated to the latest integration snapshot / branch tip;
+    - `"already_synced"`: no upstream integration yet or worktree already matches integration;
+    - `"dirty_conflict"`: worktree has local edits differing from its starting baseline (refused);
+    - `"error"`: invalid metadata, missing/symlinked integration snapshot, Git error, or hydration failure.
     """
     task_row = ledger.get_task(task_id)
     run_row = ledger.get_run(run_id)
     if task_row is None or run_row is None or task_row.get("run_id") != run_id:
-        return False
+        return ("error", f"Task '{task_id}' not found in run '{run_id}'.")
     if str(task_row.get("agent_id") or "") != "native:self":
-        return False
+        return ("already_synced", "Task is not a native:self writer.")
     if task_row.get("state") not in (TaskState.PREPARED.value, TaskState.RUNNING.value):
-        return False
-    if run_row.get("base_commit") or task_row.get("base_commit_used"):
-        return False
-    brief = TaskBrief.model_validate_json(task_row["brief_json"])
+        return ("already_synced", f"Task state '{task_row.get('state')}' is not eligible for refresh.")
+    try:
+        brief = TaskBrief.model_validate_json(task_row["brief_json"])
+    except (ValueError, TypeError) as exc:
+        return ("error", f"Invalid task brief JSON: {exc}")
     if brief.access != AccessMode.WRITE:
-        return False
+        return ("already_synced", "Read-only native task does not use a write worktree.")
 
     run_dir = paths.runs_dir / run_id
     task_dir = run_dir / "tasks" / task_id
@@ -346,7 +563,7 @@ def refresh_non_git_native_worktree_from_integration(
     work_str = str(task_row.get("worktree_path") or "").strip()
     prompt_str = str(task_row.get("prompt_path") or "").strip()
     if not work_str or not prompt_str or Path(prompt_str) != meta or not meta.is_file():
-        return False
+        return ("error", "Missing native workspace metadata or worktree path.")
 
     project = Path(run_row["project_root"])
     work = Path(work_str)
@@ -356,24 +573,56 @@ def refresh_non_git_native_worktree_from_integration(
         or work.resolve() != work
         or work.is_relative_to(project.resolve())
     ):
-        return False
+        return ("error", f"Invalid native worktree path '{work}'.")
 
-    # Validate integration snapshot first (fails closed if integration_worktree is missing/reparse/outside).
-    int_snap = _resolve_non_git_integration_snapshot(run_row, run_dir)
-    if int_snap is None:
-        return False
-
-    hints = json.loads(meta.read_text("utf-8"))
+    try:
+        old_meta_text = meta.read_text("utf-8")
+        hints = json.loads(old_meta_text)
+    except (OSError, ValueError) as exc:
+        return ("error", f"Unable to read native workspace metadata: {exc}")
     if not isinstance(hints, dict):
-        return False
+        return ("error", "Invalid native workspace metadata JSON.")
+
+    is_git_task = bool(
+        run_row.get("base_commit")
+        or task_row.get("base_commit_used")
+        or hints.get("mode") == "git_worktree"
+    )
+    if is_git_task:
+        return _refresh_git_native_worktree_from_integration(
+            run_id=run_id,
+            task_id=task_id,
+            task_row=task_row,
+            run_row=run_row,
+            brief=brief,
+            work=work,
+            project=project,
+            run_dir=run_dir,
+            task_dir=task_dir,
+            meta=meta,
+            hints=hints,
+            ledger=ledger,
+            paths=paths,
+        )
+
+    # Non-Git: validate integration snapshot first (fails closed if missing/reparse/outside/symlinked run_dir).
+    try:
+        int_snap = _resolve_non_git_integration_snapshot(run_row, run_dir, paths=paths)
+    except (WorkspaceSnapshotError, OSError, ValueError) as exc:
+        return ("error", str(exc))
+    if int_snap is None:
+        return ("already_synced", "No non-Git integration snapshot yet.")
 
     contract = load_project_contract(project)
     snapshot_excludes = _integration_snapshot_excludes(contract)
-    snapshots_root = task_dir / "snapshots"
-    target_snap = snapshots_root / work.name
-    current_baseline = target_snap if target_snap.is_dir() else (run_dir / "baseline_snapshot")
+    baselines_root = task_dir / "baselines"
+    target_baseline = baselines_root / work.name
+    sibling_baseline = work.parent / f"{work.name}.baseline"
+    if is_reparse_or_symlink(sibling_baseline):
+        return ("error", f"Refusing symlink/reparse sibling baseline '{sibling_baseline}'.")
+    current_baseline = _resolve_non_git_task_baseline(task_dir, run_dir, work)
     if is_reparse_or_symlink(current_baseline) or not current_baseline.is_dir():
-        return False
+        return ("error", f"Missing or invalid baseline directory '{current_baseline}'.")
 
     # Refuse to overwrite if the worker has already made any edits relative to its current baseline.
     ws = PreparedWorkspace(
@@ -396,25 +645,43 @@ def refresh_non_git_native_worktree_from_integration(
     dirty_diffs = [p for p in changes.diff_files if p not in ignored]
     dirty_untracked = [p for p in changes.untracked_files if p not in ignored]
     if dirty_diffs or dirty_untracked or changes.reparse_violations:
-        return False
+        return (
+            "dirty_conflict",
+            f"Native non-Git worktree '{work}' has local edits; refusing to overwrite.",
+        )
 
     # Skip redundant refresh when the worktree baseline already matches integration/snapshot.
     cur_filtered = _filtered_snapshot_hashes(current_baseline, snapshot_excludes)
     int_filtered = _filtered_snapshot_hashes(int_snap, snapshot_excludes)
-    if target_snap.is_dir() and cur_filtered == int_filtered:
-        return False
+    if (
+        target_baseline.is_dir()
+        and not is_reparse_or_symlink(target_baseline)
+        and cur_filtered == int_filtered
+    ):
+        return ("already_synced", "Native non-Git worktree already matches integration/snapshot.")
 
-    snapshots_root.mkdir(parents=True, exist_ok=True)
+    checks, patterns = _collect_all_checks_and_frozen(brief, contract)
+    old_base_key = (
+        baseline_identity(current_baseline, None)[0]
+        if (contract.verification.baseline_required and checks)
+        else ""
+    )
+
+    baselines_root.mkdir(parents=True, exist_ok=True)
     token = uuid4().hex[:8]
     staged_work = work.parent / f".{work.name}.refresh-{token}"
-    staged_snap = snapshots_root / f".{work.name}.refresh-{token}"
+    staged_baseline = baselines_root / f".{work.name}.refresh-{token}"
+    staged_sibling = work.parent / f".{work.name}.baseline-refresh-{token}"
     backup_work = work.parent / f".{work.name}.old-{token}"
-    backup_snap = snapshots_root / f".{work.name}.old-{token}"
+    backup_baseline = baselines_root / f".{work.name}.old-{token}"
+    backup_sibling = work.parent / f".{work.name}.baseline-old-{token}"
 
     work_moved = False
     work_swapped = False
-    snap_moved = False
-    snap_swapped = False
+    baseline_moved = False
+    baseline_swapped = False
+    sibling_moved = False
+    sibling_swapped = False
     try:
         preflight_snapshot_budget(
             int_snap,
@@ -431,35 +698,78 @@ def refresh_non_git_native_worktree_from_integration(
             max_bytes=contract.max_snapshot_bytes,
             max_files=contract.max_snapshot_files,
         )
+
+        # Swap staged tree into the FINAL `work` path FIRST so hydration (venvs, console scripts,
+        # editable installs) runs in-place at `work` and never bakes dead `staged_work` paths.
+        os.rename(work, backup_work)
+        work_moved = True
+        os.rename(staged_work, work)
+        work_swapped = True
+
         cur_attempt = int(task_row.get("attempt") or 0)
         eff_attempt = max(1, cur_attempt if task_row.get("state") == TaskState.RUNNING.value else cur_attempt + 1)
         hydration = hydrate_workspace(
             project_root=project,
-            work_dir=staged_work,
+            work_dir=work,
             read_only=False,
             attempt_dir=task_dir / f"a{eff_attempt}",
             contract=contract,
         )
         if not hydration.ok:
             raise ValueError(f"Native workspace hydration failed during refresh: {hydration.error}")
+
         _copy_work_to_baseline_snapshot(
-            staged_work,
-            staged_snap,
+            work,
+            staged_baseline,
+            contract=contract,
+            excludes=snapshot_excludes,
+        )
+        _copy_work_to_baseline_snapshot(
+            staged_baseline,
+            staged_sibling,
             contract=contract,
             excludes=snapshot_excludes,
         )
 
-        # Atomic directory swap with rollback on any rename/write failure.
-        os.rename(work, backup_work)
-        work_moved = True
-        os.rename(staged_work, work)
-        work_swapped = True
+        if target_baseline.exists() or is_reparse_or_symlink(target_baseline):
+            os.rename(target_baseline, backup_baseline)
+            baseline_moved = True
+        os.rename(staged_baseline, target_baseline)
+        baseline_swapped = True
 
-        if target_snap.exists() or is_reparse_or_symlink(target_snap):
-            os.rename(target_snap, backup_snap)
-            snap_moved = True
-        os.rename(staged_snap, target_snap)
-        snap_swapped = True
+        if sibling_baseline.exists() or is_reparse_or_symlink(sibling_baseline):
+            os.rename(sibling_baseline, backup_sibling)
+            sibling_moved = True
+        os.rename(staged_sibling, sibling_baseline)
+        sibling_swapped = True
+
+        with _file_mutex(paths.data_dir / "workspace_locks" / f"freeze-{run_id}.sqlite"):
+            freeze_dir = freeze_test_paths(
+                source_root=work, run_dir=run_dir, frozen_paths=patterns, base_commit=None
+            )
+        if contract.verification.baseline_required and checks:
+            frozen_digest = compute_frozen_dir_digest(freeze_dir)
+            new_work_key = baseline_identity(work, None)[0]
+            new_snap_key = baseline_identity(target_baseline, None)[0]
+            _invalidate_baseline_cache(
+                ledger,
+                project_root=project,
+                base_keys={old_base_key, new_work_key, new_snap_key},
+                checks=checks,
+                contract=contract,
+                extra_env=hydration.extra_env,
+                frozen_digest=frozen_digest,
+            )
+            ensure_baseline(
+                ledger=ledger,
+                project_root=project,
+                base_commit=None,
+                baseline_cwd=work,
+                checks=checks,
+                contract=contract,
+                extra_env=hydration.extra_env,
+                frozen_digest=frozen_digest,
+            )
 
         new_hints = dict(
             mode="dir_snapshot",
@@ -469,15 +779,25 @@ def refresh_non_git_native_worktree_from_integration(
             allowed_reparse_targets=dict(hydration.allowed_reparse_targets),
         )
         write_text_atomic(meta, json.dumps(new_hints))
-    except Exception:
-        if snap_swapped and target_snap.exists():
+    except Exception as exc:
+        if sibling_swapped and sibling_baseline.exists():
             try:
-                os.rename(target_snap, staged_snap)
+                os.rename(sibling_baseline, staged_sibling)
             except OSError:
                 pass
-        if snap_moved and backup_snap.exists() and not target_snap.exists():
+        if sibling_moved and backup_sibling.exists() and not sibling_baseline.exists():
             try:
-                os.rename(backup_snap, target_snap)
+                os.rename(backup_sibling, sibling_baseline)
+            except OSError:
+                pass
+        if baseline_swapped and target_baseline.exists():
+            try:
+                os.rename(target_baseline, staged_baseline)
+            except OSError:
+                pass
+        if baseline_moved and backup_baseline.exists() and not target_baseline.exists():
+            try:
+                os.rename(backup_baseline, target_baseline)
             except OSError:
                 pass
         if work_swapped and work.exists():
@@ -490,15 +810,39 @@ def refresh_non_git_native_worktree_from_integration(
                 os.rename(backup_work, work)
             except OSError:
                 pass
-        for leftover in (staged_work, staged_snap):
+        try:
+            write_text_atomic(meta, old_meta_text)
+        except OSError:
+            pass
+        for leftover in (staged_work, staged_baseline, staged_sibling):
             if leftover.exists():
                 shutil.rmtree(leftover, ignore_errors=True)
-        raise
+        return ("error", str(exc))
 
-    for old_dir in (backup_work, backup_snap):
+    legacy_snap = task_dir / "snapshots" / work.name
+    for old_dir in (backup_work, backup_baseline, backup_sibling, legacy_snap):
         if old_dir.exists():
             shutil.rmtree(old_dir, ignore_errors=True)
-    return True
+    return ("refreshed", f"Refreshed native non-Git worktree '{work.name}' from integration/snapshot.")
+
+
+def refresh_non_git_native_worktree_from_integration(
+    run_id: str,
+    task_id: str,
+    ledger: Ledger,
+    paths: OhBrosPaths,
+) -> bool:
+    """Backward-compatible wrapper returning True iff a non-Git native write worktree was refreshed."""
+    task_row = ledger.get_task(task_id)
+    run_row = ledger.get_run(run_id)
+    if task_row is None or run_row is None or task_row.get("run_id") != run_id:
+        return False
+    if run_row.get("base_commit") or task_row.get("base_commit_used"):
+        return False
+    status, detail = refresh_native_worktree_from_integration(run_id, task_id, ledger, paths)
+    if status == "error" and "integration_worktree" in detail:
+        raise WorkspaceSnapshotError(detail)
+    return status == "refreshed"
 
 
 def _snapshot_diff(snapshot: Path, work: Path, names: list[str]) -> bytes:
@@ -579,12 +923,10 @@ def verify_native_write_submission(task_row: dict, run_row: dict, brief: TaskBri
             raise ValueError("Invalid native workspace path.")
         base = task_row["base_commit_used"]
         ws = PreparedWorkspace("git_worktree" if base else "dir_snapshot", work, project, base)
-        snapshot = task_dir / "snapshots" / work.name
-        if not snapshot.is_dir():
-            snapshot = run_dir / "baseline_snapshot"
+        snapshot = _resolve_non_git_task_baseline(task_dir, run_dir, work)
         if base:
             _checked_worktree(work, project)
-        elif snapshot.is_dir():
+        elif snapshot.is_dir() and not is_reparse_or_symlink(snapshot):
             ws.baseline_dir = snapshot
             ws.baseline_hashes = snapshot_directory_hashes(snapshot)
         else:

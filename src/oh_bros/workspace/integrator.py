@@ -43,10 +43,11 @@ from oh_bros.workspace.isolation import (
     _matches_scope,
     detect_git_repo,
     is_reparse_or_symlink,
+    is_secret_filename,
     snapshot_directory_hashes,
 )
 from oh_bros.workspace.project_contract import ProjectContract, load_project_contract
-from oh_bros.workspace.scope_lock import path_matches_pattern
+from oh_bros.workspace.scope_lock import path_matches_any, path_matches_pattern
 
 if sys.platform == "win32":
     _CREATE_NO_WINDOW = subprocess.CREATE_NO_WINDOW
@@ -192,6 +193,8 @@ _DIFF_OPTIONS = ("--binary", "--full-index", "--no-ext-diff", "--no-textconv", "
                  "--src-prefix=a/", "--dst-prefix=b/")
 _HYDRATION_DIRS = (".venv", "node_modules", ".oh-bros-cargo-target")
 _HYDRATION_MANAGED_NAMES = frozenset({".oh-bros-hydrate.stamp", ".oh-bros-pool-busy"})
+# Directories the non-Git baseline snapshot never copies (`isolation._SNAPSHOT_SKIP_TOP`).
+_NON_GIT_BASELINE_SKIP_DIRS = frozenset({".git", ".venv", "node_modules", ".oh-bros-cargo-target", "__pycache__"})
 _DEFERRED_MARKER = ".oh-bros-verify-deferred.json"
 _HOOK_JOIN_TIMEOUT_S = 300.0
 # Hydration / harness scratch entries are expected inside a verification worktree.  Anything else
@@ -246,6 +249,26 @@ def _non_git_worktree_error(project_root: Path, run_dir: Path, integration_workt
     snapshot directory `apply_run_to_main` reads (`integration/snapshot`): verifying any other
     directory would sign a proof for a tree that is never applied.
     """
+    # Inspect the UNRESOLVED paths first: `Path.resolve()` (and `Path.is_dir()`) silently follow a
+    # symlink/junction, so a redirected `integration`/`snapshot`/worktree would otherwise pass every
+    # containment check while hydration and checks execute in the wrong tree.
+    unresolved = (
+        ("run directory", run_dir),
+        ("integration directory", run_dir / "integration"),
+        ("integration snapshot", run_dir / "integration" / "snapshot"),
+        ("integration worktree", integration_worktree),
+        ("integration worktree parent", integration_worktree.parent),
+    )
+    for label, path in unresolved:
+        try:
+            redirected = is_reparse_or_symlink(path)
+        except OSError as exc:
+            return f"Unable to inspect the {label} for symlink/reparse points: {exc}"
+        if redirected:
+            return (
+                f"The {label} {path} is a symlink or reparse point; refusing to hydrate or run "
+                "checks in a redirected integration worktree."
+            )
     try:
         project = project_root.resolve()
         worktree = integration_worktree.resolve()
@@ -277,6 +300,102 @@ def _is_hydration_managed(rel: str) -> bool:
     if not parts:
         return True
     return any(part in _HYDRATION_DIRS for part in parts) or parts[-1] in _HYDRATION_MANAGED_NAMES
+
+
+def _clean_relative_path(rel: str) -> str:
+    clean = rel.replace("\\", "/")
+    while clean.startswith("./"):
+        clean = clean[2:]
+    return clean
+
+
+def _hydration_manifest_copied_files(run_dir: Path) -> set[str]:
+    """Files recorded by the integration hydration manifest (`copied_env_files` / `copied_files`).
+
+    Hydration copies allowlisted config files (and `.oh-bros-hydrate.stamp` artifacts) into the
+    snapshot AFTER the pre-dispatch baseline was captured.  On a second batch those files are
+    present in the snapshot but absent from the baseline, so they must never be reported as
+    unlisted drift.
+    """
+    manifest = run_dir / "integration" / "hydration" / "hydration_manifest.json"
+    try:
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return set()
+    if not isinstance(data, dict):
+        return set()
+    copied: set[str] = set()
+    for key in ("copied_env_files", "copied_files"):
+        entries = data.get(key)
+        if not isinstance(entries, list):
+            continue
+        for item in entries:
+            if isinstance(item, str) and item.strip():
+                clean = _clean_relative_path(item.strip())
+                if clean:
+                    copied.add(clean)
+    return copied
+
+
+def _is_hydration_generated(rel: str, managed_files: set[str]) -> bool:
+    return _is_hydration_managed(rel) or _clean_relative_path(rel) in managed_files
+
+
+def _baseline_excluded(rel: str, snapshot_exclude: list[str]) -> bool:
+    """True for paths the non-Git baseline snapshot intentionally never copied (`.env*`, excludes).
+
+    `runner._ensure_run_baseline_snapshot` / `isolation.copy_tree_without_links` skip secret files,
+    `snapshot_exclude` patterns, `.ohbros.tmp` and the standard ignored top-level directories, so an
+    untouched pre-existing `.env` (or excluded cache dir) must never be reported as apply drift.
+    """
+    parts = [part for part in _clean_relative_path(rel).split("/") if part not in ("", ".")]
+    if not parts:
+        return True
+    name = parts[-1]
+    if name == "__pycache__" or is_secret_filename(name) or name.endswith(".ohbros.tmp"):
+        return True
+    return path_matches_any("/".join(parts), snapshot_exclude, basename_fallback=True)
+
+
+def _new_unlisted_symlinks(
+    project_root: Path, baseline_hashes: dict[str, str], listed: set[str], snapshot_exclude: list[str]
+) -> list[str]:
+    """New symlinks/junctions in the live project that the hash maps cannot see.
+
+    `snapshot_directory_hashes` deliberately ignores links, so a symlink created after verification
+    would otherwise be invisible to apply-time drift detection and could redirect a listed write.
+    """
+    found: list[str] = []
+    if not project_root.is_dir():
+        return found
+    for dirpath, dirnames, filenames in os.walk(project_root, followlinks=False):
+        directory = Path(dirpath)
+        for name in list(dirnames):
+            full = directory / name
+            if name in _NON_GIT_BASELINE_SKIP_DIRS:
+                dirnames.remove(name)
+                continue
+            if is_reparse_or_symlink(full):
+                dirnames.remove(name)  # never descend into a redirected directory
+                rel = full.relative_to(project_root).as_posix()
+                if (
+                    rel not in listed
+                    and rel not in baseline_hashes
+                    and not _baseline_excluded(rel, snapshot_exclude)
+                ):
+                    found.append(rel)
+        for name in filenames:
+            full = directory / name
+            if not is_reparse_or_symlink(full):
+                continue
+            rel = full.relative_to(project_root).as_posix()
+            if (
+                rel not in listed
+                and rel not in baseline_hashes
+                and not _baseline_excluded(rel, snapshot_exclude)
+            ):
+                found.append(rel)
+    return found
 
 
 def _git_status_path_is_scratch(path: str) -> bool:
@@ -573,13 +692,23 @@ def _file_transaction(
         raise
 
 
-def _task_starting_baseline(task_dir: Path) -> Path | None:
-    """The snapshot captured for THIS task when it started (`.baseline` sibling of its worktree).
+def _task_starting_baseline(
+    task_dir: Path, *, run_dir: Path | None = None, task_id: str | None = None
+) -> Path | None:
+    """The snapshot captured for THIS task when it started.
 
-    A dependant non-Git task starts from the already-integrated snapshot, so its baseline includes
-    upstream tasks' edits.  Comparing it against the run's original baseline would misread a
-    revert (or a second edit) of upstream work as a conflict.
+    `runner.py` moves a hydrated non-Git baseline into
+    `run_dir/tasks/<task_id>/baselines/<worktree-name>` and removes the old sibling `.baseline`;
+    check that location FIRST (rejecting any symlink/reparse redirection), then fall back to the
+    legacy sibling `.baseline` / `.baseline-*` names.  A dependant non-Git task starts from the
+    already-integrated snapshot, so its baseline includes upstream tasks' edits.  Comparing it
+    against the run's original baseline would misread a revert (or a second edit) of upstream work
+    as a conflict.
     """
+    if run_dir is not None and task_id:
+        moved = run_dir / "tasks" / task_id / "baselines" / task_dir.name
+        if moved.is_dir() and not is_reparse_or_symlink(moved):
+            return moved
     direct = task_dir.parent / f"{task_dir.name}.baseline"
     if direct.is_dir() and not is_reparse_or_symlink(direct):
         return direct
@@ -600,7 +729,7 @@ def _integrate_non_git_task(task: dict[str, Any], task_dir: Path, run_dir: Path,
     baseline = run_dir / "baseline_snapshot"
     if not baseline.is_dir():
         raise ValueError("Missing pre-dispatch baseline snapshot; cannot infer it from the live project.")
-    task_baseline = _task_starting_baseline(task_dir)
+    task_baseline = _task_starting_baseline(task_dir, run_dir=run_dir, task_id=task_id)
     if task_baseline is None:
         # Legacy/synthetic workspaces may not have a recorded task baseline; the run baseline is the
         # only safe fallback (real dependant tasks always get a `.baseline` sibling on prepare).
@@ -890,12 +1019,23 @@ def _non_git_unlisted_drift(run_dir: Path, int_wt: Path) -> list[str]:
             return ["<manifest-corrupt>"]
     baseline_hashes = snapshot_directory_hashes(baseline)
     snapshot_hashes = snapshot_directory_hashes(int_wt)
+    # Hydration output is not candidate evidence: the stamp and `copied_env_files` only exist after
+    # the pre-dispatch baseline was captured, so a second batch must still treat them as managed.
+    hydration_managed = _hydration_manifest_copied_files(run_dir)
     drift: list[str] = []
     for rel, digest in baseline_hashes.items():
-        if rel not in listed and snapshot_hashes.get(rel) != digest:
+        if (
+            rel not in listed
+            and snapshot_hashes.get(rel) != digest
+            and not _is_hydration_generated(rel, hydration_managed)
+        ):
             drift.append(rel)
     for rel in snapshot_hashes:
-        if rel not in listed and rel not in baseline_hashes:
+        if (
+            rel not in listed
+            and rel not in baseline_hashes
+            and not _is_hydration_generated(rel, hydration_managed)
+        ):
             drift.append(rel)
     return sorted(drift)
 
@@ -911,19 +1051,33 @@ def _non_git_apply_unlisted_drift(run_dir: Path, project_root: Path, listed: set
         raise ValueError(
             "Missing pre-dispatch baseline snapshot; cannot verify unlisted dependency drift before apply."
         )
+    snapshot_exclude = list(load_project_contract(project_root).snapshot_exclude)
     baseline_hashes = snapshot_directory_hashes(baseline)
     project_hashes = snapshot_directory_hashes(project_root)
     drift = [
         rel for rel, digest in baseline_hashes.items()
-        if rel not in listed and project_hashes.get(rel) != digest
+        if (
+            rel not in listed
+            and project_hashes.get(rel) != digest
+            and not _baseline_excluded(rel, snapshot_exclude)
+        )
     ]
     # A brand-new unlisted file (e.g. `settings_local.py` created after verification) is drift too:
     # it is not in the manifest and not in the baseline, so applying the snapshot would silently
-    # bless a live workspace that differs from the verified tree.
+    # bless a live workspace that differs from the verified tree.  Pre-existing untouched secret /
+    # `snapshot_exclude` files were never in the baseline and are not drift.
     drift.extend(
         rel
         for rel in project_hashes
-        if rel not in listed and rel not in baseline_hashes and not rel.endswith(".ohbros.tmp")
+        if (
+            rel not in listed
+            and rel not in baseline_hashes
+            and not _baseline_excluded(rel, snapshot_exclude)
+        )
+    )
+    # `snapshot_directory_hashes` ignores links, so walk for newly added symlinks/junctions too.
+    drift.extend(
+        _new_unlisted_symlinks(project_root, baseline_hashes, listed, snapshot_exclude)
     )
     return sorted(set(drift))
 
@@ -954,7 +1108,18 @@ def _verify_integration(
     integrated_writers = _integrated_write_tasks(tasks)
     spec_digest = compute_spec_digest([brief for _, brief in integrated_writers])
     state_id = _integration_state_id(run_dir, int_wt_path, git=bool(base))
-    changed_files = _integrated_changed_files(run_dir, int_wt_path, base_commit=base)
+    changed_files_error: str | None = None
+    try:
+        changed_files = _integrated_changed_files(
+            run_dir, int_wt_path, base_commit=base, strict=bool(base)
+        )
+    except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+        # Never degrade an unreadable Git diff to `scope_paths=None`: that would silently skip every
+        # path-triggered project check while still signing a passing proof.
+        changed_files = []
+        changed_files_error = "Unable to determine integrated changed files for path gates"
+        if str(exc):
+            changed_files_error = f"{changed_files_error}: {exc}"
     outcome.verification_runs_count = 0
     verification_failure = run_dir / "integration" / "verification-failure.txt"
     proof_path = run_dir / "integration" / "proof.json"
@@ -991,27 +1156,28 @@ def _verify_integration(
     # Preflight runs BEFORE the review hook: `parallel_hook` must never receive an unvalidated
     # integration worktree (e.g. the live project root or integration/other).  Hydration also runs
     # here so the verified non-Git `state_id` reflects the hydrated tree that checks actually see.
-    preflight_error: str | None = None
+    preflight_error: str | None = changed_files_error
     hydration_extra_env: dict[str, str] | None = None
-    if not base:
-        isolation_error = _non_git_worktree_error(project_root, run_dir, int_wt_path)
-        if isolation_error:
-            preflight_error = isolation_error
+    if preflight_error is None:
+        if not base:
+            isolation_error = _non_git_worktree_error(project_root, run_dir, int_wt_path)
+            if isolation_error:
+                preflight_error = isolation_error
+            else:
+                drift = _non_git_unlisted_drift(run_dir, int_wt_path)
+                if drift:
+                    preflight_error = (
+                        "Integration snapshot unlisted file drift vs baseline: "
+                        + ", ".join(drift[:10])
+                        + (" ..." if len(drift) > 10 else "")
+                    )
         else:
-            drift = _non_git_unlisted_drift(run_dir, int_wt_path)
-            if drift:
+            dirty = _unexpected_git_status(int_wt_path)
+            if dirty:
                 preflight_error = (
-                    "Integration snapshot unlisted file drift vs baseline: "
-                    + ", ".join(drift[:10])
-                    + (" ..." if len(drift) > 10 else "")
+                    "Integration worktree is dirty or contains unexpected untracked files before "
+                    "verification: " + "; ".join(dirty[:10]) + (" ..." if len(dirty) > 10 else "")
                 )
-    else:
-        dirty = _unexpected_git_status(int_wt_path)
-        if dirty:
-            preflight_error = (
-                "Integration worktree is dirty or contains unexpected untracked files before "
-                "verification: " + "; ".join(dirty[:10]) + (" ..." if len(dirty) > 10 else "")
-            )
 
     if preflight_error is None:
         pre_hydrate = None if base else snapshot_directory_hashes(int_wt_path)
@@ -1024,21 +1190,43 @@ def _verify_integration(
         )
         if not hydration.ok:
             preflight_error = f"Integration hydration failed: {hydration.error}"
-        elif base and (dirty := _unexpected_git_status(int_wt_path)):
-            preflight_error = (
-                "Hydration modified tracked files or created unexpected untracked files in the "
-                "integration worktree; refusing to vouch for a tree that differs from HEAD: "
-                + "; ".join(dirty[:10]) + (" ..." if len(dirty) > 10 else "")
-            )
+        elif base:
+            # Hydration must never move HEAD: checks would then run against a different commit than
+            # the `state_id` this proof is keyed to.
+            try:
+                hydrated_head = _git_revision(int_wt_path)
+            except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+                preflight_error = f"Unable to verify integration worktree HEAD after hydration: {exc}"
+            else:
+                expected_head = state_id.removeprefix("git:")
+                if state_id != f"git:{hydrated_head}":
+                    preflight_error = (
+                        "Hydration moved the integration worktree HEAD "
+                        f"({expected_head[:12]} -> {hydrated_head[:12]}); refusing to vouch for a "
+                        "tree that differs from the verified commit."
+                    )
+                elif (dirty := _unexpected_git_status(int_wt_path)):
+                    preflight_error = (
+                        "Hydration modified tracked files or created unexpected untracked files in the "
+                        "integration worktree; refusing to vouch for a tree that differs from HEAD: "
+                        + "; ".join(dirty[:10]) + (" ..." if len(dirty) > 10 else "")
+                    )
         elif pre_hydrate is not None:
             post_hydrate = snapshot_directory_hashes(int_wt_path)
+            hydration_managed = (
+                _hydration_manifest_copied_files(run_dir) | set(hydration.copied_env_files)
+            )
             mutated = sorted(
-                rel for rel, digest in pre_hydrate.items() if post_hydrate.get(rel) != digest
+                rel
+                for rel, digest in pre_hydrate.items()
+                if post_hydrate.get(rel) != digest
+                and not _is_hydration_generated(rel, hydration_managed)
             )
             created = sorted(
                 rel
                 for rel in post_hydrate
-                if rel not in pre_hydrate and not _is_hydration_managed(rel)
+                if rel not in pre_hydrate
+                and not _is_hydration_generated(rel, hydration_managed)
             )
             if mutated or created:
                 unexpected = [*mutated, *created]
@@ -1204,6 +1392,33 @@ def _verify_integration(
         assert hook_error is not None
         raise hook_error
 
+    # The parallel hook ran concurrently with checks: re-validate the EXACT tree after it joins and
+    # BEFORE signing the proof, so a hook that dirtied the worktree or moved HEAD cannot be vouched for.
+    if base and outcome.verification_passed:
+        try:
+            final_head = _git_revision(int_wt_path)
+            final_dirty = _unexpected_git_status(int_wt_path)
+        except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+            outcome.verification_passed = False
+            outcome.verification_detail = (
+                "Unable to re-verify the integration worktree after the parallel hook: " + str(exc)
+            )
+        else:
+            expected_head = state_id.removeprefix("git:")
+            if final_head != expected_head:
+                outcome.verification_passed = False
+                outcome.verification_detail = (
+                    "Integration parallel hook moved HEAD (or rewrote the worktree commit) after "
+                    f"checks: {expected_head[:12]} -> {final_head[:12]}; refusing to sign the proof."
+                )
+            elif final_dirty:
+                outcome.verification_passed = False
+                outcome.verification_detail = (
+                    "Integration parallel hook modified the worktree or created unexpected untracked "
+                    "files after checks; refusing to sign a proof that differs from HEAD: "
+                    + "; ".join(final_dirty[:10]) + (" ..." if len(final_dirty) > 10 else "")
+                )
+
     if outcome.verification_passed:
         # Write `proof.json` first, then the ledger row; roll the proof back if the ledger write fails
         # so neither artifact can exist without the other.
@@ -1245,11 +1460,19 @@ def _integrated_write_tasks(tasks: list[dict[str, Any]]) -> list[tuple[dict[str,
     return out
 
 
-def _integrated_changed_files(run_dir: Path, int_wt: Path, *, base_commit: str | None) -> list[str]:
+def _integrated_changed_files(
+    run_dir: Path, int_wt: Path, *, base_commit: str | None, strict: bool = False
+) -> list[str]:
     if base_commit:
         try:
             raw = _git(int_wt, "diff", "--name-only", "--no-renames", "-z", base_commit, "HEAD", "--")
-        except (RuntimeError, subprocess.TimeoutExpired):
+        except (RuntimeError, subprocess.TimeoutExpired) as exc:
+            if strict:
+                # Verification must never treat an unreadable diff as "no changed files" and skip
+                # every path-triggered project check.
+                raise RuntimeError(
+                    "Unable to determine integrated changed files for path gates"
+                ) from exc
             return []
         return sorted({os.fsdecode(name).replace("\\", "/") for name in raw.split(b"\0") if name})
     manifest = run_dir / "integration" / "manifest.json"
@@ -1356,7 +1579,37 @@ def _resolve_integration_freeze_dir(
         return legacy if (legacy / "manifest.json").is_file() else None
     candidate = resolve_freeze_dir(run_dir, base_commit=base_commit, frozen_paths=frozen_paths)
     assert candidate is not None  # `frozen_paths` is non-empty here
-    if (candidate / "manifest.json").is_file():
+    candidate_manifest = candidate / "manifest.json"
+    if candidate_manifest.is_file():
+        # A non-Git run reuses ONE `frozen_tests` directory, so a manifest frozen by an earlier task
+        # may cover only a subset of the integrated task's `merged_frozen` paths.  Expand it first:
+        # returning the stale manifest would leave newly merged frozen tests unprotected.
+        try:
+            manifest_data = json.loads(candidate_manifest.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            # Corrupt manifest: let verification fail closed on it instead of silently rebuilding.
+            return candidate
+        known_patterns: set[str] | None = None
+        if isinstance(manifest_data, dict) and isinstance(manifest_data.get("patterns", []), list):
+            known_patterns = {str(pattern) for pattern in manifest_data.get("patterns", [])}
+        if known_patterns is not None and all(p in known_patterns for p in frozen_paths):
+            return candidate
+        if known_patterns is not None:
+            if base_commit:
+                expanded = _materialize_git_freeze_dir(
+                    run_dir, int_wt, base_commit=base_commit, frozen_paths=frozen_paths
+                )
+            else:
+                source = (
+                    (run_dir / "baseline_snapshot")
+                    if (run_dir / "baseline_snapshot").is_dir()
+                    else project_root
+                )
+                expanded = freeze_test_paths(
+                    source_root=source, run_dir=run_dir, frozen_paths=frozen_paths, base_commit=None
+                )
+            if expanded is not None and (expanded / "manifest.json").is_file():
+                return expanded
         return candidate
     if base_commit:
         materialized = _materialize_git_freeze_dir(run_dir, int_wt, base_commit=base_commit, frozen_paths=frozen_paths)
@@ -1545,7 +1798,13 @@ def _evaluate_release_gate(run: dict[str, Any], run_dir: Path, ledger: Ledger) -
                 break
             # A proof produced under `no_regression` may legitimately pass with a non-zero exit
             # code.  A newly tightened `must_pass` requirement must never accept that stale row.
-            if must_pass and stored.get("exit_code") != 0:
+            # JSON `false` / `true` must never be mistaken for the integer 0/1 (`False == 0`).
+            stored_exit = stored.get("exit_code")
+            if must_pass and not (
+                isinstance(stored_exit, int)
+                and not isinstance(stored_exit, bool)
+                and stored_exit == 0
+            ):
                 proof_ok = False
                 break
     elif scoped_writers:

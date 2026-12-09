@@ -8,6 +8,7 @@ workspace: applying a completed run always requires an explicit operator action.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import posixpath
@@ -18,6 +19,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, wait
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from threading import RLock, Thread
 from time import perf_counter
@@ -35,6 +37,7 @@ from oh_bros.contracts import (
     TaskExecutionResult,
     TaskRole,
     TaskState,
+    utc_now_iso,
 )
 from oh_bros.paths import OhBrosPaths, resolve_paths
 from oh_bros.quality.blind_review import compute_spec_digest
@@ -123,40 +126,6 @@ _HUNK_COUNT_RE = re.compile(
     r"\+(?P<new_start>\d+)(?:,(?P<new_count>\d+))? @@"
 )
 _DOC_ONLY_SUFFIXES = frozenset({".md", ".markdown", ".rst", ".txt", ".adoc"})
-_CODE_FILE_SUFFIXES = frozenset(
-    {
-        ".py",
-        ".pyi",
-        ".ts",
-        ".tsx",
-        ".js",
-        ".jsx",
-        ".mjs",
-        ".cjs",
-        ".go",
-        ".rs",
-        ".java",
-        ".kt",
-        ".c",
-        ".cc",
-        ".cpp",
-        ".h",
-        ".hpp",
-        ".cs",
-        ".rb",
-        ".php",
-        ".swift",
-        ".scala",
-        ".sh",
-        ".bash",
-        ".zsh",
-        ".ps1",
-        ".psm1",
-        ".bat",
-        ".cmd",
-        ".sql",
-    }
-)
 _PATHS_OVERRIDE_LOCK = RLock()
 _PREPARE_ENV_LOCK = _PATHS_OVERRIDE_LOCK
 _RISK_RANK: dict[RiskLevel, int] = {
@@ -178,6 +147,7 @@ _GIT_UNTRACKED_SCRATCH_DIRS = frozenset(
         ".hypothesis",
     }
 )
+_GIT_UNTRACKED_SCRATCH_FILES = frozenset({".oh-bros-hydrate.stamp"})
 
 
 @dataclass(frozen=True)
@@ -192,6 +162,7 @@ class _SliceExpectation:
     role: TaskRole
     risk: RiskLevel
     frozen_paths: list[str]
+    allow_dependency_changes: bool = False
 
 
 class OneWayDoorInterrupt(BaseModel):
@@ -358,7 +329,7 @@ def _override_paths_env(
 
 
 def _is_untracked_scratch_path(path: str) -> bool:
-    """Return True only for untracked hydration/harness scratch entries (never `.oh-bros.yaml` or deferred marker)."""
+    """Return True only for exact untracked hydration/harness scratch entries (never `.oh-bros.yaml`, deferred marker, or arbitrary `.oh-bros-*` paths)."""
     rel = path.replace("\\", "/").strip().strip('"')
     parts = [part for part in rel.split("/") if part not in ("", ".")]
     if not parts:
@@ -367,7 +338,7 @@ def _is_untracked_scratch_path(path: str) -> bool:
         return False
     if any(part in _GIT_UNTRACKED_SCRATCH_DIRS for part in parts):
         return True
-    return any(part.startswith(".oh-bros-") for part in parts)
+    return parts[-1] in _GIT_UNTRACKED_SCRATCH_FILES
 
 
 def _git_worktree_unclean(worktree: Path) -> list[str]:
@@ -458,11 +429,93 @@ def _is_doc_only_path(rel: str) -> bool:
     return Path(norm).suffix in _DOC_ONLY_SUFFIXES
 
 
-def _is_code_path(rel: str) -> bool:
-    norm = _normalize_rel(rel).lower()
-    if not norm:
+def _diff_section_has_body(section: str) -> bool:
+    """Return True iff a per-file diff section has actual hunk/body content (not bare headers)."""
+    if not section:
         return False
-    return Path(norm).suffix in _CODE_FILE_SUFFIXES
+    has_file_markers = False
+    has_body_record = False
+    has_old_mode = False
+    has_new_mode = False
+    for raw in section.splitlines():
+        if _HUNK_COUNT_RE.match(raw) is not None or raw.startswith("@@ "):
+            return True
+        if raw.startswith(("Binary files ", "GIT binary patch")):
+            return True
+        if raw.startswith(("--- ", "+++ ")):
+            has_file_markers = True
+            continue
+        if raw.startswith(("new file mode ", "deleted file mode ", "rename from ")):
+            has_body_record = True
+        elif raw.startswith("old mode "):
+            has_old_mode = True
+        elif raw.startswith("new mode "):
+            has_new_mode = True
+    if has_file_markers:
+        return False
+    return has_body_record or (has_old_mode and has_new_mode)
+
+
+def _proof_row_fingerprint(proof_row: Mapping[str, Any]) -> str:
+    """Return a deterministic digest identifying a specific ledger `integration_verifications` row."""
+    payload = json.dumps(
+        {
+            "id": proof_row.get("id"),
+            "integration_state_id": str(proof_row.get("integration_state_id") or ""),
+            "spec_digest": str(proof_row.get("spec_digest") or ""),
+            "passed": bool(proof_row.get("passed")),
+            "checks_json": str(proof_row.get("checks_json") or ""),
+            "detail": str(proof_row.get("detail") or ""),
+            "created_at": str(proof_row.get("created_at") or ""),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _is_strictly_newer_timestamp(current_ts: str, prior_ts: str) -> bool:
+    if not current_ts or not prior_ts or current_ts == prior_ts:
+        return False
+    try:
+        return datetime.fromisoformat(current_ts) > datetime.fromisoformat(prior_ts)
+    except ValueError:
+        return current_ts > prior_ts
+
+
+def _is_fresh_proof_vs_prior(
+    *,
+    proof_row: Mapping[str, Any],
+    current_state_id: str,
+    spec_digest: str,
+    current_fingerprint: str,
+    prior_proof_meta: Mapping[str, Any],
+) -> bool:
+    """Return True iff `proof_row` represents a newly recorded proof distinct from `prior_proof_meta`."""
+    prior_state_id = str(prior_proof_meta.get("integration_state_id") or "")
+    prior_spec_digest = str(prior_proof_meta.get("spec_digest") or "")
+    if (prior_state_id and current_state_id != prior_state_id) or (
+        prior_spec_digest and spec_digest != prior_spec_digest
+    ):
+        return True
+    current_created = str(proof_row.get("created_at") or "")
+    prior_created = str(prior_proof_meta.get("proof_created_at") or "")
+    prior_invalidated_at = str(prior_proof_meta.get("invalidated_at") or "")
+    prior_fp = str(prior_proof_meta.get("proof_fingerprint") or "")
+    if prior_created and _is_strictly_newer_timestamp(current_created, prior_created):
+        return True
+    if not prior_created and prior_invalidated_at and _is_strictly_newer_timestamp(
+        current_created, prior_invalidated_at
+    ):
+        return True
+    if prior_fp and current_fingerprint != prior_fp:
+        if not prior_created or not current_created:
+            return True
+        try:
+            return datetime.fromisoformat(current_created) >= datetime.fromisoformat(prior_created)
+        except ValueError:
+            return current_created >= prior_created
+    return False
 
 
 def _split_diff_sections(diff_text: str) -> dict[str, str]:
@@ -883,9 +936,11 @@ def detect_one_way_door(
                 if ev_ref and ev_ref not in evidence_paths:
                     evidence_paths.append(ev_ref)
 
-        # Fail closed when diff evidence is missing, unreadable, or only partially covers changed
-        # non-doc/code files so an uninspected A1/A3 edit can never silently slip past the gate.
-        covered_diff_files = set(per_file_diffs.keys())
+        # Fail closed when diff evidence is missing, unreadable, truncated (header-only), or only
+        # partially covers changed non-doc files so an uninspected A1/A3 edit can never slip past.
+        covered_diff_files = {
+            fpath for fpath, fsection in per_file_diffs.items() if _diff_section_has_body(fsection)
+        }
         uncontracted_observed = [p for p in observed_files if not _path_is_contracted(p, contract_paths)]
         uncovered_observed = [p for p in observed_files if p not in covered_diff_files]
         uncovered_diff_non_doc = [
@@ -894,7 +949,9 @@ def detect_one_way_door(
         uncovered_uncontracted = [
             p for p in uncovered_observed if not _path_is_contracted(p, contract_paths)
         ]
-        uncovered_uncontracted_code = [p for p in uncovered_uncontracted if _is_code_path(p)]
+        uncovered_uncontracted_non_doc = [
+            p for p in uncovered_uncontracted if not _is_doc_only_path(p)
+        ]
         has_unverified_ast_event = any(
             tid.startswith("A") and tid not in _CONTRACT_RATCHET_TRIGGERS
             for tid in all_observed_ratchet_ids
@@ -911,21 +968,23 @@ def detect_one_way_door(
                     and (
                         (observed is not None and bool(observed.diff_artifact_ref))
                         or (has_unverified_ast_event and bool(uncontracted_observed))
-                        or (bool(uncovered_uncontracted_code) and not trigger_ids)
+                        or (bool(uncovered_uncontracted_non_doc) and not trigger_ids)
                     )
                 )
                 or (
                     has_diff_text
                     and (
                         bool(uncovered_diff_non_doc)
-                        or bool(uncovered_uncontracted_code)
+                        or bool(uncovered_uncontracted_non_doc)
                         or (has_unverified_ast_event and bool(uncovered_uncontracted))
                     )
                 )
             )
         )
         if missing_diff_evidence:
-            uncovered_report = uncovered_diff_non_doc or uncovered_uncontracted_code or uncovered_observed
+            uncovered_report = (
+                uncovered_diff_non_doc or uncovered_uncontracted_non_doc or uncovered_observed
+            )
             return OneWayDoorInterrupt(
                 reason="uncontracted_api_or_security",
                 task_id=task_id,
@@ -960,9 +1019,7 @@ def detect_one_way_door(
                     if not _is_doc_only_path(p)
                 ]
                 if not a1_candidates and not per_file_diffs:
-                    code_obs = [p for p in observed_files if _is_code_path(p)]
-                    non_doc_obs = [p for p in observed_files if not _is_doc_only_path(p)]
-                    a1_candidates = code_obs or non_doc_obs
+                    a1_candidates = [p for p in observed_files if not _is_doc_only_path(p)]
                 _add_affected(a1_candidates)
 
             if has_a3:
@@ -1056,6 +1113,23 @@ class AutonomousDagRuntime:
             }
         )
 
+    @staticmethod
+    def _extract_proof_meta(payload: Mapping[str, Any]) -> dict[str, Any]:
+        meta: dict[str, Any] = {}
+        for key in (
+            "integration_head",
+            "integration_state_id",
+            "spec_digest",
+            "effective_spec_digest",
+            "proof_created_at",
+            "proof_fingerprint",
+            "invalidated_at",
+        ):
+            val = payload.get(key)
+            if isinstance(val, str) and val:
+                meta[key] = val
+        return meta
+
     @classmethod
     def _one_way_door_resolved(
         cls,
@@ -1066,6 +1140,7 @@ class AutonomousDagRuntime:
         plan: PartitionPlan | None = None,
         ledger: Ledger | None = None,
         paths: OhBrosPaths | None = None,
+        prior_proof_meta: Mapping[str, Any] | None = None,
     ) -> bool:
         """Return True iff the ledger/live proof shows an operator resolved the recorded One-Way-Door."""
         if state.status != "interrupted_one_way_door" or state.interrupt is None:
@@ -1170,6 +1245,7 @@ class AutonomousDagRuntime:
                 paths=paths,
                 expected_write_task_ids=expected_write_tids,
                 require_writers=require_writers,
+                prior_proof_meta=prior_proof_meta,
             )
             return proof_valid
 
@@ -1256,6 +1332,7 @@ class AutonomousDagRuntime:
             if isinstance(raw_task_map, dict)
             else {}
         )
+        prior_proof_meta = self._extract_proof_meta(payload)
         prior_wall_s = max(0.0, float(state.wall_clock_s))
         raw_active = payload.get("active_worker_s")
         if isinstance(raw_active, (int, float)) and not isinstance(raw_active, bool):
@@ -1286,6 +1363,7 @@ class AutonomousDagRuntime:
                         reason="delivery_gate_unmet",
                         detail="Completed checkpoint has no executable slices.",
                     ),
+                    proof_meta=prior_proof_meta or None,
                 )
             mapped_rows, missing_slices = self._resolve_existing_task_map(
                 plan,
@@ -1305,6 +1383,7 @@ class AutonomousDagRuntime:
                         detail=f"Completed checkpoint is missing ledger task(s) for slice(s): {', '.join(missing_slices)}",
                         escalation_payload={"missing_slices": missing_slices},
                     ),
+                    proof_meta=prior_proof_meta or None,
                 )
             all_still_accepted = all(self._is_accepted(mapped_rows[sid][1]) for sid, _ in order)
             if all_still_accepted:
@@ -1319,7 +1398,7 @@ class AutonomousDagRuntime:
                         for tid, row in (mapped_rows[sid],)
                         if self._requires_integration(row)
                     ]
-                    proof_valid, _proof_meta, proof_reason = self._verify_integration_proof(
+                    proof_valid, stale_proof_meta, proof_reason = self._verify_integration_proof(
                         run_id,
                         ledger=ledger,
                         paths=paths,
@@ -1343,6 +1422,13 @@ class AutonomousDagRuntime:
                         require_writers=has_write_tasks,
                     )
                     if not state.batch_verified or not proof_valid:
+                        preserved_proof_meta = dict(prior_proof_meta)
+                        for key in ("proof_created_at", "proof_fingerprint"):
+                            val = stale_proof_meta.get(key)
+                            if not preserved_proof_meta.get(key) and isinstance(val, str) and val:
+                                preserved_proof_meta[key] = val
+                        if preserved_proof_meta and not preserved_proof_meta.get("proof_created_at"):
+                            preserved_proof_meta.setdefault("invalidated_at", utc_now_iso())
                         return self._interrupt(
                             state,
                             plan,
@@ -1357,6 +1443,7 @@ class AutonomousDagRuntime:
                                     "proof_reason": proof_reason,
                                 },
                             ),
+                            proof_meta=preserved_proof_meta or None,
                         )
                 return state
             # At least one mapped task was reset out of `accepted` (e.g. prepared/running/needs_decision):
@@ -1377,6 +1464,7 @@ class AutonomousDagRuntime:
                 plan=plan,
                 ledger=ledger,
                 paths=paths,
+                prior_proof_meta=prior_proof_meta,
             ):
                 return state
             if was_delivery_gate:
@@ -1402,6 +1490,7 @@ class AutonomousDagRuntime:
                         paths=paths,
                         expected_write_task_ids=expected_write_tids,
                         require_writers=self._plan_has_write_tasks(plan),
+                        prior_proof_meta=prior_proof_meta,
                     )
                     if proof_valid:
                         self._sync_completed(
@@ -1521,6 +1610,9 @@ class AutonomousDagRuntime:
                 role=TaskRole.IMPLEMENT,
                 risk=plan.stage0_contract.risk,
                 frozen_paths=[],
+                allow_dependency_changes=bool(
+                    getattr(plan.stage0_contract, "allow_dependency_changes", False)
+                ),
             )
         for module in plan.stage1_slices:
             specs[module.slice_id.strip()] = _SliceExpectation(
@@ -1532,6 +1624,9 @@ class AutonomousDagRuntime:
                 role=module.role,
                 risk=module.risk,
                 frozen_paths=list(module.frozen_paths),
+                allow_dependency_changes=bool(
+                    getattr(module, "allow_dependency_changes", False)
+                ),
             )
         return specs
 
@@ -1569,6 +1664,7 @@ class AutonomousDagRuntime:
         expected_role: TaskRole | None = None,
         expected_risk: RiskLevel | None = None,
         expected_frozen_paths: Sequence[str] = (),
+        expected_allow_dependency_changes: bool = False,
     ) -> tuple[bool, str]:
         """Verify that an existing ledger task row strictly matches the slice's contract."""
         if str(row.get("run_id") or "") != run_id:
@@ -1585,6 +1681,12 @@ class AutonomousDagRuntime:
             return False, "unreadable brief_json"
         if brief.access != expected_access:
             return False, f"access mismatch ({brief.access.value!r} != {expected_access.value!r})"
+        if bool(brief.allow_dependency_changes) != bool(expected_allow_dependency_changes):
+            return (
+                False,
+                f"allow_dependency_changes mismatch ({bool(brief.allow_dependency_changes)!r} != "
+                f"{bool(expected_allow_dependency_changes)!r})",
+            )
         if expected_role is not None:
             if brief.role != expected_role:
                 return False, f"role mismatch ({brief.role.value!r} != {expected_role.value!r})"
@@ -1645,6 +1747,7 @@ class AutonomousDagRuntime:
         expected_role: TaskRole | None = None,
         expected_risk: RiskLevel | None = None,
         expected_frozen_paths: Sequence[str] = (),
+        expected_allow_dependency_changes: bool = False,
     ) -> bool:
         if (
             slice_id is not None
@@ -1664,6 +1767,7 @@ class AutonomousDagRuntime:
                 expected_role=expected_role,
                 expected_risk=expected_risk,
                 expected_frozen_paths=expected_frozen_paths,
+                expected_allow_dependency_changes=expected_allow_dependency_changes,
             )
             return ok
         if str(row.get("run_id") or "") != run_id:
@@ -1676,6 +1780,8 @@ class AutonomousDagRuntime:
         except ValueError:
             return False
         if brief.access != expected_access:
+            return False
+        if bool(brief.allow_dependency_changes) != bool(expected_allow_dependency_changes):
             return False
         if expected_role is not None and brief.role != expected_role:
             return False
@@ -1797,6 +1903,7 @@ class AutonomousDagRuntime:
                     expected_role=spec.role,
                     expected_risk=spec.risk,
                     expected_frozen_paths=spec.frozen_paths,
+                    expected_allow_dependency_changes=spec.allow_dependency_changes,
                 )
                 if not ok:
                     raise ValueError(
@@ -1921,6 +2028,7 @@ class AutonomousDagRuntime:
                     expected_role=spec.role,
                     expected_risk=spec.risk,
                     expected_frozen_paths=spec.frozen_paths,
+                    expected_allow_dependency_changes=spec.allow_dependency_changes,
                 )
                 if not ok:
                     raise ValueError(
@@ -2811,6 +2919,7 @@ class AutonomousDagRuntime:
         expected_effective_spec_digest: str | None = None,
         expected_write_task_ids: Sequence[str] | None = None,
         require_writers: bool = True,
+        prior_proof_meta: Mapping[str, Any] | None = None,
     ) -> tuple[bool, dict[str, Any], str]:
         """Verify that the live integration tree matches a passing ledger proof and current project checks."""
         run_row = ledger.get_run(run_id)
@@ -2900,13 +3009,20 @@ class AutonomousDagRuntime:
         if not bool(proof_row.get("passed")):
             return False, {}, "integration verification proof recorded failure"
 
-        # Re-compute current required project checks from `.oh-bros.yaml` so newly added or changed
-        # frozen_checks / path_gates invalidate stale verification proofs.
+        current_created_at = str(proof_row.get("created_at") or "")
+        current_fingerprint = _proof_row_fingerprint(proof_row)
+        stale_meta: dict[str, Any] = {
+            "proof_created_at": current_created_at,
+            "proof_fingerprint": current_fingerprint,
+        }
+
+        # Re-compute current required project checks and frozen_paths from `.oh-bros.yaml` so newly
+        # added or changed frozen_checks / path_gates / frozen_paths invalidate stale proofs.
         project_root = Path(str(run_row["project_root"]))
         try:
             contract = load_project_contract(project_root)
         except Exception as exc:
-            return False, {}, f"failed to load project contract: {exc}"
+            return False, stale_meta, f"failed to load project contract: {exc}"
         changed_files = _integrated_changed_files(
             run_dir, int_wt, base_commit=run_row.get("base_commit")
         )
@@ -2915,7 +3031,7 @@ class AutonomousDagRuntime:
                 integrated_writers, contract, changed_files=changed_files
             )
         except ValueError as exc:
-            return False, {}, f"integration check conflict: {exc}"
+            return False, stale_meta, f"integration check conflict: {exc}"
         effective_spec_digest = compute_spec_digest(
             [
                 TaskBrief(
@@ -2925,71 +3041,137 @@ class AutonomousDagRuntime:
                 )
             ]
         )
+
+        proof_file = run_dir / "integration" / "proof.json"
+        if proof_file.is_file():
+            try:
+                proof_doc = json.loads(proof_file.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return False, stale_meta, "unreadable integration proof.json"
+            if not isinstance(proof_doc, dict):
+                return False, stale_meta, "invalid integration proof.json"
+            if proof_doc.get("passed") is not True:
+                return False, stale_meta, "integration proof.json recorded failure"
+            if str(proof_doc.get("run_id") or "") != run_id:
+                return False, stale_meta, "integration proof.json run_id mismatch"
+            if str(proof_doc.get("integration_state_id") or "") != current_state_id:
+                return False, stale_meta, "integration proof.json integration_state_id mismatch"
+            if str(proof_doc.get("spec_digest") or "") != spec_digest:
+                return False, stale_meta, "integration proof.json spec_digest mismatch"
+            doc_eff_digest = proof_doc.get("effective_spec_digest")
+            if (
+                isinstance(doc_eff_digest, str)
+                and doc_eff_digest
+                and doc_eff_digest != effective_spec_digest
+            ):
+                return (
+                    False,
+                    stale_meta,
+                    f"integration proof.json effective_spec_digest changed: expected {doc_eff_digest}, got {effective_spec_digest}",
+                )
+
         if (
             expected_effective_spec_digest is not None
             and effective_spec_digest != expected_effective_spec_digest
         ):
             return (
                 False,
-                {},
+                stale_meta,
                 f"effective_spec_digest changed: expected {expected_effective_spec_digest}, got {effective_spec_digest}",
             )
-        if effective_checks:
-            required_checks = [
-                (ac.id, (ac.check or "").strip(), resolve_check_mode(ac.id, ac.mode))
-                for ac in effective_checks
-                if (ac.check or "").strip()
-            ]
-            try:
-                raw_checks = json.loads(proof_row.get("checks_json") or "[]")
-            except (TypeError, ValueError):
-                return False, {}, "unreadable checks_json in integration verification proof"
-            if not isinstance(raw_checks, list):
-                return False, {}, "invalid checks_json in integration verification proof"
-            passed_entries: dict[tuple[str, str], list[dict[str, Any]]] = {}
-            for chk in raw_checks:
-                if not isinstance(chk, dict):
-                    continue
-                if chk.get("passed") is not True:
-                    return (
-                        False,
-                        {},
-                        f"integration verification proof contains failed check {chk.get('id')!r}",
-                    )
-                cmd_raw = chk.get("cmd")
-                if isinstance(cmd_raw, str) and cmd_raw.strip():
-                    pair = (str(chk.get("id") or ""), cmd_raw.strip())
-                    passed_entries.setdefault(pair, []).append(chk)
-            missing_ids: list[str] = []
-            must_pass_failed_ids: list[str] = []
-            for req_id, req_cmd, req_mode in required_checks:
-                entries = passed_entries.get((req_id, req_cmd))
-                if not entries:
-                    missing_ids.append(req_id)
-                    continue
-                if req_mode == "must_pass":
-                    has_zero_exit = any(
-                        isinstance(entry.get("exit_code"), int)
-                        and not isinstance(entry.get("exit_code"), bool)
-                        and entry.get("exit_code") == 0
-                        for entry in entries
-                    )
-                    if not has_zero_exit:
-                        must_pass_failed_ids.append(req_id)
-            if missing_ids:
+        if prior_proof_meta:
+            prior_eff = prior_proof_meta.get("effective_spec_digest")
+            if (
+                isinstance(prior_eff, str)
+                and prior_eff
+                and effective_spec_digest != prior_eff
+                and not _is_fresh_proof_vs_prior(
+                    proof_row=proof_row,
+                    current_state_id=current_state_id,
+                    spec_digest=spec_digest,
+                    current_fingerprint=current_fingerprint,
+                    prior_proof_meta=prior_proof_meta,
+                )
+            ):
                 return (
                     False,
-                    {},
-                    "required project/task check(s) missing from integration proof: "
-                    + ", ".join(sorted(set(missing_ids))),
+                    stale_meta,
+                    f"effective_spec_digest changed: expected {prior_eff}, got {effective_spec_digest}",
                 )
-            if must_pass_failed_ids:
+
+        try:
+            raw_checks = json.loads(proof_row.get("checks_json") or "[]")
+        except (TypeError, ValueError):
+            return False, stale_meta, "unreadable checks_json in integration verification proof"
+        if not isinstance(raw_checks, list):
+            return False, stale_meta, "invalid checks_json in integration verification proof"
+        passed_entries: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        executed_passed = 0
+        for chk in raw_checks:
+            if not isinstance(chk, dict):
+                return False, stale_meta, "invalid check entry in integration verification proof"
+            if chk.get("passed") is not True:
                 return (
                     False,
-                    {},
-                    "required must_pass check(s) do not have exit_code==0 in integration proof: "
-                    + ", ".join(sorted(set(must_pass_failed_ids))),
+                    stale_meta,
+                    f"integration verification proof contains failed check {chk.get('id')!r}",
                 )
+            cmd_raw = chk.get("cmd")
+            if isinstance(cmd_raw, str) and cmd_raw.strip():
+                pair = (str(chk.get("id") or ""), cmd_raw.strip())
+                passed_entries.setdefault(pair, []).append(chk)
+                executed_passed += 1
+
+        required_checks = [
+            (ac.id, (ac.check or "").strip(), resolve_check_mode(ac.id, ac.mode))
+            for ac in effective_checks
+            if (ac.check or "").strip()
+        ]
+        if (require_writers or bool(integrated_writers)) and (
+            not effective_checks or not required_checks
+        ):
+            return (
+                False,
+                stale_meta,
+                "no executable verification checks configured for write tasks",
+            )
+        if not raw_checks or executed_passed == 0:
+            return (
+                False,
+                stale_meta,
+                "integration verification proof contains zero executed passing checks",
+            )
+
+        missing_ids: list[str] = []
+        must_pass_failed_ids: list[str] = []
+        for req_id, req_cmd, req_mode in required_checks:
+            entries = passed_entries.get((req_id, req_cmd))
+            if not entries:
+                missing_ids.append(req_id)
+                continue
+            if req_mode == "must_pass":
+                has_zero_exit = any(
+                    isinstance(entry.get("exit_code"), int)
+                    and not isinstance(entry.get("exit_code"), bool)
+                    and entry.get("exit_code") == 0
+                    for entry in entries
+                )
+                if not has_zero_exit:
+                    must_pass_failed_ids.append(req_id)
+        if missing_ids:
+            return (
+                False,
+                stale_meta,
+                "required project/task check(s) missing from integration proof: "
+                + ", ".join(sorted(set(missing_ids))),
+            )
+        if must_pass_failed_ids:
+            return (
+                False,
+                stale_meta,
+                "required must_pass check(s) do not have exit_code==0 in integration proof: "
+                + ", ".join(sorted(set(must_pass_failed_ids))),
+            )
 
         return (
             True,
@@ -2998,6 +3180,8 @@ class AutonomousDagRuntime:
                 "integration_state_id": current_state_id,
                 "spec_digest": spec_digest,
                 "effective_spec_digest": effective_spec_digest,
+                "proof_created_at": current_created_at,
+                "proof_fingerprint": current_fingerprint,
             },
             "",
         )
@@ -3040,6 +3224,12 @@ class AutonomousDagRuntime:
             payload["spec_digest"] = proof_meta.get("spec_digest")
             if proof_meta.get("effective_spec_digest"):
                 payload["effective_spec_digest"] = proof_meta.get("effective_spec_digest")
+            if proof_meta.get("proof_created_at"):
+                payload["proof_created_at"] = proof_meta.get("proof_created_at")
+            if proof_meta.get("proof_fingerprint"):
+                payload["proof_fingerprint"] = proof_meta.get("proof_fingerprint")
+            if proof_meta.get("invalidated_at"):
+                payload["invalidated_at"] = proof_meta.get("invalidated_at")
         write_text_atomic(checkpoint, json.dumps(payload, ensure_ascii=False, indent=2))
 
     def _interrupt(
@@ -3050,12 +3240,14 @@ class AutonomousDagRuntime:
         paths: OhBrosPaths,
         clock: _RuntimeClock,
         interrupt: OneWayDoorInterrupt,
+        *,
+        proof_meta: Mapping[str, Any] | None = None,
     ) -> DagRunState:
         state.status = "interrupted_one_way_door"
         state.interrupt = interrupt
         state.batch_verified = False
         state.applied_to_main = False
-        self._stamp_and_save(state, plan, task_map, paths, clock)
+        self._stamp_and_save(state, plan, task_map, paths, clock, proof_meta=proof_meta)
         return state
 
 

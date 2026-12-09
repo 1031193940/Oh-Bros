@@ -61,7 +61,7 @@ class PartitionPlan(BaseModel):
 
 
 def _reject_unsafe_repo_path(candidate: str, *, raw: str, field_name: str) -> None:
-    """Reject UNC prefixes, absolute paths, Windows drive prefixes, and drive-like segments."""
+    """Reject UNC prefixes, absolute paths, Windows drive prefixes, drive-like segments, and trailing dot/whitespace segments."""
     if candidate.startswith("//"):
         raise ValueError(f"invalid_{field_name}: UNC path not allowed: {raw!r}")
     if candidate.startswith("/"):
@@ -69,8 +69,14 @@ def _reject_unsafe_repo_path(candidate: str, *, raw: str, field_name: str) -> No
     if _WINDOWS_DRIVE_RE.match(candidate):
         raise ValueError(f"invalid_{field_name}: Windows drive prefix not allowed: {raw!r}")
     for seg in candidate.split("/"):
-        if seg and _WINDOWS_DRIVE_RE.match(seg):
+        if not seg:
+            continue
+        if _WINDOWS_DRIVE_RE.match(seg):
             raise ValueError(f"invalid_{field_name}: Windows drive prefix not allowed: {raw!r}")
+        if seg not in (".", "..") and (seg.rstrip(". ") != seg or seg[-1].isspace()):
+            raise ValueError(
+                f"invalid_{field_name}: trailing dot or whitespace in path segment not allowed: {raw!r}"
+            )
 
 
 def _normalize_repo_pattern(
@@ -81,9 +87,11 @@ def _normalize_repo_pattern(
         raise ValueError(f"invalid_{field_name}: path must be a string: {raw!r}")
     if "\x00" in raw:
         raise ValueError(f"invalid_{field_name}: NUL byte in path: {raw!r}")
-    text = raw.strip().replace("\\", "/")
-    if not text:
+    raw_posix = raw.replace("\\", "/")
+    if not raw_posix.strip():
         raise ValueError(f"invalid_{field_name}: empty path")
+    _reject_unsafe_repo_path(raw_posix, raw=raw, field_name=field_name)
+    text = raw_posix.strip()
     _reject_unsafe_repo_path(text, raw=raw, field_name=field_name)
 
     raw_segments = [seg for seg in text.split("/") if seg]

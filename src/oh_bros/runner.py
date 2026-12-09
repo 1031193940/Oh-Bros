@@ -887,12 +887,17 @@ def _cli_spec_emits_resume_args(adapter: Any, spec: Any, resume_sid: str | None)
     return False
 
 
-def _resolve_non_git_integration_snapshot(run_row: dict[str, Any], run_dir: Path) -> Path | None:
+def _resolve_non_git_integration_snapshot(
+    run_row: dict[str, Any],
+    run_dir: Path,
+    *,
+    paths: OhBrosPaths | None = None,
+) -> Path | None:
     """Validate and return the run's non-Git `integration/snapshot` directory, or `None` if unset.
 
     Fails closed (`WorkspaceSnapshotError`, a `RuntimeError` subclass) whenever `integration_worktree`
-    is set on the run but is missing, is a symlink/reparse point, is not a directory, or resolves
-    outside `(run_dir / "integration" / "snapshot").resolve()`.
+    is set on the run but is missing, is a symlink/reparse point (including `run_dir` itself), is not
+    a directory, or resolves outside `(run_dir / "integration" / "snapshot").resolve()`.
     """
     raw_int_wt = run_row.get("integration_worktree")
     if raw_int_wt is None:
@@ -903,11 +908,11 @@ def _resolve_non_git_integration_snapshot(run_row: dict[str, Any], run_dir: Path
     int_wt_path = Path(raw_str)
     integration_dir = run_dir / "integration"
     expected_snapshot = integration_dir / "snapshot"
+    link_candidates: list[Path] = [run_dir, integration_dir, expected_snapshot, int_wt_path, int_wt_path.parent]
+    if int_wt_path.parent.parent != int_wt_path.parent:
+        link_candidates.append(int_wt_path.parent.parent)
     try:
-        has_link = any(
-            is_reparse_or_symlink(candidate)
-            for candidate in (int_wt_path, int_wt_path.parent, integration_dir, expected_snapshot)
-        )
+        has_link = any(is_reparse_or_symlink(candidate) for candidate in link_candidates)
     except OSError as exc:
         raise WorkspaceSnapshotError(
             f"Unable to inspect non-Git integration_worktree '{int_wt_path}': {exc}"
@@ -916,6 +921,24 @@ def _resolve_non_git_integration_snapshot(run_row: dict[str, Any], run_dir: Path
         raise WorkspaceSnapshotError(
             f"Refusing non-Git integration_worktree '{int_wt_path}': path or parent is a symlink/reparse point."
         )
+    if paths is not None:
+        run_id = str(run_row.get("run_id") or "").strip()
+        if not run_id or run_id in (".", "..") or "/" in run_id or "\\" in run_id:
+            raise WorkspaceSnapshotError(
+                f"Refusing non-Git integration_worktree '{int_wt_path}': invalid run_id '{run_id}'."
+            )
+        try:
+            resolved_run_dir = run_dir.resolve(strict=False)
+            expected_run_dir = paths.runs_dir.resolve(strict=False) / run_id
+        except OSError as exc:
+            raise WorkspaceSnapshotError(
+                f"Unable to resolve run_dir '{run_dir}' for non-Git integration_worktree: {exc}"
+            ) from exc
+        if Path(os.path.normcase(str(resolved_run_dir))) != Path(os.path.normcase(str(expected_run_dir))):
+            raise WorkspaceSnapshotError(
+                f"Refusing non-Git integration_worktree '{int_wt_path}': run_dir '{run_dir}' resolves to "
+                f"'{resolved_run_dir}' instead of '{expected_run_dir}'."
+            )
     if not int_wt_path.is_dir():
         raise WorkspaceSnapshotError(
             f"Missing non-Git integration_worktree directory '{int_wt_path}'; refusing fallback to stale baseline_snapshot."
@@ -1493,6 +1516,37 @@ def execute_task(
         fresh_run = ledger.get_run(task_row["run_id"])
         if fresh_run is not None:
             run_row = fresh_run
+        # Re-check transitive dependencies AFTER claiming the attempt fence/lease: an ancestor may have
+        # been reopened (e.g. via `continue`) while this task waited for a concurrency/writer slot.
+        post_claim_unmet = ledger.get_unmet_dependencies(task_id)
+        if post_claim_unmet:
+            obs = _observed(
+                agent_id=agent.agent_id if agent else agent_id,
+                family=agent.family if agent else str(task_row["family"]),
+                model=task_row.get("model"),
+                effort=task_row.get("effort"),
+                provider=task_row.get("provider"),
+                provider_channel=bucket_key,
+                queue_waited_s=waited_s,
+                cwd=str(project_root),
+                exit_code=-1,
+                duration_s=round(time.monotonic() - start_ts, 2),
+                failure_kind=FailureKind.CANCELLED,
+                sandbox_mode_used=SANDBOX_NATIVE,
+                failure_detail=(
+                    f"Task '{task_id}' aborted after lease claim; unmet dependencies "
+                    f"(must be accepted and integrated first): {post_claim_unmet}"
+                ),
+                phase_timings=_build_phase_timings(start_ts=start_ts),
+            )
+            return _finish(
+                ledger,
+                task_row=task_row,
+                attempt=attempt,
+                state=TaskState.INTERRUPTED,
+                obs=obs,
+                slot_id=slot_id,
+            )
         return _run_claimed_attempt(
             ledger=ledger,
             breakers=breakers,
@@ -1838,43 +1892,60 @@ def _run_claimed_attempt(
             base_commit=base_commit,
             disposable=is_read_only,
         )
-    elif not is_git and is_read_only and project_root.is_dir() and _adapter_supports_direct_read_only(agent, paths)[0]:
-        # Non-Git read-only task on a read-only-capable adapter: run directly against `project_root` (zero copy).
-        ws = prepare_direct_workspace(project_root)
     else:
         try:
-            baseline_copy = _ensure_run_baseline_snapshot(
-                run_dir,
-                project_root,
-                paths=paths,
-                extra_excludes=contract.snapshot_exclude,
-                max_bytes=contract.max_snapshot_bytes,
-                max_files=contract.max_snapshot_files,
-            )
-            snapshot_source = baseline_copy
-            snapshot_excludes: list[str] = list(contract.snapshot_exclude)
-            if not is_read_only:
-                int_snapshot = _resolve_non_git_integration_snapshot(run_row, run_dir)
-                if int_snapshot is not None:
-                    snapshot_source = int_snapshot
-                    for marker in _NON_GIT_INTEGRATION_EXCLUDES:
-                        if marker not in snapshot_excludes:
-                            snapshot_excludes.append(marker)
-            ws = prepare_isolated_workspace(
-                project_root=project_root,
-                run_id=task_row["run_id"],
-                task_id=task_id,
-                attempt=attempt,
-                disposable=is_read_only,
-                paths=paths,
-                **_supported_kwargs(
-                    prepare_isolated_workspace,
-                    snapshot_source=snapshot_source,
-                    extra_excludes=snapshot_excludes,
-                    max_snapshot_bytes=contract.max_snapshot_bytes,
-                    max_snapshot_files=contract.max_snapshot_files,
-                ),
-            )
+            ro_dep_int_snapshot: Path | None = None
+            if not is_git and is_read_only and brief.depends_on:
+                ro_dep_int_snapshot = _resolve_non_git_integration_snapshot(run_row, run_dir, paths=paths)
+            if (
+                not is_git
+                and is_read_only
+                and ro_dep_int_snapshot is None
+                and project_root.is_dir()
+                and _adapter_supports_direct_read_only(agent, paths)[0]
+            ):
+                # Non-Git read-only task without integrated upstream state on a read-only-capable adapter:
+                # run directly against `project_root` (zero copy).
+                ws = prepare_direct_workspace(project_root)
+            else:
+                if ro_dep_int_snapshot is not None:
+                    # Non-Git read-only dependant: run against an isolated copy of `integration/snapshot`
+                    # excluding only internal integration markers, never pre-apply `project_root` or stale baseline.
+                    snapshot_source = ro_dep_int_snapshot
+                    snapshot_excludes: list[str] = list(_NON_GIT_INTEGRATION_EXCLUDES)
+                else:
+                    baseline_copy = _ensure_run_baseline_snapshot(
+                        run_dir,
+                        project_root,
+                        paths=paths,
+                        extra_excludes=contract.snapshot_exclude,
+                        max_bytes=contract.max_snapshot_bytes,
+                        max_files=contract.max_snapshot_files,
+                    )
+                    snapshot_source = baseline_copy
+                    snapshot_excludes = list(contract.snapshot_exclude)
+                    if not is_read_only:
+                        int_snapshot = _resolve_non_git_integration_snapshot(run_row, run_dir, paths=paths)
+                        if int_snapshot is not None:
+                            snapshot_source = int_snapshot
+                            for marker in _NON_GIT_INTEGRATION_EXCLUDES:
+                                if marker not in snapshot_excludes:
+                                    snapshot_excludes.append(marker)
+                ws = prepare_isolated_workspace(
+                    project_root=project_root,
+                    run_id=task_row["run_id"],
+                    task_id=task_id,
+                    attempt=attempt,
+                    disposable=is_read_only,
+                    paths=paths,
+                    **_supported_kwargs(
+                        prepare_isolated_workspace,
+                        snapshot_source=snapshot_source,
+                        extra_excludes=snapshot_excludes,
+                        max_snapshot_bytes=contract.max_snapshot_bytes,
+                        max_snapshot_files=contract.max_snapshot_files,
+                    ),
+                )
         except WorkspaceSnapshotError as exc:
             phase_state.pop("_wt_start", None)
             phase_state["worktree_s"] = _non_neg_s(time.monotonic() - wt_start)
@@ -2386,6 +2457,49 @@ def _run_claimed_attempt(
                 return finish_attempt(state=TaskState.INTERRUPTED, obs=obs)
             if set_channel_slot is not None:
                 set_channel_slot(chan_slot)
+            post_chan_unmet = ledger.get_unmet_dependencies(task_id)
+            if post_chan_unmet:
+                if release_channel_slot is not None:
+                    release_channel_slot()
+                else:
+                    ledger.release_lease(chan_slot)
+                fresh_unmodified = inner_heal_rounds == 0 and auto_resume_count == 0
+                poisoned_workspace = not fresh_unmodified
+                if (
+                    not released
+                    and fresh_unmodified
+                    and not is_read_only
+                    and ws.mode == "git_worktree"
+                    and ws.base_commit
+                    and not reuse_dir
+                ):
+                    released = True
+                    pool.release(
+                        repo_root=ws.project_root,
+                        work_dir=ws.work_dir,
+                        base_commit=ws.base_commit,
+                        poisoned=False,
+                        **_supported_kwargs(pool.release, task_id=task_id, generation=slot_generation),
+                    )
+                    ledger.clear_task_worktree_path(
+                        task_id,
+                        attempt=attempt,
+                        expected_worktree_path=str(ws.work_dir),
+                    )
+                obs = _observed(
+                    agent_id=agent.agent_id,
+                    family=agent.family,
+                    cwd=str(ws.work_dir),
+                    exit_code=-1,
+                    duration_s=round(time.monotonic() - start_ts, 2),
+                    failure_kind=FailureKind.CANCELLED,
+                    failure_detail=(
+                        f"Task '{task_id}' aborted after channel lease wait; unmet dependencies "
+                        f"(must be accepted and integrated first): {post_chan_unmet}"
+                    ),
+                    **common_obs,
+                )
+                return finish_attempt(state=TaskState.INTERRUPTED, obs=obs)
         append_logs = bool(inner_heal_rounds or auto_resume_count)
         timed_out_reason = ""
         exit_code = -1

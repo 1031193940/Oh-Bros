@@ -239,8 +239,51 @@ def allowed_actions(state: str, *, is_native: bool, has_result: bool, integrated
     return []
 
 
+def _parse_result_attempt(raw_attempt: Any) -> int | None:
+    """Strictly parse `result_json['attempt']` as an integer attempt; reject bools/fractional/garbage."""
+    if isinstance(raw_attempt, bool):
+        return None
+    if isinstance(raw_attempt, int):
+        return raw_attempt
+    if isinstance(raw_attempt, float):
+        if math.isfinite(raw_attempt) and raw_attempt.is_integer():
+            return int(raw_attempt)
+        return None
+    if isinstance(raw_attempt, str):
+        stripped = raw_attempt.strip()
+        if not stripped:
+            return None
+        try:
+            return int(stripped)
+        except ValueError:
+            try:
+                parsed_float = float(stripped)
+            except ValueError:
+                return None
+            if math.isfinite(parsed_float) and parsed_float.is_integer():
+                return int(parsed_float)
+            return None
+    return None
+
+
+def _result_attempt_matches(row: dict[str, Any], parsed_res: dict[str, Any]) -> bool:
+    """True iff `parsed_res` belongs to `row`'s current attempt (fails closed on invalid/mismatched `attempt`)."""
+    if "attempt" not in parsed_res:
+        return True
+    try:
+        task_attempt = int(row.get("attempt") or 0)
+    except (TypeError, ValueError):
+        return False
+    res_attempt = _parse_result_attempt(parsed_res.get("attempt"))
+    if res_attempt is None:
+        return False
+    return res_attempt == task_attempt
+
+
 def _result_parts(row: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
     res = _loads(row.get("result_json"))
+    if not res or not _result_attempt_matches(row, res):
+        return {}, {}
     raw_obs = res.get("observed")
     raw_claimed = res.get("claimed")
     obs = raw_obs if isinstance(raw_obs, dict) else {}
@@ -331,32 +374,7 @@ def _task_phase_timings(view: _View, row: dict[str, Any], obs: dict[str, Any]) -
                 db_norm = _normalize_phase_timings(matched)
 
     parsed_res = _loads(row.get("result_json"))
-    raw_res_attempt = parsed_res.get("attempt")
-    res_attempt: int | None = None
-    if isinstance(raw_res_attempt, int) and not isinstance(raw_res_attempt, bool):
-        res_attempt = raw_res_attempt
-    elif (
-        isinstance(raw_res_attempt, float)
-        and math.isfinite(raw_res_attempt)
-        and raw_res_attempt.is_integer()
-    ):
-        res_attempt = int(raw_res_attempt)
-    elif isinstance(raw_res_attempt, str):
-        stripped = raw_res_attempt.strip()
-        try:
-            res_attempt = int(stripped)
-        except ValueError:
-            try:
-                parsed_float = float(stripped)
-            except ValueError:
-                res_attempt = None
-            else:
-                if math.isfinite(parsed_float) and parsed_float.is_integer():
-                    res_attempt = int(parsed_float)
-    stale_obs = (
-        res_attempt is not None
-        and ((attempt >= 1 and res_attempt != attempt) or (attempt == 0 and res_attempt >= 1))
-    )
+    stale_obs = bool(parsed_res) and not _result_attempt_matches(row, parsed_res)
 
     raw_obs = None if stale_obs else obs.get("phase_timings")
     obs_norm = _normalize_phase_timings(raw_obs) if isinstance(raw_obs, dict) else {}

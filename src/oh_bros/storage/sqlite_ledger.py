@@ -21,6 +21,7 @@ import sqlite3
 import sys
 import uuid
 from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
@@ -47,6 +48,19 @@ SCHEMA_VERSION = 6
 MAX_CONTINUES = 2
 SAME_ROOT_CAUSE_LIMIT = 2
 FENCE_LEASE_PREFIX = "__fence__:"
+
+# `oh_bros_prepare_dag` installs its per-batch `created_out` list here. `prepare_task` records a
+# task ID at the exact instant the INSERT commits, so a crash between creation and the prepare
+# receipt (ratchet/triage/worktree steps) can never strand a task outside the DAG rollback set.
+_CREATED_TASK_SINK: ContextVar[list[str] | None] = ContextVar(
+    "oh_bros_created_task_sink", default=None
+)
+
+
+def _record_created_task(task_id: str) -> None:
+    sink = _CREATED_TASK_SINK.get()
+    if sink is not None and task_id not in sink:
+        sink.append(task_id)
 
 # Write tasks in these states still own their write-scope lease (retryable / undecided / in flight).
 ACTIVE_SCOPE_STATES: tuple[str, ...] = (
@@ -951,6 +965,7 @@ class Ledger:
                     )
             conn.execute("UPDATE runs SET updated_at = ? WHERE run_id = ?", (now, run_id))
             row = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+            _record_created_task(task_id)
             return dict(row), True
 
     def find_cross_run_scope_overlaps(
@@ -1503,6 +1518,13 @@ class Ledger:
         Returns `(attempt, slot_id)` on success, `None` while still waiting (ticket heartbeat refreshed).
         """
         with self._claim_tx(task_id) as (conn, now_dt, task):
+            # Re-verify the transitive dependency gate INSIDE this BEGIN IMMEDIATE transaction: an
+            # ancestor may have been reopened via `continue` while this descendant sat in the FIFO
+            # queue. Refusing here (rather than trusting the pre-queue snapshot) prevents a stale
+            # claim that would run a task whose upstream write was never re-integrated.
+            unmet = self._unmet_dependencies_in_tx(conn, task_id)
+            if unmet:
+                raise ConflictError(f"Task '{task_id}' has unmet dependencies: {unmet}")
             now_iso = _iso(now_dt)
             q_exp_iso = _iso(now_dt + timedelta(seconds=queue_ttl_s))
 
@@ -2356,29 +2378,53 @@ class Ledger:
     # ── M2: Dependencies, Baselines, Integration Log, Cleanup Queue ─────────
 
     @staticmethod
+    def _parse_dependency_ids(raw: object) -> list[str] | None:
+        """Parse `depends_on_json`; `None` means corrupted metadata (fail closed)."""
+        try:
+            parsed = json.loads(raw) if isinstance(raw, (str, bytes, bytearray)) else None
+        except (TypeError, ValueError):
+            return None
+        if not isinstance(parsed, list) or not all(isinstance(dep, str) for dep in parsed):
+            return None
+        return [str(dep) for dep in parsed]
+
+    @staticmethod
+    def _row_is_write(row: sqlite3.Row) -> bool:
+        access = str(row["access"] or "").strip().lower() if "access" in row.keys() else ""
+        if access == AccessMode.WRITE.value:
+            return True
+        if access == AccessMode.READ_ONLY.value:
+            return False
+        brief = _brief_from_json(row["brief_json"])
+        return brief is not None and brief.access == AccessMode.WRITE
+
+    @staticmethod
     def _unmet_dependencies_in_tx(conn: sqlite3.Connection, task_id: str) -> list[str]:
-        """Transitive unmet-dependency walk over an already-open connection/tx."""
+        """Transitive unmet-dependency walk over an already-open connection/tx.
+
+        Mirrors `mcp_server._compute_ready_tasks` exactly:
+        - ANY accepted WRITE ancestor with `integrated=0` is unmet, unconditionally (even before an
+          `integration_log` row or `integration_branch` exists);
+        - corrupted/unparseable `depends_on_json` (non-list or non-string entries) fails CLOSED with
+          the sentinel `<corrupt_depends_on>` instead of silently behaving like `[]`.
+        """
         row = conn.execute(
             "SELECT run_id, depends_on_json FROM tasks WHERE task_id = ?", (task_id,)
         ).fetchone()
         if not row:
             return []
+        direct = Ledger._parse_dependency_ids(row["depends_on_json"])
+        if direct is None:
+            return ["<corrupt_depends_on>"]
+
         run_id = str(row["run_id"])
         all_rows = conn.execute("SELECT * FROM tasks WHERE run_id = ?", (run_id,)).fetchall()
         by_id = {str(r["task_id"]): r for r in all_rows}
-        parents: dict[str, list[str]] = {}
-        for r in all_rows:
-            try:
-                raw = json.loads(r["depends_on_json"] or "[]")
-            except (TypeError, ValueError):
-                raw = []
-            parents[str(r["task_id"])] = [str(dep) for dep in raw] if isinstance(raw, list) else []
+        parents: dict[str, list[str] | None] = {
+            str(r["task_id"]): Ledger._parse_dependency_ids(r["depends_on_json"]) for r in all_rows
+        }
 
-        try:
-            direct = json.loads(row["depends_on_json"] or "[]")
-        except (TypeError, ValueError):
-            direct = []
-        pending: list[str] = [str(dep) for dep in direct] if isinstance(direct, list) else []
+        pending: list[str] = list(direct)
         ancestors: list[str] = []
         seen: set[str] = set()
         for dep_id in pending:  # list grows while iterating -> breadth-first transitive closure
@@ -2386,7 +2432,10 @@ class Ledger:
                 continue
             seen.add(dep_id)
             ancestors.append(dep_id)
-            pending.extend(parents.get(dep_id, []))
+            grandparents = parents.get(dep_id)
+            if dep_id in by_id and grandparents is None:
+                return ["<corrupt_depends_on>"]
+            pending.extend(grandparents or [])
 
         unmet: list[str] = []
         for dep_id in ancestors:
@@ -2394,19 +2443,7 @@ class Ledger:
             if dep is None or dep["state"] != TaskState.ACCEPTED.value:
                 unmet.append(dep_id)
                 continue
-            dep_brief = _brief_from_json(dep["brief_json"])
-            if dep_brief is None or dep_brief.access != AccessMode.WRITE or dep["integrated"]:
-                continue
-            # An accepted WRITE dependency is only usable once its edits are integrated. Integration runs on
-            # every accept; when the run has integration activity (or the dependency is itself serialized behind
-            # other tasks) a non-integrated dependency means "conflict / still pending" -> unmet.
-            integration_active = conn.execute(
-                "SELECT 1 FROM integration_log WHERE run_id = ? LIMIT 1", (dep["run_id"],)
-            ).fetchone() is not None or conn.execute(
-                "SELECT 1 FROM runs WHERE run_id = ? AND integration_branch IS NOT NULL", (dep["run_id"],)
-            ).fetchone() is not None
-            has_own_deps = bool(json.loads(dep["depends_on_json"] or "[]"))
-            if integration_active or has_own_deps:
+            if Ledger._row_is_write(dep) and not bool(dep["integrated"]):
                 unmet.append(dep_id)
         return unmet
 

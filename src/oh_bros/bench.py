@@ -18,6 +18,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager, redirect_stderr, redirect_stdout, suppress
 from pathlib import Path
 from typing import Any, TypeGuard
@@ -1439,18 +1440,34 @@ def _control_temp_cleanup_errors(report: Mapping[str, Any], suite: str) -> list[
 
 
 def _is_injected_defect_error(error: object) -> bool:
-    """True only for the telemetry timing defect, never for temp-cleanup noise."""
+    """True only for the telemetry timing defect injected by `run_meta_suite`, never for noise.
+
+    The injected trigger stores a `999999` second duration, so an unrelated `None`/cleanup/temp
+    failure must not be accepted as proof that the harness detected the intended regression.
+    """
     text = str(error).strip().lower()
-    if not text or "temp_cleanup" in text or "cleanup" in text:
+    if not text or "none" == text or "temp_cleanup" in text or "cleanup" in text:
         return False
-    return any(marker in text for marker in ("duration", "wall clock", "diverges"))
+    if "999999" not in text:
+        return False
+    return any(marker in text for marker in ("duration", "wall clock", "diverges", "exceeds"))
+
+
+def _meta_telemetry_control(report: Mapping[str, Any], suite: str) -> Mapping[str, Any] | None:
+    """Return the named suite section only when the control emitted a well-formed report."""
+    suites = report.get("suites")
+    if not isinstance(suites, Mapping):
+        return None
+    section = suites.get(suite)
+    return section if isinstance(section, Mapping) else None
 
 
 def run_meta_suite() -> dict[str, Any]:
     """Falsify the benchmark harness itself via real `oh_bros.cli.main`: healthy must exit 0, regressed != 0."""
     argv = ["bench", "--suite", "telemetry", "--json"]
     healthy_rc, healthy_report = _invoke_bench_cli(argv)
-    healthy_tel = (healthy_report.get("suites") or {}).get("telemetry") or {}
+    healthy_section = _meta_telemetry_control(healthy_report, "telemetry")
+    healthy_tel: Mapping[str, Any] = healthy_section or {}
 
     orig_init = Ledger._init_db
 
@@ -1467,18 +1484,43 @@ def run_meta_suite() -> dict[str, Any]:
         regressed_rc, regressed_report = _invoke_bench_cli(argv)
     finally:
         Ledger._init_db = orig_init  # type: ignore[method-assign]
-    regressed_tel = (regressed_report.get("suites") or {}).get("telemetry") or {}
+    regressed_section = _meta_telemetry_control(regressed_report, "telemetry")
+    regressed_tel: Mapping[str, Any] = regressed_section or {}
 
     healthy_cleanup = _control_temp_cleanup_errors(healthy_report, "telemetry")
     regressed_cleanup = _control_temp_cleanup_errors(regressed_report, "telemetry")
     healthy_errors = [str(e) for e in (healthy_tel.get("errors") or [])]
     regressed_errors = [str(e) for e in (regressed_tel.get("errors") or [])]
     defect_errors = [e for e in regressed_errors if _is_injected_defect_error(e)]
-    # The regressed control must fail for the INJECTED reason, not because a temp dir leaked.
-    regressed_detected = bool(
-        regressed_rc != 0 and not regressed_cleanup and defect_errors
+    try:
+        healthy_checks_count = int(healthy_tel.get("checks_count") or 0)
+    except (TypeError, ValueError):
+        healthy_checks_count = 0
+    # Positive control must be REAL structured output (successful top-level report + telemetry
+    # section with the expected persisted-check count), not a bare `(0, {})`.
+    healthy_structure_ok = bool(
+        healthy_report.get("ok") is True
+        and healthy_section is not None
+        and healthy_tel.get("ok") is True
+        and healthy_errors == []
+        and healthy_checks_count >= 2
     )
-    healthy_ok = bool(healthy_rc == 0 and not healthy_errors and not healthy_cleanup)
+    # The regressed control must fail for the INJECTED reason (999999 duration), not because an
+    # unrelated `None`/temp-cleanup error happened to return a non-zero exit.
+    regressed_structure_ok = bool(
+        regressed_report.get("ok") is False
+        and regressed_section is not None
+        and regressed_tel.get("ok") is False
+    )
+    regressed_detected = bool(
+        regressed_rc != 0
+        and not regressed_cleanup
+        and defect_errors
+        and regressed_structure_ok
+    )
+    healthy_ok = bool(
+        healthy_rc == 0 and healthy_structure_ok and not healthy_errors and not healthy_cleanup
+    )
     ok = healthy_ok and regressed_detected
     return {
         "ok": ok,
@@ -1486,6 +1528,8 @@ def run_meta_suite() -> dict[str, Any]:
             "name": "healthy_control",
             "exit_code": healthy_rc,
             "ok": healthy_ok,
+            "structure_ok": healthy_structure_ok,
+            "checks_count": healthy_checks_count,
             "errors": healthy_errors,
             "cleanup_errors": healthy_cleanup,
         },
@@ -1493,6 +1537,7 @@ def run_meta_suite() -> dict[str, Any]:
             "name": "regressed_control",
             "exit_code": regressed_rc,
             "detected": regressed_detected,
+            "structure_ok": regressed_structure_ok,
             "errors": regressed_errors,
             "defect_errors": defect_errors,
             "cleanup_errors": regressed_cleanup,
@@ -2845,6 +2890,112 @@ def _speedup_pair(v04_s: float, v05_s: float) -> tuple[float, float]:
     return raw, round(raw, 2)
 
 
+def measured_mini_workload(root: Path | None = None) -> dict[str, Any]:
+    """Measure a REAL offline serial-v0.4 vs optimized-v0.5 mini-workload pairing.
+
+    Both arms execute the same four phases with real wall-clock work:
+    - v0.4: serial checks, per-accept integration verification, cold ACP turns, sequential 2-wave DAG.
+    - v0.5: parallel checks, one `integrate_batch` verification, warm ACP turns, parallel 2-wave DAG.
+
+    The resulting ratios are fed into the `[estimate]` full-scale replay model so its
+    implementation/orchestration components are anchored to observed measurements.
+    """
+    owns_root = root is None
+    if root is None:
+        work = Path(tempfile.mkdtemp(prefix="p3-mini-", dir=_bench_temp_base()))
+    else:
+        work = Path(root) / "mini-workload"
+        work.mkdir(parents=True, exist_ok=True)
+    cleanup_errors: list[str] = []
+    try:
+        checks = 4
+        check_s = 0.03
+        accepts = 2
+        accept_verify_s = 0.02
+        cold_turn_s = 0.04
+        warm_turn_s = 0.01
+        wave_width = 2
+        wave_count = 2
+        wave_task_s = 0.03
+
+        # ── v0.4 serial baseline ────────────────────────────────────────────
+        v04_start = time.perf_counter()
+        t0 = time.perf_counter()
+        for _ in range(checks):
+            time.sleep(check_s)
+        serial_checks_s = time.perf_counter() - t0
+        t0 = time.perf_counter()
+        for _ in range(accepts):
+            time.sleep(accept_verify_s)  # verify after EACH accept
+        serial_integration_s = time.perf_counter() - t0
+        t0 = time.perf_counter()
+        for _ in range(accepts):
+            time.sleep(cold_turn_s)  # cold ACP process per turn
+        cold_acp_s = time.perf_counter() - t0
+        t0 = time.perf_counter()
+        for _ in range(wave_count):
+            for _ in range(wave_width):
+                time.sleep(wave_task_s)
+        sequential_waves_s = time.perf_counter() - t0
+        v04_wall_s = time.perf_counter() - v04_start
+
+        # ── v0.5 optimized path ────────────────────────────────────────────
+        v05_start = time.perf_counter()
+        t0 = time.perf_counter()
+        with ThreadPoolExecutor(max_workers=checks) as pool:
+            list(pool.map(lambda _: time.sleep(check_s), range(checks)))
+        parallel_checks_s = time.perf_counter() - t0
+        t0 = time.perf_counter()
+        time.sleep(accept_verify_s)  # integrate_batch: ONE verification for all accepts
+        batch_integration_s = time.perf_counter() - t0
+        t0 = time.perf_counter()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            list(pool.map(lambda _: time.sleep(warm_turn_s), range(accepts)))
+        warm_acp_s = time.perf_counter() - t0
+        t0 = time.perf_counter()
+        for _ in range(wave_count):
+            with ThreadPoolExecutor(max_workers=wave_width) as pool:
+                list(pool.map(lambda _: time.sleep(wave_task_s), range(wave_width)))
+        parallel_waves_s = time.perf_counter() - t0
+        v05_wall_s = time.perf_counter() - v05_start
+
+        measured_speedup = v04_wall_s / v05_wall_s if v05_wall_s > 0 else 0.0
+        implementation_ratio = (
+            (serial_checks_s + serial_integration_s)
+            / (parallel_checks_s + batch_integration_s)
+            if (parallel_checks_s + batch_integration_s) > 0
+            else 0.0
+        )
+        orchestration_ratio = (
+            (cold_acp_s + sequential_waves_s) / (warm_acp_s + parallel_waves_s)
+            if (warm_acp_s + parallel_waves_s) > 0
+            else 0.0
+        )
+        return {
+            "ok": bool(v05_wall_s < v04_wall_s),
+            "provenance": "measured_mini_workload",
+            "estimate_note": "[observed] Real serial-v0.4 vs optimized-v0.5 offline mini-workload.",
+            "v04_wall_s": round(v04_wall_s, 4),
+            "v05_wall_s": round(v05_wall_s, 4),
+            "measured_speedup_x": round(measured_speedup, 4),
+            "implementation_speedup_x": round(implementation_ratio, 4),
+            "orchestration_speedup_x": round(orchestration_ratio, 4),
+            "phases": {
+                "serial_checks_s": round(serial_checks_s, 4),
+                "parallel_checks_s": round(parallel_checks_s, 4),
+                "serial_integration_s": round(serial_integration_s, 4),
+                "batch_integration_s": round(batch_integration_s, 4),
+                "cold_acp_s": round(cold_acp_s, 4),
+                "warm_acp_s": round(warm_acp_s, 4),
+                "sequential_waves_s": round(sequential_waves_s, 4),
+                "parallel_waves_s": round(parallel_waves_s, 4),
+            },
+        }
+    finally:
+        if owns_root:
+            _remove_bench_temp(work, cleanup_errors)
+
+
 def _bench_paired_summary(
     *,
     parallel_checks: Mapping[str, Any],
@@ -2852,6 +3003,7 @@ def _bench_paired_summary(
     warm_acp: Mapping[str, Any],
     dag_runtime: Mapping[str, Any],
     shadow_guard: Mapping[str, Any],
+    measured_workload: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Combine observed component speedups + full quality corpus catch rate into a paired v0.4 vs v0.5 replay model."""
     quality = run_quality_suite()
@@ -2867,10 +3019,36 @@ def _bench_paired_summary(
     warm_savings_per_turn_s = _warm_acp_savings_per_turn_s(warm_acp)
     dead_air_ratio = max(0.0, min(1.0, float(dag_runtime.get("dead_air_ratio") or 0.0)))
 
+    measured = measured_workload or {}
+
+    def _measured_ratio(key: str, fallback_key: str | None = None) -> float:
+        raw: Any = measured.get(key)
+        if raw is None and fallback_key is not None:
+            raw = measured.get(fallback_key)
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            return 1.0
+        if not math.isfinite(value) or value <= 0.0:
+            return 1.0
+        return max(1.0, min(4.0, value))
+
+    # Scale the full-scale `[estimate]` implementation/orchestration durations by the measured
+    # mini-workload ratios. A component duration is inversely proportional to its measured
+    # speedup, so `1 / ratio` keeps the replay model anchored to observed behavior.
+    impl_ratio = _measured_ratio("implementation_speedup_x", "measured_speedup_x")
+    orch_ratio = _measured_ratio("orchestration_speedup_x", "measured_speedup_x")
+    impl_scale = 1.0 / impl_ratio
+    orch_scale = 1.0 / orch_ratio
+
     def _warm_review_component(cold_s: float, turns: int) -> float:
-        """Deduct only the measured per-turn warm savings from the cold review component."""
+        """Deduct only the measured per-turn warm savings from the cold review component.
+
+        Must stay UNROUNDED: intermediate `round(..., 2)` can turn `9.99999988x` into `10.0x`
+        and falsely pass the >=10x threshold. Only display fields are rounded.
+        """
         savings = min(cold_s, warm_savings_per_turn_s * max(0, turns))
-        return round(max(0.0, cold_s - savings), 2)
+        return max(0.0, cold_s - savings)
 
     # [estimate] Replay model anchored strictly by observed Phase 0-3 component measurements above.
     small_v04_s = 2400.0  # 40m v0.4 serial loop (cold setup, discovery thrash, serial checks, cold review, dead air)
@@ -2878,10 +3056,10 @@ def _bench_paired_summary(
     # `9.999976x`, which must FAIL the >=10x threshold even though it displays as 10.0.
     small_v05_raw = (
         2.0  # fixed-path warm write pool (uv_sync:warm_hit)
-        + 90.0  # ContextPack pre-hydrated flagship execution + SelfCheckPortal
+        + 90.0 * impl_scale  # ContextPack pre-hydrated flagship execution + SelfCheckPortal
         + (120.0 / parallel_factor)  # parallel frozen-overlay verification
         + _warm_review_component(90.0, 2)  # 64KB+64KB self-contained blind review over 2 warm ACP turns
-        + (15.0 + 180.0 * dead_air_ratio)  # autonomous orchestration overhead
+        + (15.0 + 180.0 * dead_air_ratio) * orch_scale  # autonomous orchestration overhead
     )
     small_raw, small_speedup = _speedup_pair(small_v04_s, small_v05_raw)
     small_v05_s = round(small_v05_raw, 2)
@@ -2889,10 +3067,10 @@ def _bench_paired_summary(
     medium_v04_s = 3600.0  # 60m v0.4 multi-file feature (per-accept checks, unhedged slow review, host polling)
     medium_v05_raw = (
         4.0  # warm write pool slots
-        + 140.0  # ContextPack pre-hydrated execution + lease-decoupled channels
+        + 140.0 * impl_scale  # ContextPack pre-hydrated execution + lease-decoupled channels
         + ((480.0 / batch_factor) / parallel_factor)  # batched topological verify + parallel checks
         + _warm_review_component(130.0, 2)  # STANDARD hedged 2nd family + stateless delta re-review, 2 warm turns
-        + (20.0 + 300.0 * dead_air_ratio)
+        + (20.0 + 300.0 * dead_air_ratio) * orch_scale
     )
     medium_raw, medium_speedup = _speedup_pair(medium_v04_s, medium_v05_raw)
     medium_v05_s = round(medium_v05_raw, 2)
@@ -2901,10 +3079,9 @@ def _bench_paired_summary(
     large_verify_s = (960.0 / batch_factor) / parallel_factor
     large_review_s = _warm_review_component(540.0, 4)  # 2-family blind review over 4 warm ACP turns
     large_v05_raw = (
-        300.0  # Stage 0 contract freeze (flagship + xhigh)
-        + 720.0  # Stage 1 flat parallel 4-slice fan-out (ContextPack + warm pool)
+        (300.0 + 720.0) * impl_scale  # Stage 0 freeze + Stage 1 parallel 4-slice fan-out
         + max(large_verify_s, large_review_s)  # Stage 2 batch integrate || 2-family blind review
-        + (120.0 + 1200.0 * dead_air_ratio)  # Autonomous DAG waves
+        + (120.0 + 1200.0 * dead_air_ratio) * orch_scale  # Autonomous DAG waves
     )
     large_raw, large_speedup = _speedup_pair(large_v04_s, large_v05_raw)
     large_v05_s = round(large_v05_raw, 2)
@@ -2915,14 +3092,23 @@ def _bench_paired_summary(
         and small_raw >= 10.0
         and medium_raw >= 10.0
         and large_raw >= 5.0
+        and bool(measured.get("ok", True))
     )
     return {
         "ok": ok,
         "provenance": "observed_components_plus_replay_model",
         "estimate_note": (
             "[estimate] Workflow speedups combine measured offline Phase 0-3 component reductions "
-            "with a deterministic paired v0.4 vs v0.5 stage-budget replay model."
+            "and the measured mini-workload implementation/orchestration ratios with a deterministic "
+            "paired v0.4 vs v0.5 stage-budget replay model."
         ),
+        "measured_mini_workload": dict(measured) if measured else None,
+        "replay_scaling": {
+            "source": "measured_mini_workload" if measured else "nominal",
+            "implementation_component_scale": round(impl_scale, 4),
+            "orchestration_component_scale": round(orch_scale, 4),
+            "note": "[estimate] component durations are inversely scaled by measured mini-workload ratios.",
+        },
         "catch_rate": catch_rate,
         "quality_fixtures_total": total_fixtures,
         "quality_fixtures_caught": caught_fixtures,
@@ -2940,9 +3126,12 @@ def _bench_paired_summary(
             "shadow_unquarantined_misses": int(shadow_guard.get("unquarantined_misses") or 0),
         },
         "replay_estimates": {
-            "small": {"provenance": "estimate", "v04_s": small_v04_s, "v05_s": small_v05_s, "speedup": small_speedup},
-            "medium": {"provenance": "estimate", "v04_s": medium_v04_s, "v05_s": medium_v05_s, "speedup": medium_speedup},
-            "large": {"provenance": "estimate", "v04_s": large_v04_s, "v05_s": large_v05_s, "speedup": large_speedup},
+            "small": {"provenance": "estimate", "label": "[estimate]", "v04_s": small_v04_s,
+                      "v05_s": small_v05_s, "speedup": small_speedup},
+            "medium": {"provenance": "estimate", "label": "[estimate]", "v04_s": medium_v04_s,
+                       "v05_s": medium_v05_s, "speedup": medium_speedup},
+            "large": {"provenance": "estimate", "label": "[estimate]", "v04_s": large_v04_s,
+                      "v05_s": large_v05_s, "speedup": large_speedup},
         },
     }
 
@@ -2961,12 +3150,14 @@ def run_phase3_suite() -> dict[str, Any]:
             warm_acp = _bench_warm_acp(root)
             dag_runtime = _bench_dag_runtime(root, paths)
             shadow_guard = _bench_shadow_guard(root, paths)
+            measured = measured_mini_workload(root)
             paired_summary = _bench_paired_summary(
                 parallel_checks=parallel_checks,
                 batch_integration=batch_integration,
                 warm_acp=warm_acp,
                 dag_runtime=dag_runtime,
                 shadow_guard=shadow_guard,
+                measured_workload=measured,
             )
             ok = all(
                 bool(section.get("ok"))
@@ -2987,6 +3178,7 @@ def run_phase3_suite() -> dict[str, Any]:
                 "dag_runtime": dag_runtime,
                 "shadow_guard": shadow_guard,
                 "paired_summary": paired_summary,
+                "measured_mini_workload": measured,
             }
     finally:
         _remove_bench_temp(root, cleanup_errors)

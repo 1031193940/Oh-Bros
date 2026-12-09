@@ -91,6 +91,126 @@ _CONTENT_PATH_RE = re.compile(
 )
 
 
+_WIN32_KERNEL32: Any | None = None
+
+
+def _get_win32_kernel32() -> Any:
+    if sys.platform != "win32":
+        raise RuntimeError("Win32 kernel32 is only available on win32.")
+    global _WIN32_KERNEL32
+    if _WIN32_KERNEL32 is None:
+        import ctypes
+        from ctypes import wintypes
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.PeekNamedPipe.argtypes = [
+            wintypes.HANDLE,
+            wintypes.LPVOID,
+            wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD),
+            ctypes.POINTER(wintypes.DWORD),
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        k32.PeekNamedPipe.restype = wintypes.BOOL
+        _WIN32_KERNEL32 = k32
+    return _WIN32_KERNEL32
+
+
+def _pipe_ready_state(stream: Any) -> tuple[bool, bool]:
+    """Non-blocking probe of an OS pipe: `(has_bytes_or_eof, is_pollable_os_pipe)`."""
+    fileno = getattr(stream, "fileno", None)
+    if not callable(fileno):
+        return False, False
+    try:
+        fd = int(fileno())
+    except (OSError, ValueError, TypeError, io.UnsupportedOperation):
+        return False, False
+    if fd < 0:
+        return False, False
+    if sys.platform == "win32":
+        import ctypes
+        import msvcrt
+        from ctypes import wintypes
+
+        try:
+            handle = msvcrt.get_osfhandle(fd)
+        except OSError:
+            return False, False
+        avail = wintypes.DWORD(0)
+        ok = _get_win32_kernel32().PeekNamedPipe(handle, None, 0, None, ctypes.byref(avail), None)
+        if not ok:
+            return False, False
+        return (avail.value > 0), True
+    import select
+
+    try:
+        readable, _, _ = select.select([fd], [], [], 0.0)
+    except (OSError, ValueError):
+        return False, False
+    return bool(readable), True
+
+
+def _wait_stream_ready(
+    stream: Any,
+    stop_event: threading.Event,
+    *,
+    wake_event: threading.Event | None = None,
+    timeout_s: float = 0.01,
+) -> tuple[bool, bool]:
+    """Wait briefly until an OS pipe has bytes or EOF ready.
+
+    Returns `(ready, polled)`:
+    - `(True, True)` when an OS pipe reported bytes ready;
+    - `(False, True)` when the poll timed out with no bytes available yet;
+    - `(True, False)` when `stream` is not a pollable OS pipe (e.g. unit-test double or closed/EOF pipe).
+    """
+    fileno = getattr(stream, "fileno", None)
+    if not callable(fileno):
+        return True, False
+    try:
+        fd = int(fileno())
+    except (OSError, ValueError, TypeError, io.UnsupportedOperation):
+        return True, False
+    if fd < 0:
+        return True, False
+    if sys.platform == "win32":
+        import ctypes
+        import msvcrt
+        from ctypes import wintypes
+
+        try:
+            handle = msvcrt.get_osfhandle(fd)
+        except OSError:
+            return True, False
+        avail = wintypes.DWORD(0)
+        ok = _get_win32_kernel32().PeekNamedPipe(handle, None, 0, None, ctypes.byref(avail), None)
+        if not ok:
+            # ERROR_BROKEN_PIPE (EOF) or non-pipe handle: let `_read_chunk` handle EOF/read directly.
+            return True, False
+        if avail.value > 0:
+            return True, True
+        if wake_event is not None:
+            if wake_event.is_set():
+                wake_event.clear()
+                ok2 = _get_win32_kernel32().PeekNamedPipe(handle, None, 0, None, ctypes.byref(avail), None)
+                if not ok2:
+                    return True, False
+                if avail.value > 0:
+                    return True, True
+            wake_event.wait(timeout_s)
+            wake_event.clear()
+        else:
+            stop_event.wait(timeout_s)
+        return False, True
+    import select
+
+    try:
+        readable, _, _ = select.select([fd], [], [], timeout_s)
+    except (OSError, ValueError):
+        return True, False
+    return (bool(readable), True)
+
+
 def _read_chunk(stream: Any, size: int = 8192) -> bytes:
     read1 = getattr(stream, "read1", None)
     if callable(read1):
@@ -930,6 +1050,9 @@ class ACPClientSession:
         self._stderr_prev_was_cr = False
         self._attempt_detached = False
         self._io_detached = False
+        self._stderr_wake = threading.Event()
+        self._stderr_drain_cond = threading.Condition()
+        self._stderr_in_flight = False
         self._t_in: threading.Thread | None = None
         self._t_out: threading.Thread | None = None
         self._t_err: threading.Thread | None = None
@@ -1052,6 +1175,7 @@ class ACPClientSession:
             self._attempt_detached = False
             self._io_detached = False
             self._rebound_at_ns = self._next_io_ns()
+        self._stderr_wake.set()
         if old_events_fh is not None:
             with suppress(OSError, ValueError):
                 old_events_fh.close()
@@ -1059,7 +1183,35 @@ class ACPClientSession:
             with suppress(OSError, ValueError):
                 old_stderr_fh.close()
 
+    def _drain_ready_stderr_before_detach(self, *, timeout_s: float = 0.05) -> None:
+        """Let `_stderr_reader` drain any bytes already buffered in the OS stderr pipe before detaching."""
+        mp = self._mp
+        stream = mp.popen.stderr if mp is not None else None
+        t_err = self._t_err
+        if stream is None or t_err is None or not t_err.is_alive() or self._stop_delivery.is_set():
+            return
+        with self._io_lock:
+            if self._attempt_detached or self._io_detached or self._stderr_fh is None:
+                return
+        has_bytes, pollable = _pipe_ready_state(stream)
+        if not pollable:
+            return
+        deadline = time.monotonic() + max(0.0, timeout_s)
+        while True:
+            self._stderr_wake.set()
+            with self._stderr_drain_cond:
+                in_flight = self._stderr_in_flight
+                if not in_flight:
+                    has_bytes, pollable = _pipe_ready_state(stream)
+                    if not pollable or not has_bytes:
+                        return
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0 or self._stop_delivery.is_set() or not t_err.is_alive():
+                    return
+                self._stderr_drain_cond.wait(timeout=min(0.005, remaining))
+
     def _detach_attempt_io(self) -> None:
+        self._drain_ready_stderr_before_detach()
         with self._io_lock:
             self._flush_and_clear_stderr_partial_locked(bump_epoch=True)
             self._attempt_detached = True
@@ -1159,75 +1311,99 @@ class ACPClientSession:
         assert mp is not None and mp.popen.stderr is not None
         stream = mp.popen.stderr
         while not self._stop_delivery.is_set():
+            ready, polled = _wait_stream_ready(
+                stream, self._stop_delivery, wake_event=self._stderr_wake, timeout_s=0.01
+            )
+            if not ready:
+                with self._stderr_drain_cond:
+                    self._stderr_drain_cond.notify_all()
+                continue
+            with self._stderr_drain_cond:
+                self._stderr_in_flight = True
             try:
-                chunk = _read_chunk(stream, 8192)
-            except (OSError, ValueError):
-                break
-            if not chunk or self._stop_delivery.is_set():
-                break
-            chunk_ts = self._next_io_ns()
-            notifications: list[tuple[Any, str, int]] = []
-            with self._io_lock:
-                if self._stop_delivery.is_set():
+                with self._io_lock:
+                    if self._stop_delivery.is_set():
+                        break
+                    read_started_epoch = self._stderr_epoch
+                    read_started_active = polled or not (self._attempt_detached or self._io_detached)
+                try:
+                    chunk = _read_chunk(stream, 8192)
+                except (OSError, ValueError):
                     break
-                if self._attempt_detached or self._io_detached or chunk_ts <= self._rebound_at_ns:
-                    if self._attempt_detached or self._io_detached:
+                if not chunk or self._stop_delivery.is_set():
+                    break
+                chunk_ts = self._next_io_ns()
+                notifications: list[tuple[Any, str, int]] = []
+                with self._io_lock:
+                    if self._stop_delivery.is_set():
+                        break
+                    if (
+                        self._attempt_detached
+                        or self._io_detached
+                        or chunk_ts <= self._rebound_at_ns
+                        or (read_started_active and read_started_epoch != self._stderr_epoch)
+                    ):
+                        if self._attempt_detached or self._io_detached:
+                            self._stderr_partial.clear()
+                            self._stderr_oversized = False
+                            self._stderr_prev_was_cr = False
+                        continue
+                    start = 0
+                    if self._stderr_prev_was_cr:
+                        self._stderr_prev_was_cr = False
+                        if chunk[0:1] == b"\n":
+                            self._write_stderr_bytes_locked(b"\n", notify_watchdog=False)
+                            start = 1
+                    while start < len(chunk):
+                        if self._stop_delivery.is_set() or self._attempt_detached or self._io_detached:
+                            break
+                        nl = chunk.find(b"\n", start)
+                        cr = chunk.find(b"\r", start)
+                        if nl == -1 and cr == -1:
+                            rem = chunk[start:]
+                            if not self._stderr_oversized:
+                                if len(self._stderr_partial) + len(rem) > _MAX_LINE_BYTES:
+                                    self._stderr_partial.extend(
+                                        rem[: max(0, _MAX_LINE_BYTES - len(self._stderr_partial))]
+                                    )
+                                    self._stderr_oversized = True
+                                else:
+                                    self._stderr_partial.extend(rem)
+                            break
+                        if cr != -1 and (nl == -1 or cr < nl):
+                            if cr + 1 < len(chunk) and chunk[cr + 1 : cr + 2] == b"\n":
+                                end = cr + 2
+                                delim = b"\r\n"
+                            else:
+                                end = cr + 1
+                                delim = b"\r"
+                                if end == len(chunk):
+                                    self._stderr_prev_was_cr = True
+                        else:
+                            end = nl + 1
+                            delim = b"\n"
+                        body = chunk[start : end - len(delim)]
+                        start = end
+                        if not self._stderr_oversized:
+                            if len(self._stderr_partial) + len(body) > _MAX_LINE_BYTES:
+                                self._stderr_partial.extend(
+                                    body[: max(0, _MAX_LINE_BYTES - len(self._stderr_partial))]
+                                )
+                            else:
+                                self._stderr_partial.extend(body)
+                        self._stderr_partial.extend(delim)
+                        raw_line = bytes(self._stderr_partial)
                         self._stderr_partial.clear()
                         self._stderr_oversized = False
-                        self._stderr_prev_was_cr = False
-                    continue
-                start = 0
-                if self._stderr_prev_was_cr:
-                    self._stderr_prev_was_cr = False
-                    if chunk[0:1] == b"\n":
-                        self._write_stderr_bytes_locked(b"\n", notify_watchdog=False)
-                        start = 1
-                while start < len(chunk):
-                    if self._stop_delivery.is_set() or self._attempt_detached or self._io_detached:
-                        break
-                    nl = chunk.find(b"\n", start)
-                    cr = chunk.find(b"\r", start)
-                    if nl == -1 and cr == -1:
-                        rem = chunk[start:]
-                        if not self._stderr_oversized:
-                            if len(self._stderr_partial) + len(rem) > _MAX_LINE_BYTES:
-                                self._stderr_partial.extend(
-                                    rem[: max(0, _MAX_LINE_BYTES - len(self._stderr_partial))]
-                                )
-                                self._stderr_oversized = True
-                            else:
-                                self._stderr_partial.extend(rem)
-                        break
-                    if cr != -1 and (nl == -1 or cr < nl):
-                        if cr + 1 < len(chunk) and chunk[cr + 1 : cr + 2] == b"\n":
-                            end = cr + 2
-                            delim = b"\r\n"
-                        else:
-                            end = cr + 1
-                            delim = b"\r"
-                            if end == len(chunk):
-                                self._stderr_prev_was_cr = True
-                    else:
-                        end = nl + 1
-                        delim = b"\n"
-                    body = chunk[start : end - len(delim)]
-                    start = end
-                    if not self._stderr_oversized:
-                        if len(self._stderr_partial) + len(body) > _MAX_LINE_BYTES:
-                            self._stderr_partial.extend(
-                                body[: max(0, _MAX_LINE_BYTES - len(self._stderr_partial))]
-                            )
-                        else:
-                            self._stderr_partial.extend(body)
-                    self._stderr_partial.extend(delim)
-                    raw_line = bytes(self._stderr_partial)
-                    self._stderr_partial.clear()
-                    self._stderr_oversized = False
-                    note = self._write_stderr_bytes_locked(raw_line, notify_watchdog=True)
-                    if note is not None:
-                        notifications.append(note)
-            for item in notifications:
-                self._notify_stderr_watchdog(item)
+                        note = self._write_stderr_bytes_locked(raw_line, notify_watchdog=True)
+                        if note is not None:
+                            notifications.append(note)
+                for item in notifications:
+                    self._notify_stderr_watchdog(item)
+            finally:
+                with self._stderr_drain_cond:
+                    self._stderr_in_flight = False
+                    self._stderr_drain_cond.notify_all()
 
         eof_note: tuple[Any, str, int] | None = None
         with self._io_lock:
@@ -1316,14 +1492,17 @@ class ACPClientSession:
         self._tool_calls_by_id[call_id] = _merge_tool_call_record(prev, update)
 
     def _handle_session_update(self, msg: dict[str, Any], *, track_turn: bool) -> None:
+        if not self._session_id:
+            # Drop any session/update arriving while no active session is bound (e.g. between
+            # rebind_attempt() and session/new returning a new sessionId).
+            return
         params = msg.get("params")
         if not isinstance(params, dict):
             return
         upd_sid = params.get("sessionId")
-        if self._session_id is not None and upd_sid != self._session_id:
-            # Ignore notifications belonging to another/missing sessionId once active session is bound.
-            if track_turn or upd_sid is not None:
-                return
+        if upd_sid != self._session_id:
+            # Drop notifications belonging to another or missing sessionId.
+            return
         update = params.get("update")
         if not isinstance(update, dict):
             return
@@ -2393,6 +2572,7 @@ class ACPClientSession:
             with self._io_lock:
                 self._flush_and_clear_stderr_partial_locked(bump_epoch=True)
                 self._stop_delivery.set()
+                self._stderr_wake.set()
                 self._attempt_detached = True
                 self._io_detached = True
                 self._rebound_at_ns = self._next_io_ns()
@@ -2570,18 +2750,48 @@ def _is_orphaned_active_lease(active_lease: _ACPTransportLease | None) -> bool:
         frame = sys._getframe(2)  # caller of ACPTransportPool.release()
     except (AttributeError, ValueError):
         return False
-    py_assert_refs = 0
-    for name, val in frame.f_locals.items():
+    f_locals = frame.f_locals
+    has_fast_dict_copy = type(f_locals) is dict
+    fast_names = frozenset(frame.f_code.co_varnames)
+    names = tuple(f_locals.keys())
+    direct_lease_refs = 0
+    tuple_frame_refs: dict[int, int] = {}
+    tuple_lease_counts: dict[int, int] = {}
+    val: Any = None
+    for name in names:
+        val = f_locals[name]
         if val is active_lease:
             if not name.startswith("@py_assert"):
+                val = None
                 return False
-            py_assert_refs += 1
+            direct_lease_refs += 2 if (has_fast_dict_copy and name in fast_names) else 1
         elif isinstance(val, tuple) and any(item is active_lease for item in val):
             if not name.startswith("@py_assert"):
+                val = None
                 return False
-            py_assert_refs += sum(1 for item in val if item is active_lease)
+            tid = id(val)
+            tuple_frame_refs[tid] = tuple_frame_refs.get(tid, 0) + (
+                2 if (has_fast_dict_copy and name in fast_names) else 1
+            )
+            if tid not in tuple_lease_counts:
+                tuple_lease_counts[tid] = sum(1 for item in val if item is active_lease)
+    val = None
+    py_assert_refs = direct_lease_refs + sum(tuple_lease_counts.values())
     if py_assert_refs == 0:
         return False
+    # Verify every `@py_assert*` tuple containing `active_lease` has ZERO references outside `frame.f_locals`:
+    # local `val` + `sys.getrefcount` argument = 2, plus refs owned by `frame` itself (1 per mapping entry,
+    # or 2 on CPython <3.13 where fast locals are mirrored into the `f_locals` dict).
+    checked_tuple_ids: set[int] = set()
+    for name in names:
+        val = f_locals[name]
+        tid = id(val)
+        if tid in tuple_frame_refs and tid not in checked_tuple_ids:
+            checked_tuple_ids.add(tid)
+            if sys.getrefcount(val) > (2 + tuple_frame_refs[tid]):
+                val = None
+                return False
+    val = None
     # `release()` local + this parameter + `sys.getrefcount` argument = 3; any ref outside `@py_assert*` fails.
     return sys.getrefcount(active_lease) <= (3 + py_assert_refs)
 

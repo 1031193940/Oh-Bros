@@ -2594,3 +2594,516 @@ def test_r3_rt9_clock_covers_setup_and_persisted_checkpoint_matches_returned_sta
     assert final_disk["state"]["dead_air_s"] == final_state.dead_air_s
     assert final_disk["state"]["dead_air_ratio"] == final_state.dead_air_ratio
     assert final_disk["active_worker_s"] == final_state.active_worker_s
+
+
+# ── R4 #1: Windows trailing-dot / whitespace path segments rejected ──────────
+
+
+@pytest.mark.parametrize(
+    "bad_path",
+    [
+        "src/oh_bros/runtime.py.",
+        "src/oh_bros/runtime.py..",
+        "src/oh_bros/runtime.py ",
+        "src/oh_bros/runtime.py. ",
+        "src/oh_bros/runtime.py\t",
+        "src/oh_bros/dir./file.py",
+        "src/oh_bros/dir /file.py",
+        "src\\oh_bros\\runtime.py.",
+        "src/oh_bros/...",
+        "src/oh_bros/dir./../file.py",
+    ],
+)
+def test_r4_fp1_rejects_windows_trailing_dot_and_whitespace_segments(tmp_path, bad_path):
+    with pytest.raises(ValueError, match="invalid_write_scope"):
+        validate_and_partition_feature(
+            run_id="r-r4-fp1-scope",
+            project_root=str(tmp_path),
+            objective="reject trailing dot/whitespace in write_scope",
+            slices=[
+                _slice("left", write_scope=["src/oh_bros/runtime.py"]),
+                _slice("right", write_scope=[bad_path]),
+            ],
+        )
+    stage = ContractStageSpec(slice_id="stage0", goal="contract", contract_paths=[bad_path])
+    with pytest.raises(ValueError, match="invalid_contract_path"):
+        validate_and_partition_feature(
+            run_id="r-r4-fp1-contract",
+            project_root=str(tmp_path),
+            objective="reject trailing dot/whitespace in contract_paths",
+            slices=[_slice("one", write_scope=["safe.py"])],
+            contract_stage=stage,
+        )
+
+
+def test_r4_fp1_valid_dot_and_dotdot_segments_still_normalize(tmp_path):
+    stage = ContractStageSpec(
+        slice_id="stage0",
+        goal="contract",
+        contract_paths=["./contracts/../contracts/api.py", ".oh-bros.yaml"],
+    )
+    plan = validate_and_partition_feature(
+        run_id="r-r4-fp1-ok",
+        project_root=str(tmp_path),
+        objective="valid dot normalization",
+        slices=[_slice("one", write_scope=["./src/oh_bros/../oh_bros/runtime.py"])],
+        contract_stage=stage,
+    )
+    assert plan.stage0_contract is not None
+    assert plan.stage0_contract.contract_paths == ["contracts/api.py", ".oh-bros.yaml"]
+    assert plan.stage1_slices[0].write_scope == ["src/oh_bros/runtime.py"]
+
+
+# ── R4 #2: Consecutive resume_run preserves proof_meta & rejects stale proof ─
+
+
+def test_r4_rt2_consecutive_resume_keeps_rejecting_stale_frozen_paths_proof_until_fresh_batch(
+    repo, tmp_path
+):
+    harness.contract(
+        repo,
+        baseline_required=False,
+        require_checks="all",
+        frozen_checks=[
+            {"id": "gate", "cmd": AC.check, "mode": "must_pass", "frozen_paths": []},
+        ],
+    )
+    db, paths = harness.db(), resolve_paths()
+    run_id = "r-r4-rt2-consecutive"
+    s1 = _slice("one", write_scope=["one.txt"])
+    plan = validate_and_partition_feature(
+        run_id=run_id, project_root=str(repo), objective="frozen_paths staleness", slices=[s1]
+    )
+    _prepare_slice_task(db, run_id=run_id, request_id="one", project_root=repo, module=s1)
+    shutil.copytree(repo, paths.runs_dir / run_id / "baseline_snapshot", dirs_exist_ok=True)
+
+    def execute(tid: str) -> TaskExecutionResult:
+        worker = tmp_path / f"wt-r4-2-{tid}"
+        shutil.copytree(repo, worker)
+        return _commit_worker_result(
+            db, run_id=run_id, task_id=tid, worker_dir=worker, write_files={"one.txt": "ok\n"}
+        )
+
+    runtime = AutonomousDagRuntime()
+    done = runtime.run_plan(plan, ledger=db, paths=paths, executor_fn=execute, max_workers=1)
+    assert done.status == "completed_ready_for_apply" and done.batch_verified is True
+
+    checkpoint = paths.runs_dir / run_id / "runtime_state.json"
+    before_cp = json.loads(checkpoint.read_text(encoding="utf-8"))
+    orig_eff_digest = before_cp.get("effective_spec_digest")
+    assert isinstance(orig_eff_digest, str) and orig_eff_digest
+    assert before_cp.get("proof_created_at")
+    assert before_cp.get("proof_fingerprint")
+
+    # Mutate ONLY `frozen_paths` on the existing check (keeping effective_checks id/cmd/mode identical!).
+    harness.contract(
+        repo,
+        baseline_required=False,
+        require_checks="all",
+        frozen_checks=[
+            {"id": "gate", "cmd": AC.check, "mode": "must_pass", "frozen_paths": ["probe.py"]},
+        ],
+    )
+
+    # 1st resume_run detects effective_spec_digest mismatch, interrupts, AND preserves proof_meta!
+    res1 = runtime.resume_run(run_id, ledger=db, paths=paths)
+    assert res1.status == "interrupted_one_way_door"
+    assert res1.batch_verified is False
+    assert res1.interrupt is not None and res1.interrupt.reason == "delivery_gate_unmet"
+    assert "effective_spec_digest changed" in res1.interrupt.detail
+    after_res1_cp = json.loads(checkpoint.read_text(encoding="utf-8"))
+    assert after_res1_cp.get("effective_spec_digest") == orig_eff_digest
+    assert after_res1_cp.get("proof_created_at") == before_cp.get("proof_created_at")
+    assert after_res1_cp.get("proof_fingerprint") == before_cp.get("proof_fingerprint")
+
+    # 2nd and 3rd consecutive resume_run calls WITHOUT fresh integrate_batch MUST stay rejected!
+    for _ in range(2):
+        res_again = runtime.resume_run(run_id, ledger=db, paths=paths)
+        assert res_again.status == "interrupted_one_way_door"
+        assert res_again.batch_verified is False
+        assert res_again.interrupt is not None and res_again.interrupt.reason == "delivery_gate_unmet"
+
+    # Once operator runs a fresh integrate_batch under the updated frozen_paths, resume_run recovers cleanly.
+    batch_out = runtime_mod.integrate_batch(run_id, ledger=db, paths=paths)
+    assert batch_out.verification_passed and batch_out.verification_runs_count == 1
+
+    recovered = runtime.resume_run(run_id, ledger=db, paths=paths)
+    assert recovered.status == "completed_ready_for_apply"
+    assert recovered.batch_verified is True
+    assert recovered.interrupt is None
+    assert recovered.applied_to_main is False
+
+    recovered_cp = json.loads(checkpoint.read_text(encoding="utf-8"))
+    assert recovered_cp.get("effective_spec_digest") != orig_eff_digest
+    stable = runtime.resume_run(run_id, ledger=db, paths=paths)
+    assert stable.status == "completed_ready_for_apply" and stable.batch_verified is True
+
+    # Explicit mismatched effective_spec_digest inside proof.json also fails closed.
+    proof_file = paths.runs_dir / run_id / "integration" / "proof.json"
+    proof_doc = json.loads(proof_file.read_text(encoding="utf-8"))
+    os.chmod(proof_file, 0o600)
+    proof_doc["effective_spec_digest"] = "stale-digest-in-proof-json"
+    proof_file.write_text(json.dumps(proof_doc), encoding="utf-8")
+    tampered_proof = runtime.resume_run(run_id, ledger=db, paths=paths)
+    assert tampered_proof.status == "interrupted_one_way_door"
+    assert tampered_proof.batch_verified is False
+    assert tampered_proof.interrupt is not None and tampered_proof.interrupt.reason == "delivery_gate_unmet"
+
+
+# ── R4 #3: Zero-check proof (passed=true, checks=[]) rejected for write tasks
+
+
+def test_r4_rt3_resume_rejects_zero_check_proof_for_write_tasks(repo, tmp_path):
+    db, paths = harness.db(), resolve_paths()
+    runtime = AutonomousDagRuntime()
+
+    # (a) Write plan with zero configured checks and a legacy passed=true, checks=[] proof.
+    run_checkless = "r-r4-rt3-checkless"
+    s_no_ac = ModuleSlice(
+        slice_id="one",
+        goal="one",
+        write_scope=["one.txt"],
+        risk=RiskLevel.LOW,
+        acceptance_criteria=[],
+    )
+    plan_no_ac = validate_and_partition_feature(
+        run_id=run_checkless, project_root=str(repo), objective="zero checks", slices=[s_no_ac]
+    )
+    t_no_ac = _prepare_slice_task(
+        db, run_id=run_checkless, request_id="one", project_root=repo, module=s_no_ac
+    )
+    tid_no_ac = str(t_no_ac["task_id"])
+    shutil.copytree(repo, paths.runs_dir / run_checkless / "baseline_snapshot", dirs_exist_ok=True)
+    worker = tmp_path / "wt-r4-3-checkless"
+    shutil.copytree(repo, worker)
+    _commit_worker_result(
+        db, run_id=run_checkless, task_id=tid_no_ac, worker_dir=worker, write_files={"one.txt": "ok\n"}
+    )
+    row_no_ac = db.get_task(tid_no_ac)
+    assert row_no_ac is not None
+    db.record_decision(
+        run_id=run_checkless,
+        task_id=tid_no_ac,
+        expected_revision=int(row_no_ac["revision"]),
+        decision=DecisionKind.ACCEPT,
+    )
+    # Legacy per-accept integration with zero checks writes a passed=True, checks=[] row!
+    legacy_out = runtime_mod.integrate_accepted_tasks(
+        run_checkless, ledger=db, paths=paths, defer_verification=False
+    )
+    assert legacy_out.verification_passed is True and legacy_out.verification_runs_count == 0
+    rows_verif = db.list_integration_verifications(run_checkless)
+    assert rows_verif and bool(rows_verif[-1]["passed"]) and json.loads(rows_verif[-1]["checks_json"]) == []
+
+    # Checkpoint claiming completed_ready_for_apply + batch_verified=True MUST be rejected!
+    cp_no_ac = paths.runs_dir / run_checkless / "runtime_state.json"
+    cp_no_ac.parent.mkdir(parents=True, exist_ok=True)
+    cp_no_ac.write_text(
+        json.dumps(
+            {
+                "run_id": run_checkless,
+                "plan": plan_no_ac.model_dump(mode="json"),
+                "task_map": {"one": tid_no_ac},
+                "state": DagRunState(
+                    run_id=run_checkless,
+                    status="completed_ready_for_apply",
+                    completed_tasks=[tid_no_ac],
+                    merged_tasks=[tid_no_ac],
+                    batch_verified=True,
+                ).model_dump(mode="json"),
+            }
+        ),
+        encoding="utf-8",
+    )
+    rejected1 = runtime.resume_run(run_checkless, ledger=db, paths=paths)
+    assert rejected1.status == "interrupted_one_way_door"
+    assert rejected1.batch_verified is False
+    assert rejected1.interrupt is not None and rejected1.interrupt.reason == "delivery_gate_unmet"
+
+    # A 2nd resume_run from delivery_gate_unmet MUST ALSO keep rejecting the zero-check proof!
+    rejected2 = runtime.resume_run(run_checkless, ledger=db, paths=paths)
+    assert rejected2.status == "interrupted_one_way_door"
+    assert rejected2.batch_verified is False
+    assert rejected2.interrupt is not None and rejected2.interrupt.reason == "delivery_gate_unmet"
+
+    # (b) Write plan WITH checks whose ledger proof row has checks_json='[]' MUST also fail closed.
+    run_empty_checks = "r-r4-rt3-empty-json"
+    s_ac = _slice("one", write_scope=["one.txt"])
+    plan_ac = validate_and_partition_feature(
+        run_id=run_empty_checks, project_root=str(repo), objective="empty checks json", slices=[s_ac]
+    )
+    _prepare_slice_task(db, run_id=run_empty_checks, request_id="one", project_root=repo, module=s_ac)
+    shutil.copytree(repo, paths.runs_dir / run_empty_checks / "baseline_snapshot", dirs_exist_ok=True)
+
+    def exec_ac(tid: str) -> TaskExecutionResult:
+        wt = tmp_path / f"wt-r4-3-ac-{tid}"
+        shutil.copytree(repo, wt)
+        return _commit_worker_result(
+            db, run_id=run_empty_checks, task_id=tid, worker_dir=wt, write_files={"one.txt": "ok\n"}
+        )
+
+    done_ac = runtime.run_plan(plan_ac, ledger=db, paths=paths, executor_fn=exec_ac, max_workers=1)
+    assert done_ac.status == "completed_ready_for_apply" and done_ac.batch_verified is True
+
+    with db._tx(immediate=True) as conn:
+        conn.execute(
+            "UPDATE integration_verifications SET checks_json = '[]' WHERE run_id = ?",
+            (run_empty_checks,),
+        )
+    rejected_empty = runtime.resume_run(run_empty_checks, ledger=db, paths=paths)
+    assert rejected_empty.status == "interrupted_one_way_door"
+    assert rejected_empty.batch_verified is False
+    assert rejected_empty.interrupt is not None and rejected_empty.interrupt.reason == "delivery_gate_unmet"
+
+
+# ── R4 #4: Header-only truncated diff & non-doc extensions fail closed ───────
+
+
+@pytest.mark.parametrize(
+    "truncated_diff",
+    [
+        "diff --git a/pkg/api.py b/pkg/api.py\n",
+        "diff --git a/pkg/api.py b/pkg/api.py\nindex 1111111..2222222 100644\n",
+        "diff --git a/pkg/api.py b/pkg/api.py\n--- a/pkg/api.py\n+++ b/pkg/api.py\n",
+        (
+            "diff --git a/README.md b/README.md\n"
+            "--- a/README.md\n"
+            "+++ b/README.md\n"
+            "@@ -1,1 +1,2 @@\n"
+            " # Docs\n"
+            "+Updated\n"
+            "diff --git a/pkg/api.py b/pkg/api.py\n"
+        ),
+    ],
+)
+def test_r4_rt4_header_only_truncated_diff_fails_closed(truncated_diff):
+    brief = TaskBrief(
+        goal="update api",
+        risk=RiskLevel.LOW,
+        write_scope=["pkg/**", "README.md"],
+        access=AccessMode.WRITE,
+    )
+    row = {"task_id": "t-r4-4", "state": "succeeded"}
+    res = detect_one_way_door(
+        task_row=row,
+        observed=_obs(diff_files=["pkg/api.py", "README.md"]),
+        brief=brief,
+        contract_paths=["pkg/other.py"],
+        diff_text=truncated_diff,
+    )
+    assert res is not None and res.reason == "uncontracted_api_or_security"
+    assert res.escalation_payload.get("missing_diff_evidence") is True
+    assert "pkg/api.py" in res.escalation_payload.get("uncovered_paths", [])
+
+
+@pytest.mark.parametrize(
+    "non_doc_path",
+    [
+        "scripts/hook.lua",
+        "src/core.zig",
+        "config/settings.toml",
+        "db/schema.sql",
+        "Makefile",
+    ],
+)
+def test_r4_rt4_non_doc_extensions_missing_diff_fail_closed_while_pure_docs_allowed(non_doc_path):
+    brief = TaskBrief(
+        goal="edit non-doc file",
+        risk=RiskLevel.LOW,
+        write_scope=[non_doc_path, "docs/**"],
+        access=AccessMode.WRITE,
+    )
+    row = {"task_id": "t-r4-4-ext", "state": "succeeded"}
+    missing = detect_one_way_door(
+        task_row=row,
+        observed=_obs(diff_files=[non_doc_path]),
+        brief=brief,
+        contract_paths=["pkg/other.py"],
+    )
+    assert missing is not None and missing.reason == "uncontracted_api_or_security"
+    assert missing.escalation_payload.get("missing_diff_evidence") is True
+    assert non_doc_path in missing.escalation_payload.get("uncovered_paths", [])
+
+    # Valid diff body (hunk or structured new/deleted/binary/rename record) covers the non-doc file cleanly.
+    valid_bodies = [
+        f"diff --git a/{non_doc_path} b/{non_doc_path}\n--- a/{non_doc_path}\n+++ b/{non_doc_path}\n@@ -1,1 +1,2 @@\n a\n+b\n",
+        f"diff --git a/{non_doc_path} b/{non_doc_path}\nnew file mode 100644\nindex 0000000..e69de29\n",
+        f"diff --git a/{non_doc_path} b/{non_doc_path}\ndeleted file mode 100644\nindex e69de29..0000000\n",
+        f"diff --git a/{non_doc_path} b/{non_doc_path}\nBinary files a/{non_doc_path} and b/{non_doc_path} differ\n",
+        f"diff --git a/old_name b/{non_doc_path}\nsimilarity index 100%\nrename from old_name\nrename to {non_doc_path}\n",
+    ]
+    for body in valid_bodies:
+        ok = detect_one_way_door(
+            task_row=row,
+            observed=_obs(diff_files=[non_doc_path]),
+            brief=brief,
+            contract_paths=["pkg/other.py"],
+            diff_text=body,
+        )
+        assert ok is None
+
+    # Pure doc files remain allowed without diff body.
+    for doc_path in ("README.md", "CHANGELOG.markdown", "docs/guide.rst", "notes.txt", "spec.adoc"):
+        doc_brief = TaskBrief(goal="update docs", risk=RiskLevel.LOW, write_scope=[doc_path], access=AccessMode.WRITE)
+        assert (
+            detect_one_way_door(
+                task_row=row,
+                observed=_obs(diff_files=[doc_path]),
+                brief=doc_brief,
+                contract_paths=["pkg/other.py"],
+            )
+            is None
+        )
+
+
+# ── R4 #5: _bind_existing_task enforces allow_dependency_changes ─────────────
+
+
+def test_r4_rt5_task_binding_rejects_allow_dependency_changes_mismatch(repo):
+    db, paths = harness.db(), resolve_paths()
+    runtime = AutonomousDagRuntime()
+
+    # (a) Stage 1 ordinary slice MUST reject an existing task with allow_dependency_changes=True.
+    run_id = "r-r4-rt5-dep-flag"
+    s1 = _slice("normal", write_scope=["pkg/a.py"], risk=RiskLevel.LOW)
+    t_dep, _ = db.prepare_task(
+        run_id=run_id,
+        request_id="normal",
+        project_root=str(repo),
+        brief=TaskBrief(
+            role=s1.role,
+            risk=s1.risk,
+            goal=s1.goal,
+            access=s1.access,
+            write_scope=list(s1.write_scope),
+            acceptance_criteria=list(s1.acceptance_criteria),
+            allow_dependency_changes=True,
+        ),
+        agent_id="codex",
+        family="openai",
+        model="gpt-5",
+        effort="high",
+    )
+    plan = validate_and_partition_feature(
+        run_id=run_id, project_root=str(repo), objective="dep flag guard", slices=[s1]
+    )
+    with pytest.raises(ValueError, match="task_binding_mismatch.*allow_dependency_changes"):
+        runtime._resolve_task_map(plan, db)
+    with pytest.raises(ValueError, match="task_binding_mismatch.*allow_dependency_changes"):
+        runtime.run_plan(plan, ledger=db, paths=paths)
+    assert (
+        runtime._task_matches_slice(
+            t_dep,
+            run_id=run_id,
+            expected_access=s1.access,
+            expected_write_scope=s1.write_scope,
+            expected_role=s1.role,
+            expected_risk=s1.risk,
+        )
+        is False
+    )
+
+    # (b) Stage 0 contract slice ALSO rejects an existing task with allow_dependency_changes=True.
+    run_s0 = "r-r4-rt5-stage0-dep-flag"
+    stage0 = ContractStageSpec(
+        slice_id="s0", goal="contract", contract_paths=["api.py"], acceptance_criteria=[AC], risk=RiskLevel.HIGH
+    )
+    db.prepare_task(
+        run_id=run_s0,
+        request_id="s0",
+        project_root=str(repo),
+        brief=TaskBrief(
+            role=TaskRole.IMPLEMENT,
+            risk=stage0.risk,
+            goal=stage0.goal,
+            access=AccessMode.WRITE,
+            write_scope=list(stage0.contract_paths),
+            acceptance_criteria=list(stage0.acceptance_criteria),
+            allow_dependency_changes=True,
+        ),
+        agent_id="codex",
+        family="openai",
+        model="gpt-5",
+        effort="high",
+    )
+    plan_s0 = validate_and_partition_feature(
+        run_id=run_s0,
+        project_root=str(repo),
+        objective="stage0 dep flag guard",
+        slices=[_slice("impl", write_scope=["impl.py"])],
+        contract_stage=stage0,
+    )
+    with pytest.raises(ValueError, match="task_binding_mismatch.*allow_dependency_changes"):
+        runtime._resolve_task_map(plan_s0, db)
+
+
+# ── R4 #6: Exact scratch allowlist rejects `.oh-bros-local/settings.py` ──────
+
+
+def test_r4_rt6_git_worktree_unclean_rejects_arbitrary_oh_bros_prefixed_paths(repo, tmp_path):
+    from oh_bros.workspace import integrator as integrator_mod
+
+    base = _init_git_repo(repo)
+    db, paths = harness.db(), resolve_paths()
+    run_id = "r-r4-rt6-scratch-exact"
+    s1 = _slice("one", write_scope=["one.txt"])
+    plan = validate_and_partition_feature(
+        run_id=run_id, project_root=str(repo), objective="exact scratch allowlist", slices=[s1]
+    )
+    _prepare_slice_task(
+        db, run_id=run_id, request_id="one", project_root=repo, module=s1, base_commit=base
+    )
+
+    def execute(tid: str) -> TaskExecutionResult:
+        wt = tmp_path / f"git-wt-r4-6-{tid}"
+        subprocess.run(
+            ["git", "worktree", "add", "--detach", str(wt), base],
+            cwd=repo,
+            check=True,
+            capture_output=True,
+        )
+        return _commit_worker_result(
+            db, run_id=run_id, task_id=tid, worker_dir=wt, write_files={"one.txt": "hello\n"}
+        )
+
+    runtime = AutonomousDagRuntime()
+    done = runtime.run_plan(plan, ledger=db, paths=paths, executor_fn=execute, max_workers=1)
+    assert done.status == "completed_ready_for_apply" and done.batch_verified is True
+
+    run_row = db.get_run(run_id)
+    assert run_row is not None and run_row["integration_worktree"]
+    int_wt = Path(str(run_row["integration_worktree"]))
+
+    # Arbitrary `.oh-bros-*` path MUST be rejected identically by both integrator.py and runtime.py!
+    rogue = int_wt / ".oh-bros-local" / "settings.py"
+    rogue.parent.mkdir(parents=True, exist_ok=True)
+    rogue.write_text("DEBUG = True\n", encoding="utf-8")
+    assert any(".oh-bros-local/settings.py" in entry for entry in integrator_mod._unexpected_git_status(int_wt))
+    assert any(".oh-bros-local/settings.py" in entry for entry in runtime_mod._git_worktree_unclean(int_wt))
+
+    rejected = runtime.resume_run(run_id, ledger=db, paths=paths)
+    assert rejected.status == "interrupted_one_way_door"
+    assert rejected.batch_verified is False
+    assert rejected.interrupt is not None and rejected.interrupt.reason == "delivery_gate_unmet"
+    shutil.rmtree(rogue.parent)
+
+    # Exact allowlisted scratch entries remain tolerated by both integrator.py and runtime.py.
+    for rel in (
+        ".venv/lib/marker.py",
+        "node_modules/pkg/index.js",
+        "__pycache__/mod.pyc",
+        ".pytest_cache/v/cache/stepwise",
+        ".mypy_cache/3.12/mod.meta.json",
+        ".ruff_cache/CACHEDIR.TAG",
+        ".hypothesis/examples/sample",
+        ".oh-bros-cargo-target/debug/out",
+        ".oh-bros-hydrate.stamp",
+    ):
+        target = int_wt / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("scratch\n", encoding="utf-8")
+    assert integrator_mod._unexpected_git_status(int_wt) == []
+    assert runtime_mod._git_worktree_unclean(int_wt) == []
+
+    recovered = runtime.resume_run(run_id, ledger=db, paths=paths)
+    assert recovered.status == "completed_ready_for_apply" and recovered.batch_verified is True

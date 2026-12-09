@@ -14,7 +14,17 @@ from threading import Barrier
 import pytest
 
 from oh_bros import mcp_server
-from oh_bros.contracts import AccessMode, AcceptanceCriterion, DecisionKind, RiskLevel, TaskBrief
+from oh_bros.contracts import (
+    AcceptanceCriterion,
+    AccessMode,
+    ClaimedReport,
+    DecisionKind,
+    ObservedReport,
+    RiskLevel,
+    TaskBrief,
+    TaskExecutionResult,
+    TaskState,
+)
 from oh_bros.paths import resolve_paths
 from oh_bros.quality.baseline import ensure_baseline
 from oh_bros.runner import execute_task
@@ -57,8 +67,31 @@ def ready_task(repo, ledger, worktree, name, scope, *, deps=(), run="r-integrati
 def accept(ledger, task_id):
     row = ledger.get_task(task_id)
     if row["state"] == "prepared":
-        report = json.loads(mcp_server.oh_bros_report_submit(row["run_id"], task_id, "## Status\ndone"))
-        assert report["ok"], report
+        if ledger.get_unmet_dependencies(task_id):
+            # Seed succeeded output directly when testing integrator pending_deps behavior
+            # independently of `oh_bros_report_submit`'s dispatch-time dependency gate.
+            res = TaskExecutionResult(
+                task_id=task_id,
+                run_id=row["run_id"],
+                attempt=int(row["attempt"]) + 1,
+                state=TaskState.SUCCEEDED,
+                claimed=ClaimedReport(status="done"),
+                observed=ObservedReport(
+                    agent_id=row["agent_id"],
+                    family=row["family"],
+                    cwd=row["worktree_path"] or ".",
+                    exit_code=0,
+                    duration_s=0.01,
+                ),
+            )
+            with ledger._tx(immediate=True) as conn:
+                conn.execute(
+                    "UPDATE tasks SET state = ?, attempt = ?, revision = revision + 1, result_json = ? WHERE task_id = ?",
+                    (TaskState.SUCCEEDED.value, res.attempt, res.model_dump_json(), task_id),
+                )
+        else:
+            report = json.loads(mcp_server.oh_bros_report_submit(row["run_id"], task_id, "## Status\ndone"))
+            assert report["ok"], report
         row = ledger.get_task(task_id)
     decision = json.loads(mcp_server.oh_bros_decide(row["run_id"], task_id, row["revision"], "accept"))
     assert decision["ok"], decision

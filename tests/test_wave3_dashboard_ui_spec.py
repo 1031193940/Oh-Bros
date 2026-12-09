@@ -234,14 +234,16 @@ def test_task_detail_governance_and_legacy_check_projection(paths, tmp_path):
 
 
 def test_release_gate_modes_follow_live_proof_and_review(paths, tmp_path, monkeypatch):
+    proj = tmp_path / "proj"
+    proj.mkdir()
     ledger = Ledger(paths.db_path)
-    ledger.ensure_run("run-a", str(tmp_path))
-    ledger.set_run_integration_info("run-a", worktree=str(tmp_path))
+    ledger.ensure_run("run-a", str(proj))
+    ledger.set_run_integration_info("run-a", worktree=str(proj))
     ledger.record_apply_override("run-a", reason="previous waiver")
     gate = service.build_release_gate_view("run-a", ledger, paths)
     assert not gate["strict"] and gate["overridable"] and not gate["blocking_reasons"]
     assert gate["modes"]["apply"]["allowed"] and not gate["modes"]["apply"]["needs_override"]
-    tid = task(ledger, tmp_path, "writer", access="write", write_scope=["a.py"],
+    tid = task(ledger, proj, "writer", access="write", write_scope=["a.py"],
                acceptance_criteria=[{"id": "A", "text": "verify", "check": "verify"}])
     with ledger._tx() as db:
         db.execute("UPDATE tasks SET state='accepted', integrated=1 WHERE task_id=?", (tid,))

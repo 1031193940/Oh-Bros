@@ -227,11 +227,30 @@ def cap_mcp_json(payload: dict[str, Any], max_bytes: int = MCP_MAX_BYTES) -> str
     if ok:
         return serialized
 
-    # Still too large (huge preserved refs): drop refs one by one, then the summary itself
-    for key in reversed(_PRESERVED_REF_KEYS):
+    # Still too large (huge preserved refs): trim/drop `summary` FIRST, then `run_id`, and only
+    # then the remaining refs. `plan_ref` is the authoritative on-disk pointer and is dropped
+    # LAST, only when even `{"ok", "_truncated", "plan_ref"}` cannot fit the byte cap.
+    fallback.pop("summary", None)
+    ok, serialized = _fits(fallback, max_bytes)
+    if ok:
+        return serialized
+    drop_order = [
+        "run_id",
+        *(
+            key
+            for key in reversed(_PRESERVED_REF_KEYS)
+            if key not in ("run_id", "plan_ref")
+        ),
+    ]
+    for key in drop_order:
         if key in fallback:
             fallback.pop(key)
             ok, serialized = _fits(fallback, max_bytes)
             if ok:
                 return serialized
+    if "plan_ref" in fallback:
+        fallback.pop("plan_ref")
+        ok, serialized = _fits(fallback, max_bytes)
+        if ok:
+            return serialized
     return _dumps({"ok": payload.get("ok", True), "_truncated": True})

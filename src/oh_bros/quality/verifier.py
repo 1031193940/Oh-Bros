@@ -1377,6 +1377,38 @@ def verify_with_frozen_overlay(
     strictly applied for the whole batch. `summary.checks` always preserves the exact input order.
     """
     summary = VerificationSummary()
+    # An explicitly supplied frozen snapshot MUST be validated before the direct-workspace early
+    # return: `direct_workspace=True` with an empty check list previously reported success even
+    # when the caller's `freeze_dir` was missing or had a corrupt manifest.
+    if freeze_dir is not None:
+        if not freeze_dir.exists():
+            summary.all_passed = False
+            summary.diagnostics.append("Explicit frozen snapshot directory is missing")
+            summary.checks.append(
+                VerificationCheckResult(
+                    id="frozen_snapshot",
+                    cmd="frozen_snapshot",
+                    exit_code=-1,
+                    passed=False,
+                    excerpt="Explicit frozen snapshot directory is missing",
+                    mode="must_pass",
+                )
+            )
+            return summary
+        if _load_manifest(freeze_dir) is None:
+            summary.all_passed = False
+            summary.diagnostics.append("Corrupt or unreadable frozen manifest")
+            summary.checks.append(
+                VerificationCheckResult(
+                    id="frozen_manifest",
+                    cmd="frozen_manifest",
+                    exit_code=-1,
+                    passed=False,
+                    excerpt="Corrupt or unreadable frozen manifest",
+                    mode="must_pass",
+                )
+            )
+            return summary
     if direct_workspace:
         runnable = [ac for ac in checks if ac.check and ac.check.strip()]
         if runnable:

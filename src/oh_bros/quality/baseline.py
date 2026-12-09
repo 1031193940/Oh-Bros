@@ -32,7 +32,7 @@ import subprocess
 import sys
 import tempfile
 import threading
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -44,6 +44,7 @@ from oh_bros.paths import resolve_paths
 from oh_bros.storage.sqlite_ledger import Ledger
 from oh_bros.workspace.hydrate import (
     ENV_SELECTION_KEYS,
+    MIN_REDACT_LEN,
     build_isolated_env,
     build_shell_invocation,
     is_path_within,
@@ -266,6 +267,37 @@ def _env_allowed(name: str, allowed: set[str], allowed_folded: set[str] | None =
     return False
 
 
+_SHORT_KEY_VALUE_REDACTION = "[REDACTED]"
+
+
+def _redact_short_key_value_secrets(
+    text: str, pairs: Iterable[tuple[str, str]]
+) -> str:
+    """Redact short (< `MIN_REDACT_LEN`) secrets ONLY in explicit ``KEY=VALUE`` occurrences.
+
+    Generic substring masking of a 1-3 char value (``PIN=731``) would corrupt unrelated output
+    (line numbers, counters), so short values are masked only when they are clearly the value of an
+    allowlisted key. Long values keep the existing generic substring redaction.
+    """
+    if not text:
+        return text
+    for key, value in pairs:
+        if not key or not value or len(value) >= MIN_REDACT_LEN:
+            continue
+        pattern = re.compile(
+            rf"(?<![A-Za-z0-9_])(?P<key>[\"']?{re.escape(key)}[\"']?\s*[:=]\s*)"
+            rf"(?P<quote>[\"']?)(?P<value>{re.escape(value)})(?P=quote)(?![A-Za-z0-9_.-])",
+            re.IGNORECASE,
+        )
+
+        def _replace(match: re.Match[str]) -> str:
+            quote = match.group("quote")
+            return f"{match.group('key')}{quote}{_SHORT_KEY_VALUE_REDACTION}{quote}"
+
+        text = pattern.sub(_replace, text)
+    return text
+
+
 def run_trusted_check_command(
     cmd: str,
     *,
@@ -291,23 +323,34 @@ def run_trusted_check_command(
     # under synthetic unique keys so one source never overwrites another.
     redaction_values: list[str] = []
     seen_redaction: set[str] = set()
+    redaction_pairs: list[tuple[str, str]] = []
 
-    def _add_redaction(value: str | None) -> None:
-        if value and value not in seen_redaction:
+    def _add_redaction(value: str | None, key: str | None = None) -> None:
+        if not value:
+            return
+        if key:
+            redaction_pairs.append((key, value))
+        if value not in seen_redaction:
             seen_redaction.add(value)
             redaction_values.append(value)
 
-    for value in injected.values():
-        _add_redaction(value)
+    for key, value in injected.items():
+        _add_redaction(value, key)
     if extra_env:
         for key, value in extra_env.items():
             if _env_contains(injected, key) or _env_allowed(key, allowed, allowed_folded):
-                _add_redaction(value)
+                _add_redaction(value, key)
     for name in env_allowlist:
         if name in ENV_SELECTION_KEYS or name.upper() in ENV_SELECTION_KEYS or name == "PYTHONDONTWRITEBYTECODE":
             continue
-        _add_redaction(_env_get(os.environ, name))
+        _add_redaction(_env_get(os.environ, name), name)
     redaction_env = {f"secret_{index}": value for index, value in enumerate(redaction_values)}
+
+    def _redact(text: str) -> str:
+        return _redact_short_key_value_secrets(
+            redact_secret_values(text, redaction_env), redaction_pairs
+        )
+
     pyc_dir = Path(tempfile.mkdtemp(prefix="ohbros-pyc-"))
     try:
         env = build_isolated_env(work_dir=cwd, project_root=project_root, pycache_prefix=pyc_dir)
@@ -320,11 +363,11 @@ def run_trusted_check_command(
         try:
             rc, raw, timed_out = _run_shell_with_tree_timeout(cmd, cwd=cwd, env=env, timeout_s=timeout)
         except OSError as exc:
-            return 127, redact_secret_values(f"Failed to launch verification check: {exc}", redaction_env), []
+            return 127, _redact(f"Failed to launch verification check: {exc}"), []
     finally:
         shutil.rmtree(pyc_dir, ignore_errors=True)
 
-    safe_out = redact_secret_values(raw, redaction_env)
+    safe_out = _redact(raw)
     if timed_out:
         notice = f"Verification check timed out after {timeout:.0f}s (process tree killed)."
         return TIMEOUT_EXIT_CODE, f"{safe_out}\n{notice}".strip(), [TIMEOUT_CASE]
