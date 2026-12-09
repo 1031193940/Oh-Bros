@@ -66,7 +66,10 @@ CLAIMABLE_STATES: tuple[str, ...] = (
     TaskState.FAILED.value,
 )
 
-_RUN_ID_RE = re.compile(r"[A-Za-z0-9._-]{1,128}")
+# Canonical run-id contract shared with the MCP server and CLI. Leading `_` is allowed (`_run`);
+# a leading `.`, trailing `.`/whitespace, path separators, `:` and `..` are all rejected.
+_RUN_ID_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,127}")
+_RUN_ID_RESERVED_RE = re.compile(r"^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?$", re.IGNORECASE)
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -388,16 +391,30 @@ class LeaseUnavailableError(RuntimeError):
 
 
 def validate_run_id(run_id: str) -> str:
-    """Validate a run_id that is joined into filesystem paths (`runs_dir / run_id`)."""
+    """Validate a run_id that is joined into filesystem paths (`runs_dir / run_id`).
+
+    One canonical contract is shared by the ledger, the MCP server and the CLI: no leading/trailing
+    dot, no trailing whitespace, no Windows reserved device names (with or without extensions), no
+    path separators/`:`/`..`, and at most 128 characters of `[A-Za-z0-9._-]` starting with an
+    alphanumeric or `_`.
+    """
+    if not isinstance(run_id, str):
+        raise ValueError(f"Invalid run_id: {run_id!r}")
+    if run_id.rstrip(". ") != run_id:
+        raise ValueError(f"Invalid run_id {run_id!r}: trailing '.' or whitespace is not allowed.")
     if (
-        not isinstance(run_id, str)
-        or not _RUN_ID_RE.fullmatch(run_id)
-        or run_id in (".", "..")
+        not _RUN_ID_RE.fullmatch(run_id)
         or ".." in run_id
         or "/" in run_id
         or "\\" in run_id
+        or ":" in run_id
+        or _RUN_ID_RESERVED_RE.fullmatch(run_id)
     ):
-        raise ValueError(f"Invalid run_id: {run_id!r}")
+        raise ValueError(
+            f"Invalid run_id {run_id!r}: use 1-128 chars of [A-Za-z0-9._-] starting with an "
+            "alphanumeric or '_', with no '..', path separators, drive prefix, trailing dot/whitespace, "
+            "or Windows reserved device name."
+        )
     return run_id
 
 
@@ -720,6 +737,38 @@ class Ledger:
             stack.extend(parents.get(dep, []))
         return ancestors
 
+    @staticmethod
+    def _transitive_dependency_descendants(
+        conn: sqlite3.Connection, run_id: str, task_id: str
+    ) -> set[str]:
+        """Return every task that transitively depends on `task_id` within `run_id`.
+
+        Retrying `A` in `A -> B -> C` must not be treated as a parallel scope conflict with `C`:
+        the DAG already serializes `C` behind `A`, so the retry reuses the same scope safely.
+        """
+        rows = conn.execute(
+            "SELECT task_id, depends_on_json FROM tasks WHERE run_id = ?", (run_id,)
+        ).fetchall()
+        children: dict[str, list[str]] = {}
+        for row in rows:
+            try:
+                raw = json.loads(row["depends_on_json"] or "[]")
+            except (TypeError, ValueError):
+                raw = []
+            if not isinstance(raw, list):
+                continue
+            for dep in raw:
+                children.setdefault(str(dep), []).append(str(row["task_id"]))
+        descendants: set[str] = set()
+        stack = list(children.get(str(task_id), []))
+        while stack:  # `descendants` doubles as the visited set, so cycles terminate.
+            child = stack.pop()
+            if child in descendants:
+                continue
+            descendants.add(child)
+            stack.extend(children.get(child, []))
+        return descendants
+
     def _check_same_run_overlaps(
         self,
         conn: sqlite3.Connection,
@@ -732,12 +781,19 @@ class Ledger:
     ) -> None:
         holders = self._active_write_holders(conn, run_id, exclude_task_id=self_task_id)
         dep_set = self._transitive_dependency_ancestors(conn, run_id, depends_on)
+        descendants = (
+            self._transitive_dependency_descendants(conn, run_id, self_task_id)
+            if self_task_id is not None
+            else set()
+        )
         conflicts: list[dict[str, Any]] = []
         for holder_id, info in holders.items():
-            if holder_id in dep_set or (competing_group and competing_group == info["competing_group"]):
+            if (
+                holder_id in dep_set
+                or holder_id in descendants
+                or (competing_group and competing_group == info["competing_group"])
+            ):
                 continue
-            if self_task_id is not None and self_task_id in set(info["depends_on"]):
-                continue  # holder is explicitly serialized behind this task
             overlaps = scopes_overlap(write_scope, info["patterns"])
             if overlaps:
                 conflicts.append({"task_id": holder_id, "overlaps": overlaps})
@@ -2252,19 +2308,49 @@ class Ledger:
     # ── M2: Dependencies, Baselines, Integration Log, Cleanup Queue ─────────
 
     def get_unmet_dependencies(self, task_id: str) -> list[str]:
-        """Return prerequisite task_ids that are missing, not accepted, or (write tasks) not yet integrated."""
+        """Return prerequisite task_ids that are missing, not accepted, or (write tasks) not yet integrated.
+
+        The walk is over ALL transitive ancestors (not just direct `depends_on`) within the same run:
+        reopening `A` in `A -> B -> C` via `continue` keeps `C` blocked until `A` is accepted and
+        integrated again, even though the intermediate `B` is still accepted.
+        """
         conn = self._connect()
         try:
-            row = conn.execute("SELECT depends_on_json FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+            row = conn.execute(
+                "SELECT run_id, depends_on_json FROM tasks WHERE task_id = ?", (task_id,)
+            ).fetchone()
             if not row:
                 return []
-            deps = json.loads(row["depends_on_json"] or "[]")
+            run_id = str(row["run_id"])
+            all_rows = conn.execute(
+                "SELECT * FROM tasks WHERE run_id = ?", (run_id,)
+            ).fetchall()
+            by_id = {str(r["task_id"]): r for r in all_rows}
+            parents: dict[str, list[str]] = {}
+            for r in all_rows:
+                try:
+                    raw = json.loads(r["depends_on_json"] or "[]")
+                except (TypeError, ValueError):
+                    raw = []
+                parents[str(r["task_id"])] = [str(dep) for dep in raw] if isinstance(raw, list) else []
+
+            try:
+                direct = json.loads(row["depends_on_json"] or "[]")
+            except (TypeError, ValueError):
+                direct = []
+            pending: list[str] = [str(dep) for dep in direct] if isinstance(direct, list) else []
+            ancestors: list[str] = []
+            seen: set[str] = set()
+            for dep_id in pending:  # list grows while iterating -> breadth-first transitive closure
+                if dep_id in seen:
+                    continue
+                seen.add(dep_id)
+                ancestors.append(dep_id)
+                pending.extend(parents.get(dep_id, []))
+
             unmet: list[str] = []
-            for dep_id in deps:
-                dep = conn.execute(
-                    "SELECT run_id, state, brief_json, integrated, depends_on_json FROM tasks WHERE task_id = ?",
-                    (dep_id,),
-                ).fetchone()
+            for dep_id in ancestors:
+                dep = by_id.get(dep_id)
                 if dep is None or dep["state"] != TaskState.ACCEPTED.value:
                     unmet.append(dep_id)
                     continue

@@ -525,6 +525,21 @@ def _is_public_name(name: str) -> bool:
     return bool(name) and not name.startswith("_")
 
 
+def _is_public_member_name(name: str) -> bool:
+    """Public method/attribute name: normal public names plus the conventional public dunders."""
+    return _is_public_name(name) or name in {"__init__", "__call__"}
+
+
+def _is_indented_public_method(path: str, text: str) -> bool:
+    """True for an indented (class-body) public `def`/`async def` declaration outside test files."""
+    if _is_test_file(path):
+        return False
+    match = _DECL_RE.match(text)
+    if match is None or match.group("kind") != "def" or not text[:1].isspace():
+        return False
+    return _is_public_member_name(match.group("name"))
+
+
 def _changed_within_multiline(
     diff_text: str,
     header_re: re.Pattern[str],
@@ -692,21 +707,28 @@ def evaluate_diff_ast_ratchet(
     # A1: public API / signature / exports / route / CLI registration change.
     removed_defs: dict[str, str] = {}
     added_defs: dict[str, str] = {}
+    removed_method_names: set[str] = set()
     added_public_def = False
-    for _path, text, _lineno in removed:
+    added_public_method = False
+    for path, text, _lineno in removed:
         match = _DECL_RE.match(text)
         if match:
             removed_defs[match.group("name")] = text.strip()
-    for _path, text, _lineno in added:
+            if _is_indented_public_method(path, text):
+                removed_method_names.add(match.group("name"))
+    for path, text, _lineno in added:
         match = _DECL_RE.match(text)
         if match:
             added_defs[match.group("name")] = text.strip()
             if not text[:1].isspace() and not match.group("name").startswith("_"):
                 added_public_def = True
+            if _is_indented_public_method(path, text):
+                added_public_method = True
     # Any public declaration that disappeared (and was not re-added) is a breaking API change.
     removed_public_def = any(
         _is_public_name(name) and name not in added_defs for name in removed_defs
     )
+    removed_public_method = any(name not in added_defs for name in removed_method_names)
     # A changed parameter line inside a multiline public `def`/`async def`/`class` signature is a
     # signature change even when the header itself is unchanged hunk context.  Three independent
     # detectors cover (a) the opening line being inside the hunk, (b) the public declaration being
@@ -717,8 +739,13 @@ def evaluate_diff_ast_ratchet(
         or _ast_line_change_hits(project_root, added, _public_signature_lines)
         or _ast_line_change_hits(project_root, removed, _public_signature_lines)
     )
-    a1 = added_public_def or removed_public_def or multiline_signature_changed or any(
-        removed_defs[name] != added_defs[name] for name in added_defs.keys() & removed_defs.keys()
+    a1 = (
+        added_public_def
+        or removed_public_def
+        or added_public_method
+        or removed_public_method
+        or multiline_signature_changed
+        or any(removed_defs[name] != added_defs[name] for name in added_defs.keys() & removed_defs.keys())
     )
     if not a1:
         a1 = any("__all__" in text for _, text in changed) or any(

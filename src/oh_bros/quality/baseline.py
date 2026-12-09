@@ -228,6 +228,44 @@ def _run_shell_with_tree_timeout(
     return rc, b"".join(chunks).decode("utf-8", errors="replace").strip(), timed_out
 
 
+def _set_env_ci(env: dict[str, str], updates: Mapping[str, str]) -> None:
+    """Set env vars with Windows case-insensitive override semantics (slot isolation must win)."""
+    for key, value in updates.items():
+        if os.name == "nt":
+            folded = key.casefold()
+            for existing in [name for name in env if name.casefold() == folded]:
+                env.pop(existing, None)
+        env[key] = str(value)
+
+
+def _env_contains(env: Mapping[str, str], name: str) -> bool:
+    if name in env:
+        return True
+    if os.name == "nt":
+        folded = name.casefold()
+        return any(candidate.casefold() == folded for candidate in env)
+    return False
+
+
+def _env_get(env: Mapping[str, str], name: str) -> str | None:
+    if name in env:
+        return env[name]
+    if os.name == "nt":
+        folded = name.casefold()
+        for candidate, value in env.items():
+            if candidate.casefold() == folded:
+                return value
+    return None
+
+
+def _env_allowed(name: str, allowed: set[str], allowed_folded: set[str] | None = None) -> bool:
+    if name in allowed:
+        return True
+    if os.name == "nt":
+        return name.casefold() in (allowed_folded or {candidate.casefold() for candidate in allowed})
+    return False
+
+
 def run_trusted_check_command(
     cmd: str,
     *,
@@ -245,23 +283,37 @@ def run_trusted_check_command(
     """
     timeout = _resolve_timeout(timeout_s)
     injected = load_allowed_verification_env(project_root, env_allowlist)
+    allowed = set(env_allowlist)
+    allowed_folded = {name.casefold() for name in allowed} if os.name == "nt" else set()
+    # Effective secret map for redaction: an override of an allowlisted/injected variable must also
+    # be redacted, otherwise echoing the slot value leaks what the `.env` value would have leaked.
+    redaction_env = dict(injected)
+    if extra_env:
+        _set_env_ci(
+            redaction_env,
+            {
+                key: value
+                for key, value in extra_env.items()
+                if _env_contains(injected, key) or _env_allowed(key, allowed, allowed_folded)
+            },
+        )
     pyc_dir = Path(tempfile.mkdtemp(prefix="ohbros-pyc-"))
     try:
         env = build_isolated_env(work_dir=cwd, project_root=project_root, pycache_prefix=pyc_dir)
-        env["PYTHONUTF8"] = "1"
-        env.update(injected)
+        _set_env_ci(env, {"PYTHONUTF8": "1"})
+        _set_env_ci(env, injected)
         if extra_env:
             # Per-slot isolation vars (TMPDIR/TEMP/TMP/COVERAGE_FILE/...) MUST win over a project
             # `.env`, otherwise parallel slots would share cache/temp/coverage state.
-            env.update(extra_env)
+            _set_env_ci(env, extra_env)
         try:
             rc, raw, timed_out = _run_shell_with_tree_timeout(cmd, cwd=cwd, env=env, timeout_s=timeout)
         except OSError as exc:
-            return 127, redact_secret_values(f"Failed to launch verification check: {exc}", injected), []
+            return 127, redact_secret_values(f"Failed to launch verification check: {exc}", redaction_env), []
     finally:
         shutil.rmtree(pyc_dir, ignore_errors=True)
 
-    safe_out = redact_secret_values(raw, injected)
+    safe_out = redact_secret_values(raw, redaction_env)
     if timed_out:
         notice = f"Verification check timed out after {timeout:.0f}s (process tree killed)."
         return TIMEOUT_EXIT_CODE, f"{safe_out}\n{notice}".strip(), [TIMEOUT_CASE]
@@ -505,22 +557,28 @@ def effective_allowlist_env(
     if not env_allowlist:
         return {}
     allowed = set(env_allowlist)
+    allowed_folded = {name.casefold() for name in allowed} if os.name == "nt" else set()
     eff: dict[str, str] = {}
     for name in env_allowlist:
         if name == "PYTHONUTF8":
-            eff[name] = "1"
+            _set_env_ci(eff, {name: "1"})
             continue
         if name in ENV_SELECTION_KEYS or name.upper() in ENV_SELECTION_KEYS or name == "PYTHONDONTWRITEBYTECODE":
             continue
         val = os.environ.get(name)
         if val is not None:
-            eff[name] = val
+            _set_env_ci(eff, {name: val})
     injected = load_allowed_verification_env(project_root, env_allowlist)
-    eff.update(injected)
+    _set_env_ci(eff, injected)
     if extra_env:
-        for k, v in extra_env.items():
-            if k in allowed:
-                eff[k] = str(v)
+        _set_env_ci(
+            eff,
+            {
+                key: value
+                for key, value in extra_env.items()
+                if _env_allowed(key, allowed, allowed_folded)
+            },
+        )
     return eff
 
 
@@ -529,7 +587,7 @@ def _effective_env_digest(allowlist: list[str], effective_env: Mapping[str, str]
     mac = hmac.new(_get_baseline_env_hmac_key(), digestmod=hashlib.sha256)
     env = effective_env or {}
     for name in allowlist:
-        value = env.get(name)
+        value = _env_get(env, name)
         mac.update(name.encode("utf-8", errors="replace"))
         mac.update(b"\0")
         mac.update(("<unset>" if value is None else str(value)).encode("utf-8", errors="replace"))

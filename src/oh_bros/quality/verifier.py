@@ -229,6 +229,16 @@ def _fold(s: str) -> str:
     return s.lower() if _IS_WINDOWS else s
 
 
+def _lookup_key(rel: str) -> str:
+    """Canonical filesystem lookup key: case-insensitive on Windows, exact normalized POSIX otherwise."""
+    normalized = _normalize_rel(rel)
+    return normalized.casefold() if _IS_WINDOWS else normalized
+
+
+def _module_lookup_key(name: str) -> str:
+    return name.casefold() if _IS_WINDOWS else name
+
+
 def _clean_pattern(pat: str) -> str:
     clean = pat.replace("\\", "/").strip()
     while clean.startswith("./") or clean.startswith("/"):
@@ -323,6 +333,8 @@ def _load_manifest(freeze_dir: Path | None) -> dict[str, Any] | None:
         return None
     if not isinstance(data, dict) or not isinstance(data.get("files"), dict):
         return None
+    if not isinstance(data.get("patterns", []), list):
+        return None
     data.setdefault("patterns", [])
     return data
 
@@ -409,6 +421,7 @@ def freeze_test_paths(
 @dataclass
 class _FrozenInspection:
     manifest: dict[str, Any] | None = None
+    manifest_corrupt: bool = False
     changed: list[str] = field(default_factory=list)  # bytes differ (incl. EOL-only) -> overlay needed
     modified: list[str] = field(default_factory=list)  # content tampering
     deleted: list[str] = field(default_factory=list)
@@ -417,10 +430,14 @@ class _FrozenInspection:
 
 
 def _inspect_frozen_tree(work_dir: Path, freeze_dir: Path | None) -> _FrozenInspection:
-    insp = _FrozenInspection(manifest=_load_manifest(freeze_dir))
-    if insp.manifest is None or freeze_dir is None:
+    manifest = _load_manifest(freeze_dir)
+    # An explicitly supplied freeze directory that exists but has no readable/valid manifest cannot
+    # be verified: silently skipping frozen checks would let tampered tests run unopposed.
+    corrupt = freeze_dir is not None and freeze_dir.exists() and manifest is None
+    insp = _FrozenInspection(manifest=manifest, manifest_corrupt=corrupt)
+    if manifest is None or freeze_dir is None:
         return insp
-    frozen_hashes: dict[str, str] = insp.manifest["files"]
+    frozen_hashes: dict[str, str] = manifest["files"]
     files_dir = freeze_dir / "files"
     for rel, orig_hash in sorted(frozen_hashes.items()):
         cur = resolve_inside(work_dir, rel)
@@ -441,7 +458,7 @@ def _inspect_frozen_tree(work_dir: Path, freeze_dir: Path | None) -> _FrozenInsp
         if frozen_bytes is None or eol_cur is None or eol_cur != _eol_insensitive_digest(frozen_bytes):
             insp.modified.append(rel)
 
-    patterns = [str(p) for p in insp.manifest.get("patterns", [])]
+    patterns = [str(p) for p in manifest.get("patterns", [])]
     for rel in _collect_matching_files(work_dir, patterns, include_links=True):
         if rel in frozen_hashes or _is_generated_artifact(rel):
             continue
@@ -856,7 +873,20 @@ def _module_aliases(rel: str) -> set[str]:
 
 def _is_test_module(rel: str) -> bool:
     normalized = _normalize_rel(rel)
+    if _IS_WINDOWS:
+        normalized = normalized.casefold()
     return normalized.endswith(".py") and normalized.startswith(_AFFECTED_TEST_ROOTS)
+
+
+def _add_import_with_prefixes(targets: set[str], name: str) -> None:
+    """Record a dotted import plus every package prefix (`a`, `a.b`, `a.b.c`).
+
+    A test that imports `a.b.c` must be selected when `a/__init__.py` or `a/b/__init__.py` changes,
+    not only when the leaf module changes.
+    """
+    parts = [part for part in name.split(".") if part]
+    for index in range(1, len(parts) + 1):
+        targets.add(".".join(parts[:index]))
 
 
 def _parse_import_targets(rel: str, source: str) -> set[str]:
@@ -874,7 +904,7 @@ def _parse_import_targets(rel: str, source: str) -> set[str]:
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                targets.add(alias.name)
+                _add_import_with_prefixes(targets, alias.name)
         elif isinstance(node, ast.ImportFrom):
             base_parts = list(package_parts)
             if node.level:
@@ -890,23 +920,23 @@ def _parse_import_targets(rel: str, source: str) -> set[str]:
                 base = node.module or ""
             if not base:
                 continue
-            targets.add(base)
+            _add_import_with_prefixes(targets, base)
             for alias in node.names:
                 if alias.name != "*":
-                    targets.add(f"{base}.{alias.name}")
+                    _add_import_with_prefixes(targets, f"{base}.{alias.name}")
     return targets
 
 
 def _build_import_graph(project_root: Path) -> tuple[set[str], dict[str, set[str]]]:
     """Map repo Python modules to importers (`imported file -> importing files`)."""
-    module_files: dict[str, str] = {}
+    module_files: dict[str, set[str]] = {}
     rels: list[str] = []
     for rel in _walk_files(project_root):
         if not rel.endswith(".py"):
             continue
         rels.append(rel)
         for alias in _module_aliases(rel):
-            module_files.setdefault(alias, rel)
+            module_files.setdefault(_module_lookup_key(alias), set()).add(rel)
     importers: dict[str, set[str]] = {}
     for rel in rels:
         full = project_root.joinpath(*rel.split("/"))
@@ -915,31 +945,39 @@ def _build_import_graph(project_root: Path) -> tuple[set[str], dict[str, set[str
         except OSError:
             continue
         for target in _parse_import_targets(rel, source):
-            imported = module_files.get(target)
-            if imported is None:
-                continue
-            if imported != rel:
-                importers.setdefault(imported, set()).add(rel)
+            for imported in module_files.get(_module_lookup_key(target), ()):
+                if _lookup_key(imported) != _lookup_key(rel):
+                    importers.setdefault(_lookup_key(imported), set()).add(rel)
     return set(rels), importers
 
 
 def _static_affected_tests(project_root: Path, changed_files: Sequence[str]) -> list[str]:
     rels, importers = _build_import_graph(project_root)
+    rel_by_key = {_lookup_key(rel): rel for rel in rels}
     normalized_changed = [_normalize_rel(path) for path in changed_files]
-    changed_py = [rel for rel in normalized_changed if rel in rels]
-    hits: set[str] = {rel for rel in normalized_changed if _is_test_module(rel)}
-    frontier = set(changed_py)
+    changed_py: list[str] = []
+    hits: set[str] = set()
+    for rel in normalized_changed:
+        key = _lookup_key(rel)
+        if key not in rel_by_key:
+            continue
+        real = rel_by_key[key]
+        changed_py.append(real)
+        if _is_test_module(real):
+            hits.add(real)
+    frontier = {_lookup_key(rel) for rel in changed_py}
     visited = set(frontier)
     for _depth in range(_MAX_AFFECTED_IMPORT_DEPTH):
         next_frontier: set[str] = set()
-        for rel in frontier:
-            for importer in importers.get(rel, ()):
-                if importer in visited:
+        for rel_key in frontier:
+            for importer in importers.get(rel_key, ()):
+                importer_key = _lookup_key(importer)
+                if importer_key in visited:
                     continue
-                visited.add(importer)
-                next_frontier.add(importer)
+                visited.add(importer_key)
+                next_frontier.add(importer_key)
                 if _is_test_module(importer):
-                    hits.add(importer)
+                    hits.add(rel_by_key.get(importer_key, importer))
         frontier = next_frontier
         if not frontier:
             break
@@ -967,23 +1005,35 @@ def select_affected_tests(
     normalized = [_normalize_rel(path) for path in changed_files]
     coverage_hits: set[str] = set()
     if coverage_context_map:
-        coverage_map = {
-            _normalize_rel(str(key)): tests for key, tests in coverage_context_map.items() if str(key).strip()
-        }
+        coverage_map: dict[str, list[str]] = {}
+        for key, tests in coverage_context_map.items():
+            if not str(key).strip():
+                continue
+            canonical = _lookup_key(str(key))
+            if not canonical:
+                continue
+            bucket = coverage_map.setdefault(canonical, [])
+            for test in tests:
+                clean = _normalize_rel(str(test))
+                if clean:
+                    bucket.append(clean)
         for rel in normalized:
-            for test in coverage_map.get(rel, ()):
+            for test in coverage_map.get(_lookup_key(rel), ()):
                 clean = _normalize_rel(str(test))
                 if clean:
                     coverage_hits.add(clean)
     static_hits = set(_static_affected_tests(project_root, normalized))
     # Only direct test files that still exist as real regular files inside the tree may constrain a
     # heuristic subset: a symlink or deleted path must never suppress the full-suite fallback.
-    existing_files = set(_walk_files(project_root))
-    selected = sorted(
-        test for test in (coverage_hits | static_hits) if test in existing_files
-    )
-    static_hits = {test for test in static_hits if test in existing_files}
-    coverage_hits = {test for test in coverage_hits if test in existing_files}
+    existing_files = _walk_files(project_root)
+    existing_by_key = {_lookup_key(rel): rel for rel in existing_files}
+
+    def _existing(rel: str) -> str | None:
+        return existing_by_key.get(_lookup_key(rel))
+
+    coverage_hits = {real for test in coverage_hits if (real := _existing(test)) is not None}
+    static_hits = {real for test in static_hits if (real := _existing(test)) is not None}
+    selected = sorted(coverage_hits | static_hits)
     if not selected:
         return AffectedTestsPlan(mode="full", force_full_reasons=["no_affected_tests_mapped"])
     return AffectedTestsPlan(
@@ -1007,12 +1057,21 @@ def _read_quarantine_store(quarantine_store: Path) -> tuple[list[str], bool]:
         data: Any = json.loads(quarantine_store.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return [], True
-    if isinstance(data, dict):
-        data = data.get("quarantined_paths", data.get("paths", []))
-    if not isinstance(data, list):
+    # Strict schema: `{}`, `[null]`, a missing `paths` key or non-string entries are all corrupt.
+    # Treating them as an empty healthy set would silently disable quarantined-path force-full mode.
+    if not isinstance(data, dict) or "paths" not in data:
         return [], True
-    paths = {_normalize_rel(str(item)) for item in data if str(item).strip()}
-    return sorted(path for path in paths if path), False
+    raw_paths = data.get("paths")
+    if not isinstance(raw_paths, list):
+        return [], True
+    paths: set[str] = set()
+    for item in raw_paths:
+        if not isinstance(item, str) or not item.strip():
+            return [], True
+        clean = _normalize_rel(item)
+        if clean:
+            paths.add(clean)
+    return sorted(paths), False
 
 
 @contextmanager
@@ -1047,7 +1106,8 @@ def _quarantine_lock(quarantine_store: Path) -> Iterator[None]:
 
 def load_quarantined_paths(quarantine_store: Path) -> list[str]:
     """Read the durable quarantine set; unreadable/corrupt stores fail closed via a sentinel."""
-    paths, corrupt = _read_quarantine_store(quarantine_store)
+    with _quarantine_lock(quarantine_store):
+        paths, corrupt = _read_quarantine_store(quarantine_store)
     if corrupt:
         return [*paths, QUARANTINE_CORRUPT_SENTINEL]
     return paths
@@ -1080,13 +1140,14 @@ def record_shadow_comparison(
             result.quarantine_corrupt = corrupt
             writable = True
             if corrupt:
-                # Preserve the unreadable state instead of silently replacing it, and keep the
-                # sentinel so affected-only mode stays untrusted until an operator repairs it.
+                # Back up the corrupt bytes FIRST (copy, never rename), then atomically replace the
+                # store with a valid `{"corrupt": true, "paths": [...]}` document.  Renaming first
+                # leaves an observable empty-file gap where affected-only mode could look healthy.
                 backup = quarantine_store.with_name(
                     f"{quarantine_store.name}.corrupt-{time.time_ns()}"
                 )
                 try:
-                    os.replace(quarantine_store, backup)
+                    backup.write_bytes(quarantine_store.read_bytes())
                     result.quarantine_backup = str(backup)
                     existing = []
                 except OSError:
@@ -1095,9 +1156,12 @@ def record_shadow_comparison(
             if corrupt:
                 quarantined.add(QUARANTINE_CORRUPT_SENTINEL)
             if writable:
+                payload: dict[str, Any] = {"paths": sorted(quarantined)}
+                if corrupt:
+                    payload["corrupt"] = True
                 write_text_atomic(
                     quarantine_store,
-                    json.dumps(sorted(quarantined), indent=2, ensure_ascii=False) + "\n",
+                    json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
                 )
             result.quarantined_paths = sorted(quarantined)
     else:
@@ -1168,8 +1232,9 @@ def run_typecheck_with_dmypy_fallback(
         return run_mypy()
     rc, output = int(rc), str(output)
     lowered = output.casefold()
-    # `rc < 0` means the daemon was killed by a signal; that is never a trustworthy result.
-    if rc < 0 or rc == 2 or any(marker in lowered for marker in _DMYPY_DAEMON_CRASH_MARKERS):
+    # Only 0 (success) and 1 (type errors) are trustworthy dmypy results.  Any other exit code
+    # (signals, 2, 3, Windows error codes, ...) means the daemon failed and must fall back cleanly.
+    if rc not in (0, 1) or any(marker in lowered for marker in _DMYPY_DAEMON_CRASH_MARKERS):
         return run_mypy()
     return rc, output, True
 
@@ -1308,6 +1373,20 @@ def verify_with_frozen_overlay(
         return summary
 
     insp = _inspect_frozen_tree(work_dir, freeze_dir)
+    if insp.manifest_corrupt:
+        summary.all_passed = False
+        summary.diagnostics.append("Corrupt or unreadable frozen manifest")
+        summary.checks.append(
+            VerificationCheckResult(
+                id="frozen_manifest",
+                cmd="frozen_manifest",
+                exit_code=-1,
+                passed=False,
+                excerpt="Corrupt or unreadable frozen manifest",
+                mode="must_pass",
+            )
+        )
+        return summary
     tampered = sorted(
         insp.modified
         + [f"{rel} (deleted)" for rel in insp.deleted]

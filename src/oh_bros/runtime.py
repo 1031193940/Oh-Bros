@@ -9,18 +9,22 @@ workspace: applying a completed run always requires an explicit operator action.
 from __future__ import annotations
 
 import json
+import os
 import posixpath
 import re
 from collections import deque
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from contextlib import contextmanager
 from pathlib import Path
+from threading import RLock
 from time import perf_counter
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
 from oh_bros.contracts import (
+    AcceptanceCriterion,
     AccessMode,
     DecisionKind,
     ObservedReport,
@@ -35,15 +39,21 @@ from oh_bros.routing.ratchet import evaluate_diff_ast_ratchet
 from oh_bros.routing.triage import triage_task_brief
 from oh_bros.storage.artifacts import write_text_atomic
 from oh_bros.storage.sqlite_ledger import Ledger
-from oh_bros.workspace.feature_partitioner import PartitionPlan
+from oh_bros.workspace.feature_partitioner import PartitionPlan, validate_and_partition_feature
 from oh_bros.workspace.integrator import (
+    _DEFERRED_MARKER,
     IntegrationOutcome,
+    _collect_integration_checks,
     _git,
+    _integrated_changed_files,
     _integrated_write_tasks,
     _integration_state_id,
+    _read_verification_failure_marker,
+    _verification_deferred,
     integrate_accepted_tasks,
     integrate_batch,
 )
+from oh_bros.workspace.project_contract import load_project_contract
 from oh_bros.workspace.scope_lock import path_matches_pattern
 
 OneWayDoorReason = Literal[
@@ -104,6 +114,46 @@ _A3_KWARG_FALLBACK_RE = re.compile(
     r"(?<![A-Za-z0-9_.])(?:cwd|executable|shell|preexec_fn|creationflags|startupinfo)\s*=(?!=)"
 )
 _DIFF_GIT_PATH_RE = re.compile(r"^diff --git a/(?P<path>.+) b/(?P=path)$")
+_HUNK_COUNT_RE = re.compile(
+    r"^@@ -(?P<old_start>\d+)(?:,(?P<old_count>\d+))? "
+    r"\+(?P<new_start>\d+)(?:,(?P<new_count>\d+))? @@"
+)
+_DOC_ONLY_SUFFIXES = frozenset({".md", ".markdown", ".rst", ".txt", ".adoc"})
+_CODE_FILE_SUFFIXES = frozenset(
+    {
+        ".py",
+        ".pyi",
+        ".ts",
+        ".tsx",
+        ".js",
+        ".jsx",
+        ".mjs",
+        ".cjs",
+        ".go",
+        ".rs",
+        ".java",
+        ".kt",
+        ".c",
+        ".cc",
+        ".cpp",
+        ".h",
+        ".hpp",
+        ".cs",
+        ".rb",
+        ".php",
+        ".swift",
+        ".scala",
+        ".sh",
+        ".bash",
+        ".zsh",
+        ".ps1",
+        ".psm1",
+        ".bat",
+        ".cmd",
+        ".sql",
+    }
+)
+_PREPARE_ENV_LOCK = RLock()
 
 
 class OneWayDoorInterrupt(BaseModel):
@@ -157,6 +207,63 @@ def _checkpoint_path(paths: OhBrosPaths, run_id: str) -> Path:
     if not checkpoint.is_relative_to(runs_root):
         raise ValueError(f"invalid_run_id: checkpoint escapes runs_dir: {run_id!r}")
     return checkpoint
+
+
+def _assert_no_checkpoint_collision(
+    paths: OhBrosPaths, run_id: str, checkpoint: Path | None = None
+) -> Path:
+    """Refuse to overwrite another run's checkpoint on case-insensitive FS or symlink aliases."""
+    resolved_cp = checkpoint if checkpoint is not None else _checkpoint_path(paths, run_id)
+    safe_run_id = _validate_run_id(run_id)
+    run_dir = resolved_cp.parent
+    if run_dir.exists() and run_dir.name != safe_run_id:
+        raise ValueError(
+            f"run_id_checkpoint_collision: directory {run_dir.name!r} collides with run_id {safe_run_id!r}"
+        )
+    if resolved_cp.is_file():
+        try:
+            existing = json.loads(resolved_cp.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            existing = None
+        if isinstance(existing, dict):
+            stored_candidates: list[Any] = [existing.get("run_id")]
+            if isinstance(existing.get("plan"), dict):
+                stored_candidates.append(existing["plan"].get("run_id"))
+            if isinstance(existing.get("state"), dict):
+                stored_candidates.append(existing["state"].get("run_id"))
+            for stored_id in stored_candidates:
+                if isinstance(stored_id, str) and stored_id.strip() and stored_id != safe_run_id:
+                    raise ValueError(
+                        f"run_id_checkpoint_collision: checkpoint {resolved_cp} belongs to "
+                        f"run_id {stored_id!r}, refusing to overwrite for {safe_run_id!r}"
+                    )
+    return resolved_cp
+
+
+@contextmanager
+def _override_paths_env(paths: OhBrosPaths | None) -> Iterator[None]:
+    """Temporarily point `OH_BROS_*` path env vars to `paths` while calling `oh_bros_prepare_dag`."""
+    if paths is None:
+        yield
+        return
+    overrides = {
+        "OH_BROS_DATA_DIR": str(paths.data_dir),
+        "OH_BROS_CONFIG_DIR": str(paths.config_dir),
+        "OH_BROS_CACHE_DIR": str(paths.cache_dir),
+        "OH_BROS_WORKTREE_ROOT": str(paths.default_worktree_root),
+    }
+    with _PREPARE_ENV_LOCK:
+        saved = {key: os.environ.get(key) for key in overrides}
+        try:
+            for key, value in overrides.items():
+                os.environ[key] = value
+            yield
+        finally:
+            for key, old in saved.items():
+                if old is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = old
 
 
 def _normalize_rel(path: Any) -> str:
@@ -217,7 +324,139 @@ def _strip_inline_comment(line: str) -> str:
     return line
 
 
+def _is_doc_only_path(rel: str) -> bool:
+    norm = _normalize_rel(rel).lower()
+    if not norm:
+        return False
+    return Path(norm).suffix in _DOC_ONLY_SUFFIXES
+
+
+def _is_code_path(rel: str) -> bool:
+    norm = _normalize_rel(rel).lower()
+    if not norm:
+        return False
+    return Path(norm).suffix in _CODE_FILE_SUFFIXES
+
+
+def _split_diff_sections(diff_text: str) -> dict[str, str]:
+    """Split a unified/git diff into per-file sections (hunk-length aware)."""
+    if not diff_text:
+        return {}
+    lines = diff_text[:-1].split("\n") if diff_text.endswith("\n") else diff_text.split("\n")
+    lines = [line[:-1] if line.endswith("\r") else line for line in lines]
+
+    sections: dict[str, list[str]] = {}
+    current = ""
+    pending_header: list[str] = []
+    pending_old = ""
+    in_hunk = False
+    old_rem = 0
+    new_rem = 0
+
+    for raw in lines:
+        if in_hunk and (old_rem > 0 or new_rem > 0):
+            if current:
+                sections.setdefault(current, []).append(raw)
+            if raw.startswith("\\"):
+                continue
+            prefix = raw[:1]
+            if prefix == "+":
+                new_rem -= 1
+            elif prefix == "-":
+                old_rem -= 1
+            elif prefix in (" ", ""):
+                old_rem -= 1
+                new_rem -= 1
+            else:
+                in_hunk = False
+                old_rem = new_rem = 0
+            if prefix in ("+", "-", " ", ""):
+                if old_rem <= 0 and new_rem <= 0:
+                    in_hunk = False
+                continue
+
+        if raw.startswith("diff --git "):
+            match = _DIFF_GIT_PATH_RE.match(raw)
+            if match is not None:
+                current = _normalize_rel(match.group("path"))
+            elif " b/" in raw:
+                current = _normalize_rel(raw.rsplit(" b/", 1)[1])
+            else:
+                current = ""
+            pending_header = []
+            pending_old = ""
+            in_hunk = False
+            old_rem = new_rem = 0
+            if current:
+                sections.setdefault(current, []).append(raw)
+            continue
+
+        if raw.startswith("--- "):
+            cand = raw[4:].split("\t", 1)[0].strip()
+            if cand.startswith("a/"):
+                cand = cand[2:]
+            pending_old = "" if cand in ("", "/dev/null") else _normalize_rel(cand)
+            in_hunk = False
+            old_rem = new_rem = 0
+            if (
+                current
+                and current in sections
+                and sections[current][-1].startswith(
+                    (
+                        "diff --git ",
+                        "index ",
+                        "new file ",
+                        "deleted file ",
+                        "old mode ",
+                        "new mode ",
+                        "similarity ",
+                        "rename ",
+                    )
+                )
+            ):
+                sections[current].append(raw)
+            else:
+                current = ""
+                pending_header = [raw]
+            continue
+
+        if raw.startswith("+++ "):
+            cand = raw[4:].split("\t", 1)[0].strip()
+            if cand.startswith("b/"):
+                cand = cand[2:]
+            resolved = pending_old if cand in ("", "/dev/null") else _normalize_rel(cand)
+            if resolved:
+                current = resolved
+                bucket = sections.setdefault(current, [])
+                if pending_header:
+                    bucket.extend(pending_header)
+                    pending_header = []
+                bucket.append(raw)
+            else:
+                pending_header = []
+            in_hunk = False
+            old_rem = new_rem = 0
+            continue
+
+        hunk_m = _HUNK_COUNT_RE.match(raw)
+        if hunk_m is not None:
+            old_rem = int(hunk_m.group("old_count") or 1)
+            new_rem = int(hunk_m.group("new_count") or 1)
+            in_hunk = True
+            if current:
+                sections.setdefault(current, []).append(raw)
+            continue
+
+        if current:
+            sections.setdefault(current, []).append(raw)
+
+    return {path: "\n".join(buf) + "\n" for path, buf in sections.items() if buf}
+
+
 def _diff_files_from_text(diff_text: str) -> list[str]:
+    sections = _split_diff_sections(diff_text)
+    if sections:
+        return list(sections.keys())
     files: list[str] = []
     for raw in diff_text.splitlines():
         if raw.startswith("diff --git "):
@@ -307,16 +546,22 @@ def _is_same_cause_halt(task_row: Mapping[str, Any], observed: ObservedReport | 
     return False
 
 
-def _read_diff_artifact(observed: ObservedReport | None) -> str:
+def _read_diff_artifact_checked(observed: ObservedReport | None) -> tuple[str, bool]:
+    """Read `observed.diff_artifact_ref`; return `(text, missing_or_unreadable)`."""
     if observed is None or not observed.diff_artifact_ref:
-        return ""
+        return "", False
     try:
         path = Path(observed.diff_artifact_ref)
-        if path.is_file():
-            return path.read_text(encoding="utf-8", errors="replace")
+        if not path.is_file():
+            return "", True
+        return path.read_text(encoding="utf-8", errors="replace"), False
     except OSError:
-        return ""
-    return ""
+        return "", True
+
+
+def _read_diff_artifact(observed: ObservedReport | None) -> str:
+    text, _unreadable = _read_diff_artifact_checked(observed)
+    return text
 
 
 def _parse_stored_result(
@@ -416,31 +661,79 @@ def detect_one_way_door(
     if brief.risk == RiskLevel.LOW and not brief.allow_dependency_changes:
         trigger_ids: list[str] = []
         evidence_paths: list[str] = []
+        evidence_by_trigger: dict[str, list[str]] = {}
+        all_observed_ratchet_ids: set[str] = set()
         if observed is not None:
             for event in observed.ratchet_events:
                 tid = str(event.get("trigger_id") or "")
+                if tid:
+                    all_observed_ratchet_ids.add(tid)
                 if tid in _CONTRACT_RATCHET_TRIGGERS:
                     if tid not in trigger_ids:
                         trigger_ids.append(tid)
                     ev_ref = _normalize_rel(event.get("evidence_ref") or event.get("evidence") or "")
-                    if ev_ref and ev_ref not in evidence_paths:
-                        evidence_paths.append(ev_ref)
+                    if ev_ref:
+                        if ev_ref not in evidence_paths:
+                            evidence_paths.append(ev_ref)
+                        bucket = evidence_by_trigger.setdefault(tid, [])
+                        if ev_ref not in bucket:
+                            bucket.append(ev_ref)
 
         observed_files = _observed_paths(observed) if observed is not None else []
-        effective_diff = diff_text if diff_text is not None else _read_diff_artifact(observed)
+        diff_artifact_unreadable = False
+        if diff_text is not None:
+            effective_diff = diff_text
+        else:
+            effective_diff, diff_artifact_unreadable = _read_diff_artifact_checked(observed)
+
+        cwd_path: Path | None = None
+        if observed is not None and observed.cwd:
+            cand_cwd = Path(observed.cwd)
+            if cand_cwd.is_dir():
+                cwd_path = cand_cwd
+
+        per_file_diffs = _split_diff_sections(effective_diff) if effective_diff else {}
+        a1_diff_files: list[str] = []
+        a3_diff_files: list[str] = []
+        s7_diff_files: list[str] = []
+
+        if per_file_diffs:
+            for fpath, fsection in per_file_diffs.items():
+                sec_outcome = evaluate_diff_ast_ratchet(
+                    current_risk=RiskLevel.LOW,
+                    diff_text=fsection,
+                    project_root=cwd_path,
+                    changed_files=[fpath],
+                )
+                sec_triggers, _sec_ev = _extract_outcome_triggers(sec_outcome)
+                if "A3" not in sec_triggers and _diff_has_unmasked_a3(fsection):
+                    sec_triggers.append("A3")
+                if "A1" in sec_triggers and not _is_doc_only_path(fpath):
+                    if fpath not in a1_diff_files:
+                        a1_diff_files.append(fpath)
+                if "A3" in sec_triggers:
+                    if fpath not in a3_diff_files:
+                        a3_diff_files.append(fpath)
+                if "S7" in sec_triggers:
+                    if fpath not in s7_diff_files:
+                        s7_diff_files.append(fpath)
+
         resolved_ast = ast_outcome
         if resolved_ast is None and effective_diff:
-            cwd_path: Path | None = None
-            if observed is not None and observed.cwd:
-                cand_cwd = Path(observed.cwd)
-                if cand_cwd.is_dir():
-                    cwd_path = cand_cwd
-            resolved_ast = evaluate_diff_ast_ratchet(
-                current_risk=RiskLevel.LOW,
-                diff_text=effective_diff,
-                project_root=cwd_path,
-                changed_files=observed_files or None,
-            )
+            if per_file_diffs:
+                if a1_diff_files and "A1" not in trigger_ids:
+                    trigger_ids.append("A1")
+                if a3_diff_files and "A3" not in trigger_ids:
+                    trigger_ids.append("A3")
+                if s7_diff_files and "S7" not in trigger_ids:
+                    trigger_ids.append("S7")
+            else:
+                resolved_ast = evaluate_diff_ast_ratchet(
+                    current_risk=RiskLevel.LOW,
+                    diff_text=effective_diff,
+                    project_root=cwd_path,
+                    changed_files=observed_files or None,
+                )
         if resolved_ast is not None:
             outcome_triggers, outcome_evidence = _extract_outcome_triggers(resolved_ast)
             if (
@@ -457,24 +750,90 @@ def detect_one_way_door(
                 if ev_ref and ev_ref not in evidence_paths:
                     evidence_paths.append(ev_ref)
 
+        # Fail closed when diff evidence is missing/unreadable for a write task reporting changed files
+        # so an uninspected A1/A3 edit can never silently slip past the One-Way-Door gate.
+        uncontracted_observed = [p for p in observed_files if not _path_is_contracted(p, contract_paths)]
+        uncontracted_code_observed = [p for p in uncontracted_observed if _is_code_path(p)]
+        has_unverified_ast_event = any(
+            tid.startswith("A") and tid not in _CONTRACT_RATCHET_TRIGGERS
+            for tid in all_observed_ratchet_ids
+        )
+        missing_diff_evidence = (
+            brief.access == AccessMode.WRITE
+            and bool(observed_files)
+            and resolved_ast is None
+            and not effective_diff.strip()
+            and (
+                diff_artifact_unreadable
+                or (observed is not None and bool(observed.diff_artifact_ref))
+                or (has_unverified_ast_event and bool(uncontracted_observed))
+                or (bool(uncontracted_code_observed) and not trigger_ids)
+            )
+        )
+        if missing_diff_evidence:
+            return OneWayDoorInterrupt(
+                reason="uncontracted_api_or_security",
+                task_id=task_id,
+                detail="Missing or unreadable diff evidence for write task; cannot verify A1/A3 boundaries.",
+                escalation_payload={
+                    "missing_diff_evidence": True,
+                    "diff_artifact_unreadable": diff_artifact_unreadable,
+                    "observed_paths": observed_files,
+                    "uncontracted_paths": uncontracted_observed,
+                    "contract_paths": list(contract_paths),
+                },
+            )
+
         triage = triage_task_brief(brief)
         if trigger_ids or triage.requires_needs_decision:
             affected: list[str] = []
-            for path in (*evidence_paths, *observed_files):
-                if path and path not in affected:
-                    affected.append(path)
-            if effective_diff:
-                for path in _diff_files_from_text(effective_diff):
-                    if path and path not in affected:
-                        affected.append(path)
+
+            def _add_affected(paths_seq: Sequence[str]) -> None:
+                for p in paths_seq:
+                    if p and p not in affected:
+                        affected.append(p)
+
+            has_s7_or_triage = ("S7" in trigger_ids) or triage.requires_needs_decision
+            has_a3 = "A3" in trigger_ids
+            has_a1 = "A1" in trigger_ids
+
+            if has_a1:
+                a1_candidates = [
+                    p
+                    for p in (*a1_diff_files, *evidence_by_trigger.get("A1", ()))
+                    if not _is_doc_only_path(p)
+                ]
+                if not a1_candidates and not per_file_diffs:
+                    code_obs = [p for p in observed_files if _is_code_path(p)]
+                    non_doc_obs = [p for p in observed_files if not _is_doc_only_path(p)]
+                    a1_candidates = code_obs or non_doc_obs
+                _add_affected(a1_candidates)
+
+            if has_a3:
+                a3_candidates = list(a3_diff_files) or list(evidence_by_trigger.get("A3", ()))
+                if not a3_candidates:
+                    a3_candidates = list(observed_files)
+                    if effective_diff:
+                        a3_candidates.extend(_diff_files_from_text(effective_diff))
+                _add_affected(a3_candidates)
+
+            if has_s7_or_triage:
+                _add_affected(list(s7_diff_files))
+                _add_affected(list(evidence_by_trigger.get("S7", ())))
+                _add_affected(evidence_paths)
+                _add_affected(observed_files)
+                if effective_diff:
+                    _add_affected(_diff_files_from_text(effective_diff))
+
             # Fall back to declared write_scope ONLY when no actual changed/evidence files exist.
-            if not affected:
+            if not affected and (has_s7_or_triage or has_a3 or not observed_files):
                 for raw_scope in brief.write_scope:
                     norm_scope = _normalize_rel(raw_scope)
                     if norm_scope and norm_scope not in affected:
                         affected.append(norm_scope)
+
             outside = [path for path in affected if path and not _path_is_contracted(path, contract_paths)]
-            if not affected or outside:
+            if (not affected and (has_s7_or_triage or has_a3)) or outside:
                 return OneWayDoorInterrupt(
                     reason="uncontracted_api_or_security",
                     task_id=task_id,
@@ -517,6 +876,100 @@ class _RuntimeClock:
 class AutonomousDagRuntime:
     """Execute a validated partition plan without ever applying it to the main workspace."""
 
+    @staticmethod
+    def _validate_plan(plan: PartitionPlan) -> PartitionPlan:
+        """Always validate & normalize input plans (Stage 0 deps, cycles, overlaps, paths)."""
+        validated = validate_and_partition_feature(
+            run_id=plan.run_id,
+            project_root=plan.project_root,
+            objective=plan.objective,
+            slices=plan.stage1_slices,
+            contract_stage=plan.stage0_contract,
+        )
+        return validated.model_copy(
+            update={
+                "stage2_batch_integrate": plan.stage2_batch_integrate,
+                "stage2_parallel_review": plan.stage2_parallel_review,
+                "warnings": list(plan.warnings),
+            }
+        )
+
+    @staticmethod
+    def _one_way_door_resolved(
+        state: DagRunState,
+        rows: Sequence[Mapping[str, Any]],
+        persisted_task_map: Mapping[str, str],
+    ) -> bool:
+        """Return True iff the ledger shows an operator decision resolved the recorded One-Way-Door."""
+        if state.status != "interrupted_one_way_door" or state.interrupt is None:
+            return False
+        interrupt = state.interrupt
+        by_tid = {str(r["task_id"]): r for r in rows}
+        tid = (interrupt.task_id or "").strip()
+
+        if interrupt.reason == "needs_decision":
+            resolved_states = {
+                TaskState.PREPARED.value,
+                TaskState.QUEUED.value,
+                TaskState.RUNNING.value,
+                TaskState.SUCCEEDED.value,
+                TaskState.ACCEPTED.value,
+            }
+            if tid:
+                row = by_tid.get(tid)
+                return row is not None and str(row.get("state") or "") in resolved_states
+            mapped_tids = [str(v) for v in persisted_task_map.values() if v]
+            if not mapped_tids:
+                return False
+            return all(
+                (row := by_tid.get(mtid)) is not None
+                and str(row.get("state") or "") != TaskState.NEEDS_DECISION.value
+                for mtid in mapped_tids
+            ) and any(
+                str((by_tid.get(mtid) or {}).get("state") or "") in resolved_states
+                for mtid in mapped_tids
+            )
+
+        if interrupt.reason in (
+            "scope_or_tampering_violation",
+            "uncontracted_api_or_security",
+            "same_cause_halt",
+            "execution_failed",
+        ):
+            if not tid:
+                return False
+            row = by_tid.get(tid)
+            if row is None:
+                return False
+            return str(row.get("state") or "") in (
+                TaskState.PREPARED.value,
+                TaskState.QUEUED.value,
+                TaskState.RUNNING.value,
+                TaskState.ACCEPTED.value,
+            )
+
+        if interrupt.reason == "merge_conflict":
+            conflict_tids: list[str] = []
+            if tid:
+                conflict_tids.append(tid)
+            raw_conflicts = interrupt.escalation_payload.get("conflicts")
+            if isinstance(raw_conflicts, list):
+                for entry in raw_conflicts:
+                    if isinstance(entry, Mapping) and entry.get("task_id"):
+                        ctid = str(entry["task_id"])
+                        if ctid not in conflict_tids:
+                            conflict_tids.append(ctid)
+            if not conflict_tids:
+                return False
+            return any(
+                (row := by_tid.get(ctid)) is not None
+                and str(row.get("state") or "")
+                in (TaskState.PREPARED.value, TaskState.QUEUED.value, TaskState.RUNNING.value)
+                for ctid in conflict_tids
+            )
+
+        return False
+
     def run_plan(
         self,
         plan: PartitionPlan,
@@ -532,15 +985,17 @@ class AutonomousDagRuntime:
             raise ValueError("one_way_door_forbidden: main apply requires explicit user confirmation")
 
         paths = paths or resolve_paths()
-        # Validate run_id and checkpoint containment BEFORE touching ledger or filesystem.
-        _checkpoint_path(paths, plan.run_id)
+        # Validate run_id, checkpoint containment, and case/symlink collisions BEFORE touching ledger or disk.
+        verified_cp = _assert_no_checkpoint_collision(paths, plan.run_id)
+        # Always validate & normalize raw plans (duplicates, cycles, overlaps, Stage 0 -> Stage 1 deps).
+        plan = self._validate_plan(plan)
 
-        clock = _RuntimeClock()
         initial_rows = ledger.list_tasks(plan.run_id)
-        task_map = self._resolve_task_map(plan, ledger, prefetched_rows=initial_rows)
+        task_map = self._resolve_task_map(plan, ledger, paths=paths, prefetched_rows=initial_rows)
         state = DagRunState(run_id=plan.run_id, status="running")
         self._sync_completed(plan, task_map, state, ledger, prefetched_rows=initial_rows)
-        self._stamp_and_save(state, plan, task_map, paths, clock)
+        clock = _RuntimeClock()
+        self._stamp_and_save(state, plan, task_map, paths, clock, verified_checkpoint=verified_cp)
         return self._advance(
             plan,
             task_map,
@@ -552,6 +1007,7 @@ class AutonomousDagRuntime:
             parallel_review_hook=parallel_review_hook,
             clock=clock,
             initial_rows=initial_rows,
+            verified_checkpoint=verified_cp,
         )
 
     def resume_run(
@@ -586,6 +1042,8 @@ class AutonomousDagRuntime:
                 f"got payload={payload.get('run_id')!r}, plan={plan.run_id!r}, state={state.run_id!r}"
             )
 
+        plan = self._validate_plan(plan)
+
         raw_task_map = payload.get("task_map")
         persisted_task_map: dict[str, str] = (
             {str(k): str(v) for k, v in raw_task_map.items()}
@@ -600,6 +1058,8 @@ class AutonomousDagRuntime:
             prior_active_s = max(0.0, float(state.active_worker_s))
         else:
             prior_active_s = max(0.0, prior_wall_s - max(0.0, float(state.dead_air_s)))
+
+        initial_rows = ledger.list_tasks(plan.run_id)
 
         if state.status == "completed_ready_for_apply":
             order = self._ordered_slices(plan)
@@ -617,61 +1077,109 @@ class AutonomousDagRuntime:
                         detail="Completed checkpoint has no executable slices.",
                     ),
                 )
-            if state.batch_verified or has_write_tasks:
-                expected_head = payload.get("integration_head")
-                expected_state_id = payload.get("integration_state_id")
-                expected_spec_digest = payload.get("spec_digest")
-                proof_valid, _proof_meta, proof_reason = self._verify_integration_proof(
-                    run_id,
-                    ledger=ledger,
-                    paths=paths,
-                    expected_head=str(expected_head) if isinstance(expected_head, str) and expected_head else None,
-                    expected_state_id=(
-                        str(expected_state_id)
-                        if isinstance(expected_state_id, str) and expected_state_id
-                        else None
+            mapped_rows, missing_slices = self._resolve_existing_task_map(
+                plan,
+                ledger,
+                persisted_task_map=persisted_task_map,
+                prefetched_rows=initial_rows,
+            )
+            if missing_slices:
+                clock = _RuntimeClock(prior_wall_s=prior_wall_s, prior_active_s=prior_active_s)
+                return self._interrupt(
+                    state,
+                    plan,
+                    persisted_task_map,
+                    paths,
+                    clock,
+                    OneWayDoorInterrupt(
+                        reason="delivery_gate_unmet",
+                        detail=f"Completed checkpoint is missing ledger task(s) for slice(s): {', '.join(missing_slices)}",
+                        escalation_payload={"missing_slices": missing_slices},
                     ),
-                    expected_spec_digest=(
-                        str(expected_spec_digest)
-                        if isinstance(expected_spec_digest, str) and expected_spec_digest
-                        else None
-                    ),
-                    require_writers=has_write_tasks,
                 )
-                if not state.batch_verified or not proof_valid:
-                    clock = _RuntimeClock(prior_wall_s=prior_wall_s, prior_active_s=prior_active_s)
-                    return self._interrupt(
-                        state,
-                        plan,
-                        persisted_task_map,
-                        paths,
-                        clock,
-                        OneWayDoorInterrupt(
-                            reason="delivery_gate_unmet",
-                            detail=f"Recorded integration proof is stale or invalid: {proof_reason or 'unverified'}",
-                            escalation_payload={
-                                "proof_valid": proof_valid,
-                                "proof_reason": proof_reason,
-                            },
+            all_still_accepted = all(self._is_accepted(mapped_rows[sid][1]) for sid, _ in order)
+            if all_still_accepted:
+                if state.batch_verified or has_write_tasks:
+                    expected_head = payload.get("integration_head")
+                    expected_state_id = payload.get("integration_state_id")
+                    expected_spec_digest = payload.get("spec_digest")
+                    expected_effective_spec_digest = payload.get("effective_spec_digest")
+                    expected_write_tids = [
+                        tid
+                        for sid, _ in order
+                        for tid, row in (mapped_rows[sid],)
+                        if self._requires_integration(row)
+                    ]
+                    proof_valid, _proof_meta, proof_reason = self._verify_integration_proof(
+                        run_id,
+                        ledger=ledger,
+                        paths=paths,
+                        expected_head=str(expected_head) if isinstance(expected_head, str) and expected_head else None,
+                        expected_state_id=(
+                            str(expected_state_id)
+                            if isinstance(expected_state_id, str) and expected_state_id
+                            else None
                         ),
+                        expected_spec_digest=(
+                            str(expected_spec_digest)
+                            if isinstance(expected_spec_digest, str) and expected_spec_digest
+                            else None
+                        ),
+                        expected_effective_spec_digest=(
+                            str(expected_effective_spec_digest)
+                            if isinstance(expected_effective_spec_digest, str) and expected_effective_spec_digest
+                            else None
+                        ),
+                        expected_write_task_ids=expected_write_tids,
+                        require_writers=has_write_tasks,
                     )
-            return state
+                    if not state.batch_verified or not proof_valid:
+                        clock = _RuntimeClock(prior_wall_s=prior_wall_s, prior_active_s=prior_active_s)
+                        return self._interrupt(
+                            state,
+                            plan,
+                            persisted_task_map,
+                            paths,
+                            clock,
+                            OneWayDoorInterrupt(
+                                reason="delivery_gate_unmet",
+                                detail=f"Recorded integration proof is stale or invalid: {proof_reason or 'unverified'}",
+                                escalation_payload={
+                                    "proof_valid": proof_valid,
+                                    "proof_reason": proof_reason,
+                                },
+                            ),
+                        )
+                return state
+            # At least one mapped task was reset out of `accepted` (e.g. prepared/running/needs_decision):
+            # invalidate stale completion and fall through to resume/re-evaluate.
+            state.batch_verified = False
+            state.status = "running"
+            state.interrupt = None
 
-        # An open One-Way-Door or failure requires an explicit human decision.
+        # An open One-Way-Door or failure requires an explicit human decision unless resolved in ledger.
         if state.status in ("interrupted_one_way_door", "failed"):
-            return state
+            if not self._one_way_door_resolved(state, initial_rows, persisted_task_map):
+                return state
+            state.status = "running"
+            state.interrupt = None
+            state.batch_verified = False
 
-        clock = _RuntimeClock(prior_wall_s=prior_wall_s, prior_active_s=prior_active_s)
-        initial_rows = ledger.list_tasks(plan.run_id)
+        verified_cp = _assert_no_checkpoint_collision(paths, run_id, checkpoint=checkpoint)
         if any(str(row.get("state") or "") == TaskState.RUNNING.value for row in initial_rows):
             ledger.recover_zombie_tasks()
             initial_rows = ledger.list_tasks(plan.run_id)
         task_map = self._resolve_task_map(
-            plan, ledger, persisted_task_map=persisted_task_map, prefetched_rows=initial_rows
+            plan,
+            ledger,
+            paths=paths,
+            persisted_task_map=persisted_task_map,
+            prefetched_rows=initial_rows,
         )
         state.status = "running"
         state.interrupt = None
         self._sync_completed(plan, task_map, state, ledger, prefetched_rows=initial_rows)
+        clock = _RuntimeClock(prior_wall_s=prior_wall_s, prior_active_s=prior_active_s)
         return self._advance(
             plan,
             task_map,
@@ -683,6 +1191,7 @@ class AutonomousDagRuntime:
             parallel_review_hook=parallel_review_hook,
             clock=clock,
             initial_rows=initial_rows,
+            verified_checkpoint=verified_cp,
         )
 
     # ── task preparation / mapping ──────────────────────────────────────────
@@ -730,15 +1239,26 @@ class AutonomousDagRuntime:
         return any(module.access == AccessMode.WRITE for module in plan.stage1_slices)
 
     @staticmethod
-    def _slice_expectations(plan: PartitionPlan) -> dict[str, tuple[AccessMode, list[str]]]:
-        specs: dict[str, tuple[AccessMode, list[str]]] = {}
+    def _slice_expectations(
+        plan: PartitionPlan,
+    ) -> dict[str, tuple[AccessMode, list[str], str, list[AcceptanceCriterion], list[str]]]:
+        specs: dict[str, tuple[AccessMode, list[str], str, list[AcceptanceCriterion], list[str]]] = {}
         if plan.stage0_contract is not None:
             specs[plan.stage0_contract.slice_id.strip()] = (
                 AccessMode.WRITE,
                 list(plan.stage0_contract.contract_paths),
+                plan.stage0_contract.goal,
+                list(plan.stage0_contract.acceptance_criteria),
+                [],
             )
         for module in plan.stage1_slices:
-            specs[module.slice_id.strip()] = (module.access, list(module.write_scope))
+            specs[module.slice_id.strip()] = (
+                module.access,
+                list(module.write_scope),
+                module.goal,
+                list(module.acceptance_criteria),
+                [str(dep).strip() for dep in module.depends_on if str(dep).strip()],
+            )
         return specs
 
     @staticmethod
@@ -746,15 +1266,108 @@ class AutonomousDagRuntime:
         normalized = {_normalize_rel(pat) for pat in patterns if _normalize_rel(pat)}
         return sorted(normalized)
 
+    @staticmethod
+    def _normalized_ac_signature(
+        criteria: Sequence[AcceptanceCriterion],
+    ) -> list[tuple[str, str, str, str]]:
+        return sorted(
+            (
+                str(ac.id).strip(),
+                (ac.check or "").strip(),
+                str(ac.mode or "").strip().lower(),
+                str(ac.text).strip(),
+            )
+            for ac in criteria
+        )
+
+    @classmethod
+    def _bind_existing_task(
+        cls,
+        row: Mapping[str, Any],
+        *,
+        run_id: str,
+        slice_id: str,
+        expected_access: AccessMode,
+        expected_write_scope: Sequence[str],
+        expected_goal: str,
+        expected_acceptance_criteria: Sequence[AcceptanceCriterion],
+        expected_depends_on: Sequence[str],
+    ) -> tuple[bool, str]:
+        """Verify that an existing ledger task row strictly matches the slice's contract."""
+        if str(row.get("run_id") or "") != run_id:
+            return False, "run_id mismatch"
+        actual_req = str(row.get("request_id") or "").strip()
+        if actual_req not in (f"dag:{run_id}:{slice_id}", slice_id):
+            return False, f"request_id {actual_req!r} does not match slice {slice_id!r}"
+        raw_brief = row.get("brief_json")
+        if not isinstance(raw_brief, str) or not raw_brief.strip():
+            return False, "missing brief_json"
+        try:
+            brief = TaskBrief.model_validate_json(raw_brief)
+        except ValueError:
+            return False, "unreadable brief_json"
+        if brief.access != expected_access:
+            return False, f"access mismatch ({brief.access.value!r} != {expected_access.value!r})"
+        expected_sig = cls._normalized_scope_signature(expected_write_scope)
+        actual_sig = cls._normalized_scope_signature(brief.write_scope)
+        if expected_access == AccessMode.WRITE or expected_sig or actual_sig:
+            if actual_sig != expected_sig:
+                return False, f"write_scope mismatch ({actual_sig!r} != {expected_sig!r})"
+        if brief.goal != expected_goal:
+            return False, f"goal mismatch ({brief.goal!r} != {expected_goal!r})"
+        expected_ac_sig = cls._normalized_ac_signature(expected_acceptance_criteria)
+        actual_ac_sig = cls._normalized_ac_signature(brief.acceptance_criteria)
+        if actual_ac_sig != expected_ac_sig:
+            return False, "acceptance_criteria mismatch"
+        expected_deps = sorted({str(d).strip() for d in expected_depends_on if str(d).strip()})
+        actual_brief_deps = sorted({str(d).strip() for d in brief.depends_on if str(d).strip()})
+        if actual_brief_deps != expected_deps:
+            return False, f"depends_on mismatch ({actual_brief_deps!r} != {expected_deps!r})"
+        if "depends_on_json" in row and row.get("depends_on_json") is not None:
+            raw_deps = row.get("depends_on_json")
+            if not isinstance(raw_deps, str):
+                return False, "invalid depends_on_json"
+            try:
+                parsed_deps = json.loads(raw_deps)
+            except ValueError:
+                return False, "unreadable depends_on_json"
+            if not isinstance(parsed_deps, list):
+                return False, "non-list depends_on_json"
+            actual_row_deps = sorted({str(d).strip() for d in parsed_deps if str(d).strip()})
+            if actual_row_deps != expected_deps:
+                return False, f"depends_on_json mismatch ({actual_row_deps!r} != {expected_deps!r})"
+        return True, ""
+
     @classmethod
     def _task_matches_slice(
         cls,
         row: Mapping[str, Any],
         *,
         run_id: str,
+        slice_id: str | None = None,
         expected_access: AccessMode,
         expected_write_scope: Sequence[str],
+        expected_goal: str | None = None,
+        expected_acceptance_criteria: Sequence[AcceptanceCriterion] | None = None,
+        expected_depends_on: Sequence[str] | None = None,
     ) -> bool:
+        if (
+            slice_id is not None
+            and expected_goal is not None
+            and expected_acceptance_criteria is not None
+            and expected_depends_on is not None
+        ):
+            ok, _reason = cls._bind_existing_task(
+                row,
+                run_id=run_id,
+                slice_id=slice_id,
+                expected_access=expected_access,
+                expected_write_scope=expected_write_scope,
+                expected_goal=expected_goal,
+                expected_acceptance_criteria=expected_acceptance_criteria,
+                expected_depends_on=expected_depends_on,
+            )
+            return ok
         if str(row.get("run_id") or "") != run_id:
             return False
         raw_brief = row.get("brief_json")
@@ -768,11 +1381,13 @@ class AutonomousDagRuntime:
             return False
         expected_sig = cls._normalized_scope_signature(expected_write_scope)
         actual_sig = cls._normalized_scope_signature(brief.write_scope)
-        if expected_access == AccessMode.WRITE or expected_sig:
+        if expected_access == AccessMode.WRITE or expected_sig or actual_sig:
             return actual_sig == expected_sig
         return True
 
-    def _prepare_plan(self, plan: PartitionPlan) -> dict[str, Any]:
+    def _prepare_plan(
+        self, plan: PartitionPlan, *, paths: OhBrosPaths | None = None
+    ) -> dict[str, Any]:
         # Imported lazily so `runtime` stays importable without the MCP server stack.
         from oh_bros.mcp_server import oh_bros_prepare_dag
 
@@ -780,103 +1395,216 @@ class AutonomousDagRuntime:
         contract_stage = (
             plan.stage0_contract.model_dump(mode="json") if plan.stage0_contract is not None else None
         )
-        raw = oh_bros_prepare_dag(
-            plan.run_id,
-            plan.project_root,
-            plan.objective,
-            slices,
-            contract_stage,
-        )
+        with _override_paths_env(paths):
+            raw = oh_bros_prepare_dag(
+                plan.run_id,
+                plan.project_root,
+                plan.objective,
+                slices,
+                contract_stage,
+            )
         result = json.loads(raw)
         if not isinstance(result, dict) or not result.get("ok"):
             error = result.get("error") if isinstance(result, dict) else "prepare_dag_failed"
             raise RuntimeError(f"prepare_dag_failed: {error}")
         return result
 
-    def _resolve_task_map(
+    def _resolve_existing_task_map(
         self,
         plan: PartitionPlan,
         ledger: Ledger,
         *,
         persisted_task_map: Mapping[str, str] | None = None,
         prefetched_rows: Sequence[Mapping[str, Any]] | None = None,
-    ) -> dict[str, str]:
+    ) -> tuple[dict[str, tuple[str, Mapping[str, Any]]], list[str]]:
+        """Bind existing ledger tasks without preparing new ones; returns `(bound_rows, missing_slices)`."""
         rows = list(prefetched_rows) if prefetched_rows is not None else ledger.list_tasks(plan.run_id)
         by_task_id = {str(row["task_id"]): row for row in rows}
         by_request = {str(row.get("request_id") or ""): row for row in rows}
         expectations = self._slice_expectations(plan)
 
         mapping: dict[str, str] = {}
+        bound_rows: dict[str, tuple[str, Mapping[str, Any]]] = {}
         used_task_ids: set[str] = set()
         missing: list[str] = []
 
         for slice_id, _goal in self._ordered_slices(plan):
-            expected_access, expected_scope = expectations[slice_id]
+            (
+                expected_access,
+                expected_scope,
+                expected_goal,
+                expected_acs,
+                dep_slices,
+            ) = expectations[slice_id]
             candidate: Mapping[str, Any] | None = None
+            source_label = ""
 
             if persisted_task_map and slice_id in persisted_task_map:
                 persisted_tid = str(persisted_task_map[slice_id])
                 candidate = by_task_id.get(persisted_tid)
-                if candidate is not None and not self._task_matches_slice(
-                    candidate,
-                    run_id=plan.run_id,
-                    expected_access=expected_access,
-                    expected_write_scope=expected_scope,
-                ):
-                    raise ValueError(
-                        f"task_binding_mismatch: persisted task {persisted_tid!r} for slice {slice_id!r} "
-                        "does not match access/write_scope"
-                    )
+                if candidate is None:
+                    foreign = ledger.get_task(persisted_tid)
+                    if foreign is not None:
+                        candidate = foreign
+                if candidate is not None:
+                    source_label = f"persisted task {persisted_tid!r}"
 
             if candidate is None:
                 for req_key in (f"dag:{plan.run_id}:{slice_id}", slice_id):
                     found = by_request.get(req_key)
                     if found is not None:
-                        if not self._task_matches_slice(
-                            found,
-                            run_id=plan.run_id,
-                            expected_access=expected_access,
-                            expected_write_scope=expected_scope,
-                        ):
-                            raise ValueError(
-                                f"task_binding_mismatch: request_id {req_key!r} task {found['task_id']!r} "
-                                f"for slice {slice_id!r} does not match access/write_scope"
-                            )
                         candidate = found
+                        source_label = f"request_id {req_key!r} task {found['task_id']!r}"
                         break
 
             if candidate is not None:
+                unresolved_deps = [dep for dep in dep_slices if dep not in mapping]
+                if unresolved_deps:
+                    raise ValueError(
+                        f"task_binding_mismatch: {source_label} for slice {slice_id!r} "
+                        f"cannot bind before missing dependencies {unresolved_deps!r}"
+                    )
+                expected_dep_tids = [mapping[dep] for dep in dep_slices]
+                ok, reason = self._bind_existing_task(
+                    candidate,
+                    run_id=plan.run_id,
+                    slice_id=slice_id,
+                    expected_access=expected_access,
+                    expected_write_scope=expected_scope,
+                    expected_goal=expected_goal,
+                    expected_acceptance_criteria=expected_acs,
+                    expected_depends_on=expected_dep_tids,
+                )
+                if not ok:
+                    raise ValueError(
+                        f"task_binding_mismatch: {source_label} for slice {slice_id!r}: {reason}"
+                    )
                 task_id = str(candidate["task_id"])
                 if task_id in used_task_ids:
                     raise ValueError(
                         f"task_binding_mismatch: duplicate binding of task {task_id!r} for slice {slice_id!r}"
                     )
                 mapping[slice_id] = task_id
+                bound_rows[slice_id] = (task_id, candidate)
                 used_task_ids.add(task_id)
                 continue
 
             missing.append(slice_id)
 
+        return bound_rows, missing
+
+    @staticmethod
+    def _recover_slice_map_from_plan_ref(
+        prepared: Mapping[str, Any],
+        plan: PartitionPlan,
+        paths: OhBrosPaths | None,
+    ) -> dict[str, str]:
+        recovered: dict[str, str] = {}
+        raw_map = prepared.get("slice_task_map")
+        if isinstance(raw_map, Mapping):
+            for k, v in raw_map.items():
+                if v:
+                    recovered[str(k)] = str(v)
+
+        candidates: list[Path] = []
+        raw_plan_ref = prepared.get("plan_ref")
+        if isinstance(raw_plan_ref, str) and raw_plan_ref.strip():
+            candidates.append(Path(raw_plan_ref))
+        if paths is not None:
+            candidates.append(paths.runs_dir / plan.run_id / "dag_plan.json")
+
+        for ref_path in candidates:
+            try:
+                resolved_ref = ref_path.resolve()
+                if paths is not None:
+                    runs_root = paths.runs_dir.resolve()
+                    if not resolved_ref.is_relative_to(runs_root):
+                        continue
+                if not resolved_ref.is_file():
+                    continue
+                doc = json.loads(resolved_ref.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if (
+                isinstance(doc, dict)
+                and doc.get("run_id") == plan.run_id
+                and isinstance(doc.get("slice_task_map"), Mapping)
+            ):
+                for k, v in doc["slice_task_map"].items():
+                    if v and str(k) not in recovered:
+                        recovered[str(k)] = str(v)
+                break
+        return recovered
+
+    def _resolve_task_map(
+        self,
+        plan: PartitionPlan,
+        ledger: Ledger,
+        *,
+        paths: OhBrosPaths | None = None,
+        persisted_task_map: Mapping[str, str] | None = None,
+        prefetched_rows: Sequence[Mapping[str, Any]] | None = None,
+    ) -> dict[str, str]:
+        expectations = self._slice_expectations(plan)
+        bound_rows, missing = self._resolve_existing_task_map(
+            plan,
+            ledger,
+            persisted_task_map=persisted_task_map,
+            prefetched_rows=prefetched_rows,
+        )
+        mapping: dict[str, str] = {sid: tid for sid, (tid, _row) in bound_rows.items()}
+        used_task_ids: set[str] = set(mapping.values())
+
         if missing:
-            prepared = self._prepare_plan(plan)
-            slice_map = prepared.get("slice_task_map") or {}
-            refreshed = {str(row["task_id"]): row for row in ledger.list_tasks(plan.run_id)}
+            prepared = self._prepare_plan(plan, paths=paths)
+            slice_map = self._recover_slice_map_from_plan_ref(prepared, plan, paths)
+            refreshed_rows = ledger.list_tasks(plan.run_id)
+            refreshed = {str(row["task_id"]): row for row in refreshed_rows}
+            refreshed_by_req = {str(row.get("request_id") or ""): row for row in refreshed_rows}
             for slice_id in missing:
                 task_id_raw = slice_map.get(slice_id)
+                if not task_id_raw:
+                    for req_key in (f"dag:{plan.run_id}:{slice_id}", slice_id):
+                        found = refreshed_by_req.get(req_key)
+                        if found is not None:
+                            task_id_raw = str(found["task_id"])
+                            break
                 if not task_id_raw:
                     raise RuntimeError(f"prepare_dag_failed: missing task for slice {slice_id!r}")
                 task_id = str(task_id_raw)
                 row = refreshed.get(task_id)
-                expected_access, expected_scope = expectations[slice_id]
-                if row is None or not self._task_matches_slice(
-                    row,
-                    run_id=plan.run_id,
-                    expected_access=expected_access,
-                    expected_write_scope=expected_scope,
-                ):
+                (
+                    expected_access,
+                    expected_scope,
+                    expected_goal,
+                    expected_acs,
+                    dep_slices,
+                ) = expectations[slice_id]
+                unresolved_deps = [dep for dep in dep_slices if dep not in mapping]
+                if unresolved_deps:
                     raise ValueError(
                         f"task_binding_mismatch: prepared task {task_id!r} for slice {slice_id!r} "
-                        "does not match access/write_scope"
+                        f"has unresolved dependencies {unresolved_deps!r}"
+                    )
+                expected_dep_tids = [mapping[dep] for dep in dep_slices]
+                if row is None:
+                    raise ValueError(
+                        f"task_binding_mismatch: prepared task {task_id!r} for slice {slice_id!r} "
+                        "not found in ledger"
+                    )
+                ok, reason = self._bind_existing_task(
+                    row,
+                    run_id=plan.run_id,
+                    slice_id=slice_id,
+                    expected_access=expected_access,
+                    expected_write_scope=expected_scope,
+                    expected_goal=expected_goal,
+                    expected_acceptance_criteria=expected_acs,
+                    expected_depends_on=expected_dep_tids,
+                )
+                if not ok:
+                    raise ValueError(
+                        f"task_binding_mismatch: prepared task {task_id!r} for slice {slice_id!r}: {reason}"
                     )
                 if task_id in used_task_ids:
                     raise ValueError(
@@ -905,16 +1633,21 @@ class AutonomousDagRuntime:
             if prefetched_rows is not None
             else {str(r["task_id"]): r for r in ledger.list_tasks(plan.run_id)}
         )
+        completed: list[str] = []
+        merged: list[str] = []
         for slice_id, _ in cls._ordered_slices(plan):
             task_id = task_map.get(slice_id)
             if task_id is None:
                 continue
             row = by_id.get(task_id) or ledger.get_task(task_id)
-            if row is not None and cls._is_done(row):
-                if task_id not in state.completed_tasks:
-                    state.completed_tasks.append(task_id)
-                if bool(row.get("integrated")) and task_id not in state.merged_tasks:
-                    state.merged_tasks.append(task_id)
+            if row is None:
+                continue
+            if cls._is_done(row) and task_id not in completed:
+                completed.append(task_id)
+            if bool(row.get("integrated")) and task_id not in merged:
+                merged.append(task_id)
+        state.completed_tasks = completed
+        state.merged_tasks = merged
 
     # ── wave advancement ────────────────────────────────────────────────────
 
@@ -931,6 +1664,7 @@ class AutonomousDagRuntime:
         parallel_review_hook: Callable[[Path, str, str], Any] | None,
         clock: _RuntimeClock,
         initial_rows: Sequence[Mapping[str, Any]] | None = None,
+        verified_checkpoint: Path | None = None,
     ) -> DagRunState:
         run_id = plan.run_id
         order = [slice_id for slice_id, _ in self._ordered_slices(plan)]
@@ -959,6 +1693,7 @@ class AutonomousDagRuntime:
             if initial_rows is not None and len(initial_rows) >= len(task_map)
             else {str(row["task_id"]): row for row in ledger.list_tasks(run_id)}
         )
+        planned_tids = set(task_map.values())
 
         while True:
             unfinished = [sid for sid in order if not self._is_done(rows.get(task_map[sid]))]
@@ -967,13 +1702,20 @@ class AutonomousDagRuntime:
             if all(self._is_accepted(rows.get(task_map[sid])) for sid in unfinished):
                 break
 
+            progressed = False
+
             # A crash may leave accepted-but-not-integrated write tasks: merge them before scheduling.
             pending_merge = [
                 sid
                 for sid in unfinished
                 if self._is_accepted(rows.get(task_map[sid]))
                 and self._requires_integration(rows.get(task_map[sid]))
-                and not bool(rows[task_map[sid]].get("integrated"))
+                and not bool((rows.get(task_map[sid]) or {}).get("integrated"))
+                and all(
+                    self._is_accepted(rows.get(task_map[dep]))
+                    for dep in dependencies.get(sid, [])
+                    if dep in task_map
+                )
             ]
             if pending_merge:
                 phase = clock.mark()
@@ -996,7 +1738,35 @@ class AutonomousDagRuntime:
                 for tid in outcome.merged_tasks:
                     if tid in rows:
                         rows[tid] = {**rows[tid], "integrated": 1}
-                self._stamp_and_save(state, plan, task_map, paths, clock)
+                merged_planned = [tid for tid in outcome.merged_tasks if tid in planned_tids]
+                pending_dep_planned = [tid for tid in outcome.pending_deps_tasks if tid in planned_tids]
+                if not merged_planned:
+                    return self._interrupt(
+                        state,
+                        plan,
+                        task_map,
+                        paths,
+                        clock,
+                        OneWayDoorInterrupt(
+                            reason="delivery_gate_unmet",
+                            detail=(
+                                "Integration made zero merge progress while planned accepted task(s) remain unmerged"
+                                + (
+                                    f" (pending_deps_tasks={pending_dep_planned})"
+                                    if pending_dep_planned
+                                    else ""
+                                )
+                                + "."
+                            ),
+                            escalation_payload={
+                                "pending_merge_slices": pending_merge,
+                                "pending_deps_tasks": list(outcome.pending_deps_tasks),
+                            },
+                        ),
+                    )
+                self._stamp_and_save(
+                    state, plan, task_map, paths, clock, verified_checkpoint=verified_checkpoint
+                )
                 continue
 
             ready = [sid for sid in unfinished if self._is_ready(sid, dependencies, rows, task_map)]
@@ -1127,9 +1897,9 @@ class AutonomousDagRuntime:
                     if updated_row is not None:
                         rows[tid] = updated_row
                 clock.add(phase)
+                progressed = True
 
             if to_execute:
-                phase = clock.mark()
                 wave_results, wave_rows, wave_interrupt = self._run_wave_bounded(
                     to_execute,
                     task_map,
@@ -1137,14 +1907,18 @@ class AutonomousDagRuntime:
                     workers,
                     ledger=ledger,
                     contract_paths=contract_paths,
+                    clock=clock,
+                    on_task_complete=lambda: self._stamp_and_save(
+                        state, plan, task_map, paths, clock, verified_checkpoint=verified_checkpoint
+                    ),
                 )
                 for tid, wrow in wave_rows.items():
                     if wrow:
                         rows[tid] = wrow
                 if wave_interrupt is not None:
-                    clock.add(phase)
                     return self._interrupt(state, plan, task_map, paths, clock, wave_interrupt)
 
+                phase = clock.mark()
                 for sid in to_execute:
                     tid = task_map[sid]
                     result = wave_results.get(tid)
@@ -1171,6 +1945,7 @@ class AutonomousDagRuntime:
                     if updated_row is not None:
                         rows[tid] = updated_row
                 clock.add(phase)
+                progressed = True
 
             unaccepted_remaining = [sid for sid in order if not self._is_accepted(rows.get(task_map[sid]))]
             if not unaccepted_remaining:
@@ -1178,7 +1953,7 @@ class AutonomousDagRuntime:
             has_unmerged_writes = any(
                 self._is_accepted(rows.get(task_map[sid]))
                 and self._requires_integration(rows.get(task_map[sid]))
-                and not bool(rows[task_map[sid]].get("integrated"))
+                and not bool((rows.get(task_map[sid]) or {}).get("integrated"))
                 for sid in order
             )
             if has_unmerged_writes:
@@ -1202,7 +1977,40 @@ class AutonomousDagRuntime:
                 for tid in outcome.merged_tasks:
                     if tid in rows:
                         rows[tid] = {**rows[tid], "integrated": 1}
-            self._stamp_and_save(state, plan, task_map, paths, clock)
+                if any(tid in planned_tids for tid in outcome.merged_tasks):
+                    progressed = True
+                elif any(tid in planned_tids for tid in outcome.pending_deps_tasks):
+                    blocked_deps = [tid for tid in outcome.pending_deps_tasks if tid in planned_tids]
+                    return self._interrupt(
+                        state,
+                        plan,
+                        task_map,
+                        paths,
+                        clock,
+                        OneWayDoorInterrupt(
+                            reason="delivery_gate_unmet",
+                            detail=(
+                                f"Accepted task(s) could not be integrated due to pending dependencies: {blocked_deps}"
+                            ),
+                            escalation_payload={"pending_deps_tasks": list(outcome.pending_deps_tasks)},
+                        ),
+                    )
+            if not progressed:
+                return self._interrupt(
+                    state,
+                    plan,
+                    task_map,
+                    paths,
+                    clock,
+                    OneWayDoorInterrupt(
+                        reason="execution_failed",
+                        detail="DAG scheduler made zero progress while planned tasks remain unfinished.",
+                        escalation_payload={"unfinished_slices": unfinished},
+                    ),
+                )
+            self._stamp_and_save(
+                state, plan, task_map, paths, clock, verified_checkpoint=verified_checkpoint
+            )
 
         if not has_write_tasks:
             outcome = IntegrationOutcome(verification_passed=True, verification_runs_count=0)
@@ -1230,6 +2038,21 @@ class AutonomousDagRuntime:
                         escalation_payload={"conflicts": outcome.conflicts},
                     ),
                 )
+            if outcome.pending_deps_tasks:
+                return self._interrupt(
+                    state,
+                    plan,
+                    task_map,
+                    paths,
+                    clock,
+                    OneWayDoorInterrupt(
+                        reason="delivery_gate_unmet",
+                        detail=(
+                            f"Batch integration left task(s) with pending dependencies: {outcome.pending_deps_tasks}"
+                        ),
+                        escalation_payload={"pending_deps_tasks": list(outcome.pending_deps_tasks)},
+                    ),
+                )
             if not outcome.verification_passed:
                 return self._interrupt(
                     state,
@@ -1250,7 +2073,9 @@ class AutonomousDagRuntime:
             state.batch_verified = bool(outcome.verification_passed and outcome.verification_runs_count >= 1)
             state.interrupt = None
             state.applied_to_main = False
-            self._stamp_and_save(state, plan, task_map, paths, clock)
+            self._stamp_and_save(
+                state, plan, task_map, paths, clock, verified_checkpoint=verified_checkpoint
+            )
             return state
 
         phase = clock.mark()
@@ -1276,11 +2101,46 @@ class AutonomousDagRuntime:
                     escalation_payload={"conflicts": outcome.conflicts},
                 ),
             )
+        final_rows = {str(r["task_id"]): r for r in ledger.list_tasks(run_id)}
+        expected_write_tids = [
+            task_map[sid]
+            for sid in order
+            if self._requires_integration(final_rows.get(task_map[sid]))
+        ]
+        unmerged_planned = [
+            tid
+            for tid in expected_write_tids
+            if not bool((final_rows.get(tid) or {}).get("integrated"))
+        ]
+        unaccepted_planned = [
+            task_map[sid]
+            for sid in order
+            if not self._is_accepted(final_rows.get(task_map[sid]))
+        ]
+        if outcome.pending_deps_tasks or unmerged_planned or unaccepted_planned:
+            clock.add(phase)
+            return self._interrupt(
+                state,
+                plan,
+                task_map,
+                paths,
+                clock,
+                OneWayDoorInterrupt(
+                    reason="delivery_gate_unmet",
+                    detail="Batch integration left planned task(s) unmerged or blocked on dependencies.",
+                    escalation_payload={
+                        "pending_deps_tasks": list(outcome.pending_deps_tasks),
+                        "unmerged_tasks": unmerged_planned,
+                        "unaccepted_tasks": unaccepted_planned,
+                    },
+                ),
+            )
         proof_valid, proof_meta, proof_reason = self._verify_integration_proof(
             run_id,
             ledger=ledger,
             paths=paths,
             integration_worktree=outcome.integration_worktree,
+            expected_write_task_ids=expected_write_tids,
             require_writers=True,
         )
         clock.add(phase)
@@ -1313,7 +2173,15 @@ class AutonomousDagRuntime:
         state.batch_verified = True
         state.interrupt = None
         state.applied_to_main = False
-        self._stamp_and_save(state, plan, task_map, paths, clock, proof_meta=proof_meta)
+        self._stamp_and_save(
+            state,
+            plan,
+            task_map,
+            paths,
+            clock,
+            proof_meta=proof_meta,
+            verified_checkpoint=verified_checkpoint,
+        )
         return state
 
     @staticmethod
@@ -1434,8 +2302,10 @@ class AutonomousDagRuntime:
         *,
         ledger: Ledger,
         contract_paths: Sequence[str],
+        clock: _RuntimeClock | None = None,
+        on_task_complete: Callable[[], None] | None = None,
     ) -> tuple[dict[str, TaskExecutionResult], dict[str, dict[str, Any]], OneWayDoorInterrupt | None]:
-        """Dispatch at most `max_workers` tasks concurrently and halt submission on first interrupt."""
+        """Dispatch at most `max_workers` tasks concurrently and halt immediately on One-Way-Door."""
         workers = max(1, min(max_workers, len(ready)))
         pending = deque(ready)
         order_index = {sid: idx for idx, sid in enumerate(ready)}
@@ -1446,6 +2316,8 @@ class AutonomousDagRuntime:
         non_succeeded: list[tuple[int, str, str]] = []
         errors: list[tuple[int, str, Exception]] = []
         stop_dispatch = False
+        immediate_owd = False
+        wave_mark = clock.mark() if clock is not None else 0.0
 
         pool = ThreadPoolExecutor(max_workers=workers)
         try:
@@ -1456,6 +2328,7 @@ class AutonomousDagRuntime:
                 if not in_flight:
                     break
                 done, _ = wait(in_flight, return_when=FIRST_COMPLETED)
+                completed_cleanly = False
                 for future in done:
                     sid = in_flight.pop(future)
                     tid = task_map[sid]
@@ -1469,6 +2342,13 @@ class AutonomousDagRuntime:
                             if pending_fut.cancel():
                                 in_flight.pop(pending_fut, None)
                         continue
+                    except BaseException:
+                        if clock is not None:
+                            clock.add(wave_mark)
+                            wave_mark = clock.mark()
+                        if on_task_complete is not None:
+                            on_task_complete()
+                        raise
 
                     results[tid] = res
                     row = ledger.get_task(tid) or {}
@@ -1483,6 +2363,7 @@ class AutonomousDagRuntime:
                     if owd is not None:
                         interrupts.append((idx, owd))
                         stop_dispatch = True
+                        immediate_owd = True
                         for pending_fut in list(in_flight):
                             if pending_fut.cancel():
                                 in_flight.pop(pending_fut, None)
@@ -1492,8 +2373,31 @@ class AutonomousDagRuntime:
                         for pending_fut in list(in_flight):
                             if pending_fut.cancel():
                                 in_flight.pop(pending_fut, None)
+                    else:
+                        completed_cleanly = True
+
+                if immediate_owd:
+                    # Cancel unstarted futures and exit without waiting on stalled peers so
+                    # One-Way-Door decisions reach the operator immediately.
+                    pending.clear()
+                    for pending_fut in list(in_flight):
+                        pending_fut.cancel()
+                    break
+
+                if completed_cleanly and (in_flight or (pending and not stop_dispatch)):
+                    if clock is not None:
+                        clock.add(wave_mark)
+                        wave_mark = clock.mark()
+                    if on_task_complete is not None:
+                        on_task_complete()
+                    # While peers are still running in `in_flight`, worker execution overlaps this
+                    # save (zero dead air); only reset `wave_mark` after the save when no worker runs.
+                    if clock is not None and not in_flight:
+                        wave_mark = clock.mark()
         finally:
-            pool.shutdown(wait=True, cancel_futures=True)
+            pool.shutdown(wait=not immediate_owd, cancel_futures=True)
+            if clock is not None:
+                clock.add(wave_mark)
 
         if interrupts:
             best_owd = min(
@@ -1524,9 +2428,11 @@ class AutonomousDagRuntime:
         expected_head: str | None = None,
         expected_state_id: str | None = None,
         expected_spec_digest: str | None = None,
+        expected_effective_spec_digest: str | None = None,
+        expected_write_task_ids: Sequence[str] | None = None,
         require_writers: bool = True,
     ) -> tuple[bool, dict[str, Any], str]:
-        """Verify that the live integration tree matches a passing ledger proof (and checkpoint HEAD)."""
+        """Verify that the live integration tree matches a passing ledger proof and current project checks."""
         run_row = ledger.get_run(run_id)
         if run_row is None:
             return False, {}, f"run {run_id!r} not found in ledger"
@@ -1539,9 +2445,23 @@ class AutonomousDagRuntime:
 
         is_git = bool(run_row.get("base_commit"))
         run_dir = paths.runs_dir / run_id
+        # Pending deferred-verification marker MUST invalidate any claimed batch_verified proof.
+        if (
+            _verification_deferred(run_dir)
+            or (run_dir / _DEFERRED_MARKER).is_file()
+            or (int_wt / _DEFERRED_MARKER).is_file()
+        ):
+            return False, {}, "deferred verification marker is still pending"
+
         current_state_id = _integration_state_id(run_dir, int_wt, git=is_git)
         if current_state_id == "unknown" or current_state_id.endswith(":missing"):
             return False, {}, f"unreadable integration state: {current_state_id}"
+
+        failure_marker = _read_verification_failure_marker(run_dir)
+        if failure_marker is not None and (
+            failure_marker[1] is None or failure_marker[1] == current_state_id
+        ):
+            return False, {}, f"verification failure marker present: {failure_marker[0]}"
 
         current_head: str | None = current_state_id.removeprefix("git:") if is_git else None
         if is_git:
@@ -1568,6 +2488,15 @@ class AutonomousDagRuntime:
         integrated_writers = _integrated_write_tasks(ledger.list_tasks(run_id))
         if require_writers and not integrated_writers:
             return False, {}, "no integrated write tasks found"
+        if expected_write_task_ids is not None:
+            integrated_ids = {str(task["task_id"]) for task, _ in integrated_writers}
+            missing_writers = [tid for tid in expected_write_task_ids if tid not in integrated_ids]
+            if missing_writers:
+                return (
+                    False,
+                    {},
+                    f"planned write task(s) not integrated: {', '.join(missing_writers)}",
+                )
         spec_digest = compute_spec_digest([brief for _, brief in integrated_writers])
         if expected_spec_digest is not None and spec_digest != expected_spec_digest:
             return (
@@ -1586,12 +2515,81 @@ class AutonomousDagRuntime:
         if not bool(proof_row.get("passed")):
             return False, {}, "integration verification proof recorded failure"
 
+        # Re-compute current required project checks from `.oh-bros.yaml` so newly added or changed
+        # frozen_checks / path_gates invalidate stale verification proofs.
+        project_root = Path(str(run_row["project_root"]))
+        try:
+            contract = load_project_contract(project_root)
+        except Exception as exc:
+            return False, {}, f"failed to load project contract: {exc}"
+        changed_files = _integrated_changed_files(
+            run_dir, int_wt, base_commit=run_row.get("base_commit")
+        )
+        try:
+            effective_checks, merged_frozen = _collect_integration_checks(
+                integrated_writers, contract, changed_files=changed_files
+            )
+        except ValueError as exc:
+            return False, {}, f"integration check conflict: {exc}"
+        effective_spec_digest = compute_spec_digest(
+            [
+                TaskBrief(
+                    goal="effective_integration_spec",
+                    acceptance_criteria=effective_checks,
+                    frozen_paths=merged_frozen,
+                )
+            ]
+        )
+        if (
+            expected_effective_spec_digest is not None
+            and effective_spec_digest != expected_effective_spec_digest
+        ):
+            return (
+                False,
+                {},
+                f"effective_spec_digest changed: expected {expected_effective_spec_digest}, got {effective_spec_digest}",
+            )
+        if effective_checks:
+            required_pairs = {
+                (ac.id, (ac.check or "").strip())
+                for ac in effective_checks
+                if (ac.check or "").strip()
+            }
+            try:
+                raw_checks = json.loads(proof_row.get("checks_json") or "[]")
+            except (TypeError, ValueError):
+                return False, {}, "unreadable checks_json in integration verification proof"
+            if not isinstance(raw_checks, list):
+                return False, {}, "invalid checks_json in integration verification proof"
+            passed_pairs: set[tuple[str, str]] = set()
+            for chk in raw_checks:
+                if not isinstance(chk, dict):
+                    continue
+                if chk.get("passed") is not True:
+                    return (
+                        False,
+                        {},
+                        f"integration verification proof contains failed check {chk.get('id')!r}",
+                    )
+                cmd_raw = chk.get("cmd")
+                if isinstance(cmd_raw, str) and cmd_raw.strip():
+                    passed_pairs.add((str(chk.get("id") or ""), cmd_raw.strip()))
+            missing_pairs = sorted(required_pairs - passed_pairs)
+            if missing_pairs:
+                missing_ids = ", ".join(cid for cid, _ in missing_pairs)
+                return (
+                    False,
+                    {},
+                    f"required project/task check(s) missing from integration proof: {missing_ids}",
+                )
+
         return (
             True,
             {
                 "integration_head": current_head,
                 "integration_state_id": current_state_id,
                 "spec_digest": spec_digest,
+                "effective_spec_digest": effective_spec_digest,
             },
             "",
         )
@@ -1611,8 +2609,13 @@ class AutonomousDagRuntime:
         clock: _RuntimeClock,
         *,
         proof_meta: Mapping[str, Any] | None = None,
+        verified_checkpoint: Path | None = None,
     ) -> None:
-        checkpoint = _checkpoint_path(paths, plan.run_id)
+        checkpoint = (
+            verified_checkpoint
+            if verified_checkpoint is not None
+            else _assert_no_checkpoint_collision(paths, plan.run_id)
+        )
         clock.stamp(state)
         payload: dict[str, Any] = {
             "run_id": plan.run_id,
@@ -1625,7 +2628,11 @@ class AutonomousDagRuntime:
             payload["integration_head"] = proof_meta.get("integration_head")
             payload["integration_state_id"] = proof_meta.get("integration_state_id")
             payload["spec_digest"] = proof_meta.get("spec_digest")
+            if proof_meta.get("effective_spec_digest"):
+                payload["effective_spec_digest"] = proof_meta.get("effective_spec_digest")
         write_text_atomic(checkpoint, json.dumps(payload, ensure_ascii=False, indent=2))
+        # Re-stamp in-memory state after checkpoint write so returned wall_clock_s includes final I/O.
+        clock.stamp(state)
 
     def _interrupt(
         self,

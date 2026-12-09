@@ -42,6 +42,7 @@ from pathlib import Path
 from typing import Any
 
 from oh_bros.adapters.base import NormalizedEvent, apply_safe_env_overrides
+from oh_bros.adapters.generic_cli import GenericCLIAdapter
 from oh_bros.adapters.registry import get_adapter
 from oh_bros.contracts import (
     AccessMode,
@@ -154,6 +155,12 @@ _ACTIVE_SELFCHECK_REFCOUNTS: dict[Path, int] = {}
 _HOST_TAMPERING_DETAIL = "Critical host metadata modified under worktree_unconfined: "
 _SHELL_TOOLS = frozenset({"command_execution", "pwsh", "bash", "shell"})
 _FILE_INSPECTION_TOOLS = frozenset({"read", "grep", "glob"})
+_NON_GIT_INTEGRATION_EXCLUDES: tuple[str, ...] = (
+    ".oh-bros-verify-deferred.json",
+    ".oh-bros-proof.json",
+    ".oh-bros-failed.json",
+    "manifest.json",
+)
 
 CONCURRENCY_DEFAULTS: dict[str, Any] = {
     "max_global": 6,
@@ -856,6 +863,41 @@ def _integrated_upstream_tip(
     return tip or upstream
 
 
+def _cli_spec_emits_resume_args(adapter: Any, spec: Any, resume_sid: str | None) -> bool:
+    """True iff the launched CLI invocation actually encodes `resume_sid` as a resume argument."""
+    sid = (resume_sid or "").strip() if isinstance(resume_sid, str) else ""
+    if not sid or isinstance(adapter, GenericCLIAdapter):
+        return False
+    argv = getattr(spec, "argv", None)
+    if isinstance(argv, (list, tuple)):
+        tokens = [str(tok) for tok in argv]
+        i = 0
+        while i < len(tokens):
+            tok = tokens[i]
+            # Kimi passes `-p <prompt>` whereas Claude passes `-p --output-format ...` (flag next).
+            if tok == "-p" and i + 1 < len(tokens) and not tokens[i + 1].startswith("-"):
+                i += 2
+                continue
+            if tok == sid or tok.endswith(f"={sid}"):
+                return True
+            i += 1
+        return False
+    if isinstance(argv, str):
+        return f'"{sid}"' in argv or f" {sid} " in f" {argv} " or f"={sid}" in argv
+    return False
+
+
+def _has_valid_resumed_session_event(events: Sequence[NormalizedEvent], resume_sid: str | None) -> bool:
+    """True iff the CLI stream explicitly confirmed resuming `resume_sid` via a non-error session event."""
+    sid = (resume_sid or "").strip() if isinstance(resume_sid, str) else ""
+    if not sid:
+        return False
+    return any(
+        ev.kind in ("session_started", "final") and ev.session_id == sid
+        for ev in events
+    )
+
+
 def _start_heartbeat(
     ledger: Ledger,
     slot_id: str,
@@ -1385,6 +1427,9 @@ def execute_task(
                 agent = ledger.get_agent_record(agent_id)
             bucket_key = resolve_bucket_key(task_row, agent, agent_id)
             chan_limit = effective_channel_limit(cfg, bucket_key, agent.max_concurrency if agent else None)
+        fresh_run = ledger.get_run(task_row["run_id"])
+        if fresh_run is not None:
+            run_row = fresh_run
         return _run_claimed_attempt(
             ledger=ledger,
             breakers=breakers,
@@ -1684,7 +1729,11 @@ def _run_claimed_attempt(
     if reuse_dir and reuse_dir.exists():
         resume_baseline = attempt_dir.parent / "baselines" / reuse_dir.name
         if not resume_baseline.is_dir():
-            resume_baseline = run_dir / "baseline_snapshot"
+            sibling_baseline = reuse_dir.parent / f"{reuse_dir.name}.baseline"
+            if sibling_baseline.is_dir() and not is_reparse_or_symlink(sibling_baseline):
+                resume_baseline = sibling_baseline
+            else:
+                resume_baseline = run_dir / "baseline_snapshot"
         ws = PreparedWorkspace(
             mode="git_worktree" if is_git else "dir_snapshot",
             work_dir=reuse_dir,
@@ -1739,6 +1788,17 @@ def _run_claimed_attempt(
                 max_bytes=contract.max_snapshot_bytes,
                 max_files=contract.max_snapshot_files,
             )
+            snapshot_source = baseline_copy
+            snapshot_excludes: list[str] = list(contract.snapshot_exclude)
+            if not is_read_only:
+                raw_int_wt = run_row.get("integration_worktree")
+                if raw_int_wt:
+                    int_wt_path = Path(str(raw_int_wt))
+                    if int_wt_path.is_dir() and not is_reparse_or_symlink(int_wt_path):
+                        snapshot_source = int_wt_path
+                        for marker in _NON_GIT_INTEGRATION_EXCLUDES:
+                            if marker not in snapshot_excludes:
+                                snapshot_excludes.append(marker)
             ws = prepare_isolated_workspace(
                 project_root=project_root,
                 run_id=task_row["run_id"],
@@ -1748,8 +1808,8 @@ def _run_claimed_attempt(
                 paths=paths,
                 **_supported_kwargs(
                     prepare_isolated_workspace,
-                    snapshot_source=baseline_copy,
-                    extra_excludes=contract.snapshot_exclude,
+                    snapshot_source=snapshot_source,
+                    extra_excludes=snapshot_excludes,
                     max_snapshot_bytes=contract.max_snapshot_bytes,
                     max_snapshot_files=contract.max_snapshot_files,
                 ),
@@ -2277,6 +2337,8 @@ def _run_claimed_attempt(
         acp_result: ACPTurnResult | None = None
         io_state: _RoundIOState | None = None
         cli_process_started = False
+        cli_resume_args_emitted = False
+        prestart_lease_lost = False
         watchdog: Any = None
 
         # Step 7a: Native `kimi acp` bidirectional JSON-RPC streaming bridge (with automatic CLI fallback)
@@ -2423,14 +2485,18 @@ def _run_claimed_attempt(
                 reasoning_timeout_s=float(brief.reasoning_timeout_s),
                 **wd_extra,
             )
-            if not lease_lost.is_set():
+            cli_resume_args_emitted = bool(resume_sid) and _cli_spec_emits_resume_args(adapter, spec, resume_sid)
+            prestart_lease_lost = lease_lost.is_set()
+            if not prestart_lease_lost:
                 cli_spawn_ts = time.monotonic()
                 try:
                     mp = spawn_managed_process(
                         spec.argv, cwd=spec.cwd, env=spec.env, stdin_bytes=spec.stdin_bytes,
                         stdout_target=subprocess.PIPE, stderr_target=subprocess.PIPE,
                     )
-                    cli_process_started = not lease_lost.is_set()
+                    if lease_lost.is_set():
+                        prestart_lease_lost = True
+                    cli_process_started = not prestart_lease_lost
                     io_state = _RoundIOState(
                         mp=mp,
                         adapter=adapter,
@@ -2539,9 +2605,26 @@ def _run_claimed_attempt(
             session_id = io_state.session_id if io_state is not None else resume_sid
             if io_state is not None:
                 tool_use_count += io_state.tool_use_count
-            if resume_sid and cli_process_started:
-                session_resume_hit = True
-                phase_state["session_resume_hit"] = True
+            if (
+                resume_sid
+                and cli_resume_args_emitted
+                and cli_process_started
+                and not prestart_lease_lost
+            ):
+                started_sids = [
+                    ev.session_id
+                    for ev in events
+                    if ev.kind == "session_started" and ev.session_id
+                ]
+                resumed_event_ok = _has_valid_resumed_session_event(events, resume_sid)
+                clean_zero_exit = (
+                    exit_code == 0
+                    and not event_errors
+                    and (not started_sids or resume_sid in started_sids)
+                )
+                if clean_zero_exit or resumed_event_ok:
+                    session_resume_hit = True
+                    phase_state["session_resume_hit"] = True
 
         common_obs["inner_heal_rounds"] = inner_heal_rounds
         if acp_result is not None:

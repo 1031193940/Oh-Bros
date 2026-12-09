@@ -18,6 +18,7 @@ _PRESERVED_REF_KEYS = (
     "error",
     "run_id",
     "task_id",
+    "plan_ref",
     "conflict_pack_ref",
     "mission_ref",
     "roster_ref",

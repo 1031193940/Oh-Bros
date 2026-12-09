@@ -156,4 +156,14 @@ it("splits ttft_s out of agent_exec_s instead of double-counting it in flame bar
   expect(execSeg?.getAttribute("data-weight")).toBe("2");
   expect(execSeg?.getAttribute("title")).toContain("2.00s");
   expect(bar?.querySelectorAll("[style]").length).toBe(0);
+
+  // Legend displays the exact non-overlapping segment durations matching the bar weights (8.0s and 2.0s, NOT 10.0s).
+  const legend = row.querySelector(".flame-legend");
+  expect(legend).not.toBeNull();
+  const ttftLegend = legend?.querySelector('[data-phase-legend="ttft"]');
+  const execLegend = legend?.querySelector('[data-phase-legend="agent_exec"]');
+  expect(ttftLegend?.textContent).toBe("ttft 8.0s");
+  expect(execLegend?.textContent).toBe("exec 2.0s");
+  expect(legend?.textContent).not.toContain("exec 10.0s");
+  expect(legend?.querySelectorAll("[style]").length).toBe(0);
 });

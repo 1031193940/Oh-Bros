@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import re
 import subprocess
 import sys
 from pathlib import Path
@@ -27,7 +26,12 @@ from oh_bros.paths import ensure_dirs, resolve_paths
 from oh_bros.routing.policy import RoutingPolicy
 from oh_bros.runner import execute_task
 from oh_bros.setup_cmd import run_clean, run_doctor, run_setup, run_uninstall
-from oh_bros.storage.sqlite_ledger import ConflictError, Ledger, LeaseUnavailableError
+from oh_bros.storage.sqlite_ledger import (
+    ConflictError,
+    Ledger,
+    LeaseUnavailableError,
+    validate_run_id,
+)
 from oh_bros.workspace.integrator import apply_run_to_main, rollback_run
 
 try:  # Shared Windows `.cmd` launcher builder (spaced-path safe) from the DSH adapter
@@ -37,21 +41,24 @@ except ImportError:  # pragma: no cover - older adapter
 
 
 _TIER_ORDER = ("flagship", "workhorse", "fast")
-_RUN_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 
 
 def _validate_cli_run_id(run_id: object) -> str:
-    """Strict safe run-id (no path traversal, separators, absolute paths, or drive prefixes)."""
-    if not isinstance(run_id, str) or not _RUN_ID_RE.fullmatch(run_id) or ".." in run_id:
-        raise ValueError(
-            f"Invalid run_id {run_id!r}: use 1-128 chars of [A-Za-z0-9._-] starting with an alphanumeric, "
-            "with no '..', path separators, or drive prefix."
-        )
-    return run_id
+    """Strict safe run-id via the canonical ledger validator (shared with the MCP server)."""
+    if not isinstance(run_id, str):
+        raise ValueError(f"Invalid run_id {run_id!r}: run_id must be a string.")
+    try:
+        return validate_run_id(run_id)
+    except ValueError as exc:
+        raise ValueError(str(exc)) from exc
 
 
-def _load_plan_document(path: Path, *, depth: int = 0) -> tuple[dict[str, Any], str | None]:
-    """Load a raw `PartitionPlan`, a nested-`plan` receipt, or a receipt containing `plan_ref`."""
+def _load_plan_document(path: Path, *, depth: int = 0) -> tuple[dict[str, Any], list[str]]:
+    """Load a raw `PartitionPlan`, a nested-`plan` receipt, or a receipt containing `plan_ref`.
+
+    Returns the plan payload plus EVERY non-empty wrapper-level `run_id` encountered while following
+    the `plan_ref` chain, so intermediate disagreements can be rejected instead of silently ignored.
+    """
     if depth > 4:
         raise ValueError(f"plan_ref chain is too deep (starting at {path})")
     try:
@@ -61,17 +68,19 @@ def _load_plan_document(path: Path, *, depth: int = 0) -> tuple[dict[str, Any], 
     if not isinstance(raw, dict):
         raise ValueError(f"Plan file '{path}' must contain a JSON object.")
     declared_run_id = raw.get("run_id") if isinstance(raw.get("run_id"), str) else None
+    declared_ids = [declared_run_id] if declared_run_id else []
     nested = raw.get("plan")
     if isinstance(nested, dict):
-        return nested, declared_run_id
+        nested_run_id = nested.get("run_id") if isinstance(nested.get("run_id"), str) else None
+        return nested, [*declared_ids, *([nested_run_id] if nested_run_id else [])]
     ref = raw.get("plan_ref")
     if isinstance(ref, str) and ref.strip():
         ref_path = Path(ref.strip()).expanduser()
         if not ref_path.is_absolute():
             ref_path = path.parent / ref_path
-        payload, referenced_run_id = _load_plan_document(ref_path, depth=depth + 1)
-        return payload, declared_run_id or referenced_run_id
-    return raw, declared_run_id
+        payload, referenced_run_ids = _load_plan_document(ref_path, depth=depth + 1)
+        return payload, [*declared_ids, *referenced_run_ids]
+    return raw, declared_ids
 
 
 def _format_tier_summary(models_by_tier: object, min_tier: str = "fast") -> str:
@@ -463,12 +472,14 @@ def main(argv: list[str] | None = None) -> int:
         plan: PartitionPlan | None = None
         if args.command == "run":
             try:
-                payload, declared_run_id = _load_plan_document(Path(args.plan_file))
+                payload, declared_run_ids = _load_plan_document(Path(args.plan_file))
                 plan = PartitionPlan.model_validate(payload)
                 _validate_cli_run_id(plan.run_id)
-                if declared_run_id is not None and declared_run_id != plan.run_id:
+                conflicting = sorted({rid for rid in declared_run_ids if rid != plan.run_id})
+                if conflicting:
                     raise ValueError(
-                        f"Receipt run_id {declared_run_id!r} does not match plan run_id {plan.run_id!r}."
+                        f"conflicting_plan_ref_run_id: wrapper run_id(s) {conflicting!r} do not match "
+                        f"plan run_id {plan.run_id!r}."
                     )
             except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
                 _cli_error("invalid_plan", exc)

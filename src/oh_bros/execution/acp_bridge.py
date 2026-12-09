@@ -25,8 +25,8 @@ import subprocess
 import threading
 import time
 import weakref
-from collections.abc import Callable
-from contextlib import suppress
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO, Any, BinaryIO, NamedTuple, TextIO
@@ -906,7 +906,8 @@ class ACPClientSession:
         self._stdin_pipe: IO[bytes] | None = None
         self._close_lock = threading.Lock()
         self._wd_lock = threading.Lock()
-        self._delivery_lock = threading.Lock()
+        self._io_lock = threading.Lock()
+        self._delivery_lock = self._io_lock
         self._stop_delivery = threading.Event()
         self._msg_queue: queue.Queue[dict[str, Any] | None] = queue.Queue()
         self._stdin_queue: queue.Queue[bytes | None] = queue.Queue()
@@ -919,6 +920,10 @@ class ACPClientSession:
         self._next_id = 1
         self._events_fh: TextIO | None = None
         self._stderr_fh: BinaryIO | None = None
+        self._stderr_epoch: int = 0
+        self._stderr_partial = bytearray()
+        self._stderr_oversized = False
+        self._stderr_prev_was_cr = False
         self._attempt_detached = False
         self._t_in: threading.Thread | None = None
         self._t_out: threading.Thread | None = None
@@ -955,7 +960,7 @@ class ACPClientSession:
         return req_id
 
     def _write_event_json(self, record: dict[str, Any]) -> None:
-        with self._delivery_lock:
+        with self._io_lock:
             fh = self._events_fh
             if fh is None:
                 return
@@ -965,6 +970,55 @@ class ACPClientSession:
             except (OSError, ValueError):
                 pass
 
+    def _snapshot_stderr_chunks(self) -> list[str]:
+        with self._io_lock:
+            return list(self._stderr_chunks)
+
+    def _write_stderr_bytes_locked(
+        self, raw_bytes: bytes, *, notify_watchdog: bool
+    ) -> tuple[Any, str, int] | None:
+        if not raw_bytes or self._stop_delivery.is_set() or self._attempt_detached:
+            return None
+        sf = self._stderr_fh
+        if sf is not None:
+            try:
+                sf.write(raw_bytes)
+                sf.flush()
+            except (OSError, ValueError):
+                pass
+        text_line = raw_bytes.decode("utf-8", errors="replace")
+        self._stderr_chunks.append(text_line)
+        if not notify_watchdog:
+            return None
+        return self._watchdog, text_line, self._stderr_epoch
+
+    def _notify_stderr_watchdog(self, item: tuple[Any, str, int] | None) -> None:
+        if item is None:
+            return
+        wd, text_line, epoch = item
+        mark_err = getattr(wd, "mark_stderr", None)
+        if callable(mark_err):
+            with self._wd_lock:
+                if self._watchdog is wd and not self._attempt_detached and self._stderr_epoch == epoch:
+                    mark_err(text_line)
+
+    def _flush_and_clear_stderr_partial_locked(self, *, bump_epoch: bool = True) -> None:
+        """Flush any buffered partial stderr bytes to the current open handle, clear buffer, and bump epoch."""
+        if self._stderr_partial:
+            pending = bytes(self._stderr_partial)
+            self._stderr_partial.clear()
+            if not self._attempt_detached and self._stderr_fh is not None:
+                try:
+                    self._stderr_fh.write(pending)
+                    self._stderr_fh.flush()
+                except (OSError, ValueError):
+                    pass
+                self._stderr_chunks.append(pending.decode("utf-8", errors="replace"))
+        self._stderr_oversized = False
+        self._stderr_prev_was_cr = False
+        if bump_epoch:
+            self._stderr_epoch += 1
+
     def _open_attempt_io(self, *, append: bool) -> None:
         new_events_fh = self._events_file.open("a" if append else "w", encoding="utf-8")
         new_stderr_fh: BinaryIO | None = None
@@ -972,7 +1026,8 @@ class ACPClientSession:
             new_stderr_fh = self._stderr_file.open("ab" if append else "wb")
         except OSError:
             new_stderr_fh = None
-        with self._delivery_lock:
+        with self._io_lock:
+            self._flush_and_clear_stderr_partial_locked(bump_epoch=True)
             old_events_fh = self._events_fh
             old_stderr_fh = self._stderr_fh
             self._events_fh = new_events_fh
@@ -986,13 +1041,17 @@ class ACPClientSession:
                 old_stderr_fh.close()
 
     def _detach_attempt_io(self) -> None:
-        with self._delivery_lock:
+        with self._io_lock:
+            self._flush_and_clear_stderr_partial_locked(bump_epoch=True)
             self._attempt_detached = True
             self._stderr_chunks.clear()
             old_stderr_fh = self._stderr_fh
             self._stderr_fh = None
             old_events_fh = self._events_fh
             self._events_fh = None
+            # Lock barrier (strictly _io_lock -> _wd_lock): wait for any in-flight prior mark_stderr call.
+            with self._wd_lock:
+                pass
         if old_stderr_fh is not None:
             with suppress(OSError, ValueError):
                 old_stderr_fh.close()
@@ -1078,47 +1137,84 @@ class ACPClientSession:
         mp = self._mp
         assert mp is not None and mp.popen.stderr is not None
         stream = mp.popen.stderr
+        while not self._stop_delivery.is_set():
+            try:
+                chunk = _read_chunk(stream, 8192)
+            except (OSError, ValueError):
+                break
+            if not chunk or self._stop_delivery.is_set():
+                break
+            notifications: list[tuple[Any, str, int]] = []
+            with self._io_lock:
+                if self._stop_delivery.is_set():
+                    break
+                if self._attempt_detached:
+                    self._stderr_partial.clear()
+                    self._stderr_oversized = False
+                    self._stderr_prev_was_cr = False
+                    continue
+                start = 0
+                if self._stderr_prev_was_cr:
+                    self._stderr_prev_was_cr = False
+                    if chunk[0:1] == b"\n":
+                        self._write_stderr_bytes_locked(b"\n", notify_watchdog=False)
+                        start = 1
+                while start < len(chunk):
+                    if self._stop_delivery.is_set() or self._attempt_detached:
+                        break
+                    nl = chunk.find(b"\n", start)
+                    cr = chunk.find(b"\r", start)
+                    if nl == -1 and cr == -1:
+                        rem = chunk[start:]
+                        if not self._stderr_oversized:
+                            if len(self._stderr_partial) + len(rem) > _MAX_LINE_BYTES:
+                                self._stderr_partial.extend(
+                                    rem[: max(0, _MAX_LINE_BYTES - len(self._stderr_partial))]
+                                )
+                                self._stderr_oversized = True
+                            else:
+                                self._stderr_partial.extend(rem)
+                        break
+                    if cr != -1 and (nl == -1 or cr < nl):
+                        if cr + 1 < len(chunk) and chunk[cr + 1 : cr + 2] == b"\n":
+                            end = cr + 2
+                            delim = b"\r\n"
+                        else:
+                            end = cr + 1
+                            delim = b"\r"
+                            if end == len(chunk):
+                                self._stderr_prev_was_cr = True
+                    else:
+                        end = nl + 1
+                        delim = b"\n"
+                    body = chunk[start : end - len(delim)]
+                    start = end
+                    if not self._stderr_oversized:
+                        if len(self._stderr_partial) + len(body) > _MAX_LINE_BYTES:
+                            self._stderr_partial.extend(
+                                body[: max(0, _MAX_LINE_BYTES - len(self._stderr_partial))]
+                            )
+                        else:
+                            self._stderr_partial.extend(body)
+                    self._stderr_partial.extend(delim)
+                    raw_line = bytes(self._stderr_partial)
+                    self._stderr_partial.clear()
+                    self._stderr_oversized = False
+                    note = self._write_stderr_bytes_locked(raw_line, notify_watchdog=True)
+                    if note is not None:
+                        notifications.append(note)
+            for item in notifications:
+                self._notify_stderr_watchdog(item)
 
-        def _on_raw_skip(raw_bytes: bytes) -> None:
-            with self._delivery_lock:
-                if self._stop_delivery.is_set() or self._attempt_detached:
-                    return
-                sf = self._stderr_fh
-                if sf is not None:
-                    try:
-                        sf.write(raw_bytes)
-                        sf.flush()
-                    except (OSError, ValueError):
-                        pass
-                self._stderr_chunks.append(raw_bytes.decode("utf-8", errors="replace"))
-
-        def _on_line(raw_line: bytes) -> None:
-            text_line = raw_line.decode("utf-8", errors="replace")
-            with self._delivery_lock:
-                if self._stop_delivery.is_set() or self._attempt_detached:
-                    return
-                sf = self._stderr_fh
-                if sf is not None:
-                    try:
-                        sf.write(raw_line)
-                        sf.flush()
-                    except (OSError, ValueError):
-                        pass
-                self._stderr_chunks.append(text_line)
-                wd = self._watchdog
-            mark_err = getattr(wd, "mark_stderr", None)
-            if callable(mark_err):
-                with self._wd_lock:
-                    if self._watchdog is wd and not self._attempt_detached:
-                        mark_err(text_line)
-
-        _drain_stream_lines(
-            stream,
-            on_line=_on_line,
-            stop_event=self._stop_delivery,
-            split_cr=True,
-            on_raw_skip=_on_raw_skip,
-        )
+        eof_note: tuple[Any, str, int] | None = None
+        with self._io_lock:
+            if self._stderr_partial and not self._stop_delivery.is_set() and not self._attempt_detached:
+                raw_tail = bytes(self._stderr_partial)
+                self._stderr_partial.clear()
+                self._stderr_oversized = False
+                self._stderr_prev_was_cr = False
+                eof_note = self._write_stderr_bytes_locked(raw_tail, notify_watchdog=True)
+        self._notify_stderr_watchdog(eof_note)
 
     def _handle_permission_request(self, msg: dict[str, Any], *, force_cancel: bool) -> None:
         req_id = msg.get("id")
@@ -1554,7 +1650,7 @@ class ACPClientSession:
         return ACPTurnResult(
             fallback_to_cli=True,
             fallback_reason=reason,
-            stderr_chunks=list(self._stderr_chunks),
+            stderr_chunks=self._snapshot_stderr_chunks(),
         )
 
     def _reset_turn_state(self) -> None:
@@ -1618,18 +1714,20 @@ class ACPClientSession:
         """Rebind all attempt-scoped handles/state and rotate log files before reusing a warm transport."""
         self._arm_idle_eof_callback(None)
         self._detach_attempt_io()
-        with self._wd_lock:
-            self._watchdog = watchdog
-        self._attempt_dir = attempt_dir
-        self._tracker = tracker
-        self._events_file = events_file
-        self._stderr_file = stderr_file
-        self._append_logs = append_logs
-        self._lease_lost = lease_lost
-        self._dispatched_state = dispatched_state
-        if strict_config is not None:
-            self._strict_config = strict_config
-        self._on_poll_tick = on_poll_tick
+        with self._io_lock:
+            self._flush_and_clear_stderr_partial_locked(bump_epoch=True)
+            with self._wd_lock:
+                self._watchdog = watchdog
+            self._attempt_dir = attempt_dir
+            self._tracker = tracker
+            self._events_file = events_file
+            self._stderr_file = stderr_file
+            self._append_logs = append_logs
+            self._lease_lost = lease_lost
+            self._dispatched_state = dispatched_state
+            if strict_config is not None:
+                self._strict_config = strict_config
+            self._on_poll_tick = on_poll_tick
         self._last_error_result = None
         self._session_id = None
         self._session_resume_hit = False
@@ -1672,6 +1770,11 @@ class ACPClientSession:
         self._stdin_closed.clear()
         self._msg_queue = queue.Queue()
         self._stdin_queue = queue.Queue()
+        with self._io_lock:
+            self._stderr_partial.clear()
+            self._stderr_oversized = False
+            self._stderr_prev_was_cr = False
+            self._stderr_epoch += 1
         with self._stdin_state_lock:
             self._stdin_writing_since = None
 
@@ -1715,7 +1818,7 @@ class ACPClientSession:
                 self._last_error_result = ACPTurnResult(
                     fallback_to_cli=False,
                     exit_code=137,
-                    stderr_chunks=list(self._stderr_chunks),
+                    stderr_chunks=self._snapshot_stderr_chunks(),
                 )
                 self.close(force_kill=True)
                 return False, "lease_lost"
@@ -1724,7 +1827,7 @@ class ACPClientSession:
                     fallback_to_cli=False,
                     timed_out_reason=status.split(":", 1)[1],
                     exit_code=137,
-                    stderr_chunks=list(self._stderr_chunks),
+                    stderr_chunks=self._snapshot_stderr_chunks(),
                 )
                 self.close(force_kill=True)
                 return False, status
@@ -1802,7 +1905,7 @@ class ACPClientSession:
             self._last_error_result = ACPTurnResult(
                 fallback_to_cli=False,
                 exit_code=137,
-                stderr_chunks=list(self._stderr_chunks),
+                stderr_chunks=self._snapshot_stderr_chunks(),
             )
             return False, "lease_lost"
         if status.startswith("watchdog:"):
@@ -1811,7 +1914,7 @@ class ACPClientSession:
                 fallback_to_cli=False,
                 timed_out_reason=status.split(":", 1)[1],
                 exit_code=137,
-                stderr_chunks=list(self._stderr_chunks),
+                stderr_chunks=self._snapshot_stderr_chunks(),
             )
             return False, status
         if status != "ok" or open_resp is None:
@@ -1887,7 +1990,7 @@ class ACPClientSession:
                     fallback_to_cli=False,
                     session_id=self._session_id,
                     exit_code=137,
-                    stderr_chunks=list(self._stderr_chunks),
+                    stderr_chunks=self._snapshot_stderr_chunks(),
                 )
                 return False, "lease_lost"
             if status.startswith("watchdog:"):
@@ -1897,7 +2000,7 @@ class ACPClientSession:
                     session_id=self._session_id,
                     timed_out_reason=status.split(":", 1)[1],
                     exit_code=137,
-                    stderr_chunks=list(self._stderr_chunks),
+                    stderr_chunks=self._snapshot_stderr_chunks(),
                 )
                 return False, status
             if status != "ok" or cfg_resp is None:
@@ -2003,7 +2106,7 @@ class ACPClientSession:
                 session_id=self._session_id,
                 timed_out_reason=reason,
                 exit_code=137,
-                stderr_chunks=list(self._stderr_chunks),
+                stderr_chunks=self._snapshot_stderr_chunks(),
                 process_warm_hit=bool(process_warm_hit),
                 session_resume_hit=bool(self._session_resume_hit),
             )
@@ -2013,7 +2116,7 @@ class ACPClientSession:
                 fallback_to_cli=False,
                 session_id=self._session_id,
                 exit_code=137,
-                stderr_chunks=list(self._stderr_chunks),
+                stderr_chunks=self._snapshot_stderr_chunks(),
                 process_warm_hit=bool(process_warm_hit),
                 session_resume_hit=bool(self._session_resume_hit),
             )
@@ -2140,7 +2243,7 @@ class ACPClientSession:
             events=list(self._events),
             event_errors=list(self._event_errors),
             tool_outputs=list(self._tool_outputs),
-            stderr_chunks=list(self._stderr_chunks),
+            stderr_chunks=self._snapshot_stderr_chunks(),
             tool_use_count=self._tool_use_count,
             exit_code=exit_code,
             timed_out_reason=timed_out_reason,
@@ -2222,7 +2325,7 @@ class ACPClientSession:
             self._session_resume_hit = False
             self._turn_active = False
 
-        with self._delivery_lock:
+        with self._io_lock:
             events_fh = self._events_fh
             self._events_fh = None
             has_stderr_fh = self._stderr_fh is not None
@@ -2258,7 +2361,8 @@ class ACPClientSession:
                     self._stdin_pipe.close()
                 self._stdin_pipe = None
         finally:
-            with self._delivery_lock:
+            with self._io_lock:
+                self._flush_and_clear_stderr_partial_locked(bump_epoch=True)
                 self._stop_delivery.set()
                 self._attempt_detached = True
                 stderr_fh = self._stderr_fh
@@ -2355,9 +2459,12 @@ class ACPTransportPool:
         self._max_idle = max(0, int(max_idle))
         self._idle_ttl_s = max(0.0, float(idle_ttl_s))
         self._lock = threading.Lock()
+        self._next_lease_token: int = 0
         self._idle: list[tuple[ACPTransportKey, ACPClientSession, float]] = []
         self._idle_ids: set[int] = set()
-        self._checked_out: dict[int, tuple[ACPTransportKey, weakref.ReferenceType[Any] | None]] = {}
+        self._releasing_ids: set[int] = set()
+        self._checked_out: dict[int, tuple[ACPTransportKey, int, int]] = {}
+        self._checked_out_refs: dict[int, weakref.ReferenceType[Any] | None] = {}
 
     @staticmethod
     def _close_sessions(sessions: list[ACPClientSession]) -> None:
@@ -2366,28 +2473,38 @@ class ACPTransportPool:
                 session.close()
 
     def _prune_dead_checkouts_locked(self) -> None:
-        dead = [sid for sid, (_key, ref) in self._checked_out.items() if ref is not None and ref() is None]
+        dead = [
+            sid
+            for sid, ref in self._checked_out_refs.items()
+            if ref is not None and ref() is None
+        ]
         for sid in dead:
             self._checked_out.pop(sid, None)
+            self._checked_out_refs.pop(sid, None)
 
-    def _track_checkout_locked(self, key: ACPTransportKey, session: ACPClientSession) -> None:
+    def _track_checkout_locked(self, key: ACPTransportKey, session: ACPClientSession) -> int:
+        self._next_lease_token += 1
+        token = self._next_lease_token
+        sid = id(session)
         try:
             ref: weakref.ReferenceType[Any] | None = weakref.ref(session)
         except TypeError:
             ref = None
-        self._checked_out[id(session)] = (key, ref)
+        self._checked_out[sid] = (key, token, threading.get_ident())
+        self._checked_out_refs[sid] = ref
+        return token
 
-    def _pop_checkout_locked(self, session: ACPClientSession) -> ACPTransportKey | None:
+    def _peek_checkout_locked(self, session: ACPClientSession) -> tuple[ACPTransportKey, int, int] | None:
         sid = id(session)
         entry = self._checked_out.get(sid)
         if entry is None:
             return None
-        orig_key, ref = entry
+        ref = self._checked_out_refs.get(sid)
         if ref is not None and ref() is not session:
             self._checked_out.pop(sid, None)
+            self._checked_out_refs.pop(sid, None)
             return None
-        self._checked_out.pop(sid, None)
-        return orig_key
+        return entry
 
     def _evict_session_on_eof(self, session: ACPClientSession) -> None:
         removed = False
@@ -2424,13 +2541,14 @@ class ACPTransportPool:
         self._idle = kept
         return evicted
 
-    def acquire(
+    def acquire_with_lease(
         self,
         key: ACPTransportKey,
         factory: Callable[[], ACPClientSession],
-    ) -> tuple[ACPClientSession, bool]:
-        """Return `(session, warm_hit)` for `key`, evicting expired/unhealthy idle transports first."""
+    ) -> tuple[ACPClientSession, bool, int]:
+        """Return `(session, warm_hit, lease_token)` for `key`, evicting expired/unhealthy idle transports first."""
         matched: ACPClientSession | None = None
+        lease_token = 0
         now = time.monotonic()
         with self._lock:
             self._prune_dead_checkouts_locked()
@@ -2449,78 +2567,127 @@ class ACPTransportPool:
                     alive = False
                 if alive:
                     matched = entry_session
-                    self._track_checkout_locked(key, matched)
+                    lease_token = self._track_checkout_locked(key, matched)
                     break
                 to_close.append(entry_session)
         if to_close:
             self._close_sessions(to_close)
         if matched is not None:
-            return matched, True
+            return matched, True, lease_token
         created = factory()
         with self._lock:
-            self._track_checkout_locked(key, created)
-        return created, False
+            lease_token = self._track_checkout_locked(key, created)
+        return created, False, lease_token
+
+    def acquire(
+        self,
+        key: ACPTransportKey,
+        factory: Callable[[], ACPClientSession],
+    ) -> tuple[ACPClientSession, bool]:
+        """Return `(session, warm_hit)` for `key`, evicting expired/unhealthy idle transports first."""
+        session, hit, _lease_token = self.acquire_with_lease(key, factory)
+        return session, hit
+
+    @contextmanager
+    def checkout(
+        self,
+        key: ACPTransportKey,
+        factory: Callable[[], ACPClientSession],
+    ) -> Iterator[tuple[ACPClientSession, bool, int]]:
+        """Context-managed lease yielding `(session, warm_hit, lease_token)` and releasing safely on exit."""
+        session, warm_hit, lease_token = self.acquire_with_lease(key, factory)
+        healthy = False
+        try:
+            yield session, warm_hit, lease_token
+            healthy = True
+        finally:
+            self.release(key, session, healthy=healthy, lease_token=lease_token)
 
     def release(
         self,
         key: ACPTransportKey,
         session: ACPClientSession,
+        healthy: bool = True,
         *,
-        healthy: bool,
+        lease_token: int | None = None,
     ) -> bool:
         """Return a healthy alive transport to the idle pool, or close it if unhealthy/mismatched/disabled."""
         sid = id(session)
+        cur_tid = threading.get_ident()
+        wrong_key = False
         with self._lock:
             self._prune_dead_checkouts_locked()
-            if sid in self._idle_ids:
-                # Duplicate release of an already-pooled session: reject without duplicating or corrupting.
+            if sid in self._idle_ids or sid in self._releasing_ids:
+                # Duplicate release of an already-pooled or in-flight-releasing session: reject safely.
                 return False
-            orig_key = self._pop_checkout_locked(session)
-        if orig_key is not None and orig_key != key:
+            entry = self._peek_checkout_locked(session)
+            if lease_token is not None:
+                if entry is None or entry[1] != lease_token or entry[0] != key:
+                    # Stale or mismatched lease token: refuse without touching or closing any live borrower's session.
+                    return False
+                self._checked_out.pop(sid, None)
+                self._checked_out_refs.pop(sid, None)
+            elif entry is not None:
+                orig_key, _orig_token, owner_tid = entry
+                if owner_tid != cur_tid:
+                    # Legacy release without lease_token from another thread: refuse without stealing/closing live owner.
+                    return False
+                self._checked_out.pop(sid, None)
+                self._checked_out_refs.pop(sid, None)
+                if orig_key != key:
+                    wrong_key = True
+            if not wrong_key:
+                self._releasing_ids.add(sid)
+
+        if wrong_key:
             # Refuse cross-bucket insertion for a transport checked out under a different isolation key.
             self._close_sessions([session])
             return False
 
-        alive = False
-        if healthy and self._max_idle > 0:
-            try:
-                alive = bool(session.is_transport_alive())
-            except Exception:
-                alive = False
-        if not healthy or self._max_idle <= 0 or not alive:
-            self._close_sessions([session])
-            return False
-
-        now = time.monotonic()
-        discard_session = False
-        with self._lock:
-            if sid in self._idle_ids:
+        try:
+            alive = False
+            if healthy and self._max_idle > 0:
+                try:
+                    alive = bool(session.is_transport_alive())
+                except Exception:
+                    alive = False
+            if not healthy or self._max_idle <= 0 or not alive:
+                with self._lock:
+                    self._releasing_ids.discard(sid)
+                self._close_sessions([session])
                 return False
-            raced_key = self._pop_checkout_locked(session)
-            if raced_key is not None and raced_key != key:
-                discard_session = True
-                to_close: list[ACPClientSession] = []
-            elif isinstance(session, _REAL_ACP_CLIENT_SESSION) and session._arm_idle_eof_callback(
-                self._evict_session_on_eof
-            ):
-                discard_session = True
-                to_close = []
-            else:
-                to_close = self._evict_expired_locked(now)
-                while len(self._idle) >= self._max_idle:
-                    _old_key, old_session, _old_ts = self._idle.pop(0)
-                    self._idle_ids.discard(id(old_session))
-                    if isinstance(old_session, _REAL_ACP_CLIENT_SESSION):
-                        old_session._arm_idle_eof_callback(None)
-                    to_close.append(old_session)
-                self._idle.append((key, session, now))
-                self._idle_ids.add(sid)
-        if discard_session:
-            self._close_sessions([session])
-            return False
-        if to_close:
-            self._close_sessions(to_close)
-        return True
+
+            now = time.monotonic()
+            discard_session = False
+            with self._lock:
+                self._releasing_ids.discard(sid)
+                if sid in self._idle_ids or self._peek_checkout_locked(session) is not None:
+                    return False
+                if isinstance(session, _REAL_ACP_CLIENT_SESSION) and session._arm_idle_eof_callback(
+                    self._evict_session_on_eof
+                ):
+                    discard_session = True
+                    to_close: list[ACPClientSession] = []
+                else:
+                    to_close = self._evict_expired_locked(now)
+                    while len(self._idle) >= self._max_idle:
+                        _old_key, old_session, _old_ts = self._idle.pop(0)
+                        self._idle_ids.discard(id(old_session))
+                        if isinstance(old_session, _REAL_ACP_CLIENT_SESSION):
+                            old_session._arm_idle_eof_callback(None)
+                        to_close.append(old_session)
+                    self._idle.append((key, session, now))
+                    self._idle_ids.add(sid)
+            if discard_session:
+                self._close_sessions([session])
+                return False
+            if to_close:
+                self._close_sessions(to_close)
+            return True
+        except BaseException:
+            with self._lock:
+                self._releasing_ids.discard(sid)
+            raise
 
     def evict_idle(self) -> int:
         """Close and remove all expired or dead idle transports; return the number evicted."""
@@ -2673,7 +2840,16 @@ def run_acp_turn(
         disable_shell_tools=bool(disable_shell_tools),
     )
 
-    session, warm_hit = pool.acquire(key, _make_session)
+    session, warm_hit, lease_token = pool.acquire_with_lease(key, _make_session)
+    released = False
+
+    def _release_once(*, is_healthy: bool) -> None:
+        nonlocal released
+        if released:
+            return
+        released = True
+        pool.release(key, session, healthy=is_healthy, lease_token=lease_token)
+
     if not _supports_pooled_lifecycle(session):
         try:
             return session.run_turn(
@@ -2683,7 +2859,7 @@ def run_acp_turn(
                 resume_session_id=resume_session_id,
             )
         finally:
-            pool.release(key, session, healthy=False)
+            _release_once(is_healthy=False)
 
     healthy = False
     force_kill = False
@@ -2747,12 +2923,9 @@ def run_acp_turn(
                 return session._fallback_result(f"pre-turn exception: {type(exc).__name__}: {exc}")
             raise
         finally:
-            if not healthy:
-                if force_kill:
-                    session._transport_dirty = True
-                pool.release(key, session, healthy=False)
-            else:
-                pool.release(key, session, healthy=True)
+            if not healthy and force_kill:
+                session._transport_dirty = True
+            _release_once(is_healthy=healthy)
     except Exception as exc:
         if getattr(session, "_turn_dispatched", False):
             with suppress(AttributeError, TypeError):

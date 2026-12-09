@@ -60,6 +60,19 @@ class PartitionPlan(BaseModel):
     warnings: list[str] = Field(default_factory=list)
 
 
+def _reject_unsafe_repo_path(candidate: str, *, raw: str, field_name: str) -> None:
+    """Reject UNC prefixes, absolute paths, Windows drive prefixes, and drive-like segments."""
+    if candidate.startswith("//"):
+        raise ValueError(f"invalid_{field_name}: UNC path not allowed: {raw!r}")
+    if candidate.startswith("/"):
+        raise ValueError(f"invalid_{field_name}: absolute path not allowed: {raw!r}")
+    if _WINDOWS_DRIVE_RE.match(candidate):
+        raise ValueError(f"invalid_{field_name}: Windows drive prefix not allowed: {raw!r}")
+    for seg in candidate.split("/"):
+        if seg and _WINDOWS_DRIVE_RE.match(seg):
+            raise ValueError(f"invalid_{field_name}: Windows drive prefix not allowed: {raw!r}")
+
+
 def _normalize_repo_pattern(
     raw: str, *, field_name: str, allow_dot_as_wildcard: bool
 ) -> str:
@@ -71,10 +84,7 @@ def _normalize_repo_pattern(
     text = raw.strip().replace("\\", "/")
     if not text:
         raise ValueError(f"invalid_{field_name}: empty path")
-    if text.startswith("/"):
-        raise ValueError(f"invalid_{field_name}: absolute path not allowed: {raw!r}")
-    if _WINDOWS_DRIVE_RE.match(text):
-        raise ValueError(f"invalid_{field_name}: Windows drive prefix not allowed: {raw!r}")
+    _reject_unsafe_repo_path(text, raw=raw, field_name=field_name)
 
     raw_segments = [seg for seg in text.split("/") if seg]
     seen_glob = False
@@ -88,6 +98,7 @@ def _normalize_repo_pattern(
 
     had_trailing_slash = text.endswith("/")
     normalized = posixpath.normpath(text)
+    _reject_unsafe_repo_path(normalized, raw=raw, field_name=field_name)
     if normalized == ".." or normalized.startswith("../"):
         raise ValueError(f"invalid_{field_name}: path escapes repo root: {raw!r}")
     if normalized == ".":

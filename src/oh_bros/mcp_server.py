@@ -27,6 +27,7 @@ import inspect
 import json
 import math
 import os
+import re
 import shutil
 import sqlite3
 import stat
@@ -85,7 +86,13 @@ from oh_bros.storage.mission_view import (
     update_mission_file,
     write_task_triage_snapshot,
 )
-from oh_bros.storage.sqlite_ledger import ACTIVE_SCOPE_STATES, ConflictError, Ledger, ScopeConflictError
+from oh_bros.storage.sqlite_ledger import (
+    ACTIVE_SCOPE_STATES,
+    ConflictError,
+    Ledger,
+    ScopeConflictError,
+    normalize_project_root,
+)
 from oh_bros.workspace.context_pack import _win32_final_path_for_fd
 from oh_bros.workspace.feature_partitioner import (
     ContractStageSpec,
@@ -340,18 +347,30 @@ def _cwd_inside_worker_worktree() -> bool:
     return False
 
 
+_FALLBACK_RUN_ID_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,127}")
+_FALLBACK_RESERVED_RUN_ID_RE = re.compile(
+    r"^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?$", re.IGNORECASE
+)
+
+
 def _fallback_validate_run_id(run_id: str) -> str:
-    rid = run_id.strip()
+    """Mirror `sqlite_ledger.validate_run_id` when the ledger module is unavailable (staged rollouts)."""
+    if not isinstance(run_id, str):
+        raise ValueError(f"Invalid run_id: {run_id!r}")
+    if run_id.rstrip(". ") != run_id:
+        raise ValueError(f"Invalid run_id {run_id!r}: trailing '.' or whitespace is not allowed.")
     if (
-        not rid
-        or len(rid) > 128
-        or rid in (".", "..")
-        or any(ch in rid for ch in '/\\:*?"<>|\x00')
-        or not all(ch.isalnum() or ch in "._-" for ch in rid)
-        or rid.startswith(".")
+        not _FALLBACK_RUN_ID_RE.fullmatch(run_id)
+        or ".." in run_id
+        or any(ch in run_id for ch in '/\\:*?"<>|\x00')
+        or _FALLBACK_RESERVED_RUN_ID_RE.fullmatch(run_id)
     ):
-        raise ValueError(f"Invalid run_id {run_id!r}: use 1-128 chars of [A-Za-z0-9._-].")
-    return rid
+        raise ValueError(
+            f"Invalid run_id {run_id!r}: use 1-128 chars of [A-Za-z0-9._-] starting with an "
+            "alphanumeric or '_', with no '..', path separators, drive prefix, trailing dot/whitespace, "
+            "or Windows reserved device name."
+        )
+    return run_id
 
 
 def _validated_run_id(run_id: Any, paths: OhBrosPaths) -> str:
@@ -966,7 +985,13 @@ def _check_task_shift_left_gate(run_id: str, review_target: str, ledger: Ledger)
 
 
 def _check_review_target_verified(
-    run_id: str, review_target: str, proj: Path, ledger: Ledger, paths: OhBrosPaths,
+    run_id: str,
+    review_target: str,
+    proj: Path,
+    ledger: Ledger,
+    paths: OhBrosPaths,
+    *,
+    allow_deferred_integration: bool = False,
 ) -> str | None:
     if review_target == "workspace_diff":
         return None
@@ -975,6 +1000,10 @@ def _check_review_target_verified(
         if run_row is None:
             return None
         gate = _evaluate_release_gate(run_row, paths.runs_dir / run_id, ledger)
+        # A deferred batch verification is an explicit pending marker, never a silent bypass: preparation
+        # may continue ONLY with zero active failures AND a real deferred-verification marker present.
+        if allow_deferred_integration and not gate["active_failures"] and gate["verification_deferred"]:
+            return None
         if gate["active_failures"] or (gate["effective_checks"] and not gate["proof_ok"]):
             return "Integration verification is missing or failed for current state and spec."
         return None
@@ -1026,8 +1055,15 @@ def _check_review_target_verified(
     return None
 
 
-def _cleanup_aborted_prepared_task(ledger: Ledger, task_id: str, run_dir: Path) -> None:
-    """Delete an unclaimed PREPARED task row (plus leases/ratchet) and its task artifact directory."""
+def _cleanup_aborted_prepared_task(ledger: Ledger, task_id: str, run_dir: Path) -> bool:
+    """Delete an unclaimed PREPARED task row (plus leases/ratchet) and its task artifact directory.
+
+    Returns True only when the SQLite transaction succeeded AND actually deleted the task row. The
+    artifact directory is removed only in that case, so a failed rollback can never destroy task data
+    for a row that still exists. A symlinked task directory (e.g. pointing at a sibling task) is
+    never followed/deleted.
+    """
+    deleted = False
     try:
         with ledger._tx(immediate=True) as conn:
             unclaimed = conn.execute(
@@ -1035,23 +1071,103 @@ def _cleanup_aborted_prepared_task(ledger: Ledger, task_id: str, run_dir: Path) 
                 (task_id, TaskState.PREPARED.value),
             ).fetchone()
             if unclaimed is None:
-                return
+                return False
             conn.execute("DELETE FROM risk_ratchet WHERE task_id = ?", (task_id,))
             conn.execute("DELETE FROM scope_leases WHERE task_id = ?", (task_id,))
             conn.execute(
                 "DELETE FROM tasks WHERE task_id = ? AND state = ? AND revision = 1 AND attempt = 0",
                 (task_id, TaskState.PREPARED.value),
             )
+            deleted = True
     except sqlite3.Error:
-        pass
+        return False
+    if not deleted:
+        return False
     try:
         # `triage.json` / native workspace metadata make the directory non-empty: `rmdir()` would leak it.
         tasks_root = (run_dir / "tasks").resolve()
-        task_dir = (tasks_root / task_id).resolve()
-        if task_dir.parent == tasks_root and task_dir.is_dir():
+        task_dir = tasks_root / task_id
+        if (
+            not is_reparse_or_symlink(task_dir)
+            and task_dir.name == task_id
+            and task_dir.parent.resolve() == tasks_root
+            and task_dir.is_dir()
+        ):
             shutil.rmtree(task_dir, ignore_errors=True)
     except OSError:
         pass
+    return True
+
+
+def _remove_created_native_worktree(worktree_path: object, project_root: Path, paths: OhBrosPaths) -> None:
+    """Remove a native worktree allocated by this prepare_dag batch, strictly inside the worktree root.
+
+    Never touches `project_root`, the worktree root itself, or anything outside it.
+    """
+    raw = str(worktree_path or "").strip()
+    if not raw:
+        return
+    try:
+        worktree = Path(raw).expanduser().resolve()
+        project = Path(project_root).expanduser().resolve()
+        worktree_root = resolve_worktree_root(project, paths=paths).resolve()
+    except (OSError, RuntimeError, ValueError):
+        return
+    if worktree == worktree_root or worktree == project:
+        return
+    if not worktree.is_relative_to(worktree_root) or worktree.is_relative_to(project):
+        return
+    if worktree.is_symlink() or not worktree.is_dir():
+        return
+    shutil.rmtree(worktree, ignore_errors=True)
+
+
+def _rollback_created_tasks(
+    ledger: Ledger,
+    created_ids: list[str],
+    *,
+    run_id: str,
+    project_root: Path,
+    paths: OhBrosPaths,
+) -> list[str]:
+    """Roll back ONLY tasks created by this call; return `rollback_incomplete` diagnostics.
+
+    Concurrently claimed tasks cannot be row-deleted by `_cleanup_aborted_prepared_task`; they are
+    explicitly cancelled so a failed batch never leaves a silently running orphan.
+    """
+    problems: list[str] = []
+    seen: set[str] = set()
+    for task_id in reversed(list(created_ids)):
+        if task_id in seen:
+            continue
+        seen.add(task_id)
+        row = ledger.get_task(task_id)
+        if row is None:
+            continue
+        concurrently_claimed = int(row.get("revision") or 1) > 1 or int(row.get("attempt") or 0) > 0
+        _remove_created_native_worktree(row.get("worktree_path"), project_root, paths)
+        deleted = _cleanup_aborted_prepared_task(ledger, task_id, paths.runs_dir / run_id)
+        remaining = ledger.get_task(task_id)
+        if remaining is None:
+            continue
+        if concurrently_claimed:
+            try:
+                ledger.record_decision(
+                    run_id=run_id,
+                    task_id=task_id,
+                    expected_revision=int(remaining["revision"]),
+                    decision=DecisionKind.CANCEL,
+                    override_reason="prepare_dag_rollback",
+                )
+            except (ConflictError, KeyError, TypeError, ValueError) as exc:
+                problems.append(f"{task_id}: cancel failed: {exc}")
+            else:
+                after = ledger.get_task(task_id)
+                if after is not None and str(after.get("state")) != TaskState.CANCELLED.value:
+                    problems.append(f"{task_id}: concurrently claimed task still active")
+        elif not deleted:
+            problems.append(f"{task_id}: cleanup skipped (state={remaining.get('state')})")
+    return problems
 
 
 def _ensure_replay_triage_snapshot(
@@ -1158,6 +1274,7 @@ def oh_bros_prepare(
     max_inner_heal: int | None = None,
     allow_dependency_changes: bool = False,
     safety_override_reason: str | None = None,
+    allow_deferred_integration: bool = False,
 ) -> str:
     """Idempotently prepare and route a task (`run_id + request_id`).
     Omit `agent`/`model`/`tier` for automatic `role x risk -> tier` routing; pin with `agent`/`model`/`tier`
@@ -1365,7 +1482,16 @@ def oh_bros_prepare(
 
     # Gate 4b: Verification-Before-Review Lock (blocks unverified or failed review targets)
     if role_enum == TaskRole.VERIFY_REVIEW and review_target and not safety_override:
-        if (review_block := _check_review_target_verified(run_id, review_target, contract_root, ledger, paths)) is not None:
+        if (
+            review_block := _check_review_target_verified(
+                run_id,
+                review_target,
+                contract_root,
+                ledger,
+                paths,
+                allow_deferred_integration=bool(allow_deferred_integration),
+            )
+        ) is not None:
             return _err("review_blocked_unverified", detail=review_block)
 
     # Auto-build sanitized blind review pack & auto-exclude implementer families
@@ -1722,7 +1848,12 @@ def _plan_waves(plan: PartitionPlan) -> list[list[str]]:
 
 
 def _fit_prepare_dag_payload(payload: dict[str, Any]) -> dict[str, Any]:
-    """Shrink verbose plan prose before `cap_mcp_json` so maps/refs can never be trimmed away."""
+    """Shrink verbose plan prose before `cap_mcp_json` so the authoritative `plan_ref` always survives.
+
+    The full plan (including `slice_task_map` and `waves`) is always written to `<run_dir>/dag_plan.json`.
+    If even the compact receipt exceeds 4 KiB (e.g. a 120-slice DAG), the large maps are dropped and
+    `_truncated` is set, but `plan_ref` is NEVER removed.
+    """
     if _json_bytes(payload) <= MCP_MAX_BYTES:
         return payload
     trimmed = dict(payload)
@@ -1749,6 +1880,21 @@ def _fit_prepare_dag_payload(payload: dict[str, Any]) -> dict[str, Any]:
         for task in trimmed.get("tasks", [])
         if isinstance(task, dict)
     ]
+    if _json_bytes(trimmed) <= MCP_MAX_BYTES:
+        return trimmed
+    # 4 KiB cap reached: drop the large maps first, always keep the on-disk plan reference.
+    trimmed.pop("waves", None)
+    trimmed.pop("slice_task_map", None)
+    trimmed["_truncated"] = True
+    trimmed["plan_ref"] = payload["plan_ref"]
+    trimmed["tasks"] = [
+        {key: value for key, value in task.items() if key in ("slice_id", "task_id")}
+        for task in trimmed.get("tasks", [])
+        if isinstance(task, dict)
+    ]
+    if _json_bytes(trimmed) <= MCP_MAX_BYTES:
+        return trimmed
+    trimmed.pop("tasks", None)
     return trimmed
 
 
@@ -1775,6 +1921,22 @@ def oh_bros_prepare_dag(
         run_id = _validated_run_id(run_id, paths)
     except (ValueError, TypeError) as exc:
         return _err(str(exc))
+
+    ledger = Ledger(paths.db_path)
+    existing_run = ledger.get_run(run_id)
+    if existing_run is not None:
+        # The ledger binds a run_id to exactly one repo; preparing B under A's run_id would write
+        # B's dag_plan.json while every task/lease still belongs to A.
+        try:
+            existing_root = normalize_project_root(str(existing_run["project_root"]))
+            requested_root = normalize_project_root(project_root)
+        except (OSError, RuntimeError, TypeError, ValueError) as exc:
+            return _err(f"project_root_mismatch: {exc}")
+        if existing_root != requested_root:
+            return _err(
+                f"project_root_mismatch: run '{run_id}' is bound to "
+                f"{existing_run['project_root']!r}, not {project_root!r}."
+            )
 
     try:
         module_slices = [
@@ -1803,17 +1965,26 @@ def oh_bros_prepare_dag(
     except (ValueError, TypeError) as exc:
         return _err(str(exc))
 
-    ledger = Ledger(paths.db_path)
+    # Pre-validate every slice BEFORE creating any task, so a bad later slice cannot strand earlier
+    # prepared tasks (or their native worktrees) waiting for a rollback.
+    for module in plan.stage1_slices:
+        if module.access == AccessMode.WRITE and (
+            not module.write_scope or _has_invalid_write_scope(module.write_scope)
+        ):
+            return _err(f"prepare_dag_failed: invalid_write_scope: {module.slice_id.strip()}")
+
+    try:
+        project_root_path = Path(project_root).expanduser().resolve()
+    except (OSError, RuntimeError, ValueError) as exc:
+        return _err(f"invalid_project_root: {exc}")
+
     created: list[str] = []
     slice_task_map: dict[str, str] = {}
     tasks: list[dict[str, Any]] = []
-    current_request_id: str | None = None
     waves: list[list[str]] = []
     plan_ref = paths.runs_dir / run_id / "dag_plan.json"
 
     def prepare_one(request_id: str, **kwargs: Any) -> dict[str, Any]:
-        nonlocal current_request_id
-        current_request_id = request_id
         raw = oh_bros_prepare(
             run_id=run_id,
             request_id=request_id,
@@ -1824,12 +1995,17 @@ def oh_bros_prepare_dag(
             receipt = json.loads(raw)
         except (TypeError, ValueError, RecursionError) as exc:
             raise RuntimeError(f"invalid prepare receipt: {exc}") from None
-        if not isinstance(receipt, dict) or not receipt.get("ok"):
+        if not isinstance(receipt, dict):
+            raise RuntimeError("invalid prepare receipt: not a JSON object")
+        # Track only tasks this call ACTUALLY created (`created=True`), even if a later step reports
+        # failure, so rollback never touches a pre-existing task returned by an idempotency conflict.
+        reported_task_id = receipt.get("task_id")
+        if receipt.get("created") is True and isinstance(reported_task_id, str) and reported_task_id:
+            if reported_task_id not in created:
+                created.append(reported_task_id)
+        if not receipt.get("ok"):
             error = receipt.get("error") if isinstance(receipt, dict) else "task preparation failed"
             raise RuntimeError(str(error))
-        task_id = str(receipt["task_id"])
-        if receipt.get("created") and task_id not in created:
-            created.append(task_id)
         return receipt
 
     try:
@@ -1898,18 +2074,16 @@ def oh_bros_prepare_dag(
                 ensure_ascii=False,
             ),
         )
-    except Exception as exc:  # roll back both the failed task and every prior task from this batch
-        cleanup_ids = list(reversed(created))
-        if current_request_id:
-            for task in ledger.list_tasks(run_id):
-                if str(task.get("request_id") or "") == current_request_id:
-                    cleanup_ids.append(str(task["task_id"]))
-        seen: set[str] = set()
-        for task_id in cleanup_ids:
-            if task_id in seen:
-                continue
-            seen.add(task_id)
-            _cleanup_aborted_prepared_task(ledger, task_id, paths.runs_dir / run_id)
+    except Exception as exc:  # roll back ONLY the tasks this call actually created
+        problems = _rollback_created_tasks(
+            ledger,
+            created,
+            run_id=run_id,
+            project_root=project_root_path,
+            paths=paths,
+        )
+        if problems:
+            return _err(f"prepare_dag_failed: {exc}", rollback_incomplete=problems[:10])
         return _err(f"prepare_dag_failed: {exc}")
 
     response = {

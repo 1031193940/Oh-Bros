@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import shutil
 import sqlite3
@@ -173,6 +174,15 @@ def _ensure_git_integration_env(
                 f"Integration worktree HEAD lost merged commit {commit_sha[:12]} ({worktree}); "
                 "refusing to verify or hydrate a rolled-back integration tree."
             ) from exc
+    # Ancestry alone tolerates arbitrary extra commits on top of the recorded integration head.  A
+    # zero-new-task verification must only ever vouch for the exact tree the ledger recorded.
+    expected_head = merged_commits[-1] if merged_commits else str(run["base_commit"])
+    actual_head = _git_revision(worktree)
+    if actual_head != expected_head:
+        raise ValueError(
+            f"Integration worktree HEAD {actual_head[:12]} is not the last recorded integration "
+            f"commit {expected_head[:12]} ({worktree}); unlogged commits must be removed first."
+        )
     if not run.get("integration_worktree") or not run.get("integration_branch"):
         ledger.set_run_integration_info(run_id, branch=branch, worktree=str(worktree))
     return branch, worktree
@@ -183,6 +193,20 @@ _DIFF_OPTIONS = ("--binary", "--full-index", "--no-ext-diff", "--no-textconv", "
 _HYDRATION_DIRS = (".venv", "node_modules", ".oh-bros-cargo-target")
 _DEFERRED_MARKER = ".oh-bros-verify-deferred.json"
 _HOOK_JOIN_TIMEOUT_S = 300.0
+# Hydration / harness scratch entries are expected inside a verification worktree.  Anything else
+# reported by `git status` means the tested tree may differ from a clean checkout of HEAD.
+_GIT_STATUS_IGNORED_DIRS = frozenset(
+    {
+        ".venv", "node_modules", ".oh-bros-cargo-target", "__pycache__",
+        ".pytest_cache", ".mypy_cache", ".ruff_cache", ".hypothesis",
+    }
+)
+_GIT_STATUS_IGNORED_NAMES = frozenset(
+    {
+        ".oh-bros-hydrate.stamp", ".oh-bros-verify-deferred.json",
+        ".oh-bros-proof.json", ".oh-bros-failed.json",
+    }
+)
 
 
 def _hook_join_timeout() -> float:
@@ -194,7 +218,66 @@ def _hook_join_timeout() -> float:
         value = float(raw)
     except ValueError:
         return _HOOK_JOIN_TIMEOUT_S
-    return value if value > 0 else _HOOK_JOIN_TIMEOUT_S
+    if not math.isfinite(value) or value <= 0:
+        return _HOOK_JOIN_TIMEOUT_S
+    return value
+
+
+def _path_relative_to(path: Path, root: Path) -> bool:
+    try:
+        path.relative_to(root)
+    except ValueError:
+        return False
+    return True
+
+
+def _non_git_worktree_error(project_root: Path, run_dir: Path, integration_worktree: Path) -> str | None:
+    """Fail-closed isolation check for the non-Git integration snapshot.
+
+    Verification may hydrate and execute shell checks inside this directory, so it must never be the
+    live project root nor a path outside `runs/<run_id>/integration/`.
+    """
+    try:
+        project = project_root.resolve()
+        worktree = integration_worktree.resolve()
+        integration_dir = (run_dir / "integration").resolve()
+    except OSError as exc:
+        return f"Unable to resolve the integration worktree: {exc}"
+    if worktree == project or _path_relative_to(worktree, project):
+        return (
+            f"Integration worktree {worktree} is not isolated from project root {project}; "
+            "refusing to hydrate or run checks in the live workspace."
+        )
+    if worktree != integration_dir and not _path_relative_to(worktree, integration_dir):
+        return (
+            f"Integration worktree {worktree} is outside the isolated run integration directory "
+            f"{integration_dir}; refusing to hydrate or run checks."
+        )
+    return None
+
+
+def _git_status_path_is_scratch(path: str) -> bool:
+    rel = path.replace("\\", "/").strip().strip('"')
+    parts = [part for part in rel.split("/") if part not in ("", ".")]
+    if not parts:
+        return True
+    if any(part in _GIT_STATUS_IGNORED_DIRS for part in parts):
+        return True
+    return parts[-1] in _GIT_STATUS_IGNORED_NAMES
+
+
+def _unexpected_git_status(worktree: Path) -> list[str]:
+    """Unexpected dirty/untracked entries, so a proof never vouches for a tree that differs from HEAD."""
+    raw = _git(worktree, "status", "--porcelain=v1", "--untracked-files=all", "--no-renames")
+    unexpected: list[str] = []
+    for line in raw.decode("utf-8", errors="replace").splitlines():
+        if len(line) < 4:
+            if line.strip():
+                unexpected.append(line.strip())
+            continue
+        if not _git_status_path_is_scratch(line[3:]):
+            unexpected.append(line)
+    return unexpected
 
 
 def _deferred_marker_path(run_dir: Path) -> Path:
@@ -555,6 +638,7 @@ def integrate_batch(
             max_parallel_checks=max_parallel_checks,
             verify_without_new_merges=True,
             parallel_hook=parallel_hook,
+            batch_mode=True,
         )
         outcome.batch_mode = True
         outcome.verification_deferred = False
@@ -570,6 +654,7 @@ def _drain(
     max_parallel_checks: int = 4,
     verify_without_new_merges: bool = False,
     parallel_hook: Callable[[Path, str, str], Any] | None = None,
+    batch_mode: bool = False,
 ) -> IntegrationOutcome:
     run_id = run["run_id"]
     project_root = Path(run["project_root"])
@@ -684,6 +769,7 @@ def _drain(
             run_dir,
             max_parallel_checks=max_parallel_checks,
             parallel_hook=parallel_hook,
+            batch_mode=batch_mode,
         )
     elif outcome.integration_worktree:
         int_wt_path = Path(outcome.integration_worktree)
@@ -725,7 +811,9 @@ def _non_git_unlisted_drift(run_dir: Path, int_wt: Path) -> list[str]:
     baseline = run_dir / "baseline_snapshot"
     manifest_path = run_dir / "integration" / "manifest.json"
     if not baseline.is_dir():
-        return []
+        # Without the pre-dispatch baseline we cannot tell whether unlisted files drifted; never
+        # report "no drift" for an unverifiable tree.
+        return ["<baseline-snapshot-missing>"]
     listed: set[str] = set()
     if manifest_path.is_file():
         try:
@@ -748,6 +836,26 @@ def _non_git_unlisted_drift(run_dir: Path, int_wt: Path) -> list[str]:
     return sorted(drift)
 
 
+def _non_git_apply_unlisted_drift(run_dir: Path, project_root: Path, listed: set[str]) -> list[str]:
+    """Unlisted dependency/baseline files that changed in the live project since the baseline.
+
+    Applying the manifest would otherwise bless a main workspace whose dependency/baseline files no
+    longer match what the integration snapshot was verified against.
+    """
+    baseline = run_dir / "baseline_snapshot"
+    if not baseline.is_dir():
+        raise ValueError(
+            "Missing pre-dispatch baseline snapshot; cannot verify unlisted dependency drift before apply."
+        )
+    baseline_hashes = snapshot_directory_hashes(baseline)
+    project_hashes = snapshot_directory_hashes(project_root)
+    drift = [
+        rel for rel, digest in baseline_hashes.items()
+        if rel not in listed and project_hashes.get(rel) != digest
+    ]
+    return sorted(drift)
+
+
 def _verify_integration(
     run: dict[str, Any],
     ledger: Ledger,
@@ -756,6 +864,7 @@ def _verify_integration(
     *,
     max_parallel_checks: int = 4,
     parallel_hook: Callable[[Path, str, str], Any] | None = None,
+    batch_mode: bool = False,
 ) -> None:
     """Run ONE authoritative integration verification pass (optionally overlapped with a review hook).
 
@@ -769,13 +878,33 @@ def _verify_integration(
     assert outcome.integration_worktree is not None
     int_wt_path = Path(outcome.integration_worktree)
     contract = load_project_contract(project_root)
-    integrated_writers = _integrated_write_tasks(ledger.list_tasks(run_id))
+    tasks = ledger.list_tasks(run_id)
+    integrated_writers = _integrated_write_tasks(tasks)
+    merged_log_ids = {
+        str(row["task_id"]) for row in ledger.list_integrations(run_id) if row.get("status") == "merged"
+    }
+    scoped_writers = _scoped_write_tasks(tasks, merged_log_ids)
     spec_digest = compute_spec_digest([brief for _, brief in integrated_writers])
     state_id = _integration_state_id(run_dir, int_wt_path, git=bool(base))
     changed_files = _integrated_changed_files(run_dir, int_wt_path, base_commit=base)
-    outcome.verification_runs_count = 1
+    outcome.verification_runs_count = 0
     verification_failure = run_dir / "integration" / "verification-failure.txt"
     proof_path = run_dir / "integration" / "proof.json"
+
+    # Fail-closed prologue: a crash during checks or inside `parallel_hook` must never leave the
+    # previous green proof (file or ledger row) usable for this integration state.
+    try:
+        _mark_verification_deferred(run_dir, run_id, state_id)
+    except OSError:
+        pass
+    _remove_proof_file(proof_path)
+    try:
+        ledger.record_integration_verification(
+            run_id, integration_state_id=state_id, spec_digest=spec_digest,
+            passed=False, checks=[], detail="Integration verification in progress.",
+        )
+    except (sqlite3.Error, KeyError, OSError, ValueError):
+        pass
 
     hook_thread: Thread | None = None
     hook_error: BaseException | None = None
@@ -793,6 +922,11 @@ def _verify_integration(
     def _attempt_verification() -> list[dict[str, Any]]:
         checks_dicts: list[dict[str, Any]] = []
         if not base:
+            isolation_error = _non_git_worktree_error(project_root, run_dir, int_wt_path)
+            if isolation_error:
+                outcome.verification_passed = False
+                outcome.verification_detail = isolation_error
+                return checks_dicts
             drift = _non_git_unlisted_drift(run_dir, int_wt_path)
             if drift:
                 outcome.verification_passed = False
@@ -802,16 +936,27 @@ def _verify_integration(
                     + (" ..." if len(drift) > 10 else "")
                 )
                 return checks_dicts
+        else:
+            dirty = _unexpected_git_status(int_wt_path)
+            if dirty:
+                outcome.verification_passed = False
+                outcome.verification_detail = (
+                    "Integration worktree is dirty or contains unexpected untracked files before "
+                    "verification: " + "; ".join(dirty[:10]) + (" ..." if len(dirty) > 10 else "")
+                )
+                return checks_dicts
         pre_hydrate = None if base else snapshot_directory_hashes(int_wt_path)
         hydration = hydrate_workspace(project_root=project_root, work_dir=int_wt_path, read_only=False,
                                       attempt_dir=run_dir / "integration" / "hydration", contract=contract)
         if not hydration.ok:
             outcome.verification_passed = False
             outcome.verification_detail = f"Integration hydration failed: {hydration.error}"
-        elif base and _git(int_wt_path, "status", "--porcelain=v1", "--untracked-files=no"):
+        elif base and (dirty := _unexpected_git_status(int_wt_path)):
             outcome.verification_passed = False
             outcome.verification_detail = (
-                "Hydration modified tracked files in integration worktree; refusing to vouch for uncommitted mutations."
+                "Hydration modified tracked files or created unexpected untracked files in the "
+                "integration worktree; refusing to vouch for a tree that differs from HEAD: "
+                + "; ".join(dirty[:10]) + (" ..." if len(dirty) > 10 else "")
             )
         elif pre_hydrate is not None and any(
             post.get(rel) != digest
@@ -829,6 +974,19 @@ def _verify_integration(
             except ValueError as exc:
                 outcome.verification_passed, outcome.verification_detail = False, f"Integration check conflict: {exc}"
                 effective_checks, merged_frozen = [], []
+            if not effective_checks and outcome.verification_passed:
+                if batch_mode and scoped_writers:
+                    # Batch verification with write tasks but zero executable checks proves nothing.
+                    outcome.verification_passed = False
+                    outcome.verification_detail = (
+                        "No executable verification checks configured for batch verification"
+                    )
+                else:
+                    # Legacy per-accept path: a checkless LOW-risk write may still be accepted, but it
+                    # never claims a verification run actually happened.
+                    outcome.verification_detail = (
+                        "No executable verification checks configured; legacy checkless verification."
+                    )
             if effective_checks and outcome.verification_passed:
                 try:
                     freeze_dir = _resolve_integration_freeze_dir(
@@ -859,6 +1017,7 @@ def _verify_integration(
                             )
                             if cached is not None:
                                 baseline_map[check.id] = cached
+                    outcome.verification_runs_count = 1
                     ver = verify_with_frozen_overlay(
                         work_dir=int_wt_path, project_root=project_root, checks=effective_checks,
                         contract=contract, freeze_dir=freeze_dir, baseline_map=baseline_map,
@@ -874,6 +1033,15 @@ def _verify_integration(
                         if ver.unrestored_artifacts:
                             details.append(f"unrestored_artifacts={ver.unrestored_artifacts}")
                         outcome.verification_detail = "Integration verification failed (" + ", ".join(details) + ")"
+            if outcome.verification_passed and base:
+                dirty_after = _unexpected_git_status(int_wt_path)
+                if dirty_after:
+                    outcome.verification_passed = False
+                    outcome.verification_detail = (
+                        "Integration checks left the worktree dirty or created unexpected untracked "
+                        "files; refusing to sign a proof that differs from HEAD: "
+                        + "; ".join(dirty_after[:10]) + (" ..." if len(dirty_after) > 10 else "")
+                    )
         return checks_dicts
 
     verification_error: BaseException | None = None
@@ -1483,6 +1651,15 @@ def _apply_snapshot(run: dict[str, Any], run_dir: Path, mode: str, ledger: Ledge
         run = recovered_run
     files = json.loads(manifest.read_text("utf-8"))["files"]
     changes = {rel: (info["baseline_sha256"], info["new_sha256"]) for rel, info in files.items()}
+    # Non-Git apply must also refuse a main workspace whose unlisted dependency/baseline files
+    # drifted after the snapshot was verified, even though only manifest-listed files are written.
+    unlisted_drift = _non_git_apply_unlisted_drift(run_dir, project, set(files))
+    if unlisted_drift:
+        raise ValueError(
+            "Main workspace unlisted dependency drift since baseline: "
+            + ", ".join(unlisted_drift[:10])
+            + (" ..." if len(unlisted_drift) > 10 else "")
+        )
     receipt = run_dir / "rollback_manifest.json"
     if run["applied_state"] == "applied":
         previous = json.loads(receipt.read_text("utf-8"))["ops"]

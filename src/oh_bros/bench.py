@@ -182,6 +182,24 @@ def _remove_bench_temp(path: Path, errors: list[str]) -> None:
         errors.append(f"{path}: {exc}")
 
 
+@contextmanager
+def _bench_temp_dir(prefix: str, cleanup_errors: list[str]) -> Iterator[Path]:
+    """Short-prefixed temp tree under `_bench_temp_base()`, always removed via `_remove_bench_temp`."""
+    root = Path(tempfile.mkdtemp(prefix=prefix, dir=_bench_temp_base()))
+    try:
+        yield root
+    finally:
+        _remove_bench_temp(root, cleanup_errors)
+
+
+def _finalize_bench_report(report: dict[str, Any], cleanup_errors: list[str]) -> dict[str, Any]:
+    """Fail the suite closed when temp cleanup left anything behind."""
+    if cleanup_errors:
+        report["ok"] = False
+        report["temp_cleanup_errors"] = cleanup_errors[:10]
+    return report
+
+
 def _init_git_repo(repo: Path, files: Mapping[str, bytes | str]) -> str:
     repo.mkdir(parents=True, exist_ok=True)
     _run_git(repo, "init")
@@ -252,8 +270,8 @@ def _seed_agent(db: Ledger, agent_id: str = "codex") -> AgentRecord:
 
 def run_speed_suite() -> dict[str, Any]:
     """Benchmark prepare, batched workspace diff (25 files), and baseline cache workloads offline."""
-    with tempfile.TemporaryDirectory(prefix="ohbros-bench-speed-", ignore_cleanup_errors=True) as tmp:
-        root = Path(tmp)
+    cleanup_errors: list[str] = []
+    with _bench_temp_dir("s-", cleanup_errors) as root:
         with _isolated_bench_env(root):
             paths = resolve_paths()
             ensure_dirs(paths)
@@ -391,10 +409,11 @@ def run_speed_suite() -> dict[str, Any]:
                 "ok": base_ok and len(base_samples_ms) >= 6,
             }
 
-            return {
+            report = {
                 "ok": all(bool(w["ok"]) for w in workloads.values()),
                 "workloads": workloads,
             }
+    return _finalize_bench_report(report, cleanup_errors)
 
 
 # ── Suite 2: Telemetry ──────────────────────────────────────────────────────
@@ -464,8 +483,8 @@ def _validate_telemetry_metrics(
 
 def run_telemetry_suite(*, _inject_check_duration_regression: bool = False) -> dict[str, Any]:
     """Run a verification cycle, persist timings to SQLite, read back, and enforce monotonicity/wall bounds."""
-    with tempfile.TemporaryDirectory(prefix="ohbros-bench-telemetry-", ignore_cleanup_errors=True) as tmp:
-        root = Path(tmp)
+    cleanup_errors: list[str] = []
+    with _bench_temp_dir("t-", cleanup_errors) as root:
         with _isolated_bench_env(root):
             repo = root / "repo"
             repo.mkdir(parents=True, exist_ok=True)
@@ -536,7 +555,7 @@ def run_telemetry_suite(*, _inject_check_duration_regression: bool = False) -> d
                 persisted_checks=persisted_checks,
             )
 
-            return {
+            report = {
                 "ok": not errors,
                 "wall_s": round(wall_s, 4),
                 "checks_count": len(persisted_checks),
@@ -544,6 +563,7 @@ def run_telemetry_suite(*, _inject_check_duration_regression: bool = False) -> d
                 "phase_timings": {k: phase_row.get(k) for k in _PHASE_SECOND_KEYS} if phase_row else {},
                 "errors": errors,
             }
+    return _finalize_bench_report(report, cleanup_errors)
 
 
 # ── Suite 3: Quality Corpus (>= 30 Concrete Seeded Defect Fixtures) ─────────
@@ -1346,9 +1366,7 @@ def run_quality_suite() -> dict[str, Any]:
     results: list[dict[str, Any]] = []
     by_category: dict[str, dict[str, int]] = {}
     cleanup_errors: list[str] = []
-    tmp = tempfile.mkdtemp(prefix="q-", dir=_bench_temp_base())
-    root = Path(tmp)
-    try:
+    with _bench_temp_dir("q-", cleanup_errors) as root:
         for idx, (fixture_id, category, fn) in enumerate(_build_quality_fixtures()):
             fixture_root = root / f"f{idx:02d}"
             fixture_root.mkdir(parents=True, exist_ok=True)
@@ -1365,8 +1383,6 @@ def run_quality_suite() -> dict[str, Any]:
             cat_stats["total"] += 1
             if caught:
                 cat_stats["caught"] += 1
-    finally:
-        _remove_bench_temp(root, cleanup_errors)
 
     total = len(results)
     caught_count = sum(1 for r in results if r["caught"])
@@ -1379,9 +1395,7 @@ def run_quality_suite() -> dict[str, Any]:
         "by_category": by_category,
         "fixtures": results,
     }
-    if cleanup_errors:
-        report["temp_cleanup_errors"] = cleanup_errors[:10]
-    return report
+    return _finalize_bench_report(report, cleanup_errors)
 
 
 # ── Suite 4: Meta-Falsification ─────────────────────────────────────────────
@@ -1686,8 +1700,8 @@ def _build_benchmark1_live_files() -> dict[str, str]:
 
 def _run_benchmark1_offline() -> dict[str, Any]:
     """Deterministically exercise ContextPack, fixed-path warm write pool, and SelfCheckPortal offline."""
-    with tempfile.TemporaryDirectory(prefix="ohbros-bench-b1-", ignore_cleanup_errors=True) as tmp:
-        root = Path(tmp)
+    cleanup_errors: list[str] = []
+    with _bench_temp_dir("b1-", cleanup_errors) as root:
         with _isolated_bench_env(root):
             paths = resolve_paths()
             ensure_dirs(paths)
@@ -1856,7 +1870,7 @@ def _run_benchmark1_offline() -> dict[str, Any]:
                 and bool(res2 and res2["test_tampering_detected"] and not res2["all_passed"])
                 and bool(res3 and res3.get("capped") and res3.get("error") == "selfcheck_request_limit_exceeded")
             )
-            return {
+            report = {
                 "ok": pack_ok and pool_ok and portal_ok,
                 "mode": "offline",
                 "context_pack": {
@@ -1879,6 +1893,7 @@ def _run_benchmark1_offline() -> dict[str, Any]:
                     "cap_enforced": bool(res3 and res3.get("capped")),
                 },
             }
+    return _finalize_bench_report(report, cleanup_errors)
 
 
 def _run_benchmark1_live(*, agent: str | None = None) -> dict[str, Any]:
@@ -1905,8 +1920,10 @@ def _run_benchmark1_live(*, agent: str | None = None) -> dict[str, Any]:
             except OSError:
                 pass
 
-    with tempfile.TemporaryDirectory(prefix="ohbros-bench-b1-live-", ignore_cleanup_errors=True) as tmp:
-        root = Path(tmp)
+    cleanup_errors: list[str] = []
+    report: dict[str, Any] = {}
+    root = Path(tempfile.mkdtemp(prefix="b1l-", dir=_bench_temp_base()))
+    try:
         repo = root / "live_repo"
         with _isolated_bench_env(root / "probe"):
             probe_paths = resolve_paths()
@@ -1916,7 +1933,7 @@ def _run_benchmark1_live(*, agent: str | None = None) -> dict[str, Any]:
             records = DiscoveryEngine(probe_db, paths=probe_paths).discover(mode="quick")
             rec = next((r for r in records if r.agent_id == target_agent), None)
             if rec is None or not rec.selected_binary:
-                return {
+                report = {
                     "ok": False,
                     "measurement_valid": False,
                     "comparable": False,
@@ -1924,9 +1941,10 @@ def _run_benchmark1_live(*, agent: str | None = None) -> dict[str, Any]:
                     "agent": target_agent,
                     "error": f"Requested live agent '{target_agent}' is not installed or discovered.",
                 }
+                return report
             flagship = next((m for m in rec.model_options if m.tier == ModelTier.FLAGSHIP), None)
             if flagship is None:
-                return {
+                report = {
                     "ok": False,
                     "measurement_valid": False,
                     "comparable": False,
@@ -1937,6 +1955,7 @@ def _run_benchmark1_live(*, agent: str | None = None) -> dict[str, Any]:
                         "(AC-P1.5 requires flagship tier)."
                     ),
                 }
+                return report
             model_slug = flagship.slug
             head = _init_git_repo(repo, _build_benchmark1_live_files())
 
@@ -2076,7 +2095,7 @@ def _run_benchmark1_live(*, agent: str | None = None) -> dict[str, Any]:
         ):
             tool_use_reduction_pct = round(((cold_tools - warm_tools) / cold_tools) * 100.0, 2)
             agent_exec_speedup = round(cold_exec / warm_exec, 3)
-        return {
+        report = {
             "ok": measurement_valid,
             "measurement_valid": measurement_valid,
             "comparable": comparable,
@@ -2092,6 +2111,12 @@ def _run_benchmark1_live(*, agent: str | None = None) -> dict[str, Any]:
                 "agent_exec_speedup": agent_exec_speedup,
             },
         }
+        return report
+    finally:
+        _remove_bench_temp(root, cleanup_errors)
+        if cleanup_errors:
+            report["ok"] = False
+            report["temp_cleanup_errors"] = cleanup_errors[:10]
 
 
 def run_benchmark1_suite(*, live: bool = False, agent: str | None = None) -> dict[str, Any]:
@@ -2173,14 +2198,15 @@ def _bench_parallel_checks(root: Path) -> dict[str, Any]:
     )
     serial_s = float(serial.wall_clock_s)
     parallel_s = float(parallel.wall_clock_s)
-    speedup = round(serial_s / parallel_s, 3) if parallel_s > 0.0 else 0.0
+    speedup_raw = serial_s / parallel_s if parallel_s > 0.0 else 0.0
+    speedup = round(speedup_raw, 3)
     ok = bool(
         serial.all_passed
         and parallel.all_passed
         and parallel.parallel_workers == 4
         and parallel_s > 0.0
         and parallel_s < float(parallel.sum_check_s)
-        and speedup >= 2.0
+        and speedup_raw >= 2.0
     )
     return {
         "ok": ok,
@@ -2770,6 +2796,12 @@ def _warm_acp_savings_per_turn_s(warm_acp: Mapping[str, Any]) -> float:
     return max(0.0, cold_ms - warm_ms) / 1000.0
 
 
+def _speedup_pair(v04_s: float, v05_s: float) -> tuple[float, float]:
+    """Return `(unrounded_speedup, display_speedup)`; thresholds must always use the first value."""
+    raw = v04_s / v05_s if v05_s > 0 else 0.0
+    return raw, round(raw, 2)
+
+
 def _bench_paired_summary(
     *,
     parallel_checks: Mapping[str, Any],
@@ -2807,7 +2839,7 @@ def _bench_paired_summary(
         + (15.0 + 180.0 * dead_air_ratio),  # autonomous orchestration overhead
         2,
     )
-    small_speedup = round(small_v04_s / small_v05_s, 2) if small_v05_s > 0 else 0.0
+    small_raw, small_speedup = _speedup_pair(small_v04_s, small_v05_s)
 
     medium_v04_s = 3600.0  # 60m v0.4 multi-file feature (per-accept checks, unhedged slow review, host polling)
     medium_v05_s = round(
@@ -2818,7 +2850,7 @@ def _bench_paired_summary(
         + (20.0 + 300.0 * dead_air_ratio),
         2,
     )
-    medium_speedup = round(medium_v04_s / medium_v05_s, 2) if medium_v05_s > 0 else 0.0
+    medium_raw, medium_speedup = _speedup_pair(medium_v04_s, medium_v05_s)
 
     large_v04_s = 14400.0  # 240m v0.4 sequential multi-module implementation & review
     large_verify_s = (960.0 / batch_factor) / parallel_factor
@@ -2830,14 +2862,14 @@ def _bench_paired_summary(
         + (120.0 + 1200.0 * dead_air_ratio),  # Autonomous DAG waves
         2,
     )
-    large_speedup = round(large_v04_s / large_v05_s, 2) if large_v05_s > 0 else 0.0
+    large_raw, large_speedup = _speedup_pair(large_v04_s, large_v05_s)
 
     ok = bool(
         quality.get("ok")
         and catch_rate == 100
-        and small_speedup >= 10.0
-        and medium_speedup >= 10.0
-        and large_speedup >= 5.0
+        and small_raw >= 10.0
+        and medium_raw >= 10.0
+        and large_raw >= 5.0
     )
     return {
         "ok": ok,
@@ -2873,8 +2905,7 @@ def _bench_paired_summary(
 def run_phase3_suite() -> dict[str, Any]:
     """Run offline Phase 3 verification covering parallel checks, batch integrate, warm ACP, DAG runtime, shadow guard."""
     cleanup_errors: list[str] = []
-    tmp = tempfile.mkdtemp(prefix="p3-", dir=_bench_temp_base())
-    root = Path(tmp)
+    root = Path(tempfile.mkdtemp(prefix="p3-", dir=_bench_temp_base()))
     report: dict[str, Any] = {}
     try:
         with _isolated_bench_env(root):
@@ -2914,9 +2945,7 @@ def run_phase3_suite() -> dict[str, Any]:
             }
     finally:
         _remove_bench_temp(root, cleanup_errors)
-    if cleanup_errors:
-        report["temp_cleanup_errors"] = cleanup_errors[:10]
-    return report
+    return _finalize_bench_report(report, cleanup_errors)
 
 
 # ── Entry point ─────────────────────────────────────────────────────────────

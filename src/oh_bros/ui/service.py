@@ -330,7 +330,22 @@ def _task_phase_timings(view: _View, row: dict[str, Any], obs: dict[str, Any]) -
             if matched is not None:
                 db_norm = _normalize_phase_timings(matched)
 
-    raw_obs = obs.get("phase_timings")
+    parsed_res = _loads(row.get("result_json"))
+    raw_res_attempt = parsed_res.get("attempt")
+    res_attempt: int | None = None
+    if isinstance(raw_res_attempt, int) and not isinstance(raw_res_attempt, bool):
+        res_attempt = raw_res_attempt
+    elif isinstance(raw_res_attempt, str):
+        try:
+            res_attempt = int(raw_res_attempt.strip())
+        except ValueError:
+            res_attempt = None
+    stale_obs = (
+        res_attempt is not None
+        and ((attempt >= 1 and res_attempt != attempt) or (attempt == 0 and res_attempt >= 1))
+    )
+
+    raw_obs = None if stale_obs else obs.get("phase_timings")
     obs_norm = _normalize_phase_timings(raw_obs) if isinstance(raw_obs, dict) else {}
     if not db_norm and not obs_norm:
         return {}
