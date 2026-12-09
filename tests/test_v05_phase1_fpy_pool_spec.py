@@ -170,13 +170,14 @@ def test_prompt_and_observed_report_defaults():
 
 
 @pytest.fixture
-def lab(tmp_path, monkeypatch):
+def lab(tmp_path, monkeypatch, request):
     from oh_bros import bench, mcp_server, runner
     from oh_bros.paths import ensure_dirs, resolve_paths
     from oh_bros.storage.sqlite_ledger import Ledger
 
     root = tmp_path / "repo"
-    head = bench._init_git_repo(root, {"core.py": "answer = 17\n", "tests/check.py": "print('FAILED tests/check.py::test_answer')\nraise SystemExit(1)\n"})
+    files = {"core.py": "answer = 17\n", "tests/check.py": "print('FAILED tests/check.py::test_answer')\nraise SystemExit(1)\n"}
+    head = bench._init_git_repo(root, {**files, **getattr(request, "param", {})})
     paths = resolve_paths()
     ensure_dirs(paths)
     db = Ledger(paths.db_path)
@@ -445,13 +446,16 @@ def test_runner_persists_pack_cache_hit_and_omits_review_context(lab, worker, mo
     heading = "## Pre-Hydrated Workspace Context (Host-Verified)"
     for idx, role in enumerate(("explore", "explore", "verify_review")):
         if role == "verify_review":
+            put(lab.repo, "core.py", "answer = 23\n")
             watch_phase(monkeypatch, context_pack, "build_context_pack", lab.runner, lambda: pytest.fail("review pack"))
-        tid = task(lab, f"pack-{idx}", files=["core.py"], role=role)
+        tid = task(lab, f"pack-{idx}", files=["core.py"], role=role,
+                   review_target="workspace_diff" if role == "verify_review" else None)
         result = lab.runner.execute_task(tid, paths=lab.paths)
         assert result.state.value == "succeeded", result.observed.failure_detail
         obs = json.loads(lab.db.get_task(tid)["result_json"])["observed"]
         assert obs["context_pack_cache_hit"] is (idx == 1)
         if role == "verify_review":
+            assert "+answer = 23" in worker.turns[-1][1]
             assert obs["context_pack_ref"] is None and heading not in worker.turns[-1][1]
         else:
             assert obs["context_pack_ref"] and heading in worker.turns[-1][1] and "answer = 17" in worker.turns[-1][1]

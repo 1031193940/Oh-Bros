@@ -37,7 +37,7 @@ import tempfile
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, closing, contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -77,7 +77,12 @@ from oh_bros.execution.sandbox_policy import (
 from oh_bros.execution.watchdog import ActivityWatchdog
 from oh_bros.paths import OhBrosPaths, ensure_dirs, load_yaml_file, resolve_paths, resolve_worktree_root
 from oh_bros.quality.baseline import compute_frozen_dir_digest, ensure_baseline, is_launch_failure
-from oh_bros.quality.blind_review import BLIND_REVIEW_MAX_DIFF_CHARS, build_blind_review_pack, parse_blind_review_pack_metadata
+from oh_bros.quality.blind_review import (
+    BLIND_REVIEW_MAX_DIFF_CHARS,
+    build_blind_review_pack,
+    parse_blind_review_pack_metadata,
+    sanitize_blind_review_text,
+)
 from oh_bros.quality.report_parser import (
     _escape_upstream_close,
     detect_tool_degraded,
@@ -157,6 +162,8 @@ _model_breaker_key: Callable[..., str] | None = getattr(_cb, "model_breaker_key"
 _is_model_catalog_error: Callable[[str], bool] | None = getattr(_cb, "is_model_catalog_error", None)
 
 logger = logging.getLogger(__name__)
+
+_EMPTY_DIFF_SHA256 = hashlib.sha256(b"").hexdigest()
 
 HEARTBEAT_INTERVAL_S = 15.0
 LEASE_TTL_S = 120
@@ -731,6 +738,34 @@ def _collect_all_checks_and_frozen(brief: TaskBrief, contract: ProjectContract) 
     checks, paths = merge_effective_checks(brief.acceptance_criteria, contract, scope_paths=brief.write_scope,
                                            include_project_checks=brief.access != AccessMode.READ_ONLY)
     return checks, list(dict.fromkeys([*brief.frozen_paths, *paths]))
+
+
+def _review_pack_has_diff(review_meta: Mapping[str, str]) -> bool:
+    """Skip fallback unless the metadata positively identifies an empty blind pack."""
+    return not (
+        review_meta.get("diff_sha256", "") == _EMPTY_DIFF_SHA256
+        and review_meta.get("context_chars", "0") in ("", "0")
+    )
+
+
+def _prepare_context_pack_brief(
+    brief: TaskBrief, *, review_meta: Mapping[str, str], all_checks: Sequence[AcceptanceCriterion],
+) -> TaskBrief | None:
+    if brief.role != TaskRole.VERIFY_REVIEW:
+        return brief
+    if brief.review_target and _review_pack_has_diff(review_meta):
+        return None
+    files = list(brief.files)
+    write_scope = list(brief.write_scope)
+    if brief.review_paths:
+        if files:
+            files = [f for f in files if path_matches_any(f, brief.review_paths)]
+        else:
+            files = list(brief.review_paths)
+        write_scope = [f for f in write_scope if path_matches_any(f, brief.review_paths)]
+    if not (files or write_scope or all_checks):
+        return None
+    return brief.model_copy(update={"files": files, "write_scope": write_scope})
 
 
 def _budget_violations(brief: TaskBrief, stats: tuple[int, int, int]) -> list[str]:
@@ -3443,21 +3478,25 @@ def _run_claimed_attempt(
         effective_brief = brief.model_copy(update={"extra_instructions": extra_inst})
 
         context_pack_markdown = ""
-        if brief.role != TaskRole.VERIFY_REVIEW:
+        pack_brief = _prepare_context_pack_brief(brief, review_meta=review_meta, all_checks=all_checks)
+        if pack_brief is not None:
             pack_cache_dir = paths.cache_dir / "context_packs"
             ctx_pack = build_context_pack(
                 work_dir=ws.work_dir,
                 project_root=project_root,
                 base_commit=ws.base_commit,
-                brief=brief,
+                brief=pack_brief,
                 contract=contract,
                 all_checks=all_checks,
                 baseline_map=baseline_map,
                 cache_dir=pack_cache_dir,
             )
-            context_pack_markdown = ctx_pack.rendered_markdown
-            common_obs["context_pack_ref"] = str(pack_cache_dir / f"{ctx_pack.pack_id}.json")
-            common_obs["context_pack_cache_hit"] = bool(ctx_pack.cache_hit)
+            if brief.role != TaskRole.VERIFY_REVIEW or ctx_pack.rendered_markdown.strip():
+                context_pack_markdown = ctx_pack.rendered_markdown
+                if brief.role == TaskRole.VERIFY_REVIEW:
+                    context_pack_markdown = sanitize_blind_review_text(context_pack_markdown)
+                common_obs["context_pack_ref"] = str(pack_cache_dir / f"{ctx_pack.pack_id}.json")
+                common_obs["context_pack_cache_hit"] = bool(ctx_pack.cache_hit)
 
         prompt_text = render_worker_prompt(
             effective_brief,

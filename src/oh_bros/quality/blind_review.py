@@ -219,6 +219,10 @@ def _sanitize_text(text: str) -> str:
     return _SECRET_QUOTED_KEY_RE.sub(_redact_quoted_secret, out)
 
 
+def sanitize_blind_review_text(text: str) -> str:
+    return _sanitize_text(text)
+
+
 def _is_probably_binary(data: bytes) -> bool:
     return b"\0" in data[:8000]
 
