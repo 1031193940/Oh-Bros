@@ -426,7 +426,13 @@ def test_router_rejects_shell_broken_agent_when_shell_required() -> None:
 
 
 def test_router_marks_review_independence_degraded_under_override() -> None:
-    reviewer = _agent("reviewer").model_copy(update={"family": "openai"})
+    base_reviewer = _agent("reviewer")
+    reviewer = base_reviewer.model_copy(
+        update={
+            "family": "openai",
+            "model_options": [opt.model_copy(update={"family": "openai"}) for opt in base_reviewer.model_options],
+        }
+    )
     forced = TaskBrief(
         goal="Review despite missing family", role=TaskRole.VERIFY_REVIEW, access=AccessMode.READ_ONLY,
         risk=RiskLevel.LOW, tier="workhorse", exclude_families=["openai"], override_reason="cross-family unavailable",
@@ -436,7 +442,13 @@ def test_router_marks_review_independence_degraded_under_override() -> None:
     assert decision.selected_agent is not None
     assert decision.review_independence == "degraded"
 
-    independent = _agent("reviewer-2").model_copy(update={"family": "deepseek"})
+    base_indep = _agent("reviewer-2")
+    independent = base_indep.model_copy(
+        update={
+            "family": "deepseek",
+            "model_options": [opt.model_copy(update={"family": "deepseek"}) for opt in base_indep.model_options],
+        }
+    )
     clean = forced.model_copy(update={"agent": "reviewer-2", "override_reason": None})
     clean_decision = _router().route(clean, [independent])
     assert clean_decision.selected_agent is not None
