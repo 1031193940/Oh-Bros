@@ -57,10 +57,20 @@ def repo(tmp_path, monkeypatch):
     project.mkdir()
     (project / "value.txt").write_bytes(b"red\n")
     (project / "probe.py").write_text(
-        "import json\nimport sys\nfrom pathlib import Path\n"
+        "import json\nimport sys\nimport time\nfrom pathlib import Path\n"
         "name = sys.argv[1]\n"
-        f"with Path({str(tmp_path / 'trace.jsonl')!r}).open('a', encoding='utf-8') as f:\n"
-        "    print(json.dumps([str(Path.cwd()), name]), file=f)\n"
+        f"_lock = Path({str(tmp_path / 'trace.lock')!r})\n"
+        "while True:\n"
+        "    try:\n"
+        "        _lock.mkdir()\n"
+        "        break\n"
+        "    except FileExistsError:\n"
+        "        time.sleep(0.005)\n"
+        "try:\n"
+        f"    with Path({str(tmp_path / 'trace.jsonl')!r}).open('a', encoding='utf-8') as f:\n"
+        "        print(json.dumps([str(Path.cwd()), name]), file=f)\n"
+        "finally:\n"
+        "    _lock.rmdir()\n"
         "def value():\n    return Path('value.txt').read_bytes().strip()\nif name == 'green':\n    assert value() == b'green'\n"
         "if name.startswith('fail'):\n    print((name + ' ') * 400)\n    sys.exit(7)\n",
         encoding="utf-8",

@@ -41,6 +41,11 @@ class ProcessLivenessSample:
     active_processes: int = 0
     tcp_established: bool | None = None
     worktree_sig: tuple[int, int, int] | None = None
+    pids_complete: bool = True
+    counters_complete: bool = True
+    root_stats_ok: bool = True
+    tree_other_io_bytes: int = 0
+    escaped_processes: int = 0
 
 
 def _scan_worktree_sig(work_dir: Path | None) -> tuple[int, int, int] | None:
@@ -89,10 +94,17 @@ if sys.platform == "win32":
     import ctypes
     from ctypes import wintypes
 
+    from oh_bros.execution.process_tree import (
+        _WIN32_BENIGN_HELPER_EXES,
+        Win32PidStats,
+        _win32_descendant_snapshot,
+        _win32_job_pids,
+        _win32_query_pid_details,
+    )
+
     _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     _iphlpapi = ctypes.WinDLL("iphlpapi", use_last_error=True)
 
-    _JOB_OBJECT_BASIC_PROCESS_ID_LIST_CLASS = 3
     _JOB_OBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION_CLASS = 8
     _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
     _TH32CS_SNAPPROCESS = 0x00000002
@@ -102,7 +114,6 @@ if sys.platform == "win32":
     _MIB_TCP_STATE_ESTAB = 5
     _ERROR_NO_MORE_FILES = 18
     _ERROR_INSUFFICIENT_BUFFER = 122
-    _ERROR_MORE_DATA = 234
     _MAX_PATH = 260
 
     class _FILETIME(ctypes.Structure):
@@ -194,6 +205,8 @@ if sys.platform == "win32":
     _kernel32.GetProcessTimes.restype = wintypes.BOOL
     _kernel32.GetProcessIoCounters.argtypes = [wintypes.HANDLE, ctypes.POINTER(_IO_COUNTERS)]
     _kernel32.GetProcessIoCounters.restype = wintypes.BOOL
+    _kernel32.IsProcessInJob.argtypes = [wintypes.HANDLE, wintypes.HANDLE, ctypes.POINTER(wintypes.BOOL)]
+    _kernel32.IsProcessInJob.restype = wintypes.BOOL
     _kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
     _kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
     _kernel32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
@@ -230,33 +243,22 @@ if sys.platform == "win32":
         finally:
             _kernel32.CloseHandle(handle)
 
-    def _win32_job_pids(job_handle: int) -> set[int] | None:
-        cap = 64
-        for _ in range(5):
-            class _PidList(ctypes.Structure):
-                _fields_ = [
-                    ("NumberOfAssignedProcesses", wintypes.DWORD),
-                    ("NumberOfProcessIdsInList", wintypes.DWORD),
-                    ("ProcessIdList", ctypes.c_size_t * cap),
-                ]
-
-            buf = _PidList()
-            ok = _kernel32.QueryInformationJobObject(
-                job_handle,
-                _JOB_OBJECT_BASIC_PROCESS_ID_LIST_CLASS,
-                ctypes.byref(buf),
-                ctypes.sizeof(buf),
-                None,
-            )
-            if ok:
-                count = min(int(buf.NumberOfProcessIdsInList), cap)
-                return {int(buf.ProcessIdList[i]) for i in range(count) if int(buf.ProcessIdList[i]) > 0}
-            err = ctypes.get_last_error()
-            if err == _ERROR_MORE_DATA:
-                cap = min(4096, max(cap * 2, int(buf.NumberOfAssignedProcesses) + 16))
-                continue
+    def _win32_is_pid_in_job(pid: int, job_handle: int) -> bool | None:
+        """Return whether `pid` is currently in `job_handle`, or None when unprovable."""
+        is_process_in_job = getattr(_kernel32, "IsProcessInJob", None)
+        open_process = getattr(_kernel32, "OpenProcess", None)
+        if not callable(is_process_in_job) or not callable(open_process):
             return None
-        return None
+        handle = open_process(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            return None
+        try:
+            in_job = wintypes.BOOL()
+            if not is_process_in_job(handle, job_handle, ctypes.byref(in_job)):
+                return None
+            return bool(in_job.value)
+        finally:
+            _kernel32.CloseHandle(handle)
 
     def _win32_descendant_pids(root_pid: int) -> tuple[set[int], bool]:
         snap = _kernel32.CreateToolhelp32Snapshot(_TH32CS_SNAPPROCESS, 0)
@@ -323,6 +325,9 @@ if sys.platform == "win32":
         v6 = _win32_check_tcp_af(_AF_INET6, _MIB_TCP6ROW_OWNER_PID, tree_pids)
         return _merge_tcp_states(v4, v6, False if pids_complete else None)
 
+    def _win32_is_benign(details: Win32PidStats, exe_by_pid: dict[int, str], pid: int) -> bool:
+        return (getattr(details, "exe", None) or exe_by_pid.get(pid, "")).casefold() in _WIN32_BENIGN_HELPER_EXES
+
     def _sample_win32(
         mp: ManagedProcess,
         root_pid: int,
@@ -331,6 +336,19 @@ if sys.platform == "win32":
         worktree_sig: tuple[int, int, int] | None,
     ) -> ProcessLivenessSample:
         job_handle = mp.job_handle
+        job_accounting_ok = False
+        job_pids: set[int] | None = None
+        job_cpu_s = 0.0
+        job_io_bytes = job_other_io_bytes = job_total = job_active = 0
+        desc_pids: set[int] = set()
+        exe_by_pid: dict[int, str] = {}
+        desc_ok = False
+        captured = False
+        known_escaped = mp.escaped_accounting.known_escaped_pids()
+        seed_ctimes = {pid: ctime for pid, ctime in known_escaped}
+        if mp.root_ctime is not None:
+            seed_ctimes[root_pid] = mp.root_ctime
+
         if job_handle:
             info = _JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION()
             ok = _kernel32.QueryInformationJobObject(
@@ -341,59 +359,119 @@ if sys.platform == "win32":
                 None,
             )
             if ok:
-                tree_cpu_s = (info.BasicInfo.TotalUserTime + info.BasicInfo.TotalKernelTime) * 1e-7
-                tree_io_bytes = int(info.IoInfo.ReadTransferCount + info.IoInfo.WriteTransferCount)
-                total_procs = int(info.BasicInfo.TotalProcesses)
-                active_procs = int(info.BasicInfo.ActiveProcesses)
-                root_stats = _win32_query_pid_stats(root_pid)
-                root_cpu_s, root_io_bytes = root_stats if root_stats is not None else (0.0, 0)
-                tcp: bool | None = None
-                if check_tcp:
-                    job_pids = _win32_job_pids(job_handle)
-                    if job_pids is not None:
-                        tree_pids, pids_complete = job_pids | {root_pid}, True
-                    else:
-                        tree_pids, pids_complete = _win32_descendant_pids(root_pid)
-                    tcp = _win32_tcp_established(tree_pids, pids_complete=pids_complete)
-                return ProcessLivenessSample(
-                    source="win32_job",
-                    reliable=True,
-                    tree_cpu_s=tree_cpu_s,
-                    root_cpu_s=root_cpu_s,
-                    tree_io_bytes=tree_io_bytes,
-                    root_io_bytes=root_io_bytes,
-                    total_processes=total_procs,
-                    active_processes=active_procs,
-                    tcp_established=tcp,
-                    worktree_sig=worktree_sig,
+                job_accounting_ok = True
+                job_cpu_s = (info.BasicInfo.TotalUserTime + info.BasicInfo.TotalKernelTime) * 1e-7
+                job_io_bytes = int(info.IoInfo.ReadTransferCount + info.IoInfo.WriteTransferCount)
+                job_other_io_bytes = int(info.IoInfo.OtherTransferCount)
+                job_total = int(info.BasicInfo.TotalProcesses)
+                job_active = int(info.BasicInfo.ActiveProcesses)
+                job_pids = _win32_job_pids(job_handle)
+                seeds = set(job_pids or ()) | {root_pid}
+                seeds.update(pid for pid, _ in known_escaped)
+                desc_pids, exe_by_pid, desc_ok = _win32_descendant_snapshot(
+                    seeds, root_pid=root_pid, root_ctime=mp.root_ctime, seed_ctimes=seed_ctimes
                 )
+                captured = True
 
-        # Fallback when not assigned to a Win32 Job Object: Toolhelp32 descendant snapshot
-        tree_pids, pids_complete = _win32_descendant_pids(root_pid)
+                if job_pids is not None and (len(job_pids) > 0 or job_active == 0):
+                    escaped_pids = desc_pids - job_pids
+                    active_escaped: dict[tuple[int, int, int], tuple[float, int, int]] = {}
+                    counters_complete = True
+                    for pid in escaped_pids:
+                        # A process spawned between the job-PID query and the snapshot may
+                        # now be inside the job; never attribute it as escaped.
+                        if _win32_is_pid_in_job(pid, job_handle):
+                            continue
+                        details = _win32_query_pid_details(pid)
+                        if details.status == "ok" and details.ctime is not None:
+                            active_escaped[(pid, details.ctime[0], details.ctime[1])] = (details.cpu_s, details.io_bytes, details.other_io_bytes)
+                        elif details.status in ("denied", "error") and not _win32_is_benign(details, exe_by_pid, pid):
+                            counters_complete = False
+                    mp.escaped_accounting.update_live(active_escaped)
+                    acc = mp.escaped_accounting
+                    root_details = _win32_query_pid_details(root_pid)
+                    root_identity_ok = root_details.status == "ok"
+                    if root_identity_ok and mp.root_ctime is not None and root_details.ctime != mp.root_ctime:
+                        root_identity_ok = False
+                    if mp.root_ctime is not None and root_pid not in desc_pids and root_pid not in job_pids:
+                        root_identity_ok = root_identity_ok and root_details.ctime == mp.root_ctime
+                    root_stats_ok = root_identity_ok
+                    pids_complete = desc_ok
+                    tcp: bool | None = None
+                    if check_tcp:
+                        tree_pids = job_pids | desc_pids | ({root_pid} if root_identity_ok else set())
+                        tcp = _win32_tcp_established(tree_pids, pids_complete=pids_complete)
+                    return ProcessLivenessSample(
+                        source="win32_job",
+                        reliable=True,
+                        tree_cpu_s=job_cpu_s + acc.tree_cpu_s,
+                        root_cpu_s=root_details.cpu_s if root_stats_ok else 0.0,
+                        tree_io_bytes=job_io_bytes + acc.tree_io_bytes,
+                        root_io_bytes=root_details.io_bytes if root_stats_ok else 0,
+                        tree_other_io_bytes=job_other_io_bytes + acc.tree_other_io_bytes,
+                        total_processes=job_total + acc.total_seen_count,
+                        active_processes=job_active + acc.active_count,
+                        escaped_processes=acc.active_count,
+                        tcp_established=tcp,
+                        worktree_sig=worktree_sig,
+                        pids_complete=pids_complete,
+                        counters_complete=counters_complete,
+                        root_stats_ok=root_stats_ok,
+                    )
+
+        if not captured:
+            seeds = {root_pid}
+            seeds.update(pid for pid, _ in known_escaped)
+            desc_pids, exe_by_pid, desc_ok = _win32_descendant_snapshot(
+                seeds, root_pid=root_pid, root_ctime=mp.root_ctime, seed_ctimes=seed_ctimes
+            )
+
+        root_details = _win32_query_pid_details(root_pid)
+        root_stats_ok = False
+        root_recycled = False
         tree_cpu_s = 0.0
-        tree_io_bytes = 0
+        tree_io_bytes = tree_other_io_bytes = 0
         root_cpu_s = 0.0
         root_io_bytes = 0
         queried = 0
-        for pid in tree_pids:
-            stats = _win32_query_pid_stats(pid)
-            if stats is None:
+        counters_complete = True
+        for pid in desc_pids:
+            details = root_details if pid == root_pid else _win32_query_pid_details(pid)
+            if pid == root_pid and mp.root_ctime is not None and details.status == "ok" and details.ctime != mp.root_ctime:
+                # Root exited and its PID was reused after the snapshot: never attribute
+                # the recycled process's counters, activity, or sockets to the tree.
+                root_recycled = True
                 continue
-            cpu_s, io_bytes = stats
-            queried += 1
-            tree_cpu_s += cpu_s
-            tree_io_bytes += io_bytes
-            if pid == root_pid:
-                root_cpu_s = cpu_s
-                root_io_bytes = io_bytes
+            if details.status == "ok":
+                queried += 1
+                tree_cpu_s += details.cpu_s
+                tree_io_bytes += details.io_bytes
+                tree_other_io_bytes += details.other_io_bytes
+                if pid == root_pid:
+                    root_cpu_s = details.cpu_s
+                    root_io_bytes = details.io_bytes
+                    root_stats_ok = mp.root_ctime is None or details.ctime == mp.root_ctime
+            elif details.status in ("denied", "error") and not _win32_is_benign(details, exe_by_pid, pid):
+                counters_complete = False
         if queried == 0:
             return ProcessLivenessSample(
                 source="win32_snapshot",
                 reliable=False,
                 tcp_established=None,
                 worktree_sig=worktree_sig,
+                pids_complete=False,
+                counters_complete=False,
+                root_stats_ok=False,
             )
-        tcp = _win32_tcp_established(tree_pids, pids_complete=pids_complete) if check_tcp else None
+        if not job_accounting_ok:
+            pids_complete = desc_ok
+        elif job_pids is None or (job_active > 0 and not job_pids):
+            # Active in-job PIDs are unknown here, so the snapshot cannot prove completeness.
+            pids_complete = False
+        else:
+            pids_complete = desc_ok
+        tcp_pids = desc_pids - {root_pid} if root_recycled else desc_pids
+        tcp = _win32_tcp_established(tcp_pids, pids_complete=pids_complete) if check_tcp else None
         return ProcessLivenessSample(
             source="win32_snapshot",
             reliable=True,
@@ -401,10 +479,14 @@ if sys.platform == "win32":
             root_cpu_s=root_cpu_s,
             tree_io_bytes=tree_io_bytes,
             root_io_bytes=root_io_bytes,
+            tree_other_io_bytes=tree_other_io_bytes,
             total_processes=queried,
             active_processes=queried,
             tcp_established=tcp,
             worktree_sig=worktree_sig,
+            pids_complete=pids_complete,
+            counters_complete=counters_complete,
+            root_stats_ok=root_stats_ok,
         )
 
 
@@ -556,7 +638,15 @@ def _sample_linux(
 ) -> ProcessLivenessSample:
     proc_root = Path("/proc")
     if not proc_root.is_dir():
-        return ProcessLivenessSample(source="linux_proc", reliable=False, tcp_established=None, worktree_sig=worktree_sig)
+        return ProcessLivenessSample(
+            source="linux_proc",
+            reliable=False,
+            tcp_established=None,
+            worktree_sig=worktree_sig,
+            pids_complete=False,
+            counters_complete=False,
+            root_stats_ok=False,
+        )
     clk_tck = 100
     if hasattr(os, "sysconf"):
         try:
@@ -582,7 +672,15 @@ def _sample_linux(
                 stats_by_pid[pid] = parsed
                 children_map.setdefault(parsed[0], []).append(pid)
     except OSError:
-        return ProcessLivenessSample(source="linux_proc", reliable=False, tcp_established=None, worktree_sig=worktree_sig)
+        return ProcessLivenessSample(
+            source="linux_proc",
+            reliable=False,
+            tcp_established=None,
+            worktree_sig=worktree_sig,
+            pids_complete=False,
+            counters_complete=False,
+            root_stats_ok=False,
+        )
 
     tree_pids: set[int] = set()
     for pid, (_ppid, pgrp, *_rest) in stats_by_pid.items():
@@ -598,7 +696,15 @@ def _sample_linux(
                 stack.append(child)
 
     if not tree_pids:
-        return ProcessLivenessSample(source="linux_proc", reliable=False, tcp_established=None, worktree_sig=worktree_sig)
+        return ProcessLivenessSample(
+            source="linux_proc",
+            reliable=False,
+            tcp_established=None,
+            worktree_sig=worktree_sig,
+            pids_complete=False,
+            counters_complete=False,
+            root_stats_ok=False,
+        )
 
     tree_cpu_ticks = 0
     root_cpu_ticks = 0
@@ -661,9 +767,25 @@ def _sample_darwin(
             timeout=1.0,
         )
     except (OSError, subprocess.SubprocessError):
-        return ProcessLivenessSample(source="darwin_ps", reliable=False, tcp_established=None, worktree_sig=worktree_sig)
+        return ProcessLivenessSample(
+            source="darwin_ps",
+            reliable=False,
+            tcp_established=None,
+            worktree_sig=worktree_sig,
+            pids_complete=False,
+            counters_complete=False,
+            root_stats_ok=False,
+        )
     if res.returncode != 0:
-        return ProcessLivenessSample(source="darwin_ps", reliable=False, tcp_established=None, worktree_sig=worktree_sig)
+        return ProcessLivenessSample(
+            source="darwin_ps",
+            reliable=False,
+            tcp_established=None,
+            worktree_sig=worktree_sig,
+            pids_complete=False,
+            counters_complete=False,
+            root_stats_ok=False,
+        )
 
     cpu_by_pid: dict[int, float] = {}
     pgid_by_pid: dict[int, int] = {}
@@ -693,7 +815,15 @@ def _sample_darwin(
                 stack.append(child)
 
     if not tree_pids:
-        return ProcessLivenessSample(source="darwin_ps", reliable=False, tcp_established=None, worktree_sig=worktree_sig)
+        return ProcessLivenessSample(
+            source="darwin_ps",
+            reliable=False,
+            tcp_established=None,
+            worktree_sig=worktree_sig,
+            pids_complete=False,
+            counters_complete=False,
+            root_stats_ok=False,
+        )
 
     tree_cpu_s = sum(cpu_by_pid[p] for p in tree_pids)
     root_cpu_s = cpu_by_pid.get(root_pid, 0.0)
@@ -751,6 +881,9 @@ def sample_process_tree(
                 reliable=False,
                 tcp_established=None,
                 worktree_sig=worktree_sig,
+                pids_complete=False,
+                counters_complete=False,
+                root_stats_ok=False,
             )
         if sys.platform == "win32":
             return _sample_win32(mp, root_pid, check_tcp=check_tcp, worktree_sig=worktree_sig)
@@ -763,6 +896,9 @@ def sample_process_tree(
             reliable=False,
             tcp_established=None,
             worktree_sig=worktree_sig,
+            pids_complete=False,
+            counters_complete=False,
+            root_stats_ok=False,
         )
     except Exception:
         return ProcessLivenessSample(
@@ -770,6 +906,9 @@ def sample_process_tree(
             reliable=False,
             tcp_established=None,
             worktree_sig=worktree_sig,
+            pids_complete=False,
+            counters_complete=False,
+            root_stats_ok=False,
         )
 
 

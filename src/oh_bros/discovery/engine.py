@@ -100,6 +100,12 @@ _CREDENTIAL_RANK = {
     CredentialStatus.VERIFIED: 4, CredentialStatus.PRESENT: 3, CredentialStatus.UNKNOWN: 2,
     CredentialStatus.MISSING: 1, CredentialStatus.INVALID: 0,
 }
+_KNOWN_CUSTOM_AGENT_KEYS = frozenset({
+    "adapter", "display_name", "vendor", "family", "provider", "provider_channel", "command",
+    "args", "read_only_args", "write_args", "model", "model_flag", "default_model", "models",
+    "effort_flag", "effort_map", "effort_env", "default_effort", "efforts", "buffers_tool_start",
+    "capabilities", "credential_paths", "env", "max_concurrency", "tier", "model_tiers",
+})
 
 
 def load_priors() -> dict[str, Any]:
@@ -483,6 +489,46 @@ def _configured_env(config: dict[str, Any]) -> dict[str, str]:
     return {key: str(value) for key, value in env.items() if isinstance(key, str) and value is not None} if isinstance(env, dict) else {}
 
 
+def _effort_map_keys(config: dict[str, Any]) -> list[str]:
+    """Derive declared efforts from non-blank, non-``default`` ``effort_map`` keys."""
+    raw_map = config.get("effort_map")
+    if not isinstance(raw_map, dict):
+        return []
+    return [
+        key.strip() for key in raw_map
+        if isinstance(key, str) and key.strip() and key.strip().casefold() != "default"
+    ]
+
+
+def _custom_efforts(config: dict[str, Any], metadata: dict[str, Any]) -> tuple[list[str], list[str]]:
+    """Parse declared effort names defensively and fold in a valid ``default_effort``."""
+    raw_efforts: Any = config.get("efforts")
+    if not raw_efforts:
+        # A map-only declaration still names the efforts the adapter will accept.
+        raw_efforts = _effort_map_keys(config) or metadata.get("efforts") or ["default"]
+    notes: list[str] = []
+    if isinstance(raw_efforts, str):
+        scalar = raw_efforts.strip()
+        efforts = [scalar] if scalar else []
+        notes.append(
+            f"Invalid 'efforts' value {scalar!r}: expected a list of effort names; "
+            "treating the scalar as a single effort."
+        )
+    elif isinstance(raw_efforts, (list, tuple)):
+        efforts = [item.strip() for item in raw_efforts if isinstance(item, str) and item.strip()]
+    else:
+        efforts = []
+    default_effort = config.get("default_effort")
+    if isinstance(default_effort, str) and default_effort.strip() and default_effort.strip().casefold() != "default":
+        preferred = default_effort.strip()
+        efforts = [item for item in efforts if item.casefold() != "default"]
+        if not any(item.casefold() == preferred.casefold() for item in efforts):
+            efforts.append(preferred)
+    if not efforts:
+        efforts = ["default"]
+    return efforts, notes
+
+
 def _active_option(record: AgentRecord) -> ModelOption | None:
     options = [option for option in record.model_options if option.provider_channel == record.provider_channel]
     return next((option for option in options if option.slug == record.default_model), options[0] if options else None)
@@ -618,7 +664,7 @@ class DiscoveryEngine:
             metadata = prior_agents.get(adapter, {})
             vendor = str(config.get("vendor") or metadata.get("vendor") or agent_id)
             family = str(config.get("family") or metadata.get("family") or vendor)
-            efforts = list(config.get("efforts") or metadata.get("efforts") or ["default"])
+            efforts, effort_notes = _custom_efforts(config, metadata)
             shared = next((record for record in records if record.agent_id == adapter), None)
             account = derive_account_fingerprint(
                 adapter, str(config.get("provider") or (shared.provider_channel.split(":", 1)[0] if shared else vendor)),
@@ -657,6 +703,11 @@ class DiscoveryEngine:
             requested_channel = config.get("provider_channel")
             channel = resolve_channel_key(provider, account, requested_channel if isinstance(requested_channel, str) else None)
             notes = [] if builtin else ["Declarative custom CLI agent (custom_agents.yaml)"]
+            notes.extend(effort_notes)
+            if not builtin:
+                unknown_keys = sorted(str(key) for key in config if key not in _KNOWN_CUSTOM_AGENT_KEYS)
+                if unknown_keys:
+                    notes.append(f"Ignoring unknown custom_agents.yaml key(s): {', '.join(unknown_keys)}.")
             if not bound and channel != shared_channel:
                 notes.append(f"Custom channel '{channel}' has no distinct credential binding. Sharing '{shared_channel}'.")
                 channel = shared_channel

@@ -1610,6 +1610,12 @@ def oh_bros_prepare(
             if max_inner_heal is None
             else max_inner_heal
         )
+        if int(timeout_s) <= 0:
+            return _err(f"Invalid timeout_s '{timeout_s}': must be > 0.")
+        if eff_tool_idle <= 0:
+            return _err(f"Invalid tool_idle_timeout_s '{tool_idle_timeout_s}': must be > 0.")
+        if eff_reasoning <= 0:
+            return _err(f"Invalid reasoning_timeout_s '{reasoning_timeout_s}': must be > 0.")
         brief = TaskBrief(
             role=role_enum,
             risk=risk_enum,

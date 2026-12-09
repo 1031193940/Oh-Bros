@@ -18,7 +18,11 @@ from oh_bros.storage.artifacts import write_text_atomic
 
 LIVE_STATE_FILENAME = "live_state.json"
 LIVE_EVENTS_FILENAME = "live_events.jsonl"
+LIVENESS_SAMPLES_FILENAME = "liveness_samples.jsonl"
 _EVENT_LIMIT = 500
+_LIVENESS_SAMPLES_MAX_LINES = 512
+_LIVENESS_SAMPLES_KEEP_LINES = 256
+_LIVENESS_SAMPLES_MAX_BYTES = 262_144
 _SECRET = re.compile(
     r"""\bauthorization["']?\s*[:=][^\r\n]*"""
     r"""|(?<=://)[^/\s:@"']+:[^/\s"']+(?=@)"""  # URL userinfo (basic-auth) credentials
@@ -27,6 +31,9 @@ _SECRET = re.compile(
     r"""|(?:\bbearer|\bx-api-key|--(?:api[-_]?key|token|password|secret))[ \t]+)"""
     r"""(?:bearer[ \t]+)?(?:"(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|[^\s,;&"']+)""", re.I,
 )
+_SENSITIVE_KEY_RE = re.compile(
+    r"(?i)(?:api[_-]?key|auth(?:orization)?|token|secret|password|passwd|credential)"
+)
 _FILE = re.compile(r"(?<![\w./\\-])(?:[a-zA-Z]:)?[\w./\\-]*[\w-]\.[a-zA-Z]\w{0,10}\b")
 _PATH_KEYS = {"path", "paths", "file", "files", "file_path", "filepath", "filename", "file_name"}
 _SHELL = {"shell", "command_execution", "bash", "pwsh", "exec_command", "powershell"}
@@ -34,6 +41,37 @@ _SHELL = {"shell", "command_execution", "bash", "pwsh", "exec_command", "powersh
 
 def redact_sensitive_text(text: str) -> str:
     return _SECRET.sub("[REDACTED]", text)
+
+
+def _redact_liveness_value(value: Any, depth: int = 0) -> Any:
+    if depth > 8:
+        return None
+    if isinstance(value, str):
+        return redact_sensitive_text(value)
+    if isinstance(value, dict):
+        redacted: dict[str, Any] = {}
+        for key, child in value.items():
+            name = str(key)
+            safe_key = redact_sensitive_text(name)
+            if (
+                _SENSITIVE_KEY_RE.search(name)
+                and child is not None
+                and not isinstance(child, (bool, dict, list, tuple))
+                and str(child).strip()
+            ):
+                # Key names such as `authorization` are not caught by `_SECRET` on their own,
+                # so redact their scalar values here instead of serializing the raw secret.
+                redacted[safe_key] = "[REDACTED]"
+            else:
+                # Containers still recurse so nested sensitive keys are redacted too.
+                redacted[safe_key] = _redact_liveness_value(child, depth + 1)
+        return redacted
+    if isinstance(value, (list, tuple)):
+        return [_redact_liveness_value(child, depth + 1) for child in value]
+    if value is None or isinstance(value, (int, float, bool)):
+        return value
+    # Never defer to `json.dumps(default=str)`: that would serialize unredacted `__str__` output.
+    return redact_sensitive_text(str(value))
 
 
 def _excerpt(text: str, limit: int) -> str:
@@ -181,11 +219,8 @@ class LiveActivityTracker:
         with self._lock:
             if self._state["phase"] == "finished":
                 return
-            sanitized = {
-                str(key): (redact_sensitive_text(value) if isinstance(value, str) else value)
-                for key, value in liveness.items()
-            }
-            self._state["liveness"] = sanitized
+            # Recursively redact nested dicts/lists (e.g. `liveness.telemetry`) before persisting.
+            self._state["liveness"] = _redact_liveness_value(liveness)
             self._state["updated_at"] = utc_now_iso()
             self._state["elapsed_s"] = round(monotonic() - self._start, 2)
             if force_flush or monotonic() - self._last_flush >= self._throttle:
@@ -202,6 +237,48 @@ class LiveActivityTracker:
             activity = _excerpt(f"{state}: {detail}".rstrip(": "), 160)
             self._state.update(phase="finished", activity=activity)
             self._emit("phase", activity, detail)
+
+    def _trim_liveness_samples(self, path: Path) -> None:
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return
+        lines = text.splitlines()
+        # Hysteresis: only rewrite once the window crosses the hard ceiling, then trim well below
+        # it so appends 257..512 do not rewrite the whole file on every single sample.
+        if len(lines) <= _LIVENESS_SAMPLES_MAX_LINES and len(text.encode("utf-8")) <= _LIVENESS_SAMPLES_MAX_BYTES:
+            return
+        keep = lines[-_LIVENESS_SAMPLES_KEEP_LINES:]
+        # Always retain at least the newest row, even when that single row exceeds the byte budget.
+        while len(keep) > 1 and len(("\n".join(keep) + "\n").encode("utf-8")) > _LIVENESS_SAMPLES_MAX_BYTES:
+            keep.pop(0)
+        payload = "\n".join(keep)
+        if payload:
+            payload += "\n"
+        with suppress(OSError, ValueError):
+            write_text_atomic(path, payload)
+
+    def record_liveness_sample(self, sample_row: dict[str, Any]) -> None:
+        """Append one redacted sample to the bounded append-only liveness window."""
+        try:
+            row = _redact_liveness_value(sample_row)
+            line = json.dumps(row, ensure_ascii=False, separators=(",", ":"))
+            # Defense-in-depth: re-scan the final serialized line. Keep the already-redacted
+            # serialization when the scan would consume JSON syntax (e.g. a bare `authorization`
+            # key), which would otherwise leave an unparseable JSONL row.
+            scanned = redact_sensitive_text(line)
+            with suppress(ValueError):
+                json.loads(scanned)
+                line = scanned
+        except (TypeError, ValueError):
+            return
+        with self._lock:
+            with suppress(OSError, ValueError):
+                self._dir.mkdir(parents=True, exist_ok=True)
+                path = self._dir / LIVENESS_SAMPLES_FILENAME
+                with path.open("a", encoding="utf-8", newline="\n") as stream:
+                    stream.write(line + "\n")
+                self._trim_liveness_samples(path)
 
 
 def read_live_state(attempt_dir: Path) -> dict[str, Any] | None:
@@ -224,3 +301,18 @@ def read_live_events(attempt_dir: Path, *, since_seq: int = 0, limit: int = 100)
                     if isinstance(event, dict) and type(event.get("seq")) is int and event["seq"] > since_seq:
                         events.append(event)
     return list(events)
+
+
+def read_liveness_samples(attempt_dir: Path, *, limit: int = 200) -> list[dict[str, Any]]:
+    """Return up to the latest `limit` valid JSON object rows from the append-only sample window."""
+    if limit <= 0:
+        return []
+    rows: deque[dict[str, Any]] = deque(maxlen=limit)
+    with suppress(OSError, ValueError):
+        with (attempt_dir / LIVENESS_SAMPLES_FILENAME).open("rb") as stream:
+            for line in stream:
+                with suppress(ValueError, RecursionError):
+                    row = json.loads(line)
+                    if isinstance(row, dict):
+                        rows.append(row)
+    return list(rows)

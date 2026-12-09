@@ -51,7 +51,7 @@ class ActivityWatchdog:
     dead_tool_idle_s: float = field(default=90.0, kw_only=True)
     dead_reasoning_idle_s: float = field(default=120.0, kw_only=True)
     tool_active_ceiling_s: float = field(default=480.0, kw_only=True)
-    buffered_active_ceiling_s: float = field(default=540.0, kw_only=True)
+    buffered_active_ceiling_s: float | None = field(default=None, kw_only=True)
     remote_wait_ceiling_s: float | None = field(default=None, kw_only=True)
     suspect_window_s: float = field(default=10.0, kw_only=True)
     buffers_tool_start: bool = field(default=False, kw_only=True)
@@ -66,9 +66,15 @@ class ActivityWatchdog:
         self.spin_started_at: float | None = None
         self.last_tcp_established: bool | None = None
         self._last_sample: ProcessLivenessSample | None = None
+        self._last_valid_root_baseline: tuple[str, float, float] | None = None
         self._last_worktree_sig: tuple[int, int, int] | None = None
         self._last_cpu_delta_s: float = 0.0
         self._last_io_delta_bytes: int = 0
+        self._last_counters_complete: bool = True
+        self._last_pids_complete: bool = True
+        self._last_root_stats_ok: bool = True
+        self._last_other_io_delta_bytes: int = 0
+        self._last_escaped_processes: int = 0
         self._stderr_seen: deque[str] = deque(maxlen=64)
         self._dup_stderr_bytes: int = 0
         self._t2_active_since_t1: bool = False
@@ -93,6 +99,11 @@ class ActivityWatchdog:
             return max(540.0, float(self.reasoning_timeout_s))
         return max(360.0, float(self.reasoning_timeout_s))
 
+    def _effective_buffered_active_ceiling(self) -> float:
+        if self.buffered_active_ceiling_s is not None:
+            return float(self.buffered_active_ceiling_s)
+        return max(540.0, self._effective_remote_wait_ceiling())
+
     def sampling_cadence_s(self) -> float:
         """Return steady 10s sampling cadence, tightening to 5s past 75% warning or during SUSPECT."""
         if self.state == "suspect":
@@ -102,10 +113,16 @@ class ActivityWatchdog:
             return 5.0
         if self.phase == "tool_wait":
             threshold = min(self.dead_tool_idle_s, self.tool_idle_timeout_s)
-        elif self.last_tcp_established is False:
-            threshold = min(self.dead_reasoning_idle_s, self.reasoning_timeout_s)
         else:
-            threshold = self._effective_remote_wait_ceiling()
+            dead_reasoning_s = min(self.dead_reasoning_idle_s, self.reasoning_timeout_s)
+            t2_anchor = max(self.last_event_at, self.last_t2_at)
+            t2_active = self._t2_active_since_t1 and now < t2_anchor + dead_reasoning_s
+            if t2_active:
+                threshold = self._effective_buffered_active_ceiling()
+            elif self.last_tcp_established is False and self._last_counters_complete and self._last_pids_complete:
+                threshold = dead_reasoning_s
+            else:
+                threshold = self._effective_remote_wait_ceiling()
         if threshold > 0 and now >= self.last_event_at + 0.75 * threshold:
             return 5.0
         return 10.0
@@ -178,6 +195,10 @@ class ActivityWatchdog:
             return
         now = time.monotonic()
         self.last_tcp_established = sample.tcp_established
+        self._last_counters_complete = sample.reliable and bool(getattr(sample, "counters_complete", True))
+        self._last_pids_complete = sample.reliable and bool(getattr(sample, "pids_complete", True))
+        self._last_root_stats_ok = sample.reliable and bool(getattr(sample, "root_stats_ok", True))
+        self._last_escaped_processes = int(getattr(sample, "escaped_processes", 0)) if sample.reliable else 0
 
         worktree_changed = False
         if sample.worktree_sig is not None:
@@ -189,28 +210,52 @@ class ActivityWatchdog:
         delta_root_cpu_s = 0.0
         delta_descendant_cpu_s = 0.0
         delta_tree_io_bytes = 0
+        delta_other_io_bytes = 0
         delta_total_processes = 0
 
         if sample.reliable:
             dup_bytes = self._dup_stderr_bytes
             self._dup_stderr_bytes = 0
             prev = self._last_sample
-            if prev is not None:
+            cur_desc = max(0.0, sample.tree_cpu_s - sample.root_cpu_s)
+            # A source switch (`win32_job` <-> `win32_snapshot`) changes the accounting domain;
+            # treat the transition sample as a fresh baseline instead of a phantom T2 spike.
+            if prev is not None and prev.source == sample.source:
                 delta_tree_cpu_s = max(0.0, sample.tree_cpu_s - prev.tree_cpu_s)
-                delta_root_cpu_s = max(0.0, sample.root_cpu_s - prev.root_cpu_s)
-                prev_desc = max(0.0, prev.tree_cpu_s - prev.root_cpu_s)
-                cur_desc = max(0.0, sample.tree_cpu_s - sample.root_cpu_s)
-                delta_descendant_cpu_s = max(0.0, cur_desc - prev_desc)
+                base = self._last_valid_root_baseline
+                if self._last_root_stats_ok and base is not None and base[0] == sample.source:
+                    # Root AND descendant deltas must share the exact `[S_last_valid, S_cur]`
+                    # interval: pairing a stale root baseline with `prev_desc` fabricated +5s
+                    # root-CPU / 0s descendant spin when stats recovered after a transient miss.
+                    delta_root_cpu_s = max(0.0, sample.root_cpu_s - base[1])
+                    delta_descendant_cpu_s = max(0.0, cur_desc - base[2])
                 raw_io_delta = max(0, sample.tree_io_bytes - prev.tree_io_bytes)
                 delta_tree_io_bytes = max(0, raw_io_delta - dup_bytes)
+                delta_other_io_bytes = max(
+                    0,
+                    int(getattr(sample, "tree_other_io_bytes", 0))
+                    - int(getattr(prev, "tree_other_io_bytes", 0)),
+                )
                 delta_total_processes = max(0, sample.total_processes - prev.total_processes)
+            elif prev is not None:
+                # Source switch: all deltas stay 0 and the baseline moves to the new domain.
+                self._last_valid_root_baseline = (
+                    (sample.source, sample.root_cpu_s, cur_desc) if self._last_root_stats_ok else None
+                )
             self._last_sample = sample
+            if self._last_root_stats_ok:
+                self._last_valid_root_baseline = (sample.source, sample.root_cpu_s, cur_desc)
 
         self._last_cpu_delta_s = delta_tree_cpu_s
         self._last_io_delta_bytes = delta_tree_io_bytes
+        # `tree_other_io_bytes` is diagnostic-only: it must never re-arm T2 local work.
+        self._last_other_io_delta_bytes = delta_other_io_bytes
 
         is_root_spin = (
             sample.reliable
+            and self._last_root_stats_ok
+            and self._last_counters_complete
+            and self._last_pids_complete
             and self.in_tool_call
             and not self.buffers_tool_start
             and delta_root_cpu_s >= 0.25
@@ -237,6 +282,15 @@ class ActivityWatchdog:
                 self.state = "active"
 
     def _build_diagnostics(self, now: float) -> dict[str, Any]:
+        dead_reasoning_s = min(self.dead_reasoning_idle_s, self.reasoning_timeout_s)
+        t2_anchor = max(self.last_event_at, self.last_t2_at)
+        t2_active = self._t2_active_since_t1 and now < t2_anchor + dead_reasoning_s
+        if self.phase == "tool_wait":
+            effective_ceiling_s = float(self.tool_active_ceiling_s)
+        elif t2_active:
+            effective_ceiling_s = self._effective_buffered_active_ceiling()
+        else:
+            effective_ceiling_s = self._effective_remote_wait_ceiling()
         return {
             "verdict": self.verdict,
             "attribution": self.attribution,
@@ -247,6 +301,12 @@ class ActivityWatchdog:
             "cpu_delta_s": round(self._last_cpu_delta_s, 4),
             "io_delta_bytes": int(self._last_io_delta_bytes),
             "cpu_active": self._last_cpu_delta_s >= 0.25,
+            "other_io_delta_bytes": int(self._last_other_io_delta_bytes),
+            "escaped_processes": int(self._last_escaped_processes),
+            "counters_complete": self._last_counters_complete,
+            "pids_complete": self._last_pids_complete,
+            "root_stats_ok": self._last_root_stats_ok,
+            "effective_ceiling_s": effective_ceiling_s,
         }
 
     def _trigger(self, now: float, verdict: str, attribution: str, reason: str) -> tuple[bool, str]:
@@ -307,14 +367,14 @@ class ActivityWatchdog:
         t2_active = self._t2_active_since_t1 and now < t2_anchor + dead_reasoning_s
 
         if t2_active:
-            if now >= self.last_event_at + self.buffered_active_ceiling_s:
+            if now >= self.last_event_at + self._effective_buffered_active_ceiling():
                 attr = "agent_tool" if self.in_tool_call else "agent_environment"
                 return self._trigger(now, "active_work_ceiling", attr, "idle_timeout")
             self.suspect_since = None
             self.state = "active"
             return False, ""
 
-        if self.last_tcp_established is False:
+        if self.last_tcp_established is False and self._last_counters_complete and self._last_pids_complete:
             if now >= self.last_event_at + dead_reasoning_s and now >= t2_anchor + dead_reasoning_s:
                 return self._enter_or_fire_suspect(now, "dead_reasoning_hang", "agent_environment")
         elif now >= self.last_event_at + remote_ceiling_s:

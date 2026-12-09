@@ -38,7 +38,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -3975,6 +3975,7 @@ def _run_claimed_attempt(
                     )
                     t_out = threading.Thread(target=_run_stdout_reader, args=(io_state,), daemon=True)
                     t_err = threading.Thread(target=_run_stderr_reader, args=(io_state,), daemon=True)
+                    terminated_tree = False
                     try:
                         tracker.set_phase("running", "Thinking", pid=getattr(mp.popen, "pid", None))
                         t_out.start()
@@ -3985,6 +3986,7 @@ def _run_claimed_attempt(
                             if lease_lost.is_set():
                                 # Kill a fenced runner's worker before a replacement can reuse the workspace.
                                 mp.terminate_tree()
+                                terminated_tree = True
                                 break
                             if selfcheck_portal is not None:
                                 _poll_selfcheck()
@@ -4007,31 +4009,78 @@ def _run_claimed_attempt(
                                             rec_sample(sample)
                                         last_sample_at = now
                                         diag_fn = getattr(watchdog, "diagnostics", None)
+                                        diag = diag_fn() if callable(diag_fn) else {}
+                                        record_liveness = getattr(tracker, "record_liveness_sample", None)
+                                        if callable(record_liveness):
+                                            record_liveness({
+                                                "ts": round(float(getattr(time, "time", time.monotonic)()), 3),
+                                                "source": getattr(sample, "source", None),
+                                                "reliable": getattr(sample, "reliable", None),
+                                                "tree_cpu_s": getattr(sample, "tree_cpu_s", None),
+                                                "root_cpu_s": getattr(sample, "root_cpu_s", None),
+                                                "tree_io_bytes": getattr(sample, "tree_io_bytes", None),
+                                                "root_io_bytes": getattr(sample, "root_io_bytes", None),
+                                                "tree_other_io_bytes": getattr(sample, "tree_other_io_bytes", None),
+                                                "total_processes": getattr(sample, "total_processes", None),
+                                                "active_processes": getattr(sample, "active_processes", None),
+                                                "escaped_processes": getattr(sample, "escaped_processes", None),
+                                                "tcp_established": getattr(sample, "tcp_established", None),
+                                                "worktree_sig": getattr(sample, "worktree_sig", None),
+                                                "pids_complete": getattr(sample, "pids_complete", None),
+                                                "counters_complete": getattr(sample, "counters_complete", None),
+                                                "root_stats_ok": getattr(sample, "root_stats_ok", None),
+                                                "telemetry": diag if isinstance(diag, dict) else {},
+                                            })
                                         if callable(diag_fn):
-                                            tracker.update_liveness(diag_fn())
+                                            tracker.update_liveness(diag)
                                 else:
                                     last_sample_at = None
                             hit, reason = watchdog.check()
                             if hit:
                                 timed_out_reason = reason
                                 mp.terminate_tree()
+                                terminated_tree = True
                                 break
                             time.sleep(0.05 if selfcheck_portal is not None else 0.2)
                     finally:
                         try:
                             if mp.poll() is None:
                                 mp.terminate_tree()
-                            polled_exit = mp.poll()
-                            exit_code = polled_exit if polled_exit is not None else 137
-                            mp.close()
+                                terminated_tree = True
+                            # Keep the process handle/job open while joining readers: an escaped child
+                            # holding stdout/stderr open must still resolve through its Toolhelp parent
+                            # chain when we kill the tree below.
                             for reader in (t_out, t_err):
                                 if reader.ident is not None:
                                     reader.join(timeout=5.0)
+                            if any(reader.is_alive() for reader in (t_out, t_err)):
+                                # In-job or escaped descendant still holds a pipe open after the root
+                                # exited; kill the tree BEFORE `close()` drops the Toolhelp chains.
+                                with suppress(Exception):
+                                    mp.terminate_tree()
+                                terminated_tree = True
+                            polled_exit = mp.poll()
+                            exit_code = polled_exit if polled_exit is not None else 137
                         finally:
-                            # Lock-fence delivery unconditionally so no in-flight round-N callback can mutate
-                            # round N+1 or the shared tracker even if teardown raised or a reader survived join.
-                            with io_state.delivery_lock:
-                                io_state.stop_delivery.set()
+                            # Guarantee handles are released even if joining/termination raised.
+                            try:
+                                escaped = getattr(mp, "escaped_accounting", None)
+                                if escaped is not None and escaped.active_count > 0 and not terminated_tree:
+                                    # A detached (e.g. MSIX) descendant can outlive a clean root exit;
+                                    # mirror Job-Object KILL_ON_JOB_CLOSE before `close()` drops tracking
+                                    # so it cannot linger and race post-run verification.
+                                    with suppress(Exception):
+                                        mp.terminate_tree()
+                                with suppress(Exception):
+                                    mp.close()
+                            finally:
+                                for reader in (t_out, t_err):
+                                    if reader.ident is not None and reader.is_alive():
+                                        reader.join(timeout=1.0)
+                                # Lock-fence delivery unconditionally so no in-flight round-N callback can
+                                # mutate round N+1 or the shared tracker even if teardown raised.
+                                with io_state.delivery_lock:
+                                    io_state.stop_delivery.set()
                 except Exception as exc:
                     worker_error = exc
                 finally:
