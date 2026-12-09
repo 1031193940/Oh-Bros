@@ -20,7 +20,7 @@ from oh_bros.quality.baseline import baseline_cache_key, baseline_identity, comp
 from oh_bros.quality.verifier import detect_test_tampering, freeze_test_paths, resolve_freeze_dir, verify_with_frozen_overlay
 from oh_bros.runner import (
     _NON_GIT_INTEGRATION_EXCLUDES, _budget_violations, _collect_all_checks_and_frozen, _ensure_run_baseline_snapshot,
-    _file_mutex, _integrated_upstream_tip, _resolve_non_git_integration_snapshot,
+    _expand_dependency_ancestors, _file_mutex, _integrated_upstream_tip, _resolve_non_git_integration_snapshot,
 )
 from oh_bros.storage.artifacts import write_bytes_atomic, write_text_atomic
 from oh_bros.storage.sqlite_ledger import Ledger
@@ -416,7 +416,8 @@ def _refresh_git_native_worktree_from_integration(
             return ("error", f"Integration branch '{raw_branch}' resolved to an empty commit.")
     elif brief.depends_on:
         getter = getattr(ledger, "get_latest_integrated_commit", None)
-        upstream = getter(run_id, list(brief.depends_on)) if callable(getter) else None
+        dep_ids = _expand_dependency_ancestors(ledger, run_id, brief.depends_on)
+        upstream = getter(run_id, dep_ids) if callable(getter) else None
         if upstream:
             try:
                 target_tip = _git(
@@ -440,6 +441,9 @@ def _refresh_git_native_worktree_from_integration(
             f"Native Git worktree HEAD '{work_head[:12]}' diverged from base '{current_base[:12]}'.",
         )
 
+    if current_base == target_tip and work_head == target_tip:
+        return ("already_synced", f"Native Git worktree already synced at {target_tip[:12]}.")
+
     contract = load_project_contract(project)
     ws = PreparedWorkspace("git_worktree", work, toplevel, current_base or work_head)
     raw_targets = hints.get("allowed_reparse_targets", {})
@@ -457,9 +461,6 @@ def _refresh_git_native_worktree_from_integration(
             "dirty_conflict",
             f"Native Git worktree '{work}' has local edits; refusing to overwrite.",
         )
-
-    if current_base == target_tip and work_head == target_tip:
-        return ("already_synced", f"Native Git worktree already synced at {target_tip[:12]}.")
 
     old_meta_text = meta.read_text("utf-8")
     cur_attempt = int(task_row.get("attempt") or 0)
@@ -618,11 +619,23 @@ def refresh_native_worktree_from_integration(
     baselines_root = task_dir / "baselines"
     target_baseline = baselines_root / work.name
     sibling_baseline = work.parent / f"{work.name}.baseline"
+    if is_reparse_or_symlink(target_baseline):
+        return ("error", f"Refusing symlink/reparse task baseline '{target_baseline}'.")
     if is_reparse_or_symlink(sibling_baseline):
         return ("error", f"Refusing symlink/reparse sibling baseline '{sibling_baseline}'.")
     current_baseline = _resolve_non_git_task_baseline(task_dir, run_dir, work)
     if is_reparse_or_symlink(current_baseline) or not current_baseline.is_dir():
         return ("error", f"Missing or invalid baseline directory '{current_baseline}'.")
+
+    # Skip redundant refresh when the worktree baseline already matches integration/snapshot
+    # (so legitimate local edits on an already-synced worktree are never rejected as `dirty_conflict`).
+    cur_filtered = _filtered_snapshot_hashes(current_baseline, snapshot_excludes)
+    int_filtered = _filtered_snapshot_hashes(int_snap, snapshot_excludes)
+    if cur_filtered == int_filtered and (
+        (target_baseline.is_dir() and not is_reparse_or_symlink(target_baseline))
+        or current_baseline == run_dir / "baseline_snapshot"
+    ):
+        return ("already_synced", "Native non-Git worktree already matches integration/snapshot.")
 
     # Refuse to overwrite if the worker has already made any edits relative to its current baseline.
     ws = PreparedWorkspace(
@@ -649,16 +662,6 @@ def refresh_native_worktree_from_integration(
             "dirty_conflict",
             f"Native non-Git worktree '{work}' has local edits; refusing to overwrite.",
         )
-
-    # Skip redundant refresh when the worktree baseline already matches integration/snapshot.
-    cur_filtered = _filtered_snapshot_hashes(current_baseline, snapshot_excludes)
-    int_filtered = _filtered_snapshot_hashes(int_snap, snapshot_excludes)
-    if (
-        target_baseline.is_dir()
-        and not is_reparse_or_symlink(target_baseline)
-        and cur_filtered == int_filtered
-    ):
-        return ("already_synced", "Native non-Git worktree already matches integration/snapshot.")
 
     checks, patterns = _collect_all_checks_and_frozen(brief, contract)
     old_base_key = (

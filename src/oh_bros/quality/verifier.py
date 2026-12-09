@@ -215,7 +215,12 @@ def detect_force_full_triggers(
                 reasons.append("deleted_or_renamed_module")
                 break
     if diff_text.strip():
-        outcome = evaluate_diff_ast_ratchet(current_risk=RiskLevel.LOW, diff_text=diff_text)
+        outcome = evaluate_diff_ast_ratchet(
+            current_risk=RiskLevel.LOW,
+            diff_text=diff_text,
+            changed_files=rels,
+            project_root=project_root,
+        )
         matched = list(dict.fromkeys([*outcome.matched_triggers, *(event.trigger_id for event in outcome.events)]))
         for trigger_id in matched:
             if trigger_id in _FORCE_FULL_AST_TRIGGERS:

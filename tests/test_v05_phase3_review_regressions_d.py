@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import sqlite3
 import subprocess
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -1461,11 +1463,27 @@ def test_prepare_dag_acquires_run_scoped_batch_lock(repo, monkeypatch):
         return real_mutex(path)
 
     monkeypatch.setattr(mcp_server, "_file_mutex", recording_mutex)
+    expected_name = f"prepare-run-{hashlib.sha256(b'r-dag-lock').hexdigest()}.sqlite"
     result = json.loads(
         mcp_server.oh_bros_prepare_dag("r-dag-lock", str(repo), "lock", [_slice("only")])
     )
     assert result["ok"], result
-    assert any(path.name == "prepare-dag-r-dag-lock.sqlite" for path in seen)
+    assert any(path.name == expected_name for path in seen)
+
+    seen.clear()
+    standalone = json.loads(
+        mcp_server.oh_bros_prepare(
+            "r-dag-lock",
+            "standalone-lock-check",
+            str(repo),
+            "lock check",
+            role="explore",
+            risk="low",
+            access="read_only",
+        )
+    )
+    assert standalone["ok"], standalone
+    assert any(path.name == expected_name for path in seen)
 
 
 # ── R3 Part B: transitive readiness and native gating ───────────────────────
@@ -2241,48 +2259,53 @@ def test_bench_warm_review_component_never_rounds_sub_10x_speedup(monkeypatch):
     assert report["ok"] is False
 
 
-def test_bench_paired_summary_scales_components_from_measured_workload(monkeypatch):
+def test_bench_paired_summary_never_lets_measured_workload_flip_failing_gate(monkeypatch):
     monkeypatch.setattr(
         bench, "run_quality_suite", lambda: {"ok": True, "total_fixtures": 30, "caught": 30}
     )
     common: dict[str, object] = {
-        "parallel_checks": {"parallel_speedup": 4.0},
+        "parallel_checks": {"parallel_speedup": 2.0},
         "batch_integration": {"verification_reduction_x": 4.0},
-        "warm_acp": {"process_warm_hit": False, "cold_turn_ms": 0.0, "warm_turn_ms": 0.0},
+        "warm_acp": {"process_warm_hit": True, "cold_turn_ms": 10.0, "warm_turn_ms": 10.0},
         "dag_runtime": {"dead_air_ratio": 0.0},
         "shadow_guard": {"unquarantined_misses": 0},
     }
     nominal = bench._bench_paired_summary(**common)  # type: ignore[arg-type]
-    measured = bench._bench_paired_summary(  # type: ignore[arg-type]
+    with_measured = bench._bench_paired_summary(  # type: ignore[arg-type]
         **common,
         measured_workload={
             "ok": True,
             "v04_wall_s": 4.0,
             "v05_wall_s": 1.0,
             "measured_speedup_x": 4.0,
-            "implementation_speedup_x": 2.0,
-            "orchestration_speedup_x": 2.0,
+            "implementation_speedup_x": 4.0,
+            "orchestration_speedup_x": 4.0,
         },
     )
-    assert measured["provenance"] == "observed_components_plus_replay_model"
-    assert measured["replay_scaling"]["source"] == "measured_mini_workload"
-    assert measured["measured_mini_workload"]["measured_speedup_x"] == 4.0
-    assert (
-        measured["replay_estimates"]["small"]["v05_s"]
-        < nominal["replay_estimates"]["small"]["v05_s"]
-    )
-    assert all(est["label"] == "[estimate]" for est in measured["replay_estimates"].values())
-    assert measured["ok"] is True
+    assert nominal["small_speedup"] == 9.34
+    assert nominal["ok"] is False
+    assert with_measured["small_speedup"] == 9.34
+    assert with_measured["ok"] is False
+    assert with_measured["replay_estimates"] == nominal["replay_estimates"]
+    assert with_measured["provenance"] == "observed_components_plus_replay_model"
+    assert with_measured["replay_scaling"]["source"] == "product_components_only"
+    assert with_measured["replay_scaling"]["implementation_component_scale"] == 1.0
+    assert with_measured["replay_scaling"]["orchestration_component_scale"] == 1.0
+    assert with_measured["measured_mini_workload"]["measured_speedup_x"] == 4.0
+    assert all(est["label"] == "[estimate]" for est in with_measured["replay_estimates"].values())
 
 
 def test_measured_mini_workload_reports_real_serial_vs_optimized_pairing(tmp_path):
     result = bench.measured_mini_workload(tmp_path)
-    assert result["ok"] is True
+    assert result["ok"] is True, result
     assert result["provenance"] == "measured_mini_workload"
     assert result["v04_wall_s"] > result["v05_wall_s"] > 0
     assert result["measured_speedup_x"] > 1.0
-    assert result["implementation_speedup_x"] > 1.0
-    assert result["orchestration_speedup_x"] > 1.0
+    phases = result["phases"]
+    assert phases["per_accept_verification_runs"] == 3
+    assert phases["batch_verification_runs"] == 1
+    assert phases["serial_checks_s"] > phases["parallel_checks_s"] > 0
+    assert phases["serial_integration_s"] > phases["batch_integration_s"] > 0
 
 
 def test_run_meta_suite_rejects_empty_healthy_control(monkeypatch):
@@ -2325,3 +2348,207 @@ def test_run_meta_suite_rejects_unrelated_negative_control_error(monkeypatch):
     result = bench.run_meta_suite()
     assert result["ok"] is False
     assert result["regressed_control"]["defect_errors"] == []
+
+
+# ── R5 Part B: run-level prepare lock, sibling baseline cleanup, transitive commit ─
+
+
+def test_prepare_dag_rollback_blocks_concurrent_standalone_prepare_on_slice_a(repo, monkeypatch):
+    run_id = "r-r5-dag-race"
+    real_prepare = mcp_server.oh_bros_prepare
+    real_rollback = mcp_server._rollback_created_tasks
+
+    slice_a_created = threading.Event()
+    standalone_started = threading.Event()
+    standalone_done = threading.Event()
+    order: list[str] = []
+    dag_slice_a: dict[str, str] = {}
+    blocked_before_failure = {"blocked": False}
+    dag_out: dict[str, object] = {}
+    standalone_out: dict[str, object] = {}
+    errors: list[BaseException] = []
+
+    def flaky_prepare(*args: object, **kwargs: object) -> str:
+        req_id = kwargs.get("request_id")
+        if req_id is None and len(args) > 1:
+            req_id = args[1]
+        if req_id == "slice-a":
+            raw = real_prepare(*args, **kwargs)
+            parsed = json.loads(raw)
+            assert parsed["ok"] is True, parsed
+            dag_slice_a["task_id"] = str(parsed["task_id"])
+            slice_a_created.set()
+            return raw
+        if req_id == "slice-b":
+            assert standalone_started.wait(timeout=5.0), "standalone thread never started"
+            # Standalone prepare MUST remain blocked on `_run_prepare_lock` while slice-b fails.
+            blocked_before_failure["blocked"] = not standalone_done.wait(timeout=0.2)
+            return json.dumps({"ok": False, "error": "simulated slice-b failure"})
+        return real_prepare(*args, **kwargs)
+
+    def tracked_rollback(*args: object, **kwargs: object) -> list[str]:
+        problems = real_rollback(*args, **kwargs)
+        order.append("rollback_done")
+        return problems
+
+    monkeypatch.setattr(mcp_server, "oh_bros_prepare", flaky_prepare)
+    monkeypatch.setattr(mcp_server, "_rollback_created_tasks", tracked_rollback)
+
+    def run_dag() -> None:
+        try:
+            dag_out["result"] = json.loads(
+                mcp_server.oh_bros_prepare_dag(
+                    run_id,
+                    str(repo),
+                    "concurrent prepare race",
+                    [_slice("slice-a"), _slice("slice-b", depends_on=("slice-a",))],
+                )
+            )
+        except BaseException as exc:  # pragma: no cover - surfaced below
+            errors.append(exc)
+
+    def run_standalone() -> None:
+        try:
+            assert slice_a_created.wait(timeout=10.0), "slice-a was not created"
+            standalone_started.set()
+            raw = real_prepare(
+                run_id,
+                "slice-a",
+                str(repo),
+                "slice-a",
+                role="implement",
+                risk="low",
+                access="write",
+                write_scope=["slice-a.txt"],
+                acceptance_criteria=[harness.CHECK],
+            )
+            order.append("standalone_done")
+            standalone_out["result"] = json.loads(raw)
+        except BaseException as exc:  # pragma: no cover - surfaced below
+            errors.append(exc)
+        finally:
+            standalone_done.set()
+
+    t_dag = threading.Thread(target=run_dag, name="r5-prepare-dag")
+    t_standalone = threading.Thread(target=run_standalone, name="r5-standalone-prepare")
+    t_dag.start()
+    t_standalone.start()
+    t_dag.join(timeout=15.0)
+    t_standalone.join(timeout=15.0)
+
+    assert not t_dag.is_alive() and not t_standalone.is_alive()
+    assert errors == [], errors
+    assert blocked_before_failure["blocked"] is True
+    assert order == ["rollback_done", "standalone_done"]
+
+    dag_res = dag_out["result"]
+    standalone_res = standalone_out["result"]
+    assert isinstance(dag_res, dict) and dag_res["ok"] is False
+    assert isinstance(standalone_res, dict) and standalone_res["ok"] is True, standalone_res
+    assert standalone_res["created"] is True
+    assert standalone_res["task_id"] != dag_slice_a["task_id"]
+
+    ledger = Ledger(resolve_paths().db_path)
+    assert ledger.get_task(dag_slice_a["task_id"]) is None
+    surviving = ledger.get_task(str(standalone_res["task_id"]))
+    assert surviving is not None and surviving["state"] == TaskState.PREPARED.value
+
+
+def test_remove_created_native_worktree_and_dag_rollback_clean_sibling_baseline(repo, monkeypatch):
+    paths = resolve_paths()
+    nongit_project = repo.parent / "r5-nongit-project"
+    nongit_project.mkdir()
+    worktree_root = resolve_worktree_root(nongit_project, paths=paths)
+    worktree_root.mkdir(parents=True, exist_ok=True)
+
+    # Direct `_remove_created_native_worktree` removes BOTH `<work>` and `<work>.baseline`.
+    direct_tid = "t-r5-direct-baseline"
+    direct_wt = worktree_root / f"nongit-{os.getpid()}-{direct_tid}"
+    direct_baseline = worktree_root / f"{direct_wt.name}.baseline"
+    direct_wt.mkdir()
+    direct_baseline.mkdir()
+    (direct_wt / "app.txt").write_text("work", encoding="utf-8")
+    (direct_baseline / ".env").write_text("SECRET=direct\n", encoding="utf-8")
+
+    problems = mcp_server._remove_created_native_worktree(
+        str(direct_wt), nongit_project, paths, task_id=direct_tid
+    )
+    assert problems == []
+    assert not direct_wt.exists()
+    assert not direct_baseline.exists()
+
+    # Failed `oh_bros_prepare_dag` rollback also cleans up BOTH `<work>` and `<work>.baseline`.
+    ledger = Ledger(paths.db_path)
+    created_paths: list[Path] = []
+
+    def fake_prepare(run_id: str, request_id: str, project_root: str, **kwargs: object) -> str:
+        if request_id == "two":
+            return json.dumps({"ok": False, "error": "simulated second slice failure"})
+        row, _ = ledger.prepare_task(
+            run_id=run_id,
+            request_id=request_id,
+            project_root=project_root,
+            brief=TaskBrief(
+                goal=request_id,
+                risk=RiskLevel.LOW,
+                access=AccessMode.WRITE,
+                write_scope=["one.txt"],
+                acceptance_criteria=[CHECK],
+            ),
+            agent_id="native:self",
+            family="google",
+            model="gpt",
+            effort="high",
+        )
+        wt = worktree_root / f"nongit-dag-{os.getpid()}-{row['task_id']}"
+        baseline = wt.parent / f"{wt.name}.baseline"
+        wt.mkdir(parents=True, exist_ok=True)
+        baseline.mkdir(parents=True, exist_ok=True)
+        (wt / "one.txt").write_text("v1", encoding="utf-8")
+        (baseline / ".env").write_text("SECRET=dag\n", encoding="utf-8")
+        created_paths.extend([wt, baseline])
+        ledger.set_task_paths(str(row["task_id"]), worktree_path=str(wt))
+        return json.dumps({"ok": True, "task_id": row["task_id"], "created": True})
+
+    monkeypatch.setattr(mcp_server, "oh_bros_prepare", fake_prepare)
+    result = json.loads(
+        mcp_server.oh_bros_prepare_dag(
+            "r-r5-nongit-baseline",
+            str(nongit_project),
+            "nongit sibling baseline rollback",
+            [_slice("one"), _slice("two", depends_on=("one",))],
+        )
+    )
+    assert result["ok"] is False
+    assert len(created_paths) == 2
+    assert all(not path.exists() for path in created_paths)
+    assert ledger.list_tasks("r-r5-nongit-baseline") == []
+
+
+def test_get_latest_integrated_commit_follows_transitive_write_ancestors(repo):
+    ledger = Ledger(resolve_paths().db_path)
+    run_id = "r-r5-transitive-commit"
+    tip_a = "a" * 40
+    task_a = _prep_task(ledger, repo, run_id, "task-a", access=AccessMode.WRITE, path="a.txt")
+    _accept(ledger, run_id, task_a)
+    ledger.mark_task_integrated(run_id=run_id, task_id=task_a, status="merged", commit_sha=tip_a)
+
+    task_b = _prep_task(
+        ledger, repo, run_id, "task-b", access=AccessMode.READ_ONLY, depends_on=[task_a]
+    )
+    _accept(ledger, run_id, task_b)
+
+    task_c = _prep_task(
+        ledger, repo, run_id, "task-c", access=AccessMode.WRITE, depends_on=[task_b], path="c.txt"
+    )
+    assert task_c
+    assert ledger.get_latest_integrated_commit(run_id, [task_b]) == tip_a
+    assert ledger.get_latest_integrated_commit(run_id, [task_c]) == tip_a
+
+    # Also verify cycle safety when `depends_on_json` is corrupted into a cycle.
+    cycle_run = "r-r5-transitive-cycle"
+    x = _prep_task(ledger, repo, cycle_run, "x", access=AccessMode.READ_ONLY)
+    y = _prep_task(ledger, repo, cycle_run, "y", access=AccessMode.READ_ONLY, depends_on=[x])
+    with ledger._tx(immediate=True) as conn:
+        conn.execute("UPDATE tasks SET depends_on_json = ? WHERE task_id = ?", (json.dumps([y]), x))
+    assert ledger.get_latest_integrated_commit(cycle_run, [y]) is None

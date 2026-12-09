@@ -21,6 +21,7 @@ import threading
 import time
 import uuid
 from contextlib import closing, suppress
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
@@ -257,11 +258,19 @@ def _parse_result_attempt(raw_attempt: Any) -> int | None:
             return int(stripped)
         except ValueError:
             try:
-                parsed_float = float(stripped)
-            except ValueError:
+                parsed_dec = Decimal(stripped)
+            except InvalidOperation:
                 return None
-            if math.isfinite(parsed_float) and parsed_float.is_integer():
-                return int(parsed_float)
+            if not parsed_dec.is_finite():
+                return None
+            if parsed_dec != 0 and parsed_dec.adjusted() > 18:
+                return None
+            try:
+                integral = parsed_dec.to_integral_value()
+            except InvalidOperation:
+                return None
+            if parsed_dec == integral:
+                return int(integral)
             return None
     return None
 

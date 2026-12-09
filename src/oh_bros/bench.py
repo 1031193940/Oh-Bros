@@ -18,7 +18,6 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager, redirect_stderr, redirect_stdout, suppress
 from pathlib import Path
 from typing import Any, TypeGuard
@@ -2891,14 +2890,17 @@ def _speedup_pair(v04_s: float, v05_s: float) -> tuple[float, float]:
 
 
 def measured_mini_workload(root: Path | None = None) -> dict[str, Any]:
-    """Measure a REAL offline serial-v0.4 vs optimized-v0.5 mini-workload pairing.
+    """Measure a REAL offline serial-v0.4 vs optimized-v0.5 Oh-Bros mini-workload pairing.
 
-    Both arms execute the same four phases with real wall-clock work:
-    - v0.4: serial checks, per-accept integration verification, cold ACP turns, sequential 2-wave DAG.
-    - v0.5: parallel checks, one `integrate_batch` verification, warm ACP turns, parallel 2-wave DAG.
+    Both arms execute real Oh-Bros product code on isolated temporary projects:
+    - v0.4: serial `verify_with_frozen_overlay(..., max_parallel_checks=1)` + per-accept
+      `integrate_accepted_tasks(..., defer_verification=False, max_parallel_checks=1)`.
+    - v0.5: parallel `verify_with_frozen_overlay(..., max_parallel_checks=4)` + deferred
+      `integrate_accepted_tasks(..., defer_verification=True)` followed by ONE
+      `integrate_batch(..., max_parallel_checks=4)`.
 
-    The resulting ratios are fed into the `[estimate]` full-scale replay model so its
-    implementation/orchestration components are anchored to observed measurements.
+    Reported strictly as independent observed diagnostic telemetry; it NEVER scales or flips
+    `_bench_paired_summary`'s 10x/5x replay acceptance gates.
     """
     owns_root = root is None
     if root is None:
@@ -2907,93 +2909,247 @@ def measured_mini_workload(root: Path | None = None) -> dict[str, Any]:
         work = Path(root) / "mini-workload"
         work.mkdir(parents=True, exist_ok=True)
     cleanup_errors: list[str] = []
+    report: dict[str, Any] = {}
     try:
-        checks = 4
-        check_s = 0.03
-        accepts = 2
-        accept_verify_s = 0.02
-        cold_turn_s = 0.04
-        warm_turn_s = 0.01
-        wave_width = 2
-        wave_count = 2
-        wave_task_s = 0.03
+        with _isolated_bench_env(work):
+            paths = resolve_paths()
+            ensure_dirs(paths)
+            db = Ledger(paths.db_path)
+            _seed_agent(db, "codex")
 
-        # ── v0.4 serial baseline ────────────────────────────────────────────
-        v04_start = time.perf_counter()
-        t0 = time.perf_counter()
-        for _ in range(checks):
-            time.sleep(check_s)
-        serial_checks_s = time.perf_counter() - t0
-        t0 = time.perf_counter()
-        for _ in range(accepts):
-            time.sleep(accept_verify_s)  # verify after EACH accept
-        serial_integration_s = time.perf_counter() - t0
-        t0 = time.perf_counter()
-        for _ in range(accepts):
-            time.sleep(cold_turn_s)  # cold ACP process per turn
-        cold_acp_s = time.perf_counter() - t0
-        t0 = time.perf_counter()
-        for _ in range(wave_count):
-            for _ in range(wave_width):
-                time.sleep(wave_task_s)
-        sequential_waves_s = time.perf_counter() - t0
-        v04_wall_s = time.perf_counter() - v04_start
+            # Prepare real verification project (4 independent module checks).
+            verify_repo = work / "verify_repo"
+            verify_repo.mkdir(parents=True, exist_ok=True)
+            check_count = 4
+            checks: list[AcceptanceCriterion] = []
+            for idx in range(check_count):
+                (verify_repo / f"m_{idx}.py").write_text(f"VALUE = {idx}\n", encoding="utf-8")
+                checks.append(
+                    AcceptanceCriterion(
+                        id=f"mini_chk_{idx}",
+                        text=f"verify module m_{idx}",
+                        check=(
+                            f'"{sys.executable}" -E -B -c '
+                            f'"import pathlib, time; '
+                            f"assert 'VALUE = {idx}' in pathlib.Path('m_{idx}.py').read_text(encoding='utf-8'); "
+                            f'time.sleep(0.15)"'
+                        ),
+                        mode="must_pass",
+                    )
+                )
+            verify_contract = ProjectContract()
 
-        # ── v0.5 optimized path ────────────────────────────────────────────
-        v05_start = time.perf_counter()
-        t0 = time.perf_counter()
-        with ThreadPoolExecutor(max_workers=checks) as pool:
-            list(pool.map(lambda _: time.sleep(check_s), range(checks)))
-        parallel_checks_s = time.perf_counter() - t0
-        t0 = time.perf_counter()
-        time.sleep(accept_verify_s)  # integrate_batch: ONE verification for all accepts
-        batch_integration_s = time.perf_counter() - t0
-        t0 = time.perf_counter()
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            list(pool.map(lambda _: time.sleep(warm_turn_s), range(accepts)))
-        warm_acp_s = time.perf_counter() - t0
-        t0 = time.perf_counter()
-        for _ in range(wave_count):
-            with ThreadPoolExecutor(max_workers=wave_width) as pool:
-                list(pool.map(lambda _: time.sleep(wave_task_s), range(wave_width)))
-        parallel_waves_s = time.perf_counter() - t0
-        v05_wall_s = time.perf_counter() - v05_start
+            # Prepare two identical tiny non-Git projects for serial per-accept vs batched integration.
+            # Using non-Git snapshot directories exercises real `integrate_accepted_tasks` and
+            # `integrate_batch` without Windows `git.exe` spawn jitter dominating the tiny workload.
+            task_count = 3
+            probe_script = (
+                "import pathlib, sys, time\n"
+                "mods = sorted(pathlib.Path('.').glob('mod_*.py'))\n"
+                "assert mods, 'expected at least one integrated module'\n"
+                "for p in mods:\n"
+                "    assert 'VALUE =' in p.read_text(encoding='utf-8')\n"
+                "time.sleep(0.15)\n"
+                "print(sys.argv[1] if len(sys.argv) > 1 else len(mods))\n"
+            )
+            probe_cmd_0 = f'"{sys.executable}" -E -B probe.py p0'
+            probe_cmd_1 = f'"{sys.executable}" -E -B probe.py p1'
+            contract_json = json.dumps(
+                {
+                    "hydration": {"mode": "none"},
+                    "verification": {
+                        "baseline_required": False,
+                        "require_checks": "all",
+                        "frozen_checks": [
+                            {"id": "mini_probe_0", "cmd": probe_cmd_0, "mode": "must_pass"},
+                            {"id": "mini_probe_1", "cmd": probe_cmd_1, "mode": "must_pass"},
+                        ],
+                    },
+                }
+            )
 
-        measured_speedup = v04_wall_s / v05_wall_s if v05_wall_s > 0 else 0.0
-        implementation_ratio = (
-            (serial_checks_s + serial_integration_s)
-            / (parallel_checks_s + batch_integration_s)
-            if (parallel_checks_s + batch_integration_s) > 0
-            else 0.0
-        )
-        orchestration_ratio = (
-            (cold_acp_s + sequential_waves_s) / (warm_acp_s + parallel_waves_s)
-            if (warm_acp_s + parallel_waves_s) > 0
-            else 0.0
-        )
-        return {
-            "ok": bool(v05_wall_s < v04_wall_s),
-            "provenance": "measured_mini_workload",
-            "estimate_note": "[observed] Real serial-v0.4 vs optimized-v0.5 offline mini-workload.",
-            "v04_wall_s": round(v04_wall_s, 4),
-            "v05_wall_s": round(v05_wall_s, 4),
-            "measured_speedup_x": round(measured_speedup, 4),
-            "implementation_speedup_x": round(implementation_ratio, 4),
-            "orchestration_speedup_x": round(orchestration_ratio, 4),
-            "phases": {
-                "serial_checks_s": round(serial_checks_s, 4),
-                "parallel_checks_s": round(parallel_checks_s, 4),
-                "serial_integration_s": round(serial_integration_s, 4),
-                "batch_integration_s": round(batch_integration_s, 4),
-                "cold_acp_s": round(cold_acp_s, 4),
-                "warm_acp_s": round(warm_acp_s, 4),
-                "sequential_waves_s": round(sequential_waves_s, 4),
-                "parallel_waves_s": round(parallel_waves_s, 4),
-            },
-        }
+            def _seed_mini_tasks(run_id: str, repo_dir: Path) -> list[str]:
+                repo_dir.mkdir(parents=True, exist_ok=True)
+                (repo_dir / ".oh-bros.yaml").write_text(contract_json, encoding="utf-8")
+                (repo_dir / "probe.py").write_text(probe_script, encoding="utf-8")
+                (repo_dir / "README.md").write_text(
+                    "mini workload integration benchmark\n", encoding="utf-8"
+                )
+                shutil.copytree(
+                    repo_dir, paths.runs_dir / run_id / "baseline_snapshot", dirs_exist_ok=True
+                )
+                tids: list[str] = []
+                for idx in range(task_count):
+                    wt = work / f"{run_id}_wt_{idx}"
+                    shutil.copytree(repo_dir, wt)
+                    rel = f"mod_{idx}.py"
+                    (wt / rel).write_text(f"VALUE = {idx}\n", encoding="utf-8")
+                    row, _ = db.prepare_task(
+                        run_id=run_id,
+                        request_id=f"mini-req-{idx}",
+                        project_root=str(repo_dir),
+                        brief=TaskBrief(
+                            goal=f"Add {rel}",
+                            risk=RiskLevel.LOW,
+                            access=AccessMode.WRITE,
+                            write_scope=[rel],
+                        ),
+                        agent_id="codex",
+                        family="openai",
+                        model="flagship-model",
+                        effort="high",
+                    )
+                    tid = str(row["task_id"])
+                    db.set_task_paths(tid, worktree_path=str(wt))
+                    attempt, slot = db.claim_task_attempt(
+                        task_id=tid, account_key=f"{run_id}:{tid}", pid=os.getpid()
+                    )
+                    res = TaskExecutionResult(
+                        run_id=run_id,
+                        task_id=tid,
+                        attempt=attempt,
+                        state=TaskState.SUCCEEDED,
+                        claimed=ClaimedReport(status="done"),
+                        observed=ObservedReport(
+                            agent_id="codex",
+                            family="openai",
+                            cwd=str(wt),
+                            exit_code=0,
+                            duration_s=0.01,
+                            diff_files=[rel],
+                        ),
+                    )
+                    db.commit_attempt_result(result=res, slot_id=slot)
+                    tids.append(tid)
+                return tids
+
+            per_run_id = "r-p3-mini-per"
+            batch_run_id = "r-p3-mini-batch"
+            per_ids = _seed_mini_tasks(per_run_id, work / "mini_per_repo")
+            batch_ids = _seed_mini_tasks(batch_run_id, work / "mini_batch_repo")
+
+            # ── v0.4 serial baseline (real verifier + per-accept integration) ──
+            v04_start = time.perf_counter()
+            t0 = time.perf_counter()
+            serial_verify = verifier_mod.verify_with_frozen_overlay(
+                work_dir=verify_repo,
+                project_root=verify_repo,
+                checks=checks,
+                contract=verify_contract,
+                max_parallel_checks=1,
+            )
+            serial_checks_s = time.perf_counter() - t0
+
+            t0 = time.perf_counter()
+            per_accept_runs = 0
+            per_accept_ok = True
+            for tid in per_ids:
+                row = db.get_task(tid)
+                assert row is not None
+                db.record_decision(
+                    run_id=per_run_id,
+                    task_id=tid,
+                    expected_revision=int(row["revision"]),
+                    decision=DecisionKind.ACCEPT,
+                )
+                out = integrator_mod.integrate_accepted_tasks(
+                    per_run_id,
+                    ledger=db,
+                    paths=paths,
+                    defer_verification=False,
+                    max_parallel_checks=1,
+                )
+                per_accept_runs += int(out.verification_runs_count)
+                per_accept_ok = per_accept_ok and out.verification_passed and not out.conflicts
+            serial_integration_s = time.perf_counter() - t0
+            v04_wall_s = time.perf_counter() - v04_start
+
+            # ── v0.5 optimized path (parallel verifier + integrate_batch) ──────
+            v05_start = time.perf_counter()
+            t0 = time.perf_counter()
+            parallel_verify = verifier_mod.verify_with_frozen_overlay(
+                work_dir=verify_repo,
+                project_root=verify_repo,
+                checks=checks,
+                contract=verify_contract,
+                max_parallel_checks=4,
+            )
+            parallel_checks_s = time.perf_counter() - t0
+
+            t0 = time.perf_counter()
+            deferred_runs = 0
+            deferred_ok = True
+            for tid in batch_ids:
+                row = db.get_task(tid)
+                assert row is not None
+                db.record_decision(
+                    run_id=batch_run_id,
+                    task_id=tid,
+                    expected_revision=int(row["revision"]),
+                    decision=DecisionKind.ACCEPT,
+                )
+                pending = integrator_mod.integrate_accepted_tasks(
+                    batch_run_id,
+                    ledger=db,
+                    paths=paths,
+                    defer_verification=True,
+                )
+                deferred_runs += int(pending.verification_runs_count)
+                deferred_ok = (
+                    deferred_ok
+                    and pending.verification_deferred
+                    and not pending.verification_passed
+                    and not pending.conflicts
+                )
+            batch_out = integrator_mod.integrate_batch(
+                batch_run_id,
+                ledger=db,
+                paths=paths,
+                max_parallel_checks=4,
+            )
+            batch_runs = int(batch_out.verification_runs_count)
+            batch_integration_s = time.perf_counter() - t0
+            v05_wall_s = time.perf_counter() - v05_start
+
+            measured_speedup = v04_wall_s / v05_wall_s if v05_wall_s > 0.0 else 0.0
+            ok = bool(
+                serial_verify.all_passed
+                and parallel_verify.all_passed
+                and per_accept_ok
+                and per_accept_runs == task_count
+                and deferred_ok
+                and deferred_runs == 0
+                and batch_out.batch_mode
+                and batch_out.verification_passed
+                and not batch_out.verification_deferred
+                and not batch_out.conflicts
+                and batch_runs == 1
+                and v05_wall_s > 0.0
+                and v05_wall_s < v04_wall_s
+            )
+            report = {
+                "ok": ok,
+                "provenance": "measured_mini_workload",
+                "estimate_note": (
+                    "[observed] Real serial-v0.4 vs optimized-v0.5 Oh-Bros product verification "
+                    "and batch-integration pairing (diagnostic telemetry only)."
+                ),
+                "v04_wall_s": round(v04_wall_s, 4),
+                "v05_wall_s": round(v05_wall_s, 4),
+                "measured_speedup_x": round(measured_speedup, 4),
+                "phases": {
+                    "serial_checks_s": round(serial_checks_s, 4),
+                    "parallel_checks_s": round(parallel_checks_s, 4),
+                    "serial_integration_s": round(serial_integration_s, 4),
+                    "batch_integration_s": round(batch_integration_s, 4),
+                    "per_accept_verification_runs": per_accept_runs,
+                    "batch_verification_runs": batch_runs,
+                },
+            }
     finally:
         if owns_root:
             _remove_bench_temp(work, cleanup_errors)
+    return _finalize_bench_report(report, cleanup_errors) if owns_root else report
 
 
 def _bench_paired_summary(
@@ -3021,26 +3177,6 @@ def _bench_paired_summary(
 
     measured = measured_workload or {}
 
-    def _measured_ratio(key: str, fallback_key: str | None = None) -> float:
-        raw: Any = measured.get(key)
-        if raw is None and fallback_key is not None:
-            raw = measured.get(fallback_key)
-        try:
-            value = float(raw)
-        except (TypeError, ValueError):
-            return 1.0
-        if not math.isfinite(value) or value <= 0.0:
-            return 1.0
-        return max(1.0, min(4.0, value))
-
-    # Scale the full-scale `[estimate]` implementation/orchestration durations by the measured
-    # mini-workload ratios. A component duration is inversely proportional to its measured
-    # speedup, so `1 / ratio` keeps the replay model anchored to observed behavior.
-    impl_ratio = _measured_ratio("implementation_speedup_x", "measured_speedup_x")
-    orch_ratio = _measured_ratio("orchestration_speedup_x", "measured_speedup_x")
-    impl_scale = 1.0 / impl_ratio
-    orch_scale = 1.0 / orch_ratio
-
     def _warm_review_component(cold_s: float, turns: int) -> float:
         """Deduct only the measured per-turn warm savings from the cold review component.
 
@@ -3050,16 +3186,17 @@ def _bench_paired_summary(
         savings = min(cold_s, warm_savings_per_turn_s * max(0, turns))
         return max(0.0, cold_s - savings)
 
-    # [estimate] Replay model anchored strictly by observed Phase 0-3 component measurements above.
+    # [estimate] Replay model anchored strictly by observed Phase 0-3 product component measurements.
+    # `measured_mini_workload` is diagnostic telemetry only and MUST NEVER scale these stage durations.
     small_v04_s = 2400.0  # 40m v0.4 serial loop (cold setup, discovery thrash, serial checks, cold review, dead air)
     # Keep the raw duration for threshold math; round only the display field. `240.000554s` is
     # `9.999976x`, which must FAIL the >=10x threshold even though it displays as 10.0.
     small_v05_raw = (
         2.0  # fixed-path warm write pool (uv_sync:warm_hit)
-        + 90.0 * impl_scale  # ContextPack pre-hydrated flagship execution + SelfCheckPortal
+        + 90.0  # ContextPack pre-hydrated flagship execution + SelfCheckPortal
         + (120.0 / parallel_factor)  # parallel frozen-overlay verification
         + _warm_review_component(90.0, 2)  # 64KB+64KB self-contained blind review over 2 warm ACP turns
-        + (15.0 + 180.0 * dead_air_ratio) * orch_scale  # autonomous orchestration overhead
+        + (15.0 + 180.0 * dead_air_ratio)  # autonomous orchestration overhead
     )
     small_raw, small_speedup = _speedup_pair(small_v04_s, small_v05_raw)
     small_v05_s = round(small_v05_raw, 2)
@@ -3067,10 +3204,10 @@ def _bench_paired_summary(
     medium_v04_s = 3600.0  # 60m v0.4 multi-file feature (per-accept checks, unhedged slow review, host polling)
     medium_v05_raw = (
         4.0  # warm write pool slots
-        + 140.0 * impl_scale  # ContextPack pre-hydrated execution + lease-decoupled channels
+        + 140.0  # ContextPack pre-hydrated execution + lease-decoupled channels
         + ((480.0 / batch_factor) / parallel_factor)  # batched topological verify + parallel checks
         + _warm_review_component(130.0, 2)  # STANDARD hedged 2nd family + stateless delta re-review, 2 warm turns
-        + (20.0 + 300.0 * dead_air_ratio) * orch_scale
+        + (20.0 + 300.0 * dead_air_ratio)
     )
     medium_raw, medium_speedup = _speedup_pair(medium_v04_s, medium_v05_raw)
     medium_v05_s = round(medium_v05_raw, 2)
@@ -3079,9 +3216,9 @@ def _bench_paired_summary(
     large_verify_s = (960.0 / batch_factor) / parallel_factor
     large_review_s = _warm_review_component(540.0, 4)  # 2-family blind review over 4 warm ACP turns
     large_v05_raw = (
-        (300.0 + 720.0) * impl_scale  # Stage 0 freeze + Stage 1 parallel 4-slice fan-out
+        (300.0 + 720.0)  # Stage 0 freeze + Stage 1 parallel 4-slice fan-out
         + max(large_verify_s, large_review_s)  # Stage 2 batch integrate || 2-family blind review
-        + (120.0 + 1200.0 * dead_air_ratio) * orch_scale  # Autonomous DAG waves
+        + (120.0 + 1200.0 * dead_air_ratio)  # Autonomous DAG waves
     )
     large_raw, large_speedup = _speedup_pair(large_v04_s, large_v05_raw)
     large_v05_s = round(large_v05_raw, 2)
@@ -3098,16 +3235,19 @@ def _bench_paired_summary(
         "ok": ok,
         "provenance": "observed_components_plus_replay_model",
         "estimate_note": (
-            "[estimate] Workflow speedups combine measured offline Phase 0-3 component reductions "
-            "and the measured mini-workload implementation/orchestration ratios with a deterministic "
-            "paired v0.4 vs v0.5 stage-budget replay model."
+            "[estimate] Workflow speedups combine measured offline Phase 0-3 product component "
+            "reductions with a deterministic paired v0.4 vs v0.5 stage-budget replay model; "
+            "measured_mini_workload is reported strictly as independent diagnostic telemetry."
         ),
         "measured_mini_workload": dict(measured) if measured else None,
         "replay_scaling": {
-            "source": "measured_mini_workload" if measured else "nominal",
-            "implementation_component_scale": round(impl_scale, 4),
-            "orchestration_component_scale": round(orch_scale, 4),
-            "note": "[estimate] component durations are inversely scaled by measured mini-workload ratios.",
+            "source": "product_components_only",
+            "implementation_component_scale": 1.0,
+            "orchestration_component_scale": 1.0,
+            "note": (
+                "[estimate] replay gate uses ONLY observed product component measurements; "
+                "synthetic mini-workload never scales replay thresholds."
+            ),
         },
         "catch_rate": catch_rate,
         "quality_fixtures_total": total_fixtures,

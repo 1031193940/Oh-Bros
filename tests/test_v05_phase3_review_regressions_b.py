@@ -2144,12 +2144,18 @@ def test_r3_rt4_legacy_checkpoint_tightened_must_pass_rejects_nonzero_exit_proof
     done = runtime.run_plan(plan, ledger=db, paths=paths, executor_fn=execute, max_workers=1)
     assert done.status == "completed_ready_for_apply" and done.batch_verified is True
 
-    # Simulate a legacy checkpoint (no `effective_spec_digest`) + old `no_regression` proof with exit_code=1, passed=True.
+    # Simulate a legacy checkpoint + legacy proof.json (neither has `effective_spec_digest`) + old `no_regression` proof with exit_code=1, passed=True.
     checkpoint = paths.runs_dir / run_id / "runtime_state.json"
     saved = json.loads(checkpoint.read_text(encoding="utf-8"))
     saved.pop("effective_spec_digest", None)
     legacy_cp_text = json.dumps(saved)
     checkpoint.write_text(legacy_cp_text, encoding="utf-8")
+    proof_file = paths.runs_dir / run_id / "integration" / "proof.json"
+    if proof_file.is_file():
+        os.chmod(proof_file, 0o644)
+        proof_doc = json.loads(proof_file.read_text(encoding="utf-8"))
+        proof_doc.pop("effective_spec_digest", None)
+        proof_file.write_text(json.dumps(proof_doc), encoding="utf-8")
 
     with db._tx(immediate=True) as conn:
         conn.execute(
@@ -3107,3 +3113,357 @@ def test_r4_rt6_git_worktree_unclean_rejects_arbitrary_oh_bros_prefixed_paths(re
 
     recovered = runtime.resume_run(run_id, ledger=db, paths=paths)
     assert recovered.status == "completed_ready_for_apply" and recovered.batch_verified is True
+
+
+# ── R5 #1: Truncated hunk header & mid-hunk diff fail closed ─────────────────
+
+
+@pytest.mark.parametrize(
+    "truncated_hunk_diff",
+    [
+        # Truncated right after single-line hunk header (0 body lines)
+        "diff --git a/pkg/api.py b/pkg/api.py\n--- a/pkg/api.py\n+++ b/pkg/api.py\n@@ -1 +1 @@\n",
+        # Truncated right after hunk header with trailing blank line (must NOT satisfy context count)
+        "diff --git a/pkg/api.py b/pkg/api.py\n--- a/pkg/api.py\n+++ b/pkg/api.py\n@@ -1 +1 @@\n\n",
+        # Truncated mid-hunk (declares 3 old / 3 new lines, only 1 line present)
+        (
+            "diff --git a/pkg/api.py b/pkg/api.py\n"
+            "--- a/pkg/api.py\n"
+            "+++ b/pkg/api.py\n"
+            "@@ -1,3 +1,3 @@\n"
+            " def _internal():\n"
+        ),
+        # Truncated mid-hunk-header
+        "diff --git a/pkg/api.py b/pkg/api.py\n--- a/pkg/api.py\n+++ b/pkg/api.py\n@@ -1,3",
+        # Zero-count empty hunk header
+        "diff --git a/pkg/api.py b/pkg/api.py\n--- a/pkg/api.py\n+++ b/pkg/api.py\n@@ -0,0 +0,0 @@\n",
+        # First hunk complete, second hunk truncated mid-hunk
+        (
+            "diff --git a/pkg/api.py b/pkg/api.py\n"
+            "--- a/pkg/api.py\n"
+            "+++ b/pkg/api.py\n"
+            "@@ -1 +1 @@\n"
+            "-# old\n"
+            "+# new\n"
+            "@@ -10,2 +10,2 @@\n"
+            " def _helper():\n"
+        ),
+        # Truncated hunk immediately followed by another file's diff section
+        (
+            "diff --git a/pkg/api.py b/pkg/api.py\n"
+            "--- a/pkg/api.py\n"
+            "+++ b/pkg/api.py\n"
+            "@@ -1 +1 @@\n"
+            "diff --git a/README.md b/README.md\n"
+            "--- a/README.md\n"
+            "+++ b/README.md\n"
+            "@@ -1,1 +1,2 @@\n"
+            " # Docs\n"
+            "+Updated\n"
+        ),
+        # Premature file markers inside an incomplete hunk
+        (
+            "--- a/pkg/api.py\n"
+            "+++ b/pkg/api.py\n"
+            "@@ -1 +1 @@\n"
+            "--- a/pkg/other.py\n"
+            "+++ b/pkg/other.py\n"
+        ),
+        # Only no-newline marker after hunk header (0 body lines)
+        (
+            "diff --git a/pkg/api.py b/pkg/api.py\n"
+            "--- a/pkg/api.py\n"
+            "+++ b/pkg/api.py\n"
+            "@@ -1 +1 @@\n"
+            "\\ No newline at end of file\n"
+        ),
+        # Extra body line exceeding declared hunk count
+        (
+            "diff --git a/pkg/api.py b/pkg/api.py\n"
+            "--- a/pkg/api.py\n"
+            "+++ b/pkg/api.py\n"
+            "@@ -1 +1 @@\n"
+            "-x = 1\n"
+            "+x = 2\n"
+            "+x = 3\n"
+        ),
+    ],
+)
+def test_r5_rt1_truncated_hunk_header_or_mid_hunk_diff_fails_closed(truncated_hunk_diff):
+    brief = TaskBrief(
+        goal="update internal helper",
+        risk=RiskLevel.LOW,
+        write_scope=["pkg/**", "README.md"],
+        access=AccessMode.WRITE,
+    )
+    row = {"task_id": "t-r5-1", "state": "succeeded"}
+    res = detect_one_way_door(
+        task_row=row,
+        observed=_obs(diff_files=["pkg/api.py"]),
+        brief=brief,
+        contract_paths=["pkg/other.py"],
+        diff_text=truncated_hunk_diff,
+    )
+    assert res is not None and res.reason == "uncontracted_api_or_security"
+    assert res.escalation_payload.get("missing_diff_evidence") is True
+    assert "pkg/api.py" in res.escalation_payload.get("uncovered_paths", [])
+
+
+@pytest.mark.parametrize(
+    "complete_safe_diff",
+    [
+        # Standard complete hunk with harmless internal comment edit
+        (
+            "diff --git a/pkg/api.py b/pkg/api.py\n"
+            "--- a/pkg/api.py\n"
+            "+++ b/pkg/api.py\n"
+            "@@ -1,3 +1,3 @@\n"
+            " def _internal():\n"
+            "-    # old comment\n"
+            "+    # updated comment\n"
+            "     return 1\n"
+        ),
+        # Complete hunk with blank context line (" ") and no-newline markers
+        (
+            "diff --git a/pkg/api.py b/pkg/api.py\n"
+            "--- a/pkg/api.py\n"
+            "+++ b/pkg/api.py\n"
+            "@@ -1,3 +1,3 @@\n"
+            " def _internal():\n"
+            " \n"
+            "-    return 1\n"
+            "\\ No newline at end of file\n"
+            "+    return 2\n"
+            "\\ No newline at end of file\n"
+        ),
+        # New file with complete 0-old hunk
+        (
+            "diff --git a/pkg/api.py b/pkg/api.py\n"
+            "new file mode 100644\n"
+            "--- /dev/null\n"
+            "+++ b/pkg/api.py\n"
+            "@@ -0,0 +1,2 @@\n"
+            "+def _internal():\n"
+            "+    return 1\n"
+        ),
+    ],
+)
+def test_r5_rt1_complete_valid_harmless_diff_still_passes_cleanly(complete_safe_diff):
+    brief = TaskBrief(
+        goal="update internal helper",
+        risk=RiskLevel.LOW,
+        write_scope=["pkg/**"],
+        access=AccessMode.WRITE,
+    )
+    row = {"task_id": "t-r5-1-ok", "state": "succeeded"}
+    res = detect_one_way_door(
+        task_row=row,
+        observed=_obs(diff_files=["pkg/api.py"]),
+        brief=brief,
+        contract_paths=["pkg/other.py"],
+        diff_text=complete_safe_diff,
+    )
+    assert res is None
+
+
+# ── R5 #2: Resuming SUCCEEDED task without valid observed fails closed ───────
+
+
+def test_r5_rt2_resume_succeeded_task_missing_or_stale_observed_refuses_auto_accept(repo, tmp_path):
+    db, paths = harness.db(), resolve_paths()
+    runtime = AutonomousDagRuntime()
+
+    # (a) SUCCEEDED task with result_json='{"attempt": 1}' (missing observed) MUST fail closed.
+    run_id = "r-r5-rt2-missing-obs"
+    s1 = _slice("first", write_scope=["first.txt"])
+    plan = validate_and_partition_feature(
+        run_id=run_id, project_root=str(repo), objective="missing observed guard", slices=[s1]
+    )
+    t1 = _prepare_slice_task(db, run_id=run_id, request_id="first", project_root=repo, module=s1)
+    tid1 = str(t1["task_id"])
+    shutil.copytree(repo, paths.runs_dir / run_id / "baseline_snapshot", dirs_exist_ok=True)
+    with db._tx(immediate=True) as conn:
+        conn.execute(
+            "UPDATE tasks SET state = ?, attempt = ?, result_json = ? WHERE task_id = ?",
+            (TaskState.SUCCEEDED.value, 1, json.dumps({"attempt": 1}), tid1),
+        )
+
+    checkpoint = paths.runs_dir / run_id / "runtime_state.json"
+    checkpoint.parent.mkdir(parents=True, exist_ok=True)
+    checkpoint.write_text(
+        json.dumps(
+            {
+                "run_id": run_id,
+                "plan": plan.model_dump(mode="json"),
+                "task_map": {"first": tid1},
+                "state": DagRunState(run_id=run_id, status="running").model_dump(mode="json"),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    called: list[str] = []
+
+    def execute(tid: str) -> TaskExecutionResult:
+        called.append(tid)
+        worker = tmp_path / f"wt-r5-2-{tid}-{len(called)}"
+        shutil.copytree(repo, worker)
+        return _commit_worker_result(
+            db, run_id=run_id, task_id=tid, worker_dir=worker, write_files={"first.txt": "verified\n"}
+        )
+
+    interrupted = runtime.resume_run(run_id, ledger=db, paths=paths, executor_fn=execute, max_workers=1)
+    assert interrupted.status == "interrupted_one_way_door"
+    assert interrupted.batch_verified is False
+    assert interrupted.interrupt is not None
+    assert interrupted.interrupt.reason == "delivery_gate_unmet"
+    assert interrupted.interrupt.task_id == tid1
+    assert called == []
+    row_after = db.get_task(tid1)
+    assert row_after is not None and row_after["state"] == TaskState.SUCCEEDED.value
+
+    # Re-calling resume_run before operator resolution stays interrupted and still does not accept.
+    still_blocked = runtime.resume_run(run_id, ledger=db, paths=paths, executor_fn=execute, max_workers=1)
+    assert still_blocked.status == "interrupted_one_way_door"
+    assert still_blocked.interrupt is not None and still_blocked.interrupt.reason == "delivery_gate_unmet"
+    assert called == []
+    assert db.get_task(tid1)["state"] == TaskState.SUCCEEDED.value
+
+    # Operator resolves via CONTINUE (resets task to PREPARED) -> resume_run re-executes and completes cleanly.
+    db.record_decision(
+        run_id=run_id,
+        task_id=tid1,
+        expected_revision=int(db.get_task(tid1)["revision"]),
+        decision=DecisionKind.CONTINUE,
+        feedback="Re-run with full observed evidence",
+    )
+    recovered = runtime.resume_run(run_id, ledger=db, paths=paths, executor_fn=execute, max_workers=1)
+    assert recovered.status == "completed_ready_for_apply"
+    assert recovered.batch_verified is True
+    assert called == [tid1]
+
+    # (b) Attempt-mismatched result_json (attempt=2 row holding attempt=1 observed) MUST also fail closed.
+    run_stale = "r-r5-rt2-stale-attempt"
+    plan_stale = validate_and_partition_feature(
+        run_id=run_stale, project_root=str(repo), objective="stale attempt guard", slices=[s1]
+    )
+    t_stale = _prepare_slice_task(db, run_id=run_stale, request_id="first", project_root=repo, module=s1)
+    tid_stale = str(t_stale["task_id"])
+    w_stale = tmp_path / "wt-r5-2-stale"
+    shutil.copytree(repo, w_stale)
+    _commit_worker_result(
+        db, run_id=run_stale, task_id=tid_stale, worker_dir=w_stale, write_files={"first.txt": "v1\n"}
+    )
+    with db._tx(immediate=True) as conn:
+        conn.execute(
+            "UPDATE tasks SET state = ?, attempt = ? WHERE task_id = ?",
+            (TaskState.SUCCEEDED.value, 2, tid_stale),
+        )
+    cp_stale = paths.runs_dir / run_stale / "runtime_state.json"
+    cp_stale.parent.mkdir(parents=True, exist_ok=True)
+    cp_stale.write_text(
+        json.dumps(
+            {
+                "run_id": run_stale,
+                "plan": plan_stale.model_dump(mode="json"),
+                "task_map": {"first": tid_stale},
+                "state": DagRunState(run_id=run_stale, status="running").model_dump(mode="json"),
+            }
+        ),
+        encoding="utf-8",
+    )
+    stale_res = runtime.resume_run(run_stale, ledger=db, paths=paths, executor_fn=execute, max_workers=1)
+    assert stale_res.status == "interrupted_one_way_door"
+    assert stale_res.interrupt is not None
+    assert stale_res.interrupt.reason == "delivery_gate_unmet"
+    assert stale_res.interrupt.task_id == tid_stale
+    assert db.get_task(tid_stale)["state"] == TaskState.SUCCEEDED.value
+
+
+# ── R5 #3: Resume proof check passes strict=True to _integrated_changed_files
+
+
+def test_r5_rt3_resume_proof_check_fails_closed_when_integrated_changed_files_fails(
+    repo, tmp_path, monkeypatch
+):
+    from oh_bros.workspace import integrator as integrator_mod
+
+    base = _init_git_repo(repo)
+    db, paths = harness.db(), resolve_paths()
+    run_id = "r-r5-rt3-strict-changed"
+    s1 = _slice("one", write_scope=["one.txt"])
+    plan = validate_and_partition_feature(
+        run_id=run_id, project_root=str(repo), objective="strict changed files on resume", slices=[s1]
+    )
+    _prepare_slice_task(
+        db, run_id=run_id, request_id="one", project_root=repo, module=s1, base_commit=base
+    )
+
+    def execute(tid: str) -> TaskExecutionResult:
+        wt = tmp_path / f"git-wt-r5-3-{tid}"
+        subprocess.run(
+            ["git", "worktree", "add", "--detach", str(wt), base],
+            cwd=repo,
+            check=True,
+            capture_output=True,
+        )
+        return _commit_worker_result(
+            db, run_id=run_id, task_id=tid, worker_dir=wt, write_files={"one.txt": "hello\n"}
+        )
+
+    runtime = AutonomousDagRuntime()
+    done = runtime.run_plan(plan, ledger=db, paths=paths, executor_fn=execute, max_workers=1)
+    assert done.status == "completed_ready_for_apply" and done.batch_verified is True
+
+    checkpoint = paths.runs_dir / run_id / "runtime_state.json"
+    clean_cp = checkpoint.read_text(encoding="utf-8")
+
+    # (a) Fail `git diff --name-only` inside integrator._git: proves runtime passes `strict=True`!
+    orig_git = integrator_mod._git
+
+    def failing_diff_git(cwd: Path, *args: str, **kwargs):
+        if args and args[0] == "diff" and "--name-only" in args:
+            raise RuntimeError("simulated git diff failure")
+        return orig_git(cwd, *args, **kwargs)
+
+    monkeypatch.setattr(integrator_mod, "_git", failing_diff_git)
+    ok_git, _meta_git, reason_git = AutonomousDagRuntime._verify_integration_proof(
+        run_id, ledger=db, paths=paths
+    )
+    assert ok_git is False
+    assert "failed to inspect integrated changed files" in reason_git
+
+    res_git = runtime.resume_run(run_id, ledger=db, paths=paths)
+    assert res_git.status == "interrupted_one_way_door"
+    assert res_git.batch_verified is False
+    assert res_git.interrupt is not None and res_git.interrupt.reason == "delivery_gate_unmet"
+    assert "failed to inspect integrated changed files" in res_git.interrupt.detail
+
+    # (b) Direct _integrated_changed_files RuntimeError & TimeoutExpired also fail closed.
+    monkeypatch.setattr(integrator_mod, "_git", orig_git)
+    for exc in (
+        RuntimeError("changed files boom"),
+        subprocess.TimeoutExpired(cmd=["git", "diff"], timeout=120),
+    ):
+        checkpoint.write_text(clean_cp, encoding="utf-8")
+
+        def raise_changed(*_args, _exc=exc, **_kwargs):
+            raise _exc
+
+        monkeypatch.setattr(runtime_mod, "_integrated_changed_files", raise_changed)
+        ok_direct, _meta_direct, reason_direct = AutonomousDagRuntime._verify_integration_proof(
+            run_id, ledger=db, paths=paths
+        )
+        assert ok_direct is False
+        assert "failed to inspect integrated changed files" in reason_direct
+
+        res_direct = runtime.resume_run(run_id, ledger=db, paths=paths)
+        assert res_direct.status == "interrupted_one_way_door"
+        assert res_direct.batch_verified is False
+        assert res_direct.interrupt is not None and res_direct.interrupt.reason == "delivery_gate_unmet"
+
+    # (c) Once restored, clean checkpoint still resumes cleanly.
+    monkeypatch.undo()
+    checkpoint.write_text(clean_cp, encoding="utf-8")
+    res_ok = runtime.resume_run(run_id, ledger=db, paths=paths)
+    assert res_ok.status == "completed_ready_for_apply" and res_ok.batch_verified is True

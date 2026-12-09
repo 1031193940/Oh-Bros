@@ -347,27 +347,136 @@ def _baseline_excluded(rel: str, snapshot_exclude: list[str]) -> bool:
     `runner._ensure_run_baseline_snapshot` / `isolation.copy_tree_without_links` skip secret files,
     `snapshot_exclude` patterns, `.ohbros.tmp` and the standard ignored top-level directories, so an
     untouched pre-existing `.env` (or excluded cache dir) must never be reported as apply drift.
+    Like `isolation._is_excluded`, every ancestor prefix is considered so an excluded DIRECTORY
+    (e.g. `snapshot_exclude: ["cache"]`) also excludes the files beneath it.
     """
     parts = [part for part in _clean_relative_path(rel).split("/") if part not in ("", ".")]
     if not parts:
         return True
-    name = parts[-1]
-    if name == "__pycache__" or is_secret_filename(name) or name.endswith(".ohbros.tmp"):
-        return True
-    return path_matches_any("/".join(parts), snapshot_exclude, basename_fallback=True)
+    for i in range(1, len(parts) + 1):
+        prefix = "/".join(parts[:i])
+        seg = parts[i - 1]
+        if (
+            seg in _NON_GIT_BASELINE_SKIP_DIRS
+            or seg == "__pycache__"
+            or is_secret_filename(seg)
+            or seg.endswith(".ohbros.tmp")
+        ):
+            return True
+        if path_matches_any(prefix, snapshot_exclude, basename_fallback=True):
+            return True
+    return False
+
+
+def _readlink_or_marker(path: Path) -> str | None:
+    """Link target for `path`, or `"<reparse>"` for a non-symlink reparse point (Windows junction)."""
+    try:
+        return os.readlink(path)
+    except (OSError, NotImplementedError):
+        pass
+    return "<reparse>" if is_reparse_or_symlink(path) else None
+
+
+def capture_project_symlinks(
+    project_root: Path, snapshot_exclude: list[str] | None = None
+) -> dict[str, str]:
+    """Map POSIX-relative symlink/junction paths in `project_root` to their target (or `"<reparse>"`).
+
+    `snapshot_directory_hashes` deliberately ignores links, so this snapshot is what lets apply-time
+    drift detection distinguish an untouched pre-existing link from a newly introduced/retargeted one.
+    """
+    links: dict[str, str] = {}
+    if not project_root.is_dir():
+        return links
+    excludes = list(snapshot_exclude or [])
+    for dirpath, dirnames, filenames in os.walk(project_root, followlinks=False):
+        directory = Path(dirpath)
+        for name in list(dirnames):
+            full = directory / name
+            if name in _NON_GIT_BASELINE_SKIP_DIRS:
+                dirnames.remove(name)
+                continue
+            if not is_reparse_or_symlink(full):
+                continue
+            dirnames.remove(name)  # never descend into a redirected directory
+            rel = full.relative_to(project_root).as_posix()
+            if not _baseline_excluded(rel, excludes):
+                links[rel] = _readlink_or_marker(full) or "<reparse>"
+        for name in filenames:
+            full = directory / name
+            if not is_reparse_or_symlink(full):
+                continue
+            rel = full.relative_to(project_root).as_posix()
+            if not _baseline_excluded(rel, excludes):
+                links[rel] = _readlink_or_marker(full) or "<reparse>"
+    return links
+
+
+def _load_baseline_symlinks(run_dir: Path) -> dict[str, str] | None:
+    path = run_dir / "baseline_symlinks.json"
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    links: dict[str, str] = {}
+    for rel, target in data.items():
+        if isinstance(rel, str) and isinstance(target, str):
+            links[rel.replace("\\", "/")] = target
+    return links
+
+
+def _symlink_is_listed_or_ancestor(rel: str, listed: set[str]) -> bool:
+    return any(rel == item or item.startswith(f"{rel}/") for item in listed)
 
 
 def _new_unlisted_symlinks(
-    project_root: Path, baseline_hashes: dict[str, str], listed: set[str], snapshot_exclude: list[str]
+    project_root: Path,
+    baseline_hashes: dict[str, str],
+    listed: set[str],
+    snapshot_exclude: list[str],
+    *,
+    run_dir: Path | None = None,
+    baseline_symlinks: dict[str, str] | None = None,
 ) -> list[str]:
     """New symlinks/junctions in the live project that the hash maps cannot see.
 
     `snapshot_directory_hashes` deliberately ignores links, so a symlink created after verification
     would otherwise be invisible to apply-time drift detection and could redirect a listed write.
+    A pre-existing link captured in `baseline_symlinks.json` (or, as a fallback, one present with the
+    identical target in `run_dir/baseline_snapshot`) is baseline state, not drift.
     """
     found: list[str] = []
     if not project_root.is_dir():
         return found
+    if baseline_symlinks is None and run_dir is not None:
+        baseline_symlinks = _load_baseline_symlinks(run_dir)
+    baseline_root = (run_dir / "baseline_snapshot") if run_dir is not None else None
+
+    def _is_new(rel: str, full: Path) -> bool:
+        if rel in listed:
+            return True
+        if _symlink_is_listed_or_ancestor(rel, listed):
+            # A link that matches or is ancestral to a listed write must always be inspected, even
+            # when it existed before: it can redirect where the verified content is written.
+            return True
+        current = _readlink_or_marker(full)
+        if baseline_symlinks is not None:
+            stored = baseline_symlinks.get(rel)
+            if stored is not None and stored == current:
+                return False
+        elif baseline_root is not None:
+            baseline_link = baseline_root.joinpath(*rel.split("/"))
+            if (
+                is_reparse_or_symlink(baseline_link)
+                and _readlink_or_marker(baseline_link) == current
+            ):
+                return False
+        return True
+
     for dirpath, dirnames, filenames in os.walk(project_root, followlinks=False):
         directory = Path(dirpath)
         for name in list(dirnames):
@@ -378,24 +487,17 @@ def _new_unlisted_symlinks(
             if is_reparse_or_symlink(full):
                 dirnames.remove(name)  # never descend into a redirected directory
                 rel = full.relative_to(project_root).as_posix()
-                if (
-                    rel not in listed
-                    and rel not in baseline_hashes
-                    and not _baseline_excluded(rel, snapshot_exclude)
-                ):
+                if rel not in baseline_hashes and not _baseline_excluded(rel, snapshot_exclude) and _is_new(rel, full):
                     found.append(rel)
         for name in filenames:
             full = directory / name
             if not is_reparse_or_symlink(full):
                 continue
             rel = full.relative_to(project_root).as_posix()
-            if (
-                rel not in listed
-                and rel not in baseline_hashes
-                and not _baseline_excluded(rel, snapshot_exclude)
-            ):
+            if rel not in baseline_hashes and not _baseline_excluded(rel, snapshot_exclude) and _is_new(rel, full):
                 found.append(rel)
     return found
+
 
 
 def _git_status_path_is_scratch(path: str) -> bool:
@@ -498,7 +600,13 @@ def _record_conflict(
 ) -> dict[str, Any]:
     task_id = task["task_id"]
     brief = TaskBrief.model_validate_json(task["brief_json"])
-    pack = run_dir / "integration" / "conflicts" / f"{task_id}.md"
+    integration_dir = run_dir / "integration"
+    # A redirected `integration` directory is rejected by `_integrate_non_git_task` before ANY write;
+    # never fall back to writing the conflict pack through that link either.
+    if is_reparse_or_symlink(integration_dir):
+        pack = run_dir / "integration-conflicts" / f"{task_id}.md"
+    else:
+        pack = integration_dir / "conflicts" / f"{task_id}.md"
     diagnostic = (
         f"# Integration Conflict Diagnostic: {task_id}\n\n"
         f"- Run: {task['run_id']}\n- Goal: {brief.goal}\n- Write scope: {brief.write_scope}\n\n"
@@ -720,6 +828,45 @@ def _task_starting_baseline(
     return candidates[0] if len(candidates) == 1 else None
 
 
+def _non_git_integration_target_error(run_dir: Path) -> str | None:
+    """Fail-closed check of every directory a non-Git merge will create/write under `run_dir`.
+
+    This must run BEFORE `_integrate_non_git_task` creates `integration/`, materializes the snapshot,
+    or writes `manifest.json`: a symlinked/junction `integration` directory would otherwise redirect
+    the whole merge into an attacker-controlled tree even when verification is deferred.
+    """
+    targets = (
+        ("run directory", run_dir),
+        ("integration directory", run_dir / "integration"),
+        ("integration snapshot", run_dir / "integration" / "snapshot"),
+        ("baseline snapshot", run_dir / "baseline_snapshot"),
+    )
+    for label, path in targets:
+        try:
+            redirected = is_reparse_or_symlink(path)
+        except OSError as exc:
+            return f"Unable to inspect the {label} for symlink/reparse points: {exc}"
+        if redirected:
+            return (
+                f"The {label} {path} is a symlink or reparse point; refusing to merge into a "
+                "redirected integration directory."
+            )
+    try:
+        root = run_dir.resolve()
+    except OSError as exc:
+        return f"Unable to resolve the run directory: {exc}"
+    for label, path in targets[1:]:
+        try:
+            resolved = path.resolve()
+        except OSError as exc:
+            return f"Unable to resolve the {label}: {exc}"
+        if resolved != root and not _path_relative_to(resolved, root):
+            return (
+                f"The {label} {resolved} is outside the run directory {root}; refusing to merge."
+            )
+    return None
+
+
 def _integrate_non_git_task(task: dict[str, Any], task_dir: Path, run_dir: Path, ledger: Ledger) -> None:
     task_id = task["task_id"]
     brief = TaskBrief.model_validate_json(task["brief_json"])
@@ -727,6 +874,11 @@ def _integrate_non_git_task(task: dict[str, Any], task_dir: Path, run_dir: Path,
     snapshot = directory / "snapshot"
     manifest_path = directory / "manifest.json"
     baseline = run_dir / "baseline_snapshot"
+    # Validate the destination tree BEFORE creating `integration/` or writing any manifest/snapshot.
+    # `defer_verification=True` must never bypass this: the merge itself writes the redirected target.
+    target_error = _non_git_integration_target_error(run_dir)
+    if target_error is not None:
+        raise ValueError(target_error)
     if not baseline.is_dir():
         raise ValueError("Missing pre-dispatch baseline snapshot; cannot infer it from the live project.")
     task_baseline = _task_starting_baseline(task_dir, run_dir=run_dir, task_id=task_id)
@@ -1077,7 +1229,9 @@ def _non_git_apply_unlisted_drift(run_dir: Path, project_root: Path, listed: set
     )
     # `snapshot_directory_hashes` ignores links, so walk for newly added symlinks/junctions too.
     drift.extend(
-        _new_unlisted_symlinks(project_root, baseline_hashes, listed, snapshot_exclude)
+        _new_unlisted_symlinks(
+            project_root, baseline_hashes, listed, snapshot_exclude, run_dir=run_dir
+        )
     )
     return sorted(set(drift))
 
@@ -1253,7 +1407,12 @@ def _verify_integration(
         if preflight_error is None:
             hydration_extra_env = hydration.extra_env or None
 
+    # Effective checks/frozen paths actually verified, captured for the proof's effective spec digest.
+    proof_effective_checks: list[AcceptanceCriterion] = []
+    proof_frozen_paths: list[str] = []
+
     def _attempt_verification(extra_env: dict[str, str] | None) -> list[dict[str, Any]]:
+        nonlocal proof_effective_checks, proof_frozen_paths
         checks_dicts: list[dict[str, Any]] = []
         try:
             effective_checks, merged_frozen = _collect_integration_checks(
@@ -1261,6 +1420,8 @@ def _verify_integration(
         except ValueError as exc:
             outcome.verification_passed, outcome.verification_detail = False, f"Integration check conflict: {exc}"
             return checks_dicts
+        proof_effective_checks = list(effective_checks)
+        proof_frozen_paths = list(merged_frozen)
         if not effective_checks:
             if batch_mode:
                 # Batch verification (with or without write tasks) with zero executable checks proves
@@ -1394,36 +1555,69 @@ def _verify_integration(
 
     # The parallel hook ran concurrently with checks: re-validate the EXACT tree after it joins and
     # BEFORE signing the proof, so a hook that dirtied the worktree or moved HEAD cannot be vouched for.
-    if base and outcome.verification_passed:
-        try:
-            final_head = _git_revision(int_wt_path)
-            final_dirty = _unexpected_git_status(int_wt_path)
-        except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
-            outcome.verification_passed = False
-            outcome.verification_detail = (
-                "Unable to re-verify the integration worktree after the parallel hook: " + str(exc)
-            )
+    if outcome.verification_passed:
+        if base:
+            try:
+                final_head = _git_revision(int_wt_path)
+                final_dirty = _unexpected_git_status(int_wt_path)
+            except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+                outcome.verification_passed = False
+                outcome.verification_detail = (
+                    "Unable to re-verify the integration worktree after the parallel hook: " + str(exc)
+                )
+            else:
+                expected_head = state_id.removeprefix("git:")
+                if final_head != expected_head:
+                    outcome.verification_passed = False
+                    outcome.verification_detail = (
+                        "Integration parallel hook moved HEAD (or rewrote the worktree commit) after "
+                        f"checks: {expected_head[:12]} -> {final_head[:12]}; refusing to sign the proof."
+                    )
+                elif final_dirty:
+                    outcome.verification_passed = False
+                    outcome.verification_detail = (
+                        "Integration parallel hook modified the worktree or created unexpected untracked "
+                        "files after checks; refusing to sign a proof that differs from HEAD: "
+                        + "; ".join(final_dirty[:10]) + (" ..." if len(final_dirty) > 10 else "")
+                    )
         else:
-            expected_head = state_id.removeprefix("git:")
-            if final_head != expected_head:
+            # Non-Git runs have no HEAD to compare: recompute the isolation check and the snapshot
+            # state id (`manifest` + full tree fingerprint).  A parallel hook that edits a normal
+            # source file inside `integration/snapshot` after checks must never be signed green.
+            try:
+                final_isolation_error = _non_git_worktree_error(project_root, run_dir, int_wt_path)
+                final_state_id = _integration_state_id(run_dir, int_wt_path, git=False)
+            except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
                 outcome.verification_passed = False
                 outcome.verification_detail = (
-                    "Integration parallel hook moved HEAD (or rewrote the worktree commit) after "
-                    f"checks: {expected_head[:12]} -> {final_head[:12]}; refusing to sign the proof."
+                    "Unable to re-verify the non-Git integration snapshot after the parallel hook: "
+                    + str(exc)
                 )
-            elif final_dirty:
-                outcome.verification_passed = False
-                outcome.verification_detail = (
-                    "Integration parallel hook modified the worktree or created unexpected untracked "
-                    "files after checks; refusing to sign a proof that differs from HEAD: "
-                    + "; ".join(final_dirty[:10]) + (" ..." if len(final_dirty) > 10 else "")
-                )
+            else:
+                if final_isolation_error:
+                    outcome.verification_passed = False
+                    outcome.verification_detail = (
+                        "Integration parallel hook redirected or invalidated the non-Git integration "
+                        "snapshot after checks; refusing to sign the proof: " + final_isolation_error
+                    )
+                elif final_state_id == "unknown" or final_state_id != state_id:
+                    outcome.verification_passed = False
+                    outcome.verification_detail = (
+                        "Integration parallel hook modified the non-Git integration snapshot after "
+                        f"checks ({state_id} -> {final_state_id}); refusing to sign the proof."
+                    )
 
     if outcome.verification_passed:
         # Write `proof.json` first, then the ledger row; roll the proof back if the ledger write fails
-        # so neither artifact can exist without the other.
+        # so neither artifact can exist without the other.  The effective spec digest binds the proof
+        # to the merged checks/frozen paths (including project-contract additions not in any brief).
+        effective_spec_digest = compute_effective_spec_digest(
+            proof_effective_checks, proof_frozen_paths
+        )
         _write_readonly_proof(proof_path, {
             "run_id": run_id, "integration_state_id": state_id, "spec_digest": spec_digest,
+            "effective_spec_digest": effective_spec_digest,
+            "frozen_paths": list(proof_frozen_paths),
             "passed": True, "checks": checks_dicts, "detail": outcome.verification_detail,
         })
         try:
@@ -1480,10 +1674,39 @@ def _integrated_changed_files(
         try:
             parsed = json.loads(manifest.read_text(encoding="utf-8"))
             files = parsed.get("files") if isinstance(parsed, dict) else None
-            return sorted(str(k).replace("\\", "/") for k in files) if isinstance(files, dict) else []
-        except (OSError, ValueError):
+            if not isinstance(files, dict):
+                raise ValueError("integration manifest has no 'files' map")
+            return sorted(str(k).replace("\\", "/") for k in files)
+        except (OSError, ValueError) as exc:
+            if strict:
+                # Fail closed on a corrupt/unreadable manifest: treating it as "no changed files"
+                # would skip every path-gated check while still reporting a passing proof.
+                raise RuntimeError(
+                    "Unable to determine integrated changed files from the integration manifest"
+                ) from exc
             return []
     return []
+
+
+def compute_effective_spec_digest(
+    effective_checks: list[AcceptanceCriterion],
+    frozen_paths: list[str],
+) -> str:
+    """Spec digest for the EFFECTIVE integration surface (merged checks + merged frozen paths).
+
+    `compute_spec_digest` only sees the accepted task briefs.  The project contract can add frozen
+    checks / frozen paths (and path gates can add checks) without changing any brief, so a proof
+    must additionally bind the effective checks and frozen paths that were actually verified.
+    """
+    return compute_spec_digest(
+        [
+            TaskBrief(
+                goal="effective_integration_spec",
+                acceptance_criteria=list(effective_checks),
+                frozen_paths=list(frozen_paths),
+            )
+        ]
+    )
 
 
 def _collect_integration_checks(
@@ -1724,13 +1947,29 @@ def _evaluate_release_gate(run: dict[str, Any], run_dir: Path, ledger: Ledger) -
     base, int_wt_str = run.get("base_commit"), run.get("integration_worktree")
     int_wt = Path(int_wt_str) if int_wt_str and Path(int_wt_str).is_dir() else None
     state_id = _integration_state_id(run_dir, int_wt, git=bool(base)) if int_wt is not None else None
-    changed_files = _integrated_changed_files(run_dir, int_wt, base_commit=base) if int_wt is not None else []
     active_failures: list[str] = []
+    changed_files_error: str | None = None
     try:
-        effective_checks, _ = _collect_integration_checks(integrated_writers, contract, changed_files=changed_files)
+        changed_files = (
+            _integrated_changed_files(run_dir, int_wt, base_commit=base, strict=True)
+            if int_wt is not None else []
+        )
+    except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
+        # A release-gate/apply preview must fail closed: silently degrading an unreadable diff or
+        # corrupt manifest to "no changed files" would skip every path-gated check while still
+        # reporting `proof_ok=True`.
+        changed_files = []
+        changed_files_error = f"changed_files_error:{exc}"
+        active_failures.append(changed_files_error)
+    try:
+        effective_checks, effective_frozen = _collect_integration_checks(
+            integrated_writers, contract, changed_files=changed_files
+        )
     except ValueError as exc:
         effective_checks = []
+        effective_frozen = []
         active_failures.append(f"check_conflict:{exc}")
+    effective_spec_digest = compute_effective_spec_digest(effective_checks, effective_frozen)
     for task, _ in scoped_writers:
         try:
             obs = json.loads(task.get("result_json") or "{}").get("observed")
@@ -1813,6 +2052,44 @@ def _evaluate_release_gate(run: dict[str, Any], run_dir: Path, ledger: Ledger) -
         proof_ok = proof_passed is not False
     if deferred_pending:
         proof_ok = False
+    if changed_files_error is not None:
+        proof_ok = False
+    if proof_ok and scoped_writers:
+        # The ledger row alone cannot prove WHICH effective spec was verified: a project contract
+        # change (e.g. a new `frozen_paths` entry) does not alter any task brief, so the proof document
+        # must bind the effective checks + frozen paths too.
+        proof_file = run_dir / "integration" / "proof.json"
+        proof_doc_matched = False
+        if proof_file.is_file():
+            try:
+                proof_doc = json.loads(proof_file.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                proof_doc = None
+                proof_ok = False
+            else:
+                if not isinstance(proof_doc, dict):
+                    proof_ok = False
+                elif (
+                    proof_doc.get("run_id") == run_id
+                    and proof_doc.get("integration_state_id") == state_id
+                    and proof_doc.get("spec_digest") == spec_digest
+                ):
+                    proof_doc_matched = True
+                    stored_effective = proof_doc.get("effective_spec_digest")
+                    if proof_doc.get("passed") is not True:
+                        proof_ok = False
+                    elif stored_effective != effective_spec_digest and (
+                        "effective_spec_digest" in proof_doc or effective_frozen
+                    ):
+                        proof_ok = False
+        if proof_ok and not proof_doc_matched and effective_frozen:
+            # Ledger-only row (or older proof.json superseded by a direct ledger entry) while the
+            # effective spec requires frozen tests: the matching frozen manifest must exist.
+            freeze_dir = resolve_freeze_dir(
+                run_dir, base_commit=base, frozen_paths=effective_frozen
+            )
+            if freeze_dir is None or not (freeze_dir / "manifest.json").is_file():
+                proof_ok = False
     author_families = sorted({
         str(t.get("family") or "").strip().casefold()
         for t, _ in scoped_writers

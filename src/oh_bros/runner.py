@@ -127,6 +127,7 @@ from oh_bros.workspace.isolation import (
 from oh_bros.workspace.integrator import export_task_patch_git
 from oh_bros.workspace.project_contract import ProjectContract, load_project_contract
 from oh_bros.workspace.scope_guard import enforce_and_revert_out_of_scope
+from oh_bros.workspace.scope_lock import path_matches_any
 from oh_bros.workspace.worktree_pool import (
     WorktreePool,
     acquire_selfcheck_worktree_guard,
@@ -155,6 +156,7 @@ _ACTIVE_SELFCHECK_REFCOUNTS: dict[Path, int] = {}
 _HOST_TAMPERING_DETAIL = "Critical host metadata modified under worktree_unconfined: "
 _SHELL_TOOLS = frozenset({"command_execution", "pwsh", "bash", "shell"})
 _FILE_INSPECTION_TOOLS = frozenset({"read", "grep", "glob"})
+_NON_GIT_BASELINE_SKIP_DIRS = frozenset({".git", ".venv", "node_modules", ".oh-bros-cargo-target", "__pycache__"})
 _NON_GIT_INTEGRATION_EXCLUDES: tuple[str, ...] = (
     ".oh-bros-verify-deferred.json",
     ".oh-bros-proof.json",
@@ -741,6 +743,60 @@ def _file_mutex(lock_file: Path) -> Iterator[None]:
                 pass
 
 
+def _read_link_target(path: Path) -> str:
+    try:
+        target = os.readlink(path)
+        return target if target else "<reparse>"
+    except OSError:
+        return "<reparse>"
+
+
+def _capture_baseline_symlinks(
+    project_root: Path,
+    extra_excludes: Iterable[str] | None = None,
+) -> dict[str, str]:
+    """Capture pre-existing symlinks/junctions in `project_root` (`{rel_posix: target_or_reparse}`)."""
+    symlinks: dict[str, str] = {}
+    if not project_root.is_dir():
+        return symlinks
+    exclude_patterns = [
+        str(pat).replace("\\", "/").strip().removeprefix("./").strip("/")
+        for pat in (extra_excludes or ())
+        if str(pat).strip()
+    ]
+    for dirpath, dirnames, filenames in os.walk(project_root, followlinks=False):
+        directory = Path(dirpath)
+        for name in list(dirnames):
+            name_cmp = name.casefold() if IS_WINDOWS else name
+            if name_cmp in _NON_GIT_BASELINE_SKIP_DIRS:
+                dirnames.remove(name)
+                continue
+            full = directory / name
+            rel = full.relative_to(project_root).as_posix()
+            if exclude_patterns and path_matches_any(rel, exclude_patterns, basename_fallback=True):
+                dirnames.remove(name)
+                continue
+            try:
+                is_link = is_reparse_or_symlink(full)
+            except OSError:
+                is_link = False
+            if is_link:
+                dirnames.remove(name)
+                symlinks[rel] = _read_link_target(full)
+        for name in filenames:
+            full = directory / name
+            rel = full.relative_to(project_root).as_posix()
+            if exclude_patterns and path_matches_any(rel, exclude_patterns, basename_fallback=True):
+                continue
+            try:
+                is_link = is_reparse_or_symlink(full)
+            except OSError:
+                is_link = False
+            if is_link:
+                symlinks[rel] = _read_link_target(full)
+    return dict(sorted(symlinks.items()))
+
+
 def _ensure_run_baseline_snapshot(
     run_dir: Path,
     project_root: Path,
@@ -805,6 +861,19 @@ def _ensure_run_baseline_snapshot(
                     max_bytes=max_bytes,
                     max_files=max_files,
                 )
+                symlinks_map = _capture_baseline_symlinks(project_root, extra_excludes=extra_excludes)
+                symlinks_file = run_dir / "baseline_symlinks.json"
+                try:
+                    write_text_atomic(
+                        symlinks_file,
+                        json.dumps(symlinks_map, ensure_ascii=False, sort_keys=True),
+                    )
+                except OSError as exc:
+                    if _is_snapshot_disk_full(exc):
+                        raise WorkspaceSnapshotError(
+                            f"Disk full while publishing baseline symlinks '{symlinks_file}': {exc}"
+                        ) from exc
+                    raise
                 try:
                     os.rename(tmp, baseline)
                 except OSError as exc:
@@ -847,14 +916,90 @@ def _adapter_supports_direct_read_only(agent: AgentRecord, paths: OhBrosPaths) -
     return False, f"unsupported_adapter:{kind}"
 
 
+def _expand_dependency_ancestors(
+    ledger: Ledger, run_id: str, direct_deps: Sequence[str]
+) -> list[str]:
+    """Expand `direct_deps` transitively across same-run ancestor tasks (cycle-safe, order-preserving)."""
+    ordered: list[str] = []
+    visited: set[str] = set()
+    queue: list[str] = [str(dep) for dep in direct_deps if isinstance(dep, str) and dep]
+    get_task = getattr(ledger, "get_task", None)
+    idx = 0
+    while idx < len(queue):
+        dep_id = queue[idx]
+        idx += 1
+        if dep_id in visited:
+            continue
+        visited.add(dep_id)
+        ordered.append(dep_id)
+        if not callable(get_task):
+            continue
+        try:
+            dep_row = get_task(dep_id)
+        except Exception:
+            continue
+        if not isinstance(dep_row, dict):
+            continue
+        dep_run_id = dep_row.get("run_id")
+        if run_id and dep_run_id is not None and str(dep_run_id) != run_id:
+            continue
+        parent_deps: Any = None
+        raw_deps = dep_row.get("depends_on_json")
+        if isinstance(raw_deps, (str, bytes, bytearray)):
+            try:
+                parent_deps = json.loads(raw_deps)
+            except (TypeError, ValueError):
+                parent_deps = None
+        elif isinstance(raw_deps, list):
+            parent_deps = raw_deps
+        if not isinstance(parent_deps, list):
+            raw_brief = dep_row.get("brief_json")
+            if isinstance(raw_brief, (str, bytes, bytearray)):
+                try:
+                    parsed_brief = json.loads(raw_brief)
+                    if isinstance(parsed_brief, dict) and isinstance(parsed_brief.get("depends_on"), list):
+                        parent_deps = parsed_brief["depends_on"]
+                except (TypeError, ValueError):
+                    parent_deps = None
+        if isinstance(parent_deps, list):
+            for parent_id in parent_deps:
+                if isinstance(parent_id, str) and parent_id and parent_id not in visited:
+                    queue.append(parent_id)
+    return ordered
+
+
+def _non_git_integration_snapshot_digest(run_dir: Path, int_snap: Path) -> str:
+    """Compute a deterministic digest of a non-Git integration snapshot and its manifest."""
+    digest = hashlib.sha256()
+    manifest_path = run_dir / "integration" / "manifest.json"
+    try:
+        if manifest_path.is_file() and not is_reparse_or_symlink(manifest_path):
+            digest.update(b"manifest\x00")
+            digest.update(manifest_path.read_bytes())
+            digest.update(b"\x00")
+    except OSError:
+        digest.update(b"manifest-unreadable\x00")
+    hashes = snapshot_directory_hashes(int_snap)
+    for rel in sorted(hashes):
+        if rel in _NON_GIT_INTEGRATION_EXCLUDES:
+            continue
+        digest.update(rel.encode("utf-8", "surrogateescape"))
+        digest.update(b"\x00")
+        digest.update(hashes[rel].encode("utf-8", "surrogateescape"))
+        digest.update(b"\n")
+    return digest.hexdigest()
+
+
 def _integrated_upstream_tip(
     ledger: Ledger, run_row: dict[str, Any], brief: TaskBrief, toplevel: Path
 ) -> str | None:
-    """Tip of the run's integration branch when upstream dependencies have been integrated."""
+    """Tip of the run's integration branch when any transitive upstream write dependency is integrated."""
     if not brief.depends_on or not run_row.get("integration_branch"):
         return None
     getter = getattr(ledger, "get_latest_integrated_commit", None)
-    upstream = getter(run_row["run_id"], list(brief.depends_on)) if getter else None
+    run_id = str(run_row["run_id"])
+    all_ancestors = _expand_dependency_ancestors(ledger, run_id, brief.depends_on)
+    upstream = getter(run_id, all_ancestors) if callable(getter) else None
     if not upstream:
         return None
     branch = str(run_row["integration_branch"])
@@ -1841,9 +1986,29 @@ def _run_claimed_attempt(
     base_commit = run_row.get("base_commit") or head_commit
 
     slot_generation: str | None = None
+    prep_non_git_int_digest: str | None = None
     wt_start = time.monotonic()
     phase_state["_wt_start"] = wt_start
     if reuse_dir and reuse_dir.exists():
+        if not is_git and brief.depends_on:
+            try:
+                reuse_int_snap = _resolve_non_git_integration_snapshot(run_row, run_dir, paths=paths)
+                if reuse_int_snap is not None:
+                    prep_non_git_int_digest = _non_git_integration_snapshot_digest(run_dir, reuse_int_snap)
+            except WorkspaceSnapshotError as exc:
+                phase_state.pop("_wt_start", None)
+                phase_state["worktree_s"] = _non_neg_s(time.monotonic() - wt_start)
+                obs = _observed(
+                    agent_id=agent.agent_id,
+                    family=agent.family,
+                    cwd=str(project_root),
+                    exit_code=-1,
+                    duration_s=round(time.monotonic() - start_ts, 2),
+                    failure_kind=FailureKind.CRASH,
+                    failure_detail=str(exc)[:600],
+                    **common_obs,
+                )
+                return finish_attempt(state=TaskState.FAILED, obs=obs)
         resume_baseline = attempt_dir.parent / "baselines" / reuse_dir.name
         if not resume_baseline.is_dir():
             sibling_baseline = reuse_dir.parent / f"{reuse_dir.name}.baseline"
@@ -1911,6 +2076,7 @@ def _run_claimed_attempt(
                 if ro_dep_int_snapshot is not None:
                     # Non-Git read-only dependant: run against an isolated copy of `integration/snapshot`
                     # excluding only internal integration markers, never pre-apply `project_root` or stale baseline.
+                    prep_non_git_int_digest = _non_git_integration_snapshot_digest(run_dir, ro_dep_int_snapshot)
                     snapshot_source = ro_dep_int_snapshot
                     snapshot_excludes: list[str] = list(_NON_GIT_INTEGRATION_EXCLUDES)
                 else:
@@ -1927,6 +2093,8 @@ def _run_claimed_attempt(
                     if not is_read_only:
                         int_snapshot = _resolve_non_git_integration_snapshot(run_row, run_dir, paths=paths)
                         if int_snapshot is not None:
+                            if brief.depends_on:
+                                prep_non_git_int_digest = _non_git_integration_snapshot_digest(run_dir, int_snapshot)
                             snapshot_source = int_snapshot
                             for marker in _NON_GIT_INTEGRATION_EXCLUDES:
                                 if marker not in snapshot_excludes:
@@ -2457,35 +2625,40 @@ def _run_claimed_attempt(
                 return finish_attempt(state=TaskState.INTERRUPTED, obs=obs)
             if set_channel_slot is not None:
                 set_channel_slot(chan_slot)
-            post_chan_unmet = ledger.get_unmet_dependencies(task_id)
-            if post_chan_unmet:
+
+            def _abort_after_channel_wait(detail: str) -> TaskExecutionResult:
+                nonlocal released, poisoned_workspace
                 if release_channel_slot is not None:
                     release_channel_slot()
                 else:
                     ledger.release_lease(chan_slot)
                 fresh_unmodified = inner_heal_rounds == 0 and auto_resume_count == 0
                 poisoned_workspace = not fresh_unmodified
-                if (
-                    not released
-                    and fresh_unmodified
-                    and not is_read_only
-                    and ws.mode == "git_worktree"
-                    and ws.base_commit
-                    and not reuse_dir
-                ):
-                    released = True
-                    pool.release(
-                        repo_root=ws.project_root,
-                        work_dir=ws.work_dir,
-                        base_commit=ws.base_commit,
-                        poisoned=False,
-                        **_supported_kwargs(pool.release, task_id=task_id, generation=slot_generation),
-                    )
-                    ledger.clear_task_worktree_path(
-                        task_id,
-                        attempt=attempt,
-                        expected_worktree_path=str(ws.work_dir),
-                    )
+                if not released and fresh_unmodified and not is_read_only and not reuse_dir:
+                    if ws.mode == "git_worktree" and ws.base_commit:
+                        released = True
+                        pool.release(
+                            repo_root=ws.project_root,
+                            work_dir=ws.work_dir,
+                            base_commit=ws.base_commit,
+                            poisoned=False,
+                            **_supported_kwargs(pool.release, task_id=task_id, generation=slot_generation),
+                        )
+                        ledger.clear_task_worktree_path(
+                            task_id,
+                            attempt=attempt,
+                            expected_worktree_path=str(ws.work_dir),
+                        )
+                    elif ws.mode == "dir_snapshot":
+                        released = True
+                        cleanup_workspace(ws)
+                        if hydrated_baseline_dir is not None and hydrated_baseline_dir.exists():
+                            shutil.rmtree(hydrated_baseline_dir, ignore_errors=True)
+                        ledger.clear_task_worktree_path(
+                            task_id,
+                            attempt=attempt,
+                            expected_worktree_path=str(ws.work_dir),
+                        )
                 obs = _observed(
                     agent_id=agent.agent_id,
                     family=agent.family,
@@ -2493,13 +2666,46 @@ def _run_claimed_attempt(
                     exit_code=-1,
                     duration_s=round(time.monotonic() - start_ts, 2),
                     failure_kind=FailureKind.CANCELLED,
-                    failure_detail=(
-                        f"Task '{task_id}' aborted after channel lease wait; unmet dependencies "
-                        f"(must be accepted and integrated first): {post_chan_unmet}"
-                    ),
+                    failure_detail=detail,
                     **common_obs,
                 )
                 return finish_attempt(state=TaskState.INTERRUPTED, obs=obs)
+
+            post_chan_unmet = ledger.get_unmet_dependencies(task_id)
+            if post_chan_unmet:
+                return _abort_after_channel_wait(
+                    f"Task '{task_id}' aborted after channel lease wait; unmet dependencies "
+                    f"(must be accepted and integrated first): {post_chan_unmet}"
+                )
+            if brief.depends_on:
+                fresh_run_row = ledger.get_run(task_row["run_id"]) or run_row
+                if ws.mode == "git_worktree":
+                    git_root = toplevel or ws.project_root
+                    latest_tip = _integrated_upstream_tip(ledger, fresh_run_row, brief, git_root)
+                    if latest_tip and latest_tip != ws.base_commit:
+                        old_short = (ws.base_commit or "none")[:12]
+                        return _abort_after_channel_wait(
+                            f"Task '{task_id}' aborted after channel lease wait; upstream integration "
+                            f"advanced from {old_short} to {latest_tip[:12]} while waiting for channel lease."
+                        )
+                elif not is_git:
+                    try:
+                        fresh_int_snap = _resolve_non_git_integration_snapshot(fresh_run_row, run_dir, paths=paths)
+                        fresh_int_digest = (
+                            _non_git_integration_snapshot_digest(run_dir, fresh_int_snap)
+                            if fresh_int_snap is not None
+                            else None
+                        )
+                    except (WorkspaceSnapshotError, OSError, ValueError) as exc:
+                        return _abort_after_channel_wait(
+                            f"Task '{task_id}' aborted after channel lease wait; failed to verify non-Git "
+                            f"integration snapshot: {exc}"
+                        )
+                    if fresh_int_digest != prep_non_git_int_digest:
+                        return _abort_after_channel_wait(
+                            f"Task '{task_id}' aborted after channel lease wait; upstream non-Git "
+                            "integration snapshot changed while waiting for channel lease."
+                        )
         append_logs = bool(inner_heal_rounds or auto_resume_count)
         timed_out_reason = ""
         exit_code = -1

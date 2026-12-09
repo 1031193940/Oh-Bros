@@ -841,7 +841,11 @@ def evaluate_diff_ast_ratchet(
         match = _DECL_RE.match(text)
         if match is None:
             return None
-        if project_root is not None:
+        # `project_root` holds the POST-edit tree, so the AST can only speak for the added side.
+        # The removed side must always use the diff-derived scope: otherwise a public method moved
+        # into a nested local function at the same line number is misread as a local helper and A1
+        # is silently skipped.
+        if project_root is not None and added_line:
             scope = _decl_scope_from_ast(project_root, path, match.group("name"), lineno)
             if scope is not None:
                 return scope

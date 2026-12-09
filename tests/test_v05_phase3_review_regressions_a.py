@@ -1802,3 +1802,357 @@ def test_short_allowlisted_secret_is_redacted_only_in_key_value_context(tmp_path
     # A longer value and an unrelated raw digit must never be partially/globally masked.
     assert "PIN=7312" in output
     assert output.splitlines()[-1] == "731"
+
+
+# ── R5 Part A ratchet.py: removed side never reads the POST-edit AST ─────────
+
+
+def test_r5_removed_public_method_scope_ignores_post_edit_ast(tmp_path):
+    old = (
+        "class Box:\n"
+        "    def keep(self):\n"
+        "        return 1\n"
+        "\n"
+        "    def label(self):\n"
+        "        return 2\n"
+    )
+    # `label` moved into a private method at the EXACT same line number (line 5).  The on-disk file
+    # is the POST-edit tree, so using its AST for the removed side would misread the public method
+    # as a function-local helper and silently drop A1.
+    new = (
+        "class Box:\n"
+        "    def keep(self):\n"
+        "        return 1\n"
+        "    def _helper(self):\n"
+        "        def label(self):\n"
+        "            return 2\n"
+    )
+    _write(tmp_path, "pkg/core.py", new)
+
+    outcome = evaluate_diff_ast_ratchet(
+        current_risk=RiskLevel.LOW,
+        diff_text=diff(old, new, "pkg/core.py"),
+        project_root=tmp_path,
+    )
+    assert "A1" in outcome.matched_triggers
+    assert outcome.risk_after == RiskLevel.HIGH
+
+
+# ── R5 Part A verifier.py: multiline signature change needs the project AST ──
+
+
+def test_r5_multiline_signature_change_triggers_ast_force_full(tmp_path):
+    _write(tmp_path, "pkg/mod.py", "def run(\n    x: int = 1,\n) -> None: pass\n")
+    # Headerless one-line hunk: the diff alone cannot see the enclosing `def run(` signature.
+    patch = "@@ -2,1 +2,1 @@\n-    x: int = 2,\n+    x: int = 1,\n"
+    triggers = detect_force_full_triggers(
+        changed_files=["pkg/mod.py"], diff_text=patch, project_root=tmp_path
+    )
+    assert "ast_trigger:A1" in triggers
+
+
+# ── R5 Part A integrator.py: release gate fails closed on a bad changed-files read
+
+
+def test_r5_release_gate_changed_files_error_is_fatal(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / ".oh-bros.yaml").write_text(
+        json.dumps(
+            {
+                "verification": {
+                    "path_gates": [
+                        {"id": "api", "cmd": "echo api", "paths": ["pkg/api.py"]}
+                    ]
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    run_dir = tmp_path / "run"
+    snapshot = run_dir / "integration" / "snapshot"
+    snapshot.mkdir(parents=True)
+
+    brief = TaskBrief(
+        goal="gate-changed-files",
+        access=AccessMode.WRITE,
+        write_scope=["pkg/api.py"],
+        risk=RiskLevel.LOW,
+        acceptance_criteria=[],
+    )
+    task = {
+        "task_id": "task-changed-files",
+        "run_id": RUN,
+        "brief_json": brief.model_dump_json(),
+        "integrated": 1,
+        "state": TaskState.ACCEPTED.value,
+        "result_json": "{}",
+        "family": "writer",
+        "agent_id": "agent",
+        "attempt": 1,
+        "role": "implement",
+    }
+
+    class GateLedger:
+        def list_tasks(self, _run_id: str) -> list[dict[str, object]]:
+            return [task]
+
+        def list_integrations(self, _run_id: str) -> list[dict[str, object]]:
+            return [{"task_id": "task-changed-files", "status": "merged"}]
+
+        def get_integration_verification(self, *_args: object, **_kwargs: object) -> dict[str, object]:
+            return {
+                "passed": True,
+                "checks_json": json.dumps(
+                    [{"id": "api", "cmd": "echo api", "passed": True, "exit_code": 0}]
+                ),
+            }
+
+        def get_effective_risk(self, _task_id: str, default_risk: str) -> str:
+            return default_risk
+
+    run = {
+        "run_id": RUN,
+        "project_root": str(project),
+        "base_commit": None,
+        "integration_worktree": str(snapshot),
+    }
+    ledger = GateLedger()
+    monkeypatch.setattr(integrator, "_integrated_changed_files", lambda *_a, **_k: [])
+    gate_ok = integrator._evaluate_release_gate(run, run_dir, ledger)  # type: ignore[arg-type]
+    assert gate_ok["proof_ok"] is True
+
+    def boom(*_args: object, **_kwargs: object) -> list[str]:
+        raise RuntimeError("git diff failed")
+
+    monkeypatch.setattr(integrator, "_integrated_changed_files", boom)
+    gate_bad = integrator._evaluate_release_gate(run, run_dir, ledger)  # type: ignore[arg-type]
+    assert gate_bad["proof_ok"] is False
+    assert any(str(f).startswith("changed_files_error:") for f in gate_bad["active_failures"])
+
+
+# ── R5 Part A integrator.py: proof binds the effective spec (contract frozen paths)
+
+
+def test_r5_effective_spec_digest_binds_contract_frozen_paths(repo):
+    unit_cmd = f"{PY} probe.py green"
+    harness.contract(
+        repo,
+        baseline_required=False,
+        require_checks="all",
+        frozen_checks=[{"id": "unit", "cmd": unit_cmd, "mode": "must_pass"}],
+    )
+    task = harness.ok(
+        harness.prepare(
+            repo,
+            "r5-effective-digest",
+            risk="low",
+            agent="native:self",
+            write_scope=["value.txt"],
+            acceptance_criteria=[
+                {"id": "unit", "text": "unit is green", "check": unit_cmd, "mode": "must_pass"}
+            ],
+        )
+    )
+    task_id = str(task["task_id"])
+    (_worker_tree(task) / "value.txt").write_bytes(b"green\n")
+    assert harness.submit(task_id)["state"] == "succeeded"
+    _defer_accept(task)
+
+    ledger = harness.db()
+    result = integrator.integrate_batch(RUN, ledger=ledger)
+    assert result.verification_passed is True, result.verification_detail
+
+    proof_file = harness.area() / "proof.json"
+    proof_doc = json.loads(proof_file.read_text(encoding="utf-8"))
+    assert proof_doc.get("effective_spec_digest")
+    assert proof_doc.get("frozen_paths") == []
+
+    run = ledger.get_run(RUN)
+    run_dir = resolve_paths().runs_dir / RUN
+    assert integrator._evaluate_release_gate(run, run_dir, ledger)["proof_ok"] is True
+
+    # Same check ID/cmd/mode, but the contract now requires an extra frozen test path.  No task brief
+    # changed, so only the effective spec digest can catch this stale proof.
+    harness.contract(
+        repo,
+        baseline_required=False,
+        require_checks="all",
+        frozen_checks=[
+            {
+                "id": "unit",
+                "cmd": unit_cmd,
+                "mode": "must_pass",
+                "frozen_paths": ["tests/extra.py"],
+            }
+        ],
+    )
+    with_proof = integrator._evaluate_release_gate(run, run_dir, ledger)
+    assert with_proof["proof_ok"] is False
+
+    os.chmod(proof_file, 0o644)
+    proof_file.unlink()
+    without_proof = integrator._evaluate_release_gate(run, run_dir, ledger)
+    assert without_proof["proof_ok"] is False
+
+
+# ── R5 Part A integrator.py: non-Git integration redirect is rejected pre-write
+
+
+def _remove_directory_link(link: Path) -> None:
+    try:
+        link.unlink()
+    except OSError:
+        os.rmdir(link)
+
+
+def test_r5_non_git_integration_symlink_fails_before_any_write(repo, tmp_path):
+    task = _low_risk_task(repo, "r5-integration-link")
+    task_id = str(task["task_id"])
+    (_worker_tree(task) / "value.txt").write_bytes(b"green\n")
+    harness.query(
+        "UPDATE tasks SET state=? WHERE task_id=?",
+        (TaskState.ACCEPTED.value, task_id),
+    )
+
+    run_dir = resolve_paths().runs_dir / RUN
+    run_dir.mkdir(parents=True, exist_ok=True)
+    baseline = run_dir / "baseline_snapshot"
+    if not baseline.exists():
+        shutil.copytree(repo, baseline)
+
+    integration = run_dir / "integration"
+    if integration.exists() or integration.is_symlink():
+        if integration.is_dir() and not integration.is_symlink():
+            shutil.rmtree(integration)
+        else:
+            _remove_directory_link(integration)
+    outside = tmp_path / "outside-integration"
+    (outside / "snapshot").mkdir(parents=True)
+    _make_directory_link(integration, outside)
+
+    result = integrator.integrate_accepted_tasks(
+        RUN, ledger=harness.db(), defer_verification=True
+    )
+    assert result.conflicts
+    assert any("symlink or reparse point" in str(c.get("error")) for c in result.conflicts)
+    # The redirected target must not receive a manifest, snapshot payload, or conflict artifact.
+    assert list(outside.rglob("*")) == [outside / "snapshot"]
+
+
+# ── R5 Part A integrator.py: non-Git hook mutation after checks never signs green
+
+
+def test_r5_non_git_parallel_hook_mutation_fails_before_proof(repo, monkeypatch):
+    task = _low_risk_task(repo, "r5-nongit-hook", checked=True)
+    task_id = str(task["task_id"])
+    (_worker_tree(task) / "value.txt").write_bytes(b"green\n")
+    assert harness.submit(task_id)["state"] == "succeeded"
+    _defer_accept(task)
+
+    def passing_verify(**_kwargs: object) -> object:
+        return verifier.VerificationSummary(
+            checks=[
+                verifier.VerificationCheckResult(
+                    id="probe-green", cmd="probe", exit_code=0, passed=True, mode="must_pass"
+                )
+            ],
+            all_passed=True,
+        )
+
+    def hook(tree: Path, _state_id: str, _digest: str) -> None:
+        # Mutate a normal source file in the non-Git snapshot AFTER `state_id` was captured.
+        (Path(tree) / "value.txt").write_text("hooked\n", encoding="utf-8")
+
+    monkeypatch.setattr(integrator, "verify_with_frozen_overlay", passing_verify)
+    result = integrator.integrate_batch(RUN, ledger=harness.db(), parallel_hook=hook)
+    assert result.verification_passed is False
+    assert "non-Git integration snapshot" in result.verification_detail
+    assert not (harness.area() / "proof.json").exists()
+    assert not any(
+        bool(row["passed"]) for row in harness.db().list_integration_verifications(RUN)
+    )
+
+
+# ── R5 Part A integrator.py: excluded dirs + baseline symlink drift detection ─
+
+
+def test_r5_baseline_excluded_directory_prefix_allows_apply(tmp_path):
+    assert integrator._baseline_excluded("pkg/cache/index.bin", ["cache"]) is True
+    assert integrator._baseline_excluded("pkg/cache/index.bin", ["pkg/cache/"]) is True
+
+    contract = json.dumps({"snapshot_exclude": ["cache"]})
+    run_dir = tmp_path / "run"
+    baseline = run_dir / "baseline_snapshot"
+    _write(baseline, "value.txt", "red\n")
+    _write(baseline, ".oh-bros.yaml", contract)
+    project = tmp_path / "project"
+    _write(project, "value.txt", "red\n")
+    _write(project, ".oh-bros.yaml", contract)
+    # Pre-existing excluded cache file: never copied into the baseline, must not block apply.
+    _write(project, "pkg/cache/index.bin", "cache\n")
+
+    snapshot = run_dir / "integration" / "snapshot"
+    snapshot.mkdir(parents=True)
+    (run_dir / "integration" / "manifest.json").write_text(
+        json.dumps({"files": {}}), encoding="utf-8"
+    )
+
+    class ApplyLedger:
+        applied: list[dict[str, object]] = []
+
+        def set_run_applied(self, run_id: str, **kwargs: object) -> None:
+            self.applied.append({"run_id": run_id, **kwargs})
+
+    ledger = ApplyLedger()
+    run = {
+        "run_id": "r5-baseline-excluded",
+        "project_root": str(project),
+        "base_commit": None,
+        "integration_worktree": str(snapshot),
+        "applied_state": "unapplied",
+        "rollback_ref": None,
+    }
+    result = integrator._apply_snapshot(run, run_dir, "apply", ledger)  # type: ignore[arg-type]
+    assert result["ok"] is True
+    assert ledger.applied
+
+
+def test_r5_baseline_symlinks_only_suppress_unchanged_links(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    _write(project, "dep.txt", "stable\n")
+    run_dir = tmp_path / "run"
+    baseline = run_dir / "baseline_snapshot"
+    _write(baseline, "dep.txt", "stable\n")
+    target_a = tmp_path / "target-a"
+    target_a.mkdir()
+    target_b = tmp_path / "target-b"
+    target_b.mkdir()
+    _make_directory_link(project / "existing", target_a)
+
+    captured = integrator.capture_project_symlinks(project)
+    assert set(captured) == {"existing"}
+    (run_dir / "baseline_symlinks.json").write_text(
+        json.dumps(captured), encoding="utf-8"
+    )
+
+    # Untouched pre-existing link is baseline state, not drift.
+    assert integrator._non_git_apply_unlisted_drift(run_dir, project, set()) == []
+
+    # A newly added link always blocks apply.
+    _make_directory_link(project / "newlink", target_b)
+    drift = integrator._non_git_apply_unlisted_drift(run_dir, project, set())
+    assert "newlink" in drift and "existing" not in drift
+    _remove_directory_link(project / "newlink")
+
+    # A retargeted pre-existing link blocks apply.
+    _remove_directory_link(project / "existing")
+    _make_directory_link(project / "existing", target_b)
+    drift = integrator._non_git_apply_unlisted_drift(run_dir, project, set())
+    assert "existing" in drift
+
+    # Without baseline_symlinks.json, an identical link in baseline_snapshot is the fallback.
+    (run_dir / "baseline_symlinks.json").unlink()
+    _make_directory_link(baseline / "existing", target_b)
+    assert integrator._non_git_apply_unlisted_drift(run_dir, project, set()) == []

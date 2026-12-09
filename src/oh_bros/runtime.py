@@ -14,6 +14,7 @@ import os
 import posixpath
 import queue
 import re
+import subprocess
 from collections import deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, wait
@@ -430,20 +431,93 @@ def _is_doc_only_path(rel: str) -> bool:
 
 
 def _diff_section_has_body(section: str) -> bool:
-    """Return True iff a per-file diff section has actual hunk/body content (not bare headers)."""
+    """Return True iff a per-file diff section has complete, untruncated hunk/body content."""
     if not section:
         return False
+    lines = section[:-1].split("\n") if section.endswith("\n") else section.split("\n")
+    lines = [line[:-1] if line.endswith("\r") else line for line in lines]
+
     has_file_markers = False
+    pending_file_markers = False
     has_body_record = False
     has_old_mode = False
     has_new_mode = False
-    for raw in section.splitlines():
-        if _HUNK_COUNT_RE.match(raw) is not None or raw.startswith("@@ "):
+    has_binary_body = False
+    in_binary_payload = False
+
+    saw_hunk_header = False
+    complete_hunks = 0
+    in_hunk = False
+    expected_old = 0
+    expected_new = 0
+    seen_old = 0
+    seen_new = 0
+
+    def _finish_active_hunk() -> bool:
+        nonlocal in_hunk, complete_hunks, pending_file_markers
+        if not in_hunk:
             return True
+        if seen_old != expected_old or seen_new != expected_new:
+            return False
+        if expected_old > 0 or expected_new > 0:
+            complete_hunks += 1
+            pending_file_markers = False
+        in_hunk = False
+        return True
+
+    for raw in lines:
+        if in_binary_payload:
+            if raw.startswith("diff --git "):
+                in_binary_payload = False
+            else:
+                continue
+
+        if in_hunk:
+            if raw.startswith("\\ No newline at end of file"):
+                continue
+            if seen_old < expected_old or seen_new < expected_new:
+                if raw.startswith(" "):
+                    seen_old += 1
+                    seen_new += 1
+                elif raw.startswith("-") and not raw.startswith("--- "):
+                    seen_old += 1
+                elif raw.startswith("+") and not raw.startswith("+++ "):
+                    seen_new += 1
+                else:
+                    return False
+                if seen_old > expected_old or seen_new > expected_new:
+                    return False
+                continue
+            if (
+                raw.startswith(" ")
+                or (raw.startswith("-") and not raw.startswith("--- "))
+                or (raw.startswith("+") and not raw.startswith("+++ "))
+            ):
+                return False
+            if not _finish_active_hunk():
+                return False
+
+        hunk_m = _HUNK_COUNT_RE.match(raw)
+        if hunk_m is not None:
+            saw_hunk_header = True
+            old_count_str = hunk_m.group("old_count")
+            new_count_str = hunk_m.group("new_count")
+            expected_old = int(old_count_str) if old_count_str is not None else 1
+            expected_new = int(new_count_str) if new_count_str is not None else 1
+            seen_old = 0
+            seen_new = 0
+            in_hunk = True
+            continue
+        if raw.startswith("@@"):
+            return False
         if raw.startswith(("Binary files ", "GIT binary patch")):
-            return True
+            has_binary_body = True
+            pending_file_markers = False
+            in_binary_payload = raw.startswith("GIT binary patch")
+            continue
         if raw.startswith(("--- ", "+++ ")):
             has_file_markers = True
+            pending_file_markers = True
             continue
         if raw.startswith(("new file mode ", "deleted file mode ", "rename from ")):
             has_body_record = True
@@ -451,6 +525,15 @@ def _diff_section_has_body(section: str) -> bool:
             has_old_mode = True
         elif raw.startswith("new mode "):
             has_new_mode = True
+
+    if not _finish_active_hunk():
+        return False
+    if pending_file_markers:
+        return False
+    if saw_hunk_header:
+        return complete_hunks > 0
+    if has_binary_body:
+        return True
     if has_file_markers:
         return False
     return has_body_record or (has_old_mode and has_new_mode)
@@ -750,16 +833,35 @@ def _parse_stored_result(
     raw = row.get("result_json")
     if not isinstance(raw, str) or not raw.strip():
         return None, None
+    raw_row_attempt = row.get("attempt")
+    row_attempt: int | None = (
+        raw_row_attempt
+        if isinstance(raw_row_attempt, int)
+        and not isinstance(raw_row_attempt, bool)
+        and raw_row_attempt > 0
+        else None
+    )
     try:
         parsed_result = TaskExecutionResult.model_validate_json(raw)
-        return parsed_result, parsed_result.observed
     except ValueError:
-        pass
+        parsed_result = None
+    if parsed_result is not None:
+        if row_attempt is not None and parsed_result.attempt != row_attempt:
+            return None, None
+        return parsed_result, parsed_result.observed
     try:
         data = json.loads(raw)
     except ValueError:
         return None, None
     if isinstance(data, dict) and isinstance(data.get("observed"), dict):
+        if row_attempt is not None:
+            data_attempt = data.get("attempt")
+            if (
+                not isinstance(data_attempt, int)
+                or isinstance(data_attempt, bool)
+                or data_attempt != row_attempt
+            ):
+                return None, None
         obs_dict: dict[str, Any] = {
             "agent_id": str(row.get("agent_id") or "unknown"),
             "family": str(row.get("family") or "unknown"),
@@ -1211,6 +1313,16 @@ class AutonomousDagRuntime:
             )
 
         if interrupt.reason == "delivery_gate_unmet":
+            if tid:
+                row = by_tid.get(tid)
+                if row is None:
+                    return False
+                return str(row.get("state") or "") in (
+                    TaskState.PREPARED.value,
+                    TaskState.QUEUED.value,
+                    TaskState.RUNNING.value,
+                    TaskState.ACCEPTED.value,
+                )
             if ledger is None or paths is None:
                 return False
             expected_write_tids: list[str] | None = None
@@ -1455,7 +1567,9 @@ class AutonomousDagRuntime:
         # An open One-Way-Door or failure requires an explicit human decision unless resolved in ledger/live proof.
         if state.status in ("interrupted_one_way_door", "failed"):
             was_delivery_gate = (
-                state.interrupt is not None and state.interrupt.reason == "delivery_gate_unmet"
+                state.interrupt is not None
+                and state.interrupt.reason == "delivery_gate_unmet"
+                and not (state.interrupt.task_id or "").strip()
             )
             if not self._one_way_door_resolved(
                 state,
@@ -2254,6 +2368,26 @@ class AutonomousDagRuntime:
                     )
                     if owd is not None:
                         pre_interrupts.append((idx, owd))
+                    elif stored_obs is None or (
+                        stored_res is not None and stored_res.state != TaskState.SUCCEEDED
+                    ):
+                        pre_interrupts.append(
+                            (
+                                idx,
+                                OneWayDoorInterrupt(
+                                    reason="delivery_gate_unmet",
+                                    task_id=tid,
+                                    detail=(
+                                        "Task is marked succeeded but lacks a valid observed report "
+                                        "for its current attempt; refusing auto-accept without observed evidence."
+                                    ),
+                                    escalation_payload={
+                                        "state": task_state,
+                                        "attempt": row.get("attempt"),
+                                    },
+                                ),
+                            )
+                        )
                     else:
                         pre_succeeded.append(sid)
                 elif task_state in (
@@ -2962,7 +3096,7 @@ class AutonomousDagRuntime:
                 )
             try:
                 unclean = _git_worktree_unclean(int_wt)
-            except (OSError, RuntimeError) as exc:
+            except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
                 return False, {}, f"unable to inspect integration worktree status: {exc}"
             if unclean:
                 sample = "; ".join(unclean[:10]) + (" ..." if len(unclean) > 10 else "")
@@ -3023,9 +3157,12 @@ class AutonomousDagRuntime:
             contract = load_project_contract(project_root)
         except Exception as exc:
             return False, stale_meta, f"failed to load project contract: {exc}"
-        changed_files = _integrated_changed_files(
-            run_dir, int_wt, base_commit=run_row.get("base_commit")
-        )
+        try:
+            changed_files = _integrated_changed_files(
+                run_dir, int_wt, base_commit=run_row.get("base_commit"), strict=True
+            )
+        except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
+            return False, stale_meta, f"failed to inspect integrated changed files: {exc}"
         try:
             effective_checks, merged_frozen = _collect_integration_checks(
                 integrated_writers, contract, changed_files=changed_files

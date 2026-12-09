@@ -2285,8 +2285,11 @@ class ACPClientSession:
             self._transport_dirty = True
             self._last_error_result = self._fallback_result(reason)
             return False, reason
-        if self._access == AccessMode.READ_ONLY and mode_current not in ("plan", "default"):
-            reason = f"ACP READ_ONLY mode not confirmed as 'plan'/'default' (currentValue={mode_current!r})"
+        if self._access == AccessMode.READ_ONLY and mode_current != "default":
+            reason = (
+                "ACP READ_ONLY mode not confirmed as 'default' "
+                f"(currentValue={mode_current!r}); refusing non-default/'plan' mode"
+            )
             self._transport_dirty = True
             self._last_error_result = self._fallback_result(reason)
             return False, reason

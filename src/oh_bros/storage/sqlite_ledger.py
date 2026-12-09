@@ -2461,11 +2461,32 @@ class Ledger:
             conn.close()
 
     def get_latest_integrated_commit(self, run_id: str, dep_ids: list[str]) -> str | None:
-        """Latest `integration_commit` among integrated dependencies (fallback: newest merged commit of the run)."""
+        """Latest `integration_commit` among direct and transitive dependencies (fallback: newest merged commit)."""
         conn = self._connect()
         try:
             if dep_ids:
-                placeholders = ",".join("?" for _ in dep_ids)
+                all_rows = conn.execute(
+                    "SELECT task_id, depends_on_json FROM tasks WHERE run_id = ?",
+                    (run_id,),
+                ).fetchall()
+                parents: dict[str, list[str]] = {
+                    str(r["task_id"]): Ledger._parse_dependency_ids(r["depends_on_json"]) or []
+                    for r in all_rows
+                }
+                pending: list[str] = [dep_id for dep_id in dep_ids if isinstance(dep_id, str) and dep_id]
+                visited: set[str] = set()
+                all_ids: list[str] = []
+                for dep_id in pending:
+                    if dep_id in visited:
+                        continue
+                    visited.add(dep_id)
+                    all_ids.append(dep_id)
+                    for ancestor in parents.get(dep_id, ()):
+                        if ancestor not in visited:
+                            pending.append(ancestor)
+                if not all_ids:
+                    return None
+                placeholders = ",".join("?" for _ in all_ids)
                 row = conn.execute(
                     f"""
                     SELECT il.commit_sha FROM integration_log il
@@ -2473,7 +2494,7 @@ class Ledger:
                       AND il.task_id IN ({placeholders})
                     ORDER BY il.seq DESC LIMIT 1
                     """,
-                    (run_id, *dep_ids),
+                    (run_id, *all_ids),
                 ).fetchone()
                 if row and row["commit_sha"]:
                     return str(row["commit_sha"])
@@ -2484,7 +2505,7 @@ class Ledger:
                       AND task_id IN ({placeholders})
                     ORDER BY updated_at DESC LIMIT 1
                     """,
-                    (run_id, *dep_ids),
+                    (run_id, *all_ids),
                 ).fetchone()
                 return str(row["integration_commit"]) if row and row["integration_commit"] else None
             row = conn.execute(

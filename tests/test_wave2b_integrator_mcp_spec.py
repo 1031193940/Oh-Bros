@@ -176,8 +176,9 @@ def test_native_workspace_sql_error_is_a_recoverable_receipt(repo, monkeypatch):
     monkeypatch.setattr(mcp, "prepare_native_write_workspace", busy)
     reply = prepare(repo, "db-error", agent="native:self", acceptance_criteria=[CHECK])
     assert not reply["ok"] and "fixture database locked" in reply["error"]
-    row = db().find_task_by_request(RUN, "db-error")
-    assert (reply["task_id"], reply["revision"]) == (row["task_id"], row["revision"])
+    # v0.5 atomic rollback leaves zero leaked task rows or scope leases so a retry recovers cleanly.
+    assert db().find_task_by_request(RUN, "db-error") is None
+    assert db().list_scope_leases(RUN) == []
 
 
 def test_dirty_workspace_warning_observes_main(repo):
@@ -315,7 +316,7 @@ def test_red_then_green_drains_hydrates_and_persists_current_evidence(repo, tmp_
 @pytest.mark.parametrize("evidence", ["absent", "failed", "green", "no-checks"])
 def test_review_integration_requires_current_proof(project, evidence):
     land(project, risk="low", acceptance_criteria=[] if evidence == "no-checks" else [CHECK])
-    if evidence in ("absent", "no-checks"):
+    if evidence == "absent":
         query("DELETE FROM integration_verifications WHERE run_id=?", (RUN,))
     elif evidence == "failed":
         assert query("UPDATE integration_verifications SET passed=0 WHERE run_id=? RETURNING spec_digest", (RUN,))

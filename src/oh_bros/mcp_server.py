@@ -35,6 +35,8 @@ import sys
 import threading
 import time
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import wraps
 from pathlib import Path
@@ -425,6 +427,83 @@ def _validated_run_id(run_id: Any, paths: OhBrosPaths) -> str:
 
 def _resolve_exec_command(task_id: str) -> str:
     return f"oh-bros exec {task_id}"
+
+
+_RUN_PREPARE_LOCKS_GUARD = threading.Lock()
+_RUN_PREPARE_RLOCKS: dict[str, tuple[threading.RLock, int]] = {}
+_RUN_PREPARE_DEPTH = threading.local()
+
+
+@contextmanager
+def _run_prepare_lock(run_id: str, paths: OhBrosPaths) -> Iterator[None]:
+    """Shared reentrant per-run lock serializing `oh_bros_prepare` and `oh_bros_prepare_dag`.
+
+    Combines a process-local per-run `threading.RLock` with a cross-process SQLite `_file_mutex`
+    keyed by `prepare-run-<sha256(run_id)>` and tracks per-thread reentrancy depth so nested calls
+    on the same thread (including `oh_bros_prepare_dag -> _oh_bros_prepare_impl -> oh_bros_prepare`
+    even when `oh_bros_prepare` is monkeypatched) never deadlock, while concurrent threads and
+    processes cannot observe or replay a task created by an in-flight/rolling-back DAG batch.
+    """
+    digest = hashlib.sha256(run_id.encode("utf-8")).hexdigest()
+    lock_file = paths.data_dir / "workspace_locks" / f"prepare-run-{digest}.sqlite"
+    lock_key = os.path.normcase(str(lock_file.resolve()))
+    with _RUN_PREPARE_LOCKS_GUARD:
+        entry = _RUN_PREPARE_RLOCKS.get(lock_key)
+        if entry is None:
+            rlock = threading.RLock()
+            _RUN_PREPARE_RLOCKS[lock_key] = (rlock, 1)
+        else:
+            rlock, waiters = entry
+            _RUN_PREPARE_RLOCKS[lock_key] = (rlock, waiters + 1)
+    try:
+        depths: dict[str, int] | None = getattr(_RUN_PREPARE_DEPTH, "counts", None)
+        if depths is None:
+            depths = {}
+            _RUN_PREPARE_DEPTH.counts = depths
+        with rlock:
+            depth = depths.get(lock_key, 0)
+            if depth > 0:
+                depths[lock_key] = depth + 1
+                try:
+                    yield
+                finally:
+                    depths[lock_key] = depth
+                return
+            with _file_mutex(lock_file):
+                depths[lock_key] = 1
+                try:
+                    yield
+                finally:
+                    depths.pop(lock_key, None)
+    finally:
+        with _RUN_PREPARE_LOCKS_GUARD:
+            current = _RUN_PREPARE_RLOCKS.get(lock_key)
+            if current is not None:
+                cur_lock, waiters = current
+                if waiters <= 1:
+                    _RUN_PREPARE_RLOCKS.pop(lock_key, None)
+                else:
+                    _RUN_PREPARE_RLOCKS[lock_key] = (cur_lock, waiters - 1)
+
+
+def _serialize_run_prepare(fn: Callable[..., str]) -> Callable[..., str]:
+    """Serialize all task/DAG preparations and rollbacks for a given `run_id`."""
+    signature = inspect.signature(fn)
+
+    @wraps(fn)
+    def serialized(*args: Any, **kwargs: Any) -> str:
+        if guard := _check_recursion_guard():
+            return _err(guard)
+        params = signature.bind(*args, **kwargs).arguments
+        paths = resolve_paths()
+        try:
+            run_id = _validated_run_id(params["run_id"], paths)
+        except (ValueError, TypeError) as exc:
+            return _err(str(exc))
+        with _run_prepare_lock(run_id, paths):
+            return fn(*args, **kwargs)
+
+    return serialized
 
 
 def _serialize_task_mutation(fn: Callable[..., str]) -> Callable[..., str]:
@@ -1211,45 +1290,68 @@ def _remove_created_native_worktree(
     if _has_reparse_component_upto(worktree, worktree_root):
         problems.append(f"{worktree}: refused symlink/reparse-point worktree cleanup")
         return problems
-    if not worktree.is_dir():
-        return problems
 
-    git_failure: str | None = None
-    try:
-        is_git, _, _ = detect_git_repo(project)
-    except (OSError, RuntimeError, ValueError):
-        is_git = False
-    if is_git and (worktree / ".git").exists():
+    if worktree.is_dir():
+        git_failure: str | None = None
         try:
-            result = _run_git(project, ["worktree", "remove", "--force", str(worktree)])
-        except (OSError, SubprocessError) as exc:
-            git_failure = f"{worktree}: git worktree remove failed: {exc}"
-        else:
-            if result.returncode == 0 and not worktree.exists():
-                return problems
-            detail = (result.stderr or result.stdout or "").strip()
-            git_failure = (
-                f"{worktree}: git worktree remove failed "
-                f"(rc={result.returncode}): {detail[:300]}"
-            )
-    if worktree.exists():
-        try:
-            shutil.rmtree(worktree)
-        except OSError as exc:
-            if git_failure:
-                problems.append(git_failure)
-            problems.append(f"{worktree}: fallback removal failed: {exc}")
-        else:
-            # Git deregistration failed even though the fallback deleted the files: the main repo's
-            # `.git/worktrees/...` metadata is now stale, so this MUST be surfaced to the caller.
-            if git_failure:
-                problems.append(git_failure)
+            is_git, _, _ = detect_git_repo(project)
+        except (OSError, RuntimeError, ValueError):
+            is_git = False
+        git_removed = False
+        if is_git and (worktree / ".git").exists():
+            try:
+                result = _run_git(project, ["worktree", "remove", "--force", str(worktree)])
+            except (OSError, SubprocessError) as exc:
+                git_failure = f"{worktree}: git worktree remove failed: {exc}"
+            else:
+                if result.returncode == 0 and not worktree.exists():
+                    git_removed = True
+                else:
+                    detail = (result.stderr or result.stdout or "").strip()
+                    git_failure = (
+                        f"{worktree}: git worktree remove failed "
+                        f"(rc={result.returncode}): {detail[:300]}"
+                    )
+        if not git_removed:
             if worktree.exists():
-                problems.append(f"{worktree}: worktree still present after cleanup")
-    elif git_failure:
-        # `git worktree remove` reported failure but the directory is already gone; the repo may
-        # still hold stale worktree metadata, so preserve the failure diagnostic.
-        problems.append(git_failure)
+                try:
+                    shutil.rmtree(worktree)
+                except OSError as exc:
+                    if git_failure:
+                        problems.append(git_failure)
+                    problems.append(f"{worktree}: fallback removal failed: {exc}")
+                else:
+                    # Git deregistration failed even though the fallback deleted the files: the main repo's
+                    # `.git/worktrees/...` metadata is now stale, so this MUST be surfaced to the caller.
+                    if git_failure:
+                        problems.append(git_failure)
+                    if worktree.exists():
+                        problems.append(f"{worktree}: worktree still present after cleanup")
+            elif git_failure:
+                # `git worktree remove` reported failure but the directory is already gone; the repo may
+                # still hold stale worktree metadata, so preserve the failure diagnostic.
+                problems.append(git_failure)
+
+    # Non-Git native workspaces with hydration or integration snapshots also write a sibling
+    # `<work>.baseline` directory next to `worktree`; clean it up under the same safety checks.
+    sibling_baseline = _unresolved_abs(worktree.parent / f"{worktree.name}.baseline")
+    if (
+        sibling_baseline != worktree_root
+        and sibling_baseline != project
+        and sibling_baseline.is_relative_to(worktree_root)
+        and not sibling_baseline.is_relative_to(project)
+        and (task_id is None or task_id in sibling_baseline.name)
+    ):
+        if _has_reparse_component_upto(sibling_baseline, worktree_root):
+            problems.append(f"{sibling_baseline}: refused symlink/reparse-point baseline cleanup")
+        elif sibling_baseline.is_dir():
+            try:
+                shutil.rmtree(sibling_baseline)
+            except OSError as exc:
+                problems.append(f"{sibling_baseline}: baseline removal failed: {exc}")
+            else:
+                if sibling_baseline.exists():
+                    problems.append(f"{sibling_baseline}: baseline still present after cleanup")
     return problems
 
 
@@ -1382,6 +1484,7 @@ def _ensure_replay_triage_snapshot(
 
 
 @mcp.tool()
+@_serialize_run_prepare
 @_serialize_task_mutation
 def oh_bros_prepare(
     run_id: str,
@@ -2125,23 +2228,13 @@ def _fit_prepare_dag_payload(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def _serialize_prepare_dag(fn: Callable[..., str]) -> Callable[..., str]:
-    """Serialize an entire `prepare_dag` batch per run_id (batch prepare + `dag_plan.json` write).
+    """Serialize an entire `prepare_dag` batch (and its rollback) with standalone `oh_bros_prepare` per run_id.
 
-    Two concurrent batches for the same run would otherwise interleave idempotency reuse with the
-    other batch's rollback deletion, leaving a `dag_plan.json` that references vanished task rows.
+    Shares `_run_prepare_lock(run_id, paths)` with `oh_bros_prepare` so neither a concurrent
+    `prepare_dag` batch nor a concurrent standalone `oh_bros_prepare` can observe or reuse a slice
+    that is about to be rolled back.
     """
-    @wraps(fn)
-    def serialized(run_id: str, *args: Any, **kwargs: Any) -> str:
-        paths = resolve_paths()
-        try:
-            validated = _validated_run_id(run_id, paths)
-        except (ValueError, TypeError) as exc:
-            return _err(str(exc))
-        lock_file = paths.data_dir / "workspace_locks" / f"prepare-dag-{validated}.sqlite"
-        with _file_mutex(lock_file):
-            return fn(validated, *args, **kwargs)
-
-    return serialized
+    return _serialize_run_prepare(fn)
 
 
 @mcp.tool()
