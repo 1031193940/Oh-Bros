@@ -23,7 +23,7 @@ from oh_bros.contracts import AcceptanceCriterion, TaskBrief
 from oh_bros.storage.artifacts import write_text_atomic
 from oh_bros.workspace.isolation import _run_git, is_reparse_or_symlink, is_secret_filename
 from oh_bros.workspace.project_contract import ProjectContract
-from oh_bros.workspace.scope_lock import path_matches_pattern
+from oh_bros.workspace.scope_lock import normalize_pattern, path_matches_any, path_matches_pattern
 
 _PACK_FORMAT_VERSION = "v2"
 _IGNORED_DIRS = frozenset({".git", ".venv", "node_modules", "__pycache__", ".oh-bros-cargo-target"})
@@ -466,6 +466,7 @@ def _git_dirty_paths(work_dir: Path) -> tuple[list[str], bool]:
 def _compute_pack_id(
     *, project_root: Path, commit_or_fp: str, write_scope: Sequence[str], files: Sequence[str],
     grading_checks: list[dict[str, Any]], baseline_map: Mapping[str, Any], max_chars: int, max_lines_per_file: int,
+    allowed_paths: Sequence[str] | None = None,
 ) -> str:
     try:
         repo_norm = str(project_root.resolve())
@@ -482,6 +483,8 @@ def _compute_pack_id(
         "max_chars": int(max_chars),
         "max_lines_per_file": int(max_lines_per_file),
     }
+    if allowed_paths:
+        payload["allowed_paths"] = sorted({normalize_pattern(p) for p in allowed_paths})
     raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()[:24]
 
@@ -648,6 +651,7 @@ def _extract_check_referenced_files(
     all_checks: Sequence[AcceptanceCriterion] | None,
     *,
     exclude: set[str],
+    allowed_paths: list[str],
 ) -> list[str]:
     """Extract safe, non-secret, non-binary relative repo files referenced by grading check commands."""
     if not all_checks:
@@ -679,6 +683,8 @@ def _extract_check_referenced_files(
             norm = _normalize_rel(tok)
             if norm is None or norm in exclude or norm in found:
                 continue
+            if allowed_paths and not path_matches_any(norm, allowed_paths):
+                continue
             if _safe_entry(work_dir, work_resolved, norm) is None:
                 continue
             if _read_text_safe(work_dir, work_resolved, norm) is None:
@@ -687,66 +693,63 @@ def _extract_check_referenced_files(
     return sorted(found)
 
 
-def _resolve_extra_files(
-    work_dir: Path,
-    work_resolved: Path,
-    brief_files: Sequence[str],
-    ws_files: Sequence[str],
-    all_checks: Sequence[AcceptanceCriterion] | None,
-    walk_cache: list[str] | None,
-) -> tuple[list[str], list[str] | None]:
-    raw_extra, walk_cache = _resolve_patterns(work_dir, work_resolved, brief_files, walk_cache)
+def _resolve_pack_files(
+    work_dir: Path, work_resolved: Path, brief: TaskBrief,
+    all_checks: Sequence[AcceptanceCriterion] | None, allowed_paths: list[str],
+) -> tuple[list[str], list[str], list[str] | None]:
+    ws_files, walk_cache = _resolve_patterns(work_dir, work_resolved, brief.write_scope, None)
+    raw_extra, walk_cache = _resolve_patterns(work_dir, work_resolved, brief.files, walk_cache)
+    if allowed_paths:
+        ws_files = [p for p in ws_files if path_matches_any(p, allowed_paths)]
+        raw_extra = [p for p in raw_extra if path_matches_any(p, allowed_paths)]
     ws_set = set(ws_files)
     extra_files = [f for f in raw_extra if f not in ws_set]
     check_files = _extract_check_referenced_files(
-        work_dir, work_resolved, all_checks, exclude=ws_set | set(extra_files)
+        work_dir, work_resolved, all_checks, exclude=ws_set | set(extra_files), allowed_paths=allowed_paths,
     )
     if check_files:
         extra_files = [*extra_files, *check_files]
-    return extra_files, walk_cache
+    return ws_files, extra_files, walk_cache
 
 
 def build_context_pack(
     *, work_dir: Path, project_root: Path, base_commit: str | None, brief: TaskBrief, contract: ProjectContract,
     all_checks: Sequence[AcceptanceCriterion] | None = None, baseline_map: Mapping[str, Mapping[str, Any]] | None = None,
     cache_dir: Path | None = None, max_chars: int = 80_000, max_lines_per_file: int = 400,
+    allowed_paths: Sequence[str] | None = None,
 ) -> ContextPack:
     """Build or fetch a deterministic, content-addressed `ContextPack` for `brief`."""
     _ = contract
     work_resolved = work_dir.resolve()
     grading_checks = [{"id": str(c.id), "mode": str(c.mode or ""), "cmd": str(c.check or "")} for c in (all_checks or [])]
     baseline_dict: dict[str, Any] = {str(k): dict(v) for k, v in (baseline_map or {}).items()}
-    walk_cache: list[str] | None = None
-    ws_files: list[str] | None = None
-    extra_files: list[str] | None = None
+    scope = list(allowed_paths or ())
 
-    if base_commit:
-        dirty_paths, status_ok = _git_dirty_paths(work_dir)
-        if status_ok and not dirty_paths:
-            # Clean worktree: the commit alone is a safe cache key (warm hits survive identical clean trees).
-            commit_or_fp = str(base_commit)
-        else:
-            # Dirty / unreadable worktree: NEVER trust `base_commit` alone, or carried/uncommitted edits would
-            # reuse a stale pack. Fold the dirty file contents plus the resolved targets into the key.
-            ws_files, walk_cache = _resolve_patterns(work_dir, work_resolved, brief.write_scope, walk_cache)
-            extra_files, walk_cache = _resolve_extra_files(
-                work_dir, work_resolved, brief.files, ws_files, all_checks, walk_cache
-            )
-            dirty_fp = _content_fingerprint(
-                work_dir, work_resolved, [*dirty_paths, *ws_files, *extra_files]
-            )
-            commit_or_fp = f"{base_commit}:dirty:{dirty_fp}"
+    def caller_files(walk_cache: list[str] | None) -> list[str]:
+        candidates = walk_cache if walk_cache is not None else _safe_walk_files(work_dir, work_resolved)
+        return [p for p in candidates if path_matches_any(p, scope)] if scope else candidates
+
+    resolved_files = None
+    callers = None
+    dirty_paths, status_ok = _git_dirty_paths(work_dir) if base_commit else ([], False)
+    if scope:
+        dirty_paths = [p for p in dirty_paths if path_matches_any(p, scope)]
+    if base_commit and status_ok and not dirty_paths:
+        commit_or_fp = base_commit
     else:
-        ws_files, walk_cache = _resolve_patterns(work_dir, work_resolved, brief.write_scope, walk_cache)
-        extra_files, walk_cache = _resolve_extra_files(
-            work_dir, work_resolved, brief.files, ws_files, all_checks, walk_cache
-        )
-        walk_cache = walk_cache if walk_cache is not None else _safe_walk_files(work_dir, work_resolved)
-        commit_or_fp = _content_fingerprint(work_dir, work_resolved, [*ws_files, *extra_files, *walk_cache])
+        resolved_files = _resolve_pack_files(work_dir, work_resolved, brief, all_checks, scope)
+        ws_files, extra_files, walk_cache = resolved_files
+        if base_commit:
+            fingerprint = _content_fingerprint(work_dir, work_resolved, [*dirty_paths, *ws_files, *extra_files])
+            commit_or_fp = f"{base_commit}:dirty:{fingerprint}"
+        else:
+            callers = caller_files(walk_cache)
+            commit_or_fp = _content_fingerprint(work_dir, work_resolved, [*ws_files, *extra_files, *callers])
 
     pack_id = _compute_pack_id(
         project_root=project_root, commit_or_fp=commit_or_fp, write_scope=brief.write_scope, files=brief.files,
         grading_checks=grading_checks, baseline_map=baseline_dict, max_chars=max_chars, max_lines_per_file=max_lines_per_file,
+        allowed_paths=scope,
     )
     if cache_dir is not None:
         cache_path = cache_dir / f"{pack_id}.json"
@@ -758,12 +761,9 @@ def build_context_pack(
             except (OSError, ValueError):
                 pass
 
-    if ws_files is None:
-        ws_files, walk_cache = _resolve_patterns(work_dir, work_resolved, brief.write_scope, walk_cache)
-    if extra_files is None:
-        extra_files, walk_cache = _resolve_extra_files(
-            work_dir, work_resolved, brief.files, ws_files, all_checks, walk_cache
-        )
+    if resolved_files is None:
+        resolved_files = _resolve_pack_files(work_dir, work_resolved, brief, all_checks, scope)
+    ws_files, extra_files, walk_cache = resolved_files
 
     included_files = [*ws_files, *extra_files]
     file_texts: dict[str, str] = {}
@@ -776,8 +776,9 @@ def build_context_pack(
         [d for rel in included_files if rel in file_texts for d in _extract_symbols(rel, file_texts[rel])],
         key=lambda d: (d["file"], d["line"], d["name"]),
     )
-    walk_cache = walk_cache if walk_cache is not None else _safe_walk_files(work_dir, work_resolved)
-    symbol_callers = _scan_one_hop_callers(work_dir, work_resolved, symbol_definitions, walk_cache)
+    if callers is None:
+        callers = caller_files(walk_cache)
+    symbol_callers = _scan_one_hop_callers(work_dir, work_resolved, symbol_definitions, callers)
     rendered, truncated = _render_sections(
         grading_checks=grading_checks, baseline_excerpts=baseline_dict,
         write_scope_bodies=[(r, file_texts[r]) for r in ws_files if r in file_texts],

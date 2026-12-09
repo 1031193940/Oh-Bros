@@ -744,7 +744,10 @@ def _review_pack_has_diff(review_meta: Mapping[str, str]) -> bool:
     """Skip fallback unless the metadata positively identifies an empty blind pack."""
     return not (
         review_meta.get("diff_sha256", "") == _EMPTY_DIFF_SHA256
-        and review_meta.get("context_chars", "0") in ("", "0")
+        and review_meta.get("context_chars", "0").strip() in ("", "0")
+        and review_meta.get("truncated", "false").strip().lower() in ("", "false")
+        and review_meta.get("diff_truncated", "false").strip().lower() in ("", "false")
+        and review_meta.get("omitted_files", "[]").strip() in ("", "[]")
     )
 
 
@@ -755,17 +758,11 @@ def _prepare_context_pack_brief(
         return brief
     if brief.review_target and _review_pack_has_diff(review_meta):
         return None
-    files = list(brief.files)
-    write_scope = list(brief.write_scope)
+    if brief.files or brief.write_scope:
+        return brief
     if brief.review_paths:
-        if files:
-            files = [f for f in files if path_matches_any(f, brief.review_paths)]
-        else:
-            files = list(brief.review_paths)
-        write_scope = [f for f in write_scope if path_matches_any(f, brief.review_paths)]
-    if not (files or write_scope or all_checks):
-        return None
-    return brief.model_copy(update={"files": files, "write_scope": write_scope})
+        return brief.model_copy(update={"files": list(brief.review_paths)})
+    return brief if any((c.check or "").strip() for c in all_checks) else None
 
 
 def _budget_violations(brief: TaskBrief, stats: tuple[int, int, int]) -> list[str]:
@@ -3490,8 +3487,9 @@ def _run_claimed_attempt(
                 all_checks=all_checks,
                 baseline_map=baseline_map,
                 cache_dir=pack_cache_dir,
+                allowed_paths=(brief.review_paths or None) if brief.role == TaskRole.VERIFY_REVIEW else None,
             )
-            if brief.role != TaskRole.VERIFY_REVIEW or ctx_pack.rendered_markdown.strip():
+            if brief.role != TaskRole.VERIFY_REVIEW or (ctx_pack.included_files and ctx_pack.rendered_markdown.strip()):
                 context_pack_markdown = ctx_pack.rendered_markdown
                 if brief.role == TaskRole.VERIFY_REVIEW:
                     context_pack_markdown = sanitize_blind_review_text(context_pack_markdown)
