@@ -114,10 +114,13 @@ from oh_bros.workspace.isolation import (
     DEFAULT_MAX_SNAPSHOT_BYTES,
     DEFAULT_MAX_SNAPSHOT_FILES,
     PreparedWorkspace,
+    WorkspaceObservation,
     WorkspaceSnapshotError,
+    _diff_line_counts,
     _env_int,
     _is_excluded,
     _normalize_excludes,
+    _read_regular_file_bytes,
     _run_git,
     _win32_final_path_for_fd,
     cleanup_workspace,
@@ -130,6 +133,7 @@ from oh_bros.workspace.isolation import (
     preflight_snapshot_budget,
     prepare_direct_workspace,
     prepare_isolated_workspace,
+    scan_reparse_points,
     snapshot_directory_hashes,
 )
 from oh_bros.workspace.integrator import export_task_patch_git
@@ -1254,6 +1258,134 @@ def _merge_integration_snapshot_excludes(exclude_patterns: Sequence[str]) -> lis
     return effective
 
 
+_DEFAULT_MAX_MANIFEST_BYTES = 16 * 1024 * 1024
+
+
+def _read_bounded_manifest_bytes(
+    manifest_path: Path, *, max_bytes: int = _DEFAULT_MAX_MANIFEST_BYTES
+) -> bytes:
+    """Read `integration/manifest.json` via nofollow/handle-bound open with a hard byte cap."""
+    if max_bytes < 1:
+        raise ValueError("max_bytes must be positive")
+    if is_reparse_or_symlink(manifest_path):
+        raise WorkspaceSnapshotError(
+            f"Refusing symlink/reparse integration manifest '{manifest_path}'."
+        )
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    if sys.platform != "win32":
+        flags |= getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(manifest_path, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise WorkspaceSnapshotError(
+                f"Refusing symlink/reparse integration manifest '{manifest_path}'."
+            ) from exc
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise WorkspaceSnapshotError(
+                f"Refusing non-regular integration manifest '{manifest_path}'."
+            )
+        if sys.platform == "win32":
+            if is_reparse_or_symlink(manifest_path) or not os.path.samestat(st, os.lstat(manifest_path)):
+                raise WorkspaceSnapshotError(
+                    f"Refusing symlink/reparse integration manifest '{manifest_path}'."
+                )
+        if int(st.st_size) > max_bytes:
+            raise WorkspaceSnapshotError(
+                f"integration manifest exceeds size budget ({max_bytes} bytes): {manifest_path}"
+            )
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            remaining = max_bytes - total
+            chunk_size = min(1024 * 1024, remaining + 1)
+            chunk = os.read(fd, chunk_size)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise WorkspaceSnapshotError(
+                    f"integration manifest exceeds size budget ({max_bytes} bytes): {manifest_path}"
+                )
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def _observe_bounded_non_git_workspace(
+    ws: PreparedWorkspace,
+    *,
+    read_only: bool,
+    write_scope: list[str],
+    exclude_patterns: Sequence[str],
+    max_files: int | None,
+    max_bytes: int | None,
+    preflight_dest_parent: Path,
+) -> WorkspaceObservation:
+    """Observe changes in a resumed non-Git workspace using the exact same exclude rules & budget."""
+    obs = WorkspaceObservation()
+    obs.reparse_violations = scan_reparse_points(
+        ws.work_dir,
+        ws.allowed_reparse,
+        allowed_targets=dict(ws.allowed_reparse_targets),
+    )
+    preflight_snapshot_budget(
+        ws.work_dir,
+        preflight_dest_parent,
+        extra_excludes=exclude_patterns,
+        max_bytes=max_bytes,
+        max_files=max_files,
+        copies=1,
+        min_free_bytes=0,
+    )
+    after = _bounded_filtered_snapshot_hashes(
+        ws.work_dir,
+        exclude_patterns=exclude_patterns,
+        max_files=max_files,
+        max_bytes=max_bytes,
+    )
+    before = ws.baseline_hashes
+    eff_baseline_dir = ws.baseline_dir
+    for rel, h in after.items():
+        if rel not in before:
+            obs.untracked_files.append(rel)
+            after_bytes = _read_regular_file_bytes(ws.work_dir, rel)
+            add_n, rem_n = _diff_line_counts(None, after_bytes)
+            obs.added_lines += add_n
+            obs.removed_lines += rem_n
+        elif before[rel] != h:
+            obs.diff_files.append(rel)
+            if eff_baseline_dir is not None:
+                before_bytes = _read_regular_file_bytes(eff_baseline_dir, rel)
+                after_bytes = _read_regular_file_bytes(ws.work_dir, rel)
+                add_n, rem_n = _diff_line_counts(before_bytes, after_bytes)
+                obs.added_lines += add_n
+                obs.removed_lines += rem_n
+    for rel in before:
+        if rel not in after:
+            obs.diff_files.append(rel)
+            if eff_baseline_dir is not None:
+                before_bytes = _read_regular_file_bytes(eff_baseline_dir, rel)
+                add_n, rem_n = _diff_line_counts(before_bytes, None)
+                obs.added_lines += add_n
+                obs.removed_lines += rem_n
+
+    all_touched = sorted(set(obs.diff_files) | set(obs.untracked_files))
+    digest_paths = sorted(set(all_touched) | set(obs.reparse_violations))
+    obs.diff_sha256 = compute_workspace_diff_sha256(ws.work_dir, digest_paths)
+    if read_only:
+        obs.scope_violations = all_touched
+    elif write_scope:
+        obs.scope_violations = [
+            p for p in all_touched if not any(path_matches_pattern(p, pat) for pat in write_scope)
+        ]
+    return obs
+
+
 def _non_git_integration_snapshot_digest(
     run_dir: Path,
     int_snap: Path,
@@ -1265,13 +1397,22 @@ def _non_git_integration_snapshot_digest(
     """Compute a deterministic digest of a non-Git integration snapshot and its manifest."""
     digest = hashlib.sha256()
     manifest_path = run_dir / "integration" / "manifest.json"
-    try:
-        if manifest_path.is_file() and not is_reparse_or_symlink(manifest_path):
-            digest.update(b"manifest\x00")
-            digest.update(manifest_path.read_bytes())
-            digest.update(b"\x00")
-    except OSError:
-        digest.update(b"manifest-unreadable\x00")
+    if os.path.lexists(manifest_path):
+        if is_reparse_or_symlink(manifest_path):
+            raise WorkspaceSnapshotError(
+                f"Refusing symlink/reparse integration manifest '{manifest_path}'."
+            )
+        if manifest_path.is_file():
+            try:
+                manifest_bytes = _read_bounded_manifest_bytes(manifest_path)
+            except WorkspaceSnapshotError:
+                raise
+            except OSError:
+                digest.update(b"manifest-unreadable\x00")
+            else:
+                digest.update(b"manifest\x00")
+                digest.update(manifest_bytes)
+                digest.update(b"\x00")
     effective_excludes = _merge_integration_snapshot_excludes(exclude_patterns)
     hashes = _bounded_filtered_snapshot_hashes(
         int_snap,
@@ -1298,6 +1439,7 @@ def _pre_upgrade_baseline_matches_integration(
     max_files: int | None = None,
     max_bytes: int | None = None,
     preflight_dest_parent: Path | None = None,
+    out_resume_hashes: dict[str, str] | None = None,
 ) -> bool:
     """True when a pre-upgrade (no digest file) non-Git baseline matches the current integration state.
 
@@ -1328,6 +1470,9 @@ def _pre_upgrade_baseline_matches_integration(
         max_files=max_files,
         max_bytes=max_bytes,
     )
+    if out_resume_hashes is not None:
+        out_resume_hashes.clear()
+        out_resume_hashes.update(resume_hashes)
     if not all(resume_hashes.get(rel) == digest for rel, digest in int_hashes.items()):
         return False
 
@@ -1338,7 +1483,10 @@ def _pre_upgrade_baseline_matches_integration(
         )
     if manifest_path.is_file():
         try:
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest_bytes = _read_bounded_manifest_bytes(manifest_path)
+            manifest = json.loads(manifest_bytes.decode("utf-8"))
+        except WorkspaceSnapshotError:
+            raise
         except (OSError, ValueError):
             return False
         if not isinstance(manifest, dict):
@@ -2381,6 +2529,7 @@ def _run_claimed_attempt(
     task_dir = attempt_dir.parent
     slot_generation: str | None = None
     prep_non_git_int_digest: str | None = None
+    resumed_non_git_excludes: list[str] | None = None
     wt_start = time.monotonic()
     phase_state["_wt_start"] = wt_start
     if reuse_dir and reuse_dir.exists():
@@ -2392,6 +2541,12 @@ def _run_claimed_attempt(
             else:
                 resume_baseline = run_dir / "baseline_snapshot"
         ws_base_commit = (task_row.get("base_commit_used") or base_commit) if is_git else base_commit
+        reused_resume_hashes: dict[str, str] = {}
+        has_reused_resume_hashes = False
+        resume_budget_excludes = (
+            [] if is_git else _non_git_integration_budget_excludes(contract, is_read_only=is_read_only)
+        )
+        wt_root_preflight = resolve_worktree_root(project_root, paths=paths)
         if brief.depends_on:
             fresh_run_row = ledger.get_run(task_row["run_id"]) or run_row
             if is_git:
@@ -2418,15 +2573,11 @@ def _run_claimed_attempt(
             else:
                 try:
                     fresh_int_snap = _resolve_non_git_integration_snapshot(fresh_run_row, run_dir, paths=paths)
-                    budget_excludes = _non_git_integration_budget_excludes(
-                        contract, is_read_only=is_read_only
-                    )
-                    wt_root_preflight = resolve_worktree_root(project_root, paths=paths)
                     if fresh_int_snap is not None:
                         preflight_snapshot_budget(
                             fresh_int_snap,
                             wt_root_preflight,
-                            extra_excludes=budget_excludes,
+                            extra_excludes=resume_budget_excludes,
                             max_bytes=contract.max_snapshot_bytes,
                             max_files=contract.max_snapshot_files,
                             copies=1,
@@ -2436,7 +2587,7 @@ def _run_claimed_attempt(
                         _non_git_integration_snapshot_digest(
                             run_dir,
                             fresh_int_snap,
-                            exclude_patterns=budget_excludes,
+                            exclude_patterns=resume_budget_excludes,
                             max_files=contract.max_snapshot_files,
                             max_bytes=contract.max_snapshot_bytes,
                         )
@@ -2460,17 +2611,19 @@ def _run_claimed_attempt(
                             run_dir,
                             fresh_int_snap,
                             resume_baseline,
-                            exclude_patterns=budget_excludes,
+                            exclude_patterns=resume_budget_excludes,
                             max_files=contract.max_snapshot_files,
                             max_bytes=contract.max_snapshot_bytes,
                             preflight_dest_parent=wt_root_preflight,
+                            out_resume_hashes=reused_resume_hashes,
                         ):
                             saved_digest = current_digest
+                            has_reused_resume_hashes = True
                         else:
                             saved_digest = _non_git_integration_snapshot_digest(
                                 run_dir,
                                 resume_baseline,
-                                exclude_patterns=budget_excludes,
+                                exclude_patterns=resume_budget_excludes,
                                 max_files=contract.max_snapshot_files,
                                 max_bytes=contract.max_snapshot_bytes,
                             )
@@ -2512,6 +2665,44 @@ def _run_claimed_attempt(
                         **common_obs,
                     )
                     return finish_attempt(state=TaskState.INTERRUPTED, obs=obs)
+        if not is_git:
+            if not has_reused_resume_hashes:
+                try:
+                    if is_reparse_or_symlink(resume_baseline):
+                        raise WorkspaceSnapshotError(
+                            f"Refusing symlink/reparse resume baseline '{resume_baseline}'."
+                        )
+                    if resume_baseline.is_dir():
+                        preflight_snapshot_budget(
+                            resume_baseline,
+                            wt_root_preflight,
+                            extra_excludes=resume_budget_excludes,
+                            max_bytes=contract.max_snapshot_bytes,
+                            max_files=contract.max_snapshot_files,
+                            copies=1,
+                            min_free_bytes=0,
+                        )
+                        reused_resume_hashes = _bounded_filtered_snapshot_hashes(
+                            resume_baseline,
+                            exclude_patterns=resume_budget_excludes,
+                            max_files=contract.max_snapshot_files,
+                            max_bytes=contract.max_snapshot_bytes,
+                        )
+                except (WorkspaceSnapshotError, OSError, ValueError) as exc:
+                    phase_state.pop("_wt_start", None)
+                    phase_state["worktree_s"] = _non_neg_s(time.monotonic() - wt_start)
+                    obs = _observed(
+                        agent_id=agent.agent_id,
+                        family=agent.family,
+                        cwd=str(project_root),
+                        exit_code=-1,
+                        duration_s=round(time.monotonic() - start_ts, 2),
+                        failure_kind=FailureKind.CRASH,
+                        failure_detail=str(exc)[:600],
+                        **common_obs,
+                    )
+                    return finish_attempt(state=TaskState.FAILED, obs=obs)
+            resumed_non_git_excludes = resume_budget_excludes
         ws = PreparedWorkspace(
             mode="git_worktree" if is_git else "dir_snapshot",
             work_dir=reuse_dir,
@@ -2519,7 +2710,7 @@ def _run_claimed_attempt(
             base_commit=ws_base_commit,
             disposable=False,
             baseline_dir=None if is_git else resume_baseline,
-            baseline_hashes={} if is_git else snapshot_directory_hashes(resume_baseline),
+            baseline_hashes={} if is_git else reused_resume_hashes,
         )
     elif is_git and toplevel and base_commit:
         upstream_tip = _integrated_upstream_tip(ledger, run_row, brief, toplevel)
@@ -3834,11 +4025,44 @@ def _run_claimed_attempt(
             return result
 
         # Step 8: Observe -> archive & auto-revert out-of-scope edits -> re-observe clean state!
-        pre_obs = observe_workspace_changes(
-            ws,
-            read_only=is_read_only,
-            write_scope=brief.write_scope,
-        )
+        def _observe_step8() -> WorkspaceObservation:
+            if ws.mode == "dir_snapshot" and resumed_non_git_excludes is not None:
+                return _observe_bounded_non_git_workspace(
+                    ws,
+                    read_only=is_read_only,
+                    write_scope=brief.write_scope,
+                    exclude_patterns=resumed_non_git_excludes,
+                    max_files=contract.max_snapshot_files,
+                    max_bytes=contract.max_snapshot_bytes,
+                    preflight_dest_parent=resolve_worktree_root(project_root, paths=paths),
+                )
+            return observe_workspace_changes(
+                ws,
+                read_only=is_read_only,
+                write_scope=brief.write_scope,
+            )
+
+        try:
+            pre_obs = _observe_step8()
+        except WorkspaceSnapshotError as exc:
+            poisoned_workspace = True
+            obs = _observed(
+                agent_id=agent.agent_id,
+                family=agent.family,
+                binary_path=agent.selected_binary,
+                binary_version=agent.version,
+                session_id=session_id,
+                cwd=str(ws.work_dir),
+                exit_code=exit_code,
+                duration_s=round(time.monotonic() - start_ts, 2),
+                failure_kind=FailureKind.CRASH,
+                failure_detail=str(exc)[:600],
+                report_artifact_ref=str(report_file),
+                events_artifact_ref=str(events_file),
+                stderr_artifact_ref=str(stderr_file),
+                **common_obs,
+            )
+            return finish_attempt(state=TaskState.FAILED, obs=obs)
         # Filter out explicitly copied non-secret hydration env files from diff/violations
         copied_set = set(hydration.copied_env_files)
         pre_obs.untracked_files = [f for f in pre_obs.untracked_files if f not in copied_set]
@@ -3856,11 +4080,27 @@ def _run_claimed_attempt(
         )
         revert_failures = list(getattr(revert_res, "revert_failures", []) or [])
 
-        ws_obs = (
-            observe_workspace_changes(ws, read_only=is_read_only, write_scope=brief.write_scope)
-            if revert_res.reverted_files or revert_failures
-            else pre_obs
-        )
+        try:
+            ws_obs = _observe_step8() if revert_res.reverted_files or revert_failures else pre_obs
+        except WorkspaceSnapshotError as exc:
+            poisoned_workspace = True
+            obs = _observed(
+                agent_id=agent.agent_id,
+                family=agent.family,
+                binary_path=agent.selected_binary,
+                binary_version=agent.version,
+                session_id=session_id,
+                cwd=str(ws.work_dir),
+                exit_code=exit_code,
+                duration_s=round(time.monotonic() - start_ts, 2),
+                failure_kind=FailureKind.CRASH,
+                failure_detail=str(exc)[:600],
+                report_artifact_ref=str(report_file),
+                events_artifact_ref=str(events_file),
+                stderr_artifact_ref=str(stderr_file),
+                **common_obs,
+            )
+            return finish_attempt(state=TaskState.FAILED, obs=obs)
         ws_obs.untracked_files = [f for f in ws_obs.untracked_files if f not in copied_set]
         ws_obs.scope_violations = [f for f in ws_obs.scope_violations if f not in copied_set]
 

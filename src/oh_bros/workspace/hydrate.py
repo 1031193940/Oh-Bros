@@ -37,7 +37,12 @@ from pathlib import Path
 from typing import Any
 
 from oh_bros.storage.artifacts import write_text_atomic
-from oh_bros.workspace.isolation import _norm_link_target, _run_git, is_reparse_or_symlink
+from oh_bros.workspace.isolation import (
+    _norm_link_target,
+    _run_git,
+    _strip_extended_fs_prefix,
+    is_reparse_or_symlink,
+)
 from oh_bros.workspace.project_contract import ProjectContract, load_project_contract
 
 IS_WINDOWS = platform.system() == "Windows"
@@ -69,9 +74,10 @@ class HydrationResult:
     steps_run: list[str] = field(default_factory=list)
     allowed_reparse: set[str] = field(default_factory=set)
     allowed_reparse_targets: dict[str, str] = field(default_factory=dict)
+    allowed_reparse_target_identities: dict[str, dict[str, Any]] = field(default_factory=dict)
     copied_env_files: list[str] = field(default_factory=list)
     extra_env: dict[str, str] = field(default_factory=dict)
-    manifest_entries: list[dict[str, str]] = field(default_factory=list)
+    manifest_entries: list[dict[str, Any]] = field(default_factory=list)
     manifest_path: Path | None = None
     error: str | None = None
 
@@ -646,9 +652,38 @@ def verify_python_editable_root(
 _HYDRATED_ENV_DIRS = (".venv", "node_modules", ".oh-bros-cargo-target")
 
 
-def _collect_env_reparse_targets(work_dir: Path) -> dict[str, str]:
-    """Record normalized link targets for all symlinks/junctions inside real hydrated env directories."""
+def _capture_reparse_target_identity(target_path: Path) -> dict[str, Any] | None:
+    """Capture immutable final-target identity iff `target_path` itself is NOT a symlink/reparse point."""
+    try:
+        if is_reparse_or_symlink(target_path):
+            return None
+        real_str = os.path.realpath(target_path)
+        real_path = Path(real_str)
+        if is_reparse_or_symlink(real_path):
+            return None
+        st = os.lstat(target_path)
+        st_real = os.lstat(real_path)
+        if stat.S_ISLNK(st.st_mode) or stat.S_ISLNK(st_real.st_mode):
+            return None
+        if not os.path.samestat(st, st_real):
+            return None
+    except OSError:
+        return None
+    norm_real = _norm_link_target(real_str)
+    if not norm_real:
+        return None
+    return {
+        "target_realpath": norm_real,
+        "target_dev": int(st.st_dev),
+        "target_ino": int(st.st_ino),
+        "target_is_dir": bool(stat.S_ISDIR(st.st_mode)),
+    }
+
+
+def _collect_env_reparse_info(work_dir: Path) -> tuple[dict[str, str], dict[str, dict[str, Any]]]:
+    """Record normalized link targets and final target identities inside real hydrated env dirs."""
     recorded: dict[str, str] = {}
+    identities: dict[str, dict[str, Any]] = {}
     for env_name in _HYDRATED_ENV_DIRS:
         env_dir = work_dir / env_name
         if not env_dir.is_dir() or is_reparse_or_symlink(env_dir):
@@ -660,7 +695,13 @@ def _collect_env_reparse_targets(work_dir: Path) -> dict[str, str]:
                 if is_reparse_or_symlink(full):
                     rel = full.relative_to(work_dir).as_posix()
                     try:
-                        recorded[rel] = _norm_link_target(os.readlink(full))
+                        raw_target = os.readlink(full)
+                        recorded[rel] = _norm_link_target(raw_target)
+                        clean_t = _strip_extended_fs_prefix(raw_target)
+                        t_path = Path(clean_t) if os.path.isabs(clean_t) else (full.parent / clean_t)
+                        ident = _capture_reparse_target_identity(t_path)
+                        if ident is not None:
+                            identities[rel] = ident
                     except OSError:
                         pass
                     dirnames.remove(d)
@@ -669,9 +710,21 @@ def _collect_env_reparse_targets(work_dir: Path) -> dict[str, str]:
                 if is_reparse_or_symlink(full):
                     rel = full.relative_to(work_dir).as_posix()
                     try:
-                        recorded[rel] = _norm_link_target(os.readlink(full))
+                        raw_target = os.readlink(full)
+                        recorded[rel] = _norm_link_target(raw_target)
+                        clean_t = _strip_extended_fs_prefix(raw_target)
+                        t_path = Path(clean_t) if os.path.isabs(clean_t) else (full.parent / clean_t)
+                        ident = _capture_reparse_target_identity(t_path)
+                        if ident is not None:
+                            identities[rel] = ident
                     except OSError:
                         pass
+    return recorded, identities
+
+
+def _collect_env_reparse_targets(work_dir: Path) -> dict[str, str]:
+    """Record normalized link targets for all symlinks/junctions inside real hydrated env directories."""
+    recorded, _ = _collect_env_reparse_info(work_dir)
     return recorded
 
 
@@ -791,41 +844,47 @@ def hydrate_workspace(
 
         try:
             if read_only and hcfg.node.readonly_junction and main_nm.is_dir():
-                resolved_nm = main_nm.resolve()
+                resolved_nm = Path(os.path.realpath(main_nm))
+                target_identity = _capture_reparse_target_identity(resolved_nm)
                 expected_norm = _norm_link_target(str(resolved_nm))
-                if not os.path.lexists(wt_nm):
-                    if _create_readonly_link(wt_nm, resolved_nm):
+                if target_identity is not None and not is_reparse_or_symlink(resolved_nm):
+                    if not os.path.lexists(wt_nm):
+                        if _create_readonly_link(wt_nm, resolved_nm):
+                            try:
+                                norm_target = _norm_link_target(os.readlink(wt_nm))
+                            except OSError:
+                                norm_target = expected_norm
+                            result.allowed_reparse.add("node_modules")
+                            result.allowed_reparse_targets["node_modules"] = norm_target
+                            result.allowed_reparse_target_identities["node_modules"] = dict(target_identity)
+                            result.manifest_entries.append(
+                                {
+                                    "rel_path": "node_modules",
+                                    "resolved_target": str(resolved_nm),
+                                    "normalized_target": norm_target,
+                                    "purpose": "readonly_node_modules_cache",
+                                    **target_identity,
+                                }
+                            )
+                            result.steps_run.append("node:readonly_junction")
+                    elif is_reparse_or_symlink(wt_nm):
                         try:
-                            norm_target = _norm_link_target(os.readlink(wt_nm))
+                            actual_norm = _norm_link_target(os.readlink(wt_nm))
                         except OSError:
-                            norm_target = expected_norm
-                        result.allowed_reparse.add("node_modules")
-                        result.allowed_reparse_targets["node_modules"] = norm_target
-                        result.manifest_entries.append(
-                            {
-                                "rel_path": "node_modules",
-                                "resolved_target": str(resolved_nm),
-                                "normalized_target": norm_target,
-                                "purpose": "readonly_node_modules_cache",
-                            }
-                        )
-                        result.steps_run.append("node:readonly_junction")
-                elif is_reparse_or_symlink(wt_nm):
-                    try:
-                        actual_norm = _norm_link_target(os.readlink(wt_nm))
-                    except OSError:
-                        actual_norm = ""
-                    if actual_norm == expected_norm:
-                        result.allowed_reparse.add("node_modules")
-                        result.allowed_reparse_targets["node_modules"] = actual_norm
-                        result.manifest_entries.append(
-                            {
-                                "rel_path": "node_modules",
-                                "resolved_target": str(resolved_nm),
-                                "normalized_target": actual_norm,
-                                "purpose": "readonly_node_modules_cache",
-                            }
-                        )
+                            actual_norm = ""
+                        if actual_norm == expected_norm:
+                            result.allowed_reparse.add("node_modules")
+                            result.allowed_reparse_targets["node_modules"] = actual_norm
+                            result.allowed_reparse_target_identities["node_modules"] = dict(target_identity)
+                            result.manifest_entries.append(
+                                {
+                                    "rel_path": "node_modules",
+                                    "resolved_target": str(resolved_nm),
+                                    "normalized_target": actual_norm,
+                                    "purpose": "readonly_node_modules_cache",
+                                    **target_identity,
+                                }
+                            )
             elif not os.path.lexists(wt_nm):
                 if node_strat == "pnpm_offline" or (node_strat == "auto" and has_pnpm):
                     pnpm = shutil.which("pnpm")
@@ -912,8 +971,11 @@ def hydrate_workspace(
                     result.copied_env_files.append(clean_rel)
 
     # 6. Record all links inside real hydrated `.venv/`, `node_modules/`, `.oh-bros-cargo-target/`
-    for rel, target_norm in _collect_env_reparse_targets(work_dir).items():
+    env_targets, env_identities = _collect_env_reparse_info(work_dir)
+    for rel, target_norm in env_targets.items():
         result.allowed_reparse_targets.setdefault(rel, target_norm)
+    for rel, ident in env_identities.items():
+        result.allowed_reparse_target_identities.setdefault(rel, ident)
 
     # Persist manifest OUTSIDE worktree so it never pollutes git diff
     manifest_path = attempt_dir / "hydration_manifest.json"
@@ -924,6 +986,7 @@ def hydrate_workspace(
                 "steps_run": result.steps_run,
                 "allowed_reparse": result.manifest_entries,
                 "allowed_reparse_targets": result.allowed_reparse_targets,
+                "allowed_reparse_target_identities": result.allowed_reparse_target_identities,
                 "copied_env_files": result.copied_env_files,
                 "extra_env_keys": sorted(result.extra_env.keys()),
             },

@@ -5231,7 +5231,9 @@ def test_r9_git_native_submit_ignores_untouched_hydrated_file_and_keeps_it_for_c
     assert "c.py" in int_files_after
     assert "generated.txt" not in int_files_after
 
-    # 3. Worker editing `generated.txt` (hash differs) MUST STILL trigger `scope_violations == ['generated.txt']` and revert it.
+    # 3. Worker editing out-of-scope hydrated `generated.txt` (hash differs): revert deletes the untracked
+    #    file, and post-revert hydration baseline verification (R11 HIGH #1) MUST fail closed with
+    #    `TaskState.FAILED`, recording `generated.txt` in both `scope_violations` and `revert_failures`.
     brief_tamper = TaskBrief(
         goal="Tamper with generated.txt",
         access=AccessMode.WRITE,
@@ -5272,9 +5274,10 @@ def test_r9_git_native_submit_ignores_untouched_hydrated_file_and_keeps_it_for_c
         ledger=ledger,
         paths=paths,
     )
-    assert state_tamper == TaskState.SUCCEEDED, obs_tamper.failure_detail
+    assert state_tamper == TaskState.FAILED
     assert obs_tamper.scope_violations == ["generated.txt"]
-    assert obs_tamper.reverted_violations == ["generated.txt"]
+    assert obs_tamper.revert_failures == ["generated.txt"]
+    assert obs_tamper.reverted_violations == []
     assert not (work_tamper / "generated.txt").exists()
 
 
@@ -6538,6 +6541,1294 @@ def test_r10_runner_non_git_snapshot_digest_respects_excludes_and_preflights_res
     assert any(Path(call.args[0]) == resume_baseline for call in preflight_spy.call_args_list)
     assert not any(Path(call.args[0]) == resume_baseline for call in hash_spy.call_args_list)
     assert spawn_spy.call_count == 0
+
+
+# ── Codex Part B Round-11 Blind Review Regressions ───────────────────────────
+
+
+def test_r11_revert_out_of_scope_deleted_hydrated_file_records_revert_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+
+    from oh_bros import native_verify
+
+    monkeypatch.delenv("OH_BROS_WORKER_DEPTH", raising=False)
+    paths = resolve_paths()
+    ensure_dirs(paths)
+    ledger = Ledger(paths.db_path)
+
+    git_repo = tmp_path / "git_r11_post_revert_hydrated"
+    git_repo.mkdir()
+    for cmd in (
+        ["git", "init"],
+        ["git", "config", "user.email", "test@example.com"],
+        ["git", "config", "user.name", "Test"],
+    ):
+        subprocess.run(cmd, cwd=git_repo, check=True, capture_output=True)
+    (git_repo / "base.txt").write_text("v0\n", encoding="utf-8")
+    hydrate_cmd = (
+        f'"{sys.executable}" -c '
+        "\"from pathlib import Path; Path('generated.txt').write_text('hydrated-v1\\n', encoding='utf-8')\""
+    )
+    (git_repo / ".oh-bros.yaml").write_text(
+        "version: 1\n"
+        "hydration:\n"
+        "  mode: custom\n"
+        "  custom_commands:\n"
+        f"    - {json.dumps(hydrate_cmd)}\n"
+        "verification:\n"
+        "  baseline_required: false\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", "."], cwd=git_repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "H1"], cwd=git_repo, check=True, capture_output=True)
+    h1_sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=git_repo, check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+    run_id = "r-r11-post-revert-hyd"
+
+    # Case 1: Worker modifies out-of-scope hydrated `generated.txt` -> revert_out_of_scope deletes it ->
+    # post-revert observation MUST re-check hydrated baseline and fail closed with revert_failures!
+    brief_mod = TaskBrief(goal="Modify hydrated file out-of-scope", access=AccessMode.WRITE, write_scope=["a.py"])
+    row_mod, _ = ledger.prepare_task(
+        run_id=run_id,
+        request_id="r11-mod",
+        project_root=str(git_repo),
+        brief=brief_mod,
+        agent_id="native:self",
+        family="google",
+        model="gemini",
+        effort="high",
+        base_commit=h1_sha,
+    )
+    tid_mod = str(row_mod["task_id"])
+    r0 = ledger.get_run(run_id)
+    assert r0 is not None
+    prep_mod = native_verify.prepare_native_write_workspace(row_mod, r0, brief_mod, ledger=ledger, paths=paths)
+    work_mod = Path(prep_mod["worktree_path"])
+    (work_mod / "a.py").write_text("A = 1\n", encoding="utf-8")
+    (work_mod / "generated.txt").write_text("mutated-by-worker\n", encoding="utf-8")
+    ledger.ack_native_task(run_id, tid_mod)
+    row_mod_run = ledger.get_task(tid_mod)
+    assert row_mod_run is not None
+
+    state_mod, obs_mod = native_verify.verify_native_write_submission(
+        row_mod_run,
+        r0,
+        brief_mod,
+        attempt=int(row_mod_run["attempt"]),
+        raw_report="## Status\ndone\n\n## Summary\nwrote a.py",
+        files_touched=["a.py"],
+        duration_s=0.1,
+        claimed_succeeded=True,
+        ledger=ledger,
+        paths=paths,
+    )
+    assert state_mod == TaskState.FAILED
+    assert "generated.txt" in obs_mod.scope_violations
+    assert "generated.txt" in obs_mod.revert_failures
+    assert "generated.txt" not in obs_mod.reverted_violations
+
+    # Case 2: Deletion of out-of-scope hydrated `generated.txt` occurring BETWEEN first and second observations
+    # MUST also be caught by post-revert baseline re-verification!
+    brief_race = TaskBrief(goal="Mid-verify deletion", access=AccessMode.WRITE, write_scope=["b.py"])
+    row_race, _ = ledger.prepare_task(
+        run_id=run_id,
+        request_id="r11-race",
+        project_root=str(git_repo),
+        brief=brief_race,
+        agent_id="native:self",
+        family="google",
+        model="gemini",
+        effort="high",
+        base_commit=h1_sha,
+    )
+    tid_race = str(row_race["task_id"])
+    prep_race = native_verify.prepare_native_write_workspace(row_race, r0, brief_race, ledger=ledger, paths=paths)
+    work_race = Path(prep_race["worktree_path"])
+    (work_race / "b.py").write_text("B = 1\n", encoding="utf-8")
+    ledger.ack_native_task(run_id, tid_race)
+    row_race_run = ledger.get_task(tid_race)
+    assert row_race_run is not None
+
+    real_enforce = native_verify.enforce_and_revert_out_of_scope
+
+    def _delete_during_revert(*args: Any, **kwargs: Any) -> Any:
+        res = real_enforce(*args, **kwargs)
+        (work_race / "generated.txt").unlink()
+        return res
+
+    with monkeypatch.context() as mp:
+        mp.setattr(native_verify, "enforce_and_revert_out_of_scope", _delete_during_revert)
+        state_race, obs_race = native_verify.verify_native_write_submission(
+            row_race_run,
+            r0,
+            brief_race,
+            attempt=int(row_race_run["attempt"]),
+            raw_report="## Status\ndone\n\n## Summary\nwrote b.py",
+            files_touched=["b.py"],
+            duration_s=0.1,
+            claimed_succeeded=True,
+            ledger=ledger,
+            paths=paths,
+        )
+    assert state_race == TaskState.FAILED
+    assert "generated.txt" in obs_race.scope_violations
+    assert "generated.txt" in obs_race.revert_failures
+
+
+def test_r11_git_refresh_rollback_restores_overwritten_preexisting_ignored_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+
+    from oh_bros import native_verify
+    from oh_bros.contracts import AcceptanceCriterion
+
+    monkeypatch.delenv("OH_BROS_WORKER_DEPTH", raising=False)
+    paths = resolve_paths()
+    ensure_dirs(paths)
+    ledger = Ledger(paths.db_path)
+
+    git_repo = tmp_path / "git_r11_preexist_overwrite"
+    git_repo.mkdir()
+    for cmd in (
+        ["git", "init"],
+        ["git", "config", "user.email", "test@example.com"],
+        ["git", "config", "user.name", "Test"],
+    ):
+        subprocess.run(cmd, cwd=git_repo, check=True, capture_output=True)
+    (git_repo / ".gitignore").write_text("*.log\nignored_dir/\n", encoding="utf-8")
+    (git_repo / "version.txt").write_text("v1\n", encoding="utf-8")
+    hydrate_cmd = (
+        f'"{sys.executable}" -c '
+        '"from pathlib import Path; '
+        "v = Path('version.txt').read_text(encoding='utf-8').strip(); "
+        "Path('generated.txt').write_text(v + '\\n', encoding='utf-8'); "
+        "(Path('pre.log').write_text('h2\\n', encoding='utf-8') if v == 'v2' else None); "
+        "(Path('ignored_dir/pre_del.dat').unlink() if (v == 'v2' and Path('ignored_dir/pre_del.dat').exists()) else None)\""
+    )
+    (git_repo / ".oh-bros.yaml").write_text(
+        "version: 1\n"
+        "hydration:\n"
+        "  mode: custom\n"
+        "  custom_commands:\n"
+        f"    - {json.dumps(hydrate_cmd)}\n"
+        "verification:\n"
+        "  baseline_required: true\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", "."], cwd=git_repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "H1"], cwd=git_repo, check=True, capture_output=True)
+    h1_sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=git_repo, check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+    run_id = "r-r11-preexist-ow"
+    noop_check = f'"{sys.executable}" -c "import sys; sys.exit(0)"'
+    brief_a = TaskBrief(goal="Advance to H2", access=AccessMode.WRITE, write_scope=["version.txt"])
+    row_a, _ = ledger.prepare_task(
+        run_id=run_id,
+        request_id="r11-ow-a",
+        project_root=str(git_repo),
+        brief=brief_a,
+        agent_id="native:self",
+        family="google",
+        model="gemini",
+        effort="high",
+        base_commit=h1_sha,
+    )
+    tid_a = str(row_a["task_id"])
+    r0 = ledger.get_run(run_id)
+    assert r0 is not None
+    prep_a = native_verify.prepare_native_write_workspace(row_a, r0, brief_a, ledger=ledger, paths=paths)
+
+    brief_b = TaskBrief(
+        goal="Downstream B with pre-existing ignored files",
+        access=AccessMode.WRITE,
+        write_scope=["b.py"],
+        depends_on=[tid_a],
+        acceptance_criteria=[AcceptanceCriterion(id="AC-1", text="noop", check=noop_check)],
+    )
+    row_b, _ = ledger.prepare_task(
+        run_id=run_id,
+        request_id="r11-ow-b",
+        project_root=str(git_repo),
+        brief=brief_b,
+        agent_id="native:self",
+        family="google",
+        model="gemini",
+        effort="high",
+        base_commit=h1_sha,
+    )
+    tid_b = str(row_b["task_id"])
+    prep_b = native_verify.prepare_native_write_workspace(row_b, r0, brief_b, ledger=ledger, paths=paths)
+    work_b = Path(prep_b["worktree_path"])
+
+    # Pre-existing gitignored files under H1 that H2 hydration will overwrite / delete!
+    (work_b / "pre.log").write_text("h1\n", encoding="utf-8")
+    (work_b / "ignored_dir").mkdir(parents=True, exist_ok=True)
+    (work_b / "ignored_dir" / "pre_del.dat").write_text("keep-h1\n", encoding="utf-8")
+
+    out_a = _complete_and_integrate_native_writer(
+        ledger,
+        paths,
+        run_id=run_id,
+        task_id=tid_a,
+        brief=brief_a,
+        work_dir=Path(prep_a["worktree_path"]),
+        rel_file="version.txt",
+        content="v2\n",
+    )
+    assert tid_a in out_a.merged_tasks
+
+    saw_h2_overwrite = False
+
+    def _fail_after_h2_overwrite(*args: Any, **kwargs: Any) -> Any:
+        nonlocal saw_h2_overwrite
+        assert (work_b / "pre.log").read_text(encoding="utf-8") == "h2\n"
+        assert not (work_b / "ignored_dir" / "pre_del.dat").exists()
+        saw_h2_overwrite = True
+        raise RuntimeError("H2 baseline boom")
+
+    monkeypatch.setattr(native_verify, "ensure_baseline", _fail_after_h2_overwrite)
+    ledger.ack_native_task(run_id, tid_b)
+    status, detail = native_verify.refresh_native_worktree_from_integration(run_id, tid_b, ledger, paths)
+    assert status == "error"
+    assert "H2 baseline boom" in detail
+    assert "rollback failed" not in detail
+    assert saw_h2_overwrite is True
+
+    # Rollback MUST restore exact H1 bytes for overwritten AND deleted pre-existing files!
+    assert (work_b / "pre.log").read_text(encoding="utf-8") == "h1\n"
+    assert (work_b / "ignored_dir" / "pre_del.dat").read_text(encoding="utf-8") == "keep-h1\n"
+    assert (work_b / "generated.txt").read_text(encoding="utf-8") == "v1\n"
+    head_after = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=work_b, check=True, capture_output=True, text=True
+    ).stdout.strip()
+    assert head_after == h1_sha
+
+
+def test_r11_git_refresh_rejects_staged_index_diff_even_when_worktree_matches_head(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+
+    from oh_bros import native_verify
+
+    monkeypatch.delenv("OH_BROS_WORKER_DEPTH", raising=False)
+    paths = resolve_paths()
+    ensure_dirs(paths)
+    ledger = Ledger(paths.db_path)
+
+    git_repo = tmp_path / "git_r11_staged_index"
+    git_repo.mkdir()
+    for cmd in (
+        ["git", "init"],
+        ["git", "config", "user.email", "test@example.com"],
+        ["git", "config", "user.name", "Test"],
+    ):
+        subprocess.run(cmd, cwd=git_repo, check=True, capture_output=True)
+    (git_repo / "version.txt").write_text("v1\n", encoding="utf-8")
+    (git_repo / "app.txt").write_text("orig\n", encoding="utf-8")
+    (git_repo / ".oh-bros.yaml").write_text(
+        "version: 1\nhydration:\n  mode: none\nverification:\n  baseline_required: false\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", "."], cwd=git_repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "H1"], cwd=git_repo, check=True, capture_output=True)
+    h1_sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=git_repo, check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+    run_id = "r-r11-staged-idx"
+    brief_a = TaskBrief(goal="Advance version.txt", access=AccessMode.WRITE, write_scope=["version.txt"])
+    row_a, _ = ledger.prepare_task(
+        run_id=run_id,
+        request_id="r11-stg-a",
+        project_root=str(git_repo),
+        brief=brief_a,
+        agent_id="native:self",
+        family="google",
+        model="gemini",
+        effort="high",
+        base_commit=h1_sha,
+    )
+    tid_a = str(row_a["task_id"])
+    r0 = ledger.get_run(run_id)
+    assert r0 is not None
+    prep_a = native_verify.prepare_native_write_workspace(row_a, r0, brief_a, ledger=ledger, paths=paths)
+
+    brief_b = TaskBrief(goal="Downstream B", access=AccessMode.WRITE, write_scope=["app.txt"], depends_on=[tid_a])
+    row_b, _ = ledger.prepare_task(
+        run_id=run_id,
+        request_id="r11-stg-b",
+        project_root=str(git_repo),
+        brief=brief_b,
+        agent_id="native:self",
+        family="google",
+        model="gemini",
+        effort="high",
+        base_commit=h1_sha,
+    )
+    tid_b = str(row_b["task_id"])
+    prep_b = native_verify.prepare_native_write_workspace(row_b, r0, brief_b, ledger=ledger, paths=paths)
+    work_b = Path(prep_b["worktree_path"])
+
+    out_a = _complete_and_integrate_native_writer(
+        ledger,
+        paths,
+        run_id=run_id,
+        task_id=tid_a,
+        brief=brief_a,
+        work_dir=Path(prep_a["worktree_path"]),
+        rel_file="version.txt",
+        content="v2\n",
+    )
+    assert tid_a in out_a.merged_tasks
+
+    # Stage a different version of `app.txt` in the Git index, then restore worktree bytes to equal H1!
+    (work_b / "app.txt").write_text("staged-only-content\n", encoding="utf-8")
+    subprocess.run(["git", "add", "app.txt"], cwd=work_b, check=True, capture_output=True)
+    (work_b / "app.txt").write_text("orig\n", encoding="utf-8")
+    # Confirm `git diff --numstat H1` is empty while index holds staged content.
+    numstat = subprocess.run(
+        ["git", "diff", "--numstat", h1_sha], cwd=work_b, check=True, capture_output=True, text=True
+    ).stdout
+    assert numstat == ""
+
+    ledger.ack_native_task(run_id, tid_b)
+    status, detail = native_verify.refresh_native_worktree_from_integration(run_id, tid_b, ledger, paths)
+    assert status == "dirty_conflict", detail
+    # Staged index content and HEAD MUST be preserved untouched!
+    staged_blob = subprocess.run(
+        ["git", "show", ":app.txt"], cwd=work_b, check=True, capture_output=True, text=True
+    ).stdout
+    assert staged_blob == "staged-only-content\n"
+    head_after = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=work_b, check=True, capture_output=True, text=True
+    ).stdout.strip()
+    assert head_after == h1_sha
+
+
+def test_r11_raw_cleanup_and_restore_reject_swapped_parent_symlink_and_handle_trailing_space_parent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+
+    from oh_bros import native_verify
+    from oh_bros.contracts import AcceptanceCriterion
+
+    # Part A: Swapped parent directory -> real symlink (POSIX) or NTFS junction (Windows) MUST fail closed
+    # on BOTH handle-bound deletion AND handle-bound restoration without touching the external target!
+    wt = tmp_path / "wt_link_guard"
+    wt.mkdir()
+    outside = tmp_path / "outside_victim"
+    outside.mkdir()
+    victim = outside / "secret.txt"
+    victim.write_text("precious-outside\n", encoding="utf-8")
+
+    swapped_parent = wt / "sub"
+    if sys.platform == "win32":
+        import _winapi
+
+        _winapi.CreateJunction(str(outside), str(swapped_parent))
+    else:
+        os.symlink(str(outside), str(swapped_parent), target_is_directory=True)
+    try:
+        with pytest.raises(OSError):
+            native_verify._remove_raw_entry_inside(wt, "sub/secret.txt")
+        assert victim.read_text(encoding="utf-8") == "precious-outside\n"
+
+        with pytest.raises(OSError):
+            native_verify._restore_raw_file_inside(wt, "sub/secret.txt", b"overwritten\n")
+        assert victim.read_text(encoding="utf-8") == "precious-outside\n"
+    finally:
+        if sys.platform == "win32":
+            os.rmdir(swapped_parent)
+        else:
+            os.unlink(swapped_parent)
+
+    # Part B: Parent directory with trailing space (`dir `) MUST normalize `\\?\` prefix for `commonpath`
+    # without raising `ValueError`, and support verbatim restore + cleanup on Windows & POSIX!
+    trailing_parent = wt / "dir "
+    verb_trailing_parent = native_verify._win32_verbatim_path(trailing_parent)
+    os.mkdir(verb_trailing_parent)
+    try:
+        resolved = native_verify._resolve_raw_inside(wt, "dir /child.txt")
+        assert resolved is not None
+        assert resolved == wt / "dir " / "child.txt"
+
+        native_verify._restore_raw_file_inside(wt, "dir /child.txt", b"trailing-ok\n")
+        verb_child = native_verify._win32_verbatim_path(wt / "dir " / "child.txt")
+        assert verb_child.read_bytes() == b"trailing-ok\n"
+
+        native_verify._remove_raw_entry_inside(wt, "dir /child.txt")
+        assert not os.path.lexists(verb_child)
+    finally:
+        if os.path.lexists(verb_trailing_parent):
+            os.rmdir(verb_trailing_parent)
+
+    # Part C: During Git refresh rollback, an unresolvable H2 cleanup path (`_resolve_raw_inside -> None`)
+    # MUST NOT be silently skipped — it MUST be recorded in `rollback_errors`!
+    monkeypatch.delenv("OH_BROS_WORKER_DEPTH", raising=False)
+    paths = resolve_paths()
+    ensure_dirs(paths)
+    ledger = Ledger(paths.db_path)
+
+    git_repo = tmp_path / "git_r11_unresolvable_cleanup"
+    git_repo.mkdir()
+    for cmd in (
+        ["git", "init"],
+        ["git", "config", "user.email", "test@example.com"],
+        ["git", "config", "user.name", "Test"],
+    ):
+        subprocess.run(cmd, cwd=git_repo, check=True, capture_output=True)
+    (git_repo / "version.txt").write_text("v1\n", encoding="utf-8")
+    (git_repo / ".oh-bros.yaml").write_text(
+        "version: 1\nhydration:\n  mode: none\nverification:\n  baseline_required: true\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", "."], cwd=git_repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "H1"], cwd=git_repo, check=True, capture_output=True)
+    h1_sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=git_repo, check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+    run_id = "r-r11-unres-clean"
+    noop_check = f'"{sys.executable}" -c "import sys; sys.exit(0)"'
+    brief_a = TaskBrief(goal="Advance to H2", access=AccessMode.WRITE, write_scope=["version.txt"])
+    row_a, _ = ledger.prepare_task(
+        run_id=run_id,
+        request_id="r11-ur-a",
+        project_root=str(git_repo),
+        brief=brief_a,
+        agent_id="native:self",
+        family="google",
+        model="gemini",
+        effort="high",
+        base_commit=h1_sha,
+    )
+    tid_a = str(row_a["task_id"])
+    r0 = ledger.get_run(run_id)
+    assert r0 is not None
+    prep_a = native_verify.prepare_native_write_workspace(row_a, r0, brief_a, ledger=ledger, paths=paths)
+
+    brief_b = TaskBrief(
+        goal="Downstream B",
+        access=AccessMode.WRITE,
+        write_scope=["b.py"],
+        depends_on=[tid_a],
+        acceptance_criteria=[AcceptanceCriterion(id="AC-1", text="noop", check=noop_check)],
+    )
+    row_b, _ = ledger.prepare_task(
+        run_id=run_id,
+        request_id="r11-ur-b",
+        project_root=str(git_repo),
+        brief=brief_b,
+        agent_id="native:self",
+        family="google",
+        model="gemini",
+        effort="high",
+        base_commit=h1_sha,
+    )
+    tid_b = str(row_b["task_id"])
+    prep_b = native_verify.prepare_native_write_workspace(row_b, r0, brief_b, ledger=ledger, paths=paths)
+    work_b = Path(prep_b["worktree_path"])
+
+    out_a = _complete_and_integrate_native_writer(
+        ledger,
+        paths,
+        run_id=run_id,
+        task_id=tid_a,
+        brief=brief_a,
+        work_dir=Path(prep_a["worktree_path"]),
+        rel_file="version.txt",
+        content="v2\n",
+    )
+    assert tid_a in out_a.merged_tasks
+
+    real_extra = native_verify._git_untracked_and_ignored_files
+    calls = 0
+
+    def _inject_bad_h2_artifact(w: Path) -> set[str]:
+        nonlocal calls
+        res = real_extra(w)
+        if Path(w) == work_b:
+            calls += 1
+            if calls >= 2:
+                res.add("../escaped_h2_artifact.tmp")
+        return res
+
+    with monkeypatch.context() as mp:
+        mp.setattr(native_verify, "_git_untracked_and_ignored_files", _inject_bad_h2_artifact)
+        mp.setattr(
+            native_verify,
+            "ensure_baseline",
+            lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("baseline fail")),
+        )
+        ledger.ack_native_task(run_id, tid_b)
+        status, detail = native_verify.refresh_native_worktree_from_integration(run_id, tid_b, ledger, paths)
+    assert status == "error"
+    assert "rollback failed" in detail
+    assert "../escaped_h2_artifact.tmp" in detail
+
+
+def test_r11_custom_hydration_gitignored_file_recorded_in_baseline_and_deletion_caught(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+
+    from oh_bros import native_verify
+
+    monkeypatch.delenv("OH_BROS_WORKER_DEPTH", raising=False)
+    paths = resolve_paths()
+    ensure_dirs(paths)
+    ledger = Ledger(paths.db_path)
+
+    git_repo = tmp_path / "git_r11_ignored_hydrated"
+    git_repo.mkdir()
+    for cmd in (
+        ["git", "init"],
+        ["git", "config", "user.email", "test@example.com"],
+        ["git", "config", "user.name", "Test"],
+    ):
+        subprocess.run(cmd, cwd=git_repo, check=True, capture_output=True)
+    (git_repo / ".gitignore").write_text("*.cfg\ngen_ignored/\n.venv/\n__pycache__/\n", encoding="utf-8")
+    (git_repo / "version.txt").write_text("v1\n", encoding="utf-8")
+    hydrate_cmd = (
+        f'"{sys.executable}" -c '
+        '"from pathlib import Path; '
+        "v = Path('version.txt').read_text(encoding='utf-8').strip(); "
+        "Path('hydrated.cfg').write_text('cfg-' + v + '\\n', encoding='utf-8'); "
+        "Path('gen_ignored').mkdir(exist_ok=True); "
+        "Path('gen_ignored/settings.json').write_text('settings=' + v + '\\n', encoding='utf-8'); "
+        "Path('.venv').mkdir(exist_ok=True); Path('.venv/skip.txt').write_text('env\\n', encoding='utf-8'); "
+        "Path('__pycache__').mkdir(exist_ok=True); Path('__pycache__/skip.pyc').write_bytes(b'pyc'); "
+        "(Path('h2_only.cfg').write_text('only-h2\\n', encoding='utf-8') if v == 'v2' else None)\""
+    )
+    (git_repo / ".oh-bros.yaml").write_text(
+        "version: 1\n"
+        "hydration:\n"
+        "  mode: custom\n"
+        "  custom_commands:\n"
+        f"    - {json.dumps(hydrate_cmd)}\n"
+        "verification:\n"
+        "  baseline_required: false\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", "."], cwd=git_repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "H1"], cwd=git_repo, check=True, capture_output=True)
+    h1_sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=git_repo, check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+    run_id = "r-r11-ign-hyd"
+    brief_ok = TaskBrief(goal="Edit b.py leaving ignored hydrated untouched", access=AccessMode.WRITE, write_scope=["b.py"])
+    row_ok, _ = ledger.prepare_task(
+        run_id=run_id,
+        request_id="r11-ign-ok",
+        project_root=str(git_repo),
+        brief=brief_ok,
+        agent_id="native:self",
+        family="google",
+        model="gemini",
+        effort="high",
+        base_commit=h1_sha,
+    )
+    tid_ok = str(row_ok["task_id"])
+    r0 = ledger.get_run(run_id)
+    assert r0 is not None
+    prep_ok = native_verify.prepare_native_write_workspace(row_ok, r0, brief_ok, ledger=ledger, paths=paths)
+    meta_ok = json.loads(Path(prep_ok["prompt_path"]).read_text(encoding="utf-8"))
+    hyd_hashes = meta_ok.get("hydrated_file_hashes", {})
+    assert "hydrated.cfg" in hyd_hashes
+    assert "gen_ignored/settings.json" in hyd_hashes
+    assert ".venv/skip.txt" not in hyd_hashes
+    assert "__pycache__/skip.pyc" not in hyd_hashes
+
+    # Deleting out-of-scope gitignored hydrated config file MUST trigger `scope_violations` & `TaskState.FAILED`!
+    work_ok = Path(prep_ok["worktree_path"])
+    (work_ok / "b.py").write_text("B = 1\n", encoding="utf-8")
+    (work_ok / "hydrated.cfg").unlink()
+    ledger.ack_native_task(run_id, tid_ok)
+    row_ok_run = ledger.get_task(tid_ok)
+    assert row_ok_run is not None
+    state_del, obs_del = native_verify.verify_native_write_submission(
+        row_ok_run,
+        r0,
+        brief_ok,
+        attempt=int(row_ok_run["attempt"]),
+        raw_report="## Status\ndone\n\n## Summary\nwrote b.py",
+        files_touched=["b.py"],
+        duration_s=0.1,
+        claimed_succeeded=True,
+        ledger=ledger,
+        paths=paths,
+    )
+    assert state_del == TaskState.FAILED
+    assert "hydrated.cfg" in obs_del.scope_violations
+    assert "hydrated.cfg" in obs_del.revert_failures
+
+    # Also verify Git refresh (H1 -> H2) captures H2's newly generated gitignored file in baseline!
+    brief_a = TaskBrief(goal="Advance version.txt to v2", access=AccessMode.WRITE, write_scope=["version.txt"])
+    row_a, _ = ledger.prepare_task(
+        run_id=run_id,
+        request_id="r11-ign-a",
+        project_root=str(git_repo),
+        brief=brief_a,
+        agent_id="native:self",
+        family="google",
+        model="gemini",
+        effort="high",
+        base_commit=h1_sha,
+    )
+    tid_a = str(row_a["task_id"])
+    prep_a = native_verify.prepare_native_write_workspace(row_a, r0, brief_a, ledger=ledger, paths=paths)
+
+    brief_b = TaskBrief(goal="Downstream B on H2", access=AccessMode.WRITE, write_scope=["c.py"], depends_on=[tid_a])
+    row_b, _ = ledger.prepare_task(
+        run_id=run_id,
+        request_id="r11-ign-b",
+        project_root=str(git_repo),
+        brief=brief_b,
+        agent_id="native:self",
+        family="google",
+        model="gemini",
+        effort="high",
+        base_commit=h1_sha,
+    )
+    tid_b = str(row_b["task_id"])
+    prep_b = native_verify.prepare_native_write_workspace(row_b, r0, brief_b, ledger=ledger, paths=paths)
+    work_b = Path(prep_b["worktree_path"])
+
+    out_a = _complete_and_integrate_native_writer(
+        ledger,
+        paths,
+        run_id=run_id,
+        task_id=tid_a,
+        brief=brief_a,
+        work_dir=Path(prep_a["worktree_path"]),
+        rel_file="version.txt",
+        content="v2\n",
+    )
+    assert tid_a in out_a.merged_tasks
+
+    ledger.ack_native_task(run_id, tid_b)
+    status_ref, detail_ref = native_verify.refresh_native_worktree_from_integration(run_id, tid_b, ledger, paths)
+    assert status_ref == "refreshed", detail_ref
+    meta_b_after = json.loads(Path(prep_b["prompt_path"]).read_text(encoding="utf-8"))
+    assert "h2_only.cfg" in meta_b_after.get("hydrated_file_hashes", {})
+
+    # Out-of-scope deletion of `h2_only.cfg` after refresh MUST fail closed!
+    (work_b / "c.py").write_text("C = 1\n", encoding="utf-8")
+    (work_b / "h2_only.cfg").unlink()
+    row_b_run = ledger.get_task(tid_b)
+    assert row_b_run is not None
+    r_now = ledger.get_run(run_id)
+    assert r_now is not None
+    state_b, obs_b = native_verify.verify_native_write_submission(
+        row_b_run,
+        r_now,
+        brief_b,
+        attempt=int(row_b_run["attempt"]),
+        raw_report="## Status\ndone\n\n## Summary\nwrote c.py",
+        files_touched=["c.py"],
+        duration_s=0.1,
+        claimed_succeeded=True,
+        ledger=ledger,
+        paths=paths,
+    )
+    assert state_b == TaskState.FAILED
+    assert "h2_only.cfg" in obs_b.scope_violations
+    assert "h2_only.cfg" in obs_b.revert_failures
+
+
+def test_r11_posix_backslash_hydrated_filename_does_not_exclude_slash_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+
+    from oh_bros import native_verify
+    from oh_bros.workspace.isolation import WorkspaceObservation
+    from oh_bros.workspace.scope_guard import ScopeRevertResult
+
+    monkeypatch.delenv("OH_BROS_WORKER_DEPTH", raising=False)
+    paths = resolve_paths()
+    ensure_dirs(paths)
+    ledger = Ledger(paths.db_path)
+
+    git_repo = tmp_path / "git_r11_posix_backslash"
+    git_repo.mkdir()
+    for cmd in (
+        ["git", "init"],
+        ["git", "config", "user.email", "test@example.com"],
+        ["git", "config", "user.name", "Test"],
+    ):
+        subprocess.run(cmd, cwd=git_repo, check=True, capture_output=True)
+    (git_repo / "base.txt").write_text("v0\n", encoding="utf-8")
+    (git_repo / ".oh-bros.yaml").write_text(
+        "version: 1\nhydration:\n  mode: none\nverification:\n  baseline_required: false\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", "."], cwd=git_repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "H1"], cwd=git_repo, check=True, capture_output=True)
+    h1_sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=git_repo, check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+    run_id = "r-r11-posix-bs"
+    brief = TaskBrief(goal="Add pkg/data", access=AccessMode.WRITE, write_scope=["pkg/data"])
+    row, _ = ledger.prepare_task(
+        run_id=run_id,
+        request_id="r11-bs-1",
+        project_root=str(git_repo),
+        brief=brief,
+        agent_id="native:self",
+        family="google",
+        model="gemini",
+        effort="high",
+        base_commit=h1_sha,
+    )
+    tid = str(row["task_id"])
+    r0 = ledger.get_run(run_id)
+    assert r0 is not None
+    prep = native_verify.prepare_native_write_workspace(row, r0, brief, ledger=ledger, paths=paths)
+    work = Path(prep["worktree_path"])
+    meta_path = Path(prep["prompt_path"])
+
+    (work / "pkg").mkdir(parents=True, exist_ok=True)
+    (work / "pkg" / "data").write_text("new-in-scope\n", encoding="utf-8")
+
+    # Record a POSIX literal-backslash hydrated filename `pkg\data` in metadata!
+    hints = json.loads(meta_path.read_text(encoding="utf-8"))
+    bs_name = "pkg\\data"
+    if sys.platform != "win32":
+        import hashlib
+
+        (work / bs_name).write_text("hydrated-bs\n", encoding="utf-8")
+        hints["hydrated_file_hashes"] = {bs_name: hashlib.sha256(b"hydrated-bs\n").hexdigest()}
+        meta_path.write_text(json.dumps(hints), encoding="utf-8")
+
+        ledger.ack_native_task(run_id, tid)
+        row_run = ledger.get_task(tid)
+        assert row_run is not None
+        state, obs = native_verify.verify_native_write_submission(
+            row_run,
+            r0,
+            brief,
+            attempt=int(row_run["attempt"]),
+            raw_report="## Status\ndone\n\n## Summary\nadded pkg/data",
+            files_touched=["pkg/data"],
+            duration_s=0.1,
+            claimed_succeeded=True,
+            ledger=ledger,
+            paths=paths,
+        )
+        assert state == TaskState.SUCCEEDED, obs.failure_detail
+        assert obs.diff_artifact_ref is not None
+        patch_text = Path(obs.diff_artifact_ref).read_text(encoding="utf-8")
+        assert "pkg/data" in patch_text
+        assert "hydrated-bs" not in patch_text
+        manifest_path = Path(obs.diff_artifact_ref).parent / "hydration_manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        assert manifest["copied_env_files"] == [bs_name]
+    else:
+        # On Windows, literal `\` cannot exist in filenames; simulate POSIX mode deterministically!
+        hints["hydrated_file_hashes"] = {bs_name: "fake-sha"}
+        meta_path.write_text(json.dumps(hints), encoding="utf-8")
+
+        captured_excludes: list[tuple[str, ...]] = []
+
+        def _fake_observe(ws: Any, **kwargs: Any) -> WorkspaceObservation:
+            return WorkspaceObservation(untracked_files=["pkg/data", bs_name], added_lines=2)
+
+        def _fake_inspect(w: Path, h: Any, *, visible_paths: set[str]) -> tuple[set[str], list[str], list[str]]:
+            return ({bs_name}, [], [])
+
+        def _fake_export(
+            task_wt: Path,
+            base_commit: str,
+            patch_path: Path,
+            *,
+            write_scope: list[str] | None = None,
+            exclude_paths: tuple[str, ...] = (),
+        ) -> bool:
+            captured_excludes.append(exclude_paths)
+            patch_path.parent.mkdir(parents=True, exist_ok=True)
+            patch_path.write_bytes(b"diff --git a/pkg/data b/pkg/data\n")
+            return True
+
+        ledger.ack_native_task(run_id, tid)
+        row_run = ledger.get_task(tid)
+        assert row_run is not None
+        with monkeypatch.context() as mp:
+            mp.setattr(native_verify, "IS_WINDOWS", False)
+            mp.setattr(native_verify, "observe_workspace_changes", _fake_observe)
+            mp.setattr(native_verify, "_inspect_hydrated_baseline", _fake_inspect)
+            mp.setattr(
+                native_verify,
+                "enforce_and_revert_out_of_scope",
+                lambda *a, **kw: ScopeRevertResult(),
+            )
+            mp.setattr(native_verify, "export_task_patch_git", _fake_export)
+            state, obs = native_verify.verify_native_write_submission(
+                row_run,
+                r0,
+                brief,
+                attempt=int(row_run["attempt"]),
+                raw_report="## Status\ndone\n\n## Summary\nadded pkg/data",
+                files_touched=["pkg/data"],
+                duration_s=0.1,
+                claimed_succeeded=True,
+                ledger=ledger,
+                paths=paths,
+            )
+        assert state == TaskState.SUCCEEDED, obs.failure_detail
+        assert captured_excludes == [(bs_name,)]
+        assert "pkg/data" not in captured_excludes[0]
+        assert obs.diff_artifact_ref is not None
+        manifest_path = Path(obs.diff_artifact_ref).parent / "hydration_manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        assert manifest["copied_env_files"] == [bs_name]
+        assert "pkg/data" not in manifest["copied_env_files"]
+
+
+def test_r11_git_refresh_rollback_restores_h1_files_even_if_one_h2_cleanup_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+
+    from oh_bros import native_verify
+    from oh_bros.contracts import AcceptanceCriterion
+
+    monkeypatch.delenv("OH_BROS_WORKER_DEPTH", raising=False)
+    paths = resolve_paths()
+    ensure_dirs(paths)
+    ledger = Ledger(paths.db_path)
+
+    git_repo = tmp_path / "git_r11_partial_h2_cleanup"
+    git_repo.mkdir()
+    for cmd in (
+        ["git", "init"],
+        ["git", "config", "user.email", "test@example.com"],
+        ["git", "config", "user.name", "Test"],
+    ):
+        subprocess.run(cmd, cwd=git_repo, check=True, capture_output=True)
+    (git_repo / ".gitignore").write_text("*.log\n", encoding="utf-8")
+    (git_repo / "version.txt").write_text("v1\n", encoding="utf-8")
+    hydrate_cmd = (
+        f'"{sys.executable}" -c '
+        '"from pathlib import Path; '
+        "v = Path('version.txt').read_text(encoding='utf-8').strip(); "
+        "Path('generated.txt').write_text('gen-' + v + '\\n', encoding='utf-8'); "
+        "(Path('h1_extra.txt').write_text('extra-v1\\n', encoding='utf-8') if v == 'v1' else None); "
+        "(Path('h2_locked.log').write_text('locked-h2\\n', encoding='utf-8') if v == 'v2' else None); "
+        "(Path('pre.log').write_text('pre-h2\\n', encoding='utf-8') if v == 'v2' else None)\""
+    )
+    (git_repo / ".oh-bros.yaml").write_text(
+        "version: 1\n"
+        "hydration:\n"
+        "  mode: custom\n"
+        "  custom_commands:\n"
+        f"    - {json.dumps(hydrate_cmd)}\n"
+        "verification:\n"
+        "  baseline_required: true\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", "."], cwd=git_repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "H1"], cwd=git_repo, check=True, capture_output=True)
+    h1_sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=git_repo, check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+    run_id = "r-r11-partial-rb"
+    noop_check = f'"{sys.executable}" -c "import sys; sys.exit(0)"'
+    brief_a = TaskBrief(goal="Advance to H2", access=AccessMode.WRITE, write_scope=["version.txt"])
+    row_a, _ = ledger.prepare_task(
+        run_id=run_id,
+        request_id="r11-prb-a",
+        project_root=str(git_repo),
+        brief=brief_a,
+        agent_id="native:self",
+        family="google",
+        model="gemini",
+        effort="high",
+        base_commit=h1_sha,
+    )
+    tid_a = str(row_a["task_id"])
+    r0 = ledger.get_run(run_id)
+    assert r0 is not None
+    prep_a = native_verify.prepare_native_write_workspace(row_a, r0, brief_a, ledger=ledger, paths=paths)
+
+    brief_b = TaskBrief(
+        goal="Downstream B",
+        access=AccessMode.WRITE,
+        write_scope=["b.py"],
+        depends_on=[tid_a],
+        acceptance_criteria=[AcceptanceCriterion(id="AC-1", text="noop", check=noop_check)],
+    )
+    row_b, _ = ledger.prepare_task(
+        run_id=run_id,
+        request_id="r11-prb-b",
+        project_root=str(git_repo),
+        brief=brief_b,
+        agent_id="native:self",
+        family="google",
+        model="gemini",
+        effort="high",
+        base_commit=h1_sha,
+    )
+    tid_b = str(row_b["task_id"])
+    prep_b = native_verify.prepare_native_write_workspace(row_b, r0, brief_b, ledger=ledger, paths=paths)
+    work_b = Path(prep_b["worktree_path"])
+    meta_b_path = Path(prep_b["prompt_path"])
+    (work_b / "pre.log").write_text("pre-h1\n", encoding="utf-8")
+
+    out_a = _complete_and_integrate_native_writer(
+        ledger,
+        paths,
+        run_id=run_id,
+        task_id=tid_a,
+        brief=brief_a,
+        work_dir=Path(prep_a["worktree_path"]),
+        rel_file="version.txt",
+        content="v2\n",
+    )
+    assert tid_a in out_a.merged_tasks
+    assert out_a.integration_branch is not None
+    h2_sha = subprocess.run(
+        ["git", "rev-parse", out_a.integration_branch], cwd=git_repo, check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+    real_remove_inside = native_verify._remove_raw_entry_inside
+    real_write_text = native_verify.write_text_atomic
+    meta_writes: list[str] = []
+
+    def _fail_locked_log(root: Path, rel: str) -> None:
+        if Path(root) == work_b and rel == "h2_locked.log":
+            raise PermissionError("locked log file")
+        real_remove_inside(root, rel)
+
+    def _spy_write_text(path: Path, text: str) -> None:
+        if Path(path) == meta_b_path:
+            meta_writes.append(text)
+        real_write_text(path, text)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(native_verify, "_remove_raw_entry_inside", _fail_locked_log)
+        mp.setattr(native_verify, "write_text_atomic", _spy_write_text)
+        mp.setattr(
+            ledger,
+            "set_task_base_commit_used",
+            lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("ledger update boom")),
+        )
+        ledger.ack_native_task(run_id, tid_b)
+        status, detail = native_verify.refresh_native_worktree_from_integration(run_id, tid_b, ledger, paths)
+
+    assert status == "error"
+    assert "ledger update boom" in detail
+    assert "rollback failed" in detail
+    assert "h2_locked.log" in detail
+    head_after = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=work_b, check=True, capture_output=True, text=True
+    ).stdout.strip()
+    assert head_after == h1_sha
+    # Even though `h2_locked.log` cleanup failed, ALL H1 hydrated + pre-existing files MUST still be restored!
+    assert (work_b / "generated.txt").read_text(encoding="utf-8") == "gen-v1\n"
+    assert (work_b / "h1_extra.txt").read_text(encoding="utf-8") == "extra-v1\n"
+    assert (work_b / "pre.log").read_text(encoding="utf-8") == "pre-h1\n"
+    # H1 metadata MUST NOT be written back while `rollback_errors` is non-empty!
+    assert len(meta_writes) == 1
+    assert json.loads(meta_b_path.read_text(encoding="utf-8"))["base_commit"] == h2_sha
+
+
+def test_r11_runner_resume_uses_bounded_filtered_hashes_and_caps_manifest_size(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    from oh_bros import native_verify
+    from oh_bros.paths import resolve_worktree_root
+    from oh_bros.workspace.isolation import WorkspaceSnapshotError
+
+    paths = resolve_paths()
+    ensure_dirs(paths)
+    ledger = Ledger(paths.db_path)
+
+    ng_proj = tmp_path / "ng_r11_resume_manifest"
+    ng_proj.mkdir()
+    (ng_proj / "base.txt").write_text("v0\n", encoding="utf-8")
+    (ng_proj / ".oh-bros.yaml").write_text(
+        "version: 1\n"
+        "max_snapshot_bytes: 2048\n"
+        "snapshot_exclude:\n"
+        "  - 'cache/**'\n"
+        "hydration:\n"
+        "  mode: none\n"
+        "verification:\n"
+        "  baseline_required: false\n",
+        encoding="utf-8",
+    )
+
+    run_id = "r-r11-res-man"
+    brief_a = TaskBrief(goal="Upstream A", access=AccessMode.WRITE, write_scope=["contracts.py"])
+    row_a, _ = ledger.prepare_task(
+        run_id=run_id,
+        request_id="r11-rm-a",
+        project_root=str(ng_proj),
+        brief=brief_a,
+        agent_id="native:self",
+        family="google",
+        model="gemini",
+        effort="high",
+    )
+    tid_a = str(row_a["task_id"])
+    r0 = ledger.get_run(run_id)
+    assert r0 is not None
+    prep_a = native_verify.prepare_native_write_workspace(row_a, r0, brief_a, ledger=ledger, paths=paths)
+    out_a = _complete_and_integrate_native_writer(
+        ledger,
+        paths,
+        run_id=run_id,
+        task_id=tid_a,
+        brief=brief_a,
+        work_dir=Path(prep_a["worktree_path"]),
+        rel_file="contracts.py",
+        content='VER = "v1"\n',
+    )
+    assert tid_a in out_a.merged_tasks
+    int_snap = Path(str(out_a.integration_worktree))
+    run_dir = paths.runs_dir / run_id
+    manifest_path = run_dir / "integration" / "manifest.json"
+    orig_manifest_bytes = manifest_path.read_bytes()
+
+    # Part A: Non-Git resume MUST NOT call unbounded `snapshot_directory_hashes` or read huge excluded cache!
+    agent = AgentRecord(
+        agent_id="codex",
+        adapter="codex",
+        display_name="Codex",
+        family="openai",
+        vendor="openai",
+        selected_binary=sys.executable,
+        capabilities=["code_read", "code_write", "resume"],
+    )
+    ledger.save_agent_record(agent)
+    adapter_cls = type(runner.get_adapter("codex", paths=paths))
+
+    row_res, _ = ledger.prepare_task(
+        run_id=run_id,
+        request_id="r11-rm-res",
+        project_root=str(ng_proj),
+        brief=TaskBrief(
+            goal="Resume with huge excluded cache",
+            access=AccessMode.WRITE,
+            write_scope=["impl2.py"],
+            depends_on=[tid_a],
+            session_mode="resume",
+            resume_session_id="sid-r11-resume",
+        ),
+        agent_id=agent.agent_id,
+        family=agent.family,
+        model="gpt-5",
+        effort="high",
+    )
+    tid_res = str(row_res["task_id"])
+    wt_root = resolve_worktree_root(ng_proj, paths=paths)
+    reuse_dir = wt_root / f"{run_id[:8]}-{tid_res}-a1"
+    reuse_dir.mkdir(parents=True, exist_ok=True)
+    cfg_text = (ng_proj / ".oh-bros.yaml").read_text(encoding="utf-8")
+    (reuse_dir / ".oh-bros.yaml").write_text(cfg_text, encoding="utf-8")
+    (reuse_dir / "base.txt").write_text("v0\n", encoding="utf-8")
+    (reuse_dir / "contracts.py").write_text('VER = "v1"\n', encoding="utf-8")
+    (reuse_dir / "cache").mkdir(parents=True, exist_ok=True)
+    (reuse_dir / "cache" / "huge.bin").write_bytes(b"H" * 8192)
+
+    resume_task_dir = run_dir / "tasks" / tid_res
+    resume_baseline = resume_task_dir / "baselines" / reuse_dir.name
+    resume_baseline.mkdir(parents=True, exist_ok=True)
+    (resume_baseline / ".oh-bros.yaml").write_text(cfg_text, encoding="utf-8")
+    (resume_baseline / "base.txt").write_text("v0\n", encoding="utf-8")
+    (resume_baseline / "contracts.py").write_text('VER = "v1"\n', encoding="utf-8")
+    (resume_baseline / "cache").mkdir(parents=True, exist_ok=True)
+    (resume_baseline / "cache" / "huge.bin").write_bytes(b"B" * 8192)
+    ledger.set_task_paths(tid_res, prompt_path="", worktree_path=str(reuse_dir))
+
+    def _fake_build(self: Any, *, brief: TaskBrief, cwd: Path, attempt_dir: Path, **kw: Any) -> Any:
+        report = "## Status\ndone\n## Summary\nok\n## Findings\n- none\n## Open Questions\n- none"
+        script = (
+            "from pathlib import Path\n"
+            "Path('impl2.py').write_text('OK = 2\\n', encoding='utf-8')\n"
+            f"Path({str(attempt_dir / 'last.md')!r}).write_text({report!r}, encoding='utf-8')\n"
+        )
+        return SimpleNamespace(
+            argv=[sys.executable, "-I", "-c", script],
+            cwd=cwd,
+            env=os.environ.copy(),
+            stdin_bytes=b"",
+            last_message_file=attempt_dir / "last.md",
+        )
+
+    unbounded_spy = Mock(side_effect=AssertionError("unbounded snapshot_directory_hashes must not run on resume"))
+    hashed_paths: list[str] = []
+    if sys.platform == "win32":
+        real_bounded = runner._sha256_regular_file_nofollow_bounded
+
+        def _spy_hash(path: Path, root_resolved: Path, **kw: Any) -> tuple[str, int]:
+            hashed_paths.append(os.fspath(path).replace("\\", "/"))
+            return real_bounded(path, root_resolved, **kw)
+    else:
+        real_open_r = os.open
+
+        def _spy_open_r(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+            if kwargs.get("dir_fd") is not None:
+                hashed_paths.append(os.fspath(path))
+            return real_open_r(path, flags, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(runner, "snapshot_directory_hashes", unbounded_spy)
+        mp.setattr(adapter_cls, "build_invocation", _fake_build)
+        if sys.platform == "win32":
+            mp.setattr(runner, "_sha256_regular_file_nofollow_bounded", _spy_hash)
+        else:
+            mp.setattr(os, "open", _spy_open_r)
+        res_ok = runner.execute_task(tid_res, paths=paths)
+
+    assert res_ok.state == TaskState.SUCCEEDED, res_ok.observed.failure_detail
+    assert res_ok.observed.untracked_files == ["impl2.py"]
+    assert res_ok.observed.scope_violations == []
+    assert unbounded_spy.call_count == 0
+    assert not any("huge.bin" in p for p in hashed_paths)
+
+    # Part B: Oversized `integration/manifest.json` MUST raise `WorkspaceSnapshotError` without allocating full file!
+    contract = runner.load_project_contract(ng_proj)
+    excludes = runner._non_git_integration_budget_excludes(contract, is_read_only=False)
+    try:
+        with manifest_path.open("wb") as mf:
+            mf.seek(16 * 1024 * 1024)
+            mf.write(b"x")
+        read_spy = Mock(wraps=os.read)
+        with monkeypatch.context() as mp:
+            mp.setattr(os, "read", read_spy)
+            with pytest.raises(WorkspaceSnapshotError, match="integration manifest exceeds size budget"):
+                runner._read_bounded_manifest_bytes(manifest_path)
+        assert read_spy.call_count == 0
+
+        with pytest.raises(WorkspaceSnapshotError, match="integration manifest exceeds size budget"):
+            runner._non_git_integration_snapshot_digest(
+                run_dir,
+                int_snap,
+                exclude_patterns=excludes,
+                max_files=contract.max_snapshot_files,
+                max_bytes=contract.max_snapshot_bytes,
+            )
+        with pytest.raises(WorkspaceSnapshotError, match="integration manifest exceeds size budget"):
+            runner._pre_upgrade_baseline_matches_integration(
+                run_dir,
+                int_snap,
+                resume_baseline,
+                exclude_patterns=excludes,
+                max_files=contract.max_snapshot_files,
+                max_bytes=contract.max_snapshot_bytes,
+            )
+
+        # Streaming read cap when file grows beyond fstat size: reads at most `max_bytes + 1` bytes!
+        tiny_manifest = tmp_path / "streaming_manifest.json"
+        tiny_manifest.write_bytes(b"A" * 256)
+        real_fstat = os.fstat
+        real_read = os.read
+        bytes_read = 0
+
+        def _fake_small_fstat(fd: int) -> Any:
+            st = real_fstat(fd)
+            return SimpleNamespace(
+                st_mode=st.st_mode,
+                st_ino=st.st_ino,
+                st_dev=st.st_dev,
+                st_size=0,
+            )
+
+        def _count_read(fd: int, n: int) -> bytes:
+            nonlocal bytes_read
+            chunk = real_read(fd, n)
+            bytes_read += len(chunk)
+            return chunk
+
+        with monkeypatch.context() as mp:
+            mp.setattr(os, "fstat", _fake_small_fstat)
+            mp.setattr(os, "read", _count_read)
+            with pytest.raises(WorkspaceSnapshotError, match="integration manifest exceeds size budget"):
+                runner._read_bounded_manifest_bytes(tiny_manifest, max_bytes=64)
+        assert bytes_read <= 65
+    finally:
+        manifest_path.write_bytes(orig_manifest_bytes)
+
+    # Part C: Legacy non-Git refresh in `native_verify.py` (no `integration_snapshot_digest` in hints)
+    # MUST preflight AND bound-hash `current_baseline` (rejecting oversized non-excluded, skipping excluded cache)!
+    row_leg, _ = ledger.prepare_task(
+        run_id=run_id,
+        request_id="r11-ng-leg",
+        project_root=str(ng_proj),
+        brief=TaskBrief(goal="Legacy NG native refresh", access=AccessMode.WRITE, write_scope=["x.py"]),
+        agent_id="native:self",
+        family="google",
+        model="gemini",
+        effort="high",
+    )
+    tid_leg = str(row_leg["task_id"])
+    r_leg = ledger.get_run(run_id)
+    assert r_leg is not None
+    prep_leg = native_verify.prepare_native_write_workspace(
+        row_leg,
+        r_leg,
+        TaskBrief(goal="Legacy NG native refresh", access=AccessMode.WRITE, write_scope=["x.py"]),
+        ledger=ledger,
+        paths=paths,
+    )
+    work_leg = Path(prep_leg["worktree_path"])
+    meta_leg = Path(prep_leg["prompt_path"])
+    # Strip `integration_snapshot_digest` to force the legacy non-Git refresh branch!
+    leg_hints = json.loads(meta_leg.read_text(encoding="utf-8"))
+    leg_hints.pop("integration_snapshot_digest", None)
+    meta_leg.write_text(json.dumps(leg_hints), encoding="utf-8")
+
+    leg_task_dir = run_dir / "tasks" / tid_leg
+    leg_baseline = leg_task_dir / "baselines" / work_leg.name
+    assert leg_baseline.is_dir()
+    (leg_baseline / "oversized_non_excluded.dat").write_bytes(b"O" * 4096)
+
+    nv_preflight_spy = Mock(wraps=native_verify.preflight_snapshot_budget)
+    nv_hash_spy = Mock(wraps=runner._bounded_filtered_snapshot_hashes)
+    with monkeypatch.context() as mp:
+        mp.setattr(native_verify, "preflight_snapshot_budget", nv_preflight_spy)
+        mp.setattr(runner, "_bounded_filtered_snapshot_hashes", nv_hash_spy)
+        status_over, detail_over = native_verify.refresh_native_worktree_from_integration(run_id, tid_leg, ledger, paths)
+    assert status_over == "error"
+    assert "size exceeds limit" in detail_over
+    assert any(Path(call.args[0]) == leg_baseline for call in nv_preflight_spy.call_args_list)
+    assert not any(Path(call.args[0]) == leg_baseline for call in nv_hash_spy.call_args_list)
+
+    # Remove oversized non-excluded file and add huge EXCLUDED cache in both `int_snap` and `leg_baseline` ->
+    # legacy refresh preflights & bound-hashes both (skipping `cache/**`) and returns `already_synced`!
+    (leg_baseline / "oversized_non_excluded.dat").unlink()
+    (leg_baseline / "cache").mkdir(parents=True, exist_ok=True)
+    (leg_baseline / "cache" / "huge.bin").write_bytes(b"C" * 8192)
+    (int_snap / "cache").mkdir(parents=True, exist_ok=True)
+    (int_snap / "cache" / "huge.bin").write_bytes(b"D" * 8192)
+
+    nv_preflight_spy2 = Mock(wraps=native_verify.preflight_snapshot_budget)
+    nv_hash_spy2 = Mock(wraps=runner._bounded_filtered_snapshot_hashes)
+    with monkeypatch.context() as mp:
+        mp.setattr(native_verify, "preflight_snapshot_budget", nv_preflight_spy2)
+        mp.setattr(runner, "_bounded_filtered_snapshot_hashes", nv_hash_spy2)
+        status_sync, detail_sync = native_verify.refresh_native_worktree_from_integration(run_id, tid_leg, ledger, paths)
+    assert status_sync == "already_synced", detail_sync
+    assert any(Path(call.args[0]) == leg_baseline for call in nv_preflight_spy2.call_args_list)
+    assert any(Path(call.args[0]) == leg_baseline for call in nv_hash_spy2.call_args_list)
+    assert any(Path(call.args[0]) == int_snap for call in nv_hash_spy2.call_args_list)
+
 
 
 

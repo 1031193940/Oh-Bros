@@ -45,7 +45,7 @@ from typing import Any, Callable, Literal
 
 from pydantic import ValidationError
 
-from oh_bros import native_verify
+from oh_bros import native_verify, runner
 from oh_bros.contracts import (
     AccessMode,
     AcceptanceCriterion,
@@ -4338,8 +4338,27 @@ def _check_running_native_upstream_stale(
             f"'{current_baseline}' for task '{task_id}'."
         )
     try:
-        cur_filtered = native_verify._filtered_snapshot_hashes(current_baseline, snapshot_excludes)
-        int_filtered = native_verify._filtered_snapshot_hashes(int_snap, snapshot_excludes)
+        preflight_snapshot_budget(
+            current_baseline,
+            current_baseline.parent,
+            extra_excludes=snapshot_excludes,
+            max_bytes=contract.max_snapshot_bytes,
+            max_files=contract.max_snapshot_files,
+            min_free_bytes=0,
+            copies=1,
+        )
+        cur_filtered = runner._bounded_filtered_snapshot_hashes(
+            current_baseline,
+            exclude_patterns=snapshot_excludes,
+            max_files=contract.max_snapshot_files,
+            max_bytes=contract.max_snapshot_bytes,
+        )
+        int_filtered = runner._bounded_filtered_snapshot_hashes(
+            int_snap,
+            exclude_patterns=snapshot_excludes,
+            max_files=contract.max_snapshot_files,
+            max_bytes=contract.max_snapshot_bytes,
+        )
     except (OSError, RuntimeError, ValueError, WorkspaceSnapshotError) as exc:
         return f"stale_upstream_integration: unable to verify non-Git integration snapshot: {exc}"
     if cur_filtered != int_filtered:

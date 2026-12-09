@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import ast
-import io
 import re
 import tokenize
 from collections.abc import Callable, Sequence
@@ -430,16 +429,48 @@ def _looks_like_parameter_line(text: str) -> bool:
     )
 
 
-def _hunk_header_signature_changed(hunks: Sequence[_Hunk]) -> bool:
-    """A public decl named by the hunk header plus a changed parameter line is an A1 signature edit."""
+def _hunk_header_signature_changed(
+    hunks: Sequence[_Hunk],
+    *,
+    project_root: Path | None = None,
+) -> bool:
+    """A public decl named by an unclosed hunk header plus a changed parameter line is an A1 signature edit."""
     for hunk in hunks:
         if _is_test_file(hunk.path):
             continue
         match = _HUNK_PUBLIC_DECL_RE.match(hunk.context)
         if match is None or not _is_public_name(match.group("name")):
             continue
-        if any(prefix in "+-" and _looks_like_parameter_line(text) for prefix, text in hunk.lines):
-            return True
+        # An already-closed header (e.g. `def outer():` or `class Box:`) cannot continue a
+        # multiline parameter list into the hunk body.
+        header_depth = _paren_delta(hunk.context)
+        if header_depth <= 0:
+            continue
+        if (
+            project_root is not None
+            and hunk.path
+            and hunk.path.lower().endswith(".py")
+            and len(hunk.raw_context) > len(hunk.raw_context.lstrip())
+        ):
+            source = _read_python_source(project_root, hunk.path)
+            if source is not None:
+                try:
+                    tree = ast.parse(source)
+                except (SyntaxError, ValueError):
+                    tree = None
+                if tree is not None:
+                    pub_lines = _public_signature_lines(tree, source)
+                    hunk_end = hunk.new_start + max(hunk.new_count, 1)
+                    if not (set(range(hunk.new_start, hunk_end + 1)) & pub_lines):
+                        continue
+        depth = header_depth
+        for prefix, text in hunk.lines:
+            if depth <= 0:
+                break
+            if prefix in "+-" and _looks_like_parameter_line(text):
+                return True
+            if prefix in (" ", "+"):
+                depth += _paren_delta(text)
     return False
 
 
@@ -476,23 +507,57 @@ def _changed_lines_by_file(lines: Sequence[tuple[str, str, int | None]]) -> dict
     return grouped
 
 
-def _header_colon_end_line(
-    tokens: Sequence[tokenize.TokenInfo],
-    start_lineno: int,
-    start_col: int,
-) -> int:
-    """Return the line number of the `:` token closing a `def`/`async def`/`class` header."""
+def _header_colon_end_line_from_lines(
+    lines: Sequence[str],
+    node: ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef,
+) -> int | None:
+    """Return the line number of the `:` token closing `node`'s header via lazy slice tokenization.
+
+    Each declaration scans strictly its own header slice up to its first body/decorator line and
+    returns immediately upon hitting the closing `:` at bracket depth 0, giving O(N) single-pass
+    cost across the entire file instead of quadratic rescanning from token 0.
+    """
+    start_lineno = node.lineno
+    if start_lineno < 1 or start_lineno > len(lines):
+        return None
+    if node.body:
+        first_stmt = node.body[0]
+        body_start = first_stmt.lineno
+        for dec in getattr(first_stmt, "decorator_list", ()):
+            if dec.lineno < body_start:
+                body_start = dec.lineno
+        if body_start <= start_lineno:
+            return start_lineno
+        slice_end = min(body_start, len(lines))
+    else:
+        raw_end = getattr(node, "end_lineno", start_lineno) or start_lineno
+        slice_end = min(max(raw_end, start_lineno), len(lines))
+
+    idx = start_lineno - 1
+
+    def _readline() -> str:
+        nonlocal idx
+        if idx >= slice_end:
+            return ""
+        line = lines[idx]
+        idx += 1
+        return line
+
     depth = 0
-    for tok in tokens:
-        if tok.start < (start_lineno, start_col):
-            continue
-        if tok.type == tokenize.OP:
-            if tok.string in "([{":
-                depth += 1
-            elif tok.string in ")]}":
-                depth = max(0, depth - 1)
-            elif tok.string == ":" and depth == 0:
-                return tok.start[0]
+    try:
+        for tok in tokenize.generate_tokens(_readline):
+            if tok.start < (1, node.col_offset):
+                continue
+            if tok.type == tokenize.OP:
+                s = tok.string
+                if s in "([{":
+                    depth += 1
+                elif s in ")]}":
+                    depth = max(0, depth - 1)
+                elif s == ":" and depth == 0:
+                    return start_lineno + tok.start[0] - 1
+    except (tokenize.TokenError, IndentationError):
+        return None
     return start_lineno
 
 
@@ -503,13 +568,7 @@ def _public_signature_lines(tree: ast.AST, source: str | None = None) -> set[int
     closing `:` (never extending into the first member's decorators or body), excludes private
     members and classes, and excludes function-local nested declarations.
     """
-    tokens: list[tokenize.TokenInfo] = []
-    if source is not None:
-        try:
-            tokens = list(tokenize.generate_tokens(io.StringIO(source).readline))
-        except (tokenize.TokenError, IndentationError):
-            tokens = []
-
+    lines: list[str] | None = source.splitlines(keepends=True) if source is not None else None
     line_numbers: set[int] = set()
 
     def _visit(stmts: Sequence[ast.stmt], *, in_class: bool) -> None:
@@ -517,9 +576,10 @@ def _public_signature_lines(tree: ast.AST, source: str | None = None) -> set[int
             if isinstance(node, ast.ClassDef):
                 if not _is_public_name(node.name):
                     continue
-                if tokens:
-                    header_end = _header_colon_end_line(tokens, node.lineno, node.col_offset)
-                else:
+                header_end = (
+                    _header_colon_end_line_from_lines(lines, node) if lines is not None else None
+                )
+                if header_end is None:
                     header_nodes: list[ast.AST] = [
                         *node.bases,
                         *node.keywords,
@@ -536,9 +596,10 @@ def _public_signature_lines(tree: ast.AST, source: str | None = None) -> set[int
                 is_public = _is_public_member_name(node.name) if in_class else _is_public_name(node.name)
                 if not is_public:
                     continue
-                if tokens:
-                    header_end = _header_colon_end_line(tokens, node.lineno, node.col_offset)
-                else:
+                header_end = (
+                    _header_colon_end_line_from_lines(lines, node) if lines is not None else None
+                )
+                if header_end is None:
                     func_header_nodes: list[ast.AST] = [node.args]
                     if node.returns is not None:
                         func_header_nodes.append(node.returns)
@@ -650,28 +711,39 @@ def _is_test_file(path: str) -> bool:
 def _decl_scope_from_ast(
     project_root: Path, rel: str, name: str, lineno: int | None
 ) -> str | None:
-    """`class` / `function` / `module` for a declaration at `lineno`, when the file is available."""
+    """`class` / `private_class` / `function` / `module` for a declaration at `lineno`, when available."""
     tree = _parse_python_tree(project_root, rel)
     if tree is None or lineno is None:
         return None
-    stack: list[tuple[ast.AST, ast.AST | None]] = [(tree, None)]
+    stack: list[tuple[ast.AST, ast.AST | None, bool, bool]] = [(tree, None, False, False)]
     while stack:
-        node, scope = stack.pop()
+        node, scope, in_func, in_priv_cls = stack.pop()
         if (
-            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
             and node.name == name
             and node.lineno == lineno
         ):
+            if in_func:
+                return "function"
+            if in_priv_cls:
+                return "private_class"
             if isinstance(scope, ast.ClassDef):
                 return "class"
-            if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                return "function"
             return "module"
-        child_scope = node if isinstance(
-            node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
-        ) else scope
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            child_scope: ast.AST | None = node
+            child_in_func = True
+            child_in_priv_cls = in_priv_cls
+        elif isinstance(node, ast.ClassDef):
+            child_scope = node
+            child_in_func = in_func
+            child_in_priv_cls = in_priv_cls or not _is_public_name(node.name)
+        else:
+            child_scope = scope
+            child_in_func = in_func
+            child_in_priv_cls = in_priv_cls
         for child in ast.iter_child_nodes(node):
-            stack.append((child, child_scope))
+            stack.append((child, child_scope, child_in_func, child_in_priv_cls))
     return None
 
 
@@ -804,63 +876,177 @@ def _changed_within_multiline(
     header_re: re.Pattern[str],
     *,
     public_only: bool = False,
+    project_root: Path | None = None,
+    fallback_path: str | None = None,
 ) -> bool:
     """True when an added/removed line sits inside a multiline header/call opened by hunk context.
 
     The header line itself may be context (unchanged) while a parameter/argument line changes.  We
-    simulate bracket depth over the hunk so body-only edits never escalate.
+    simulate bracket depth over the hunk so body-only edits never escalate.  When `public_only=True`,
+    enclosing scope (tracked from hunk context + `@@` header and cross-checked against AST when
+    `project_root` is provided) excludes function-local `def`/`class` and private-class members.
     """
     active = False
     depth = 0
-    current_path = ""
+    current_path = fallback_path or ""
     pending_old = ""
+    old_stack: list[tuple[int, str]] = []
+    new_stack: list[tuple[int, str]] = []
+    old_lineno = new_lineno = 0
+    old_rem = new_rem = 0
+    in_hunk = False
+
+    def _decl_stack_kind(decl_match: re.Match[str]) -> str:
+        if decl_match.group("kind") == "def":
+            return "function"
+        return "class" if _is_public_name(decl_match.group("name")) else "private_class"
+
     for raw in _diff_lines(diff_text):
-        if raw.startswith("diff --git "):
-            active, depth = False, 0
-            m = _DIFF_GIT_PATH_RE.match(raw)
-            if m is not None:
-                current_path = _clean_diff_path(m.group("path"), strip_ab=False)
-            elif " b/" in raw:
-                current_path = _clean_diff_path(raw.rsplit(" b/", 1)[1], strip_ab=False)
-            else:
-                current_path = ""
-            pending_old = ""
+        is_hunk_body = in_hunk and (old_rem > 0 or new_rem > 0)
+        if not is_hunk_body:
+            if raw.startswith("diff --git "):
+                active, depth = False, 0
+                old_stack, new_stack = [], []
+                in_hunk = False
+                old_rem = new_rem = 0
+                m = _DIFF_GIT_PATH_RE.match(raw)
+                if m is not None:
+                    current_path = _clean_diff_path(m.group("path"), strip_ab=False)
+                elif " b/" in raw:
+                    current_path = _clean_diff_path(raw.rsplit(" b/", 1)[1], strip_ab=False)
+                else:
+                    current_path = ""
+                pending_old = ""
+                continue
+            if raw.startswith("--- "):
+                active, depth = False, 0
+                old_stack, new_stack = [], []
+                in_hunk = False
+                old_rem = new_rem = 0
+                cand = _clean_diff_path(raw[4:])
+                pending_old = "" if cand in ("", "/dev/null") else cand
+                continue
+            if raw.startswith("+++ "):
+                active, depth = False, 0
+                old_stack, new_stack = [], []
+                in_hunk = False
+                old_rem = new_rem = 0
+                cand = _clean_diff_path(raw[4:])
+                current_path = pending_old if cand in ("", "/dev/null") else cand
+                continue
+            header = _HUNK_HEADER_RE.match(raw)
+            if header:
+                active, depth = False, 0
+                old_lineno = int(header.group("old_start"))
+                new_lineno = int(header.group("new_start"))
+                old_rem = int(header.group("old_count") or 1)
+                new_rem = int(header.group("new_count") or 1)
+                old_stack, new_stack = [], []
+                raw_context = (header.group("context") or "").rstrip()
+                ctx_match = _DECL_RE.match(raw_context)
+                if ctx_match is not None:
+                    ctx_entry = (
+                        len(raw_context) - len(raw_context.lstrip()),
+                        _decl_stack_kind(ctx_match),
+                    )
+                    old_stack.append(ctx_entry)
+                    new_stack.append(ctx_entry)
+                in_hunk = True
+                continue
+            if raw.startswith(("@@", "\\")):
+                active, depth = False, 0
+                continue
+        if raw.startswith("\\"):
             continue
-        if raw.startswith("--- "):
-            active, depth = False, 0
-            cand = _clean_diff_path(raw[4:])
-            pending_old = "" if cand in ("", "/dev/null") else cand
-            continue
-        if raw.startswith("+++ "):
-            active, depth = False, 0
-            cand = _clean_diff_path(raw[4:])
-            current_path = pending_old if cand in ("", "/dev/null") else cand
-            continue
-        if raw.startswith(("@@", "\\")):
-            active, depth = False, 0
-            continue
-        if public_only and _is_test_file(current_path):
+        if is_hunk_body and raw[:1] not in ("+", "-", " ", ""):
+            in_hunk = False
+            old_rem = new_rem = 0
             active, depth = False, 0
             continue
         prefix = raw[:1] if raw[:1] in "+- " else " "
         text = raw[1:] if raw[:1] in "+- " else raw
         changed = prefix in "+-" and bool(text.strip())
-        if active:
+        skip_for_test = public_only and _is_test_file(current_path)
+        if skip_for_test:
+            active, depth = False, 0
+        elif active:
             if changed:
                 return True
             depth += _paren_delta(text)
             if depth <= 0:
                 active, depth = False, 0
-            continue
-        match = header_re.search(text)
-        if match is None or (public_only and not _is_public_name(match.group("name"))):
-            continue
-        delta = _paren_delta(text)
-        if delta <= 0:
-            continue
-        if changed:
-            return True
-        active, depth = True, delta
+        else:
+            match = header_re.search(text)
+            if match is not None:
+                allow = True
+                if public_only:
+                    decl_m = _DECL_RE.match(text)
+                    name = match.group("name")
+                    indent = len(text) - len(text.lstrip())
+                    is_class = decl_m is not None and decl_m.group("kind") == "class"
+                    scope: str | None = "module" if indent == 0 else None
+                    if scope is None:
+                        if (
+                            project_root is not None
+                            and current_path
+                            and current_path.lower().endswith(".py")
+                            and prefix in (" ", "+")
+                            and in_hunk
+                        ):
+                            scope = _decl_scope_from_ast(
+                                project_root, current_path, name, new_lineno
+                            )
+                        if scope is None:
+                            active_stack = new_stack if prefix == "+" else old_stack
+                            enclosers = [k for ind, k in active_stack if ind < indent]
+                            if "function" in enclosers:
+                                scope = "function"
+                            elif "private_class" in enclosers:
+                                scope = "private_class"
+                            elif enclosers:
+                                scope = enclosers[-1]
+                    if scope in ("function", "private_class"):
+                        allow = False
+                    else:
+                        is_public = (
+                            _is_public_name(name)
+                            if (is_class or scope == "module")
+                            else _is_public_member_name(name)
+                        )
+                        allow = is_public
+                if allow:
+                    delta = _paren_delta(text)
+                    if delta > 0:
+                        if changed:
+                            return True
+                        active, depth = True, delta
+        if not skip_for_test:
+            decl_here = _DECL_RE.match(text)
+            if decl_here is not None:
+                indent_here = len(text) - len(text.lstrip())
+                kind_here = _decl_stack_kind(decl_here)
+                if prefix in (" ", "-"):
+                    while old_stack and old_stack[-1][0] >= indent_here:
+                        old_stack.pop()
+                    old_stack.append((indent_here, kind_here))
+                if prefix in (" ", "+"):
+                    while new_stack and new_stack[-1][0] >= indent_here:
+                        new_stack.pop()
+                    new_stack.append((indent_here, kind_here))
+        if is_hunk_body:
+            if prefix == "+":
+                new_lineno += 1
+                new_rem -= 1
+            elif prefix == "-":
+                old_lineno += 1
+                old_rem -= 1
+            else:
+                old_lineno += 1
+                new_lineno += 1
+                old_rem -= 1
+                new_rem -= 1
+            if old_rem <= 0 and new_rem <= 0:
+                in_hunk = False
     return False
 
 
@@ -1247,10 +1433,15 @@ def evaluate_diff_ast_ratchet(
     # detectors cover (a) the opening line being inside the hunk, (b) the public declaration being
     # named by the `@@ ... @@` context, and (c) the real AST signature span when `project_root` exists.
     multiline_signature_changed = (
-        _changed_within_multiline(diff_text, _PUBLIC_MULTILINE_SIG_RE, public_only=True)
-        or _hunk_header_signature_changed(parsed.hunks)
-        or _ast_public_signature_change_hits(project_root, added)
-        or _ast_public_signature_change_hits(project_root, removed)
+        _changed_within_multiline(
+            diff_text,
+            _PUBLIC_MULTILINE_SIG_RE,
+            public_only=True,
+            project_root=project_root,
+            fallback_path=fallback_path,
+        )
+        or _hunk_header_signature_changed(parsed.hunks, project_root=project_root)
+        or _ast_public_signature_change_hits(project_root, (*added, *removed))
     )
     a1 = (
         added_public_def

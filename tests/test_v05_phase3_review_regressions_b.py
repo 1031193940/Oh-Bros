@@ -5610,3 +5610,572 @@ def test_r10_runtime_is_hydration_managed_path_fails_closed_on_os_walk_error(tmp
 
     monkeypatch.setattr(runtime_mod.os, "walk", fake_walk)
     assert runtime_mod._is_hydration_managed_path(wt, "config/", copied_files, {}) is False
+
+
+# ── R11 Runtime Regressions (Codex Round-11 Part A, Track A2) ───────────────
+
+
+def test_r11_runtime_chained_reparse_target_swap_and_empty_dir_replacement_rejected(tmp_path):
+    wt = tmp_path / "git-wt-r11"
+    wt.mkdir()
+    (wt / ".gitignore").write_text("vendor_cache/\nnode_modules/\n", encoding="utf-8")
+    (wt / "app.py").write_text("x = 1\n", encoding="utf-8")
+    _init_git_repo(wt)
+
+    good_vendor = tmp_path / "good_vendor"
+    good_vendor.mkdir()
+    (good_vendor / "lib.py").write_text("SAFE = True\n", encoding="utf-8")
+    evil_vendor = tmp_path / "evil_vendor"
+    evil_vendor.mkdir()
+    (evil_vendor / "lib.py").write_text("SAFE = False\n", encoding="utf-8")
+
+    good_nm = tmp_path / "good_nm"
+    good_nm.mkdir()
+    (good_nm / "index.js").write_text("module.exports = 1;\n", encoding="utf-8")
+
+    st_vendor = os.lstat(good_vendor.resolve())
+    st_nm = os.lstat(good_nm.resolve())
+
+    # Manifest with both rich identity metadata and legacy (no identity) entries.
+    run_dir = tmp_path / "run_dir_ident"
+    manifest_path = run_dir / "integration" / "hydration" / "hydration_manifest.json"
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "allowed_reparse": [
+                    {
+                        "rel_path": "vendor_cache",
+                        "resolved_target": str(good_vendor.resolve()),
+                        "target_realpath": str(good_vendor.resolve()),
+                        "target_dev": st_vendor.st_dev,
+                        "target_ino": st_vendor.st_ino,
+                        "target_is_dir": True,
+                    }
+                ],
+                "allowed_reparse_targets": {
+                    "vendor_cache": str(good_vendor.resolve()),
+                    "node_modules": str(good_nm.resolve()),
+                },
+                "allowed_reparse_target_identities": {
+                    "node_modules": {
+                        "target_realpath": str(good_nm.resolve()),
+                        "target_dev": st_nm.st_dev,
+                        "target_ino": st_nm.st_ino,
+                        "target_is_dir": True,
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    _copied, approved_targets, target_identities = runtime_mod._load_hydration_managed_paths(
+        run_dir, include_identities=True
+    )
+    assert set(approved_targets.keys()) == {"vendor_cache", "node_modules"}
+    assert target_identities["vendor_cache"]["target_ino"] == st_vendor.st_ino
+    assert target_identities["node_modules"]["target_ino"] == st_nm.st_ino
+
+    vendor_link = wt / "vendor_cache"
+    nm_link = wt / "node_modules"
+    _r10_make_dir_link(good_vendor.resolve(), vendor_link)
+    _r10_make_dir_link(good_nm.resolve(), nm_link)
+
+    try:
+        # Healthy links pass both legacy (no identities) and identity-enforced checks.
+        assert runtime_mod._is_approved_reparse_link(wt, "vendor_cache", approved_targets) is True
+        assert (
+            runtime_mod._is_approved_reparse_link(wt, "vendor_cache", approved_targets, target_identities)
+            is True
+        )
+        assert runtime_mod._git_worktree_unclean(wt, run_dir=run_dir) == []
+
+        # (a1) Chained reparse attack: replace `good_vendor` ITSELF with a junction/symlink to `evil_vendor`
+        # while `wt/vendor_cache` readlink text stays completely unchanged!
+        shutil.rmtree(good_vendor)
+        _r10_make_dir_link(evil_vendor.resolve(), good_vendor)
+
+        # Rejected BOTH on legacy manifests (no target_identities) AND with target_identities!
+        assert runtime_mod._is_approved_reparse_link(wt, "vendor_cache", approved_targets) is False
+        assert (
+            runtime_mod._is_approved_reparse_link(wt, "vendor_cache", approved_targets, target_identities)
+            is False
+        )
+        unclean_chained = runtime_mod._git_worktree_unclean(wt, run_dir=run_dir)
+        assert any("vendor_cache" in entry for entry in unclean_chained), unclean_chained
+
+        # (a2) Recorded target_dev/target_ino/target_is_dir mismatch catches non-link target replacement too.
+        _r10_remove_dir_link(good_vendor)
+        good_vendor.mkdir()
+        wrong_ident = {
+            "vendor_cache": {
+                "target_realpath": str(good_vendor.resolve()),
+                "target_dev": st_vendor.st_dev,
+                "target_ino": st_vendor.st_ino + 999_999,
+                "target_is_dir": True,
+            }
+        }
+        assert runtime_mod._is_approved_reparse_link(wt, "vendor_cache", approved_targets, wrong_ident) is False
+        wrong_type_ident = {
+            "vendor_cache": {
+                "target_realpath": str(good_vendor.resolve()),
+                "target_dev": os.lstat(good_vendor.resolve()).st_dev,
+                "target_ino": os.lstat(good_vendor.resolve()).st_ino,
+                "target_is_dir": False,
+            }
+        }
+        assert (
+            runtime_mod._is_approved_reparse_link(wt, "vendor_cache", approved_targets, wrong_type_ident)
+            is False
+        )
+
+        # (b) Empty real directory replacing an unignored approved reparse link (`node_modules`):
+        # `git status` emits ZERO entries for an empty unignored directory, yet `_git_worktree_unclean`
+        # MUST still catch it via direct manifest verification!
+        wt_unignored = tmp_path / "git-wt-r11-empty-unignored"
+        wt_unignored.mkdir()
+        (wt_unignored / "app.py").write_text("x = 1\n", encoding="utf-8")
+        _init_git_repo(wt_unignored)
+        (wt_unignored / "node_modules").mkdir()  # intentionally EMPTY real directory (not in .gitignore)
+        raw_status = runtime_mod._git(
+            wt_unignored,
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=all",
+            "--ignored=matching",
+            "--no-renames",
+            "-z",
+        )
+        assert raw_status == b""
+        unclean_empty = runtime_mod._git_worktree_unclean(wt_unignored, run_dir=run_dir)
+        assert unclean_empty == ["node_modules (unapproved reparse/replacement)"], unclean_empty
+    finally:
+        for lnk in (vendor_link, nm_link, good_vendor):
+            if os.path.lexists(lnk):
+                if runtime_mod.is_reparse_or_symlink(lnk):
+                    _r10_remove_dir_link(lnk)
+                elif lnk.is_dir():
+                    shutil.rmtree(lnk)
+
+
+def test_r11_runtime_scratch_dir_nested_symlink_rejected(tmp_path, monkeypatch):
+    wt = tmp_path / "git-wt-r11-scratch"
+    wt.mkdir()
+    (wt / ".gitignore").write_text("__pycache__/\n.pytest_cache/\n", encoding="utf-8")
+    (wt / "app.py").write_text("x = 1\n", encoding="utf-8")
+    _init_git_repo(wt)
+
+    outside = tmp_path / "outside_secret"
+    outside.mkdir()
+    (outside / "secret.txt").write_text("SECRET\n", encoding="utf-8")
+
+    # (a) Gitignored collapsed scratch dir `!! __pycache__/` with nested unauthorized symlink/junction MUST fail.
+    pycache = wt / "__pycache__"
+    nested = pycache / "sub"
+    nested.mkdir(parents=True)
+    (pycache / "app.cpython-312.pyc").write_text("pyc\n", encoding="utf-8")
+    assert runtime_mod._git_worktree_unclean(wt) == []
+
+    evil_link = nested / "evil_link"
+    _r10_make_dir_link(outside, evil_link)
+    try:
+        unclean_ignored = runtime_mod._git_worktree_unclean(wt)
+        assert any("__pycache__" in entry for entry in unclean_ignored), unclean_ignored
+    finally:
+        if os.path.lexists(evil_link):
+            _r10_remove_dir_link(evil_link)
+
+    assert runtime_mod._git_worktree_unclean(wt) == []
+
+    # (b) Unignored scratch dir containing a nested symlink/junction is ALSO rejected (including ancestor link).
+    wt2 = tmp_path / "git-wt-r11-scratch-unignored"
+    wt2.mkdir()
+    (wt2 / "app.py").write_text("x = 1\n", encoding="utf-8")
+    _init_git_repo(wt2)
+    pc2 = wt2 / "__pycache__"
+    pc2.mkdir()
+    (pc2 / "ok.pyc").write_text("ok\n", encoding="utf-8")
+    assert runtime_mod._git_worktree_unclean(wt2) == []
+
+    evil_link2 = pc2 / "sneaky"
+    _r10_make_dir_link(outside, evil_link2)
+    try:
+        unclean_unignored = runtime_mod._git_worktree_unclean(wt2)
+        assert any("__pycache__" in entry for entry in unclean_unignored), unclean_unignored
+    finally:
+        if os.path.lexists(evil_link2):
+            _r10_remove_dir_link(evil_link2)
+
+    # (c) Walk error inside a collapsed scratch dir (`!! .pytest_cache/`) fails closed.
+    pytest_cache = wt / ".pytest_cache"
+    pytest_cache.mkdir()
+    (pytest_cache / "README.md").write_text("cache\n", encoding="utf-8")
+    assert runtime_mod._git_worktree_unclean(wt) == []
+
+    orig_walk = runtime_mod.os.walk
+
+    def failing_walk(top, topdown=True, onerror=None, followlinks=False):
+        if Path(top) == pytest_cache:
+            yield (str(pytest_cache), ["locked"], ["README.md"])
+            if onerror is not None:
+                onerror(PermissionError(13, "Permission denied", str(pytest_cache / "locked")))
+            return
+        yield from orig_walk(top, topdown=topdown, onerror=onerror, followlinks=followlinks)
+
+    monkeypatch.setattr(runtime_mod.os, "walk", failing_walk)
+    unclean_walk_err = runtime_mod._git_worktree_unclean(wt)
+    assert any(".pytest_cache" in entry for entry in unclean_walk_err), unclean_walk_err
+
+
+def test_r11_runtime_resume_rejects_succeeded_task_with_failed_check_or_observed_json_tampering(
+    repo, tmp_path, monkeypatch
+):
+    db, paths = harness.db(), resolve_paths()
+    runtime = AutonomousDagRuntime()
+
+    def _seed_checkpoint(run_id: str, plan: PartitionPlan, task_map: dict[str, str]) -> None:
+        cp = paths.runs_dir / run_id / "runtime_state.json"
+        cp.parent.mkdir(parents=True, exist_ok=True)
+        cp.write_text(
+            json.dumps(
+                {
+                    "run_id": run_id,
+                    "plan": plan.model_dump(mode="json"),
+                    "task_map": task_map,
+                    "state": DagRunState(run_id=run_id, status="running").model_dump(mode="json"),
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    # Case (a): Persisted SUCCEEDED row with `checks[].passed == False` MUST interrupt on resume_run.
+    run_chk = "r-r11-resume-failed-check"
+    s_a = _slice("slice_a", write_scope=["a.txt"])
+    plan_chk = validate_and_partition_feature(
+        run_id=run_chk, project_root=str(repo), objective="resume failed check guard", slices=[s_a]
+    )
+    t_chk = _prepare_slice_task(db, run_id=run_chk, request_id="slice_a", project_root=repo, module=s_a)
+    tid_chk = str(t_chk["task_id"])
+    wt_chk = tmp_path / "wt-r11-chk"
+    shutil.copytree(repo, wt_chk)
+    _commit_worker_result(
+        db,
+        run_id=run_chk,
+        task_id=tid_chk,
+        worker_dir=wt_chk,
+        write_files={"a.txt": "ok\n"},
+        state=TaskState.SUCCEEDED,
+        observed_overrides={
+            "checks": [VerificationCheckResult(id="probe", cmd=AC.check or "", exit_code=1, passed=False)],
+        },
+    )
+    _seed_checkpoint(run_chk, plan_chk, {"slice_a": tid_chk})
+
+    called_chk: list[str] = []
+    res_chk = runtime.resume_run(
+        run_chk,
+        ledger=db,
+        paths=paths,
+        executor_fn=lambda tid: called_chk.append(tid),  # type: ignore[arg-type, return-value]
+        max_workers=1,
+    )
+    assert res_chk.status == "interrupted_one_way_door"
+    assert res_chk.batch_verified is False
+    assert res_chk.interrupt is not None
+    assert res_chk.interrupt.reason == "delivery_gate_unmet"
+    assert res_chk.interrupt.task_id == tid_chk
+    assert called_chk == []
+    assert tid_chk not in res_chk.completed_tasks
+    assert db.get_task(tid_chk)["state"] == TaskState.SUCCEEDED.value
+
+    # Case (b): Persisted SUCCEEDED row with clean `result_json` but tampered independent `observed_json`
+    # MUST interrupt with `scope_or_tampering_violation` on resume_run (never auto-accept).
+    run_obs = "r-r11-resume-obs-tamper"
+    plan_obs = validate_and_partition_feature(
+        run_id=run_obs, project_root=str(repo), objective="resume observed_json guard", slices=[s_a]
+    )
+    t_obs = _prepare_slice_task(db, run_id=run_obs, request_id="slice_a", project_root=repo, module=s_a)
+    tid_obs = str(t_obs["task_id"])
+    wt_obs = tmp_path / "wt-r11-obs"
+    shutil.copytree(repo, wt_obs)
+    _commit_worker_result(
+        db,
+        run_id=run_obs,
+        task_id=tid_obs,
+        worker_dir=wt_obs,
+        write_files={"a.txt": "ok\n"},
+        state=TaskState.SUCCEEDED,
+    )
+    _seed_checkpoint(run_obs, plan_obs, {"slice_a": tid_obs})
+
+    tampered_obs_json = json.dumps(
+        {
+            "agent_id": "codex",
+            "family": "openai",
+            "cwd": str(wt_obs),
+            "exit_code": 0,
+            "duration_s": 0.05,
+            "test_tampering_detected": True,
+            "tampered_files": ["tests/test_probe.py"],
+        }
+    )
+    orig_list_tasks = db.list_tasks
+    orig_get_task = db.get_task
+
+    def _inject_obs(row: dict[str, object] | None) -> dict[str, object] | None:
+        if row is not None and row.get("task_id") == tid_obs:
+            enriched = dict(row)
+            enriched["observed_json"] = tampered_obs_json
+            return enriched
+        return row
+
+    monkeypatch.setattr(
+        db,
+        "list_tasks",
+        lambda rid: [_inject_obs(r) for r in orig_list_tasks(rid)],
+    )
+    monkeypatch.setattr(db, "get_task", lambda tid: _inject_obs(orig_get_task(tid)))
+
+    called_obs: list[str] = []
+    res_obs = runtime.resume_run(
+        run_obs,
+        ledger=db,
+        paths=paths,
+        executor_fn=lambda tid: called_obs.append(tid),  # type: ignore[arg-type, return-value]
+        max_workers=1,
+    )
+    assert res_obs.status == "interrupted_one_way_door"
+    assert res_obs.batch_verified is False
+    assert res_obs.interrupt is not None
+    assert res_obs.interrupt.reason == "scope_or_tampering_violation"
+    assert res_obs.interrupt.task_id == tid_obs
+    assert called_obs == []
+    assert tid_obs not in res_obs.completed_tasks
+    assert orig_get_task(tid_obs)["state"] == TaskState.SUCCEEDED.value
+
+
+def test_r11_runtime_meson_options_txt_not_doc_exempt():
+    build_manifests = (
+        "meson_options.txt",
+        "sub/meson_options.txt",
+        "MESON_OPTIONS.TXT",
+        "meson.build",
+        "meson.options",
+        "vcpkg.json",
+        "conanfile.txt",
+        "go.mod",
+        "go.sum",
+        "Cargo.toml",
+        "Cargo.lock",
+        "package.json",
+        "package-lock.json",
+        "pnpm-lock.yaml",
+        "yarn.lock",
+        "pom.xml",
+        "build.gradle",
+        "build.gradle.kts",
+        "settings.gradle",
+        "settings.gradle.kts",
+    )
+    for rel in build_manifests:
+        assert runtime_mod._is_build_or_dependency_path(rel) is True, rel
+        assert runtime_mod._is_doc_only_path(rel) is False, rel
+
+    # Regular plain-text documentation remains doc-only.
+    assert runtime_mod._is_doc_only_path("docs/notes.txt") is True
+
+    # Missing diff AND binary diff on uncontracted `meson_options.txt` (and `conanfile.txt`) fail closed.
+    for rel in ("meson_options.txt", "sub/meson_options.txt", "conanfile.txt", "package.json", "Cargo.toml"):
+        brief = TaskBrief(goal="update build manifest", risk=RiskLevel.LOW, write_scope=[rel], access=AccessMode.WRITE)
+        owd_missing = detect_one_way_door(
+            task_row={"task_id": "t-r11-meson-missing", "state": "succeeded"},
+            observed=_obs(diff_files=[rel]),
+            brief=brief,
+            contract_paths=["unrelated.py"],
+            diff_text="",
+        )
+        assert owd_missing is not None and owd_missing.reason == "uncontracted_api_or_security", rel
+        assert owd_missing.escalation_payload.get("missing_diff_evidence") is True
+
+        binary_section = f"diff --git a/{rel} b/{rel}\nBinary files a/{rel} and b/{rel} differ\n"
+        owd_binary = detect_one_way_door(
+            task_row={"task_id": "t-r11-meson-bin", "state": "succeeded"},
+            observed=_obs(diff_files=[rel]),
+            brief=brief,
+            contract_paths=["unrelated.py"],
+            diff_text=binary_section,
+        )
+        assert owd_binary is not None and owd_binary.reason == "uncontracted_api_or_security", rel
+        assert rel in owd_binary.escalation_payload.get("uninspectable_binary_paths", []), rel
+
+
+def test_r11_runtime_porcelain_z_preserves_literal_backslashes(tmp_path, monkeypatch):
+    wt = tmp_path / "wt-r11-backslash"
+    wt.mkdir()
+    (wt / "config").mkdir()
+    (wt / "config" / ".env.local").write_text("A=1\n", encoding="utf-8")
+
+    # Literal backslashes in POSIX filenames MUST NOT be converted to `/` path separators.
+    assert runtime_mod._clean_raw_rel("notes\\__pycache__\\memo") == "notes\\__pycache__\\memo"
+    assert runtime_mod._is_untracked_scratch_path("notes\\__pycache__\\memo") is False
+    assert runtime_mod._is_untracked_scratch_path("notes\\node_modules\\readme.txt") is False
+    assert (
+        runtime_mod._is_hydration_managed_path(wt, "config\\.env.local", {"config/.env.local"}, {})
+        is False
+    )
+
+    run_dir = tmp_path / "run-r11-bs"
+    manifest = run_dir / "integration" / "hydration" / "hydration_manifest.json"
+    manifest.parent.mkdir(parents=True, exist_ok=True)
+    manifest.write_text(json.dumps({"copied_env_files": ["config/.env.local"]}), encoding="utf-8")
+
+    raw_z = (
+        b"?? notes\\__pycache__\\memo\0"
+        b"?? notes\\node_modules\\readme.txt\0"
+        b"?? config\\.env.local\0"
+        b"?? config/.env.local\0"
+    )
+    monkeypatch.setattr(runtime_mod, "_git", lambda _wt, *_args, **_kw: raw_z)
+
+    unclean = runtime_mod._git_worktree_unclean(wt, run_dir=run_dir)
+    assert "?? notes\\__pycache__\\memo" in unclean, unclean
+    assert "?? notes\\node_modules\\readme.txt" in unclean, unclean
+    assert "?? config\\.env.local" in unclean, unclean
+    assert "?? config/.env.local" not in unclean, unclean
+
+
+def test_r11_runtime_huge_int_duration_s_returns_structured_interrupt_not_overflow(repo):
+    huge = 10**400
+    assert (
+        runtime_mod._is_valid_raw_observed({"exit_code": 0, "cwd": "/wt", "duration_s": huge})
+        is False
+    )
+    assert (
+        runtime_mod._is_valid_raw_observed({"exit_code": 0, "cwd": "/wt", "duration_s": -huge})
+        is False
+    )
+
+    db = harness.db()
+    run_id = "r-r11-huge-duration"
+    s_a = _slice("slice_a", write_scope=["a.txt"])
+    t_a = _prepare_slice_task(db, run_id=run_id, request_id="slice_a", project_root=repo, module=s_a)
+    tid_a = str(t_a["task_id"])
+
+    def exec_huge_duration(tid: str):
+        return SimpleNamespace(
+            run_id=run_id,
+            task_id=tid,
+            attempt=1,
+            state=TaskState.SUCCEEDED,
+            claimed=ClaimedReport(status="done"),
+            observed={
+                "agent_id": "codex",
+                "family": "openai",
+                "cwd": "/wt",
+                "exit_code": 0,
+                "duration_s": huge,
+            },
+        )
+
+    _res, _rows, owd = AutonomousDagRuntime._run_wave_bounded(
+        ready=["slice_a"],
+        task_map={"slice_a": tid_a},
+        executor=exec_huge_duration,
+        max_workers=1,
+        ledger=db,
+        contract_paths=[],
+        run_id=run_id,
+    )
+    assert owd is not None
+    assert owd.reason == "delivery_gate_unmet"
+    assert owd.task_id == tid_a
+
+
+def test_r11_runtime_on_task_complete_error_not_invoked_twice_and_never_masks_base_exception(
+    repo, monkeypatch
+):
+    db = harness.db()
+    run_id = "r-r11-on-complete-guard"
+    s_a = _slice("slice_a", write_scope=["a.txt"])
+    s_b = _slice("slice_b", write_scope=["b.txt"])
+    t_a = _prepare_slice_task(db, run_id=run_id, request_id="slice_a", project_root=repo, module=s_a)
+    t_b = _prepare_slice_task(db, run_id=run_id, request_id="slice_b", project_root=repo, module=s_b)
+    tid_a, tid_b = str(t_a["task_id"]), str(t_b["task_id"])
+
+    # (a) Exception originating from `on_task_complete` MUST invoke callback ONCE and propagate cleanly.
+    release_b = Event()
+    calls_a: list[int] = []
+
+    def exec_a_fast_b_wait(tid: str) -> TaskExecutionResult:
+        if tid == tid_b:
+            release_b.wait(timeout=5.0)
+        return TaskExecutionResult(
+            run_id=run_id,
+            task_id=tid,
+            attempt=1,
+            state=TaskState.SUCCEEDED,
+            observed=_obs(str(repo), diff_files=["a.txt" if tid == tid_a else "b.txt"]),
+            claimed=ClaimedReport(status="done"),
+        )
+
+    def failing_on_complete() -> None:
+        calls_a.append(1)
+        raise RuntimeError("primary checkpoint write error")
+
+    try:
+        with pytest.raises(RuntimeError, match="primary checkpoint write error"):
+            AutonomousDagRuntime._run_wave_bounded(
+                ready=["slice_a", "slice_b"],
+                task_map={"slice_a": tid_a, "slice_b": tid_b},
+                executor=exec_a_fast_b_wait,
+                max_workers=2,
+                ledger=db,
+                contract_paths=[],
+                run_id=run_id,
+                on_task_complete=failing_on_complete,
+            )
+    finally:
+        release_b.set()
+    assert calls_a == [1]
+
+    # (b) `SystemExit` followed by a failing cleanup `on_task_complete` MUST invoke cleanup ONCE
+    # and STILL propagate the original `SystemExit` (never masked by the secondary error).
+    calls_b: list[int] = []
+    release_b2 = Event()
+
+    def exec_wait_b2(tid: str) -> TaskExecutionResult:
+        release_b2.wait(timeout=5.0)
+        return TaskExecutionResult(
+            run_id=run_id,
+            task_id=tid,
+            attempt=1,
+            state=TaskState.SUCCEEDED,
+            observed=_obs(str(repo)),
+            claimed=ClaimedReport(status="done"),
+        )
+
+    def raise_system_exit(_fs, **_kw):
+        raise SystemExit(42)
+
+    def failing_cleanup() -> None:
+        calls_b.append(1)
+        raise OSError("secondary cleanup checkpoint failure")
+
+    monkeypatch.setattr(runtime_mod, "wait", raise_system_exit)
+    try:
+        with pytest.raises(SystemExit) as exc_info:
+            AutonomousDagRuntime._run_wave_bounded(
+                ready=["slice_a", "slice_b"],
+                task_map={"slice_a": tid_a, "slice_b": tid_b},
+                executor=exec_wait_b2,
+                max_workers=2,
+                ledger=db,
+                contract_paths=[],
+                run_id=run_id,
+                on_task_complete=failing_cleanup,
+            )
+    finally:
+        release_b2.set()
+    assert exc_info.value.code == 42
+    assert calls_b == [1]

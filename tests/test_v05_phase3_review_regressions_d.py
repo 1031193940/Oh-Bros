@@ -3968,14 +3968,14 @@ def test_report_submit_running_non_git_scandir_permission_error_returns_structur
     b_after_modern = ledger.get_task(task_b)
     assert b_after_modern is not None and b_after_modern["state"] == TaskState.RUNNING.value
 
-    # 2. Legacy hints path (no `integration_snapshot_digest`): `_filtered_snapshot_hashes` raises.
+    # 2. Legacy hints path (no `integration_snapshot_digest`): bounded snapshot hashing raises.
     meta_b = paths.runs_dir / run_id / "tasks" / task_b / "native_workspace.json"
     hints = json.loads(meta_b.read_text(encoding="utf-8"))
     hints.pop("integration_snapshot_digest", None)
     meta_b.write_text(json.dumps(hints), encoding="utf-8")
 
     with monkeypatch.context() as mp:
-        mp.setattr(mcp_server.native_verify, "_filtered_snapshot_hashes", deny_scandir)
+        mp.setattr(mcp_server.runner, "_bounded_filtered_snapshot_hashes", deny_scandir)
         reply_legacy = json.loads(
             mcp_server.oh_bros_report_submit(
                 run_id, task_b, "## Status\ndone\n## Summary\nperm legacy", files_touched=["app.py"]
@@ -4176,3 +4176,389 @@ def test_r10_submit_native_result_rejects_mismatched_expected_upstream_commit_ev
         expected_integration_seq=current_seq,
     )
     assert sub_empty["state"] == TaskState.SUCCEEDED.value
+
+
+def test_r11_submit_native_result_rejects_missing_base_commit_when_git_upstream_integrated(
+    repo: Path,
+) -> None:
+    """R11 MEDIUM #12: empty `base_commit_used` + empty `expected_upstream_commit` fails closed for Git upstream."""
+    paths = resolve_paths()
+    ledger = Ledger(paths.db_path)
+
+    # 1. Git upstream integrated with commit H1 at seq = 1:
+    #    dependent write task with empty base_commit_used and expected_upstream_commit=None must fail closed.
+    run_git = "r-r11-missing-base-commit-git"
+    h1 = "c" * 40
+    a_row, _ = ledger.prepare_task(
+        run_id=run_git,
+        request_id="up-git-a",
+        project_root=str(repo),
+        brief=TaskBrief(
+            goal="upstream git write A",
+            risk=RiskLevel.LOW,
+            access=AccessMode.WRITE,
+            write_scope=["a.py"],
+            acceptance_criteria=[],
+        ),
+        agent_id="native:self",
+        family="google",
+        model="gemini",
+        effort="high",
+    )
+    task_a = str(a_row["task_id"])
+    ledger.submit_native_result(
+        TaskExecutionResult(
+            run_id=run_git,
+            task_id=task_a,
+            attempt=1,
+            state=TaskState.SUCCEEDED,
+            claimed=ClaimedReport(status="done", summary="a h1"),
+            observed=ObservedReport(
+                agent_id="native:self", family="google", cwd=str(repo), exit_code=0, duration_s=0.1
+            ),
+        )
+    )
+    a_rev = int(ledger.get_task(task_a)["revision"])  # type: ignore[index]
+    ledger.record_decision(
+        run_id=run_git,
+        task_id=task_a,
+        expected_revision=a_rev,
+        decision=DecisionKind.ACCEPT,
+        feedback="ok",
+    )
+    ledger.mark_task_integrated(run_id=run_git, task_id=task_a, status="merged", commit_sha=h1)
+    assert int(ledger.list_integrations(run_git)[-1]["seq"]) == 1
+
+    b_row, _ = ledger.prepare_task(
+        run_id=run_git,
+        request_id="down-git-b",
+        project_root=str(repo),
+        brief=TaskBrief(
+            goal="downstream write B without base_commit_used",
+            risk=RiskLevel.LOW,
+            access=AccessMode.WRITE,
+            write_scope=["b.py"],
+            depends_on=[task_a],
+            acceptance_criteria=[],
+        ),
+        agent_id="native:self",
+        family="google",
+        model="gemini",
+        effort="high",
+    )
+    task_b = str(b_row["task_id"])
+    ledger.set_task_base_commit_used(task_b, "")
+    acked_b = ledger.ack_native_task(run_git, task_b)
+    assert acked_b["state"] == TaskState.RUNNING.value
+
+    res_b = TaskExecutionResult(
+        run_id=run_git,
+        task_id=task_b,
+        attempt=int(acked_b["attempt"]),
+        state=TaskState.SUCCEEDED,
+        claimed=ClaimedReport(status="done", summary="missing base commit"),
+        observed=ObservedReport(
+            agent_id="native:self", family="google", cwd=str(repo), exit_code=0, duration_s=0.1
+        ),
+    )
+    with pytest.raises(
+        ConflictError,
+        match=rf"stale_upstream_integration: missing base_commit_used.*{h1[:12]}",
+    ):
+        ledger.submit_native_result(
+            res_b,
+            expected_upstream_commit=None,
+            expected_integration_seq=1,
+        )
+    b_after = ledger.get_task(task_b)
+    assert b_after is not None and b_after["state"] == TaskState.RUNNING.value
+
+    with pytest.raises(
+        ConflictError,
+        match=rf"stale_upstream_integration: missing base_commit_used.*{h1[:12]}",
+    ):
+        ledger.submit_native_result(
+            res_b,
+            expected_upstream_commit=None,
+            expected_integration_seq=None,
+        )
+    b_after_noseq = ledger.get_task(task_b)
+    assert b_after_noseq is not None and b_after_noseq["state"] == TaskState.RUNNING.value
+
+    with pytest.raises(
+        ConflictError,
+        match=rf"stale_upstream_integration: missing base_commit_used.*{h1[:12]}",
+    ):
+        ledger.submit_native_result(
+            res_b,
+            expected_upstream_commit="   ",
+            expected_integration_seq=1,
+        )
+    b_after_ws = ledger.get_task(task_b)
+    assert b_after_ws is not None and b_after_ws["state"] == TaskState.RUNNING.value
+
+    # 2. Non-Git upstream integration (`commit_sha=None`, `seq=1`):
+    #    empty `base_commit_used` with matching `expected_integration_seq=1` still succeeds cleanly.
+    run_ng = "r-r11-missing-base-commit-nongit"
+    ng_a_row, _ = ledger.prepare_task(
+        run_id=run_ng,
+        request_id="up-ng-a",
+        project_root=str(repo),
+        brief=TaskBrief(
+            goal="upstream non-git write A",
+            risk=RiskLevel.LOW,
+            access=AccessMode.WRITE,
+            write_scope=["a.py"],
+            acceptance_criteria=[],
+        ),
+        agent_id="native:self",
+        family="google",
+        model="gemini",
+        effort="high",
+    )
+    ng_task_a = str(ng_a_row["task_id"])
+    ledger.submit_native_result(
+        TaskExecutionResult(
+            run_id=run_ng,
+            task_id=ng_task_a,
+            attempt=1,
+            state=TaskState.SUCCEEDED,
+            claimed=ClaimedReport(status="done", summary="ng a"),
+            observed=ObservedReport(
+                agent_id="native:self", family="google", cwd=str(repo), exit_code=0, duration_s=0.1
+            ),
+        )
+    )
+    ng_a_rev = int(ledger.get_task(ng_task_a)["revision"])  # type: ignore[index]
+    ledger.record_decision(
+        run_id=run_ng,
+        task_id=ng_task_a,
+        expected_revision=ng_a_rev,
+        decision=DecisionKind.ACCEPT,
+        feedback="ok",
+    )
+    ledger.mark_task_integrated(run_id=run_ng, task_id=ng_task_a, status="merged", commit_sha=None)
+    assert int(ledger.list_integrations(run_ng)[-1]["seq"]) == 1
+
+    ng_b_row, _ = ledger.prepare_task(
+        run_id=run_ng,
+        request_id="down-ng-b",
+        project_root=str(repo),
+        brief=TaskBrief(
+            goal="downstream non-git write B",
+            risk=RiskLevel.LOW,
+            access=AccessMode.WRITE,
+            write_scope=["b.py"],
+            depends_on=[ng_task_a],
+            acceptance_criteria=[],
+        ),
+        agent_id="native:self",
+        family="google",
+        model="gemini",
+        effort="high",
+    )
+    ng_task_b = str(ng_b_row["task_id"])
+    ledger.set_task_base_commit_used(ng_task_b, "")
+    acked_ng_b = ledger.ack_native_task(run_ng, ng_task_b)
+    res_ng_b = TaskExecutionResult(
+        run_id=run_ng,
+        task_id=ng_task_b,
+        attempt=int(acked_ng_b["attempt"]),
+        state=TaskState.SUCCEEDED,
+        claimed=ClaimedReport(status="done", summary="non-git ok"),
+        observed=ObservedReport(
+            agent_id="native:self", family="google", cwd=str(repo), exit_code=0, duration_s=0.1
+        ),
+    )
+    with pytest.raises(ConflictError, match="integration_log advanced"):
+        ledger.submit_native_result(
+            res_ng_b,
+            expected_upstream_commit=None,
+            expected_integration_seq=0,
+        )
+    sub_ng_b = ledger.submit_native_result(
+        res_ng_b,
+        expected_upstream_commit=None,
+        expected_integration_seq=1,
+    )
+    assert sub_ng_b["state"] == TaskState.SUCCEEDED.value
+
+
+def test_r11_mcp_legacy_non_git_stale_check_preflights_and_excludes_baseline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R11 MEDIUM #11: legacy non-Git stale check preflights `current_baseline` and honors excludes/budgets."""
+    harness.repo.__wrapped__(tmp_path, monkeypatch)  # type: ignore[attr-defined]
+    project = tmp_path / "nongit-r11-legacy-budget"
+    project.mkdir()
+    (project / ".oh-bros.yaml").write_text(
+        (
+            "version: 1\n"
+            "hydration:\n"
+            "  mode: none\n"
+            "verification:\n"
+            "  baseline_required: false\n"
+            "snapshot_exclude:\n"
+            "  - 'cache/**'\n"
+            "  - '*.tmpcache'\n"
+            "max_snapshot_files: 6\n"
+            "max_snapshot_bytes: 512\n"
+        ),
+        encoding="utf-8",
+    )
+    (project / "app.py").write_text("APP = 'v0'\n", encoding="utf-8")
+    (project / "other.py").write_text("OTHER = 'v0'\n", encoding="utf-8")
+
+    paths = resolve_paths()
+    ledger = Ledger(paths.db_path)
+    run_id = "r-r11-legacy-nongit-budget"
+
+    up_prep = harness.ok(
+        json.loads(
+            mcp_server.oh_bros_prepare(
+                run_id,
+                "upstream-a",
+                str(project),
+                "non-git upstream",
+                role="implement",
+                risk="low",
+                access="write",
+                agent="native:self",
+                write_scope=["other.py"],
+                acceptance_criteria=[],
+            )
+        )
+    )
+    upstream = str(up_prep["task_id"])
+    (Path(str(up_prep["worktree_path"])) / "other.py").write_text("OTHER = 'S1'\n", encoding="utf-8")
+    harness.ok(json.loads(mcp_server.oh_bros_report_submit(run_id, upstream, "## Status\ndone\n## Summary\ns1")))
+    up_rev = int(ledger.get_task(upstream)["revision"])  # type: ignore[index]
+    harness.ok(json.loads(mcp_server.oh_bros_decide(run_id, upstream, up_rev, "accept")))
+
+    b_prep = harness.ok(
+        json.loads(
+            mcp_server.oh_bros_prepare(
+                run_id,
+                "downstream-b",
+                str(project),
+                "non-git downstream",
+                role="implement",
+                risk="low",
+                access="write",
+                agent="native:self",
+                write_scope=["app.py"],
+                depends_on=[upstream],
+                acceptance_criteria=[],
+            )
+        )
+    )
+    task_b = str(b_prep["task_id"])
+    b_wt = Path(str(b_prep["worktree_path"]))
+    ack_b = harness.ok(json.loads(mcp_server.oh_bros_native_ack(run_id, task_b)))
+    assert ack_b["state"] == TaskState.RUNNING.value
+    rev_before = int(ack_b["revision"])
+    (b_wt / "app.py").write_text("APP = 'edited'\n", encoding="utf-8")
+
+    # Force the legacy fallback branch (no `integration_snapshot_digest` in hints).
+    run_dir = paths.runs_dir / run_id
+    task_dir = run_dir / "tasks" / task_b
+    meta_b = task_dir / "native_workspace.json"
+    hints = json.loads(meta_b.read_text(encoding="utf-8"))
+    hints.pop("integration_snapshot_digest", None)
+    meta_b.write_text(json.dumps(hints), encoding="utf-8")
+
+    run_row = ledger.get_run(run_id)
+    assert run_row is not None
+    int_snap = mcp_server.native_verify._resolve_non_git_integration_snapshot(run_row, run_dir, paths=paths)
+    assert int_snap is not None
+    current_baseline = mcp_server.native_verify._resolve_non_git_task_baseline(task_dir, run_dir, b_wt)
+    assert current_baseline.is_dir()
+
+    # 1. `current_baseline` exceeding `max_snapshot_bytes` fails fast in preflight BEFORE hashing.
+    oversized = current_baseline / "huge.bin"
+    oversized.write_bytes(b"Z" * 1024)
+    hash_spy = Mock(wraps=mcp_server.runner._bounded_filtered_snapshot_hashes)
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(mcp_server.runner, "_bounded_filtered_snapshot_hashes", hash_spy)
+            reply_bytes = json.loads(
+                mcp_server.oh_bros_report_submit(
+                    run_id, task_b, "## Status\ndone\n## Summary\nbytes overflow", files_touched=["app.py"]
+                )
+            )
+        assert reply_bytes["ok"] is False
+        assert "stale_upstream_integration" in reply_bytes["error"]
+        assert reply_bytes["state"] == TaskState.RUNNING.value
+        assert reply_bytes["revision"] == rev_before
+        assert hash_spy.call_count == 0
+        b_after_bytes = ledger.get_task(task_b)
+        assert b_after_bytes is not None and b_after_bytes["state"] == TaskState.RUNNING.value
+
+        # Defense-in-depth: even if preflight is skipped (TOCTOU growth), bounded hashing still rejects.
+        with monkeypatch.context() as mp:
+            mp.setattr(mcp_server, "preflight_snapshot_budget", lambda *args, **kwargs: (0, 0))
+            reply_toctou = json.loads(
+                mcp_server.oh_bros_report_submit(
+                    run_id, task_b, "## Status\ndone\n## Summary\ntoctou overflow", files_touched=["app.py"]
+                )
+            )
+        assert reply_toctou["ok"] is False
+        assert "stale_upstream_integration" in reply_toctou["error"]
+        b_after_toctou = ledger.get_task(task_b)
+        assert b_after_toctou is not None and b_after_toctou["state"] == TaskState.RUNNING.value
+    finally:
+        oversized.unlink(missing_ok=True)
+
+    # 2. `current_baseline` exceeding `max_snapshot_files` fails fast in preflight BEFORE hashing.
+    extra_files = [current_baseline / f"extra_{idx}.txt" for idx in range(7)]
+    hash_spy_files = Mock(wraps=mcp_server.runner._bounded_filtered_snapshot_hashes)
+    try:
+        for path in extra_files:
+            path.write_text("x\n", encoding="utf-8")
+        with monkeypatch.context() as mp:
+            mp.setattr(mcp_server.runner, "_bounded_filtered_snapshot_hashes", hash_spy_files)
+            reply_files = json.loads(
+                mcp_server.oh_bros_report_submit(
+                    run_id, task_b, "## Status\ndone\n## Summary\nfiles overflow", files_touched=["app.py"]
+                )
+            )
+        assert reply_files["ok"] is False
+        assert "stale_upstream_integration" in reply_files["error"]
+        assert reply_files["state"] == TaskState.RUNNING.value
+        assert reply_files["revision"] == rev_before
+        assert hash_spy_files.call_count == 0
+    finally:
+        for path in extra_files:
+            path.unlink(missing_ok=True)
+
+    # 3. Excluded files matching `contract.snapshot_exclude` in `current_baseline` and `int_snap`
+    #    are skipped by both preflight and bounded hashing (no budget failure and no false staleness).
+    (current_baseline / "cache").mkdir(exist_ok=True)
+    (current_baseline / "cache" / "base_only.bin").write_bytes(b"B" * 2048)
+    (current_baseline / "local.tmpcache").write_bytes(b"L" * 2048)
+    (int_snap / "cache").mkdir(exist_ok=True)
+    (int_snap / "cache" / "int_only.bin").write_bytes(b"I" * 2048)
+
+    task_row = ledger.get_task(task_b)
+    assert task_row is not None
+    brief_b = TaskBrief.model_validate_json(str(task_row["brief_json"]))
+    assert (
+        mcp_server._check_running_native_upstream_stale(
+            task_row, run_row, brief_b, ledger=ledger, paths=paths
+        )
+        is None
+    )
+
+    # Mirror baseline's excluded files into the worktree while keeping a different excluded file in `int_snap`
+    # so end-to-end `oh_bros_report_submit` exercises both pre-verify and post-verify legacy stale checks.
+    (b_wt / "cache").mkdir(exist_ok=True)
+    (b_wt / "cache" / "base_only.bin").write_bytes(b"B" * 2048)
+    (b_wt / "local.tmpcache").write_bytes(b"L" * 2048)
+
+    ok_reply = json.loads(
+        mcp_server.oh_bros_report_submit(
+            run_id, task_b, "## Status\ndone\n## Summary\nexcluded cache ok", files_touched=["app.py"]
+        )
+    )
+    assert ok_reply["ok"] is True, ok_reply
+    assert ok_reply["state"] == TaskState.SUCCEEDED.value

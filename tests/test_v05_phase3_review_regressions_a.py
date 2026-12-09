@@ -2810,7 +2810,7 @@ def test_r8_git_merge_recovers_after_crash_between_apply_index_and_commit(repo, 
         cwd: Path, *args: str, index: Path | None = None, stdin: bytes | None = None
     ) -> bytes:
         nonlocal crashed_commit
-        if not crashed_commit and "commit" in args:
+        if not crashed_commit and ("commit" in args or "commit-tree" in args):
             crashed_commit = True
             raise _SimulatedCrash("simulated kill right before git commit")
         return real_git(cwd, *args, index=index, stdin=stdin)
@@ -3667,7 +3667,7 @@ def test_r10_normal_merge_failure_rollback_preserves_unrelated_operator_edit(rep
         nonlocal commit_failed
         if args and args[0] == "reset" and "--hard" in args:
             hard_resets_commit.append(args)
-        if not commit_failed and "commit" in args:
+        if not commit_failed and ("commit" in args or "commit-tree" in args):
             commit_failed = True
             # Operator edits unrelated file right before `git commit` fails.
             (int_wt / "independent.txt").write_text("operator-commit-race\n", encoding="utf-8")
@@ -4098,6 +4098,976 @@ def test_r10_ratchet_dotted_setter_and_ast_class_header_scope_filtering(tmp_path
     )
     assert "A1" in cls_ast_out.matched_triggers
     assert cls_ast_out.risk_after == RiskLevel.HIGH
+
+
+# ── R11 Part A: Conflict hash, temp-index abort, mode attribution, no reset --hard,
+#    CAS commit-tree, isolated dep copy + HEAD check, chained reparse identity,
+#    fail-closed walk/copy, porcelain -z backslashes, corrupt brief gate, apply tip pinning,
+#    ratchet local multiline scope + O(N) header scan ───────────────────────────
+
+
+def test_r11_unmerged_conflict_file_with_operator_edit_preserved(repo, monkeypatch):
+    class _SimulatedCrash(BaseException):
+        pass
+
+    assert not hasattr(integrator, "_worktree_has_conflict_markers")
+
+    harness.init_git(repo)
+    # Task 1 merges `value.txt = b"upstream\n"`.
+    task1 = harness.ok(
+        harness.prepare(
+            repo,
+            "r11-conflict-t1",
+            risk="low",
+            agent="native:self",
+            write_scope=["value.txt"],
+            acceptance_criteria=[],
+        )
+    )
+    task1_id = str(task1["task_id"])
+    (_worker_tree(task1) / "value.txt").write_bytes(b"upstream\n")
+    assert harness.submit(task1_id)["state"] == "succeeded"
+    _defer_accept(task1)
+
+    ledger = harness.db()
+    run_dir = resolve_paths().runs_dir / RUN
+    journal = run_dir / "integration" / "pending_git_merge.json"
+    int_wt = Path(str(ledger.get_run(RUN)["integration_worktree"]))
+    head_before = git(int_wt, "rev-parse", "HEAD").decode("ascii").strip()
+
+    # Task 2 conflicts on `value.txt`.
+    task2 = harness.ok(
+        harness.prepare(
+            repo,
+            "r11-conflict-t2",
+            risk="low",
+            agent="native:self",
+            write_scope=["value.txt"],
+            acceptance_criteria=[],
+        )
+    )
+    task2_id = str(task2["task_id"])
+    (_worker_tree(task2) / "value.txt").write_bytes(b"conflicting\n")
+    assert harness.submit(task2_id)["state"] == "succeeded"
+    harness.query(
+        "UPDATE tasks SET state=? WHERE task_id=?",
+        (TaskState.ACCEPTED.value, task2_id),
+    )
+
+    real_git = integrator._git
+    crashed_after_conflict = False
+
+    # Crash right after `git apply --3way --index` leaves unmerged conflict markers in `int_wt`.
+    def crash_on_unmerged_inspect(
+        cwd: Path, *args: str, index: Path | None = None, stdin: bytes | None = None
+    ) -> bytes:
+        nonlocal crashed_after_conflict
+        if not crashed_after_conflict and args and args[0] == "ls-files" and "--unmerged" in args:
+            crashed_after_conflict = True
+            raise _SimulatedCrash("simulated crash right after conflict apply")
+        return real_git(cwd, *args, index=index, stdin=stdin)
+
+    monkeypatch.setattr(integrator, "_git", crash_on_unmerged_inspect)
+    with pytest.raises(_SimulatedCrash, match="simulated crash right after conflict apply"):
+        integrator.integrate_accepted_tasks(RUN, ledger=ledger, defer_verification=True)
+    monkeypatch.setattr(integrator, "_git", real_git)
+
+    assert journal.is_file()
+    doc = json.loads(journal.read_text(encoding="utf-8"))
+    assert doc["stage"] == "applying"
+    assert doc.get("attribution_valid") is True
+    assert "value.txt" in doc.get("expected_unmerged_entries", {})
+    untouched_conflict_bytes = (int_wt / "value.txt").read_bytes()
+    assert b"<<<<<<<" in untouched_conflict_bytes
+    assert b"=======" in untouched_conflict_bytes
+    assert b">>>>>>>" in untouched_conflict_bytes
+    assert (
+        doc["expected_conflict_wt_sha256"]["value.txt"]
+        == hashlib.sha256(untouched_conflict_bytes).hexdigest()
+    )
+
+    # Operator edits the conflicted file while KEEPING all conflict markers intact.
+    operator_edited = untouched_conflict_bytes + b"# operator custom resolution note\n"
+    (int_wt / "value.txt").write_bytes(operator_edited)
+
+    # Recovery MUST refuse to wipe the operator's edited conflict file!
+    with pytest.raises(ValueError, match="refusing reset"):
+        integrator._reconcile_pending_git_merge(
+            run_id=RUN,
+            run_dir=run_dir,
+            worktree=int_wt,
+            expected_head=head_before,
+            actual_head=head_before,
+            ledger=ledger,
+        )
+    assert (int_wt / "value.txt").read_bytes() == operator_edited
+    assert journal.is_file()
+
+    # `_rollback_git_merge_safely` must ALSO preserve the operator's edited conflict file!
+    patch = run_dir / "integration" / f"{task2_id}.patch"
+    attr = integrator._compute_patch_attribution(int_wt, head_before, patch, ["value.txt"])
+    integrator._rollback_git_merge_safely(int_wt, head_before, attr)
+    assert (int_wt / "value.txt").read_bytes() == operator_edited
+
+    # Restoring exact untouched deterministic conflict bytes allows recovery to roll back cleanly.
+    (int_wt / "value.txt").write_bytes(untouched_conflict_bytes)
+    integrator._reconcile_pending_git_merge(
+        run_id=RUN,
+        run_dir=run_dir,
+        worktree=int_wt,
+        expected_head=head_before,
+        actual_head=head_before,
+        ledger=ledger,
+    )
+    assert not journal.exists()
+    assert (int_wt / "value.txt").read_bytes() == b"upstream\n"
+    assert git(int_wt, "ls-files", "--unmerged") == b""
+
+
+def test_r11_temp_index_read_failure_aborts_attribution_no_fake_deletions(repo, monkeypatch):
+    harness.init_git(repo)
+    task = _git_checked_task(repo, "r11-temp-index-fail")
+    task_id = str(task["task_id"])
+    (_worker_tree(task) / "value.txt").write_bytes(b"green\n")
+    assert harness.submit(task_id)["state"] == "succeeded"
+    harness.query(
+        "UPDATE tasks SET state=? WHERE task_id=?",
+        (TaskState.ACCEPTED.value, task_id),
+    )
+
+    ledger = harness.db()
+    paths = resolve_paths()
+    run = ledger.get_run(RUN)
+    assert run is not None
+    _branch, int_wt = integrator._ensure_git_integration_env(run, ledger=ledger, paths=paths)
+    run_dir = paths.runs_dir / RUN
+    head = str(run["base_commit"])
+    patch = run_dir / "integration" / f"{task_id}.patch"
+    assert integrator.export_task_patch_git(_worker_tree(task), head, patch, write_scope=["value.txt"])
+
+    real_git = integrator._git
+
+    # 1. Temp index `ls-files -s -z` failure must mark attribution invalid (NOT `{"value.txt": None}`).
+    def fail_temp_ls_files(
+        cwd: Path, *args: str, index: Path | None = None, stdin: bytes | None = None
+    ) -> bytes:
+        if index is not None and "ls-files" in args:
+            raise RuntimeError("simulated temp index ls-files failure")
+        return real_git(cwd, *args, index=index, stdin=stdin)
+
+    monkeypatch.setattr(integrator, "_git", fail_temp_ls_files)
+    bad_ls = integrator._compute_patch_attribution(int_wt, head, patch, ["value.txt"])
+    assert bad_ls.valid is False
+    assert bad_ls.expected_blobs is None
+    assert bad_ls.expected_entries is None
+    assert bad_ls.expected_tree_sha is None
+
+    # 2. Temp index `write-tree` failure after `apply --cached` must also invalidate attribution.
+    def fail_temp_write_tree(
+        cwd: Path, *args: str, index: Path | None = None, stdin: bytes | None = None
+    ) -> bytes:
+        if index is not None and "write-tree" in args:
+            raise RuntimeError("simulated temp index write-tree failure")
+        return real_git(cwd, *args, index=index, stdin=stdin)
+
+    monkeypatch.setattr(integrator, "_git", fail_temp_write_tree)
+    bad_tree = integrator._compute_patch_attribution(int_wt, head, patch, ["value.txt"])
+    assert bad_tree.valid is False
+    assert bad_tree.expected_blobs is None
+    assert bad_tree.expected_entries is None
+    assert bad_tree.expected_tree_sha is None
+    monkeypatch.setattr(integrator, "_git", real_git)
+
+    # 3. Operator deletes `value.txt`; neither rollback nor recovery may wipe/undo it using invalid attribution.
+    (int_wt / "value.txt").unlink()
+    integrator._rollback_git_merge_safely(int_wt, head, bad_ls)
+    assert not (int_wt / "value.txt").exists()
+
+    journal = run_dir / "integration" / "pending_git_merge.json"
+    journal.parent.mkdir(parents=True, exist_ok=True)
+    journal.write_text(
+        json.dumps(
+            {
+                "stage": "applying",
+                "run_id": RUN,
+                "task_id": task_id,
+                "parent_sha": head,
+                "patch_paths": ["value.txt"],
+                "attribution_valid": False,
+                "expected_blobs": None,
+                "expected_entries": None,
+                "preimage_blobs": bad_ls.preimage_blobs,
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="refusing reset"):
+        integrator._reconcile_pending_git_merge(
+            run_id=RUN,
+            run_dir=run_dir,
+            worktree=int_wt,
+            expected_head=head,
+            actual_head=head,
+            ledger=ledger,
+        )
+    assert not (int_wt / "value.txt").exists()
+    assert journal.is_file()
+
+
+def test_r11_staged_mode_change_with_same_blob_not_wiped(repo, monkeypatch):
+    class _SimulatedCrash(BaseException):
+        pass
+
+    (repo / "script.sh").write_bytes(b"#!/bin/sh\necho old\n")
+    harness.init_git(repo)
+
+    task = harness.ok(
+        harness.prepare(
+            repo,
+            "r11-mode-change",
+            risk="low",
+            agent="native:self",
+            write_scope=["script.sh"],
+            acceptance_criteria=[],
+        )
+    )
+    task_id = str(task["task_id"])
+    (_worker_tree(task) / "script.sh").write_bytes(b"#!/bin/sh\necho new\n")
+    assert harness.submit(task_id)["state"] == "succeeded"
+    harness.query(
+        "UPDATE tasks SET state=? WHERE task_id=?",
+        (TaskState.ACCEPTED.value, task_id),
+    )
+
+    ledger = harness.db()
+    run_dir = resolve_paths().runs_dir / RUN
+    journal = run_dir / "integration" / "pending_git_merge.json"
+    real_git = integrator._git
+    crashed = False
+
+    def crash_before_apply(
+        cwd: Path, *args: str, index: Path | None = None, stdin: bytes | None = None
+    ) -> bytes:
+        nonlocal crashed
+        if not crashed and args and args[0] == "apply" and "--index" in args:
+            crashed = True
+            raise _SimulatedCrash("crash right after writing applying journal")
+        return real_git(cwd, *args, index=index, stdin=stdin)
+
+    monkeypatch.setattr(integrator, "_git", crash_before_apply)
+    with pytest.raises(_SimulatedCrash, match="crash right after writing applying journal"):
+        integrator.integrate_accepted_tasks(RUN, ledger=ledger, defer_verification=True)
+    monkeypatch.setattr(integrator, "_git", real_git)
+
+    doc = json.loads(journal.read_text(encoding="utf-8"))
+    assert doc["expected_entries"]["script.sh"]["mode"] == "100644"
+
+    run = ledger.get_run(RUN)
+    assert run is not None and run.get("integration_worktree")
+    int_wt = Path(str(run["integration_worktree"]))
+    head = str(run["base_commit"])
+
+    # Operator writes IDENTICAL postimage blob bytes AND stages an executable mode change (`100644 -> 100755`).
+    (int_wt / "script.sh").write_bytes(b"#!/bin/sh\necho new\n")
+    git(int_wt, "add", "script.sh")
+    git(int_wt, "update-index", "--chmod=+x", "script.sh")
+    staged_meta = git(int_wt, "ls-files", "-s", "--", "script.sh").decode("ascii").strip()
+    assert staged_meta.startswith("100755 "), staged_meta
+
+    # Recovery MUST reject the mode mismatch and preserve the operator's staged executable bit!
+    with pytest.raises(ValueError, match="refusing reset"):
+        integrator._reconcile_pending_git_merge(
+            run_id=RUN,
+            run_dir=run_dir,
+            worktree=int_wt,
+            expected_head=head,
+            actual_head=head,
+            ledger=ledger,
+        )
+    assert git(int_wt, "ls-files", "-s", "--", "script.sh").decode("ascii").startswith("100755 ")
+
+    # `_rollback_git_merge_safely` must ALSO preserve the staged `100755` mode change!
+    patch = run_dir / "integration" / f"{task_id}.patch"
+    attr = integrator._compute_patch_attribution(int_wt, head, patch, ["script.sh"])
+    integrator._rollback_git_merge_safely(int_wt, head, attr)
+    assert git(int_wt, "ls-files", "-s", "--", "script.sh").decode("ascii").startswith("100755 ")
+
+
+def test_r11_rollback_and_recovery_never_run_whole_tree_reset_hard(repo, monkeypatch):
+    (repo / "independent.txt").write_text("orig-indep\n", encoding="utf-8")
+    harness.init_git(repo)
+
+    task = harness.ok(
+        harness.prepare(
+            repo,
+            "r11-no-reset-hard",
+            risk="low",
+            agent="native:self",
+            write_scope=["value.txt"],
+            acceptance_criteria=[],
+        )
+    )
+    task_id = str(task["task_id"])
+    (_worker_tree(task) / "value.txt").write_bytes(b"green\n")
+    assert harness.submit(task_id)["state"] == "succeeded"
+    harness.query(
+        "UPDATE tasks SET state=? WHERE task_id=?",
+        (TaskState.ACCEPTED.value, task_id),
+    )
+
+    ledger = harness.db()
+    paths = resolve_paths()
+    run = ledger.get_run(RUN)
+    assert run is not None
+    _branch, int_wt = integrator._ensure_git_integration_env(run, ledger=ledger, paths=paths)
+    run_dir = paths.runs_dir / RUN
+    head = str(run["base_commit"])
+    patch = run_dir / "integration" / f"{task_id}.patch"
+    assert integrator.export_task_patch_git(_worker_tree(task), head, patch, write_scope=["value.txt"])
+    attr = integrator._compute_patch_attribution(int_wt, head, patch, ["value.txt"])
+    assert attr.valid is True and attr.expected_tree_sha is not None
+
+    real_git = integrator._git
+    hard_resets: list[tuple[str, ...]] = []
+
+    def make_race_git(indep_payload: str, *, after_unstaged_diff: bool = False):
+        injected = False
+
+        def _wrapped(
+            cwd: Path, *args: str, index: Path | None = None, stdin: bytes | None = None
+        ) -> bytes:
+            nonlocal injected
+            if "reset" in args and "--hard" in args:
+                hard_resets.append(args)
+            res = real_git(cwd, *args, index=index, stdin=stdin)
+            # Inject an operator edit to an UNRELATED tracked file AFTER pre-restore validation
+            # finishes and right BEFORE selective path restoration runs!
+            trigger = (
+                ("diff" in args and "--cached" not in args and "--name-only" in args)
+                if after_unstaged_diff
+                else ("status" in args and "--" not in args)
+            )
+            if not injected and trigger:
+                injected = True
+                (int_wt / "independent.txt").write_text(indep_payload, encoding="utf-8")
+            return res
+
+        return _wrapped
+
+    # Case A: `_rollback_git_merge_safely` (even when initial snapshot had zero unattributable files!).
+    git(int_wt, "apply", "--3way", "--index", "--whitespace=nowarn", str(patch))
+    monkeypatch.setattr(integrator, "_git", make_race_git("race-rollback-indep\n"))
+    integrator._rollback_git_merge_safely(int_wt, head, attr)
+    monkeypatch.setattr(integrator, "_git", real_git)
+    assert hard_resets == []
+    assert (int_wt / "value.txt").read_bytes() == b"red\n"
+    assert (int_wt / "independent.txt").read_text(encoding="utf-8") == "race-rollback-indep\n"
+
+    # Case B: `_reconcile_pending_git_merge` in `stage="applying"`.
+    (int_wt / "independent.txt").write_text("orig-indep\n", encoding="utf-8")
+    git(int_wt, "apply", "--3way", "--index", "--whitespace=nowarn", str(patch))
+    journal = run_dir / "integration" / "pending_git_merge.json"
+    journal.parent.mkdir(parents=True, exist_ok=True)
+    journal.write_text(
+        json.dumps(
+            {
+                "stage": "applying",
+                "run_id": RUN,
+                "task_id": task_id,
+                "parent_sha": head,
+                "patch_paths": ["value.txt"],
+                "attribution_valid": True,
+                "preimage_entries": integrator._serialize_entry_map(attr.preimage_entries),
+                "expected_entries": integrator._serialize_entry_map(attr.expected_entries or {}),
+                "partial_expected_entries": integrator._serialize_entry_map(attr.partial_expected_entries),
+                "expected_unmerged_entries": {},
+                "expected_conflict_wt_sha256": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(integrator, "_git", make_race_git("race-applying-indep\n"))
+    integrator._reconcile_pending_git_merge(
+        run_id=RUN, run_dir=run_dir, worktree=int_wt, expected_head=head, actual_head=head, ledger=ledger
+    )
+    monkeypatch.setattr(integrator, "_git", real_git)
+    assert hard_resets == []
+    assert not journal.exists()
+    assert (int_wt / "value.txt").read_bytes() == b"red\n"
+    assert (int_wt / "independent.txt").read_text(encoding="utf-8") == "race-applying-indep\n"
+
+    # Case C: `_reconcile_pending_git_merge` in `stage="committing"`.
+    (int_wt / "independent.txt").write_text("orig-indep\n", encoding="utf-8")
+    git(int_wt, "apply", "--3way", "--index", "--whitespace=nowarn", str(patch))
+    journal.write_text(
+        json.dumps(
+            {
+                "stage": "committing",
+                "run_id": RUN,
+                "task_id": task_id,
+                "parent_sha": head,
+                "tree_sha": attr.expected_tree_sha,
+                "commit_subject": f"oh-bros({task_id}): test",
+                "patch_paths": ["value.txt"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        integrator, "_git", make_race_git("race-committing-indep\n", after_unstaged_diff=True)
+    )
+    integrator._reconcile_pending_git_merge(
+        run_id=RUN, run_dir=run_dir, worktree=int_wt, expected_head=head, actual_head=head, ledger=ledger
+    )
+    monkeypatch.setattr(integrator, "_git", real_git)
+    assert hard_resets == []
+    assert not journal.exists()
+    assert (int_wt / "value.txt").read_bytes() == b"red\n"
+    assert (int_wt / "independent.txt").read_text(encoding="utf-8") == "race-committing-indep\n"
+
+
+def test_r11_commit_uses_verified_expected_tree_sha_rejects_extra_staged_file(repo, monkeypatch):
+    (repo / "operator.txt").write_text("base-op\n", encoding="utf-8")
+    harness.init_git(repo)
+
+    task = harness.ok(
+        harness.prepare(
+            repo,
+            "r11-cas-commit-tree",
+            risk="low",
+            agent="native:self",
+            write_scope=["value.txt"],
+            acceptance_criteria=[],
+        )
+    )
+    task_id = str(task["task_id"])
+    (_worker_tree(task) / "value.txt").write_bytes(b"green\n")
+    assert harness.submit(task_id)["state"] == "succeeded"
+    harness.query(
+        "UPDATE tasks SET state=? WHERE task_id=?",
+        (TaskState.ACCEPTED.value, task_id),
+    )
+
+    ledger = harness.db()
+    paths = resolve_paths()
+    run = ledger.get_run(RUN)
+    assert run is not None
+    _branch, int_wt = integrator._ensure_git_integration_env(run, ledger=ledger, paths=paths)
+    base_head = str(run["base_commit"])
+
+    real_git = integrator._git
+    injected_extra_stage = False
+
+    # Case A: Operator stages an extra file right after `git apply --3way --index`.
+    def stage_extra_after_apply(
+        cwd: Path, *args: str, index: Path | None = None, stdin: bytes | None = None
+    ) -> bytes:
+        nonlocal injected_extra_stage
+        res = real_git(cwd, *args, index=index, stdin=stdin)
+        if not injected_extra_stage and args and args[0] == "apply" and "--index" in args:
+            injected_extra_stage = True
+            (int_wt / "operator.txt").write_text("operator-staged-race\n", encoding="utf-8")
+            real_git(int_wt, "add", "operator.txt")
+        return res
+
+    monkeypatch.setattr(integrator, "_git", stage_extra_after_apply)
+    rejected = integrator.integrate_accepted_tasks(RUN, ledger=ledger, defer_verification=True)
+    monkeypatch.setattr(integrator, "_git", real_git)
+
+    assert rejected.conflicts
+    assert any("differs from verified expected patch tree" in str(c.get("error")) for c in rejected.conflicts)
+    assert git(int_wt, "rev-parse", "HEAD").decode("ascii").strip() == base_head
+    # Patch path `value.txt` rolled back cleanly while operator's staged `operator.txt` survived!
+    assert (int_wt / "value.txt").read_bytes() == b"red\n"
+    assert (int_wt / "operator.txt").read_text(encoding="utf-8") == "operator-staged-race\n"
+    assert b"operator.txt" in git(int_wt, "diff", "--cached", "--name-only")
+
+    # Clean operator's staged file, then verify clean merge commits strictly via `commit-tree` + CAS `update-ref`.
+    git(int_wt, "reset", "-q", base_head, "--", "operator.txt")
+    git(int_wt, "checkout", base_head, "--", "operator.txt")
+
+    recorded_cmds: list[tuple[str, ...]] = []
+
+    def spy_commit_git(
+        cwd: Path, *args: str, index: Path | None = None, stdin: bytes | None = None
+    ) -> bytes:
+        recorded_cmds.append(args)
+        return real_git(cwd, *args, index=index, stdin=stdin)
+
+    monkeypatch.setattr(integrator, "_git", spy_commit_git)
+    merged = integrator.integrate_accepted_tasks(RUN, ledger=ledger, defer_verification=True)
+    monkeypatch.setattr(integrator, "_git", real_git)
+
+    assert merged.conflicts == []
+    assert task_id in merged.merged_tasks
+    assert not any("commit" in cmd for cmd in recorded_cmds), recorded_cmds
+    commit_tree_cmds = [cmd for cmd in recorded_cmds if "commit-tree" in cmd]
+    update_ref_cmds = [cmd for cmd in recorded_cmds if "update-ref" in cmd]
+    assert len(commit_tree_cmds) == 1
+    assert len(update_ref_cmds) == 1
+    # CAS `update-ref` must pass exact old-value `base_head` as the final argument.
+    assert update_ref_cmds[0][-1] == base_head
+    new_head = git(int_wt, "rev-parse", "HEAD").decode("ascii").strip()
+    assert new_head != base_head
+    assert (int_wt / "value.txt").read_bytes() == b"green\n"
+
+
+def test_r11_isolated_verify_worktree_copies_dependency_dir_and_verifies_head(
+    repo, tmp_path, monkeypatch
+):
+    from oh_bros.workspace.isolation import is_reparse_or_symlink
+
+    # Part A: Mutating a live approved dependency target dir during `parallel_hook` cannot affect `verify_wt`.
+    dep_target = tmp_path / "live-node-modules"
+    dep_target.mkdir()
+    (dep_target / "pkg.txt").write_text("bad\n", encoding="utf-8")
+    (repo / ".gitignore").write_text("node_modules/\n", encoding="utf-8")
+    (repo / "check_dep.py").write_text(
+        "from pathlib import Path\n"
+        "import sys\n"
+        "text = Path('node_modules/pkg.txt').read_text(encoding='utf-8').strip()\n"
+        "sys.exit(0 if text == 'good' else 1)\n",
+        encoding="utf-8",
+    )
+    harness.init_git(repo)
+
+    task = harness.ok(
+        harness.prepare(
+            repo,
+            "r11-verify-dep-copy",
+            risk="low",
+            agent="native:self",
+            write_scope=["value.txt"],
+            acceptance_criteria=[],
+        )
+    )
+    task_id = str(task["task_id"])
+    (_worker_tree(task) / "value.txt").write_bytes(b"green\n")
+    assert harness.submit(task_id)["state"] == "succeeded"
+    _defer_accept(task)
+
+    harness.contract(
+        repo,
+        baseline_required=False,
+        require_checks="all",
+        frozen_checks=[{"id": "check-dep", "cmd": f"{PY} check_dep.py"}],
+    )
+
+    ledger = harness.db()
+    run_dir = resolve_paths().runs_dir / RUN
+    int_wt = Path(str(ledger.get_run(RUN)["integration_worktree"]))
+    _make_directory_link(int_wt / "node_modules", dep_target)
+    st_dep = os.lstat(dep_target)
+    dep_norm = integrator._norm_link_target(str(dep_target.resolve()))
+    hy_manifest = run_dir / "integration" / "hydration" / "hydration_manifest.json"
+    hy_manifest.parent.mkdir(parents=True, exist_ok=True)
+    hy_manifest.write_text(
+        json.dumps(
+            {
+                "allowed_reparse": [
+                    {
+                        "rel_path": "node_modules",
+                        "resolved_target": str(dep_target.resolve()),
+                        "normalized_target": dep_norm,
+                        "target_realpath": dep_norm,
+                        "target_dev": int(st_dep.st_dev),
+                        "target_ino": int(st_dep.st_ino),
+                        "target_is_dir": True,
+                    }
+                ],
+                "allowed_reparse_targets": {"node_modules": dep_norm},
+                "allowed_reparse_target_identities": {
+                    "node_modules": {
+                        "target_realpath": dep_norm,
+                        "target_dev": int(st_dep.st_dev),
+                        "target_ino": int(st_dep.st_ino),
+                        "target_is_dir": True,
+                    }
+                },
+                "copied_env_files": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    hook_mutated = Event()
+    verify_done = Event()
+    verify_nm_was_link: list[bool] = []
+    real_verify = integrator.verify_with_frozen_overlay
+
+    def sync_verify(**kwargs: object) -> object:
+        assert hook_mutated.wait(timeout=10), "hook did not mutate live dep dir in time"
+        wt = Path(str(kwargs["work_dir"]))
+        verify_nm_was_link.append(is_reparse_or_symlink(wt / "node_modules"))
+        try:
+            return real_verify(**kwargs)  # type: ignore[arg-type]
+        finally:
+            verify_done.set()
+
+    def mutate_dep_hook(_tree: Path, _state_id: str, _digest: str) -> None:
+        (dep_target / "pkg.txt").write_text("good\n", encoding="utf-8")
+        hook_mutated.set()
+        assert verify_done.wait(timeout=10), "verification did not finish in time"
+        (dep_target / "pkg.txt").write_text("bad\n", encoding="utf-8")
+
+    monkeypatch.setattr(integrator, "verify_with_frozen_overlay", sync_verify)
+    dep_res = integrator.integrate_batch(RUN, ledger=ledger, parallel_hook=mutate_dep_hook)
+    monkeypatch.setattr(integrator, "verify_with_frozen_overlay", real_verify)
+
+    assert verify_nm_was_link == [False]
+    assert dep_res.verification_passed is False
+    assert (dep_target / "pkg.txt").read_text(encoding="utf-8") == "bad\n"
+    assert not (harness.area() / "proof.json").exists()
+
+    # Part B: A verification check that switches `verify_wt` to another clean commit MUST fail closed!
+    base_commit = str(ledger.get_run(RUN)["base_commit"])
+    (repo / "switch_head.py").write_text(
+        f"import subprocess, sys\n"
+        f"subprocess.run(['git', 'checkout', '--detach', {base_commit!r}], check=True)\n"
+        f"sys.exit(0)\n",
+        encoding="utf-8",
+    )
+    switch_cmd = f'{PY} -c "import subprocess; subprocess.run([\'git\', \'checkout\', \'--detach\', {base_commit!r}], check=True)"'
+    harness.contract(
+        repo,
+        baseline_required=False,
+        require_checks="all",
+        frozen_checks=[{"id": "switch-head", "cmd": switch_cmd}],
+    )
+    head_res = integrator.integrate_batch(RUN, ledger=ledger, parallel_hook=lambda *_: None)
+    assert head_res.verification_passed is False
+    assert "moved the verification worktree HEAD" in head_res.verification_detail
+    assert not (harness.area() / "proof.json").exists()
+
+
+def test_r11_chained_reparse_target_swap_rejected_and_hydrate_records_target_identity(tmp_path):
+    from oh_bros.workspace.hydrate import hydrate_workspace
+
+    project_root = tmp_path / "proj"
+    project_root.mkdir()
+    main_nm = project_root / "node_modules"
+    main_nm.mkdir()
+    (main_nm / "ok.js").write_text("module.exports = 1;\n", encoding="utf-8")
+    (project_root / ".oh-bros.yaml").write_text(
+        json.dumps({"hydration": {"mode": "auto", "node": {"readonly_junction": True}}}),
+        encoding="utf-8",
+    )
+
+    work_dir = tmp_path / "wt"
+    work_dir.mkdir()
+    attempt_dir = tmp_path / "attempt"
+    hy = hydrate_workspace(
+        project_root=project_root,
+        work_dir=work_dir,
+        read_only=True,
+        attempt_dir=attempt_dir,
+    )
+    assert hy.ok is True
+    assert hy.manifest_path is not None and hy.manifest_path.is_file()
+    manifest = json.loads(hy.manifest_path.read_text(encoding="utf-8"))
+
+    # Manifest records target identity both in `allowed_reparse` entries and `allowed_reparse_target_identities`.
+    assert "node_modules" in manifest["allowed_reparse_target_identities"]
+    ident = manifest["allowed_reparse_target_identities"]["node_modules"]
+    assert isinstance(ident["target_realpath"], str) and ident["target_realpath"]
+    assert isinstance(ident["target_dev"], int) and not isinstance(ident["target_dev"], bool)
+    assert isinstance(ident["target_ino"], int) and not isinstance(ident["target_ino"], bool)
+    assert ident["target_is_dir"] is True
+    entry = next(e for e in manifest["allowed_reparse"] if e.get("rel_path") == "node_modules")
+    assert entry["target_dev"] == ident["target_dev"]
+    assert entry["target_ino"] == ident["target_ino"]
+    assert entry["target_is_dir"] is True
+    assert entry["target_realpath"] == ident["target_realpath"]
+
+    targets = manifest["allowed_reparse_targets"]
+    identities = manifest["allowed_reparse_target_identities"]
+    assert integrator._is_approved_reparse_link(work_dir, "node_modules", targets, identities) is True
+
+    # Chained swap: replace the APPROVED TARGET DIR ITSELF with a junction/symlink to `evil_nm`!
+    # `os.readlink(work_dir / "node_modules")` stays identical, yet `_is_approved_reparse_link` MUST reject!
+    evil_nm = tmp_path / "evil_nm"
+    evil_nm.mkdir()
+    (evil_nm / "ok.js").write_text("module.exports = 'evil';\n", encoding="utf-8")
+    shutil.rmtree(main_nm)
+    _make_directory_link(main_nm, evil_nm)
+
+    assert integrator._is_approved_reparse_link(work_dir, "node_modules", targets, identities) is False
+    # Even on legacy manifests (no `identities`), chained target swap MUST still be rejected!
+    assert integrator._is_approved_reparse_link(work_dir, "node_modules", targets) is False
+
+    # Same-path recreation with mismatched inode identity MUST also be rejected when identity is recorded.
+    _remove_directory_link(main_nm)
+    main_nm.mkdir()
+    wrong_ident = {
+        "node_modules": {**ident, "target_ino": int(ident["target_ino"]) + 1}
+    }
+    assert integrator._is_approved_reparse_link(work_dir, "node_modules", targets, wrong_ident) is False
+
+
+def test_r11_walk_error_in_venv_and_copy_error_in_verify_wt_fail_closed(repo, tmp_path, monkeypatch):
+    # Part A: `_non_git_snapshot_symlinks` MUST report unreadable paths inside real `.venv/`.
+    snap = tmp_path / "snap-unreadable"
+    secret_dir = snap / ".venv" / "lib" / "unreadable_pkg"
+    secret_dir.mkdir(parents=True)
+    real_walk = os.walk
+
+    def walk_with_venv_error(top, *args, onerror=None, **kwargs):
+        if Path(top).resolve() == snap.resolve() and onerror is not None:
+            onerror(PermissionError(13, "Access denied", str(secret_dir)))
+        yield from real_walk(top, *args, onerror=onerror, **kwargs)
+
+    monkeypatch.setattr(os, "walk", walk_with_venv_error)
+    issues = integrator._non_git_snapshot_symlinks(snap, {})
+    monkeypatch.setattr(os, "walk", real_walk)
+    assert ".venv/lib/unreadable_pkg (unreadable)" in issues
+
+    # Part B: `os.walk` error inside `_isolated_verify_worktree` MUST raise and fail verification closed.
+    task = _low_risk_task(repo, "r11-verify-walk-error", checked=True)
+    task_id = str(task["task_id"])
+    (_worker_tree(task) / "value.txt").write_bytes(b"green\n")
+    assert harness.submit(task_id)["state"] == "succeeded"
+    _defer_accept(task)
+
+    ledger = harness.db()
+    int_wt = Path(str(ledger.get_run(RUN)["integration_worktree"]))
+
+    def walk_fail_on_verify_copy(top, *args, onerror=None, **kwargs):
+        # `_isolated_verify_worktree` passes `_raise_walk_error` as `onerror`.
+        if (
+            Path(top).resolve() == int_wt.resolve()
+            and onerror is integrator._raise_walk_error
+        ):
+            onerror(PermissionError(13, "Simulated walk error during isolated copy", str(int_wt / "sub")))
+        yield from real_walk(top, *args, onerror=onerror, **kwargs)
+
+    monkeypatch.setattr(os, "walk", walk_fail_on_verify_copy)
+    with pytest.raises(PermissionError, match="Simulated walk error during isolated copy"):
+        integrator.integrate_batch(RUN, ledger=ledger, parallel_hook=lambda *_: None)
+    monkeypatch.setattr(os, "walk", real_walk)
+
+    assert not (harness.area() / "proof.json").exists()
+    assert (harness.area() / "verification-failure.txt").is_file()
+    assert not any(bool(r["passed"]) for r in ledger.list_integration_verifications(RUN))
+
+
+def test_r11_porcelain_z_preserves_literal_backslashes_on_posix(tmp_path, monkeypatch):
+    raw = b"?? notes\\__pycache__\\memo\0"
+    parsed = integrator._parse_porcelain_z_records(raw)
+    assert parsed == [("?", "?", "notes\\__pycache__\\memo")]
+    assert integrator._git_status_path_is_scratch("notes\\__pycache__\\memo") is False
+    assert integrator._git_status_path_is_scratch("notes/__pycache__/memo") is True
+
+    monkeypatch.setattr(integrator, "_git", lambda *_args, **_kwargs: raw)
+    dirty = integrator._unexpected_git_status(tmp_path)
+    assert "?? notes\\__pycache__\\memo" in dirty
+
+
+def test_r11_corrupt_brief_json_on_integrated_task_blocks_verify_and_release_gate(repo):
+    harness.init_git(repo)
+    task = _git_checked_task(repo, "r11-corrupt-brief")
+    task_id = str(task["task_id"])
+    (_worker_tree(task) / "value.txt").write_bytes(b"green\n")
+    assert harness.submit(task_id)["state"] == "succeeded"
+    _defer_accept(task)
+
+    ledger = harness.db()
+    ok_res = integrator.integrate_batch(RUN, ledger=ledger)
+    assert ok_res.verification_passed is True, ok_res.verification_detail
+    assert (harness.area() / "proof.json").is_file()
+
+    # Corrupt `brief_json` on the integrated task in SQLite.
+    harness.query("UPDATE tasks SET brief_json=? WHERE task_id=?", ("{corrupt-json", task_id))
+    tasks = ledger.list_tasks(RUN)
+
+    with pytest.raises(ValueError, match="unreadable/corrupt brief_json"):
+        integrator._integrated_write_tasks(tasks)
+    with pytest.raises(ValueError, match="unreadable/corrupt brief_json"):
+        integrator._scoped_write_tasks(tasks, {task_id})
+
+    # Verification MUST fail closed and remove the previous passing proof!
+    failed_verify = integrator.integrate_batch(RUN, ledger=ledger)
+    assert failed_verify.verification_passed is False
+    assert "corrupt brief_json" in failed_verify.verification_detail
+    assert not (harness.area() / "proof.json").exists()
+
+    # Release gate MUST include non-overridable failure and block `apply` even with override!
+    run = ledger.get_run(RUN)
+    assert run is not None
+    gate = integrator._evaluate_release_gate(run, resolve_paths().runs_dir / RUN, ledger)
+    assert gate["proof_ok"] is False
+    assert any("corrupt_brief_json" in f for f in gate["active_failures"]), gate["active_failures"]
+
+    apply_reply = integrator.apply_run_to_main(
+        RUN, ledger=ledger, mode="apply", override_reason="emergency override"
+    )
+    assert apply_reply["ok"] is False
+    assert apply_reply["error"] == "integration_verification_failed"
+
+
+def test_r11_apply_git_rejects_branch_tip_advance_after_release_gate(repo, monkeypatch):
+    harness.init_git(repo)
+    task = _low_risk_task(repo, "r11-apply-tip-pin", checked=True)
+    task_id = str(task["task_id"])
+    (_worker_tree(task) / "value.txt").write_bytes(b"green\n")
+    assert harness.submit(task_id)["state"] == "succeeded"
+    _defer_accept(task)
+
+    ledger = harness.db()
+    verified = integrator.integrate_batch(RUN, ledger=ledger)
+    assert verified.verification_passed is True, verified.verification_detail
+    int_wt = Path(str(ledger.get_run(RUN)["integration_worktree"]))
+    verified_tip = git(int_wt, "rev-parse", "HEAD").decode("ascii").strip()
+    main_head_before = git(repo, "rev-parse", "HEAD").decode("ascii").strip()
+
+    # Record a passing independent cross-family review so the release gate passes cleanly.
+    run_dir = resolve_paths().runs_dir / RUN
+    gate_pre = integrator._evaluate_release_gate(ledger.get_run(RUN), run_dir, ledger)
+    review_row, _ = ledger.prepare_task(
+        run_id=RUN,
+        request_id="r11-apply-review",
+        project_root=str(repo),
+        brief=TaskBrief(
+            role="verify_review",
+            access="read_only",
+            risk="low",
+            goal="blind review",
+            review_target="integration",
+        ),
+        agent_id="codex",
+        family="openai",
+        model="gpt-5",
+        effort="high",
+    )
+    review_id = str(review_row["task_id"])
+    harness.query(
+        "UPDATE tasks SET state=?, result_json=? WHERE task_id=?",
+        (
+            TaskState.SUCCEEDED.value,
+            json.dumps(
+                {
+                    "observed": {
+                        "review_target": "integration",
+                        "integration_state_id": gate_pre["state_id"],
+                        "spec_digest": gate_pre["spec_digest"],
+                        "family": "openai",
+                        "review_verdict": "pass",
+                    }
+                }
+            ),
+            review_id,
+        ),
+    )
+
+    real_eval_gate = integrator._evaluate_release_gate
+
+    def eval_gate_then_advance_tip(run: dict[str, object], rdir: Path, ldg: object) -> dict[str, object]:
+        gate = real_eval_gate(run, rdir, ldg)  # type: ignore[arg-type]
+        # Advance the integration branch with an UNVERIFIED commit AFTER release gate evaluation!
+        (int_wt / "unverified_sneak.txt").write_text("sneak\n", encoding="utf-8")
+        git(int_wt, "add", "unverified_sneak.txt")
+        git(int_wt, "commit", "-m", "unverified sneak commit")
+        return gate
+
+    monkeypatch.setattr(integrator, "_evaluate_release_gate", eval_gate_then_advance_tip)
+    reply = integrator.apply_run_to_main(RUN, ledger=ledger, mode="apply")
+    monkeypatch.setattr(integrator, "_evaluate_release_gate", real_eval_gate)
+
+    assert reply["ok"] is False
+    assert "moved after release gate" in str(reply.get("error", ""))
+    assert git(repo, "rev-parse", "HEAD").decode("ascii").strip() == main_head_before
+    assert not (repo / "unverified_sneak.txt").exists()
+
+    # Direct `_apply_git(..., expected_tip=verified_tip)` must also reject the advanced tip.
+    with pytest.raises(ValueError, match="moved after release gate"):
+        integrator._apply_git(
+            ledger.get_run(RUN), run_dir, "apply", ledger, expected_tip=verified_tip
+        )
+
+
+def test_r11_ratchet_local_multiline_def_ignored_and_signature_scan_fast(tmp_path):
+    import ast
+
+    from oh_bros.routing.ratchet import _public_signature_lines
+
+    # 1. Function-local multiline `def helper(...)` inside `def outer():` must NOT trigger A1
+    #    (both diff-only AND with `project_root` AST).
+    local_old = (
+        "def outer():\n"
+        "    def helper(\n"
+        "        n=1,\n"
+        "    ):\n"
+        "        return n\n"
+        "    return helper()\n"
+    )
+    local_new = local_old.replace("n=1,", "n=2,")
+    local_diff = diff(local_old, local_new, "pkg/local_mod.py")
+
+    diff_only_out = evaluate_diff_ast_ratchet(current_risk=RiskLevel.LOW, diff_text=local_diff)
+    assert diff_only_out.matched_triggers == []
+    assert diff_only_out.risk_after == RiskLevel.LOW
+
+    _write(tmp_path, "pkg/local_mod.py", local_new)
+    ast_out = evaluate_diff_ast_ratchet(
+        current_risk=RiskLevel.LOW, diff_text=local_diff, project_root=tmp_path
+    )
+    assert ast_out.matched_triggers == []
+    assert ast_out.risk_after == RiskLevel.LOW
+
+    # Even when `def outer():` is far above the hunk (outside diff context), AST scope excludes it.
+    far_old = (
+        "def outer():\n"
+        "    x = 1\n"
+        "    y = 2\n"
+        "    z = 3\n"
+        "    w = 4\n"
+        "    def helper(\n"
+        "        n=1,\n"
+        "    ):\n"
+        "        return n\n"
+        "    return helper() + x + y + z + w\n"
+    )
+    far_new = far_old.replace("n=1,", "n=2,")
+    _write(tmp_path, "pkg/local_far.py", far_new)
+    far_out = evaluate_diff_ast_ratchet(
+        current_risk=RiskLevel.LOW,
+        diff_text=diff(far_old, far_new, "pkg/local_far.py"),
+        project_root=tmp_path,
+    )
+    assert far_out.matched_triggers == []
+    assert far_out.risk_after == RiskLevel.LOW
+
+    # Meanwhile, a real multiline public class method STILL triggers A1!
+    cls_old = (
+        "class Box:\n"
+        "    def helper(\n"
+        "        self,\n"
+        "        n=1,\n"
+        "    ):\n"
+        "        return n\n"
+    )
+    cls_new = cls_old.replace("n=1,", "n=2,")
+    cls_out = evaluate_diff_ast_ratchet(
+        current_risk=RiskLevel.LOW, diff_text=diff(cls_old, cls_new, "pkg/box.py")
+    )
+    assert "A1" in cls_out.matched_triggers
+    assert cls_out.risk_after == RiskLevel.HIGH
+
+    # 2. Single-pass header tokenization on `src/oh_bros/runtime.py` completes quickly (<20ms median).
+    runtime_path = Path(__file__).resolve().parents[1] / "src" / "oh_bros" / "runtime.py"
+    source = runtime_path.read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    # Warm once, then take median of 3 timed runs.
+    sig_lines = _public_signature_lines(tree, source)
+    assert sig_lines
+    timings_ms: list[float] = []
+    for _ in range(3):
+        t0 = time.perf_counter()
+        res = _public_signature_lines(tree, source)
+        timings_ms.append((time.perf_counter() - t0) * 1000.0)
+        assert res == sig_lines
+    median_ms = sorted(timings_ms)[1]
+    assert median_ms < 20.0, f"_public_signature_lines took {median_ms:.2f}ms on runtime.py"
+
 
 
 

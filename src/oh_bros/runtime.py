@@ -28,7 +28,7 @@ from datetime import datetime
 from pathlib import Path
 from threading import RLock, Thread
 from time import perf_counter
-from typing import Any, Literal
+from typing import Any, Literal, overload
 
 from pydantic import BaseModel, Field, ValidationError
 
@@ -160,6 +160,24 @@ _BUILD_OR_DEPENDENCY_FILENAMES = frozenset(
         "setup.cfg",
         "makefile",
         "gnumakefile",
+        "meson_options.txt",
+        "meson.build",
+        "meson.options",
+        "vcpkg.json",
+        "conanfile.txt",
+        "go.mod",
+        "go.sum",
+        "cargo.toml",
+        "cargo.lock",
+        "package.json",
+        "package-lock.json",
+        "pnpm-lock.yaml",
+        "yarn.lock",
+        "pom.xml",
+        "build.gradle",
+        "build.gradle.kts",
+        "settings.gradle",
+        "settings.gradle.kts",
     }
 )
 _BUILD_OR_DEPENDENCY_TXT_RE = re.compile(
@@ -402,11 +420,29 @@ def _has_git_segment(rel_path: str) -> bool:
     )
 
 
-def _clean_raw_rel(path: str, *, strip_trailing_slash: bool = False) -> str:
-    """Normalize path separators and leading `./` WITHOUT stripping leading/trailing spaces or literal quotes."""
+def _safe_worktree_join(worktree: Path, parts: Sequence[str]) -> Path | None:
+    """Join validated relative path segments under `worktree`, failing closed on backslash segments on Windows."""
+    if not parts:
+        return None
+    if sys.platform == "win32" and any("\\" in part for part in parts):
+        return None
+    return worktree.joinpath(*parts)
+
+
+def _clean_raw_rel(
+    path: str,
+    *,
+    strip_trailing_slash: bool = False,
+    preserve_backslashes: bool = True,
+) -> str:
+    """Normalize leading `./` and `/` segments WITHOUT stripping spaces or literal quotes.
+
+    Git porcelain `-z` always emits `/` as the directory separator on every platform, so
+    `preserve_backslashes=True` (the default) preserves literal `\\` characters in POSIX filenames.
+    """
     if not path or "\0" in path:
         return ""
-    text = path.replace("\\", "/")
+    text = path if preserve_backslashes else path.replace("\\", "/")
     had_trailing_slash = text.endswith("/")
     while text.startswith("./"):
         text = text[2:]
@@ -429,11 +465,13 @@ def _clean_raw_rel(path: str, *, strip_trailing_slash: bool = False) -> str:
     return joined
 
 
-def _is_untracked_scratch_path(path: str) -> bool:
+def _is_untracked_scratch_path(path: str, *, preserve_backslashes: bool = True) -> bool:
     """Return True only for exact untracked hydration/harness scratch entries (preserving raw spaces/quotes)."""
-    rel = path.replace("\\", "/")
+    rel = path if preserve_backslashes else path.replace("\\", "/")
     parts = [part for part in rel.split("/") if part not in ("", ".")]
-    if not parts:
+    if not parts or ".." in parts:
+        return False
+    if _has_git_segment(rel):
         return False
     if parts[-1] == _DEFERRED_MARKER:
         return False
@@ -442,25 +480,216 @@ def _is_untracked_scratch_path(path: str) -> bool:
     return parts[-1] in _GIT_UNTRACKED_SCRATCH_FILES
 
 
-def _scratch_path_is_unapproved_reparse(worktree: Path, rel_path: str) -> bool:
-    """Return True if a scratch path or its scratch directory itself is an unapproved symlink/reparse point."""
-    clean = _clean_raw_rel(rel_path, strip_trailing_slash=True)
-    if not clean:
-        return False
-    cur = worktree
-    for part in clean.split("/"):
-        cur = cur / part
-        if part in _GIT_UNTRACKED_SCRATCH_DIRS:
-            return _is_symlink_or_reparse(cur)
-        if _is_symlink_or_reparse(cur):
+def _parse_reparse_identity(raw: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Extract optional target identity fields (`target_realpath`, `target_dev`, `target_ino`, `target_is_dir`)."""
+    if raw.get("_invalid"):
+        return {"_invalid": True}
+    keys = ("target_realpath", "target_dev", "target_ino", "target_is_dir")
+    if not any(k in raw and raw[k] is not None for k in keys):
+        return None
+    ident: dict[str, Any] = {}
+    if "target_realpath" in raw and raw["target_realpath"] is not None:
+        raw_rp = raw["target_realpath"]
+        if not isinstance(raw_rp, str) or not raw_rp.strip():
+            return {"_invalid": True}
+        norm_rp = _norm_link_target(raw_rp.strip())
+        if not norm_rp:
+            return {"_invalid": True}
+        ident["target_realpath"] = norm_rp
+    for int_key in ("target_dev", "target_ino"):
+        if int_key in raw and raw[int_key] is not None:
+            raw_int = raw[int_key]
+            if not isinstance(raw_int, int) or isinstance(raw_int, bool) or raw_int < 0:
+                return {"_invalid": True}
+            ident[int_key] = raw_int
+    if "target_is_dir" in raw and raw["target_is_dir"] is not None:
+        raw_is_dir = raw["target_is_dir"]
+        if not isinstance(raw_is_dir, bool):
+            return {"_invalid": True}
+        ident["target_is_dir"] = raw_is_dir
+    if ("target_dev" in ident) != ("target_ino" in ident):
+        return {"_invalid": True}
+    return ident if ident else None
+
+
+def _scratch_dir_has_unapproved_entries(
+    worktree: Path,
+    dir_path: Path,
+    *,
+    approved: Mapping[str, str],
+    target_identities: Mapping[str, Mapping[str, Any]] | None = None,
+) -> bool:
+    """Recursively walk a scratch directory without following links; fail closed on errors or unapproved items."""
+    walk_failed = False
+
+    def _on_walk_error(_exc: OSError) -> None:
+        nonlocal walk_failed
+        walk_failed = True
+
+    for root, dirs, files in os.walk(dir_path, followlinks=False, onerror=_on_walk_error):
+        if walk_failed:
             return True
+        root_p = Path(root)
+        kept_dirs: list[str] = []
+        for dname in dirs:
+            dpath = root_p / dname
+            try:
+                drel = dpath.relative_to(worktree).as_posix()
+                d_is_link = is_reparse_or_symlink(dpath)
+            except (OSError, ValueError):
+                return True
+            if _has_git_segment(drel) or dname == _DEFERRED_MARKER:
+                return True
+            if d_is_link:
+                if drel not in approved or not _is_approved_reparse_link(
+                    worktree,
+                    f"{drel}/",
+                    approved,
+                    target_identities,
+                    preserve_backslashes=True,
+                ):
+                    return True
+                continue
+            if drel in approved:
+                return True
+            if not _is_untracked_scratch_path(drel, preserve_backslashes=True):
+                return True
+            kept_dirs.append(dname)
+        dirs[:] = kept_dirs
+        for fname in files:
+            fpath = root_p / fname
+            try:
+                frel = fpath.relative_to(worktree).as_posix()
+                f_is_link = is_reparse_or_symlink(fpath)
+            except (OSError, ValueError):
+                return True
+            if _has_git_segment(frel) or fname == _DEFERRED_MARKER:
+                return True
+            if f_is_link:
+                if frel not in approved or not _is_approved_reparse_link(
+                    worktree,
+                    frel,
+                    approved,
+                    target_identities,
+                    preserve_backslashes=True,
+                ):
+                    return True
+                continue
+            if frel in approved:
+                return True
+            if not _is_untracked_scratch_path(frel, preserve_backslashes=True):
+                return True
+    return walk_failed
+
+
+def _scratch_path_is_unapproved_reparse(
+    worktree: Path,
+    rel_path: str,
+    *,
+    allowed_reparse: Mapping[str, str] | None = None,
+    target_identities: Mapping[str, Mapping[str, Any]] | None = None,
+    preserve_backslashes: bool = True,
+    checked_scratch_dirs: dict[str, bool] | None = None,
+) -> bool:
+    """Return True if a scratch path fails ancestor/leaf reparse checks or recursive directory validation."""
+    raw_norm = _clean_raw_rel(
+        rel_path, strip_trailing_slash=False, preserve_backslashes=preserve_backslashes
+    )
+    if not raw_norm:
+        return True
+    clean = raw_norm.rstrip("/")
+    if not clean or _has_git_segment(clean) or clean.rsplit("/", 1)[-1] == _DEFERRED_MARKER:
+        return True
+    parts = clean.split("/")
+    full = _safe_worktree_join(worktree, parts)
+    if full is None:
+        return True
+    approved = allowed_reparse or {}
+    cur = worktree
+    prefix_parts: list[str] = []
+    for ancestor in parts[:-1]:
+        cur = cur / ancestor
+        prefix_parts.append(ancestor)
+        anc_rel = "/".join(prefix_parts)
+        try:
+            anc_is_link = is_reparse_or_symlink(cur)
+        except OSError:
+            return True
+        if anc_is_link:
+            if anc_rel not in approved or not _is_approved_reparse_link(
+                worktree,
+                f"{anc_rel}/",
+                approved,
+                target_identities,
+                preserve_backslashes=preserve_backslashes,
+            ):
+                return True
+    try:
+        if is_reparse_or_symlink(full):
+            return True
+        st = os.lstat(full)
+    except OSError:
+        return True
+    if clean in approved:
+        return True
+    if stat.S_ISDIR(st.st_mode) or raw_norm.endswith("/"):
+        if not stat.S_ISDIR(st.st_mode):
+            return True
+        if not any(part in _GIT_UNTRACKED_SCRATCH_DIRS for part in parts):
+            return True
+        if checked_scratch_dirs is not None and clean in checked_scratch_dirs:
+            return checked_scratch_dirs[clean]
+        has_issues = _scratch_dir_has_unapproved_entries(
+            worktree, full, approved=approved, target_identities=target_identities
+        )
+        if checked_scratch_dirs is not None:
+            checked_scratch_dirs[clean] = has_issues
+        return has_issues
+    if not stat.S_ISREG(st.st_mode):
+        return True
+    # Also verify the enclosing scratch directory once (catches hidden symlinks/empty-target NTFS junctions).
+    scratch_idx = next((i for i, part in enumerate(parts[:-1]) if part in _GIT_UNTRACKED_SCRATCH_DIRS), None)
+    if scratch_idx is not None:
+        scratch_root_parts = parts[: scratch_idx + 1]
+        scratch_root_rel = "/".join(scratch_root_parts)
+        if checked_scratch_dirs is not None and scratch_root_rel in checked_scratch_dirs:
+            return checked_scratch_dirs[scratch_root_rel]
+        scratch_root_path = _safe_worktree_join(worktree, scratch_root_parts)
+        if scratch_root_path is None:
+            return True
+        has_issues = _scratch_dir_has_unapproved_entries(
+            worktree, scratch_root_path, approved=approved, target_identities=target_identities
+        )
+        if checked_scratch_dirs is not None:
+            checked_scratch_dirs[scratch_root_rel] = has_issues
+        return has_issues
     return False
 
 
-def _load_hydration_managed_paths(run_dir: Path | None) -> tuple[set[str], dict[str, str]]:
-    """Return `(copied_files, allowed_reparse_targets)` recorded in `hydration_manifest.json`."""
+@overload
+def _load_hydration_managed_paths(
+    run_dir: Path | None,
+    *,
+    include_identities: Literal[False] = False,
+) -> tuple[set[str], dict[str, str]]: ...
+
+
+@overload
+def _load_hydration_managed_paths(
+    run_dir: Path | None,
+    *,
+    include_identities: Literal[True],
+) -> tuple[set[str], dict[str, str], dict[str, dict[str, Any]]]: ...
+
+
+def _load_hydration_managed_paths(
+    run_dir: Path | None,
+    *,
+    include_identities: bool = False,
+) -> tuple[set[str], dict[str, str]] | tuple[set[str], dict[str, str], dict[str, dict[str, Any]]]:
+    """Return hydration-managed copied files, approved reparse targets, and optional target identities."""
     if run_dir is None:
-        return set(), {}
+        return (set(), {}, {}) if include_identities else (set(), {})
     integration_dir = run_dir / "integration"
     hydration_dir = integration_dir / "hydration"
     manifest = hydration_dir / "hydration_manifest.json"
@@ -470,13 +699,13 @@ def _load_hydration_managed_paths(run_dir: Path | None) -> tuple[set[str], dict[
         or _is_symlink_or_reparse(hydration_dir)
         or _is_symlink_or_reparse(manifest)
     ):
-        return set(), {}
+        return (set(), {}, {}) if include_identities else (set(), {})
     try:
         data = json.loads(manifest.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return set(), {}
+        return (set(), {}, {}) if include_identities else (set(), {})
     if not isinstance(data, dict):
-        return set(), {}
+        return (set(), {}, {}) if include_identities else (set(), {})
 
     copied: set[str] = set()
     for key in ("copied_env_files", "copied_files"):
@@ -486,11 +715,12 @@ def _load_hydration_managed_paths(run_dir: Path | None) -> tuple[set[str], dict[
         for item in entries:
             if not isinstance(item, str):
                 continue
-            clean = _clean_raw_rel(item, strip_trailing_slash=True)
+            clean = _clean_raw_rel(item, strip_trailing_slash=True, preserve_backslashes=False)
             if clean and not _has_git_segment(clean) and clean.rsplit("/", 1)[-1] != _DEFERRED_MARKER:
                 copied.add(clean)
 
     approved_targets: dict[str, str] = {}
+    target_identities: dict[str, dict[str, Any]] = {}
     reparse_entries = data.get("allowed_reparse")
     if isinstance(reparse_entries, list):
         for item in reparse_entries:
@@ -500,7 +730,7 @@ def _load_hydration_managed_paths(run_dir: Path | None) -> tuple[set[str], dict[
             raw_target = item.get("normalized_target") or item.get("resolved_target")
             if not isinstance(raw_rel, str) or not isinstance(raw_target, str) or not raw_target.strip():
                 continue
-            clean = _clean_raw_rel(raw_rel, strip_trailing_slash=True)
+            clean = _clean_raw_rel(raw_rel, strip_trailing_slash=True, preserve_backslashes=False)
             norm_target = _norm_link_target(raw_target.strip())
             if (
                 clean
@@ -508,25 +738,67 @@ def _load_hydration_managed_paths(run_dir: Path | None) -> tuple[set[str], dict[
                 and not _has_git_segment(clean)
                 and clean.rsplit("/", 1)[-1] != _DEFERRED_MARKER
             ):
+                prev_target = approved_targets.get(clean)
                 approved_targets[clean] = norm_target
+                parsed_ident = _parse_reparse_identity(item)
+                if parsed_ident is not None:
+                    target_identities[clean] = parsed_ident
+                elif prev_target is not None and prev_target != norm_target:
+                    target_identities.pop(clean, None)
 
     targets_map = data.get("allowed_reparse_targets")
     if isinstance(targets_map, Mapping):
         for raw_rel, raw_target in targets_map.items():
             if not isinstance(raw_rel, str):
                 continue
-            clean = _clean_raw_rel(raw_rel, strip_trailing_slash=True)
+            clean = _clean_raw_rel(raw_rel, strip_trailing_slash=True, preserve_backslashes=False)
             if not clean or _has_git_segment(clean) or clean.rsplit("/", 1)[-1] == _DEFERRED_MARKER:
                 continue
             if not isinstance(raw_target, str) or not raw_target.strip():
                 approved_targets.pop(clean, None)
+                target_identities.pop(clean, None)
                 continue
             norm_target = _norm_link_target(raw_target.strip())
             if norm_target:
+                prev_target = approved_targets.get(clean)
                 approved_targets[clean] = norm_target
+                if prev_target is not None and prev_target != norm_target:
+                    target_identities.pop(clean, None)
             else:
                 approved_targets.pop(clean, None)
+                target_identities.pop(clean, None)
 
+    identities_map = data.get("allowed_reparse_target_identities")
+    if isinstance(identities_map, Mapping):
+        for raw_rel, raw_ident in identities_map.items():
+            if not isinstance(raw_rel, str):
+                continue
+            clean = _clean_raw_rel(raw_rel, strip_trailing_slash=True, preserve_backslashes=False)
+            if not clean or clean not in approved_targets:
+                continue
+            if not isinstance(raw_ident, Mapping):
+                target_identities[clean] = {"_invalid": True}
+                continue
+            parsed_ident = _parse_reparse_identity(raw_ident)
+            if parsed_ident is None:
+                continue
+            existing = target_identities.get(clean)
+            if existing is None:
+                target_identities[clean] = parsed_ident
+            elif existing.get("_invalid") or parsed_ident.get("_invalid"):
+                target_identities[clean] = {"_invalid": True}
+            else:
+                merged = dict(existing)
+                conflict = False
+                for ident_key, ident_val in parsed_ident.items():
+                    if ident_key in merged and merged[ident_key] != ident_val:
+                        conflict = True
+                        break
+                    merged[ident_key] = ident_val
+                target_identities[clean] = {"_invalid": True} if conflict else merged
+
+    if include_identities:
+        return copied, approved_targets, target_identities
     return copied, approved_targets
 
 
@@ -534,9 +806,14 @@ def _is_approved_reparse_link(
     worktree: Path,
     rel_path: str,
     approved_targets: Mapping[str, str],
+    target_identities: Mapping[str, Mapping[str, Any]] | None = None,
+    *,
+    preserve_backslashes: bool = True,
 ) -> bool:
-    """Return True iff `worktree / rel_path` is an actual reparse/symlink matching its approved target and type."""
-    raw_norm = _clean_raw_rel(rel_path, strip_trailing_slash=False)
+    """Return True iff `worktree / rel_path` is an unchained approved reparse/symlink matching target identity."""
+    raw_norm = _clean_raw_rel(
+        rel_path, strip_trailing_slash=False, preserve_backslashes=preserve_backslashes
+    )
     if not raw_norm:
         return False
     require_dir = raw_norm.endswith("/")
@@ -549,7 +826,18 @@ def _is_approved_reparse_link(
     expected_norm = _norm_link_target(expected.strip())
     if not expected_norm:
         return False
+    parsed_ident: dict[str, Any] | None = None
+    if target_identities is not None and clean_rel in target_identities:
+        raw_ident = target_identities[clean_rel]
+        if not isinstance(raw_ident, Mapping):
+            return False
+        parsed_ident = _parse_reparse_identity(raw_ident)
+        if parsed_ident is not None and parsed_ident.get("_invalid"):
+            return False
     parts = clean_rel.split("/")
+    full = _safe_worktree_join(worktree, parts)
+    if full is None:
+        return False
     cur = worktree
     for ancestor in parts[:-1]:
         cur = cur / ancestor
@@ -558,7 +846,6 @@ def _is_approved_reparse_link(
                 return False
         except OSError:
             return False
-    full = cur / parts[-1]
     try:
         if not is_reparse_or_symlink(full):
             return False
@@ -566,31 +853,64 @@ def _is_approved_reparse_link(
         link_st = os.lstat(full)
     except (OSError, NotImplementedError):
         return False
+    clean_actual = _strip_extended_fs_prefix(raw_target)
     actual_norm = _norm_link_target(raw_target)
+    if os.path.isabs(clean_actual):
+        target_path = Path(os.path.normpath(clean_actual))
+    else:
+        target_path = Path(
+            os.path.normpath(os.path.join(os.path.realpath(os.fspath(full.parent)), clean_actual))
+        )
     if actual_norm != expected_norm:
-        clean_actual = _strip_extended_fs_prefix(raw_target)
         matched = False
         if os.path.isabs(clean_actual):
-            cand = os.path.normpath(clean_actual)
-            if _norm_link_target(cand) == expected_norm:
+            if _norm_link_target(os.fspath(target_path)) == expected_norm:
                 matched = True
         else:
-            parent_abs = os.path.abspath(os.fspath(full.parent))
             parent_real = os.path.realpath(os.fspath(full.parent))
-            for base_dir in (parent_abs, parent_real):
+            parent_abs = os.path.abspath(os.fspath(full.parent))
+            for base_dir in (parent_real, parent_abs):
                 cand = os.path.normpath(os.path.join(base_dir, clean_actual))
                 if _norm_link_target(cand) == expected_norm:
+                    target_path = Path(cand)
                     matched = True
                     break
         if not matched:
             return False
+
+    if parsed_ident is not None and "target_realpath" in parsed_ident:
+        expected_final_norm = str(parsed_ident["target_realpath"])
+    else:
+        expected_clean = _strip_extended_fs_prefix(expected.strip())
+        if os.path.isabs(expected_clean):
+            expected_final_norm = _norm_link_target(os.path.normpath(expected_clean))
+        else:
+            expected_final_norm = _norm_link_target(
+                os.path.normpath(os.path.join(os.path.realpath(os.fspath(full.parent)), expected_clean))
+            )
+    if not expected_final_norm:
+        return False
+
     try:
-        target_st = os.stat(full)
+        # Reject chained reparse points/symlinks: the approved target itself must not be a link.
+        if is_reparse_or_symlink(target_path):
+            return False
+        st_target = os.lstat(target_path)
+        st_link = os.stat(full)
+        actual_final_norm = _norm_link_target(os.path.realpath(os.fspath(full)))
+        target_final_norm = _norm_link_target(os.path.realpath(os.fspath(target_path)))
     except OSError:
         return False
-    target_is_dir = stat.S_ISDIR(target_st.st_mode)
-    target_is_file = stat.S_ISREG(target_st.st_mode)
+    if actual_final_norm != expected_final_norm or target_final_norm != expected_final_norm:
+        return False
+    if not os.path.samestat(st_link, st_target):
+        return False
+
+    target_is_dir = stat.S_ISDIR(st_link.st_mode)
+    target_is_file = stat.S_ISREG(st_link.st_mode)
     if not (target_is_dir or target_is_file):
+        return False
+    if stat.S_ISDIR(st_target.st_mode) != target_is_dir or stat.S_ISREG(st_target.st_mode) != target_is_file:
         return False
     if require_dir and not target_is_dir:
         return False
@@ -599,6 +919,18 @@ def _is_approved_reparse_link(
         link_is_dir = bool(link_attrs & 0x10) or stat.S_ISDIR(link_st.st_mode)
         if link_is_dir != target_is_dir:
             return False
+    if parsed_ident is not None:
+        if "target_dev" in parsed_ident and "target_ino" in parsed_ident:
+            exp_dev = int(parsed_ident["target_dev"])
+            exp_ino = int(parsed_ident["target_ino"])
+            if st_target.st_dev != exp_dev or st_target.st_ino != exp_ino:
+                return False
+            if st_link.st_dev != exp_dev or st_link.st_ino != exp_ino:
+                return False
+        if "target_is_dir" in parsed_ident:
+            exp_is_dir = bool(parsed_ident["target_is_dir"])
+            if stat.S_ISDIR(st_target.st_mode) != exp_is_dir or target_is_dir != exp_is_dir:
+                return False
     return True
 
 
@@ -607,10 +939,15 @@ def _is_hydration_managed_path(
     rel_path: str,
     copied_files: set[str],
     allowed_reparse: Mapping[str, str],
+    target_identities: Mapping[str, Mapping[str, Any]] | None = None,
+    *,
+    preserve_backslashes: bool = True,
 ) -> bool:
     if not copied_files and not allowed_reparse:
         return False
-    norm = _clean_raw_rel(rel_path, strip_trailing_slash=False)
+    norm = _clean_raw_rel(
+        rel_path, strip_trailing_slash=False, preserve_backslashes=preserve_backslashes
+    )
     if not norm:
         return False
     is_dir_entry = norm.endswith("/")
@@ -618,19 +955,46 @@ def _is_hydration_managed_path(
     if not clean or _has_git_segment(clean) or clean.rsplit("/", 1)[-1] == _DEFERRED_MARKER:
         return False
     if clean in allowed_reparse:
-        return _is_approved_reparse_link(worktree, norm, allowed_reparse)
+        return _is_approved_reparse_link(
+            worktree,
+            norm,
+            allowed_reparse,
+            target_identities,
+            preserve_backslashes=preserve_backslashes,
+        )
     matching_ancestors = [d for d in allowed_reparse if clean.startswith(f"{d}/")]
     if matching_ancestors:
-        return all(_is_approved_reparse_link(worktree, f"{d}/", allowed_reparse) for d in matching_ancestors)
+        return all(
+            _is_approved_reparse_link(
+                worktree,
+                f"{d}/",
+                allowed_reparse,
+                target_identities,
+                preserve_backslashes=preserve_backslashes,
+            )
+            for d in matching_ancestors
+        )
+    parts = clean.split("/")
+    full_path = _safe_worktree_join(worktree, parts)
+    if full_path is None:
+        return False
+    cur = worktree
+    for ancestor in parts[:-1]:
+        cur = cur / ancestor
+        try:
+            if is_reparse_or_symlink(cur):
+                return False
+        except OSError:
+            return False
     if not is_dir_entry:
-        return clean in copied_files and not _is_symlink_or_reparse(worktree.joinpath(*clean.split("/")))
+        return clean in copied_files and not _is_symlink_or_reparse(full_path)
     prefix = f"{clean}/"
     has_managed_child = any(p.startswith(prefix) for p in copied_files) or any(
         d.startswith(prefix) for d in allowed_reparse
     )
     if not has_managed_child:
         return False
-    dir_path = worktree.joinpath(*clean.split("/"))
+    dir_path = full_path
     if _is_symlink_or_reparse(dir_path) or not dir_path.is_dir():
         return False
     found_any = False
@@ -647,30 +1011,53 @@ def _is_hydration_managed_path(
         kept_dirs: list[str] = []
         for dname in dirs:
             dpath = root_p / dname
-            drel = dpath.relative_to(worktree).as_posix()
+            try:
+                drel = dpath.relative_to(worktree).as_posix()
+                d_is_link = is_reparse_or_symlink(dpath)
+            except (OSError, ValueError):
+                return False
+            if _has_git_segment(drel) or dname == _DEFERRED_MARKER:
+                return False
             if drel in allowed_reparse:
-                if not _is_approved_reparse_link(worktree, f"{drel}/", allowed_reparse):
+                if not _is_approved_reparse_link(
+                    worktree,
+                    f"{drel}/",
+                    allowed_reparse,
+                    target_identities,
+                    preserve_backslashes=True,
+                ):
                     return False
                 found_any = True
                 continue
-            if _is_symlink_or_reparse(dpath):
+            if d_is_link:
                 return False
-            if _is_untracked_scratch_path(drel):
+            if _is_untracked_scratch_path(drel, preserve_backslashes=True):
                 found_any = True
-                continue
             kept_dirs.append(dname)
         dirs[:] = kept_dirs
         for fname in files:
             fpath = root_p / fname
-            frel = fpath.relative_to(worktree).as_posix()
+            try:
+                frel = fpath.relative_to(worktree).as_posix()
+                f_is_link = is_reparse_or_symlink(fpath)
+            except (OSError, ValueError):
+                return False
+            if _has_git_segment(frel) or fname == _DEFERRED_MARKER:
+                return False
             found_any = True
             if frel in allowed_reparse:
-                if not _is_approved_reparse_link(worktree, frel, allowed_reparse):
+                if not _is_approved_reparse_link(
+                    worktree,
+                    frel,
+                    allowed_reparse,
+                    target_identities,
+                    preserve_backslashes=True,
+                ):
                     return False
                 continue
-            if _is_symlink_or_reparse(fpath):
+            if f_is_link:
                 return False
-            if _is_untracked_scratch_path(frel):
+            if _is_untracked_scratch_path(frel, preserve_backslashes=True):
                 continue
             if frel in copied_files:
                 continue
@@ -691,7 +1078,10 @@ def _git_worktree_unclean(worktree: Path, *, run_dir: Path | None = None) -> lis
         "--no-renames",
         "-z",
     )
-    copied_files, allowed_reparse = _load_hydration_managed_paths(run_dir)
+    copied_files, allowed_reparse, target_identities = _load_hydration_managed_paths(
+        run_dir, include_identities=True
+    )
+    checked_scratch_dirs: dict[str, bool] = {}
     unclean: list[str] = []
     for entry_bytes in raw.split(b"\0"):
         if not entry_bytes:
@@ -707,23 +1097,51 @@ def _git_worktree_unclean(worktree: Path, *, run_dir: Path | None = None) -> lis
         if status_code not in ("??", "!!"):
             unclean.append(entry)
             continue
-        norm_rel = _clean_raw_rel(rel_path, strip_trailing_slash=False)
+        norm_rel = _clean_raw_rel(rel_path, strip_trailing_slash=False, preserve_backslashes=True)
         clean_rel = norm_rel.rstrip("/")
         if clean_rel and (
             clean_rel in allowed_reparse
             or any(clean_rel.startswith(f"{cand}/") for cand in allowed_reparse)
         ):
-            if _is_hydration_managed_path(worktree, rel_path, copied_files, allowed_reparse):
+            if _is_hydration_managed_path(
+                worktree,
+                rel_path,
+                copied_files,
+                allowed_reparse,
+                target_identities,
+                preserve_backslashes=True,
+            ):
                 continue
             unclean.append(entry)
             continue
-        if _is_untracked_scratch_path(rel_path) and not _scratch_path_is_unapproved_reparse(
-            worktree, rel_path
+        if _is_untracked_scratch_path(rel_path, preserve_backslashes=True) and not _scratch_path_is_unapproved_reparse(
+            worktree,
+            rel_path,
+            allowed_reparse=allowed_reparse,
+            target_identities=target_identities,
+            preserve_backslashes=True,
+            checked_scratch_dirs=checked_scratch_dirs,
         ):
             continue
-        if _is_hydration_managed_path(worktree, rel_path, copied_files, allowed_reparse):
+        if _is_hydration_managed_path(
+            worktree,
+            rel_path,
+            copied_files,
+            allowed_reparse,
+            target_identities,
+            preserve_backslashes=True,
+        ):
             continue
         unclean.append(entry)
+    for rel in sorted(allowed_reparse):
+        full = _safe_worktree_join(worktree, rel.split("/"))
+        if full is None:
+            unclean.append(f"{rel} (unapproved reparse/replacement)")
+            continue
+        if os.path.lexists(full) and not _is_approved_reparse_link(
+            worktree, rel, allowed_reparse, target_identities
+        ):
+            unclean.append(f"{rel} (unapproved reparse/replacement)")
     return unclean
 
 
@@ -812,7 +1230,7 @@ def _is_doc_only_path(rel: str) -> bool:
 
 def _is_binary_asset_path(rel: str) -> bool:
     norm = _normalize_rel(rel).lower()
-    if not norm:
+    if not norm or _is_build_or_dependency_path(norm):
         return False
     return Path(norm).suffix in _BINARY_ASSET_SUFFIXES
 
@@ -1574,16 +1992,19 @@ def _is_valid_raw_observed(raw_obs: Any) -> bool:
     raw_exit = raw_obs.get("exit_code")
     raw_cwd = raw_obs.get("cwd")
     raw_dur = raw_obs.get("duration_s")
-    return (
+    if not (
         isinstance(raw_exit, int)
         and not isinstance(raw_exit, bool)
         and isinstance(raw_cwd, str)
         and bool(raw_cwd.strip())
         and isinstance(raw_dur, (int, float))
         and not isinstance(raw_dur, bool)
-        and math.isfinite(raw_dur)
-        and raw_dur >= 0
-    )
+    ):
+        return False
+    try:
+        return math.isfinite(raw_dur) and raw_dur >= 0
+    except (OverflowError, TypeError, ValueError):
+        return False
 
 
 def _parse_stored_result(
@@ -3179,6 +3600,15 @@ class AutonomousDagRuntime:
                 tid = task_map[sid]
                 row = rows.get(tid) or {}
                 task_state = str(row.get("state") or "")
+                raw_row_attempt = row.get("attempt")
+                row_attempt: int | None = (
+                    raw_row_attempt
+                    if isinstance(raw_row_attempt, int)
+                    and not isinstance(raw_row_attempt, bool)
+                    and raw_row_attempt > 0
+                    else None
+                )
+                expected_run_id = (run_id or str(row.get("run_id") or "")).strip()
                 stored_res, stored_obs = _parse_stored_result(row)
                 stored_claimed = stored_res.claimed if stored_res is not None else None
                 if task_state == TaskState.NEEDS_DECISION.value:
@@ -3202,6 +3632,15 @@ class AutonomousDagRuntime:
                         )
                     )
                 elif task_state == TaskState.SUCCEEDED.value:
+                    persisted_owd = self._inspect_persisted_row_interrupt(
+                        task_id=tid,
+                        row=row,
+                        contract_paths=contract_paths,
+                        expected_run_id=expected_run_id,
+                        row_attempt=row_attempt,
+                        live_attempt=row_attempt,
+                        live_state=TaskState.SUCCEEDED,
+                    )
                     owd = self._inspect_row_for_interrupt(
                         task_id=tid,
                         row=row,
@@ -3219,8 +3658,13 @@ class AutonomousDagRuntime:
                         if isinstance(raw_res_data, dict) and isinstance(raw_res_data.get("state"), str)
                         else ""
                     )
-                    if owd is not None:
-                        pre_interrupts.append((idx, owd))
+                    recovery_owds = [cand for cand in (persisted_owd, owd) if cand is not None]
+                    if recovery_owds:
+                        best_recovery_owd = min(
+                            recovery_owds,
+                            key=lambda item: _INTERRUPT_PRIORITY.get(item.reason, 99),
+                        )
+                        pre_interrupts.append((idx, best_recovery_owd))
                     elif (
                         stored_obs is None
                         or (stored_res is not None and stored_res.state != TaskState.SUCCEEDED)
@@ -3251,6 +3695,19 @@ class AutonomousDagRuntime:
                     TaskState.RUNNING.value,
                     "blocked",
                 ):
+                    try:
+                        parsed_terminal_state: TaskState | None = TaskState(task_state)
+                    except ValueError:
+                        parsed_terminal_state = None
+                    persisted_owd = self._inspect_persisted_row_interrupt(
+                        task_id=tid,
+                        row=row,
+                        contract_paths=contract_paths,
+                        expected_run_id=expected_run_id,
+                        row_attempt=row_attempt,
+                        live_attempt=row_attempt,
+                        live_state=parsed_terminal_state,
+                    )
                     owd = self._inspect_row_for_interrupt(
                         task_id=tid,
                         row=row,
@@ -3258,28 +3715,51 @@ class AutonomousDagRuntime:
                         contract_paths=contract_paths,
                         claimed=stored_claimed,
                     )
-                    if owd is not None:
-                        pre_interrupts.append((idx, owd))
+                    recovery_owds = [cand for cand in (persisted_owd, owd) if cand is not None]
+                    if recovery_owds:
+                        best_recovery_owd = min(
+                            recovery_owds,
+                            key=lambda item: _INTERRUPT_PRIORITY.get(item.reason, 99),
+                        )
+                        pre_interrupts.append((idx, best_recovery_owd))
                     else:
                         pre_terminal_failures.append(
                             (idx, tid, f"Task is already in state {task_state!r} and cannot be re-executed.")
                         )
-                elif task_state == TaskState.INTERRUPTED.value and (
-                    stored_res is not None
-                    or stored_obs is not None
-                    or _is_same_cause_halt(row, stored_obs)
-                    or _extract_claimed_status(row, stored_claimed) == "needs_decision"
-                    or bool(_extract_raw_observed_violations(row)[0])
-                ):
-                    owd = self._inspect_row_for_interrupt(
+                elif task_state == TaskState.INTERRUPTED.value:
+                    persisted_owd = self._inspect_persisted_row_interrupt(
                         task_id=tid,
                         row=row,
-                        observed=stored_obs,
                         contract_paths=contract_paths,
-                        claimed=stored_claimed,
+                        expected_run_id=expected_run_id,
+                        row_attempt=row_attempt,
+                        live_attempt=row_attempt,
+                        live_state=TaskState.INTERRUPTED,
                     )
-                    if owd is not None:
-                        pre_interrupts.append((idx, owd))
+                    if (
+                        persisted_owd is not None
+                        or stored_res is not None
+                        or stored_obs is not None
+                        or _is_same_cause_halt(row, stored_obs)
+                        or _extract_claimed_status(row, stored_claimed) == "needs_decision"
+                        or bool(_extract_raw_observed_violations(row)[0])
+                    ):
+                        owd = self._inspect_row_for_interrupt(
+                            task_id=tid,
+                            row=row,
+                            observed=stored_obs,
+                            contract_paths=contract_paths,
+                            claimed=stored_claimed,
+                        )
+                        recovery_owds = [cand for cand in (persisted_owd, owd) if cand is not None]
+                        if recovery_owds:
+                            best_recovery_owd = min(
+                                recovery_owds,
+                                key=lambda item: _INTERRUPT_PRIORITY.get(item.reason, 99),
+                            )
+                            pre_interrupts.append((idx, best_recovery_owd))
+                        else:
+                            to_execute.append(sid)
                     else:
                         to_execute.append(sid)
                 else:
@@ -3863,7 +4343,7 @@ class AutonomousDagRuntime:
                     obs_for_model["family"] = str(row["family"])
                 try:
                     obs_model = ObservedReport.model_validate(obs_for_model)
-                except (ValidationError, TypeError, ValueError):
+                except (ValidationError, OverflowError, TypeError, ValueError):
                     obs_model = None
             if obs_model is None:
                 if live_state == TaskState.SUCCEEDED or is_committed_row:
@@ -3890,7 +4370,7 @@ class AutonomousDagRuntime:
             )
             if owd is not None:
                 candidates.append(owd)
-            if live_state == TaskState.SUCCEEDED and (
+            if (live_state == TaskState.SUCCEEDED or row_state == TaskState.SUCCEEDED.value) and (
                 any(not chk.passed for chk in obs_model.checks) or _has_failed_raw_checks(raw_map)
             ):
                 failed_ids = [chk.id for chk in obs_model.checks if not chk.passed]
@@ -4108,7 +4588,7 @@ class AutonomousDagRuntime:
         immediate_owd = False
         failure_deadline: float | None = None
         wave_mark = clock.mark() if clock is not None else 0.0
-        in_on_task_complete = False
+        on_task_complete_failed = False
 
         work_queue: queue.SimpleQueue[tuple[Future[TaskExecutionResult], str] | None] = queue.SimpleQueue()
 
@@ -4222,7 +4702,7 @@ class AutonomousDagRuntime:
                                 try:
                                     validated_obs = ObservedReport.model_validate(obs_for_model)
                                     obs_valid = True
-                                except (ValidationError, TypeError, ValueError):
+                                except (ValidationError, OverflowError, TypeError, ValueError):
                                     validated_obs = None
                                     obs_valid = False
                         row_state = str(row.get("state") or "")
@@ -4414,11 +4894,11 @@ class AutonomousDagRuntime:
                                 clock.add(wave_mark)
                                 wave_mark = clock.mark()
                             if on_task_complete is not None:
-                                in_on_task_complete = True
                                 try:
                                     on_task_complete()
-                                finally:
-                                    in_on_task_complete = False
+                                except BaseException:
+                                    on_task_complete_failed = True
+                                    raise
                         continue
 
                     if completed_cleanly and (in_flight or (pending and not stop_dispatch)):
@@ -4426,11 +4906,11 @@ class AutonomousDagRuntime:
                             clock.add(wave_mark)
                             wave_mark = clock.mark()
                         if on_task_complete is not None:
-                            in_on_task_complete = True
                             try:
                                 on_task_complete()
-                            finally:
-                                in_on_task_complete = False
+                            except BaseException:
+                                on_task_complete_failed = True
+                                raise
                         # While peers are still running in `in_flight`, worker execution overlaps this
                         # save (zero dead air); only reset `wave_mark` after the save when no worker runs.
                         if clock is not None and not in_flight:
@@ -4451,8 +4931,11 @@ class AutonomousDagRuntime:
                 if clock is not None:
                     clock.add(wave_mark)
                     wave_mark = clock.mark()
-                if on_task_complete is not None and not in_on_task_complete:
-                    on_task_complete()
+                if on_task_complete is not None and not on_task_complete_failed:
+                    try:
+                        on_task_complete()
+                    except Exception:
+                        pass
                 raise
         finally:
             detach_workers = bool(in_flight)
