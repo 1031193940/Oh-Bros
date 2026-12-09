@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 import json
 import os
 import shutil
@@ -3467,3 +3468,314 @@ def test_r5_rt3_resume_proof_check_fails_closed_when_integrated_changed_files_fa
     checkpoint.write_text(clean_cp, encoding="utf-8")
     res_ok = runtime.resume_run(run_id, ledger=db, paths=paths)
     assert res_ok.status == "completed_ready_for_apply" and res_ok.batch_verified is True
+
+
+# ── R6 #1: Empty/incomplete observed={} never synthesized as valid on resume ─
+
+
+def test_r6_rt1_resume_empty_or_incomplete_observed_refuses_auto_accept(repo, tmp_path):
+    db, paths = harness.db(), resolve_paths()
+    runtime = AutonomousDagRuntime()
+
+    # Unit checks on _parse_stored_result: never synthesize exit_code=0 / cwd / duration_s.
+    base_row = {"task_id": "t-unit", "agent_id": "codex", "family": "openai", "attempt": 1}
+    for bad_payload in (
+        {"attempt": 1, "observed": {}},
+        {"attempt": 1, "observed": {"diff_files": ["first.txt"]}},
+        {"attempt": 1, "observed": {"exit_code": 0}},
+        {"attempt": 1, "observed": {"exit_code": False, "cwd": "/wt", "duration_s": 0.1}},
+        {"attempt": 1, "observed": {"exit_code": 0, "cwd": "   ", "duration_s": 0.1}},
+        {"attempt": 1, "observed": {"exit_code": 0, "cwd": "/wt", "duration_s": -1.0}},
+    ):
+        res, obs = runtime_mod._parse_stored_result({**base_row, "result_json": json.dumps(bad_payload)})
+        assert res is None and obs is None
+
+    # End-to-end: SUCCEEDED task with result_json='{"attempt": 1, "observed": {}}' MUST fail closed.
+    run_id = "r-r6-rt1-empty-obs"
+    s1 = _slice("first", write_scope=["first.txt"])
+    plan = validate_and_partition_feature(
+        run_id=run_id, project_root=str(repo), objective="empty observed guard", slices=[s1]
+    )
+    t1 = _prepare_slice_task(db, run_id=run_id, request_id="first", project_root=repo, module=s1)
+    tid1 = str(t1["task_id"])
+    shutil.copytree(repo, paths.runs_dir / run_id / "baseline_snapshot", dirs_exist_ok=True)
+    with db._tx(immediate=True) as conn:
+        conn.execute(
+            "UPDATE tasks SET state = ?, attempt = ?, result_json = ? WHERE task_id = ?",
+            (TaskState.SUCCEEDED.value, 1, json.dumps({"attempt": 1, "observed": {}}), tid1),
+        )
+
+    checkpoint = paths.runs_dir / run_id / "runtime_state.json"
+    checkpoint.parent.mkdir(parents=True, exist_ok=True)
+    checkpoint.write_text(
+        json.dumps(
+            {
+                "run_id": run_id,
+                "plan": plan.model_dump(mode="json"),
+                "task_map": {"first": tid1},
+                "state": DagRunState(run_id=run_id, status="running").model_dump(mode="json"),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    called: list[str] = []
+
+    def execute(tid: str) -> TaskExecutionResult:
+        called.append(tid)
+        worker = tmp_path / f"wt-r6-1-{tid}"
+        shutil.copytree(repo, worker)
+        return _commit_worker_result(
+            db, run_id=run_id, task_id=tid, worker_dir=worker, write_files={"first.txt": "ok\n"}
+        )
+
+    interrupted = runtime.resume_run(run_id, ledger=db, paths=paths, executor_fn=execute, max_workers=1)
+    assert interrupted.status == "interrupted_one_way_door"
+    assert interrupted.batch_verified is False
+    assert interrupted.interrupt is not None
+    assert interrupted.interrupt.reason == "delivery_gate_unmet"
+    assert interrupted.interrupt.task_id == tid1
+    assert called == []
+    assert db.get_task(tid1)["state"] == TaskState.SUCCEEDED.value
+
+    # Partial observed carrying scope_violations STILL interrupts with scope_or_tampering_violation!
+    run_viol = "r-r6-rt1-partial-viol"
+    plan_viol = validate_and_partition_feature(
+        run_id=run_viol, project_root=str(repo), objective="partial violation guard", slices=[s1]
+    )
+    t_viol = _prepare_slice_task(db, run_id=run_viol, request_id="first", project_root=repo, module=s1)
+    tid_viol = str(t_viol["task_id"])
+    with db._tx(immediate=True) as conn:
+        conn.execute(
+            "UPDATE tasks SET state = ?, attempt = ?, result_json = ? WHERE task_id = ?",
+            (
+                TaskState.SUCCEEDED.value,
+                1,
+                json.dumps({"attempt": 1, "observed": {"scope_violations": ["secret.py"]}}),
+                tid_viol,
+            ),
+        )
+    cp_viol = paths.runs_dir / run_viol / "runtime_state.json"
+    cp_viol.parent.mkdir(parents=True, exist_ok=True)
+    cp_viol.write_text(
+        json.dumps(
+            {
+                "run_id": run_viol,
+                "plan": plan_viol.model_dump(mode="json"),
+                "task_map": {"first": tid_viol},
+                "state": DagRunState(run_id=run_viol, status="running").model_dump(mode="json"),
+            }
+        ),
+        encoding="utf-8",
+    )
+    viol_state = runtime.resume_run(run_viol, ledger=db, paths=paths, executor_fn=execute, max_workers=1)
+    assert viol_state.status == "interrupted_one_way_door"
+    assert viol_state.interrupt is not None
+    assert viol_state.interrupt.reason == "scope_or_tampering_violation"
+    assert viol_state.interrupt.task_id == tid_viol
+    assert "scope_violations" in viol_state.interrupt.escalation_payload.get("violations", [])
+    assert called == []
+
+
+# ── R6 #2: claimed.status == "needs_decision" interrupts even on SUCCEEDED ───
+
+
+def test_r6_rt2_claimed_needs_decision_interrupts_even_when_state_is_succeeded(repo, tmp_path):
+    # Direct detect_one_way_door checks: both explicit `claimed=` and `result_json` fallback.
+    brief = TaskBrief(goal="edit", risk=RiskLevel.LOW, write_scope=["first.txt"], access=AccessMode.WRITE)
+    owd_claimed = detect_one_way_door(
+        task_row={"task_id": "t-r6-2a", "state": TaskState.SUCCEEDED.value},
+        observed=_obs(diff_files=["first.txt"]),
+        brief=brief,
+        claimed=ClaimedReport(status="needs_decision"),
+    )
+    assert owd_claimed is not None and owd_claimed.reason == "needs_decision"
+    assert owd_claimed.escalation_payload.get("claimed_status") == "needs_decision"
+
+    owd_json = detect_one_way_door(
+        task_row={
+            "task_id": "t-r6-2b",
+            "state": TaskState.SUCCEEDED.value,
+            "attempt": 1,
+            "result_json": json.dumps({"attempt": 1, "claimed": {"status": "needs_decision"}}),
+        },
+        observed=_obs(diff_files=["first.txt"]),
+        brief=brief,
+    )
+    assert owd_json is not None and owd_json.reason == "needs_decision"
+    assert owd_json.escalation_payload.get("claimed_status") == "needs_decision"
+
+    # End-to-end run_plan: executor_fn returns state=SUCCEEDED with claimed.status="needs_decision".
+    db, paths = harness.db(), resolve_paths()
+    runtime = AutonomousDagRuntime()
+    run_id = "r-r6-rt2-claimed-nd"
+    s1 = _slice("first", write_scope=["first.txt"])
+    plan = validate_and_partition_feature(
+        run_id=run_id, project_root=str(repo), objective="claimed needs_decision guard", slices=[s1]
+    )
+    t1 = _prepare_slice_task(db, run_id=run_id, request_id="first", project_root=repo, module=s1)
+    tid1 = str(t1["task_id"])
+    shutil.copytree(repo, paths.runs_dir / run_id / "baseline_snapshot", dirs_exist_ok=True)
+
+    calls: list[str] = []
+    mode = {"claimed": "needs_decision"}
+
+    def execute(tid: str) -> TaskExecutionResult:
+        calls.append(tid)
+        worker = tmp_path / f"wt-r6-2-{tid}-{len(calls)}"
+        shutil.copytree(repo, worker)
+        return _commit_worker_result(
+            db,
+            run_id=run_id,
+            task_id=tid,
+            worker_dir=worker,
+            write_files={"first.txt": f"attempt-{len(calls)}\n"},
+            state=TaskState.SUCCEEDED,
+            claimed_status=mode["claimed"],
+        )
+
+    interrupted = runtime.run_plan(plan, ledger=db, paths=paths, executor_fn=execute, max_workers=1)
+    assert interrupted.status == "interrupted_one_way_door"
+    assert interrupted.interrupt is not None
+    assert interrupted.interrupt.reason == "needs_decision"
+    assert interrupted.interrupt.task_id == tid1
+    assert interrupted.interrupt.escalation_payload.get("claimed_status") == "needs_decision"
+    assert interrupted.completed_tasks == []
+    assert interrupted.merged_tasks == []
+    row_after = db.get_task(tid1)
+    assert row_after is not None and row_after["state"] == TaskState.SUCCEEDED.value
+    assert not bool(row_after["integrated"])
+
+    # Resuming before operator resolution MUST remain interrupted without accepting or re-running.
+    still_blocked = runtime.resume_run(run_id, ledger=db, paths=paths, executor_fn=execute, max_workers=1)
+    assert still_blocked.status == "interrupted_one_way_door"
+    assert still_blocked.interrupt is not None and still_blocked.interrupt.reason == "needs_decision"
+    assert calls == [tid1]
+    assert db.get_task(tid1)["state"] == TaskState.SUCCEEDED.value
+
+    # Operator resolves with CONTINUE -> re-execution returning claimed.status="done" completes cleanly.
+    mode["claimed"] = "done"
+    db.record_decision(
+        run_id=run_id,
+        task_id=tid1,
+        expected_revision=int(db.get_task(tid1)["revision"]),
+        decision=DecisionKind.CONTINUE,
+        feedback="Proceed with implementation",
+    )
+    recovered = runtime.resume_run(run_id, ledger=db, paths=paths, executor_fn=execute, max_workers=1)
+    assert recovered.status == "completed_ready_for_apply"
+    assert recovered.batch_verified is True
+    assert calls == [tid1, tid1]
+
+
+# ── R6 #3: New/deleted non-empty file truncated at index line fails closed ───
+
+
+@pytest.mark.parametrize(
+    "truncated_index_section",
+    [
+        "diff --git a/pkg/new.py b/pkg/new.py\nnew file mode 100644\nindex 0000000..abcdef1\n",
+        "diff --git a/pkg/new.py b/pkg/new.py\nnew file mode 100644\nindex 0000000..abcdef1 100644\n",
+        "diff --git a/pkg/new.py b/pkg/new.py\nnew file mode 100644\nindex 0000000..\n",
+        "diff --git a/pkg/new.py b/pkg/new.py\ndeleted file mode 100644\nindex abcdef1..0000000\n",
+        "diff --git a/pkg/old.py b/pkg/new.py\nsimilarity index 100%\nrename from pkg/old.py\n",
+        "diff --git a/pkg/old.py b/pkg/new.py\nsimilarity index 85%\nrename from pkg/old.py\nrename to pkg/new.py\n",
+        (
+            "diff --git a/pkg/new.py b/pkg/new.py\n"
+            "old mode 100644\n"
+            "new mode 100755\n"
+            "index 1111111..2222222\n"
+        ),
+    ],
+)
+def test_r6_rt3_truncated_new_nonempty_file_and_index_diffs_fail_closed(truncated_index_section):
+    assert runtime_mod._diff_section_has_body(truncated_index_section) is False
+
+    brief = TaskBrief(
+        goal="add helper module",
+        risk=RiskLevel.LOW,
+        write_scope=["pkg/**"],
+        access=AccessMode.WRITE,
+    )
+    owd = detect_one_way_door(
+        task_row={"task_id": "t-r6-3", "state": "succeeded"},
+        observed=_obs(diff_files=["pkg/new.py"]),
+        brief=brief,
+        contract_paths=["pkg/other.py"],
+        diff_text=truncated_index_section,
+    )
+    assert owd is not None and owd.reason == "uncontracted_api_or_security"
+    assert owd.escalation_payload.get("missing_diff_evidence") is True
+    assert "pkg/new.py" in owd.escalation_payload.get("uncovered_paths", [])
+
+
+@pytest.mark.parametrize(
+    "valid_empty_or_meta_section",
+    [
+        "diff --git a/pkg/new.py b/pkg/new.py\nnew file mode 100644\nindex 0000000..e69de29\n",
+        "diff --git a/pkg/new.py b/pkg/new.py\nnew file mode 100644\nindex 0000000..e3b0c44\n",
+        "diff --git a/pkg/new.py b/pkg/new.py\ndeleted file mode 100644\nindex e69de29..0000000\n",
+        "diff --git a/pkg/old.py b/pkg/new.py\nsimilarity index 100%\nrename from pkg/old.py\nrename to pkg/new.py\n",
+        "diff --git a/pkg/new.py b/pkg/new.py\nold mode 100644\nnew mode 100755\n",
+    ],
+)
+def test_r6_rt3_genuine_empty_files_and_pure_meta_diffs_remain_valid(valid_empty_or_meta_section):
+    assert runtime_mod._diff_section_has_body(valid_empty_or_meta_section) is True
+
+    brief = TaskBrief(
+        goal="add empty marker file",
+        risk=RiskLevel.LOW,
+        write_scope=["pkg/**"],
+        access=AccessMode.WRITE,
+    )
+    owd = detect_one_way_door(
+        task_row={"task_id": "t-r6-3-ok", "state": "succeeded"},
+        observed=_obs(diff_files=["pkg/new.py"]),
+        brief=brief,
+        contract_paths=["pkg/other.py"],
+        diff_text=valid_empty_or_meta_section,
+    )
+    assert owd is None
+
+
+# ── R6 #4: Unified diff deleting SQL comment `-- old` (`--- old`) accepted ───
+
+
+def test_r6_rt4_unified_diff_deleting_sql_comment_dash_prefix_is_valid():
+    sql_diff = "".join(
+        difflib.unified_diff(
+            ["-- old\n"],
+            ["-- new\n"],
+            fromfile="a/query.sql",
+            tofile="b/query.sql",
+        )
+    )
+    assert "\n--- old\n" in sql_diff
+    assert runtime_mod._diff_section_has_body(sql_diff) is True
+
+    brief = TaskBrief(
+        goal="update sql comment",
+        risk=RiskLevel.LOW,
+        write_scope=["query.sql"],
+        access=AccessMode.WRITE,
+    )
+    owd = detect_one_way_door(
+        task_row={"task_id": "t-r6-4", "state": "succeeded"},
+        observed=_obs(diff_files=["query.sql"]),
+        brief=brief,
+        contract_paths=["pkg/other.py"],
+        diff_text=sql_diff,
+    )
+    assert owd is None
+
+    # Adding a line starting with `++ ` (`+++ new`) inside a hunk is also valid.
+    plus_diff = "".join(
+        difflib.unified_diff(
+            ["-- old\n"],
+            ["++ new\n"],
+            fromfile="a/query.sql",
+            tofile="b/query.sql",
+        )
+    )
+    assert "\n--- old\n" in plus_diff and "\n+++ new\n" in plus_diff
+    assert runtime_mod._diff_section_has_body(plus_diff) is True

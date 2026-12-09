@@ -249,17 +249,17 @@ def test_f04_inherited_env_precedence_and_per_dir_hmac_key(
     repo = tmp_path / "repo"
     base_commit = _init_repo(repo, {"app.py": "x = 1\n"})
 
-    # Precedence: os.environ (minus ENV_SELECTION_KEYS) < extra_env < .env
+    # Precedence (aligned with Phase 3 per-slot isolation): os.environ (minus ENV_SELECTION_KEYS) < .env < extra_env
     monkeypatch.setenv("HOST_ONLY", "from-host")
-    monkeypatch.setenv("OVERRIDDEN_BY_EXTRA", "from-host")
     monkeypatch.setenv("OVERRIDDEN_BY_DOTENV", "from-host")
+    monkeypatch.setenv("OVERRIDDEN_BY_EXTRA", "from-host")
     monkeypatch.setenv("PYTHONPATH", "/should/be/dropped")
-    (repo / ".env").write_text("OVERRIDDEN_BY_DOTENV=from-dotenv\n", encoding="utf-8")
+    (repo / ".env").write_text("OVERRIDDEN_BY_DOTENV=from-dotenv\nOVERRIDDEN_BY_EXTRA=from-dotenv\n", encoding="utf-8")
 
     eff = baseline_mod.effective_allowlist_env(
         repo,
         ["HOST_ONLY", "OVERRIDDEN_BY_EXTRA", "OVERRIDDEN_BY_DOTENV", "PYTHONPATH", "PYTHONUTF8"],
-        extra_env={"OVERRIDDEN_BY_EXTRA": "from-extra", "OVERRIDDEN_BY_DOTENV": "from-extra"},
+        extra_env={"OVERRIDDEN_BY_EXTRA": "from-extra"},
     )
     assert eff == {
         "HOST_ONLY": "from-host",
@@ -851,7 +851,22 @@ def test_r2_f06_bench_meta_uses_real_cli_main_return_code(monkeypatch: pytest.Mo
 
     def custom_codes(argv: list[str] | None = None) -> int:
         code = next(codes)
-        print(json.dumps({"ok": code == 0, "suites": {"telemetry": {"errors": [] if code == 0 else ["boom"]}}}))
+        print(
+            json.dumps(
+                {
+                    "ok": code == 0,
+                    "suites": {
+                        "telemetry": {
+                            "ok": code == 0,
+                            "checks_count": 2,
+                            "errors": []
+                            if code == 0
+                            else ["persisted check duration (999999s) exceeds measured wall clock (0.2s)"],
+                        }
+                    },
+                }
+            )
+        )
         return code
 
     monkeypatch.setattr(cli, "main", custom_codes)

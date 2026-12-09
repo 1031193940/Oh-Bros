@@ -1985,42 +1985,106 @@ def _run_claimed_attempt(
     host_root = toplevel or project_root
     base_commit = run_row.get("base_commit") or head_commit
 
+    task_dir = attempt_dir.parent
     slot_generation: str | None = None
     prep_non_git_int_digest: str | None = None
     wt_start = time.monotonic()
     phase_state["_wt_start"] = wt_start
     if reuse_dir and reuse_dir.exists():
-        if not is_git and brief.depends_on:
-            try:
-                reuse_int_snap = _resolve_non_git_integration_snapshot(run_row, run_dir, paths=paths)
-                if reuse_int_snap is not None:
-                    prep_non_git_int_digest = _non_git_integration_snapshot_digest(run_dir, reuse_int_snap)
-            except WorkspaceSnapshotError as exc:
-                phase_state.pop("_wt_start", None)
-                phase_state["worktree_s"] = _non_neg_s(time.monotonic() - wt_start)
-                obs = _observed(
-                    agent_id=agent.agent_id,
-                    family=agent.family,
-                    cwd=str(project_root),
-                    exit_code=-1,
-                    duration_s=round(time.monotonic() - start_ts, 2),
-                    failure_kind=FailureKind.CRASH,
-                    failure_detail=str(exc)[:600],
-                    **common_obs,
-                )
-                return finish_attempt(state=TaskState.FAILED, obs=obs)
-        resume_baseline = attempt_dir.parent / "baselines" / reuse_dir.name
-        if not resume_baseline.is_dir():
+        resume_baseline = task_dir / "baselines" / reuse_dir.name
+        if not resume_baseline.is_dir() or is_reparse_or_symlink(resume_baseline):
             sibling_baseline = reuse_dir.parent / f"{reuse_dir.name}.baseline"
             if sibling_baseline.is_dir() and not is_reparse_or_symlink(sibling_baseline):
                 resume_baseline = sibling_baseline
             else:
                 resume_baseline = run_dir / "baseline_snapshot"
+        ws_base_commit = (task_row.get("base_commit_used") or base_commit) if is_git else base_commit
+        if brief.depends_on:
+            fresh_run_row = ledger.get_run(task_row["run_id"]) or run_row
+            if is_git:
+                git_root = toplevel or project_root
+                latest_upstream_tip = _integrated_upstream_tip(ledger, fresh_run_row, brief, git_root)
+                if latest_upstream_tip and latest_upstream_tip != ws_base_commit:
+                    phase_state.pop("_wt_start", None)
+                    phase_state["worktree_s"] = _non_neg_s(time.monotonic() - wt_start)
+                    old_short = (ws_base_commit or "none")[:12]
+                    obs = _observed(
+                        agent_id=agent.agent_id,
+                        family=agent.family,
+                        cwd=str(reuse_dir),
+                        exit_code=-1,
+                        duration_s=round(time.monotonic() - start_ts, 2),
+                        failure_kind=FailureKind.CANCELLED,
+                        failure_detail=(
+                            f"Task '{task_id}' aborted before resume; upstream integration "
+                            f"advanced from {old_short} to {latest_upstream_tip[:12]} before resume."
+                        ),
+                        **common_obs,
+                    )
+                    return finish_attempt(state=TaskState.INTERRUPTED, obs=obs)
+            else:
+                try:
+                    fresh_int_snap = _resolve_non_git_integration_snapshot(fresh_run_row, run_dir, paths=paths)
+                    current_digest = (
+                        _non_git_integration_snapshot_digest(run_dir, fresh_int_snap)
+                        if fresh_int_snap is not None
+                        else None
+                    )
+                    digest_file = task_dir / "upstream_snapshot_digest.txt"
+                    if is_reparse_or_symlink(digest_file):
+                        raise WorkspaceSnapshotError(
+                            f"Refusing symlink/reparse upstream snapshot digest file '{digest_file}'."
+                        )
+                    if digest_file.is_file():
+                        raw_saved = digest_file.read_text(encoding="utf-8").strip()
+                        saved_digest: str | None = raw_saved or None
+                    elif (
+                        fresh_int_snap is not None
+                        and resume_baseline.is_dir()
+                        and not is_reparse_or_symlink(resume_baseline)
+                    ):
+                        saved_digest = _non_git_integration_snapshot_digest(run_dir, resume_baseline)
+                    else:
+                        saved_digest = None
+                except (WorkspaceSnapshotError, OSError, ValueError) as exc:
+                    phase_state.pop("_wt_start", None)
+                    phase_state["worktree_s"] = _non_neg_s(time.monotonic() - wt_start)
+                    obs = _observed(
+                        agent_id=agent.agent_id,
+                        family=agent.family,
+                        cwd=str(project_root),
+                        exit_code=-1,
+                        duration_s=round(time.monotonic() - start_ts, 2),
+                        failure_kind=FailureKind.CRASH,
+                        failure_detail=str(exc)[:600],
+                        **common_obs,
+                    )
+                    return finish_attempt(state=TaskState.FAILED, obs=obs)
+                prep_non_git_int_digest = saved_digest
+                if current_digest != saved_digest:
+                    phase_state.pop("_wt_start", None)
+                    phase_state["worktree_s"] = _non_neg_s(time.monotonic() - wt_start)
+                    old_short = (saved_digest or "none")[:12]
+                    new_short = (current_digest or "none")[:12]
+                    obs = _observed(
+                        agent_id=agent.agent_id,
+                        family=agent.family,
+                        cwd=str(reuse_dir),
+                        exit_code=-1,
+                        duration_s=round(time.monotonic() - start_ts, 2),
+                        failure_kind=FailureKind.CANCELLED,
+                        failure_detail=(
+                            f"Task '{task_id}' aborted before resume; upstream non-Git integration "
+                            f"snapshot advanced from {old_short} to {new_short} before resume."
+                        ),
+                        **common_obs,
+                    )
+                    return finish_attempt(state=TaskState.INTERRUPTED, obs=obs)
         ws = PreparedWorkspace(
             mode="git_worktree" if is_git else "dir_snapshot",
             work_dir=reuse_dir,
             project_root=toplevel or project_root,
-            base_commit=(task_row.get("base_commit_used") or base_commit) if is_git else base_commit,
+            base_commit=ws_base_commit,
             disposable=False,
             baseline_dir=None if is_git else resume_baseline,
             baseline_hashes={} if is_git else snapshot_directory_hashes(resume_baseline),
@@ -2114,6 +2178,13 @@ def _run_claimed_attempt(
                         max_snapshot_files=contract.max_snapshot_files,
                     ),
                 )
+                if not is_git and not is_read_only and brief.depends_on:
+                    digest_file = task_dir / "upstream_snapshot_digest.txt"
+                    if is_reparse_or_symlink(digest_file):
+                        raise WorkspaceSnapshotError(
+                            f"Refusing symlink/reparse upstream snapshot digest file '{digest_file}'."
+                        )
+                    write_text_atomic(digest_file, prep_non_git_int_digest or "")
         except WorkspaceSnapshotError as exc:
             phase_state.pop("_wt_start", None)
             phase_state["worktree_s"] = _non_neg_s(time.monotonic() - wt_start)
@@ -2654,6 +2725,12 @@ def _run_claimed_attempt(
                         cleanup_workspace(ws)
                         if hydrated_baseline_dir is not None and hydrated_baseline_dir.exists():
                             shutil.rmtree(hydrated_baseline_dir, ignore_errors=True)
+                        digest_file = task_dir / "upstream_snapshot_digest.txt"
+                        if digest_file.exists() and not is_reparse_or_symlink(digest_file):
+                            try:
+                                digest_file.unlink()
+                            except OSError:
+                                pass
                         ledger.clear_task_worktree_path(
                             task_id,
                             attempt=attempt,

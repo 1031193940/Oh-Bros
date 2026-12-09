@@ -2156,3 +2156,234 @@ def test_r5_baseline_symlinks_only_suppress_unchanged_links(tmp_path):
     (run_dir / "baseline_symlinks.json").unlink()
     _make_directory_link(baseline / "existing", target_b)
     assert integrator._non_git_apply_unlisted_drift(run_dir, project, set()) == []
+
+
+# ── R6 Part A ratchet.py: hunk header preserves leading indentation ──────────
+
+
+def test_r6_hunk_header_preserves_indentation_for_sibling_method_vs_nested_helper():
+    # Sibling public class method `    def label(self):` under an indented hunk header
+    # `@@ ... @@     def keep(self):` (1 separator space + 4 indent spaces) must NOT be treated as
+    # nested inside `keep`: indent 4 pops indent 4, so A1 fires.
+    sibling_removal = (
+        "diff --git a/pkg/core.py b/pkg/core.py\n"
+        "--- a/pkg/core.py\n"
+        "+++ b/pkg/core.py\n"
+        "@@ -5,3 +5,0 @@     def keep(self):\n"
+        "-    def label(self):\n"
+        "-        return 2\n"
+        "-\n"
+    )
+    outcome = evaluate_diff_ast_ratchet(current_risk=RiskLevel.LOW, diff_text=sibling_removal)
+    assert "A1" in outcome.matched_triggers
+    assert outcome.risk_after == RiskLevel.HIGH
+
+    # A truly nested local helper at indent 8 > 4 inside `    def keep(self):` still does NOT trigger A1.
+    nested_removal = (
+        "diff --git a/pkg/core.py b/pkg/core.py\n"
+        "--- a/pkg/core.py\n"
+        "+++ b/pkg/core.py\n"
+        "@@ -5,3 +5,0 @@     def keep(self):\n"
+        "-        def helper():\n"
+        "-            return 2\n"
+        "-\n"
+    )
+    nested_outcome = evaluate_diff_ast_ratchet(current_risk=RiskLevel.LOW, diff_text=nested_removal)
+    assert "A1" not in nested_outcome.matched_triggers
+    assert nested_outcome.risk_after == RiskLevel.LOW
+
+    # Top-level function hunk header (indent 0) still treats indent-4 `def helper()` as nested.
+    top_level_nested = (
+        "diff --git a/pkg/core.py b/pkg/core.py\n"
+        "--- a/pkg/core.py\n"
+        "+++ b/pkg/core.py\n"
+        "@@ -5,3 +5,0 @@ def keep():\n"
+        "-    def helper():\n"
+        "-        return 2\n"
+        "-\n"
+    )
+    top_nested_outcome = evaluate_diff_ast_ratchet(
+        current_risk=RiskLevel.LOW, diff_text=top_level_nested
+    )
+    assert "A1" not in top_nested_outcome.matched_triggers
+    assert top_nested_outcome.risk_after == RiskLevel.LOW
+
+
+# ── R6 Part A integrator.py: non-Git release gate validates frozen manifest patterns
+
+
+def test_r6_non_git_release_gate_validates_frozen_manifest_patterns(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    project.mkdir()
+
+    def write_contract(frozen_paths: list[str]) -> None:
+        (project / ".oh-bros.yaml").write_text(
+            json.dumps(
+                {
+                    "verification": {
+                        "frozen_checks": [
+                            {
+                                "id": "unit",
+                                "cmd": "echo ok",
+                                "mode": "must_pass",
+                                "frozen_paths": frozen_paths,
+                            }
+                        ]
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    run_dir = tmp_path / "run"
+    snapshot = run_dir / "integration" / "snapshot"
+    snapshot.mkdir(parents=True)
+    freeze_dir = run_dir / "frozen_tests"
+    freeze_dir.mkdir(parents=True)
+    manifest_file = freeze_dir / "manifest.json"
+    manifest_file.write_text(
+        json.dumps({"patterns": ["old.py"], "files": {"old.py": "abc123"}}),
+        encoding="utf-8",
+    )
+
+    brief = TaskBrief(
+        goal="r6-frozen-manifest-patterns",
+        access=AccessMode.WRITE,
+        write_scope=["value.txt"],
+        risk=RiskLevel.LOW,
+        acceptance_criteria=[],
+    )
+    task = {
+        "task_id": "task-r6-frozen",
+        "run_id": RUN,
+        "brief_json": brief.model_dump_json(),
+        "integrated": 1,
+        "state": TaskState.ACCEPTED.value,
+        "result_json": "{}",
+        "family": "writer",
+        "agent_id": "agent",
+        "attempt": 1,
+        "role": "implement",
+    }
+
+    class GateLedger:
+        def list_tasks(self, _run_id: str) -> list[dict[str, object]]:
+            return [task]
+
+        def list_integrations(self, _run_id: str) -> list[dict[str, object]]:
+            return [{"task_id": "task-r6-frozen", "status": "merged"}]
+
+        def get_integration_verification(self, *_args: object, **_kwargs: object) -> dict[str, object]:
+            return {
+                "passed": True,
+                "checks_json": json.dumps(
+                    [{"id": "unit", "cmd": "echo ok", "passed": True, "exit_code": 0}]
+                ),
+            }
+
+        def get_effective_risk(self, _task_id: str, default_risk: str) -> str:
+            return default_risk
+
+    run = {
+        "run_id": RUN,
+        "project_root": str(project),
+        "base_commit": None,
+        "integration_worktree": str(snapshot),
+    }
+    ledger = GateLedger()
+    monkeypatch.setattr(integrator, "_integrated_changed_files", lambda *_a, **_k: [])
+
+    # Matching frozen_paths (including normalized `./old.py`) satisfies the ledger-only gate.
+    write_contract(["old.py"])
+    assert integrator._evaluate_release_gate(run, run_dir, ledger)["proof_ok"] is True  # type: ignore[arg-type]
+    write_contract(["./old.py"])
+    assert integrator._evaluate_release_gate(run, run_dir, ledger)["proof_ok"] is True  # type: ignore[arg-type]
+
+    # Changing `.oh-bros.yaml` frozen_paths to a pattern absent from `frozen_tests/manifest.json`
+    # must fail closed even though `frozen_tests/manifest.json` still exists on disk.
+    write_contract(["new.py"])
+    assert integrator._evaluate_release_gate(run, run_dir, ledger)["proof_ok"] is False  # type: ignore[arg-type]
+    write_contract(["old.py", "new.py"])
+    assert integrator._evaluate_release_gate(run, run_dir, ledger)["proof_ok"] is False  # type: ignore[arg-type]
+
+    # Corrupt or non-list `patterns` fails closed even when contract requests `old.py`.
+    write_contract(["old.py"])
+    manifest_file.write_text(json.dumps({"patterns": "old.py", "files": {}}), encoding="utf-8")
+    assert integrator._evaluate_release_gate(run, run_dir, ledger)["proof_ok"] is False  # type: ignore[arg-type]
+    manifest_file.write_text("{not json", encoding="utf-8")
+    assert integrator._evaluate_release_gate(run, run_dir, ledger)["proof_ok"] is False  # type: ignore[arg-type]
+
+
+# ── R6 Part A integrator.py: `_verify_integration` checks isolation pre-write ─
+
+
+def test_r6_non_git_verify_integration_rejects_redirected_dir_before_any_write(repo, tmp_path):
+    task = _low_risk_task(repo, "r6-verify-redirect", checked=True)
+    task_id = str(task["task_id"])
+    (_worker_tree(task) / "value.txt").write_bytes(b"green\n")
+    assert harness.submit(task_id)["state"] == "succeeded"
+    accepted = harness.accept(task_id)
+    assert accepted["integration"]["verification_passed"] is True
+
+    run_dir = resolve_paths().runs_dir / RUN
+    integration = run_dir / "integration"
+    existing_proof = integration / "proof.json"
+    if existing_proof.exists():
+        os.chmod(existing_proof, 0o644)
+    shutil.rmtree(integration)
+
+    outside = tmp_path / "outside-verify"
+    (outside / "snapshot").mkdir(parents=True)
+    decoy_proof = outside / "proof.json"
+    decoy_proof.write_text('{"decoy": true}\n', encoding="utf-8")
+    _make_directory_link(integration, outside)
+
+    ledger = harness.db()
+    result = integrator.integrate_batch(RUN, ledger=ledger)
+    assert result.verification_passed is False
+    assert "symlink or reparse point" in result.verification_detail
+    # Neither proof invalidation nor deferred/failure markers may touch the redirected target.
+    assert decoy_proof.is_file()
+    assert decoy_proof.read_text(encoding="utf-8") == '{"decoy": true}\n'
+    assert sorted(outside.rglob("*")) == sorted([decoy_proof, outside / "snapshot"])
+    rows = ledger.list_integration_verifications(RUN)
+    assert any(
+        not bool(row["passed"]) and "symlink or reparse point" in str(row.get("detail") or "")
+        for row in rows
+    )
+
+
+def test_r6_git_verify_integration_rejects_redirected_dir_before_any_write(repo, tmp_path):
+    harness.init_git(repo)
+    task = _git_checked_task(repo, "r6-git-verify-redirect")
+    task_id = str(task["task_id"])
+    (_worker_tree(task) / "value.txt").write_bytes(b"green\n")
+    assert harness.submit(task_id)["state"] == "succeeded"
+    accepted = harness.accept(task_id)
+    assert accepted["integration"]["verification_passed"] is True
+
+    run_dir = resolve_paths().runs_dir / RUN
+    integration = run_dir / "integration"
+    existing_proof = integration / "proof.json"
+    if existing_proof.exists():
+        os.chmod(existing_proof, 0o644)
+    shutil.rmtree(integration)
+
+    outside = tmp_path / "outside-git-verify"
+    outside.mkdir(parents=True)
+    decoy_proof = outside / "proof.json"
+    decoy_proof.write_text('{"decoy": true}\n', encoding="utf-8")
+    _make_directory_link(integration, outside)
+
+    ledger = harness.db()
+    result = integrator.integrate_batch(RUN, ledger=ledger)
+    assert result.verification_passed is False
+    assert "symlink or reparse point" in result.verification_detail
+    assert decoy_proof.is_file()
+    assert decoy_proof.read_text(encoding="utf-8") == '{"decoy": true}\n'
+    assert list(outside.rglob("*")) == [decoy_proof]
+    rows = ledger.list_integration_verifications(RUN)
+    assert any(
+        not bool(row["passed"]) and "symlink or reparse point" in str(row.get("detail") or "")
+        for row in rows
+    )

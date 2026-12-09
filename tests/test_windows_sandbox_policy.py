@@ -22,10 +22,13 @@ from oh_bros.contracts import (
     AuthState,
     BinaryCandidate,
     BreakerState,
+    CredentialStatus,
     DecisionKind,
     FailureKind,
     HealthLevel,
     ModeProbeResult,
+    ModelOption,
+    ModelTier,
     TaskBrief,
     TaskExecutionResult,
     TaskState,
@@ -65,6 +68,12 @@ def _agent(agent_id: str, *, write_probe: ModeProbeResult | None = None) -> Agen
         agent_id=agent_id, adapter=agent_id, display_name=agent_id, vendor=agent_id, family=agent_id,
         selected_binary=sys.executable, version="1.2.3", capabilities=["code_read", "code_write"],
         auth_state=AuthState.VERIFIED, health=HealthLevel.L2, default_model="default",
+        model_options=[
+            ModelOption(
+                slug="default", family=agent_id, tier=ModelTier.FLAGSHIP,
+                efforts=["high"], credential=CredentialStatus.VERIFIED,
+            )
+        ],
         mode_probes={"write": write_probe} if write_probe else {},
     )
 

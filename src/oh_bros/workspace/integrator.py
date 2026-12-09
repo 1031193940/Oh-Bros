@@ -241,6 +241,24 @@ def _path_relative_to(path: Path, root: Path) -> bool:
     return True
 
 
+def _integration_dir_reparse_error(run_dir: Path) -> str | None:
+    """Fail-closed check before writing or removing any artifact under `run_dir / "integration"`."""
+    for label, path in (
+        ("run directory", run_dir),
+        ("integration directory", run_dir / "integration"),
+    ):
+        try:
+            redirected = is_reparse_or_symlink(path)
+        except OSError as exc:
+            return f"Unable to inspect the {label} for symlink/reparse points: {exc}"
+        if redirected:
+            return (
+                f"The {label} {path} is a symlink or reparse point; refusing to touch "
+                "artifacts in a redirected integration directory."
+            )
+    return None
+
+
 def _non_git_worktree_error(project_root: Path, run_dir: Path, integration_worktree: Path) -> str | None:
     """Fail-closed isolation check for the non-Git integration snapshot.
 
@@ -1094,8 +1112,12 @@ def _drain(
         outcome.verification_passed = False
         outcome.verification_detail = "Verification deferred for batch finalization."
         if outcome.integration_worktree:
-            state_id = _integration_state_id(run_dir, Path(outcome.integration_worktree), git=bool(base))
-            _mark_verification_deferred(run_dir, run_id, state_id)
+            dir_error = _integration_dir_reparse_error(run_dir)
+            if dir_error is not None:
+                outcome.verification_detail = dir_error
+            else:
+                state_id = _integration_state_id(run_dir, Path(outcome.integration_worktree), git=bool(base))
+                _mark_verification_deferred(run_dir, run_id, state_id)
         return outcome
 
     # Retrying accept without a new tree must retain its last frozen verification result.
@@ -1140,7 +1162,7 @@ def _drain(
 
 def _remove_proof_file(proof_path: Path) -> None:
     try:
-        if proof_path.exists():
+        if not is_reparse_or_symlink(proof_path) and proof_path.exists():
             os.chmod(proof_path, 0o644)
         proof_path.unlink(missing_ok=True)
     except OSError:
@@ -1262,6 +1284,27 @@ def _verify_integration(
     integrated_writers = _integrated_write_tasks(tasks)
     spec_digest = compute_spec_digest([brief for _, brief in integrated_writers])
     state_id = _integration_state_id(run_dir, int_wt_path, git=bool(base))
+    outcome.verification_runs_count = 0
+    verification_failure = run_dir / "integration" / "verification-failure.txt"
+    proof_path = run_dir / "integration" / "proof.json"
+
+    # Reject a redirected or non-isolated integration directory BEFORE touching ANY file inside
+    # `run_dir / "integration"`: a symlink/junction target must never receive deferred/failure
+    # markers or have an existing file unlinked as `proof.json`.
+    isolation_error = (
+        _integration_dir_reparse_error(run_dir)
+        if base
+        else _non_git_worktree_error(project_root, run_dir, int_wt_path)
+    )
+    if isolation_error is not None:
+        outcome.verification_passed = False
+        outcome.verification_detail = isolation_error
+        ledger.record_integration_verification(
+            run_id, integration_state_id=state_id, spec_digest=spec_digest,
+            passed=False, checks=[], detail=isolation_error,
+        )
+        return
+
     changed_files_error: str | None = None
     try:
         changed_files = _integrated_changed_files(
@@ -1274,9 +1317,6 @@ def _verify_integration(
         changed_files_error = "Unable to determine integrated changed files for path gates"
         if str(exc):
             changed_files_error = f"{changed_files_error}: {exc}"
-    outcome.verification_runs_count = 0
-    verification_failure = run_dir / "integration" / "verification-failure.txt"
-    proof_path = run_dir / "integration" / "proof.json"
 
     # Fail-closed prologue: a crash during checks or inside `parallel_hook` must never leave the
     # previous green proof (file or ledger row) usable for this integration state.  A failure to
@@ -1314,17 +1354,13 @@ def _verify_integration(
     hydration_extra_env: dict[str, str] | None = None
     if preflight_error is None:
         if not base:
-            isolation_error = _non_git_worktree_error(project_root, run_dir, int_wt_path)
-            if isolation_error:
-                preflight_error = isolation_error
-            else:
-                drift = _non_git_unlisted_drift(run_dir, int_wt_path)
-                if drift:
-                    preflight_error = (
-                        "Integration snapshot unlisted file drift vs baseline: "
-                        + ", ".join(drift[:10])
-                        + (" ..." if len(drift) > 10 else "")
-                    )
+            drift = _non_git_unlisted_drift(run_dir, int_wt_path)
+            if drift:
+                preflight_error = (
+                    "Integration snapshot unlisted file drift vs baseline: "
+                    + ", ".join(drift[:10])
+                    + (" ..." if len(drift) > 10 else "")
+                )
         else:
             dirty = _unexpected_git_status(int_wt_path)
             if dirty:
@@ -1398,12 +1434,16 @@ def _verify_integration(
                     preflight_error = "Unable to compute the verified integration state after hydration."
                 else:
                     state_id = verified_state
-                    try:
-                        # Keep the deferred marker keyed to the exact post-hydration state too.
-                        _mark_verification_deferred(run_dir, run_id, state_id)
-                    except OSError as exc:
-                        _remove_proof_file(proof_path)
-                        preflight_error = f"Unable to persist the deferred verification marker: {exc}"
+                    dir_error = _integration_dir_reparse_error(run_dir)
+                    if dir_error is not None:
+                        preflight_error = dir_error
+                    else:
+                        try:
+                            # Keep the deferred marker keyed to the exact post-hydration state too.
+                            _mark_verification_deferred(run_dir, run_id, state_id)
+                        except OSError as exc:
+                            _remove_proof_file(proof_path)
+                            preflight_error = f"Unable to persist the deferred verification marker: {exc}"
         if preflight_error is None:
             hydration_extra_env = hydration.extra_env or None
 
@@ -1543,11 +1583,12 @@ def _verify_integration(
             )
         except (sqlite3.Error, KeyError, OSError, ValueError):
             pass
-        try:
-            write_text_atomic(verification_failure, f"{detail}\nintegration_state: {state_id}\n")
-        except OSError:
-            pass
-        _remove_proof_file(proof_path)
+        if _integration_dir_reparse_error(run_dir) is None:
+            try:
+                write_text_atomic(verification_failure, f"{detail}\nintegration_state: {state_id}\n")
+            except OSError:
+                pass
+            _remove_proof_file(proof_path)
         if verification_error is not None:
             raise verification_error
         assert hook_error is not None
@@ -1556,7 +1597,11 @@ def _verify_integration(
     # The parallel hook ran concurrently with checks: re-validate the EXACT tree after it joins and
     # BEFORE signing the proof, so a hook that dirtied the worktree or moved HEAD cannot be vouched for.
     if outcome.verification_passed:
-        if base:
+        post_dir_error = _integration_dir_reparse_error(run_dir)
+        if post_dir_error is not None:
+            outcome.verification_passed = False
+            outcome.verification_detail = post_dir_error
+        elif base:
             try:
                 final_head = _git_revision(int_wt_path)
                 final_dirty = _unexpected_git_status(int_wt_path)
@@ -1635,8 +1680,9 @@ def _verify_integration(
             run_id, integration_state_id=state_id, spec_digest=spec_digest,
             passed=False, checks=checks_dicts, detail=outcome.verification_detail,
         )
-        write_text_atomic(verification_failure, f"{outcome.verification_detail}\nintegration_state: {state_id}\n")
-        _remove_proof_file(proof_path)
+        if _integration_dir_reparse_error(run_dir) is None:
+            write_text_atomic(verification_failure, f"{outcome.verification_detail}\nintegration_state: {state_id}\n")
+            _remove_proof_file(proof_path)
 
 
 
@@ -1750,6 +1796,35 @@ def _clean_freeze_pattern(pat: str) -> str:
         stripped = clean.rstrip("/")
         clean = (stripped + "/") if stripped else ""
     return clean
+
+
+def _freeze_manifest_covers_patterns(manifest_path: Path, frozen_paths: list[str]) -> bool:
+    """True only when a readable freeze manifest covers every requested frozen pattern."""
+    try:
+        if is_reparse_or_symlink(manifest_path.parent) or is_reparse_or_symlink(manifest_path):
+            return False
+    except OSError:
+        return False
+    if not manifest_path.is_file():
+        return False
+    try:
+        manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(manifest_data, dict) or not isinstance(manifest_data.get("files"), dict):
+        return False
+    raw_patterns = manifest_data.get("patterns")
+    if not isinstance(raw_patterns, list):
+        return False
+    known_patterns: set[str] = set()
+    for pattern in raw_patterns:
+        if not isinstance(pattern, str):
+            return False
+        cleaned = _clean_freeze_pattern(pattern)
+        if cleaned:
+            known_patterns.add(cleaned)
+    required = [_clean_freeze_pattern(p) for p in frozen_paths if p and p.strip()]
+    return bool(required) and all(p and p in known_patterns for p in required)
 
 
 def _materialize_git_freeze_dir(
@@ -2084,11 +2159,14 @@ def _evaluate_release_gate(run: dict[str, Any], run_dir: Path, ledger: Ledger) -
                         proof_ok = False
         if proof_ok and not proof_doc_matched and effective_frozen:
             # Ledger-only row (or older proof.json superseded by a direct ledger entry) while the
-            # effective spec requires frozen tests: the matching frozen manifest must exist.
+            # effective spec requires frozen tests: the matching frozen manifest must exist and
+            # cover every requested frozen pattern (non-Git runs share one `frozen_tests/` dir).
             freeze_dir = resolve_freeze_dir(
                 run_dir, base_commit=base, frozen_paths=effective_frozen
             )
-            if freeze_dir is None or not (freeze_dir / "manifest.json").is_file():
+            if freeze_dir is None or not _freeze_manifest_covers_patterns(
+                freeze_dir / "manifest.json", effective_frozen
+            ):
                 proof_ok = False
     author_families = sorted({
         str(t.get("family") or "").strip().casefold()

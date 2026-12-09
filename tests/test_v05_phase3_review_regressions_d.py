@@ -2552,3 +2552,182 @@ def test_get_latest_integrated_commit_follows_transitive_write_ancestors(repo):
     with ledger._tx(immediate=True) as conn:
         conn.execute("UPDATE tasks SET depends_on_json = ? WHERE task_id = ?", (json.dumps([y]), x))
     assert ledger.get_latest_integrated_commit(cycle_run, [y]) is None
+
+
+# ── R6 Part B: native ack race window, bench raw metrics, diagnostic telemetry ─
+
+
+def test_native_ack_rejects_unmet_dependency_before_calling_refresh(repo, monkeypatch):
+    paths = resolve_paths()
+    ledger = Ledger(paths.db_path)
+    run_id = "r-r6-ack-unmet-race"
+    upstream = _prep_task(ledger, repo, run_id, "upstream-a", path="a.txt")
+    _accept(ledger, run_id, upstream)  # Accepted, NOT yet integrated.
+    downstream = _native_task(
+        ledger,
+        repo,
+        run_id,
+        "downstream-b",
+        depends_on=[upstream],
+        worktree=repo.parent / "r6-ack-unmet-wt",
+    )
+    refresh_calls: list[dict[str, object]] = []
+
+    def racing_refresh(**kwargs: object) -> str:
+        # Reproduce Codex R6 race: if refresh ran while A was unmet, A integrating during/after
+        # refresh would let `ack_native_task` transition B to RUNNING on a stale worktree.
+        refresh_calls.append(dict(kwargs))
+        ledger.mark_task_integrated(
+            run_id=run_id, task_id=upstream, status="merged", commit_sha="1" * 40
+        )
+        return "already_synced"
+
+    monkeypatch.setattr(
+        mcp_server.native_verify,
+        "refresh_native_worktree_from_integration",
+        racing_refresh,
+        raising=False,
+    )
+    reply = json.loads(mcp_server.oh_bros_native_ack(run_id, downstream))
+    assert reply["ok"] is False
+    assert "unmet dependencies" in reply["error"]
+    assert upstream in reply["error"]
+    assert refresh_calls == []
+    row = ledger.get_task(downstream)
+    assert row is not None and row["state"] == TaskState.PREPARED.value
+    assert ledger.list_active_leases() == []
+
+
+@pytest.mark.parametrize(
+    ("post_status", "expect_ok", "expected_error"),
+    [
+        ("refreshed", True, None),
+        ("dirty_conflict", False, "dirty_conflict"),
+        (("error", "git checkout failed"), False, "git checkout failed"),
+    ],
+)
+def test_native_ack_post_ack_refresh_handles_concurrent_integration_and_fails_closed(
+    repo, monkeypatch, post_status, expect_ok, expected_error
+):
+    paths = resolve_paths()
+    ledger = Ledger(paths.db_path)
+    run_id = f"r-r6-ack-post-{str(expect_ok).lower()}-{abs(hash(post_status)) % 10000}"
+    upstream = _prep_task(ledger, repo, run_id, "upstream-a", path="a.txt")
+    _accept(ledger, run_id, upstream)
+    ledger.mark_task_integrated(
+        run_id=run_id, task_id=upstream, status="merged", commit_sha="a" * 40
+    )
+    downstream = _native_task(
+        ledger,
+        repo,
+        run_id,
+        "downstream-b",
+        depends_on=[upstream],
+        worktree=repo.parent / f"{run_id}-wt",
+    )
+
+    seen_seqs: list[int] = []
+
+    def tracking_refresh(**kwargs: object) -> object:
+        wm = mcp_server._integration_watermark(ledger, run_id)
+        seen_seqs.append(wm[0])
+        if len(seen_seqs) == 1:
+            return "refreshed"
+        return post_status
+
+    real_ack = Ledger.ack_native_task
+    injected = {"done": False}
+
+    def ack_with_concurrent_merge(
+        self: Ledger, ack_run_id: str, ack_task_id: str, **kwargs: object
+    ) -> dict[str, object]:
+        if ack_task_id == downstream and not injected["done"]:
+            injected["done"] = True
+            # Simulate upstream A integrating a second commit (seq=2) right between
+            # pre-ack refresh and `ack_native_task`.
+            self.mark_task_integrated(
+                run_id=run_id, task_id=upstream, status="merged", commit_sha="b" * 40
+            )
+        return real_ack(self, ack_run_id, ack_task_id, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(
+        mcp_server.native_verify,
+        "refresh_native_worktree_from_integration",
+        tracking_refresh,
+        raising=False,
+    )
+    monkeypatch.setattr(Ledger, "ack_native_task", ack_with_concurrent_merge)
+
+    reply = json.loads(mcp_server.oh_bros_native_ack(run_id, downstream))
+    assert seen_seqs == [1, 2], f"expected pre-ack seq=1 and post-ack seq=2, got {seen_seqs}"
+    row = ledger.get_task(downstream)
+    assert row is not None
+    if expect_ok:
+        assert reply["ok"] is True, reply
+        assert reply["state"] == TaskState.RUNNING.value
+        assert row["state"] == TaskState.RUNNING.value
+        assert [lease["task_id"] for lease in ledger.list_active_leases()] == [downstream]
+    else:
+        assert reply["ok"] is False
+        assert expected_error is not None and expected_error in reply["error"]
+        assert row["state"] != TaskState.RUNNING.value
+        assert row["state"] == TaskState.PREPARED.value
+        assert ledger.list_active_leases() == []
+
+
+def test_bench_paired_summary_prefers_unrounded_raw_component_metrics(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        bench, "run_quality_suite", lambda: {"ok": True, "total_fixtures": 30, "caught": 30}
+    )
+    # Display-rounded `2.791` would yield 10.000194x (PASS), whereas unrounded `2.7906` yields
+    # 9.999937x (FAIL). The acceptance gate MUST use the unrounded `*_raw` metric.
+    report = bench._bench_paired_summary(  # type: ignore[arg-type]
+        parallel_checks={"parallel_speedup": 2.791, "parallel_speedup_raw": 2.7906},
+        batch_integration={"verification_reduction_x": 4.0},
+        warm_acp={},
+        dag_runtime={},
+        shadow_guard={},
+    )
+    assert report["small_speedup"] == 10.0  # rounded display only
+    assert report["ok"] is False
+
+    # Confirm `_bench_parallel_checks` emits both display and raw unrounded speedup fields.
+    serial = SimpleNamespace(wall_clock_s=2.7906, all_passed=True, parallel_workers=1, sum_check_s=4.0)
+    parallel = SimpleNamespace(wall_clock_s=1.0, all_passed=True, parallel_workers=4, sum_check_s=5.0)
+    monkeypatch.setattr(
+        bench.verifier_mod,
+        "verify_with_frozen_overlay",
+        lambda **kwargs: serial if kwargs.get("max_parallel_checks") == 1 else parallel,
+    )
+    pc = bench._bench_parallel_checks(tmp_path)
+    assert pc["parallel_speedup"] == 2.791
+    assert pc["parallel_speedup_raw"] == pytest.approx(2.7906)
+
+    # Confirm `dead_air_ratio_raw=0.0` is NOT skipped as falsy and `verification_reduction_x_raw`
+    # overrides display rounding for the medium 10x gate.
+    medium_fail = bench._bench_paired_summary(  # type: ignore[arg-type]
+        parallel_checks={"parallel_speedup": 4.0, "parallel_speedup_raw": 4.0},
+        batch_integration={"verification_reduction_x": 1.819, "verification_reduction_x_raw": 1.815},
+        warm_acp={},
+        dag_runtime={"dead_air_ratio": 0.05, "dead_air_ratio_raw": 0.0},
+        shadow_guard={},
+    )
+    assert medium_fail["observed_components"]["dag_dead_air_ratio"] == 0.0
+    assert medium_fail["medium_speedup"] == 10.0  # rounded display only
+    assert medium_fail["ok"] is False
+
+
+def test_bench_paired_summary_diagnostic_measured_workload_never_vetoes_passing_gate(monkeypatch):
+    monkeypatch.setattr(
+        bench, "run_quality_suite", lambda: {"ok": True, "total_fixtures": 30, "caught": 30}
+    )
+    report = bench._bench_paired_summary(  # type: ignore[arg-type]
+        parallel_checks={"parallel_speedup": 4.0, "parallel_speedup_raw": 4.0},
+        batch_integration={"verification_reduction_x": 4.0, "verification_reduction_x_raw": 4.0},
+        warm_acp={},
+        dag_runtime={"dead_air_ratio": 0.0, "dead_air_ratio_raw": 0.0},
+        shadow_guard={"unquarantined_misses": 0},
+        measured_workload={"ok": False},
+    )
+    assert report["ok"] is True
+    assert report["measured_mini_workload"] == {"ok": False}

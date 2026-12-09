@@ -471,7 +471,8 @@ def test_freeze_dir_keys_commit_and_sorted_patterns(tmp_path):
     source, run = tmp_path / "work", tmp_path / "run"
     patterns = ["tests/", "spec/"]
     resolve = verifier.resolve_freeze_dir
-    assert resolve(run, base_commit=None) == run / "frozen_tests"
+    assert resolve(run, base_commit=None) is None
+    assert resolve(run, base_commit=None, frozen_paths=patterns) == run / "frozen_tests"
     dirs = []
     for commit in ("aaa", "bbb"):
         put(source / "tests/test_a.py", commit.encode())

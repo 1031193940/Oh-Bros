@@ -3609,3 +3609,433 @@ for line in sys.stdin:
     finally:
         close_default_acp_transport_pool()
 
+
+# ── Codex Part B Round-6 Blind Review Regressions ────────────────────────────
+
+
+def test_r6_resumed_write_task_aborts_on_pre_resume_upstream_drift_git_and_non_git(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+    from types import SimpleNamespace
+
+    from oh_bros import native_verify
+    from oh_bros.contracts import DecisionKind
+
+    paths = resolve_paths()
+    ensure_dirs(paths)
+    ledger = Ledger(paths.db_path)
+    agent = AgentRecord(
+        agent_id="codex",
+        adapter="codex",
+        display_name="Codex",
+        family="openai",
+        vendor="openai",
+        selected_binary=sys.executable,
+        capabilities=["code_read", "code_write", "resume"],
+    )
+    ledger.save_agent_record(agent)
+
+    launched_cwds: list[Path] = []
+    adapter_cls = type(runner.get_adapter("codex", paths=paths))
+
+    def _fake_build(self: Any, *, brief: TaskBrief, cwd: Path, attempt_dir: Path, **kw: Any) -> Any:
+        launched_cwds.append(cwd)
+        report = "## Status\ndone\n## Summary\nok\n## Findings\n- none\n## Open Questions\n- none"
+        script = (
+            "from pathlib import Path\n"
+            "Path('impl.py').write_text('IMPL = True\\n', encoding='utf-8')\n"
+            f"Path({str(attempt_dir / 'last.md')!r}).write_text({report!r}, encoding='utf-8')\n"
+        )
+        return SimpleNamespace(
+            argv=[sys.executable, "-I", "-c", script],
+            cwd=cwd,
+            env=os.environ.copy(),
+            stdin_bytes=b"",
+            last_message_file=attempt_dir / "last.md",
+        )
+
+    monkeypatch.setattr(adapter_cls, "build_invocation", _fake_build)
+
+    # ── Part 1: Non-Git resumed write task (S1 == S1 proceeds; S1 -> S2 before resume aborts) ──
+    ng_proj = tmp_path / "ng_r6_resume"
+    ng_proj.mkdir()
+    (ng_proj / "base.txt").write_text("v0\n", encoding="utf-8")
+    (ng_proj / ".oh-bros.yaml").write_text(
+        "version: 1\nhydration:\n  mode: none\nverification:\n  baseline_required: false\n",
+        encoding="utf-8",
+    )
+    run_ng = "r-r6-resume-ng"
+    brief_na = TaskBrief(goal="NG Upstream A", access=AccessMode.WRITE, write_scope=["contracts.py"])
+    row_na, _ = ledger.prepare_task(
+        run_id=run_ng,
+        request_id="r6-ng-a",
+        project_root=str(ng_proj),
+        brief=brief_na,
+        agent_id="native:self",
+        family="google",
+        model="gemini",
+        effort="high",
+    )
+    tid_na = str(row_na["task_id"])
+    r_ng0 = ledger.get_run(run_ng)
+    assert r_ng0 is not None
+    prep_na = native_verify.prepare_native_write_workspace(row_na, r_ng0, brief_na, ledger=ledger, paths=paths)
+    out_na = _complete_and_integrate_native_writer(
+        ledger,
+        paths,
+        run_id=run_ng,
+        task_id=tid_na,
+        brief=brief_na,
+        work_dir=Path(prep_na["worktree_path"]),
+        rel_file="contracts.py",
+        content='NG_REV = "S1"\n',
+    )
+    assert tid_na in out_na.merged_tasks
+    int_snap = Path(str(out_na.integration_worktree))
+
+    brief_nc = TaskBrief(
+        goal="NG Downstream C",
+        access=AccessMode.WRITE,
+        write_scope=["impl.py"],
+        depends_on=[tid_na],
+    )
+    row_nc, _ = ledger.prepare_task(
+        run_id=run_ng,
+        request_id="r6-ng-c",
+        project_root=str(ng_proj),
+        brief=brief_nc,
+        agent_id=agent.agent_id,
+        family=agent.family,
+        model="gpt-5",
+        effort="high",
+    )
+    tid_nc = str(row_nc["task_id"])
+
+    # Attempt 1 runs fresh on S1 and persists `upstream_snapshot_digest.txt`.
+    res_ng1 = runner.execute_task(tid_nc, paths=paths)
+    assert res_ng1.state == TaskState.SUCCEEDED, res_ng1.observed.failure_detail
+    nc_after1 = ledger.get_task(tid_nc)
+    assert nc_after1 is not None and nc_after1.get("worktree_path")
+    wt_ng = Path(str(nc_after1["worktree_path"]))
+    digest_file = paths.runs_dir / run_ng / "tasks" / tid_nc / "upstream_snapshot_digest.txt"
+    assert digest_file.is_file()
+    saved_s1_digest = digest_file.read_text(encoding="utf-8").strip()
+    assert saved_s1_digest == runner._non_git_integration_snapshot_digest(paths.runs_dir / run_ng, int_snap)
+
+    # Continue with S1 unchanged (S1 == S1) -> resume MUST proceed normally on the same worktree.
+    brief_nc_resume = brief_nc.model_copy(update={"session_mode": "resume"})
+    ledger.record_decision(
+        run_id=run_ng,
+        task_id=tid_nc,
+        expected_revision=int(nc_after1["revision"]),
+        decision=DecisionKind.CONTINUE,
+        feedback="continue on unchanged S1",
+        new_brief=brief_nc_resume,
+    )
+    launched_before = len(launched_cwds)
+    res_ng2 = runner.execute_task(tid_nc, paths=paths)
+    assert res_ng2.state == TaskState.SUCCEEDED, res_ng2.observed.failure_detail
+    assert len(launched_cwds) == launched_before + 1
+    assert launched_cwds[-1] == wt_ng
+
+    # Continue again, but upstream integrates S2 BEFORE downstream resumes!
+    nc_after2 = ledger.get_task(tid_nc)
+    assert nc_after2 is not None
+    ledger.record_decision(
+        run_id=run_ng,
+        task_id=tid_nc,
+        expected_revision=int(nc_after2["revision"]),
+        decision=DecisionKind.CONTINUE,
+        feedback="continue after S2",
+        new_brief=brief_nc_resume,
+    )
+    (int_snap / "contracts.py").write_text('NG_REV = "S2"\n', encoding="utf-8")
+    assert ledger.get_unmet_dependencies(tid_nc) == []
+
+    spawn_spy_ng = Mock(side_effect=AssertionError("agent subprocess MUST NOT launch on stale S1 worktree"))
+    monkeypatch.setattr(runner, "spawn_managed_process", spawn_spy_ng)
+    launched_before_s2 = len(launched_cwds)
+
+    res_ng3 = runner.execute_task(tid_nc, paths=paths)
+    assert res_ng3.state == TaskState.INTERRUPTED
+    assert res_ng3.observed.failure_kind == FailureKind.CANCELLED
+    assert "before resume" in res_ng3.observed.failure_detail
+    assert saved_s1_digest[:12] in res_ng3.observed.failure_detail
+    assert spawn_spy_ng.called is False
+    assert len(launched_cwds) == launched_before_s2
+
+    # ── Part 2: Git resumed write task (H1 -> H2 before resume MUST abort cleanly) ──
+    monkeypatch.undo()
+    monkeypatch.setattr(adapter_cls, "build_invocation", _fake_build)
+    git_repo = tmp_path / "git_r6_resume"
+    base_sha = _init_git_repo_r5(git_repo)
+    run_git = "r-r6-resume-git"
+    brief_ga = TaskBrief(goal="Git Upstream A", access=AccessMode.WRITE, write_scope=["contracts.py"])
+    row_ga, _ = ledger.prepare_task(
+        run_id=run_git,
+        request_id="r6-git-a",
+        project_root=str(git_repo),
+        brief=brief_ga,
+        agent_id="native:self",
+        family="google",
+        model="gemini",
+        effort="high",
+        base_commit=base_sha,
+    )
+    tid_ga = str(row_ga["task_id"])
+    r_git0 = ledger.get_run(run_git)
+    assert r_git0 is not None
+    prep_ga = native_verify.prepare_native_write_workspace(row_ga, r_git0, brief_ga, ledger=ledger, paths=paths)
+    out_ga = _complete_and_integrate_native_writer(
+        ledger,
+        paths,
+        run_id=run_git,
+        task_id=tid_ga,
+        brief=brief_ga,
+        work_dir=Path(prep_ga["worktree_path"]),
+        rel_file="contracts.py",
+        content='REV = "H1"\n',
+    )
+    assert tid_ga in out_ga.merged_tasks
+    r_git1 = ledger.get_run(run_git)
+    assert r_git1 is not None and r_git1.get("integration_branch") and r_git1.get("integration_worktree")
+    int_wt = Path(str(r_git1["integration_worktree"]))
+    h1_sha = subprocess.run(
+        ["git", "rev-parse", f"refs/heads/{r_git1['integration_branch']}"],
+        cwd=git_repo,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+    brief_gc = TaskBrief(
+        goal="Git Downstream C",
+        access=AccessMode.WRITE,
+        write_scope=["impl.py"],
+        depends_on=[tid_ga],
+    )
+    row_gc, _ = ledger.prepare_task(
+        run_id=run_git,
+        request_id="r6-git-c",
+        project_root=str(git_repo),
+        brief=brief_gc,
+        agent_id=agent.agent_id,
+        family=agent.family,
+        model="gpt-5",
+        effort="high",
+        base_commit=base_sha,
+    )
+    tid_gc = str(row_gc["task_id"])
+    res_git1 = runner.execute_task(tid_gc, paths=paths)
+    assert res_git1.state == TaskState.SUCCEEDED, res_git1.observed.failure_detail
+    gc_after1 = ledger.get_task(tid_gc)
+    assert gc_after1 is not None and gc_after1.get("base_commit_used") == h1_sha
+
+    # Continue Git task, then move integration branch H1 -> H2 BEFORE attempt 2 starts.
+    ledger.record_decision(
+        run_id=run_git,
+        task_id=tid_gc,
+        expected_revision=int(gc_after1["revision"]),
+        decision=DecisionKind.CONTINUE,
+        feedback="continue after H2",
+        new_brief=brief_gc.model_copy(update={"session_mode": "resume"}),
+    )
+    (int_wt / "contracts.py").write_text('REV = "H2"\n', encoding="utf-8")
+    subprocess.run(["git", "add", "contracts.py"], cwd=int_wt, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "re-integrate A as H2"], cwd=int_wt, check=True, capture_output=True)
+    h2_sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=int_wt, check=True, capture_output=True, text=True
+    ).stdout.strip()
+    assert h2_sha != h1_sha
+    ledger.mark_task_integrated(run_id=run_git, task_id=tid_ga, status="merged", commit_sha=h2_sha, detail="H2")
+
+    spawn_spy_git = Mock(side_effect=AssertionError("agent subprocess MUST NOT launch on stale H1 worktree"))
+    monkeypatch.setattr(runner, "spawn_managed_process", spawn_spy_git)
+    launched_before_h2 = len(launched_cwds)
+
+    res_git2 = runner.execute_task(tid_gc, paths=paths)
+    assert res_git2.state == TaskState.INTERRUPTED
+    assert res_git2.observed.failure_kind == FailureKind.CANCELLED
+    assert "before resume" in res_git2.observed.failure_detail
+    assert h1_sha[:12] in res_git2.observed.failure_detail
+    assert h2_sha[:12] in res_git2.observed.failure_detail
+    assert spawn_spy_git.called is False
+    assert len(launched_cwds) == launched_before_h2
+
+
+def test_r6_native_custom_hydration_already_synced_vs_real_upstream_drift(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from oh_bros import mcp_server, native_verify
+
+    monkeypatch.delenv("OH_BROS_WORKER_DEPTH", raising=False)
+    paths = resolve_paths()
+    ensure_dirs(paths)
+    ledger = Ledger(paths.db_path)
+
+    ng_proj = tmp_path / "ng_r6_custom_hydration"
+    ng_proj.mkdir()
+    (ng_proj / "base.txt").write_text("v0\n", encoding="utf-8")
+    hydrate_cmd = (
+        f'"{sys.executable}" -c '
+        '"from pathlib import Path; Path(\'generated.txt\').write_text(\'hydrated\\n\', encoding=\'utf-8\')"'
+    )
+    (ng_proj / ".oh-bros.yaml").write_text(
+        "version: 1\n"
+        "hydration:\n"
+        "  mode: custom\n"
+        "  custom_commands:\n"
+        f"    - {json.dumps(hydrate_cmd)}\n"
+        "verification:\n"
+        "  baseline_required: false\n",
+        encoding="utf-8",
+    )
+
+    run_id = "r-r6-ng-hydrate"
+    brief_a = TaskBrief(goal="NG Hydrated A", access=AccessMode.WRITE, write_scope=["contracts.py"])
+    row_a, _ = ledger.prepare_task(
+        run_id=run_id,
+        request_id="r6-hyd-a",
+        project_root=str(ng_proj),
+        brief=brief_a,
+        agent_id="native:self",
+        family="google",
+        model="gemini",
+        effort="high",
+    )
+    tid_a = str(row_a["task_id"])
+    r0 = ledger.get_run(run_id)
+    assert r0 is not None
+    prep_a = native_verify.prepare_native_write_workspace(row_a, r0, brief_a, ledger=ledger, paths=paths)
+    out_a = _complete_and_integrate_native_writer(
+        ledger,
+        paths,
+        run_id=run_id,
+        task_id=tid_a,
+        brief=brief_a,
+        work_dir=Path(prep_a["worktree_path"]),
+        rel_file="contracts.py",
+        content='HYD_VER = "v1"\n',
+    )
+    assert tid_a in out_a.merged_tasks
+    int_snap = Path(str(out_a.integration_worktree))
+    assert (int_snap / "contracts.py").is_file()
+    assert not (int_snap / "generated.txt").exists()
+
+    # Prepare downstream native write task B AFTER A integrated; custom hydration creates `generated.txt`
+    # in B's worktree and `target_baseline`, which does NOT exist in `int_snap`.
+    brief_b = TaskBrief(
+        goal="NG Hydrated B",
+        access=AccessMode.WRITE,
+        write_scope=["app.py"],
+        depends_on=[tid_a],
+    )
+    row_b, _ = ledger.prepare_task(
+        run_id=run_id,
+        request_id="r6-hyd-b",
+        project_root=str(ng_proj),
+        brief=brief_b,
+        agent_id="native:self",
+        family="google",
+        model="gemini",
+        effort="high",
+    )
+    tid_b = str(row_b["task_id"])
+    r1 = ledger.get_run(run_id)
+    assert r1 is not None
+    prep_b = native_verify.prepare_native_write_workspace(row_b, r1, brief_b, ledger=ledger, paths=paths)
+    work_b = Path(prep_b["worktree_path"])
+    assert (work_b / "generated.txt").is_file()
+    meta_b = json.loads(Path(prep_b["prompt_path"]).read_text(encoding="utf-8"))
+    assert isinstance(meta_b.get("integration_snapshot_digest"), str) and meta_b["integration_snapshot_digest"]
+
+    # Worker edits in-scope `app.py` -> refresh MUST return `already_synced` and submit MUST succeed!
+    (work_b / "app.py").write_text("from contracts import HYD_VER\n", encoding="utf-8")
+    st_b, detail_b = native_verify.refresh_native_worktree_from_integration(run_id, tid_b, ledger, paths)
+    assert st_b == "already_synced", detail_b
+    submit_b = json.loads(
+        mcp_server.oh_bros_report_submit(
+            run_id=run_id,
+            task_id=tid_b,
+            raw_report="## Status\ndone\n\n## Summary\nimplemented app.py with custom hydration",
+            files_touched=["app.py"],
+        )
+    )
+    assert submit_b["ok"] is True, submit_b
+    assert submit_b["state"] == TaskState.SUCCEEDED.value
+
+    # Prepare B2 on the same hydrated snapshot, edit `app2.py`, then advance `int_snap` ->
+    # refresh MUST still fail closed with `dirty_conflict`!
+    brief_b2 = TaskBrief(
+        goal="NG Hydrated B2",
+        access=AccessMode.WRITE,
+        write_scope=["app2.py"],
+        depends_on=[tid_a],
+    )
+    row_b2, _ = ledger.prepare_task(
+        run_id=run_id,
+        request_id="r6-hyd-b2",
+        project_root=str(ng_proj),
+        brief=brief_b2,
+        agent_id="native:self",
+        family="google",
+        model="gemini",
+        effort="high",
+    )
+    tid_b2 = str(row_b2["task_id"])
+    prep_b2 = native_verify.prepare_native_write_workspace(row_b2, r1, brief_b2, ledger=ledger, paths=paths)
+    work_b2 = Path(prep_b2["worktree_path"])
+    assert (work_b2 / "generated.txt").is_file()
+    (work_b2 / "app2.py").write_text("LOCAL_EDIT = True\n", encoding="utf-8")
+
+    # Upstream integration advances while B2 has local edits.
+    (int_snap / "contracts.py").write_text('HYD_VER = "v2"\n', encoding="utf-8")
+    st_b2, detail_b2 = native_verify.refresh_native_worktree_from_integration(run_id, tid_b2, ledger, paths)
+    assert st_b2 == "dirty_conflict", detail_b2
+    submit_b2 = json.loads(
+        mcp_server.oh_bros_report_submit(
+            run_id=run_id,
+            task_id=tid_b2,
+            raw_report="## Status\ndone\n\n## Summary\nstale edit",
+            files_touched=["app2.py"],
+        )
+    )
+    assert submit_b2["ok"] is False
+    assert "dirty_conflict" in submit_b2["error"]
+
+
+def test_r6_ui_service_unquoted_float_attempt_precision_loss(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(service.DiscoveryEngine, "discover", lambda *args, **kwargs: [])
+    # Unquoted JSON float `2.0000000000000001` rounds to `2.0` under standard `json.loads`,
+    # so `_result_attempt_matches` MUST inspect the raw JSON with Decimal precision.
+    raw_bad = '{"attempt": 2.0000000000000001, "observed": {"exit_code": 0}}'
+    assert service._result_attempt_matches({"attempt": 2, "result_json": raw_bad}, {"attempt": 2.0}) is False
+    raw_exact = '{"attempt": 2.0, "observed": {"exit_code": 0}}'
+    assert service._result_attempt_matches({"attempt": 2, "result_json": raw_exact}, {"attempt": 2.0}) is True
+    raw_mixed = '{"attempt": 2.0000000000000001, "other": 1e9999999999999999999}'
+    assert service._result_attempt_matches({"attempt": 2, "result_json": raw_mixed}, {"attempt": 2.0}) is False
+
+    # End-to-end `service.task_detail` MUST hide Attempt 1 fields when `result_json` has `2.0000000000000001`.
+    paths, ledger, tid = _prepare_cli_resume_task(tmp_path, request_id="r6-unquoted-float")
+    stale_json = (
+        '{"attempt": 2.0000000000000001, '
+        '"observed": {"exit_code": 0, "diff_files": ["stale_a1.py"], "review_verdict": "approve", '
+        '"added_lines": 42, "phase_timings": {"agent_exec_s": 9.5, "process_warm_hit": true}}, '
+        '"claimed": {"status": "done", "summary": "stale a1", '
+        '"findings": [{"severity": "high", "kind": "bug", "location": "a.py:1", "detail": "stale"}]}}'
+    )
+    with ledger._tx(immediate=True) as conn:
+        conn.execute("UPDATE tasks SET attempt = 2, result_json = ? WHERE task_id = ?", (stale_json, tid))
+
+    detail = service.task_detail("r-cli-resume", tid, paths=paths)
+    assert detail["ok"] is True
+    assert detail["task"]["diff_files"] == []
+    assert detail["task"]["phase_timings"] == {}
+    assert detail["task"]["findings_count"] == 0
+    assert detail["findings"] == []
+    assert detail["review_verdict"] is None
+    assert detail["added_lines"] is None
+

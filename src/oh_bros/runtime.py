@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import posixpath
 import queue
@@ -122,6 +123,14 @@ _A3_KWARG_FALLBACK_RE = re.compile(
     r"(?<![A-Za-z0-9_.])(?:cwd|executable|shell|preexec_fn|creationflags|startupinfo)\s*=(?!=)"
 )
 _DIFF_GIT_PATH_RE = re.compile(r"^diff --git a/(?P<path>.+) b/(?P=path)$")
+_DIFF_INDEX_RE = re.compile(
+    r"^index (?P<old>[0-9a-fA-F]{4,64})\.\.(?P<new>[0-9a-fA-F]{4,64})(?: [0-7]{6})?$"
+)
+_EMPTY_BLOB_PREFIXES: tuple[str, ...] = ("e69de29", "e3b0c44")
+_EMPTY_BLOB_OIDS: tuple[str, ...] = (
+    "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+)
 _HUNK_COUNT_RE = re.compile(
     r"^@@ -(?P<old_start>\d+)(?:,(?P<old_count>\d+))? "
     r"\+(?P<new_start>\d+)(?:,(?P<new_count>\d+))? @@"
@@ -430,6 +439,38 @@ def _is_doc_only_path(rel: str) -> bool:
     return Path(norm).suffix in _DOC_ONLY_SUFFIXES
 
 
+def _is_empty_blob_oid(oid: str) -> bool:
+    low = oid.lower()
+    return len(low) >= 7 and any(
+        low.startswith(prefix) and full.startswith(low)
+        for prefix, full in zip(_EMPTY_BLOB_PREFIXES, _EMPTY_BLOB_OIDS, strict=True)
+    )
+
+
+def _extract_file_marker_path(line: str, prefix: str, strip_prefix: str) -> str | None:
+    if not line.startswith(prefix):
+        return None
+    cand = line[len(prefix) :].split("\t", 1)[0].strip()
+    if cand == "/dev/null":
+        return "/dev/null"
+    if cand.startswith(strip_prefix) and len(cand) > len(strip_prefix):
+        norm = _normalize_rel(cand[len(strip_prefix) :])
+        return norm or None
+    return None
+
+
+def _is_paired_file_header(old_line: str, new_line: str) -> bool:
+    old_path = _extract_file_marker_path(old_line, "--- ", "a/")
+    if not old_path:
+        return False
+    new_path = _extract_file_marker_path(new_line, "+++ ", "b/")
+    if not new_path:
+        return False
+    if old_path == "/dev/null" and new_path == "/dev/null":
+        return False
+    return old_path == "/dev/null" or new_path == "/dev/null" or old_path == new_path
+
+
 def _diff_section_has_body(section: str) -> bool:
     """Return True iff a per-file diff section has complete, untruncated hunk/body content."""
     if not section:
@@ -439,9 +480,17 @@ def _diff_section_has_body(section: str) -> bool:
 
     has_file_markers = False
     pending_file_markers = False
-    has_body_record = False
+    has_new_file_mode = False
+    has_deleted_file_mode = False
+    has_rename_from = False
+    has_rename_to = False
+    has_similarity_partial = False
     has_old_mode = False
     has_new_mode = False
+    saw_index_line = False
+    index_malformed = False
+    index_old = ""
+    index_new = ""
     has_binary_body = False
     in_binary_payload = False
 
@@ -465,7 +514,7 @@ def _diff_section_has_body(section: str) -> bool:
         in_hunk = False
         return True
 
-    for raw in lines:
+    for idx, raw in enumerate(lines):
         if in_binary_payload:
             if raw.startswith("diff --git "):
                 in_binary_payload = False
@@ -476,12 +525,14 @@ def _diff_section_has_body(section: str) -> bool:
             if raw.startswith("\\ No newline at end of file"):
                 continue
             if seen_old < expected_old or seen_new < expected_new:
+                if idx + 1 < len(lines) and _is_paired_file_header(raw, lines[idx + 1]):
+                    return False
                 if raw.startswith(" "):
                     seen_old += 1
                     seen_new += 1
-                elif raw.startswith("-") and not raw.startswith("--- "):
+                elif raw.startswith("-"):
                     seen_old += 1
-                elif raw.startswith("+") and not raw.startswith("+++ "):
+                elif raw.startswith("+"):
                     seen_new += 1
                 else:
                     return False
@@ -519,8 +570,25 @@ def _diff_section_has_body(section: str) -> bool:
             has_file_markers = True
             pending_file_markers = True
             continue
-        if raw.startswith(("new file mode ", "deleted file mode ", "rename from ")):
-            has_body_record = True
+        if raw.startswith("index "):
+            saw_index_line = True
+            idx_m = _DIFF_INDEX_RE.match(raw)
+            if idx_m is None:
+                index_malformed = True
+            else:
+                index_old = idx_m.group("old")
+                index_new = idx_m.group("new")
+        elif raw.startswith("new file mode "):
+            has_new_file_mode = True
+        elif raw.startswith("deleted file mode "):
+            has_deleted_file_mode = True
+        elif raw.startswith("rename from "):
+            has_rename_from = True
+        elif raw.startswith("rename to "):
+            has_rename_to = True
+        elif raw.startswith("similarity index "):
+            if raw.strip() != "similarity index 100%":
+                has_similarity_partial = True
         elif raw.startswith("old mode "):
             has_old_mode = True
         elif raw.startswith("new mode "):
@@ -536,7 +604,19 @@ def _diff_section_has_body(section: str) -> bool:
         return True
     if has_file_markers:
         return False
-    return has_body_record or (has_old_mode and has_new_mode)
+    pure_rename = has_rename_from and has_rename_to and not has_similarity_partial
+    pure_chmod = has_old_mode and has_new_mode
+    if saw_index_line:
+        if index_malformed:
+            return False
+        if has_new_file_mode:
+            return set(index_old) == {"0"} and _is_empty_blob_oid(index_new)
+        if has_deleted_file_mode:
+            return _is_empty_blob_oid(index_old) and set(index_new) == {"0"}
+        if index_old.lower() != index_new.lower():
+            return False
+        return pure_rename or pure_chmod
+    return has_new_file_mode or has_deleted_file_mode or pure_rename or pure_chmod
 
 
 def _proof_row_fingerprint(proof_row: Mapping[str, Any]) -> str:
@@ -827,6 +907,112 @@ def _read_diff_artifact(observed: ObservedReport | None) -> str:
     return text
 
 
+def _load_current_attempt_result_dict(
+    row: Mapping[str, Any],
+    *,
+    require_attempt_key: bool = True,
+) -> dict[str, Any] | None:
+    raw = row.get("result_json")
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    raw_row_attempt = row.get("attempt")
+    row_attempt: int | None = (
+        raw_row_attempt
+        if isinstance(raw_row_attempt, int)
+        and not isinstance(raw_row_attempt, bool)
+        and raw_row_attempt > 0
+        else None
+    )
+    if row_attempt is not None:
+        if "attempt" in data:
+            data_attempt = data.get("attempt")
+            if (
+                not isinstance(data_attempt, int)
+                or isinstance(data_attempt, bool)
+                or data_attempt != row_attempt
+            ):
+                return None
+        elif require_attempt_key:
+            return None
+    return data
+
+
+def _extract_claimed_status(
+    task_row: Mapping[str, Any],
+    claimed: Any = None,
+) -> str:
+    if claimed is not None:
+        raw_status = (
+            claimed.get("status")
+            if isinstance(claimed, Mapping)
+            else getattr(claimed, "status", None)
+        )
+        return str(raw_status or "").strip().lower()
+    data = _load_current_attempt_result_dict(task_row, require_attempt_key=False)
+    if data is None:
+        return ""
+    raw_claimed = data.get("claimed")
+    if isinstance(raw_claimed, Mapping):
+        return str(raw_claimed.get("status") or "").strip().lower()
+    return ""
+
+
+def _extract_raw_observed_violations(
+    task_row: Mapping[str, Any],
+) -> tuple[list[str], dict[str, Any]]:
+    data = _load_current_attempt_result_dict(task_row, require_attempt_key=False)
+    if data is None:
+        return [], {}
+    raw_obs = data.get("observed")
+    if not isinstance(raw_obs, Mapping):
+        return [], {}
+
+    def _str_list(key: str) -> list[str]:
+        val = raw_obs.get(key)
+        if isinstance(val, list):
+            return [str(item) for item in val if item is not None]
+        return []
+
+    test_tampering = bool(raw_obs.get("test_tampering_detected"))
+    scope_violations = _str_list("scope_violations")
+    reverted_violations = _str_list("reverted_violations")
+    reparse_violations = _str_list("reparse_violations")
+    head_moved = bool(raw_obs.get("head_moved"))
+    revert_failures = _str_list("revert_failures")
+    tampered_files = _str_list("tampered_files")
+
+    violations: list[str] = []
+    if test_tampering:
+        violations.append("test_tampering_detected")
+    if scope_violations:
+        violations.append("scope_violations")
+    if reverted_violations:
+        violations.append("reverted_violations")
+    if reparse_violations:
+        violations.append("reparse_violations")
+    if head_moved:
+        violations.append("head_moved")
+    if revert_failures:
+        violations.append("revert_failures")
+    if not violations:
+        return [], {}
+    return violations, {
+        "violations": violations,
+        "scope_violations": scope_violations,
+        "reverted_violations": reverted_violations,
+        "tampered_files": tampered_files,
+        "reparse_violations": reparse_violations,
+        "revert_failures": revert_failures,
+        "head_moved": head_moved,
+    }
+
+
 def _parse_stored_result(
     row: Mapping[str, Any],
 ) -> tuple[TaskExecutionResult | None, ObservedReport | None]:
@@ -849,27 +1035,30 @@ def _parse_stored_result(
         if row_attempt is not None and parsed_result.attempt != row_attempt:
             return None, None
         return parsed_result, parsed_result.observed
-    try:
-        data = json.loads(raw)
-    except ValueError:
-        return None, None
-    if isinstance(data, dict) and isinstance(data.get("observed"), dict):
-        if row_attempt is not None:
-            data_attempt = data.get("attempt")
-            if (
-                not isinstance(data_attempt, int)
-                or isinstance(data_attempt, bool)
-                or data_attempt != row_attempt
-            ):
-                return None, None
-        obs_dict: dict[str, Any] = {
-            "agent_id": str(row.get("agent_id") or "unknown"),
-            "family": str(row.get("family") or "unknown"),
-            "cwd": ".",
-            "exit_code": 0,
-            "duration_s": 0.0,
-            **data["observed"],
-        }
+    data = _load_current_attempt_result_dict(row, require_attempt_key=True)
+    if data is not None and isinstance(data.get("observed"), dict):
+        raw_obs = data["observed"]
+        if not raw_obs:
+            return None, None
+        raw_exit = raw_obs.get("exit_code")
+        raw_cwd = raw_obs.get("cwd")
+        raw_dur = raw_obs.get("duration_s")
+        if (
+            not isinstance(raw_exit, int)
+            or isinstance(raw_exit, bool)
+            or not isinstance(raw_cwd, str)
+            or not raw_cwd.strip()
+            or not isinstance(raw_dur, (int, float))
+            or isinstance(raw_dur, bool)
+            or not math.isfinite(raw_dur)
+            or raw_dur < 0
+        ):
+            return None, None
+        obs_dict: dict[str, Any] = dict(raw_obs)
+        if "agent_id" not in obs_dict and row.get("agent_id"):
+            obs_dict["agent_id"] = str(row["agent_id"])
+        if "family" not in obs_dict and row.get("family"):
+            obs_dict["family"] = str(row["family"])
         try:
             return None, ObservedReport.model_validate(obs_dict)
         except ValueError:
@@ -886,6 +1075,7 @@ def detect_one_way_door(
     contract_paths: Sequence[str] = (),
     diff_text: str | None = None,
     ast_outcome: Any = None,
+    claimed: Any = None,
 ) -> OneWayDoorInterrupt | None:
     """Deterministically classify a hard interrupt from ledger truth.
 
@@ -895,6 +1085,14 @@ def detect_one_way_door(
 
     task_id = str(task_row.get("task_id") or "")
     state = str(task_row.get("state") or "")
+    claimed_status = _extract_claimed_status(task_row, claimed)
+    if claimed_status == "needs_decision" and state != TaskState.NEEDS_DECISION.value:
+        return OneWayDoorInterrupt(
+            reason="needs_decision",
+            task_id=task_id,
+            detail="Task claimed.status is needs_decision; explicit operator input is required.",
+            escalation_payload={"state": state, "claimed_status": "needs_decision"},
+        )
     if state == TaskState.NEEDS_DECISION.value:
         return OneWayDoorInterrupt(
             reason="needs_decision",
@@ -931,6 +1129,15 @@ def detect_one_way_door(
                     "revert_failures": list(observed.revert_failures),
                     "head_moved": observed.head_moved,
                 },
+            )
+    else:
+        raw_violations, raw_payload = _extract_raw_observed_violations(task_row)
+        if raw_violations:
+            return OneWayDoorInterrupt(
+                reason="scope_or_tampering_violation",
+                task_id=task_id,
+                detail="Observed scope/tampering violation: " + ", ".join(raw_violations),
+                escalation_payload=raw_payload,
             )
 
     if same_cause_halt or _is_same_cause_halt(task_row, observed):
@@ -1259,18 +1466,35 @@ class AutonomousDagRuntime:
                 TaskState.SUCCEEDED.value,
                 TaskState.ACCEPTED.value,
             }
+
+            def _row_resolved_from_needs_decision(candidate: Mapping[str, Any] | None) -> bool:
+                if candidate is None:
+                    return False
+                row_state = str(candidate.get("state") or "")
+                if row_state not in resolved_states:
+                    return False
+                if (
+                    row_state == TaskState.SUCCEEDED.value
+                    and _extract_claimed_status(candidate) == "needs_decision"
+                ):
+                    return False
+                return True
+
             if tid:
-                row = by_tid.get(tid)
-                return row is not None and str(row.get("state") or "") in resolved_states
+                return _row_resolved_from_needs_decision(by_tid.get(tid))
             mapped_tids = [str(v) for v in persisted_task_map.values() if v]
             if not mapped_tids:
                 return False
             return all(
                 (row := by_tid.get(mtid)) is not None
                 and str(row.get("state") or "") != TaskState.NEEDS_DECISION.value
+                and not (
+                    str(row.get("state") or "") == TaskState.SUCCEEDED.value
+                    and _extract_claimed_status(row) == "needs_decision"
+                )
                 for mtid in mapped_tids
             ) and any(
-                str((by_tid.get(mtid) or {}).get("state") or "") in resolved_states
+                _row_resolved_from_needs_decision(by_tid.get(mtid))
                 for mtid in mapped_tids
             )
 
@@ -2340,12 +2564,14 @@ class AutonomousDagRuntime:
                 row = rows.get(tid) or {}
                 task_state = str(row.get("state") or "")
                 stored_res, stored_obs = _parse_stored_result(row)
+                stored_claimed = stored_res.claimed if stored_res is not None else None
                 if task_state == TaskState.NEEDS_DECISION.value:
                     owd = self._inspect_row_for_interrupt(
                         task_id=tid,
                         row=row,
                         observed=stored_obs,
                         contract_paths=contract_paths,
+                        claimed=stored_claimed,
                     )
                     pre_interrupts.append(
                         (
@@ -2365,11 +2591,24 @@ class AutonomousDagRuntime:
                         row=row,
                         observed=stored_obs,
                         contract_paths=contract_paths,
+                        claimed=stored_claimed,
+                    )
+                    raw_res_data = (
+                        None
+                        if stored_res is not None
+                        else _load_current_attempt_result_dict(row, require_attempt_key=True)
+                    )
+                    raw_res_state = (
+                        str(raw_res_data.get("state") or "").strip().lower()
+                        if isinstance(raw_res_data, dict) and isinstance(raw_res_data.get("state"), str)
+                        else ""
                     )
                     if owd is not None:
                         pre_interrupts.append((idx, owd))
-                    elif stored_obs is None or (
-                        stored_res is not None and stored_res.state != TaskState.SUCCEEDED
+                    elif (
+                        stored_obs is None
+                        or (stored_res is not None and stored_res.state != TaskState.SUCCEEDED)
+                        or (bool(raw_res_state) and raw_res_state != TaskState.SUCCEEDED.value)
                     ):
                         pre_interrupts.append(
                             (
@@ -2401,6 +2640,7 @@ class AutonomousDagRuntime:
                         row=row,
                         observed=stored_obs,
                         contract_paths=contract_paths,
+                        claimed=stored_claimed,
                     )
                     if owd is not None:
                         pre_interrupts.append((idx, owd))
@@ -2409,13 +2649,18 @@ class AutonomousDagRuntime:
                             (idx, tid, f"Task is already in state {task_state!r} and cannot be re-executed.")
                         )
                 elif task_state == TaskState.INTERRUPTED.value and (
-                    stored_res is not None or stored_obs is not None or _is_same_cause_halt(row, stored_obs)
+                    stored_res is not None
+                    or stored_obs is not None
+                    or _is_same_cause_halt(row, stored_obs)
+                    or _extract_claimed_status(row, stored_claimed) == "needs_decision"
+                    or bool(_extract_raw_observed_violations(row)[0])
                 ):
                     owd = self._inspect_row_for_interrupt(
                         task_id=tid,
                         row=row,
                         observed=stored_obs,
                         contract_paths=contract_paths,
+                        claimed=stored_claimed,
                     )
                     if owd is not None:
                         pre_interrupts.append((idx, owd))
@@ -2830,6 +3075,7 @@ class AutonomousDagRuntime:
         observed: ObservedReport | None,
         contract_paths: Sequence[str],
         result_state: TaskState | None = None,
+        claimed: Any = None,
     ) -> OneWayDoorInterrupt | None:
         try:
             brief = TaskBrief.model_validate_json(str(row.get("brief_json") or "{}"))
@@ -2842,6 +3088,8 @@ class AutonomousDagRuntime:
         effective_row = dict(row)
         if result_state == TaskState.NEEDS_DECISION:
             effective_row["state"] = TaskState.NEEDS_DECISION.value
+        elif result_state is not None and effective_row.get("state") != TaskState.NEEDS_DECISION.value:
+            effective_row["state"] = result_state.value
         same_cause = _is_same_cause_halt(effective_row, observed)
         interrupt = detect_one_way_door(
             task_row=effective_row,
@@ -2849,6 +3097,7 @@ class AutonomousDagRuntime:
             brief=brief,
             same_cause_halt=same_cause,
             contract_paths=contract_paths,
+            claimed=claimed,
         )
         if interrupt is not None and not interrupt.task_id:
             interrupt.task_id = task_id
@@ -2961,6 +3210,7 @@ class AutonomousDagRuntime:
                         observed=res.observed,
                         contract_paths=contract_paths,
                         result_state=res.state,
+                        claimed=res.claimed,
                     )
                     if owd is not None:
                         interrupts.append((idx, owd))

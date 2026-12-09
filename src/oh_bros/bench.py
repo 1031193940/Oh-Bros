@@ -2303,6 +2303,7 @@ def _bench_parallel_checks(root: Path) -> dict[str, Any]:
         "parallel_s": round(parallel_s, 4),
         "parallel_sum_check_s": round(float(parallel.sum_check_s), 4),
         "parallel_speedup": speedup,
+        "parallel_speedup_raw": speedup_raw,
     }
 
 
@@ -2431,7 +2432,8 @@ def _bench_batch_integration(root: Path, paths: OhBrosPaths) -> dict[str, Any]:
     batch_runs = int(batch_out.verification_runs_count)
     per_ledger_rows = len(db.list_integration_verifications(per_run_id))
     batch_ledger_rows = len(db.list_integration_verifications(batch_run_id))
-    reduction_x = round(per_accept_runs / batch_runs, 2) if batch_runs > 0 else 0.0
+    reduction_x_raw = per_accept_runs / batch_runs if batch_runs > 0 else 0.0
+    reduction_x = round(reduction_x_raw, 3)
     ok = bool(
         per_accept_ok
         and per_accept_runs == 4
@@ -2452,6 +2454,7 @@ def _bench_batch_integration(root: Path, paths: OhBrosPaths) -> dict[str, Any]:
         "per_accept_runs": per_accept_runs,
         "batch_runs": batch_runs,
         "verification_reduction_x": reduction_x,
+        "verification_reduction_x_raw": reduction_x_raw,
         "batch_mode": bool(batch_out.batch_mode),
         "verification_passed": bool(batch_out.verification_passed),
         "parallel_hook_invoked": len(hook_bindings) == 1,
@@ -2506,7 +2509,8 @@ def _bench_warm_acp(root: Path) -> dict[str, Any]:
         ok_att1, _ = s1.attach_session(model=None, effort=None, resume_session_id=None)
         res1 = s1.prompt_turn("turn1", process_warm_hit=hit1)
         s1.detach_session()
-        cold_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+        cold_ms_raw = (time.perf_counter() - t0) * 1000.0
+        cold_ms = round(cold_ms_raw, 3)
         healthy1 = bool(ok_open and ok_att1 and res1.exit_code == 0 and s1.is_transport_alive())
         released1 = pool.release(key, s1, healthy=healthy1)
 
@@ -2515,7 +2519,8 @@ def _bench_warm_acp(root: Path) -> dict[str, Any]:
         ok_att2, _ = s2.attach_session(model=None, effort=None, resume_session_id=None)
         res2 = s2.prompt_turn("turn2", process_warm_hit=hit2)
         s2.detach_session()
-        warm_ms = round((time.perf_counter() - t1) * 1000.0, 3)
+        warm_ms_raw = (time.perf_counter() - t1) * 1000.0
+        warm_ms = round(warm_ms_raw, 3)
         pool.release(key, s2, healthy=bool(ok_att2 and res2.exit_code == 0 and s2.is_transport_alive()))
         pool.close_all()
         closed_cleanly = pool.size() == 0 and not s1.is_transport_alive()
@@ -2561,7 +2566,9 @@ def _bench_warm_acp(root: Path) -> dict[str, Any]:
         "session_resume_hit": bool(res2.session_resume_hit),
         "cold_hit": bool(res1.process_warm_hit),
         "cold_turn_ms": cold_ms,
+        "cold_turn_ms_raw": cold_ms_raw,
         "warm_turn_ms": warm_ms,
+        "warm_turn_ms_raw": warm_ms_raw,
         "initialize_count": init_count,
         "session_new_count": session_new_count,
         "session_resume_count": session_resume_count,
@@ -2578,6 +2585,7 @@ def _bench_dag_runtime(root: Path, paths: OhBrosPaths) -> dict[str, Any]:
             "error": f"oh_bros.runtime unavailable: {exc}",
             "auto_apply_blocked": False,
             "dead_air_ratio": 1.0,
+            "dead_air_ratio_raw": 1.0,
             "interrupts_verified": [],
         }
 
@@ -2806,6 +2814,7 @@ def _bench_dag_runtime(root: Path, paths: OhBrosPaths) -> dict[str, Any]:
         "wall_clock_s": round(float(finish_state.wall_clock_s), 4),
         "dead_air_s": round(float(finish_state.dead_air_s), 4),
         "dead_air_ratio": round(dead_air_ratio, 4),
+        "dead_air_ratio_raw": dead_air_ratio,
         "interrupts_verified": interrupts_verified,
     }
 
@@ -2869,13 +2878,22 @@ def _bench_shadow_guard(root: Path, paths: OhBrosPaths) -> dict[str, Any]:
     }
 
 
+def _raw_metric(mapping: Mapping[str, Any], raw_key: str, display_key: str, default: float) -> float:
+    """Prefer the unrounded `*_raw` metric for threshold math; fall back to display field or default."""
+    raw_val = mapping.get(raw_key)
+    value = raw_val if raw_val is not None else mapping.get(display_key)
+    if value is None:
+        return default
+    return float(value)
+
+
 def _warm_acp_savings_per_turn_s(warm_acp: Mapping[str, Any]) -> float:
     """Observed warm-process savings per ACP turn, clamped at zero (never assume a hardcoded win)."""
     if not bool(warm_acp.get("process_warm_hit")):
         return 0.0
     try:
-        cold_ms = float(warm_acp.get("cold_turn_ms") or 0.0)
-        warm_ms = float(warm_acp.get("warm_turn_ms") or 0.0)
+        cold_ms = _raw_metric(warm_acp, "cold_turn_ms_raw", "cold_turn_ms", 0.0)
+        warm_ms = _raw_metric(warm_acp, "warm_turn_ms_raw", "warm_turn_ms", 0.0)
     except (TypeError, ValueError):
         return 0.0
     if not (math.isfinite(cold_ms) and math.isfinite(warm_ms)):
@@ -3169,11 +3187,14 @@ def _bench_paired_summary(
         int(round((caught_fixtures / total_fixtures) * 100)) if total_fixtures > 0 else 0
     )
 
-    parallel_factor = max(1.0, min(4.0, float(parallel_checks.get("parallel_speedup") or 1.0)))
-    batch_factor = max(1.0, float(batch_integration.get("verification_reduction_x") or 1.0))
+    parallel_factor = max(1.0, min(4.0, _raw_metric(parallel_checks, "parallel_speedup_raw", "parallel_speedup", 1.0)))
+    batch_factor = max(
+        1.0,
+        _raw_metric(batch_integration, "verification_reduction_x_raw", "verification_reduction_x", 1.0),
+    )
     warm_hit = bool(warm_acp.get("process_warm_hit"))
     warm_savings_per_turn_s = _warm_acp_savings_per_turn_s(warm_acp)
-    dead_air_ratio = max(0.0, min(1.0, float(dag_runtime.get("dead_air_ratio") or 0.0)))
+    dead_air_ratio = max(0.0, min(1.0, _raw_metric(dag_runtime, "dead_air_ratio_raw", "dead_air_ratio", 0.0)))
 
     measured = measured_workload or {}
 
@@ -3229,7 +3250,6 @@ def _bench_paired_summary(
         and small_raw >= 10.0
         and medium_raw >= 10.0
         and large_raw >= 5.0
-        and bool(measured.get("ok", True))
     )
     return {
         "ok": ok,

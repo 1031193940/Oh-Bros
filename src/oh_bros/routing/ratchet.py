@@ -70,7 +70,7 @@ _SKIP_RE = re.compile(r"(?:@?pytest\.mark\.(?:skip|xfail)\b|pytest\.skip\s*\()")
 _IMPORT_RE = re.compile(r"^\s*(?:from\s+([A-Za-z_][\w.]*)\s+import\b|import\s+([A-Za-z_][\w.]*))")
 _HUNK_HEADER_RE = re.compile(
     r"^@@ -(?P<old_start>\d+)(?:,(?P<old_count>\d+))? "
-    r"\+(?P<new_start>\d+)(?:,(?P<new_count>\d+))? @@(?P<context>.*)$"
+    r"\+(?P<new_start>\d+)(?:,(?P<new_count>\d+))? @@(?: (?P<context>.*))?$"
 )
 # Symmetric `diff --git a/<path> b/<path>` pairs (paths may contain spaces; never tokenize).
 _DIFF_GIT_PATH_RE = re.compile(r"^diff --git a/(?P<path>.+) b/(?P=path)$")
@@ -378,7 +378,7 @@ def _parse_diff(diff_text: str) -> _ParsedDiff:
             new_lineno = int(header.group("new_start"))
             old_rem = int(header.group("old_count") or 1)
             new_rem = int(header.group("new_count") or 1)
-            hunk = _Hunk(path=current, context=header.group("context").strip())
+            hunk = _Hunk(path=current, context=(header.group("context") or "").strip())
             hunks.append(hunk)
             in_hunk = True
             continue
@@ -616,11 +616,11 @@ def _diff_decl_scopes(diff_text: str, *, fallback_path: str | None = None) -> di
             old_rem = int(header.group("old_count") or 1)
             new_rem = int(header.group("new_count") or 1)
             stack = []
-            context = header.group("context").strip()
-            context_match = _DECL_RE.match(context)
+            raw_context = (header.group("context") or "").rstrip()
+            context_match = _DECL_RE.match(raw_context)
             if context_match is not None:
                 stack.append((
-                    len(context) - len(context.lstrip()),
+                    len(raw_context) - len(raw_context.lstrip()),
                     "class" if context_match.group("kind") == "class" else "function",
                 ))
             in_hunk = True

@@ -240,12 +240,51 @@ def allowed_actions(state: str, *, is_native: bool, has_result: bool, integrated
     return []
 
 
+_MISSING = object()
+
+
+def _parse_json_float_exact(token: str) -> Decimal | float:
+    try:
+        return Decimal(token)
+    except (InvalidOperation, ValueError):
+        return float(token)
+
+
+def _extract_raw_result_attempt(raw_json: Any) -> Any:
+    """Extract `attempt` from raw `result_json` preserving exact JSON decimal precision."""
+    if not isinstance(raw_json, (str, bytes, bytearray)) or not raw_json:
+        return _MISSING
+    try:
+        parsed = json.loads(raw_json, parse_float=_parse_json_float_exact)
+    except (TypeError, ValueError, RecursionError):
+        return _MISSING
+    if not isinstance(parsed, dict) or "attempt" not in parsed:
+        return _MISSING
+    return parsed["attempt"]
+
+
+def _parse_decimal_attempt(parsed_dec: Decimal) -> int | None:
+    if not parsed_dec.is_finite():
+        return None
+    if parsed_dec != 0 and parsed_dec.adjusted() > 18:
+        return None
+    try:
+        integral = parsed_dec.to_integral_value()
+    except InvalidOperation:
+        return None
+    if parsed_dec == integral:
+        return int(integral)
+    return None
+
+
 def _parse_result_attempt(raw_attempt: Any) -> int | None:
     """Strictly parse `result_json['attempt']` as an integer attempt; reject bools/fractional/garbage."""
     if isinstance(raw_attempt, bool):
         return None
     if isinstance(raw_attempt, int):
         return raw_attempt
+    if isinstance(raw_attempt, Decimal):
+        return _parse_decimal_attempt(raw_attempt)
     if isinstance(raw_attempt, float):
         if math.isfinite(raw_attempt) and raw_attempt.is_integer():
             return int(raw_attempt)
@@ -261,29 +300,22 @@ def _parse_result_attempt(raw_attempt: Any) -> int | None:
                 parsed_dec = Decimal(stripped)
             except InvalidOperation:
                 return None
-            if not parsed_dec.is_finite():
-                return None
-            if parsed_dec != 0 and parsed_dec.adjusted() > 18:
-                return None
-            try:
-                integral = parsed_dec.to_integral_value()
-            except InvalidOperation:
-                return None
-            if parsed_dec == integral:
-                return int(integral)
-            return None
+            return _parse_decimal_attempt(parsed_dec)
     return None
 
 
 def _result_attempt_matches(row: dict[str, Any], parsed_res: dict[str, Any]) -> bool:
     """True iff `parsed_res` belongs to `row`'s current attempt (fails closed on invalid/mismatched `attempt`)."""
-    if "attempt" not in parsed_res:
-        return True
+    raw_attempt = _extract_raw_result_attempt(row.get("result_json"))
+    if raw_attempt is _MISSING:
+        if "attempt" not in parsed_res:
+            return True
+        raw_attempt = parsed_res.get("attempt")
     try:
         task_attempt = int(row.get("attempt") or 0)
     except (TypeError, ValueError):
         return False
-    res_attempt = _parse_result_attempt(parsed_res.get("attempt"))
+    res_attempt = _parse_result_attempt(raw_attempt)
     if res_attempt is None:
         return False
     return res_attempt == task_attempt

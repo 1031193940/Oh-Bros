@@ -219,6 +219,15 @@ def _filtered_snapshot_hashes(root: Path, excludes: list[str]) -> dict[str, str]
     return filtered
 
 
+def _non_git_snapshot_digest(snap_dir: Path, excludes: list[str]) -> str:
+    """Compute a deterministic SHA-256 digest of a non-Git snapshot's filtered file hashes."""
+    payload = json.dumps(
+        sorted(_filtered_snapshot_hashes(snap_dir, excludes).items()),
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
 def _resolve_non_git_task_baseline(task_dir: Path, run_dir: Path, work: Path) -> Path:
     """Resolve the starting baseline snapshot for a non-Git native write task."""
     for candidate in (
@@ -295,6 +304,7 @@ def prepare_native_write_workspace(task_row: dict, run_row: dict, brief: TaskBri
     try:
         contract = load_project_contract(project)
         int_snap: Path | None = None
+        int_snap_digest: str | None = None
         snapshot_excludes = list(contract.snapshot_exclude)
         if not base:
             if run_dir.resolve().is_relative_to(project.resolve()):
@@ -312,6 +322,7 @@ def prepare_native_write_workspace(task_row: dict, run_row: dict, brief: TaskBri
             if int_snap is not None:
                 snapshot_source = int_snap
                 snapshot_excludes = _integration_snapshot_excludes(contract)
+                int_snap_digest = _non_git_snapshot_digest(int_snap, snapshot_excludes)
             preflight_snapshot_budget(
                 snapshot_source,
                 work.parent,
@@ -365,8 +376,15 @@ def prepare_native_write_workspace(task_row: dict, run_row: dict, brief: TaskBri
                             frozen_digest=compute_frozen_dir_digest(freeze_dir))
         if base and brief.handoff_mode == "carry_diff" and brief.carry_patch_path:
             _git(work, "apply", "--3way", "--whitespace=nowarn", brief.carry_patch_path)
-        hints = dict(mode=ws.mode, base_commit=base, copied_env_files=hydration.copied_env_files,
-                     allowed_reparse=sorted(hydration.allowed_reparse), allowed_reparse_targets=ws.allowed_reparse_targets)
+        hints: dict[str, object] = dict(
+            mode=ws.mode,
+            base_commit=base,
+            copied_env_files=hydration.copied_env_files,
+            allowed_reparse=sorted(hydration.allowed_reparse),
+            allowed_reparse_targets=ws.allowed_reparse_targets,
+        )
+        if int_snap_digest is not None:
+            hints["integration_snapshot_digest"] = int_snap_digest
         write_text_atomic(meta, json.dumps(hints))
         ledger.set_task_base_commit_used(tid, base)
         ledger.set_task_paths(tid, worktree_path=str(work), prompt_path=str(meta))
@@ -629,13 +647,26 @@ def refresh_native_worktree_from_integration(
 
     # Skip redundant refresh when the worktree baseline already matches integration/snapshot
     # (so legitimate local edits on an already-synced worktree are never rejected as `dirty_conflict`).
-    cur_filtered = _filtered_snapshot_hashes(current_baseline, snapshot_excludes)
-    int_filtered = _filtered_snapshot_hashes(int_snap, snapshot_excludes)
-    if cur_filtered == int_filtered and (
-        (target_baseline.is_dir() and not is_reparse_or_symlink(target_baseline))
-        or current_baseline == run_dir / "baseline_snapshot"
-    ):
-        return ("already_synced", "Native non-Git worktree already matches integration/snapshot.")
+    # Compare against the pre-hydration `integration_snapshot_digest` when recorded so custom hydration
+    # outputs in `target_baseline` never trigger a false `dirty_conflict`.
+    current_int_digest = _non_git_snapshot_digest(int_snap, snapshot_excludes)
+    if "integration_snapshot_digest" in hints:
+        recorded_int_digest = hints.get("integration_snapshot_digest")
+        if (
+            isinstance(recorded_int_digest, str)
+            and recorded_int_digest == current_int_digest
+            and target_baseline.is_dir()
+            and not is_reparse_or_symlink(target_baseline)
+        ):
+            return ("already_synced", "Native non-Git worktree already matches integration/snapshot.")
+    else:
+        cur_filtered = _filtered_snapshot_hashes(current_baseline, snapshot_excludes)
+        int_filtered = _filtered_snapshot_hashes(int_snap, snapshot_excludes)
+        if cur_filtered == int_filtered and (
+            (target_baseline.is_dir() and not is_reparse_or_symlink(target_baseline))
+            or current_baseline == run_dir / "baseline_snapshot"
+        ):
+            return ("already_synced", "Native non-Git worktree already matches integration/snapshot.")
 
     # Refuse to overwrite if the worker has already made any edits relative to its current baseline.
     ws = PreparedWorkspace(
@@ -780,6 +811,7 @@ def refresh_native_worktree_from_integration(
             copied_env_files=hydration.copied_env_files,
             allowed_reparse=sorted(hydration.allowed_reparse),
             allowed_reparse_targets=dict(hydration.allowed_reparse_targets),
+            integration_snapshot_digest=current_int_digest,
         )
         write_text_atomic(meta, json.dumps(new_hints))
     except Exception as exc:

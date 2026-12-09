@@ -497,9 +497,13 @@ def test_v1_migrated_db_supports_m2_operations(tmp_path: Path) -> None:
     _build_v1_db(db)
     ledger = Ledger(db)
 
-    new1 = _prep(ledger, LEGACY_RUN, "m2-new-1", access=AccessMode.WRITE, write_scope=["docs/new.md"])
+    new1 = _prep(
+        ledger, LEGACY_RUN, "m2-new-1", project_root="D:/legacy/project", access=AccessMode.WRITE, write_scope=["docs/new.md"]
+    )
     assert _scope_rows(db, new1) == [(new1, "docs/new.md")]
-    new2 = _prep(ledger, LEGACY_RUN, "m2-new-2", access=AccessMode.WRITE, write_scope=["docs/"], depends_on=[new1])
+    new2 = _prep(
+        ledger, LEGACY_RUN, "m2-new-2", project_root="D:/legacy/project", access=AccessMode.WRITE, write_scope=["docs/"], depends_on=[new1]
+    )
     assert _scope_rows(db, new2) == [(new2, "docs")]
     assert ledger.get_unmet_dependencies(new2) == [new1]
 
@@ -735,6 +739,8 @@ def test_dependency_gate_opens_only_on_accept(tmp_path: Path) -> None:
     row_a = ledger.get_task(a)
     assert row_a is not None
     ledger.record_decision(run_id=run, task_id=a, expected_revision=row_a["revision"], decision=DecisionKind.ACCEPT)
+    assert ledger.get_unmet_dependencies(b) == [a]  # write ancestor must be integrated too
+    ledger.mark_task_integrated(run_id=run, task_id=a, status="merged", commit_sha="a" * 40)
     assert ledger.get_unmet_dependencies(b) == []
 
     ghost = _prep(ledger, run, "ghost-dep", depends_on=["t-0000000000"])
