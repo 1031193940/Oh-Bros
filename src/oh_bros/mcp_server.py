@@ -2346,6 +2346,17 @@ def oh_bros_prepare_dag(
         if not receipt.get("ok"):
             error = receipt.get("error") if isinstance(receipt, dict) else "task preparation failed"
             raise RuntimeError(str(error))
+        receipt_task_id = str(receipt.get("task_id") or "")
+        existing_row = (
+            ledger.get_task(receipt_task_id)
+            if receipt_task_id
+            else ledger.find_task_by_request(run_id, request_id)
+        )
+        if existing_row is not None and str(existing_row.get("state") or "") == TaskState.CANCELLED.value:
+            raise RuntimeError(
+                f"slice_cancelled: task {existing_row['task_id']} for slice {request_id!r} "
+                "is cancelled and cannot be reused"
+            )
         return receipt
 
     try:
@@ -3798,12 +3809,15 @@ def oh_bros_report_submit(
             task_row, run_row, ledger=ledger, paths=paths, require_refresh=True
         )
         if refresh_error is not None:
+            current = ledger.get_task(task_id) or task_row
             return _err(
                 f"Native workspace refresh failed: {refresh_error}",
                 task_id=task_id,
-                state=task_row["state"],
-                revision=task_row["revision"],
+                state=current["state"],
+                revision=current["revision"],
             )
+        task_row = ledger.get_task(task_id) or task_row
+        run_row = ledger.get_run(run_id) or run_row
 
     claimed = parse_claimed_report(raw_report)
     observed = ObservedReport(
@@ -4329,6 +4343,15 @@ def oh_bros_native_ack(run_id: str, task_id: str, note: str = "") -> str:
                         state=current["state"],
                         revision=current["revision"],
                     )
+            unmet_after_pre = ledger.get_unmet_dependencies(task_id)
+            if unmet_after_pre:
+                current = ledger.get_task(task_id) or task_row
+                return _err(
+                    f"Task '{task_id}' has unmet dependencies: {unmet_after_pre}",
+                    task_id=task_id,
+                    state=current["state"],
+                    revision=current["revision"],
+                )
         else:
             needs_write_refresh = False
     initial_attempt = int(task_row["attempt"])
@@ -4336,13 +4359,39 @@ def oh_bros_native_ack(run_id: str, task_id: str, note: str = "") -> str:
         updated = ledger.ack_native_task(run_id, task_id, max_parallel_writers=contract.verification.max_parallel_writers)
     except (ConflictError, KeyError, ValueError) as exc:
         return _err(str(exc.args[0]) if isinstance(exc, KeyError) and exc.args else str(exc))
-    if needs_write_refresh and pre_wm is not None and int(updated["attempt"]) > initial_attempt:
+    newly_claimed = was_prepared and int(updated["attempt"]) > initial_attempt
+    if newly_claimed:
+        try:
+            post_unmet = ledger.get_unmet_dependencies(task_id)
+        except sqlite3.Error as exc:
+            _release_native_ack_claim(ledger, run_id=run_id, task_id=task_id, claimed_row=updated)
+            current = ledger.get_task(task_id) or updated
+            return _err(
+                f"Failed to verify dependencies after concurrent update: {exc}",
+                task_id=task_id,
+                state=current["state"],
+                revision=current["revision"],
+            )
+        if post_unmet:
+            _release_native_ack_claim(ledger, run_id=run_id, task_id=task_id, claimed_row=updated)
+            current = ledger.get_task(task_id) or updated
+            return _err(
+                f"Task '{task_id}' has unmet dependencies after concurrent update: {post_unmet}",
+                task_id=task_id,
+                state=current["state"],
+                revision=current["revision"],
+            )
+    if needs_write_refresh and pre_wm is not None and newly_claimed:
         # Close the post-refresh-to-ack window while still holding `@_serialize_task_mutation`
         # and before returning the ack receipt to the caller/worker.
         post_err: str | None = None
+        post_unmet_loop: list[str] = []
         try:
             for _ in range(3):
                 post_wm = _integration_watermark(ledger, run_id)
+                post_unmet_loop = ledger.get_unmet_dependencies(task_id)
+                if post_unmet_loop:
+                    break
                 if post_wm == pre_wm:
                     break
                 fresh_task = ledger.get_task(task_id) or updated
@@ -4357,11 +4406,25 @@ def oh_bros_native_ack(run_id: str, task_id: str, note: str = "") -> str:
                 if post_err is not None:
                     break
                 pre_wm = post_wm
+                post_unmet_loop = ledger.get_unmet_dependencies(task_id)
+                if post_unmet_loop:
+                    break
             else:
-                if _integration_watermark(ledger, run_id) != pre_wm:
+                post_wm = _integration_watermark(ledger, run_id)
+                post_unmet_loop = ledger.get_unmet_dependencies(task_id)
+                if not post_unmet_loop and post_wm != pre_wm:
                     post_err = "concurrent upstream integration did not settle during ack refresh"
         except sqlite3.Error as exc:
             post_err = f"failed to verify integration watermark: {exc}"
+        if post_unmet_loop:
+            _release_native_ack_claim(ledger, run_id=run_id, task_id=task_id, claimed_row=updated)
+            current = ledger.get_task(task_id) or updated
+            return _err(
+                f"Task '{task_id}' has unmet dependencies after concurrent update: {post_unmet_loop}",
+                task_id=task_id,
+                state=current["state"],
+                revision=current["revision"],
+            )
         if post_err is not None:
             _release_native_ack_claim(ledger, run_id=run_id, task_id=task_id, claimed_row=updated)
             current = ledger.get_task(task_id) or updated

@@ -126,10 +126,10 @@ _DIFF_GIT_PATH_RE = re.compile(r"^diff --git a/(?P<path>.+) b/(?P=path)$")
 _DIFF_INDEX_RE = re.compile(
     r"^index (?P<old>[0-9a-fA-F]{4,64})\.\.(?P<new>[0-9a-fA-F]{4,64})(?: [0-7]{6})?$"
 )
-_EMPTY_BLOB_PREFIXES: tuple[str, ...] = ("e69de29", "e3b0c44")
+_EMPTY_BLOB_PREFIXES: tuple[str, ...] = ("e69de29", "473a0f4")
 _EMPTY_BLOB_OIDS: tuple[str, ...] = (
     "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
-    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "473a0f4c3be8a93681a267e3b1e9a7dcda1185436fe141f7749120a303721813",
 )
 _HUNK_COUNT_RE = re.compile(
     r"^@@ -(?P<old_start>\d+)(?:,(?P<old_count>\d+))? "
@@ -609,6 +609,8 @@ def _diff_section_has_body(section: str) -> bool:
     if saw_index_line:
         if index_malformed:
             return False
+        if has_new_file_mode and has_deleted_file_mode:
+            return False
         if has_new_file_mode:
             return set(index_old) == {"0"} and _is_empty_blob_oid(index_new)
         if has_deleted_file_mode:
@@ -616,7 +618,9 @@ def _diff_section_has_body(section: str) -> bool:
         if index_old.lower() != index_new.lower():
             return False
         return pure_rename or pure_chmod
-    return has_new_file_mode or has_deleted_file_mode or pure_rename or pure_chmod
+    if has_new_file_mode or has_deleted_file_mode:
+        return False
+    return pure_rename or pure_chmod
 
 
 def _proof_row_fingerprint(proof_row: Mapping[str, Any]) -> str:
@@ -1013,11 +1017,35 @@ def _extract_raw_observed_violations(
     }
 
 
+def _is_valid_raw_observed(raw_obs: Any) -> bool:
+    if not isinstance(raw_obs, dict) or not raw_obs:
+        return False
+    raw_exit = raw_obs.get("exit_code")
+    raw_cwd = raw_obs.get("cwd")
+    raw_dur = raw_obs.get("duration_s")
+    return (
+        isinstance(raw_exit, int)
+        and not isinstance(raw_exit, bool)
+        and isinstance(raw_cwd, str)
+        and bool(raw_cwd.strip())
+        and isinstance(raw_dur, (int, float))
+        and not isinstance(raw_dur, bool)
+        and math.isfinite(raw_dur)
+        and raw_dur >= 0
+    )
+
+
 def _parse_stored_result(
     row: Mapping[str, Any],
 ) -> tuple[TaskExecutionResult | None, ObservedReport | None]:
     raw = row.get("result_json")
     if not isinstance(raw, str) or not raw.strip():
+        return None, None
+    data = _load_current_attempt_result_dict(row, require_attempt_key=True)
+    if data is None or isinstance(data.get("attempt"), bool):
+        return None, None
+    raw_obs = data.get("observed")
+    if not isinstance(raw_obs, dict) or not _is_valid_raw_observed(raw_obs):
         return None, None
     raw_row_attempt = row.get("attempt")
     row_attempt: int | None = (
@@ -1035,35 +1063,15 @@ def _parse_stored_result(
         if row_attempt is not None and parsed_result.attempt != row_attempt:
             return None, None
         return parsed_result, parsed_result.observed
-    data = _load_current_attempt_result_dict(row, require_attempt_key=True)
-    if data is not None and isinstance(data.get("observed"), dict):
-        raw_obs = data["observed"]
-        if not raw_obs:
-            return None, None
-        raw_exit = raw_obs.get("exit_code")
-        raw_cwd = raw_obs.get("cwd")
-        raw_dur = raw_obs.get("duration_s")
-        if (
-            not isinstance(raw_exit, int)
-            or isinstance(raw_exit, bool)
-            or not isinstance(raw_cwd, str)
-            or not raw_cwd.strip()
-            or not isinstance(raw_dur, (int, float))
-            or isinstance(raw_dur, bool)
-            or not math.isfinite(raw_dur)
-            or raw_dur < 0
-        ):
-            return None, None
-        obs_dict: dict[str, Any] = dict(raw_obs)
-        if "agent_id" not in obs_dict and row.get("agent_id"):
-            obs_dict["agent_id"] = str(row["agent_id"])
-        if "family" not in obs_dict and row.get("family"):
-            obs_dict["family"] = str(row["family"])
-        try:
-            return None, ObservedReport.model_validate(obs_dict)
-        except ValueError:
-            return None, None
-    return None, None
+    obs_dict: dict[str, Any] = dict(raw_obs)
+    if "agent_id" not in obs_dict and row.get("agent_id"):
+        obs_dict["agent_id"] = str(row["agent_id"])
+    if "family" not in obs_dict and row.get("family"):
+        obs_dict["family"] = str(row["family"])
+    try:
+        return None, ObservedReport.model_validate(obs_dict)
+    except ValueError:
+        return None, None
 
 
 def detect_one_way_door(

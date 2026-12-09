@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import atexit
 import hashlib
+import inspect
 import io
 import json
 import logging
@@ -29,6 +30,7 @@ import weakref
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
+from enum import Enum
 from pathlib import Path
 from typing import IO, Any, BinaryIO, NamedTuple, TextIO, cast
 
@@ -2666,6 +2668,142 @@ class ACPTransportKey(NamedTuple):
     disable_shell_tools: bool
 
 
+_ATTR_MISSING = object()
+
+
+def _is_mock_object(obj: Any) -> bool:
+    mod = sys.modules.get("unittest.mock")
+    if mod is None:
+        return False
+    base = getattr(mod, "NonCallableMock", None)
+    return base is not None and isinstance(obj, base)
+
+
+def _get_explicit_attr(obj: Any, name: str) -> Any:
+    if _is_mock_object(obj):
+        if inspect.getattr_static(obj, name, _ATTR_MISSING) is _ATTR_MISSING:
+            return _ATTR_MISSING
+    try:
+        val = getattr(obj, name, _ATTR_MISSING)
+    except Exception:
+        return _ATTR_MISSING
+    if _is_mock_object(val):
+        return _ATTR_MISSING
+    return val
+
+
+def _normalize_path_for_key_match(value: Any) -> str | None:
+    if not isinstance(value, (str, os.PathLike)):
+        return None
+    text = os.fspath(value)
+    if not isinstance(text, str) or not text.strip():
+        return None
+    try:
+        return os.path.normcase(str(Path(text).resolve()))
+    except (OSError, RuntimeError, ValueError):
+        return os.path.normcase(os.path.abspath(text))
+
+
+def _normalize_scalar_for_key_match(value: Any) -> str:
+    if isinstance(value, Enum):
+        return str(value.value)
+    return str(value)
+
+
+def _session_matches_key(raw: Any, key: ACPTransportKey) -> bool:
+    """Verify every isolation attribute exposed on an external session matches `key`."""
+    key_work_dir_norm = _normalize_path_for_key_match(key.resolved_work_dir)
+
+    for key_attr in ("transport_key", "_transport_key", "key", "_key"):
+        val = _get_explicit_attr(raw, key_attr)
+        if val is _ATTR_MISSING or val is None:
+            continue
+        if isinstance(val, ACPTransportKey):
+            val_work_dir_norm = _normalize_path_for_key_match(val.resolved_work_dir)
+            if (
+                str(val.binary) != str(key.binary)
+                or val_work_dir_norm != key_work_dir_norm
+                or str(val.env_digest) != str(key.env_digest)
+                or _normalize_scalar_for_key_match(val.access_mode)
+                != _normalize_scalar_for_key_match(key.access_mode)
+                or _normalize_scalar_for_key_match(val.sandbox_mode)
+                != _normalize_scalar_for_key_match(key.sandbox_mode)
+                or bool(val.disable_shell_tools) != bool(key.disable_shell_tools)
+            ):
+                return False
+
+    for path_attr in ("work_dir", "_work_dir", "resolved_work_dir", "_resolved_work_dir", "cwd", "_cwd"):
+        val = _get_explicit_attr(raw, path_attr)
+        if val is _ATTR_MISSING or val is None:
+            continue
+        val_norm = _normalize_path_for_key_match(val)
+        if val_norm is None or key_work_dir_norm is None or val_norm != key_work_dir_norm:
+            return False
+
+    for bin_attr in ("binary", "_binary"):
+        val = _get_explicit_attr(raw, bin_attr)
+        if val is _ATTR_MISSING or val is None:
+            continue
+        if str(val) != str(key.binary):
+            return False
+
+    for env_fp_attr in ("env_digest", "_env_digest", "env_fingerprint", "_env_fingerprint"):
+        val = _get_explicit_attr(raw, env_fp_attr)
+        if val is _ATTR_MISSING or val is None:
+            continue
+        if str(val) != str(key.env_digest):
+            return False
+
+    for env_attr in ("env", "_env"):
+        val = _get_explicit_attr(raw, env_attr)
+        if val is _ATTR_MISSING or val is None:
+            continue
+        if isinstance(val, dict) and _env_digest(val) != str(key.env_digest):
+            return False
+
+    key_access_norm = _normalize_scalar_for_key_match(key.access_mode)
+    for access_attr in ("access", "_access", "access_mode", "_access_mode"):
+        val = _get_explicit_attr(raw, access_attr)
+        if val is _ATTR_MISSING or val is None:
+            continue
+        if _normalize_scalar_for_key_match(val) != key_access_norm:
+            return False
+
+    key_sandbox_norm = _normalize_scalar_for_key_match(key.sandbox_mode)
+    for sandbox_attr in ("sandbox_mode", "_sandbox_mode"):
+        val = _get_explicit_attr(raw, sandbox_attr)
+        if val is _ATTR_MISSING or val is None:
+            continue
+        if _normalize_scalar_for_key_match(val) != key_sandbox_norm:
+            return False
+
+    for shell_attr in ("disable_shell_tools", "_disable_shell_tools"):
+        val = _get_explicit_attr(raw, shell_attr)
+        if val is _ATTR_MISSING or val is None:
+            continue
+        if bool(val) != bool(key.disable_shell_tools):
+            return False
+
+    for attr_names, key_field in (
+        (("agent_id", "_agent_id"), "agent_id"),
+        (("model", "_model"), "model"),
+        (("effort", "_effort"), "effort"),
+        (("protocol_version", "_protocol_version"), "protocol_version"),
+    ):
+        key_val = getattr(key, key_field, _ATTR_MISSING)
+        if key_val is _ATTR_MISSING or key_val is None:
+            continue
+        key_str = _normalize_scalar_for_key_match(key_val)
+        for attr_name in attr_names:
+            val = _get_explicit_attr(raw, attr_name)
+            if val is _ATTR_MISSING or val is None:
+                continue
+            if _normalize_scalar_for_key_match(val) != key_str:
+                return False
+
+    return True
+
+
 _LEASE_OWN_ATTRS = frozenset({"_session", "_lease_token", "_released", "_pool"})
 
 
@@ -2996,6 +3134,7 @@ class ACPTransportPool:
         sid = id(raw_session)
         cur_tid = threading.get_ident()
         wrong_key = False
+        external_session = False
         with self._lock:
             self._prune_dead_checkouts_locked()
             if sid in self._idle_ids or sid in self._releasing_ids:
@@ -3054,6 +3193,8 @@ class ACPTransportPool:
             elif lease_token is not None:
                 # Explicit lease_token supplied for a session with no matching active checkout.
                 return False
+            else:
+                external_session = True
 
             if not wrong_key:
                 self._releasing_ids.add(sid)
@@ -3064,6 +3205,12 @@ class ACPTransportPool:
             return False
 
         try:
+            if external_session and not _session_matches_key(raw_session, key):
+                with self._lock:
+                    self._releasing_ids.discard(sid)
+                self._close_sessions([raw_session])
+                return False
+
             alive = False
             if healthy and self._max_idle > 0:
                 try:

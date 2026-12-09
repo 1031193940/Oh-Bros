@@ -990,6 +990,62 @@ def _non_git_integration_snapshot_digest(run_dir: Path, int_snap: Path) -> str:
     return digest.hexdigest()
 
 
+def _pre_upgrade_baseline_matches_integration(
+    run_dir: Path, fresh_int_snap: Path, resume_baseline: Path
+) -> bool:
+    """True when a pre-upgrade (no digest file) non-Git baseline matches the current integration state.
+
+    Tolerates extra files created solely in `resume_baseline` by custom hydration (e.g. `generated.txt`),
+    while failing closed on any upstream addition, modification, or deletion in `fresh_int_snap` or
+    `run_dir / "integration" / "manifest.json"`.
+    """
+    int_hashes = {
+        rel: digest
+        for rel, digest in snapshot_directory_hashes(fresh_int_snap).items()
+        if rel not in _NON_GIT_INTEGRATION_EXCLUDES
+    }
+    resume_hashes = snapshot_directory_hashes(resume_baseline)
+    if not all(resume_hashes.get(rel) == digest for rel, digest in int_hashes.items()):
+        return False
+
+    manifest_path = run_dir / "integration" / "manifest.json"
+    if is_reparse_or_symlink(manifest_path):
+        raise WorkspaceSnapshotError(
+            f"Refusing symlink/reparse integration manifest '{manifest_path}'."
+        )
+    if manifest_path.is_file():
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        if not isinstance(manifest, dict):
+            return False
+        files_map = manifest.get("files")
+        if not isinstance(files_map, dict):
+            return False
+        for raw_rel, info in files_map.items():
+            if not isinstance(raw_rel, str) or not isinstance(info, dict) or "new_sha256" not in info:
+                return False
+            rel = raw_rel.replace("\\", "/")
+            expected_sha = info.get("new_sha256")
+            if expected_sha is None:
+                if rel in resume_hashes or rel in int_hashes:
+                    return False
+            elif resume_hashes.get(rel) != expected_sha or int_hashes.get(rel) != expected_sha:
+                return False
+
+    run_baseline = run_dir / "baseline_snapshot"
+    if run_baseline.is_dir() and not is_reparse_or_symlink(run_baseline):
+        baseline_hashes = snapshot_directory_hashes(run_baseline)
+        for rel in baseline_hashes:
+            if rel in _NON_GIT_INTEGRATION_EXCLUDES:
+                continue
+            if rel not in int_hashes and rel in resume_hashes:
+                return False
+
+    return True
+
+
 def _integrated_upstream_tip(
     ledger: Ledger, run_row: dict[str, Any], brief: TaskBrief, toplevel: Path
 ) -> str | None:
@@ -2043,7 +2099,12 @@ def _run_claimed_attempt(
                         and resume_baseline.is_dir()
                         and not is_reparse_or_symlink(resume_baseline)
                     ):
-                        saved_digest = _non_git_integration_snapshot_digest(run_dir, resume_baseline)
+                        if _pre_upgrade_baseline_matches_integration(run_dir, fresh_int_snap, resume_baseline):
+                            saved_digest = current_digest
+                        else:
+                            saved_digest = _non_git_integration_snapshot_digest(run_dir, resume_baseline)
+                            if saved_digest == current_digest:
+                                saved_digest = "pre-upgrade-mismatch"
                     else:
                         saved_digest = None
                 except (WorkspaceSnapshotError, OSError, ValueError) as exc:

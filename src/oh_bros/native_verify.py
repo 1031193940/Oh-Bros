@@ -28,9 +28,9 @@ from oh_bros.workspace.hydrate import hydrate_workspace
 from oh_bros.workspace.integrator import _checked_worktree, _git, export_task_patch_git
 from oh_bros.workspace.isolation import (
     DEFAULT_MAX_SNAPSHOT_BYTES, DEFAULT_MAX_SNAPSHOT_FILES, IS_WINDOWS, PreparedWorkspace, WorkspaceSnapshotError,
-    cleanup_workspace, copy_tree_without_links, detect_git_repo, compute_diff_budget_stats,
-    compute_workspace_diff_sha256, is_reparse_or_symlink, is_secret_filename, observe_workspace_changes,
-    preflight_snapshot_budget, snapshot_directory_hashes,
+    _sha256_regular_file_nofollow, cleanup_workspace, copy_tree_without_links, detect_git_repo,
+    compute_diff_budget_stats, compute_workspace_diff_sha256, is_reparse_or_symlink, is_secret_filename,
+    observe_workspace_changes, preflight_snapshot_budget, snapshot_directory_hashes,
 )
 from oh_bros.workspace.project_contract import ProjectContract, load_project_contract
 from oh_bros.workspace.scope_guard import enforce_and_revert_out_of_scope
@@ -202,21 +202,54 @@ def _copy_work_to_baseline_snapshot(
         raise
 
 
+def _matches_excluded_dir(name: str, rel_posix: str, patterns: tuple[str, ...]) -> bool:
+    if _matches_snapshot_exclude(name, rel_posix, patterns):
+        return True
+    for pattern in patterns:
+        if pattern.endswith("/**"):
+            prefix = pattern[:-3].rstrip("/")
+            if prefix and path_matches_pattern(rel_posix, prefix):
+                return True
+    return False
+
+
 def _filtered_snapshot_hashes(root: Path, excludes: list[str]) -> dict[str, str]:
+    hashes: dict[str, str] = {}
+    if not root.exists() or is_reparse_or_symlink(root):
+        return hashes
     patterns = _normalized_exclude_patterns(excludes)
-    raw_hashes = snapshot_directory_hashes(root)
-    filtered: dict[str, str] = {}
-    for rel, digest in raw_hashes.items():
-        parts = Path(rel).parts
-        name = parts[-1] if parts else rel
-        if any((part.casefold() if IS_WINDOWS else part) in _SNAPSHOT_ENV_DIRS for part in parts):
-            continue
-        if is_secret_filename(name):
-            continue
-        if _matches_snapshot_exclude(name, rel, patterns):
-            continue
-        filtered[rel] = digest
-    return filtered
+    try:
+        root_resolved = root.resolve()
+    except OSError:
+        root_resolved = root
+    skip_dirs = _SNAPSHOT_ENV_DIRS | {".git"}
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dp = Path(dirpath)
+        for name in list(dirnames):
+            name_cmp = name.casefold() if IS_WINDOWS else name
+            full = dp / name
+            rel = full.relative_to(root).as_posix()
+            if (
+                name_cmp in skip_dirs
+                or is_secret_filename(name)
+                or _matches_excluded_dir(name, rel, patterns)
+                or is_reparse_or_symlink(full)
+            ):
+                dirnames.remove(name)
+        for name in filenames:
+            full = dp / name
+            rel = full.relative_to(root).as_posix()
+            if (
+                is_secret_filename(name)
+                or _matches_snapshot_exclude(name, rel, patterns)
+                or is_reparse_or_symlink(full)
+            ):
+                continue
+            try:
+                hashes[rel] = _sha256_regular_file_nofollow(full, root_resolved)
+            except OSError:
+                hashes[rel] = "<unreadable>"
+    return hashes
 
 
 def _non_git_snapshot_digest(snap_dir: Path, excludes: list[str]) -> str:
@@ -322,7 +355,6 @@ def prepare_native_write_workspace(task_row: dict, run_row: dict, brief: TaskBri
             if int_snap is not None:
                 snapshot_source = int_snap
                 snapshot_excludes = _integration_snapshot_excludes(contract)
-                int_snap_digest = _non_git_snapshot_digest(int_snap, snapshot_excludes)
             preflight_snapshot_budget(
                 snapshot_source,
                 work.parent,
@@ -331,6 +363,8 @@ def prepare_native_write_workspace(task_row: dict, run_row: dict, brief: TaskBri
                 max_files=contract.max_snapshot_files,
                 copies=1,
             )
+            if int_snap is not None:
+                int_snap_digest = _non_git_snapshot_digest(int_snap, snapshot_excludes)
             copy_tree_without_links(
                 snapshot_source,
                 work,
@@ -649,6 +683,18 @@ def refresh_native_worktree_from_integration(
     # (so legitimate local edits on an already-synced worktree are never rejected as `dirty_conflict`).
     # Compare against the pre-hydration `integration_snapshot_digest` when recorded so custom hydration
     # outputs in `target_baseline` never trigger a false `dirty_conflict`.
+    try:
+        preflight_snapshot_budget(
+            int_snap,
+            work.parent,
+            extra_excludes=snapshot_excludes,
+            max_bytes=contract.max_snapshot_bytes,
+            max_files=contract.max_snapshot_files,
+            min_free_bytes=0,
+            copies=1,
+        )
+    except (WorkspaceSnapshotError, OSError, ValueError) as exc:
+        return ("error", str(exc))
     current_int_digest = _non_git_snapshot_digest(int_snap, snapshot_excludes)
     if "integration_snapshot_digest" in hints:
         recorded_int_digest = hints.get("integration_snapshot_digest")

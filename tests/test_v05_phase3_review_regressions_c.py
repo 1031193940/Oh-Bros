@@ -4039,3 +4039,408 @@ def test_r6_ui_service_unquoted_float_attempt_precision_loss(
     assert detail["review_verdict"] is None
     assert detail["added_lines"] is None
 
+
+# ── Codex Part B Round-7 Blind Review Regressions ────────────────────────────
+
+
+def test_r7_pre_upgrade_non_git_resume_tolerates_hydrated_files_and_catches_drift(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    from oh_bros import native_verify
+    from oh_bros.contracts import DecisionKind
+
+    paths = resolve_paths()
+    ensure_dirs(paths)
+    ledger = Ledger(paths.db_path)
+    agent = AgentRecord(
+        agent_id="codex",
+        adapter="codex",
+        display_name="Codex",
+        family="openai",
+        vendor="openai",
+        selected_binary=sys.executable,
+        capabilities=["code_read", "code_write", "resume"],
+    )
+    ledger.save_agent_record(agent)
+
+    launched_cwds: list[Path] = []
+    adapter_cls = type(runner.get_adapter("codex", paths=paths))
+
+    def _fake_build(self: Any, *, brief: TaskBrief, cwd: Path, attempt_dir: Path, **kw: Any) -> Any:
+        launched_cwds.append(cwd)
+        report = "## Status\ndone\n## Summary\nok\n## Findings\n- none\n## Open Questions\n- none"
+        script = (
+            "from pathlib import Path\n"
+            "Path('impl.py').write_text('IMPL = True\\n', encoding='utf-8')\n"
+            f"Path({str(attempt_dir / 'last.md')!r}).write_text({report!r}, encoding='utf-8')\n"
+        )
+        return SimpleNamespace(
+            argv=[sys.executable, "-I", "-c", script],
+            cwd=cwd,
+            env=os.environ.copy(),
+            stdin_bytes=b"",
+            last_message_file=attempt_dir / "last.md",
+        )
+
+    monkeypatch.setattr(adapter_cls, "build_invocation", _fake_build)
+
+    ng_proj = tmp_path / "ng_r7_pre_upgrade_resume"
+    ng_proj.mkdir()
+    (ng_proj / "base.txt").write_text("v0\n", encoding="utf-8")
+    (ng_proj / "to_delete.txt").write_text("legacy\n", encoding="utf-8")
+    hydrate_cmd = (
+        f'"{sys.executable}" -c '
+        '"from pathlib import Path; Path(\'generated.txt\').write_text(\'hydrated\\n\', encoding=\'utf-8\')"'
+    )
+    (ng_proj / ".oh-bros.yaml").write_text(
+        "version: 1\n"
+        "hydration:\n"
+        "  mode: custom\n"
+        "  custom_commands:\n"
+        f"    - {json.dumps(hydrate_cmd)}\n"
+        "verification:\n"
+        "  baseline_required: false\n",
+        encoding="utf-8",
+    )
+
+    run_ng = "r-r7-pre-upgrade-ng"
+    brief_a = TaskBrief(goal="NG Upstream A", access=AccessMode.WRITE, write_scope=["contracts.py"])
+    row_a, _ = ledger.prepare_task(
+        run_id=run_ng,
+        request_id="r7-ng-a",
+        project_root=str(ng_proj),
+        brief=brief_a,
+        agent_id="native:self",
+        family="google",
+        model="gemini",
+        effort="high",
+    )
+    tid_a = str(row_a["task_id"])
+    r0 = ledger.get_run(run_ng)
+    assert r0 is not None
+    prep_a = native_verify.prepare_native_write_workspace(row_a, r0, brief_a, ledger=ledger, paths=paths)
+    out_a = _complete_and_integrate_native_writer(
+        ledger,
+        paths,
+        run_id=run_ng,
+        task_id=tid_a,
+        brief=brief_a,
+        work_dir=Path(prep_a["worktree_path"]),
+        rel_file="contracts.py",
+        content='NG_REV = "S1"\n',
+    )
+    assert tid_a in out_a.merged_tasks
+    int_snap = Path(str(out_a.integration_worktree))
+    assert not (int_snap / "generated.txt").exists()
+
+    brief_c = TaskBrief(
+        goal="NG Downstream C",
+        access=AccessMode.WRITE,
+        write_scope=["impl.py"],
+        depends_on=[tid_a],
+    )
+    row_c, _ = ledger.prepare_task(
+        run_id=run_ng,
+        request_id="r7-ng-c",
+        project_root=str(ng_proj),
+        brief=brief_c,
+        agent_id=agent.agent_id,
+        family=agent.family,
+        model="gpt-5",
+        effort="high",
+    )
+    tid_c = str(row_c["task_id"])
+
+    # Attempt 1 runs fresh and produces a hydrated `resume_baseline` containing `generated.txt`.
+    res1 = runner.execute_task(tid_c, paths=paths)
+    assert res1.state == TaskState.SUCCEEDED, res1.observed.failure_detail
+    c_after1 = ledger.get_task(tid_c)
+    assert c_after1 is not None and c_after1.get("worktree_path")
+    wt_c = Path(str(c_after1["worktree_path"]))
+    task_dir = paths.runs_dir / run_ng / "tasks" / tid_c
+    resume_baseline = task_dir / "baselines" / wt_c.name
+    assert (resume_baseline / "generated.txt").is_file()
+
+    # Simulate a pre-upgrade task by removing `upstream_snapshot_digest.txt`.
+    digest_file = task_dir / "upstream_snapshot_digest.txt"
+    assert digest_file.is_file()
+    digest_file.unlink()
+    assert not digest_file.exists()
+
+    # 1. Unchanged upstream integration/snapshot with extra hydrated `generated.txt` -> resume MUST succeed!
+    brief_c_resume = brief_c.model_copy(update={"session_mode": "resume"})
+    ledger.record_decision(
+        run_id=run_ng,
+        task_id=tid_c,
+        expected_revision=int(c_after1["revision"]),
+        decision=DecisionKind.CONTINUE,
+        feedback="pre-upgrade resume with custom hydration",
+        new_brief=brief_c_resume,
+    )
+    launched_before = len(launched_cwds)
+    res2 = runner.execute_task(tid_c, paths=paths)
+    assert res2.state == TaskState.SUCCEEDED, res2.observed.failure_detail
+    assert len(launched_cwds) == launched_before + 1
+    assert launched_cwds[-1] == wt_c
+
+    # 2. Same pre-upgrade setup, but upstream MODIFIES `contracts.py` -> resume MUST abort as INTERRUPTED.
+    c_after2 = ledger.get_task(tid_c)
+    assert c_after2 is not None
+    ledger.record_decision(
+        run_id=run_ng,
+        task_id=tid_c,
+        expected_revision=int(c_after2["revision"]),
+        decision=DecisionKind.CONTINUE,
+        feedback="pre-upgrade resume after upstream modify",
+        new_brief=brief_c_resume,
+    )
+    (int_snap / "contracts.py").write_text('NG_REV = "S2"\n', encoding="utf-8")
+    spawn_spy = Mock(side_effect=AssertionError("agent MUST NOT launch on drifted pre-upgrade snapshot"))
+    monkeypatch.setattr(runner, "spawn_managed_process", spawn_spy)
+    launched_before_mod = len(launched_cwds)
+
+    res3 = runner.execute_task(tid_c, paths=paths)
+    assert res3.state == TaskState.INTERRUPTED
+    assert res3.observed.failure_kind == FailureKind.CANCELLED
+    assert "before resume" in res3.observed.failure_detail
+    assert spawn_spy.called is False
+    assert len(launched_cwds) == launched_before_mod
+
+    # 3. Restore `contracts.py` to S1 and DELETE `to_delete.txt` upstream (manifest `new_sha256=None`) ->
+    #    resume MUST STILL abort as INTERRUPTED.
+    (int_snap / "contracts.py").write_text('NG_REV = "S1"\n', encoding="utf-8")
+    (int_snap / "to_delete.txt").unlink()
+    manifest_path = paths.runs_dir / run_ng / "integration" / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["files"]["to_delete.txt"] = {
+        "task_id": tid_a,
+        "op": "delete",
+        "baseline_sha256": "deadbeef",
+        "new_sha256": None,
+    }
+    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+    c_after3 = ledger.get_task(tid_c)
+    assert c_after3 is not None
+    ledger.record_decision(
+        run_id=run_ng,
+        task_id=tid_c,
+        expected_revision=int(c_after3["revision"]),
+        decision=DecisionKind.CONTINUE,
+        feedback="pre-upgrade resume after upstream delete",
+        new_brief=brief_c_resume,
+        override_reason="verify upstream delete drift after modify test",
+    )
+    res4 = runner.execute_task(tid_c, paths=paths)
+    assert res4.state == TaskState.INTERRUPTED
+    assert res4.observed.failure_kind == FailureKind.CANCELLED
+    assert "before resume" in res4.observed.failure_detail
+    assert spawn_spy.called is False
+    assert len(launched_cwds) == launched_before_mod
+
+
+def test_r7_pool_external_release_rejects_isolation_field_mismatch(tmp_path: Path) -> None:
+    pool = ACPTransportPool(max_idle=4, idle_ttl_s=120.0)
+    dir_a = tmp_path / "dir_a"
+    dir_b = tmp_path / "dir_b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    env_a = {"KEY": "A"}
+    env_b = {"KEY": "B"}
+    key_a = ACPTransportKey(
+        "bin", str(dir_a.resolve()), acp._env_digest(env_a), AccessMode.READ_ONLY.value, SANDBOX_NATIVE, True
+    )
+    key_b = ACPTransportKey(
+        "bin", str(dir_b.resolve()), acp._env_digest(env_a), AccessMode.READ_ONLY.value, SANDBOX_NATIVE, True
+    )
+
+    try:
+        # 1. External healthy session with `work_dir=dir_a` released under `key_b` MUST be rejected & closed.
+        sess_a = Mock(work_dir=dir_a, is_transport_alive=Mock(return_value=True), close=Mock())
+        assert pool.release(key_b, sess_a, healthy=True) is False
+        assert sess_a.close.called is True
+        assert pool.size() == 0
+
+        fresh_b = Mock(work_dir=dir_b, is_transport_alive=Mock(return_value=True), close=Mock())
+        got_b, hit_b = pool.acquire(key_b, lambda: fresh_b)
+        assert hit_b is False
+        assert got_b != sess_a
+        assert got_b == fresh_b
+        assert pool.release(key_b, got_b, healthy=True) is True
+        pool.close_all()
+
+        # 2. Matching external session with `work_dir=dir_a` pools cleanly under `key_a`.
+        sess_match = Mock(work_dir=dir_a, is_transport_alive=Mock(return_value=True), close=Mock())
+        assert pool.release(key_a, sess_match, healthy=True) is True
+        assert sess_match.close.called is False
+        assert pool.size() == 1
+        pool.close_all()
+
+        # 3. Real ACPClientSession enforces all 6 isolation fields (binary, work_dir, env, access, sandbox, shell).
+        def _real_session() -> ACPClientSession:
+            s = ACPClientSession(
+                binary="bin",
+                work_dir=dir_a,
+                attempt_dir=tmp_path / "attempt",
+                env=env_a,
+                access=AccessMode.READ_ONLY,
+                sandbox_mode=SANDBOX_NATIVE,
+                disable_shell_tools=True,
+                watchdog=Mock(),
+                tracker=Mock(),
+                events_file=tmp_path / "events.ndjson",
+                stderr_file=tmp_path / "stderr.log",
+                append_logs=False,
+                lease_lost=threading.Event(),
+            )
+            s._transport_opened = True
+            s._mp = Mock(poll=Mock(return_value=None))
+            s.close = Mock()  # type: ignore[method-assign]
+            return s
+
+        mismatched_keys = [
+            key_a._replace(binary="other-bin"),
+            key_a._replace(resolved_work_dir=str(dir_b.resolve())),
+            key_a._replace(env_digest=acp._env_digest(env_b)),
+            key_a._replace(access_mode=AccessMode.WRITE.value),
+            key_a._replace(sandbox_mode="worktree_unconfined"),
+            key_a._replace(disable_shell_tools=False),
+        ]
+        for bad_key in mismatched_keys:
+            real_s = _real_session()
+            assert pool.release(bad_key, real_s, healthy=True) is False, bad_key
+            assert real_s.close.called is True  # type: ignore[attr-defined]
+            assert pool.size() == 0
+
+        good_real = _real_session()
+        assert pool.release(key_a, good_real, healthy=True) is True
+        assert good_real.close.called is False  # type: ignore[attr-defined]
+        assert pool.size() == 1
+    finally:
+        pool.close_all()
+
+
+def test_r7_native_prepare_checks_snapshot_budget_before_hashing_and_skips_excluded_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from oh_bros import native_verify
+    from oh_bros.workspace.isolation import WorkspaceSnapshotError
+
+    paths = resolve_paths()
+    ensure_dirs(paths)
+    ledger = Ledger(paths.db_path)
+
+    ng_proj = tmp_path / "ng_r7_budget"
+    ng_proj.mkdir()
+    (ng_proj / "base.txt").write_text("v0\n", encoding="utf-8")
+    (ng_proj / ".oh-bros.yaml").write_text(
+        "version: 1\n"
+        "max_snapshot_bytes: 2048\n"
+        "snapshot_exclude:\n"
+        "  - 'excluded_dir/**'\n"
+        "  - '*.skip'\n"
+        "hydration:\n"
+        "  mode: none\n"
+        "verification:\n"
+        "  baseline_required: false\n",
+        encoding="utf-8",
+    )
+
+    run_id = "r-r7-ng-budget"
+    brief_a = TaskBrief(goal="NG Upstream A", access=AccessMode.WRITE, write_scope=["contracts.py"])
+    row_a, _ = ledger.prepare_task(
+        run_id=run_id,
+        request_id="r7-bud-a",
+        project_root=str(ng_proj),
+        brief=brief_a,
+        agent_id="native:self",
+        family="google",
+        model="gemini",
+        effort="high",
+    )
+    tid_a = str(row_a["task_id"])
+    r0 = ledger.get_run(run_id)
+    assert r0 is not None
+    prep_a = native_verify.prepare_native_write_workspace(row_a, r0, brief_a, ledger=ledger, paths=paths)
+    out_a = _complete_and_integrate_native_writer(
+        ledger,
+        paths,
+        run_id=run_id,
+        task_id=tid_a,
+        brief=brief_a,
+        work_dir=Path(prep_a["worktree_path"]),
+        rel_file="contracts.py",
+        content='VER = "v1"\n',
+    )
+    assert tid_a in out_a.merged_tasks
+    int_snap = Path(str(out_a.integration_worktree))
+
+    # Prepare one clean native task BEFORE making `int_snap` oversized so we can also test refresh.
+    brief_b0 = TaskBrief(goal="NG Downstream B0", access=AccessMode.WRITE, write_scope=["b0.py"], depends_on=[tid_a])
+    row_b0, _ = ledger.prepare_task(
+        run_id=run_id,
+        request_id="r7-bud-b0",
+        project_root=str(ng_proj),
+        brief=brief_b0,
+        agent_id="native:self",
+        family="google",
+        model="gemini",
+        effort="high",
+    )
+    tid_b0 = str(row_b0["task_id"])
+    r1 = ledger.get_run(run_id)
+    assert r1 is not None
+    native_verify.prepare_native_write_workspace(row_b0, r1, brief_b0, ledger=ledger, paths=paths)
+
+    # Grow `integration/snapshot` beyond `max_snapshot_bytes` (2048 bytes).
+    (int_snap / "huge.dat").write_bytes(b"X" * 4096)
+
+    digest_spy = Mock(wraps=native_verify._non_git_snapshot_digest)
+    monkeypatch.setattr(native_verify, "_non_git_snapshot_digest", digest_spy)
+
+    # 1. `prepare_native_write_workspace` MUST fail on `preflight_snapshot_budget` BEFORE hashing `int_snap`.
+    brief_b = TaskBrief(goal="NG Downstream B", access=AccessMode.WRITE, write_scope=["app.py"], depends_on=[tid_a])
+    row_b, _ = ledger.prepare_task(
+        run_id=run_id,
+        request_id="r7-bud-b",
+        project_root=str(ng_proj),
+        brief=brief_b,
+        agent_id="native:self",
+        family="google",
+        model="gemini",
+        effort="high",
+    )
+    with pytest.raises(WorkspaceSnapshotError, match="size exceeds limit"):
+        native_verify.prepare_native_write_workspace(row_b, r1, brief_b, ledger=ledger, paths=paths)
+    assert digest_spy.call_count == 0
+
+    # 2. `refresh_native_worktree_from_integration` MUST ALSO fail on budget BEFORE hashing `int_snap`.
+    status, detail = native_verify.refresh_native_worktree_from_integration(run_id, tid_b0, ledger, paths)
+    assert status == "error"
+    assert "size exceeds limit" in detail
+    assert digest_spy.call_count == 0
+
+    # 3. `_filtered_snapshot_hashes` skips excluded dirs/files and secrets BEFORE opening/hashing them.
+    tree = tmp_path / "filter_tree"
+    (tree / "excluded_dir" / "nested").mkdir(parents=True)
+    (tree / "sub").mkdir(parents=True)
+    (tree / "keep.py").write_text("OK = 1\n", encoding="utf-8")
+    (tree / "excluded_dir" / "nested" / "big.bin").write_bytes(b"Z" * 1024)
+    (tree / "sub" / "ignored.skip").write_text("skip\n", encoding="utf-8")
+    (tree / ".env").write_text("SECRET=1\n", encoding="utf-8")
+
+    hashed_paths: list[str] = []
+    real_hasher = native_verify._sha256_regular_file_nofollow
+
+    def _spy_hasher(path: Path, root_resolved: Path) -> str:
+        hashed_paths.append(path.relative_to(tree).as_posix())
+        return real_hasher(path, root_resolved)
+
+    monkeypatch.setattr(native_verify, "_sha256_regular_file_nofollow", _spy_hasher)
+    filtered = native_verify._filtered_snapshot_hashes(tree, ["excluded_dir/**", "*.skip"])
+    assert list(filtered.keys()) == ["keep.py"]
+    assert hashed_paths == ["keep.py"]
+
+

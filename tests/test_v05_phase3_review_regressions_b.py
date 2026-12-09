@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import difflib
+import hashlib
 import json
 import os
 import shutil
@@ -3713,7 +3714,7 @@ def test_r6_rt3_truncated_new_nonempty_file_and_index_diffs_fail_closed(truncate
     "valid_empty_or_meta_section",
     [
         "diff --git a/pkg/new.py b/pkg/new.py\nnew file mode 100644\nindex 0000000..e69de29\n",
-        "diff --git a/pkg/new.py b/pkg/new.py\nnew file mode 100644\nindex 0000000..e3b0c44\n",
+        "diff --git a/pkg/new.py b/pkg/new.py\nnew file mode 100644\nindex 0000000..473a0f4\n",
         "diff --git a/pkg/new.py b/pkg/new.py\ndeleted file mode 100644\nindex e69de29..0000000\n",
         "diff --git a/pkg/old.py b/pkg/new.py\nsimilarity index 100%\nrename from pkg/old.py\nrename to pkg/new.py\n",
         "diff --git a/pkg/new.py b/pkg/new.py\nold mode 100644\nnew mode 100755\n",
@@ -3779,3 +3780,214 @@ def test_r6_rt4_unified_diff_deleting_sql_comment_dash_prefix_is_valid():
     )
     assert "\n--- old\n" in plus_diff and "\n+++ new\n" in plus_diff
     assert runtime_mod._diff_section_has_body(plus_diff) is True
+
+
+# ── R7 #1: Bare new/deleted file mode without index fails closed + SHA-256 blob ─
+
+
+def test_r7_rt1_bare_new_or_deleted_file_mode_without_index_fails_closed():
+    brief = TaskBrief(
+        goal="add or remove file",
+        risk=RiskLevel.LOW,
+        write_scope=["x.py"],
+        access=AccessMode.WRITE,
+    )
+    sha1_empty_full = hashlib.sha1(b"blob 0\0").hexdigest()
+    sha256_empty_full = hashlib.sha256(b"blob 0\0").hexdigest()
+    sha256_raw_empty_full = hashlib.sha256(b"").hexdigest()
+    assert sha1_empty_full.startswith("e69de29")
+    assert sha256_empty_full.startswith("473a0f4")
+    assert sha256_raw_empty_full.startswith("e3b0c44")
+
+    # Truncated new/deleted file mode without index or hunks, and bogus SHA-256(b"") e3b0c44, MUST fail closed.
+    invalid_sections = [
+        "diff --git a/x.py b/x.py\nnew file mode 100644\n",
+        "diff --git a/x.py b/x.py\ndeleted file mode 100644\n",
+        "diff --git a/x.py b/x.py\nnew file mode 100644\nold mode 100644\nnew mode 100755\n",
+        "diff --git a/x.py b/x.py\nnew file mode 100644\nindex 0000000..e3b0c44\n",
+        f"diff --git a/x.py b/x.py\nnew file mode 100644\nindex 0000000..{sha256_raw_empty_full}\n",
+        "diff --git a/x.py b/x.py\ndeleted file mode 100644\nindex e3b0c44..0000000\n",
+    ]
+    for section in invalid_sections:
+        assert runtime_mod._diff_section_has_body(section) is False, section
+        owd = detect_one_way_door(
+            task_row={"task_id": "t-r7-1-bad", "state": "succeeded"},
+            observed=_obs(diff_files=["x.py"]),
+            brief=brief,
+            contract_paths=["other.py"],
+            diff_text=section,
+        )
+        assert owd is not None and owd.reason == "uncontracted_api_or_security"
+        assert owd.escalation_payload.get("missing_diff_evidence") is True
+        assert "x.py" in owd.escalation_payload.get("uncovered_paths", [])
+
+    # Real SHA-1 (e69de29) and SHA-256 (473a0f4 / blob 0\0) empty blob index lines, plus pure rename/chmod, remain valid.
+    valid_sections = [
+        "diff --git a/x.py b/x.py\nnew file mode 100644\nindex 0000000..e69de29\n",
+        f"diff --git a/x.py b/x.py\nnew file mode 100644\nindex 0000000..{sha1_empty_full}\n",
+        f"diff --git a/x.py b/x.py\nnew file mode 100644\nindex 0000000..{sha256_empty_full[:7]}\n",
+        f"diff --git a/x.py b/x.py\nnew file mode 100644\nindex 0000000..{sha256_empty_full}\n",
+        "diff --git a/x.py b/x.py\ndeleted file mode 100644\nindex e69de29..0000000\n",
+        f"diff --git a/x.py b/x.py\ndeleted file mode 100644\nindex {sha256_empty_full[:7]}..0000000\n",
+        "diff --git a/old.py b/x.py\nsimilarity index 100%\nrename from old.py\nrename to x.py\n",
+        "diff --git a/x.py b/x.py\nold mode 100644\nnew mode 100755\n",
+    ]
+    for section in valid_sections:
+        assert runtime_mod._diff_section_has_body(section) is True, section
+        owd = detect_one_way_door(
+            task_row={"task_id": "t-r7-1-ok", "state": "succeeded"},
+            observed=_obs(diff_files=["x.py"]),
+            brief=brief,
+            contract_paths=["other.py"],
+            diff_text=section,
+        )
+        assert owd is None
+
+
+# ── R7 #2: Full TaskExecutionResult JSON must also enforce strict raw observed ─
+
+
+def test_r7_rt2_full_task_execution_result_rejects_bool_exit_code_blank_cwd_negative_duration(repo, tmp_path):
+    db, paths = harness.db(), resolve_paths()
+    runtime = AutonomousDagRuntime()
+
+    def _full_payload(
+        run_id: str,
+        task_id: str,
+        *,
+        exit_code: object = 0,
+        cwd: object = "/wt",
+        duration_s: object = 0.1,
+        extra_observed: dict[str, object] | None = None,
+        claimed_status: str = "done",
+    ) -> str:
+        obs_payload: dict[str, object] = {
+            "agent_id": "codex",
+            "family": "openai",
+            "cwd": cwd,
+            "exit_code": exit_code,
+            "duration_s": duration_s,
+            "diff_files": ["first.txt"],
+            "checks": [{"id": "probe", "cmd": AC.check, "passed": True, "exit_code": 0}],
+        }
+        if extra_observed:
+            obs_payload.update(extra_observed)
+        return json.dumps(
+            {
+                "run_id": run_id,
+                "task_id": task_id,
+                "attempt": 1,
+                "state": TaskState.SUCCEEDED.value,
+                "claimed": {"status": claimed_status},
+                "observed": obs_payload,
+            }
+        )
+
+    # Unit check: Pydantic v2 would coerce/accept every one of these full payloads, yet _parse_stored_result MUST reject them.
+    base_row = {"task_id": "t-r7-2-unit", "agent_id": "codex", "family": "openai", "attempt": 1}
+    bad_cases: list[dict[str, object]] = [
+        {"exit_code": False, "cwd": "/wt", "duration_s": 0.1},
+        {"exit_code": 0, "cwd": " ", "duration_s": 0.1},
+        {"exit_code": 0, "cwd": "/wt", "duration_s": -1},
+        {"exit_code": False, "cwd": " ", "duration_s": -1},
+    ]
+    for case in bad_cases:
+        raw_json = _full_payload("r-r7-2-unit", "t-r7-2-unit", **case)
+        assert TaskExecutionResult.model_validate_json(raw_json) is not None
+        res, obs = runtime_mod._parse_stored_result({**base_row, "result_json": raw_json})
+        assert res is None and obs is None, case
+
+    # End-to-end resume_run: full valid-Pydantic TaskExecutionResult with exit_code=False, cwd=" ", duration_s=-1
+    # MUST interrupt with delivery_gate_unmet instead of auto-accepting.
+    run_id = "r-r7-rt2-malformed-full-result"
+    s1 = _slice("first", write_scope=["first.txt"])
+    plan = validate_and_partition_feature(
+        run_id=run_id, project_root=str(repo), objective="strict full result observed validation", slices=[s1]
+    )
+    t1 = _prepare_slice_task(db, run_id=run_id, request_id="first", project_root=repo, module=s1)
+    tid1 = str(t1["task_id"])
+    shutil.copytree(repo, paths.runs_dir / run_id / "baseline_snapshot", dirs_exist_ok=True)
+    malformed_full_json = _full_payload(run_id, tid1, exit_code=False, cwd=" ", duration_s=-1)
+    assert TaskExecutionResult.model_validate_json(malformed_full_json) is not None
+    with db._tx(immediate=True) as conn:
+        conn.execute(
+            "UPDATE tasks SET state = ?, attempt = ?, result_json = ? WHERE task_id = ?",
+            (TaskState.SUCCEEDED.value, 1, malformed_full_json, tid1),
+        )
+
+    checkpoint = paths.runs_dir / run_id / "runtime_state.json"
+    checkpoint.parent.mkdir(parents=True, exist_ok=True)
+    checkpoint.write_text(
+        json.dumps(
+            {
+                "run_id": run_id,
+                "plan": plan.model_dump(mode="json"),
+                "task_map": {"first": tid1},
+                "state": DagRunState(run_id=run_id, status="running").model_dump(mode="json"),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    called: list[str] = []
+
+    def execute(tid: str) -> TaskExecutionResult:
+        called.append(tid)
+        worker = tmp_path / f"wt-r7-2-{tid}"
+        shutil.copytree(repo, worker)
+        return _commit_worker_result(
+            db, run_id=run_id, task_id=tid, worker_dir=worker, write_files={"first.txt": "ok\n"}
+        )
+
+    interrupted = runtime.resume_run(run_id, ledger=db, paths=paths, executor_fn=execute, max_workers=1)
+    assert interrupted.status == "interrupted_one_way_door"
+    assert interrupted.batch_verified is False
+    assert interrupted.interrupt is not None
+    assert interrupted.interrupt.reason == "delivery_gate_unmet"
+    assert interrupted.interrupt.task_id == tid1
+    assert called == []
+    assert db.get_task(tid1)["state"] == TaskState.SUCCEEDED.value
+
+    # Higher-priority raw violation detection still works even when full result_json fails strict observed checks.
+    run_viol = "r-r7-rt2-malformed-full-viol"
+    plan_viol = validate_and_partition_feature(
+        run_id=run_viol, project_root=str(repo), objective="strict full result violation check", slices=[s1]
+    )
+    t_viol = _prepare_slice_task(db, run_id=run_viol, request_id="first", project_root=repo, module=s1)
+    tid_viol = str(t_viol["task_id"])
+    with db._tx(immediate=True) as conn:
+        conn.execute(
+            "UPDATE tasks SET state = ?, attempt = ?, result_json = ? WHERE task_id = ?",
+            (
+                TaskState.SUCCEEDED.value,
+                1,
+                _full_payload(
+                    run_viol,
+                    tid_viol,
+                    exit_code=False,
+                    cwd=" ",
+                    duration_s=-1,
+                    extra_observed={"scope_violations": ["secret.py"]},
+                ),
+                tid_viol,
+            ),
+        )
+    cp_viol = paths.runs_dir / run_viol / "runtime_state.json"
+    cp_viol.parent.mkdir(parents=True, exist_ok=True)
+    cp_viol.write_text(
+        json.dumps(
+            {
+                "run_id": run_viol,
+                "plan": plan_viol.model_dump(mode="json"),
+                "task_map": {"first": tid_viol},
+                "state": DagRunState(run_id=run_viol, status="running").model_dump(mode="json"),
+            }
+        ),
+        encoding="utf-8",
+    )
+    viol_state = runtime.resume_run(run_viol, ledger=db, paths=paths, executor_fn=execute, max_workers=1)
+    assert viol_state.status == "interrupted_one_way_door"
+    assert viol_state.interrupt is not None
+    assert viol_state.interrupt.reason == "scope_or_tampering_violation"
+    assert viol_state.interrupt.task_id == tid_viol
+    assert called == []

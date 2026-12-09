@@ -2731,3 +2731,363 @@ def test_bench_paired_summary_diagnostic_measured_workload_never_vetoes_passing_
     )
     assert report["ok"] is True
     assert report["measured_mini_workload"] == {"ok": False}
+
+
+# ── R7 Part B: native ack reopen race, direct submit stale base, dag cancel ─
+
+
+def test_native_ack_reverts_when_upstream_reopened_right_after_ack(repo, monkeypatch):
+    (repo / "a.txt").write_text("a-v1\n", encoding="utf-8")
+    (repo / "c.txt").write_text("c-v1\n", encoding="utf-8")
+    harness.init_git(repo)
+
+    paths = resolve_paths()
+    ledger = Ledger(paths.db_path)
+    run_id = "r-r7-ack-reopen-post"
+
+    up_prep = harness.ok(
+        json.loads(
+            mcp_server.oh_bros_prepare(
+                run_id,
+                "upstream-a",
+                str(repo),
+                "update a",
+                role="implement",
+                risk="low",
+                access="write",
+                agent="native:self",
+                write_scope=["a.txt"],
+                acceptance_criteria=[],
+            )
+        )
+    )
+    upstream = str(up_prep["task_id"])
+    (Path(up_prep["worktree_path"]) / "a.txt").write_text("a-v2\n", encoding="utf-8")
+    harness.ok(json.loads(mcp_server.oh_bros_report_submit(run_id, upstream, "## Status\ndone\n## Summary\na")))
+    up_rev = int(ledger.get_task(upstream)["revision"])  # type: ignore[index]
+    dec = harness.ok(json.loads(mcp_server.oh_bros_decide(run_id, upstream, up_rev, "accept")))
+    assert dec["integration"]["merged"] == [upstream], dec
+    up_after_merge = ledger.get_task(upstream)
+    assert up_after_merge is not None and up_after_merge["integrated"] == 1
+    merged_sha = str(up_after_merge["integration_commit"])
+    assert merged_sha
+
+    down_prep = harness.ok(
+        json.loads(
+            mcp_server.oh_bros_prepare(
+                run_id,
+                "downstream-c",
+                str(repo),
+                "update c",
+                role="implement",
+                risk="low",
+                access="write",
+                agent="native:self",
+                write_scope=["c.txt"],
+                depends_on=[upstream],
+                acceptance_criteria=[],
+            )
+        )
+    )
+    downstream = str(down_prep["task_id"])
+
+    real_ack = Ledger.ack_native_task
+    reopened = {"done": False}
+
+    def ack_then_reopen_upstream(
+        self: Ledger, ack_run_id: str, ack_task_id: str, **kwargs: object
+    ) -> dict[str, object]:
+        claimed = real_ack(self, ack_run_id, ack_task_id, **kwargs)  # type: ignore[arg-type]
+        if ack_task_id == downstream and not reopened["done"]:
+            reopened["done"] = True
+            up_row = self.get_task(upstream)
+            assert up_row is not None
+            # Reopen upstream A: clears `integrated=0` while Git integration branch stays at `merged_sha`.
+            self.record_decision(
+                run_id=run_id,
+                task_id=upstream,
+                expected_revision=int(up_row["revision"]),
+                decision=DecisionKind.CONTINUE,
+                feedback="reopen upstream right after downstream ack",
+            )
+        return claimed
+
+    monkeypatch.setattr(Ledger, "ack_native_task", ack_then_reopen_upstream)
+
+    reply = json.loads(mcp_server.oh_bros_native_ack(run_id, downstream))
+    assert reopened["done"] is True
+    assert reply["ok"] is False
+    assert "unmet dependencies" in reply["error"]
+    assert upstream in reply["error"]
+
+    c_row = ledger.get_task(downstream)
+    assert c_row is not None and c_row["state"] != TaskState.RUNNING.value
+    assert c_row["state"] == TaskState.PREPARED.value
+    assert ledger.list_active_leases() == []
+
+    # Confirm upstream A was reopened (`integrated=0`) while the Git integration branch still points at `merged_sha`.
+    a_row = ledger.get_task(upstream)
+    run_row = ledger.get_run(run_id)
+    assert a_row is not None and a_row["integrated"] == 0
+    assert run_row is not None and run_row["integration_branch"]
+    branch_tip = harness.git(
+        repo, "rev-parse", f"refs/heads/{run_row['integration_branch']}"
+    ).decode("utf-8").strip()
+    assert branch_tip == merged_sha
+
+
+def test_native_ack_handles_upstream_reopen_during_pre_and_post_ack_refresh(repo, monkeypatch):
+    paths = resolve_paths()
+    ledger = Ledger(paths.db_path)
+
+    # Case 1: upstream A reopens during pre-ack refresh -> abort BEFORE calling `ack_native_task`.
+    run_pre = "r-r7-ack-reopen-pre"
+    up_pre = _prep_task(ledger, repo, run_pre, "upstream-a", path="a.txt")
+    _accept(ledger, run_pre, up_pre)
+    ledger.mark_task_integrated(run_id=run_pre, task_id=up_pre, status="merged", commit_sha="a" * 40)
+    down_pre = _native_task(
+        ledger,
+        repo,
+        run_pre,
+        "downstream-c",
+        depends_on=[up_pre],
+        worktree=repo.parent / "r7-ack-reopen-pre-wt",
+    )
+
+    ack_calls: list[str] = []
+    real_ack = Ledger.ack_native_task
+
+    def spy_ack(self: Ledger, ack_run_id: str, ack_task_id: str, **kwargs: object) -> dict[str, object]:
+        ack_calls.append(ack_task_id)
+        return real_ack(self, ack_run_id, ack_task_id, **kwargs)  # type: ignore[arg-type]
+
+    def reopen_in_pre_refresh(**kwargs: object) -> str:
+        up_row = ledger.get_task(up_pre)
+        assert up_row is not None
+        ledger.record_decision(
+            run_id=run_pre,
+            task_id=up_pre,
+            expected_revision=int(up_row["revision"]),
+            decision=DecisionKind.CONTINUE,
+            feedback="reopen during pre-ack refresh",
+        )
+        return "already_synced"
+
+    monkeypatch.setattr(Ledger, "ack_native_task", spy_ack)
+    monkeypatch.setattr(
+        mcp_server.native_verify,
+        "refresh_native_worktree_from_integration",
+        reopen_in_pre_refresh,
+        raising=False,
+    )
+    pre_reply = json.loads(mcp_server.oh_bros_native_ack(run_pre, down_pre))
+    assert pre_reply["ok"] is False
+    assert "unmet dependencies" in pre_reply["error"]
+    assert up_pre in pre_reply["error"]
+    assert ack_calls == []
+    pre_row = ledger.get_task(down_pre)
+    assert pre_row is not None and pre_row["state"] == TaskState.PREPARED.value
+    assert ledger.list_active_leases() == []
+
+    # Case 2: concurrent integration triggers post-ack refresh loop, and upstream A reopens during that refresh.
+    run_loop = "r-r7-ack-reopen-loop"
+    up_loop = _prep_task(ledger, repo, run_loop, "upstream-a", path="a.txt")
+    _accept(ledger, run_loop, up_loop)
+    ledger.mark_task_integrated(run_id=run_loop, task_id=up_loop, status="merged", commit_sha="1" * 40)
+    down_loop = _native_task(
+        ledger,
+        repo,
+        run_loop,
+        "downstream-c",
+        depends_on=[up_loop],
+        worktree=repo.parent / "r7-ack-reopen-loop-wt",
+    )
+
+    refresh_n = {"count": 0}
+
+    def refresh_reopening_on_second_call(**kwargs: object) -> str:
+        refresh_n["count"] += 1
+        if refresh_n["count"] == 2:
+            up_row = ledger.get_task(up_loop)
+            assert up_row is not None
+            ledger.record_decision(
+                run_id=run_loop,
+                task_id=up_loop,
+                expected_revision=int(up_row["revision"]),
+                decision=DecisionKind.CONTINUE,
+                feedback="reopen during post-ack refresh loop",
+            )
+            return "refreshed"
+        return "already_synced"
+
+    injected = {"done": False}
+
+    def ack_with_merge_before_claim(
+        self: Ledger, ack_run_id: str, ack_task_id: str, **kwargs: object
+    ) -> dict[str, object]:
+        if ack_task_id == down_loop and not injected["done"]:
+            injected["done"] = True
+            self.mark_task_integrated(
+                run_id=run_loop, task_id=up_loop, status="merged", commit_sha="2" * 40
+            )
+        return real_ack(self, ack_run_id, ack_task_id, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Ledger, "ack_native_task", ack_with_merge_before_claim)
+    monkeypatch.setattr(
+        mcp_server.native_verify,
+        "refresh_native_worktree_from_integration",
+        refresh_reopening_on_second_call,
+        raising=False,
+    )
+    loop_reply = json.loads(mcp_server.oh_bros_native_ack(run_loop, down_loop))
+    assert refresh_n["count"] == 2
+    assert loop_reply["ok"] is False
+    assert "unmet dependencies" in loop_reply["error"]
+    assert up_loop in loop_reply["error"]
+    loop_row = ledger.get_task(down_loop)
+    assert loop_row is not None and loop_row["state"] == TaskState.PREPARED.value
+    assert ledger.list_active_leases() == []
+
+
+def test_report_submit_direct_from_prepared_reloads_refreshed_git_base_commit(repo):
+    (repo / "app.py").write_text("APP = 'v1'\n", encoding="utf-8")
+    (repo / "other.py").write_text("OTHER = 'H1'\n", encoding="utf-8")
+    (repo / "check_other_h2.py").write_text(
+        "from pathlib import Path\n"
+        "assert Path('other.py').read_text(encoding='utf-8').strip() == \"OTHER = 'H2'\"\n",
+        encoding="utf-8",
+    )
+    harness.init_git(repo)
+    h1 = harness.git(repo, "rev-parse", "HEAD").decode("utf-8").strip()
+
+    paths = resolve_paths()
+    ledger = Ledger(paths.db_path)
+    run_id = "r-r7-submit-stale-base"
+
+    up_prep = harness.ok(
+        json.loads(
+            mcp_server.oh_bros_prepare(
+                run_id,
+                "upstream-a",
+                str(repo),
+                "update other.py to H2",
+                role="implement",
+                risk="low",
+                access="write",
+                agent="native:self",
+                write_scope=["other.py"],
+                acceptance_criteria=[],
+            )
+        )
+    )
+    upstream = str(up_prep["task_id"])
+
+    # Prepare clean native write task B at H1 BEFORE upstream A integrates H2.
+    check_h2 = {"id": "see-h2", "text": "other.py has H2", "check": f"{harness.PY} check_other_h2.py"}
+    b_prep = harness.ok(
+        json.loads(
+            mcp_server.oh_bros_prepare(
+                run_id,
+                "downstream-b",
+                str(repo),
+                "direct submit after upstream integration",
+                role="implement",
+                risk="low",
+                access="write",
+                agent="native:self",
+                write_scope=["app.py"],
+                depends_on=[upstream],
+                acceptance_criteria=[check_h2],
+            )
+        )
+    )
+    task_b = str(b_prep["task_id"])
+    b_wt = Path(str(b_prep["worktree_path"]))
+    b_before = ledger.get_task(task_b)
+    assert b_before is not None and b_before["base_commit_used"] == h1
+    assert (b_wt / "other.py").read_text(encoding="utf-8") == "OTHER = 'H1'\n"
+
+    # Now upstream A writes H2 to `other.py`, submits, and integrates into the run branch.
+    (Path(up_prep["worktree_path"]) / "other.py").write_text("OTHER = 'H2'\n", encoding="utf-8")
+    harness.ok(json.loads(mcp_server.oh_bros_report_submit(run_id, upstream, "## Status\ndone\n## Summary\nh2")))
+    up_rev = int(ledger.get_task(upstream)["revision"])  # type: ignore[index]
+    dec = harness.ok(json.loads(mcp_server.oh_bros_decide(run_id, upstream, up_rev, "accept")))
+    assert dec["integration"]["merged"] == [upstream], dec
+    h2 = str(ledger.get_task(upstream)["integration_commit"])  # type: ignore[index]
+    assert h2 and h2 != h1
+
+    # Clean `prepared` task B calls `oh_bros_report_submit` directly without prior ack.
+    reply = json.loads(
+        mcp_server.oh_bros_report_submit(
+            run_id, task_b, "## Status\ndone\n## Summary\ndirect submit from prepared"
+        )
+    )
+    assert reply["ok"] is True, reply
+    assert reply["state"] == TaskState.SUCCEEDED.value, reply
+
+    b_after = ledger.get_task(task_b)
+    assert b_after is not None
+    assert b_after["state"] == TaskState.SUCCEEDED.value
+    assert b_after["base_commit_used"] == h2
+    obs = json.loads(str(b_after["result_json"]))["observed"]
+    assert obs["head_moved"] is False
+    assert obs["scope_violations"] == []
+    assert obs["reverted_violations"] == []
+    assert (b_wt / "other.py").read_text(encoding="utf-8") == "OTHER = 'H2'\n"
+
+
+def test_prepare_dag_retry_rejects_cancelled_slice_and_rolls_back_new_slices(repo, monkeypatch):
+    paths = resolve_paths()
+    ledger = Ledger(paths.db_path)
+    run_id = "r-r7-dag-cancelled-retry"
+    plan_ref = paths.runs_dir / run_id / "dag_plan.json"
+
+    # Batch 1: slice "one" is claimed by a worker before slice "two" fails -> rollback cancels "one".
+    real_prepare = mcp_server.oh_bros_prepare
+
+    def fail_batch1_after_claim(*args: object, **kwargs: object) -> str:
+        req_id = kwargs.get("request_id")
+        if req_id is None and len(args) > 1:
+            req_id = args[1]
+        if req_id == "two":
+            one_row = ledger.find_task_by_request(run_id, "one")
+            assert one_row is not None
+            ledger.claim_task_attempt(
+                task_id=str(one_row["task_id"]), account_key="openai:default", pid=os.getpid()
+            )
+            return json.dumps({"ok": False, "error": "simulated batch-1 failure on two"})
+        return real_prepare(*args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(mcp_server, "oh_bros_prepare", fail_batch1_after_claim)
+        batch1 = json.loads(
+            mcp_server.oh_bros_prepare_dag(run_id, str(repo), "batch1", [_slice("one"), _slice("two")])
+        )
+    assert batch1["ok"] is False
+
+    one_cancelled = ledger.find_task_by_request(run_id, "one")
+    assert one_cancelled is not None and one_cancelled["state"] == TaskState.CANCELLED.value
+    assert ledger.find_task_by_request(run_id, "two") is None
+    assert not plan_ref.exists()
+
+    # Batch 2a: retrying `["one", "two"]` refuses to reuse cancelled slice "one".
+    retry_a = json.loads(
+        mcp_server.oh_bros_prepare_dag(run_id, str(repo), "retry", [_slice("one"), _slice("two")])
+    )
+    assert retry_a["ok"] is False
+    assert "slice_cancelled" in retry_a["error"]
+    assert ledger.find_task_by_request(run_id, "two") is None
+    assert ledger.list_scope_leases(run_id) == []
+    assert not plan_ref.exists()
+
+    # Batch 2b: retrying `["two", "one"]` creates "two" first, hits cancelled "one", and rolls back "two".
+    retry_b = json.loads(
+        mcp_server.oh_bros_prepare_dag(run_id, str(repo), "retry-order", [_slice("two"), _slice("one")])
+    )
+    assert retry_b["ok"] is False
+    assert "slice_cancelled" in retry_b["error"]
+    assert ledger.find_task_by_request(run_id, "two") is None
+    assert ledger.list_scope_leases(run_id) == []
+    assert not plan_ref.exists()
+    one_still = ledger.find_task_by_request(run_id, "one")
+    assert one_still is not None and one_still["state"] == TaskState.CANCELLED.value

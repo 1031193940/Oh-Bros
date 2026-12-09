@@ -140,7 +140,11 @@ def _branch_ref(worktree: Path) -> str:
 
 
 def _ensure_git_integration_env(
-    run: dict[str, Any], *, ledger: Ledger, paths: OhBrosPaths
+    run: dict[str, Any],
+    *,
+    ledger: Ledger,
+    paths: OhBrosPaths,
+    recovered_tasks: list[str] | None = None,
 ) -> tuple[str, Path]:
     run_id = run["run_id"]
     project = Path(run["project_root"])
@@ -179,6 +183,16 @@ def _ensure_git_integration_env(
     # zero-new-task verification must only ever vouch for the exact tree the ledger recorded.
     expected_head = merged_commits[-1] if merged_commits else str(run["base_commit"])
     actual_head = _git_revision(worktree)
+    expected_head, recovered_task_id = _reconcile_pending_git_merge(
+        run_id=run_id,
+        run_dir=paths.runs_dir / run_id,
+        worktree=worktree,
+        expected_head=expected_head,
+        actual_head=actual_head,
+        ledger=ledger,
+    )
+    if recovered_task_id is not None and recovered_tasks is not None:
+        recovered_tasks.append(recovered_task_id)
     if actual_head != expected_head:
         raise ValueError(
             f"Integration worktree HEAD {actual_head[:12]} is not the last recorded integration "
@@ -187,6 +201,136 @@ def _ensure_git_integration_env(
     if not run.get("integration_worktree") or not run.get("integration_branch"):
         ledger.set_run_integration_info(run_id, branch=branch, worktree=str(worktree))
     return branch, worktree
+
+
+_PENDING_GIT_MERGE_JOURNAL = "pending_git_merge.json"
+
+
+class _PostCommitLedgerError(Exception):
+    """Raised when ledger persistence fails AFTER a Git integration commit succeeded."""
+
+    def __init__(self, original: Exception) -> None:
+        self.original = original
+        super().__init__(str(original))
+
+
+def _reconcile_pending_git_merge(
+    *,
+    run_id: str,
+    run_dir: Path,
+    worktree: Path,
+    expected_head: str,
+    actual_head: str,
+    ledger: Ledger,
+) -> tuple[str, str | None]:
+    """Reconcile an interrupted Git merge commit from its write-ahead journal.
+
+    Never accepts unjournaled or mismatched commits: if any invariant fails while
+    `actual_head != expected_head`, returns `(expected_head, None)` so the caller rejects HEAD.
+    """
+    if _integration_dir_reparse_error(run_dir) is not None:
+        return expected_head, None
+    journal_path = run_dir / "integration" / _PENDING_GIT_MERGE_JOURNAL
+    try:
+        if is_reparse_or_symlink(journal_path) or not journal_path.is_file():
+            return expected_head, None
+    except OSError:
+        return expected_head, None
+
+    if actual_head == expected_head:
+        # Crashed before `git commit` completed (or after `mark_task_integrated` before cleanup).
+        # If the index still holds the exact journaled staged tree from an interrupted apply, reset it.
+        try:
+            doc = json.loads(journal_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            doc = None
+        if (
+            isinstance(doc, dict)
+            and doc.get("run_id") == run_id
+            and doc.get("parent_sha") == expected_head
+            and isinstance(doc.get("tree_sha"), str)
+            and doc["tree_sha"]
+        ):
+            try:
+                dirty = bool(_git(worktree, "status", "--porcelain=v1", "--untracked-files=no"))
+                if dirty and _git(worktree, "write-tree").decode("ascii").strip() == doc["tree_sha"]:
+                    _git(worktree, "reset", "--hard", expected_head)
+            except (OSError, RuntimeError, subprocess.TimeoutExpired):
+                pass
+        try:
+            journal_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return expected_head, None
+
+    try:
+        doc = json.loads(journal_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return expected_head, None
+    if not isinstance(doc, dict):
+        return expected_head, None
+    if doc.get("run_id") != run_id or doc.get("parent_sha") != expected_head:
+        return expected_head, None
+    journal_task_id = doc.get("task_id")
+    expected_subject = doc.get("commit_subject")
+    if (
+        not isinstance(journal_task_id, str)
+        or not journal_task_id
+        or not isinstance(expected_subject, str)
+        or not expected_subject
+    ):
+        return expected_head, None
+
+    try:
+        parents = (
+            _git(worktree, "log", "-1", "--format=%P", "HEAD")
+            .decode("ascii", errors="replace")
+            .strip()
+            .split()
+        )
+        actual_subject = (
+            _git(worktree, "log", "-1", "--format=%s", "HEAD")
+            .decode("utf-8", errors="replace")
+            .strip()
+        )
+        actual_tree = _git(worktree, "rev-parse", "--verify", "HEAD^{tree}").decode("ascii").strip()
+    except (OSError, RuntimeError, subprocess.TimeoutExpired):
+        return expected_head, None
+
+    if parents != [expected_head]:
+        return expected_head, None
+    if actual_subject != expected_subject:
+        return expected_head, None
+    if "tree_sha" in doc and (not isinstance(doc.get("tree_sha"), str) or actual_tree != doc["tree_sha"]):
+        return expected_head, None
+
+    task_row = ledger.get_task(journal_task_id)
+    if (
+        task_row is None
+        or task_row.get("run_id") != run_id
+        or task_row.get("state") != TaskState.ACCEPTED.value
+        or bool(task_row.get("integrated"))
+    ):
+        return expected_head, None
+    try:
+        brief = TaskBrief.model_validate_json(task_row["brief_json"])
+    except Exception:
+        return expected_head, None
+    if brief.access != AccessMode.WRITE:
+        return expected_head, None
+
+    ledger.mark_task_integrated(
+        run_id=run_id,
+        task_id=journal_task_id,
+        status="merged",
+        commit_sha=actual_head,
+        detail="Recovered interrupted Git merge commit.",
+    )
+    try:
+        journal_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+    return actual_head, journal_task_id
 
 
 _DIFF_OPTIONS = ("--binary", "--full-index", "--no-ext-diff", "--no-textconv", "--no-color",
@@ -619,19 +763,51 @@ def _record_conflict(
     task_id = task["task_id"]
     brief = TaskBrief.model_validate_json(task["brief_json"])
     integration_dir = run_dir / "integration"
-    # A redirected `integration` directory is rejected by `_integrate_non_git_task` before ANY write;
-    # never fall back to writing the conflict pack through that link either.
-    if is_reparse_or_symlink(integration_dir):
-        pack = run_dir / "integration-conflicts" / f"{task_id}.md"
-    else:
-        pack = integration_dir / "conflicts" / f"{task_id}.md"
+    conflicts_dir = integration_dir / "conflicts"
+    # Never write conflict artifacts into a redirected `run_dir`, `integration/`, or `conflicts/` dir.
+    dir_error = _integration_dir_reparse_error(run_dir)
+    if dir_error is None:
+        try:
+            if is_reparse_or_symlink(conflicts_dir):
+                dir_error = f"The conflicts directory {conflicts_dir} is a symlink or reparse point."
+        except OSError as exc:
+            dir_error = f"Unable to inspect conflicts directory {conflicts_dir}: {exc}"
+    if dir_error is not None:
+        already_recorded = any(
+            row["task_id"] == task_id
+            and row["status"] == "conflict"
+            and row.get("detail") == error[:240]
+            for row in ledger.list_integrations(task["run_id"])
+        )
+        if not already_recorded:
+            ledger.mark_task_integrated(
+                run_id=task["run_id"],
+                task_id=task_id,
+                status="conflict",
+                conflict_pack_ref=None,
+                detail=error[:240],
+            )
+        return {
+            "task_id": task_id,
+            "error": error[:240],
+            "conflict_pack_ref": None,
+            "suggested_conflict_brief": {
+                "role": "implement",
+                "risk": "high",
+                "access": "write",
+                "goal": f"Resolve integration merge conflict for task {task_id}: {brief.goal}",
+                "upstream_refs": [],
+                "write_scope": brief.write_scope,
+            },
+        }
+    pack = conflicts_dir / f"{task_id}.md"
     diagnostic = (
         f"# Integration Conflict Diagnostic: {task_id}\n\n"
         f"- Run: {task['run_id']}\n- Goal: {brief.goal}\n- Write scope: {brief.write_scope}\n\n"
         f"## Integration error\n\n{error}\n\n{details}\n"
     ).replace("\r\n", "\n").replace("\r", "\n")
     already_recorded = False
-    if pack.is_file() and pack.read_text("utf-8") == diagnostic:
+    if pack.is_file() and not is_reparse_or_symlink(pack) and pack.read_text("utf-8") == diagnostic:
         already_recorded = any(
             row["task_id"] == task_id and row["status"] == "conflict" for row in ledger.list_integrations(task["run_id"])
         )
@@ -662,12 +838,17 @@ def _worker_artifacts(task: dict[str, Any], run_dir: Path) -> tuple[str, ...]:
 def _integrate_single_git_task(
     task: dict[str, Any], task_wt: Path, base_commit: str, int_wt: Path, run_dir: Path, ledger: Ledger
 ) -> dict[str, Any] | None:
+    dir_error = _integration_dir_reparse_error(run_dir)
+    if dir_error is not None:
+        raise ValueError(dir_error)
     task_id = task["task_id"]
     brief = TaskBrief.model_validate_json(task["brief_json"])
     patch = run_dir / "integration" / f"{task_id}.patch"
     excluded = _worker_artifacts(task, run_dir)
     changed = export_task_patch_git(task_wt, base_commit, patch, write_scope=brief.write_scope, exclude_paths=excluded)
     head = _git_revision(int_wt)
+    journal_path = run_dir / "integration" / _PENDING_GIT_MERGE_JOURNAL
+    committed = False
     if changed:
         if _git(int_wt, "status", "--porcelain=v1", "--untracked-files=no"):
             raise ValueError(f"Integration index or tracked files have local changes: {int_wt}")
@@ -692,15 +873,66 @@ def _integrate_single_git_task(
                                         f"## Incoming task patch\n~~~diff\n{incoming}\n~~~\n"
                                         f"## Current integration diff\n~~~diff\n{current}\n~~~")
         if _git(int_wt, "diff", "--cached", "--name-only", "-z"):
+            goal_summary = " ".join(brief.goal[:72].splitlines()).strip()
+            commit_subject = f"oh-bros({task_id}): {goal_summary}".strip()
+            staged_tree = _git(int_wt, "write-tree").decode("ascii").strip()
+            if _integration_dir_reparse_error(run_dir) is not None or is_reparse_or_symlink(journal_path):
+                _git(int_wt, "reset", "--hard", head)
+                raise ValueError(
+                    f"Refusing to write pending Git merge journal into redirected path: {journal_path}"
+                )
             try:
-                _git(int_wt, "-c", "user.name=Oh-Bros Hub", "-c", "user.email=oh-bros@local",
-                     "commit", "-m", f"oh-bros({task_id}): {brief.goal[:72]}")
-            except (RuntimeError, subprocess.TimeoutExpired):
+                write_text_atomic(
+                    journal_path,
+                    json.dumps(
+                        {
+                            "run_id": task["run_id"],
+                            "task_id": task_id,
+                            "parent_sha": head,
+                            "tree_sha": staged_tree,
+                            "commit_subject": commit_subject,
+                        },
+                        ensure_ascii=False,
+                        indent=2,
+                    ),
+                )
+            except Exception:
                 _git(int_wt, "reset", "--hard", head)
                 raise
+            try:
+                _git(
+                    int_wt,
+                    "-c",
+                    "user.name=Oh-Bros Hub",
+                    "-c",
+                    "user.email=oh-bros@local",
+                    "commit",
+                    "-m",
+                    commit_subject,
+                )
+            except (RuntimeError, subprocess.TimeoutExpired):
+                _git(int_wt, "reset", "--hard", head)
+                journal_path.unlink(missing_ok=True)
+                raise
             head = _git_revision(int_wt)
-    ledger.mark_task_integrated(run_id=task["run_id"], task_id=task_id, status="merged", commit_sha=head,
-                                detail="" if changed else "Empty diff (no-op).")
+            committed = True
+    try:
+        ledger.mark_task_integrated(
+            run_id=task["run_id"],
+            task_id=task_id,
+            status="merged",
+            commit_sha=head,
+            detail="" if changed else "Empty diff (no-op).",
+        )
+    except Exception as exc:
+        if committed:
+            raise _PostCommitLedgerError(exc) from exc
+        raise
+    if committed:
+        try:
+            journal_path.unlink(missing_ok=True)
+        except OSError:
+            pass
     return None
 
 
@@ -1038,15 +1270,19 @@ def _drain(
         if prior_integration:
             # Validate the integration worktree/branch/HEAD ancestry BEFORE hydration or signing a
             # proof, even when this batch has no pending merges.
+            recovered_tasks: list[str] = []
             try:
                 outcome.integration_branch, int_wt = _ensure_git_integration_env(
-                    run, ledger=ledger, paths=paths
+                    run, ledger=ledger, paths=paths, recovered_tasks=recovered_tasks
                 )
             except (KeyError, OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
                 raise ValueError(
                     f"Integration environment validation failed before verification: {exc}"
                 ) from exc
             outcome.integration_worktree = str(int_wt)
+            for recovered_id in recovered_tasks:
+                if recovered_id not in outcome.merged_tasks:
+                    outcome.merged_tasks.append(recovered_id)
     while True:
         tasks = ledger.list_tasks(run_id)
         candidates = []
@@ -1088,8 +1324,16 @@ def _drain(
                 if base:
                     _checked_worktree(worker, project_root)
                     if int_wt is None:
-                        outcome.integration_branch, int_wt = _ensure_git_integration_env(run, ledger=ledger, paths=paths)
+                        newly_recovered: list[str] = []
+                        outcome.integration_branch, int_wt = _ensure_git_integration_env(
+                            run, ledger=ledger, paths=paths, recovered_tasks=newly_recovered
+                        )
                         outcome.integration_worktree = str(int_wt)
+                        for recovered_id in newly_recovered:
+                            if recovered_id not in outcome.merged_tasks:
+                                outcome.merged_tasks.append(recovered_id)
+                        if task_id in newly_recovered:
+                            continue
                     task_base = task.get("base_commit_used") or base
                     conflict = _integrate_single_git_task(task, worker, task_base, int_wt, run_dir, ledger)
                     if conflict:
@@ -1099,6 +1343,8 @@ def _drain(
                     _integrate_non_git_task(task, worker, run_dir, ledger)
                     outcome.integration_worktree = str(run_dir / "integration" / "snapshot")
                 outcome.merged_tasks.append(task_id)
+            except _PostCommitLedgerError as exc:
+                raise exc.original from exc
             except (KeyError, OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
                 conflict = _record_conflict(run_dir, task, ledger, str(exc))
                 if isinstance(exc, _FileConflict):
@@ -1139,20 +1385,28 @@ def _drain(
             batch_mode=batch_mode,
         )
     elif outcome.integration_worktree:
-        int_wt_path = Path(outcome.integration_worktree)
-        current_state = _integration_state_id(run_dir, int_wt_path, git=bool(base))
-        if _verification_deferred(run_dir):
+        dir_error = _integration_dir_reparse_error(run_dir)
+        if dir_error is not None:
             outcome.verification_passed = False
-            outcome.verification_detail = "Verification deferred for batch finalization."
-        marker_info = _read_verification_failure_marker(run_dir)
-        if marker_info is not None and (marker_info[1] is None or marker_info[1] == current_state):
-            outcome.verification_passed, outcome.verification_detail = False, marker_info[0]
-        if outcome.verification_passed:
-            spec_digest = compute_spec_digest([b for _, b in _integrated_write_tasks(ledger.list_tasks(run_id))])
-            proof_row = ledger.get_integration_verification(run_id, integration_state_id=current_state, spec_digest=spec_digest)
-            if proof_row is not None and not bool(proof_row["passed"]):
+            outcome.verification_detail = dir_error
+        else:
+            int_wt_path = Path(outcome.integration_worktree)
+            current_state = _integration_state_id(run_dir, int_wt_path, git=bool(base))
+            if _verification_deferred(run_dir):
                 outcome.verification_passed = False
-                outcome.verification_detail = str(proof_row.get("detail") or "Integration verification failed")
+                outcome.verification_detail = "Verification deferred for batch finalization."
+            marker_info = _read_verification_failure_marker(run_dir)
+            if marker_info is not None and (marker_info[1] is None or marker_info[1] == current_state):
+                outcome.verification_passed, outcome.verification_detail = False, marker_info[0]
+            if outcome.verification_passed:
+                spec_digest = compute_spec_digest([b for _, b in _integrated_write_tasks(ledger.list_tasks(run_id))])
+                proof_row = ledger.get_integration_verification(run_id, integration_state_id=current_state, spec_digest=spec_digest)
+                if proof_row is not None and not bool(proof_row["passed"]):
+                    outcome.verification_passed = False
+                    outcome.verification_detail = str(proof_row.get("detail") or "Integration verification failed")
+    elif (dir_error := _integration_dir_reparse_error(run_dir)) is not None:
+        outcome.verification_passed = False
+        outcome.verification_detail = dir_error
     elif verification_failure.is_file():
         marker_info = _read_verification_failure_marker(run_dir)
         if marker_info is not None:
@@ -1798,35 +2052,6 @@ def _clean_freeze_pattern(pat: str) -> str:
     return clean
 
 
-def _freeze_manifest_covers_patterns(manifest_path: Path, frozen_paths: list[str]) -> bool:
-    """True only when a readable freeze manifest covers every requested frozen pattern."""
-    try:
-        if is_reparse_or_symlink(manifest_path.parent) or is_reparse_or_symlink(manifest_path):
-            return False
-    except OSError:
-        return False
-    if not manifest_path.is_file():
-        return False
-    try:
-        manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return False
-    if not isinstance(manifest_data, dict) or not isinstance(manifest_data.get("files"), dict):
-        return False
-    raw_patterns = manifest_data.get("patterns")
-    if not isinstance(raw_patterns, list):
-        return False
-    known_patterns: set[str] = set()
-    for pattern in raw_patterns:
-        if not isinstance(pattern, str):
-            return False
-        cleaned = _clean_freeze_pattern(pattern)
-        if cleaned:
-            known_patterns.add(cleaned)
-    required = [_clean_freeze_pattern(p) for p in frozen_paths if p and p.strip()]
-    return bool(required) and all(p and p in known_patterns for p in required)
-
-
 def _materialize_git_freeze_dir(
     run_dir: Path, int_wt: Path, *, base_commit: str, frozen_paths: list[str],
 ) -> Path | None:
@@ -2159,15 +2384,11 @@ def _evaluate_release_gate(run: dict[str, Any], run_dir: Path, ledger: Ledger) -
                         proof_ok = False
         if proof_ok and not proof_doc_matched and effective_frozen:
             # Ledger-only row (or older proof.json superseded by a direct ledger entry) while the
-            # effective spec requires frozen tests: the matching frozen manifest must exist and
-            # cover every requested frozen pattern (non-Git runs share one `frozen_tests/` dir).
-            freeze_dir = resolve_freeze_dir(
-                run_dir, base_commit=base, frozen_paths=effective_frozen
-            )
-            if freeze_dir is None or not _freeze_manifest_covers_patterns(
-                freeze_dir / "manifest.json", effective_frozen
-            ):
-                proof_ok = False
+            # effective spec requires frozen tests: without a matching `proof.json` binding
+            # `effective_spec_digest` for `(run_id, state_id, spec_digest)`, a ledger-only row
+            # cannot prove that every pattern in `effective_frozen` was frozen and verified at proof
+            # time (e.g. non-Git `frozen_tests/manifest.json` is mutably extended by later tasks).
+            proof_ok = False
     author_families = sorted({
         str(t.get("family") or "").strip().casefold()
         for t, _ in scoped_writers
@@ -2591,7 +2812,10 @@ def _apply_lock(run_id: str, ledger: Ledger) -> Iterator[dict[str, Any] | None]:
 
 def _conflict_reply(run_dir: Path, operation: str, exc: "_FileConflict") -> dict[str, Any]:
     """Persist the full conflict list so 4 KiB MCP truncation never loses it."""
-    pack = run_dir / "integration" / "conflicts" / f"{operation}.json"
+    conflicts_dir = run_dir / "integration" / "conflicts"
+    if _integration_dir_reparse_error(run_dir) is not None or is_reparse_or_symlink(conflicts_dir):
+        return {"ok": False, "error": str(exc), "conflicts": exc.conflicts, "conflict_pack_ref": None}
+    pack = conflicts_dir / f"{operation}.json"
     try:
         write_text_atomic(pack, json.dumps({"operation": operation, "error": str(exc), "conflicts": exc.conflicts},
                                            ensure_ascii=False, indent=2))

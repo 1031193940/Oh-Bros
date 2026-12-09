@@ -2209,7 +2209,7 @@ def test_r6_hunk_header_preserves_indentation_for_sibling_method_vs_nested_helpe
     assert top_nested_outcome.risk_after == RiskLevel.LOW
 
 
-# ── R6 Part A integrator.py: non-Git release gate validates frozen manifest patterns
+# ── R6/R7 Part A integrator.py: release gate requires matching proof.json for frozen paths
 
 
 def test_r6_non_git_release_gate_validates_frozen_manifest_patterns(tmp_path, monkeypatch):
@@ -2242,7 +2242,12 @@ def test_r6_non_git_release_gate_validates_frozen_manifest_patterns(tmp_path, mo
     freeze_dir.mkdir(parents=True)
     manifest_file = freeze_dir / "manifest.json"
     manifest_file.write_text(
-        json.dumps({"patterns": ["old.py"], "files": {"old.py": "abc123"}}),
+        json.dumps(
+            {
+                "patterns": ["old.py", "new.py"],
+                "files": {"old.py": "abc123", "new.py": "def456"},
+            }
+        ),
         encoding="utf-8",
     )
 
@@ -2293,24 +2298,59 @@ def test_r6_non_git_release_gate_validates_frozen_manifest_patterns(tmp_path, mo
     ledger = GateLedger()
     monkeypatch.setattr(integrator, "_integrated_changed_files", lambda *_a, **_k: [])
 
-    # Matching frozen_paths (including normalized `./old.py`) satisfies the ledger-only gate.
+    # 1. Ledger-only row WITHOUT matching `proof.json` must fail closed whenever `effective_frozen`
+    # is non-empty, even if mutable `frozen_tests/manifest.json` currently lists `["old.py", "new.py"]`.
     write_contract(["old.py"])
-    assert integrator._evaluate_release_gate(run, run_dir, ledger)["proof_ok"] is True  # type: ignore[arg-type]
-    write_contract(["./old.py"])
-    assert integrator._evaluate_release_gate(run, run_dir, ledger)["proof_ok"] is True  # type: ignore[arg-type]
-
-    # Changing `.oh-bros.yaml` frozen_paths to a pattern absent from `frozen_tests/manifest.json`
-    # must fail closed even though `frozen_tests/manifest.json` still exists on disk.
-    write_contract(["new.py"])
     assert integrator._evaluate_release_gate(run, run_dir, ledger)["proof_ok"] is False  # type: ignore[arg-type]
     write_contract(["old.py", "new.py"])
     assert integrator._evaluate_release_gate(run, run_dir, ledger)["proof_ok"] is False  # type: ignore[arg-type]
 
-    # Corrupt or non-list `patterns` fails closed even when contract requests `old.py`.
+    # 2. Matching `proof.json` bound to `effective_spec_digest` for `["old.py"]` passes for
+    # `["old.py"]`, and fails immediately when `effective_frozen` expands to `["old.py", "new.py"]`
+    # even though `frozen_tests/manifest.json` already lists both patterns.
     write_contract(["old.py"])
-    manifest_file.write_text(json.dumps({"patterns": "old.py", "files": {}}), encoding="utf-8")
+    contract_old = load_project_contract(project)
+    eff_checks_old, eff_frozen_old = integrator._collect_integration_checks(
+        [(task, brief)], contract_old, changed_files=[]
+    )
+    state_id = integrator._integration_state_id(run_dir, snapshot, git=False)
+    spec_digest = integrator.compute_spec_digest([brief])
+    eff_digest_old = integrator.compute_effective_spec_digest(eff_checks_old, eff_frozen_old)
+    proof_file = run_dir / "integration" / "proof.json"
+    proof_file.write_text(
+        json.dumps(
+            {
+                "run_id": RUN,
+                "integration_state_id": state_id,
+                "spec_digest": spec_digest,
+                "effective_spec_digest": eff_digest_old,
+                "frozen_paths": eff_frozen_old,
+                "passed": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert integrator._evaluate_release_gate(run, run_dir, ledger)["proof_ok"] is True  # type: ignore[arg-type]
+
+    write_contract(["old.py", "new.py"])
     assert integrator._evaluate_release_gate(run, run_dir, ledger)["proof_ok"] is False  # type: ignore[arg-type]
-    manifest_file.write_text("{not json", encoding="utf-8")
+
+    # A stale/mismatched `proof.json` (wrong state_id) also falls into the unmatched ledger-only
+    # path and fails closed when `effective_frozen` is non-empty.
+    write_contract(["old.py"])
+    proof_file.write_text(
+        json.dumps(
+            {
+                "run_id": RUN,
+                "integration_state_id": "stale-state-id",
+                "spec_digest": spec_digest,
+                "effective_spec_digest": eff_digest_old,
+                "frozen_paths": eff_frozen_old,
+                "passed": True,
+            }
+        ),
+        encoding="utf-8",
+    )
     assert integrator._evaluate_release_gate(run, run_dir, ledger)["proof_ok"] is False  # type: ignore[arg-type]
 
 
@@ -2387,3 +2427,188 @@ def test_r6_git_verify_integration_rejects_redirected_dir_before_any_write(repo,
         not bool(row["passed"]) and "symlink or reparse point" in str(row.get("detail") or "")
         for row in rows
     )
+
+
+# ── R7 Part A integrator.py: Git merge rejects redirected `integration` pre-write
+
+
+def test_r7_git_merge_rejects_redirected_integration_dir_before_any_write(repo, tmp_path):
+    harness.init_git(repo)
+    task = _git_checked_task(repo, "r7-git-merge-redirect")
+    task_id = str(task["task_id"])
+    (_worker_tree(task) / "value.txt").write_bytes(b"green\n")
+    assert harness.submit(task_id)["state"] == "succeeded"
+    # Mark task ACCEPTED without running integration yet so the merge itself exercises the guard.
+    harness.query(
+        "UPDATE tasks SET state=? WHERE task_id=?",
+        (TaskState.ACCEPTED.value, task_id),
+    )
+
+    run_dir = resolve_paths().runs_dir / RUN
+    run_dir.mkdir(parents=True, exist_ok=True)
+    integration = run_dir / "integration"
+    if integration.exists() or integration.is_symlink():
+        if integration.is_dir() and not integration.is_symlink():
+            shutil.rmtree(integration)
+        else:
+            _remove_directory_link(integration)
+
+    outside = tmp_path / "outside-git-merge"
+    outside.mkdir(parents=True)
+    decoy_patch = outside / f"{task_id}.patch"
+    decoy_patch.write_text("decoy-patch-unchanged\n", encoding="utf-8")
+    _make_directory_link(integration, outside)
+
+    ledger = harness.db()
+    accepted_outcome = integrator.integrate_accepted_tasks(RUN, ledger=ledger)
+    assert accepted_outcome.merged_tasks == []
+    assert accepted_outcome.conflicts
+    assert accepted_outcome.verification_passed is False
+    assert any("symlink or reparse point" in str(c.get("error")) for c in accepted_outcome.conflicts)
+    assert all(c.get("conflict_pack_ref") is None for c in accepted_outcome.conflicts)
+    # Neither `<task_id>.patch` nor conflict `.md`/`.json` artifacts may be written into `outside`.
+    assert list(outside.rglob("*")) == [decoy_patch]
+    assert decoy_patch.read_text(encoding="utf-8") == "decoy-patch-unchanged\n"
+
+    batch_outcome = integrator.integrate_batch(RUN, ledger=ledger)
+    assert batch_outcome.merged_tasks == []
+    assert batch_outcome.conflicts
+    assert batch_outcome.verification_passed is False
+    assert any("symlink or reparse point" in str(c.get("error")) for c in batch_outcome.conflicts)
+    assert all(c.get("conflict_pack_ref") is None for c in batch_outcome.conflicts)
+    assert list(outside.rglob("*")) == [decoy_patch]
+    assert decoy_patch.read_text(encoding="utf-8") == "decoy-patch-unchanged\n"
+
+
+# ── R7 Part A integrator.py: crash recovery between `git commit` and ledger update
+
+
+def test_r7_git_merge_recovers_after_crash_between_commit_and_ledger(repo, monkeypatch):
+    harness.init_git(repo)
+    task1 = _git_checked_task(repo, "r7-crash-recover-1")
+    task1_id = str(task1["task_id"])
+    (_worker_tree(task1) / "value.txt").write_bytes(b"green\n")
+    assert harness.submit(task1_id)["state"] == "succeeded"
+    harness.query(
+        "UPDATE tasks SET state=? WHERE task_id=?",
+        (TaskState.ACCEPTED.value, task1_id),
+    )
+
+    ledger = harness.db()
+    real_mark = ledger.mark_task_integrated
+    crash_calls = 0
+
+    def crash_once(*args: object, **kwargs: object) -> None:
+        nonlocal crash_calls
+        crash_calls += 1
+        if crash_calls == 1:
+            raise RuntimeError("simulated host crash")
+        real_mark(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(ledger, "mark_task_integrated", crash_once)
+
+    # First call commits on the integration worktree, writes the journal, then crashes before ledger update.
+    with pytest.raises(RuntimeError, match="simulated host crash"):
+        integrator.integrate_accepted_tasks(RUN, ledger=ledger)
+
+    run_dir = resolve_paths().runs_dir / RUN
+    journal = run_dir / "integration" / "pending_git_merge.json"
+    assert journal.is_file()
+    run_after_crash = ledger.get_run(RUN)
+    assert run_after_crash is not None and run_after_crash.get("integration_worktree")
+    int_wt = Path(str(run_after_crash["integration_worktree"]))
+    committed_head = git(int_wt, "rev-parse", "HEAD").decode("ascii").strip()
+    assert committed_head != run_after_crash["base_commit"]
+    crashed_task = ledger.get_task(task1_id)
+    assert crashed_task is not None and not crashed_task["integrated"]
+
+    # Retry via `integrate_accepted_tasks`: must reconcile the committed HEAD, mark task integrated,
+    # remove the journal, and complete verification cleanly.
+    recovered = integrator.integrate_accepted_tasks(RUN, ledger=ledger)
+    assert recovered.conflicts == []
+    assert task1_id in recovered.merged_tasks
+    assert recovered.verification_passed is True, recovered.verification_detail
+    assert not journal.exists()
+    row_after = ledger.get_task(task1_id)
+    assert row_after is not None and bool(row_after["integrated"]) is True
+    merged_rows = [
+        r for r in ledger.list_integrations(RUN)
+        if r["task_id"] == task1_id and r["status"] == "merged"
+    ]
+    assert merged_rows and merged_rows[-1]["commit_sha"] == committed_head
+    assert (run_dir / "integration" / "proof.json").is_file()
+    assert integrator._evaluate_release_gate(ledger.get_run(RUN), run_dir, ledger)["proof_ok"] is True
+
+    # Also verify recovery via `integrate_batch` on a dependant task crashing after commit.
+    task2 = harness.ok(
+        harness.prepare(
+            repo,
+            "r7-crash-recover-2",
+            risk="low",
+            agent="native:self",
+            depends_on=[task1_id],
+            write_scope=["extra.txt"],
+            acceptance_criteria=[],
+        )
+    )
+    task2_id = str(task2["task_id"])
+    (_worker_tree(task2) / "extra.txt").write_bytes(b"second\n")
+    assert harness.submit(task2_id)["state"] == "succeeded"
+    harness.query(
+        "UPDATE tasks SET state=? WHERE task_id=?",
+        (TaskState.ACCEPTED.value, task2_id),
+    )
+
+    crash_calls_2 = 0
+
+    def crash_once_2(*args: object, **kwargs: object) -> None:
+        nonlocal crash_calls_2
+        crash_calls_2 += 1
+        if crash_calls_2 == 1:
+            raise RuntimeError("simulated host crash 2")
+        real_mark(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(ledger, "mark_task_integrated", crash_once_2)
+    with pytest.raises(RuntimeError, match="simulated host crash 2"):
+        integrator.integrate_batch(RUN, ledger=ledger)
+
+    assert journal.is_file()
+    head2 = git(int_wt, "rev-parse", "HEAD").decode("ascii").strip()
+    assert head2 != committed_head
+    assert not ledger.get_task(task2_id)["integrated"]
+
+    recovered_batch = integrator.integrate_batch(RUN, ledger=ledger)
+    assert recovered_batch.conflicts == []
+    assert task2_id in recovered_batch.merged_tasks
+    assert recovered_batch.verification_passed is True, recovered_batch.verification_detail
+    assert not journal.exists()
+    assert bool(ledger.get_task(task2_id)["integrated"]) is True
+    merged_rows_2 = [
+        r for r in ledger.list_integrations(RUN)
+        if r["task_id"] == task2_id and r["status"] == "merged"
+    ]
+    assert merged_rows_2 and merged_rows_2[-1]["commit_sha"] == head2
+
+
+def test_r7_git_unjournaled_external_commit_still_rejected(repo):
+    harness.init_git(repo)
+    task = _git_checked_task(repo, "r7-unjournaled-commit")
+    task_id = str(task["task_id"])
+    (_worker_tree(task) / "value.txt").write_bytes(b"green\n")
+    assert harness.submit(task_id)["state"] == "succeeded"
+    accepted = harness.accept(task_id)
+    assert accepted["integration"]["verification_passed"] is True
+
+    ledger = harness.db()
+    run = ledger.get_run(RUN)
+    assert run is not None and run.get("integration_worktree")
+    int_wt = Path(str(run["integration_worktree"]))
+    (int_wt / "rogue.txt").write_text("unlogged\n", encoding="utf-8")
+    git(int_wt, "add", "rogue.txt")
+    git(int_wt, "-c", "user.name=Rogue", "-c", "user.email=rogue@local", "commit", "-m", "rogue commit")
+
+    with pytest.raises(ValueError, match="unlogged commits"):
+        integrator.integrate_batch(RUN, ledger=ledger)
+    with pytest.raises(ValueError, match="unlogged commits"):
+        integrator.integrate_accepted_tasks(RUN, ledger=ledger)
+
