@@ -2949,3 +2949,397 @@ def test_r8_apply_git_branch_and_patch_reject_redirected_integration_dir(repo, t
         run_after = ledger.get_run(RUN)
         assert run_after is not None and run_after["applied_state"] == "unapplied"
 
+
+# ── R9 Part A: reconcile reset guard, `.git` snapshot link, postimage drift, gitignored dirty, A1 decorators
+
+
+def test_r9_reconcile_pending_git_merge_refuses_reset_on_operator_edit(repo, monkeypatch):
+    harness.init_git(repo)
+    (repo / "independent.txt").write_text("original\n", encoding="utf-8")
+    git(repo, "add", "independent.txt")
+    git(repo, "commit", "-m", "add independent file")
+
+    task = _git_checked_task(repo, "r9-reconcile-operator-edit")
+    task_id = str(task["task_id"])
+    (_worker_tree(task) / "value.txt").write_bytes(b"green\n")
+    assert harness.submit(task_id)["state"] == "succeeded"
+    harness.query(
+        "UPDATE tasks SET state=? WHERE task_id=?",
+        (TaskState.ACCEPTED.value, task_id),
+    )
+
+    ledger = harness.db()
+    paths = resolve_paths()
+    run = ledger.get_run(RUN)
+    assert run is not None
+    base_commit = str(run["base_commit"])
+    _branch, int_wt = integrator._ensure_git_integration_env(run, ledger=ledger, paths=paths)
+    run_dir = paths.runs_dir / RUN
+    journal = run_dir / "integration" / "pending_git_merge.json"
+    journal.parent.mkdir(parents=True, exist_ok=True)
+
+    # Compute the tree SHA T1 that only contains the task's `value.txt` change, then reset.
+    (int_wt / "value.txt").write_bytes(b"green\n")
+    git(int_wt, "add", "value.txt")
+    t1_tree = git(int_wt, "write-tree").decode("ascii").strip()
+    git(int_wt, "reset", "--hard", base_commit)
+
+    reset_calls: list[tuple[str, ...]] = []
+    real_git = integrator._git
+
+    def spy_git(
+        cwd: Path, *args: str, index: Path | None = None, stdin: bytes | None = None
+    ) -> bytes:
+        if args and args[0] == "reset":
+            reset_calls.append(args)
+        return real_git(cwd, *args, index=index, stdin=stdin)
+
+    monkeypatch.setattr(integrator, "_git", spy_git)
+
+    # 1. `stage="committing"` with `tree_sha=T1` + `HEAD == expected_head`, while an operator
+    # staged an independent edit `independent.txt` (`write-tree != T1`): must refuse reset.
+    (int_wt / "independent.txt").write_text("operator-staged-edit\n", encoding="utf-8")
+    git(int_wt, "add", "independent.txt")
+    journal.write_text(
+        json.dumps(
+            {
+                "stage": "committing",
+                "run_id": RUN,
+                "task_id": task_id,
+                "parent_sha": base_commit,
+                "tree_sha": t1_tree,
+                "commit_subject": f"oh-bros({task_id}): test",
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="refusing reset"):
+        integrator._reconcile_pending_git_merge(
+            run_id=RUN,
+            run_dir=run_dir,
+            worktree=int_wt,
+            expected_head=base_commit,
+            actual_head=base_commit,
+            ledger=ledger,
+        )
+    assert reset_calls == []
+    assert (int_wt / "independent.txt").read_text(encoding="utf-8") == "operator-staged-edit\n"
+    assert journal.is_file()
+
+    # 2. `stage="committing"` where staged index matches `tree_sha=T1`, PLUS an unstaged edit on
+    # top of it: `git diff --name-only` is non-empty, so reset must still be refused.
+    git(int_wt, "reset", "--hard", base_commit)
+    (int_wt / "value.txt").write_bytes(b"green\n")
+    git(int_wt, "add", "value.txt")
+    assert git(int_wt, "write-tree").decode("ascii").strip() == t1_tree
+    (int_wt / "independent.txt").write_text("operator-unstaged-edit\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="refusing reset"):
+        integrator._reconcile_pending_git_merge(
+            run_id=RUN,
+            run_dir=run_dir,
+            worktree=int_wt,
+            expected_head=base_commit,
+            actual_head=base_commit,
+            ledger=ledger,
+        )
+    assert reset_calls == []
+    assert (int_wt / "independent.txt").read_text(encoding="utf-8") == "operator-unstaged-edit\n"
+
+    # 3. `stage="applying"` with `patch_paths=["value.txt"]` and dirty `independent.txt` outside
+    # `patch_paths`: must refuse reset and preserve `independent.txt`.
+    git(int_wt, "reset", "--hard", base_commit)
+    (int_wt / "independent.txt").write_text("operator-applying-edit\n", encoding="utf-8")
+    git(int_wt, "add", "independent.txt")
+    journal.write_text(
+        json.dumps(
+            {
+                "stage": "applying",
+                "run_id": RUN,
+                "task_id": task_id,
+                "parent_sha": base_commit,
+                "patch_paths": ["value.txt"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="refusing reset"):
+        integrator._reconcile_pending_git_merge(
+            run_id=RUN,
+            run_dir=run_dir,
+            worktree=int_wt,
+            expected_head=base_commit,
+            actual_head=base_commit,
+            ledger=ledger,
+        )
+    assert reset_calls == []
+    assert (int_wt / "independent.txt").read_text(encoding="utf-8") == "operator-applying-edit\n"
+
+    # 4. `stage="applying"` with missing/empty `patch_paths` and dirty worktree: must refuse reset.
+    for bad_paths in (None, []):
+        payload: dict[str, object] = {
+            "stage": "applying",
+            "run_id": RUN,
+            "task_id": task_id,
+            "parent_sha": base_commit,
+        }
+        if bad_paths is not None:
+            payload["patch_paths"] = bad_paths
+        journal.write_text(json.dumps(payload), encoding="utf-8")
+        with pytest.raises(ValueError, match="refusing reset"):
+            integrator._reconcile_pending_git_merge(
+                run_id=RUN,
+                run_dir=run_dir,
+                worktree=int_wt,
+                expected_head=base_commit,
+                actual_head=base_commit,
+                ledger=ledger,
+            )
+    assert reset_calls == []
+    assert (int_wt / "independent.txt").read_text(encoding="utf-8") == "operator-applying-edit\n"
+
+
+def test_r9_non_git_snapshot_detects_dot_git_symlink(repo, tmp_path):
+    task = _low_risk_task(repo, "r9-nongit-dot-git-link", checked=True)
+    task_id = str(task["task_id"])
+    (_worker_tree(task) / "value.txt").write_bytes(b"green\n")
+    assert harness.submit(task_id)["state"] == "succeeded"
+    _defer_accept(task)
+
+    ledger = harness.db()
+    snapshot = Path(str(ledger.get_run(RUN)["integration_worktree"]))
+
+    outside = tmp_path / "outside-dot-git"
+    outside.mkdir()
+    (outside / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    dot_git_link = snapshot / ".git"
+    _make_directory_link(dot_git_link, outside)
+
+    # `_non_git_snapshot_symlinks` must check `is_reparse_or_symlink` BEFORE skipping `.git`.
+    detected = integrator._non_git_snapshot_symlinks(snapshot, set())
+    assert ".git (symlink)" in detected
+    # Even if a caller passes `.git` inside `allowed_reparse`, `.git` symlinks are never allowed.
+    assert ".git (symlink)" in integrator._non_git_snapshot_symlinks(snapshot, {".git"})
+
+    result = integrator.integrate_batch(RUN, ledger=ledger)
+    assert result.verification_passed is False
+    assert ".git" in result.verification_detail
+    assert "symlink" in result.verification_detail.lower()
+    assert not (harness.area() / "proof.json").exists()
+    assert integrator.apply_run_to_main(RUN, ledger=ledger, mode="apply")["ok"] is False
+
+    # A real (non-symlink) `.git` directory injected into a non-Git snapshot is also unlisted drift.
+    _remove_directory_link(dot_git_link)
+    dot_git_link.mkdir()
+    (dot_git_link / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    assert ".git (unlisted .git)" in integrator._non_git_snapshot_symlinks(snapshot, set())
+    real_dir_result = integrator.integrate_batch(RUN, ledger=ledger)
+    assert real_dir_result.verification_passed is False
+    assert ".git" in real_dir_result.verification_detail
+    assert not (harness.area() / "proof.json").exists()
+
+    # An unapproved `.venv` symlink (not in `hydration_manifest.json`) is also caught.
+    shutil.rmtree(dot_git_link)
+    venv_link = snapshot / ".venv"
+    _make_directory_link(venv_link, outside)
+    assert ".venv (symlink)" in integrator._non_git_snapshot_symlinks(snapshot, set())
+    venv_result = integrator.integrate_batch(RUN, ledger=ledger)
+    assert venv_result.verification_passed is False
+    assert ".venv" in venv_result.verification_detail
+    assert not (harness.area() / "proof.json").exists()
+
+    # Removing the unauthorized links restores clean verification.
+    _remove_directory_link(venv_link)
+    clean = integrator.integrate_batch(RUN, ledger=ledger)
+    assert clean.verification_passed is True, clean.verification_detail
+    assert (harness.area() / "proof.json").is_file()
+
+
+def test_r9_non_git_verify_rejects_tampered_manifest_listed_file(repo):
+    task = _low_risk_task(repo, "r9-nongit-postimage-tamper", checked=True)
+    task_id = str(task["task_id"])
+    (_worker_tree(task) / "value.txt").write_bytes(b"green\n")
+    assert harness.submit(task_id)["state"] == "succeeded"
+    _defer_accept(task)
+
+    ledger = harness.db()
+    run_dir = resolve_paths().runs_dir / RUN
+    snapshot = Path(str(ledger.get_run(RUN)["integration_worktree"]))
+    manifest = json.loads((run_dir / "integration" / "manifest.json").read_text(encoding="utf-8"))
+    assert "value.txt" in manifest["files"]
+    expected_sha = manifest["files"]["value.txt"]["new_sha256"]
+    assert hashlib.sha256(b"green\n").hexdigest() == expected_sha
+
+    # Mutate `value.txt` inside `integration/snapshot` while still keeping `probe.py green` happy
+    # (`probe.py` strips whitespace): SHA-256 now differs from `manifest.json["files"]["value.txt"]["new_sha256"]`.
+    (snapshot / "value.txt").write_bytes(b"green   \n")
+    assert (
+        integrator._non_git_manifest_postimage_drift(run_dir, snapshot)
+        == ["value.txt (manifest postimage mismatch)"]
+    )
+
+    result = integrator.integrate_batch(RUN, ledger=ledger)
+    assert result.verification_passed is False
+    assert "value.txt" in result.verification_detail
+    assert "postimage" in result.verification_detail.lower()
+    assert not (harness.area() / "proof.json").exists()
+    assert not any(bool(row["passed"]) for row in ledger.list_integration_verifications(RUN))
+    assert integrator.apply_run_to_main(RUN, ledger=ledger, mode="apply")["ok"] is False
+
+    # Restoring exact manifest postimage bytes allows verification to pass cleanly.
+    (snapshot / "value.txt").write_bytes(b"green\n")
+    clean = integrator.integrate_batch(RUN, ledger=ledger)
+    assert clean.verification_passed is True, clean.verification_detail
+    assert (harness.area() / "proof.json").is_file()
+
+
+def test_r9_git_verify_rejects_untracked_gitignored_source_file(repo):
+    (repo / ".gitignore").write_text("generated/\n.venv/\n.env\n", encoding="utf-8")
+    (repo / ".oh-bros.yaml").write_text(
+        json.dumps(
+            {
+                "hydration": {"mode": "custom"},
+                "env_files_copy_allowlist": [".env"],
+                "verification": {
+                    "baseline_required": False,
+                    "require_checks": "all",
+                    "frozen_checks": [{"id": "probe-green", "cmd": f"{PY} probe.py green"}],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    harness.init_git(repo)
+    # Create an untracked/gitignored `.env` in the main repo so `hydrate_workspace` copies it.
+    (repo / ".env").write_text("APP_MODE=test\n", encoding="utf-8")
+
+    task = harness.ok(
+        harness.prepare(
+            repo,
+            "r9-gitignored-source",
+            risk="low",
+            agent="native:self",
+            write_scope=["value.txt"],
+            acceptance_criteria=[],
+        )
+    )
+    task_id = str(task["task_id"])
+    (_worker_tree(task) / "value.txt").write_bytes(b"green\n")
+    assert harness.submit(task_id)["state"] == "succeeded"
+    _defer_accept(task)
+
+    ledger = harness.db()
+    int_wt = Path(str(ledger.get_run(RUN)["integration_worktree"]))
+
+    # A leftover gitignored `generated/version.py` must be flagged by `_unexpected_git_status`
+    # and prevent `integrate_batch` from signing `proof.json`.
+    generated = int_wt / "generated" / "version.py"
+    generated.parent.mkdir(parents=True, exist_ok=True)
+    generated.write_text('VERSION = "0.0.1-dev"\n', encoding="utf-8")
+    dirty = integrator._unexpected_git_status(int_wt)
+    assert any("generated" in entry for entry in dirty), dirty
+
+    failed = integrator.integrate_batch(RUN, ledger=ledger)
+    assert failed.verification_passed is False
+    assert "generated" in failed.verification_detail
+    assert not (harness.area() / "proof.json").exists()
+    assert not any(bool(row["passed"]) for row in ledger.list_integration_verifications(RUN))
+
+    # Removing `generated/`, keeping gitignored `.venv/` scratch, and letting hydration copy
+    # gitignored `.env` must pass verification cleanly and sign `proof.json`.
+    shutil.rmtree(generated.parent)
+    venv_marker = int_wt / ".venv" / "lib" / "marker.py"
+    venv_marker.parent.mkdir(parents=True, exist_ok=True)
+    venv_marker.write_text("ok = True\n", encoding="utf-8")
+
+    passed = integrator.integrate_batch(RUN, ledger=ledger)
+    assert passed.verification_passed is True, passed.verification_detail
+    assert (int_wt / ".env").is_file()
+    assert (harness.area() / "proof.json").is_file()
+
+    # Re-verifying a second batch still tolerates the previously hydrated `.env` via
+    # `hydration_manifest.json` while still rejecting newly introduced gitignored files.
+    passed_again = integrator.integrate_batch(RUN, ledger=ledger)
+    assert passed_again.verification_passed is True, passed_again.verification_detail
+
+
+def test_r9_ratchet_a1_fires_on_property_decorator_change():
+    # Codex counterexample: removing `@property` from public `Invoice.total`.
+    removed_property = diff(
+        "class Invoice:\n    @property\n    def total(self):\n        return 1",
+        "class Invoice:\n    def total(self):\n        return 1",
+        "pkg/invoice.py",
+    )
+    outcome = evaluate_diff_ast_ratchet(current_risk=RiskLevel.LOW, diff_text=removed_property)
+    assert "A1" in outcome.matched_triggers
+    assert outcome.risk_after == RiskLevel.HIGH
+
+    # Adding `@property`, `@classmethod`, `@staticmethod`, `@cached_property`, `@abstractmethod`
+    # on a public method must all trigger A1 and escalate risk to HIGH.
+    for decorator in (
+        "@property",
+        "@classmethod",
+        "@staticmethod",
+        "@cached_property",
+        "@functools.cached_property",
+        "@abstractmethod",
+        "@abc.abstractmethod",
+    ):
+        added = diff(
+            "class Invoice:\n    def total(self):\n        return 1",
+            f"class Invoice:\n    {decorator}\n    def total(self):\n        return 1",
+            "pkg/invoice.py",
+        )
+        added_outcome = evaluate_diff_ast_ratchet(current_risk=RiskLevel.LOW, diff_text=added)
+        assert "A1" in added_outcome.matched_triggers, decorator
+        assert added_outcome.risk_after == RiskLevel.HIGH, decorator
+
+        removed = diff(
+            f"class Invoice:\n    {decorator}\n    def total(self):\n        return 1",
+            "class Invoice:\n    def total(self):\n        return 1",
+            "pkg/invoice.py",
+        )
+        removed_outcome = evaluate_diff_ast_ratchet(current_risk=RiskLevel.LOW, diff_text=removed)
+        assert "A1" in removed_outcome.matched_triggers, decorator
+        assert removed_outcome.risk_after == RiskLevel.HIGH, decorator
+
+    # Removing or adding `@property` / `@classmethod` / `@staticmethod` on a private method
+    # (`_secret`) must NOT trigger A1.
+    for decorator in ("@property", "@classmethod", "@staticmethod"):
+        priv_removed = diff(
+            f"class Invoice:\n    {decorator}\n    def _secret(self):\n        return 1",
+            "class Invoice:\n    def _secret(self):\n        return 1",
+            "pkg/invoice.py",
+        )
+        priv_out = evaluate_diff_ast_ratchet(current_risk=RiskLevel.LOW, diff_text=priv_removed)
+        assert "A1" not in priv_out.matched_triggers, decorator
+        assert priv_out.risk_after == RiskLevel.LOW, decorator
+
+        priv_added = diff(
+            "class Invoice:\n    def _secret(self):\n        return 1",
+            f"class Invoice:\n    {decorator}\n    def _secret(self):\n        return 1",
+            "pkg/invoice.py",
+        )
+        priv_add_out = evaluate_diff_ast_ratchet(current_risk=RiskLevel.LOW, diff_text=priv_added)
+        assert "A1" not in priv_add_out.matched_triggers, decorator
+        assert priv_add_out.risk_after == RiskLevel.LOW, decorator
+
+    # Decorator changes on a function-local helper or inside a test file must NOT trigger A1.
+    local_helper = diff(
+        "def compute():\n    @staticmethod\n    def helper():\n        return 1\n    return helper()",
+        "def compute():\n    def helper():\n        return 1\n    return helper()",
+        "pkg/invoice.py",
+    )
+    local_out = evaluate_diff_ast_ratchet(current_risk=RiskLevel.LOW, diff_text=local_helper)
+    assert "A1" not in local_out.matched_triggers
+    assert local_out.risk_after == RiskLevel.LOW
+
+    test_file = diff(
+        "class FakeInvoice:\n    @property\n    def total(self):\n        return 1",
+        "class FakeInvoice:\n    def total(self):\n        return 1",
+        "tests/test_invoice.py",
+    )
+    test_out = evaluate_diff_ast_ratchet(current_risk=RiskLevel.LOW, diff_text=test_file)
+    assert "A1" not in test_out.matched_triggers
+    assert test_out.risk_after == RiskLevel.LOW
+
+

@@ -3509,3 +3509,477 @@ def test_report_submit_running_native_non_git_task_rejects_stale_upstream_snapsh
     )
     assert fresh_reply["ok"] is True, fresh_reply
     assert fresh_reply["state"] == TaskState.SUCCEEDED.value
+
+
+def test_submit_native_result_atomically_rejects_concurrent_upstream_reintegration(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R9 HIGH: `submit_native_result` atomically enforces upstream commit & integration_log seq."""
+    paths = resolve_paths()
+    ledger = Ledger(paths.db_path)
+
+    # 1. Direct SQLite ledger test:
+    #    A integrated at H1 -> B (native:self, write, depends_on=[A], base_commit_used=H1) acked ->
+    #    A re-integrates at H2 -> BOTH unconditional base_commit_used check AND explicit
+    #    `expected_integration_seq` check reject B atomically inside BEGIN IMMEDIATE!
+    run_direct = "r-r9-atomic-ledger-direct"
+    h1 = "1" * 40
+    h2 = "2" * 40
+    h3 = "3" * 40
+    a_row, _ = ledger.prepare_task(
+        run_id=run_direct,
+        request_id="up-a",
+        project_root=str(repo),
+        brief=TaskBrief(
+            goal="upstream A",
+            risk=RiskLevel.LOW,
+            access=AccessMode.WRITE,
+            write_scope=["a.py"],
+            acceptance_criteria=[],
+        ),
+        agent_id="native:self",
+        family="google",
+        model="gemini",
+        effort="high",
+    )
+    task_a = str(a_row["task_id"])
+    ledger.submit_native_result(
+        TaskExecutionResult(
+            run_id=run_direct,
+            task_id=task_a,
+            attempt=1,
+            state=TaskState.SUCCEEDED,
+            claimed=ClaimedReport(status="done", summary="a h1"),
+            observed=ObservedReport(
+                agent_id="native:self", family="google", cwd=str(repo), exit_code=0, duration_s=0.1
+            ),
+        )
+    )
+    a_rev = int(ledger.get_task(task_a)["revision"])  # type: ignore[index]
+    ledger.record_decision(
+        run_id=run_direct,
+        task_id=task_a,
+        expected_revision=a_rev,
+        decision=DecisionKind.ACCEPT,
+        feedback="ok",
+    )
+    ledger.mark_task_integrated(run_id=run_direct, task_id=task_a, status="merged", commit_sha=h1)
+
+    b_row, _ = ledger.prepare_task(
+        run_id=run_direct,
+        request_id="down-b",
+        project_root=str(repo),
+        brief=TaskBrief(
+            goal="downstream B on H1",
+            risk=RiskLevel.LOW,
+            access=AccessMode.WRITE,
+            write_scope=["b.py"],
+            depends_on=[task_a],
+            acceptance_criteria=[],
+        ),
+        agent_id="native:self",
+        family="google",
+        model="gemini",
+        effort="high",
+    )
+    task_b = str(b_row["task_id"])
+    ledger.set_task_base_commit_used(task_b, h1)
+    acked_b = ledger.ack_native_task(run_direct, task_b)
+    assert acked_b["state"] == TaskState.RUNNING.value
+
+    # Upstream A re-integrates at H2 (seq advances 1 -> 2) before B commits its H1 result.
+    ledger.mark_task_integrated(run_id=run_direct, task_id=task_a, status="merged", commit_sha=h2)
+
+    res_b = TaskExecutionResult(
+        run_id=run_direct,
+        task_id=task_b,
+        attempt=int(acked_b["attempt"]),
+        state=TaskState.SUCCEEDED,
+        claimed=ClaimedReport(status="done", summary="stale b on h1"),
+        observed=ObservedReport(
+            agent_id="native:self", family="google", cwd=str(repo), exit_code=0, duration_s=0.1
+        ),
+    )
+    # 1a. Unconditional `base_commit_used` check (no kwargs needed!).
+    with pytest.raises(ConflictError, match="stale_upstream_integration"):
+        ledger.submit_native_result(res_b)
+    b_check1 = ledger.get_task(task_b)
+    assert b_check1 is not None and b_check1["state"] == TaskState.RUNNING.value
+
+    # 1b. Explicit `expected_integration_seq` check (protects non-Git runs where commit_sha is None too!).
+    with pytest.raises(ConflictError, match="stale_upstream_integration"):
+        ledger.submit_native_result(res_b, expected_upstream_commit=h2, expected_integration_seq=1)
+    b_check2 = ledger.get_task(task_b)
+    assert b_check2 is not None and b_check2["state"] == TaskState.RUNNING.value
+
+    # 1c. Unrelated sibling D integrates H3 after A (H2) BEFORE downstream C prepares on run tip H3:
+    #     C has `depends_on=[A]` and `base_commit_used=H3` (subsumes H2) -> must NOT false-positive!
+    d_row, _ = ledger.prepare_task(
+        run_id=run_direct,
+        request_id="sib-d",
+        project_root=str(repo),
+        brief=TaskBrief(
+            goal="sibling D",
+            risk=RiskLevel.LOW,
+            access=AccessMode.WRITE,
+            write_scope=["d.py"],
+            acceptance_criteria=[],
+        ),
+        agent_id="native:self",
+        family="google",
+        model="gemini",
+        effort="high",
+    )
+    task_d = str(d_row["task_id"])
+    ledger.mark_task_integrated(run_id=run_direct, task_id=task_d, status="merged", commit_sha=h3)
+    c_row, _ = ledger.prepare_task(
+        run_id=run_direct,
+        request_id="down-c",
+        project_root=str(repo),
+        brief=TaskBrief(
+            goal="downstream C on run tip H3",
+            risk=RiskLevel.LOW,
+            access=AccessMode.WRITE,
+            write_scope=["c.py"],
+            depends_on=[task_a],
+            acceptance_criteria=[],
+        ),
+        agent_id="native:self",
+        family="google",
+        model="gemini",
+        effort="high",
+    )
+    task_c = str(c_row["task_id"])
+    ledger.set_task_base_commit_used(task_c, h3)
+    acked_c = ledger.ack_native_task(run_direct, task_c)
+    sub_c = ledger.submit_native_result(
+        TaskExecutionResult(
+            run_id=run_direct,
+            task_id=task_c,
+            attempt=int(acked_c["attempt"]),
+            state=TaskState.SUCCEEDED,
+            claimed=ClaimedReport(status="done", summary="fresh c on h3"),
+            observed=ObservedReport(
+                agent_id="native:self", family="google", cwd=str(repo), exit_code=0, duration_s=0.1
+            ),
+        ),
+        expected_upstream_commit=h3,
+        expected_integration_seq=3,
+    )
+    assert sub_c["state"] == TaskState.SUCCEEDED.value
+
+    # 2. End-to-end `oh_bros_report_submit` race window (Git):
+    #    Inject upstream A's H2 re-integration AFTER the post-verify `_check_running_native_upstream_stale`
+    #    passes and right BEFORE `ledger.submit_native_result` opens its SQLite `BEGIN IMMEDIATE` TX.
+    run_e2e = "r-r9-post-verify-to-tx-race"
+    (repo / "app.py").write_text("APP = 'v0'\n", encoding="utf-8")
+    (repo / "other.py").write_text("OTHER = 'v0'\n", encoding="utf-8")
+    harness.init_git(repo)
+
+    up_prep = harness.ok(
+        json.loads(
+            mcp_server.oh_bros_prepare(
+                run_e2e,
+                "upstream-a",
+                str(repo),
+                "e2e upstream A",
+                role="implement",
+                risk="low",
+                access="write",
+                agent="native:self",
+                write_scope=["other.py", "extra.py"],
+                acceptance_criteria=[],
+            )
+        )
+    )
+    up_id = str(up_prep["task_id"])
+    up_wt = Path(str(up_prep["worktree_path"]))
+    (up_wt / "other.py").write_text("OTHER = 'H1'\n", encoding="utf-8")
+    harness.ok(json.loads(mcp_server.oh_bros_report_submit(run_e2e, up_id, "## Status\ndone\n## Summary\nh1")))
+    up_rev1 = int(ledger.get_task(up_id)["revision"])  # type: ignore[index]
+    dec1 = harness.ok(json.loads(mcp_server.oh_bros_decide(run_e2e, up_id, up_rev1, "accept")))
+    assert dec1["integration"]["merged"] == [up_id], dec1
+    e2e_h1 = str(ledger.get_task(up_id)["integration_commit"])  # type: ignore[index]
+
+    down_prep = harness.ok(
+        json.loads(
+            mcp_server.oh_bros_prepare(
+                run_e2e,
+                "downstream-b",
+                str(repo),
+                "e2e downstream B",
+                role="implement",
+                risk="low",
+                access="write",
+                agent="native:self",
+                write_scope=["app.py"],
+                depends_on=[up_id],
+                acceptance_criteria=[],
+            )
+        )
+    )
+    down_id = str(down_prep["task_id"])
+    down_wt = Path(str(down_prep["worktree_path"]))
+    ack_down = harness.ok(json.loads(mcp_server.oh_bros_native_ack(run_e2e, down_id)))
+    assert ack_down["state"] == TaskState.RUNNING.value
+    down_rev_before = int(ack_down["revision"])
+    (down_wt / "app.py").write_text("APP = 'b-on-h1'\n", encoding="utf-8")
+
+    # Hook right BEFORE `Ledger.submit_native_result` commits B (i.e., strictly AFTER post-verify
+    # `_check_running_native_upstream_stale` returned None!).
+    real_submit = Ledger.submit_native_result
+    race_state = {"injected": False}
+
+    def submit_with_late_reintegration(
+        self: Ledger,
+        result: TaskExecutionResult,
+        *,
+        expected_upstream_commit: str | None = None,
+        expected_integration_seq: int | None = None,
+    ) -> dict[str, object]:
+        if result.task_id == down_id and not race_state["injected"]:
+            race_state["injected"] = True
+            rev = int(self.get_task(up_id)["revision"])  # type: ignore[index]
+            harness.ok(
+                json.loads(mcp_server.oh_bros_decide(run_e2e, up_id, rev, "continue", feedback="late race"))
+            )
+            (up_wt / "extra.py").write_text("EXTRA = 'H2-late'\n", encoding="utf-8")
+            harness.ok(
+                json.loads(mcp_server.oh_bros_report_submit(run_e2e, up_id, "## Status\ndone\n## Summary\nh2"))
+            )
+            rev2 = int(self.get_task(up_id)["revision"])  # type: ignore[index]
+            dec2 = harness.ok(json.loads(mcp_server.oh_bros_decide(run_e2e, up_id, rev2, "accept")))
+            assert dec2["integration"]["merged"] == [up_id], dec2
+            e2e_h2 = str(self.get_task(up_id)["integration_commit"])  # type: ignore[index]
+            assert e2e_h2 and e2e_h2 != e2e_h1
+        return real_submit(
+            self,
+            result,
+            expected_upstream_commit=expected_upstream_commit,
+            expected_integration_seq=expected_integration_seq,
+        )
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Ledger, "submit_native_result", submit_with_late_reintegration)
+        race_reply = json.loads(
+            mcp_server.oh_bros_report_submit(
+                run_e2e, down_id, "## Status\ndone\n## Summary\nlate race submit", files_touched=["app.py"]
+            )
+        )
+    assert race_state["injected"] is True
+    assert race_reply["ok"] is False
+    assert "stale_upstream_integration" in race_reply["error"]
+    assert race_reply["task_id"] == down_id
+    assert race_reply["state"] == TaskState.RUNNING.value
+    assert race_reply["revision"] == down_rev_before
+    down_after = ledger.get_task(down_id)
+    assert down_after is not None and down_after["state"] == TaskState.RUNNING.value
+    # No orphan report.md published for the rejected submission.
+    assert not (paths.runs_dir / run_e2e / "tasks" / down_id / "a1" / "report.md").exists()
+
+    # 3. End-to-end non-Git race window: `expected_integration_seq` atomically rejects late merge too!
+    ng_project = tmp_path / "nongit-r9-race-project"
+    ng_project.mkdir()
+    (ng_project / ".oh-bros.yaml").write_text(
+        "version: 1\nhydration:\n  mode: none\nverification:\n  baseline_required: false\n",
+        encoding="utf-8",
+    )
+    (ng_project / "app.py").write_text("APP = 'v0'\n", encoding="utf-8")
+    (ng_project / "other.py").write_text("OTHER = 'v0'\n", encoding="utf-8")
+    run_ng = "r-r9-nongit-post-verify-race"
+    ng_up_prep = harness.ok(
+        json.loads(
+            mcp_server.oh_bros_prepare(
+                run_ng,
+                "ng-up",
+                str(ng_project),
+                "non-git upstream",
+                role="implement",
+                risk="low",
+                access="write",
+                agent="native:self",
+                write_scope=["other.py", "extra.py"],
+                acceptance_criteria=[],
+            )
+        )
+    )
+    ng_up = str(ng_up_prep["task_id"])
+    ng_up_wt = Path(str(ng_up_prep["worktree_path"]))
+    (ng_up_wt / "other.py").write_text("OTHER = 'S1'\n", encoding="utf-8")
+    harness.ok(json.loads(mcp_server.oh_bros_report_submit(run_ng, ng_up, "## Status\ndone\n## Summary\ns1")))
+    ng_rev1 = int(ledger.get_task(ng_up)["revision"])  # type: ignore[index]
+    harness.ok(json.loads(mcp_server.oh_bros_decide(run_ng, ng_up, ng_rev1, "accept")))
+
+    ng_down_prep = harness.ok(
+        json.loads(
+            mcp_server.oh_bros_prepare(
+                run_ng,
+                "ng-down",
+                str(ng_project),
+                "non-git downstream",
+                role="implement",
+                risk="low",
+                access="write",
+                agent="native:self",
+                write_scope=["app.py"],
+                depends_on=[ng_up],
+                acceptance_criteria=[],
+            )
+        )
+    )
+    ng_down = str(ng_down_prep["task_id"])
+    ng_down_wt = Path(str(ng_down_prep["worktree_path"]))
+    ng_ack = harness.ok(json.loads(mcp_server.oh_bros_native_ack(run_ng, ng_down)))
+    (ng_down_wt / "app.py").write_text("APP = 'ng-on-s1'\n", encoding="utf-8")
+
+    ng_race = {"injected": False}
+
+    def submit_with_late_nongit_reintegration(
+        self: Ledger,
+        result: TaskExecutionResult,
+        *,
+        expected_upstream_commit: str | None = None,
+        expected_integration_seq: int | None = None,
+    ) -> dict[str, object]:
+        if result.task_id == ng_down and not ng_race["injected"]:
+            ng_race["injected"] = True
+            rev = int(self.get_task(ng_up)["revision"])  # type: ignore[index]
+            harness.ok(
+                json.loads(mcp_server.oh_bros_decide(run_ng, ng_up, rev, "continue", feedback="ng late race"))
+            )
+            (ng_up_wt / "extra.py").write_text("EXTRA = 'S2-late'\n", encoding="utf-8")
+            harness.ok(
+                json.loads(mcp_server.oh_bros_report_submit(run_ng, ng_up, "## Status\ndone\n## Summary\ns2"))
+            )
+            rev2 = int(self.get_task(ng_up)["revision"])  # type: ignore[index]
+            dec2 = harness.ok(json.loads(mcp_server.oh_bros_decide(run_ng, ng_up, rev2, "accept")))
+            assert dec2["integration"]["merged"] == [ng_up], dec2
+        return real_submit(
+            self,
+            result,
+            expected_upstream_commit=expected_upstream_commit,
+            expected_integration_seq=expected_integration_seq,
+        )
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Ledger, "submit_native_result", submit_with_late_nongit_reintegration)
+        ng_reply = json.loads(
+            mcp_server.oh_bros_report_submit(
+                run_ng, ng_down, "## Status\ndone\n## Summary\nng late race", files_touched=["app.py"]
+            )
+        )
+    assert ng_race["injected"] is True
+    assert ng_reply["ok"] is False
+    assert "stale_upstream_integration" in ng_reply["error"]
+    assert ng_reply["task_id"] == ng_down
+    assert ng_reply["state"] == TaskState.RUNNING.value
+    assert ng_reply["revision"] == int(ng_ack["revision"])
+    ng_after = ledger.get_task(ng_down)
+    assert ng_after is not None and ng_after["state"] == TaskState.RUNNING.value
+
+
+def test_report_submit_running_non_git_scandir_permission_error_returns_structured_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R9 MEDIUM: `PermissionError` during non-Git snapshot digest returns structured `_err`, never crashes."""
+    harness.repo.__wrapped__(tmp_path, monkeypatch)  # type: ignore[attr-defined]
+    project = tmp_path / "nongit-r9-scandir-project"
+    project.mkdir()
+    (project / ".oh-bros.yaml").write_text(
+        "version: 1\nhydration:\n  mode: none\nverification:\n  baseline_required: false\n",
+        encoding="utf-8",
+    )
+    (project / "app.py").write_text("APP = 'v0'\n", encoding="utf-8")
+    (project / "other.py").write_text("OTHER = 'v0'\n", encoding="utf-8")
+
+    paths = resolve_paths()
+    ledger = Ledger(paths.db_path)
+    run_id = "r-r9-nongit-scandir-perm"
+
+    up_prep = harness.ok(
+        json.loads(
+            mcp_server.oh_bros_prepare(
+                run_id,
+                "upstream-a",
+                str(project),
+                "non-git upstream",
+                role="implement",
+                risk="low",
+                access="write",
+                agent="native:self",
+                write_scope=["other.py"],
+                acceptance_criteria=[],
+            )
+        )
+    )
+    upstream = str(up_prep["task_id"])
+    (Path(str(up_prep["worktree_path"])) / "other.py").write_text("OTHER = 'S1'\n", encoding="utf-8")
+    harness.ok(json.loads(mcp_server.oh_bros_report_submit(run_id, upstream, "## Status\ndone\n## Summary\ns1")))
+    up_rev = int(ledger.get_task(upstream)["revision"])  # type: ignore[index]
+    harness.ok(json.loads(mcp_server.oh_bros_decide(run_id, upstream, up_rev, "accept")))
+
+    b_prep = harness.ok(
+        json.loads(
+            mcp_server.oh_bros_prepare(
+                run_id,
+                "downstream-b",
+                str(project),
+                "non-git downstream",
+                role="implement",
+                risk="low",
+                access="write",
+                agent="native:self",
+                write_scope=["app.py"],
+                depends_on=[upstream],
+                acceptance_criteria=[],
+            )
+        )
+    )
+    task_b = str(b_prep["task_id"])
+    b_wt = Path(str(b_prep["worktree_path"]))
+    ack_b = harness.ok(json.loads(mcp_server.oh_bros_native_ack(run_id, task_b)))
+    assert ack_b["state"] == TaskState.RUNNING.value
+    rev_before = int(ack_b["revision"])
+    (b_wt / "app.py").write_text("APP = 'edited'\n", encoding="utf-8")
+
+    def deny_scandir(*args: object, **kwargs: object) -> object:
+        raise PermissionError("scandir denied")
+
+    # 1. Modern hints path (`integration_snapshot_digest` present): `_non_git_snapshot_digest` raises.
+    with monkeypatch.context() as mp:
+        mp.setattr(mcp_server.native_verify, "_non_git_snapshot_digest", deny_scandir)
+        reply_modern = json.loads(
+            mcp_server.oh_bros_report_submit(
+                run_id, task_b, "## Status\ndone\n## Summary\nperm modern", files_touched=["app.py"]
+            )
+        )
+    assert reply_modern["ok"] is False
+    assert "stale_upstream_integration" in reply_modern["error"]
+    assert "scandir denied" in reply_modern["error"]
+    assert reply_modern["task_id"] == task_b
+    assert reply_modern["state"] == TaskState.RUNNING.value
+    assert reply_modern["revision"] == rev_before
+    b_after_modern = ledger.get_task(task_b)
+    assert b_after_modern is not None and b_after_modern["state"] == TaskState.RUNNING.value
+
+    # 2. Legacy hints path (no `integration_snapshot_digest`): `_filtered_snapshot_hashes` raises.
+    meta_b = paths.runs_dir / run_id / "tasks" / task_b / "native_workspace.json"
+    hints = json.loads(meta_b.read_text(encoding="utf-8"))
+    hints.pop("integration_snapshot_digest", None)
+    meta_b.write_text(json.dumps(hints), encoding="utf-8")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(mcp_server.native_verify, "_filtered_snapshot_hashes", deny_scandir)
+        reply_legacy = json.loads(
+            mcp_server.oh_bros_report_submit(
+                run_id, task_b, "## Status\ndone\n## Summary\nperm legacy", files_touched=["app.py"]
+            )
+        )
+    assert reply_legacy["ok"] is False
+    assert "stale_upstream_integration" in reply_legacy["error"]
+    assert "scandir denied" in reply_legacy["error"]
+    assert reply_legacy["task_id"] == task_b
+    assert reply_legacy["state"] == TaskState.RUNNING.value
+    assert reply_legacy["revision"] == rev_before
+    b_after_legacy = ledger.get_task(task_b)
+    assert b_after_legacy is not None and b_after_legacy["state"] == TaskState.RUNNING.value

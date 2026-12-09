@@ -11,7 +11,7 @@ import os
 import shutil
 import stat
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from subprocess import SubprocessError
 from typing import Any
@@ -27,11 +27,11 @@ from oh_bros.runner import (
 )
 from oh_bros.storage.artifacts import write_bytes_atomic, write_text_atomic
 from oh_bros.storage.sqlite_ledger import Ledger
-from oh_bros.workspace.hydrate import hydrate_workspace, prune_empty_parents, resolve_inside
+from oh_bros.workspace.hydrate import hydrate_workspace, prune_empty_parents, remove_entry, resolve_inside
 from oh_bros.workspace.integrator import _checked_worktree, _git, export_task_patch_git
 from oh_bros.workspace.isolation import (
-    DEFAULT_MAX_SNAPSHOT_BYTES, DEFAULT_MAX_SNAPSHOT_FILES, IS_WINDOWS, PreparedWorkspace, WorkspaceSnapshotError,
-    _sha256_regular_file_nofollow, cleanup_workspace, copy_tree_without_links, detect_git_repo,
+    DEFAULT_MAX_SNAPSHOT_BYTES, DEFAULT_MAX_SNAPSHOT_FILES, IS_WINDOWS, PreparedWorkspace, WorkspaceObservation,
+    WorkspaceSnapshotError, _sha256_regular_file_nofollow, cleanup_workspace, copy_tree_without_links, detect_git_repo,
     compute_diff_budget_stats, compute_workspace_diff_sha256, is_reparse_or_symlink, is_secret_filename,
     observe_workspace_changes, preflight_snapshot_budget, snapshot_directory_hashes,
 )
@@ -402,6 +402,35 @@ def _is_untouched_hydrated_file(work: Path, work_resolved: Path, rel: str, expec
         return False
 
 
+def _untouched_hydrated_files(
+    work: Path,
+    hints: Mapping[str, Any],
+    untracked: Sequence[str],
+) -> set[str]:
+    """Return untracked paths matching recorded hydration hashes as regular non-symlink files inside `work`."""
+    raw_hydrated = hints.get("hydrated_file_hashes")
+    if not isinstance(raw_hydrated, Mapping) or not raw_hydrated or not untracked:
+        return set()
+    hydrated_hashes: dict[str, str] = {}
+    for k, v in raw_hydrated.items():
+        if isinstance(k, str) and isinstance(v, str) and v:
+            norm_k = k.replace("\\", "/").lstrip("/")
+            if norm_k:
+                hydrated_hashes[norm_k] = v
+    if not hydrated_hashes:
+        return set()
+    try:
+        work_resolved = work.resolve(strict=True)
+    except OSError:
+        return set()
+    return {
+        p
+        for p in untracked
+        if (norm := p.replace("\\", "/").lstrip("/")) in hydrated_hashes
+        and _is_untouched_hydrated_file(work, work_resolved, norm, hydrated_hashes[norm])
+    }
+
+
 def _non_git_snapshot_digest(snap_dir: Path, excludes: list[str]) -> str:
     """Compute a deterministic SHA-256 digest of a non-Git snapshot's filtered file hashes."""
     payload = json.dumps(
@@ -667,21 +696,7 @@ def _refresh_git_native_worktree_from_integration(
         p.strip().replace("\\", "/").lstrip("/") for p in contract.env_files_copy_allowlist
     )
     changes = observe_workspace_changes(ws, read_only=False, write_scope=brief.write_scope)
-    raw_hydrated = hints.get("hydrated_file_hashes")
-    hydrated_hashes: dict[str, str] = {}
-    if isinstance(raw_hydrated, dict):
-        for k, v in raw_hydrated.items():
-            if isinstance(k, str) and isinstance(v, str) and v:
-                norm_k = k.replace("\\", "/").lstrip("/")
-                if norm_k:
-                    hydrated_hashes[norm_k] = v
-    work_resolved = work.resolve(strict=True)
-    untouched_hydrated: set[str] = {
-        p
-        for p in changes.untracked_files
-        if (norm := p.replace("\\", "/").lstrip("/")) in hydrated_hashes
-        and _is_untouched_hydrated_file(work, work_resolved, norm, hydrated_hashes[norm])
-    }
+    untouched_hydrated = _untouched_hydrated_files(work, hints, changes.untracked_files)
     ignored = copied.intersection(changes.untracked_files) | untouched_hydrated
     dirty_diffs = [p for p in changes.diff_files if p not in ignored]
     dirty_untracked = [p for p in changes.untracked_files if p not in ignored]
@@ -694,20 +709,27 @@ def _refresh_git_native_worktree_from_integration(
     old_meta_text = meta.read_text("utf-8")
     cur_attempt = int(task_row.get("attempt") or 0)
     eff_attempt = max(1, cur_attempt if task_row.get("state") == TaskState.RUNNING.value else cur_attempt + 1)
-    removed_hydrated: list[tuple[Path, bytes]] = []
+    keep_untracked = {
+        p.replace("\\", "/").lstrip("/")
+        for p in changes.untracked_files
+        if p not in untouched_hydrated
+    }
+    removed_hydrated: list[tuple[str, bytes]] = []
     checked_out = False
+    pre_untracked: set[str] | None = None
+    post_untracked: set[str] | None = None
     try:
         for rel in sorted(untouched_hydrated):
             norm = rel.replace("\\", "/").lstrip("/")
             full = resolve_inside(work, norm)
             if full is None or is_reparse_or_symlink(full) or not full.is_file():
                 continue
-            removed_hydrated.append((full, full.read_bytes()))
+            removed_hydrated.append((norm, full.read_bytes()))
             full.unlink()
             prune_empty_parents(full, work)
+        checked_out = True
         _git(work, "checkout", "--detach", target_tip)
         _git(work, "reset", "--hard", target_tip)
-        checked_out = True
         pre_untracked = _git_untracked_files(work)
         hydration = hydrate_workspace(
             project_root=project,
@@ -761,17 +783,42 @@ def _refresh_git_native_worktree_from_integration(
         write_text_atomic(meta, json.dumps(new_hints))
         ledger.set_task_base_commit_used(task_id, target_tip)
     except Exception as exc:
+        def _cleanup_new_h2_untracked() -> None:
+            if pre_untracked is None:
+                return
+            try:
+                cur_untracked = _git_untracked_files(work)
+            except (OSError, ValueError, RuntimeError, SubprocessError):
+                cur_untracked = set(post_untracked or ())
+            for rel in sorted(cur_untracked - pre_untracked - keep_untracked):
+                if _SNAPSHOT_ENV_DIRS.intersection(Path(rel).parts):
+                    continue
+                target = resolve_inside(work, rel)
+                if target is None or not os.path.lexists(target):
+                    continue
+                try:
+                    remove_entry(target)
+                    prune_empty_parents(target, work)
+                except OSError:
+                    pass
+
+        _cleanup_new_h2_untracked()
         if checked_out and work_head:
             try:
                 _git(work, "checkout", "--detach", work_head)
                 _git(work, "reset", "--hard", work_head)
             except (OSError, ValueError, RuntimeError, SubprocessError):
                 pass
-        for orig_path, orig_bytes in removed_hydrated:
+        _cleanup_new_h2_untracked()
+        for orig_rel, orig_bytes in removed_hydrated:
             try:
-                if not os.path.lexists(orig_path):
-                    orig_path.parent.mkdir(parents=True, exist_ok=True)
-                    orig_path.write_bytes(orig_bytes)
+                dst = resolve_inside(work, orig_rel)
+                if dst is None:
+                    continue
+                if os.path.lexists(dst) and (is_reparse_or_symlink(dst) or dst.is_dir()):
+                    remove_entry(dst)
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_bytes(orig_bytes)
             except OSError:
                 pass
         try:
@@ -1221,19 +1268,22 @@ def verify_native_write_submission(task_row: dict, run_row: dict, brief: TaskBri
 
         ws.allowed_reparse_targets.update(hints.get("allowed_reparse_targets", {}))
 
-        def observe():
+        def observe() -> tuple[WorkspaceObservation, set[str]]:
             changes = observe_workspace_changes(ws, read_only=False, write_scope=brief.write_scope)
-            ignored = copied.intersection(changes.untracked_files)
+            untouched_hydrated = (
+                _untouched_hydrated_files(work, hints, changes.untracked_files) if base else set()
+            )
+            ignored = copied.intersection(changes.untracked_files) | untouched_hydrated
             if not base:
                 names = set(changes.diff_files) | set(changes.untracked_files)
                 ignored = copied | {p for p in names if _SNAPSHOT_ENV_DIRS.intersection(Path(p).parts[:-1])}
             changes.diff_files = [p for p in changes.diff_files if p not in ignored]
             changes.untracked_files = [p for p in changes.untracked_files if p not in ignored]
             changes.scope_violations = [p for p in changes.scope_violations if p not in ignored]
-            return changes
+            return changes, untouched_hydrated
 
         freeze_dir = resolve_freeze_dir(run_dir, base_commit=ws.base_commit, frozen_paths=patterns)
-        before = observe()
+        before, _ = observe()
         tampered = detect_test_tampering(work_dir=work, freeze_dir=freeze_dir)
         if (files_touched and not (before.diff_files or before.untracked_files or before.reparse_violations
                                   or before.head_moved or tampered)):
@@ -1269,7 +1319,7 @@ def verify_native_write_submission(task_row: dict, run_row: dict, brief: TaskBri
             protected_paths=contract.protected_paths, allow_dependency_changes=brief.allow_dependency_changes,
             baseline_snapshot_dir=snapshot,
         )
-        after = observe()
+        after, after_untouched_hydrated = observe()
         obs.diff_files, obs.untracked_files = after.diff_files, after.untracked_files
         obs.added_lines, obs.removed_lines = after.added_lines, after.removed_lines
         obs.scope_violations = sorted(set(before.scope_violations) | set(reverted.protected_violations))
@@ -1281,16 +1331,42 @@ def verify_native_write_submission(task_row: dict, run_row: dict, brief: TaskBri
         if obs.reparse_violations or obs.head_moved or obs.revert_failures:
             raise ValueError("Native workspace failed scope, reparse or HEAD verification.")
         patch = attempt_dir / "diff.patch"
+        excluded_artifacts = sorted(
+            (
+                copied
+                | {p.replace("\\", "/").lstrip("/") for p in after_untouched_hydrated}
+            ).difference(after.diff_files)
+        )
         if base:
-            export_task_patch_git(work, base, patch, write_scope=brief.write_scope,
-                                  exclude_paths=tuple(copied.difference(after.diff_files)))
+            export_task_patch_git(
+                work,
+                base,
+                patch,
+                write_scope=brief.write_scope,
+                exclude_paths=tuple(excluded_artifacts),
+            )
         else:
             write_bytes_atomic(patch, _snapshot_diff(snapshot, work, after.diff_files + after.untracked_files))
         obs.diff_artifact_ref = str(patch)
         _record_budget(obs, ws, brief, contract)
         manifest = attempt_dir / "hydration_manifest.json"
-        if copied and not manifest.is_file():
-            write_text_atomic(manifest, json.dumps({"copied_env_files": sorted(copied)}))
+        if excluded_artifacts or (
+            base
+            and hints.get("hydrated_file_hashes")
+            and manifest.is_file()
+            and not is_reparse_or_symlink(manifest)
+        ):
+            manifest_data: dict[str, Any] = {}
+            if manifest.is_file() and not is_reparse_or_symlink(manifest):
+                try:
+                    loaded = json.loads(manifest.read_text("utf-8"))
+                    if isinstance(loaded, dict):
+                        manifest_data = loaded
+                except (OSError, ValueError):
+                    manifest_data = {}
+            if manifest_data.get("copied_env_files") != excluded_artifacts or not manifest.is_file():
+                manifest_data["copied_env_files"] = excluded_artifacts
+                write_text_atomic(manifest, json.dumps(manifest_data))
         extra_env = {}
         if (contract.hydration.mode != "none" and contract.hydration.rust.isolated_target_dir
                 and (work / "Cargo.toml").is_file()):

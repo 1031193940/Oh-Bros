@@ -968,6 +968,18 @@ def _expand_dependency_ancestors(
     return ordered
 
 
+def _non_git_integration_budget_excludes(
+    contract: ProjectContract, *, is_read_only: bool
+) -> list[str]:
+    if is_read_only:
+        return list(_NON_GIT_INTEGRATION_EXCLUDES)
+    excludes = list(contract.snapshot_exclude)
+    for marker in _NON_GIT_INTEGRATION_EXCLUDES:
+        if marker not in excludes:
+            excludes.append(marker)
+    return excludes
+
+
 def _non_git_integration_snapshot_digest(run_dir: Path, int_snap: Path) -> str:
     """Compute a deterministic digest of a non-Git integration snapshot and its manifest."""
     digest = hashlib.sha256()
@@ -2081,6 +2093,18 @@ def _run_claimed_attempt(
             else:
                 try:
                     fresh_int_snap = _resolve_non_git_integration_snapshot(fresh_run_row, run_dir, paths=paths)
+                    if fresh_int_snap is not None:
+                        preflight_snapshot_budget(
+                            fresh_int_snap,
+                            resolve_worktree_root(project_root, paths=paths),
+                            extra_excludes=_non_git_integration_budget_excludes(
+                                contract, is_read_only=is_read_only
+                            ),
+                            max_bytes=contract.max_snapshot_bytes,
+                            max_files=contract.max_snapshot_files,
+                            copies=1,
+                            min_free_bytes=0,
+                        )
                     current_digest = (
                         _non_git_integration_snapshot_digest(run_dir, fresh_int_snap)
                         if fresh_int_snap is not None
@@ -2847,6 +2871,18 @@ def _run_claimed_attempt(
                 elif not is_git:
                     try:
                         fresh_int_snap = _resolve_non_git_integration_snapshot(fresh_run_row, run_dir, paths=paths)
+                        if fresh_int_snap is not None:
+                            preflight_snapshot_budget(
+                                fresh_int_snap,
+                                resolve_worktree_root(project_root, paths=paths),
+                                extra_excludes=_non_git_integration_budget_excludes(
+                                    contract, is_read_only=is_read_only
+                                ),
+                                max_bytes=contract.max_snapshot_bytes,
+                                max_files=contract.max_snapshot_files,
+                                copies=1,
+                                min_free_bytes=0,
+                            )
                         fresh_int_digest = (
                             _non_git_integration_snapshot_digest(run_dir, fresh_int_snap)
                             if fresh_int_snap is not None

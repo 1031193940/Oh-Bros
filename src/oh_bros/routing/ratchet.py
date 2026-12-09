@@ -38,6 +38,10 @@ _A1_MARKERS = re.compile(
     r"|\btyper\.Typer\b)",
     re.IGNORECASE,
 )
+_API_DECORATOR_RE = re.compile(
+    r"^\s*@\s*(?:(?:functools\.)?cached_property|property|classmethod|staticmethod"
+    r"|(?:abc\.)?abstractmethod|[A-Za-z_]\w*\.(?:setter|deleter))\b"
+)
 _A2_RE = re.compile(
     r"(\b(?:threading|asyncio|multiprocessing)\s*\."
     r"|\b(?:RLock|Lock|Semaphore|Condition|Event)\s*\("
@@ -242,6 +246,10 @@ class _Hunk:
     path: str
     context: str
     lines: list[tuple[str, str]] = field(default_factory=list)
+    raw_context: str = ""
+    old_start: int = 0
+    new_start: int = 0
+    new_count: int = 0
 
 
 @dataclass
@@ -378,7 +386,15 @@ def _parse_diff(diff_text: str) -> _ParsedDiff:
             new_lineno = int(header.group("new_start"))
             old_rem = int(header.group("old_count") or 1)
             new_rem = int(header.group("new_count") or 1)
-            hunk = _Hunk(path=current, context=(header.group("context") or "").strip())
+            raw_context = (header.group("context") or "").rstrip()
+            hunk = _Hunk(
+                path=current,
+                context=raw_context.strip(),
+                raw_context=raw_context,
+                old_start=old_lineno,
+                new_start=new_lineno,
+                new_count=new_rem,
+            )
             hunks.append(hunk)
             in_hunk = True
             continue
@@ -803,6 +819,175 @@ def _reverse_import_fan_in(project_root: Path, changed_files: Sequence[str]) -> 
     return count
 
 
+def _find_decorated_target_in_file(
+    project_root: Path,
+    rel: str,
+    start_lineno: int,
+    dec_indent: int,
+    initial_paren_depth: int,
+) -> tuple[str, str, int, int] | None:
+    """Locate the `def`/`class` following a decorator in the post-edit Python file."""
+    if not rel.lower().endswith(".py") or start_lineno < 1:
+        return None
+    try:
+        root = project_root.resolve()
+        candidate = (root / rel).resolve()
+        candidate.relative_to(root)
+        lines = candidate.read_text(encoding="utf-8", errors="ignore").splitlines()
+    except (OSError, ValueError):
+        return None
+    paren_depth = initial_paren_depth
+    for lineno in range(start_lineno, len(lines) + 1):
+        line_text = lines[lineno - 1]
+        if paren_depth > 0:
+            paren_depth = max(0, paren_depth + _paren_delta(line_text))
+            continue
+        stripped = line_text.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.startswith("@"):
+            paren_depth = max(0, _paren_delta(line_text))
+            continue
+        decl = _DECL_RE.match(line_text)
+        if decl is not None:
+            target_indent = len(line_text) - len(line_text.lstrip())
+            if target_indent == dec_indent:
+                return (decl.group("kind"), decl.group("name"), target_indent, lineno)
+        return None
+    return None
+
+
+def _api_decorator_changed(
+    hunks: Sequence[_Hunk],
+    *,
+    project_root: Path | None = None,
+) -> bool:
+    """True when a Python descriptor/calling-convention decorator changes on a public method/function.
+
+    Adding or removing `@property`, `@cached_property`, `@classmethod`, `@staticmethod`, or
+    `@abstractmethod` (or `.setter`/`.deleter`) alters calling conventions for callers and is a
+    breaking public API change (A1).  Private targets (`def _internal`) and helpers demonstrably
+    nested inside a function body are excluded.
+    """
+    for hunk in hunks:
+        if _is_test_file(hunk.path):
+            continue
+        if hunk.path and not hunk.path.lower().endswith(".py"):
+            continue
+        old_stack: list[tuple[int, str]] = []
+        new_stack: list[tuple[int, str]] = []
+        context_match = _DECL_RE.match(hunk.raw_context)
+        if context_match is not None:
+            ctx_entry = (
+                len(hunk.raw_context) - len(hunk.raw_context.lstrip()),
+                "class" if context_match.group("kind") == "class" else "function",
+            )
+            old_stack.append(ctx_entry)
+            new_stack.append(ctx_entry)
+        new_lineno = hunk.new_start
+        for idx, (prefix, text) in enumerate(hunk.lines):
+            if prefix in "+-" and _API_DECORATOR_RE.match(text):
+                dec_indent = len(text) - len(text.lstrip())
+                active_stack = new_stack if prefix == "+" else old_stack
+                paren_depth = max(0, _paren_delta(text))
+                target: tuple[str, str, int, int | None] | None = None
+                cur_new = new_lineno + (1 if prefix == "+" else 0)
+                for next_prefix, next_text in hunk.lines[idx + 1 :]:
+                    line_new_no = cur_new
+                    if next_prefix in (" ", "+"):
+                        cur_new += 1
+                    if next_prefix not in (" ", prefix):
+                        continue
+                    if paren_depth > 0:
+                        paren_depth = max(0, paren_depth + _paren_delta(next_text))
+                        continue
+                    stripped = next_text.strip()
+                    if not stripped or stripped.startswith("#"):
+                        continue
+                    if stripped.startswith("@"):
+                        paren_depth = max(0, _paren_delta(next_text))
+                        continue
+                    decl = _DECL_RE.match(next_text)
+                    if decl is not None:
+                        target_indent = len(next_text) - len(next_text.lstrip())
+                        if target_indent == dec_indent:
+                            target = (
+                                decl.group("kind"),
+                                decl.group("name"),
+                                target_indent,
+                                line_new_no if next_prefix in (" ", "+") else None,
+                            )
+                    break
+                if target is None and project_root is not None and hunk.path:
+                    start_line = (
+                        new_lineno + 1
+                        if prefix == "+" or hunk.new_count == 0
+                        else new_lineno
+                    )
+                    file_target = _find_decorated_target_in_file(
+                        project_root,
+                        hunk.path,
+                        start_line,
+                        dec_indent,
+                        max(0, _paren_delta(text)),
+                    )
+                    if file_target is not None:
+                        target = file_target
+
+                if target is not None:
+                    target_kind, target_name, target_indent, target_new_lineno = target
+                    is_public = (
+                        _is_public_name(target_name)
+                        if target_kind == "class"
+                        else _is_public_member_name(target_name)
+                    )
+                    if is_public:
+                        scope: str | None = "module" if target_indent == 0 else None
+                        if scope is None:
+                            if (
+                                project_root is not None
+                                and hunk.path
+                                and target_new_lineno is not None
+                            ):
+                                scope = _decl_scope_from_ast(
+                                    project_root, hunk.path, target_name, target_new_lineno
+                                )
+                            if scope is None:
+                                scope = next(
+                                    (
+                                        kind
+                                        for ind, kind in reversed(active_stack)
+                                        if ind < target_indent
+                                    ),
+                                    None,
+                                )
+                        if scope != "function":
+                            return True
+                else:
+                    enclosing = next(
+                        (kind for ind, kind in reversed(active_stack) if ind < dec_indent),
+                        None,
+                    )
+                    if enclosing != "function":
+                        return True
+
+            decl_here = _DECL_RE.match(text)
+            if decl_here is not None:
+                indent_here = len(text) - len(text.lstrip())
+                kind_here = "class" if decl_here.group("kind") == "class" else "function"
+                if prefix in (" ", "-"):
+                    while old_stack and old_stack[-1][0] >= indent_here:
+                        old_stack.pop()
+                    old_stack.append((indent_here, kind_here))
+                if prefix in (" ", "+"):
+                    while new_stack and new_stack[-1][0] >= indent_here:
+                        new_stack.pop()
+                    new_stack.append((indent_here, kind_here))
+            if prefix in (" ", "+"):
+                new_lineno += 1
+    return False
+
+
 def evaluate_diff_ast_ratchet(
     *,
     current_risk: RiskLevel,
@@ -827,7 +1012,18 @@ def evaluate_diff_ast_ratchet(
             files=[fallback],
             added=[(fallback, text, lineno) for _path, text, lineno in parsed.added],
             removed=[(fallback, text, lineno) for _path, text, lineno in parsed.removed],
-            hunks=[_Hunk(fallback, hunk.context, hunk.lines) for hunk in parsed.hunks],
+            hunks=[
+                _Hunk(
+                    fallback,
+                    hunk.context,
+                    hunk.lines,
+                    raw_context=hunk.raw_context,
+                    old_start=hunk.old_start,
+                    new_start=hunk.new_start,
+                    new_count=hunk.new_count,
+                )
+                for hunk in parsed.hunks
+            ],
         )
     files = list(dict.fromkeys(changed_files)) if changed_files is not None else parsed.files
     added, removed = parsed.added, parsed.removed
@@ -922,13 +1118,20 @@ def evaluate_diff_ast_ratchet(
         or multiline_signature_changed
         or signature_changed
     )
+    a1_detail = "public API surface changed"
+    if not a1 and _api_decorator_changed(parsed.hunks, project_root=project_root):
+        a1 = True
+        a1_detail = (
+            "Public method descriptor/decorator changed "
+            "(property/classmethod/staticmethod/abstractmethod)"
+        )
     if not a1:
         a1 = any("__all__" in text for _, text in changed) or any(
             _A1_MARKERS.search(text) for _, text in changed
         )
     if a1:
         matched_triggers.append("A1")
-        risk = _raise_to(risk, "A1", events, floor=RiskLevel.HIGH, detail="public API surface changed")
+        risk = _raise_to(risk, "A1", events, floor=RiskLevel.HIGH, detail=a1_detail)
 
     # A2: concurrency / transaction / SQL / regex change.
     if any(_A2_RE.search(text) for _, text in changed):

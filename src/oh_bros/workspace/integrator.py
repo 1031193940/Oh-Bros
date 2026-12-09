@@ -205,6 +205,17 @@ def _ensure_git_integration_env(
 
 _PENDING_GIT_MERGE_JOURNAL = "pending_git_merge.json"
 _HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+_GIT_CQUOTE_ESCAPES: dict[str, int] = {
+    "a": 0x07,
+    "b": 0x08,
+    "f": 0x0C,
+    "n": 0x0A,
+    "r": 0x0D,
+    "t": 0x09,
+    "v": 0x0B,
+    "\\": ord("\\"),
+    '"': ord('"'),
+}
 
 
 def _is_valid_git_hex_sha(value: object) -> bool:
@@ -213,6 +224,89 @@ def _is_valid_git_hex_sha(value: object) -> bool:
         and len(value) in (40, 64)
         and all(ch in _HEX_DIGITS for ch in value)
     )
+
+
+def _unquote_git_path(raw: str) -> str:
+    """Decode a Git C-quoted path (e.g. `rename from "..."`) to a POSIX repository path."""
+    text = raw.rstrip("\r\n")
+    if len(text) >= 2 and text.startswith('"') and text.endswith('"'):
+        inner = text[1:-1]
+        buf = bytearray()
+        i = 0
+        n = len(inner)
+        while i < n:
+            ch = inner[i]
+            if ch == "\\" and i + 1 < n:
+                nxt = inner[i + 1]
+                if nxt in _GIT_CQUOTE_ESCAPES:
+                    buf.append(_GIT_CQUOTE_ESCAPES[nxt])
+                    i += 2
+                    continue
+                if i + 3 < n and all(c in "01234567" for c in inner[i + 1 : i + 4]):
+                    buf.append(int(inner[i + 1 : i + 4], 8) & 0xFF)
+                    i += 4
+                    continue
+            buf.extend(ch.encode("utf-8", "surrogateescape"))
+            i += 1
+        text = os.fsdecode(bytes(buf))
+    return text.replace("\\", "/")
+
+
+def _extract_patch_paths(worktree: Path, patch: Path) -> list[str]:
+    """Extract every repository-relative path touched by a Git patch (including rename sources)."""
+    paths: set[str] = set()
+    numstat = _git(worktree, "apply", "--numstat", "-z", str(patch))
+    for entry in numstat.split(b"\0"):
+        if not entry:
+            continue
+        parts = entry.split(b"\t", 2)
+        if len(parts) == 3 and parts[2]:
+            rel = os.fsdecode(parts[2]).replace("\\", "/")
+            if rel:
+                paths.add(rel)
+    # `git apply --numstat -z` emits only the destination path for renames; capture source/dest
+    # paths from extended diff headers (`rename from`/`rename to`/`copy from`/`copy to`) as well.
+    try:
+        raw_bytes = patch.read_bytes()
+    except OSError:
+        raw_bytes = b""
+    in_header = False
+    for raw_line in raw_bytes.splitlines():
+        if raw_line.startswith(b"diff --git "):
+            in_header = True
+            continue
+        if not in_header:
+            continue
+        if raw_line.startswith((b"@@ ", b"GIT binary patch")):
+            in_header = False
+            continue
+        for prefix in (b"rename from ", b"rename to ", b"copy from ", b"copy to "):
+            if raw_line.startswith(prefix):
+                rel = _unquote_git_path(os.fsdecode(raw_line[len(prefix) :]))
+                if rel:
+                    paths.add(rel)
+                break
+    return sorted(paths)
+
+
+def _parse_porcelain_z_paths(raw_status: bytes) -> set[str] | None:
+    """Parse paths from `git status --porcelain=v1 --untracked-files=no --no-renames -z`.
+
+    Returns `None` if any record is malformed or unexpectedly contains a two-path rename/copy entry.
+    """
+    paths: set[str] = set()
+    for entry in raw_status.split(b"\0"):
+        if not entry:
+            continue
+        if len(entry) < 4 or entry[2:3] != b" ":
+            return None
+        if entry[0:1] in (b"R", b"C") or entry[1:2] in (b"R", b"C"):
+            return None
+        rel = os.fsdecode(entry[3:]).replace("\\", "/")
+        if not rel:
+            return None
+        paths.add(rel)
+    return paths
 
 
 class _PostCommitLedgerError(Exception):
@@ -236,6 +330,9 @@ def _reconcile_pending_git_merge(
 
     Never accepts unjournaled or mismatched commits: if any invariant fails while
     `actual_head != expected_head`, returns `(expected_head, None)` so the caller rejects HEAD.
+    When `actual_head == expected_head`, refuses destructive `git reset --hard` unless dirty
+    tracked/staged changes strictly match the journaled tree (`stage="committing"`) or
+    `patch_paths` (`stage="applying"`).
     """
     if _integration_dir_reparse_error(run_dir) is not None:
         return expected_head, None
@@ -253,18 +350,15 @@ def _reconcile_pending_git_merge(
 
     if actual_head == expected_head:
         # Crashed during `git apply --3way --index` / before `git commit` completed (or after
-        # `mark_task_integrated` before cleanup). Reset an interrupted staging area cleanly, and
-        # only unlink the journal after any needed reset succeeds.
+        # `mark_task_integrated` before cleanup). Reset an interrupted staging area ONLY after
+        # proving every dirty tracked/staged change belongs to the journaled merge; refuse to
+        # discard independent operator edits.
         reset_ok = True
         if isinstance(doc, dict):
             stage = doc.get("stage")
             journal_task_id = doc.get("task_id")
             parent_sha = doc.get("parent_sha")
-            valid_stage = (
-                stage == "applying"
-                or (stage == "committing" and _is_valid_git_hex_sha(doc.get("tree_sha")))
-                or (stage is None and _is_valid_git_hex_sha(doc.get("tree_sha")))
-            )
+            valid_stage = stage in ("applying", "committing", None)
             if (
                 doc.get("run_id") == run_id
                 and isinstance(parent_sha, str)
@@ -275,11 +369,72 @@ def _reconcile_pending_git_merge(
                 and valid_stage
             ):
                 try:
-                    dirty = bool(_git(worktree, "status", "--porcelain=v1", "--untracked-files=no"))
-                    if dirty:
-                        _git(worktree, "reset", "--hard", expected_head)
+                    raw_status = _git(
+                        worktree,
+                        "status",
+                        "--porcelain=v1",
+                        "--untracked-files=no",
+                        "--no-renames",
+                        "-z",
+                    )
                 except (OSError, RuntimeError, subprocess.TimeoutExpired):
-                    reset_ok = False
+                    return expected_head, None
+                if raw_status:
+                    if stage == "applying":
+                        raw_patch_paths = doc.get("patch_paths")
+                        if (
+                            not isinstance(raw_patch_paths, list)
+                            or not raw_patch_paths
+                            or not all(
+                                isinstance(p, str) and bool(p) and "\0" not in p
+                                for p in raw_patch_paths
+                            )
+                        ):
+                            raise ValueError(
+                                "Integration worktree has unjournaled local edits differing from "
+                                "pending merge patch paths; refusing reset."
+                            )
+                        allowed_paths = {p.replace("\\", "/") for p in raw_patch_paths}
+                        dirty_paths = _parse_porcelain_z_paths(raw_status)
+                        if (
+                            dirty_paths is None
+                            or not dirty_paths
+                            or not dirty_paths.issubset(allowed_paths)
+                        ):
+                            raise ValueError(
+                                "Integration worktree has unjournaled local edits differing from "
+                                "pending merge patch paths; refusing reset."
+                            )
+                    else:
+                        expected_tree = doc.get("tree_sha")
+                        if not isinstance(expected_tree, str) or not _is_valid_git_hex_sha(expected_tree):
+                            raise ValueError(
+                                "Integration worktree has unjournaled local edits differing from "
+                                "pending merge tree; refusing reset."
+                            )
+                        try:
+                            actual_tree = _git(worktree, "write-tree").decode("ascii").strip().lower()
+                            unstaged = _git(worktree, "diff", "--name-only", "-z")
+                        except RuntimeError as exc:
+                            raise ValueError(
+                                "Integration worktree has unjournaled local edits differing from "
+                                "pending merge tree; refusing reset."
+                            ) from exc
+                        except (OSError, subprocess.TimeoutExpired):
+                            return expected_head, None
+                        if (
+                            not _is_valid_git_hex_sha(actual_tree)
+                            or actual_tree != expected_tree.lower()
+                            or bool(unstaged)
+                        ):
+                            raise ValueError(
+                                "Integration worktree has unjournaled local edits differing from "
+                                "pending merge tree; refusing reset."
+                            )
+                    try:
+                        _git(worktree, "reset", "--hard", expected_head)
+                    except (OSError, RuntimeError, subprocess.TimeoutExpired):
+                        reset_ok = False
         if reset_ok:
             try:
                 journal_path.unlink(missing_ok=True)
@@ -704,23 +859,116 @@ def _git_status_path_is_scratch(path: str) -> bool:
     return parts[-1] in _GIT_STATUS_IGNORED_NAMES
 
 
-def _unexpected_git_status(worktree: Path) -> list[str]:
-    """Unexpected dirty/untracked entries, so a proof never vouches for a tree that differs from HEAD.
-
-    Scratch/hydration ignores apply ONLY to untracked (`??`) entries.  A tracked file whose path
-    happens to live under `src/node_modules/` (or another scratch-named directory) is still code the
-    proof would vouch for, so its modification/add/delete/rename must always be rejected.
-    """
-    raw = _git(worktree, "status", "--porcelain=v1", "--untracked-files=all", "--no-renames")
+def _managed_ignored_dir_unexpected(
+    worktree: Path, dir_rel: str, status_code: str, managed: set[str]
+) -> list[str]:
+    """Verify an ignored directory reported by `--ignored=matching` holds ONLY scratch/managed files."""
+    dir_clean = dir_rel.rstrip("/")
+    root_dir = worktree.joinpath(*dir_clean.split("/"))
+    try:
+        if is_reparse_or_symlink(root_dir) or not root_dir.is_dir():
+            return [f"{status_code} {dir_rel}"]
+    except OSError:
+        return [f"{status_code} {dir_rel}"]
     unexpected: list[str] = []
-    for line in raw.decode("utf-8", errors="replace").splitlines():
+    saw_managed = False
+
+    def _on_error(_exc: OSError) -> None:
+        unexpected.append(f"{status_code} {dir_rel}")
+
+    for dirpath, dirnames, filenames in os.walk(root_dir, followlinks=False, onerror=_on_error):
+        directory = Path(dirpath)
+        for name in list(dirnames):
+            full = directory / name
+            rel = full.relative_to(worktree).as_posix()
+            try:
+                is_link = is_reparse_or_symlink(full)
+            except OSError:
+                dirnames.remove(name)
+                unexpected.append(f"{status_code} {rel}/")
+                continue
+            if is_link:
+                dirnames.remove(name)
+                if not _git_status_path_is_scratch(rel):
+                    unexpected.append(f"{status_code} {rel}/")
+                continue
+            if _git_status_path_is_scratch(rel):
+                dirnames.remove(name)
+        for name in filenames:
+            full = directory / name
+            rel = full.relative_to(worktree).as_posix()
+            clean = _clean_relative_path(rel)
+            try:
+                is_link = is_reparse_or_symlink(full)
+            except OSError:
+                unexpected.append(f"{status_code} {rel}")
+                continue
+            if not is_link and _git_status_path_is_scratch(rel):
+                continue
+            if not is_link and clean in managed:
+                saw_managed = True
+                continue
+            unexpected.append(f"{status_code} {rel}")
+    if not unexpected and not saw_managed:
+        return [f"{status_code} {dir_rel}"]
+    return unexpected
+
+
+def _unexpected_git_status(
+    worktree: Path, *, managed_files: set[str] | None = None
+) -> list[str]:
+    """Unexpected dirty/untracked/ignored entries, so a proof never vouches for a tree differing from HEAD.
+
+    Scratch/hydration ignores apply ONLY to untracked (`??`) and gitignored (`!!`) entries.  A
+    tracked file whose path happens to live under `src/node_modules/` (or another scratch-named
+    directory) is still code the proof would vouch for, so its modification/add/delete/rename must
+    always be rejected.  Arbitrary gitignored files (e.g. a leftover `generated/version.py`) are
+    reported unless they are genuine scratch paths or explicitly recorded in `managed_files`
+    (hydration-copied config/env files from `hydration_manifest.json`).
+    """
+    raw = _git(
+        worktree,
+        "status",
+        "--porcelain=v1",
+        "--untracked-files=all",
+        "--ignored=matching",
+        "--no-renames",
+        "-z",
+    )
+    managed = {
+        clean
+        for item in (managed_files or set())
+        if (clean := _clean_relative_path(item))
+    }
+    unexpected: list[str] = []
+    for entry in raw.split(b"\0"):
+        if not entry:
+            continue
+        line = os.fsdecode(entry)
         if len(line) < 4:
             if line.strip():
                 unexpected.append(line.strip())
             continue
-        if line[:2] == "??" and _git_status_path_is_scratch(line[3:]):
-            continue
-        unexpected.append(line)
+        status_code = line[:2]
+        path = line[3:].replace("\\", "/")
+        if status_code in ("??", "!!"):
+            if _git_status_path_is_scratch(path):
+                continue
+            clean = _clean_relative_path(path)
+            if managed:
+                if clean in managed:
+                    target = worktree.joinpath(*clean.split("/"))
+                    try:
+                        if not is_reparse_or_symlink(target):
+                            continue
+                    except OSError:
+                        pass
+                elif clean.endswith("/") and any(m.startswith(clean) for m in managed):
+                    unexpected.extend(
+                        _managed_ignored_dir_unexpected(worktree, clean, status_code, managed)
+                    )
+                    continue
+        unexpected.append(f"{status_code} {path}")
     return unexpected
 
 
@@ -888,6 +1136,7 @@ def _integrate_single_git_task(
             raise ValueError(
                 f"Refusing to write pending Git merge journal into redirected path: {journal_path}"
             )
+        patch_paths = _extract_patch_paths(int_wt, patch)
         write_text_atomic(
             journal_path,
             json.dumps(
@@ -896,6 +1145,7 @@ def _integrate_single_git_task(
                     "run_id": task["run_id"],
                     "task_id": task_id,
                     "parent_sha": head,
+                    "patch_paths": patch_paths,
                 },
                 ensure_ascii=False,
                 indent=2,
@@ -1520,16 +1770,34 @@ def _hydration_manifest_allowed_reparse(run_dir: Path) -> set[str]:
     return allowed
 
 
-def _non_git_snapshot_symlinks(int_wt: Path, managed_paths: set[str]) -> list[str]:
-    """Find symlinks/junctions inside a non-Git integration snapshot outside hydration-managed paths.
+def _non_git_snapshot_symlinks(
+    int_wt: Path,
+    allowed_reparse: set[str],
+    *,
+    listed: set[str] | None = None,
+) -> list[str]:
+    """Find symlinks/junctions (and unlisted `.git` dirs) inside a non-Git integration snapshot.
 
-    `snapshot_directory_hashes` and `tree_fingerprint` ignore links, so a symlink/junction created
-    inside `integration/snapshot` would otherwise be invisible to drift/state checks while letting
+    `snapshot_directory_hashes` and `tree_fingerprint` ignore links and `.git` directories, so a
+    symlink/junction (including one named `.git` or `.venv`) or an unlisted `.git` directory inside
+    `integration/snapshot` would otherwise be invisible to drift/state checks while letting
     verification read files that `apply_run_to_main` will never deliver.
     """
     found: list[str] = []
     if not int_wt.is_dir():
         return found
+    # Only paths explicitly recorded in `hydration_manifest.json` (`allowed_reparse`) may be
+    # symlinks/junctions, and `.git` is never allowed as a symlink.
+    allowed = {
+        clean
+        for raw in allowed_reparse
+        if (clean := _clean_relative_path(raw)) and ".git" not in clean.split("/")
+    }
+    listed_clean = (
+        {clean for raw in listed if (clean := _clean_relative_path(raw))}
+        if listed is not None
+        else None
+    )
 
     def _on_walk_error(exc: OSError) -> None:
         raw = exc.filename
@@ -1540,40 +1808,89 @@ def _non_git_snapshot_symlinks(int_wt: Path, managed_paths: set[str]) -> list[st
                 rel_err = os.fsdecode(raw)
         else:
             rel_err = "<walk-error>"
-        if not _is_hydration_generated(rel_err, managed_paths):
+        clean_err = _clean_relative_path(rel_err)
+        if clean_err not in allowed and not _is_hydration_managed(rel_err):
             found.append(f"{rel_err} (unreadable)")
 
     for dirpath, dirnames, filenames in os.walk(int_wt, followlinks=False, onerror=_on_walk_error):
         directory = Path(dirpath)
         for name in list(dirnames):
-            if name in _NON_GIT_BASELINE_SKIP_DIRS:
-                dirnames.remove(name)
-                continue
             full = directory / name
             rel = full.relative_to(int_wt).as_posix()
+            clean_rel = _clean_relative_path(rel)
+            # Check reparse/symlink FIRST — before `_NON_GIT_BASELINE_SKIP_DIRS` so a symlink or
+            # junction named `.git`, `.venv`, `node_modules`, or `__pycache__` is never skipped.
             try:
                 is_link = is_reparse_or_symlink(full)
             except OSError:
                 dirnames.remove(name)
-                if not _is_hydration_generated(rel, managed_paths):
+                if clean_rel not in allowed:
                     found.append(f"{rel} (symlink)")
                 continue
             if is_link:
                 dirnames.remove(name)  # never descend into a redirected directory
-                if not _is_hydration_generated(rel, managed_paths):
+                if clean_rel not in allowed:
                     found.append(f"{rel} (symlink)")
+                continue
+            if name == ".git":
+                dirnames.remove(name)
+                if listed_clean is None or not any(
+                    item == clean_rel or item.startswith(f"{clean_rel}/")
+                    for item in listed_clean
+                ):
+                    found.append(f"{rel} (unlisted .git)")
+                continue
+            if name in _NON_GIT_BASELINE_SKIP_DIRS:
+                dirnames.remove(name)
+                continue
         for name in filenames:
             full = directory / name
             rel = full.relative_to(int_wt).as_posix()
+            clean_rel = _clean_relative_path(rel)
             try:
                 is_link = is_reparse_or_symlink(full)
             except OSError:
-                if not _is_hydration_generated(rel, managed_paths):
+                if clean_rel not in allowed:
                     found.append(f"{rel} (symlink)")
                 continue
-            if is_link and not _is_hydration_generated(rel, managed_paths):
+            if is_link and clean_rel not in allowed:
                 found.append(f"{rel} (symlink)")
     return sorted(found)
+
+
+def _non_git_manifest_postimage_drift(run_dir: Path, int_wt: Path) -> list[str]:
+    """Verify every file listed in `integration/manifest.json` matches its recorded `new_sha256`."""
+    manifest_path = run_dir / "integration" / "manifest.json"
+    try:
+        if is_reparse_or_symlink(manifest_path):
+            return ["<manifest-symlink>"]
+    except OSError:
+        return ["<manifest-unreadable>"]
+    if not manifest_path.is_file():
+        return []
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ["<manifest-unreadable>"]
+    if not isinstance(data, dict) or not isinstance(data.get("files"), dict):
+        return ["<manifest-corrupt>"]
+    drift: list[str] = []
+    for rel, info in data["files"].items():
+        if not isinstance(rel, str) or not isinstance(info, dict) or "new_sha256" not in info:
+            drift.append(f"{rel} (manifest postimage mismatch)")
+            continue
+        expected_sha = info.get("new_sha256")
+        if expected_sha is not None and not isinstance(expected_sha, str):
+            drift.append(f"{rel} (manifest postimage mismatch)")
+            continue
+        try:
+            actual_sha = _sha256(_file_path(int_wt, rel))
+        except (OSError, ValueError):
+            drift.append(f"{rel} (manifest postimage mismatch)")
+            continue
+        if actual_sha != expected_sha:
+            drift.append(f"{rel} (manifest postimage mismatch)")
+    return sorted(drift)
 
 
 def _non_git_unlisted_drift(run_dir: Path, int_wt: Path) -> list[str]:
@@ -1603,7 +1920,7 @@ def _non_git_unlisted_drift(run_dir: Path, int_wt: Path) -> list[str]:
     # Hydration output is not candidate evidence: the stamp and `copied_env_files` only exist after
     # the pre-dispatch baseline was captured, so a second batch must still treat them as managed.
     hydration_managed = _hydration_manifest_copied_files(run_dir)
-    symlink_managed = hydration_managed | _hydration_manifest_allowed_reparse(run_dir)
+    allowed_reparse = _hydration_manifest_allowed_reparse(run_dir)
     drift: list[str] = []
     for rel, digest in baseline_hashes.items():
         if (
@@ -1619,8 +1936,9 @@ def _non_git_unlisted_drift(run_dir: Path, int_wt: Path) -> list[str]:
             and not _is_hydration_generated(rel, hydration_managed)
         ):
             drift.append(rel)
-    # `snapshot_directory_hashes` ignores symlinks/junctions; fail closed on any non-hydration link.
-    drift.extend(_non_git_snapshot_symlinks(int_wt, symlink_managed))
+    # `snapshot_directory_hashes` ignores symlinks/junctions and `.git` dirs; fail closed on any
+    # unapproved link or unlisted `.git` directory.
+    drift.extend(_non_git_snapshot_symlinks(int_wt, allowed_reparse, listed=listed))
     return sorted(drift)
 
 
@@ -1762,17 +2080,33 @@ def _verify_integration(
     # here so the verified non-Git `state_id` reflects the hydrated tree that checks actually see.
     preflight_error: str | None = changed_files_error
     hydration_extra_env: dict[str, str] | None = None
+    git_managed_files: set[str] = _hydration_manifest_copied_files(run_dir) if base else set()
+
+    def _check_git_dirty() -> list[str]:
+        if git_managed_files:
+            return _unexpected_git_status(int_wt_path, managed_files=git_managed_files)
+        return _unexpected_git_status(int_wt_path)
+
     if preflight_error is None:
         if not base:
             drift = _non_git_unlisted_drift(run_dir, int_wt_path)
-            if drift:
+            postimage_drift = _non_git_manifest_postimage_drift(run_dir, int_wt_path)
+            if drift or postimage_drift:
+                combined = [*drift, *postimage_drift]
+                label = (
+                    "Integration snapshot unlisted file drift vs baseline"
+                    if drift and not postimage_drift
+                    else "Integration snapshot manifest postimage drift"
+                    if postimage_drift and not drift
+                    else "Integration snapshot unlisted and manifest postimage drift"
+                )
                 preflight_error = (
-                    "Integration snapshot unlisted file drift vs baseline: "
-                    + ", ".join(drift[:10])
-                    + (" ..." if len(drift) > 10 else "")
+                    f"{label}: "
+                    + ", ".join(combined[:10])
+                    + (" ..." if len(combined) > 10 else "")
                 )
         else:
-            dirty = _unexpected_git_status(int_wt_path)
+            dirty = _check_git_dirty()
             if dirty:
                 preflight_error = (
                     "Integration worktree is dirty or contains unexpected untracked files before "
@@ -1791,6 +2125,11 @@ def _verify_integration(
         if not hydration.ok:
             preflight_error = f"Integration hydration failed: {hydration.error}"
         elif base:
+            git_managed_files = _hydration_manifest_copied_files(run_dir) | {
+                clean
+                for item in hydration.copied_env_files
+                if (clean := _clean_relative_path(item))
+            }
             # Hydration must never move HEAD: checks would then run against a different commit than
             # the `state_id` this proof is keyed to.
             try:
@@ -1805,7 +2144,7 @@ def _verify_integration(
                         f"({expected_head[:12]} -> {hydrated_head[:12]}); refusing to vouch for a "
                         "tree that differs from the verified commit."
                     )
-                elif (dirty := _unexpected_git_status(int_wt_path)):
+                elif (dirty := _check_git_dirty()):
                     preflight_error = (
                         "Hydration modified tracked files or created unexpected untracked files in the "
                         "integration worktree; refusing to vouch for a tree that differs from HEAD: "
@@ -1828,12 +2167,11 @@ def _verify_integration(
                 if rel not in pre_hydrate
                 and not _is_hydration_generated(rel, hydration_managed)
             )
-            symlink_managed = (
-                hydration_managed
-                | _hydration_manifest_allowed_reparse(run_dir)
+            allowed_reparse = (
+                _hydration_manifest_allowed_reparse(run_dir)
                 | set(hydration.allowed_reparse)
             )
-            created_symlinks = _non_git_snapshot_symlinks(int_wt_path, symlink_managed)
+            created_symlinks = _non_git_snapshot_symlinks(int_wt_path, allowed_reparse)
             if mutated or created or created_symlinks:
                 unexpected = [*mutated, *created, *created_symlinks]
                 post_state = _integration_state_id(run_dir, int_wt_path, git=False)
@@ -1938,7 +2276,7 @@ def _verify_integration(
                 details.append(f"unrestored_artifacts={ver.unrestored_artifacts}")
             outcome.verification_detail = "Integration verification failed (" + ", ".join(details) + ")"
         if outcome.verification_passed and base:
-            dirty_after = _unexpected_git_status(int_wt_path)
+            dirty_after = _check_git_dirty()
             if dirty_after:
                 outcome.verification_passed = False
                 outcome.verification_detail = (
@@ -2020,7 +2358,7 @@ def _verify_integration(
         elif base:
             try:
                 final_head = _git_revision(int_wt_path)
-                final_dirty = _unexpected_git_status(int_wt_path)
+                final_dirty = _check_git_dirty()
             except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
                 outcome.verification_passed = False
                 outcome.verification_detail = (
@@ -2042,17 +2380,18 @@ def _verify_integration(
                         + "; ".join(final_dirty[:10]) + (" ..." if len(final_dirty) > 10 else "")
                     )
         else:
-            # Non-Git runs have no HEAD to compare: recompute the isolation check and the snapshot
-            # state id (`manifest` + full tree fingerprint).  A parallel hook that edits a normal
-            # source file inside `integration/snapshot` after checks must never be signed green.
+            # Non-Git runs have no HEAD to compare: recompute the isolation check, manifest
+            # postimage integrity, unauthorized symlinks, and the snapshot state id (`manifest` +
+            # full tree fingerprint).  A parallel hook that edits a normal source file inside
+            # `integration/snapshot` after checks must never be signed green.
             try:
                 final_isolation_error = _non_git_worktree_error(project_root, run_dir, int_wt_path)
                 final_state_id = _integration_state_id(run_dir, int_wt_path, git=False)
                 final_symlinks = _non_git_snapshot_symlinks(
                     int_wt_path,
-                    _hydration_manifest_copied_files(run_dir)
-                    | _hydration_manifest_allowed_reparse(run_dir),
+                    _hydration_manifest_allowed_reparse(run_dir),
                 )
+                final_postimage_drift = _non_git_manifest_postimage_drift(run_dir, int_wt_path)
             except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
                 outcome.verification_passed = False
                 outcome.verification_detail = (
@@ -2073,6 +2412,14 @@ def _verify_integration(
                         "non-Git integration snapshot; refusing to sign the proof: "
                         + ", ".join(final_symlinks[:10])
                         + (" ..." if len(final_symlinks) > 10 else "")
+                    )
+                elif final_postimage_drift:
+                    outcome.verification_passed = False
+                    outcome.verification_detail = (
+                        "Integration checks or parallel hook mutated manifest-listed files in the "
+                        "non-Git integration snapshot; refusing to sign the proof: "
+                        + ", ".join(final_postimage_drift[:10])
+                        + (" ..." if len(final_postimage_drift) > 10 else "")
                     )
                 elif final_state_id == "unknown" or final_state_id != state_id:
                     outcome.verification_passed = False
@@ -2365,11 +2712,9 @@ def _integration_state_id(run_dir: Path, integration_worktree: Path, *, git: boo
             _integration_dir_reparse_error(run_dir) is None
             and not is_reparse_or_symlink(integration_worktree)
         ):
-            managed = (
-                _hydration_manifest_copied_files(run_dir)
-                | _hydration_manifest_allowed_reparse(run_dir)
+            links = _non_git_snapshot_symlinks(
+                integration_worktree, _hydration_manifest_allowed_reparse(run_dir)
             )
-            links = _non_git_snapshot_symlinks(integration_worktree, managed)
             if links:
                 link_hash = hashlib.sha256()
                 for entry in links:

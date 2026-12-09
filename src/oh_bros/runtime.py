@@ -55,6 +55,8 @@ from oh_bros.workspace.integrator import (
     IntegrationOutcome,
     _collect_integration_checks,
     _git,
+    _hydration_manifest_allowed_reparse,
+    _hydration_manifest_copied_files,
     _integrated_changed_files,
     _integrated_write_tasks,
     _integration_state_id,
@@ -144,6 +146,59 @@ _GIT_BASE85_ALPHABET = (
 _GIT_BASE85_DECODE: dict[str, int] = {ch: idx for idx, ch in enumerate(_GIT_BASE85_ALPHABET)}
 _MAX_BINARY_STANZA_INFLATED_BYTES = 64 * 1024 * 1024
 _DOC_ONLY_SUFFIXES = frozenset({".md", ".markdown", ".rst", ".txt", ".adoc"})
+_BINARY_ASSET_SUFFIXES = frozenset(
+    {
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".gif",
+        ".webp",
+        ".ico",
+        ".bmp",
+        ".tif",
+        ".tiff",
+        ".pdf",
+        ".woff",
+        ".woff2",
+        ".ttf",
+        ".otf",
+        ".eot",
+        ".bin",
+        ".raw",
+        ".dat",
+        ".zip",
+        ".gz",
+        ".tar",
+        ".tgz",
+        ".bz2",
+        ".xz",
+        ".7z",
+        ".mp3",
+        ".mp4",
+        ".wav",
+        ".ogg",
+        ".webm",
+        ".avi",
+        ".mov",
+        ".wasm",
+        ".pyc",
+        ".pyo",
+        ".so",
+        ".dll",
+        ".dylib",
+        ".exe",
+        ".sqlite",
+        ".db",
+        ".parquet",
+        ".feather",
+        ".arrow",
+        ".npy",
+        ".npz",
+        ".pkl",
+        ".onnx",
+        ".pt",
+    }
+)
 _PATHS_OVERRIDE_LOCK = RLock()
 _PREPARE_ENV_LOCK = _PATHS_OVERRIDE_LOCK
 _RISK_RANK: dict[RiskLevel, int] = {
@@ -359,9 +414,89 @@ def _is_untracked_scratch_path(path: str) -> bool:
     return parts[-1] in _GIT_UNTRACKED_SCRATCH_FILES
 
 
-def _git_worktree_unclean(worktree: Path) -> list[str]:
-    """Return unexpected tracked changes or untracked non-scratch files in a Git integration worktree."""
-    raw = _git(worktree, "status", "--porcelain=v1", "--untracked-files=all", "--no-renames", "-z")
+def _load_hydration_managed_paths(run_dir: Path | None) -> tuple[set[str], set[str]]:
+    """Return `(copied_files, allowed_reparse_paths)` recorded in `hydration_manifest.json`."""
+    if run_dir is None:
+        return set(), set()
+    copied = {
+        norm
+        for raw in _hydration_manifest_copied_files(run_dir)
+        if (norm := _normalize_rel(raw).rstrip("/")) and Path(norm).name != _DEFERRED_MARKER
+    }
+    reparse = {
+        norm
+        for raw in _hydration_manifest_allowed_reparse(run_dir)
+        if (norm := _normalize_rel(raw).rstrip("/")) and Path(norm).name != _DEFERRED_MARKER
+    }
+    return copied, reparse
+
+
+def _is_hydration_managed_path(
+    worktree: Path,
+    rel_path: str,
+    copied_files: set[str],
+    allowed_reparse: set[str],
+) -> bool:
+    if not copied_files and not allowed_reparse:
+        return False
+    norm = _normalize_rel(rel_path)
+    if not norm:
+        return False
+    is_dir_entry = norm.endswith("/")
+    clean = norm.rstrip("/")
+    if not clean or clean == ".." or clean.startswith("../") or Path(clean).name == _DEFERRED_MARKER:
+        return False
+    if clean in allowed_reparse or any(clean.startswith(f"{d}/") for d in allowed_reparse):
+        return True
+    if not is_dir_entry:
+        return clean in copied_files and not _is_symlink_or_reparse(worktree / clean)
+    prefix = f"{clean}/"
+    has_managed_child = any(p.startswith(prefix) for p in copied_files) or any(
+        d.startswith(prefix) for d in allowed_reparse
+    )
+    if not has_managed_child:
+        return False
+    dir_path = worktree / clean
+    if not dir_path.is_dir():
+        return False
+    found_any = False
+    for root, dirs, files in os.walk(dir_path, followlinks=False):
+        root_p = Path(root)
+        kept_dirs: list[str] = []
+        for dname in dirs:
+            dpath = root_p / dname
+            drel = dpath.relative_to(worktree).as_posix()
+            if _is_untracked_scratch_path(drel) or drel in allowed_reparse:
+                found_any = True
+                continue
+            if _is_symlink_or_reparse(dpath):
+                return False
+            kept_dirs.append(dname)
+        dirs[:] = kept_dirs
+        for fname in files:
+            fpath = root_p / fname
+            frel = fpath.relative_to(worktree).as_posix()
+            found_any = True
+            if _is_untracked_scratch_path(frel) or frel in allowed_reparse:
+                continue
+            if frel in copied_files and not _is_symlink_or_reparse(fpath):
+                continue
+            return False
+    return found_any
+
+
+def _git_worktree_unclean(worktree: Path, *, run_dir: Path | None = None) -> list[str]:
+    """Return unexpected tracked changes or untracked/ignored non-scratch files in a Git integration worktree."""
+    raw = _git(
+        worktree,
+        "status",
+        "--porcelain=v1",
+        "--untracked-files=all",
+        "--ignored=matching",
+        "--no-renames",
+        "-z",
+    )
+    copied_files, allowed_reparse = _load_hydration_managed_paths(run_dir)
     unclean: list[str] = []
     for entry_bytes in raw.split(b"\0"):
         if not entry_bytes:
@@ -374,11 +509,14 @@ def _git_worktree_unclean(worktree: Path) -> list[str]:
         status_code = entry[:2]
         rel_path = entry[3:]
         # Never ignore tracked modifications/additions/deletions, even inside scratch dirs.
-        if status_code != "??":
+        if status_code not in ("??", "!!"):
             unclean.append(entry)
             continue
-        if not _is_untracked_scratch_path(rel_path):
-            unclean.append(entry)
+        if _is_untracked_scratch_path(rel_path):
+            continue
+        if _is_hydration_managed_path(worktree, rel_path, copied_files, allowed_reparse):
+            continue
+        unclean.append(entry)
     return unclean
 
 
@@ -445,6 +583,13 @@ def _is_doc_only_path(rel: str) -> bool:
     if not norm:
         return False
     return Path(norm).suffix in _DOC_ONLY_SUFFIXES
+
+
+def _is_binary_asset_path(rel: str) -> bool:
+    norm = _normalize_rel(rel).lower()
+    if not norm:
+        return False
+    return Path(norm).suffix in _BINARY_ASSET_SUFFIXES
 
 
 def _is_empty_blob_oid(oid: str) -> bool:
@@ -747,6 +892,51 @@ def _diff_section_has_body(section: str) -> bool:
     if has_new_file_mode or has_deleted_file_mode:
         return False
     return pure_rename or pure_chmod
+
+
+def _diff_section_is_binary(section: str) -> bool:
+    """Return True iff a per-file diff section uses Git binary diff format instead of text hunks."""
+    if not section:
+        return False
+    lines = section[:-1].split("\n") if section.endswith("\n") else section.split("\n")
+    lines = [line[:-1] if line.endswith("\r") else line for line in lines]
+    in_hunk = False
+    old_rem = 0
+    new_rem = 0
+    for raw in lines:
+        if in_hunk and (old_rem > 0 or new_rem > 0):
+            if raw.startswith("\\"):
+                continue
+            prefix = raw[:1]
+            if prefix == "+":
+                new_rem -= 1
+                if old_rem <= 0 and new_rem <= 0:
+                    in_hunk = False
+                continue
+            if prefix == "-":
+                old_rem -= 1
+                if old_rem <= 0 and new_rem <= 0:
+                    in_hunk = False
+                continue
+            if prefix == " ":
+                old_rem -= 1
+                new_rem -= 1
+                if old_rem <= 0 and new_rem <= 0:
+                    in_hunk = False
+                continue
+            in_hunk = False
+            old_rem = new_rem = 0
+        hunk_m = _HUNK_COUNT_RE.match(raw)
+        if hunk_m is not None:
+            old_count_str = hunk_m.group("old_count")
+            new_count_str = hunk_m.group("new_count")
+            old_rem = int(old_count_str) if old_count_str is not None else 1
+            new_rem = int(new_count_str) if new_count_str is not None else 1
+            in_hunk = old_rem > 0 or new_rem > 0
+            continue
+        if _BINARY_FILES_RE.match(raw) is not None or raw == "GIT binary patch":
+            return True
+    return False
 
 
 def _proof_row_fingerprint(proof_row: Mapping[str, Any]) -> str:
@@ -1244,7 +1434,10 @@ def detect_one_way_door(
     task_id = str(task_row.get("task_id") or "")
     state = str(task_row.get("state") or "")
     claimed_status = _extract_claimed_status(task_row, claimed)
-    if claimed_status == "needs_decision" and state != TaskState.NEEDS_DECISION.value:
+    row_claimed_status = _extract_claimed_status(task_row, None) if claimed is not None else claimed_status
+    if (
+        claimed_status == "needs_decision" or row_claimed_status == "needs_decision"
+    ) and state != TaskState.NEEDS_DECISION.value:
         return OneWayDoorInterrupt(
             reason="needs_decision",
             task_id=task_id,
@@ -1403,10 +1596,22 @@ def detect_one_way_door(
                 if ev_ref and ev_ref not in evidence_paths:
                     evidence_paths.append(ev_ref)
 
-        # Fail closed when diff evidence is missing, unreadable, truncated (header-only), or only
-        # partially covers changed non-doc files so an uninspected A1/A3 edit can never slip past.
+        # Fail closed when diff evidence is missing, unreadable, truncated (header-only), uses
+        # opaque binary diff format on non-asset source/config files, or only partially covers
+        # changed non-doc files so an uninspected A1/A3 edit can never slip past.
+        uninspectable_binary_files = [
+            fpath
+            for fpath, fsection in per_file_diffs.items()
+            if _diff_section_is_binary(fsection)
+            and not _is_doc_only_path(fpath)
+            and not _is_binary_asset_path(fpath)
+            and not _path_is_contracted(fpath, contract_paths)
+        ]
+        uninspectable_binary_set = set(uninspectable_binary_files)
         covered_diff_files = {
-            fpath for fpath, fsection in per_file_diffs.items() if _diff_section_has_body(fsection)
+            fpath
+            for fpath, fsection in per_file_diffs.items()
+            if _diff_section_has_body(fsection) and fpath not in uninspectable_binary_set
         }
         uncontracted_observed = [p for p in observed_files if not _path_is_contracted(p, contract_paths)]
         uncovered_observed = [p for p in observed_files if p not in covered_diff_files]
@@ -1426,42 +1631,57 @@ def detect_one_way_door(
         has_diff_text = bool(effective_diff.strip())
         missing_diff_evidence = (
             brief.access == AccessMode.WRITE
-            and bool(observed_files)
             and ast_outcome is None
             and (
-                diff_artifact_unreadable
+                bool(uninspectable_binary_files)
                 or (
-                    not has_diff_text
+                    bool(observed_files)
                     and (
-                        (observed is not None and bool(observed.diff_artifact_ref))
-                        or (has_unverified_ast_event and bool(uncontracted_observed))
-                        or (bool(uncovered_uncontracted_non_doc) and not trigger_ids)
-                    )
-                )
-                or (
-                    has_diff_text
-                    and (
-                        bool(uncovered_diff_non_doc)
-                        or bool(uncovered_uncontracted_non_doc)
-                        or (has_unverified_ast_event and bool(uncovered_uncontracted))
+                        diff_artifact_unreadable
+                        or (
+                            not has_diff_text
+                            and (
+                                (observed is not None and bool(observed.diff_artifact_ref))
+                                or (has_unverified_ast_event and bool(uncontracted_observed))
+                                or (bool(uncovered_uncontracted_non_doc) and not trigger_ids)
+                            )
+                        )
+                        or (
+                            has_diff_text
+                            and (
+                                bool(uncovered_diff_non_doc)
+                                or bool(uncovered_uncontracted_non_doc)
+                                or (has_unverified_ast_event and bool(uncovered_uncontracted))
+                            )
+                        )
                     )
                 )
             )
         )
         if missing_diff_evidence:
             uncovered_report = (
-                uncovered_diff_non_doc or uncovered_uncontracted_non_doc or uncovered_observed
+                uncovered_diff_non_doc
+                or uncovered_uncontracted_non_doc
+                or uninspectable_binary_files
+                or uncovered_observed
+            )
+            detail = (
+                "Binary diff on uncontracted non-asset source file cannot be AST-inspected; "
+                "cannot verify A1/A3 boundaries."
+                if uninspectable_binary_files
+                else "Missing, unreadable, or incomplete diff evidence for write task; cannot verify A1/A3 boundaries."
             )
             return OneWayDoorInterrupt(
                 reason="uncontracted_api_or_security",
                 task_id=task_id,
-                detail="Missing, unreadable, or incomplete diff evidence for write task; cannot verify A1/A3 boundaries.",
+                detail=detail,
                 escalation_payload={
                     "missing_diff_evidence": True,
                     "diff_artifact_unreadable": diff_artifact_unreadable,
                     "observed_paths": observed_files,
                     "uncovered_paths": uncovered_report,
-                    "uncontracted_paths": uncontracted_observed,
+                    "uncontracted_paths": uncontracted_observed or uninspectable_binary_files,
+                    "uninspectable_binary_paths": uninspectable_binary_files,
                     "contract_paths": list(contract_paths),
                 },
             )
@@ -1678,16 +1898,24 @@ class AutonomousDagRuntime:
             conflict_tids: list[str] = []
             if tid:
                 conflict_tids.append(tid)
-            raw_conflicts = interrupt.escalation_payload.get("conflicts")
-            if isinstance(raw_conflicts, list):
-                for entry in raw_conflicts:
-                    if isinstance(entry, Mapping) and entry.get("task_id"):
-                        ctid = str(entry["task_id"])
-                        if ctid not in conflict_tids:
-                            conflict_tids.append(ctid)
+            raw_conflicts = interrupt.escalation_payload.get("conflicts") or []
+            if not isinstance(raw_conflicts, list):
+                return False
+            for entry in raw_conflicts:
+                if isinstance(entry, Mapping):
+                    raw_ctid = entry.get("task_id")
+                    ctid = raw_ctid.strip() if isinstance(raw_ctid, str) else ""
+                elif isinstance(entry, str):
+                    ctid = entry.strip()
+                else:
+                    return False
+                if not ctid:
+                    return False
+                if ctid not in conflict_tids:
+                    conflict_tids.append(ctid)
             if not conflict_tids:
                 return False
-            return any(
+            return all(
                 (row := by_tid.get(ctid)) is not None
                 and (
                     str(row.get("state") or "")
@@ -2878,6 +3106,7 @@ class AutonomousDagRuntime:
                     workers,
                     ledger=ledger,
                     contract_paths=contract_paths,
+                    run_id=run_id,
                     clock=clock,
                     on_task_complete=lambda: self._stamp_and_save(
                         state, plan, task_map, paths, clock, verified_checkpoint=verified_checkpoint
@@ -2893,6 +3122,24 @@ class AutonomousDagRuntime:
                 for sid in to_execute:
                     tid = task_map[sid]
                     result = wave_results.get(tid)
+                    if result is not None and (result.task_id != tid or result.run_id != run_id):
+                        clock.add(phase)
+                        return self._interrupt(
+                            state,
+                            plan,
+                            task_map,
+                            paths,
+                            clock,
+                            OneWayDoorInterrupt(
+                                reason="delivery_gate_unmet",
+                                task_id=tid,
+                                detail=(
+                                    "Executor returned mismatched result identity "
+                                    f"(expected task_id={tid!r} run_id={run_id!r}, "
+                                    f"got task_id={result.task_id!r} run_id={result.run_id!r})."
+                                ),
+                            ),
+                        )
                     if result is None or result.state != TaskState.SUCCEEDED:
                         clock.add(phase)
                         return self._interrupt(
@@ -3277,6 +3524,7 @@ class AutonomousDagRuntime:
         *,
         ledger: Ledger,
         contract_paths: Sequence[str],
+        run_id: str | None = None,
         clock: _RuntimeClock | None = None,
         on_task_complete: Callable[[], None] | None = None,
     ) -> tuple[dict[str, TaskExecutionResult], dict[str, dict[str, Any]], OneWayDoorInterrupt | None]:
@@ -3358,6 +3606,14 @@ class AutonomousDagRuntime:
                                 in_flight.pop(pending_fut, None)
                         continue
                     except BaseException:
+                        pending.clear()
+                        for pending_fut in list(in_flight):
+                            if pending_fut.cancel():
+                                in_flight.pop(pending_fut, None)
+                        if in_flight:
+                            settled, _ = wait(in_flight, timeout=min(0.5, _FAILURE_PEER_GRACE_S))
+                            for settled_fut in settled:
+                                in_flight.pop(settled_fut, None)
                         if clock is not None:
                             clock.add(wave_mark)
                             wave_mark = clock.mark()
@@ -3365,9 +3621,146 @@ class AutonomousDagRuntime:
                             on_task_complete()
                         raise
 
-                    results[tid] = res
                     row = ledger.get_task(tid) or {}
                     rows_by_tid[tid] = row
+                    expected_run_id = (run_id or str(row.get("run_id") or "")).strip()
+                    res_task_id = str(getattr(res, "task_id", "") or "").strip() if res is not None else ""
+                    res_run_id = str(getattr(res, "run_id", "") or "").strip() if res is not None else ""
+                    res_attempt = getattr(res, "attempt", None) if res is not None else None
+                    raw_row_attempt = row.get("attempt")
+                    row_attempt: int | None = (
+                        raw_row_attempt
+                        if isinstance(raw_row_attempt, int)
+                        and not isinstance(raw_row_attempt, bool)
+                        and raw_row_attempt > 0
+                        else None
+                    )
+                    res_obs = getattr(res, "observed", None) if res is not None else None
+                    raw_obs_dict: Any = (
+                        res_obs.model_dump(mode="python")
+                        if isinstance(res_obs, ObservedReport)
+                        else res_obs
+                    )
+                    obs_valid = _is_valid_raw_observed(raw_obs_dict)
+                    row_state = str(row.get("state") or "")
+                    row_claimed_status = _extract_claimed_status(row, None)
+
+                    if res is None or res_task_id != tid or (expected_run_id and res_run_id != expected_run_id):
+                        interrupts.append(
+                            (
+                                idx,
+                                OneWayDoorInterrupt(
+                                    reason="delivery_gate_unmet",
+                                    task_id=tid,
+                                    detail=(
+                                        "Executor returned mismatched result identity "
+                                        f"(expected task_id={tid!r} run_id={expected_run_id!r}, "
+                                        f"got task_id={res_task_id!r} run_id={res_run_id!r})."
+                                    ),
+                                    escalation_payload={
+                                        "expected_task_id": tid,
+                                        "expected_run_id": expected_run_id,
+                                        "got_task_id": res_task_id,
+                                        "got_run_id": res_run_id,
+                                        "row_state": row_state,
+                                        "row_claimed_status": row_claimed_status,
+                                    },
+                                ),
+                            )
+                        )
+                        stop_dispatch = True
+                        immediate_owd = True
+                        pending.clear()
+                        for pending_fut in list(in_flight):
+                            if pending_fut.cancel():
+                                in_flight.pop(pending_fut, None)
+                        continue
+
+                    if row_state == TaskState.NEEDS_DECISION.value or row_claimed_status == "needs_decision":
+                        nd_payload: dict[str, Any] = {"state": row_state}
+                        if row_claimed_status == "needs_decision":
+                            nd_payload["claimed_status"] = "needs_decision"
+                        interrupts.append(
+                            (
+                                idx,
+                                OneWayDoorInterrupt(
+                                    reason="needs_decision",
+                                    task_id=tid,
+                                    detail=(
+                                        "Task reported needs_decision; explicit operator input is required."
+                                        if row_state == TaskState.NEEDS_DECISION.value
+                                        else "Task claimed.status is needs_decision; explicit operator input is required."
+                                    ),
+                                    escalation_payload=nd_payload,
+                                ),
+                            )
+                        )
+                        stop_dispatch = True
+                        immediate_owd = True
+                        pending.clear()
+                        for pending_fut in list(in_flight):
+                            if pending_fut.cancel():
+                                in_flight.pop(pending_fut, None)
+                        continue
+
+                    if row_attempt is not None and (
+                        not isinstance(res_attempt, int)
+                        or isinstance(res_attempt, bool)
+                        or res_attempt != row_attempt
+                    ):
+                        interrupts.append(
+                            (
+                                idx,
+                                OneWayDoorInterrupt(
+                                    reason="delivery_gate_unmet",
+                                    task_id=tid,
+                                    detail=(
+                                        "Executor returned mismatched attempt "
+                                        f"(expected attempt={row_attempt!r}, got attempt={res_attempt!r})."
+                                    ),
+                                    escalation_payload={
+                                        "expected_attempt": row_attempt,
+                                        "got_attempt": res_attempt,
+                                        "row_state": row_state,
+                                    },
+                                ),
+                            )
+                        )
+                        stop_dispatch = True
+                        immediate_owd = True
+                        pending.clear()
+                        for pending_fut in list(in_flight):
+                            if pending_fut.cancel():
+                                in_flight.pop(pending_fut, None)
+                        continue
+
+                    if not obs_valid:
+                        interrupts.append(
+                            (
+                                idx,
+                                OneWayDoorInterrupt(
+                                    reason="delivery_gate_unmet",
+                                    task_id=tid,
+                                    detail=(
+                                        "Executor returned missing or invalid observed report; "
+                                        "refusing auto-accept without valid observed evidence."
+                                    ),
+                                    escalation_payload={
+                                        "row_state": row_state,
+                                        "attempt": row_attempt,
+                                    },
+                                ),
+                            )
+                        )
+                        stop_dispatch = True
+                        immediate_owd = True
+                        pending.clear()
+                        for pending_fut in list(in_flight):
+                            if pending_fut.cancel():
+                                in_flight.pop(pending_fut, None)
+                        continue
+
+                    results[tid] = res
                     owd = cls._inspect_row_for_interrupt(
                         task_id=tid,
                         row=row,
@@ -3509,7 +3902,7 @@ class AutonomousDagRuntime:
                     f"integration_head changed: expected {expected_head}, got {current_head}",
                 )
             try:
-                unclean = _git_worktree_unclean(int_wt)
+                unclean = _git_worktree_unclean(int_wt, run_dir=run_dir)
             except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
                 return False, {}, f"unable to inspect integration worktree status: {exc}"
             if unclean:

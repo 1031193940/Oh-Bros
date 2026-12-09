@@ -5018,4 +5018,553 @@ def test_r8_non_git_cli_dependants_check_snapshot_budget_before_hashing(
     assert digest_spy.call_count == 0
 
 
+# ── Codex Part B Round-9 Blind Review Regressions ────────────────────────────
+
+
+def test_r9_git_native_submit_ignores_untouched_hydrated_file_and_keeps_it_for_checks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+
+    from oh_bros import native_verify
+    from oh_bros.contracts import AcceptanceCriterion, ClaimedReport, DecisionKind, TaskExecutionResult
+    from oh_bros.workspace.integrator import integrate_accepted_tasks
+
+    monkeypatch.delenv("OH_BROS_WORKER_DEPTH", raising=False)
+    paths = resolve_paths()
+    ensure_dirs(paths)
+    ledger = Ledger(paths.db_path)
+
+    git_repo = tmp_path / "git_r9_submit_hydrated"
+    git_repo.mkdir()
+    for cmd in (
+        ["git", "init"],
+        ["git", "config", "user.email", "test@example.com"],
+        ["git", "config", "user.name", "Test"],
+    ):
+        subprocess.run(cmd, cwd=git_repo, check=True, capture_output=True)
+    (git_repo / "base.txt").write_text("v0\n", encoding="utf-8")
+    hydrate_cmd = (
+        f'"{sys.executable}" -c '
+        '"from pathlib import Path; Path(\'generated.txt\').write_text(\'hydrated-v1\\n\', encoding=\'utf-8\')"'
+    )
+    (git_repo / ".oh-bros.yaml").write_text(
+        "version: 1\n"
+        "hydration:\n"
+        "  mode: custom\n"
+        "  custom_commands:\n"
+        f"    - {json.dumps(hydrate_cmd)}\n"
+        "verification:\n"
+        "  baseline_required: false\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", "."], cwd=git_repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "H1"], cwd=git_repo, check=True, capture_output=True)
+    h1_sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=git_repo, check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+    run_id = "r-r9-git-submit-hydrated"
+    check_cmd = (
+        f'"{sys.executable}" -c '
+        '"from pathlib import Path; '
+        "assert Path('generated.txt').read_text(encoding='utf-8') == 'hydrated-v1\\n'; "
+        "assert Path('b.py').read_text(encoding='utf-8').strip() == 'B = 1'\""
+    )
+    brief_b = TaskBrief(
+        goal="Edit b.py while relying on hydrated generated.txt",
+        access=AccessMode.WRITE,
+        write_scope=["b.py"],
+        acceptance_criteria=[
+            AcceptanceCriterion(id="AC-1", text="generated.txt preserved during check", check=check_cmd)
+        ],
+    )
+    row_b, _ = ledger.prepare_task(
+        run_id=run_id,
+        request_id="r9-git-submit-clean",
+        project_root=str(git_repo),
+        brief=brief_b,
+        agent_id="native:self",
+        family="google",
+        model="gemini",
+        effort="high",
+        base_commit=h1_sha,
+    )
+    tid_b = str(row_b["task_id"])
+    r0 = ledger.get_run(run_id)
+    assert r0 is not None
+    prep_b = native_verify.prepare_native_write_workspace(row_b, r0, brief_b, ledger=ledger, paths=paths)
+    work_b = Path(prep_b["worktree_path"])
+    assert (work_b / "generated.txt").read_text(encoding="utf-8") == "hydrated-v1\n"
+
+    # 1. Worker edits ONLY in-scope `b.py` and submits: untouched `generated.txt` MUST NOT be flagged or deleted.
+    (work_b / "b.py").write_text("B = 1\n", encoding="utf-8")
+    ledger.ack_native_task(run_id, tid_b)
+    row_b_run = ledger.get_task(tid_b)
+    assert row_b_run is not None
+    state_b, obs_b = native_verify.verify_native_write_submission(
+        row_b_run,
+        r0,
+        brief_b,
+        attempt=int(row_b_run["attempt"]),
+        raw_report="## Status\ndone\n\n## Summary\nwrote b.py",
+        files_touched=["b.py"],
+        duration_s=0.1,
+        claimed_succeeded=True,
+        ledger=ledger,
+        paths=paths,
+    )
+    assert state_b == TaskState.SUCCEEDED, obs_b.failure_detail
+    assert obs_b.scope_violations == []
+    assert obs_b.reverted_violations == []
+    assert obs_b.untracked_files == ["b.py"]
+    assert len(obs_b.checks) == 1 and obs_b.checks[0].passed is True
+    assert (work_b / "generated.txt").read_text(encoding="utf-8") == "hydrated-v1\n"
+    assert obs_b.diff_artifact_ref is not None
+    patch_text = Path(obs_b.diff_artifact_ref).read_text(encoding="utf-8")
+    assert "b.py" in patch_text
+    assert "generated.txt" not in patch_text
+
+    # Integrating task B MUST commit only `b.py` and NEVER leak `generated.txt` into the integration branch.
+    slot_b = str(next(x for x in ledger.list_active_leases() if x["task_id"] == tid_b)["slot_id"])
+    assert ledger.commit_attempt_result(
+        result=TaskExecutionResult(
+            run_id=run_id,
+            task_id=tid_b,
+            attempt=int(row_b_run["attempt"]),
+            state=state_b,
+            claimed=ClaimedReport(status="done", summary="wrote b.py", files_touched=["b.py"]),
+            observed=obs_b,
+        ),
+        slot_id=slot_b,
+    )
+    row_b_done = ledger.get_task(tid_b)
+    assert row_b_done is not None
+    ledger.record_decision(
+        run_id=run_id,
+        task_id=tid_b,
+        expected_revision=int(row_b_done["revision"]),
+        decision=DecisionKind.ACCEPT,
+        feedback="ok",
+    )
+    out_b = integrate_accepted_tasks(run_id, ledger=ledger, paths=paths, defer_verification=True)
+    assert tid_b in out_b.merged_tasks
+    assert out_b.integration_branch is not None
+    int_files = subprocess.run(
+        ["git", "ls-tree", "-r", "--name-only", out_b.integration_branch],
+        cwd=git_repo,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.splitlines()
+    assert "b.py" in int_files
+    assert "generated.txt" not in int_files
+
+    # 2. Unrestricted write_scope=[] also keeps untouched `generated.txt` strictly local (not in diff.patch or integration).
+    brief_open = TaskBrief(goal="Unrestricted edit c.py", access=AccessMode.WRITE, write_scope=[])
+    row_open, _ = ledger.prepare_task(
+        run_id=run_id,
+        request_id="r9-git-submit-open",
+        project_root=str(git_repo),
+        brief=brief_open,
+        agent_id="native:self",
+        family="google",
+        model="gemini",
+        effort="high",
+        base_commit=h1_sha,
+    )
+    tid_open = str(row_open["task_id"])
+    r_open = ledger.get_run(run_id)
+    assert r_open is not None
+    prep_open = native_verify.prepare_native_write_workspace(row_open, r_open, brief_open, ledger=ledger, paths=paths)
+    work_open = Path(prep_open["worktree_path"])
+    (work_open / "c.py").write_text("C = 1\n", encoding="utf-8")
+    ledger.ack_native_task(run_id, tid_open)
+    row_open_run = ledger.get_task(tid_open)
+    assert row_open_run is not None
+    state_open, obs_open = native_verify.verify_native_write_submission(
+        row_open_run,
+        r_open,
+        brief_open,
+        attempt=int(row_open_run["attempt"]),
+        raw_report="## Status\ndone\n\n## Summary\nwrote c.py",
+        files_touched=["c.py"],
+        duration_s=0.1,
+        claimed_succeeded=True,
+        ledger=ledger,
+        paths=paths,
+    )
+    assert state_open == TaskState.SUCCEEDED, obs_open.failure_detail
+    assert obs_open.untracked_files == ["c.py"]
+    assert obs_open.diff_artifact_ref is not None
+    assert "generated.txt" not in Path(obs_open.diff_artifact_ref).read_text(encoding="utf-8")
+    slot_open = str(next(x for x in ledger.list_active_leases() if x["task_id"] == tid_open)["slot_id"])
+    assert ledger.commit_attempt_result(
+        result=TaskExecutionResult(
+            run_id=run_id,
+            task_id=tid_open,
+            attempt=int(row_open_run["attempt"]),
+            state=state_open,
+            claimed=ClaimedReport(status="done", summary="wrote c.py", files_touched=["c.py"]),
+            observed=obs_open,
+        ),
+        slot_id=slot_open,
+    )
+    row_open_done = ledger.get_task(tid_open)
+    assert row_open_done is not None
+    ledger.record_decision(
+        run_id=run_id,
+        task_id=tid_open,
+        expected_revision=int(row_open_done["revision"]),
+        decision=DecisionKind.ACCEPT,
+        feedback="ok",
+    )
+    out_open = integrate_accepted_tasks(run_id, ledger=ledger, paths=paths, defer_verification=True)
+    assert tid_open in out_open.merged_tasks
+    int_files_after = subprocess.run(
+        ["git", "ls-tree", "-r", "--name-only", out_b.integration_branch],
+        cwd=git_repo,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.splitlines()
+    assert "c.py" in int_files_after
+    assert "generated.txt" not in int_files_after
+
+    # 3. Worker editing `generated.txt` (hash differs) MUST STILL trigger `scope_violations == ['generated.txt']` and revert it.
+    brief_tamper = TaskBrief(
+        goal="Tamper with generated.txt",
+        access=AccessMode.WRITE,
+        write_scope=["b2.py"],
+    )
+    row_tamper, _ = ledger.prepare_task(
+        run_id=run_id,
+        request_id="r9-git-submit-tamper",
+        project_root=str(git_repo),
+        brief=brief_tamper,
+        agent_id="native:self",
+        family="google",
+        model="gemini",
+        effort="high",
+        base_commit=h1_sha,
+    )
+    tid_tamper = str(row_tamper["task_id"])
+    r_tamper = ledger.get_run(run_id)
+    assert r_tamper is not None
+    prep_tamper = native_verify.prepare_native_write_workspace(
+        row_tamper, r_tamper, brief_tamper, ledger=ledger, paths=paths
+    )
+    work_tamper = Path(prep_tamper["worktree_path"])
+    (work_tamper / "b2.py").write_text("B2 = 1\n", encoding="utf-8")
+    (work_tamper / "generated.txt").write_text("worker-tampered\n", encoding="utf-8")
+    ledger.ack_native_task(run_id, tid_tamper)
+    row_tamper_run = ledger.get_task(tid_tamper)
+    assert row_tamper_run is not None
+    state_tamper, obs_tamper = native_verify.verify_native_write_submission(
+        row_tamper_run,
+        r_tamper,
+        brief_tamper,
+        attempt=int(row_tamper_run["attempt"]),
+        raw_report="## Status\ndone\n\n## Summary\nwrote b2.py",
+        files_touched=["b2.py"],
+        duration_s=0.1,
+        claimed_succeeded=True,
+        ledger=ledger,
+        paths=paths,
+    )
+    assert state_tamper == TaskState.SUCCEEDED, obs_tamper.failure_detail
+    assert obs_tamper.scope_violations == ["generated.txt"]
+    assert obs_tamper.reverted_violations == ["generated.txt"]
+    assert not (work_tamper / "generated.txt").exists()
+
+
+def test_r9_git_native_refresh_rollback_overwrites_h2_hydrated_file_with_h1_backup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+
+    from oh_bros import native_verify
+    from oh_bros.contracts import AcceptanceCriterion
+
+    monkeypatch.delenv("OH_BROS_WORKER_DEPTH", raising=False)
+    paths = resolve_paths()
+    ensure_dirs(paths)
+    ledger = Ledger(paths.db_path)
+
+    git_repo = tmp_path / "git_r9_rollback"
+    git_repo.mkdir()
+    for cmd in (
+        ["git", "init"],
+        ["git", "config", "user.email", "test@example.com"],
+        ["git", "config", "user.name", "Test"],
+    ):
+        subprocess.run(cmd, cwd=git_repo, check=True, capture_output=True)
+    (git_repo / "version.txt").write_text("v1\n", encoding="utf-8")
+    hydrate_cmd = (
+        f'"{sys.executable}" -c '
+        '"from pathlib import Path; '
+        "v = Path('version.txt').read_text(encoding='utf-8').strip(); "
+        "Path('generated.txt').write_text(v + '\\n', encoding='utf-8'); "
+        "(Path('h2_only.txt').write_text('h2\\n', encoding='utf-8') if v == 'v2' else None)\""
+    )
+    (git_repo / ".oh-bros.yaml").write_text(
+        "version: 1\n"
+        "hydration:\n"
+        "  mode: custom\n"
+        "  custom_commands:\n"
+        f"    - {json.dumps(hydrate_cmd)}\n"
+        "verification:\n"
+        "  baseline_required: true\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", "."], cwd=git_repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "H1"], cwd=git_repo, check=True, capture_output=True)
+    h1_sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=git_repo, check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+    run_id = "r-r9-git-rollback"
+    noop_check = f'"{sys.executable}" -c "import sys; sys.exit(0)"'
+    brief_a = TaskBrief(goal="Advance version.txt to v2", access=AccessMode.WRITE, write_scope=["version.txt"])
+    row_a, _ = ledger.prepare_task(
+        run_id=run_id,
+        request_id="r9-rb-a",
+        project_root=str(git_repo),
+        brief=brief_a,
+        agent_id="native:self",
+        family="google",
+        model="gemini",
+        effort="high",
+        base_commit=h1_sha,
+    )
+    tid_a = str(row_a["task_id"])
+    r0 = ledger.get_run(run_id)
+    assert r0 is not None
+    prep_a = native_verify.prepare_native_write_workspace(row_a, r0, brief_a, ledger=ledger, paths=paths)
+
+    brief_b = TaskBrief(
+        goal="Downstream B on H1",
+        access=AccessMode.WRITE,
+        write_scope=["b.py"],
+        depends_on=[tid_a],
+        acceptance_criteria=[AcceptanceCriterion(id="AC-1", text="noop", check=noop_check)],
+    )
+    row_b, _ = ledger.prepare_task(
+        run_id=run_id,
+        request_id="r9-rb-b",
+        project_root=str(git_repo),
+        brief=brief_b,
+        agent_id="native:self",
+        family="google",
+        model="gemini",
+        effort="high",
+        base_commit=h1_sha,
+    )
+    tid_b = str(row_b["task_id"])
+    prep_b = native_verify.prepare_native_write_workspace(row_b, r0, brief_b, ledger=ledger, paths=paths)
+    work_b = Path(prep_b["worktree_path"])
+    meta_b_path = Path(prep_b["prompt_path"])
+    meta_b_h1_text = meta_b_path.read_text(encoding="utf-8")
+    assert (work_b / "generated.txt").read_text(encoding="utf-8") == "v1\n"
+
+    # Upstream A integrates version.txt = "v2\n" to create H2 on the integration branch.
+    out_a = _complete_and_integrate_native_writer(
+        ledger,
+        paths,
+        run_id=run_id,
+        task_id=tid_a,
+        brief=brief_a,
+        work_dir=Path(prep_a["worktree_path"]),
+        rel_file="version.txt",
+        content="v2\n",
+    )
+    assert tid_a in out_a.merged_tasks
+
+    # During refresh of B from H1 -> H2, H2 hydration writes `generated.txt = "v2\n"` and `h2_only.txt`,
+    # then `ensure_baseline` raises. Rollback MUST overwrite `generated.txt` back to `"v1\n"`, delete `h2_only.txt`,
+    # restore HEAD == H1, and restore H1 metadata.
+    saw_h2_hydrated = False
+
+    def _fail_ensure_baseline(*args: Any, **kwargs: Any) -> Any:
+        nonlocal saw_h2_hydrated
+        assert (work_b / "generated.txt").read_text(encoding="utf-8") == "v2\n"
+        assert (work_b / "h2_only.txt").read_text(encoding="utf-8") == "h2\n"
+        saw_h2_hydrated = True
+        raise RuntimeError("baseline failed on H2")
+
+    monkeypatch.setattr(native_verify, "ensure_baseline", _fail_ensure_baseline)
+    ledger.ack_native_task(run_id, tid_b)
+    status, detail = native_verify.refresh_native_worktree_from_integration(run_id, tid_b, ledger, paths)
+    assert status == "error"
+    assert "baseline failed on H2" in detail
+    assert saw_h2_hydrated is True
+
+    head_after = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=work_b, check=True, capture_output=True, text=True
+    ).stdout.strip()
+    assert head_after == h1_sha
+    assert (work_b / "version.txt").read_text(encoding="utf-8") == "v1\n"
+    assert (work_b / "generated.txt").read_text(encoding="utf-8") == "v1\n"
+    assert not (work_b / "h2_only.txt").exists()
+    assert meta_b_path.read_text(encoding="utf-8") == meta_b_h1_text
+    row_b_after = ledger.get_task(tid_b)
+    assert row_b_after is not None and row_b_after["base_commit_used"] == h1_sha
+
+
+def test_r9_runner_checks_snapshot_budget_before_hashing_on_resume_and_post_channel_wait(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from oh_bros import native_verify
+    from oh_bros.paths import resolve_worktree_root
+
+    paths = resolve_paths()
+    ensure_dirs(paths)
+    ledger = Ledger(paths.db_path)
+
+    ng_proj = tmp_path / "ng_r9_runner_budget"
+    ng_proj.mkdir()
+    (ng_proj / "base.txt").write_text("v0\n", encoding="utf-8")
+    (ng_proj / ".oh-bros.yaml").write_text(
+        "version: 1\n"
+        "max_snapshot_bytes: 2048\n"
+        "hydration:\n"
+        "  mode: none\n"
+        "verification:\n"
+        "  baseline_required: false\n",
+        encoding="utf-8",
+    )
+
+    run_id = "r-r9-runner-ng-budget"
+    brief_a = TaskBrief(goal="NG Upstream A", access=AccessMode.WRITE, write_scope=["contracts.py"])
+    row_a, _ = ledger.prepare_task(
+        run_id=run_id,
+        request_id="r9-run-bud-a",
+        project_root=str(ng_proj),
+        brief=brief_a,
+        agent_id="native:self",
+        family="google",
+        model="gemini",
+        effort="high",
+    )
+    tid_a = str(row_a["task_id"])
+    r0 = ledger.get_run(run_id)
+    assert r0 is not None
+    prep_a = native_verify.prepare_native_write_workspace(row_a, r0, brief_a, ledger=ledger, paths=paths)
+    out_a = _complete_and_integrate_native_writer(
+        ledger,
+        paths,
+        run_id=run_id,
+        task_id=tid_a,
+        brief=brief_a,
+        work_dir=Path(prep_a["worktree_path"]),
+        rel_file="contracts.py",
+        content='VER = "v1"\n',
+    )
+    assert tid_a in out_a.merged_tasks
+    int_snap = Path(str(out_a.integration_worktree))
+
+    agent = AgentRecord(
+        agent_id="codex",
+        adapter="codex",
+        display_name="Codex",
+        family="openai",
+        vendor="openai",
+        selected_binary=sys.executable,
+        capabilities=["code_read", "code_write", "resume"],
+    )
+    ledger.save_agent_record(agent)
+
+    # 1. Resume path (`runner.py:2085`): oversized `integration/snapshot` MUST fail on budget BEFORE hashing.
+    row_resume, _ = ledger.prepare_task(
+        run_id=run_id,
+        request_id="r9-run-bud-resume",
+        project_root=str(ng_proj),
+        brief=TaskBrief(
+            goal="Resume Write Dependant",
+            access=AccessMode.WRITE,
+            write_scope=["app.py"],
+            depends_on=[tid_a],
+            session_mode="resume",
+            resume_session_id="sid-r9-resume",
+        ),
+        agent_id=agent.agent_id,
+        family=agent.family,
+        model="gpt-5",
+        effort="high",
+    )
+    tid_resume = str(row_resume["task_id"])
+    wt_root = resolve_worktree_root(ng_proj, paths=paths)
+    reuse_dir = wt_root / f"{run_id[:8]}-{tid_resume}-a1"
+    reuse_dir.mkdir(parents=True, exist_ok=True)
+    (reuse_dir / "base.txt").write_text("v0\n", encoding="utf-8")
+    (reuse_dir / "contracts.py").write_text('VER = "v1"\n', encoding="utf-8")
+    resume_task_dir = paths.runs_dir / run_id / "tasks" / tid_resume
+    resume_baseline = resume_task_dir / "baselines" / reuse_dir.name
+    resume_baseline.mkdir(parents=True, exist_ok=True)
+    (resume_baseline / "base.txt").write_text("v0\n", encoding="utf-8")
+    (resume_baseline / "contracts.py").write_text('VER = "v1"\n', encoding="utf-8")
+    (resume_task_dir / "upstream_snapshot_digest.txt").write_text("prior-digest", encoding="utf-8")
+    ledger.set_task_paths(tid_resume, prompt_path="", worktree_path=str(reuse_dir))
+
+    huge_file = int_snap / "huge.dat"
+    huge_file.write_bytes(b"X" * 4096)
+
+    digest_spy = Mock(wraps=runner._non_git_integration_snapshot_digest)
+    spawn_spy = Mock(side_effect=AssertionError("spawn_managed_process must not run on budget breach"))
+    with monkeypatch.context() as mp:
+        mp.setattr(runner, "_non_git_integration_snapshot_digest", digest_spy)
+        mp.setattr(runner, "spawn_managed_process", spawn_spy)
+        res_resume = runner.execute_task(tid_resume, paths=paths)
+    assert res_resume.state == TaskState.FAILED
+    assert res_resume.observed.failure_kind == FailureKind.CRASH
+    assert "size exceeds limit" in (res_resume.observed.failure_detail or "")
+    assert digest_spy.call_count == 0
+    assert spawn_spy.call_count == 0
+
+    # 2. Post-channel-wait path (`runner.py:2851`): `integration/snapshot` grows oversized WHILE waiting for
+    #    channel lease -> MUST abort cleanly on budget BEFORE `_non_git_integration_snapshot_digest` is called.
+    real_wait_channel = runner._wait_for_channel_lease
+    for req_id, access, write_scope in (
+        ("r9-run-bud-wait-wr", AccessMode.WRITE, ["app2.py"]),
+        ("r9-run-bud-wait-ro", AccessMode.READ_ONLY, []),
+    ):
+        if huge_file.exists():
+            huge_file.unlink()
+        row_wait, _ = ledger.prepare_task(
+            run_id=run_id,
+            request_id=req_id,
+            project_root=str(ng_proj),
+            brief=TaskBrief(
+                goal=f"Post-wait {access.value} dependant",
+                access=access,
+                write_scope=write_scope,
+                depends_on=[tid_a],
+            ),
+            agent_id=agent.agent_id,
+            family=agent.family,
+            model="gpt-5",
+            effort="high",
+        )
+        post_wait_digest_spy = Mock(wraps=runner._non_git_integration_snapshot_digest)
+        wait_spawn_spy = Mock(side_effect=AssertionError("spawn_managed_process must not run after post-wait breach"))
+
+        def _grow_snapshot_during_wait(*args: Any, **kwargs: Any) -> tuple[str | None, float]:
+            slot, waited = real_wait_channel(*args, **kwargs)
+            huge_file.write_bytes(b"X" * 4096)
+            post_wait_digest_spy.reset_mock()
+            return slot, waited
+
+        with monkeypatch.context() as mp:
+            mp.setattr(runner, "_non_git_integration_snapshot_digest", post_wait_digest_spy)
+            mp.setattr(runner, "_wait_for_channel_lease", _grow_snapshot_during_wait)
+            mp.setattr(runner, "spawn_managed_process", wait_spawn_spy)
+            res_wait = runner.execute_task(str(row_wait["task_id"]), paths=paths)
+        assert res_wait.state == TaskState.INTERRUPTED
+        assert res_wait.observed.failure_kind == FailureKind.CANCELLED
+        assert "size exceeds limit" in (res_wait.observed.failure_detail or "")
+        assert post_wait_digest_spy.call_count == 0
+        assert wait_spawn_spy.call_count == 0
+
+
+
 

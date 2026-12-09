@@ -42,6 +42,7 @@ from oh_bros.routing.ratchet import RatchetEvent
 from oh_bros.runtime import (
     AutonomousDagRuntime,
     DagRunState,
+    OneWayDoorInterrupt,
     detect_one_way_door,
 )
 from oh_bros.storage.sqlite_ledger import Ledger
@@ -2932,12 +2933,11 @@ def test_r4_rt4_non_doc_extensions_missing_diff_fail_closed_while_pure_docs_allo
     assert missing.escalation_payload.get("missing_diff_evidence") is True
     assert non_doc_path in missing.escalation_payload.get("uncovered_paths", [])
 
-    # Valid diff body (hunk or structured new/deleted/binary/rename record) covers the non-doc file cleanly.
+    # Valid diff body (hunk or structured empty new/deleted/pure-rename record) covers the non-doc file cleanly.
     valid_bodies = [
         f"diff --git a/{non_doc_path} b/{non_doc_path}\n--- a/{non_doc_path}\n+++ b/{non_doc_path}\n@@ -1,1 +1,2 @@\n a\n+b\n",
         f"diff --git a/{non_doc_path} b/{non_doc_path}\nnew file mode 100644\nindex 0000000..e69de29\n",
         f"diff --git a/{non_doc_path} b/{non_doc_path}\ndeleted file mode 100644\nindex e69de29..0000000\n",
-        f"diff --git a/{non_doc_path} b/{non_doc_path}\nBinary files a/{non_doc_path} and b/{non_doc_path} differ\n",
         f"diff --git a/old_name b/{non_doc_path}\nsimilarity index 100%\nrename from old_name\nrename to {non_doc_path}\n",
     ]
     for body in valid_bodies:
@@ -2949,6 +2949,27 @@ def test_r4_rt4_non_doc_extensions_missing_diff_fail_closed_while_pure_docs_allo
             diff_text=body,
         )
         assert ok is None
+
+    # Binary diff summaries on uncontracted non-asset source/config files fail closed (R9 #2),
+    # while genuine binary assets still pass cleanly.
+    bin_source = detect_one_way_door(
+        task_row=row,
+        observed=_obs(diff_files=[non_doc_path]),
+        brief=brief,
+        contract_paths=["pkg/other.py"],
+        diff_text=f"diff --git a/{non_doc_path} b/{non_doc_path}\nBinary files a/{non_doc_path} and b/{non_doc_path} differ\n",
+    )
+    assert bin_source is not None and bin_source.reason == "uncontracted_api_or_security"
+    assert (
+        detect_one_way_door(
+            task_row=row,
+            observed=_obs(diff_files=["assets/logo.png"]),
+            brief=TaskBrief(goal="update asset", risk=RiskLevel.LOW, write_scope=["assets/logo.png"], access=AccessMode.WRITE),
+            contract_paths=["pkg/other.py"],
+            diff_text="diff --git a/assets/logo.png b/assets/logo.png\nBinary files a/assets/logo.png and b/assets/logo.png differ\n",
+        )
+        is None
+    )
 
     # Pure doc files remain allowed without diff body.
     for doc_path in ("README.md", "CHANGELOG.markdown", "docs/guide.rst", "notes.txt", "spec.adoc"):
@@ -4053,12 +4074,18 @@ def test_r8_rt1_bare_git_binary_patch_without_payload_fails_closed():
         assert owd.escalation_payload.get("missing_diff_evidence") is True
         assert "x.py" in owd.escalation_payload.get("uncovered_paths", [])
 
-    valid_binary_sections = [
+    asset_brief = TaskBrief(
+        goal="update binary asset file",
+        risk=RiskLevel.LOW,
+        write_scope=["assets/img.bin"],
+        access=AccessMode.WRITE,
+    )
+    valid_binary_asset_sections = [
         # Real git literal 0 stanza with zlib payload + blank terminator
-        "diff --git a/x.py b/x.py\nGIT binary patch\nliteral 0\nHcmV?d00001\n\n",
+        "diff --git a/assets/img.bin b/assets/img.bin\nGIT binary patch\nliteral 0\nHcmV?d00001\n\n",
         # Real 2-stanza git diff --binary (literal 3 forward + literal 0 reverse)
         (
-            "diff --git a/x.py b/x.py\n"
+            "diff --git a/assets/img.bin b/assets/img.bin\n"
             "new file mode 100644\n"
             "index 0000000..8352675\n"
             "GIT binary patch\n"
@@ -4071,7 +4098,7 @@ def test_r8_rt1_bare_git_binary_patch_without_payload_fails_closed():
         ),
         # Real delta binary patch emitted by git diff --binary
         (
-            "diff --git a/x.py b/x.py\n"
+            "diff --git a/assets/img.bin b/assets/img.bin\n"
             "index 18a43fa..f9ecc02 100644\n"
             "GIT binary patch\n"
             "delta 21\n"
@@ -4082,18 +4109,54 @@ def test_r8_rt1_bare_git_binary_patch_without_payload_fails_closed():
             "\n"
         ),
         # Standard git binary summary line
-        "diff --git a/x.py b/x.py\nBinary files a/x.py and b/x.py differ\n",
+        "diff --git a/assets/img.bin b/assets/img.bin\nBinary files a/assets/img.bin and b/assets/img.bin differ\n",
     ]
-    for section in valid_binary_sections:
+    for section in valid_binary_asset_sections:
         assert runtime_mod._diff_section_has_body(section) is True, section
+        assert runtime_mod._diff_section_is_binary(section) is True, section
         owd = detect_one_way_door(
             task_row={"task_id": "t-r8-1-ok", "state": "succeeded"},
-            observed=_obs(diff_files=["x.py"]),
-            brief=brief,
+            observed=_obs(diff_files=["assets/img.bin"]),
+            brief=asset_brief,
             contract_paths=["other.py"],
             diff_text=section,
         )
         assert owd is None, section
+
+    # Binary diff summary or GIT binary patch on an uncontracted source file MUST fail closed.
+    api_brief = TaskBrief(
+        goal="update api module",
+        risk=RiskLevel.LOW,
+        write_scope=["api.py"],
+        access=AccessMode.WRITE,
+    )
+    source_binary_sections = [
+        "diff --git a/api.py b/api.py\nBinary files a/api.py and b/api.py differ\n",
+        (
+            "diff --git a/api.py b/api.py\n"
+            "new file mode 100644\n"
+            "index 0000000..8352675\n"
+            "GIT binary patch\n"
+            "literal 3\n"
+            "KcmZQzWC8#H2LJ>B\n"
+            "\n"
+            "literal 0\n"
+            "HcmV?d00001\n"
+            "\n"
+        ),
+    ]
+    for section in source_binary_sections:
+        assert runtime_mod._diff_section_has_body(section) is True, section
+        assert runtime_mod._diff_section_is_binary(section) is True, section
+        owd = detect_one_way_door(
+            task_row={"task_id": "t-r8-1-src-bin", "state": "succeeded"},
+            observed=_obs(diff_files=["api.py"]),
+            brief=api_brief,
+            contract_paths=["other.py"],
+            diff_text=section,
+        )
+        assert owd is not None and owd.reason == "uncontracted_api_or_security", section
+        assert "api.py" in owd.escalation_payload.get("uninspectable_binary_paths", [])
 
 
 # ── R8 #2: _parse_stored_result rejects mismatched task_id or run_id ─────────
@@ -4357,3 +4420,509 @@ def test_r8_rt3_resume_clears_merge_conflict_when_task_is_accepted_and_integrate
     # Subsequent resume stays completed_ready_for_apply.
     stable = runtime.resume_run(run_id, ledger=db, paths=paths, executor_fn=execute, max_workers=1)
     assert stable.status == "completed_ready_for_apply" and stable.batch_verified is True
+
+
+# ── R9 #1: Live executor_fn mismatched identity / ledger needs_decision guard ─
+
+
+def test_r9_rt1_live_executor_mismatched_task_id_interrupts_instead_of_accepting(repo, tmp_path):
+    db, paths = harness.db(), resolve_paths()
+    runtime = AutonomousDagRuntime()
+
+    # Case (a): Dispatched task A commits claimed.status="needs_decision" in ledger,
+    # while live executor_fn(tid_A) returns task B's succeeded/done TaskExecutionResult.
+    run_id = "r-r9-rt1-cross-task"
+    s_a = _slice("slice_a", write_scope=["a.txt"])
+    s_b = _slice("slice_b", write_scope=["b.txt"])
+    plan = validate_and_partition_feature(
+        run_id=run_id, project_root=str(repo), objective="live executor identity guard", slices=[s_a, s_b]
+    )
+    t_a = _prepare_slice_task(db, run_id=run_id, request_id="slice_a", project_root=repo, module=s_a)
+    t_b = _prepare_slice_task(db, run_id=run_id, request_id="slice_b", project_root=repo, module=s_b)
+    tid_a, tid_b = str(t_a["task_id"]), str(t_b["task_id"])
+    shutil.copytree(repo, paths.runs_dir / run_id / "baseline_snapshot", dirs_exist_ok=True)
+
+    wt_b = tmp_path / "wt-r9-1-b"
+    shutil.copytree(repo, wt_b)
+    res_b = _commit_worker_result(
+        db,
+        run_id=run_id,
+        task_id=tid_b,
+        worker_dir=wt_b,
+        write_files={"b.txt": "ok\n"},
+        state=TaskState.SUCCEEDED,
+        claimed_status="done",
+    )
+
+    def execute_contaminated(tid: str) -> TaskExecutionResult:
+        assert tid == tid_a
+        wt_a = tmp_path / "wt-r9-1-a"
+        shutil.copytree(repo, wt_a)
+        _commit_worker_result(
+            db,
+            run_id=run_id,
+            task_id=tid_a,
+            worker_dir=wt_a,
+            write_files={"a.txt": "pending decision\n"},
+            state=TaskState.SUCCEEDED,
+            claimed_status="needs_decision",
+        )
+        # Buggy/adversarial executor returns task B's succeeded/done result for task A!
+        return res_b
+
+    interrupted = runtime.run_plan(plan, ledger=db, paths=paths, executor_fn=execute_contaminated, max_workers=1)
+    assert interrupted.status == "interrupted_one_way_door"
+    assert interrupted.batch_verified is False
+    assert interrupted.interrupt is not None
+    assert interrupted.interrupt.reason in ("delivery_gate_unmet", "needs_decision")
+    assert interrupted.interrupt.task_id == tid_a
+    assert tid_a not in interrupted.completed_tasks
+    row_a = db.get_task(tid_a)
+    assert row_a is not None and row_a["state"] != TaskState.ACCEPTED.value
+
+    # Case (b): Matching task_id/run_id/attempt with spoofed claimed="done",
+    # while live ledger row ITSELF recorded claimed.status="needs_decision" -> MUST interrupt with needs_decision.
+    run_nd = "r-r9-rt1-ledger-nd"
+    plan_nd = validate_and_partition_feature(
+        run_id=run_nd, project_root=str(repo), objective="ledger needs_decision guard", slices=[s_a]
+    )
+    t_nd = _prepare_slice_task(db, run_id=run_nd, request_id="slice_a", project_root=repo, module=s_a)
+    tid_nd = str(t_nd["task_id"])
+    shutil.copytree(repo, paths.runs_dir / run_nd / "baseline_snapshot", dirs_exist_ok=True)
+
+    def execute_spoofed_claimed(tid: str) -> TaskExecutionResult:
+        wt = tmp_path / "wt-r9-1-nd"
+        shutil.copytree(repo, wt)
+        committed = _commit_worker_result(
+            db,
+            run_id=run_nd,
+            task_id=tid,
+            worker_dir=wt,
+            write_files={"a.txt": "needs decision\n"},
+            state=TaskState.SUCCEEDED,
+            claimed_status="needs_decision",
+        )
+        return committed.model_copy(update={"claimed": ClaimedReport(status="done")})
+
+    nd_state = runtime.run_plan(plan_nd, ledger=db, paths=paths, executor_fn=execute_spoofed_claimed, max_workers=1)
+    assert nd_state.status == "interrupted_one_way_door"
+    assert nd_state.interrupt is not None
+    assert nd_state.interrupt.reason == "needs_decision"
+    assert nd_state.interrupt.task_id == tid_nd
+    assert tid_nd not in nd_state.completed_tasks
+    assert db.get_task(tid_nd)["state"] != TaskState.ACCEPTED.value
+
+    # Case (c): Mismatched run_id, mismatched attempt, and invalid observed report all fail closed.
+    for variant in ("wrong_run_id", "wrong_attempt", "invalid_observed"):
+        run_v = f"r-r9-rt1-{variant.replace('_', '-')}"
+        plan_v = validate_and_partition_feature(
+            run_id=run_v, project_root=str(repo), objective=f"guard {variant}", slices=[s_a]
+        )
+        t_v = _prepare_slice_task(db, run_id=run_v, request_id="slice_a", project_root=repo, module=s_a)
+        tid_v = str(t_v["task_id"])
+        shutil.copytree(repo, paths.runs_dir / run_v / "baseline_snapshot", dirs_exist_ok=True)
+
+        def execute_variant(tid: str, _variant: str = variant, _run_v: str = run_v) -> TaskExecutionResult:
+            wt = tmp_path / f"wt-r9-1-{_variant}"
+            shutil.copytree(repo, wt)
+            committed = _commit_worker_result(
+                db,
+                run_id=_run_v,
+                task_id=tid,
+                worker_dir=wt,
+                write_files={"a.txt": "ok\n"},
+            )
+            if _variant == "wrong_run_id":
+                return committed.model_copy(update={"run_id": "r-foreign-run"})
+            if _variant == "wrong_attempt":
+                return committed.model_copy(update={"attempt": committed.attempt + 1})
+            return committed.model_copy(
+                update={"observed": committed.observed.model_copy(update={"cwd": ""})}
+            )
+
+        v_state = runtime.run_plan(plan_v, ledger=db, paths=paths, executor_fn=execute_variant, max_workers=1)
+        assert v_state.status == "interrupted_one_way_door", variant
+        assert v_state.interrupt is not None and v_state.interrupt.reason == "delivery_gate_unmet", variant
+        assert v_state.interrupt.task_id == tid_v, variant
+        assert db.get_task(tid_v)["state"] != TaskState.ACCEPTED.value, variant
+
+
+# ── R9 #2: Binary diff on source code fails closed; binary assets pass ───────
+
+
+def test_r9_rt2_binary_diff_on_source_file_interrupts_while_binary_asset_allowed():
+    api_brief = TaskBrief(
+        goal="update api handler",
+        risk=RiskLevel.LOW,
+        write_scope=["api.py"],
+        access=AccessMode.WRITE,
+    )
+    binary_summary_py = "diff --git a/api.py b/api.py\nBinary files a/api.py and b/api.py differ\n"
+    binary_patch_py = (
+        "diff --git a/api.py b/api.py\n"
+        "new file mode 100644\n"
+        "index 0000000..8352675\n"
+        "GIT binary patch\n"
+        "literal 3\n"
+        "KcmZQzWC8#H2LJ>B\n"
+        "\n"
+        "literal 0\n"
+        "HcmV?d00001\n"
+        "\n"
+    )
+    for section in (binary_summary_py, binary_patch_py):
+        assert runtime_mod._diff_section_has_body(section) is True
+        assert runtime_mod._diff_section_is_binary(section) is True
+        owd = detect_one_way_door(
+            task_row={"task_id": "t-r9-2-py", "state": "succeeded"},
+            observed=_obs(diff_files=["api.py"]),
+            brief=api_brief,
+            contract_paths=["other.py"],
+            diff_text=section,
+        )
+        assert owd is not None and owd.reason == "uncontracted_api_or_security", section
+        assert owd.escalation_payload.get("missing_diff_evidence") is True
+        assert "api.py" in owd.escalation_payload.get("uninspectable_binary_paths", [])
+        assert "api.py" in owd.escalation_payload.get("uncovered_paths", [])
+
+    # Non-Python source/config files (e.g. .ts, .sql, .yaml) with binary diffs MUST also fail closed.
+    for src_path in ("web/app.ts", "db/schema.sql", "deploy/config.yaml"):
+        sec = f"diff --git a/{src_path} b/{src_path}\nBinary files a/{src_path} and b/{src_path} differ\n"
+        owd_src = detect_one_way_door(
+            task_row={"task_id": "t-r9-2-src", "state": "succeeded"},
+            observed=_obs(diff_files=[src_path]),
+            brief=TaskBrief(goal="update source", risk=RiskLevel.LOW, write_scope=[src_path], access=AccessMode.WRITE),
+            contract_paths=["other.py"],
+            diff_text=sec,
+        )
+        assert owd_src is not None and owd_src.reason == "uncontracted_api_or_security", src_path
+
+    # Contracted source file is explicitly allowed by contract_paths.
+    assert (
+        detect_one_way_door(
+            task_row={"task_id": "t-r9-2-contracted", "state": "succeeded"},
+            observed=_obs(diff_files=["api.py"]),
+            brief=api_brief,
+            contract_paths=["api.py"],
+            diff_text=binary_summary_py,
+        )
+        is None
+    )
+
+    # Genuine binary assets (e.g. assets/logo.png, data/model.bin) pass when structurally complete.
+    png_brief = TaskBrief(
+        goal="update logo asset",
+        risk=RiskLevel.LOW,
+        write_scope=["assets/logo.png"],
+        access=AccessMode.WRITE,
+    )
+    png_summary = (
+        "diff --git a/assets/logo.png b/assets/logo.png\n"
+        "Binary files a/assets/logo.png and b/assets/logo.png differ\n"
+    )
+    png_patch = (
+        "diff --git a/assets/logo.png b/assets/logo.png\n"
+        "new file mode 100644\n"
+        "index 0000000..8352675\n"
+        "GIT binary patch\n"
+        "literal 3\n"
+        "KcmZQzWC8#H2LJ>B\n"
+        "\n"
+        "literal 0\n"
+        "HcmV?d00001\n"
+        "\n"
+    )
+    for section in (png_summary, png_patch):
+        assert runtime_mod._diff_section_has_body(section) is True
+        assert runtime_mod._diff_section_is_binary(section) is True
+        assert (
+            detect_one_way_door(
+                task_row={"task_id": "t-r9-2-png", "state": "succeeded"},
+                observed=_obs(diff_files=["assets/logo.png"]),
+                brief=png_brief,
+                contract_paths=["other.py"],
+                diff_text=section,
+            )
+            is None
+        )
+
+    # Text diff containing binary-marker strings inside a hunk is NOT classified as binary.
+    text_with_marker = (
+        "diff --git a/api.py b/api.py\n"
+        "--- a/api.py\n"
+        "+++ b/api.py\n"
+        "@@ -1,1 +1,2 @@\n"
+        " x = 1\n"
+        "+MSG = 'Binary files a/api.py and b/api.py differ'\n"
+    )
+    assert runtime_mod._diff_section_is_binary(text_with_marker) is False
+
+
+# ── R9 #3: _git_worktree_unclean catches .gitignore'd non-scratch files ──────
+
+
+def test_r9_rt3_git_worktree_unclean_catches_gitignored_source_file(repo, tmp_path):
+    (repo / ".gitignore").write_text("generated/\n.venv/\n.env*\n", encoding="utf-8")
+    base = _init_git_repo(repo)
+    db, paths = harness.db(), resolve_paths()
+    run_id = "r-r9-rt3-gitignored"
+    s1 = _slice("one", write_scope=["one.txt"])
+    plan = validate_and_partition_feature(
+        run_id=run_id, project_root=str(repo), objective="catch gitignored files", slices=[s1]
+    )
+    _prepare_slice_task(
+        db, run_id=run_id, request_id="one", project_root=repo, module=s1, base_commit=base
+    )
+
+    def execute(tid: str) -> TaskExecutionResult:
+        wt = tmp_path / f"git-wt-r9-3-{tid}"
+        subprocess.run(
+            ["git", "worktree", "add", "--detach", str(wt), base],
+            cwd=repo,
+            check=True,
+            capture_output=True,
+        )
+        return _commit_worker_result(
+            db, run_id=run_id, task_id=tid, worker_dir=wt, write_files={"one.txt": "hello\n"}
+        )
+
+    runtime = AutonomousDagRuntime()
+    done = runtime.run_plan(plan, ledger=db, paths=paths, executor_fn=execute, max_workers=1)
+    assert done.status == "completed_ready_for_apply" and done.batch_verified is True
+
+    run_row = db.get_run(run_id)
+    assert run_row is not None and run_row["integration_worktree"]
+    int_wt = Path(str(run_row["integration_worktree"]))
+    run_dir = paths.runs_dir / run_id
+
+    # Gitignored `.venv/` stays clean.
+    venv_file = int_wt / ".venv" / "lib" / "marker.py"
+    venv_file.parent.mkdir(parents=True, exist_ok=True)
+    venv_file.write_text("ok = True\n", encoding="utf-8")
+    assert runtime_mod._git_worktree_unclean(int_wt) == []
+    assert runtime_mod._git_worktree_unclean(int_wt, run_dir=run_dir) == []
+
+    # Gitignored `generated/version.py` MUST be flagged unclean and invalidate resume proof!
+    gen_file = int_wt / "generated" / "version.py"
+    gen_file.parent.mkdir(parents=True, exist_ok=True)
+    gen_file.write_text('VERSION = "9.9.9"\n', encoding="utf-8")
+    unclean = runtime_mod._git_worktree_unclean(int_wt)
+    assert bool(unclean) is True
+    assert any("generated" in entry for entry in unclean)
+
+    rejected = runtime.resume_run(run_id, ledger=db, paths=paths)
+    assert rejected.status == "interrupted_one_way_door"
+    assert rejected.batch_verified is False
+    assert rejected.interrupt is not None and rejected.interrupt.reason == "delivery_gate_unmet"
+
+    # Removing `generated/` restores clean status; a hydration-managed `.env.local` is tolerated,
+    # while an unlisted gitignored `.env.rogue` is still rejected.
+    shutil.rmtree(gen_file.parent)
+    hyd_manifest = run_dir / "integration" / "hydration" / "hydration_manifest.json"
+    hyd_manifest.parent.mkdir(parents=True, exist_ok=True)
+    hyd_manifest.write_text(json.dumps({"copied_env_files": [".env.local"]}), encoding="utf-8")
+    (int_wt / ".env.local").write_text("TOKEN=ok\n", encoding="utf-8")
+    assert runtime_mod._git_worktree_unclean(int_wt, run_dir=run_dir) == []
+
+    (int_wt / ".env.rogue").write_text("EVIL=1\n", encoding="utf-8")
+    rogue_unclean = runtime_mod._git_worktree_unclean(int_wt, run_dir=run_dir)
+    assert any(".env.rogue" in entry for entry in rogue_unclean)
+    (int_wt / ".env.rogue").unlink()
+
+    recovered = runtime.resume_run(run_id, ledger=db, paths=paths)
+    assert recovered.status == "completed_ready_for_apply" and recovered.batch_verified is True
+
+
+# ── R9 #4: Multi-conflict merge_conflict requires ALL conflicts resolved ─────
+
+
+def test_r9_rt4_multi_conflict_merge_conflict_requires_all_conflicts_resolved(repo, tmp_path):
+    run_id = "r-r9-rt4-multi-conflict"
+    tid_a = "t-r9-4-a"
+    tid_b = "t-r9-4-b"
+    task_map = {"slice_a": tid_a, "slice_b": tid_b}
+
+    interrupt_dict_conflicts = OneWayDoorInterrupt(
+        reason="merge_conflict",
+        task_id=tid_a,
+        detail="Multiple tasks conflicted during integration.",
+        escalation_payload={
+            "conflicts": [
+                {"task_id": tid_a, "detail": "conflict A"},
+                {"task_id": tid_b, "detail": "conflict B"},
+            ]
+        },
+    )
+    state_dict = DagRunState(
+        run_id=run_id,
+        status="interrupted_one_way_door",
+        interrupt=interrupt_dict_conflicts,
+    )
+
+    interrupt_str_conflicts = OneWayDoorInterrupt(
+        reason="merge_conflict",
+        detail="Multiple tasks conflicted during integration.",
+        escalation_payload={"conflicts": [tid_a, tid_b]},
+    )
+    state_str = DagRunState(
+        run_id=run_id,
+        status="interrupted_one_way_door",
+        interrupt=interrupt_str_conflicts,
+    )
+
+    # Neither resolved -> False.
+    both_unmerged = [
+        {"task_id": tid_a, "state": TaskState.ACCEPTED.value, "integrated": 0},
+        {"task_id": tid_b, "state": TaskState.ACCEPTED.value, "integrated": 0},
+    ]
+    assert AutonomousDagRuntime._one_way_door_resolved(state_dict, both_unmerged, task_map) is False
+    assert AutonomousDagRuntime._one_way_door_resolved(state_str, both_unmerged, task_map) is False
+
+    # Only A resolved (`accepted, integrated=1`), while B is still `accepted, integrated=0` -> MUST be False!
+    only_a_resolved = [
+        {"task_id": tid_a, "state": TaskState.ACCEPTED.value, "integrated": 1},
+        {"task_id": tid_b, "state": TaskState.ACCEPTED.value, "integrated": 0},
+    ]
+    assert AutonomousDagRuntime._one_way_door_resolved(state_dict, only_a_resolved, task_map) is False
+    assert AutonomousDagRuntime._one_way_door_resolved(state_str, only_a_resolved, task_map) is False
+
+    # Only B resolved while A (interrupt.task_id) is unresolved -> MUST also be False!
+    only_b_resolved = [
+        {"task_id": tid_a, "state": TaskState.ACCEPTED.value, "integrated": 0},
+        {"task_id": tid_b, "state": TaskState.ACCEPTED.value, "integrated": 1},
+    ]
+    assert AutonomousDagRuntime._one_way_door_resolved(state_dict, only_b_resolved, task_map) is False
+    assert AutonomousDagRuntime._one_way_door_resolved(state_str, only_b_resolved, task_map) is False
+
+    # Both resolved (`accepted, integrated=1`) -> True!
+    both_integrated = [
+        {"task_id": tid_a, "state": TaskState.ACCEPTED.value, "integrated": 1},
+        {"task_id": tid_b, "state": TaskState.ACCEPTED.value, "integrated": 1},
+    ]
+    assert AutonomousDagRuntime._one_way_door_resolved(state_dict, both_integrated, task_map) is True
+    assert AutonomousDagRuntime._one_way_door_resolved(state_str, both_integrated, task_map) is True
+
+    # A integrated=1 and B reset to `prepared` -> True!
+    a_integrated_b_prepared = [
+        {"task_id": tid_a, "state": TaskState.ACCEPTED.value, "integrated": 1},
+        {"task_id": tid_b, "state": TaskState.PREPARED.value, "integrated": 0},
+    ]
+    assert AutonomousDagRuntime._one_way_door_resolved(state_dict, a_integrated_b_prepared, task_map) is True
+    assert AutonomousDagRuntime._one_way_door_resolved(state_str, a_integrated_b_prepared, task_map) is True
+
+    # End-to-end resume_run: resolving only A keeps resume_run interrupted on merge_conflict until B is also resolved.
+    db, paths = harness.db(), resolve_paths()
+    runtime = AutonomousDagRuntime()
+    run_e2e = "r-r9-rt4-e2e"
+    s_a = _slice("slice_a", write_scope=["a.txt"])
+    s_b = _slice("slice_b", write_scope=["b.txt"])
+    plan_e2e = validate_and_partition_feature(
+        run_id=run_e2e, project_root=str(repo), objective="multi-conflict resume gate", slices=[s_a, s_b]
+    )
+    ta = _prepare_slice_task(db, run_id=run_e2e, request_id="slice_a", project_root=repo, module=s_a)
+    tb = _prepare_slice_task(db, run_id=run_e2e, request_id="slice_b", project_root=repo, module=s_b)
+    e2e_a, e2e_b = str(ta["task_id"]), str(tb["task_id"])
+    shutil.copytree(repo, paths.runs_dir / run_e2e / "baseline_snapshot", dirs_exist_ok=True)
+
+    for tid_item, fname in ((e2e_a, "a.txt"), (e2e_b, "b.txt")):
+        wt = tmp_path / f"wt-r9-4-{tid_item}"
+        shutil.copytree(repo, wt)
+        _commit_worker_result(db, run_id=run_e2e, task_id=tid_item, worker_dir=wt, write_files={fname: "v1\n"})
+        db.record_decision(
+            run_id=run_e2e,
+            task_id=tid_item,
+            expected_revision=int(db.get_task(tid_item)["revision"]),
+            decision=DecisionKind.ACCEPT,
+        )
+    # Mark only A integrated=1, leave B accepted & integrated=0.
+    db.mark_task_integrated(run_id=run_e2e, task_id=e2e_a, status="merged", detail="resolved A only")
+
+    e2e_interrupt = OneWayDoorInterrupt(
+        reason="merge_conflict",
+        task_id=e2e_a,
+        detail="Conflicts blocked automatic integration.",
+        escalation_payload={"conflicts": [{"task_id": e2e_a}, {"task_id": e2e_b}]},
+    )
+    cp = paths.runs_dir / run_e2e / "runtime_state.json"
+    cp.parent.mkdir(parents=True, exist_ok=True)
+    cp.write_text(
+        json.dumps(
+            {
+                "run_id": run_e2e,
+                "plan": plan_e2e.model_dump(mode="json"),
+                "task_map": {"slice_a": e2e_a, "slice_b": e2e_b},
+                "state": DagRunState(
+                    run_id=run_e2e,
+                    status="interrupted_one_way_door",
+                    interrupt=e2e_interrupt,
+                ).model_dump(mode="json"),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    called: list[str] = []
+
+    def execute_e2e(tid: str) -> TaskExecutionResult:
+        called.append(tid)
+        wt = tmp_path / f"wt-r9-4-rerun-{tid}"
+        shutil.copytree(repo, wt)
+        return _commit_worker_result(db, run_id=run_e2e, task_id=tid, worker_dir=wt, write_files={"b.txt": "v2\n"})
+
+    still_blocked = runtime.resume_run(run_e2e, ledger=db, paths=paths, executor_fn=execute_e2e, max_workers=1)
+    assert still_blocked.status == "interrupted_one_way_door"
+    assert still_blocked.interrupt is not None and still_blocked.interrupt.reason == "merge_conflict"
+    assert called == []
+
+    # Now reset B to prepared -> both conflicts are resolved, so resume_run clears the interrupt and executes B.
+    db.record_decision(
+        run_id=run_e2e,
+        task_id=e2e_b,
+        expected_revision=int(db.get_task(e2e_b)["revision"]),
+        decision=DecisionKind.CONTINUE,
+        feedback="Re-run B cleanly",
+    )
+    resumed = runtime.resume_run(run_e2e, ledger=db, paths=paths, executor_fn=execute_e2e, max_workers=1)
+    assert called == [e2e_b]
+    assert resumed.interrupt is None or resumed.interrupt.reason != "merge_conflict"
+
+
+def test_r9_base_exception_drains_fast_peer_before_resume(repo, tmp_path):
+    """When one wave peer raises SystemExit, fast peers drain before propagation so resume never collides."""
+    db, paths = harness.db(), resolve_paths()
+    run_id = "r-r9-base-exc-peer-drain"
+    s_a = _slice("peer_a", write_scope=["a.txt"])
+    s_b = _slice("peer_b", write_scope=["b.txt"])
+    plan = validate_and_partition_feature(
+        run_id=run_id, project_root=str(repo), objective="base exception peer drain", slices=[s_a, s_b]
+    )
+    ta = _prepare_slice_task(db, run_id=run_id, request_id="peer_a", project_root=repo, module=s_a)
+    tb = _prepare_slice_task(db, run_id=run_id, request_id="peer_b", project_root=repo, module=s_b)
+    tid_a, tid_b = str(ta["task_id"]), str(tb["task_id"])
+    shutil.copytree(repo, paths.runs_dir / run_id / "baseline_snapshot", dirs_exist_ok=True)
+
+    crash = True
+    seen_after_crash_clear: list[str] = []
+
+    def execute(tid: str) -> TaskExecutionResult:
+        if tid == tid_b and crash:
+            # Delay peer_b slightly so peer_a raises SystemExit first while peer_b is still in flight.
+            time.sleep(0.05)
+        if crash:
+            raise SystemExit("simulated restart")
+        seen_after_crash_clear.append(tid)
+        wt = tmp_path / f"wt-r9-drain-{tid}"
+        shutil.copytree(repo, wt)
+        fname = "a.txt" if tid == tid_a else "b.txt"
+        return _commit_worker_result(db, run_id=run_id, task_id=tid, worker_dir=wt, write_files={fname: "ok\n"})
+
+    with pytest.raises(SystemExit, match="simulated restart"):
+        AutonomousDagRuntime().run_plan(plan, ledger=db, paths=paths, executor_fn=execute, max_workers=2)
+
+    crash = False
+    state = AutonomousDagRuntime().resume_run(
+        run_id, ledger=harness.db(), paths=paths, executor_fn=execute, max_workers=2
+    )
+    assert state.status == "completed_ready_for_apply"
+    assert state.batch_verified
+    assert sorted(seen_after_crash_clear) == sorted([tid_a, tid_b])

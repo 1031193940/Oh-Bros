@@ -2460,63 +2460,77 @@ class Ledger:
         finally:
             conn.close()
 
+    @staticmethod
+    def _expand_dependency_ids_in_tx(
+        conn: sqlite3.Connection, run_id: str, dep_ids: list[str]
+    ) -> list[str]:
+        all_rows = conn.execute(
+            "SELECT task_id, depends_on_json FROM tasks WHERE run_id = ?",
+            (run_id,),
+        ).fetchall()
+        parents: dict[str, list[str]] = {
+            str(r["task_id"]): Ledger._parse_dependency_ids(r["depends_on_json"]) or []
+            for r in all_rows
+        }
+        pending: list[str] = [dep_id for dep_id in dep_ids if isinstance(dep_id, str) and dep_id]
+        visited: set[str] = set()
+        all_ids: list[str] = []
+        for dep_id in pending:
+            if dep_id in visited:
+                continue
+            visited.add(dep_id)
+            all_ids.append(dep_id)
+            for ancestor in parents.get(dep_id, ()):
+                if ancestor not in visited:
+                    pending.append(ancestor)
+        return all_ids
+
+    @staticmethod
+    def _latest_integrated_commit_in_tx(
+        conn: sqlite3.Connection, run_id: str, dep_ids: list[str]
+    ) -> str | None:
+        """Latest `integration_commit` among direct and transitive dependencies inside an open tx."""
+        if dep_ids:
+            all_ids = Ledger._expand_dependency_ids_in_tx(conn, run_id, dep_ids)
+            if not all_ids:
+                return None
+            placeholders = ",".join("?" for _ in all_ids)
+            row = conn.execute(
+                f"""
+                SELECT il.commit_sha FROM integration_log il
+                WHERE il.run_id = ? AND il.status = 'merged' AND il.commit_sha IS NOT NULL
+                  AND il.task_id IN ({placeholders})
+                ORDER BY il.seq DESC LIMIT 1
+                """,
+                (run_id, *all_ids),
+            ).fetchone()
+            if row and row["commit_sha"]:
+                return str(row["commit_sha"])
+            row = conn.execute(
+                f"""
+                SELECT integration_commit FROM tasks
+                WHERE run_id = ? AND integrated = 1 AND integration_commit IS NOT NULL
+                  AND task_id IN ({placeholders})
+                ORDER BY updated_at DESC LIMIT 1
+                """,
+                (run_id, *all_ids),
+            ).fetchone()
+            return str(row["integration_commit"]) if row and row["integration_commit"] else None
+        row = conn.execute(
+            """
+            SELECT commit_sha FROM integration_log
+            WHERE run_id = ? AND status = 'merged' AND commit_sha IS NOT NULL
+            ORDER BY seq DESC LIMIT 1
+            """,
+            (run_id,),
+        ).fetchone()
+        return str(row["commit_sha"]) if row and row["commit_sha"] else None
+
     def get_latest_integrated_commit(self, run_id: str, dep_ids: list[str]) -> str | None:
         """Latest `integration_commit` among direct and transitive dependencies (fallback: newest merged commit)."""
         conn = self._connect()
         try:
-            if dep_ids:
-                all_rows = conn.execute(
-                    "SELECT task_id, depends_on_json FROM tasks WHERE run_id = ?",
-                    (run_id,),
-                ).fetchall()
-                parents: dict[str, list[str]] = {
-                    str(r["task_id"]): Ledger._parse_dependency_ids(r["depends_on_json"]) or []
-                    for r in all_rows
-                }
-                pending: list[str] = [dep_id for dep_id in dep_ids if isinstance(dep_id, str) and dep_id]
-                visited: set[str] = set()
-                all_ids: list[str] = []
-                for dep_id in pending:
-                    if dep_id in visited:
-                        continue
-                    visited.add(dep_id)
-                    all_ids.append(dep_id)
-                    for ancestor in parents.get(dep_id, ()):
-                        if ancestor not in visited:
-                            pending.append(ancestor)
-                if not all_ids:
-                    return None
-                placeholders = ",".join("?" for _ in all_ids)
-                row = conn.execute(
-                    f"""
-                    SELECT il.commit_sha FROM integration_log il
-                    WHERE il.run_id = ? AND il.status = 'merged' AND il.commit_sha IS NOT NULL
-                      AND il.task_id IN ({placeholders})
-                    ORDER BY il.seq DESC LIMIT 1
-                    """,
-                    (run_id, *all_ids),
-                ).fetchone()
-                if row and row["commit_sha"]:
-                    return str(row["commit_sha"])
-                row = conn.execute(
-                    f"""
-                    SELECT integration_commit FROM tasks
-                    WHERE run_id = ? AND integrated = 1 AND integration_commit IS NOT NULL
-                      AND task_id IN ({placeholders})
-                    ORDER BY updated_at DESC LIMIT 1
-                    """,
-                    (run_id, *all_ids),
-                ).fetchone()
-                return str(row["integration_commit"]) if row and row["integration_commit"] else None
-            row = conn.execute(
-                """
-                SELECT commit_sha FROM integration_log
-                WHERE run_id = ? AND status = 'merged' AND commit_sha IS NOT NULL
-                ORDER BY seq DESC LIMIT 1
-                """,
-                (run_id,),
-            ).fetchone()
-            return str(row["commit_sha"]) if row and row["commit_sha"] else None
+            return self._latest_integrated_commit_in_tx(conn, run_id, dep_ids)
         finally:
             conn.close()
 
@@ -2777,7 +2791,13 @@ class Ledger:
             row = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
             return dict(row)
 
-    def submit_native_result(self, result: TaskExecutionResult) -> dict[str, Any]:
+    def submit_native_result(
+        self,
+        result: TaskExecutionResult,
+        *,
+        expected_upstream_commit: str | None = None,
+        expected_integration_seq: int | None = None,
+    ) -> dict[str, Any]:
         """Record a native subagent (`native:research|browser|self`) execution into the unified ledger.
 
         A direct submission starts an attempt. An acknowledged submission completes its existing attempt.
@@ -2804,6 +2824,67 @@ class Ledger:
                 raise ConflictError(
                     f"Task '{result.task_id}' has unmet dependencies: {unmet}"
                 )
+            if self._row_is_write(task):
+                dep_ids = self._parse_dependency_ids(task["depends_on_json"]) or []
+                if dep_ids:
+                    task_base = (expected_upstream_commit or str(task["base_commit_used"] or "")).strip()
+                    if task_base:
+                        run_id_str = str(task["run_id"])
+                        latest_commit = self._latest_integrated_commit_in_tx(conn, run_id_str, dep_ids)
+                        if latest_commit and latest_commit != task_base:
+                            all_dep_ids = self._expand_dependency_ids_in_tx(conn, run_id_str, dep_ids)
+                            dep_seq: int | None = None
+                            if all_dep_ids:
+                                placeholders = ",".join("?" for _ in all_dep_ids)
+                                dep_log_row = conn.execute(
+                                    f"""
+                                    SELECT seq, commit_sha FROM integration_log
+                                    WHERE run_id = ? AND status = 'merged' AND commit_sha IS NOT NULL
+                                      AND task_id IN ({placeholders})
+                                    ORDER BY seq DESC LIMIT 1
+                                    """,
+                                    (run_id_str, *all_dep_ids),
+                                ).fetchone()
+                                if dep_log_row and str(dep_log_row["commit_sha"] or "") == latest_commit:
+                                    dep_seq = int(dep_log_row["seq"])
+                            run_log_row = (
+                                conn.execute(
+                                    """
+                                    SELECT seq, commit_sha FROM integration_log
+                                    WHERE run_id = ? AND status = 'merged' AND commit_sha IS NOT NULL
+                                    ORDER BY seq DESC LIMIT 1
+                                    """,
+                                    (run_id_str,),
+                                ).fetchone()
+                                if dep_seq is not None
+                                else None
+                            )
+                            subsumed_by_run_tip = (
+                                dep_seq is not None
+                                and run_log_row is not None
+                                and str(run_log_row["commit_sha"] or "") == task_base
+                                and int(run_log_row["seq"]) >= dep_seq
+                            )
+                            if not subsumed_by_run_tip:
+                                raise ConflictError(
+                                    f"stale_upstream_integration: upstream integrated commit advanced from "
+                                    f"'{task_base[:12]}' to '{latest_commit[:12]}' before result commit"
+                                )
+            if expected_integration_seq is not None:
+                seq_row = conn.execute(
+                    """
+                    SELECT COALESCE(MAX(seq), 0) AS max_seq
+                    FROM integration_log
+                    WHERE run_id = ? AND status = 'merged'
+                    """,
+                    (task["run_id"],),
+                ).fetchone()
+                current_seq = int(seq_row["max_seq"]) if seq_row is not None else 0
+                if current_seq != int(expected_integration_seq):
+                    raise ConflictError(
+                        f"stale_upstream_integration: run integration_log advanced from seq "
+                        f"{expected_integration_seq} to {current_seq} before result commit"
+                    )
             next_attempt = int(task["attempt"])
             if task["state"] == TaskState.PREPARED.value:
                 next_attempt += 1

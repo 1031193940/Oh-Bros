@@ -3797,6 +3797,8 @@ def oh_bros_report_submit(
             revision=task_row["revision"],
         )
 
+    pre_submit_seq: int | None = None
+    fresh_base = ""
     # A direct `prepared -> succeeded` submit on a write task whose upstream write dependency has
     # already been integrated must refresh first: otherwise the diff/checks are computed against a
     # pre-integration tree. Dirty/error refreshes fail closed instead of committing stale evidence.
@@ -3818,6 +3820,9 @@ def oh_bros_report_submit(
             )
         task_row = ledger.get_task(task_id) or task_row
         run_row = ledger.get_run(run_id) or run_row
+        if task_row["agent_id"] == "native:self":
+            pre_submit_seq = _integration_watermark(ledger, run_id)[0]
+            fresh_base = str(task_row.get("base_commit_used") or "").strip()
     elif str(task_row["state"]) == TaskState.RUNNING.value:
         stale_err = _check_running_native_upstream_stale(
             task_row, run_row, brief, ledger=ledger, paths=paths
@@ -3846,12 +3851,18 @@ def oh_bros_report_submit(
     )
     state = TaskState.SUCCEEDED if succeeded else TaskState.FAILED
     if task_row["agent_id"] == "native:self" and brief.access == AccessMode.WRITE:
+        if not fresh_base:
+            fresh_base = str(task_row.get("base_commit_used") or "").strip()
         state, observed = verify_native_write_submission(
             task_row, run_row, brief, attempt=attempt_num, raw_report=raw_report, files_touched=touched,
             duration_s=duration, claimed_succeeded=succeeded, ledger=ledger, paths=paths,
         )
+        if pre_submit_seq is None:
+            pre_submit_seq = _integration_watermark(ledger, run_id)[0]
         fresh_task = ledger.get_task(task_id) or task_row
         fresh_run = ledger.get_run(run_id) or run_row
+        if not fresh_base:
+            fresh_base = str(fresh_task.get("base_commit_used") or "").strip()
         post_stale_err = _check_running_native_upstream_stale(
             fresh_task, fresh_run, brief, ledger=ledger, paths=paths
         )
@@ -3929,9 +3940,24 @@ def oh_bros_report_submit(
     )
     # Commit FIRST (state + attempt validated atomically in the ledger TX), then publish report.md,
     # so a rejected/late submission never leaves an orphan artifact behind.
+    submit_kwargs: dict[str, Any] = {}
+    if task_row["agent_id"] == "native:self" and brief.access == AccessMode.WRITE:
+        submit_kwargs = _supported_kwargs(
+            ledger.submit_native_result,
+            expected_upstream_commit=fresh_base or None,
+            expected_integration_seq=pre_submit_seq,
+        )
     try:
-        updated = ledger.submit_native_result(result)
-    except (ConflictError, KeyError, ValueError) as exc:
+        updated = ledger.submit_native_result(result, **submit_kwargs)
+    except ConflictError as exc:
+        current = ledger.get_task(task_id) or task_row
+        return _err(
+            str(exc),
+            task_id=task_id,
+            state=current["state"],
+            revision=current["revision"],
+        )
+    except (KeyError, ValueError) as exc:
         return _err(str(exc.args[0]) if isinstance(exc, KeyError) and exc.args else str(exc))
 
     report_error: str | None = None
@@ -4262,9 +4288,9 @@ def _check_running_native_upstream_stale(
     if int_snap is None:
         return None
 
-    contract = load_project_contract(project)
-    snapshot_excludes = native_verify._integration_snapshot_excludes(contract)
     try:
+        contract = load_project_contract(project)
+        snapshot_excludes = native_verify._integration_snapshot_excludes(contract)
         preflight_snapshot_budget(
             int_snap,
             int_snap.parent,
@@ -4280,8 +4306,11 @@ def _check_running_native_upstream_stale(
             f"for task '{task_id}': {exc}"
         )
 
-    current_int_digest = native_verify._non_git_snapshot_digest(int_snap, snapshot_excludes)
     if "integration_snapshot_digest" in hints:
+        try:
+            current_int_digest = native_verify._non_git_snapshot_digest(int_snap, snapshot_excludes)
+        except (OSError, RuntimeError, ValueError, WorkspaceSnapshotError) as exc:
+            return f"stale_upstream_integration: unable to verify non-Git integration snapshot: {exc}"
         recorded_digest = hints.get("integration_snapshot_digest")
         if not isinstance(recorded_digest, str) or recorded_digest != current_int_digest:
             return (
@@ -4308,8 +4337,11 @@ def _check_running_native_upstream_stale(
             f"stale_upstream_integration: missing or invalid non-Git baseline "
             f"'{current_baseline}' for task '{task_id}'."
         )
-    cur_filtered = native_verify._filtered_snapshot_hashes(current_baseline, snapshot_excludes)
-    int_filtered = native_verify._filtered_snapshot_hashes(int_snap, snapshot_excludes)
+    try:
+        cur_filtered = native_verify._filtered_snapshot_hashes(current_baseline, snapshot_excludes)
+        int_filtered = native_verify._filtered_snapshot_hashes(int_snap, snapshot_excludes)
+    except (OSError, RuntimeError, ValueError, WorkspaceSnapshotError) as exc:
+        return f"stale_upstream_integration: unable to verify non-Git integration snapshot: {exc}"
     if cur_filtered != int_filtered:
         return (
             f"stale_upstream_integration: upstream non-Git integration snapshot changed "
