@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import json
 import os
-import platform
 import sqlite3
 import sys
 import threading
@@ -1372,13 +1371,13 @@ def test_dsh_overlay_read_only_vs_write_without_desktop_profile(
     assert set(ro_ids) - set(rw_ids) == SHELL_TOOL_IDS
     assert set(rw_ids) - set(ro_ids) == set()
     assert "agent-default-model" not in by_ro and "llm-pi-ai" not in by_ro
-    expected_plat = {"Windows": "win32", "Darwin": "darwin"}.get(platform.system())
+    expected_plat = sys.platform if sys.platform in ("win32", "darwin") else None
     if expected_plat is not None:
         assert by_ro["deepseek-account"]["config"] == {"desktopPlatform": expected_plat}
     else:
         assert "config" not in by_ro["deepseek-account"]
 
-    monkeypatch.setattr(platform, "system", lambda: "Linux")
+    monkeypatch.setattr(sys, "platform", "linux")
     linux_ro = {e["id"]: e for e in generate_dsh_overlay(cwd=tmp_path, read_only=True)}
     assert "config" not in linux_ro["deepseek-account"]
 
