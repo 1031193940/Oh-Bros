@@ -487,11 +487,13 @@ def test_phase3_benchmark():
 
 
 def test_shipped_dashboard_and_plugin():
+    from oh_bros.setup_cmd import PLUGIN_SKILL_NAMES
+
     root = Path(__file__).resolve().parents[1]
     assets = root / "src/oh_bros/assets"
     html = (assets / "ui/dashboard.html").read_bytes()
     assert len(html) < 2**20 and b"'unsafe-eval'" not in html and all(word in html for word in (b"default-src 'none'", b"phase_timings", b"risk_effective", b"depends_on"))
-    guides = ("rules/AGENTS.md", "skills/orchestrate/SKILL.md", "skills/review/SKILL.md")
+    guides = ("rules/AGENTS.md", *(f"skills/{name}/SKILL.md" for name in PLUGIN_SKILL_NAMES))
     for rel in guides:
         mirror = root / "plugins/oh-bros" / rel
         assert mirror.is_file() and mirror.read_bytes() == (assets / "plugin" / rel).read_bytes()

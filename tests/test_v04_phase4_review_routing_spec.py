@@ -147,7 +147,7 @@ def test_blind_review_pack_instructs_diff_first_bounded_reads(router, tmp_path: 
 
 
 def _review_skill() -> str:
-    return files("oh_bros").joinpath("assets", "plugin", "skills", "review", "SKILL.md").read_text(encoding="utf-8")
+    return files("oh_bros").joinpath("assets", "plugin", "skills", "bros-review", "SKILL.md").read_text(encoding="utf-8")
 
 
 def test_review_skill_instructs_diff_first_bounded_reads() -> None:

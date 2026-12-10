@@ -372,8 +372,8 @@ def test_decide_receipt_does_not_fake_verification_after_deferred_write(repo):
 
 def test_review_skill_mirror_and_riq_reject_model_downgrade():
     root = Path(__file__).resolve().parents[1]
-    canonical = (root / "src/oh_bros/assets/plugin/skills/review/SKILL.md").read_bytes()
-    mirror = (root / "plugins/oh-bros/skills/review/SKILL.md").read_bytes()
+    canonical = (root / "src/oh_bros/assets/plugin/skills/bros-review/SKILL.md").read_bytes()
+    mirror = (root / "plugins/oh-bros/skills/bros-review/SKILL.md").read_bytes()
     assert canonical == mirror
     text = canonical.decode("utf-8")
     paragraphs = [" ".join(part.lower().split()) for part in text.split("\n\n")]
