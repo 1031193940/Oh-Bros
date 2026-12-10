@@ -595,6 +595,22 @@ def test_hook_shim_boot_collapses_posix_dot_paths_and_excludes_venv_core_stdlib(
     assert ns["_boot_safe_sys_path"](entries) == [base_lib]
 
 
+def test_hook_shim_boot_empty_pythonpath_segment_blocks_cwd(monkeypatch: pytest.MonkeyPatch) -> None:
+    ns = runpy.run_path(str(SHIM))
+    for attr, val in (("platform", "linux"), ("prefix", "/usr"), ("base_prefix", "/usr"), ("exec_prefix", "/usr"), ("base_exec_prefix", "/usr")):
+        monkeypatch.setattr(sys, attr, val)
+    monkeypatch.setattr(ns["_os_builtin"], "getcwd", lambda: "/usr/src/app")
+    environ = ns["_os_builtin"].environ
+    monkeypatch.delitem(environ, b"PYTHONPATH", raising=False)
+    monkeypatch.setitem(environ, "PYTHONPATH", ":other")
+    assert "/usr/src/app" in ns["_pythonpath_entries"]()
+    assert ns["_boot_safe_sys_path"](["/usr/src/app", "/usr/lib"]) == ["/usr/lib"]
+    monkeypatch.setitem(environ, "PYTHONPATH", "other:")
+    assert "/usr/src/app" in ns["_pythonpath_entries"]()
+    monkeypatch.setitem(environ, "PYTHONPATH", "")
+    assert "/usr/src/app" not in ns["_pythonpath_entries"]()
+
+
 def test_host_family_reexports_match_the_leaf_module() -> None:
     from oh_bros import host_family
     from oh_bros.discovery import engine

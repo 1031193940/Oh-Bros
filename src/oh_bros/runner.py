@@ -3641,6 +3641,7 @@ def _run_claimed_attempt(
     inner_heal_rounds = 0
     auto_resume_count = 0
     acp_disabled_for_attempt = False
+    acp_attempted = False
     acp_fallback_reason = ""
     adapter_kind = agent.adapter or agent.agent_id
     output_buffered = adapter_kind == "generic_cli"
@@ -3999,6 +4000,7 @@ def _run_claimed_attempt(
                     or getattr(exc, "_acp_turn_dispatched", False)
                     or lease_lost.is_set()
                 ):
+                    acp_attempted = True
                     worker_error = exc
                 else:
                     pre_turn_fallback_reason = f"pre-turn exception: {type(exc).__name__}: {exc}"
@@ -4015,6 +4017,8 @@ def _run_claimed_attempt(
                     except OSError:
                         pass
             finally:
+                if acp_dispatched_state["dispatched"]:
+                    acp_attempted = True
                 if acp_result is not None and not acp_result.fallback_to_cli:
                     acp_round_s = _non_neg_s(time.monotonic() - acp_spawn_ts)
                     agent_exec_s = _non_neg_s(agent_exec_s + acp_round_s)
@@ -4329,7 +4333,7 @@ def _run_claimed_attempt(
                     phase_state["session_resume_hit"] = True
 
         common_obs["inner_heal_rounds"] = inner_heal_rounds
-        if acp_result is not None:
+        if acp_result is not None or (acp_attempted and not cli_process_started):
             agent_transport = "kimi-acp"
         elif adapter_kind == "kimi-code":
             agent_transport = "kimi-cli"

@@ -111,9 +111,8 @@ def _pythonpath_entries() -> set[str]:
     separator = ";" if sys.platform == "win32" else ":"
     entries: set[str] = set()
     for raw in raw_values:
-        for entry in raw.split(separator):
-            if not entry:
-                continue
+        for raw_entry in raw.split(separator):
+            entry = raw_entry or "."  # empty PYTHONPATH segment means CWD in CPython
             entries.add(_boot_norm(entry))
             absolute = _boot_abs_norm(entry)
             if absolute:

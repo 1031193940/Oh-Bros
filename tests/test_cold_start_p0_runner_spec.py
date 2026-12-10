@@ -812,3 +812,23 @@ def test_runner_passes_reused_worktree_flag_to_hydrate_workspace(tmp_path: Path,
     with sqlite3.connect(str(db.db_path)) as conn:
         conn.execute("UPDATE tasks SET state = 'prepared', brief_json = ? WHERE task_id = ?", (brief.model_copy(update={"session_mode": "resume"}).model_dump_json(), tid))
     assert runner.execute_task(tid, paths=resolve_paths()).state.value == "succeeded" and seen == [False, True]
+
+
+def test_kimi_acp_dispatch_exception_records_acp_transport(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = _repo(tmp_path)
+    db, tid = _task(repo, TaskBrief(goal="Inspect module"), agent_id="kimi-code")
+
+    def exploding_acp(*, dispatched_state: dict[str, bool], **kwargs: Any) -> runner.ACPTurnResult:
+        dispatched_state["dispatched"] = True
+        raise RuntimeError("acp stream broke mid-turn")
+
+    monkeypatch.setattr(runner, "run_acp_turn", exploding_acp)
+    monkeypatch.setattr(
+        runner, "spawn_managed_process",
+        lambda *a, **kw: pytest.fail("post-dispatch ACP crash must not fall back to CLI"),
+    )
+    with pytest.raises(RuntimeError, match="acp stream broke mid-turn"):
+        runner.execute_task(tid, paths=resolve_paths())
+    row = db.get_task(tid)
+    assert row is not None and row["result_json"]
+    assert json.loads(row["result_json"])["observed"]["phase_timings"]["agent_transport"] == "kimi-acp"

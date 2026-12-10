@@ -991,3 +991,41 @@ def test_context_pack_caches_kernel32_handle() -> None:
     first = context_pack._kernel32()
     assert context_pack._KERNEL32 is first
     assert context_pack._kernel32() is first
+
+
+def test_read_worktree_head_rejects_oversized_and_non_regular_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    work, linked, gitdir = tmp_path / "wt", tmp_path / "linked", tmp_path / "gitdir"
+    put(work / ".git" / "HEAD", "a" * 40 + "\n")
+    put(gitdir / "HEAD", "b" * 40 + "\n")
+    put(linked / ".git", f"gitdir: {gitdir}\n")
+    assert hydrate._read_worktree_head(work) == "a" * 40 and hydrate._read_worktree_head(linked) == "b" * 40
+    put(work / ".git" / "HEAD", "a" * 4097)
+    put(linked / ".git", f"gitdir: {gitdir}\n" + " " * 4097)
+    assert hydrate._read_worktree_head(work) is None and hydrate._read_worktree_head(linked) is None
+    put(work / ".git" / "HEAD", "a" * 40 + "\n")
+    put(linked / ".git", f"gitdir: {gitdir}\n")
+    opened, real_open, real_fstat = set(), os.open, os.fstat
+    def spy_open(path: object, flags: int, *a: object, **kw: object) -> int:
+        fd = real_open(path, flags, *a, **kw)  # type: ignore[arg-type]
+        if Path(str(path)) in {work / ".git" / "HEAD", linked / ".git"}:
+            opened.add(fd)
+        return fd
+    monkeypatch.setattr(hydrate.os, "open", spy_open)
+    monkeypatch.setattr(hydrate.os, "fstat", lambda fd: SimpleNamespace(st_mode=hydrate.stat.S_IFIFO) if fd in opened else real_fstat(fd))
+    assert hydrate._read_worktree_head(work) is None and hydrate._read_worktree_head(linked) is None
+
+
+def test_reused_worktree_never_publishes_editable_trust_into_hub_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    work = _fake_python_workspace(tmp_path)
+    verify_calls: list[Path] = []
+    monkeypatch.setattr(hydrate, "resolve_paths", lambda: SimpleNamespace(cache_dir=tmp_path / "cache"))
+    monkeypatch.setattr(hydrate.shutil, "which", lambda name: "fixture-uv" if name == "uv" else None)
+    monkeypatch.setattr(hydrate, "_run_cmd", lambda argv, *, cwd, **kw: subprocess.CompletedProcess(argv, 0, "", ""))
+    monkeypatch.setattr(hydrate, "verify_python_editable_root", lambda w, *a, **kw: (verify_calls.append(w), (True, "ok"))[1])
+    args = dict(work_dir=work, project_root=work, attempt_dir=tmp_path / "attempt", read_only=False, contract=ProjectContract())
+    trust_path = hydrate._hydrate_trust_path(work)
+    assert hydrate.hydrate_workspace(**args, reused_worktree=True).ok and verify_calls == [work] and not trust_path.exists()
+    hydrate._write_hydrate_stamp(work, ProjectContract(), editable_root_verified=False)
+    assert hydrate.hydrate_workspace(**args, reused_worktree=True).ok and verify_calls == [work, work]
+    assert json.loads(trust_path.read_text(encoding="utf-8"))["editable_root_verified"] is False
+    assert hydrate.hydrate_workspace(**args, reused_worktree=False).ok and verify_calls == [work, work, work]

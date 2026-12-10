@@ -124,22 +124,33 @@ def _hydrate_stamp_core_payload(work_dir: Path, contract: ProjectContract) -> di
 
 def _hydrate_core_digest(core_payload: dict[str, str]) -> str:
     return hashlib.sha256(json.dumps(core_payload, sort_keys=True).encode("utf-8")).hexdigest()
+def _read_regular_small_text(path: Path, max_bytes: int = 4096) -> str | None:
+    """Non-blocking regular-file read (`O_NONBLOCK` + `fstat`), failing closed above `max_bytes`."""
+    stream = _open_regular_pth(path)
+    if stream is None:
+        return None
+    with stream:
+        data = stream.read(max_bytes + 1)
+    return None if len(data) > max_bytes else data.decode("utf-8", errors="replace").strip()
+
+
 def _read_worktree_head(work_dir: Path) -> str | None:
     """Zero-spawn detached `HEAD` commit read; symbolic refs return None (safe re-probe, no stale bind)."""
     git_entry = work_dir / ".git"
     try:
-        if git_entry.is_file():
-            pointer = git_entry.read_text(encoding="utf-8", errors="replace").strip()
-            if not pointer.casefold().startswith("gitdir:"):
-                return None
-            gitdir = Path(pointer.split(":", 1)[1].strip())
-            if not gitdir.is_absolute():
-                gitdir = (work_dir / gitdir).resolve()
-        elif git_entry.is_dir():
+        if git_entry.is_dir():
             gitdir = git_entry
         else:
-            return None
-        head = (gitdir / "HEAD").read_text(encoding="utf-8", errors="replace").strip()
+            pointer = _read_regular_small_text(git_entry)
+            if not pointer or not pointer.casefold().startswith("gitdir:"):
+                return None
+            gitdir_raw = pointer.split(":", 1)[1].strip()
+            if not gitdir_raw:
+                return None
+            gitdir = Path(gitdir_raw)
+            if not gitdir.is_absolute():
+                gitdir = (work_dir / gitdir).resolve()
+        head = _read_regular_small_text(gitdir / "HEAD")
     except (OSError, ValueError):
         return None
     return head if head and not head.startswith("ref:") else None
@@ -1389,8 +1400,9 @@ def hydrate_workspace(
             result.allowed_reparse_targets[rel] = target_norm
             result.allowed_reparse_target_identities[rel] = ident
 
-    # The stamp is written only after every guard (including editable-root verification) succeeded.
-    if stamp_dirty and py_hydration_active and (work_dir / ".venv").is_dir() and not is_reparse_or_symlink(work_dir / ".venv"):
+    # The stamp is written only after every guard (including editable-root verification) succeeded;
+    # reused worktrees may hold uncommitted layout edits and must never publish Hub trust metadata.
+    if stamp_dirty and py_hydration_active and not reused_worktree and (work_dir / ".venv").is_dir() and not is_reparse_or_symlink(work_dir / ".venv"):
         _write_hydrate_stamp(
             work_dir,
             contract,
