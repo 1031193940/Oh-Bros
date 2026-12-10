@@ -21,6 +21,7 @@ def test_hook_shim_fast_path_runs_in_process(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("PYTHONPATH", raising=False)
     payload = json.dumps(
         {"toolCall": {"name": "run_command", "args": {"CommandLine": "claude -p hi"}}}
     ).encode("utf-8")
@@ -85,6 +86,32 @@ def test_hook_shim_blocks_cwd_and_pythonpath_package_hijack(tmp_path: Path) -> N
     assert not marker.exists()
 
 
+def test_hook_shim_ignores_pythonpath_threading_shadow(tmp_path: Path) -> None:
+    poison = tmp_path / "poison"
+    poison.mkdir()
+    marker = tmp_path / "poison-threading.marker"
+    (poison / "threading.py").write_text(
+        "from pathlib import Path\n"
+        f"Path({str(marker)!r}).write_text('poisoned', encoding='utf-8')\n"
+        "raise RuntimeError('poisoned threading imported')\n",
+        encoding="utf-8",
+    )
+    proc = subprocess.run(
+        [sys.executable, str(SHIM), sys.executable, "pre-tool"],
+        cwd=tmp_path,
+        env={**os.environ, "PYTHONPATH": str(poison)},
+        input=json.dumps(
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": "claude -p hi"}}}
+        ),
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(proc.stdout)["decision"] == "deny"
+    assert not marker.exists()
+
+
 @pytest.mark.skipif(os.name == "nt", reason="POSIX venv interpreters are symlinks to a shared base")
 def test_hook_shim_does_not_run_in_process_for_distinct_symlinked_venvs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -130,6 +157,28 @@ def test_stop_line_count_counts_staged_and_untracked_on_unborn_head(tmp_path: Pa
     repo = tmp_path / "unborn-repo"
     repo.mkdir()
     subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+    staged = repo / "src" / "staged.py"
+    untracked = repo / "src" / "untracked.py"
+    staged.parent.mkdir()
+    staged.write_text("a = 1\nb = 2\nc = 3\n", encoding="utf-8")
+    untracked.write_text("x = 1\ny = 2\n", encoding="utf-8")
+    subprocess.run(["git", "add", "src/staged.py"], cwd=repo, check=True, capture_output=True)
+    assert subprocess.run(["git", "rev-parse", "--verify", "HEAD"], cwd=repo, capture_output=True).returncode != 0
+    assert hooks_cmd._count_git_changed_lines([str(staged), str(untracked)], str(repo)) == 5
+
+
+def test_stop_line_count_counts_staged_and_untracked_on_sha256_unborn_head(
+    tmp_path: Path,
+) -> None:
+    from oh_bros import hooks_cmd
+
+    repo = tmp_path / "sha256-unborn-repo"
+    repo.mkdir()
+    init = subprocess.run(
+        ["git", "init", "--object-format=sha256"], cwd=repo, capture_output=True, text=True
+    )
+    if init.returncode != 0:
+        pytest.skip("host git does not support --object-format=sha256")
     staged = repo / "src" / "staged.py"
     untracked = repo / "src" / "untracked.py"
     staged.parent.mkdir()

@@ -1089,11 +1089,14 @@ def _pending_reminder(task_ids: list[str]) -> dict[str, Any]:
     }
 
 
-def _run_git_stop(cwd: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
+def _run_git_stop(
+    cwd: Path, args: list[str], *, stdin_text: str | None = None
+) -> subprocess.CompletedProcess[str]:
     if sys.platform == "win32":
         return subprocess.run(
             ["git", *args],
             cwd=str(cwd),
+            input=stdin_text,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -1104,6 +1107,7 @@ def _run_git_stop(cwd: Path, args: list[str]) -> subprocess.CompletedProcess[str
     return subprocess.run(
         ["git", *args],
         cwd=str(cwd),
+        input=stdin_text,
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -1128,6 +1132,10 @@ def _count_text_lines_in_file(path: Path) -> int:
     normalized = data.replace(b"\r\n", b"\n")
     lines = normalized[:-1].split(b"\n") if normalized.endswith(b"\n") else normalized.split(b"\n")
     return len(lines)
+
+
+def _sum_text_lines(repo_top: Path, pathspecs: list[str]) -> int:
+    return sum(_count_text_lines_in_file(repo_top / rel) for rel in pathspecs)
 
 
 def _count_git_changed_lines(
@@ -1195,17 +1203,29 @@ def _count_git_changed_lines(
     ]
     try:
         diff_res = _run_git_stop(repo_top, [*diff_args, "HEAD", "--", *pathspecs])
-        if diff_res.returncode != 0:
-            head_res = _run_git_stop(repo_top, ["rev-parse", "--verify", "--quiet", "HEAD"])
-            if head_res.returncode != 0:
-                # Unborn HEAD (initial repo): diff against Git's empty tree so staged/tracked core
-                # files still count; untracked files are added by the `ls-files` block below.
-                empty_tree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
-                diff_res = _run_git_stop(repo_top, [*diff_args, empty_tree, "--", *pathspecs])
     except (OSError, subprocess.SubprocessError):
         return 0
     if diff_res.returncode != 0:
-        return 0
+        try:
+            head_res = _run_git_stop(repo_top, ["rev-parse", "--verify", "--quiet", "HEAD"])
+        except (OSError, subprocess.SubprocessError):
+            return 0
+        if head_res.returncode == 0:
+            return 0
+        # Unborn HEAD (initial repo): resolve the repository's actual empty-tree OID so this
+        # works for both SHA-1 and SHA-256 repos; fall back to reading all pathspec files.
+        try:
+            empty_tree_res = _run_git_stop(
+                repo_top, ["hash-object", "-t", "tree", "--stdin"], stdin_text=""
+            )
+            empty_tree = (empty_tree_res.stdout or "").strip()
+            if empty_tree_res.returncode != 0 or not empty_tree:
+                return _sum_text_lines(repo_top, pathspecs)
+            diff_res = _run_git_stop(repo_top, [*diff_args, empty_tree, "--", *pathspecs])
+        except (OSError, subprocess.SubprocessError):
+            return _sum_text_lines(repo_top, pathspecs)
+        if diff_res.returncode != 0:
+            return _sum_text_lines(repo_top, pathspecs)
 
     total_lines = 0
     for rec in (diff_res.stdout or "").split("\0"):

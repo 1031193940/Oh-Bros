@@ -13,15 +13,43 @@ host terminal is never bricked.
 
 from __future__ import annotations
 
-import importlib.util
-import io
-import json
-import os
-import subprocess
 import sys
-import threading
-from pathlib import Path
-from typing import Any
+
+_BOOT_SYS_PATH = list(sys.path)
+
+
+def _is_interpreter_prefix_path(entry: str) -> bool:
+    """Pure-string check for a path inside an interpreter prefix (no imports)."""
+    if not entry or entry == ".":
+        return False
+    candidate = entry.replace("\\", "/").rstrip("/") if sys.platform == "win32" else entry.rstrip("/")
+    for prefix in (sys.prefix, sys.base_prefix, sys.exec_prefix, sys.base_exec_prefix):
+        if not prefix:
+            continue
+        root = prefix.replace("\\", "/").rstrip("/") if sys.platform == "win32" else prefix.rstrip("/")
+        if not root:
+            continue
+        if sys.platform == "win32":
+            candidate_cmp, root_cmp = candidate.casefold(), root.casefold()
+        else:
+            candidate_cmp, root_cmp = candidate, root
+        if candidate_cmp == root_cmp or candidate_cmp.startswith(root_cmp + "/"):
+            return True
+    return False
+
+
+if __name__ == "__main__":
+    # Strip PYTHONPATH/CWD entries before importing any importable stdlib module.
+    sys.path[:] = [entry for entry in sys.path if _is_interpreter_prefix_path(entry)]
+
+import importlib.util  # noqa: E402
+import io  # noqa: E402
+import json  # noqa: E402
+import os  # noqa: E402
+import subprocess  # noqa: E402
+import threading  # noqa: E402
+from pathlib import Path  # noqa: E402
+from typing import Any  # noqa: E402
 
 
 def _fallback_output(event: str) -> dict[str, str]:
@@ -90,7 +118,8 @@ def _sanitized_sys_path() -> list[str]:
         if p
     )
     sanitized: list[str] = []
-    for entry in sys.path:
+    source_path = _BOOT_SYS_PATH if __name__ == "__main__" else sys.path
+    for entry in source_path:
         if entry in ("", ".") or not os.path.isabs(entry):
             continue
         entry_real = os.path.normcase(os.path.realpath(entry))
@@ -162,6 +191,8 @@ def _run_in_process(event: str, stdin_bytes: bytes, timeout: int) -> int | None:
 
 def _try_in_process(command: list[str], event: str, stdin_bytes: bytes, timeout: int) -> int | None:
     try:
+        if os.environ.get("PYTHONPATH", "").strip():
+            return None
         if not _is_direct_entrypoint() or command[1:] != ["-m", "oh_bros.hooks_cmd", event]:
             return None
         # Lexical comparison only: distinct POSIX venvs share a realpath through `bin/python` symlinks.
