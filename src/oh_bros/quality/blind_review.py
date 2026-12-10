@@ -8,6 +8,8 @@ import json
 import os
 import re
 import stat
+import subprocess
+import sys
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -42,6 +44,8 @@ _MAX_CONTEXT_TOTAL_CALLERS = 120
 _MAX_CONTEXT_RELATED_TESTS = 8
 _MAX_CONTEXT_TEST_LINES = 300
 _MAX_CONTEXT_CLASS_FULL_LINES = 200
+_GIT_BATCH_TIMEOUT_S = 30.0
+_GIT_CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
 _DIFF_BATCH_MAX_PATHS = 150
 _DIFF_BATCH_MAX_CHARS = 12_000
 _SKIP_DIRS = {".git", ".venv", "node_modules", "__pycache__", ".oh-bros-cargo-target"}
@@ -540,6 +544,126 @@ def _read_context_text_git(
     return text, False
 
 
+def _read_context_texts_git_per_file(
+    root: Path, git_ref: str, rel_paths: Sequence[str], *, max_bytes: int,
+) -> dict[str, str]:
+    """Compatibility fallback: one `git show` per file, exactly like the pre-batch scanner."""
+    texts: dict[str, str] = {}
+    for rel in rel_paths:
+        text, _ = _read_context_text_git(root, git_ref, rel, max_bytes=max_bytes)
+        if text is not None:
+            texts[rel] = text
+    return texts
+
+
+def _read_context_texts_git_batch(
+    root: Path, git_ref: str, rel_paths: Sequence[str], *, max_bytes: int = _MAX_CONTEXT_FILE_BYTES,
+) -> dict[str, str]:
+    """Read many committed context files with ONE `git cat-file --batch` subprocess.
+
+    Requests are `<ref>:<path>` lines; responses are parsed strictly by the advertised byte count
+    (`<oid> <type> <size>\\n<bytes>\\n`), so blob content can never be mistaken for the next header.
+    Secrets are filtered before anything is written, missing/non-blob objects are skipped, binary NUL
+    blobs are dropped, and oversized blobs are streamed and truncated to `max_bytes` rather than
+    decoded whole. Only an unexpected command-level failure falls back to per-file `git show` reads.
+    """
+    requests: list[str] = []
+    deferred: list[str] = []
+    for rel in dict.fromkeys(rel_paths):
+        if not rel:
+            continue
+        if any(is_secret_filename(part) for part in rel.replace("\\", "/").split("/") if part):
+            continue
+        # `--batch` is line-delimited; a filename containing LF cannot be expressed safely.
+        (deferred if "\n" in rel else requests).append(rel)
+    limit = max(1, int(max_bytes))
+    if not requests:
+        return _read_context_texts_git_per_file(root, git_ref, deferred, max_bytes=limit)
+
+    # `_is_probably_binary` inspects the first 8000 bytes, which must survive even a tiny `max_bytes`.
+    probe = max(limit, 8000)
+    texts: dict[str, str] = {}
+    ok = False
+    proc: subprocess.Popen[bytes] | None = None
+    try:
+        proc = subprocess.Popen(
+            ["git", "cat-file", "--batch"],
+            cwd=str(root),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            creationflags=_GIT_CREATE_NO_WINDOW,
+        )
+        stdin, stdout = proc.stdin, proc.stdout
+        if stdin is None or stdout is None:
+            raise OSError("git cat-file --batch did not expose stdio pipes")
+        for rel in requests:
+            # Flush per request: never fill the input pipe while git is blocked writing a large blob.
+            stdin.write(f"{git_ref}:{rel}\n".encode("utf-8", errors="surrogateescape"))
+            stdin.flush()
+            header = stdout.readline()
+            if not header:
+                raise OSError("git cat-file --batch closed its output early")
+            stripped = header.rstrip(b"\n")
+            if stripped.endswith((b" missing", b" ambiguous", b" dangling")):
+                continue  # Object-level absence is expected, not a command failure.
+            fields = stripped.rsplit(b" ", 2)
+            if len(fields) != 3:
+                raise OSError("malformed git cat-file --batch header")
+            obj_type = fields[1]
+            try:
+                size = int(fields[2])
+            except ValueError as exc:
+                raise OSError("malformed git cat-file --batch size") from exc
+            if size < 0:
+                raise OSError("negative git cat-file --batch size")
+            keep = min(size, probe) if obj_type == b"blob" else 0
+            chunks: list[bytes] = []
+            remaining = size
+            while remaining > 0:
+                chunk = stdout.read(min(65536, remaining))
+                if not chunk:
+                    raise OSError("git cat-file --batch object body ended early")
+                if keep > 0:
+                    take = chunk[:keep]
+                    chunks.append(take)
+                    keep -= len(take)
+                remaining -= len(chunk)
+            if stdout.read(1) != b"\n":
+                raise OSError("git cat-file --batch object body is missing its terminator")
+            if obj_type != b"blob":
+                continue
+            data = b"".join(chunks)
+            if _is_probably_binary(data):
+                continue
+            texts[rel] = data[:limit].decode("utf-8", errors="replace")
+        stdin.close()
+        ok = proc.wait(timeout=_GIT_BATCH_TIMEOUT_S) == 0
+    except (OSError, ValueError, subprocess.SubprocessError):
+        ok = False
+    finally:
+        if proc is not None:
+            try:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+            except (OSError, subprocess.SubprocessError):
+                pass
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+    if not ok:
+        return _read_context_texts_git_per_file(
+            root, git_ref, list(dict.fromkeys([*requests, *deferred])), max_bytes=limit,
+        )
+    if deferred:
+        texts.update(_read_context_texts_git_per_file(root, git_ref, deferred, max_bytes=limit))
+    return texts
+
+
 def _list_context_files_git(
     root: Path, git_ref: str, *, max_files: int = _MAX_CONTEXT_SCAN_FILES,
 ) -> list[str]:
@@ -708,11 +832,15 @@ def _scan_context_reverse_callers(
     counts: dict[str, int] = {}
     callers: list[dict[str, Any]] = []
     truncated = False
+    candidate_files = [rel for rel in sorted(safe_files) if Path(rel).suffix.lower() in _CALLER_SUFFIXES]
+    batch_texts = (
+        _read_context_texts_git_batch(root, git_ref, candidate_files) if git_ref else {}
+    )
     for rel in sorted(safe_files):
         if Path(rel).suffix.lower() not in _CALLER_SUFFIXES:
             continue
         if git_ref:
-            text, _ = _read_context_text_git(root, git_ref, rel)
+            text: str | None = batch_texts.get(rel)
         else:
             text, _ = _read_context_text_safe(root, root_resolved, rel)
         if not text:

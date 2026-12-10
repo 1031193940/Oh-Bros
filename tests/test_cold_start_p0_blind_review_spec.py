@@ -1,0 +1,161 @@
+"""P0-2 blind review spec: reverse-caller context reads through ONE `git cat-file --batch`."""
+
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from oh_bros.contracts import TaskBrief
+from oh_bros.paths import resolve_paths
+from oh_bros.quality import blind_review as review
+from oh_bros.storage.sqlite_ledger import Ledger
+
+RUN = "r-p0-blind-batch"
+CALLERS_PER_SYMBOL = 15
+TOTAL_CALLERS = CALLERS_PER_SYMBOL * 2
+_SECRET = "src/.env.py"
+_BINARY = "src/binary_blob.py"
+_OVERSIZED = "src/oversized.py"
+_CORE_BASE = 'def compute_value(x):\n    return x\n\n\ndef format_value(x):\n    return str(x)\n'
+_CORE_TIP = 'def compute_value(x):\n    return x + 1\n\n\ndef format_value(x):\n    return f"{x}!"\n'
+
+
+def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True, text=True)
+
+
+def _commit(repo: Path, message: str) -> str:
+    _git(repo, "add", "-A", "-f")
+    _git(repo, "commit", "-m", message)
+    return _git(repo, "rev-parse", "HEAD").stdout.strip()
+
+
+@pytest.fixture()
+def git_repo(tmp_path: Path) -> tuple[Path, str, str]:
+    """30 caller source files plus secret, binary and oversized noise, committed twice."""
+    root = tmp_path / "repo"
+    root.mkdir()
+    _git(root, "init")
+    _git(root, "config", "user.name", "Spec")
+    _git(root, "config", "user.email", "spec@example.invalid")
+    _git(root, "config", "core.autocrlf", "false")
+    _git(root, "config", "commit.gpgsign", "false")
+    (root / "src").mkdir()
+    (root / "src" / "core.py").write_text(_CORE_BASE, encoding="utf-8", newline="\n")
+    for index in range(TOTAL_CALLERS):
+        symbol = "compute_value" if index < CALLERS_PER_SYMBOL else "format_value"
+        caller = root / "src" / "callers" / f"c{index:02d}.py"
+        caller.parent.mkdir(parents=True, exist_ok=True)
+        caller.write_text(
+            f"import core\n\nresult = core.{symbol}({index})\n", encoding="utf-8", newline="\n",
+        )
+    (root / _SECRET).write_text("leaked = core.compute_value(0)\n", encoding="utf-8", newline="\n")
+    (root / _BINARY).write_bytes(b"hidden = core.compute_value(0)\n\x00\xff")
+    (root / _OVERSIZED).write_text(
+        "x = 1\n" * 100_000 + "hidden = core.compute_value(0)\n", encoding="utf-8", newline="\n",
+    )
+    (root / "src" / "space name.py").write_text("SAFE_VALUE = 1\n", encoding="utf-8", newline="\n")
+    base = _commit(root, "base")
+    (root / "src" / "core.py").write_text(_CORE_TIP, encoding="utf-8", newline="\n")
+    tip = _commit(root, "integration")
+    return root, base, tip
+
+
+def _record_git_spawns(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
+    """Record every git argv at the Popen boundary (covers both `run` and direct `Popen`)."""
+    calls: list[list[str]] = []
+    real_popen = subprocess.Popen
+
+    def traced_popen(args, *pargs, **kwargs):
+        if isinstance(args, (list, tuple)) and args and str(args[0]) == "git":
+            calls.append([str(part) for part in args])
+        return real_popen(args, *pargs, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", traced_popen)
+    return calls
+
+
+def _count(calls: list[list[str]], *prefix: str) -> int:
+    return sum(tuple(call[: len(prefix)]) == prefix for call in calls)
+
+
+def test_batch_reader_parses_objects_and_filters(git_repo, monkeypatch):
+    root, _base, tip = git_repo
+    calls = _record_git_spawns(monkeypatch)
+    texts = review._read_context_texts_git_batch(
+        root,
+        tip,
+        [
+            "src/core.py", "src/space name.py", _SECRET, _BINARY, _OVERSIZED,
+            "src/missing.py", "src/missing file.py", "src", "src/core.py",
+        ],
+        max_bytes=1024,
+    )
+    assert "def compute_value" in texts["src/core.py"]
+    assert texts["src/space name.py"] == "SAFE_VALUE = 1\n"
+    # Oversized blobs are streamed and truncated byte-exactly without decoding the tail.
+    assert texts[_OVERSIZED] == ("x = 1\n" * 170 + "x = ")[:1024]
+    assert "hidden = core.compute_value(0)" not in texts[_OVERSIZED]
+    assert _SECRET not in texts  # filtered before the request is written
+    assert _BINARY not in texts  # NUL byte in the first 8 KiB
+    assert "src/missing.py" not in texts and "src/missing file.py" not in texts
+    assert "src" not in texts  # non-blob tree object
+    assert calls == [["git", "cat-file", "--batch"]]
+
+    calls.clear()
+    assert review._read_context_texts_git_batch(root, tip, [_SECRET]) == {}
+    assert calls == []
+
+    calls.clear()
+    # An unknown revision is an object-level `missing` response, not a command failure.
+    assert review._read_context_texts_git_batch(root, "refs/heads/does-not-exist", ["src/core.py"]) == {}
+    assert _count(calls, "git", "cat-file", "--batch") == 1
+    assert _count(calls, "git", "show") == 0
+
+    calls.clear()
+    plain = root.parent / "not-a-git-repo"
+    plain.mkdir()
+    assert review._read_context_texts_git_batch(plain, "HEAD", ["src/core.py"]) == {}
+    assert _count(calls, "git", "cat-file", "--batch") == 1
+    assert _count(calls, "git", "show") == 1  # unexpected command failure -> per-file fallback
+
+
+def test_p0_blind_review_batches_reverse_caller_git_reads(git_repo, monkeypatch):
+    root, base, tip = git_repo
+    paths = resolve_paths()
+    ledger = Ledger(paths.db_path)
+    brief = TaskBrief(goal="Batch reverse caller context", access="write", write_scope=["src/core.py"])
+    row, _ = ledger.prepare_task(
+        run_id=RUN, request_id="batch", project_root=str(root), brief=brief,
+        agent_id="worker", family="example", model=None, effort=None, base_commit=base,
+    )
+    ledger.mark_task_integrated(run_id=RUN, task_id=row["task_id"], status="merged", commit_sha=tip)
+    ledger.set_run_integration_info(RUN, worktree=str(root))
+
+    calls = _record_git_spawns(monkeypatch)
+    pack = review.build_blind_review_pack(RUN, target="integration", ledger=ledger, paths=paths)
+    text = pack.pack_path.read_text(encoding="utf-8")
+
+    caller_files = [f"src/callers/c{index:02d}.py" for index in range(TOTAL_CALLERS)]
+    scanned = review._list_context_files_git(root, tip)
+    assert all(rel in scanned for rel in caller_files)
+    assert _BINARY in scanned and _OVERSIZED in scanned  # only the reader can reject these
+    assert _SECRET not in scanned
+    section = text.split("### 1-Hop Reverse Callers", 1)[1].split("\n### ", 1)[0]
+    listed = [line for line in section.splitlines() if line.startswith("- `")]
+    assert [line.split("`")[1] for line in listed] == (
+        ["compute_value"] * CALLERS_PER_SYMBOL + ["format_value"] * CALLERS_PER_SYMBOL
+    )
+    assert [line.split("`")[3].rsplit(":", 1)[0] for line in listed] == caller_files
+
+    for rel in (_SECRET, _BINARY, _OVERSIZED):
+        assert rel not in text
+    assert "\x00" not in text
+
+    # 30 caller files were scanned, yet only the modified blob read and the batch command spawned.
+    assert len(caller_files) == TOTAL_CALLERS
+    assert _count(calls, "git", "cat-file", "--batch") == 1
+    assert _count(calls, "git", "show") <= 1
+    assert _count(calls, "git", "cat-file", "--batch") + _count(calls, "git", "show") <= 2
