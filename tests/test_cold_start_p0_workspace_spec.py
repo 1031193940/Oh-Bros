@@ -361,6 +361,62 @@ def test_pool_release_stamp_lets_same_base_acquire_skip_reset(
     assert resets == []
 
 
+def test_pool_acquire_clears_clean_stamp_so_dead_borrower_reset_drops_dirty_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    assert worktree_pool._run_git(repo, ["init"]).returncode == 0
+    put(repo / "tracked.txt", "clean\n")
+    assert worktree_pool._run_git(repo, ["add", "."]).returncode == 0
+    commit = worktree_pool._run_git(
+        repo,
+        [
+            "-c", "user.name=PoolTest",
+            "-c", "user.email=pool@example.invalid",
+            "-c", "commit.gpgsign=false",
+            "commit", "-m", "seed",
+        ],
+    )
+    assert commit.returncode == 0, commit.stderr
+    base = worktree_pool._run_git(repo, ["rev-parse", "HEAD"]).stdout.strip()
+
+    bucket = tmp_path / "bucket"
+    bucket.mkdir()
+    slot = bucket / "slot-clean"
+    added = worktree_pool._run_git(
+        repo, ["-c", "core.longpaths=true", "worktree", "add", "--detach", str(slot), base]
+    )
+    assert added.returncode == 0, added.stderr
+    monkeypatch.setattr(worktree_pool, "_pool_bucket", lambda *a, **kw: bucket)
+
+    pool = worktree_pool.WorktreePool()
+    pool.max_pool = 1
+    pool._write_clean_stamp(bucket, slot, base)
+    stamp = pool._clean_stamp_path(bucket, slot)
+    assert stamp.exists()
+
+    assert pool.acquire(repo_root=repo, base_commit=base, target_dir=tmp_path / "first") == (slot, True)
+    assert not stamp.exists()  # the borrower consumes the stamp instead of leaving it for the next one
+
+    dirty = put(slot / "dirty.txt", "leaked\n")
+    monkeypatch.setattr(worktree_pool, "pid_is_alive", lambda pid: False)  # borrower crashed: dead PID, no release()
+    next_pool = worktree_pool.WorktreePool()
+    next_pool.max_pool = 1
+    assert next_pool.acquire(repo_root=repo, base_commit=base, target_dir=tmp_path / "second") == (slot, True)
+    assert not dirty.exists()
+    assert not stamp.exists()
+
+    stale_dirty = put(slot / "stale-dirty.txt", "leaked again\n")
+    next_pool._write_clean_stamp(bucket, slot, "stale-base")
+    assert stamp.exists()
+    third_pool = worktree_pool.WorktreePool()
+    third_pool.max_pool = 1
+    assert third_pool.acquire(repo_root=repo, base_commit=base, target_dir=tmp_path / "third") == (slot, True)
+    assert not stale_dirty.exists()
+    assert not stamp.exists()  # a stale stamp never survives the reset
+
+
 # ── P0-5: context pack fast-paths ─────────────────────────────────────────
 
 

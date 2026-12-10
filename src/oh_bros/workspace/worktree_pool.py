@@ -507,9 +507,14 @@ class WorktreePool:
                         if self._prior_slot_generations.get(resolved_entry, 0) < 1:
                             self._prior_slot_generations[resolved_entry] = 1
                     (entry / _LEGACY_MARKER).unlink(missing_ok=True)
-                    if self._clean_stamp_matches(bucket, entry, base_commit) or self._reset_pooled_worktree(
-                        entry, base_commit
-                    ):
+                    clean_hit = self._clean_stamp_matches(bucket, entry, base_commit)
+                    if not clean_hit:
+                        # Never let a stale stamp survive a reset that could crash halfway.
+                        self._remove_clean_stamp(bucket, entry)
+                    if clean_hit or self._reset_pooled_worktree(entry, base_commit):
+                        # The slot is borrowed now: a dirty borrower that dies without releasing must not
+                        # leave a stamp that would make the next borrower skip the reset.
+                        self._remove_clean_stamp(bucket, entry)
                         self._acquired[slot_key] = (task_id, generation)
                         return entry, True
                     # Dirty/broken pooled entry -> destroy (while still locked) and continue
