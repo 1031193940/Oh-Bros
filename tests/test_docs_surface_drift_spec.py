@@ -245,9 +245,12 @@ def test_bros_arena_phase_f_splits_code_and_design_arena_verification() -> None:
     design arenas; each bullet is checked in isolation so deletions cannot be masked."""
     code = _arena_phase_f_bullet('**Code arenas (`access="write"`)**')
     assert "bros-review" in code and "before `oh-bros apply`" in code
+    assert "explicit user confirmation" in code
     design = _arena_phase_f_bullet('**Design / architecture arenas (`role="design", access="read_only"`)**')
     assert "`bros-interrogate`" in design
     assert "no `oh-bros apply`" in design
+    assert "no code-diff" in design
+    assert "no code-diff `bros-review`" in design
 
 
 def test_bros_interrogate_documents_report_only_verified_findings() -> None:

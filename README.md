@@ -42,7 +42,7 @@ oh-bros doctor --probe
 
 `oh-bros setup` bundles six `bros-*` skills into the plugin, each with a clear boundary:
 
-- **`bros-orchestrate`** — the default orchestration workflow: discovery, triage, parallel workers / DAGs, evidence adjudication, blind review, and safe delivery for any code change.
+- **`bros-orchestrate`** — the default orchestration workflow: discovery, triage, parallel workers / DAGs, evidence adjudication, blind review, and safe delivery for non-trivial or multi-file code changes (trivial ≤50-line low-risk single-file edits stay on the Fast Path).
 - **`bros-review`** — independent cross-family blind code review with three distinct targets: candidate diffs (`review_target="<task_id>"`), direct orchestrator workspace edits (`review_target="workspace_diff"`), and integrated branch diffs (`review_target="integration"`); only a full unsharded `review_target="integration"` review earns the `review_ok` release gate for `oh-bros apply`.
 - **`bros-why`** — historical record investigation (commits, PRs, docs/ADRs) answering *why* code or a decision looks the way it does; separates the direct record from explicitly labeled inferences.
 - **`bros-how`** — strictly read-only runtime architecture walkthroughs and placement/ownership questions, building a senior-engineer mental model (historical rationale redirects to `bros-why`).

@@ -452,6 +452,8 @@ def test_write_plugin_text_refuses_when_final_path_escapes_dest_dir(tmp_path: Pa
     dest_dir = tmp_path / "dest"
     dest_dir.mkdir()
     target = dest_dir / "plugin.json"
+    sentinel = b"SENTINEL-BYTES-DO-NOT-TRUNCATE\n"
+    target.write_bytes(sentinel)  # pre-filled target must survive the refused write byte-for-byte
     external = tmp_path / "external.json"
     external.write_text("original\n", encoding="utf-8")
 
@@ -461,7 +463,17 @@ def test_write_plugin_text_refuses_when_final_path_escapes_dest_dir(tmp_path: Pa
     with pytest.raises(OSError, match="Refusing to write plugin asset through unverified path"):
         _write_plugin_text(dest_dir, target, "malicious payload")
     assert external.read_text(encoding="utf-8") == "original\n"  # never truncated or written
-    assert target.read_text(encoding="utf-8") == ""  # created empty, payload refused
+    assert target.read_bytes() == sentinel  # pre-filled bytes retained: no accidental O_TRUNC
+
+
+def test_write_plugin_text_refuses_out_of_tree_target(tmp_path: Path) -> None:
+    """A `target` outside `dest_dir` must fail closed BEFORE any syscall (never silently contained)."""
+    dest_dir = tmp_path / "dest"
+    dest_dir.mkdir()
+    outside = tmp_path / "outside.json"
+    with pytest.raises(OSError, match="outside plugin dir"):
+        _write_plugin_text(dest_dir, outside, "payload")
+    assert not outside.exists()  # nothing was ever created outside the plugin dir
 
 
 def test_read_only_workspace_violation_detection(tmp_path: Path) -> None:
