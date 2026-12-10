@@ -101,14 +101,16 @@ def _copy_plugin_assets(
     # only real directories are removed, never symlinks/junctions/reparse points.
     skills_root = dest_dir / "skills"
     try:
-        skills_root_safe = skills_root.is_dir() and not is_reparse_or_symlink(skills_root)
+        # Check the reparse/symlink flag FIRST (pure lstat): a slow/remote symlink
+        # target must never be dereferenced by `.is_dir()` before being rejected.
+        skills_root_safe = not is_reparse_or_symlink(skills_root) and skills_root.is_dir()
     except OSError:
         skills_root_safe = False
     if skills_root_safe:
         for legacy in _LEGACY_SKILL_DIRS:
             legacy_dir = skills_root / legacy
             try:
-                if legacy_dir.is_dir() and not is_reparse_or_symlink(legacy_dir):
+                if not is_reparse_or_symlink(legacy_dir) and legacy_dir.is_dir():
                     _safe_remove_tree(legacy_dir)
             except OSError:
                 continue

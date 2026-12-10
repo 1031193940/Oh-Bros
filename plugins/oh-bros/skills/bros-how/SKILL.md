@@ -28,7 +28,11 @@ exploring — the user can redirect. Strictly read-only: never modify code.
    `oh_bros_prepare(role="explore", access="read_only", files=[...])` whose brief is
    to write an architectural explanation for a senior engineer unfamiliar with this
    area, so they walk away with a solid mental model and can work in it confidently.
-   Run background `oh-bros exec <task_id>`.
+   If `executor == "cli"`, run background `oh-bros exec <task_id>`; if
+   `executor == "native"` (e.g. `native:research`), call `oh_bros_native_ack(run_id,
+   task_id)`, invoke the built-in subagent with `[oh-bros task=<task_id>]` and the
+   allocated `worktree_path`, then submit the walkthrough via
+   `oh_bros_report_submit(...)`.
 3. **Cross-cutting / multi-module system**: fan out 2–3 parallel read-only `explore`
    workers across non-overlapping architectural angles, e.g.:
    - entry points & control flow;

@@ -61,6 +61,15 @@ def test_readme_anchors_schema_version_and_tool_surface() -> None:
     assert not missing, f"README omits registered model-visible MCP tools: {missing}"
 
 
+def test_readme_documents_exactly_the_plugin_skill_names() -> None:
+    """README must name every `bros-*` skill in PLUGIN_SKILL_NAMES and no stale pre-rename ids."""
+    readme = README.read_text(encoding="utf-8")
+    missing = [name for name in PLUGIN_SKILL_NAMES if name not in readme]
+    assert not missing, f"README omits plugin skills: {missing}"
+    for stale in ("oh-bros-orchestrate", "oh-bros-review"):
+        assert stale not in readme, f"README still references stale skill id `{stale}`"
+
+
 def test_bench_suite_choices_track_valid_suites() -> None:
     assert "phase3" in VALID_SUITES
     assert VALID_SUITES is bench_suites.VALID_SUITES, "bench.VALID_SUITES must re-export the leaf tuple"

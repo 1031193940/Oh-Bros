@@ -8,6 +8,8 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
+
 from oh_bros import mcp_server
 from oh_bros.contracts import TaskBrief
 from oh_bros.paths import OhBrosPaths, resolve_paths
@@ -228,6 +230,87 @@ def test_setup_removes_legacy_skill_dirs_but_preserves_reparse_flagged_dirs(
     monkeypatch.setattr("oh_bros.setup_cmd.is_reparse_or_symlink", fake_is_reparse)
     run_setup(host="antigravity", scope="global", probe=False, paths=paths)
     assert (flagged / "SKILL.md").read_text(encoding="utf-8") == "do not delete\n"
+
+
+def test_setup_preserves_real_symlink_or_junction_legacy_dir_and_external_target(
+    tmp_path: Path,
+) -> None:
+    """A legacy skill dir that is a REAL OS symlink (POSIX) or NTFS junction (Windows)
+    pointing OUTSIDE the plugin must survive `run_setup`, and the external target must
+    keep its sentinel file byte-for-byte (no dereference, no follow-through deletion)."""
+    paths = OhBrosPaths(
+        data_dir=tmp_path / "data",
+        config_dir=tmp_path / "config",
+        cache_dir=tmp_path / "cache",
+        db_path=tmp_path / "data" / "oh-bros.sqlite",
+        runs_dir=tmp_path / "data" / "runs",
+        default_worktree_root=tmp_path / "wt",
+        global_plugin_dir=tmp_path / "plugins" / "oh-bros",
+    )
+    skills_root = paths.global_plugin_dir / "skills"
+    skills_root.mkdir(parents=True)
+
+    external = tmp_path / "external_keep"
+    external.mkdir()
+    sentinel = external / "sentinel.txt"
+    sentinel.write_text("do not delete\n", encoding="utf-8")
+
+    legacy_link = skills_root / "review"
+    try:
+        _make_dir_link(external, legacy_link)
+    except OSError as exc:  # OS denies link creation (e.g. missing privilege)
+        pytest.skip(f"OS denied dir link creation: {exc}")
+
+    run_setup(host="antigravity", scope="global", probe=False, paths=paths)
+    for skill in PLUGIN_SKILL_NAMES:
+        assert (skills_root / skill / "SKILL.md").exists()
+    # The link itself was NOT unlinked, and the external target was NOT traversed.
+    assert is_reparse_or_symlink(legacy_link)
+    assert sentinel.read_text(encoding="utf-8") == "do not delete\n"
+
+
+def test_setup_fail_closed_when_skills_root_flagged_or_lstat_raises(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """`_copy_plugin_assets` must fail closed on the `skills_root` guard: a reparse-flagged
+    root, or `is_reparse_or_symlink` raising OSError, leaves legacy dirs untouched."""
+    paths = OhBrosPaths(
+        data_dir=tmp_path / "data",
+        config_dir=tmp_path / "config",
+        cache_dir=tmp_path / "cache",
+        db_path=tmp_path / "data" / "oh-bros.sqlite",
+        runs_dir=tmp_path / "data" / "runs",
+        default_worktree_root=tmp_path / "wt",
+        global_plugin_dir=tmp_path / "plugins" / "oh-bros",
+    )
+    skills_root = paths.global_plugin_dir / "skills"
+    legacy_dir = skills_root / "orchestrate"
+    legacy_dir.mkdir(parents=True)
+    (legacy_dir / "SKILL.md").write_text("keep me\n", encoding="utf-8")
+
+    # Case 1: skills_root itself flagged as a reparse point -> legacy cleanup skipped.
+    def flagged_root(path):
+        if Path(path) == skills_root:
+            return True
+        return is_reparse_or_symlink(path)
+
+    monkeypatch.setattr("oh_bros.setup_cmd.is_reparse_or_symlink", flagged_root)
+    run_setup(host="antigravity", scope="global", probe=False, paths=paths)
+    assert (skills_root / "bros-why" / "SKILL.md").exists()  # setup still ran
+    assert (legacy_dir / "SKILL.md").read_text(encoding="utf-8") == "keep me\n"
+
+    # Case 2: is_reparse_or_symlink raises OSError -> fail closed, legacy dir survives.
+    def raising(path):
+        raise OSError("simulated lstat failure")
+
+    monkeypatch.setattr("oh_bros.setup_cmd.is_reparse_or_symlink", raising)
+    run_setup(host="antigravity", scope="global", probe=False, paths=paths)
+    assert (legacy_dir / "SKILL.md").read_text(encoding="utf-8") == "keep me\n"
+
+    # Sanity: unpatched, the same legacy dir IS removed.
+    monkeypatch.undo()
+    run_setup(host="antigravity", scope="global", probe=False, paths=paths)
+    assert not legacy_dir.exists()
 
 
 def test_read_only_workspace_violation_detection(tmp_path: Path) -> None:

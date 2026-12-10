@@ -20,8 +20,9 @@ description: >-
 Oh-Bros `read_only` external workers (`claude-code`, `deepseek-harness`, `kimi`) run
 with shell tools disabled by policy, so the orchestrator harvests the record itself
 first using read-only history commands before dispatching any worker:
-- `git log -S"<symbol>" -- <path>`, `git log -L <file>:<lines>`, `git blame <file>`,
-  `git show <sha>`, `git log --grep="<keyword>"`.
+- `git log -S"<symbol>" -- <path>`, `git log -L <start>,<end>:<file>` (or
+  `git log -L :<funcname>:<file>`), `git blame <file>`, `git show <sha>`,
+  `git log --grep="<keyword>"`.
 - `gh pr list` / `gh pr view <n>` when the GitHub CLI is available — PR descriptions,
   review threads, and linked issues usually carry the actual rationale.
 - Repo docs, ADRs, changelogs, and design notes mentioning the decision.
@@ -36,8 +37,11 @@ state, each entry with SHA, date, author, and PR link.
    is multi-module or contested (track 1: historical commit/PR rationale; track 2:
    current code constraints & regression path) — via
    `oh_bros_prepare(role="explore", task_profile="investigation", access="read_only",
-   files=[...], background="<harvested commit/PR record>")`, then run background
-   `oh-bros exec <task_id>` and stop calling tools until woken.
+   files=[...], background="<harvested commit/PR record>")`. If `executor == "cli"`,
+   run background `oh-bros exec <task_id>` and stop calling tools until woken; if
+   `executor == "native"` (e.g. `native:research`), call `oh_bros_native_ack(run_id,
+   task_id)`, invoke the built-in subagent with `[oh-bros task=<task_id>]` and the
+   allocated `worktree_path`, then submit its findings via `oh_bros_report_submit(...)`.
 3. When woken, inspect `oh_bros_status(run_id)` and pull detailed reports with
    `oh_bros_artifact(ref, offset, limit)`; close out the read-only tasks with
    `oh_bros_decide(...)`.
