@@ -366,6 +366,11 @@ class AttemptPhaseTimings(BaseModel):
     dead_air_s: float = 0.0
     process_warm_hit: bool = False
     session_resume_hit: bool = False
+    baseline_s: float = 0.0
+    spawn_s: float = 0.0
+    output_buffered: bool = False
+    agent_transport: str = ""
+    pool_miss_reason: str = ""
 
 
 class ObservedReport(BaseModel):
