@@ -31,14 +31,22 @@ from types import SimpleNamespace
 
 import pytest
 
-from oh_bros.adapters.base import InvocationSpec
+from oh_bros import runner
+from oh_bros.adapters.base import InvocationSpec, NormalizedEvent
 from oh_bros.adapters.codex import (
     CodexAdapter,
     _codex_home,
     _loopback_proxy_ports,
     _windows_sandbox_drift_reason,
 )
-from oh_bros.contracts import AccessMode, AgentRecord, TaskBrief
+from oh_bros.contracts import (
+    AccessMode,
+    AgentRecord,
+    BreakerState,
+    FailureKind,
+    TaskBrief,
+    TaskState,
+)
 from oh_bros.discovery import engine as discovery
 from oh_bros.discovery.engine import DiscoveryEngine, _PROBE_TIMEOUTS
 from oh_bros.execution import sandbox_policy
@@ -47,6 +55,8 @@ from oh_bros.execution.sandbox_policy import (
     SANDBOX_WORKTREE_UNCONFINED,
     detect_sandbox_error_signature,
 )
+from oh_bros.paths import OhBrosPaths, ensure_dirs, resolve_paths, save_yaml_file
+from oh_bros.routing.circuit_breaker import CircuitBreakerManager, mode_breaker_key
 from oh_bros.storage.sqlite_ledger import Ledger
 
 _PROXY_KEYS = (
@@ -70,6 +80,22 @@ def codex_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     for key in _PROXY_KEYS:
         monkeypatch.delenv(key, raising=False)
     return home
+
+
+@pytest.fixture()
+def local_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> OhBrosPaths:
+    for variable, directory in {
+        "OH_BROS_DATA_DIR": "data",
+        "OH_BROS_CONFIG_DIR": "config",
+        "OH_BROS_CACHE_DIR": "cache",
+        "OH_BROS_WORKTREE_ROOT": "worktrees",
+        "DSH_HOME": "dsh",
+    }.items():
+        monkeypatch.setenv(variable, str(tmp_path / directory))
+    monkeypatch.delenv("OH_BROS_DEPTH", raising=False)
+    paths = resolve_paths()
+    ensure_dirs(paths)
+    return paths
 
 
 def _force_platform(monkeypatch: pytest.MonkeyPatch, sys_platform: str, system_name: str) -> None:
@@ -488,46 +514,141 @@ def _shell_item(call_id: str, output: str, exit_code: int) -> dict:
     }
 
 
-@pytest.mark.parametrize("recovered", [True, False], ids=["recovered", "unrecovered"])
-def test_exec_probe_tolerates_recovered_but_not_unrecovered_sandbox_failure(
-    tmp_path: Path,
-    codex_home: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    recovered: bool,
+_SPAWN_FAILURE = "CreateProcessAsUserW failed: 5"
+_NONCE = "OH_BROS_NONCE_0123456789"
+
+
+def test_exec_probe_tolerates_recovered_shell_with_stderr_spawn_mirror(
+    tmp_path: Path, codex_home: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    nonce = "OH_BROS_NONCE_0123456789"
-    events = [_shell_item("failed-shell", "windows sandbox failed: CreateProcessAsUserW failed", 1)]
-    if recovered:
-        events.append(_shell_item("recovered-shell", nonce, 0))
-
-    result = _run_exec_probe(tmp_path, monkeypatch, events=events, nonce=nonce)
-
-    assert result.llm_passed is True
-    if recovered:
-        assert result.shell_passed is True
-        assert result.passed is True
-        assert result.reason == "ok"
-    else:
-        assert result.shell_passed is False
-        assert result.passed is False
-        assert result.reason.startswith("sandbox_broken: ")
-
-
-def test_exec_probe_recovered_shell_still_fails_on_stderr_sandbox_signature(
-    tmp_path: Path,
-    codex_home: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    nonce = "OH_BROS_NONCE_0123456789"
-
     result = _run_exec_probe(
-        tmp_path,
-        monkeypatch,
-        events=[_shell_item("recovered-shell", nonce, 0)],
-        nonce=nonce,
-        stderr="sandbox setup required\n",
+        tmp_path, monkeypatch,
+        events=[
+            _shell_item("item_1", _SPAWN_FAILURE, 1),
+            _shell_item("item_2", _NONCE, 0),
+            {"type": "item.completed", "item": {"type": "mcp_tool_call", "id": "item_3", "output": "mcp ok"}},
+        ],
+        nonce=_NONCE,
+        stderr=f"ERROR codex_core::tools::router: {_SPAWN_FAILURE}\n",
     )
 
-    assert result.shell_passed is False
+    assert (result.passed, result.shell_passed, result.llm_passed, result.reason) == (True, True, True, "ok")
+
+
+@pytest.mark.parametrize(
+    ("events", "stderr", "expected_reason", "expected_llm_passed"),
+    [
+        ([_shell_item("item_1", "shell failed to start", 1)], "sandbox setup required\n",
+         f"sandbox_broken: {_FIREWALL_SETUP_TAG}", True),
+        ([_shell_item("item_1", _SPAWN_FAILURE, 1), _shell_item("item_2", _NONCE, 0)],
+         "sandbox setup required\n", f"sandbox_broken: {_FIREWALL_SETUP_TAG}", True),
+        ([_shell_item("item_1", _NONCE, 0), _shell_item("item_2", _SPAWN_FAILURE, 1)], "",
+         "sandbox_broken: windows_sandbox_spawn_error", True),
+        ([{"type": "error", "message": f"windows sandbox failed: {_SPAWN_FAILURE}"},
+          _shell_item("item_1", _NONCE, 0)], "", "sandbox_broken: windows_sandbox_spawn_error", True),
+        ([_shell_item("item_1", _NONCE, 0)], "authentication failed: please run codex login\n",
+         "auth_expired:", False),
+    ],
+    ids=["unrecovered", "unexplained-stderr", "failed-after-recovery", "structured-error", "stderr-auth"],
+)
+def test_exec_probe_keeps_unrecovered_sandbox_and_auth_failures(
+    tmp_path: Path, codex_home: Path, monkeypatch: pytest.MonkeyPatch,
+    events: list[dict], stderr: str, expected_reason: str, expected_llm_passed: bool,
+) -> None:
+    result = _run_exec_probe(tmp_path, monkeypatch, events=events, nonce=_NONCE, stderr=stderr)
+
     assert result.passed is False
-    assert result.reason == f"sandbox_broken: {_FIREWALL_SETUP_TAG}"
+    assert result.llm_passed is expected_llm_passed
+    if expected_reason.endswith(":"):
+        assert result.reason.startswith(expected_reason)
+    else:
+        assert result.shell_passed is False
+        assert result.reason == expected_reason
+
+
+def _event(kind: str, **fields: object) -> NormalizedEvent:
+    return NormalizedEvent(kind=kind, **fields)
+
+
+def _shell_events(call_id: str, text: str, exit_code: int) -> list[NormalizedEvent]:
+    return [
+        _event("tool_start", call_id=call_id, tool_name="command_execution"),
+        _event("tool_end", call_id=call_id, text=text, exit_code=exit_code),
+    ]
+
+
+def test_unrecovered_native_tool_outputs_drops_only_recovered_shell_failures() -> None:
+    ok = _shell_events("ok", "ok", 0)
+    recovered = [*_shell_events("item_1", _SPAWN_FAILURE, 1), *ok]
+    mcp_failed = [
+        *recovered,
+        _event("tool_start", call_id="mcp", tool_name="mcp_tool_call"),
+        _event("tool_end", call_id="mcp", text="mcp failed", exit_code=1),
+    ]
+
+    def drop(
+        events: list[NormalizedEvent], outputs: list[str], *, exit_code: int = 0,
+        event_errors: list[str] | None = None,
+    ) -> list[str]:
+        return runner._unrecovered_native_tool_outputs(
+            events, outputs, sandbox_mode=SANDBOX_NATIVE, exit_code=exit_code,
+            event_errors=event_errors or [],
+        )
+
+    assert drop(recovered, [_SPAWN_FAILURE]) == []
+    assert drop(recovered[:2], [_SPAWN_FAILURE]) == [_SPAWN_FAILURE]
+    assert drop([*ok, *_shell_events("item_2", _SPAWN_FAILURE, 1)], [_SPAWN_FAILURE]) == [_SPAWN_FAILURE]
+    assert drop(
+        [*recovered, *_shell_events("item_3", _SPAWN_FAILURE, 1)],
+        [_SPAWN_FAILURE, _SPAWN_FAILURE],
+    ) == [_SPAWN_FAILURE]
+    assert drop(mcp_failed, [_SPAWN_FAILURE, "mcp failed"]) == ["mcp failed"]
+    assert drop(recovered, [_SPAWN_FAILURE], exit_code=1) == [_SPAWN_FAILURE]
+    assert drop(recovered, [_SPAWN_FAILURE], event_errors=["stream error"]) == [_SPAWN_FAILURE]
+
+
+def _prepare_runner_task(
+    paths: OhBrosPaths, project: Path, monkeypatch: pytest.MonkeyPatch,
+) -> tuple[AgentRecord, Ledger, str]:
+    project.mkdir(exist_ok=True)
+    save_yaml_file(project / ".oh-bros.yaml", {"version": 1, "hydration": {"mode": "none"}})
+    monkeypatch.setattr(runner, "detect_git_repo", lambda *args: (False, None, None))
+    agent = _agent()
+    ledger = Ledger(paths.db_path)
+    ledger.save_agent_record(agent)
+    row, created = ledger.prepare_task(
+        run_id="codex-recovery", request_id="recovery", project_root=str(project),
+        brief=TaskBrief(goal="Edit", access=AccessMode.WRITE, write_scope=["result.txt"]),
+        agent_id=agent.agent_id, family=agent.family, model=None, effort=None,
+    )
+    assert created
+    return agent, ledger, row["task_id"]
+
+
+@pytest.mark.parametrize(
+    ("events", "expected_kind", "expected_state", "expected_breaker"),
+    [
+        ([_shell_item("item_1", _SPAWN_FAILURE, 1), _shell_item("item_2", "ok", 0)],
+         FailureKind.NONE, TaskState.SUCCEEDED, BreakerState.CLOSED),
+        ([_shell_item("item_1", _SPAWN_FAILURE, 1)],
+         FailureKind.SANDBOX_BROKEN, TaskState.FAILED, BreakerState.OPEN),
+        ([_shell_item("item_1", "ok", 0), _shell_item("item_2", _SPAWN_FAILURE, 1)],
+         FailureKind.SANDBOX_BROKEN, TaskState.FAILED, BreakerState.OPEN),
+    ],
+    ids=["recovered", "never-recovered", "failed-after-recovery"],
+)
+def test_runner_native_codex_ignores_only_recovered_shell_spawn_failures(
+    local_paths: OhBrosPaths, tmp_path: Path, codex_home: Path, monkeypatch: pytest.MonkeyPatch,
+    events: list[dict], expected_kind: FailureKind, expected_state: TaskState,
+    expected_breaker: BreakerState,
+) -> None:
+    agent, ledger, task_id = _prepare_runner_task(local_paths, tmp_path / "project", monkeypatch)
+    monkeypatch.setattr(runner, "spawn_managed_process", lambda *args, **kwargs: _ProbeWorker(events))
+
+    result = runner.execute_task(task_id, paths=local_paths)
+
+    assert result.observed.sandbox_mode_used == SANDBOX_NATIVE
+    assert result.observed.failure_kind == expected_kind
+    assert result.state == expected_state
+    key = mode_breaker_key(agent.agent_id, agent.version or "", "write", SANDBOX_NATIVE)
+    assert CircuitBreakerManager(ledger).evaluate(key).state == expected_breaker

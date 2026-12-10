@@ -37,6 +37,7 @@ import tempfile
 import threading
 import time
 import uuid
+from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, closing, contextmanager, suppress
 from dataclasses import dataclass, field
@@ -540,6 +541,52 @@ def _run_stderr_reader(io_state: _RoundIOState) -> None:
             split_cr=True,
             on_raw_skip=_on_raw_skip,
         )
+
+
+def _unrecovered_native_tool_outputs(
+    events: list[NormalizedEvent],
+    tool_outputs: list[str],
+    *,
+    sandbox_mode: str,
+    exit_code: int,
+    event_errors: list[str],
+) -> list[str]:
+    """Drop failed shell outputs that a later successful shell command superseded.
+
+    Codex can self-heal an initial WindowsApps ``pwsh.exe`` spawn rejection by retrying through
+    ``cmd.exe``. Those transient failures must not classify an otherwise successful native run as
+    ``SANDBOX_BROKEN``; failures after the last successful shell (or without one) remain fatal.
+    """
+    if (
+        sandbox_mode != SANDBOX_NATIVE
+        or exit_code != 0
+        or event_errors
+        or not tool_outputs
+    ):
+        return list(tool_outputs)
+    tool_calls: dict[str, str] = {}
+    last_ok_shell_idx = -1
+    failed_shell_entries: list[tuple[int, str]] = []
+    for idx, ev in enumerate(events):
+        if ev.kind == "tool_start":
+            if ev.call_id and ev.tool_name:
+                tool_calls[ev.call_id] = ev.tool_name
+        elif ev.kind == "tool_end":
+            name = (ev.tool_name or tool_calls.get(ev.call_id or "", "")).lower()
+            if name in _SHELL_TOOLS and ev.exit_code == 0:
+                last_ok_shell_idx = idx
+            elif name in _SHELL_TOOLS and ev.exit_code != 0 and ev.text:
+                failed_shell_entries.append((idx, ev.text))
+    if last_ok_shell_idx < 0 or not failed_shell_entries:
+        return list(tool_outputs)
+    recovered = Counter(text for idx, text in failed_shell_entries if idx < last_ok_shell_idx)
+    remaining: list[str] = []
+    for text in tool_outputs:
+        if recovered[text] > 0:
+            recovered[text] -= 1
+        else:
+            remaining.append(text)
+    return remaining
 
 
 def compute_failure_signature(
@@ -4305,6 +4352,13 @@ def _run_claimed_attempt(
             else:
                 failure_detail = "Event-stream activity watchdog triggered (likely hung tool/sandbox)."
         else:
+            tool_outputs = _unrecovered_native_tool_outputs(
+                events,
+                tool_outputs,
+                sandbox_mode=sandbox_mode,
+                exit_code=exit_code,
+                event_errors=event_errors,
+            )
             classify_kwargs = _supported_kwargs(
                 classify_failure, event_errors=list(event_errors), tool_outputs=tool_outputs
             )
