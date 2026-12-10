@@ -92,7 +92,7 @@ _TOOL_DEGRADED_RE = re.compile(r"<\s*(?:invoke|function_calls|antml:invoke)\b", 
 _DSH_PROBE_LOCK = threading.Lock()
 _PROBE_NONCE_FILE = ".oh_bros_probe_nonce.txt"
 _SHELL_TOOLS = frozenset({"command_execution", "pwsh", "bash", "shell"})
-_PROBE_TIMEOUTS = {"codex": 20.0, "deepseek-harness": 15.0, "claude-code": 25.0, "kimi-code": 60.0}
+_PROBE_TIMEOUTS = {"codex": 45.0, "deepseek-harness": 15.0, "claude-code": 25.0, "kimi-code": 60.0}
 _CHANNEL_PROBE_FAILURES = frozenset({
     FailureKind.AUTH_EXPIRED, FailureKind.QUOTA_EXHAUSTED, FailureKind.RATE_LIMITED,
 })

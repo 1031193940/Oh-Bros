@@ -2,16 +2,22 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
+import sys
+import tomllib
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from oh_bros.adapters.base import InvocationSpec, NormalizedEvent, apply_safe_env_overrides
 from oh_bros.contracts import AccessMode, AgentRecord, TaskBrief
 from oh_bros.execution.sandbox_policy import SANDBOX_WORKTREE_UNCONFINED
 
 _TOOL_ITEM_TYPES = ("command_execution", "tool_call", "mcp_tool_call")
+_PROXY_ENV_KEYS = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
 
 
 def _int_or_none(value: Any) -> int | None:
@@ -20,6 +26,70 @@ def _int_or_none(value: Any) -> int | None:
 
 def _float_or_none(value: Any) -> float | None:
     return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
+def _codex_home(env: Mapping[str, str]) -> Path:
+    configured = (env.get("CODEX_HOME") or "").strip()
+    return Path(configured).expanduser() if configured else Path.home() / ".codex"
+
+
+def _windows_sandbox_is_elevated(codex_home: Path) -> bool:
+    try:
+        with (codex_home / "config.toml").open("rb") as stream:
+            config = tomllib.load(stream)
+    except (OSError, ValueError):
+        return False
+    windows = config.get("windows")
+    if not isinstance(windows, dict):
+        return False
+    setting = windows.get("sandbox")
+    return isinstance(setting, str) and setting.strip().casefold() == "elevated"
+
+
+def _loopback_proxy_ports(env: Mapping[str, str]) -> set[int]:
+    ports: set[int] = set()
+    for key in _PROXY_ENV_KEYS:
+        raw = (env.get(key) or "").strip()
+        if not raw:
+            continue
+        # Scheme-less proxies such as `127.0.0.1:17890` need the `//` hint so urlsplit treats the host correctly.
+        candidate = raw if "://" in raw else f"//{raw}"
+        try:
+            parsed = urlsplit(candidate)
+            host = parsed.hostname
+            port = parsed.port
+        except ValueError:
+            continue
+        if not host or port is None or not 0 < port < 65536:
+            continue
+        normalized = host.casefold()
+        is_loopback = normalized == "localhost"
+        if not is_loopback:
+            try:
+                is_loopback = ipaddress.ip_address(normalized).is_loopback
+            except ValueError:
+                is_loopback = False
+        if is_loopback:
+            ports.add(port)
+    return ports
+
+
+def _windows_sandbox_drift_reason(codex_home: Path, desired_ports: set[int]) -> str | None:
+    marker = codex_home / ".sandbox" / "setup_marker.json"
+    try:
+        payload = json.loads(marker.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return "setup_marker.json is missing or malformed"
+    if not isinstance(payload, dict):
+        return "setup_marker.json is not a JSON object"
+    stored = payload.get("proxy_ports")
+    if not isinstance(stored, list) or not all(
+        isinstance(port, int) and not isinstance(port, bool) for port in stored
+    ):
+        return "setup_marker.json proxy_ports is missing or malformed"
+    if sorted(stored) != sorted(desired_ports):
+        return f"loopback proxy ports drifted (marker={sorted(stored)}, desired={sorted(desired_ports)})"
+    return None
 
 
 class CodexAdapter:
@@ -59,6 +129,27 @@ class CodexAdapter:
         if disable_shell_tools:
             notes.append("disable_shell_tools requested: Codex CLI has no per-tool switch; shell stays sandbox-governed.")
 
+        env = apply_safe_env_overrides(
+            os.environ.copy(), env_overrides,
+            strip_inherited_auth=(agent.account_fingerprint != "default"),
+            adapter_kind=self.agent_id,
+        )
+
+        # Codex's elevated Windows sandbox runs a firewall setup step that can hang a headless process when the
+        # persisted proxy ports drift. Fall back to the unelevated sandbox without changing the task sandbox.
+        windows_override: list[str] = []
+        if sys.platform == "win32" and sandbox != "danger-full-access":
+            codex_home = _codex_home(env)
+            desired_ports = _loopback_proxy_ports(env)
+            if _windows_sandbox_is_elevated(codex_home):
+                drift_reason = _windows_sandbox_drift_reason(codex_home, desired_ports)
+                if drift_reason:
+                    windows_override = ["-c", 'windows.sandbox="unelevated"']
+                    notes.append(
+                        "Windows headless Codex sandbox: forcing windows.sandbox=\"unelevated\" "
+                        f"({drift_reason}); task sandbox remains {sandbox}."
+                    )
+
         if resume_session_id:
             argv: list[str] = [agent.selected_binary, "exec", "resume"]
             if model and model != "default":
@@ -72,6 +163,9 @@ class CodexAdapter:
                     # Pin the resolved sandbox so a resumed session cannot drift out of the policy.
                     "-c",
                     f'sandbox_mode="{sandbox}"',
+                    "-c",
+                    "notify=[]",
+                    *windows_override,
                     "--skip-git-repo-check",
                     "--json",
                     "-o",
@@ -90,6 +184,9 @@ class CodexAdapter:
                 [
                     "-c",
                     'approval_policy="never"',
+                    "-c",
+                    "notify=[]",
+                    *windows_override,
                     "-s",
                     sandbox,
                     "-C",
@@ -103,12 +200,6 @@ class CodexAdapter:
                     "-",
                 ]
             )
-
-        env = apply_safe_env_overrides(
-            os.environ.copy(), env_overrides,
-            strip_inherited_auth=(agent.account_fingerprint != "default"),
-            adapter_kind=self.agent_id,
-        )
 
         return InvocationSpec(
             argv=argv,

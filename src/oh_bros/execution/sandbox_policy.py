@@ -48,6 +48,10 @@ _SANDBOX_SIGNATURES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"code-mode\s+host\s+is\s+disabled", re.IGNORECASE), "codex_code_mode_disabled"),
     (re.compile(r"CreateProcessAsUserW\s+failed", re.IGNORECASE), "windows_sandbox_spawn_error"),
     (re.compile(r"windows\s+sandbox\s+failed", re.IGNORECASE), "windows_sandbox_spawn_error"),
+    (
+        re.compile(r"offline\s+firewall\s+settings\s+changed|sandbox\s+setup\s+required", re.IGNORECASE),
+        "codex_windows_firewall_setup_required",
+    ),
     (re.compile(r"grantWrite\(", re.IGNORECASE), "win32_acl_grant_write"),
 )
 
