@@ -4016,14 +4016,9 @@ def _run_claimed_attempt(
                     agent_exec_s = _non_neg_s(agent_exec_s + acp_round_s)
                     phase_state["agent_exec_s"] = agent_exec_s
                     acp_first_ts = getattr(acp_result, "first_event_ts", None)
-                    if (
-                        not spawn_recorded
-                        and isinstance(acp_first_ts, (int, float))
-                        and not isinstance(acp_first_ts, bool)
-                    ):
-                        spawn_s = _non_neg_s(float(acp_first_ts) - acp_spawn_ts)
-                        phase_state["spawn_s"] = spawn_s
-                        spawn_recorded = True
+                    # ACP's first event is LLM TTFT, not process spawn: `spawn_s` must stay 0.0 and
+                    # the completed ACP round owns it so no later round fakes `进程启动`.
+                    spawn_recorded = True
                     if not ttft_recorded and (acp_result.first_event_ts is not None or acp_result.events):
                         if isinstance(acp_first_ts, (int, float)) and not isinstance(acp_first_ts, bool):
                             ttft_s = _non_neg_s(float(acp_first_ts) - acp_spawn_ts)

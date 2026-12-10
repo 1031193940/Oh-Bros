@@ -715,6 +715,36 @@ def test_buffered_session_started_flushed_at_exit_keeps_spawn_s_zero(
     assert phase["spawn_s"] == 0.0  # a session_started flushed at exit is turn time, not spawn latency
 
 
+def test_kimi_acp_round_never_reports_llm_ttft_as_process_spawn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = _repo(tmp_path)
+    _db, tid = _task(repo, TaskBrief(goal="Inspect module"), agent_id="kimi-code")
+    offset = [0.0]
+    real_monotonic = time.monotonic
+    monkeypatch.setattr(time, "monotonic", lambda: real_monotonic() + offset[0])
+
+    def fake_acp(**kwargs: Any) -> runner.ACPTurnResult:
+        offset[0] += 7.0
+        return runner.ACPTurnResult(
+            final_text=REPORT, first_event_ts=time.monotonic(), exit_code=0, stop_reason="end_turn",
+        )
+
+    monkeypatch.setattr(runner, "run_acp_turn", fake_acp)
+    monkeypatch.setattr(
+        runner, "spawn_managed_process",
+        lambda *a, **kw: pytest.fail("a successful ACP round must not spawn a CLI child"),
+    )
+
+    result = runner.execute_task(tid, paths=resolve_paths())
+
+    assert result.state.value == "succeeded", result.observed.failure_detail
+    phase = result.observed.phase_timings
+    assert phase["spawn_s"] == 0.0  # ACP `first_event_ts` is LLM TTFT, never process startup
+    assert phase["ttft_s"] == pytest.approx(7.0, abs=0.3)
+    assert phase["agent_transport"] == "kimi-acp"
+
+
 def test_verify_runs_serially_and_checks_s_uses_wall_clock_span(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

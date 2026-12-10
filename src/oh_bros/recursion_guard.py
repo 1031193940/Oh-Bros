@@ -104,7 +104,10 @@ def _cwd_inside_worker_worktree() -> bool:
         resolved_cwd = cwd.resolve()
     except (OSError, RuntimeError, ValueError):
         resolved_cwd = cwd
-    if WORKTREE_DIRNAME in [part.lower() for part in resolved_cwd.parts]:
+    if any(
+        WORKTREE_DIRNAME in [part.lower() for part in candidate.parts]
+        for candidate in (cwd, resolved_cwd)
+    ):
         return True
     try:
         roots = _candidate_worktree_roots(cwd, resolved_cwd)

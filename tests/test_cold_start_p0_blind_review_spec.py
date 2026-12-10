@@ -319,6 +319,20 @@ def test_read_context_text_git_timeout_marks_state_even_for_the_only_file(
     assert state["truncated"] is True  # the last/only file timing out is still a truncation
 
 
+def test_build_context_propagates_modified_file_git_timeout_truncation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def timed_out(root, git_ref, rel, *, max_bytes=0, timeout_s=0.0, state=None):
+        state["truncated"] = True
+        return None, False
+
+    monkeypatch.setattr(review, "_read_context_text_git", timed_out)
+    patch = "@@ -1,2 +1,2 @@\n def f():\n-    return 1\n+    return 2\n"
+    assert review._build_self_contained_context(
+        tmp_path, [("a.py", patch)], git_ref="HEAD",
+    ) == ("", 0, True)  # timeout on the only modified file is still a truncation
+
+
 def test_iter_batch_preserves_exact_order_for_crlf_deferred_paths(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

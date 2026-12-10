@@ -830,6 +830,64 @@ def test_context_pack_assume_clean_and_empty_symbol_guard(
     assert walk_calls == []  # no symbol definitions -> no caller walk
 
 
+def test_hash_pth_target_never_opens_a_non_regular_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pth = put(tmp_path / "hook.pth", "import hook\n")
+    monkeypatch.setattr(hydrate.os, "stat", lambda _p: SimpleNamespace(st_mode=hydrate.stat.S_IFIFO))
+    monkeypatch.setattr("builtins.open", lambda *a, **k: pytest.fail("non-regular .pth must not be opened"))
+    first, second = hashlib.sha256(), hashlib.sha256()
+    hydrate._hash_pth_target(first, str(pth))
+    hydrate._hash_pth_target(second, str(pth))
+    assert first.digest() != second.digest()  # fresh uncacheable nonce, never a blocking read
+
+
+def test_hydrate_executable_pth_forces_editable_probe_on_warm_hit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    work = _fake_python_workspace(tmp_path)
+    put(work / ".venv/site-packages/finder.pth", "import finder_hook\n")
+    verify_calls: list[Path] = []
+    monkeypatch.setattr(hydrate.shutil, "which", lambda name: "fixture-uv" if name == "uv" else None)
+    monkeypatch.setattr(hydrate, "_run_cmd", lambda argv, *, cwd, **kw: subprocess.CompletedProcess(argv, 0, "", ""))
+
+    def verify(work_dir: Path, package_name: str | None = None, *, project_root: Path | None = None) -> tuple[bool, str]:
+        verify_calls.append(work_dir)
+        return True, "ok"
+
+    monkeypatch.setattr(hydrate, "verify_python_editable_root", verify)
+    args = dict(work_dir=work, project_root=work, attempt_dir=tmp_path / "attempt", read_only=False,
+                contract=ProjectContract())
+    assert hydrate.hydrate_workspace(**args).ok
+    warm = hydrate.hydrate_workspace(**args)
+    assert warm.ok and warm.steps_run[0] == "uv_sync:warm_hit"
+    assert verify_calls == [work, work]  # executable finder .py is unhashed: always re-probe
+
+
+def test_hydrate_deleted_venv_share_cached_link_invalidates_stamp_env_info(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    work = _fake_python_workspace(tmp_path)
+    monkeypatch.setattr(hydrate.shutil, "which", lambda name: "fixture-uv" if name == "uv" else None)
+    monkeypatch.setattr(hydrate, "_run_cmd", lambda argv, *, cwd, **kw: subprocess.CompletedProcess(argv, 0, "", ""))
+    monkeypatch.setattr(hydrate, "verify_python_editable_root", lambda *a, **kw: (True, "ok"))
+    inside = work / "inside-target"
+    inside.mkdir()
+    link = work / ".venv/share/borrowed"
+    _directory_link(link, inside)
+    args = dict(work_dir=work, project_root=work, attempt_dir=tmp_path / "attempt", read_only=False,
+                contract=ProjectContract())
+    cold = hydrate.hydrate_workspace(**args)
+    assert cold.ok and ".venv/share/borrowed" in cold.allowed_reparse_targets
+    if os.name == "nt":
+        os.rmdir(link)  # junction directory
+    else:
+        link.unlink()
+    warm = hydrate.hydrate_workspace(**args)
+    assert warm.ok and warm.steps_run[0] == "uv_sync:warm_hit"
+    assert ".venv/share/borrowed" not in warm.allowed_reparse_targets  # deleted link never stays trusted
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="kernel32 is only available on Windows")
 def test_context_pack_caches_kernel32_handle() -> None:
     first = context_pack._kernel32()

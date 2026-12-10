@@ -26,7 +26,7 @@ _BOOT_SYS_PATH = list(sys.path)
 
 def _boot_norm(entry: str) -> str:
     """Lexical path normalization usable before any `.py` module is importable."""
-    normalized = entry.replace("\\", "/").rstrip("/")
+    normalized = (entry.replace("\\", "/") if sys.platform == "win32" else entry).rstrip("/")
     return normalized.casefold() if sys.platform == "win32" else normalized
 
 
@@ -136,7 +136,7 @@ def _is_core_stdlib_path(entry: str) -> bool:
         if not prefix:
             continue
         root = _boot_norm(prefix)
-        if candidate in (root + "/lib", root + "/dlls"):
+        if sys.platform == "win32" and candidate in (root + "/lib", root + "/dlls"):
             return True
         if not candidate.startswith(root + "/"):
             continue

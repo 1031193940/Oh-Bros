@@ -1031,6 +1031,7 @@ def _build_self_contained_context(
         return "", 0, False
 
     truncated = False
+    ctx_state: dict[str, bool] = {"truncated": False}
     enclosing_blocks: list[dict[str, Any]] = []
     modified_symbols: list[dict[str, Any]] = []
     modified_files = [rel for rel, _ in ordered_patches]
@@ -1041,7 +1042,7 @@ def _build_self_contained_context(
         if not changed_lines and not deleted_lines:
             continue
         if git_ref:
-            source, file_trimmed = _read_context_text_git(context_root, git_ref, rel)
+            source, file_trimmed = _read_context_text_git(context_root, git_ref, rel, state=ctx_state)
         else:
             source, file_trimmed = _read_context_text_safe(context_root, root_resolved, rel)
         if source is None:
@@ -1084,7 +1085,7 @@ def _build_self_contained_context(
         test_parts = ["### Related Unit Tests"]
         for rel in related_test_paths:
             if git_ref:
-                text, file_trimmed = _read_context_text_git(context_root, git_ref, rel)
+                text, file_trimmed = _read_context_text_git(context_root, git_ref, rel, state=ctx_state)
             else:
                 text, file_trimmed = _read_context_text_safe(context_root, root_resolved, rel)
             if text is None:
@@ -1098,8 +1099,9 @@ def _build_self_contained_context(
             test_parts.append(f"{_sanitize_text(f'#### `{rel}`')}\n```{Path(rel).suffix.lstrip('.').lower()}\n{_sanitize_text(body)}\n```")
         if len(test_parts) > 1:
             sections.append("\n\n".join(test_parts))
+    truncated = truncated or ctx_state["truncated"]
     if not sections:
-        return "", 0, False
+        return "", 0, truncated
 
     marker = "\n... [truncated]"
     parts: list[str] = []

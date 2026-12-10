@@ -560,6 +560,21 @@ def test_stop_line_count_diffs_symlink_leaf_at_its_own_path(tmp_path: Path) -> N
     assert hooks_cmd._count_git_changed_lines([str(tracked)], str(repo), repo_top=repo) > 50
 
 
+def test_hook_shim_posix_keeps_backslashes_and_rejects_prefix_lib(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sys, "platform", "linux")
+    namespace = runpy.run_path(str(SHIM))
+    monkeypatch.setattr(sys, "prefix", "/opt/py")
+    monkeypatch.setattr(sys, "base_prefix", "/opt/py")
+    assert namespace["_boot_norm"](r"C:\pkg\mod.py") == r"C:\pkg\mod.py"  # legal POSIX filename char
+    is_core = namespace["_is_core_stdlib_path"]
+    version_dir = f"python{sys.version_info[0]}.{sys.version_info[1]}"
+    assert is_core(f"/opt/py/lib/{version_dir}")
+    assert not is_core("/opt/py/lib")  # POSIX has no Windows `Lib`/`DLLs` roots
+    assert not is_core("/opt/py/dlls")
+
+
 def test_host_family_reexports_match_the_leaf_module() -> None:
     from oh_bros import host_family
     from oh_bros.discovery import engine

@@ -184,6 +184,31 @@ def test_guard_blocks_junction_whose_resolved_cwd_is_a_worker_worktree(
         assert os.path.normcase(str(Path("D:/.oh-bros-wt"))) in {os.path.normcase(str(root)) for root in roots}
 
 
+def test_guard_blocks_lexical_worktree_cwd_even_when_resolved_omits_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from oh_bros import recursion_guard
+
+    lexical = tmp_path / ".oh-bros-wt" / "slot-1"
+    lexical.mkdir(parents=True)
+    resolved = tmp_path / "plain"
+    resolved.mkdir()
+    real_resolve = recursion_guard.Path.resolve
+
+    def fake_resolve(self: Path, *args: object, **kwargs: object) -> Path:
+        return resolved if self == lexical else real_resolve(self, *args, **kwargs)
+
+    monkeypatch.setattr(recursion_guard.Path, "cwd", classmethod(lambda cls: lexical))
+    monkeypatch.setattr(recursion_guard.Path, "resolve", fake_resolve)
+    monkeypatch.setattr(recursion_guard, "_candidate_worktree_roots", lambda *a, **k: [])
+    for name in (recursion_guard.DEPTH_ENV, recursion_guard.ALLOW_WORKTREE_HOST_ENV,
+                 recursion_guard.WORKTREE_ROOT_ENV):
+        monkeypatch.delenv(name, raising=False)
+
+    reason = recursion_guard.check_recursion_guard()
+    assert reason is not None and "worker worktree" in reason
+
+
 def test_mcp_server_reexports_the_canonical_guard_functions() -> None:
     from oh_bros import mcp_server, recursion_guard
 

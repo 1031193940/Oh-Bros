@@ -338,6 +338,9 @@ def _hash_pth_target(hasher: Any, path: str) -> None:
     cached, so a mutable `.pth` target can never reuse a stale warm hit.
     """
     try:
+        # `open` on a FIFO blocks forever (and on a device can block reads): only regular files.
+        if not stat.S_ISREG(os.stat(path).st_mode):
+            raise OSError("pth target is not a regular file")
         consumed = 0
         with open(path, "rb") as pth_file:
             while consumed <= _PTH_HASH_MAX_BYTES:
@@ -859,6 +862,49 @@ def _has_reparse_component_inside(root: Path, target: Path) -> bool:
     return False
 
 
+def _has_executable_pth_files(work_dir: Path) -> bool:
+    """True when a `.pth` file executes code (`import ...`): its external finder `.py` is unhashed."""
+    venv = work_dir / ".venv"
+    site_dirs = [venv / "site-packages", venv / "Lib" / "site-packages", venv / "lib" / "site-packages"]
+    try:
+        site_dirs.extend(sorted((venv / "lib").glob("python*/site-packages")))
+    except OSError:
+        pass
+    for site in site_dirs:
+        try:
+            if not site.is_dir() or is_reparse_or_symlink(site):
+                continue
+            for pth in site.glob("*.pth"):
+                if is_reparse_or_symlink(pth) or not pth.is_file():
+                    continue
+                for line in pth.read_text(encoding="utf-8", errors="replace").splitlines():
+                    if line.strip().startswith(("import ", "import\t")):
+                        return True
+        except OSError:
+            continue
+    return False
+
+
+def _cached_env_links_valid(work_dir: Path, raw_targets: dict[Any, Any]) -> bool:
+    """Every cached link must still exist; links outside hashed `.venv` subtrees must keep their target."""
+    hashed_roots = (
+        ".venv/bin", ".venv/Scripts", ".venv/Lib/site-packages", ".venv/lib/site-packages", ".venv/site-packages",
+    )
+    for rel, expected in raw_targets.items():
+        full = work_dir / str(rel)
+        if not os.path.lexists(full):
+            return False
+        rel_posix = str(rel).replace("\\", "/")
+        if any(rel_posix == root or rel_posix.startswith(root + "/") for root in hashed_roots):
+            continue
+        try:
+            if _norm_link_target(os.readlink(full)) != str(expected):
+                return False
+        except OSError:
+            return False
+    return True
+
+
 def _collect_env_reparse_info(work_dir: Path) -> tuple[dict[str, str], dict[str, dict[str, Any]]]:
     """Record normalized link targets and final target identities inside real hydrated env dirs."""
     recorded: dict[str, str] = {}
@@ -1016,6 +1062,7 @@ def hydrate_workspace(
                             isinstance(raw_targets, dict)
                             and isinstance(raw_identities, dict)
                             and not other_env_dir_exists
+                            and _cached_env_links_valid(work_dir, raw_targets)
                         ):
                             stamp_env_info = (
                                 {str(k): str(v) for k, v in raw_targets.items()},
@@ -1048,6 +1095,7 @@ def hydrate_workspace(
                         and trust_data.get("editable_root_verified") is True
                         and bool(live_head)
                         and trust_data.get("head") == live_head
+                        and not _has_executable_pth_files(work_dir)
                     ):
                         editable_root_verified = True
                         result.steps_run.append("python:editable_root_verified")
