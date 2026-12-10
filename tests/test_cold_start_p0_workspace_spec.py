@@ -821,6 +821,7 @@ def test_pool_acquire_refuses_slot_when_clean_stamp_cannot_be_removed(
 
     assert pool.acquire(repo_root=repo, base_commit="base", target_dir=target) == (target, False)
     assert destroyed == [slot] and resets == []
+    assert pool._lock_path(bucket, slot).exists()  # partial destroy leaving `slot` on disk keeps its lock
 
 
 # ── P0-5: context pack fast-paths ─────────────────────────────────────────
@@ -862,16 +863,81 @@ def test_context_pack_assume_clean_and_empty_symbol_guard(
     assert walk_calls == []  # no symbol definitions -> no caller walk
 
 
-def test_hash_pth_target_never_opens_a_non_regular_file(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    pth = put(tmp_path / "hook.pth", "import hook\n")
-    monkeypatch.setattr(hydrate.os, "stat", lambda _p: SimpleNamespace(st_mode=hydrate.stat.S_IFIFO))
-    monkeypatch.setattr("builtins.open", lambda *a, **k: pytest.fail("non-regular .pth must not be opened"))
+def test_hash_pth_target_never_opens_a_non_regular_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    work = _fake_python_workspace(tmp_path)
+    pth = put(work / ".venv/site-packages/hook.pth", "plain/path\n")
+    seen_flags, opened = [], set()
+    real_open, real_fstat = os.open, os.fstat
+
+    def spy_open(path: object, flags: int, *a: object, **kw: object) -> int:
+        fd = real_open(path, flags, *a, **kw)  # type: ignore[arg-type]
+        if Path(str(path)) == pth:
+            seen_flags.append(flags)
+            opened.add(fd)
+        return fd
+
+    monkeypatch.setattr(hydrate.os, "open", spy_open)
+    monkeypatch.setattr(hydrate.os, "fstat", lambda fd: SimpleNamespace(st_mode=hydrate.stat.S_IFIFO) if fd in opened else real_fstat(fd))
+    monkeypatch.setattr(hydrate.os, "fdopen", lambda *a, **k: pytest.fail("non-regular .pth must not be read"))
     first, second = hashlib.sha256(), hashlib.sha256()
     hydrate._hash_pth_target(first, str(pth))
     hydrate._hash_pth_target(second, str(pth))
-    assert first.digest() != second.digest()  # fresh uncacheable nonce, never a blocking read
+    assert first.digest() != second.digest() and hydrate._has_executable_pth_files(work) is True
+    assert seen_flags and all((f & getattr(os, "O_NONBLOCK", 0)) == getattr(os, "O_NONBLOCK", 0) for f in seen_flags)
+
+
+def test_hydrate_symlinked_site_reused_worktree_and_symlinked_venv_stamp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    work = _fake_python_workspace(tmp_path)
+    verify_calls: list[Path] = []
+    monkeypatch.setattr(hydrate, "resolve_paths", lambda: SimpleNamespace(cache_dir=tmp_path / "cache"))
+    monkeypatch.setattr(hydrate.shutil, "which", lambda name: "fixture-uv" if name == "uv" else None)
+    monkeypatch.setattr(hydrate, "_run_cmd", lambda argv, *, cwd, **kw: subprocess.CompletedProcess(argv, 0, "", ""))
+    monkeypatch.setattr(hydrate, "verify_python_editable_root", lambda w, *a, **kw: (verify_calls.append(w), (True, "ok"))[1])
+    args = dict(work_dir=work, project_root=work, attempt_dir=tmp_path / "attempt", read_only=False, contract=ProjectContract())
+    assert hydrate.hydrate_workspace(**args).ok and verify_calls == [work]
+    assert hydrate.hydrate_workspace(**args, reused_worktree=True).ok and verify_calls == [work, work]
+
+    shutil.rmtree(work / ".venv/site-packages")
+    (tmp_path / "ext-site").mkdir()
+    _directory_link(work / ".venv/site-packages", tmp_path / "ext-site")
+    assert hydrate._has_executable_pth_files(work) is True
+    assert hydrate.hydrate_workspace(**args).ok and hydrate.hydrate_workspace(**args).steps_run[0] == "uv_sync:warm_hit"
+    assert verify_calls == [work, work, work, work]
+
+    ext_venv, work2 = tmp_path / "ext-venv", _fake_python_workspace(tmp_path / "w2")
+    ext_venv.mkdir()
+    cfg = ProjectContract.model_validate({"hydration": {"mode": "auto", "custom_commands": ["swap-venv"]}})
+
+    def swap_on_custom(argv: list[str], *, cwd: Path, **kw: object) -> subprocess.CompletedProcess[str]:
+        if any("swap-venv" in str(a) for a in argv):
+            shutil.rmtree(cwd / ".venv")
+            _directory_link(cwd / ".venv", ext_venv)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(hydrate, "_run_cmd", swap_on_custom)
+    assert hydrate.hydrate_workspace(work_dir=work2, project_root=work2, attempt_dir=tmp_path / "a2", read_only=False, contract=cfg).ok
+    assert not (ext_venv / ".oh-bros-hydrate.stamp").exists()
+
+
+def test_worktree_add_pins_hooks_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    assert isolation._run_git(repo, ["init"]).returncode == 0
+    put(repo / "tracked.txt", "clean\n")
+    assert isolation._run_git(repo, ["add", "."]).returncode == 0
+    assert isolation._run_git(repo, ["-c", "user.name=T", "-c", "user.email=t@e.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "s"]).returncode == 0
+    base = isolation._run_git(repo, ["rev-parse", "HEAD"]).stdout.strip()
+    git_cmds: list[list[str]] = []
+    real_run = isolation.subprocess.run
+    monkeypatch.setattr(isolation.subprocess, "run", lambda cmd, *a, **kw: (git_cmds.append(list(cmd)), real_run(cmd, *a, **kw))[1])
+    ws = isolation.prepare_isolated_workspace(project_root=repo, run_id="run", task_id="t1", attempt=1, disposable=True)
+    pool = worktree_pool.WorktreePool()
+    slot, _ = pool.acquire(repo_root=repo, base_commit=base, target_dir=tmp_path / "cold1", allow_pool=True)
+    cold, _ = pool.acquire(repo_root=repo, base_commit=base, target_dir=tmp_path / "cold2", allow_pool=False)
+    add_cmds = [c for c in git_cmds if "worktree" in c and "add" in c]
+    assert len(add_cmds) == 3 and all(f"core.hooksPath={os.devnull}" in c for c in add_cmds)
+    for d in (ws.work_dir, slot, cold):
+        pool._destroy_worktree(repo, d)
 
 
 def test_hydrate_executable_pth_forces_editable_probe_on_warm_hit(

@@ -79,9 +79,13 @@ def _same_or_contains_root(work_dir: Path, project_root: Path) -> bool:
 def _run_git(cwd: Path, args: list[str], timeout: float = 30.0) -> subprocess.CompletedProcess[str]:
     # Capture raw bytes and decode explicitly: `text=True` uses universal newlines, which would
     # translate a bare `\r` embedded inside a diff body line into `\n` and split hunk lines.
+    # Pin `core.hooksPath` to devnull unless already set so repo hooks (e.g. `post-checkout`
+    # on `worktree add` or `checkout`) never execute during Hub-managed workspace operations.
+    hooks_opt = ["-c", f"core.hooksPath={os.devnull}"]
+    cmd = ["git", *args] if args[:2] == hooks_opt else ["git", *hooks_opt, *args]
     if sys.platform == "win32":
         raw = subprocess.run(
-            ["git", *args],
+            cmd,
             cwd=str(cwd),
             capture_output=True,
             timeout=timeout,
@@ -89,7 +93,7 @@ def _run_git(cwd: Path, args: list[str], timeout: float = 30.0) -> subprocess.Co
         )
     else:
         raw = subprocess.run(
-            ["git", *args],
+            cmd,
             cwd=str(cwd),
             capture_output=True,
             timeout=timeout,

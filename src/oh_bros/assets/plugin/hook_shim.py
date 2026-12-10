@@ -30,12 +30,25 @@ def _boot_norm(entry: str) -> str:
     return normalized.casefold() if sys.platform == "win32" else normalized
 
 
+def _boot_is_abs(entry: str) -> bool:
+    """True iff `entry` is absolute for this platform (POSIX `/` or Win32 drive-abs/UNC)."""
+    if not entry:
+        return False
+    if sys.platform != "win32":
+        return entry.startswith("/")
+    return entry.startswith(("\\\\", "//")) or (
+        len(entry) >= 3 and entry[0].isalpha() and entry[1] == ":" and entry[2] in ("\\", "/")
+    )
+
+
 def _boot_abs_norm(entry: str) -> str | None:
     """Resolve `entry` against the C-level CWD into a normalized absolute path (no `os.path`)."""
-    try:
-        cwd = _os_builtin.getcwd()  # type: ignore[union-attr]
-    except (AttributeError, OSError):
-        return None
+    cwd: str | bytes = ""
+    if not _boot_is_abs(entry):
+        try:
+            cwd = _os_builtin.getcwd()  # type: ignore[union-attr]
+        except (AttributeError, OSError):
+            return None
     if isinstance(cwd, bytes):
         cwd = cwd.decode("utf-8", "surrogateescape")
     # On POSIX a backslash is a legal filename character: only Win32 may normalize it to `/`.
@@ -110,36 +123,33 @@ def _pythonpath_entries() -> set[str]:
 
 def _is_interpreter_prefix_path(entry: str) -> bool:
     """Pure-string check for a path inside an interpreter prefix (no imports)."""
-    if not entry or entry == ".":
+    if not _boot_is_abs(entry):
         return False
-    candidate = entry.replace("\\", "/").rstrip("/") if sys.platform == "win32" else entry.rstrip("/")
+    candidate = _boot_abs_norm(entry) or ""
+    if not candidate:
+        return False
     for prefix in (sys.prefix, sys.base_prefix, sys.exec_prefix, sys.base_exec_prefix):
         if not prefix:
             continue
-        root = prefix.replace("\\", "/").rstrip("/") if sys.platform == "win32" else prefix.rstrip("/")
+        root = (_boot_abs_norm(prefix) if _boot_is_abs(prefix) else _boot_norm(prefix)) or ""
         if not root:
             continue
-        if sys.platform == "win32":
-            candidate_cmp, root_cmp = candidate.casefold(), root.casefold()
-        else:
-            candidate_cmp, root_cmp = candidate, root
-        if candidate_cmp == root_cmp or candidate_cmp.startswith(root_cmp + "/"):
+        if candidate == root or candidate.startswith(root + "/"):
             return True
     return False
 
 
 def _is_core_stdlib_path(entry: str) -> bool:
     """Pure-string check for THIS interpreter's exact stdlib roots (`Lib`, `DLLs`, `lib/pythonX.Y`, `pythonXY.zip`)."""
-    candidate = _boot_norm(entry)
+    candidate = (_boot_abs_norm(entry) if _boot_is_abs(entry) else _boot_norm(entry)) or ""
     version_dir = f"python{sys.version_info[0]}.{sys.version_info[1]}"
     archive = f"python{sys.version_info[0]}{sys.version_info[1]}.zip"
-    prefixes = (sys.prefix, sys.base_prefix) if sys.platform == "win32" else (
-        sys.prefix, sys.base_prefix, sys.exec_prefix, sys.base_exec_prefix,
-    )
-    for prefix in dict.fromkeys(prefixes):
+    for prefix in dict.fromkeys((sys.base_prefix, sys.base_exec_prefix)):
         if not prefix:
             continue
-        root = _boot_norm(prefix)
+        root = (_boot_abs_norm(prefix) if _boot_is_abs(prefix) else _boot_norm(prefix)) or ""
+        if not root:
+            continue
         if sys.platform == "win32" and candidate in (root + "/lib", root + "/dlls"):
             return True
         if not candidate.startswith(root + "/"):
@@ -163,12 +173,14 @@ def _boot_safe_sys_path(entries: list[str]) -> list[str]:
     would leave the shim unable to `import json` before its own fallback JSON can ever run.
     """
     blocked = _pythonpath_entries()
-    return [
-        entry
-        for entry in entries
-        if _is_interpreter_prefix_path(entry)
-        and (_boot_norm(entry) not in blocked or _is_core_stdlib_path(entry))
-    ]
+    safe: list[str] = []
+    for entry in entries:
+        collapsed = _boot_abs_norm(entry) if _boot_is_abs(entry) else None
+        if collapsed and _is_interpreter_prefix_path(collapsed) and (
+            collapsed not in blocked or _is_core_stdlib_path(collapsed)
+        ):
+            safe.append(entry)
+    return safe
 
 
 if __name__ == "__main__":

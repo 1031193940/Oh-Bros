@@ -33,7 +33,7 @@ import sys
 import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 from oh_bros.paths import resolve_paths
 from oh_bros.storage.artifacts import write_text_atomic
@@ -333,6 +333,21 @@ def _is_reparse_stat(st: os.stat_result) -> bool:
 _PTH_HASH_MAX_BYTES = 4 * 1024 * 1024
 
 
+def _open_regular_pth(path: Path | str) -> IO[bytes] | None:
+    """Open a regular `.pth` file non-blockingly (`O_NONBLOCK` + `fstat` on the open fd, zero TOCTOU)."""
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    fd = os.open(path, flags)
+    fh: IO[bytes] | None = None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        fh = os.fdopen(fd, "rb")
+        return fh
+    finally:
+        if fh is None:
+            os.close(fd)
+
+
 def _hash_pth_target(hasher: Any, path: str) -> None:
     """Bind a `.pth` file's readable target bytes (mutating a symlinked target must invalidate).
 
@@ -340,11 +355,11 @@ def _hash_pth_target(hasher: Any, path: str) -> None:
     cached, so a mutable `.pth` target can never reuse a stale warm hit.
     """
     try:
-        # `open` on a FIFO blocks forever (and on a device can block reads): only regular files.
-        if not stat.S_ISREG(os.stat(path).st_mode):
+        pth_file = _open_regular_pth(path)
+        if pth_file is None:
             raise OSError("pth target is not a regular file")
         consumed = 0
-        with open(path, "rb") as pth_file:
+        with pth_file:
             while consumed <= _PTH_HASH_MAX_BYTES:
                 chunk = pth_file.read(65536)
                 if not chunk:
@@ -878,7 +893,9 @@ def _has_executable_pth_files(work_dir: Path) -> bool:
     try:
         for site in site_dirs:
             try:
-                if not site.is_dir() or is_reparse_or_symlink(site):
+                if is_reparse_or_symlink(site):
+                    return True
+                if not site.is_dir():
                     continue
                 with os.scandir(site) as it:
                     pths = [Path(de.path) for de in it if de.name.lower().endswith(".pth")]
@@ -888,10 +905,10 @@ def _has_executable_pth_files(work_dir: Path) -> bool:
                 try:
                     if is_reparse_or_symlink(pth):
                         return True  # target content is outside the hashed tree: never trust it
-                    st = os.stat(pth)
-                    if not stat.S_ISREG(st.st_mode) or st.st_size > _PTH_HASH_MAX_BYTES:
+                    fh = _open_regular_pth(pth)
+                    if fh is None:
                         return True
-                    with open(pth, "rb") as fh:
+                    with fh:
                         data = fh.read(_PTH_HASH_MAX_BYTES + 1)
                     if len(data) > _PTH_HASH_MAX_BYTES:
                         return True
@@ -1017,6 +1034,7 @@ def hydrate_workspace(
     read_only: bool,
     attempt_dir: Path,
     contract: ProjectContract | None = None,
+    reused_worktree: bool = False,
 ) -> HydrationResult:
     """Hydrate dependencies inside `work_dir` according to `.oh-bros.yaml` / lockfiles."""
     contract = contract or load_project_contract(project_root)
@@ -1105,6 +1123,7 @@ def hydrate_workspace(
                 if hcfg.python.verify_editable_root:
                     if (
                         warm_hit
+                        and not reused_worktree
                         and trust_data is not None
                         and trust_data.get("editable_root_verified") is True
                         and bool(live_head)
@@ -1371,7 +1390,7 @@ def hydrate_workspace(
             result.allowed_reparse_target_identities[rel] = ident
 
     # The stamp is written only after every guard (including editable-root verification) succeeded.
-    if stamp_dirty and py_hydration_active and (work_dir / ".venv").is_dir():
+    if stamp_dirty and py_hydration_active and (work_dir / ".venv").is_dir() and not is_reparse_or_symlink(work_dir / ".venv"):
         _write_hydrate_stamp(
             work_dir,
             contract,

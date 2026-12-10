@@ -3363,6 +3363,7 @@ def _run_claimed_attempt(
                 read_only=is_read_only,
                 attempt_dir=attempt_dir,
                 contract=contract,
+                **_supported_kwargs(hydrate_workspace, reused_worktree=(reuse_dir is not None)),
             )
             phase_state.pop("_hyd_start", None)
             hydrate_s = _non_neg_s(time.monotonic() - hyd_start)

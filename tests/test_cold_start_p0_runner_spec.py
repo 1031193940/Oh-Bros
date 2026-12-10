@@ -796,3 +796,19 @@ def test_verify_runs_serially_and_checks_s_uses_wall_clock_span(
     phase = result.observed.phase_timings
     assert phase["checks_s"] == pytest.approx(2.0, abs=0.2)
     assert phase["checks_s"] < sum(c.duration_s for c in result.observed.checks)
+
+
+def test_runner_passes_reused_worktree_flag_to_hydrate_workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import sqlite3
+
+    repo = _git_repo(tmp_path)
+    brief = TaskBrief(goal="Edit app", access="write", write_scope=["app.py"], timeout_s=300)
+    db, tid = _task(repo, brief)
+    _stub_pack(monkeypatch)
+    monkeypatch.setattr(runner, "spawn_managed_process", lambda *a, **kw: _Worker(_codex_lines()))
+    seen: list[bool] = []
+    monkeypatch.setattr(runner, "hydrate_workspace", lambda *, reused_worktree=False, **kw: (seen.append(reused_worktree), runner.HydrationResult(ok=True))[1])
+    assert runner.execute_task(tid, paths=resolve_paths()).state.value == "succeeded" and seen == [False]
+    with sqlite3.connect(str(db.db_path)) as conn:
+        conn.execute("UPDATE tasks SET state = 'prepared', brief_json = ? WHERE task_id = ?", (brief.model_copy(update={"session_mode": "resume"}).model_dump_json(), tid))
+    assert runner.execute_task(tid, paths=resolve_paths()).state.value == "succeeded" and seen == [False, True]

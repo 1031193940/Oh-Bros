@@ -526,7 +526,8 @@ class WorktreePool:
                         self._prior_slot_generations.get(resolved_entry, 0) + 1
                     )
                     self._destroy_worktree(repo_root, entry)
-                    self._lock_path(bucket, entry).unlink(missing_ok=True)
+                    if not os.path.lexists(entry):
+                        self._lock_path(bucket, entry).unlink(missing_ok=True)
             # No reusable slot: mint a fresh fixed-path slot directly under the bucket when capacity remains.
             created = self._create_fixed_path_slot(bucket, repo_root, base_commit, task_id, lease_mode)
             if created is not None:

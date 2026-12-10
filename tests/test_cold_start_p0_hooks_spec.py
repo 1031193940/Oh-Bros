@@ -582,6 +582,19 @@ def test_hook_shim_posix_keeps_backslashes_and_rejects_prefix_lib(
     assert not is_core("/opt/py/dlls")
 
 
+def test_hook_shim_boot_collapses_posix_dot_paths_and_excludes_venv_core_stdlib(monkeypatch: pytest.MonkeyPatch) -> None:
+    ns = runpy.run_path(str(SHIM))
+    for attr, val in (("platform", "linux"), ("prefix", "/opt/venv"), ("exec_prefix", "/opt/venv"), ("base_prefix", "/usr"), ("base_exec_prefix", "/usr")):
+        monkeypatch.setattr(sys, attr, val)
+    monkeypatch.setattr(ns["_os_builtin"], "getcwd", lambda: "/usr/src/app")
+    vdir = f"python{sys.version_info[0]}.{sys.version_info[1]}"
+    venv_lib, base_lib = f"/opt/venv/lib/{vdir}", f"/usr/lib/{vdir}"
+    monkeypatch.setitem(ns["_os_builtin"].environ, "PYTHONPATH", f".:./src:../../../tmp/evil:{venv_lib}:{base_lib}")
+    assert not ns["_is_core_stdlib_path"](venv_lib) and ns["_is_core_stdlib_path"](base_lib)
+    entries = ["", ".", "./src", "../../../tmp/evil", "/usr/src/app", "/usr/src/app/.", "/usr/src/app//src", "/usr/src/app/../../../tmp/evil", venv_lib, base_lib]
+    assert ns["_boot_safe_sys_path"](entries) == [base_lib]
+
+
 def test_host_family_reexports_match_the_leaf_module() -> None:
     from oh_bros import host_family
     from oh_bros.discovery import engine
