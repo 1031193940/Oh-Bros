@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import importlib
 import inspect
 import io
@@ -18,7 +19,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import closing, contextmanager, redirect_stderr, redirect_stdout, suppress
+from contextlib import ExitStack, closing, contextmanager, redirect_stderr, redirect_stdout, suppress
 from pathlib import Path
 from typing import Any, TypeGuard
 
@@ -1788,7 +1789,7 @@ def _build_benchmark1_live_files() -> dict[str, str]:
 def _run_benchmark1_offline() -> dict[str, Any]:
     """Deterministically exercise ContextPack, fixed-path warm write pool, and SelfCheckPortal offline."""
     cleanup_errors: list[str] = []
-    with _bench_temp_dir("b1-", cleanup_errors) as root:
+    with _bench_temp_dir("b1-", cleanup_errors) as root, ExitStack() as stack:
         with _isolated_bench_env(root):
             paths = resolve_paths()
             ensure_dirs(paths)
@@ -1846,7 +1847,22 @@ def _run_benchmark1_offline() -> dict[str, Any]:
             )
 
             # 2. Fixed-path warm write pool + task-lease protection + warm hydration stamp
-            pool_repo = root / "pool_repo"
+            # Git-for-Windows rejects deep `$GIT_DIR` paths; put the pool repo + worktrees on a short
+            # same-drive temp dir when the pytest temp root is deep (parallel slots on C: often are).
+            short_base: Path | None = None
+            if sys.platform == "win32" and len(str(root)) > 110:
+                for parent in (Path(root.anchor) / ".oh-bros-tmp", Path(tempfile.gettempdir()) / "ob1"):
+                    try:
+                        parent.mkdir(parents=True, exist_ok=True)
+                        if len(str(parent)) >= len(str(root)):
+                            continue
+                        short_base = Path(tempfile.mkdtemp(prefix="b1-", dir=parent))
+                        break
+                    except OSError:
+                        continue
+                if short_base is not None:
+                    stack.callback(_remove_bench_temp, short_base, cleanup_errors)
+            pool_repo = (short_base or root) / "pool_repo"
             pool_head = _init_git_repo(pool_repo, {
                 "pyproject.toml": "[project]\nname = 'bench-pool'\nversion = '0.1.0'\n",
                 "uv.lock": "version = 1\n", "app.py": "x = 1\n",
@@ -1864,6 +1880,10 @@ def _run_benchmark1_offline() -> dict[str, Any]:
                 agent_id="codex", family="codex", model="flagship-model", effort="high",
             )[0]["task_id"])
 
+            short_wt = short_base / "wt" if short_base is not None else None
+            if short_wt is not None:
+                paths = dataclasses.replace(paths, default_worktree_root=short_wt)
+                os.environ["OH_BROS_WORKTREE_ROOT"] = str(short_wt)
             pool = worktree_pool_mod.WorktreePool(ledger=db, paths=paths)
             pool.max_pool = 1
             bucket = worktree_pool_mod._pool_bucket(pool_repo, paths=paths)
