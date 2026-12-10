@@ -1192,16 +1192,31 @@ class DiscoveryEngine:
         stdout_text, stderr_text = "".join(stdout), "".join(stderr)
         tool_degraded = bool(_TOOL_DEGRADED_RE.search(stdout_text))
         exit_code = mp.popen.returncode
+        nonce_pattern = re.compile(rf"\b{re.escape(nonce)}\b")
+        recovered_shell = bool(
+            shell_probe and not timed_out and exit_code == 0
+            and any(map(nonce_pattern.search, shell_outputs))
+        )
+        # A transient failed shell attempt before a successful nonce (e.g. MSIX pwsh.exe failing, then cmd.exe
+        # recovering) must not poison classification or the sandbox tag for the recovered probe.
+        classify_outputs = [*shell_outputs, *read_outputs] if recovered_shell else all_tool_outputs
         kind, detail = classify_failure(
             exit_code=exit_code if exit_code is not None else 1,
             stdout_text=stdout_text, stderr_text=stderr_text, tool_degraded=tool_degraded,
-            event_errors=errors, tool_outputs=all_tool_outputs,
+            event_errors=errors, tool_outputs=classify_outputs,
         )
         sandbox_tag = next(
             (tag for output in (*all_tool_outputs, *errors, stderr_text)
              if (tag := detect_sandbox_error_signature(output))),
             None,
         )
+        effective_sandbox_tag = sandbox_tag
+        if recovered_shell:
+            effective_sandbox_tag = next(
+                (tag for output in (*shell_outputs, *read_outputs, *errors, stderr_text)
+                 if (tag := detect_sandbox_error_signature(output))),
+                None,
+            )
         if kind not in _CHANNEL_PROBE_FAILURES and (errors or (exit_code != 0 and stderr_text)):
             # Shell signatures take precedence in task classification. Probe health also tracks provider failures.
             for diagnostics in (*errors, stderr_text):
@@ -1210,10 +1225,11 @@ class DiscoveryEngine:
                     kind, detail = channel_kind, channel_detail
                     break
         llm_passed = (exit_code == 0 or bool(messages)) and kind not in _CHANNEL_PROBE_FAILURES
-        nonce_pattern = re.compile(rf"\b{re.escape(nonce)}\b")
         shell_passed = None
         if shell_probe:
-            shell_passed = not timed_out and not sandbox_tag and any(map(nonce_pattern.search, shell_outputs))
+            shell_passed = not timed_out and not effective_sandbox_tag and any(
+                map(nonce_pattern.search, shell_outputs)
+            )
 
         if shell_probe:
             verified = shell_passed
@@ -1223,15 +1239,15 @@ class DiscoveryEngine:
         else:
             verified = True  # Declarative CLI adapters have no structured tool protocol.
         passed = bool(
-            llm_passed and verified and not timed_out and not sandbox_tag
+            llm_passed and verified and not timed_out and not effective_sandbox_tag
             and (kind == FailureKind.NONE or (kind == FailureKind.CRASH and messages and not errors))
         )
         if passed:
             reason = "ok"
         elif kind in _CHANNEL_PROBE_FAILURES:
             reason = f"{kind.value}: {detail}"
-        elif sandbox_tag:
-            reason = f"sandbox_broken: {sandbox_tag}"
+        elif effective_sandbox_tag:
+            reason = f"sandbox_broken: {effective_sandbox_tag}"
         elif timed_out:
             verdict = getattr(watchdog, "verdict", None)
             suffix = f" ({verdict})" if verdict else ""

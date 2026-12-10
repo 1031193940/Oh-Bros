@@ -17,7 +17,8 @@ from oh_bros.contracts import AccessMode, AgentRecord, TaskBrief
 from oh_bros.execution.sandbox_policy import SANDBOX_WORKTREE_UNCONFINED
 
 _TOOL_ITEM_TYPES = ("command_execution", "tool_call", "mcp_tool_call")
-_PROXY_ENV_KEYS = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
+_PROXY_ENV_NAMES = frozenset({"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"})
+_PROXY_SCHEME_PORTS = {"http": 80, "https": 443}
 
 
 def _int_or_none(value: Any) -> int | None:
@@ -28,8 +29,17 @@ def _float_or_none(value: Any) -> float | None:
     return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
 
 
+def _env_value(env: Mapping[str, str], name: str) -> str | None:
+    """Read an environment entry by name, ignoring key case."""
+    wanted = name.upper()
+    for key, value in env.items():
+        if key.upper() == wanted:
+            return value
+    return None
+
+
 def _codex_home(env: Mapping[str, str]) -> Path:
-    configured = (env.get("CODEX_HOME") or "").strip()
+    configured = (_env_value(env, "CODEX_HOME") or "").strip()
     return Path(configured).expanduser() if configured else Path.home() / ".codex"
 
 
@@ -48,18 +58,22 @@ def _windows_sandbox_is_elevated(codex_home: Path) -> bool:
 
 def _loopback_proxy_ports(env: Mapping[str, str]) -> set[int]:
     ports: set[int] = set()
-    for key in _PROXY_ENV_KEYS:
-        raw = (env.get(key) or "").strip()
+    for key, value in env.items():
+        if key.upper() not in _PROXY_ENV_NAMES:
+            continue
+        raw = (value or "").strip()
         if not raw:
             continue
         # Scheme-less proxies such as `127.0.0.1:17890` need the `//` hint so urlsplit treats the host correctly.
-        candidate = raw if "://" in raw else f"//{raw}"
+        candidate = raw if ("://" in raw or raw.startswith("//")) else f"//{raw}"
         try:
             parsed = urlsplit(candidate)
             host = parsed.hostname
             port = parsed.port
         except ValueError:
             continue
+        if port is None:
+            port = _PROXY_SCHEME_PORTS.get(parsed.scheme.casefold())
         if not host or port is None or not 0 < port < 65536:
             continue
         normalized = host.casefold()
@@ -84,11 +98,11 @@ def _windows_sandbox_drift_reason(codex_home: Path, desired_ports: set[int]) -> 
         return "setup_marker.json is not a JSON object"
     stored = payload.get("proxy_ports")
     if not isinstance(stored, list) or not all(
-        isinstance(port, int) and not isinstance(port, bool) for port in stored
+        isinstance(port, int) and not isinstance(port, bool) and 0 < port < 65536 for port in stored
     ):
         return "setup_marker.json proxy_ports is missing or malformed"
-    if sorted(stored) != sorted(desired_ports):
-        return f"loopback proxy ports drifted (marker={sorted(stored)}, desired={sorted(desired_ports)})"
+    if set(stored) != desired_ports:
+        return f"loopback proxy ports drifted (marker={sorted(set(stored))}, desired={sorted(desired_ports)})"
     return None
 
 
