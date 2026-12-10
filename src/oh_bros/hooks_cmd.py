@@ -1204,14 +1204,15 @@ def _count_git_changed_lines(
     try:
         diff_res = _run_git_stop(repo_top, [*diff_args, "HEAD", "--", *pathspecs])
     except (OSError, subprocess.SubprocessError):
-        return 0
+        return _sum_text_lines(repo_top, pathspecs)
     if diff_res.returncode != 0:
         try:
             head_res = _run_git_stop(repo_top, ["rev-parse", "--verify", "--quiet", "HEAD"])
         except (OSError, subprocess.SubprocessError):
-            return 0
+            return _sum_text_lines(repo_top, pathspecs)
         if head_res.returncode == 0:
-            return 0
+            # Committed repo but `git diff` failed/timed out: fail closed by counting real text.
+            return _sum_text_lines(repo_top, pathspecs)
         # Unborn HEAD (initial repo): resolve the repository's actual empty-tree OID so this
         # works for both SHA-1 and SHA-256 repos; fall back to reading all pathspec files.
         try:
@@ -1259,6 +1260,9 @@ def _count_git_changed_lines(
         for rel in pathspecs:
             if os.path.normcase(rel) not in tracked_set:
                 total_lines += _count_text_lines_in_file(repo_top / rel)
+    else:
+        # `git ls-files` failed: never skip untracked files, fail closed with the larger count.
+        total_lines = max(total_lines, _sum_text_lines(repo_top, pathspecs))
 
     return total_lines
 

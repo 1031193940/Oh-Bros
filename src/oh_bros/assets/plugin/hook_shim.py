@@ -11,11 +11,34 @@ A daemon watchdog emits fallback JSON on hangs, and if Oh-Bros is temporarily un
 host terminal is never bricked.
 """
 
-from __future__ import annotations
-
 import sys
 
+# Only the C built-in OS module may be imported before `sys.path` is sanitized: any `.py`
+# stdlib module (including `os`) could otherwise come from an attacker-controlled PYTHONPATH.
+_os_builtin: object | None = None
+try:
+    _os_builtin = __import__("nt" if sys.platform == "win32" else "posix")
+except ImportError:  # pragma: no cover - every CPython build ships one of these
+    pass
+
 _BOOT_SYS_PATH = list(sys.path)
+
+
+def _boot_norm(entry: str) -> str:
+    """Lexical path normalization usable before any `.py` module is importable."""
+    normalized = entry.replace("\\", "/").rstrip("/")
+    return normalized.casefold() if sys.platform == "win32" else normalized
+
+
+def _pythonpath_entries() -> set[str]:
+    """Raw PYTHONPATH entries, read through the C OS module (never `os.environ`)."""
+    try:
+        environ = getattr(_os_builtin, "environ", None)
+        raw = environ.get("PYTHONPATH", "") if environ is not None else ""
+    except (AttributeError, OSError):
+        raw = ""
+    separator = ";" if sys.platform == "win32" else ":"
+    return {_boot_norm(entry) for entry in str(raw).split(separator) if entry}
 
 
 def _is_interpreter_prefix_path(entry: str) -> bool:
@@ -38,27 +61,66 @@ def _is_interpreter_prefix_path(entry: str) -> bool:
     return False
 
 
+def _boot_safe_sys_path(entries: list[str]) -> list[str]:
+    """Keep only interpreter-prefix entries that are NOT attacker-supplied via PYTHONPATH."""
+    blocked = _pythonpath_entries()
+    return [
+        entry
+        for entry in entries
+        if _is_interpreter_prefix_path(entry) and _boot_norm(entry) not in blocked
+    ]
+
+
 if __name__ == "__main__":
-    # Strip PYTHONPATH/CWD entries before importing any importable stdlib module.
-    sys.path[:] = [entry for entry in sys.path if _is_interpreter_prefix_path(entry)]
+    # Strip PYTHONPATH/CWD entries before importing any importable stdlib module; a PYTHONPATH
+    # directory nested inside `sys.prefix` is still untrusted and must never win the import race.
+    sys.path[:] = _boot_safe_sys_path(sys.path)
 
 import importlib.util  # noqa: E402
 import io  # noqa: E402
 import json  # noqa: E402
 import os  # noqa: E402
 
+_PY_SINGLE_FLAGS = frozenset({
+    "-B", "-E", "-I", "-P", "-O", "-OO", "-s", "-S", "-u", "-v", "-q", "-b", "-d", "-i", "-x",
+})
+_PY_VALUE_FLAGS = frozenset({"-W", "-X", "--check-hash-based-pycs"})
+
 
 def _is_direct_entrypoint() -> bool:
+    """True only when `orig_argv` runs THIS file as the single Python script argument.
+
+    Options are parsed strictly so later user arguments (for example `-m pytest hook_shim.py`)
+    can never masquerade as the script entrypoint.
+    """
     module_file = globals().get("__file__")
     orig = getattr(sys, "orig_argv", None)
-    if not module_file or not isinstance(orig, list) or len(orig) < 2:
+    if not module_file or not isinstance(orig, list):
         return True
+    args = orig[1:]
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if not isinstance(arg, str):
+            return False
+        if arg in ("-m", "-c", "-", "--"):
+            return False
+        if arg in _PY_SINGLE_FLAGS:
+            index += 1
+            continue
+        if arg in _PY_VALUE_FLAGS or arg.startswith("--check-hash-based-pycs="):
+            index += 2
+            continue
+        if (arg.startswith("-W") or arg.startswith("-X")) and len(arg) > 2:
+            index += 1
+            continue
+        if arg.startswith("-"):
+            return False
+        break
+    else:
+        return False
     target = os.path.normcase(os.path.realpath(str(module_file)))
-    return any(
-        os.path.normcase(os.path.realpath(raw)) == target
-        for raw in orig[1:]
-        if isinstance(raw, str) and not raw.startswith("-")
-    )
+    return os.path.normcase(os.path.realpath(args[index])) == target
 
 
 if __name__ == "__main__" and not _is_direct_entrypoint():

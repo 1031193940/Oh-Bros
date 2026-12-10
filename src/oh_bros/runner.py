@@ -3902,10 +3902,6 @@ def _run_claimed_attempt(
                             f"Task '{task_id}' aborted after channel lease wait; upstream non-Git "
                             "integration snapshot changed while waiting for channel lease."
                         )
-        round_started = time.monotonic()
-        if exec_budget_start is None:
-            exec_budget_start = round_started
-        exec_elapsed_s = max(0.0, round_started - exec_budget_start)
         append_logs = bool(inner_heal_rounds or auto_resume_count)
         timed_out_reason = ""
         exit_code = -1
@@ -3940,9 +3936,12 @@ def _run_claimed_attempt(
                 effort=(task_row.get("effort") or "high"),
                 buffers_tool_start=False,
             )
+            budget_now = time.monotonic()
+            if exec_budget_start is None:
+                exec_budget_start = budget_now
             watchdog = ActivityWatchdog(
-                # Shared execution budget: round 0 starts at zero elapsed, later rounds shrink.
-                total_timeout_s=max(0.0, float(brief.timeout_s) - exec_elapsed_s),
+                # Shared execution budget: ACP is the first execution phase of this round.
+                total_timeout_s=max(0.0, float(brief.timeout_s) - (budget_now - exec_budget_start)),
                 tool_idle_timeout_s=float(brief.tool_idle_timeout_s),
                 reasoning_timeout_s=float(brief.reasoning_timeout_s),
                 **acp_wd_extra,
@@ -4069,8 +4068,12 @@ def _run_claimed_attempt(
                 effort=(task_row.get("effort") or "high"),
                 buffers_tool_start=bool(getattr(adapter, "buffers_tool_start", False)),
             )
+            budget_now = time.monotonic()
+            if exec_budget_start is None:
+                exec_budget_start = budget_now
             watchdog = ActivityWatchdog(
-                total_timeout_s=max(0.0, float(brief.timeout_s) - exec_elapsed_s),
+                # Fresh remaining budget: ACP may have consumed time before falling back in this round.
+                total_timeout_s=max(0.0, float(brief.timeout_s) - (budget_now - exec_budget_start)),
                 tool_idle_timeout_s=float(brief.tool_idle_timeout_s),
                 reasoning_timeout_s=float(brief.reasoning_timeout_s),
                 **wd_extra,
@@ -4214,11 +4217,21 @@ def _run_claimed_attempt(
                     agent_exec_s = _non_neg_s(agent_exec_s + cli_round_s)
                     phase_state["agent_exec_s"] = agent_exec_s
                     if io_state is not None:
-                        spawn_ref_ts = (
-                            io_state.first_protocol_ts
-                            if io_state.first_protocol_ts is not None
-                            else io_state.first_event_ts
-                        )
+                        if (
+                            not output_buffered
+                            and io_state.first_content_ts is not None
+                            and cli_round_s >= 5.0
+                            and abs(io_state.first_content_ts - cli_exit_ts) <= 1.0
+                        ):
+                            # A long turn whose only content lands at process exit is a buffered pipe:
+                            # the adapter saw everything at the end, not incrementally as a live stream.
+                            output_buffered = True
+                            phase_state["output_buffered"] = True
+                        # Detect buffering BEFORE recording `spawn_s`: a buffered CLI with no protocol
+                        # frame only emits at exit, so `first_event_ts` is turn time, not spawn latency.
+                        spawn_ref_ts = io_state.first_protocol_ts
+                        if spawn_ref_ts is None and not output_buffered:
+                            spawn_ref_ts = io_state.first_event_ts
                         if not spawn_recorded and spawn_ref_ts is not None:
                             spawn_s = _non_neg_s(spawn_ref_ts - cli_spawn_ts)
                             phase_state["spawn_s"] = spawn_s
@@ -4234,16 +4247,6 @@ def _run_claimed_attempt(
                             ttft_s = _non_neg_s(ttft_ref_ts - cli_spawn_ts)
                             phase_state["ttft_s"] = ttft_s
                             ttft_recorded = True
-                        if (
-                            not output_buffered
-                            and io_state.first_content_ts is not None
-                            and cli_round_s >= 5.0
-                            and abs(io_state.first_content_ts - cli_exit_ts) <= 1.0
-                        ):
-                            # A long turn whose only content lands at process exit is a buffered pipe:
-                            # the adapter saw everything at the end, not incrementally as a live stream.
-                            output_buffered = True
-                            phase_state["output_buffered"] = True
 
         # Release the scarce model-channel quota lease IMMEDIATELY after inference (BEFORE Step 8/9 checks).
         if release_channel_slot is not None:

@@ -197,6 +197,63 @@ def test_hook_shim_sanitized_sys_path_strips_shim_dir_cwd_and_pythonpath(
     assert namespace["_sanitized_sys_path"]() == [str(outside)]
 
 
+def test_hook_shim_boot_filter_excludes_pythonpath_nested_under_prefix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert "from __future__ import annotations" not in SHIM.read_text(encoding="utf-8")
+    prefix, outside = tmp_path / "prefix", tmp_path / "outside"
+    nested = prefix / "nested"
+    nested.mkdir(parents=True)
+    outside.mkdir()
+    for attr in ("prefix", "base_prefix", "exec_prefix", "base_exec_prefix"):
+        monkeypatch.setattr(sys, attr, str(prefix))
+    monkeypatch.setenv("PYTHONPATH", str(nested))
+    namespace = runpy.run_path(str(SHIM))
+    # `nt.environ`/`posix.environ` is the startup snapshot the shim reads before `os` exists.
+    monkeypatch.setitem(namespace["_os_builtin"].environ, "PYTHONPATH", str(nested))
+    entries = ["", ".", "relative", str(nested), str(prefix), str(outside)]
+    assert namespace["_boot_safe_sys_path"](entries) == [str(prefix)]
+
+
+def test_hook_shim_direct_entrypoint_parses_only_the_script_argument(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    namespace = runpy.run_path(str(SHIM))
+    monkeypatch.setattr(sys, "orig_argv", [sys.executable, "-m", "pytest", str(SHIM)], raising=False)
+    assert namespace["_is_direct_entrypoint"]() is False
+    monkeypatch.setattr(sys, "orig_argv", [sys.executable, "-c", "pass", str(SHIM)], raising=False)
+    assert namespace["_is_direct_entrypoint"]() is False
+    monkeypatch.setattr(sys, "orig_argv", [sys.executable, "-B", str(SHIM), "extra"], raising=False)
+    assert namespace["_is_direct_entrypoint"]() is True
+
+
+@pytest.mark.parametrize(
+    ("line_count", "diff_out", "ls_files_fails", "expected"),
+    [(3, None, False, 3), (6, "2\t0\ta.py\0", True, 6)],
+)
+def test_stop_line_count_fails_closed_on_git_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    line_count: int, diff_out: str | None, ls_files_fails: bool, expected: int,
+) -> None:
+    from oh_bros import hooks_cmd
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    source = repo / "a.py"
+    source.write_text("x = 1\n" * line_count, encoding="utf-8")
+
+    def fake_git(cwd: Path, args: list[str], *, stdin_text: str | None = None) -> subprocess.CompletedProcess[str]:
+        if "diff" in args:
+            if diff_out is None:
+                raise subprocess.TimeoutExpired(args, 1)
+            return subprocess.CompletedProcess(args, 0, diff_out, "")
+        if ls_files_fails and "ls-files" in args:
+            raise subprocess.TimeoutExpired(args, 1)
+        return subprocess.CompletedProcess(args, 0, "", "")
+    monkeypatch.setattr(hooks_cmd, "_run_git_stop", fake_git)
+    assert hooks_cmd._count_git_changed_lines([str(source)], str(repo), repo_top=repo) == expected
+
+
 @pytest.mark.skipif(shutil.which("git") is None, reason="git is required")
 def test_stop_line_count_counts_staged_and_untracked_on_unborn_head(tmp_path: Path) -> None:
     from oh_bros import hooks_cmd

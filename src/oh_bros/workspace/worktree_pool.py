@@ -308,11 +308,14 @@ class WorktreePool:
         except OSError:
             pass
 
-    def _remove_clean_stamp(self, bucket: Path, slot: Path) -> None:
+    def _remove_clean_stamp(self, bucket: Path, slot: Path) -> bool:
+        """Remove the clean stamp; True only after proving it no longer exists."""
+        stamp = self._clean_stamp_path(bucket, slot)
         try:
-            self._clean_stamp_path(bucket, slot).unlink(missing_ok=True)
+            stamp.unlink(missing_ok=True)
         except OSError:
             pass
+        return not stamp.exists()
 
     def _clean_stamp_matches(self, bucket: Path, slot: Path, base_commit: str) -> bool:
         """True only when the last successful release cleaned this exact commit and HEAD is unchanged."""
@@ -508,17 +511,14 @@ class WorktreePool:
                             self._prior_slot_generations[resolved_entry] = 1
                     (entry / _LEGACY_MARKER).unlink(missing_ok=True)
                     clean_hit = self._clean_stamp_matches(bucket, entry, base_commit)
-                    if not clean_hit:
-                        # Never let a stale stamp survive a reset that could crash halfway.
-                        self._remove_clean_stamp(bucket, entry)
-                    if clean_hit or self._reset_pooled_worktree(entry, base_commit):
-                        # The slot is borrowed now: a dirty borrower that dies without releasing must not
-                        # leave a stamp that would make the next borrower skip the reset.
-                        self._remove_clean_stamp(bucket, entry)
+                    # Invalidate the stamp BEFORE lending: a dirty borrower that dies without releasing
+                    # must not leave a stamp that makes the next borrower skip its reset. If it cannot
+                    # be removed, the slot is unverifiable/broken and must never be handed out.
+                    stamp_cleared = self._remove_clean_stamp(bucket, entry)
+                    if stamp_cleared and (clean_hit or self._reset_pooled_worktree(entry, base_commit)):
                         self._acquired[slot_key] = (task_id, generation)
                         return entry, True
                     # Dirty/broken pooled entry -> destroy (while still locked) and continue
-                    self._remove_clean_stamp(bucket, entry)
                     self._acquired.pop(slot_key, None)
                     self._prior_slot_generations[resolved_entry] = (
                         self._prior_slot_generations.get(resolved_entry, 0) + 1

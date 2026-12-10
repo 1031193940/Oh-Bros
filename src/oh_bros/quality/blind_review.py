@@ -10,6 +10,7 @@ import re
 import stat
 import subprocess
 import sys
+import threading
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -584,6 +585,8 @@ def _read_context_texts_git_batch(
     probe = max(limit, 8000)
     texts: dict[str, str] = {}
     ok = False
+    timed_out = False
+    timer: threading.Timer | None = None
     proc: subprocess.Popen[bytes] | None = None
     try:
         proc = subprocess.Popen(
@@ -597,6 +600,21 @@ def _read_context_texts_git_batch(
         stdin, stdout = proc.stdin, proc.stdout
         if stdin is None or stdout is None:
             raise OSError("git cat-file --batch did not expose stdio pipes")
+
+        def _kill_timed_out() -> None:
+            nonlocal timed_out
+            timed_out = True
+            if proc is not None:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+
+        # End-to-end cap: a stalled `readline()`/`read()` must abort deterministically.
+        timer = threading.Timer(_GIT_BATCH_TIMEOUT_S, _kill_timed_out)
+        timer.daemon = True
+        timer.start()
+
         for rel in requests:
             # Flush per request: never fill the input pipe while git is blocked writing a large blob.
             stdin.write(f"{git_ref}:{rel}\n".encode("utf-8", errors="surrogateescape"))
@@ -638,10 +656,12 @@ def _read_context_texts_git_batch(
                 continue
             texts[rel] = data[:limit].decode("utf-8", errors="replace")
         stdin.close()
-        ok = proc.wait(timeout=_GIT_BATCH_TIMEOUT_S) == 0
+        ok = proc.wait(timeout=_GIT_BATCH_TIMEOUT_S) == 0 and not timed_out
     except (OSError, ValueError, subprocess.SubprocessError):
         ok = False
     finally:
+        if timer is not None:
+            timer.cancel()
         if proc is not None:
             try:
                 if proc.poll() is None:

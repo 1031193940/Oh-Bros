@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import subprocess
+import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -159,3 +161,25 @@ def test_p0_blind_review_batches_reverse_caller_git_reads(git_repo, monkeypatch)
     assert _count(calls, "git", "cat-file", "--batch") == 1
     assert _count(calls, "git", "show") <= 1
     assert _count(calls, "git", "cat-file", "--batch") + _count(calls, "git", "show") <= 2
+
+
+def test_batch_reader_mid_stream_stall_times_out_and_falls_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_popen = subprocess.Popen
+    monkeypatch.setattr(
+        review.subprocess, "Popen",
+        lambda *a, **kw: real_popen([sys.executable, "-c", "import time; time.sleep(10)"], **kw),
+    )
+    monkeypatch.setattr(review, "_GIT_BATCH_TIMEOUT_S", 0.2)
+    fallback_calls: list[list[str]] = []
+
+    def fallback(root: Path, git_ref: str, rel_paths: list[str], *, max_bytes: int) -> dict[str, str]:
+        fallback_calls.append(list(rel_paths))
+        return {"fallback.py": "ok"}
+
+    monkeypatch.setattr(review, "_read_context_texts_git_per_file", fallback)
+    started = time.monotonic()
+    texts = review._read_context_texts_git_batch(Path("."), "HEAD", ["src/a.py"])
+    assert time.monotonic() - started < 3.0
+    assert texts == {"fallback.py": "ok"} and fallback_calls == [["src/a.py"]]

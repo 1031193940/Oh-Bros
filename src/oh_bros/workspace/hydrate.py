@@ -35,6 +35,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from oh_bros.paths import resolve_paths
 from oh_bros.storage.artifacts import write_text_atomic
 from oh_bros.workspace.isolation import (
     _norm_link_target,
@@ -119,6 +120,26 @@ def _hydrate_stamp_core_payload(work_dir: Path, contract: ProjectContract) -> di
     }
 
 
+def _hydrate_core_digest(core_payload: dict[str, str]) -> str:
+    return hashlib.sha256(json.dumps(core_payload, sort_keys=True).encode("utf-8")).hexdigest()
+def _hydrate_trust_path(work_dir: Path) -> Path:
+    """Hub-owned trust record outside the worker-writable worktree (keyed by resolved path)."""
+    try:
+        resolved = str(work_dir.resolve())
+    except OSError:
+        resolved = os.path.abspath(str(work_dir))
+    key = hashlib.sha256(resolved.encode("utf-8", "surrogatepass")).hexdigest()[:24]
+    return resolve_paths().cache_dir / "hydrate_trust" / f"{key}.json"
+def _read_hydrate_trust(work_dir: Path, core_payload: dict[str, str]) -> dict[str, Any] | None:
+    """Hub trust record, accepted ONLY while its `core_digest` matches the live invalidation keys."""
+    try:
+        data = json.loads(_hydrate_trust_path(work_dir).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get("core_digest") != _hydrate_core_digest(core_payload):
+        return None
+    return data
+
 def _hydrate_stamp_payload(
     work_dir: Path,
     contract: ProjectContract,
@@ -148,7 +169,7 @@ def _hydrate_stamp_payload(
 
 
 def _read_hydrate_stamp(work_dir: Path, contract: ProjectContract) -> dict[str, Any] | None:
-    """Validated stamp payload (core keys only), or `None` when the warm hit is not trustworthy."""
+    """Validated CORE stamp payload; worker-writable security fields are intentionally stripped."""
     stamp = work_dir / ".venv" / ".oh-bros-hydrate.stamp"
     if not stamp.is_file():
         return None
@@ -164,7 +185,7 @@ def _read_hydrate_stamp(work_dir: Path, contract: ProjectContract) -> dict[str, 
     expected = _hydrate_stamp_core_payload(work_dir, contract)
     if not all(data.get(k) == v for k, v in expected.items()):
         return None
-    return data
+    return dict(expected)
 
 
 def _hydrate_stamp_matches(work_dir: Path, contract: ProjectContract) -> bool:
@@ -188,6 +209,17 @@ def _write_hydrate_stamp(
         env_reparse_info=env_reparse_info,
     )
     write_text_atomic(stamp, json.dumps(payload, indent=2, ensure_ascii=False))
+    core_keys = ("lockfile_digest", "work_dir", "python_version", "venv_manifest_digest", "contract_digest")
+    trust = {
+        "core_digest": _hydrate_core_digest({key: payload[key] for key in core_keys}),
+        "editable_root_verified": bool(payload["editable_root_verified"]),
+        "allowed_reparse_targets": dict(payload["allowed_reparse_targets"]),
+        "allowed_reparse_target_identities": dict(payload["allowed_reparse_target_identities"]),
+    }
+    try:
+        write_text_atomic(_hydrate_trust_path(work_dir), json.dumps(trust, indent=2, ensure_ascii=False))
+    except OSError:
+        pass  # A missing trust record only forces safe cold probes later.
 
 
 # ── Path normalization helpers ──────────────────────────────────────────────
@@ -863,6 +895,7 @@ def hydrate_workspace(
     stamp_dirty = False
     editable_root_verified = False
     stamp_env_info: tuple[dict[str, str], dict[str, dict[str, Any]]] | None = None
+    trust_data: dict[str, Any] | None = None
     py_hydration_active = False
     warm_hit = False
 
@@ -889,23 +922,30 @@ def hydrate_workspace(
                 stamp_data = _read_hydrate_stamp(work_dir, contract)
                 warm_hit = stamp_data is not None
                 if warm_hit:
-                    # Warm hit: dependencies already synced into this exact fixed-path worktree. Reuse the
-                    # link metadata recorded when the stamp was written (a second full env walk is redundant).
-                    result.steps_run.append("uv_sync:warm_hit")
+                    # Warm hit: dependencies already synced into this exact fixed-path worktree. Trust
+                    # ONLY the Hub-owned record keyed by the live core digest; the worker-writable
+                    # `.venv` stamp cannot forge security fields.
                     assert stamp_data is not None
-                    raw_targets = stamp_data.get("allowed_reparse_targets")
-                    raw_identities = stamp_data.get("allowed_reparse_target_identities")
-                    # The stamp digest only covers `.venv/`; a Node/Cargo env symlink can have changed
-                    # since the stamp was written, so cached link metadata is trusted only when no
-                    # other hydrated env dir exists. Otherwise `_collect_env_reparse_info` runs fresh.
-                    other_env_dir_exists = any(
-                        os.path.lexists(work_dir / name) for name in _HYDRATED_ENV_DIRS if name != ".venv"
-                    )
-                    if isinstance(raw_targets, dict) and isinstance(raw_identities, dict) and not other_env_dir_exists:
-                        stamp_env_info = (
-                            {str(k): str(v) for k, v in raw_targets.items()},
-                            {str(k): dict(v) for k, v in raw_identities.items() if isinstance(v, dict)},
+                    result.steps_run.append("uv_sync:warm_hit")
+                    trust_data = _read_hydrate_trust(work_dir, stamp_data)
+                    if trust_data is not None:
+                        raw_targets = trust_data.get("allowed_reparse_targets")
+                        raw_identities = trust_data.get("allowed_reparse_target_identities")
+                        # The core digest only covers `.venv/`; a Node/Cargo env symlink can have changed
+                        # since the trust record was written, so cached link metadata is trusted only when no
+                        # other hydrated env dir exists. Otherwise `_collect_env_reparse_info` runs fresh.
+                        other_env_dir_exists = any(
+                            os.path.lexists(work_dir / name) for name in _HYDRATED_ENV_DIRS if name != ".venv"
                         )
+                        if (
+                            isinstance(raw_targets, dict)
+                            and isinstance(raw_identities, dict)
+                            and not other_env_dir_exists
+                        ):
+                            stamp_env_info = (
+                                {str(k): str(v) for k, v in raw_targets.items()},
+                                {str(k): dict(v) for k, v in raw_identities.items() if isinstance(v, dict)},
+                            )
                 else:
                     sync_env = build_isolated_env(work_dir=work_dir, project_root=project_root)
                     try:
@@ -927,7 +967,7 @@ def hydrate_workspace(
                     result.steps_run.append("python:uv_sync")
                     stamp_dirty = True
                 if hcfg.python.verify_editable_root:
-                    if warm_hit and stamp_data is not None and stamp_data.get("editable_root_verified") is True:
+                    if warm_hit and trust_data is not None and trust_data.get("editable_root_verified") is True:
                         editable_root_verified = True
                         result.steps_run.append("python:editable_root_verified")
                     else:

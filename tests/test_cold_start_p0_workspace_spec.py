@@ -214,6 +214,48 @@ def test_hydrate_warm_hit_recollects_env_links_when_another_env_dir_exists(
     assert len(collect_calls) == 2
 
 
+def test_hydrate_worker_stamp_cannot_forge_security_fields(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    work = _fake_python_workspace(tmp_path)
+    verify_calls: list[Path] = []
+    monkeypatch.setattr(hydrate, "resolve_paths", lambda: SimpleNamespace(cache_dir=tmp_path / "cache"))
+    monkeypatch.setattr(hydrate.shutil, "which", lambda name: "fixture-uv" if name == "uv" else None)
+    monkeypatch.setattr(
+        hydrate, "_run_cmd", lambda argv, *, cwd, **kw: subprocess.CompletedProcess(argv, 0, "", "")
+    )
+
+    def verify(work_dir: Path, package_name: str | None = None, *, project_root: Path | None = None) -> tuple[bool, str]:
+        verify_calls.append(work_dir)
+        return True, "ok"
+
+    monkeypatch.setattr(hydrate, "verify_python_editable_root", verify)
+    args = dict(work_dir=work, project_root=work, attempt_dir=tmp_path / "attempt", read_only=False,
+                contract=ProjectContract())
+    assert hydrate.hydrate_workspace(**args).ok
+    stamp = work / ".venv/.oh-bros-hydrate.stamp"
+    trust_path = next((tmp_path / "cache/hydrate_trust").glob("*.json"))
+
+    def tamper_stamp() -> None:
+        data = json.loads(stamp.read_text(encoding="utf-8"))
+        data.update(editable_root_verified=True, allowed_reparse_targets={"node_modules": "C:/attacker"},
+                    allowed_reparse_target_identities={"node_modules": {"target_dev": 1}})
+        stamp.write_text(json.dumps(data), encoding="utf-8")
+
+    tamper_stamp()
+    trust_path.unlink()
+    warm = hydrate.hydrate_workspace(**args)
+    assert warm.ok and warm.steps_run[0] == "uv_sync:warm_hit"
+    assert verify_calls == [work, work] and "node_modules" not in warm.allowed_reparse_targets
+    tamper_stamp()
+    trust = json.loads(trust_path.read_text(encoding="utf-8"))
+    trust["core_digest"] = "0" * 64
+    trust_path.write_text(json.dumps(trust), encoding="utf-8")
+    warm = hydrate.hydrate_workspace(**args)
+    assert warm.ok and verify_calls == [work, work, work]
+    assert "node_modules" not in warm.allowed_reparse_targets
+
+
 def test_make_check_slot_root_stays_outside_work_dir_when_system_temp_is_inside(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -321,6 +363,16 @@ def test_scan_reparse_points_matches_targets_without_per_file_lstat(
     assert isolation.scan_reparse_points(root, allowed_targets={"node_modules": str(outside)}) == []
     # The 30 regular files are classified from DirEntry.stat metadata, never a per-file os.lstat.
     assert file_lstat_calls == 0
+
+
+def test_scan_reparse_points_flags_git_links_as_violations(tmp_path: Path) -> None:
+    root, outside = tmp_path / "root", tmp_path / "outside"
+    outside.mkdir()
+    _directory_link(root / ".git", outside)
+    (root / "nested").mkdir()
+    _directory_link(root / "nested" / ".git", outside)
+
+    assert isolation.scan_reparse_points(root) == [".git", "nested/.git"]
 
 
 def test_workspace_modules_use_sys_platform() -> None:
@@ -466,6 +518,34 @@ def test_pool_acquire_clears_clean_stamp_so_dead_borrower_reset_drops_dirty_file
     assert third_pool.acquire(repo_root=repo, base_commit=base, target_dir=tmp_path / "third") == (slot, True)
     assert not stale_dirty.exists()
     assert not stamp.exists()  # a stale stamp never survives the reset
+
+
+def test_pool_acquire_refuses_slot_when_clean_stamp_cannot_be_removed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, bucket = tmp_path / "repo", tmp_path / "bucket"
+    repo.mkdir()
+    bucket.mkdir()
+    slot, _ = _slot_with_detached_head(bucket, "slot-stuck", "base")
+    target = tmp_path / "fresh"
+    monkeypatch.setattr(worktree_pool, "_pool_bucket", lambda *a, **kw: bucket)
+    pool = worktree_pool.WorktreePool()
+    pool.max_pool = 1
+    generation = pool._write_lock(pool._lock_path(bucket, slot), None, lease_mode="pid")
+    claims = [[(slot, generation)]]
+    destroyed: list[Path] = []
+    resets: list[Path] = []
+    monkeypatch.setattr(pool, "_claim_free_slot", lambda *a, **kw: claims.pop(0) if claims else [])
+    monkeypatch.setattr(pool, "_remove_clean_stamp", lambda *a, **kw: False)
+    monkeypatch.setattr(pool, "_reset_pooled_worktree", lambda *a, **kw: resets.append(a[0]) or True)
+    monkeypatch.setattr(pool, "_destroy_worktree", lambda repo_root, path: destroyed.append(path))
+    monkeypatch.setattr(pool, "_create_fixed_path_slot", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        worktree_pool, "_run_git", lambda cwd, args, timeout=30.0: subprocess.CompletedProcess(args, 0, "", "")
+    )
+
+    assert pool.acquire(repo_root=repo, base_commit="base", target_dir=target) == (target, False)
+    assert destroyed == [slot] and resets == []
 
 
 # ── P0-5: context pack fast-paths ─────────────────────────────────────────

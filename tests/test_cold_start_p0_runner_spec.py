@@ -270,6 +270,62 @@ def test_cli_runner_reports_honest_spawn_ttft_and_buffered_output(
     assert phase["pool_miss_reason"] == "not_acp"
 
 
+def test_same_round_acp_to_cli_fallback_spends_down_cli_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = _repo(tmp_path)
+    _db, tid = _task(repo, TaskBrief(goal="Inspect module", timeout_s=240), agent_id="kimi-code")
+    offset = [0.0]
+    real_monotonic = time.monotonic
+    monkeypatch.setattr(time, "monotonic", lambda: real_monotonic() + offset[0])
+    seen: list[float] = []
+    class _SpyWatchdog(runner.ActivityWatchdog):
+        def __init__(self, **kwargs: Any) -> None:
+            seen.append(float(kwargs["total_timeout_s"]))
+            super().__init__(**kwargs)
+
+    def slow_acp(**kwargs: Any) -> runner.ACPTurnResult:
+        offset[0] += 90.0
+        return runner.ACPTurnResult(fallback_to_cli=True, fallback_reason="pre-turn failure")
+    def fake_reader(io_state: runner._RoundIOState) -> None:
+        now = time.monotonic()
+        io_state.first_event_ts = io_state.first_protocol_ts = io_state.first_content_ts = now
+        io_state.events.append(NormalizedEvent(kind="final", text=REPORT))
+    monkeypatch.setattr(runner, "ActivityWatchdog", _SpyWatchdog)
+    monkeypatch.setattr(runner, "run_acp_turn", slow_acp)
+    monkeypatch.setattr(runner, "spawn_managed_process", lambda *a, **kw: _Worker())
+    monkeypatch.setattr(runner, "_run_stdout_reader", fake_reader)
+    result = runner.execute_task(tid, paths=resolve_paths())
+    assert result.state.value == "succeeded", result.observed.failure_detail
+    assert seen[0] == 240.0
+    assert seen[1] == pytest.approx(150.0, abs=3.0)
+
+
+def test_buffered_cli_without_protocol_frames_keeps_spawn_s_zero(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = _repo(tmp_path)
+    _db, tid = _task(repo, TaskBrief(goal="Inspect module"))
+    offset = [0.0]
+    real_monotonic = time.monotonic
+    monkeypatch.setattr(time, "monotonic", lambda: real_monotonic() + offset[0])
+    monkeypatch.setattr(runner, "spawn_managed_process", lambda *a, **kw: _Worker())
+    def fake_reader(io_state: runner._RoundIOState) -> None:
+        # Buffered CLI: one event at process exit and no protocol/startup frame ever arrives.
+        offset[0] += 5.5
+        now = time.monotonic()
+        io_state.first_event_ts = io_state.first_content_ts = now
+        io_state.events.append(NormalizedEvent(kind="final", text=REPORT))
+
+    monkeypatch.setattr(runner, "_run_stdout_reader", fake_reader)
+    result = runner.execute_task(tid, paths=resolve_paths())
+    assert result.state.value == "succeeded", result.observed.failure_detail
+    phase = result.observed.phase_timings
+    assert phase["spawn_s"] == 0.0
+    assert phase["output_buffered"] is True
+    assert phase["ttft_s"] == pytest.approx(5.5, abs=0.2)
+
+
 def test_watchdog_budget_is_not_shrunk_by_pre_spawn_work(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

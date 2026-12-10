@@ -335,10 +335,11 @@ def scan_reparse_points(
                 st = de.stat(follow_symlinks=False)
             except FileNotFoundError:
                 continue  # raced with a deletion: same as the old lstat-based detector
-            if de.name == ".git" and (stat.S_ISDIR(st.st_mode) or de.is_dir()):
+            is_link = _entry_is_link(de, st)
+            if de.name == ".git" and not is_link and stat.S_ISDIR(st.st_mode):
                 continue  # `.git` directories are never part of the candidate tree (matches os.walk skip)
             rel = "/".join((*rel_parts, de.name))
-            if _entry_is_link(de, st):
+            if is_link:
                 full = Path(de.path)
                 inside_real_env = any(part in _ENV_MANAGED_DIRS for part in rel_parts)
                 if not _is_link_allowed(
