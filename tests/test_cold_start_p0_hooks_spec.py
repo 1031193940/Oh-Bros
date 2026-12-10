@@ -215,6 +215,24 @@ def test_hook_shim_boot_filter_excludes_pythonpath_nested_under_prefix(
     assert namespace["_boot_safe_sys_path"](entries) == [str(prefix)]
 
 
+def test_hook_shim_boot_filter_reads_bytes_pythonpath_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # POSIX `posix.environ` exposes bytes keys AND values; the boot filter must still exclude them.
+    prefix, outside = tmp_path / "prefix", tmp_path / "outside"
+    nested = prefix / "nested"
+    nested.mkdir(parents=True)
+    outside.mkdir()
+    for attr in ("prefix", "base_prefix", "exec_prefix", "base_exec_prefix"):
+        monkeypatch.setattr(sys, attr, str(prefix))
+    namespace = runpy.run_path(str(SHIM))
+    environ = namespace["_os_builtin"].environ
+    monkeypatch.delitem(environ, "PYTHONPATH", raising=False)
+    monkeypatch.setitem(environ, b"PYTHONPATH", os.fsencode(str(nested)))
+    entries = ["", ".", "relative", str(nested), str(prefix), str(outside)]
+    assert namespace["_boot_safe_sys_path"](entries) == [str(prefix)]
+
+
 def test_hook_shim_direct_entrypoint_parses_only_the_script_argument(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -225,11 +243,29 @@ def test_hook_shim_direct_entrypoint_parses_only_the_script_argument(
     assert namespace["_is_direct_entrypoint"]() is False
     monkeypatch.setattr(sys, "orig_argv", [sys.executable, "-B", str(SHIM), "extra"], raising=False)
     assert namespace["_is_direct_entrypoint"]() is True
+    # Repeated/combined short options (`-bb`, `-sE`, `-OO`) are each ONE argv token.
+    monkeypatch.setattr(sys, "orig_argv", [sys.executable, "-bb", "-sE", "-OO", str(SHIM)], raising=False)
+    assert namespace["_is_direct_entrypoint"]() is True
+    # Attached values are 1 token; bare `-W`/`-X` consume the following value token.
+    monkeypatch.setattr(
+        sys, "orig_argv", [sys.executable, "-Werror", "-Xdev", str(SHIM)], raising=False,
+    )
+    assert namespace["_is_direct_entrypoint"]() is True
+    monkeypatch.setattr(
+        sys, "orig_argv", [sys.executable, "--check-hash-based-pycs=always", str(SHIM)], raising=False,
+    )
+    assert namespace["_is_direct_entrypoint"]() is True
+    monkeypatch.setattr(
+        sys, "orig_argv", [sys.executable, "--check-hash-based-pycs", "always", str(SHIM)], raising=False,
+    )
+    assert namespace["_is_direct_entrypoint"]() is True
+    monkeypatch.setattr(sys, "orig_argv", [sys.executable, "--unknown-flag", str(SHIM)], raising=False)
+    assert namespace["_is_direct_entrypoint"]() is False
 
 
 @pytest.mark.parametrize(
     ("line_count", "diff_out", "ls_files_fails", "expected"),
-    [(3, None, False, 3), (6, "2\t0\ta.py\0", True, 6)],
+    [(1, None, False, 51), (6, "2\t0\ta.py\0", True, 51)],
 )
 def test_stop_line_count_fails_closed_on_git_errors(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -251,7 +287,9 @@ def test_stop_line_count_fails_closed_on_git_errors(
             raise subprocess.TimeoutExpired(args, 1)
         return subprocess.CompletedProcess(args, 0, "", "")
     monkeypatch.setattr(hooks_cmd, "_run_git_stop", fake_git)
-    assert hooks_cmd._count_git_changed_lines([str(source)], str(repo), repo_top=repo) == expected
+    result = hooks_cmd._count_git_changed_lines([str(source)], str(repo), repo_top=repo)
+    assert result > hooks_cmd._STOP_FAST_PATH_LINE_LIMIT
+    assert result == expected
 
 
 @pytest.mark.skipif(shutil.which("git") is None, reason="git is required")

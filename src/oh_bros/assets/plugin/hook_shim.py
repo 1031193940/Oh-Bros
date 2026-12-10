@@ -31,14 +31,33 @@ def _boot_norm(entry: str) -> str:
 
 
 def _pythonpath_entries() -> set[str]:
-    """Raw PYTHONPATH entries, read through the C OS module (never `os.environ`)."""
+    """Raw PYTHONPATH entries, read through the C OS module (never `os.environ`).
+
+    `posix.environ` exposes `bytes` keys/values while Windows' `nt.environ` uses `str`, so probe
+    BOTH spellings and decode byte values with `surrogateescape` (never lose non-UTF-8 paths).
+    """
+    raw_values: list[str] = []
     try:
         environ = getattr(_os_builtin, "environ", None)
-        raw = environ.get("PYTHONPATH", "") if environ is not None else ""
-    except (AttributeError, OSError):
-        raw = ""
+        if environ is not None:
+            for key in ("PYTHONPATH", b"PYTHONPATH"):
+                try:
+                    raw = environ.get(key, "")
+                except (TypeError, ValueError):
+                    continue
+                if isinstance(raw, bytes):
+                    raw = raw.decode("utf-8", "surrogateescape")
+                if raw:
+                    raw_values.append(str(raw))
+    except (AttributeError, OSError, UnicodeError):
+        pass
     separator = ";" if sys.platform == "win32" else ":"
-    return {_boot_norm(entry) for entry in str(raw).split(separator) if entry}
+    return {
+        _boot_norm(entry)
+        for raw in raw_values
+        for entry in raw.split(separator)
+        if entry
+    }
 
 
 def _is_interpreter_prefix_path(entry: str) -> bool:
@@ -84,14 +103,15 @@ import os  # noqa: E402
 _PY_SINGLE_FLAGS = frozenset({
     "-B", "-E", "-I", "-P", "-O", "-OO", "-s", "-S", "-u", "-v", "-q", "-b", "-d", "-i", "-x",
 })
-_PY_VALUE_FLAGS = frozenset({"-W", "-X", "--check-hash-based-pycs"})
+_PY_COMBINED_FLAG_CHARS = frozenset("BEIPOsSuvqbdix")
 
 
 def _is_direct_entrypoint() -> bool:
     """True only when `orig_argv` runs THIS file as the single Python script argument.
 
     Options are parsed strictly so later user arguments (for example `-m pytest hook_shim.py`)
-    can never masquerade as the script entrypoint.
+    can never masquerade as the script entrypoint. Python accepts repeated/combined short flags
+    (`-bb`, `-sE`, `-OO`) and attached values (`-Werror`, `-Xdev`, `--check-hash-based-pycs=always`).
     """
     module_file = globals().get("__file__")
     orig = getattr(sys, "orig_argv", None)
@@ -105,13 +125,23 @@ def _is_direct_entrypoint() -> bool:
             return False
         if arg in ("-m", "-c", "-", "--"):
             return False
+        if arg == "--check-hash-based-pycs":
+            index += 2
+            continue
+        if arg.startswith("--check-hash-based-pycs="):
+            index += 1
+            continue
         if arg in _PY_SINGLE_FLAGS:
             index += 1
             continue
-        if arg in _PY_VALUE_FLAGS or arg.startswith("--check-hash-based-pycs="):
+        if arg in ("-W", "-X"):
             index += 2
             continue
         if (arg.startswith("-W") or arg.startswith("-X")) and len(arg) > 2:
+            index += 1
+            continue
+        if (arg.startswith("-") and not arg.startswith("--") and len(arg) > 1
+                and all(ch in _PY_COMBINED_FLAG_CHARS for ch in arg[1:])):
             index += 1
             continue
         if arg.startswith("-"):

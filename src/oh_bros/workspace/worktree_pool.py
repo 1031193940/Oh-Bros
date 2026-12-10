@@ -827,7 +827,9 @@ class WorktreePool:
         r1 = _run_git(wt, ["checkout", "--force", "--detach", base_commit])
         if r1.returncode != 0:
             return False
-        clean_args = ["clean", "-fdx"]
+        # `-ffdx` (double force) also removes untracked NESTED Git repositories; plain `-fdx` refuses
+        # to delete embedded repos, leaving hostile `.git` dirs in a slot that is then stamped clean.
+        clean_args = ["clean", "-ffdx"]
         for ex in _KEEP_EXCLUDES:
             clean_args.extend(["-e", ex])
         r2 = _run_git(wt, clean_args)

@@ -122,6 +122,25 @@ def _hydrate_stamp_core_payload(work_dir: Path, contract: ProjectContract) -> di
 
 def _hydrate_core_digest(core_payload: dict[str, str]) -> str:
     return hashlib.sha256(json.dumps(core_payload, sort_keys=True).encode("utf-8")).hexdigest()
+def _read_worktree_head(work_dir: Path) -> str | None:
+    """Zero-spawn detached `HEAD` commit read; symbolic refs return None (safe re-probe, no stale bind)."""
+    git_entry = work_dir / ".git"
+    try:
+        if git_entry.is_file():
+            pointer = git_entry.read_text(encoding="utf-8", errors="replace").strip()
+            if not pointer.casefold().startswith("gitdir:"):
+                return None
+            gitdir = Path(pointer.split(":", 1)[1].strip())
+            if not gitdir.is_absolute():
+                gitdir = (work_dir / gitdir).resolve()
+        elif git_entry.is_dir():
+            gitdir = git_entry
+        else:
+            return None
+        head = (gitdir / "HEAD").read_text(encoding="utf-8", errors="replace").strip()
+    except (OSError, ValueError):
+        return None
+    return head if head and not head.startswith("ref:") else None
 def _hydrate_trust_path(work_dir: Path) -> Path:
     """Hub-owned trust record outside the worker-writable worktree (keyed by resolved path)."""
     try:
@@ -132,8 +151,11 @@ def _hydrate_trust_path(work_dir: Path) -> Path:
     return resolve_paths().cache_dir / "hydrate_trust" / f"{key}.json"
 def _read_hydrate_trust(work_dir: Path, core_payload: dict[str, str]) -> dict[str, Any] | None:
     """Hub trust record, accepted ONLY while its `core_digest` matches the live invalidation keys."""
+    trust_path = _hydrate_trust_path(work_dir)
+    if is_path_within(trust_path, work_dir):
+        return None  # never read Hub trust records from a worker-writable worktree
     try:
-        data = json.loads(_hydrate_trust_path(work_dir).read_text(encoding="utf-8"))
+        data = json.loads(trust_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
     if not isinstance(data, dict) or data.get("core_digest") != _hydrate_core_digest(core_payload):
@@ -209,15 +231,19 @@ def _write_hydrate_stamp(
         env_reparse_info=env_reparse_info,
     )
     write_text_atomic(stamp, json.dumps(payload, indent=2, ensure_ascii=False))
+    trust_path = _hydrate_trust_path(work_dir)
+    if is_path_within(trust_path, work_dir):
+        return  # never write Hub trust records inside a worker-writable worktree
     core_keys = ("lockfile_digest", "work_dir", "python_version", "venv_manifest_digest", "contract_digest")
     trust = {
         "core_digest": _hydrate_core_digest({key: payload[key] for key in core_keys}),
         "editable_root_verified": bool(payload["editable_root_verified"]),
+        "head": _read_worktree_head(work_dir) or "",
         "allowed_reparse_targets": dict(payload["allowed_reparse_targets"]),
         "allowed_reparse_target_identities": dict(payload["allowed_reparse_target_identities"]),
     }
     try:
-        write_text_atomic(_hydrate_trust_path(work_dir), json.dumps(trust, indent=2, ensure_ascii=False))
+        write_text_atomic(trust_path, json.dumps(trust, indent=2, ensure_ascii=False))
     except OSError:
         pass  # A missing trust record only forces safe cold probes later.
 
@@ -920,14 +946,18 @@ def hydrate_workspace(
                 # Isolated env: an inherited UV_PROJECT_ENVIRONMENT / VIRTUAL_ENV would make uv sync into (and
                 # re-point) a SHARED environment instead of `<work_dir>/.venv`.
                 stamp_data = _read_hydrate_stamp(work_dir, contract)
-                warm_hit = stamp_data is not None
+                trust_data = (
+                    _read_hydrate_trust(work_dir, stamp_data) if stamp_data is not None else None
+                )
+                # Warm hit needs BOTH the Hub-owned trust record (outside `work_dir`) and the stamp:
+                # a forged `.venv` stamp alone must never skip `uv sync`.
+                warm_hit = stamp_data is not None and trust_data is not None
+                live_head = _read_worktree_head(work_dir)
                 if warm_hit:
-                    # Warm hit: dependencies already synced into this exact fixed-path worktree. Trust
-                    # ONLY the Hub-owned record keyed by the live core digest; the worker-writable
+                    # Trust ONLY the Hub-owned record keyed by the live core digest; the worker-writable
                     # `.venv` stamp cannot forge security fields.
-                    assert stamp_data is not None
+                    assert stamp_data is not None and trust_data is not None
                     result.steps_run.append("uv_sync:warm_hit")
-                    trust_data = _read_hydrate_trust(work_dir, stamp_data)
                     if trust_data is not None:
                         raw_targets = trust_data.get("allowed_reparse_targets")
                         raw_identities = trust_data.get("allowed_reparse_target_identities")
@@ -967,7 +997,13 @@ def hydrate_workspace(
                     result.steps_run.append("python:uv_sync")
                     stamp_dirty = True
                 if hcfg.python.verify_editable_root:
-                    if warm_hit and trust_data is not None and trust_data.get("editable_root_verified") is True:
+                    if (
+                        warm_hit
+                        and trust_data is not None
+                        and trust_data.get("editable_root_verified") is True
+                        and bool(live_head)
+                        and trust_data.get("head") == live_head
+                    ):
                         editable_root_verified = True
                         result.steps_run.append("python:editable_root_verified")
                     else:

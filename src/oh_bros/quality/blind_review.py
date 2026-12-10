@@ -11,7 +11,7 @@ import stat
 import subprocess
 import sys
 import threading
-from collections.abc import Sequence
+from collections.abc import Generator, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -545,28 +545,27 @@ def _read_context_text_git(
     return text, False
 
 
-def _read_context_texts_git_per_file(
+def _iter_context_texts_git_per_file(
     root: Path, git_ref: str, rel_paths: Sequence[str], *, max_bytes: int,
-) -> dict[str, str]:
-    """Compatibility fallback: one `git show` per file, exactly like the pre-batch scanner."""
-    texts: dict[str, str] = {}
+) -> Iterator[tuple[str, str]]:
+    """Compatibility fallback: one `git show` per file, streamed exactly like the pre-batch scanner."""
     for rel in rel_paths:
         text, _ = _read_context_text_git(root, git_ref, rel, max_bytes=max_bytes)
         if text is not None:
-            texts[rel] = text
-    return texts
+            yield rel, text
 
 
-def _read_context_texts_git_batch(
+def _iter_context_texts_git_batch(
     root: Path, git_ref: str, rel_paths: Sequence[str], *, max_bytes: int = _MAX_CONTEXT_FILE_BYTES,
-) -> dict[str, str]:
-    """Read many committed context files with ONE `git cat-file --batch` subprocess.
+) -> Generator[tuple[str, str], None, None]:
+    """Stream committed context files one at a time through ONE `git cat-file --batch`.
 
     Requests are `<ref>:<path>` lines; responses are parsed strictly by the advertised byte count
     (`<oid> <type> <size>\\n<bytes>\\n`), so blob content can never be mistaken for the next header.
     Secrets are filtered before anything is written, missing/non-blob objects are skipped, binary NUL
     blobs are dropped, and oversized blobs are streamed and truncated to `max_bytes` rather than
-    decoded whole. Only an unexpected command-level failure falls back to per-file `git show` reads.
+    decoded whole. Only an unexpected command-level failure falls back to per-file `git show` reads
+    for paths not yielded yet (plus deferred line-unsafe paths), keeping peak memory at one file.
     """
     requests: list[str] = []
     deferred: list[str] = []
@@ -579,11 +578,12 @@ def _read_context_texts_git_batch(
         (deferred if "\n" in rel or "\r" in rel else requests).append(rel)
     limit = max(1, int(max_bytes))
     if not requests:
-        return _read_context_texts_git_per_file(root, git_ref, deferred, max_bytes=limit)
+        yield from _iter_context_texts_git_per_file(root, git_ref, deferred, max_bytes=limit)
+        return
 
     # `_is_probably_binary` inspects the first 8000 bytes, which must survive even a tiny `max_bytes`.
     probe = max(limit, 8000)
-    texts: dict[str, str] = {}
+    yielded: set[str] = set()
     ok = False
     timed_out = False
     timer: threading.Timer | None = None
@@ -654,7 +654,8 @@ def _read_context_texts_git_batch(
             data = b"".join(chunks)
             if _is_probably_binary(data):
                 continue
-            texts[rel] = data[:limit].decode("utf-8", errors="replace")
+            yielded.add(rel)
+            yield rel, data[:limit].decode("utf-8", errors="replace")
         stdin.close()
         ok = proc.wait(timeout=_GIT_BATCH_TIMEOUT_S) == 0 and not timed_out
     except (OSError, ValueError, subprocess.SubprocessError):
@@ -676,12 +677,20 @@ def _read_context_texts_git_batch(
                     except OSError:
                         pass
     if not ok:
-        return _read_context_texts_git_per_file(
-            root, git_ref, list(dict.fromkeys([*requests, *deferred])), max_bytes=limit,
+        unread = [rel for rel in requests if rel not in yielded]
+        yield from _iter_context_texts_git_per_file(
+            root, git_ref, list(dict.fromkeys([*unread, *deferred])), max_bytes=limit,
         )
+        return
     if deferred:
-        texts.update(_read_context_texts_git_per_file(root, git_ref, deferred, max_bytes=limit))
-    return texts
+        yield from _iter_context_texts_git_per_file(root, git_ref, deferred, max_bytes=limit)
+
+
+def _read_context_texts_git_batch(
+    root: Path, git_ref: str, rel_paths: Sequence[str], *, max_bytes: int = _MAX_CONTEXT_FILE_BYTES,
+) -> dict[str, str]:
+    """Dict projection of `_iter_context_texts_git_batch` (kept for unit tests and callers)."""
+    return dict(_iter_context_texts_git_batch(root, git_ref, rel_paths, max_bytes=max_bytes))
 
 
 def _list_context_files_git(
@@ -853,18 +862,10 @@ def _scan_context_reverse_callers(
     callers: list[dict[str, Any]] = []
     truncated = False
     candidate_files = [rel for rel in sorted(safe_files) if Path(rel).suffix.lower() in _CALLER_SUFFIXES]
-    batch_texts = (
-        _read_context_texts_git_batch(root, git_ref, candidate_files) if git_ref else {}
-    )
-    for rel in sorted(safe_files):
-        if Path(rel).suffix.lower() not in _CALLER_SUFFIXES:
-            continue
-        if git_ref:
-            text: str | None = batch_texts.get(rel)
-        else:
-            text, _ = _read_context_text_safe(root, root_resolved, rel)
-        if not text:
-            continue
+
+    def _scan(rel: str, text: str) -> bool:
+        """Scan one file's text; return True when the global caller cap was reached."""
+        nonlocal truncated
         for lineno, line in enumerate(text.splitlines(), start=1):
             seen: set[str] = set()
             for m in pat.finditer(line):
@@ -880,7 +881,27 @@ def _scan_context_reverse_callers(
                 counts[sym_name] = counts.get(sym_name, 0) + 1
                 callers.append({"symbol": sym_name, "file": rel, "line": lineno, "excerpt": line.strip()[:200]})
                 if len(callers) >= _MAX_CONTEXT_TOTAL_CALLERS:
-                    return sorted(callers, key=lambda c: (c["symbol"], c["file"], c["line"])), True
+                    return True
+        return False
+
+    stream = _iter_context_texts_git_batch(root, git_ref, candidate_files) if git_ref else None
+    try:
+        if stream is not None:
+            for rel, text in stream:
+                if text and _scan(rel, text):
+                    break
+        else:
+            for rel in sorted(safe_files):
+                if Path(rel).suffix.lower() not in _CALLER_SUFFIXES:
+                    continue
+                safe_text, _ = _read_context_text_safe(root, root_resolved, rel)
+                if safe_text and _scan(rel, safe_text):
+                    break
+    finally:
+        if stream is not None:
+            stream.close()
+    if len(callers) >= _MAX_CONTEXT_TOTAL_CALLERS:
+        return sorted(callers, key=lambda c: (c["symbol"], c["file"], c["line"])), True
     return sorted(callers, key=lambda c: (c["symbol"], c["file"], c["line"])), truncated
 
 

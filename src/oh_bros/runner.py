@@ -3544,6 +3544,7 @@ def _run_claimed_attempt(
             and brief.handoff_mode != "carry_diff"
             and reuse_dir is None
             and not hydration.copied_env_files
+            and not contract.hydration.custom_commands
         )
         if pack_brief is not None and not skip_context_pack:
             pack_cache_dir = paths.cache_dir / "context_packs"
@@ -3916,6 +3917,7 @@ def _run_claimed_attempt(
         cli_process_started = False
         cli_resume_args_emitted = False
         prestart_lease_lost = False
+        cli_exit_ts: float | None = None
         watchdog: Any = None
 
         # Step 7a: Native `kimi acp` bidirectional JSON-RPC streaming bridge (with automatic CLI fallback)
@@ -4171,6 +4173,10 @@ def _run_claimed_attempt(
                                 break
                             time.sleep(0.05 if selfcheck_portal is not None else 0.2)
                     finally:
+                        # Capture the instant the child exited BEFORE joining readers or killing the
+                        # process tree: teardown latency must never be charged to the CLI turn or
+                        # make buffered output look incremental (or vice versa).
+                        cli_exit_ts = time.monotonic()
                         try:
                             if mp.poll() is None:
                                 mp.terminate_tree()
@@ -4212,7 +4218,8 @@ def _run_claimed_attempt(
                 except Exception as exc:
                     worker_error = exc
                 finally:
-                    cli_exit_ts = time.monotonic()
+                    if cli_exit_ts is None:
+                        cli_exit_ts = time.monotonic()
                     cli_round_s = _non_neg_s(cli_exit_ts - cli_spawn_ts)
                     agent_exec_s = _non_neg_s(agent_exec_s + cli_round_s)
                     phase_state["agent_exec_s"] = agent_exec_s
@@ -4694,7 +4701,6 @@ def _run_claimed_attempt(
                 ver_summary = verify_with_frozen_overlay(
                     work_dir=ws.work_dir, project_root=project_root, checks=all_checks, contract=contract,
                     freeze_dir=freeze_dir, baseline_map=baseline_map, extra_env=hydration.extra_env,
-                    max_parallel_checks=4,
                     **_supported_kwargs(verify_with_frozen_overlay, direct_workspace=(ws.mode == "direct")),
                 )
             finally:

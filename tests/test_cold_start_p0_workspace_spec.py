@@ -130,6 +130,7 @@ def _fake_python_workspace(tmp_path: Path) -> Path:
     work = tmp_path / "work"
     put(work / "uv.lock", "lock-v1")
     put(work / "pyproject.toml", "[project]\nname='fixture'\n")
+    put(work / ".git" / "HEAD", "a" * 40 + "\n")
     (work / ".venv").mkdir(parents=True, exist_ok=True)
     put(work / ".venv/pyvenv.cfg", "version = 3.12.1\n")
     bindir = hydrate.worktree_venv_bin(work)
@@ -242,18 +243,75 @@ def test_hydrate_worker_stamp_cannot_forge_security_fields(
                     allowed_reparse_target_identities={"node_modules": {"target_dev": 1}})
         stamp.write_text(json.dumps(data), encoding="utf-8")
 
+    # A worker-writable `.venv` stamp WITHOUT a matching Hub trust record must never warm-hit.
     tamper_stamp()
     trust_path.unlink()
-    warm = hydrate.hydrate_workspace(**args)
-    assert warm.ok and warm.steps_run[0] == "uv_sync:warm_hit"
-    assert verify_calls == [work, work] and "node_modules" not in warm.allowed_reparse_targets
+    cold = hydrate.hydrate_workspace(**args)
+    assert cold.ok and cold.steps_run[0] == "python:uv_sync"
+    assert verify_calls == [work, work] and "node_modules" not in cold.allowed_reparse_targets
+    assert trust_path.is_file()  # the cold path repairs the Hub-owned trust record
+
     tamper_stamp()
     trust = json.loads(trust_path.read_text(encoding="utf-8"))
     trust["core_digest"] = "0" * 64
     trust_path.write_text(json.dumps(trust), encoding="utf-8")
+    cold = hydrate.hydrate_workspace(**args)
+    assert cold.ok and cold.steps_run[0] == "python:uv_sync"
+    assert cold.ok and verify_calls == [work, work, work]
+    assert "node_modules" not in cold.allowed_reparse_targets
+
+
+def test_hydrate_trust_cache_inside_worktree_is_never_read_or_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    work = _fake_python_workspace(tmp_path)
+    monkeypatch.setattr(hydrate, "resolve_paths", lambda: SimpleNamespace(cache_dir=work / "cache"))
+    cfg = ProjectContract()
+    core = hydrate._hydrate_stamp_core_payload(work, cfg)
+    trust_path = hydrate._hydrate_trust_path(work)
+    assert hydrate.is_path_within(trust_path, work)
+    forged = {
+        "core_digest": hydrate._hydrate_core_digest(core),
+        "editable_root_verified": True,
+        "head": hydrate._read_worktree_head(work) or "",
+    }
+    put(trust_path, json.dumps(forged))
+
+    assert hydrate._read_hydrate_trust(work, core) is None
+    hydrate._write_hydrate_stamp(work, cfg, editable_root_verified=True)
+    assert json.loads(trust_path.read_text(encoding="utf-8")) == forged
+
+
+def test_hydrate_editable_trust_invalidated_when_worktree_head_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    work = _fake_python_workspace(tmp_path)
+    verify_calls: list[Path] = []
+    monkeypatch.setattr(hydrate, "resolve_paths", lambda: SimpleNamespace(cache_dir=tmp_path / "cache"))
+    monkeypatch.setattr(hydrate.shutil, "which", lambda name: "fixture-uv" if name == "uv" else None)
+    monkeypatch.setattr(
+        hydrate, "_run_cmd", lambda argv, *, cwd, **kw: subprocess.CompletedProcess(argv, 0, "", "")
+    )
+
+    def verify(work_dir: Path, package_name: str | None = None, *, project_root: Path | None = None) -> tuple[bool, str]:
+        verify_calls.append(work_dir)
+        return True, "ok"
+
+    monkeypatch.setattr(hydrate, "verify_python_editable_root", verify)
+    args = dict(work_dir=work, project_root=work, attempt_dir=tmp_path / "attempt", read_only=False,
+                contract=ProjectContract())
+    assert hydrate.hydrate_workspace(**args).ok
     warm = hydrate.hydrate_workspace(**args)
-    assert warm.ok and verify_calls == [work, work, work]
-    assert "node_modules" not in warm.allowed_reparse_targets
+    assert warm.steps_run == ["uv_sync:warm_hit", "python:editable_root_verified"]
+    assert verify_calls == [work]  # same HEAD: the editable-root probe stays cached
+
+    put(work / ".git" / "HEAD", "b" * 40 + "\n")
+    moved = hydrate.hydrate_workspace(**args)
+    assert moved.ok
+    assert moved.steps_run == ["uv_sync:warm_hit", "python:editable_root_verified"]
+    assert verify_calls == [work, work]  # another commit ALWAYS re-verifies editable_root
+    trust = json.loads(next((tmp_path / "cache/hydrate_trust").glob("*.json")).read_text(encoding="utf-8"))
+    assert trust["head"] == "b" * 40
 
 
 def test_make_check_slot_root_stays_outside_work_dir_when_system_temp_is_inside(
@@ -431,8 +489,43 @@ def test_pool_reset_skips_redundant_hard_reset(tmp_path: Path, monkeypatch: pyte
     monkeypatch.setattr(worktree_pool, "_run_git", fake_git)
     pool = worktree_pool.WorktreePool()
     assert pool._reset_pooled_worktree(tmp_path / "slot", "base") is True
-    assert [args[:2] for args in calls] == [["checkout", "--force"], ["clean", "-fdx"]]
+    assert [args[:2] for args in calls] == [["checkout", "--force"], ["clean", "-ffdx"]]
     assert all("reset" not in args for args in calls)
+
+
+def test_pool_reset_removes_untracked_nested_git_repository(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    assert worktree_pool._run_git(repo, ["init"]).returncode == 0
+    put(repo / "tracked.txt", "clean\n")
+    assert worktree_pool._run_git(repo, ["add", "."]).returncode == 0
+    commit = worktree_pool._run_git(
+        repo,
+        [
+            "-c", "user.name=PoolTest",
+            "-c", "user.email=pool@example.invalid",
+            "-c", "commit.gpgsign=false",
+            "commit", "-m", "seed",
+        ],
+    )
+    assert commit.returncode == 0, commit.stderr
+    base = worktree_pool._run_git(repo, ["rev-parse", "HEAD"]).stdout.strip()
+
+    bucket = tmp_path / "bucket"
+    bucket.mkdir()
+    slot = bucket / "slot-nested"
+    added = worktree_pool._run_git(
+        repo, ["-c", "core.longpaths=true", "worktree", "add", "--detach", str(slot), base]
+    )
+    assert added.returncode == 0, added.stderr
+    nested = slot / "nested"
+    nested.mkdir()
+    assert worktree_pool._run_git(nested, ["init"]).returncode == 0
+    put(nested / "hostile.txt", "junk\n")
+
+    pool = worktree_pool.WorktreePool()
+    assert pool._reset_pooled_worktree(slot, base) is True
+    assert not nested.exists()  # `-ffdx` removes the embedded repo before `.clean.json` is written
 
 
 def test_pool_release_stamp_lets_same_base_acquire_skip_reset(

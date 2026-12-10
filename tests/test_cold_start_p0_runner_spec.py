@@ -8,6 +8,7 @@ import math
 import os
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -498,7 +499,66 @@ def test_carry_diff_disables_assume_clean(
     assert calls and calls[0]["assume_clean"] is False
 
 
-def test_verify_runs_parallel_and_checks_s_uses_wall_clock_span(
+def test_custom_hydration_commands_disable_assume_clean(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = _git_repo(tmp_path)
+    (repo / ".oh-bros.yaml").write_text(
+        json.dumps({"hydration": {"mode": "custom", "custom_commands": ["echo hydrated"]}}),
+        encoding="utf-8",
+    )
+    _db, tid = _task(
+        repo, TaskBrief(goal="Change app", access="write", write_scope=["app.py"], timeout_s=300),
+    )
+    calls = _stub_pack(monkeypatch)
+    monkeypatch.setattr(runner, "spawn_managed_process", lambda *a, **kw: _Worker(_codex_lines()))
+
+    result = runner.execute_task(tid, paths=resolve_paths())
+
+    assert result.state.value == "succeeded", result.observed.failure_detail
+    assert calls and calls[0]["assume_clean"] is False
+
+
+def test_cli_exit_ts_captured_before_slow_reader_join_detects_buffered_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = _repo(tmp_path)
+    _db, tid = _task(repo, TaskBrief(goal="Inspect module"))
+    offset = [0.0]
+    real_monotonic = time.monotonic
+    monkeypatch.setattr(time, "monotonic", lambda: real_monotonic() + offset[0])
+    exit_event = threading.Event()
+
+    class _BufferedWorker(_Worker):
+        def poll(self) -> int | None:
+            return 0 if exit_event.is_set() else None
+
+    monkeypatch.setattr(runner, "spawn_managed_process", lambda *a, **kw: _BufferedWorker())
+
+    def fake_reader(io_state: runner._RoundIOState) -> None:
+        exit_event.wait(10.0)
+        offset[0] += 5.5  # the whole turn elapsed before the buffered pipe delivered content
+        now = time.monotonic()
+        io_state.first_event_ts = io_state.first_content_ts = now
+        io_state.events.append(NormalizedEvent(kind="final", text=REPORT))
+        time.sleep(1.3)  # teardown latency AFTER content arrived (must not skew cli_exit_ts)
+
+    monkeypatch.setattr(runner, "_run_stdout_reader", fake_reader)
+
+    def end_turn() -> None:
+        time.sleep(0.3)
+        exit_event.set()
+
+    threading.Thread(target=end_turn, daemon=True).start()
+    result = runner.execute_task(tid, paths=resolve_paths())
+
+    assert result.state.value == "succeeded", result.observed.failure_detail
+    phase = result.observed.phase_timings
+    assert phase["output_buffered"] is True
+    assert phase["spawn_s"] == 0.0
+
+
+def test_verify_runs_serially_and_checks_s_uses_wall_clock_span(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     repo = _repo(tmp_path)
@@ -514,7 +574,7 @@ def test_verify_runs_parallel_and_checks_s_uses_wall_clock_span(
     result = runner.execute_task(tid, paths=resolve_paths())
 
     assert result.state.value == "succeeded", result.observed.failure_detail
-    assert captured["max_parallel_checks"] == 4
+    assert "max_parallel_checks" not in captured  # verifier's safe serial default (1)
     phase = result.observed.phase_timings
     assert phase["checks_s"] == pytest.approx(2.0, abs=0.2)
     assert phase["checks_s"] < sum(c.duration_s for c in result.observed.checks)

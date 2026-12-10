@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import io
 import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -174,12 +176,59 @@ def test_batch_reader_mid_stream_stall_times_out_and_falls_back(
     monkeypatch.setattr(review, "_GIT_BATCH_TIMEOUT_S", 0.2)
     fallback_calls: list[list[str]] = []
 
-    def fallback(root: Path, git_ref: str, rel_paths: list[str], *, max_bytes: int) -> dict[str, str]:
+    def fallback(root: Path, git_ref: str, rel_paths: list[str], *, max_bytes: int):
         fallback_calls.append(list(rel_paths))
-        return {"fallback.py": "ok"}
+        yield "fallback.py", "ok"
 
-    monkeypatch.setattr(review, "_read_context_texts_git_per_file", fallback)
+    monkeypatch.setattr(review, "_iter_context_texts_git_per_file", fallback)
     started = time.monotonic()
     texts = review._read_context_texts_git_batch(Path("."), "HEAD", ["src/a.py"])
     assert time.monotonic() - started < 3.0
     assert texts == {"fallback.py": "ok"} and fallback_calls == [["src/a.py"]]
+
+
+def test_iter_batch_streams_incrementally_and_falls_back_for_remaining(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # One valid blob response, then EOF: yield file 1, then fall back only for unyielded paths.
+    payload = b"oid1 blob 4\na=1\n\n"
+    procs: list[Any] = []
+
+    class _FakeProc:
+        def __init__(self) -> None:
+            self.stdin = io.BytesIO()
+            self.stdout = io.BytesIO(payload)
+            self.stderr = None
+
+        def poll(self) -> int:
+            return 0
+
+        def kill(self) -> None:
+            pass
+
+        def wait(self, timeout: float | None = None) -> int:
+            return 0
+
+    def fake_popen(*args: Any, **kwargs: Any) -> _FakeProc:
+        proc = _FakeProc()
+        procs.append(proc)
+        return proc
+
+    monkeypatch.setattr(review.subprocess, "Popen", fake_popen)
+    fallback_calls: list[list[str]] = []
+
+    def fallback(root: Path, git_ref: str, rel_paths: list[str], *, max_bytes: int):
+        fallback_calls.append(list(rel_paths))
+        for rel in rel_paths:
+            yield rel, f"<{rel}>"
+
+    monkeypatch.setattr(review, "_iter_context_texts_git_per_file", fallback)
+    stream = review._iter_context_texts_git_batch(
+        Path("."), "HEAD", ["src/a.py", "src/b.py", "src/b.py", "src/deferred\npath.py"],
+    )
+    assert next(stream) == ("src/a.py", "a=1\n")
+    # Streaming proof: only the first request was written before the first yield.
+    assert procs[0].stdin.getvalue() == b"HEAD:src/a.py\n"
+    rest = dict(stream)
+    assert rest == {"src/b.py": "<src/b.py>", "src/deferred\npath.py": "<src/deferred\npath.py>"}
+    assert fallback_calls == [["src/b.py", "src/deferred\npath.py"]]

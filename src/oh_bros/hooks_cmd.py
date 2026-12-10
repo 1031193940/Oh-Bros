@@ -1166,9 +1166,10 @@ def _count_git_changed_lines(
         try:
             top_res = _run_git_stop(probe_dir, ["rev-parse", "--show-toplevel"])
         except (OSError, subprocess.SubprocessError):
-            return 0
+            # Broken Git inside a Git workspace must fail closed; a genuine non-Git workspace stays 0.
+            return _STOP_FAST_PATH_LINE_LIMIT + 1 if _is_git_workspace(probe_dir) else 0
         if top_res.returncode != 0 or not top_res.stdout.strip():
-            return 0
+            return _STOP_FAST_PATH_LINE_LIMIT + 1 if _is_git_workspace(probe_dir) else 0
 
         repo_top = Path(top_res.stdout.strip())
 
@@ -1201,18 +1202,21 @@ def _count_git_changed_lines(
     diff_args = [
         "-c", "core.quotePath=false", "diff", "--numstat", "-z", "--ignore-cr-at-eol", "--no-renames",
     ]
+    stop_floor = _STOP_FAST_PATH_LINE_LIMIT + 1
     try:
         diff_res = _run_git_stop(repo_top, [*diff_args, "HEAD", "--", *pathspecs])
     except (OSError, subprocess.SubprocessError):
-        return _sum_text_lines(repo_top, pathspecs)
+        # A failed diff on a large tracked deletion must still trip review (`> 50`), never report 1.
+        return max(_sum_text_lines(repo_top, pathspecs), stop_floor)
     if diff_res.returncode != 0:
         try:
             head_res = _run_git_stop(repo_top, ["rev-parse", "--verify", "--quiet", "HEAD"])
         except (OSError, subprocess.SubprocessError):
-            return _sum_text_lines(repo_top, pathspecs)
+            return max(_sum_text_lines(repo_top, pathspecs), stop_floor)
         if head_res.returncode == 0:
-            # Committed repo but `git diff` failed/timed out: fail closed by counting real text.
-            return _sum_text_lines(repo_top, pathspecs)
+            # Committed repo but `git diff` failed/timed out: fail closed by counting real text AND
+            # the review floor (the working-tree file may have shrunk to 0-1 lines after a deletion).
+            return max(_sum_text_lines(repo_top, pathspecs), stop_floor)
         # Unborn HEAD (initial repo): resolve the repository's actual empty-tree OID so this
         # works for both SHA-1 and SHA-256 repos; fall back to reading all pathspec files.
         try:
@@ -1262,7 +1266,7 @@ def _count_git_changed_lines(
                 total_lines += _count_text_lines_in_file(repo_top / rel)
     else:
         # `git ls-files` failed: never skip untracked files, fail closed with the larger count.
-        total_lines = max(total_lines, _sum_text_lines(repo_top, pathspecs))
+        total_lines = max(total_lines, _sum_text_lines(repo_top, pathspecs), stop_floor)
 
     return total_lines
 
