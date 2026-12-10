@@ -1,0 +1,50 @@
+---
+name: bros-why
+description: >-
+  Investigate why a piece of code, design decision, threshold, bug, or regression
+  works the way it does by answering from the historical record (commits, PRs,
+  docs/ADRs) via Oh-Bros, not by guessing from current code alone. Use when the
+  question is about origins and rationale. Don't use for runtime architecture
+  walkthroughs (use `bros-how`), code review (use `bros-review`), or any change
+  to code (use `bros-orchestrate`).
+---
+
+# bros-why — Historical Record Investigation (v0.5)
+
+## When NOT to Use
+- "How does this work at runtime?" walkthroughs → `bros-how`.
+- Reviewing a candidate diff or branch → `bros-review`.
+- Any modification of code → `bros-orchestrate`.
+
+## 1. Host Read-Only Record Harvest
+Oh-Bros `read_only` external workers (`claude-code`, `deepseek-harness`, `kimi`) run
+with shell tools disabled by policy, so the orchestrator harvests the record itself
+first using read-only history commands before dispatching any worker:
+- `git log -S"<symbol>" -- <path>`, `git log -L <file>:<lines>`, `git blame <file>`,
+  `git show <sha>`, `git log --grep="<keyword>"`.
+- `gh pr list` / `gh pr view <n>` when the GitHub CLI is available — PR descriptions,
+  review threads, and linked issues usually carry the actual rationale.
+- Repo docs, ADRs, changelogs, and design notes mentioning the decision.
+Produce a compact timeline: introducing commit → follow-up fixes/refactors → current
+state, each entry with SHA, date, author, and PR link.
+
+调用 oh_bros_prepare 时，在 `summary` 中用 10–30 字的中文短句概括调查目标，例如“追溯重试阈值为何定为三次”。
+
+## 2. Oh-Bros Investigation
+1. Call `oh_bros_discover()` to get the live roster and healthy model families.
+2. Dispatch ONE read-only `explore` worker — or TWO parallel workers when the history
+   is multi-module or contested (track 1: historical commit/PR rationale; track 2:
+   current code constraints & regression path) — via
+   `oh_bros_prepare(role="explore", task_profile="investigation", access="read_only",
+   files=[...], background="<harvested commit/PR record>")`, then run background
+   `oh-bros exec <task_id>` and stop calling tools until woken.
+3. When woken, inspect `oh_bros_status(run_id)` and pull detailed reports with
+   `oh_bros_artifact(ref, offset, limit)`; close out the read-only tasks with
+   `oh_bros_decide(...)`.
+
+## 3. Cited Output (Read-Only)
+Never modify repo files. Structure the answer so evidence and guesswork stay separate:
+- **Direct Record**: cited commit SHAs, PRs, docs, and author statements.
+- **Inferences**: explicitly labeled as inference, each tied back to the record.
+- **What the Record Does Not Answer**: honest gaps, plus what evidence would close
+  them.

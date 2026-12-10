@@ -1,0 +1,46 @@
+---
+name: bros-how
+description: >-
+  Explain how a system, subsystem, or feature works at runtime — code walkthroughs
+  before editing, and placement/ownership/layering questions ("where should this
+  live?", "which module owns this?") — via Oh-Bros read-only exploration. Use to
+  build a senior-engineer mental model of existing code. Don't use for historical
+  motivation (use `bros-why`), code changes (use `bros-orchestrate`), or release
+  review (use `bros-review`).
+---
+
+# bros-how — Runtime Architecture Walkthrough (v0.5)
+
+## When NOT to Use
+- "Why was it built this way?" (origins & rationale) → `bros-why`.
+- Any modification of code → `bros-orchestrate`.
+- Reviewing a candidate diff or branch → `bros-review`.
+
+## 1. Scope & Framing
+If scope is ambiguous, explicitly state your interpretation upfront and begin
+exploring — the user can redirect. Strictly read-only: never modify code.
+
+调用 oh_bros_prepare 时，在 `summary` 中用 10–30 字的中文短句概括要讲解的模块，例如“梳理调度器从入队到执行的完整链路”。
+
+## 2. Adaptive Oh-Bros Exploration
+1. Call `oh_bros_discover()` to get the live roster and healthy model families.
+2. **Focused single-module question**: dispatch ONE read-only worker via
+   `oh_bros_prepare(role="explore", access="read_only", files=[...])` whose brief is
+   to write an architectural explanation for a senior engineer unfamiliar with this
+   area, so they walk away with a solid mental model and can work in it confidently.
+   Run background `oh-bros exec <task_id>`.
+3. **Cross-cutting / multi-module system**: fan out 2–3 parallel read-only `explore`
+   workers across non-overlapping architectural angles, e.g.:
+   - entry points & control flow;
+   - core state & data flow;
+   - boundaries, invariants & ownership/placement.
+4. When woken, collect results with `oh_bros_status(run_id)` and
+   `oh_bros_artifact(ref, offset, limit)`; close out the read-only tasks with
+   `oh_bros_decide(...)`.
+
+## 3. Synthesize & Present
+- Present a clear senior-engineer mental model: end-to-end flow (diagram when
+  helpful), module responsibilities with `path:line` anchors, invariants and edge
+  cases, and placement/layering guidance ("where should new code live?").
+- Keep light clarity edits faithful to the observed code; contradict code only with
+  evidence, and flag anything you could not verify as unverified.

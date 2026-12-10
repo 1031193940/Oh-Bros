@@ -1,0 +1,70 @@
+---
+name: bros-arena
+description: >-
+  Run a best-of-N design/implementation arena via Oh-Bros: N parallel cross-family
+  flagship candidates solve the same locked brief, an independent cross-judge scores
+  them against a hidden rubric, the orchestrator picks the strongest base and grafts
+  the best losing ideas coherently into it, then verifies. Use for non-trivial,
+  high-uncertainty problems where comparing independent solutions justifies the extra
+  cost. Don't use for routine single-path tasks (use `bros-orchestrate`) or pure diff
+  review (use `bros-review`).
+---
+
+# bros-arena — Competing Best-of-N Synthesis (v0.5)
+
+Checklist: `Frame` → `Fan out` → `Cross-judge` → `Pick` → `Graft` → `Verify`.
+
+调用 oh_bros_prepare 时，在 `summary` 中用 10–30 字的中文短句概括竞赛目标，例如“三名候选并行设计缓存淘汰策略”。
+
+## Phase A — Frame
+- Lock the exact artifact, `write_scope` (for code), `frozen_paths`,
+  `acceptance_criteria`, and `non_goals` — the SAME task brief for every candidate.
+- Derive a concrete, gradeable **Rubric** of 3–6 criteria; keep it strictly hidden
+  from Phase B candidates (used only in Phases C/D).
+- Call `oh_bros_discover()` and pick N (default 2–3, min 2) distinct model families
+  upholding `R-IQ`: `flagship` tier + `>= high` effort (`xhigh` on high/critical
+  risk).
+
+## Phase B — Fan out (`competing_group`)
+- Prepare all N candidates with the same `competing_group` (isolated worktrees over
+  the same `write_scope` without `write_scope_conflict`):
+  `role="implement", access="write"` for code, or `role="design",
+  access="read_only"` for architecture/specs. Instruct each candidate to include a
+  short Rationale naming alternatives considered and rejected.
+- Run all `oh-bros exec <task_id>` in parallel in the background. If a candidate
+  drops out, proceed with N-1 (min 2) and note the dropout.
+
+## Phase C — Cross-judge
+- Read candidate diffs/reports via `oh_bros_status(run_id)` and
+  `oh_bros_artifact(ref, offset, limit)`, strip model/agent identity into anonymous
+  labels (`Candidate A/B/C`), and dispatch ONE independent read-only cross-family
+  flagship judge via `oh_bros_prepare(role="verify_review", access="read_only",
+  exclude_families=[...])` — never the host family, preferring a family outside the
+  candidate pool when healthy — to score criterion-by-criterion on the Rubric and
+  recommend a base.
+
+## Phase D — Pick a base
+- Read every candidate end-to-end, score criterion-by-criterion on the Rubric, and
+  compare with the cross-judge. Agreement confirms the pick; disagreement triggers
+  re-reading both rationales to resolve bias/ambiguity. Prefer the cleanest boundary
+  and easiest future extensibility without breaking invariants.
+
+## Phase E — Graft
+- If candidates converge on one shape, ship the consensus (no graft needed). If they
+  wildly diverge, Phase A was under-specified — re-frame and re-run instead of
+  averaging incompatible shapes.
+- Otherwise harvest 1–2 genuine strengths per losing candidate and integrate them
+  coherently under one mental model (never mechanical copy-paste).
+- For code tasks: `oh_bros_decide(decision="accept")` the winning base and `cancel`
+  all losing `competing_group` tasks (at most one accepted task per
+  `competing_group`), then fold the grafts in via a scoped follow-up `implement`
+  task with `depends_on=[base_task_id]`.
+
+## Phase F — Verify & Output
+- Verify the synthesized result with deterministic frozen checks plus an independent
+  cross-family `bros-review` blind review, and obtain explicit user confirmation
+  before `oh-bros apply`. If verification reveals a missed flaw, re-frame or
+  re-graft instead of papering over it.
+- Output the final artifact plus a **Synthesis Note**: chosen base & why, cross-judge
+  verdict, each graft + source candidate, rejected ideas & why, convergence/dropout
+  notes, and the verification result.
