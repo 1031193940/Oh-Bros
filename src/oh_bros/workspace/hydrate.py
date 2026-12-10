@@ -1229,6 +1229,13 @@ def hydrate_workspace(
         # A link is self-proving only inside an env dir hydrated in THIS call. Untouched dirs can still
         # hold links left by a crashed borrower, so trust only recorded identities or work_dir-contained
         # targets; never promote an unverified external link into the result or the Hub trust record.
+        # With NO hydration active (bare worktree), preserve the historical behavior of recording the
+        # pre-spawn baseline links returned by `_collect_env_reparse_info` as-is.
+        hydration_active = (
+            py_hydration_active
+            or any(step.startswith("node:") for step in result.steps_run)
+            or bool(hcfg.custom_commands)
+        )
         fresh_env_dirs = {
             ".venv": "python:uv_sync" in result.steps_run or bool(hcfg.custom_commands),
             "node_modules": bool(hcfg.custom_commands)
@@ -1239,7 +1246,7 @@ def hydrate_workspace(
         recorded_identities = (trust_data or {}).get("allowed_reparse_target_identities")
         recorded_targets = recorded_targets if isinstance(recorded_targets, dict) else {}
         recorded_identities = recorded_identities if isinstance(recorded_identities, dict) else {}
-        for rel in list(env_targets):
+        for rel in list(env_targets) if hydration_active else []:
             if fresh_env_dirs.get(rel.split("/", 1)[0], False):
                 continue
             ident = env_identities.get(rel)
