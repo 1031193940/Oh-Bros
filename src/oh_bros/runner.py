@@ -3545,6 +3545,12 @@ def _run_claimed_attempt(
             and reuse_dir is None
             and not hydration.copied_env_files
             and not contract.hydration.custom_commands
+            # Only a warm Python hit (already verified) or no Python work at all leaves the tree clean;
+            # `uv sync`, `npm ci`, `custom:*`, cargo, ... may have mutated files after checkout.
+            and all(
+                step in ("uv_sync:warm_hit", "python:editable_root_verified")
+                for step in hydration.steps_run
+            )
         )
         if pack_brief is not None and not skip_context_pack:
             pack_cache_dir = paths.cache_dir / "context_packs"
@@ -4237,6 +4243,9 @@ def _run_claimed_attempt(
                         # Detect buffering BEFORE recording `spawn_s`: a buffered CLI with no protocol
                         # frame only emits at exit, so `first_event_ts` is turn time, not spawn latency.
                         spawn_ref_ts = io_state.first_protocol_ts
+                        if spawn_ref_ts is not None and io_state.first_event_ts is not None:
+                            # Content can precede a late protocol frame; `spawn_s` must never exceed TTFT.
+                            spawn_ref_ts = min(spawn_ref_ts, io_state.first_event_ts)
                         if spawn_ref_ts is None and not output_buffered:
                             spawn_ref_ts = io_state.first_event_ts
                         if not spawn_recorded and spawn_ref_ts is not None:

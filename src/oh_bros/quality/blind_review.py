@@ -532,17 +532,59 @@ def _read_context_text_safe(
 def _read_context_text_git(
     root: Path, git_ref: str, rel: str, *, max_bytes: int = _MAX_CONTEXT_FILE_BYTES,
 ) -> tuple[str | None, bool]:
-    """Read a context file from one immutable committed Git tree (`<ref>:<path>`)."""
-    result = _run_git(root, ["show", f"{git_ref}:{rel}"])
-    if result.returncode != 0:
-        return None, False
-    text = result.stdout
-    if "\0" in text[:8000]:
-        return None, False
+    """Stream one committed context file with an O(1) read cap and kill timer.
+
+    Reads at most `max(max_bytes, 8000)` bytes (the binary probe needs its first 8 KiB) so even
+    fallback/deferred paths never buffer a huge blob.
+    """
     limit = max(1, int(max_bytes))
-    if len(text) > limit:
-        return text[:limit], True
-    return text, False
+    probe = max(limit, 8000)
+    proc: subprocess.Popen[bytes] | None = None
+    timer: threading.Timer | None = None
+    data = b""
+    truncated = False
+    try:
+        proc = subprocess.Popen(
+            ["git", "show", f"{git_ref}:{rel}"],
+            cwd=str(root),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            creationflags=_GIT_CREATE_NO_WINDOW,
+        )
+        if proc.stdout is None:
+            return None, False
+        timer = threading.Timer(_GIT_BATCH_TIMEOUT_S, proc.kill)
+        timer.daemon = True
+        timer.start()
+        while len(data) < probe:
+            chunk = proc.stdout.read(min(65536, probe - len(data)))
+            if not chunk:
+                break
+            data += chunk
+        if len(data) < probe and proc.wait(timeout=_GIT_BATCH_TIMEOUT_S) != 0:
+            return None, False
+        # Filled the cap: `git show` may hold more; it is killed and reaped in `finally`.
+        truncated = len(data) > limit or proc.poll() is None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None, False
+    finally:
+        if timer is not None:
+            timer.cancel()
+        if proc is not None:
+            try:
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait(timeout=5)
+            except (OSError, subprocess.SubprocessError):
+                pass
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
+    if _is_probably_binary(data):
+        return None, False
+    return data[:limit].decode("utf-8", errors="replace"), truncated
 
 
 def _iter_context_texts_git_per_file(

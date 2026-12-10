@@ -233,6 +233,30 @@ def test_hook_shim_boot_filter_reads_bytes_pythonpath_key(
     assert namespace["_boot_safe_sys_path"](entries) == [str(prefix)]
 
 
+def test_hook_shim_boot_relative_pythonpath_and_embedded_detection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prefix = tmp_path / "prefix"
+    nested = prefix / "nested"
+    nested.mkdir(parents=True)
+    for attr in ("prefix", "base_prefix", "exec_prefix", "base_exec_prefix"):
+        monkeypatch.setattr(sys, attr, str(prefix))
+    monkeypatch.chdir(tmp_path)
+    namespace = runpy.run_path(str(SHIM))
+    monkeypatch.setitem(namespace["_os_builtin"].environ, "PYTHONPATH", os.path.relpath(nested, tmp_path))
+    # CPython absolutizes the relative PYTHONPATH entry in `sys.path`; the boot filter must match it.
+    assert namespace["_boot_safe_sys_path"]([str(nested), str(prefix)]) == [str(prefix)]
+    for argv, expected in (
+        ([sys.executable, "--", str(SHIM)], False),
+        ([sys.executable, "--unknown-flag", str(SHIM)], False),
+        ([sys.executable, str(SHIM), "extra"], False),
+        ([sys.executable, "-m", "pytest"], True),
+        ([sys.executable, str(ROOT / "pytest")], True),
+    ):
+        monkeypatch.setattr(sys, "orig_argv", argv, raising=False)
+        assert namespace["_is_embedded_in_host"]() is expected
+
+
 def test_hook_shim_direct_entrypoint_parses_only_the_script_argument(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -264,12 +288,17 @@ def test_hook_shim_direct_entrypoint_parses_only_the_script_argument(
 
 
 @pytest.mark.parametrize(
-    ("line_count", "diff_out", "ls_files_fails", "expected"),
-    [(1, None, False, 51), (6, "2\t0\ta.py\0", True, 51)],
+    ("line_count", "diff_out", "ls_files_fails", "head_state", "expected"),
+    [
+        (1, None, False, "valid", 51),
+        (6, "2\t0\ta.py\0", True, "valid", 51),
+        (1, None, False, "corrupt", 51),
+        (1, None, False, "unborn-broken", 51),
+    ],
 )
 def test_stop_line_count_fails_closed_on_git_errors(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-    line_count: int, diff_out: str | None, ls_files_fails: bool, expected: int,
+    line_count: int, diff_out: str | None, ls_files_fails: bool, head_state: str, expected: int,
 ) -> None:
     from oh_bros import hooks_cmd
 
@@ -283,6 +312,12 @@ def test_stop_line_count_fails_closed_on_git_errors(
             if diff_out is None:
                 raise subprocess.TimeoutExpired(args, 1)
             return subprocess.CompletedProcess(args, 0, diff_out, "")
+        if "symbolic-ref" in args:
+            return subprocess.CompletedProcess(args, 0 if head_state == "unborn-broken" else 1, "", "")
+        if "rev-parse" in args and head_state != "valid":
+            return subprocess.CompletedProcess(args, 1, "", "")
+        if "hash-object" in args:
+            return subprocess.CompletedProcess(args, 1, "", "")  # genuine unborn, broken probe
         if ls_files_fails and "ls-files" in args:
             raise subprocess.TimeoutExpired(args, 1)
         return subprocess.CompletedProcess(args, 0, "", "")

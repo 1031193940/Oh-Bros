@@ -30,11 +30,34 @@ def _boot_norm(entry: str) -> str:
     return normalized.casefold() if sys.platform == "win32" else normalized
 
 
+def _boot_abs_norm(entry: str) -> str | None:
+    """Resolve `entry` against the C-level CWD into a normalized absolute path (no `os.path`)."""
+    try:
+        cwd = _os_builtin.getcwd()  # type: ignore[union-attr]
+    except (AttributeError, OSError):
+        return None
+    if isinstance(cwd, bytes):
+        cwd = cwd.decode("utf-8", "surrogateescape")
+    raw = entry.replace("\\", "/")
+    if not raw.startswith("/") and not (len(raw) > 1 and raw[1] == ":"):
+        raw = cwd.replace("\\", "/").rstrip("/") + "/" + raw
+    parts: list[str] = []
+    for part in raw.split("/"):
+        if part == "..":
+            parts = parts[:-1]
+        elif part not in ("", "."):
+            parts.append(part)
+    prefix = "/" if raw.startswith("/") else ""
+    return _boot_norm(prefix + "/".join(parts))
+
+
 def _pythonpath_entries() -> set[str]:
     """Raw PYTHONPATH entries, read through the C OS module (never `os.environ`).
 
     `posix.environ` exposes `bytes` keys/values while Windows' `nt.environ` uses `str`, so probe
     BOTH spellings and decode byte values with `surrogateescape` (never lose non-UTF-8 paths).
+    Relative entries are also resolved against the boot CWD, matching how CPython absolutizes
+    them in `sys.path` before this shim runs.
     """
     raw_values: list[str] = []
     try:
@@ -52,12 +75,16 @@ def _pythonpath_entries() -> set[str]:
     except (AttributeError, OSError, UnicodeError):
         pass
     separator = ";" if sys.platform == "win32" else ":"
-    return {
-        _boot_norm(entry)
-        for raw in raw_values
-        for entry in raw.split(separator)
-        if entry
-    }
+    entries: set[str] = set()
+    for raw in raw_values:
+        for entry in raw.split(separator):
+            if not entry:
+                continue
+            entries.add(_boot_norm(entry))
+            absolute = _boot_abs_norm(entry)
+            if absolute:
+                entries.add(absolute)
+    return entries
 
 
 def _is_interpreter_prefix_path(entry: str) -> bool:
@@ -106,25 +133,17 @@ _PY_SINGLE_FLAGS = frozenset({
 _PY_COMBINED_FLAG_CHARS = frozenset("BEIPOsSuvqbdix")
 
 
-def _is_direct_entrypoint() -> bool:
-    """True only when `orig_argv` runs THIS file as the single Python script argument.
-
-    Options are parsed strictly so later user arguments (for example `-m pytest hook_shim.py`)
-    can never masquerade as the script entrypoint. Python accepts repeated/combined short flags
-    (`-bb`, `-sE`, `-OO`) and attached values (`-Werror`, `-Xdev`, `--check-hash-based-pycs=always`).
-    """
-    module_file = globals().get("__file__")
-    orig = getattr(sys, "orig_argv", None)
-    if not module_file or not isinstance(orig, list):
-        return True
-    args = orig[1:]
+def _entrypoint_arg(args: list[object]) -> tuple[int, str]:
+    """Find the first script operand after Python options: `(index, kind)`; kind is script/module/unknown/none."""
     index = 0
     while index < len(args):
         arg = args[index]
         if not isinstance(arg, str):
-            return False
-        if arg in ("-m", "-c", "-", "--"):
-            return False
+            return index, "unknown"
+        if arg in ("-m", "-c", "-"):
+            return index, "module"
+        if arg == "--":
+            return index, "unknown"
         if arg == "--check-hash-based-pycs":
             index += 2
             continue
@@ -145,15 +164,35 @@ def _is_direct_entrypoint() -> bool:
             index += 1
             continue
         if arg.startswith("-"):
-            return False
-        break
-    else:
-        return False
+            return index, "unknown"
+        return index, "script"
+    return index, "none"
+
+
+def _entrypoint_kind() -> str:
+    """Classify `orig_argv`: `direct` (this file), `host` (another script), `module` (`-m`/`-c`) or `unknown`."""
+    module_file = globals().get("__file__")
+    orig = getattr(sys, "orig_argv", None)
+    if not module_file or not isinstance(orig, list):
+        return "direct"
+    index, kind = _entrypoint_arg(orig[1:])
+    if kind != "script":
+        return kind
     target = os.path.normcase(os.path.realpath(str(module_file)))
-    return os.path.normcase(os.path.realpath(args[index])) == target
+    return "direct" if os.path.normcase(os.path.realpath(orig[index + 1])) == target else "host"
 
 
-if __name__ == "__main__" and not _is_direct_entrypoint():
+def _is_direct_entrypoint() -> bool:
+    """True only when `orig_argv` runs THIS file as the single Python script argument (strict options)."""
+    return _entrypoint_kind() == "direct"
+
+
+def _is_embedded_in_host() -> bool:
+    """True ONLY for `-m`/`-c` or a different script; `--`/unknown flags restore nothing."""
+    return _entrypoint_kind() in ("module", "host")
+
+
+if __name__ == "__main__" and _is_embedded_in_host():
     # ``runpy.run_path(..., run_name="__main__")`` is an embedded host import:
     # restore the host's path before importing the remaining stdlib modules.
     sys.path[:] = _BOOT_SYS_PATH

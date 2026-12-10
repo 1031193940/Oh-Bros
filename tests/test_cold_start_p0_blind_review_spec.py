@@ -7,6 +7,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -163,6 +164,29 @@ def test_p0_blind_review_batches_reverse_caller_git_reads(git_repo, monkeypatch)
     assert _count(calls, "git", "cat-file", "--batch") == 1
     assert _count(calls, "git", "show") <= 1
     assert _count(calls, "git", "cat-file", "--batch") + _count(calls, "git", "show") <= 2
+
+
+def test_read_context_text_git_caps_stream_and_reaps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    proc = SimpleNamespace(stdout=None, stderr=None, killed=False, returncode=None)
+    read_total = 0
+
+    def read(size: int) -> bytes:
+        nonlocal read_total
+        take = min(size, 100_000 - read_total)
+        read_total += take
+        return b"a" * take
+
+    proc.stdout = SimpleNamespace(read=read, close=lambda: None)
+    proc.poll = lambda: proc.returncode
+    proc.kill = lambda: (setattr(proc, "killed", True), setattr(proc, "returncode", -9))
+    proc.wait = lambda timeout=None: proc.returncode if proc.returncode is not None else 0
+    monkeypatch.setattr(review.subprocess, "Popen", lambda *a, **kw: proc)
+    text, truncated = review._read_context_text_git(tmp_path, "HEAD", "big.py", max_bytes=100)
+
+    assert (text, truncated) == ("a" * 100, True)
+    assert read_total == max(100, 8000) and proc.killed  # 8 KiB probe cap, never the 100 KB blob
 
 
 def test_batch_reader_mid_stream_stall_times_out_and_falls_back(

@@ -189,30 +189,46 @@ def test_hydrate_warm_hit_recollects_env_links_when_another_env_dir_exists(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     work = _fake_python_workspace(tmp_path)
-    cfg = ProjectContract()
-    collect_calls: list[Path] = []
     monkeypatch.setattr(hydrate.shutil, "which", lambda name: "fixture-uv" if name == "uv" else None)
-    monkeypatch.setattr(
-        hydrate, "_run_cmd", lambda argv, *, cwd, **kwargs: subprocess.CompletedProcess(argv, 0, "", "")
-    )
+    monkeypatch.setattr(hydrate, "_run_cmd", lambda argv, *, cwd, **kw: subprocess.CompletedProcess(argv, 0, "", ""))
     monkeypatch.setattr(hydrate, "verify_python_editable_root", lambda *a, **kw: (True, "ok"))
-    real_collect = hydrate._collect_env_reparse_info
-
-    def collect(work_dir: Path) -> tuple[dict[str, str], dict[str, dict[str, object]]]:
-        collect_calls.append(work_dir)
-        return real_collect(work_dir)
-
-    monkeypatch.setattr(hydrate, "_collect_env_reparse_info", collect)
-    args = dict(work_dir=work, project_root=work, attempt_dir=tmp_path / "attempt", read_only=False, contract=cfg)
+    args = dict(work_dir=work, project_root=work, attempt_dir=tmp_path / "attempt", read_only=False,
+                contract=ProjectContract())
     assert hydrate.hydrate_workspace(**args).ok
-    assert len(collect_calls) == 1
 
     # `node_modules` is outside the `.venv` stamp digest: cached link metadata must not be trusted.
-    (work / "node_modules").mkdir()
+    outside, inside = tmp_path / "outside", work / "inside-target"
+    outside.mkdir()
+    inside.mkdir()
+    node_modules = work / "node_modules"
+    node_modules.mkdir()
+    _directory_link(node_modules / "borrowed", outside)
+    _directory_link(node_modules / "own", inside)
     warm = hydrate.hydrate_workspace(**args)
-    assert warm.ok
-    assert warm.steps_run[0] == "uv_sync:warm_hit"
-    assert len(collect_calls) == 2
+    assert warm.ok and warm.steps_run[0] == "uv_sync:warm_hit"
+    assert "node_modules/borrowed" not in warm.allowed_reparse_targets  # external link unauthorized
+    assert "node_modules/own" in warm.allowed_reparse_targets
+
+
+def test_hydrate_custom_commands_never_cache_pre_command_editable_verification(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    work = _fake_python_workspace(tmp_path)
+    cfg = ProjectContract.model_validate({"hydration": {"mode": "auto", "custom_commands": ["echo mutate"]}})
+    verify_calls: list[Path] = []
+    monkeypatch.setattr(hydrate, "resolve_paths", lambda: SimpleNamespace(cache_dir=tmp_path / "cache"))
+    monkeypatch.setattr(hydrate.shutil, "which", lambda name: "fixture-uv" if name == "uv" else None)
+    monkeypatch.setattr(hydrate, "_run_cmd", lambda argv, *, cwd, **kw: subprocess.CompletedProcess(argv, 0, "", ""))
+    monkeypatch.setattr(hydrate, "verify_python_editable_root",
+                        lambda w, *a, **kw: (verify_calls.append(w), (True, "ok"))[1])
+    args = dict(work_dir=work, project_root=work, attempt_dir=tmp_path / "attempt", read_only=False, contract=cfg)
+
+    assert hydrate.hydrate_workspace(**args).ok
+    stamp = json.loads((work / ".venv/.oh-bros-hydrate.stamp").read_text(encoding="utf-8"))
+    assert stamp["editable_root_verified"] is False and verify_calls == [work]
+    assert hydrate.hydrate_workspace(**args).ok
+    assert verify_calls == [work, work]  # the pre-command verdict was not reused
+
 
 
 def test_hydrate_worker_stamp_cannot_forge_security_fields(
@@ -383,6 +399,13 @@ def test_hydrate_venv_manifest_uses_scandir_and_keeps_standalone_pyc(
     st = standalone.stat()
     os.utime(standalone, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
     assert hydrate._compute_venv_manifest_digest(work) != with_pyc
+
+    pth = put(site / "editable.pth", "import v1\n")
+    with_pth = hydrate._compute_venv_manifest_digest(work)
+    st = pth.stat()
+    pth.write_bytes(b"import v2\n")  # same size + mtime: only the content hash can notice
+    os.utime(pth, ns=(st.st_atime_ns, st.st_mtime_ns))
+    assert hydrate._compute_venv_manifest_digest(work) != with_pth
 
 
 # ── P0-5: isolation scan fast-path ─────────────────────────────────────────
@@ -611,6 +634,12 @@ def test_pool_acquire_clears_clean_stamp_so_dead_borrower_reset_drops_dirty_file
     assert third_pool.acquire(repo_root=repo, base_commit=base, target_dir=tmp_path / "third") == (slot, True)
     assert not stale_dirty.exists()
     assert not stamp.exists()  # a stale stamp never survives the reset
+
+    def deny(*args: object, **kwargs: object) -> None:
+        raise PermissionError("dangling symlink unlink denied")
+
+    monkeypatch.setattr(Path, "unlink", deny)
+    assert pool._remove_clean_stamp(bucket, slot) is False  # OSError is never "cleared"
 
 
 def test_pool_acquire_refuses_slot_when_clean_stamp_cannot_be_removed(

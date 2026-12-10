@@ -309,13 +309,15 @@ class WorktreePool:
             pass
 
     def _remove_clean_stamp(self, bucket: Path, slot: Path) -> bool:
-        """Remove the clean stamp; True only after proving it no longer exists."""
+        """Remove the clean stamp; False on any failure other than an already-absent stamp."""
         stamp = self._clean_stamp_path(bucket, slot)
         try:
-            stamp.unlink(missing_ok=True)
+            stamp.unlink()
+        except FileNotFoundError:
+            return True
         except OSError:
-            pass
-        return not stamp.exists()
+            return False
+        return True
 
     def _clean_stamp_matches(self, bucket: Path, slot: Path, base_commit: str) -> bool:
         """True only when the last successful release cleaned this exact commit and HEAD is unchanged."""

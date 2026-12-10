@@ -1211,26 +1211,25 @@ def _count_git_changed_lines(
     if diff_res.returncode != 0:
         try:
             head_res = _run_git_stop(repo_top, ["rev-parse", "--verify", "--quiet", "HEAD"])
+            sym_res = _run_git_stop(repo_top, ["symbolic-ref", "-q", "HEAD"])
         except (OSError, subprocess.SubprocessError):
             return max(_sum_text_lines(repo_top, pathspecs), stop_floor)
-        if head_res.returncode == 0:
-            # Committed repo but `git diff` failed/timed out: fail closed by counting real text AND
-            # the review floor (the working-tree file may have shrunk to 0-1 lines after a deletion).
+        if head_res.returncode != 1 or sym_res.returncode != 0:
+            # Committed repo or corrupt metadata: fail closed by counting real text AND the floor.
             return max(_sum_text_lines(repo_top, pathspecs), stop_floor)
-        # Unborn HEAD (initial repo): resolve the repository's actual empty-tree OID so this
-        # works for both SHA-1 and SHA-256 repos; fall back to reading all pathspec files.
+        # Genuine unborn HEAD: symbolically on a branch that does not resolve to a commit yet.
         try:
             empty_tree_res = _run_git_stop(
                 repo_top, ["hash-object", "-t", "tree", "--stdin"], stdin_text=""
             )
             empty_tree = (empty_tree_res.stdout or "").strip()
             if empty_tree_res.returncode != 0 or not empty_tree:
-                return _sum_text_lines(repo_top, pathspecs)
+                return max(_sum_text_lines(repo_top, pathspecs), stop_floor)
             diff_res = _run_git_stop(repo_top, [*diff_args, empty_tree, "--", *pathspecs])
         except (OSError, subprocess.SubprocessError):
-            return _sum_text_lines(repo_top, pathspecs)
+            return max(_sum_text_lines(repo_top, pathspecs), stop_floor)
         if diff_res.returncode != 0:
-            return _sum_text_lines(repo_top, pathspecs)
+            return max(_sum_text_lines(repo_top, pathspecs), stop_floor)
 
     total_lines = 0
     for rec in (diff_res.stdout or "").split("\0"):

@@ -416,6 +416,14 @@ def _compute_venv_manifest_digest(work_dir: Path) -> str:
                     _entry_signature(hasher, rel_label, st)
                     hasher.update(str(int(st.st_mtime_ns)).encode("ascii"))
                     hasher.update(b"\0")
+                    # Editable `.pth` files steer imports; bind bytes so a same-size/timestamp rewrite invalidates.
+                    if name.endswith(".pth") and st.st_size <= 65536:
+                        try:
+                            with open(de.path, "rb") as pth_file:
+                                hasher.update(pth_file.read(65536))
+                        except OSError:
+                            hasher.update(b"unreadable")
+                        hasher.update(b"\0")
                 else:
                     _entry_signature(hasher, rel_label, st)
             for sub in reversed(subdirs):
@@ -1157,7 +1165,9 @@ def hydrate_workspace(
             return result
         result.steps_run.append(f"custom:{cmd[:40]}")
     if hcfg.custom_commands:
-        # Custom commands can create links anywhere in the worktree; never trust the stamp's cached walk.
+        # Custom commands can create links and re-point the editable install/HEAD: never cache
+        # a pre-command verdict or the stamp's cached link walk.
+        editable_root_verified = False
         stamp_env_info = None
         stamp_dirty = True
 
@@ -1201,6 +1211,29 @@ def hydrate_workspace(
         env_targets, env_identities = _collect_env_reparse_info(work_dir)
         if warm_hit and py_hydration_active:
             stamp_dirty = True  # old stamp without cached link metadata -> upgrade it
+        if warm_hit and not any(step.startswith(("node:", "custom:")) for step in result.steps_run):
+            # Untouched `node_modules`/cargo links are unproven on a warm hit (a crashed borrower can
+            # leave external junctions): trust only recorded links or links contained in `work_dir`.
+            recorded_targets = (trust_data or {}).get("allowed_reparse_targets")
+            recorded_identities = (trust_data or {}).get("allowed_reparse_target_identities")
+            recorded_targets = recorded_targets if isinstance(recorded_targets, dict) else {}
+            recorded_identities = recorded_identities if isinstance(recorded_identities, dict) else {}
+            for rel in list(env_targets):
+                if rel == ".venv" or rel.startswith(".venv/"):
+                    continue
+                ident = env_identities.get(rel)
+                if ident is None:
+                    continue
+                recorded_ident = recorded_identities.get(rel)
+                recorded_match = (
+                    recorded_targets.get(rel) == env_targets[rel]
+                    and isinstance(recorded_ident, dict)
+                    and recorded_ident == ident
+                )
+                if recorded_match or is_path_within(str(ident.get("target_realpath") or ""), work_dir):
+                    continue
+                env_targets.pop(rel, None)
+                env_identities.pop(rel, None)
     for rel, target_norm in env_targets.items():
         ident = env_identities.get(rel)
         if not target_norm or ident is None:

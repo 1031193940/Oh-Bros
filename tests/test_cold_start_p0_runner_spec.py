@@ -518,6 +518,45 @@ def test_custom_hydration_commands_disable_assume_clean(
     assert result.state.value == "succeeded", result.observed.failure_detail
     assert calls and calls[0]["assume_clean"] is False
 
+    calls.clear()
+    monkeypatch.setattr(
+        runner, "hydrate_workspace",
+        lambda **kw: runner.HydrationResult(ok=True, steps_run=["uv_sync:warm_hit", "node:npm_ci"]),
+    )
+    _db2, tid2 = _task(
+        repo, TaskBrief(goal="npm mutate", access="write", write_scope=["package.json"], timeout_s=300),
+    )
+    result = runner.execute_task(tid2, paths=resolve_paths())
+    assert result.state.value == "succeeded", result.observed.failure_detail
+    assert calls and calls[0]["assume_clean"] is False  # `npm ci` mutated the pristine checkout
+
+
+def test_spawn_s_is_clamped_to_earlier_content_event(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = _repo(tmp_path)
+    _db, tid = _task(repo, TaskBrief(goal="Inspect module"))
+    offset = [0.0]
+    real_monotonic = time.monotonic
+    monkeypatch.setattr(time, "monotonic", lambda: real_monotonic() + offset[0])
+    monkeypatch.setattr(runner, "spawn_managed_process", lambda *a, **kw: _Worker())
+
+    def fake_reader(io_state: runner._RoundIOState) -> None:
+        offset[0] += 8.0
+        now = time.monotonic()
+        io_state.first_event_ts = io_state.first_content_ts = now - 7.0  # content at ~1s
+        io_state.first_protocol_ts = now  # late `other` protocol frame at ~8s
+        io_state.events.append(NormalizedEvent(kind="final", text=REPORT))
+
+    monkeypatch.setattr(runner, "_run_stdout_reader", fake_reader)
+    result = runner.execute_task(tid, paths=resolve_paths())
+
+    assert result.state.value == "succeeded", result.observed.failure_detail
+    phase = result.observed.phase_timings
+    assert phase["ttft_s"] == pytest.approx(1.0, abs=0.1)
+    assert phase["spawn_s"] == pytest.approx(1.0, abs=0.1)
+    assert phase["spawn_s"] <= phase["ttft_s"]
+
 
 def test_cli_exit_ts_captured_before_slow_reader_join_detects_buffered_output(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
