@@ -328,6 +328,17 @@ def _is_reparse_stat(st: os.stat_result) -> bool:
     return False
 
 
+def _hash_pth_target(hasher: Any, path: str) -> None:
+    """Bind a `.pth` file's readable target bytes (mutating a symlinked target must invalidate)."""
+    try:
+        if os.path.isfile(path) and os.path.getsize(path) <= 65536:
+            with open(path, "rb") as pth_file:
+                hasher.update(pth_file.read(65536))
+    except OSError:
+        hasher.update(b"unreadable")
+    hasher.update(b"\0")
+
+
 def _hash_link_target(hasher: Any, path: str) -> None:
     """Bind a link's target string so retargeting a same-named link invalidates the venv digest."""
     hasher.update(b"target\0")
@@ -427,18 +438,15 @@ def _compute_venv_manifest_digest(work_dir: Path) -> str:
                 elif stat.S_ISLNK(st.st_mode):
                     _entry_signature(hasher, rel_label, st)
                     _hash_link_target(hasher, de.path)
+                    if name.endswith(".pth"):
+                        _hash_pth_target(hasher, de.path)
                 elif stat.S_ISREG(st.st_mode):
                     _entry_signature(hasher, rel_label, st)
                     hasher.update(str(int(st.st_mtime_ns)).encode("ascii"))
                     hasher.update(b"\0")
                     # Editable `.pth` files steer imports; bind bytes so a same-size/timestamp rewrite invalidates.
-                    if name.endswith(".pth") and st.st_size <= 65536:
-                        try:
-                            with open(de.path, "rb") as pth_file:
-                                hasher.update(pth_file.read(65536))
-                        except OSError:
-                            hasher.update(b"unreadable")
-                        hasher.update(b"\0")
+                    if name.endswith(".pth"):
+                        _hash_pth_target(hasher, de.path)
                 else:
                     _entry_signature(hasher, rel_label, st)
             for sub in reversed(subdirs):
@@ -1258,7 +1266,10 @@ def hydrate_workspace(
                 and isinstance(recorded_ident, dict)
                 and recorded_ident == ident
             )
-            if recorded_match or is_path_within(str(ident.get("target_realpath") or ""), work_dir):
+            target_real = str(ident.get("target_realpath") or "")
+            if recorded_match or (
+                is_path_within(target_real, work_dir) and not is_path_within(work_dir, target_real)
+            ):
                 continue
             env_targets.pop(rel, None)
             env_identities.pop(rel, None)

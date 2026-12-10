@@ -3460,10 +3460,12 @@ def _run_claimed_attempt(
                     frozen_paths=frozen_paths, base_commit=ws.base_commit,
                 )
         baseline_map: dict[str, dict[str, Any]] = {}
+        ran_prespawn_baseline = False
         if not is_read_only and contract.verification.baseline_required and all_checks:
             # Only differential modes need a real pre-spawn run; `must_pass`/`expect_red` are cache-only
             # lookups, so a cold cache never pays for commands whose baseline verdict is never consulted.
             prespawn_checks, cache_only_checks = filter_prespawn_baseline_checks(all_checks)
+            ran_prespawn_baseline = bool(prespawn_checks)
             baseline_start = time.monotonic()
             try:
                 baseline_map = ensure_baseline(
@@ -3545,6 +3547,7 @@ def _run_claimed_attempt(
             and reuse_dir is None
             and not hydration.copied_env_files
             and not contract.hydration.custom_commands
+            and not ran_prespawn_baseline
             # Only a warm Python hit (already verified) or no Python work at all leaves the tree clean;
             # `uv sync`, `npm ci`, `custom:*`, cargo, ... may have mutated files after checkout.
             and all(

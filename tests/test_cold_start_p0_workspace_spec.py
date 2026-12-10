@@ -408,6 +408,19 @@ def test_hydrate_venv_manifest_uses_scandir_and_keeps_standalone_pyc(
     assert hydrate._compute_venv_manifest_digest(work) != with_pth
 
 
+def test_hydrate_venv_manifest_hashes_symlinked_pth_target(tmp_path: Path) -> None:
+    work = _fake_python_workspace(tmp_path)
+    target = put(tmp_path / "editable.pth", "import v1\n")
+    try:
+        (work / ".venv/site-packages/editable.pth").symlink_to(target)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"file symlink unavailable: {exc}")
+    before, st = hydrate._compute_venv_manifest_digest(work), target.stat()
+    target.write_bytes(b"import v2\n")  # same size + mtime: only the target-content hash notices
+    os.utime(target, ns=(st.st_atime_ns, st.st_mtime_ns))
+    assert hydrate._compute_venv_manifest_digest(work) != before
+
+
 def test_hydrate_venv_manifest_digest_binds_link_targets(tmp_path: Path) -> None:
     work = _fake_python_workspace(tmp_path)
     link = work / ".venv/site-packages/linked_pkg"
@@ -437,6 +450,7 @@ def test_hydrate_filters_links_per_fresh_env_dir_and_hub_trust(
     node_modules.mkdir()
     _directory_link(node_modules / "borrowed", outside)
     _directory_link(node_modules / "own", inside)
+    _directory_link(node_modules / "root", work)  # work_dir root is not a proper descendant
 
     result = hydrate.hydrate_workspace(
         work_dir=work, project_root=work, attempt_dir=tmp_path / "attempt", read_only=False,
@@ -447,6 +461,7 @@ def test_hydrate_filters_links_per_fresh_env_dir_and_hub_trust(
     assert ".venv/site-packages/fresh-link" in result.allowed_reparse_targets  # freshly hydrated
     assert "node_modules/borrowed" not in result.allowed_reparse_targets  # untouched + external
     assert "node_modules/own" in result.allowed_reparse_targets  # inside work_dir
+    assert "node_modules/root" not in result.allowed_reparse_targets  # never the work_dir root itself
     trust = json.loads(next((tmp_path / "cache/hydrate_trust").glob("*.json")).read_text(encoding="utf-8"))
     assert "node_modules/borrowed" not in trust["allowed_reparse_targets"]
 

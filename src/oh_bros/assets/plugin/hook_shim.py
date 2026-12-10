@@ -39,6 +39,15 @@ def _boot_abs_norm(entry: str) -> str | None:
     if isinstance(cwd, bytes):
         cwd = cwd.decode("utf-8", "surrogateescape")
     raw = entry.replace("\\", "/")
+    if sys.platform == "win32":
+        # Native `GetFullPathNameW` handles `D:rel` (per-drive CWD), UNC `\\server\share` + `\deps`
+        # and every other Win32 relative form exactly as CPython does.
+        getfullpathname = getattr(_os_builtin, "_getfullpathname", None)
+        if getfullpathname is not None:
+            try:
+                return _boot_norm(getfullpathname(entry))
+            except (OSError, ValueError):
+                pass
     cwd_raw = cwd.replace("\\", "/").rstrip("/")
     if sys.platform == "win32":
         cwd_drive = cwd_raw[:2] if len(cwd_raw) >= 2 and cwd_raw[1] == ":" else ""
@@ -118,13 +127,33 @@ def _is_interpreter_prefix_path(entry: str) -> bool:
     return False
 
 
+def _is_core_stdlib_path(entry: str) -> bool:
+    """Pure-string check for a core stdlib root (`Lib`, `DLLs`, `lib/pythonX.Y`, `python*.zip`)."""
+    candidate = _boot_norm(entry)
+    for prefix in (sys.prefix, sys.base_prefix):
+        root = _boot_norm(prefix) if prefix else ""
+        if candidate in (root + "/lib", root + "/dlls"):
+            return True
+        rel = candidate[len(root) + 1:] if root and candidate.startswith(root + "/") else ""
+        if (rel.startswith("lib/python") and rel.count("/") == 1) or (
+            "/" not in rel and rel.startswith("python") and rel.endswith(".zip")
+        ):
+            return True
+    return False
+
+
 def _boot_safe_sys_path(entries: list[str]) -> list[str]:
-    """Keep only interpreter-prefix entries that are NOT attacker-supplied via PYTHONPATH."""
+    """Keep only interpreter-prefix entries that are NOT attacker-supplied via PYTHONPATH.
+
+    Core stdlib roots survive even when PYTHONPATH names the exact same directory: stripping them
+    would leave the shim unable to `import json` before its own fallback JSON can ever run.
+    """
     blocked = _pythonpath_entries()
     return [
         entry
         for entry in entries
-        if _is_interpreter_prefix_path(entry) and _boot_norm(entry) not in blocked
+        if _is_interpreter_prefix_path(entry)
+        and (_boot_norm(entry) not in blocked or _is_core_stdlib_path(entry))
     ]
 
 

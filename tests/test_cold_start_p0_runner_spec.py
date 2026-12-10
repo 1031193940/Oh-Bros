@@ -64,8 +64,8 @@ def _repo(tmp_path: Path, *, baseline_required: bool = False) -> Path:
     return repo
 
 
-def _git_repo(tmp_path: Path) -> Path:
-    repo = _repo(tmp_path)
+def _git_repo(tmp_path: Path, *, baseline_required: bool = False) -> Path:
+    repo = _repo(tmp_path, baseline_required=baseline_required)
     git = ["git", "-c", "user.name=Spec", "-c", "user.email=test@example.invalid"]
     subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
     subprocess.run([*git, "add", "."], cwd=repo, check=True, capture_output=True)
@@ -524,6 +524,26 @@ def test_clean_git_worktree_context_pack_assumes_clean(
 
     assert result.state.value == "succeeded", result.observed.failure_detail
     assert calls and calls[0]["assume_clean"] is True
+
+
+def test_prespawn_baseline_disables_assume_clean(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = _git_repo(tmp_path, baseline_required=True)
+    brief = TaskBrief(
+        goal="Guard regression", access="write", write_scope=["app.py"], timeout_s=300,
+        acceptance_criteria=[_ac("reg", "no_regression")],
+    )
+    _db, tid = _task(repo, brief)
+    calls = _stub_pack(monkeypatch)
+    monkeypatch.setattr(runner, "ensure_baseline", lambda **kw: {})
+    monkeypatch.setattr(runner, "spawn_managed_process", lambda *a, **kw: _Worker(_codex_lines()))
+    _stub_verify(monkeypatch)
+
+    result = runner.execute_task(tid, paths=resolve_paths())
+
+    assert result.state.value == "succeeded", result.observed.failure_detail
+    assert calls and calls[0]["assume_clean"] is False  # a pre-spawn run may have touched the tree
 
 
 def test_carry_diff_disables_assume_clean(

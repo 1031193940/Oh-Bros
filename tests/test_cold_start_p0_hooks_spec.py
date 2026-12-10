@@ -263,11 +263,35 @@ def test_hook_shim_boot_expands_windows_root_and_drive_relative_pythonpath(
 ) -> None:
     namespace = runpy.run_path(str(SHIM))
     monkeypatch.setattr(sys, "platform", "win32")
-    monkeypatch.setattr(namespace["_os_builtin"], "getcwd", lambda: r"D:\repo\sub")
-    monkeypatch.setitem(namespace["_os_builtin"].environ, "PYTHONPATH", r"\pkg;D:rel;E:rel")
+    nt = namespace["_os_builtin"]
+    # Native `GetFullPathNameW` covers `\pkg`, per-drive `D:rel` and UNC `\deps` in one call.
+    fake_native = {r"\pkg": r"D:\pkg", "D:rel": r"D:\repo\sub\rel", "E:rel": r"E:\rel", r"\deps": r"\\srv\share\deps"}
+    monkeypatch.setattr(nt, "_getfullpathname", fake_native.__getitem__, raising=False)
+    monkeypatch.setitem(nt.environ, "PYTHONPATH", r"\pkg;D:rel;E:rel")
     entries = namespace["_pythonpath_entries"]()
     # Every Windows relative spelling must land exactly where CPython expanded it in `sys.path`.
     assert {"/pkg", "d:/pkg", "d:rel", "d:/repo/sub/rel", "e:rel", "e:/rel"} <= entries
+    # A UNC share-relative `\deps` resolves against the share root, never the process drive.
+    assert namespace["_boot_abs_norm"](r"\deps") == "//srv/share/deps"
+
+    # Lexical fallback when the C helper is unavailable still resolves root-relative entries.
+    monkeypatch.delattr(nt, "_getfullpathname")
+    monkeypatch.setattr(nt, "getcwd", lambda: r"D:\repo\sub")
+    assert namespace["_boot_abs_norm"](r"\pkg") == "d:/pkg"
+
+
+def test_hook_shim_keeps_core_stdlib_when_pythonpath_duplicates_it(tmp_path: Path) -> None:
+    # A PYTHONPATH naming the stdlib must not strip it: `import json` precedes any fallback JSON.
+    stdlib = Path(sys.base_prefix) / (
+        "Lib" if os.name == "nt" else f"lib/python{sys.version_info.major}.{sys.version_info.minor}"
+    )
+    proc = subprocess.run(
+        [sys.executable, str(SHIM), sys.executable, "pre-tool"], cwd=tmp_path, timeout=10,
+        env={**os.environ, "PYTHONPATH": str(stdlib)}, capture_output=True, text=True,
+        input=json.dumps({"toolCall": {"name": "run_command", "args": {"CommandLine": "claude -p hi"}}}),
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(proc.stdout)["decision"] == "deny"
 
 
 def test_hook_shim_direct_entrypoint_parses_only_the_script_argument(

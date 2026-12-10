@@ -590,7 +590,7 @@ def _read_context_text_git(
 
 def _iter_context_texts_git_per_file(
     root: Path, git_ref: str, rel_paths: Sequence[str], *, max_bytes: int,
-    deadline: float | None = None,
+    deadline: float | None = None, state: dict[str, bool] | None = None,
 ) -> Iterator[tuple[str, str]]:
     """Compatibility fallback: one `git show` per file, streamed exactly like the pre-batch scanner."""
     for rel in rel_paths:
@@ -598,6 +598,8 @@ def _iter_context_texts_git_per_file(
         if deadline is not None:
             timeout_s = min(timeout_s, deadline - time.monotonic())
             if timeout_s <= 0:
+                if state is not None:
+                    state["truncated"] = True  # remaining unread paths were never scanned
                 return  # shared batch fallback budget exhausted
         text, _ = _read_context_text_git(root, git_ref, rel, max_bytes=max_bytes, timeout_s=timeout_s)
         if text is not None:
@@ -606,6 +608,7 @@ def _iter_context_texts_git_per_file(
 
 def _iter_context_texts_git_batch(
     root: Path, git_ref: str, rel_paths: Sequence[str], *, max_bytes: int = _MAX_CONTEXT_FILE_BYTES,
+    state: dict[str, bool] | None = None,
 ) -> Generator[tuple[str, str], None, None]:
     """Stream committed context files one at a time through ONE `git cat-file --batch`.
 
@@ -627,7 +630,10 @@ def _iter_context_texts_git_batch(
         (deferred if "\n" in rel or "\r" in rel else requests).append(rel)
     limit = max(1, int(max_bytes))
     if not requests:
-        yield from _iter_context_texts_git_per_file(root, git_ref, deferred, max_bytes=limit)
+        yield from _iter_context_texts_git_per_file(
+            root, git_ref, deferred, max_bytes=limit,
+            deadline=time.monotonic() + _GIT_BATCH_TIMEOUT_S, state=state,
+        )
         return
 
     # `_is_probably_binary` inspects the first 8000 bytes, which must survive even a tiny `max_bytes`.
@@ -731,11 +737,13 @@ def _iter_context_texts_git_batch(
         deadline = time.monotonic() + _GIT_BATCH_TIMEOUT_S
         yield from _iter_context_texts_git_per_file(
             root, git_ref, list(dict.fromkeys([*unread, *deferred])), max_bytes=limit, deadline=deadline,
+            state=state,
         )
         return
     if deferred:
         yield from _iter_context_texts_git_per_file(
             root, git_ref, deferred, max_bytes=limit, deadline=time.monotonic() + _GIT_BATCH_TIMEOUT_S,
+            state=state,
         )
 
 
@@ -914,6 +922,7 @@ def _scan_context_reverse_callers(
     counts: dict[str, int] = {}
     callers: list[dict[str, Any]] = []
     truncated = False
+    batch_state: dict[str, bool] = {}
     candidate_files = [rel for rel in sorted(safe_files) if Path(rel).suffix.lower() in _CALLER_SUFFIXES]
 
     def _scan(rel: str, text: str) -> bool:
@@ -937,7 +946,10 @@ def _scan_context_reverse_callers(
                     return True
         return False
 
-    stream = _iter_context_texts_git_batch(root, git_ref, candidate_files) if git_ref else None
+    stream = (
+        _iter_context_texts_git_batch(root, git_ref, candidate_files, state=batch_state)
+        if git_ref else None
+    )
     try:
         if stream is not None:
             for rel, text in stream:
@@ -955,7 +967,9 @@ def _scan_context_reverse_callers(
             stream.close()
     if len(callers) >= _MAX_CONTEXT_TOTAL_CALLERS:
         return sorted(callers, key=lambda c: (c["symbol"], c["file"], c["line"])), True
-    return sorted(callers, key=lambda c: (c["symbol"], c["file"], c["line"])), truncated
+    return sorted(callers, key=lambda c: (c["symbol"], c["file"], c["line"])), (
+        truncated or batch_state.get("truncated", False)
+    )
 
 
 def _is_named_test_file(rel: str) -> bool:

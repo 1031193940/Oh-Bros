@@ -216,10 +216,9 @@ def test_batch_reader_mid_stream_stall_times_out_and_falls_back(
     monkeypatch.setattr(review, "_GIT_BATCH_TIMEOUT_S", 0.2)
     fallback_calls: list[list[str]] = []
 
-    def fallback(root: Path, git_ref: str, rel_paths: list[str], *, max_bytes: int, deadline: float | None = None):
+    def fallback(root: Path, git_ref: str, rel_paths: list[str], *, max_bytes: int, **_: Any):
         fallback_calls.append(list(rel_paths))
         yield "fallback.py", "ok"
-
     monkeypatch.setattr(review, "_iter_context_texts_git_per_file", fallback)
     started = time.monotonic()
     texts = review._read_context_texts_git_batch(Path("."), "HEAD", ["src/a.py"])
@@ -257,7 +256,7 @@ def test_iter_batch_streams_incrementally_and_falls_back_for_remaining(
     monkeypatch.setattr(review.subprocess, "Popen", fake_popen)
     fallback_calls: list[list[str]] = []
 
-    def fallback(root: Path, git_ref: str, rel_paths: list[str], *, max_bytes: int, deadline: float | None = None):
+    def fallback(root: Path, git_ref: str, rel_paths: list[str], *, max_bytes: int, **_: Any):
         fallback_calls.append(list(rel_paths))
         for rel in rel_paths:
             yield rel, f"<{rel}>"
@@ -272,3 +271,34 @@ def test_iter_batch_streams_incrementally_and_falls_back_for_remaining(
     rest = dict(stream)
     assert rest == {"src/b.py": "<src/b.py>", "src/deferred\npath.py": "<src/deferred\npath.py>"}
     assert fallback_calls == [["src/b.py", "src/deferred\npath.py"]]
+
+
+def test_deferred_batch_and_fallback_timeout_share_and_mark_truncated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_per_file, seen = review._iter_context_texts_git_per_file, []
+
+    def per_file(root, git_ref, paths, *, max_bytes, deadline=None, state=None):
+        seen.append(deadline)
+        yield "fallback.py", "ok"
+
+    monkeypatch.setattr(review, "_iter_context_texts_git_per_file", per_file)
+    assert review._read_context_texts_git_batch(Path("."), "HEAD", ["a\rb.py", "c\nd.py"]) == {"fallback.py": "ok"}
+    # Deferred CR/LF paths share ONE 30s budget instead of N * 30s.
+    assert len(seen) == 1 and seen[0] is not None
+    assert seen[0] - time.monotonic() == pytest.approx(review._GIT_BATCH_TIMEOUT_S, abs=1)
+
+    state: dict[str, bool] = {}
+    assert list(real_per_file(
+        Path("."), "HEAD", ["a.py", "b.py"], max_bytes=10, deadline=time.monotonic() - 1, state=state,
+    )) == [] and state["truncated"] is True
+
+    def timed_out(root, ref, paths, *, max_bytes=0, state=None):
+        state["truncated"] = True
+        return
+        yield  # pragma: no cover - makes this a generator so `stream.close()` works
+
+    monkeypatch.setattr(review, "_iter_context_texts_git_batch", timed_out)
+    assert review._scan_context_reverse_callers(
+        Path("."), Path("."), [{"name": "compute_value", "file": "a.py", "line": 1}], ["b.py"], git_ref="HEAD",
+    ) == ([], True)  # timeout truncation is never reported as complete
