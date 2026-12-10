@@ -32,7 +32,7 @@ import subprocess
 import sys
 import tempfile
 import threading
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -691,6 +691,31 @@ def compute_frozen_dir_digest(freeze_dir: Path | None) -> str:
     return hasher.hexdigest()[:16] if found else ""
 
 
+_PRESPAWN_BASELINE_MODES = frozenset({"red_to_green", "no_regression"})
+_CACHE_ONLY_BASELINE_MODES = frozenset({"must_pass", "expect_red"})
+
+
+def filter_prespawn_baseline_checks(
+    checks: Sequence[AcceptanceCriterion],
+) -> tuple[list[AcceptanceCriterion], list[AcceptanceCriterion]]:
+    """Split checks into `(prespawn, cache_only)`.
+
+    `red_to_green` / `no_regression` (and a missing mode, conservatively) need a real pre-spawn run so a
+    preexisting failure is not blamed on the worker. `must_pass` / `expect_red` never consult the baseline
+    verdict, so their cache entries can be read lazily without spawning any command.
+    """
+    prespawn: list[AcceptanceCriterion] = []
+    cache_only: list[AcceptanceCriterion] = []
+    for ac in checks:
+        if ac.mode in _PRESPAWN_BASELINE_MODES or ac.mode is None:
+            prespawn.append(ac)
+        elif ac.mode in _CACHE_ONLY_BASELINE_MODES:
+            cache_only.append(ac)
+        else:  # unknown/future mode: conservatively require a real pre-spawn baseline
+            prespawn.append(ac)
+    return prespawn, cache_only
+
+
 def baseline_cache_key(
     ac: AcceptanceCriterion,
     contract: ProjectContract,
@@ -700,7 +725,11 @@ def baseline_cache_key(
     frozen_digest: str = "",
 ) -> str:
     """Cache key binding the normalized command, check mode, env allowlist names plus a keyed digest of
-    their effective values, platform/Python version, dependency lockfile contents, and frozen digest."""
+    their effective values, platform/Python version, dependency lockfile contents, and frozen digest.
+
+    The AC id is deliberately NOT part of the key: two criteria asking for the identical effective command
+    share one baseline result and one single-flight lock (`cmd@<version>:<digest>`).
+    """
     allowlist = sorted(contract.verification.env_allowlist)
     material = "\0".join(
         [
@@ -715,7 +744,7 @@ def baseline_cache_key(
         ]
     )
     digest = hashlib.sha256(material.encode("utf-8")).hexdigest()[:16]
-    return f"{ac.id}@{BASELINE_CACHE_VERSION}:{digest}"
+    return f"cmd@{BASELINE_CACHE_VERSION}:{digest}"
 
 
 def tree_fingerprint(root: Path) -> str:
@@ -778,22 +807,45 @@ def ensure_baseline(
     contract: ProjectContract,
     extra_env: dict[str, str] | None = None,
     frozen_digest: str = "",
+    cache_only_checks: Sequence[AcceptanceCriterion] = (),
 ) -> dict[str, dict[str, object]]:
     """Run (or fetch cached) baseline check results on `base_commit` so preexisting failures aren't blamed on workers.
 
     Checks without a trustworthy baseline (tree not pristine and nothing cached) are omitted from the result,
     which makes the verifier judge them strictly (no failure is treated as preexisting).
+
+    `cache_only_checks` are resolved from the ledger only: they never spawn a command and (when all regular
+    `checks` are absent and `base_commit` is provided) never spawn a `git` identity subprocess either.
     """
-    repo_hash = hashlib.sha256(str(project_root.resolve()).encode("utf-8")).hexdigest()[:12]
     runnable = [ac for ac in checks if ac.check and ac.check.strip()]
-    if not runnable:
+    cache_only = [ac for ac in cache_only_checks if ac.check and ac.check.strip()]
+    if not runnable and not cache_only:
         return {}
-    commit_key, pristine = baseline_identity(baseline_cwd, base_commit)
-    results: dict[str, dict[str, object]] = {}
-    lock_timeout = max(60.0, _resolve_timeout(None) + 30.0)
+    repo_hash = hashlib.sha256(str(project_root.resolve()).encode("utf-8")).hexdigest()[:12]
     db_path = getattr(ledger, "db_path", None)
     lock_dir = Path(db_path).parent / "workspace_locks" if db_path is not None else None
     effective_env = effective_allowlist_env(project_root, contract.verification.env_allowlist, extra_env=extra_env)
+
+    # A Git baseline is keyed by the commit itself. The identity probe (HEAD + diff) is only needed to learn
+    # whether the tree is pristine (i.e. whether a *missing* cache entry may be computed) or to fingerprint a
+    # non-Git tree. Pure ledger lookups on an explicit commit must not pay for it.
+    if runnable or not base_commit:
+        commit_key, pristine = baseline_identity(baseline_cwd, base_commit)
+    else:
+        commit_key, pristine = str(base_commit), False
+
+    results: dict[str, dict[str, object]] = {}
+    lock_timeout = max(60.0, _resolve_timeout(None) + 30.0)
+
+    def _cached(check_key: str) -> dict[str, object] | None:
+        cached = ledger.get_baseline(repo_hash=repo_hash, base_commit=commit_key, check_id=check_key)
+        if cached is None:
+            return None
+        return {
+            "exit_code": int(cached["exit_code"]),
+            "failed_cases": list(cached.get("failed_cases", [])),
+            "excerpt": str(cached.get("excerpt", "")),
+        }
 
     for ac in runnable:
         check_key = baseline_cache_key(
@@ -803,13 +855,9 @@ def ensure_baseline(
             effective_env=effective_env,
             frozen_digest=frozen_digest,
         )
-        cached = ledger.get_baseline(repo_hash=repo_hash, base_commit=commit_key, check_id=check_key)
-        if cached is not None:
-            results[ac.id] = {
-                "exit_code": int(cached["exit_code"]),
-                "failed_cases": list(cached.get("failed_cases", [])),
-                "excerpt": str(cached.get("excerpt", "")),
-            }
+        cached_result = _cached(check_key)
+        if cached_result is not None:
+            results[ac.id] = cached_result
             continue
         if not pristine:
             continue
@@ -821,13 +869,9 @@ def ensure_baseline(
             else nullcontext()
         )
         with lock_ctx:
-            cached = ledger.get_baseline(repo_hash=repo_hash, base_commit=commit_key, check_id=check_key)
-            if cached is not None:
-                results[ac.id] = {
-                    "exit_code": int(cached["exit_code"]),
-                    "failed_cases": list(cached.get("failed_cases", [])),
-                    "excerpt": str(cached.get("excerpt", "")),
-                }
+            cached_result = _cached(check_key)
+            if cached_result is not None:
+                results[ac.id] = cached_result
                 continue
 
             # The baseline runs inside the worker's own worktree BEFORE dispatch: anything it leaves behind
@@ -855,5 +899,19 @@ def ensure_baseline(
                     failed_cases=failed,
                     excerpt=out[-300:],
                 )
+
+    for ac in cache_only:
+        if ac.id in results:
+            continue
+        check_key = baseline_cache_key(
+            ac,
+            contract,
+            project_root=project_root,
+            effective_env=effective_env,
+            frozen_digest=frozen_digest,
+        )
+        cached_result = _cached(check_key)
+        if cached_result is not None:
+            results[ac.id] = cached_result
 
     return results

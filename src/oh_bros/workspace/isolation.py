@@ -7,7 +7,6 @@ import errno
 import fnmatch
 import hashlib
 import os
-import platform
 import shutil
 import stat
 import subprocess
@@ -22,7 +21,7 @@ from pathlib import Path
 from oh_bros.paths import OhBrosPaths, resolve_worktree_root
 from oh_bros.workspace.scope_lock import path_matches_any, path_matches_pattern
 
-IS_WINDOWS = platform.system() == "Windows"
+IS_WINDOWS = sys.platform == "win32"
 _CREATE_NO_WINDOW = 0x08000000 if IS_WINDOWS else 0
 
 DEFAULT_MAX_SNAPSHOT_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB
@@ -116,6 +115,9 @@ def detect_git_repo(project_root: Path) -> tuple[bool, Path | None, str | None]:
     return True, top, head
 
 
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
+
+
 def is_reparse_or_symlink(path: Path) -> bool:
     """Detect symlinks and Windows NTFS junctions/reparse points without following them."""
     try:
@@ -126,10 +128,14 @@ def is_reparse_or_symlink(path: Path) -> bool:
         return True
     if IS_WINDOWS:
         attrs = getattr(st, "st_file_attributes", 0)
-        FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
-        if attrs & FILE_ATTRIBUTE_REPARSE_POINT:
+        if attrs & _FILE_ATTRIBUTE_REPARSE_POINT:
             return True
     return False
+
+
+# Tests model links by monkeypatching `is_reparse_or_symlink`; keep that hook working while the production
+# path classifies entries straight from `os.scandir` metadata.
+_IS_REPARSE_OR_SYMLINK_IMPL = is_reparse_or_symlink
 
 
 def _win32_final_path_for_fd(fd: int) -> str | None:
@@ -290,7 +296,12 @@ def scan_reparse_points(
     *,
     allowed_targets: dict[str, str] | None = None,
 ) -> list[str]:
-    """Walk `root` without following links and report any unauthorized symlinks/junctions."""
+    """Walk `root` without following links and report any unauthorized symlinks/junctions.
+
+    Every directory is read with one `os.scandir` pass; each entry is classified from
+    `DirEntry.stat(follow_symlinks=False)` (symlink bit or Windows `FILE_ATTRIBUTE_REPARSE_POINT`)
+    instead of an extra `os.lstat`/`Path` call per entry.
+    """
     allowed_rel = {p.replace("\\", "/").lstrip("/") for p in (allowed_rel_paths or set())}
     norm_targets: dict[str, str] | None = (
         {k.replace("\\", "/").lstrip("/"): _norm_link_target(v) for k, v in allowed_targets.items()}
@@ -303,22 +314,33 @@ def scan_reparse_points(
     except FileNotFoundError:
         return violations
 
-    def _raise_walk_error(err: OSError) -> None:
-        raise err
-
     root_real = os.path.realpath(root)
-    for dirpath, dirnames, filenames in os.walk(root, onerror=_raise_walk_error, followlinks=False):
-        dp = Path(dirpath)
-        # Skip .git internal dir
-        if ".git" in dirnames:
-            dirnames.remove(".git")
-        rel_dp_parts = () if dp == root else dp.relative_to(root).parts
-        inside_real_env = any(part in _ENV_MANAGED_DIRS for part in rel_dp_parts)
-        # Check directories before descending into any reparse point
-        for d in list(dirnames):
-            full = dp / d
-            if is_reparse_or_symlink(full):
-                rel = full.relative_to(root).as_posix()
+    patched_detector = is_reparse_or_symlink is not _IS_REPARSE_OR_SYMLINK_IMPL
+
+    def _entry_is_link(de: os.DirEntry[str], st: os.stat_result) -> bool:
+        if de.is_symlink() or stat.S_ISLNK(st.st_mode):
+            return True
+        if IS_WINDOWS and (getattr(st, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT):
+            return True
+        # Test-only compatibility hook: honour an explicitly monkeypatched detector.
+        return patched_detector and is_reparse_or_symlink(Path(de.path))
+
+    pending: list[tuple[Path, tuple[str, ...]]] = [(root, ())]
+    while pending:
+        dp, rel_parts = pending.pop()
+        with os.scandir(dp) as scanner:
+            entries = sorted(scanner, key=lambda e: e.name)
+        for de in entries:
+            try:
+                st = de.stat(follow_symlinks=False)
+            except FileNotFoundError:
+                continue  # raced with a deletion: same as the old lstat-based detector
+            if de.name == ".git" and (stat.S_ISDIR(st.st_mode) or de.is_dir()):
+                continue  # `.git` directories are never part of the candidate tree (matches os.walk skip)
+            rel = "/".join((*rel_parts, de.name))
+            if _entry_is_link(de, st):
+                full = Path(de.path)
+                inside_real_env = any(part in _ENV_MANAGED_DIRS for part in rel_parts)
                 if not _is_link_allowed(
                     full,
                     rel,
@@ -328,20 +350,9 @@ def scan_reparse_points(
                     inside_real_env=inside_real_env,
                 ):
                     violations.append(rel)
-                dirnames.remove(d)
-        for f in filenames:
-            full = dp / f
-            if is_reparse_or_symlink(full):
-                rel = full.relative_to(root).as_posix()
-                if not _is_link_allowed(
-                    full,
-                    rel,
-                    root_real=root_real,
-                    allowed_rel=allowed_rel,
-                    norm_targets=norm_targets,
-                    inside_real_env=inside_real_env,
-                ):
-                    violations.append(rel)
+                continue  # never descend through a link/reparse point
+            if stat.S_ISDIR(st.st_mode):
+                pending.append((Path(de.path), (*rel_parts, de.name)))
     return sorted(violations)
 
 

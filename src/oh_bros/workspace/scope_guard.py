@@ -262,6 +262,11 @@ def _enforce_git(ws: PreparedWorkspace, obs: WorkspaceObservation, *, attempt_di
     # Pass 1 judges the caller's observation (which may deliberately exclude e.g. copied env files);
     # later passes judge only paths that the revert itself made visible.
     candidates = judge_all(obs_tracked | obs_untracked, obs_tracked)
+    if not candidates:
+        # Nothing will be reverted, so no revert can reveal a new path: the second/final `_git_view` would
+        # only re-spawn two Git processes on every clean task.
+        res.protected_violations = sorted(protected)
+        return res
     attempted: set[str] = set()
     failures: set[str] = set()
     diffs: list[bytes] = []

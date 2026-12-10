@@ -29,6 +29,7 @@ _KEEP_EXCLUDES = [".venv", "node_modules", ".oh-bros-cargo-target"]
 _LOCKS_DIRNAME = "_locks"
 _LEGACY_MARKER = ".oh-bros-pool-busy"
 _SELFCHECK_LOCK_SUFFIX = ".selfcheck.lock"
+_CLEAN_STAMP_SUFFIX = ".clean.json"
 _ACTIVE_SELFCHECK_LOCK = threading.Lock()
 _ACTIVE_SELFCHECK_COUNTS: dict[Path, int] = {}
 
@@ -263,6 +264,73 @@ class WorktreePool:
     def _lock_path(self, bucket: Path, slot: Path) -> Path:
         return self._locks_dir(bucket) / f"{slot.name}.lock"
 
+    def _clean_stamp_path(self, bucket: Path, slot: Path) -> Path:
+        return self._locks_dir(bucket) / f"{slot.name}{_CLEAN_STAMP_SUFFIX}"
+
+    @staticmethod
+    def _worktree_head(slot: Path) -> str | None:
+        """Read the worktree's detached HEAD without spawning Git (linked worktrees use a `.git` file)."""
+        dotgit = slot / ".git"
+        try:
+            if dotgit.is_file():
+                text = dotgit.read_text(encoding="utf-8", errors="replace").strip()
+                if not text.lower().startswith("gitdir:"):
+                    return None
+                gitdir = Path(text[len("gitdir:"):].strip())
+                if not gitdir.is_absolute():
+                    gitdir = slot / gitdir
+                head_file = gitdir / "HEAD"
+            elif dotgit.is_dir():
+                head_file = dotgit / "HEAD"
+            else:
+                return None
+            head = head_file.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            return None
+        return head or None
+
+    def _write_clean_stamp(self, bucket: Path, slot: Path, base_commit: str) -> None:
+        """Record that `slot` was reset AND cleaned to `base_commit` (validated against live HEAD on acquire)."""
+        head = self._worktree_head(slot)
+        payload = {
+            "base_commit": str(base_commit),
+            "head": head or "",
+            "clean": True,
+            "pid": os.getpid(),
+            "cleaned_at": time.time(),
+        }
+        stamp = self._clean_stamp_path(bucket, slot)
+        try:
+            stamp.parent.mkdir(parents=True, exist_ok=True)
+            tmp = stamp.with_name(f"{stamp.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
+            tmp.write_bytes(json.dumps(payload).encode("utf-8"))
+            tmp.replace(stamp)
+        except OSError:
+            pass
+
+    def _remove_clean_stamp(self, bucket: Path, slot: Path) -> None:
+        try:
+            self._clean_stamp_path(bucket, slot).unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def _clean_stamp_matches(self, bucket: Path, slot: Path, base_commit: str) -> bool:
+        """True only when the last successful release cleaned this exact commit and HEAD is unchanged."""
+        try:
+            data = json.loads(self._clean_stamp_path(bucket, slot).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        if not isinstance(data, dict) or data.get("clean") is not True:
+            return False
+        if str(data.get("base_commit") or "") != str(base_commit):
+            return False
+        head = self._worktree_head(slot)
+        stamp_head = str(data.get("head") or "")
+        if not head or not stamp_head:
+            return False
+        expected = str(base_commit).casefold()
+        return head.casefold() == expected and stamp_head.casefold() == expected
+
     def _selfcheck_guard_is_live(self, bucket: Path, slot: Path) -> bool:
         key = self._resolved_slot(slot)
         with _ACTIVE_SELFCHECK_LOCK:
@@ -439,10 +507,13 @@ class WorktreePool:
                         if self._prior_slot_generations.get(resolved_entry, 0) < 1:
                             self._prior_slot_generations[resolved_entry] = 1
                     (entry / _LEGACY_MARKER).unlink(missing_ok=True)
-                    if self._reset_pooled_worktree(entry, base_commit):
+                    if self._clean_stamp_matches(bucket, entry, base_commit) or self._reset_pooled_worktree(
+                        entry, base_commit
+                    ):
                         self._acquired[slot_key] = (task_id, generation)
                         return entry, True
                     # Dirty/broken pooled entry -> destroy (while still locked) and continue
+                    self._remove_clean_stamp(bucket, entry)
                     self._acquired.pop(slot_key, None)
                     self._prior_slot_generations[resolved_entry] = (
                         self._prior_slot_generations.get(resolved_entry, 0) + 1
@@ -645,8 +716,11 @@ class WorktreePool:
                             remove_entry(venv)
                         else:
                             shutil.rmtree(venv)
+                    # The slot is clean at this commit; the next same-base acquire can skip its reset.
+                    self._write_clean_stamp(bucket, dest, base_commit)
                 except OSError:
                     cleanup_failed = True
+                    self._remove_clean_stamp(bucket, dest)
                     self._destroy_worktree(repo_root, dest)
                 finally:
                     if not cleanup_failed or not os.path.lexists(dest):
@@ -722,13 +796,18 @@ class WorktreePool:
         reset_ok = False
         if os.path.lexists(work_dir):
             if poisoned:
+                self._remove_clean_stamp(bucket, work_dir)
                 self._destroy_worktree(repo_root, work_dir)
                 destroyed = True
             else:
                 reset_ok = self._reset_pooled_worktree(work_dir, base_commit)
                 if not reset_ok:
+                    self._remove_clean_stamp(bucket, work_dir)
                     self._destroy_worktree(repo_root, work_dir)
                     destroyed = True
+                else:
+                    # Persisted under `_locks` (outside the worktree) so `git clean` cannot erase it.
+                    self._write_clean_stamp(bucket, work_dir, base_commit)
 
         with self._bucket_mutex(bucket):
             current = self._read_lock(lock)
@@ -738,17 +817,16 @@ class WorktreePool:
         return True
 
     def _reset_pooled_worktree(self, wt: Path, base_commit: str) -> bool:
+        # `checkout --force --detach <base>` already rewrites index + worktree to that commit; a following
+        # `reset --hard` is redundant and was two extra Git spawns per pooled reset.
         r1 = _run_git(wt, ["checkout", "--force", "--detach", base_commit])
         if r1.returncode != 0:
-            return False
-        r2 = _run_git(wt, ["reset", "--hard", base_commit])
-        if r2.returncode != 0:
             return False
         clean_args = ["clean", "-fdx"]
         for ex in _KEEP_EXCLUDES:
             clean_args.extend(["-e", ex])
-        r3 = _run_git(wt, clean_args)
-        return r3.returncode == 0
+        r2 = _run_git(wt, clean_args)
+        return r2.returncode == 0
 
     def _destroy_worktree(self, repo_root: Path, work_dir: Path) -> None:
         _run_git(repo_root, ["worktree", "remove", "--force", str(work_dir)])

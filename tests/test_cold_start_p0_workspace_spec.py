@@ -1,0 +1,407 @@
+"""P0 cold-start workspace/baseline fast-paths: behavior + security invariants."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from oh_bros.contracts import AcceptanceCriterion, TaskBrief
+from oh_bros.paths import resolve_paths
+from oh_bros.quality import baseline
+from oh_bros.storage.sqlite_ledger import Ledger
+from oh_bros.workspace import context_pack, hydrate, isolation, scope_guard, worktree_pool
+from oh_bros.workspace.project_contract import ProjectContract
+
+
+def put(path: Path, data: bytes | str = b"x") -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data.encode("utf-8") if isinstance(data, str) else data)
+    return path
+
+
+def ac(cid: str, check: str = "pytest -q", mode: str | None = "must_pass") -> AcceptanceCriterion:
+    return AcceptanceCriterion(id=cid, text=cid, check=check, mode=mode)  # type: ignore[arg-type]
+
+
+# ── P0-1: baseline helpers ─────────────────────────────────────────────────
+
+
+def test_baseline_filter_splits_prespawn_and_cache_only_modes() -> None:
+    must_pass = ac("must", mode="must_pass")
+    expect_red = ac("red", mode="expect_red")
+    red_to_green = ac("r2g", mode="red_to_green")
+    no_regression = ac("noreg", mode="no_regression")
+    legacy = ac("legacy", mode=None)
+
+    prespawn, cache_only = baseline.filter_prespawn_baseline_checks(
+        [must_pass, red_to_green, expect_red, no_regression, legacy]
+    )
+
+    assert prespawn == [red_to_green, no_regression, legacy]
+    assert cache_only == [must_pass, expect_red]
+
+
+def test_baseline_cache_key_dedupes_identical_commands_across_ids() -> None:
+    contract = ProjectContract()
+    first = ac("first")
+    second = ac("second", check="  pytest -q  ")
+
+    assert baseline.baseline_cache_key(first, contract) == baseline.baseline_cache_key(second, contract)
+    assert baseline.baseline_cache_key(first, contract).startswith("cmd@")
+    assert baseline.baseline_cache_key(first, contract) == baseline.baseline_cache_key(first, contract)
+    assert baseline.baseline_cache_key(first, contract) != baseline.baseline_cache_key(
+        ac("first", check="pytest tests/other.py"), contract
+    )
+    assert baseline.baseline_cache_key(first, contract) != baseline.baseline_cache_key(
+        ac("first", mode="no_regression"), contract
+    )
+
+
+def test_baseline_cache_only_reads_ledger_without_commands_or_git(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    contract = ProjectContract()
+    criterion = ac("cached", check="never-run")
+    db = Ledger(resolve_paths().db_path)
+    repo_hash = hashlib.sha256(str(root.resolve()).encode("utf-8")).hexdigest()[:12]
+    check_key = baseline.baseline_cache_key(
+        criterion,
+        contract,
+        project_root=root,
+        effective_env=baseline.effective_allowlist_env(root, contract.verification.env_allowlist),
+    )
+    db.save_baseline(
+        repo_hash=repo_hash,
+        base_commit="deadbeef",
+        check_id=check_key,
+        exit_code=0,
+        failed_cases=["tests/test_old.py::test_known"],
+        excerpt="known preexisting failure",
+    )
+
+    def boom(*args: object, **kwargs: object) -> object:
+        raise AssertionError("cache-only lookup must not spawn work")
+
+    monkeypatch.setattr(baseline, "baseline_identity", boom)
+    monkeypatch.setattr(baseline, "run_trusted_check_command", boom)
+    result = baseline.ensure_baseline(
+        ledger=db,
+        project_root=root,
+        base_commit="deadbeef",
+        baseline_cwd=root,
+        checks=[],
+        cache_only_checks=[criterion],
+        contract=contract,
+    )
+    assert result == {
+        "cached": {
+            "exit_code": 0,
+            "failed_cases": ["tests/test_old.py::test_known"],
+            "excerpt": "known preexisting failure",
+        }
+    }
+
+    missing = ac("missing", check="also-never-run")
+    assert baseline.ensure_baseline(
+        ledger=db,
+        project_root=root,
+        base_commit="deadbeef",
+        baseline_cwd=root,
+        checks=[],
+        cache_only_checks=[missing],
+        contract=contract,
+    ) == {}
+
+
+# ── P0-5: hydrate fast-paths ───────────────────────────────────────────────
+
+
+def _fake_python_workspace(tmp_path: Path) -> Path:
+    work = tmp_path / "work"
+    put(work / "uv.lock", "lock-v1")
+    put(work / "pyproject.toml", "[project]\nname='fixture'\n")
+    (work / ".venv").mkdir(parents=True, exist_ok=True)
+    put(work / ".venv/pyvenv.cfg", "version = 3.12.1\n")
+    bindir = hydrate.worktree_venv_bin(work)
+    bindir.mkdir(parents=True, exist_ok=True)
+    put(bindir / ("python.exe" if os.name == "nt" else "python"), b"")
+    (work / ".venv/site-packages").mkdir(parents=True, exist_ok=True)
+    return work
+
+
+def test_hydrate_stamp_caches_editable_and_env_walk_and_warm_hit_skips_both(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    work = _fake_python_workspace(tmp_path)
+    cfg = ProjectContract()
+    verify_calls: list[Path] = []
+    collect_calls: list[Path] = []
+
+    monkeypatch.setattr(hydrate.shutil, "which", lambda name: "fixture-uv" if name == "uv" else None)
+
+    def sync(argv: list[str], *, cwd: Path, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(hydrate, "_run_cmd", sync)
+
+    def verify(work_dir: Path, package_name: str | None = None, *, project_root: Path | None = None) -> tuple[bool, str]:
+        verify_calls.append(work_dir)
+        return True, "ok"
+
+    real_collect = hydrate._collect_env_reparse_info
+
+    def collect(work_dir: Path) -> tuple[dict[str, str], dict[str, dict[str, object]]]:
+        collect_calls.append(work_dir)
+        return real_collect(work_dir)
+
+    monkeypatch.setattr(hydrate, "verify_python_editable_root", verify)
+    monkeypatch.setattr(hydrate, "_collect_env_reparse_info", collect)
+
+    args = dict(work_dir=work, project_root=work, attempt_dir=tmp_path / "attempt", read_only=False, contract=cfg)
+    cold = hydrate.hydrate_workspace(**args)
+    assert cold.ok
+    assert verify_calls == [work] and len(collect_calls) == 1
+    stamp = json.loads((work / ".venv/.oh-bros-hydrate.stamp").read_text(encoding="utf-8"))
+    assert stamp["editable_root_verified"] is True
+    assert stamp["allowed_reparse"] == []
+    assert stamp["allowed_reparse_targets"] == {}
+    assert stamp["allowed_reparse_target_identities"] == {}
+
+    warm = hydrate.hydrate_workspace(**args)
+    assert warm.ok
+    assert warm.steps_run == ["uv_sync:warm_hit", "python:editable_root_verified"]
+    assert verify_calls == [work]  # the 204ms probe subprocess was skipped
+    assert len(collect_calls) == 1  # the redundant full env walk was skipped on the warm hit
+
+
+def test_hydrate_stamp_is_not_written_before_a_failed_editable_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    work = _fake_python_workspace(tmp_path)
+    cfg = ProjectContract()
+    monkeypatch.setattr(hydrate.shutil, "which", lambda name: "fixture-uv" if name == "uv" else None)
+    monkeypatch.setattr(
+        hydrate, "_run_cmd", lambda argv, *, cwd, **kwargs: subprocess.CompletedProcess(argv, 0, "", "")
+    )
+    monkeypatch.setattr(hydrate, "verify_python_editable_root", lambda *a, **kw: (False, "guard failed"))
+
+    result = hydrate.hydrate_workspace(
+        work_dir=work, project_root=work, attempt_dir=tmp_path / "attempt", read_only=False, contract=cfg
+    )
+    assert not result.ok and result.error == "guard failed"
+    assert not (work / ".venv/.oh-bros-hydrate.stamp").exists()
+
+
+def test_hydrate_venv_manifest_uses_scandir_and_keeps_standalone_pyc(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    work = _fake_python_workspace(tmp_path)
+    site = work / ".venv/site-packages"
+    for index in range(25):
+        put(site / f"pkg/mod_{index}.py", f"VALUE = {index}\n")
+    base = hydrate._compute_venv_manifest_digest(work)
+
+    detector_calls = 0
+    real_detector = hydrate.is_reparse_or_symlink
+
+    def counted(path: Path) -> bool:
+        nonlocal detector_calls
+        detector_calls += 1
+        return real_detector(path)
+
+    monkeypatch.setattr(hydrate, "is_reparse_or_symlink", counted)
+    assert hydrate._compute_venv_manifest_digest(work) == base
+    # Only the venv root / pyvenv.cfg / bin dir / site-package roots are probed, never each of the 25 files.
+    assert detector_calls <= 10
+
+    put(site / "pkg/__pycache__/mod_0.cpython-312.pyc", b"BYTECODE")
+    assert hydrate._compute_venv_manifest_digest(work) == base
+
+    standalone = put(site / "vendor_only.pyc", b"PYC_V1")
+    with_pyc = hydrate._compute_venv_manifest_digest(work)
+    assert with_pyc != base
+    standalone.write_bytes(b"PYC_V2")
+    st = standalone.stat()
+    os.utime(standalone, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+    assert hydrate._compute_venv_manifest_digest(work) != with_pyc
+
+
+# ── P0-5: isolation scan fast-path ─────────────────────────────────────────
+
+
+def _directory_link(link: Path, target: Path) -> None:
+    link.parent.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        link.symlink_to(target, target_is_directory=True)
+
+
+def test_scan_reparse_points_matches_targets_without_per_file_lstat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, outside = tmp_path / "root", tmp_path / "outside"
+    outside.mkdir()
+    for index in range(30):
+        put(root / f"src/file_{index}.py", "VALUE = 1\n")
+    _directory_link(root / "node_modules", outside)
+
+    file_lstat_calls = 0
+    real_lstat = os.lstat
+
+    def counted(path: object, *args: object, **kwargs: object) -> os.stat_result:
+        nonlocal file_lstat_calls
+        if Path(path).name.startswith("file_"):
+            file_lstat_calls += 1
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(isolation.os, "lstat", counted)
+    assert isolation.scan_reparse_points(root) == ["node_modules"]
+    assert isolation.scan_reparse_points(root, allowed_targets={"node_modules": str(outside)}) == []
+    # The 30 regular files are classified from DirEntry.stat metadata, never a per-file os.lstat.
+    assert file_lstat_calls == 0
+
+
+def test_workspace_modules_use_sys_platform() -> None:
+    expected = sys.platform == "win32"
+    assert hydrate.IS_WINDOWS is expected
+    assert isolation.IS_WINDOWS is expected
+    assert not hasattr(hydrate, "platform")
+    assert not hasattr(isolation, "platform")
+
+
+# ── P0-5: scope guard clean fast-path ──────────────────────────────────────
+
+
+def test_scope_guard_clean_task_uses_one_git_view(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[Path] = []
+
+    def view(work_dir: Path, base: str) -> tuple[set[str], set[str]]:
+        calls.append(work_dir)
+        return set(), set()
+
+    monkeypatch.setattr(scope_guard, "_git_view", view)
+    ws = isolation.PreparedWorkspace("git_worktree", tmp_path, tmp_path, base_commit="base")
+    result = scope_guard._enforce_git(
+        ws,
+        isolation.WorkspaceObservation(),
+        attempt_dir=tmp_path / "attempt",
+        policy=scope_guard._Policy(
+            read_only=False, write_scope=["src/**"], protected_paths=[], allow_dependency_changes=False
+        ),
+    )
+    assert calls == [tmp_path]
+    assert result.reverted_files == [] and result.revert_failures == []
+    assert not (tmp_path / "attempt/reverted_out_of_scope.patch").exists()
+
+
+# ── P0-5: worktree pool reset / clean stamp fast-path ──────────────────────
+
+
+def _slot_with_detached_head(bucket: Path, name: str, base_commit: str) -> tuple[Path, Path]:
+    slot = bucket / name
+    slot.mkdir(parents=True)
+    gitdir = bucket / "_gitdirs" / name
+    gitdir.mkdir(parents=True)
+    (gitdir / "HEAD").write_text(base_commit + "\n", encoding="utf-8")
+    (slot / ".git").write_text(f"gitdir: {gitdir}\n", encoding="utf-8")
+    return slot, gitdir
+
+
+def test_pool_reset_skips_redundant_hard_reset(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[list[str]] = []
+
+    def fake_git(cwd: Path, args: list[str], timeout: float = 30.0) -> subprocess.CompletedProcess[str]:
+        calls.append(args)
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    monkeypatch.setattr(worktree_pool, "_run_git", fake_git)
+    pool = worktree_pool.WorktreePool()
+    assert pool._reset_pooled_worktree(tmp_path / "slot", "base") is True
+    assert [args[:2] for args in calls] == [["checkout", "--force"], ["clean", "-fdx"]]
+    assert all("reset" not in args for args in calls)
+
+
+def test_pool_release_stamp_lets_same_base_acquire_skip_reset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    bucket = tmp_path / "bucket"
+    slot, _ = _slot_with_detached_head(bucket, "slot-clean", "base")
+    monkeypatch.setattr(worktree_pool, "_pool_bucket", lambda *a, **kw: bucket)
+    monkeypatch.setattr(worktree_pool, "pid_is_alive", lambda pid: True)
+    pool = worktree_pool.WorktreePool()
+    pool.max_pool = 1
+    lock = pool._lock_path(bucket, slot)
+    generation = pool._write_lock(lock, None, lease_mode="pid")
+    pool._acquired[pool._slot_key(slot)] = (None, generation)
+    monkeypatch.setattr(pool, "_reset_pooled_worktree", lambda *a, **kw: True)
+
+    pool.release(repo_root=repo, work_dir=slot, base_commit="base")
+    assert not lock.exists()
+    assert pool._clean_stamp_matches(bucket, slot, "base") is True
+    assert pool._clean_stamp_matches(bucket, slot, "other-base") is False
+
+    resets: list[str] = []
+    monkeypatch.setattr(pool, "_claim_free_slot", lambda *a, **kw: [(slot, generation)])
+    monkeypatch.setattr(pool, "_reset_pooled_worktree", lambda *a, **kw: resets.append("reset") or True)
+    acquired = pool.acquire(repo_root=repo, base_commit="base", target_dir=tmp_path / "unused")
+    assert acquired == (slot, True)
+    assert resets == []
+
+
+# ── P0-5: context pack fast-paths ─────────────────────────────────────────
+
+
+def test_context_pack_assume_clean_and_empty_symbol_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    work = tmp_path / "work"
+    put(work / "src/app.py", "VALUE = 1\n")
+    brief = TaskBrief(goal="fast path", write_scope=["src/app.py"])
+    contract = ProjectContract()
+
+    dirty_calls: list[Path] = []
+
+    def dirty(work_dir: Path) -> tuple[list[str], bool]:
+        dirty_calls.append(work_dir)
+        return [], True
+
+    walk_calls: list[Path] = []
+
+    def walk(work_dir: Path, work_resolved: Path, *, max_files: int = 2000) -> list[str]:
+        walk_calls.append(work_dir)
+        return ["src/app.py"]
+
+    monkeypatch.setattr(context_pack, "_git_dirty_paths", dirty)
+    monkeypatch.setattr(context_pack, "_safe_walk_files", walk)
+
+    pack = context_pack.build_context_pack(
+        work_dir=work,
+        project_root=work,
+        base_commit="base",
+        brief=brief,
+        contract=contract,
+        assume_clean=True,
+    )
+    assert pack.base_commit == "base" and "VALUE = 1" in pack.rendered_markdown
+    assert dirty_calls == []
+    assert walk_calls == []  # no symbol definitions -> no caller walk
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="kernel32 is only available on Windows")
+def test_context_pack_caches_kernel32_handle() -> None:
+    first = context_pack._kernel32()
+    assert context_pack._KERNEL32 is first
+    assert context_pack._kernel32() is first

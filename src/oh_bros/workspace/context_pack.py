@@ -40,6 +40,17 @@ _JS_EXPORT_RE = re.compile(
     r"^\s*export\s+(?:default\s+)?(?:declare\s+)?(?:async\s+)?"
     r"(function|class|interface|type|const|let|var|enum)\s+([A-Za-z_$][A-Za-z0-9_$]*)\b"
 )
+_KERNEL32: Any = None
+
+
+def _kernel32() -> Any:
+    """Lazily load and cache `kernel32` (avoids re-resolving the DLL on every safe-open call)."""
+    global _KERNEL32
+    if _KERNEL32 is None:
+        import ctypes
+
+        _KERNEL32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    return _KERNEL32
 
 
 class ContextPack(BaseModel):
@@ -189,7 +200,7 @@ def _win32_final_path_for_fd(fd: int) -> str | None:
         return None
     if handle in (-1, 0):
         return None
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32 = _kernel32()
     get_final = kernel32.GetFinalPathNameByHandleW
     get_final.argtypes = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD]
     get_final.restype = wintypes.DWORD
@@ -716,9 +727,13 @@ def build_context_pack(
     *, work_dir: Path, project_root: Path, base_commit: str | None, brief: TaskBrief, contract: ProjectContract,
     all_checks: Sequence[AcceptanceCriterion] | None = None, baseline_map: Mapping[str, Mapping[str, Any]] | None = None,
     cache_dir: Path | None = None, max_chars: int = 80_000, max_lines_per_file: int = 400,
-    allowed_paths: Sequence[str] | None = None,
+    allowed_paths: Sequence[str] | None = None, assume_clean: bool = False,
 ) -> ContextPack:
-    """Build or fetch a deterministic, content-addressed `ContextPack` for `brief`."""
+    """Build or fetch a deterministic, content-addressed `ContextPack` for `brief`.
+
+    `assume_clean=True` asserts (from a trusted caller) that `base_commit` is checked out clean, skipping the
+    `git status` probe entirely; it is ignored when no base commit is supplied.
+    """
     _ = contract
     work_resolved = work_dir.resolve()
     grading_checks = [{"id": str(c.id), "mode": str(c.mode or ""), "cmd": str(c.check or "")} for c in (all_checks or [])]
@@ -731,7 +746,11 @@ def build_context_pack(
 
     resolved_files = None
     callers = None
-    dirty_paths, status_ok = _git_dirty_paths(work_dir) if base_commit else ([], False)
+    if base_commit and assume_clean:
+        dirty_paths: list[str] = []
+        status_ok = True
+    else:
+        dirty_paths, status_ok = _git_dirty_paths(work_dir) if base_commit else ([], False)
     if scope:
         dirty_paths = [p for p in dirty_paths if path_matches_any(p, scope)]
     if base_commit and status_ok and not dirty_paths:
@@ -777,7 +796,7 @@ def build_context_pack(
         key=lambda d: (d["file"], d["line"], d["name"]),
     )
     if callers is None:
-        callers = caller_files(walk_cache)
+        callers = caller_files(walk_cache) if symbol_definitions else []
     symbol_callers = _scan_one_hop_callers(work_dir, work_resolved, symbol_definitions, callers)
     rendered, truncated = _render_sections(
         grading_checks=grading_checks, baseline_excerpts=baseline_dict,

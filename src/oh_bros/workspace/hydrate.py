@@ -25,7 +25,6 @@ import ast
 import hashlib
 import json
 import os
-import platform
 import re
 import shutil
 import stat
@@ -45,7 +44,7 @@ from oh_bros.workspace.isolation import (
 )
 from oh_bros.workspace.project_contract import ProjectContract, load_project_contract
 
-IS_WINDOWS = platform.system() == "Windows"
+IS_WINDOWS = sys.platform == "win32"
 _CREATE_NO_WINDOW = 0x08000000 if IS_WINDOWS else 0
 _ENV_LINE_RE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$")
 
@@ -109,7 +108,8 @@ def compute_hydration_contract_digest(contract: ProjectContract) -> str:
     ).hexdigest()
 
 
-def _hydrate_stamp_payload(work_dir: Path, contract: ProjectContract) -> dict[str, str]:
+def _hydrate_stamp_core_payload(work_dir: Path, contract: ProjectContract) -> dict[str, str]:
+    """Cheap invalidation keys: lockfile/path/python/config + `.venv` manifest."""
     return {
         "lockfile_digest": compute_lockfile_digest(work_dir),
         "work_dir": str(work_dir.resolve()),
@@ -119,28 +119,75 @@ def _hydrate_stamp_payload(work_dir: Path, contract: ProjectContract) -> dict[st
     }
 
 
-def _hydrate_stamp_matches(work_dir: Path, contract: ProjectContract) -> bool:
-    """True iff the recorded warm-hydration stamp matches lockfile/path/python/config AND the venv interpreter
-    still exists (so a full `uv sync` can be safely skipped)."""
+def _hydrate_stamp_payload(
+    work_dir: Path,
+    contract: ProjectContract,
+    *,
+    editable_root_verified: bool | None = None,
+    env_reparse_info: tuple[dict[str, str], dict[str, dict[str, Any]]] | None = None,
+) -> dict[str, Any]:
+    """Full stamp payload: core invalidation keys, editable-root verdict and cached env link metadata.
+
+    `editable_root_verified=None` means "not required by this contract" (never claim a probe ran when it did
+    not); callers that actually ran the probe pass the real verdict explicitly.
+    """
+    payload: dict[str, Any] = dict(_hydrate_stamp_core_payload(work_dir, contract))
+    payload["editable_root_verified"] = (
+        bool(editable_root_verified)
+        if editable_root_verified is not None
+        else not contract.hydration.python.verify_editable_root
+    )
+    if env_reparse_info is None:
+        env_targets, env_identities = _collect_env_reparse_info(work_dir)
+    else:
+        env_targets, env_identities = env_reparse_info
+    payload["allowed_reparse"] = sorted(env_targets)
+    payload["allowed_reparse_targets"] = dict(env_targets)
+    payload["allowed_reparse_target_identities"] = dict(env_identities)
+    return payload
+
+
+def _read_hydrate_stamp(work_dir: Path, contract: ProjectContract) -> dict[str, Any] | None:
+    """Validated stamp payload (core keys only), or `None` when the warm hit is not trustworthy."""
     stamp = work_dir / ".venv" / ".oh-bros-hydrate.stamp"
     if not stamp.is_file():
-        return False
+        return None
     try:
         data = json.loads(stamp.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return False
+        return None
     if not isinstance(data, dict):
-        return False
+        return None
     py_exe = worktree_venv_bin(work_dir) / ("python.exe" if IS_WINDOWS else "python")
     if not py_exe.exists():
-        return False
-    expected = _hydrate_stamp_payload(work_dir, contract)
-    return all(data.get(k) == v for k, v in expected.items())
+        return None
+    expected = _hydrate_stamp_core_payload(work_dir, contract)
+    if not all(data.get(k) == v for k, v in expected.items()):
+        return None
+    return data
 
 
-def _write_hydrate_stamp(work_dir: Path, contract: ProjectContract) -> None:
+def _hydrate_stamp_matches(work_dir: Path, contract: ProjectContract) -> bool:
+    """True iff the recorded warm-hydration stamp matches lockfile/path/python/config AND the venv interpreter
+    still exists (so a full `uv sync` can be safely skipped)."""
+    return _read_hydrate_stamp(work_dir, contract) is not None
+
+
+def _write_hydrate_stamp(
+    work_dir: Path,
+    contract: ProjectContract,
+    *,
+    editable_root_verified: bool | None = None,
+    env_reparse_info: tuple[dict[str, str], dict[str, dict[str, Any]]] | None = None,
+) -> None:
     stamp = work_dir / ".venv" / ".oh-bros-hydrate.stamp"
-    write_text_atomic(stamp, json.dumps(_hydrate_stamp_payload(work_dir, contract), indent=2, ensure_ascii=False))
+    payload = _hydrate_stamp_payload(
+        work_dir,
+        contract,
+        editable_root_verified=editable_root_verified,
+        env_reparse_info=env_reparse_info,
+    )
+    write_text_atomic(stamp, json.dumps(payload, indent=2, ensure_ascii=False))
 
 
 # ── Path normalization helpers ──────────────────────────────────────────────
@@ -214,6 +261,15 @@ def _entry_signature(hasher: Any, label: str, st: os.stat_result) -> None:
         hasher.update(b"\0")
 
 
+def _is_reparse_stat(st: os.stat_result) -> bool:
+    """Link/reparse verdict directly from an `lstat`/`DirEntry.stat(follow_symlinks=False)` result."""
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    if IS_WINDOWS:
+        return bool(getattr(st, "st_file_attributes", 0) & 0x0400)  # FILE_ATTRIBUTE_REPARSE_POINT
+    return False
+
+
 def _compute_venv_manifest_digest(work_dir: Path) -> str:
     """Fast, deterministic fingerprint of the hydrated `.venv` contents.
 
@@ -221,6 +277,10 @@ def _compute_venv_manifest_digest(work_dir: Path) -> str:
     `site-packages` recursively by `(rel_path, size, mtime_ns)`. The warm-hydration stamp itself
     and `__pycache__` directories (and their contents) are excluded; standalone `.pyc`/`.pyo`
     modules outside `__pycache__` remain hashed so sourceless bytecode changes invalidate warm hits.
+
+    Every directory is enumerated with a single `os.scandir` pass and each entry is classified from
+    `DirEntry.stat(follow_symlinks=False)` (which carries `st_file_attributes` on Windows), so no
+    redundant `Path`/`os.lstat` call is made per file.
     """
     hasher = hashlib.sha256()
     venv = work_dir / ".venv"
@@ -241,17 +301,17 @@ def _compute_venv_manifest_digest(work_dir: Path) -> str:
     bindir = worktree_venv_bin(work_dir)
     if bindir.is_dir() and not is_reparse_or_symlink(bindir):
         try:
-            entries = sorted(bindir.iterdir(), key=lambda p: p.name)
+            with os.scandir(bindir) as it:
+                for de in sorted(it, key=lambda e: e.name):
+                    if de.name == "__pycache__":
+                        continue
+                    try:
+                        st = de.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    _entry_signature(hasher, f"bin/{de.name}", st)
         except OSError:
-            entries = []
-        for entry in entries:
-            if entry.name == "__pycache__":
-                continue
-            try:
-                st = os.lstat(entry)
-            except OSError:
-                continue
-            _entry_signature(hasher, f"bin/{entry.name}", st)
+            pass
 
     site_packages_dirs: list[Path] = [venv / "site-packages", venv / "Lib" / "site-packages", venv / "lib" / "site-packages"]
     try:
@@ -290,9 +350,8 @@ def _compute_venv_manifest_digest(work_dir: Path) -> str:
                 rel_label = f"{cur_prefix}/{name}"
                 if stat.S_ISDIR(st.st_mode):
                     _entry_signature(hasher, rel_label, st)
-                    entry_path = Path(de.path)
-                    if not is_reparse_or_symlink(entry_path):
-                        subdirs.append((entry_path, rel_label))
+                    if not _is_reparse_stat(st):
+                        subdirs.append((Path(de.path), rel_label))
                 elif stat.S_ISLNK(st.st_mode):
                     _entry_signature(hasher, rel_label, st)
                 elif stat.S_ISREG(st.st_mode):
@@ -800,6 +859,12 @@ def hydrate_workspace(
     contract = contract or load_project_contract(project_root)
     result = HydrationResult()
     hcfg = contract.hydration
+    # Stamp state shared by the Python hydration block and the final env-link collection pass.
+    stamp_dirty = False
+    editable_root_verified = False
+    stamp_env_info: tuple[dict[str, str], dict[str, dict[str, Any]]] | None = None
+    py_hydration_active = False
+    warm_hit = False
 
     if hcfg.mode == "none":
         return result
@@ -811,6 +876,7 @@ def hydrate_workspace(
         if py_strat == "uv_sync" or (py_strat == "auto" and has_uv_lock):
             uv_bin = shutil.which("uv")
             if uv_bin:
+                py_hydration_active = True
                 if is_reparse_or_symlink(work_dir / ".venv"):
                     result.ok = False
                     result.error = (
@@ -820,9 +886,20 @@ def hydrate_workspace(
                     return result
                 # Isolated env: an inherited UV_PROJECT_ENVIRONMENT / VIRTUAL_ENV would make uv sync into (and
                 # re-point) a SHARED environment instead of `<work_dir>/.venv`.
-                if _hydrate_stamp_matches(work_dir, contract):
-                    # Warm hit: dependencies already synced into this exact fixed-path worktree.
+                stamp_data = _read_hydrate_stamp(work_dir, contract)
+                warm_hit = stamp_data is not None
+                if warm_hit:
+                    # Warm hit: dependencies already synced into this exact fixed-path worktree. Reuse the
+                    # link metadata recorded when the stamp was written (a second full env walk is redundant).
                     result.steps_run.append("uv_sync:warm_hit")
+                    assert stamp_data is not None
+                    raw_targets = stamp_data.get("allowed_reparse_targets")
+                    raw_identities = stamp_data.get("allowed_reparse_target_identities")
+                    if isinstance(raw_targets, dict) and isinstance(raw_identities, dict):
+                        stamp_env_info = (
+                            {str(k): str(v) for k, v in raw_targets.items()},
+                            {str(k): dict(v) for k, v in raw_identities.items() if isinstance(v, dict)},
+                        )
                 else:
                     sync_env = build_isolated_env(work_dir=work_dir, project_root=project_root)
                     try:
@@ -842,16 +919,22 @@ def hydrate_workspace(
                         result.error = f"Python uv sync failed: {(res.stderr or res.stdout).strip()[:300]}"
                         return result
                     result.steps_run.append("python:uv_sync")
-                    _write_hydrate_stamp(work_dir, contract)
+                    stamp_dirty = True
                 if hcfg.python.verify_editable_root:
-                    ok_root, detail = verify_python_editable_root(
-                        work_dir, hcfg.python.package_import_name, project_root=project_root
-                    )
-                    if not ok_root:
-                        result.ok = False
-                        result.error = detail
-                        return result
-                    result.steps_run.append("python:editable_root_verified")
+                    if warm_hit and stamp_data is not None and stamp_data.get("editable_root_verified") is True:
+                        editable_root_verified = True
+                        result.steps_run.append("python:editable_root_verified")
+                    else:
+                        ok_root, detail = verify_python_editable_root(
+                            work_dir, hcfg.python.package_import_name, project_root=project_root
+                        )
+                        if not ok_root:
+                            result.ok = False
+                            result.error = detail
+                            return result
+                        editable_root_verified = True
+                        stamp_dirty = True
+                        result.steps_run.append("python:editable_root_verified")
 
         # 2. Node hydration
         node_strat = hcfg.node.strategy
@@ -963,6 +1046,10 @@ def hydrate_workspace(
             result.ok = False
             result.error = "Node dependency hydration timed out after 180s."
             return result
+        if any(step.startswith("node:") for step in result.steps_run):
+            # A link may have been created/changed after the stamp's cached walk: recollect (fail-closed).
+            stamp_env_info = None
+            stamp_dirty = True
 
         # 3. Rust isolated CARGO_TARGET_DIR
         if hcfg.rust.isolated_target_dir and (work_dir / "Cargo.toml").exists():
@@ -987,6 +1074,10 @@ def hydrate_workspace(
             result.error = f"Custom hydration cmd `{cmd}` failed: {(res.stderr or res.stdout).strip()[:300]}"
             return result
         result.steps_run.append(f"custom:{cmd[:40]}")
+    if hcfg.custom_commands:
+        # Custom commands can create links anywhere in the worktree; never trust the stamp's cached walk.
+        stamp_env_info = None
+        stamp_dirty = True
 
     # 5. Explicitly allowlisted non-secret config files (NEVER copies `.env` by default!)
     if contract.env_files_copy_allowlist:
@@ -1021,8 +1112,13 @@ def hydrate_workspace(
                     result.copied_env_files.append(clean_rel)
 
     # 6. Record all links inside real hydrated `.venv/`, `node_modules/`, `.oh-bros-cargo-target/`
-    #    ONLY when full target identity capture succeeded.
-    env_targets, env_identities = _collect_env_reparse_info(work_dir)
+    #    ONLY when full target identity capture succeeded. A warm hit reuses the walk cached in its stamp.
+    if stamp_env_info is not None:
+        env_targets, env_identities = stamp_env_info
+    else:
+        env_targets, env_identities = _collect_env_reparse_info(work_dir)
+        if warm_hit and py_hydration_active:
+            stamp_dirty = True  # old stamp without cached link metadata -> upgrade it
     for rel, target_norm in env_targets.items():
         ident = env_identities.get(rel)
         if not target_norm or ident is None:
@@ -1031,6 +1127,15 @@ def hydrate_workspace(
             result.allowed_reparse.add(rel)
             result.allowed_reparse_targets[rel] = target_norm
             result.allowed_reparse_target_identities[rel] = ident
+
+    # The stamp is written only after every guard (including editable-root verification) succeeded.
+    if stamp_dirty and py_hydration_active and (work_dir / ".venv").is_dir():
+        _write_hydrate_stamp(
+            work_dir,
+            contract,
+            editable_root_verified=editable_root_verified,
+            env_reparse_info=(env_targets, env_identities),
+        )
 
     # Persist manifest OUTSIDE worktree so it never pollutes git diff
     manifest_path = attempt_dir / "hydration_manifest.json"
