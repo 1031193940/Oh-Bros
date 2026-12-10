@@ -104,29 +104,46 @@ function phaseTimingEntries(timings?: PhaseTimings | null): FlameEntry[] {
   if (!timings || typeof timings !== "object") return [];
   const rawTtft = positiveSeconds(timings.ttft_s);
   const rawExec = positiveSeconds(timings.agent_exec_s);
+  const rawSpawn = positiveSeconds(timings.spawn_s);
   const isBuffered = isBufferedOutput(timings);
-  const ttftSeg = rawExec > 0 ? Math.min(rawTtft, rawExec) : rawTtft;
-  const execSeg = Math.max(0, rawExec - ttftSeg);
+  // spawn_s starts at process spawn, so it is already contained in ttft_s (spawn -> first token)
+  // and in agent_exec_s (spawn -> completion). Carve it out of those segments instead of counting it twice.
+  const spawnSeg = rawExec > 0 ? Math.min(rawSpawn, rawExec) : rawSpawn;
+  const ttftTotal = rawExec > 0 ? Math.min(rawTtft, rawExec) : rawTtft;
+  const ttftSeg = isBuffered ? 0 : Math.max(0, ttftTotal - spawnSeg);
+  const execSeg = isBuffered
+    ? Math.max(0, rawExec - spawnSeg)
+    : Math.max(0, rawExec - Math.max(ttftTotal, spawnSeg));
   const items: FlameEntry[] = [];
   for (const [key, zh, label] of FLAME_PHASES) {
     const raw = positiveSeconds(timings[key]);
     if (raw <= 0) continue;
     let value = raw;
     let title = `${zh}: ${raw.toFixed(2)}s`;
-    if (key === "ttft_s") {
+    if (key === "spawn_s") {
+      value = spawnSeg;
+      title = `进程启动: ${spawnSeg.toFixed(2)}s`;
+    } else if (key === "ttft_s") {
       if (isBuffered) continue;
       value = ttftSeg;
-      title = `首字等待: ${ttftSeg.toFixed(2)}s`;
+      title =
+        spawnSeg > 0
+          ? `首字等待（启动后）: ${ttftSeg.toFixed(2)}s（首字总计 ${ttftTotal.toFixed(2)}s）`
+          : `首字等待: ${ttftSeg.toFixed(2)}s`;
     } else if (key === "agent_exec_s") {
+      value = execSeg;
       if (isBuffered) {
-        value = raw;
-        title = `模型执行（非流式输出缓冲）: ${raw.toFixed(2)}s`;
+        title =
+          spawnSeg > 0
+            ? `模型执行（非流式输出缓冲，不含启动）: ${execSeg.toFixed(2)}s（总执行 ${raw.toFixed(2)}s）`
+            : `模型执行（非流式输出缓冲）: ${raw.toFixed(2)}s`;
       } else {
-        value = execSeg;
         title =
           ttftSeg > 0
-            ? `模型执行（首字后）: ${execSeg.toFixed(2)}s（总执行 ${raw.toFixed(2)}s）`
-            : `模型执行: ${raw.toFixed(2)}s`;
+            ? `模型执行（首字后${spawnSeg > 0 ? "，不含启动" : ""}）: ${execSeg.toFixed(2)}s（总执行 ${raw.toFixed(2)}s）`
+            : spawnSeg > 0
+              ? `模型执行（不含启动）: ${execSeg.toFixed(2)}s（总执行 ${raw.toFixed(2)}s）`
+              : `模型执行: ${raw.toFixed(2)}s`;
       }
     }
     if (value <= 0) continue;
@@ -193,9 +210,11 @@ function PhaseFlame({ timings }: { timings?: PhaseTimings | null }) {
             className="pill pill-transport"
             data-transport={timings.agent_transport}
             title={
-              timings.pool_miss_reason
-                ? `传输: ${timings.agent_transport}（连接池未命中: ${timings.pool_miss_reason}）`
-                : `传输: ${timings.agent_transport}`
+              timings.pool_miss_reason === "warm_hit"
+                ? `传输: ${timings.agent_transport}（连接池已命中）`
+                : timings.pool_miss_reason
+                  ? `传输: ${timings.agent_transport}（连接池未命中: ${timings.pool_miss_reason}）`
+                  : `传输: ${timings.agent_transport}`
             }
           >
             传输 {timings.agent_transport}

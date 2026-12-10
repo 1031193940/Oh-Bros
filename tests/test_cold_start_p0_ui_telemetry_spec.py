@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
+import re
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 from oh_bros.ui import service
+
+ROOT = Path(__file__).resolve().parents[1]
+DASHBOARD_HTML = ROOT / "src" / "oh_bros" / "assets" / "ui" / "dashboard.html"
+MONITOR_TSX = ROOT / "frontend" / "src" / "Monitor.tsx"
 
 
 class _LedgerStub:
@@ -177,3 +183,31 @@ def test_task_phase_timings_clamps_observation_strings_and_isolates_stale_attemp
         "pool_miss_reason": "y" * 64,
     }
     assert view.ledger.calls == ["t-p06"]
+
+
+def test_shipped_dashboard_is_strict_csp_small_and_spawn_aware() -> None:
+    html = DASHBOARD_HTML.read_text("utf-8")
+    assert len(html.encode("utf-8")) < 2**20
+    assert "default-src 'none'" in html
+    assert "script-src 'sha256-" in html
+    assert "'unsafe-eval'" not in html
+    assert "'unsafe-inline'" not in html
+    assert re.search(r"\sstyle=", html) is None
+
+    # A warm pool hit is a connected transport, not a miss whose reason happens to be warm_hit.
+    assert "连接池已命中" in html
+    assert "连接池未命中: " in html
+    # Spawn-aware segments/tooltips shipped in the bundle.
+    assert "首字等待（启动后）" in html
+    assert "首字总计" in html
+    assert "模型执行（非流式输出缓冲，不含启动）" in html
+
+    # The build must partition ttft/exec around spawn rather than adding spawn on top of both.
+    source = " ".join(MONITOR_TSX.read_text("utf-8").split())
+    assert 'timings.pool_miss_reason === "warm_hit"' in source
+    assert "const spawnSeg = rawExec > 0 ? Math.min(rawSpawn, rawExec) : rawSpawn;" in source
+    assert "const ttftSeg = isBuffered ? 0 : Math.max(0, ttftTotal - spawnSeg);" in source
+    assert (
+        "const execSeg = isBuffered ? Math.max(0, rawExec - spawnSeg) "
+        ": Math.max(0, rawExec - Math.max(ttftTotal, spawnSeg));"
+    ) in source
