@@ -17,6 +17,7 @@ import pytest
 from oh_bros import bench_suites
 from oh_bros.bench import VALID_SUITES
 from oh_bros.cli import build_parser
+from oh_bros.setup_cmd import PLUGIN_SKILL_NAMES
 from oh_bros.storage.sqlite_ledger import SCHEMA_VERSION
 from oh_bros.ui.app_tools import UI_TOOL_NAMES
 
@@ -26,7 +27,7 @@ MCP_SERVER_PY = REPO_ROOT / "src" / "oh_bros" / "mcp_server.py"
 APP_TOOLS_PY = REPO_ROOT / "src" / "oh_bros" / "ui" / "app_tools.py"
 PLUGIN_DIR = REPO_ROOT / "plugins" / "oh-bros"
 PACKAGED_PLUGIN_DIR = REPO_ROOT / "src" / "oh_bros" / "assets" / "plugin"
-DOC_SURFACES = ("rules/AGENTS.md", "skills/orchestrate/SKILL.md", "skills/review/SKILL.md")
+DOC_SURFACES = ("rules/AGENTS.md", *(f"skills/{name}/SKILL.md" for name in PLUGIN_SKILL_NAMES))
 OH_BROS_TOKEN_RE = re.compile(r"\boh_bros_[a-z0-9_]+\b")
 
 
@@ -126,7 +127,7 @@ def test_plugin_docs_concrete_ui_tool_identifiers_registered(rel: str) -> None:
 
 def test_orchestrate_skill_documents_non_deferred_write_task_finalization() -> None:
     """Reverting the Item 1 clarification (read-only accept is a no-op) must fail this drift test."""
-    text = (PLUGIN_DIR / "skills/orchestrate/SKILL.md").read_text(encoding="utf-8")
+    text = (PLUGIN_DIR / "skills/bros-orchestrate/SKILL.md").read_text(encoding="utf-8")
     assert "`integrate_batch` is NOT a standalone interactive MCP tool" in text
     assert "non-deferred final **write-task**" in text
     assert 'oh_bros_decide(decision="accept", defer_integration_verify=False)' in text
@@ -134,3 +135,52 @@ def test_orchestrate_skill_documents_non_deferred_write_task_finalization() -> N
         "accepting a read-only task produces no new merge and triggers 0 integration checks per `integrator.py`"
         in text
     )
+
+
+def test_plugin_skills_dirs_match_plugin_skill_names_without_legacy_dirs() -> None:
+    """Both the source and packaged plugin must carry exactly the 6 `bros-*` skills and no legacy dirs."""
+    for base in (PLUGIN_DIR, PACKAGED_PLUGIN_DIR):
+        skills_root = base / "skills"
+        assert skills_root.is_dir(), f"skills dir missing: {skills_root}"
+        names = {entry.name for entry in skills_root.iterdir() if entry.is_dir()}
+        assert names == set(PLUGIN_SKILL_NAMES), f"skill set drift under {skills_root}"
+        for legacy in ("orchestrate", "review"):
+            assert not (skills_root / legacy).exists(), f"legacy skill dir still present: {skills_root / legacy}"
+
+
+@pytest.mark.parametrize("skill", PLUGIN_SKILL_NAMES)
+def test_skill_frontmatter_name_matches_dir_and_has_no_stale_skill_tokens(skill: str) -> None:
+    text = (PLUGIN_DIR / "skills" / skill / "SKILL.md").read_text(encoding="utf-8")
+    match = re.search(r"^name:\s*(\S+)\s*$", text, re.MULTILINE)
+    assert match is not None, f"{skill}: missing YAML frontmatter `name:`"
+    assert match.group(1) == skill, f"{skill}: frontmatter name {match.group(1)!r} does not match directory"
+    for stale in ("oh-bros-orchestrate", "oh-bros-review"):
+        assert stale not in text, f"{skill} still references stale skill id `{stale}`"
+
+
+def test_bros_why_documents_record_based_investigation() -> None:
+    text = (PLUGIN_DIR / "skills/bros-why/SKILL.md").read_text(encoding="utf-8")
+    assert "git log" in text and "gh pr view" in text  # commits & PRs are harvested first
+    assert "**Direct Record**" in text
+    assert "**Inferences**" in text
+
+
+def test_bros_how_documents_read_only_exploration_and_bros_why_redirect() -> None:
+    text = (PLUGIN_DIR / "skills/bros-how/SKILL.md").read_text(encoding="utf-8")
+    assert "Strictly read-only: never modify code" in text
+    assert "`bros-why`" in text
+
+
+def test_bros_arena_documents_best_of_n_checklist_competing_group_and_hidden_rubric() -> None:
+    text = (PLUGIN_DIR / "skills/bros-arena/SKILL.md").read_text(encoding="utf-8")
+    assert "`Frame` → `Fan out` → `Cross-judge` → `Pick` → `Graft` → `Verify`" in text
+    assert "competing_group" in text
+    assert "strictly hidden" in text
+
+
+def test_bros_interrogate_documents_report_only_verified_findings() -> None:
+    text = (PLUGIN_DIR / "skills/bros-interrogate/SKILL.md").read_text(encoding="utf-8")
+    assert "Report-only" in text
+    assert "Independently verify EVERY claim" in text
+    assert "dropped counts" in text and "reasons" in text
+    assert "Contrast with `bros-review`" in text

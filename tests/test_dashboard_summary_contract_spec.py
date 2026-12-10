@@ -13,6 +13,7 @@ import yaml
 
 from oh_bros.contracts import AgentRecord, ModelOption, TaskBrief, normalize_task_summary
 from oh_bros.paths import resolve_paths
+from oh_bros.setup_cmd import PLUGIN_SKILL_NAMES
 from oh_bros.storage.sqlite_ledger import ConflictError, Ledger
 from oh_bros.workspace.feature_partitioner import ContractStageSpec, ModuleSlice
 
@@ -206,7 +207,7 @@ def test_claude_auth_remediation():
     assert "`claude auth login`" in priors["agents"]["claude-code"]["remediation_auth"]
 
 
-@pytest.mark.parametrize("skill", ["orchestrate", "review"])
+@pytest.mark.parametrize("skill", PLUGIN_SKILL_NAMES)
 def test_summary_guidance_is_packaged_verbatim(skill):
     relative = Path("skills") / skill / "SKILL.md"
     source = (ROOT / "plugins/oh-bros" / relative).read_bytes()

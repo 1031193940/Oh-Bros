@@ -27,6 +27,18 @@ from oh_bros.routing.router import Router
 from oh_bros.storage.sqlite_ledger import Ledger, pid_is_alive
 from oh_bros.workspace.isolation import is_reparse_or_symlink
 
+# Skills bundled into the installed plugin (single source of truth for setup, docs & tests).
+PLUGIN_SKILL_NAMES: tuple[str, ...] = (
+    "bros-orchestrate",
+    "bros-review",
+    "bros-why",
+    "bros-how",
+    "bros-arena",
+    "bros-interrogate",
+)
+# Obsolete pre-rename skill dirs removed during in-place setup/upgrade.
+_LEGACY_SKILL_DIRS: tuple[str, ...] = ("orchestrate", "review")
+
 
 def _resolve_installed_executables() -> tuple[str, list[str], str, str]:
     """Resolve absolute paths for `(mcp_command, mcp_args, cli_path, python_path)` cleanly across OSes.
@@ -78,13 +90,28 @@ def _copy_plugin_assets(
         "plugin.json",
         "hook_shim.py",
         "rules/AGENTS.md",
-        "skills/orchestrate/SKILL.md",
-        "skills/review/SKILL.md",
+        *(f"skills/{name}/SKILL.md" for name in PLUGIN_SKILL_NAMES),
     ):
         src = plugin_root.joinpath(rel)
         target = dest_dir / rel
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
+
+    # Remove obsolete legacy skill dirs during in-place setup/upgrade. Fail closed:
+    # only real directories are removed, never symlinks/junctions/reparse points.
+    skills_root = dest_dir / "skills"
+    try:
+        skills_root_safe = skills_root.is_dir() and not is_reparse_or_symlink(skills_root)
+    except OSError:
+        skills_root_safe = False
+    if skills_root_safe:
+        for legacy in _LEGACY_SKILL_DIRS:
+            legacy_dir = skills_root / legacy
+            try:
+                if legacy_dir.is_dir() and not is_reparse_or_symlink(legacy_dir):
+                    _safe_remove_tree(legacy_dir)
+            except OSError:
+                continue
 
     # Render mcp_config.json (propagate OH_BROS_DATA_DIR ONLY when explicitly set in os.environ)
     server_cfg: dict[str, Any] = {

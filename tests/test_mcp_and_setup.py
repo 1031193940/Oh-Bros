@@ -12,11 +12,12 @@ from oh_bros import mcp_server
 from oh_bros.contracts import TaskBrief
 from oh_bros.paths import OhBrosPaths, resolve_paths
 from oh_bros.runner import execute_task
-from oh_bros.setup_cmd import clean_safe_worktrees, run_setup, run_uninstall
+from oh_bros.setup_cmd import PLUGIN_SKILL_NAMES, clean_safe_worktrees, run_setup, run_uninstall
 from oh_bros.storage.artifacts import MCP_MAX_BYTES, cap_mcp_json
 from oh_bros.storage.sqlite_ledger import Ledger
 from oh_bros.workspace.isolation import (
     cleanup_workspace,
+    is_reparse_or_symlink,
     observe_workspace_changes,
     prepare_isolated_workspace,
 )
@@ -166,8 +167,10 @@ def test_setup_and_uninstall_purge_zero_residue(tmp_path: Path, monkeypatch) -> 
     assert (plugin_dir / "mcp_config.json").exists()
     assert (plugin_dir / "hooks.json").exists()
     assert (plugin_dir / "rules" / "AGENTS.md").exists()
-    assert (plugin_dir / "skills" / "orchestrate" / "SKILL.md").exists()
-    assert (plugin_dir / "skills" / "review" / "SKILL.md").exists()
+    for skill in PLUGIN_SKILL_NAMES:
+        assert (plugin_dir / "skills" / skill / "SKILL.md").exists()
+    for legacy in ("orchestrate", "review"):
+        assert not (plugin_dir / "skills" / legacy).exists()
 
     # Also test generic-mcp snippet output
     gen_res = run_setup(host="generic-mcp", probe=False, paths=paths)
@@ -181,6 +184,50 @@ def test_setup_and_uninstall_purge_zero_residue(tmp_path: Path, monkeypatch) -> 
     assert not paths.config_dir.exists()
     assert not paths.cache_dir.exists()
     assert not paths.default_worktree_root.exists()
+
+
+def test_setup_removes_legacy_skill_dirs_but_preserves_reparse_flagged_dirs(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """In-place setup/upgrade deletes legacy `orchestrate`/`review` skill dirs and installs
+    all 6 `bros-*` skills, but NEVER removes a legacy dir flagged as a symlink/junction."""
+    paths = OhBrosPaths(
+        data_dir=tmp_path / "data",
+        config_dir=tmp_path / "config",
+        cache_dir=tmp_path / "cache",
+        db_path=tmp_path / "data" / "oh-bros.sqlite",
+        runs_dir=tmp_path / "data" / "runs",
+        default_worktree_root=tmp_path / "wt",
+        global_plugin_dir=tmp_path / "plugins" / "oh-bros",
+    )
+    plugin_dir = paths.global_plugin_dir
+    skills_root = plugin_dir / "skills"
+    for legacy in ("orchestrate", "review"):
+        legacy_dir = skills_root / legacy
+        legacy_dir.mkdir(parents=True)
+        (legacy_dir / "SKILL.md").write_text(f"legacy {legacy}\n", encoding="utf-8")
+
+    setup_res = run_setup(host="antigravity", scope="global", probe=False, paths=paths)
+    assert Path(setup_res["plugin_dir"]) == plugin_dir
+    for skill in PLUGIN_SKILL_NAMES:
+        assert (skills_root / skill / "SKILL.md").exists()
+    for legacy in ("orchestrate", "review"):
+        assert not (skills_root / legacy).exists()
+
+    # Deterministic cross-platform coverage: a legacy dir flagged by is_reparse_or_symlink
+    # (e.g. a Windows junction or POSIX symlink) must be left untouched by upgrades.
+    flagged = skills_root / "review"
+    flagged.mkdir()
+    (flagged / "SKILL.md").write_text("do not delete\n", encoding="utf-8")
+
+    def fake_is_reparse(path):
+        if Path(path) == flagged:
+            return True
+        return is_reparse_or_symlink(path)
+
+    monkeypatch.setattr("oh_bros.setup_cmd.is_reparse_or_symlink", fake_is_reparse)
+    run_setup(host="antigravity", scope="global", probe=False, paths=paths)
+    assert (flagged / "SKILL.md").read_text(encoding="utf-8") == "do not delete\n"
 
 
 def test_read_only_workspace_violation_detection(tmp_path: Path) -> None:

@@ -38,6 +38,19 @@ oh-bros doctor --probe
 - **M2 Quality, Isolation & Safe Integration Pipeline**: Parallel write-scope locks + cross-run overlap warnings, `.oh-bros.yaml` dependency hydration with Python editable false-green guard, baseline differential verification + frozen-test anti-tampering overlay, out-of-scope auto-archive & revert, topological integration worktree merge, sanitized cross-family blind review (`integration` / `workspace_diff` / `task_id`), `clean_base` / `carry_diff` reroute handoff, explicit user-confirmed `oh-bros apply` / `oh-bros rollback` with cross-process repo lock, and Player-Coach soft lifecycle Hook guardrails.
 - **DSH Cordis Isolation**: Per-attempt `--patch <overlay.yml>` isolation with Desktop credential reuse and `oh-bros calibrate dsh` session-resume verification.
 
+## Plugin Skills (`bros-*`)
+
+`oh-bros setup` bundles six `bros-*` skills into the plugin, each with a clear boundary:
+
+- **`bros-orchestrate`** — the default orchestration workflow: discovery, triage, parallel workers / DAGs, evidence adjudication, blind review, and safe delivery for any code change.
+- **`bros-review`** — independent cross-family blind code review of candidate, integration, and workspace diffs; the release gate that earns `review_ok` before `oh-bros apply`.
+- **`bros-why`** — historical record investigation (commits, PRs, docs/ADRs) answering *why* code or a decision looks the way it does; separates the direct record from explicitly labeled inferences.
+- **`bros-how`** — strictly read-only runtime architecture walkthroughs and placement/ownership questions, building a senior-engineer mental model (historical rationale redirects to `bros-why`).
+- **`bros-arena`** — best-of-N competing synthesis: N cross-family flagship candidates solve one locked brief (`competing_group`), an independent cross-judge scores them against a strictly hidden rubric, and the orchestrator picks a base, grafts the best losing ideas, and verifies.
+- **`bros-interrogate`** — adversarial multi-agent falsification of designs/RFCs/plans/code changes; every finding is independently verified against real code/execution, dropped claims are counted with reasons, and output is strictly report-only (never satisfies `review_ok`; contrasts with `bros-review`).
+
+On in-place setup/upgrade, obsolete legacy `orchestrate` / `review` skill directories left by older installs are removed automatically; symlink- or junction-flagged paths are never touched.
+
 ## Dashboard (MCP App)
 
 `oh_bros_dashboard` opens the native Oh-Bros MCP App (`ui://oh-bros/dashboard.html`) in the Antigravity sidebar (`global` entrypoint) and side pane (`aux_pane`). It shows live workers (phase, active tools, leases, FIFO queue position), runs and tasks with decide/apply/rollback actions, the agent roster with `[blocked]` tiers, probes and breakers, and a preferences/`machine.yaml` editor with a routing dry-run. All arguments are optional (`run_id`, `tab`). The model receives a short text summary, and the app receives the full snapshot.
