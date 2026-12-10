@@ -3537,7 +3537,11 @@ def _run_claimed_attempt(
         context_pack_markdown = ""
         pack_brief = _prepare_context_pack_brief(brief, review_meta=review_meta, all_checks=all_checks)
         # A bare read-only inspection has nothing to pack; building it only pays stat/walk costs.
-        skip_context_pack = is_read_only and not brief.files and not brief.write_scope and not all_checks
+        # Judge the ACTUAL pack brief: VERIFY_REVIEW `review_paths` populate `pack_brief.files`, so
+        # a raw `brief` without files must never skip its ContextPack.
+        skip_context_pack = pack_brief is None or (
+            is_read_only and not pack_brief.files and not pack_brief.write_scope and not all_checks
+        )
         # A pooled/new Git worktree at `base_commit` is pristine by construction (no carried edits, no
         # resumed directory), so the pack builder can trust that instead of spawning `git status`.
         assume_clean = bool(
@@ -4251,6 +4255,15 @@ def _run_claimed_attempt(
                             spawn_ref_ts = min(spawn_ref_ts, io_state.first_event_ts)
                         if spawn_ref_ts is None and not output_buffered:
                             spawn_ref_ts = io_state.first_event_ts
+                        if (
+                            output_buffered
+                            and spawn_ref_ts is not None
+                            and cli_round_s >= 5.0
+                            and abs(spawn_ref_ts - cli_exit_ts) <= 1.0
+                        ):
+                            # A pipe-buffered CLI flushes `session_started` together with content at
+                            # process exit: that timestamp is turn time, never spawn latency.
+                            spawn_ref_ts = None
                         if not spawn_recorded and spawn_ref_ts is not None:
                             spawn_s = _non_neg_s(spawn_ref_ts - cli_spawn_ts)
                             phase_state["spawn_s"] = spawn_s

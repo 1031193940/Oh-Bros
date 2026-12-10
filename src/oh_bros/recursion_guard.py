@@ -56,7 +56,7 @@ def _configured_worktree_root(config_dir: Path) -> Path | None:
     return None
 
 
-def _candidate_worktree_roots(cwd: Path) -> list[Path]:
+def _candidate_worktree_roots(cwd: Path, resolved_cwd: Path | None = None) -> list[Path]:
     """Collect every root a worker worktree could live under, resolved lexically."""
     roots: list[Path] = []
 
@@ -78,11 +78,15 @@ def _candidate_worktree_roots(cwd: Path) -> list[Path]:
         roots.append(_lexical_abs(paths.default_worktree_root))
 
     if sys.platform == "win32":
-        drive = cwd.drive
-        if drive:
-            # Same-drive fallback used by `resolve_worktree_root`; checked lexically so a read-only
-            # cwd probe never touches the disk.
-            roots.append(_lexical_abs(f"{drive}\\{WORKTREE_DIRNAME}"))
+        drives = [cwd.drive]
+        # A cross-drive junction can make the real cwd live on another drive's worktree root.
+        if resolved_cwd is not None and resolved_cwd.drive.casefold() != cwd.drive.casefold():
+            drives.append(resolved_cwd.drive)
+        for drive in drives:
+            if drive:
+                # Drive-root fallback used by `resolve_worktree_root`; checked lexically so a
+                # read-only cwd probe never touches the disk.
+                roots.append(_lexical_abs(f"{drive}\\{WORKTREE_DIRNAME}"))
 
     return roots
 
@@ -95,15 +99,15 @@ def _cwd_inside_worker_worktree() -> bool:
         cwd = _lexical_abs(Path.cwd())
     except (OSError, RuntimeError, ValueError):
         return False
-    if WORKTREE_DIRNAME in [part.lower() for part in cwd.parts]:
-        return True
     try:
         # Read-only normalization preserves symlink/junction containment; it never writes a probe.
         resolved_cwd = cwd.resolve()
     except (OSError, RuntimeError, ValueError):
         resolved_cwd = cwd
+    if WORKTREE_DIRNAME in [part.lower() for part in resolved_cwd.parts]:
+        return True
     try:
-        roots = _candidate_worktree_roots(cwd)
+        roots = _candidate_worktree_roots(cwd, resolved_cwd)
     except Exception:  # fail closed only on evidence, never crash the guard
         return False
     for root in roots:

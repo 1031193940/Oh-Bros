@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -292,6 +293,31 @@ def test_hook_shim_keeps_core_stdlib_when_pythonpath_duplicates_it(tmp_path: Pat
     )
     assert proc.returncode == 0, proc.stderr
     assert json.loads(proc.stdout)["decision"] == "deny"
+
+
+def test_hook_shim_core_stdlib_and_origin_matching_are_exact(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prefix = tmp_path / "prefix"
+    for attr in ("prefix", "base_prefix"):
+        monkeypatch.setattr(sys, attr, str(prefix))
+    namespace = runpy.run_path(str(SHIM))
+    version_dir = f"python{sys.version_info[0]}.{sys.version_info[1]}"
+    is_core = namespace["_is_core_stdlib_path"]
+    assert is_core(str(prefix / "lib" / version_dir))
+    assert is_core(str(prefix / "lib")) and is_core(str(prefix / f"python{sys.version_info[0]}{sys.version_info[1]}.zip"))
+    assert not is_core(str(prefix / "lib" / "python-tools"))  # no arbitrary `python*` prefix match
+    assert not is_core(str(prefix / "lib" / "python3.99"))
+    # A differently-cased path inside the CWD must still be recognized as the CWD itself.
+    origin = tmp_path / "Repo" / "pkg"
+    origin.mkdir(parents=True)
+    monkeypatch.setattr(namespace["os"], "getcwd", lambda: str(tmp_path / "repo"))
+    monkeypatch.setattr(namespace["os"].path, "normcase", str.lower)  # Windows-style comparison
+    monkeypatch.setattr(
+        namespace["importlib"].util, "find_spec",
+        lambda name: SimpleNamespace(origin=str(origin / "__init__.py")),
+    )
+    assert namespace["_oh_bros_origin_is_safe"]() is False
 
 
 def test_hook_shim_direct_entrypoint_parses_only_the_script_argument(

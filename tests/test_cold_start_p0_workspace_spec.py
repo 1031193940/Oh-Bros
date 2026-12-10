@@ -231,6 +231,35 @@ def test_hydrate_custom_commands_never_cache_pre_command_editable_verification(
 
 
 
+def test_hydrate_node_steps_clear_pre_node_editable_root_verification(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    work = _fake_python_workspace(tmp_path)
+    put(work / "package-lock.json", "{}")
+    cfg = ProjectContract.model_validate(
+        {"hydration": {"mode": "auto", "node": {"strategy": "npm_ci"}}}
+    )
+    monkeypatch.setattr(hydrate, "resolve_paths", lambda: SimpleNamespace(cache_dir=tmp_path / "cache"))
+    monkeypatch.setattr(
+        hydrate.shutil, "which",
+        lambda name: "fixture-uv" if name == "uv" else ("fixture-npm" if name == "npm" else None),
+    )
+    monkeypatch.setattr(
+        hydrate, "_run_cmd", lambda argv, *, cwd, **kw: subprocess.CompletedProcess(argv, 0, "", "")
+    )
+    monkeypatch.setattr(hydrate, "verify_python_editable_root", lambda *a, **kw: (True, "ok"))
+
+    result = hydrate.hydrate_workspace(
+        work_dir=work, project_root=work, attempt_dir=tmp_path / "attempt", read_only=False, contract=cfg,
+    )
+
+    assert result.ok and "node:npm_ci" in result.steps_run
+    stamp = json.loads((work / ".venv/.oh-bros-hydrate.stamp").read_text(encoding="utf-8"))
+    assert stamp["editable_root_verified"] is False  # `npm ci` lifecycle scripts can re-point it
+    trust = json.loads(next((tmp_path / "cache/hydrate_trust").glob("*.json")).read_text(encoding="utf-8"))
+    assert trust["editable_root_verified"] is False
+
+
 def test_hydrate_worker_stamp_cannot_forge_security_fields(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -419,6 +448,40 @@ def test_hydrate_venv_manifest_hashes_symlinked_pth_target(tmp_path: Path) -> No
     target.write_bytes(b"import v2\n")  # same size + mtime: only the target-content hash notices
     os.utime(target, ns=(st.st_atime_ns, st.st_mtime_ns))
     assert hydrate._compute_venv_manifest_digest(work) != before
+
+
+def test_hydrate_venv_manifest_never_caches_an_oversized_pth_target(tmp_path: Path) -> None:
+    work = _fake_python_workspace(tmp_path)
+    put(work / ".venv/site-packages/huge.pth", b"x" * (hydrate._PTH_HASH_MAX_BYTES + 1))
+    # An oversized target is hashed via a random nonce, so two identical trees NEVER share a warm hit.
+    assert hydrate._compute_venv_manifest_digest(work) != hydrate._compute_venv_manifest_digest(work)
+
+
+def test_hydrate_custom_commands_authorize_only_links_they_create_or_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    work = _fake_python_workspace(tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    node_modules = work / "node_modules"
+    node_modules.mkdir()
+    _directory_link(node_modules / "pre-existing", outside)
+
+    def fake_run(argv, *, cwd, **kwargs):
+        _directory_link(Path(cwd) / "node_modules" / "created", outside)  # `echo ok` happened to create one
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(hydrate, "resolve_paths", lambda: SimpleNamespace(cache_dir=tmp_path / "cache"))
+    monkeypatch.setattr(hydrate, "_run_cmd", fake_run)
+    cfg = ProjectContract.model_validate({"hydration": {"mode": "custom", "custom_commands": ["echo ok"]}})
+
+    result = hydrate.hydrate_workspace(
+        work_dir=work, project_root=work, attempt_dir=tmp_path / "attempt", read_only=False, contract=cfg,
+    )
+
+    assert result.ok
+    assert "node_modules/created" in result.allowed_reparse_targets  # changed by custom_commands
+    assert "node_modules/pre-existing" not in result.allowed_reparse_targets  # untouched external link
 
 
 def test_hydrate_venv_manifest_digest_binds_link_targets(tmp_path: Path) -> None:

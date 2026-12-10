@@ -328,14 +328,28 @@ def _is_reparse_stat(st: os.stat_result) -> bool:
     return False
 
 
+_PTH_HASH_MAX_BYTES = 4 * 1024 * 1024
+
+
 def _hash_pth_target(hasher: Any, path: str) -> None:
-    """Bind a `.pth` file's readable target bytes (mutating a symlinked target must invalidate)."""
+    """Bind a `.pth` file's readable target bytes (mutating a symlinked target must invalidate).
+
+    Oversized or unreadable targets feed a fresh random nonce instead: such a target can never be
+    cached, so a mutable `.pth` target can never reuse a stale warm hit.
+    """
     try:
-        if os.path.isfile(path) and os.path.getsize(path) <= 65536:
-            with open(path, "rb") as pth_file:
-                hasher.update(pth_file.read(65536))
+        consumed = 0
+        with open(path, "rb") as pth_file:
+            while consumed <= _PTH_HASH_MAX_BYTES:
+                chunk = pth_file.read(65536)
+                if not chunk:
+                    break
+                consumed += len(chunk)
+                hasher.update(chunk)
+        if consumed > _PTH_HASH_MAX_BYTES:
+            raise OSError("pth target exceeds hash cap")
     except OSError:
-        hasher.update(b"unreadable")
+        hasher.update(b"unhashed:" + os.urandom(8))
     hasher.update(b"\0")
 
 
@@ -1160,6 +1174,9 @@ def hydrate_workspace(
             result.error = "Node dependency hydration timed out after 180s."
             return result
         if any(step.startswith("node:") for step in result.steps_run):
+            # `npm ci` lifecycle scripts can create links and re-point the editable install: the
+            # pre-Node verdict is stale, so the Hub trust record must never cache it as verified.
+            editable_root_verified = False
             # A link may have been created/changed after the stamp's cached walk: recollect (fail-closed).
             stamp_env_info = None
             stamp_dirty = True
@@ -1173,6 +1190,9 @@ def hydrate_workspace(
             result.steps_run.append("rust:isolated_target_dir")
 
     # 4. Custom commands from .oh-bros.yaml (quote-preserving shell + isolated env + hydration extras)
+    pre_custom_targets, pre_custom_identities = (
+        _collect_env_reparse_info(work_dir) if hcfg.custom_commands else ({}, {})
+    )
     custom_env = build_isolated_env(work_dir=work_dir, project_root=project_root)
     custom_env.update(result.extra_env)
     for cmd in hcfg.custom_commands:
@@ -1245,10 +1265,8 @@ def hydrate_workspace(
             or bool(hcfg.custom_commands)
         )
         fresh_env_dirs = {
-            ".venv": "python:uv_sync" in result.steps_run or bool(hcfg.custom_commands),
-            "node_modules": bool(hcfg.custom_commands)
-            or any(step.startswith("node:") for step in result.steps_run),
-            ".oh-bros-cargo-target": bool(hcfg.custom_commands),
+            ".venv": "python:uv_sync" in result.steps_run,
+            "node_modules": any(step.startswith("node:") for step in result.steps_run),
         }
         recorded_targets = (trust_data or {}).get("allowed_reparse_targets")
         recorded_identities = (trust_data or {}).get("allowed_reparse_target_identities")
@@ -1259,6 +1277,13 @@ def hydrate_workspace(
                 continue
             ident = env_identities.get(rel)
             if ident is None:
+                continue
+            # Custom commands may authorize only links they created/changed; a read-only command
+            # (e.g. `echo ok`) must never vouch for untouched pre-existing external links.
+            if hcfg.custom_commands and (
+                pre_custom_targets.get(rel) != env_targets[rel]
+                or pre_custom_identities.get(rel) != ident
+            ):
                 continue
             recorded_ident = recorded_identities.get(rel)
             recorded_match = (

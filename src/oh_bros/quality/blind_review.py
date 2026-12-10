@@ -532,7 +532,7 @@ def _read_context_text_safe(
 
 def _read_context_text_git(
     root: Path, git_ref: str, rel: str, *, max_bytes: int = _MAX_CONTEXT_FILE_BYTES,
-    timeout_s: float = _GIT_BATCH_TIMEOUT_S,
+    timeout_s: float = _GIT_BATCH_TIMEOUT_S, state: dict[str, bool] | None = None,
 ) -> tuple[str | None, bool]:
     """Stream one committed context file with an O(1) read cap and kill timer.
 
@@ -555,7 +555,15 @@ def _read_context_text_git(
         )
         if proc.stdout is None:
             return None, False
-        timer = threading.Timer(max(0.0, timeout_s), proc.kill)
+
+        def _kill_timed_out() -> None:
+            # Flag the caller scan even when this is the last/only file: a timed-out read is a
+            # truncation, never a complete scan.
+            if state is not None:
+                state["truncated"] = True
+            proc.kill()
+
+        timer = threading.Timer(max(0.0, timeout_s), _kill_timed_out)
         timer.daemon = True
         timer.start()
         while len(data) < read_cap:
@@ -601,7 +609,9 @@ def _iter_context_texts_git_per_file(
                 if state is not None:
                     state["truncated"] = True  # remaining unread paths were never scanned
                 return  # shared batch fallback budget exhausted
-        text, _ = _read_context_text_git(root, git_ref, rel, max_bytes=max_bytes, timeout_s=timeout_s)
+        text, _ = _read_context_text_git(
+            root, git_ref, rel, max_bytes=max_bytes, timeout_s=timeout_s, state=state,
+        )
         if text is not None:
             yield rel, text
 
@@ -610,32 +620,26 @@ def _iter_context_texts_git_batch(
     root: Path, git_ref: str, rel_paths: Sequence[str], *, max_bytes: int = _MAX_CONTEXT_FILE_BYTES,
     state: dict[str, bool] | None = None,
 ) -> Generator[tuple[str, str], None, None]:
-    """Stream committed context files one at a time through ONE `git cat-file --batch`.
+    """Yield committed context files in EXACT input order through ONE `git cat-file --batch`.
 
-    Requests are `<ref>:<path>` lines; responses are parsed strictly by the advertised byte count
-    (`<oid> <type> <size>\\n<bytes>\\n`), so blob content can never be mistaken for the next header.
-    Secrets are filtered before anything is written, missing/non-blob objects are skipped, binary NUL
-    blobs are dropped, and oversized blobs are streamed and truncated to `max_bytes` rather than
-    decoded whole. Only an unexpected command-level failure falls back to per-file `git show` reads
-    for paths not yielded yet (plus deferred line-unsafe paths), keeping peak memory at one file.
+    Secrets are filtered before anything is written; missing/non-blob objects are skipped, binary NUL
+    blobs are dropped, and oversized blobs are streamed and truncated to `max_bytes`. CR/LF filenames
+    cannot be expressed on the line-delimited `--batch` protocol, so they are read in place at their
+    sorted position; any unexpected command failure falls back per-file for every unyielded path.
     """
-    requests: list[str] = []
-    deferred: list[str] = []
-    for rel in dict.fromkeys(rel_paths):
-        if not rel:
-            continue
-        if any(is_secret_filename(part) for part in rel.replace("\\", "/").split("/") if part):
-            continue
-        # `--batch` is line-delimited; LF/CR in a filename cannot be expressed safely.
-        (deferred if "\n" in rel or "\r" in rel else requests).append(rel)
+    ordered = [
+        rel for rel in dict.fromkeys(rel_paths)
+        if rel and not any(is_secret_filename(part) for part in rel.replace("\\", "/").split("/") if part)
+    ]
     limit = max(1, int(max_bytes))
-    if not requests:
-        yield from _iter_context_texts_git_per_file(
-            root, git_ref, deferred, max_bytes=limit,
-            deadline=time.monotonic() + _GIT_BATCH_TIMEOUT_S, state=state,
-        )
+    if all("\n" in rel or "\r" in rel for rel in ordered):
+        if ordered:
+            yield from _iter_context_texts_git_per_file(
+                root, git_ref, ordered, max_bytes=limit,
+                deadline=time.monotonic() + _GIT_BATCH_TIMEOUT_S, state=state,
+            )
         return
-
+    per_file_deadline: float | None = None
     # `_is_probably_binary` inspects the first 8000 bytes, which must survive even a tiny `max_bytes`.
     probe = max(limit, 8000)
     yielded: set[str] = set()
@@ -670,7 +674,23 @@ def _iter_context_texts_git_batch(
         timer.daemon = True
         timer.start()
 
-        for rel in requests:
+        for rel in ordered:
+            if "\n" in rel or "\r" in rel:
+                # CR/LF names cannot go through `--batch`: read in place, sharing one fallback budget.
+                if per_file_deadline is None:
+                    per_file_deadline = time.monotonic() + _GIT_BATCH_TIMEOUT_S
+                remaining = min(_GIT_BATCH_TIMEOUT_S, per_file_deadline - time.monotonic())
+                if remaining <= 0:
+                    if state is not None:
+                        state["truncated"] = True  # this and every later path were never scanned
+                    return
+                text, _ = _read_context_text_git(
+                    root, git_ref, rel, max_bytes=limit, timeout_s=remaining, state=state,
+                )
+                if text is not None:
+                    yielded.add(rel)
+                    yield rel, text
+                continue
             # Flush per request: never fill the input pipe while git is blocked writing a large blob.
             stdin.write(f"{git_ref}:{rel}\n".encode("utf-8", errors="surrogateescape"))
             stdin.flush()
@@ -732,18 +752,12 @@ def _iter_context_texts_git_batch(
                     except OSError:
                         pass
     if not ok:
-        unread = [rel for rel in requests if rel not in yielded]
-        # One shared fallback deadline: N stalled `git show` reads must never cost N * timeout.
-        deadline = time.monotonic() + _GIT_BATCH_TIMEOUT_S
+        unread = [rel for rel in ordered if rel not in yielded]
+        if per_file_deadline is None:
+            per_file_deadline = time.monotonic() + _GIT_BATCH_TIMEOUT_S
         yield from _iter_context_texts_git_per_file(
-            root, git_ref, list(dict.fromkeys([*unread, *deferred])), max_bytes=limit, deadline=deadline,
-            state=state,
-        )
-        return
-    if deferred:
-        yield from _iter_context_texts_git_per_file(
-            root, git_ref, deferred, max_bytes=limit, deadline=time.monotonic() + _GIT_BATCH_TIMEOUT_S,
-            state=state,
+            root, git_ref, list(dict.fromkeys(unread)), max_bytes=limit,
+            deadline=per_file_deadline, state=state,
         )
 
 

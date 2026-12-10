@@ -128,16 +128,21 @@ def _is_interpreter_prefix_path(entry: str) -> bool:
 
 
 def _is_core_stdlib_path(entry: str) -> bool:
-    """Pure-string check for a core stdlib root (`Lib`, `DLLs`, `lib/pythonX.Y`, `python*.zip`)."""
+    """Pure-string check for THIS interpreter's exact stdlib roots (`Lib`, `DLLs`, `lib/pythonX.Y`, `pythonXY.zip`)."""
     candidate = _boot_norm(entry)
+    version_dir = f"python{sys.version_info[0]}.{sys.version_info[1]}"
+    archive = f"python{sys.version_info[0]}{sys.version_info[1]}.zip"
     for prefix in (sys.prefix, sys.base_prefix):
-        root = _boot_norm(prefix) if prefix else ""
+        if not prefix:
+            continue
+        root = _boot_norm(prefix)
         if candidate in (root + "/lib", root + "/dlls"):
             return True
-        rel = candidate[len(root) + 1:] if root and candidate.startswith(root + "/") else ""
-        if (rel.startswith("lib/python") and rel.count("/") == 1) or (
-            "/" not in rel and rel.startswith("python") and rel.endswith(".zip")
-        ):
+        if not candidate.startswith(root + "/"):
+            continue
+        rel = candidate[len(root) + 1:]
+        # Exact names only: `lib/python-tools` / `python3.99.zip` are attacker shadow dirs.
+        if rel in (f"lib/{version_dir}", archive, f"lib/{archive}"):
             return True
     return False
 
@@ -325,7 +330,9 @@ def _oh_bros_origin_is_safe() -> bool:
     if not isinstance(origin, str) or not origin:
         return False
     try:
-        return os.path.commonpath([os.path.realpath(origin), os.path.realpath(os.getcwd())]) != os.path.realpath(os.getcwd())
+        origin_real = os.path.normcase(os.path.realpath(origin))
+        cwd_real = os.path.normcase(os.path.realpath(os.getcwd()))
+        return os.path.commonpath([origin_real, cwd_real]) != cwd_real
     except ValueError:
         return True
 

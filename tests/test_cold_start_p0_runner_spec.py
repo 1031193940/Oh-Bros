@@ -264,7 +264,8 @@ def test_cli_runner_reports_honest_spawn_ttft_and_buffered_output(
 
     assert result.state.value == "succeeded", result.observed.failure_detail
     phase = result.observed.phase_timings
-    assert phase["spawn_s"] == pytest.approx(5.3, abs=0.1)
+    # A buffered protocol frame flushed at exit is turn time, never spawn latency.
+    assert phase["spawn_s"] == 0.0
     assert phase["ttft_s"] == pytest.approx(5.5, abs=0.1)
     assert phase["output_buffered"] is True
     assert phase["agent_transport"] == "codex"
@@ -499,6 +500,23 @@ def test_bare_read_only_inspection_skips_context_pack(
     assert calls == [], "a bare read-only inspection has nothing to pack"
 
 
+def test_verify_review_review_paths_never_skip_the_context_pack(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = _repo(tmp_path)
+    brief = TaskBrief(
+        goal="Review app", access="read_only", role="verify_review", review_paths=["app.py"],
+    )
+    _db, tid = _task(repo, brief)
+    calls = _stub_pack(monkeypatch)
+    monkeypatch.setattr(runner, "spawn_managed_process", lambda *a, **kw: _Worker(_codex_lines()))
+
+    result = runner.execute_task(tid, paths=resolve_paths())
+
+    assert result.state.value == "succeeded", result.observed.failure_detail
+    assert calls and calls[0]["brief"].files == ["app.py"]  # review_paths populate `pack_brief.files`
+
+
 def test_clean_git_worktree_context_pack_assumes_clean(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -660,6 +678,41 @@ def test_cli_exit_ts_captured_before_slow_reader_join_detects_buffered_output(
     phase = result.observed.phase_timings
     assert phase["output_buffered"] is True
     assert phase["spawn_s"] == 0.0
+
+
+def test_buffered_session_started_flushed_at_exit_keeps_spawn_s_zero(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = _repo(tmp_path)
+    _db, tid = _task(repo, TaskBrief(goal="Inspect module"))
+    offset = [0.0]
+    real_monotonic = time.monotonic
+    monkeypatch.setattr(time, "monotonic", lambda: real_monotonic() + offset[0])
+    exit_event = threading.Event()
+
+    class _BufferedWorker(_Worker):
+        def poll(self) -> int | None:
+            return 0 if exit_event.is_set() else None
+
+    monkeypatch.setattr(runner, "spawn_managed_process", lambda *a, **kw: _BufferedWorker())
+
+    def fake_reader(io_state: runner._RoundIOState) -> None:
+        exit_event.wait(10.0)
+        offset[0] += 6.0  # the whole buffered turn elapsed before any frame arrived
+        now = time.monotonic()
+        io_state.first_protocol_ts = io_state.first_event_ts = io_state.first_content_ts = now
+        io_state.events.append(NormalizedEvent(kind="session_started", text=""))
+        io_state.events.append(NormalizedEvent(kind="final", text=REPORT))
+
+    monkeypatch.setattr(runner, "_run_stdout_reader", fake_reader)
+
+    threading.Thread(target=lambda: (time.sleep(0.3), exit_event.set()), daemon=True).start()
+    result = runner.execute_task(tid, paths=resolve_paths())
+
+    assert result.state.value == "succeeded", result.observed.failure_detail
+    phase = result.observed.phase_timings
+    assert phase["output_buffered"] is True
+    assert phase["spawn_s"] == 0.0  # a session_started flushed at exit is turn time, not spawn latency
 
 
 def test_verify_runs_serially_and_checks_s_uses_wall_clock_span(

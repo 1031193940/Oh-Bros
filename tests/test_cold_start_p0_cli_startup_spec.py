@@ -157,6 +157,33 @@ def test_guard_blocks_default_worktree_root(
     assert reason is not None and "Recursion" in reason
 
 
+def test_guard_blocks_junction_whose_resolved_cwd_is_a_worker_worktree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from oh_bros import recursion_guard
+
+    lexical = tmp_path / "junc"
+    lexical.mkdir()
+    resolved = tmp_path / "other-drive" / ".oh-bros-wt" / "slot-1"
+    resolved.mkdir(parents=True)
+    real_resolve = recursion_guard.Path.resolve
+
+    def fake_resolve(self: Path, *args: object, **kwargs: object) -> Path:
+        return resolved if self == lexical else real_resolve(self, *args, **kwargs)
+
+    monkeypatch.setattr(recursion_guard.Path, "cwd", classmethod(lambda cls: lexical))
+    monkeypatch.setattr(recursion_guard.Path, "resolve", fake_resolve)
+    for name in (recursion_guard.DEPTH_ENV, recursion_guard.ALLOW_WORKTREE_HOST_ENV,
+                 recursion_guard.WORKTREE_ROOT_ENV):
+        monkeypatch.delenv(name, raising=False)
+
+    reason = recursion_guard.check_recursion_guard()
+    assert reason is not None and "worker worktree" in reason
+    if sys.platform == "win32":  # a cross-drive junction must check the resolved drive's root too
+        roots = recursion_guard._candidate_worktree_roots(Path("C:/work"), Path("D:/.oh-bros-wt/slot-1"))
+        assert os.path.normcase(str(Path("D:/.oh-bros-wt"))) in {os.path.normcase(str(root)) for root in roots}
+
+
 def test_mcp_server_reexports_the_canonical_guard_functions() -> None:
     from oh_bros import mcp_server, recursion_guard
 

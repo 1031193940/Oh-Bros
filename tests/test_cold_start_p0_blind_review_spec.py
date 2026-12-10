@@ -302,3 +302,44 @@ def test_deferred_batch_and_fallback_timeout_share_and_mark_truncated(
     assert review._scan_context_reverse_callers(
         Path("."), Path("."), [{"name": "compute_value", "file": "a.py", "line": 1}], ["b.py"], git_ref="HEAD",
     ) == ([], True)  # timeout truncation is never reported as complete
+
+
+def test_read_context_text_git_timeout_marks_state_even_for_the_only_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_popen = subprocess.Popen
+    monkeypatch.setattr(
+        review.subprocess, "Popen",
+        lambda *a, **kw: real_popen([sys.executable, "-c", "import time; time.sleep(10)"], **kw),
+    )
+    state: dict[str, bool] = {}
+    assert review._read_context_text_git(
+        tmp_path, "HEAD", "only.py", state=state, timeout_s=0.2,
+    ) == (None, False)
+    assert state["truncated"] is True  # the last/only file timing out is still a truncation
+
+
+def test_iter_batch_preserves_exact_order_for_crlf_deferred_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload = b"oid1 blob 3\nAAA\n"
+    monkeypatch.setattr(
+        review.subprocess, "Popen",
+        lambda *a, **kw: SimpleNamespace(
+            stdin=io.BytesIO(), stdout=io.BytesIO(payload), stderr=None,
+            poll=lambda: 0, kill=lambda: None, wait=lambda timeout=None: 0,
+        ),
+    )
+    reads: list[tuple[str, float]] = []
+
+    def fake_read(root, ref, rel, *, max_bytes=0, timeout_s=0.0, state=None):
+        reads.append((rel, timeout_s))
+        return f"<{rel}>", False
+
+    monkeypatch.setattr(review, "_read_context_text_git", fake_read)
+    paths = ["z.py", "a\rb.py", "m.py", "c\nd.py", "q.py"]
+    out = list(review._iter_context_texts_git_batch(tmp_path, "HEAD", paths))
+
+    assert [rel for rel, _ in out] == paths  # deferred paths keep their exact sorted slot
+    assert [rel for rel, _ in reads] == ["a\rb.py", "m.py", "c\nd.py", "q.py"]
+    assert reads[-1][1] <= reads[0][1]  # one shared deadline across deferred/fallback reads
