@@ -2,18 +2,24 @@
 
 Delegates directly to `[python_exe, "-m", "oh_bros.hooks_cmd", event]` so hot-path
 hooks never eager-import the CLI and continue to work even without an `oh-bros` wrapper.
+When the shim already runs under the target interpreter it runs that module in-process
+after sanitizing `sys.path` and checking the resolved package is outside the CWD.
 Isolates Python import paths (`PYTHONSAFEPATH=1`, stripping empty/relative `PYTHONPATH`
 entries) so untrusted `oh_bros/` directories in a repo CWD can never hijack hook execution.
-If Oh-Bros is temporarily unavailable (for example mid-upgrade via `uv tool upgrade` on
-Windows), degrades gracefully so the host terminal is never bricked.
+A daemon watchdog emits fallback JSON on hangs, and if Oh-Bros is temporarily unavailable
+(for example mid-upgrade via `uv tool upgrade` on Windows), degrades gracefully so the
+host terminal is never bricked.
 """
 
 from __future__ import annotations
 
+import importlib.util
+import io
 import json
 import os
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -65,6 +71,85 @@ def _build_safe_env() -> dict[str, str]:
     return env
 
 
+def _is_direct_entrypoint() -> bool:
+    module_file = globals().get("__file__")
+    orig = getattr(sys, "orig_argv", None)
+    if not module_file or not isinstance(orig, list) or len(orig) < 2:
+        return True
+    target = os.path.normcase(os.path.realpath(str(module_file)))
+    return any(os.path.normcase(os.path.realpath(raw)) == target for raw in orig[1:] if isinstance(raw, str) and not raw.startswith("-"))
+
+
+def _sanitized_sys_path() -> list[str]:
+    blocked = {os.path.normcase(os.path.realpath(os.getcwd()))}
+    blocked.update(os.path.normcase(os.path.realpath(p)) for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p)
+    return [p for p in sys.path if p not in ("", ".") and os.path.isabs(p) and os.path.normcase(os.path.realpath(p)) not in blocked]
+
+
+def _oh_bros_origin_is_safe() -> bool:
+    try:
+        origin = getattr(importlib.util.find_spec("oh_bros"), "origin", None)
+    except (AttributeError, ImportError, ValueError):
+        return False
+    if not isinstance(origin, str) or not origin:
+        return False
+    try:
+        return os.path.commonpath([os.path.realpath(origin), os.path.realpath(os.getcwd())]) != os.path.realpath(os.getcwd())
+    except ValueError:
+        return True
+
+
+def _start_watchdog(event: str, timeout: int, stdout: Any) -> threading.Timer:
+    def expire() -> None:
+        try:
+            sys.stdout = stdout
+            _write_stdout_bytes((json.dumps(_fallback_output(event), ensure_ascii=False) + "\n").encode("utf-8"))
+        finally:
+            os._exit(0)
+
+    timer = threading.Timer(timeout, expire)
+    timer.daemon = True
+    timer.start()
+    return timer
+
+
+def _run_in_process(event: str, stdin_bytes: bytes, timeout: int) -> int | None:
+    stdin, stdout, path = sys.stdin, sys.stdout, list(sys.path)
+    captured = io.BytesIO()
+    stream = io.TextIOWrapper(captured, encoding="utf-8", write_through=True)
+    timer = _start_watchdog(event, timeout, stdout)
+    try:
+        sys.path[:] = _sanitized_sys_path()
+        if not _oh_bros_origin_is_safe():
+            return None
+        from oh_bros.hooks_cmd import run_hook
+        sys.stdin = io.TextIOWrapper(io.BytesIO(stdin_bytes), encoding="utf-8")
+        sys.stdout = stream
+        run_hook(event)
+        stream.flush()
+        out_bytes = captured.getvalue()
+    except Exception:
+        return None
+    finally:
+        timer.cancel()
+        sys.path[:] = path
+        sys.stdin, sys.stdout = stdin, stdout
+    if out_bytes.strip():
+        _write_stdout_bytes(out_bytes)
+        return 0
+    return None
+
+
+def _try_in_process(command: list[str], event: str, stdin_bytes: bytes, timeout: int) -> int | None:
+    try:
+        if not _is_direct_entrypoint() or command[1:] != ["-m", "oh_bros.hooks_cmd", event]:
+            return None
+        same = os.path.normcase(os.path.realpath(sys.executable)) == os.path.normcase(os.path.realpath(command[0]))
+        return _run_in_process(event, stdin_bytes, timeout) if same else None
+    except Exception:
+        return None
+
+
 def main() -> int:
     if len(sys.argv) < 3:
         _write_stdout_bytes(b"{}\n")
@@ -72,6 +157,10 @@ def main() -> int:
     command, event = _resolve_command(sys.argv)
     stdin_bytes = _read_stdin_bytes()
     timeout = 8 if event == "session-start" else 4
+
+    in_process_status = _try_in_process(command, event, stdin_bytes, timeout)
+    if in_process_status is not None:
+        return in_process_status
 
     run_kwargs: dict[str, Any] = {
         "input": stdin_bytes,

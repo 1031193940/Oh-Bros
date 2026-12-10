@@ -2,23 +2,24 @@
 
 Zero hardcoded drive letters or user paths. Supports explicit environment variable
 overrides (`OH_BROS_*`) for tests, CI, and custom machine layouts.
+
+Hot-path modules import this module on every hook, so heavyweight optional imports
+(`yaml`, `platformdirs`, `uuid`) are deferred until the branch that needs them.
 """
 
 from __future__ import annotations
 
 import os
-import platform
-import uuid
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-import yaml
-from platformdirs import user_cache_dir, user_config_dir, user_data_dir
-
 APP_NAME = "oh-bros"
 
 
+# Kept as a frozen dataclass (not NamedTuple) because callers use dataclasses.replace()
+# on OhBrosPaths (for example the UI config router).
 @dataclass(frozen=True)
 class OhBrosPaths:
     data_dir: Path
@@ -52,12 +53,14 @@ def resolve_paths() -> OhBrosPaths:
     `.dsh`, and `.gemini`) to avoid Microsoft Store Python's `AppData\\Local` virtualization.
     """
     plugin_data = _env_path("PLUGIN_DATA")
-    if platform.system() == "Windows":
+    if sys.platform == "win32":
         base_home = Path.home() / ".oh-bros"
         default_data = base_home / "data"
         default_config = base_home / "config"
         default_cache = base_home / "cache"
     else:
+        from platformdirs import user_cache_dir, user_config_dir, user_data_dir
+
         default_data = Path(user_data_dir(APP_NAME, appauthor=False)).resolve()
         default_config = Path(user_config_dir(APP_NAME, appauthor=False)).resolve()
         default_cache = Path(user_cache_dir(APP_NAME, appauthor=False)).resolve()
@@ -103,7 +106,7 @@ def resolve_worktree_root(project_root: Path, paths: OhBrosPaths | None = None) 
     if isinstance(configured, str) and configured.strip():
         return Path(os.path.abspath(os.path.expanduser(configured.strip())))
 
-    if platform.system() == "Windows":
+    if sys.platform == "win32":
         drive = project_root.resolve().drive
         if drive:
             candidate = Path(f"{drive}\\.oh-bros-wt")
@@ -115,6 +118,8 @@ def resolve_worktree_root(project_root: Path, paths: OhBrosPaths | None = None) 
 
 def _is_creatable_dir(candidate: Path) -> bool:
     """Return True iff `candidate` (or its nearest existing ancestor) is a writable directory."""
+    import uuid
+
     target = candidate
     try:
         while not target.exists():
@@ -154,6 +159,8 @@ def _is_creatable_dir(candidate: Path) -> bool:
 def load_yaml_file(path: Path) -> dict[str, Any]:
     if not path.exists():
         return {}
+    import yaml
+
     try:
         loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
         return loaded if isinstance(loaded, dict) else {}
@@ -162,6 +169,8 @@ def load_yaml_file(path: Path) -> dict[str, Any]:
 
 
 def save_yaml_file(path: Path, data: dict[str, Any]) -> None:
+    import yaml
+
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(

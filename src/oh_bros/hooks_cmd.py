@@ -21,6 +21,7 @@ from hashlib import sha256
 from pathlib import Path, PureWindowsPath
 from typing import Any, Iterator
 
+from oh_bros.host_family import resolve_host_native_family
 from oh_bros.paths import ensure_dirs, resolve_paths
 
 # Strict allowlist: ONLY `oh-bros exec t-<10 hex chars>` (with optional quoted absolute executable path)
@@ -1129,30 +1130,40 @@ def _count_text_lines_in_file(path: Path) -> int:
     return len(lines)
 
 
-def _count_git_changed_lines(core_files: list[str], workspace_root: str | None) -> int:
-    """Count tracked diff lines + untracked text lines for `core_files` outside `_session_lock`."""
+def _count_git_changed_lines(
+    core_files: list[str],
+    workspace_root: str | None,
+    repo_top: Path | None = None,
+) -> int:
+    """Count tracked diff lines + untracked text lines for `core_files` outside `_session_lock`.
+
+    `repo_top` may be supplied when the caller already resolved the Git top-level (Stop fast path),
+    avoiding a redundant `git rev-parse --show-toplevel`.
+    """
     if not core_files:
         return 0
-    probe_dir: Path | None = None
-    if workspace_root:
-        candidate = Path(workspace_root)
-        if candidate.is_dir():
-            probe_dir = candidate
-    if probe_dir is None:
-        first_parent = Path(core_files[0]).parent
-        if first_parent.is_dir():
-            probe_dir = first_parent
-    if probe_dir is None:
-        return 0
+    if repo_top is None:
+        probe_dir: Path | None = None
+        if workspace_root:
+            candidate = Path(workspace_root)
+            if candidate.is_dir():
+                probe_dir = candidate
+        if probe_dir is None:
+            first_parent = Path(core_files[0]).parent
+            if first_parent.is_dir():
+                probe_dir = first_parent
+        if probe_dir is None:
+            return 0
 
-    try:
-        top_res = _run_git_stop(probe_dir, ["rev-parse", "--show-toplevel"])
-    except (OSError, subprocess.SubprocessError):
-        return 0
-    if top_res.returncode != 0 or not top_res.stdout.strip():
-        return 0
+        try:
+            top_res = _run_git_stop(probe_dir, ["rev-parse", "--show-toplevel"])
+        except (OSError, subprocess.SubprocessError):
+            return 0
+        if top_res.returncode != 0 or not top_res.stdout.strip():
+            return 0
 
-    repo_top = Path(top_res.stdout.strip())
+        repo_top = Path(top_res.stdout.strip())
+
     repo_top_real = os.path.realpath(str(repo_top))
     repo_top_norm = os.path.normcase(repo_top_real)
 
@@ -1284,11 +1295,14 @@ def _content_fingerprint(raw_path: str) -> str:
         return "<unreadable>"
 
 
-def _discover_dirty_core_files(workspace_root: str | None) -> tuple[list[str], bool]:
+def _discover_dirty_core_files(
+    workspace_root: str | None, repo_top_out: list[Path] | None = None,
+) -> tuple[list[str], bool]:
     """Git-truth dirty/untracked core files (bounded by `_STOP_GIT_TIMEOUT_S`).
 
     Returns `(dirty_core_files, scan_ok)`. Outside a Git workspace returns `([], True)`;
     inside a Git workspace, git timeout or non-zero `git status` returns `([], False)` so Stop fails closed.
+    When `repo_top_out` is given, the resolved top-level is appended so Stop can reuse it.
     """
     if not workspace_root:
         return [], True
@@ -1302,6 +1316,8 @@ def _discover_dirty_core_files(workspace_root: str | None) -> tuple[list[str], b
     if top_res.returncode != 0 or not top_res.stdout.strip():
         return [], False
     repo_top = Path(top_res.stdout.strip())
+    if repo_top_out is not None:
+        repo_top_out.append(repo_top)
 
     names: set[str] = set()
     try:
@@ -1521,9 +1537,10 @@ def handle_stop(payload: dict[str, Any]) -> dict[str, Any]:
         dirty_core_files: list[str] = []
         current_dirty_fps: dict[str, str] = {}
         git_scan_ok = True
+        repo_tops: list[Path] = []
         is_git_ws = bool(isinstance(effective_root, str) and effective_root and _is_git_workspace(Path(effective_root)))
         if isinstance(effective_root, str) and effective_root and is_git_ws:
-            discovered, git_scan_ok = _discover_dirty_core_files(effective_root)
+            discovered, git_scan_ok = _discover_dirty_core_files(effective_root, repo_tops)
             for fp in discovered:
                 fp_norm = _normalize_root(fp)
                 cur_fp = _content_fingerprint(fp)
@@ -1533,6 +1550,7 @@ def handle_stop(payload: dict[str, Any]) -> dict[str, Any]:
                 current_dirty_fps[_fingerprint_key(fp, effective_root)] = cur_fp
             if (dirty_core_files or not git_scan_ok) and effective_root not in review_workspaces:
                 review_workspaces.append(effective_root)
+        repo_top = repo_tops[0] if repo_tops else None
 
         updated_seen_fps: dict[str, str] | None = None
         if is_git_ws and git_scan_ok:
@@ -1573,13 +1591,22 @@ def handle_stop(payload: dict[str, Any]) -> dict[str, Any]:
                 if len(review_workspaces) == 1 and review_workspaces[0]
                 else effective_root
             )
-            changed_lines = _count_git_changed_lines(merged_core_files, diff_root)
+            # Only reuse the discovered repo top when the diff root is the same workspace;
+            # a cross-workspace review must resolve its own top-level (never borrow another repo's).
+            reuse_repo_top = bool(
+                repo_top is not None
+                and isinstance(effective_root, str)
+                and isinstance(diff_root, str)
+                and os.path.normcase(os.path.realpath(diff_root))
+                == os.path.normcase(os.path.realpath(effective_root))
+            )
+            changed_lines = _count_git_changed_lines(
+                merged_core_files, diff_root, repo_top=repo_top if reuse_repo_top else None
+            )
             needs_review = changed_lines > _STOP_FAST_PATH_LINE_LIMIT
         if not needs_review:
             candidate_allow = {"decision": "allow"}
         else:
-            from oh_bros.discovery.engine import resolve_host_native_family
-
             host_family = resolve_host_native_family(paths)[0]
             review_passed = git_scan_ok and bool(review_workspaces) and all(
                 bool(ws) and _has_fresh_passing_external_review(paths.db_path, ws, effective_last_edit_at, host_family)
