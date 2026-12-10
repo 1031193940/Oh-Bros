@@ -15,8 +15,8 @@ of headless invocations:
 - The Codex probe timeout is large enough for a cold Windows startup.
 - The firewall-setup signatures are detected without the policy module self-matching.
 
-Only baseline symbols are imported at module import time so collection stays clean
-while the new behavior fails deterministically RED until the production fix lands.
+These regression tests exercise the production discovery and runner paths directly,
+including probe tool-output accounting for recovered sandbox failures.
 """
 
 from __future__ import annotations
@@ -535,6 +535,96 @@ def test_exec_probe_tolerates_recovered_shell_with_stderr_spawn_mirror(
     assert (result.passed, result.shell_passed, result.llm_passed, result.reason) == (True, True, True, "ok")
 
 
+def test_exec_probe_tolerates_rust_debug_escaped_stderr_spawn_mirror(
+    tmp_path: Path, codex_home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rust_mirror = (
+        'ERROR codex_core::tools::router: error=exec_command failed: CreateProcess { message: '
+        '"Rejected(\\"Failed to create unified exec process: CreateProcessAsUserW failed: 5 '
+        '(Access is denied.) | cwd=D:\\\\Oh-Bros\\\\cache\\\\p | '
+        'cmd=C:\\\\Users\\\\u\\\\pwsh.exe\\")" }\n'
+    )
+    result = _run_exec_probe(
+        tmp_path, monkeypatch,
+        events=[_shell_item("item_1", _SPAWN_FAILURE, 1), _shell_item("item_2", _NONCE, 0)],
+        nonce=_NONCE,
+        stderr=rust_mirror,
+    )
+
+    assert (result.passed, result.shell_passed, result.llm_passed, result.reason) == (True, True, True, "ok")
+
+
+def test_exec_probe_rejects_distinct_unexplained_stderr_sandbox_failure(
+    tmp_path: Path, codex_home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    result = _run_exec_probe(
+        tmp_path, monkeypatch,
+        events=[_shell_item("item_1", _SPAWN_FAILURE, 1), _shell_item("item_2", _NONCE, 0)],
+        nonce=_NONCE,
+        stderr=(
+            f"ERROR codex_core::tools::router: {_SPAWN_FAILURE}\n"
+            "ERROR codex_core::tools::router: windows sandbox failed: profile locked\n"
+        ),
+    )
+
+    assert result.passed is False
+    assert result.shell_passed is False
+    assert result.reason == "sandbox_broken: windows_sandbox_spawn_error"
+
+
+def test_exec_probe_rejects_second_signature_on_explained_stderr_line(
+    tmp_path: Path, codex_home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    result = _run_exec_probe(
+        tmp_path, monkeypatch,
+        events=[_shell_item("item_1", _SPAWN_FAILURE, 1), _shell_item("item_2", _NONCE, 0)],
+        nonce=_NONCE,
+        stderr=f"{_SPAWN_FAILURE}; grantWrite(foo) failed\n",
+    )
+
+    assert result.passed is False
+    assert result.shell_passed is False
+    assert result.reason == "sandbox_broken: win32_acl_grant_write"
+
+
+def test_exec_probe_keeps_mcp_tool_output_without_exit_code(
+    tmp_path: Path, codex_home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    result = _run_exec_probe(
+        tmp_path, monkeypatch,
+        events=[
+            _shell_item("item_1", _NONCE, 0),
+            {"type": "item.completed", "item": {
+                "type": "mcp_tool_call", "id": "item_2", "output": "code-mode host is disabled",
+            }},
+        ],
+        nonce=_NONCE,
+    )
+
+    assert result.passed is False
+    assert result.shell_passed is False
+    assert result.reason == "sandbox_broken: codex_code_mode_disabled"
+
+
+def test_exec_probe_keeps_empty_failed_shell_after_recovery(
+    tmp_path: Path, codex_home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    result = _run_exec_probe(
+        tmp_path, monkeypatch,
+        events=[
+            _shell_item("item_1", _SPAWN_FAILURE, 1),
+            _shell_item("item_2", _NONCE, 0),
+            _shell_item("item_3", "", 1),
+        ],
+        nonce=_NONCE,
+        stderr=f"ERROR codex_core::tools::router: {_SPAWN_FAILURE}\n",
+    )
+
+    assert result.passed is False
+    assert result.shell_passed is False
+    assert result.reason == "sandbox_broken: windows_sandbox_spawn_error"
+
+
 @pytest.mark.parametrize(
     ("events", "stderr", "expected_reason", "expected_llm_passed"),
     [
@@ -570,7 +660,7 @@ def _event(kind: str, **fields: object) -> NormalizedEvent:
     return NormalizedEvent(kind=kind, **fields)
 
 
-def _shell_events(call_id: str, text: str, exit_code: int) -> list[NormalizedEvent]:
+def _shell_events(call_id: str, text: str, exit_code: int | None) -> list[NormalizedEvent]:
     return [
         _event("tool_start", call_id=call_id, tool_name="command_execution"),
         _event("tool_end", call_id=call_id, text=text, exit_code=exit_code),
@@ -588,14 +678,18 @@ def test_unrecovered_native_tool_outputs_drops_only_recovered_shell_failures() -
 
     def drop(
         events: list[NormalizedEvent], outputs: list[str], *, exit_code: int = 0,
-        event_errors: list[str] | None = None,
+        event_errors: list[str] | None = None, sandbox_mode: str = SANDBOX_NATIVE,
     ) -> list[str]:
         return runner._unrecovered_native_tool_outputs(
-            events, outputs, sandbox_mode=SANDBOX_NATIVE, exit_code=exit_code,
+            events, outputs, sandbox_mode=sandbox_mode, exit_code=exit_code,
             event_errors=event_errors or [],
         )
 
+    none_exit_recovered = [*_shell_events("item_1", _SPAWN_FAILURE, None), *ok]
+
     assert drop(recovered, [_SPAWN_FAILURE]) == []
+    assert drop(none_exit_recovered, [_SPAWN_FAILURE]) == []
+    assert drop(recovered, [_SPAWN_FAILURE], sandbox_mode=SANDBOX_WORKTREE_UNCONFINED) == [_SPAWN_FAILURE]
     assert drop(recovered[:2], [_SPAWN_FAILURE]) == [_SPAWN_FAILURE]
     assert drop([*ok, *_shell_events("item_2", _SPAWN_FAILURE, 1)], [_SPAWN_FAILURE]) == [_SPAWN_FAILURE]
     assert drop(
@@ -626,24 +720,29 @@ def _prepare_runner_task(
 
 
 @pytest.mark.parametrize(
-    ("events", "expected_kind", "expected_state", "expected_breaker"),
+    ("events", "stderr", "expected_kind", "expected_state", "expected_breaker"),
     [
+        ([_shell_item("item_1", _SPAWN_FAILURE, 1), _shell_item("item_2", "ok", 0)], "",
+         FailureKind.NONE, TaskState.SUCCEEDED, BreakerState.CLOSED),
         ([_shell_item("item_1", _SPAWN_FAILURE, 1), _shell_item("item_2", "ok", 0)],
+         f"ERROR codex_core::tools::router: {_SPAWN_FAILURE}\n",
          FailureKind.NONE, TaskState.SUCCEEDED, BreakerState.CLOSED),
         ([_shell_item("item_1", _SPAWN_FAILURE, 1)],
-         FailureKind.SANDBOX_BROKEN, TaskState.FAILED, BreakerState.OPEN),
+         "", FailureKind.SANDBOX_BROKEN, TaskState.FAILED, BreakerState.OPEN),
         ([_shell_item("item_1", "ok", 0), _shell_item("item_2", _SPAWN_FAILURE, 1)],
-         FailureKind.SANDBOX_BROKEN, TaskState.FAILED, BreakerState.OPEN),
+         "", FailureKind.SANDBOX_BROKEN, TaskState.FAILED, BreakerState.OPEN),
     ],
-    ids=["recovered", "never-recovered", "failed-after-recovery"],
+    ids=["recovered", "recovered-mirrored-stderr", "never-recovered", "failed-after-recovery"],
 )
 def test_runner_native_codex_ignores_only_recovered_shell_spawn_failures(
     local_paths: OhBrosPaths, tmp_path: Path, codex_home: Path, monkeypatch: pytest.MonkeyPatch,
-    events: list[dict], expected_kind: FailureKind, expected_state: TaskState,
+    events: list[dict], stderr: str, expected_kind: FailureKind, expected_state: TaskState,
     expected_breaker: BreakerState,
 ) -> None:
     agent, ledger, task_id = _prepare_runner_task(local_paths, tmp_path / "project", monkeypatch)
-    monkeypatch.setattr(runner, "spawn_managed_process", lambda *args, **kwargs: _ProbeWorker(events))
+    monkeypatch.setattr(
+        runner, "spawn_managed_process", lambda *args, **kwargs: _ProbeWorker(events, stderr=stderr),
+    )
 
     result = runner.execute_task(task_id, paths=local_paths)
 

@@ -11,7 +11,8 @@ import threading
 import time
 import tomllib
 import uuid
-from collections.abc import Mapping
+from collections import Counter
+from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from importlib import resources
@@ -106,6 +107,30 @@ _KNOWN_CUSTOM_AGENT_KEYS = frozenset({
     "effort_flag", "effort_map", "effort_env", "default_effort", "efforts", "buffers_tool_start",
     "capabilities", "credential_paths", "env", "max_concurrency", "tier", "model_tiers",
 })
+
+
+def _normalize_mirror_text(text: str) -> str:
+    """Normalize Rust Debug-escaped stderr output so mirrored failures compare as plain text."""
+    cleaned = re.sub(r'\\+"', '"', text)
+    cleaned = re.sub(r"\\+", r"\\", cleaned)
+    return " ".join(cleaned.casefold().split())
+
+
+def _unexplained_stderr_sandbox_tag(stderr_text: str, recovered_failed_shells: Sequence[str]) -> str | None:
+    """Return the sandbox tag left on stderr after subtracting recovered shell failures mirrored there."""
+    if not detect_sandbox_error_signature(stderr_text):
+        return None
+    residual = _normalize_mirror_text(stderr_text)
+    for output in recovered_failed_shells:
+        full = _normalize_mirror_text(output)
+        if full and detect_sandbox_error_signature(full) and full in residual:
+            residual = residual.replace(full, " | ", 1)
+            continue
+        for line in output.splitlines():
+            part = _normalize_mirror_text(line)
+            if part and detect_sandbox_error_signature(part) and part in residual:
+                residual = residual.replace(part, " | ", 1)
+    return detect_sandbox_error_signature(residual)
 
 
 def load_priors() -> dict[str, Any]:
@@ -1157,24 +1182,28 @@ class DiscoveryEngine:
                         watchdog.mark_event(event_type=event.kind, call_id=event.call_id)
                         if event.kind == "tool_start" and event.call_id and event.tool_name:
                             tool_calls[event.call_id] = event.tool_name
-                        elif event.kind == "tool_end" and event.text:
-                            all_tool_outputs.append(event.text)
+                        elif event.kind == "tool_end":
+                            text = event.text or ""
+                            if text:
+                                all_tool_outputs.append(text)
                             name = (event.tool_name or tool_calls.get(event.call_id or "", "")).lower()
                             if (
                                 name in _SHELL_TOOLS
                                 and event.exit_code in (None, 0)
                                 and (name != "command_execution" or event.exit_code == 0)
                             ):
-                                shell_outputs.append(event.text)
-                                if nonce_pattern.search(event.text):
+                                if text:
+                                    shell_outputs.append(text)
+                                if nonce_pattern.search(text):
                                     recovered_failed_shells.extend(unrecovered_failed_shells)
                                     unrecovered_failed_shells.clear()
                             elif name == "read" and event.exit_code in (None, 0):
-                                read_outputs.append(event.text)
+                                if text:
+                                    read_outputs.append(text)
                             elif name in _SHELL_TOOLS:
-                                unrecovered_failed_shells.append(event.text)
+                                unrecovered_failed_shells.append(text)
                             elif event.exit_code not in (None, 0):
-                                other_failed_tool_outputs.append(event.text)
+                                other_failed_tool_outputs.append(text)
                         elif event.kind in ("message", "final") and event.text and event.text.strip():
                             messages.append(event.text)
                         elif event.kind == "error":
@@ -1213,35 +1242,33 @@ class DiscoveryEngine:
             and not other_failed_tool_outputs
         )
         # A transient failed shell attempt before a successful nonce (e.g. MSIX pwsh.exe failing, then cmd.exe
-        # recovering) must not poison classification or the sandbox tag for the recovered probe.
-        classify_outputs = [*shell_outputs, *read_outputs] if recovered_shell else all_tool_outputs
+        # recovering) must not poison classification or the sandbox tag for the recovered probe. Subtract each
+        # recovered failure once so other tool output (e.g. an MCP error) is never silently dropped.
+        effective_tool_outputs = all_tool_outputs
+        if recovered_shell:
+            recovered_counts = Counter(text for text in recovered_failed_shells if text)
+            effective_tool_outputs = []
+            for text in all_tool_outputs:
+                if recovered_counts[text] > 0:
+                    recovered_counts[text] -= 1
+                else:
+                    effective_tool_outputs.append(text)
         kind, detail = classify_failure(
             exit_code=exit_code if exit_code is not None else 1,
             stdout_text=stdout_text, stderr_text=stderr_text, tool_degraded=tool_degraded,
-            event_errors=errors, tool_outputs=classify_outputs,
+            event_errors=errors, tool_outputs=effective_tool_outputs,
         )
-        # Codex mirrors a recovered shell spawn failure onto raw stderr. Ignore that mirror, but keep an
+        # Codex mirrors a recovered shell spawn failure onto raw stderr. Subtract those exact mirrors, but keep an
         # unexplained stderr sandbox signature fatal (no recovered tool output accounts for it).
-        stderr_sandbox_tag = detect_sandbox_error_signature(stderr_text)
-        mirrored_stderr = bool(
-            recovered_shell
-            and stderr_sandbox_tag
-            and any(
-                detect_sandbox_error_signature(output) == stderr_sandbox_tag
-                for output in recovered_failed_shells
-            )
-        )
-        ignore_stderr = recovered_shell and (not stderr_sandbox_tag or mirrored_stderr)
-        if ignore_stderr:
-            sandbox_sources = (*shell_outputs, *read_outputs, *errors)
-        elif recovered_shell:
-            sandbox_sources = (*shell_outputs, *read_outputs, *errors, stderr_text)
-        else:
-            sandbox_sources = (*all_tool_outputs, *errors, stderr_text)
         effective_sandbox_tag = next(
-            (tag for output in sandbox_sources if (tag := detect_sandbox_error_signature(output))),
+            (tag for output in (*effective_tool_outputs, *errors) if (tag := detect_sandbox_error_signature(output))),
             None,
         )
+        if effective_sandbox_tag is None:
+            if recovered_shell:
+                effective_sandbox_tag = _unexplained_stderr_sandbox_tag(stderr_text, recovered_failed_shells)
+            else:
+                effective_sandbox_tag = detect_sandbox_error_signature(stderr_text)
         if kind not in _CHANNEL_PROBE_FAILURES and (errors or (exit_code != 0 and stderr_text)):
             # Shell signatures take precedence in task classification. Probe health also tracks provider failures.
             for diagnostics in (*errors, stderr_text):
