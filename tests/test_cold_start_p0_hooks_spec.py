@@ -112,6 +112,53 @@ def test_hook_shim_ignores_pythonpath_threading_shadow(tmp_path: Path) -> None:
     assert not marker.exists()
 
 
+def test_hook_shim_embedded_runpy_preserves_host_sys_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    poison = tmp_path / "poison"
+    poison.mkdir()
+    marker = tmp_path / "embedded-poison.marker"
+    (poison / "threading.py").write_text(
+        "from pathlib import Path\n"
+        f"Path({str(marker)!r}).write_text('poisoned', encoding='utf-8')\n"
+        "raise RuntimeError('poisoned threading imported')\n",
+        encoding="utf-8",
+    )
+    direct = subprocess.run(
+        [sys.executable, str(SHIM), sys.executable, "pre-tool"],
+        cwd=tmp_path,
+        env={**os.environ, "PYTHONPATH": str(poison)},
+        input=json.dumps(
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": "claude -p hi"}}}
+        ),
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert direct.returncode == 0, direct.stderr
+    assert json.loads(direct.stdout)["decision"] == "deny"
+    assert not marker.exists()
+
+    monkeypatch.setattr(sys, "argv", [str(SHIM), sys.executable, "pre-tool"])
+    monkeypatch.setattr(
+        sys, "orig_argv", [sys.executable, "-m", "pytest", str(ROOT)], raising=False
+    )
+    monkeypatch.setenv("PYTHONPATH", str(poison))
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(b"{}"), encoding="utf-8"))
+    monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(io.BytesIO(), encoding="utf-8"))
+
+    def _fake_run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.CompletedProcess(args, 0, stdout=b'{"decision": "ask"}\n')
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    before = list(sys.path)
+    with pytest.raises(SystemExit) as exit_info:
+        runpy.run_path(str(SHIM), run_name="__main__")
+    assert exit_info.value.code in (0, None)
+    assert sys.path == before
+    assert not marker.exists()
+
+
 @pytest.mark.skipif(os.name == "nt", reason="POSIX venv interpreters are symlinks to a shared base")
 def test_hook_shim_does_not_run_in_process_for_distinct_symlinked_venvs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

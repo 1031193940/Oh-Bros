@@ -46,6 +46,26 @@ import importlib.util  # noqa: E402
 import io  # noqa: E402
 import json  # noqa: E402
 import os  # noqa: E402
+
+
+def _is_direct_entrypoint() -> bool:
+    module_file = globals().get("__file__")
+    orig = getattr(sys, "orig_argv", None)
+    if not module_file or not isinstance(orig, list) or len(orig) < 2:
+        return True
+    target = os.path.normcase(os.path.realpath(str(module_file)))
+    return any(
+        os.path.normcase(os.path.realpath(raw)) == target
+        for raw in orig[1:]
+        if isinstance(raw, str) and not raw.startswith("-")
+    )
+
+
+if __name__ == "__main__" and not _is_direct_entrypoint():
+    # ``runpy.run_path(..., run_name="__main__")`` is an embedded host import:
+    # restore the host's path before importing the remaining stdlib modules.
+    sys.path[:] = _BOOT_SYS_PATH
+
 import subprocess  # noqa: E402
 import threading  # noqa: E402
 from pathlib import Path  # noqa: E402
@@ -97,15 +117,6 @@ def _build_safe_env() -> dict[str, str]:
     env["PYTHONSAFEPATH"] = "1"
     env.pop("PYTHONPATH", None)
     return env
-
-
-def _is_direct_entrypoint() -> bool:
-    module_file = globals().get("__file__")
-    orig = getattr(sys, "orig_argv", None)
-    if not module_file or not isinstance(orig, list) or len(orig) < 2:
-        return True
-    target = os.path.normcase(os.path.realpath(str(module_file)))
-    return any(os.path.normcase(os.path.realpath(raw)) == target for raw in orig[1:] if isinstance(raw, str) and not raw.startswith("-"))
 
 
 def _sanitized_sys_path() -> list[str]:
