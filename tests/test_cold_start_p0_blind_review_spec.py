@@ -273,6 +273,33 @@ def test_iter_batch_streams_incrementally_and_falls_back_for_remaining(
     assert fallback_calls == [["src/b.py", "src/deferred\npath.py"]]
 
 
+def test_iter_batch_fallback_never_requeries_processed_missing_paths(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _FakeProc:
+        stdin = io.BytesIO()
+        stdout = io.BytesIO(b"deadbeef missing\noid1 blob 4\nb=1\n\n")  # missing, blob, then EOF
+        stderr = None
+        poll = staticmethod(lambda: 0)
+        kill = staticmethod(lambda: None)
+        wait = staticmethod(lambda timeout=None: 0)
+
+    fallback_calls: list[list[str]] = []
+
+    def fallback(root: Path, git_ref: str, rel_paths: list[str], *, max_bytes: int, **_: Any):
+        fallback_calls.append(list(rel_paths))
+        for rel in rel_paths:
+            yield rel, f"<{rel}>"
+
+    monkeypatch.setattr(review.subprocess, "Popen", lambda *a, **kw: _FakeProc())
+    monkeypatch.setattr(review, "_iter_context_texts_git_per_file", fallback)
+    texts = review._read_context_texts_git_batch(
+        Path("."), "HEAD", ["src/missing.py", "src/b.py", "src/tail.py"],
+    )
+    assert texts == {"src/b.py": "b=1\n", "src/tail.py": "<src/tail.py>"}
+    assert fallback_calls == [["src/tail.py"]]  # missing+binary+yielded paths are never re-queried
+
+
 def test_deferred_batch_and_fallback_timeout_share_and_mark_truncated(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

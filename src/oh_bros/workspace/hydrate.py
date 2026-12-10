@@ -80,6 +80,8 @@ class HydrationResult:
     manifest_entries: list[dict[str, Any]] = field(default_factory=list)
     manifest_path: Path | None = None
     error: str | None = None
+    # True only when `verify_python_editable_root` really spawned; a warm trust-cache hit stays False.
+    editable_probe_ran: bool = False
 
 
 def compute_lockfile_digest(project_root: Path) -> str:
@@ -455,14 +457,14 @@ def _compute_venv_manifest_digest(work_dir: Path) -> str:
                 elif stat.S_ISLNK(st.st_mode):
                     _entry_signature(hasher, rel_label, st)
                     _hash_link_target(hasher, de.path)
-                    if name.endswith(".pth"):
+                    if name.lower().endswith(".pth"):
                         _hash_pth_target(hasher, de.path)
                 elif stat.S_ISREG(st.st_mode):
                     _entry_signature(hasher, rel_label, st)
                     hasher.update(str(int(st.st_mtime_ns)).encode("ascii"))
                     hasher.update(b"\0")
                     # Editable `.pth` files steer imports; bind bytes so a same-size/timestamp rewrite invalidates.
-                    if name.endswith(".pth"):
+                    if name.lower().endswith(".pth"):
                         _hash_pth_target(hasher, de.path)
                 else:
                     _entry_signature(hasher, rel_label, st)
@@ -863,41 +865,53 @@ def _has_reparse_component_inside(root: Path, target: Path) -> bool:
 
 
 def _has_executable_pth_files(work_dir: Path) -> bool:
-    """True when a `.pth` file executes code (`import ...`): its external finder `.py` is unhashed."""
+    """True when a `.pth` file may execute code (`import ...`), so its external finder `.py` is unhashed.
+
+    Fails CLOSED: a symlink/reparse `.pth`, a non-regular or oversized file, or ANY `OSError` returns True.
+    """
     venv = work_dir / ".venv"
     site_dirs = [venv / "site-packages", venv / "Lib" / "site-packages", venv / "lib" / "site-packages"]
     try:
         site_dirs.extend(sorted((venv / "lib").glob("python*/site-packages")))
     except OSError:
         pass
-    for site in site_dirs:
-        try:
-            if not site.is_dir() or is_reparse_or_symlink(site):
-                continue
-            for pth in site.glob("*.pth"):
-                if is_reparse_or_symlink(pth) or not pth.is_file():
+    try:
+        for site in site_dirs:
+            try:
+                if not site.is_dir() or is_reparse_or_symlink(site):
                     continue
-                for line in pth.read_text(encoding="utf-8", errors="replace").splitlines():
+                with os.scandir(site) as it:
+                    pths = [Path(de.path) for de in it if de.name.lower().endswith(".pth")]
+            except OSError:
+                return True
+            for pth in pths:
+                try:
+                    if is_reparse_or_symlink(pth):
+                        return True  # target content is outside the hashed tree: never trust it
+                    st = os.stat(pth)
+                    if not stat.S_ISREG(st.st_mode) or st.st_size > _PTH_HASH_MAX_BYTES:
+                        return True
+                    with open(pth, "rb") as fh:
+                        data = fh.read(_PTH_HASH_MAX_BYTES + 1)
+                    if len(data) > _PTH_HASH_MAX_BYTES:
+                        return True
+                except OSError:
+                    return True
+                for line in data.decode("utf-8", errors="replace").splitlines():
                     if line.strip().startswith(("import ", "import\t")):
                         return True
-        except OSError:
-            continue
+    except OSError:
+        return True
     return False
 
 
 def _cached_env_links_valid(work_dir: Path, raw_targets: dict[Any, Any]) -> bool:
-    """Every cached link must still exist; links outside hashed `.venv` subtrees must keep their target."""
-    hashed_roots = (
-        ".venv/bin", ".venv/Scripts", ".venv/Lib/site-packages", ".venv/lib/site-packages", ".venv/site-packages",
-    )
+    """Every cached link must still exist AND keep its recorded target (tiny set: always re-readlink)."""
     for rel, expected in raw_targets.items():
         full = work_dir / str(rel)
-        if not os.path.lexists(full):
-            return False
-        rel_posix = str(rel).replace("\\", "/")
-        if any(rel_posix == root or rel_posix.startswith(root + "/") for root in hashed_roots):
-            continue
         try:
+            if not os.path.lexists(full):
+                return False
             if _norm_link_target(os.readlink(full)) != str(expected):
                 return False
         except OSError:
@@ -1100,6 +1114,7 @@ def hydrate_workspace(
                         editable_root_verified = True
                         result.steps_run.append("python:editable_root_verified")
                     else:
+                        result.editable_probe_ran = True
                         ok_root, detail = verify_python_editable_root(
                             work_dir, hcfg.python.package_import_name, project_root=project_root
                         )

@@ -826,7 +826,9 @@ class WorktreePool:
     def _reset_pooled_worktree(self, wt: Path, base_commit: str) -> bool:
         # `checkout --force --detach <base>` already rewrites index + worktree to that commit; a following
         # `reset --hard` is redundant and was two extra Git spawns per pooled reset.
-        r1 = _run_git(wt, ["checkout", "--force", "--detach", base_commit])
+        # Pin `core.hooksPath`: a repo `post-checkout` hook must NEVER run during a pooled reset (it could
+        # rewrite a tracked file AFTER checkout but BEFORE the `.clean.json` stamp records the tree clean).
+        r1 = _run_git(wt, ["-c", f"core.hooksPath={os.devnull}", "checkout", "--force", "--detach", base_commit])
         if r1.returncode != 0:
             return False
         # `-ffdx` (double force) also removes untracked NESTED Git repositories; plain `-fdx` refuses

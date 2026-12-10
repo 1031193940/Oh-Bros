@@ -3558,6 +3558,9 @@ def _run_claimed_attempt(
                 step in ("uv_sync:warm_hit", "python:editable_root_verified")
                 for step in hydration.steps_run
             )
+            # A spawned editable probe imports/runs project code inside the tree: only a warm trust-cache
+            # hit may keep the worktree pristine-by-construction.
+            and not getattr(hydration, "editable_probe_ran", False)
         )
         if pack_brief is not None and not skip_context_pack:
             pack_cache_dir = paths.cache_dir / "context_packs"

@@ -38,7 +38,8 @@ def _boot_abs_norm(entry: str) -> str | None:
         return None
     if isinstance(cwd, bytes):
         cwd = cwd.decode("utf-8", "surrogateescape")
-    raw = entry.replace("\\", "/")
+    # On POSIX a backslash is a legal filename character: only Win32 may normalize it to `/`.
+    raw = entry.replace("\\", "/") if sys.platform == "win32" else entry
     if sys.platform == "win32":
         # Native `GetFullPathNameW` handles `D:rel` (per-drive CWD), UNC `\\server\share` + `\deps`
         # and every other Win32 relative form exactly as CPython does.
@@ -48,7 +49,7 @@ def _boot_abs_norm(entry: str) -> str | None:
                 return _boot_norm(getfullpathname(entry))
             except (OSError, ValueError):
                 pass
-    cwd_raw = cwd.replace("\\", "/").rstrip("/")
+    cwd_raw = (cwd.replace("\\", "/") if sys.platform == "win32" else cwd).rstrip("/")
     if sys.platform == "win32":
         cwd_drive = cwd_raw[:2] if len(cwd_raw) >= 2 and cwd_raw[1] == ":" else ""
         if raw.startswith("//"):
@@ -132,7 +133,10 @@ def _is_core_stdlib_path(entry: str) -> bool:
     candidate = _boot_norm(entry)
     version_dir = f"python{sys.version_info[0]}.{sys.version_info[1]}"
     archive = f"python{sys.version_info[0]}{sys.version_info[1]}.zip"
-    for prefix in (sys.prefix, sys.base_prefix):
+    prefixes = (sys.prefix, sys.base_prefix) if sys.platform == "win32" else (
+        sys.prefix, sys.base_prefix, sys.exec_prefix, sys.base_exec_prefix,
+    )
+    for prefix in dict.fromkeys(prefixes):
         if not prefix:
             continue
         root = _boot_norm(prefix)
@@ -143,6 +147,11 @@ def _is_core_stdlib_path(entry: str) -> bool:
         rel = candidate[len(root) + 1:]
         # Exact names only: `lib/python-tools` / `python3.99.zip` are attacker shadow dirs.
         if rel in (f"lib/{version_dir}", archive, f"lib/{archive}"):
+            return True
+        # POSIX installs keep extension modules in `lib-dynload` under `lib/` or `lib64/`.
+        if sys.platform != "win32" and rel in (
+            f"lib/{version_dir}/lib-dynload", f"lib64/{version_dir}", f"lib64/{version_dir}/lib-dynload",
+        ):
             return True
     return False
 

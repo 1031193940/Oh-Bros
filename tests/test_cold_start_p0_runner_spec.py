@@ -614,6 +614,37 @@ def test_custom_hydration_commands_disable_assume_clean(
     assert calls and calls[0]["assume_clean"] is False  # `npm ci` mutated the pristine checkout
 
 
+def test_spawned_editable_probe_disables_assume_clean(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = _git_repo(tmp_path)
+    _db, tid = _task(
+        repo, TaskBrief(goal="Change app", access="write", write_scope=["app.py"], timeout_s=300),
+    )
+    calls = _stub_pack(monkeypatch)
+    monkeypatch.setattr(runner, "spawn_managed_process", lambda *a, **kw: _Worker(_codex_lines()))
+    probes = iter((True, False))  # cold-ish probe first, warm trust-cache hit second
+
+    def hydrate(**kw: Any) -> Any:
+        return runner.HydrationResult(
+            ok=True, steps_run=["uv_sync:warm_hit", "python:editable_root_verified"],
+            editable_probe_ran=next(probes),
+        )
+
+    monkeypatch.setattr(runner, "hydrate_workspace", hydrate)
+    result = runner.execute_task(tid, paths=resolve_paths())
+    assert result.state.value == "succeeded", result.observed.failure_detail
+    assert calls and calls[0]["assume_clean"] is False  # a spawned probe may have touched the tree
+
+    calls.clear()
+    _db2, tid2 = _task(
+        repo, TaskBrief(goal="Change app again", access="write", write_scope=["other.py"], timeout_s=300),
+    )
+    result = runner.execute_task(tid2, paths=resolve_paths())
+    assert result.state.value == "succeeded", result.observed.failure_detail
+    assert calls and calls[0]["assume_clean"] is True  # warm trust-cache hit spawned nothing
+
+
 def test_spawn_s_is_clamped_to_earlier_content_event(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

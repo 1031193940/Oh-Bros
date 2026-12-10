@@ -561,7 +561,10 @@ def _read_context_text_git(
             # truncation, never a complete scan.
             if state is not None:
                 state["truncated"] = True
-            proc.kill()
+            try:
+                proc.kill()
+            except OSError:
+                pass  # the child already exited: `kill()` racing `wait()` must not escape the timer thread
 
         timer = threading.Timer(max(0.0, timeout_s), _kill_timed_out)
         timer.daemon = True
@@ -625,7 +628,7 @@ def _iter_context_texts_git_batch(
     Secrets are filtered before anything is written; missing/non-blob objects are skipped, binary NUL
     blobs are dropped, and oversized blobs are streamed and truncated to `max_bytes`. CR/LF filenames
     cannot be expressed on the line-delimited `--batch` protocol, so they are read in place at their
-    sorted position; any unexpected command failure falls back per-file for every unyielded path.
+    sorted position; any unexpected command failure falls back per-file for every unprocessed path.
     """
     ordered = [
         rel for rel in dict.fromkeys(rel_paths)
@@ -642,7 +645,9 @@ def _iter_context_texts_git_batch(
     per_file_deadline: float | None = None
     # `_is_probably_binary` inspects the first 8000 bytes, which must survive even a tiny `max_bytes`.
     probe = max(limit, 8000)
-    yielded: set[str] = set()
+    # Every path whose batch header/body was fully consumed (missing / non-blob / binary included): a
+    # mid-batch fallback must never re-query those, only genuinely unprocessed paths.
+    processed: set[str] = set()
     ok = False
     timed_out = False
     timer: threading.Timer | None = None
@@ -687,8 +692,8 @@ def _iter_context_texts_git_batch(
                 text, _ = _read_context_text_git(
                     root, git_ref, rel, max_bytes=limit, timeout_s=remaining, state=state,
                 )
+                processed.add(rel)
                 if text is not None:
-                    yielded.add(rel)
                     yield rel, text
                 continue
             # Flush per request: never fill the input pipe while git is blocked writing a large blob.
@@ -699,6 +704,7 @@ def _iter_context_texts_git_batch(
                 raise OSError("git cat-file --batch closed its output early")
             stripped = header.rstrip(b"\n")
             if stripped.endswith((b" missing", b" ambiguous", b" dangling")):
+                processed.add(rel)
                 continue  # Object-level absence is expected, not a command failure.
             fields = stripped.rsplit(b" ", 2)
             if len(fields) != 3:
@@ -724,12 +730,12 @@ def _iter_context_texts_git_batch(
                 remaining -= len(chunk)
             if stdout.read(1) != b"\n":
                 raise OSError("git cat-file --batch object body is missing its terminator")
+            processed.add(rel)  # header + body fully consumed, whatever the object type
             if obj_type != b"blob":
                 continue
             data = b"".join(chunks)
             if _is_probably_binary(data):
                 continue
-            yielded.add(rel)
             yield rel, data[:limit].decode("utf-8", errors="replace")
         stdin.close()
         ok = proc.wait(timeout=_GIT_BATCH_TIMEOUT_S) == 0 and not timed_out
@@ -752,7 +758,7 @@ def _iter_context_texts_git_batch(
                     except OSError:
                         pass
     if not ok:
-        unread = [rel for rel in ordered if rel not in yielded]
+        unread = [rel for rel in ordered if rel not in processed]
         if per_file_deadline is None:
             per_file_deadline = time.monotonic() + _GIT_BATCH_TIMEOUT_S
         yield from _iter_context_texts_git_per_file(

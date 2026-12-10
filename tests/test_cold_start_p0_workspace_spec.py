@@ -171,6 +171,7 @@ def test_hydrate_stamp_caches_editable_and_env_walk_and_warm_hit_skips_both(
     args = dict(work_dir=work, project_root=work, attempt_dir=tmp_path / "attempt", read_only=False, contract=cfg)
     cold = hydrate.hydrate_workspace(**args)
     assert cold.ok
+    assert cold.editable_probe_ran is True  # the spawned probe really ran on a cold hydrate
     assert verify_calls == [work] and len(collect_calls) == 1
     stamp = json.loads((work / ".venv/.oh-bros-hydrate.stamp").read_text(encoding="utf-8"))
     assert stamp["editable_root_verified"] is True
@@ -182,6 +183,7 @@ def test_hydrate_stamp_caches_editable_and_env_walk_and_warm_hit_skips_both(
     assert warm.ok
     assert warm.steps_run == ["uv_sync:warm_hit", "python:editable_root_verified"]
     assert verify_calls == [work]  # the 204ms probe subprocess was skipped
+    assert warm.editable_probe_ran is False  # a warm trust-cache hit must never claim a probe ran
     assert len(collect_calls) == 1  # the redundant full env walk was skipped on the warm hit
 
 
@@ -457,6 +459,30 @@ def test_hydrate_venv_manifest_never_caches_an_oversized_pth_target(tmp_path: Pa
     assert hydrate._compute_venv_manifest_digest(work) != hydrate._compute_venv_manifest_digest(work)
 
 
+def test_has_executable_pth_files_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    upper = _fake_python_workspace(tmp_path / "upper")
+    put(upper / ".venv/site-packages/HOOK.PTH", "import upper_hook\n")  # Windows `.PTH` is executable
+    assert hydrate._has_executable_pth_files(upper) is True
+    oversized = _fake_python_workspace(tmp_path / "oversized")
+    put(oversized / ".venv/site-packages/big.pth", b"#" * 64)  # no import line: only the size cap flags it
+    monkeypatch.setattr(hydrate, "_PTH_HASH_MAX_BYTES", 32)
+    assert hydrate._has_executable_pth_files(oversized) is True
+    linked = _fake_python_workspace(tmp_path / "linked")
+    try:
+        (linked / ".venv/site-packages/editable.pth").symlink_to(put(tmp_path / "real.pth", "plain/path\n"))
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"file symlink unavailable: {exc}")
+    assert hydrate._has_executable_pth_files(linked) is True  # link target bytes are never trusted
+    broken = _fake_python_workspace(tmp_path / "broken")
+    put(broken / ".venv/site-packages/plain.pth", "plain/path\n")
+
+    def _boom(_path: object) -> object:
+        raise OSError("stat failed")
+
+    monkeypatch.setattr(hydrate.os, "stat", _boom)
+    assert hydrate._has_executable_pth_files(broken) is True  # ANY OSError must fail closed
+
+
 def test_hydrate_custom_commands_authorize_only_links_they_create_or_change(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -623,7 +649,9 @@ def _slot_with_detached_head(bucket: Path, name: str, base_commit: str) -> tuple
     return slot, gitdir
 
 
-def test_pool_reset_skips_redundant_hard_reset(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_pool_reset_pins_hooks_path_and_skips_redundant_hard_reset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     calls: list[list[str]] = []
 
     def fake_git(cwd: Path, args: list[str], timeout: float = 30.0) -> subprocess.CompletedProcess[str]:
@@ -633,7 +661,11 @@ def test_pool_reset_skips_redundant_hard_reset(tmp_path: Path, monkeypatch: pyte
     monkeypatch.setattr(worktree_pool, "_run_git", fake_git)
     pool = worktree_pool.WorktreePool()
     assert pool._reset_pooled_worktree(tmp_path / "slot", "base") is True
-    assert [args[:2] for args in calls] == [["checkout", "--force"], ["clean", "-ffdx"]]
+    # A repo `post-checkout` hook must never run while a pooled slot is reset (it could dirty a tracked file).
+    assert calls[0] == [
+        "-c", f"core.hooksPath={os.devnull}", "checkout", "--force", "--detach", "base",
+    ]
+    assert calls[1][:2] == ["clean", "-ffdx"]
     assert all("reset" not in args for args in calls)
 
 

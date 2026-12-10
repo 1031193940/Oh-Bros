@@ -563,14 +563,21 @@ def test_stop_line_count_diffs_symlink_leaf_at_its_own_path(tmp_path: Path) -> N
 def test_hook_shim_posix_keeps_backslashes_and_rejects_prefix_lib(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(sys, "platform", "linux")
     namespace = runpy.run_path(str(SHIM))
+    monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setattr(sys, "prefix", "/opt/py")
     monkeypatch.setattr(sys, "base_prefix", "/opt/py")
+    monkeypatch.setattr(sys, "exec_prefix", "/opt/exec")
+    monkeypatch.setattr(sys, "base_exec_prefix", "/opt/exec")
     assert namespace["_boot_norm"](r"C:\pkg\mod.py") == r"C:\pkg\mod.py"  # legal POSIX filename char
+    # Absolute normalization must preserve that literal `\` instead of rewriting it to `/`.
+    absolute = namespace["_boot_abs_norm"](r"C:\pkg\mod.py")
+    assert absolute.endswith(r"C:\pkg\mod.py") and "/pkg/" not in absolute
     is_core = namespace["_is_core_stdlib_path"]
     version_dir = f"python{sys.version_info[0]}.{sys.version_info[1]}"
-    assert is_core(f"/opt/py/lib/{version_dir}")
+    assert is_core(f"/opt/py/lib/{version_dir}") and is_core(f"/opt/py/lib/{version_dir}/lib-dynload")
+    assert is_core(f"/opt/py/lib64/{version_dir}") and is_core(f"/opt/py/lib64/{version_dir}/lib-dynload")
+    assert is_core(f"/opt/exec/lib64/{version_dir}/lib-dynload")  # exec_prefix roots count too
     assert not is_core("/opt/py/lib")  # POSIX has no Windows `Lib`/`DLLs` roots
     assert not is_core("/opt/py/dlls")
 
