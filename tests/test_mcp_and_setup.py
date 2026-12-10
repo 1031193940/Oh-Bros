@@ -273,7 +273,8 @@ def test_setup_fail_closed_when_skills_root_flagged_or_lstat_raises(
     tmp_path: Path, monkeypatch
 ) -> None:
     """`_copy_plugin_assets` must fail closed on the `skills_root` guard: a reparse-flagged
-    root, or `is_reparse_or_symlink` raising OSError, leaves legacy dirs untouched."""
+    root, or `is_reparse_or_symlink` raising OSError, makes `run_setup` raise OSError
+    BEFORE writing any skill file, and legacy dirs stay untouched."""
     paths = OhBrosPaths(
         data_dir=tmp_path / "data",
         config_dir=tmp_path / "config",
@@ -288,15 +289,16 @@ def test_setup_fail_closed_when_skills_root_flagged_or_lstat_raises(
     legacy_dir.mkdir(parents=True)
     (legacy_dir / "SKILL.md").write_text("keep me\n", encoding="utf-8")
 
-    # Case 1: skills_root itself flagged as a reparse point -> legacy cleanup skipped.
+    # Case 1: skills_root itself flagged as a reparse point -> refuse BEFORE writing skill files.
     def flagged_root(path):
         if Path(path) == skills_root:
             return True
         return is_reparse_or_symlink(path)
 
     monkeypatch.setattr("oh_bros.setup_cmd.is_reparse_or_symlink", flagged_root)
-    run_setup(host="antigravity", scope="global", probe=False, paths=paths)
-    assert (skills_root / "bros-why" / "SKILL.md").exists()  # setup still ran
+    with pytest.raises(OSError, match="Refusing to write plugin asset"):
+        run_setup(host="antigravity", scope="global", probe=False, paths=paths)
+    assert not (skills_root / "bros-why" / "SKILL.md").exists()  # zero skill files written
     assert (legacy_dir / "SKILL.md").read_text(encoding="utf-8") == "keep me\n"
 
     # Case 2: is_reparse_or_symlink raises OSError -> fail closed, legacy dir survives.
@@ -304,13 +306,69 @@ def test_setup_fail_closed_when_skills_root_flagged_or_lstat_raises(
         raise OSError("simulated lstat failure")
 
     monkeypatch.setattr("oh_bros.setup_cmd.is_reparse_or_symlink", raising)
-    run_setup(host="antigravity", scope="global", probe=False, paths=paths)
+    with pytest.raises(OSError, match="Refusing to write plugin asset"):
+        run_setup(host="antigravity", scope="global", probe=False, paths=paths)
     assert (legacy_dir / "SKILL.md").read_text(encoding="utf-8") == "keep me\n"
 
     # Sanity: unpatched, the same legacy dir IS removed.
     monkeypatch.undo()
     run_setup(host="antigravity", scope="global", probe=False, paths=paths)
     assert not legacy_dir.exists()
+
+
+def test_setup_refuses_to_write_through_symlink_or_junction_skills_root(tmp_path: Path) -> None:
+    """A `skills/` root that is a REAL OS symlink (POSIX) or NTFS junction (Windows) pointing
+    OUTSIDE the plugin must make `run_setup` raise OSError BEFORE any write through it, and
+    the external target directory must stay completely empty (ZERO writes through the link)."""
+    paths = OhBrosPaths(
+        data_dir=tmp_path / "data",
+        config_dir=tmp_path / "config",
+        cache_dir=tmp_path / "cache",
+        db_path=tmp_path / "data" / "oh-bros.sqlite",
+        runs_dir=tmp_path / "data" / "runs",
+        default_worktree_root=tmp_path / "wt",
+        global_plugin_dir=tmp_path / "plugins" / "oh-bros",
+    )
+    plugin_dir = paths.global_plugin_dir
+    plugin_dir.mkdir(parents=True)
+    external = tmp_path / "external_skills"
+    external.mkdir()
+    skills_link = plugin_dir / "skills"
+    try:
+        _make_dir_link(external, skills_link)
+    except OSError as exc:  # OS denies link creation (e.g. missing privilege)
+        pytest.skip(f"OS denied dir link creation: {exc}")
+
+    with pytest.raises(OSError, match="Refusing to write plugin asset"):
+        run_setup(host="antigravity", scope="global", probe=False, paths=paths)
+    assert is_reparse_or_symlink(skills_link)  # the link itself is untouched
+    assert list(external.iterdir()) == []  # ZERO writes through the link
+
+
+def test_setup_raises_when_verified_legacy_skill_dir_cannot_be_removed(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A verified non-symlink legacy skill dir that cannot be removed (locked/unremovable)
+    must fail `run_setup` loudly with OSError instead of being silently swallowed."""
+    paths = OhBrosPaths(
+        data_dir=tmp_path / "data",
+        config_dir=tmp_path / "config",
+        cache_dir=tmp_path / "cache",
+        db_path=tmp_path / "data" / "oh-bros.sqlite",
+        runs_dir=tmp_path / "data" / "runs",
+        default_worktree_root=tmp_path / "wt",
+        global_plugin_dir=tmp_path / "plugins" / "oh-bros",
+    )
+    skills_root = paths.global_plugin_dir / "skills"
+    legacy_dir = skills_root / "review"
+    legacy_dir.mkdir(parents=True)
+    (legacy_dir / "SKILL.md").write_text("locked\n", encoding="utf-8")
+
+    # Simulate a locked dir whose deletion silently accomplishes nothing.
+    monkeypatch.setattr("oh_bros.setup_cmd._safe_remove_tree", lambda target: None)
+    with pytest.raises(OSError, match="Failed to remove obsolete legacy skill directory"):
+        run_setup(host="antigravity", scope="global", probe=False, paths=paths)
+    assert (legacy_dir / "SKILL.md").read_text(encoding="utf-8") == "locked\n"
 
 
 def test_read_only_workspace_violation_detection(tmp_path: Path) -> None:

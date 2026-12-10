@@ -31,8 +31,13 @@ Checklist: `Frame` → `Fan out` → `Cross-judge` → `Pick` → `Graft` → `V
   `role="implement", access="write"` for code, or `role="design",
   access="read_only"` for architecture/specs. Instruct each candidate to include a
   short Rationale naming alternatives considered and rejected.
-- Run all `oh-bros exec <task_id>` in parallel in the background. If a candidate
-  drops out, proceed with N-1 (min 2) and note the dropout.
+- Execute every prepared candidate: if `executor == "cli"`, run all
+  `oh-bros exec <task_id>` in parallel in the background and stop calling tools until
+  woken; if `executor == "native"`, call `oh_bros_native_ack(run_id, task_id)`, invoke
+  the built-in subagent with `[oh-bros task=<task_id>]` (and the allocated
+  `worktree_path` when present), then submit its output via
+  `oh_bros_report_submit(...)`. If a candidate drops out, proceed with N-1 (min 2)
+  and note the dropout.
 
 ## Phase C — Cross-judge
 - Read candidate diffs/reports via `oh_bros_status(run_id)` and
@@ -42,6 +47,11 @@ Checklist: `Frame` → `Fan out` → `Cross-judge` → `Pick` → `Graft` → `V
   exclude_families=[...])` — never the host family, preferring a family outside the
   candidate pool when healthy — to score criterion-by-criterion on the Rubric and
   recommend a base.
+- Execute the prepared judge before waiting for its verdict: `oh-bros exec <task_id>`
+  when `executor == "cli"`; when `executor == "native"`, call
+  `oh_bros_native_ack(run_id, task_id)`, invoke the built-in subagent with
+  `[oh-bros task=<task_id>]` (and the allocated `worktree_path` when present), then
+  submit its verdict via `oh_bros_report_submit(...)`.
 
 ## Phase D — Pick a base
 - Read every candidate end-to-end, score criterion-by-criterion on the Rubric, and
@@ -61,10 +71,14 @@ Checklist: `Frame` → `Fan out` → `Cross-judge` → `Pick` → `Graft` → `V
   task with `depends_on=[base_task_id]`.
 
 ## Phase F — Verify & Output
-- Verify the synthesized result with deterministic frozen checks plus an independent
-  cross-family `bros-review` blind review, and obtain explicit user confirmation
-  before `oh-bros apply`. If verification reveals a missed flaw, re-frame or
-  re-graft instead of papering over it.
+- **Code arenas (`access="write"`)**: verify the synthesized result with deterministic
+  frozen checks plus an independent cross-family `bros-review` blind review, and obtain
+  explicit user confirmation before `oh-bros apply`.
+- **Design / architecture arenas (`role="design", access="read_only"`)**: verify the
+  synthesized design against the Phase A Rubric and concrete codebase facts (optionally
+  stress-test it with `bros-interrogate`), then deliver the verified design report
+  directly — no code-diff `bros-review` and no `oh-bros apply`.
+- If verification reveals a missed flaw, re-frame or re-graft instead of papering over it.
 - Output the final artifact plus a **Synthesis Note**: chosen base & why, cross-judge
   verdict, each graft + source candidate, rejected ideas & why, convergence/dropout
   notes, and the verification result.

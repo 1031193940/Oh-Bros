@@ -40,6 +40,38 @@ PLUGIN_SKILL_NAMES: tuple[str, ...] = (
 _LEGACY_SKILL_DIRS: tuple[str, ...] = ("orchestrate", "review")
 
 
+def _write_path_components(dest_dir: Path, target: Path) -> list[Path]:
+    """`dest_dir` plus every component from `dest_dir` down to `target` (inclusive)."""
+    try:
+        rel_parts = target.relative_to(dest_dir).parts
+    except ValueError:
+        rel_parts = ()
+    components = [dest_dir]
+    cur = dest_dir
+    for part in rel_parts:
+        cur = cur / part
+        components.append(cur)
+    return components
+
+
+def _assert_no_reparse_on_write_path(dest_dir: Path, target: Path) -> None:
+    """Fail closed BEFORE any `.mkdir()`/`.write_text()`: refuse to create or modify `target`
+    (at or under `dest_dir`) when `dest_dir` itself, any existing intermediate component, or
+    `target` is a symlink/junction/reparse point — or cannot be safely lstat-ed (OSError) —
+    so a stale/hostile link can never redirect plugin asset writes outside `dest_dir`."""
+    for comp in _write_path_components(dest_dir, target):
+        try:
+            if not os.path.lexists(comp):
+                break  # A missing component means nothing deeper exists yet to check.
+            flagged = is_reparse_or_symlink(comp)
+        except OSError as exc:
+            raise OSError(
+                f"Refusing to write plugin asset through symlink/reparse path: {comp}"
+            ) from exc
+        if flagged:
+            raise OSError(f"Refusing to write plugin asset through symlink/reparse path: {comp}")
+
+
 def _resolve_installed_executables() -> tuple[str, list[str], str, str]:
     """Resolve absolute paths for `(mcp_command, mcp_args, cli_path, python_path)` cleanly across OSes.
 
@@ -82,6 +114,8 @@ def _copy_plugin_assets(
 ) -> None:
     """Render bundled plugin assets into `dest_dir` with machine-resolved absolute executables."""
     _ = (cli_path, paths)
+    # Fail closed BEFORE creating anything: `dest_dir` itself must not be a symlink/reparse point.
+    _assert_no_reparse_on_write_path(dest_dir, dest_dir)
     dest_dir.mkdir(parents=True, exist_ok=True)
     plugin_root = resources.files("oh_bros.assets").joinpath("plugin")
 
@@ -94,11 +128,14 @@ def _copy_plugin_assets(
     ):
         src = plugin_root.joinpath(rel)
         target = dest_dir / rel
+        # Validate the FULL write path BEFORE creating parent dirs or modifying the file.
+        _assert_no_reparse_on_write_path(dest_dir, target)
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
 
     # Remove obsolete legacy skill dirs during in-place setup/upgrade. Fail closed:
-    # only real directories are removed, never symlinks/junctions/reparse points.
+    # only verified real (non-symlink) directories are removed, and a verified legacy
+    # dir that cannot be removed fails loudly instead of being silently swallowed.
     skills_root = dest_dir / "skills"
     try:
         # Check the reparse/symlink flag FIRST (pure lstat): a slow/remote symlink
@@ -110,10 +147,14 @@ def _copy_plugin_assets(
         for legacy in _LEGACY_SKILL_DIRS:
             legacy_dir = skills_root / legacy
             try:
-                if not is_reparse_or_symlink(legacy_dir) and legacy_dir.is_dir():
-                    _safe_remove_tree(legacy_dir)
+                confirmed_real_dir = not is_reparse_or_symlink(legacy_dir) and legacy_dir.is_dir()
             except OSError:
+                continue  # Cannot safely classify -> fail closed and leave it untouched.
+            if not confirmed_real_dir:
                 continue
+            _safe_remove_tree(legacy_dir)
+            if os.path.lexists(legacy_dir):
+                raise OSError(f"Failed to remove obsolete legacy skill directory: {legacy_dir}")
 
     # Render mcp_config.json (propagate OH_BROS_DATA_DIR ONLY when explicitly set in os.environ)
     server_cfg: dict[str, Any] = {
@@ -128,7 +169,9 @@ def _copy_plugin_assets(
             APP_NAME: server_cfg,
         }
     }
-    (dest_dir / "mcp_config.json").write_text(
+    mcp_cfg_path = dest_dir / "mcp_config.json"
+    _assert_no_reparse_on_write_path(dest_dir, mcp_cfg_path)
+    mcp_cfg_path.write_text(
         json.dumps(mcp_cfg, indent=2, ensure_ascii=False) + "\n",
         encoding="utf-8",
     )
@@ -194,7 +237,9 @@ def _copy_plugin_assets(
             ],
         }
     }
-    (dest_dir / "hooks.json").write_text(
+    hooks_path = dest_dir / "hooks.json"
+    _assert_no_reparse_on_write_path(dest_dir, hooks_path)
+    hooks_path.write_text(
         json.dumps(hooks_cfg, indent=2, ensure_ascii=False) + "\n",
         encoding="utf-8",
     )

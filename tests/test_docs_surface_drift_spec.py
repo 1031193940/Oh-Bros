@@ -70,6 +70,24 @@ def test_readme_documents_exactly_the_plugin_skill_names() -> None:
         assert stale not in readme, f"README still references stale skill id `{stale}`"
 
 
+def test_readme_plugin_skills_bullet_list_matches_plugin_skill_names() -> None:
+    """The bullet list under `## Plugin Skills (`bros-*`)` must enumerate exactly
+    PLUGIN_SKILL_NAMES, so deleting a skill bullet cannot be masked by cross-references
+    elsewhere in the README (e.g. a `bros-why` mention inside the `bros-how` bullet)."""
+    readme = README.read_text(encoding="utf-8")
+    section = re.search(
+        r"^## Plugin Skills \(`bros-\*`\)\s*\n(?P<body>.*?)(?=^## )",
+        readme,
+        re.MULTILINE | re.DOTALL,
+    )
+    assert section is not None, "README is missing the `## Plugin Skills (`bros-*`)` section"
+    bullets = re.findall(r"^- \*\*`(bros-[a-z-]+)`\*\*", section.group("body"), re.MULTILINE)
+    assert len(bullets) == len(set(bullets)), f"duplicate plugin skill bullets: {bullets}"
+    assert set(bullets) == set(PLUGIN_SKILL_NAMES), (
+        f"plugin skill bullet drift: bullets={sorted(bullets)} vs PLUGIN_SKILL_NAMES={sorted(PLUGIN_SKILL_NAMES)}"
+    )
+
+
 def test_bench_suite_choices_track_valid_suites() -> None:
     assert "phase3" in VALID_SUITES
     assert VALID_SUITES is bench_suites.VALID_SUITES, "bench.VALID_SUITES must re-export the leaf tuple"
@@ -170,14 +188,18 @@ def test_skill_frontmatter_name_matches_dir_and_has_no_stale_skill_tokens(skill:
 def test_bros_why_documents_record_based_investigation() -> None:
     text = (PLUGIN_DIR / "skills/bros-why/SKILL.md").read_text(encoding="utf-8")
     assert "git log" in text and "gh pr view" in text  # commits & PRs are harvested first
+    assert "git log -L <start>,<end>:<file>" in text  # canonical line-range form
+    assert "git log -L <file>:<lines>" not in text  # never the invalid reversed form
     assert "**Direct Record**" in text
     assert "**Inferences**" in text
+    assert "oh_bros_native_ack" in text and "oh_bros_report_submit" in text
 
 
 def test_bros_how_documents_read_only_exploration_and_bros_why_redirect() -> None:
     text = (PLUGIN_DIR / "skills/bros-how/SKILL.md").read_text(encoding="utf-8")
     assert "Strictly read-only: never modify code" in text
     assert "`bros-why`" in text
+    assert "oh_bros_native_ack" in text and "oh_bros_report_submit" in text
 
 
 def test_bros_arena_documents_best_of_n_checklist_competing_group_and_hidden_rubric() -> None:
@@ -185,6 +207,23 @@ def test_bros_arena_documents_best_of_n_checklist_competing_group_and_hidden_rub
     assert "`Frame` → `Fan out` → `Cross-judge` → `Pick` → `Graft` → `Verify`" in text
     assert "competing_group" in text
     assert "strictly hidden" in text
+    # Candidates and the cross-judge must be explicitly EXECUTED for both executor kinds.
+    assert "oh-bros exec <task_id>" in text
+    assert "oh_bros_native_ack" in text and "oh_bros_report_submit" in text
+
+
+def test_bros_arena_phase_f_splits_code_and_design_arena_verification() -> None:
+    """Phase F must separate code arenas (frozen checks + `bros-review` + `oh-bros apply`)
+    from read-only design arenas (Rubric/codebase verification, optional `bros-interrogate`,
+    delivered directly with no `oh-bros apply`)."""
+    text = (PLUGIN_DIR / "skills/bros-arena/SKILL.md").read_text(encoding="utf-8")
+    assert "## Phase F" in text
+    phase_f = text.split("## Phase F", 1)[1]
+    assert '**Code arenas (`access="write"`)**' in phase_f
+    assert "bros-review" in phase_f and "before `oh-bros apply`" in phase_f
+    assert '**Design / architecture arenas (`role="design", access="read_only"`)**' in phase_f
+    assert "`bros-interrogate`" in phase_f
+    assert "no `oh-bros apply`" in phase_f
 
 
 def test_bros_interrogate_documents_report_only_verified_findings() -> None:
@@ -193,3 +232,6 @@ def test_bros_interrogate_documents_report_only_verified_findings() -> None:
     assert "Independently verify EVERY claim" in text
     assert "dropped counts" in text and "reasons" in text
     assert "Contrast with `bros-review`" in text
+    # Adversaries must be explicitly EXECUTED for both executor kinds before waiting.
+    assert "oh-bros exec <task_id>" in text
+    assert "oh_bros_native_ack" in text and "oh_bros_report_submit" in text

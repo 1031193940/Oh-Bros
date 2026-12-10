@@ -42,6 +42,12 @@ description: >-
   trace, the observed failure behavior, and how it breaks the Intent. Omit unproven
   speculation, style/naming, and hypothetical future risks. "No findings" is a valid
   result.
+- Execute every prepared adversary before waiting: if `executor == "cli"`, run
+  background `oh-bros exec <task_id>` for every adversary in parallel and stop calling
+  tools until woken; if `executor == "native"`, call `oh_bros_native_ack(run_id,
+  task_id)`, invoke the built-in subagent with `[oh-bros task=<task_id>]` (and the
+  allocated `worktree_path` when present), then submit its output via
+  `oh_bros_report_submit(...)`.
 - Wait for ALL adversaries — no early-stop. Collect via `oh_bros_status(run_id)` and
   `oh_bros_artifact(ref, offset, limit)`.
 
