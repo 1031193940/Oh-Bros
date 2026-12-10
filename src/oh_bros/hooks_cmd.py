@@ -1182,11 +1182,14 @@ def _count_git_changed_lines(
         if len(pathspecs) >= _STOP_MAX_PATHSPECS:
             break
         try:
-            file_real = os.path.realpath(os.path.abspath(raw_file))
-            file_norm = os.path.normcase(file_real)
+            abs_file = os.path.abspath(raw_file)
+            # Never follow a symlink at the leaf: a tracked file replaced by a link must be diffed at
+            # its OWN path, not silently re-pointed at an unchanged in-repo target.
+            leaf = os.path.join(os.path.realpath(os.path.dirname(abs_file)), os.path.basename(abs_file))
+            file_norm = os.path.normcase(leaf)
             if os.path.commonpath([file_norm, repo_top_norm]) != repo_top_norm:
                 continue
-            rel = os.path.relpath(file_real, repo_top_real).replace("\\", "/")
+            rel = os.path.relpath(leaf, repo_top_real).replace("\\", "/")
             if not rel or rel in (".", "..") or rel.startswith("../"):
                 continue
         except (OSError, ValueError):

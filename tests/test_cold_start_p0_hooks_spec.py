@@ -257,6 +257,19 @@ def test_hook_shim_boot_relative_pythonpath_and_embedded_detection(
         assert namespace["_is_embedded_in_host"]() is expected
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows drive/root-relative PYTHONPATH expansion")
+def test_hook_shim_boot_expands_windows_root_and_drive_relative_pythonpath(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    namespace = runpy.run_path(str(SHIM))
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(namespace["_os_builtin"], "getcwd", lambda: r"D:\repo\sub")
+    monkeypatch.setitem(namespace["_os_builtin"].environ, "PYTHONPATH", r"\pkg;D:rel;E:rel")
+    entries = namespace["_pythonpath_entries"]()
+    # Every Windows relative spelling must land exactly where CPython expanded it in `sys.path`.
+    assert {"/pkg", "d:/pkg", "d:rel", "d:/repo/sub/rel", "e:rel", "e:/rel"} <= entries
+
+
 def test_hook_shim_direct_entrypoint_parses_only_the_script_argument(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -471,6 +484,30 @@ def test_stop_git_line_count_reuses_resolved_repo_top(
     monkeypatch.setattr(hooks_cmd, "_run_git_stop", fake_git)
     assert hooks_cmd._count_git_changed_lines([str(source)], str(repo), repo_top=repo) == 3
     assert calls and not any("rev-parse" in args for args in calls)
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git is required")
+def test_stop_line_count_diffs_symlink_leaf_at_its_own_path(tmp_path: Path) -> None:
+    from oh_bros import hooks_cmd
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+    tracked = repo / "src" / "long.py"
+    target = repo / "src" / "unchanged.py"
+    tracked.parent.mkdir()
+    tracked.write_text("x = 1\n" * 60, encoding="utf-8")
+    target.write_text("y = 1\n", encoding="utf-8")
+    git = ["git", "-c", "user.name=Spec", "-c", "user.email=test@example.invalid"]
+    subprocess.run([*git, "add", "."], cwd=repo, check=True, capture_output=True)
+    subprocess.run([*git, "commit", "-m", "seed"], cwd=repo, check=True, capture_output=True)
+    tracked.unlink()
+    try:
+        tracked.symlink_to(target.name)  # link leaf, never followed for the pathspec
+    except OSError as exc:
+        pytest.skip(f"symlink creation unavailable: {exc}")
+
+    assert hooks_cmd._count_git_changed_lines([str(tracked)], str(repo), repo_top=repo) > 50
 
 
 def test_host_family_reexports_match_the_leaf_module() -> None:

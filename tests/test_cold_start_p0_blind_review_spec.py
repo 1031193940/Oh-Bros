@@ -189,6 +189,22 @@ def test_read_context_text_git_caps_stream_and_reaps(
     assert read_total == max(100, 8000) and proc.killed  # 8 KiB probe cap, never the 100 KB blob
 
 
+def test_read_context_text_git_truncation_is_content_deterministic(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_show(payload: bytes) -> None:
+        proc = SimpleNamespace(
+            stdout=io.BytesIO(payload), poll=lambda: None, kill=lambda: None, wait=lambda timeout=None: 0,
+        )
+        monkeypatch.setattr(review.subprocess, "Popen", lambda *a, **kw: proc)
+
+    fake_show(b"a" * 100)
+    assert review._read_context_text_git(tmp_path, "HEAD", "exact.py", max_bytes=100) == ("a" * 100, False)
+    fake_show(b"a" * 101)
+    text, truncated = review._read_context_text_git(tmp_path, "HEAD", "over.py", max_bytes=100)
+    assert text == "a" * 100 and truncated is True
+
+
 def test_batch_reader_mid_stream_stall_times_out_and_falls_back(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -200,7 +216,7 @@ def test_batch_reader_mid_stream_stall_times_out_and_falls_back(
     monkeypatch.setattr(review, "_GIT_BATCH_TIMEOUT_S", 0.2)
     fallback_calls: list[list[str]] = []
 
-    def fallback(root: Path, git_ref: str, rel_paths: list[str], *, max_bytes: int):
+    def fallback(root: Path, git_ref: str, rel_paths: list[str], *, max_bytes: int, deadline: float | None = None):
         fallback_calls.append(list(rel_paths))
         yield "fallback.py", "ok"
 
@@ -241,7 +257,7 @@ def test_iter_batch_streams_incrementally_and_falls_back_for_remaining(
     monkeypatch.setattr(review.subprocess, "Popen", fake_popen)
     fallback_calls: list[list[str]] = []
 
-    def fallback(root: Path, git_ref: str, rel_paths: list[str], *, max_bytes: int):
+    def fallback(root: Path, git_ref: str, rel_paths: list[str], *, max_bytes: int, deadline: float | None = None):
         fallback_calls.append(list(rel_paths))
         for rel in rel_paths:
             yield rel, f"<{rel}>"

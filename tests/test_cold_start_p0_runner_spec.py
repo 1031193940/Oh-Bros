@@ -327,6 +327,51 @@ def test_buffered_cli_without_protocol_frames_keeps_spawn_s_zero(
     assert phase["ttft_s"] == pytest.approx(5.5, abs=0.2)
 
 
+def test_recovery_round_never_overwrites_buffered_round_zero_spawn_s(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = _repo(tmp_path)
+    _db, tid = _task(
+        repo, TaskBrief(goal="Resume inspection", timeout_s=240), capabilities=["code_read", "code_write", "resume"],
+    )
+    offset = [0.0]
+    real_monotonic = time.monotonic
+    monkeypatch.setattr(time, "monotonic", lambda: real_monotonic() + offset[0])
+    round_index = [0]
+
+    class _SpyWatchdog(runner.ActivityWatchdog):
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+            self.verdict = "dead_tool_hang"
+
+        def check(self) -> tuple[bool, str]:
+            return False, ""
+
+    def fake_reader(io_state: runner._RoundIOState) -> None:
+        index = round_index[0]
+        round_index[0] += 1
+        offset[0] += 5.5 if index == 0 else 0.5
+        now = time.monotonic()
+        io_state.first_event_ts = io_state.first_content_ts = now
+        if index == 1:
+            io_state.first_protocol_ts = now  # streaming recovery round would record a nonzero spawn_s
+        io_state.session_id = "sid-resume"
+        io_state.tool_use_count = 1
+        io_state.events.append(NormalizedEvent(kind="final", text=REPORT))
+
+    monkeypatch.setattr(runner, "ActivityWatchdog", _SpyWatchdog)
+    monkeypatch.setattr(runner, "spawn_managed_process", lambda *a, **kw: _Worker())
+    monkeypatch.setattr(runner, "_run_stdout_reader", fake_reader)
+    result = runner.execute_task(tid, paths=resolve_paths())
+
+    assert result.state.value == "succeeded", result.observed.failure_detail
+    phase = result.observed.phase_timings
+    assert round_index[0] == 2
+    assert phase["output_buffered"] is True
+    assert phase["spawn_s"] == 0.0
+    assert phase["ttft_s"] == pytest.approx(5.5, abs=0.2)
+
+
 def test_watchdog_budget_is_not_shrunk_by_pre_spawn_work(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

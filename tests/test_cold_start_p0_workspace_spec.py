@@ -408,6 +408,49 @@ def test_hydrate_venv_manifest_uses_scandir_and_keeps_standalone_pyc(
     assert hydrate._compute_venv_manifest_digest(work) != with_pth
 
 
+def test_hydrate_venv_manifest_digest_binds_link_targets(tmp_path: Path) -> None:
+    work = _fake_python_workspace(tmp_path)
+    link = work / ".venv/site-packages/linked_pkg"
+    first, second = tmp_path / "first", tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    _directory_link(link, first)
+    before = hydrate._compute_venv_manifest_digest(work)
+    hydrate.remove_entry(link)
+    _directory_link(link, second)
+    assert hydrate._compute_venv_manifest_digest(work) != before
+
+
+def test_hydrate_filters_links_per_fresh_env_dir_and_hub_trust(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    work = _fake_python_workspace(tmp_path)
+    monkeypatch.setattr(hydrate, "resolve_paths", lambda: SimpleNamespace(cache_dir=tmp_path / "cache"))
+    monkeypatch.setattr(hydrate.shutil, "which", lambda name: "fixture-uv" if name == "uv" else None)
+    monkeypatch.setattr(hydrate, "_run_cmd", lambda argv, *, cwd, **kw: subprocess.CompletedProcess(argv, 0, "", ""))
+    monkeypatch.setattr(hydrate, "verify_python_editable_root", lambda *a, **kw: (True, "ok"))
+    outside, inside = tmp_path / "outside", work / "inside-target"
+    outside.mkdir()
+    inside.mkdir()
+    _directory_link(work / ".venv/site-packages/fresh-link", inside)
+    node_modules = work / "node_modules"
+    node_modules.mkdir()
+    _directory_link(node_modules / "borrowed", outside)
+    _directory_link(node_modules / "own", inside)
+
+    result = hydrate.hydrate_workspace(
+        work_dir=work, project_root=work, attempt_dir=tmp_path / "attempt", read_only=False,
+        contract=ProjectContract(),
+    )
+
+    assert result.ok and "python:uv_sync" in result.steps_run
+    assert ".venv/site-packages/fresh-link" in result.allowed_reparse_targets  # freshly hydrated
+    assert "node_modules/borrowed" not in result.allowed_reparse_targets  # untouched + external
+    assert "node_modules/own" in result.allowed_reparse_targets  # inside work_dir
+    trust = json.loads(next((tmp_path / "cache/hydrate_trust").glob("*.json")).read_text(encoding="utf-8"))
+    assert "node_modules/borrowed" not in trust["allowed_reparse_targets"]
+
+
 # ── P0-5: isolation scan fast-path ─────────────────────────────────────────
 
 

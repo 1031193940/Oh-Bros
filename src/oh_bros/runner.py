@@ -4263,6 +4263,9 @@ def _run_claimed_attempt(
                             ttft_s = _non_neg_s(ttft_ref_ts - cli_spawn_ts)
                             phase_state["ttft_s"] = ttft_s
                             ttft_recorded = True
+                    # A completed CLI round owns `spawn_s` even if round 0 emitted no frames (it stays
+                    # 0.0 with buffered output): a later recovery round must never overwrite it.
+                    spawn_recorded = True
 
         # Release the scarce model-channel quota lease IMMEDIATELY after inference (BEFORE Step 8/9 checks).
         if release_channel_slot is not None:

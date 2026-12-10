@@ -328,6 +328,16 @@ def _is_reparse_stat(st: os.stat_result) -> bool:
     return False
 
 
+def _hash_link_target(hasher: Any, path: str) -> None:
+    """Bind a link's target string so retargeting a same-named link invalidates the venv digest."""
+    hasher.update(b"target\0")
+    try:
+        hasher.update(os.readlink(path).encode("utf-8", "surrogateescape"))
+    except OSError:
+        hasher.update(b"unreadable")
+    hasher.update(b"\0")
+
+
 def _compute_venv_manifest_digest(work_dir: Path) -> str:
     """Fast, deterministic fingerprint of the hydrated `.venv` contents.
 
@@ -368,6 +378,8 @@ def _compute_venv_manifest_digest(work_dir: Path) -> str:
                     except OSError:
                         continue
                     _entry_signature(hasher, f"bin/{de.name}", st)
+                    if _is_reparse_stat(st):
+                        _hash_link_target(hasher, de.path)
         except OSError:
             pass
 
@@ -408,10 +420,13 @@ def _compute_venv_manifest_digest(work_dir: Path) -> str:
                 rel_label = f"{cur_prefix}/{name}"
                 if stat.S_ISDIR(st.st_mode):
                     _entry_signature(hasher, rel_label, st)
-                    if not _is_reparse_stat(st):
+                    if _is_reparse_stat(st):
+                        _hash_link_target(hasher, de.path)
+                    else:
                         subdirs.append((Path(de.path), rel_label))
                 elif stat.S_ISLNK(st.st_mode):
                     _entry_signature(hasher, rel_label, st)
+                    _hash_link_target(hasher, de.path)
                 elif stat.S_ISREG(st.st_mode):
                     _entry_signature(hasher, rel_label, st)
                     hasher.update(str(int(st.st_mtime_ns)).encode("ascii"))
@@ -1211,29 +1226,35 @@ def hydrate_workspace(
         env_targets, env_identities = _collect_env_reparse_info(work_dir)
         if warm_hit and py_hydration_active:
             stamp_dirty = True  # old stamp without cached link metadata -> upgrade it
-        if warm_hit and not any(step.startswith(("node:", "custom:")) for step in result.steps_run):
-            # Untouched `node_modules`/cargo links are unproven on a warm hit (a crashed borrower can
-            # leave external junctions): trust only recorded links or links contained in `work_dir`.
-            recorded_targets = (trust_data or {}).get("allowed_reparse_targets")
-            recorded_identities = (trust_data or {}).get("allowed_reparse_target_identities")
-            recorded_targets = recorded_targets if isinstance(recorded_targets, dict) else {}
-            recorded_identities = recorded_identities if isinstance(recorded_identities, dict) else {}
-            for rel in list(env_targets):
-                if rel == ".venv" or rel.startswith(".venv/"):
-                    continue
-                ident = env_identities.get(rel)
-                if ident is None:
-                    continue
-                recorded_ident = recorded_identities.get(rel)
-                recorded_match = (
-                    recorded_targets.get(rel) == env_targets[rel]
-                    and isinstance(recorded_ident, dict)
-                    and recorded_ident == ident
-                )
-                if recorded_match or is_path_within(str(ident.get("target_realpath") or ""), work_dir):
-                    continue
-                env_targets.pop(rel, None)
-                env_identities.pop(rel, None)
+        # A link is self-proving only inside an env dir hydrated in THIS call. Untouched dirs can still
+        # hold links left by a crashed borrower, so trust only recorded identities or work_dir-contained
+        # targets; never promote an unverified external link into the result or the Hub trust record.
+        fresh_env_dirs = {
+            ".venv": "python:uv_sync" in result.steps_run or bool(hcfg.custom_commands),
+            "node_modules": bool(hcfg.custom_commands)
+            or any(step.startswith("node:") for step in result.steps_run),
+            ".oh-bros-cargo-target": bool(hcfg.custom_commands),
+        }
+        recorded_targets = (trust_data or {}).get("allowed_reparse_targets")
+        recorded_identities = (trust_data or {}).get("allowed_reparse_target_identities")
+        recorded_targets = recorded_targets if isinstance(recorded_targets, dict) else {}
+        recorded_identities = recorded_identities if isinstance(recorded_identities, dict) else {}
+        for rel in list(env_targets):
+            if fresh_env_dirs.get(rel.split("/", 1)[0], False):
+                continue
+            ident = env_identities.get(rel)
+            if ident is None:
+                continue
+            recorded_ident = recorded_identities.get(rel)
+            recorded_match = (
+                recorded_targets.get(rel) == env_targets[rel]
+                and isinstance(recorded_ident, dict)
+                and recorded_ident == ident
+            )
+            if recorded_match or is_path_within(str(ident.get("target_realpath") or ""), work_dir):
+                continue
+            env_targets.pop(rel, None)
+            env_identities.pop(rel, None)
     for rel, target_norm in env_targets.items():
         ident = env_identities.get(rel)
         if not target_norm or ident is None:

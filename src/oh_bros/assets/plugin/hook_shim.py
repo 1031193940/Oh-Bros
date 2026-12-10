@@ -39,8 +39,19 @@ def _boot_abs_norm(entry: str) -> str | None:
     if isinstance(cwd, bytes):
         cwd = cwd.decode("utf-8", "surrogateescape")
     raw = entry.replace("\\", "/")
+    cwd_raw = cwd.replace("\\", "/").rstrip("/")
+    if sys.platform == "win32":
+        cwd_drive = cwd_raw[:2] if len(cwd_raw) >= 2 and cwd_raw[1] == ":" else ""
+        if raw.startswith("//"):
+            pass  # UNC path: already absolute
+        elif raw.startswith("/"):
+            raw = cwd_drive + raw  # root-relative: `\pkg` -> `<cwd drive>:\pkg`
+        elif len(raw) >= 2 and raw[1] == ":" and (len(raw) == 2 or raw[2] != "/"):
+            drive, rest = raw[:2], raw[2:].lstrip("/")
+            # Drive-relative (`D:rel`): same drive joins the CWD, another drive resolves at its root.
+            raw = (cwd_raw if drive.casefold() == cwd_drive.casefold() else drive) + "/" + rest
     if not raw.startswith("/") and not (len(raw) > 1 and raw[1] == ":"):
-        raw = cwd.replace("\\", "/").rstrip("/") + "/" + raw
+        raw = cwd_raw + "/" + raw
     parts: list[str] = []
     for part in raw.split("/"):
         if part == "..":

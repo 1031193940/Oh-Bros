@@ -11,6 +11,7 @@ import stat
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Generator, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -531,14 +532,15 @@ def _read_context_text_safe(
 
 def _read_context_text_git(
     root: Path, git_ref: str, rel: str, *, max_bytes: int = _MAX_CONTEXT_FILE_BYTES,
+    timeout_s: float = _GIT_BATCH_TIMEOUT_S,
 ) -> tuple[str | None, bool]:
     """Stream one committed context file with an O(1) read cap and kill timer.
 
-    Reads at most `max(max_bytes, 8000)` bytes (the binary probe needs its first 8 KiB) so even
-    fallback/deferred paths never buffer a huge blob.
+    Reads at most `max(max_bytes + 1, 8000)` bytes (the binary probe needs its first 8 KiB). The
+    one-byte overshoot makes `truncated` a deterministic content check instead of a process-timing race.
     """
     limit = max(1, int(max_bytes))
-    probe = max(limit, 8000)
+    read_cap = max(limit + 1, 8000)
     proc: subprocess.Popen[bytes] | None = None
     timer: threading.Timer | None = None
     data = b""
@@ -553,18 +555,17 @@ def _read_context_text_git(
         )
         if proc.stdout is None:
             return None, False
-        timer = threading.Timer(_GIT_BATCH_TIMEOUT_S, proc.kill)
+        timer = threading.Timer(max(0.0, timeout_s), proc.kill)
         timer.daemon = True
         timer.start()
-        while len(data) < probe:
-            chunk = proc.stdout.read(min(65536, probe - len(data)))
+        while len(data) < read_cap:
+            chunk = proc.stdout.read(min(65536, read_cap - len(data)))
             if not chunk:
                 break
             data += chunk
-        if len(data) < probe and proc.wait(timeout=_GIT_BATCH_TIMEOUT_S) != 0:
+        if len(data) < read_cap and proc.wait(timeout=max(0.0, timeout_s)) != 0:
             return None, False
-        # Filled the cap: `git show` may hold more; it is killed and reaped in `finally`.
-        truncated = len(data) > limit or proc.poll() is None
+        truncated = len(data) > limit
     except (OSError, ValueError, subprocess.SubprocessError):
         return None, False
     finally:
@@ -589,10 +590,16 @@ def _read_context_text_git(
 
 def _iter_context_texts_git_per_file(
     root: Path, git_ref: str, rel_paths: Sequence[str], *, max_bytes: int,
+    deadline: float | None = None,
 ) -> Iterator[tuple[str, str]]:
     """Compatibility fallback: one `git show` per file, streamed exactly like the pre-batch scanner."""
     for rel in rel_paths:
-        text, _ = _read_context_text_git(root, git_ref, rel, max_bytes=max_bytes)
+        timeout_s = _GIT_BATCH_TIMEOUT_S
+        if deadline is not None:
+            timeout_s = min(timeout_s, deadline - time.monotonic())
+            if timeout_s <= 0:
+                return  # shared batch fallback budget exhausted
+        text, _ = _read_context_text_git(root, git_ref, rel, max_bytes=max_bytes, timeout_s=timeout_s)
         if text is not None:
             yield rel, text
 
@@ -720,12 +727,16 @@ def _iter_context_texts_git_batch(
                         pass
     if not ok:
         unread = [rel for rel in requests if rel not in yielded]
+        # One shared fallback deadline: N stalled `git show` reads must never cost N * timeout.
+        deadline = time.monotonic() + _GIT_BATCH_TIMEOUT_S
         yield from _iter_context_texts_git_per_file(
-            root, git_ref, list(dict.fromkeys([*unread, *deferred])), max_bytes=limit,
+            root, git_ref, list(dict.fromkeys([*unread, *deferred])), max_bytes=limit, deadline=deadline,
         )
         return
     if deferred:
-        yield from _iter_context_texts_git_per_file(root, git_ref, deferred, max_bytes=limit)
+        yield from _iter_context_texts_git_per_file(
+            root, git_ref, deferred, max_bytes=limit, deadline=time.monotonic() + _GIT_BATCH_TIMEOUT_S,
+        )
 
 
 def _read_context_texts_git_batch(
