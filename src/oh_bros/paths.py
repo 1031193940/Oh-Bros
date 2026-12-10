@@ -13,7 +13,7 @@ import os
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 APP_NAME = "oh-bros"
 
@@ -46,28 +46,43 @@ def _env_path_unresolved(key: str) -> Path | None:
     return None
 
 
+def _platform_default(kind: Literal["data", "config", "cache"]) -> Path:
+    """Resolve one OS-default directory, importing platformdirs only when needed.
+
+    Synthetic ``sys.platform`` values can make platformdirs' Windows backend raise
+    ``NotImplementedError``; fall back to the home-relative layout used on Windows.
+    """
+    fallback = Path.home() / ".oh-bros" / kind
+    if sys.platform == "win32" or os.name == "nt":
+        return fallback
+    try:
+        from platformdirs import user_cache_dir, user_config_dir, user_data_dir
+
+        resolver = {
+            "data": user_data_dir,
+            "config": user_config_dir,
+            "cache": user_cache_dir,
+        }[kind]
+        return Path(resolver(APP_NAME, appauthor=False)).resolve()
+    except NotImplementedError:
+        return fallback
+
+
 def resolve_paths() -> OhBrosPaths:
     """Resolve OS-appropriate directories with environment variable overrides.
 
-    On Windows, defaults under `Path.home() / ".oh-bros"` (matching `.claude`, `.codex`,
-    `.dsh`, and `.gemini`) to avoid Microsoft Store Python's `AppData\\Local` virtualization.
+    Explicit overrides are read first so the platform default (and its `platformdirs`
+    import) is only computed for an unset directory. On Windows, defaults under
+    `Path.home() / ".oh-bros"` (matching `.claude`, `.codex`, `.dsh`, and `.gemini`)
+    to avoid Microsoft Store Python's `AppData\\Local` virtualization.
     """
-    plugin_data = _env_path("PLUGIN_DATA")
-    if sys.platform == "win32":
-        base_home = Path.home() / ".oh-bros"
-        default_data = base_home / "data"
-        default_config = base_home / "config"
-        default_cache = base_home / "cache"
-    else:
-        from platformdirs import user_cache_dir, user_config_dir, user_data_dir
+    data_override = _env_path("OH_BROS_DATA_DIR") or _env_path("PLUGIN_DATA")
+    config_override = _env_path("OH_BROS_CONFIG_DIR")
+    cache_override = _env_path("OH_BROS_CACHE_DIR")
 
-        default_data = Path(user_data_dir(APP_NAME, appauthor=False)).resolve()
-        default_config = Path(user_config_dir(APP_NAME, appauthor=False)).resolve()
-        default_cache = Path(user_cache_dir(APP_NAME, appauthor=False)).resolve()
-
-    data_dir = _env_path("OH_BROS_DATA_DIR") or plugin_data or default_data
-    config_dir = _env_path("OH_BROS_CONFIG_DIR") or default_config
-    cache_dir = _env_path("OH_BROS_CACHE_DIR") or default_cache
+    data_dir = data_override or _platform_default("data")
+    config_dir = config_override or _platform_default("config")
+    cache_dir = cache_override or _platform_default("cache")
     raw_cache_dir = _env_path_unresolved("OH_BROS_CACHE_DIR")
 
     default_wt = _env_path_unresolved("OH_BROS_WORKTREE_ROOT") or ((raw_cache_dir or cache_dir) / "wt")

@@ -109,6 +109,67 @@ def test_hooks_cmd_cold_import_avoids_heavy_modules(tmp_path: Path) -> None:
     )
 
 
+def test_resolve_paths_tolerates_synthetic_platform(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from oh_bros import paths as paths_mod
+
+    platformdirs = pytest.importorskip("platformdirs")
+
+    def unavailable(*args: object, **kwargs: object) -> str:
+        raise NotImplementedError
+
+    # A stale platformdirs backend imported for the real OS raises NotImplementedError
+    # once ``sys.platform`` is synthetic; pin that behavior on every host.
+    for name in ("user_data_dir", "user_config_dir", "user_cache_dir"):
+        monkeypatch.setattr(platformdirs, name, unavailable)
+    for key in (
+        "OH_BROS_DATA_DIR",
+        "PLUGIN_DATA",
+        "OH_BROS_CONFIG_DIR",
+        "OH_BROS_CACHE_DIR",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setattr(sys, "platform", "other-platform")
+
+    fallback = tmp_path / ".oh-bros"
+    resolved = paths_mod.resolve_paths()
+    assert (resolved.data_dir, resolved.config_dir, resolved.cache_dir) == (
+        fallback / "data",
+        fallback / "config",
+        fallback / "cache",
+    )
+
+    explicit = tmp_path / "explicit-data"
+    monkeypatch.setenv("OH_BROS_DATA_DIR", str(explicit))
+    assert paths_mod.resolve_paths().data_dir == explicit.resolve()
+
+
+def test_resolve_paths_honors_overrides_before_platform_defaults(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from oh_bros import paths as paths_mod
+
+    expected = {
+        "OH_BROS_DATA_DIR": tmp_path / "data",
+        "OH_BROS_CONFIG_DIR": tmp_path / "config",
+        "OH_BROS_CACHE_DIR": tmp_path / "cache",
+    }
+    for key, value in expected.items():
+        monkeypatch.setenv(key, str(value))
+    monkeypatch.delenv("PLUGIN_DATA", raising=False)
+    monkeypatch.setattr(sys, "platform", "other-platform")
+    # Importing platformdirs for an overridden directory would fail this test.
+    monkeypatch.setitem(sys.modules, "platformdirs", None)
+
+    resolved = paths_mod.resolve_paths()
+    assert resolved.data_dir == expected["OH_BROS_DATA_DIR"].resolve()
+    assert resolved.config_dir == expected["OH_BROS_CONFIG_DIR"].resolve()
+    assert resolved.cache_dir == expected["OH_BROS_CACHE_DIR"].resolve()
+
+
 def test_stop_git_line_count_reuses_resolved_repo_top(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
