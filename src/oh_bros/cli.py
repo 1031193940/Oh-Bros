@@ -11,42 +11,26 @@ from pathlib import Path
 from typing import Any
 
 from oh_bros import __version__
-from oh_bros.adapters.deepseek_harness import (
-    DeepSeekHarnessAdapter,
-    generate_dsh_overlay,
-    write_dsh_overlay_file,
-)
-from oh_bros.audit import compute_audit_report
-from oh_bros.discovery.engine import DiscoveryEngine
-from oh_bros.discovery.locators import parse_dsh_cmd_direct_launch
-from oh_bros.execution.process_tree import spawn_managed_process
-from oh_bros.execution.sandbox_policy import SANDBOX_NATIVE, SANDBOX_WORKTREE_UNCONFINED
-from oh_bros.hooks_cmd import run_hook
 from oh_bros.paths import ensure_dirs, resolve_paths
-from oh_bros.routing.policy import RoutingPolicy
-from oh_bros.runner import execute_task
-from oh_bros.setup_cmd import run_clean, run_doctor, run_setup, run_uninstall
-from oh_bros.storage.sqlite_ledger import (
-    ConflictError,
-    Ledger,
-    LeaseUnavailableError,
-    validate_run_id,
-)
-from oh_bros.workspace.integrator import apply_run_to_main, rollback_run
-
-try:  # Shared Windows `.cmd` launcher builder (spaced-path safe) from the DSH adapter
-    from oh_bros.adapters.deepseek_harness import build_dsh_launcher as _build_dsh_launcher
-except ImportError:  # pragma: no cover - older adapter
-    _build_dsh_launcher = None  # type: ignore[assignment]
+from oh_bros.recursion_guard import check_recursion_guard
 
 
 _TIER_ORDER = ("flagship", "workhorse", "fast")
+
+
+def execute_task(*args: Any, **kwargs: Any) -> Any:
+    """Lazy proxy for `oh_bros.runner.execute_task` (kept patchable as `cli.execute_task`)."""
+    from oh_bros.runner import execute_task as _execute_task
+
+    return _execute_task(*args, **kwargs)
 
 
 def _validate_cli_run_id(run_id: object) -> str:
     """Strict safe run-id via the canonical ledger validator (shared with the MCP server)."""
     if not isinstance(run_id, str):
         raise ValueError(f"Invalid run_id {run_id!r}: run_id must be a string.")
+    from oh_bros.storage.sqlite_ledger import validate_run_id
+
     try:
         return validate_run_id(run_id)
     except ValueError as exc:
@@ -129,6 +113,9 @@ def _format_tier_summary(models_by_tier: object, min_tier: str = "fast") -> str:
 
 
 def _print_doctor_table(report: dict) -> None:
+    from oh_bros.execution.sandbox_policy import SANDBOX_NATIVE, SANDBOX_WORKTREE_UNCONFINED
+    from oh_bros.routing.policy import RoutingPolicy
+
     print(f"Oh-Bros v{__version__} Doctor")
     print(f"  git:        {report['git']}")
     print(f"  uv:         {report['uv']}")
@@ -204,19 +191,6 @@ def _cli_error(kind: str, exc: BaseException, *, task_id: str | None = None, ret
 def _recursion_block_reason() -> str | None:
     """Same fail-closed guard as the MCP server (`OH_BROS_DEPTH != 0` OR cwd inside a worker worktree)."""
     try:
-        from oh_bros.mcp_server import check_recursion_guard
-    except Exception:  # guard must stay fail-closed on depth even if MCP deps are unavailable
-        depth = os.environ.get("OH_BROS_DEPTH", "0").strip()
-        if depth and depth != "0":
-            return "Recursion blocked: worker processes (OH_BROS_DEPTH >= 1) cannot dispatch Oh-Bros tasks."
-        try:
-            cwd_parts = [p.lower() for p in Path.cwd().resolve().parts]
-        except (OSError, RuntimeError):
-            cwd_parts = []
-        if ".oh-bros-wt" in cwd_parts and os.environ.get("OH_BROS_ALLOW_WORKTREE_HOST", "").strip() != "1":
-            return "Recursion blocked: cwd is inside an Oh-Bros worker worktree."
-        return None
-    try:
         return check_recursion_guard()
     except Exception as exc:  # never fail open
         return f"Recursion guard error (fail-closed): {type(exc).__name__}: {exc}"
@@ -244,12 +218,24 @@ def _wrap_cmd_shim(shim: str, args: list[str]) -> str:
     return f'{subprocess.list2cmdline([comspec])} /d /s /c "{inner}"'
 
 
+def _load_build_dsh_launcher() -> Any:
+    """Lazy import of the DSH adapter's shared Windows `.cmd` launcher builder."""
+    try:
+        from oh_bros.adapters.deepseek_harness import build_dsh_launcher
+    except ImportError:  # pragma: no cover - older adapter
+        return None
+    return build_dsh_launcher
+
+
 def _dsh_launch_argv(binary: str, entry_type: str, args: list[str]) -> tuple[list[str] | str, dict[str, str]]:
     """Resolve the DSH launch command (shared with the adapter when available)."""
-    if _build_dsh_launcher is not None:
-        argv, env_ov, _notes = _build_dsh_launcher(binary, entry_type, list(args))
+    builder = _load_build_dsh_launcher()
+    if builder is not None:
+        argv, env_ov, _notes = builder(binary, entry_type, list(args))
         return argv, dict(env_ov or {})
     if entry_type == "cmd":
+        from oh_bros.discovery.locators import parse_dsh_cmd_direct_launch
+
         direct = parse_dsh_cmd_direct_launch(Path(binary))
         if direct:
             base_argv, env_ov = direct
@@ -262,6 +248,15 @@ def _dsh_launch_argv(binary: str, entry_type: str, args: list[str]) -> tuple[lis
 
 def _calibrate_dsh() -> dict:
     """Calibrate DeepSeek Harness headless (`--patch` desktop auth reuse + `--session-id` resume)."""
+    from oh_bros.adapters.deepseek_harness import (
+        DeepSeekHarnessAdapter,
+        generate_dsh_overlay,
+        write_dsh_overlay_file,
+    )
+    from oh_bros.discovery.engine import DiscoveryEngine
+    from oh_bros.execution.process_tree import spawn_managed_process
+    from oh_bros.storage.sqlite_ledger import Ledger
+
     paths = resolve_paths()
     ensure_dirs(paths)
     ledger = Ledger(paths.db_path)
@@ -448,9 +443,13 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
 
     if args.command == "hook":
+        from oh_bros.hooks_cmd import run_hook
+
         return run_hook(args.event)
 
     if args.command == "setup":
+        from oh_bros.setup_cmd import run_setup
+
         res = run_setup(
             host=args.host,
             scope=args.scope,
@@ -470,6 +469,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command in ("doctor", "discover"):
+        from oh_bros.setup_cmd import run_doctor
+
         res = run_doctor(probe=args.probe, reset_breaker=args.reset_breaker)
         if args.as_json:
             print(json.dumps(res, indent=2, ensure_ascii=False))
@@ -485,6 +486,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command in ("run", "resume"):
         from oh_bros.runtime import AutonomousDagRuntime
+        from oh_bros.storage.sqlite_ledger import Ledger
         from oh_bros.workspace.feature_partitioner import PartitionPlan
 
         plan: PartitionPlan | None = None
@@ -543,6 +545,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if state.status == "completed_ready_for_apply" else 1
 
     if args.command == "exec":
+        from oh_bros.storage.sqlite_ledger import ConflictError, LeaseUnavailableError
+
         try:
             result = execute_task(args.task_id, feedback=args.feedback)
         except LeaseUnavailableError as exc:
@@ -558,6 +562,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if result.state.value == "succeeded" else 1
 
     if args.command == "audit":
+        from oh_bros.audit import compute_audit_report
+
         report = compute_audit_report(resolve_paths().db_path, repo=args.repo, min_occurrences=args.min_occurrences)
         if args.as_json:
             print(json.dumps(report, indent=2, ensure_ascii=False))
@@ -582,6 +588,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if report["ok"] else 1
 
     if args.command == "status":
+        from oh_bros.storage.sqlite_ledger import Ledger
+
         paths = resolve_paths()
         ledger = Ledger(paths.db_path)
         if args.run_id:
@@ -596,6 +604,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "apply":
+        from oh_bros.storage.sqlite_ledger import Ledger
+        from oh_bros.workspace.integrator import apply_run_to_main
+
         paths = resolve_paths()
         ledger = Ledger(paths.db_path)
         res = apply_run_to_main(args.run_id, mode=args.mode, ledger=ledger, paths=paths, override_reason=args.override_reason)
@@ -603,6 +614,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if res.get("ok") else 1
 
     if args.command == "rollback":
+        from oh_bros.storage.sqlite_ledger import Ledger
+        from oh_bros.workspace.integrator import rollback_run
+
         paths = resolve_paths()
         ledger = Ledger(paths.db_path)
         res = rollback_run(args.run_id, ledger=ledger, paths=paths)
@@ -615,6 +629,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if res.get("ok") else 1
 
     if args.command == "clean":
+        from oh_bros.setup_cmd import run_clean
+
         removed = run_clean(project_dir=args.project_dir)
         print(json.dumps({"ok": True, "removed": removed}, ensure_ascii=False))
         return 0
@@ -634,6 +650,8 @@ def main(argv: list[str] | None = None) -> int:
         return rc
 
     if args.command == "uninstall":
+        from oh_bros.setup_cmd import run_uninstall
+
         res = run_uninstall(scope=args.scope, project_dir=args.project_dir, purge=args.purge)
         if args.as_json:
             print(json.dumps(res, indent=2, ensure_ascii=False))

@@ -11,7 +11,6 @@ signals the entire process group via `os.killpg(SIGTERM -> SIGKILL)`.
 from __future__ import annotations
 
 import os
-import platform
 import signal
 import subprocess
 import sys
@@ -22,7 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import BinaryIO, Literal
 
-IS_WINDOWS = platform.system() == "Windows"
+IS_WINDOWS = sys.platform == "win32"
 
 _WIN32_BENIGN_HELPER_EXES = frozenset({"conhost.exe", "openconsole.exe"})
 _WIN32_ESCAPED_ACCOUNTING_CAP = 2048

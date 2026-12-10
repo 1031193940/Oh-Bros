@@ -13,7 +13,6 @@ Priority chain:
 from __future__ import annotations
 
 import os
-import platform
 import re
 import shutil
 import subprocess
@@ -23,8 +22,8 @@ from typing import Any
 
 from oh_bros.contracts import BinaryCandidate
 
-IS_WINDOWS = platform.system() == "Windows"
-IS_MACOS = platform.system() == "Darwin"
+IS_WINDOWS = sys.platform == "win32"
+IS_MACOS = sys.platform == "darwin"
 
 
 def _entry_type_for(path: Path) -> str:

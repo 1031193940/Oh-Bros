@@ -74,6 +74,11 @@ from oh_bros.quality.handoff import build_reroute_handoff
 from oh_bros.quality.report_parser import parse_claimed_report
 from oh_bros.quality.review_orchestrator import evaluate_review_evidence, should_dispatch_blind_review
 from oh_bros.quality.verifier import merge_effective_checks
+from oh_bros.recursion_guard import (
+    _check_recursion_guard as _check_recursion_guard,
+    _cwd_inside_worker_worktree as _cwd_inside_worker_worktree,
+    check_recursion_guard as check_recursion_guard,
+)
 from oh_bros.routing import circuit_breaker as _cb
 from oh_bros.routing.lanes import select_lane
 from oh_bros.routing.policy import EFFORT_RANK, RoutingPolicy, load_routing_policy_safe, resolve_effort_for_option
@@ -346,51 +351,6 @@ def _parse_enum(enum_cls: Any, value: Any, field_name: str) -> tuple[Any, str | 
         return None, f"Invalid {field_name} '{value}'. Allowed: {allowed}."
 
 
-def _check_recursion_guard() -> str | None:
-    """Fail-closed recursion guard for every mutating / active tool."""
-    depth = os.environ.get("OH_BROS_DEPTH", "0").strip()
-    if depth and depth != "0":
-        return "Recursion blocked: worker processes (OH_BROS_DEPTH >= 1) cannot dispatch Oh-Bros tasks."
-    if _cwd_inside_worker_worktree():
-        return (
-            "Recursion blocked: this MCP server runs inside an Oh-Bros worker worktree "
-            "(cwd under the worktree root); workers cannot dispatch Oh-Bros tasks."
-        )
-    return None
-
-
-def check_recursion_guard() -> str | None:
-    """Public alias of the fail-closed recursion guard (reused by the `oh-bros` CLI boundary)."""
-    return _check_recursion_guard()
-
-
-def _cwd_inside_worker_worktree() -> bool:
-    """Defense-in-depth for MCP stdio hosts that strip `OH_BROS_DEPTH` via env whitelists."""
-    if os.environ.get("OH_BROS_ALLOW_WORKTREE_HOST", "").strip() == "1":
-        return False
-    try:
-        cwd = Path.cwd().resolve()
-    except (OSError, RuntimeError):
-        return False
-    if ".oh-bros-wt" in [p.lower() for p in cwd.parts]:
-        return True
-    roots: list[Path] = []
-    try:
-        paths = resolve_paths()
-        roots.append(paths.default_worktree_root)
-        roots.append(resolve_worktree_root(cwd, paths=paths))
-    except Exception:  # guard must never crash the tool
-        pass
-    for root in roots:
-        try:
-            resolved = Path(root).resolve()
-        except (OSError, RuntimeError, ValueError):
-            continue
-        if cwd == resolved or resolved in cwd.parents:
-            return True
-    return False
-
-
 _FALLBACK_RUN_ID_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,127}")
 _FALLBACK_RESERVED_RUN_ID_RE = re.compile(
     r"^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?$", re.IGNORECASE
@@ -521,14 +481,17 @@ def _serialize_run_prepare(fn: Callable[..., str]) -> Callable[..., str]:
     return serialized
 
 
-def _serialize_task_mutation(fn: Callable[..., str]) -> Callable[..., str]:
+def _serialize_task_mutation_impl(
+    fn: Callable[..., str], *, check_guard: bool
+) -> Callable[..., str]:
     """Serialize filesystem verification and publication with other decisions for this request."""
     signature = inspect.signature(fn)
 
     @wraps(fn)
     def serialized(*args: Any, **kwargs: Any) -> str:
-        if guard := _check_recursion_guard():
-            return _err(guard)
+        if check_guard:
+            if guard := _check_recursion_guard():
+                return _err(guard)
         params = signature.bind(*args, **kwargs).arguments
         paths = resolve_paths()
         try:
@@ -546,6 +509,15 @@ def _serialize_task_mutation(fn: Callable[..., str]) -> Callable[..., str]:
             return fn(*args, **kwargs)
 
     return serialized
+
+
+def _serialize_task_mutation(fn: Callable[..., str]) -> Callable[..., str]:
+    return _serialize_task_mutation_impl(fn, check_guard=True)
+
+
+def _serialize_task_mutation_preguarded(fn: Callable[..., str]) -> Callable[..., str]:
+    """Serialize a tool whose outer decorator already ran the recursion guard."""
+    return _serialize_task_mutation_impl(fn, check_guard=False)
 
 
 def _dispatch_fields(row: dict[str, Any]) -> dict[str, Any]:
@@ -1500,7 +1472,7 @@ def _ensure_replay_triage_snapshot(
 
 @mcp.tool()
 @_serialize_run_prepare
-@_serialize_task_mutation
+@_serialize_task_mutation_preguarded
 def oh_bros_prepare(
     run_id: str,
     request_id: str,
@@ -1550,10 +1522,8 @@ def oh_bros_prepare(
     For `role="verify_review"` with `review_target` (`"integration"`, `"workspace_diff"` or `task_id`), builds a
     sanitized blind review pack and excludes implementer families (including the host for `workspace_diff`).
     """
-    guard_err = _check_recursion_guard()
-    if guard_err:
-        return _err(guard_err)
-
+    # The recursion guard runs exactly once in `_serialize_run_prepare`, before any path resolution
+    # or per-run lock acquisition, so the inner serializer and this body must not re-check it.
     paths = resolve_paths()
     try:
         run_id = _validated_run_id(run_id, paths)

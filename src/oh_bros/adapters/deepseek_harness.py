@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import json
 import os
-import platform
+import sys
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -207,7 +207,7 @@ def generate_dsh_overlay(
     }
     if policy_mode == "danger-full-access":
         presets["danger-full-access"] = {"sandbox": "danger-full-access", "approval": "never"}
-    plat = "win32" if platform.system() == "Windows" else ("darwin" if platform.system() == "Darwin" else None)
+    plat = sys.platform if sys.platform in ("win32", "darwin") else None
 
     overlay: list[dict[str, Any]] = []
     env = os.environ if env is None else env
