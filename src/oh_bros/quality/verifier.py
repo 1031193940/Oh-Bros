@@ -38,6 +38,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 from oh_bros.contracts import AcceptanceCriterion, CheckMode, RiskLevel, VerificationCheckResult
+from oh_bros.paths import resolve_paths
 from oh_bros.quality.baseline import (
     TIMEOUT_CASE,
     TIMEOUT_EXIT_CODE,
@@ -1358,6 +1359,30 @@ def _execute_check(
     )
 
 
+def _make_check_slot_root(work_dir: Path) -> Path:
+    """Create the parallel-check temp root outside `work_dir`, preferring short Windows paths.
+
+    Git for Windows rejects an over-long `$GIT_DIR` under deep system TEMP paths; prefer a
+    same-drive drive-root sibling (off C: when on D:) or the configured cache.
+    """
+    prefix = "c-" if _IS_WINDOWS else "oh-bros-checks-"
+    system_tmp = str(tempfile.gettempdir())
+    candidates: list[Path] = []
+    if _IS_WINDOWS:
+        anchor = Path(os.path.abspath(work_dir)).anchor
+        candidates = [Path(anchor) / ".oh-bros-tmp"] if anchor else []
+        candidates.append(resolve_paths().cache_dir / "t")
+    for parent in candidates:
+        if is_path_within(parent, work_dir) or len(str(parent)) >= len(system_tmp):
+            continue
+        try:
+            parent.mkdir(parents=True, exist_ok=True)
+            return Path(tempfile.mkdtemp(prefix=prefix, dir=str(parent)))
+        except OSError:
+            continue
+    return Path(tempfile.mkdtemp(prefix=prefix))
+
+
 def verify_with_frozen_overlay(
     *,
     work_dir: Path,
@@ -1516,7 +1541,7 @@ def verify_with_frozen_overlay(
             if parallel:
                 workers = min(max_parallel_checks, len(runnable))
                 summary.parallel_workers = workers
-                slot_root = Path(tempfile.mkdtemp(prefix="oh-bros-checks-"))
+                slot_root = _make_check_slot_root(work_dir)
 
                 def _run_slot(index: int, ac: AcceptanceCriterion) -> _CheckExecution:
                     assert slot_root is not None
