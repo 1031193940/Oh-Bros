@@ -75,6 +75,8 @@ _PHASE_FLOAT_KEYS = (
     "prepare_s",
     "worktree_s",
     "hydrate_s",
+    "baseline_s",
+    "spawn_s",
     "ttft_s",
     "agent_exec_s",
     "checks_s",
@@ -82,7 +84,9 @@ _PHASE_FLOAT_KEYS = (
     "total_s",
     "dead_air_s",
 )
-_PHASE_BOOL_KEYS = ("process_warm_hit", "session_resume_hit")
+_PHASE_BOOL_KEYS = ("process_warm_hit", "session_resume_hit", "output_buffered")
+_PHASE_STR_KEYS = ("agent_transport", "pool_miss_reason")
+_PHASE_STR_MAX_CHARS = 64
 _RISK_RANK: dict[RiskLevel, int] = {
     RiskLevel.LOW: 0,
     RiskLevel.MEDIUM: 1,
@@ -409,6 +413,15 @@ def _parse_phase_bool(value: Any) -> bool | None:
     return None
 
 
+def _parse_phase_str(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    token = value.strip()
+    if not token:
+        return None
+    return token[:_PHASE_STR_MAX_CHARS]
+
+
 def _normalize_phase_timings(raw: dict[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for key in _PHASE_FLOAT_KEYS:
@@ -427,6 +440,11 @@ def _normalize_phase_timings(raw: dict[str, Any]) -> dict[str, Any]:
             parsed_bool = _parse_phase_bool(raw[key])
             if parsed_bool is not None:
                 out[key] = parsed_bool
+    for key in _PHASE_STR_KEYS:
+        if key in raw and raw[key] is not None:
+            parsed_str = _parse_phase_str(raw[key])
+            if parsed_str is not None:
+                out[key] = parsed_str
     return out
 
 
@@ -470,6 +488,9 @@ def _task_phase_timings(view: _View, row: dict[str, Any], obs: dict[str, Any]) -
         if key in obs_norm and (key not in merged or obs_norm[key] != 0.0 or merged[key] == 0.0):
             merged[key] = obs_norm[key]
     for key in _PHASE_BOOL_KEYS:
+        if key in obs_norm:
+            merged[key] = obs_norm[key]
+    for key in _PHASE_STR_KEYS:
         if key in obs_norm:
             merged[key] = obs_norm[key]
     return merged

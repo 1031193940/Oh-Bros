@@ -44,6 +44,8 @@ const BUCKET_LABELS: Record<string, string> = {
 const FLAME_PHASES: readonly [keyof PhaseTimings, string, string][] = [
   ["worktree_s", "工作树", "worktree"],
   ["hydrate_s", "环境加载", "hydrate"],
+  ["baseline_s", "基线校验", "baseline"],
+  ["spawn_s", "进程启动", "spawn"],
   ["ttft_s", "首字等待", "ttft"],
   ["agent_exec_s", "模型执行", "agent_exec"],
   ["checks_s", "自动校验", "checks"],
@@ -86,10 +88,23 @@ function positiveSeconds(raw: unknown): number {
   return typeof raw === "number" && Number.isFinite(raw) && raw > 0 ? raw : 0;
 }
 
+function isBufferedOutput(timings: PhaseTimings): boolean {
+  const rawTtft = positiveSeconds(timings.ttft_s);
+  const rawExec = positiveSeconds(timings.agent_exec_s);
+  return (
+    Boolean(timings.output_buffered) ||
+    (timings.output_buffered !== false &&
+      rawExec >= 5 &&
+      rawTtft > 0 &&
+      rawTtft / rawExec >= 0.98)
+  );
+}
+
 function phaseTimingEntries(timings?: PhaseTimings | null): FlameEntry[] {
   if (!timings || typeof timings !== "object") return [];
   const rawTtft = positiveSeconds(timings.ttft_s);
   const rawExec = positiveSeconds(timings.agent_exec_s);
+  const isBuffered = isBufferedOutput(timings);
   const ttftSeg = rawExec > 0 ? Math.min(rawTtft, rawExec) : rawTtft;
   const execSeg = Math.max(0, rawExec - ttftSeg);
   const items: FlameEntry[] = [];
@@ -99,14 +114,20 @@ function phaseTimingEntries(timings?: PhaseTimings | null): FlameEntry[] {
     let value = raw;
     let title = `${zh}: ${raw.toFixed(2)}s`;
     if (key === "ttft_s") {
+      if (isBuffered) continue;
       value = ttftSeg;
       title = `首字等待: ${ttftSeg.toFixed(2)}s`;
     } else if (key === "agent_exec_s") {
-      value = execSeg;
-      title =
-        ttftSeg > 0
-          ? `模型执行（首字后）: ${execSeg.toFixed(2)}s（总执行 ${raw.toFixed(2)}s）`
-          : `模型执行: ${raw.toFixed(2)}s`;
+      if (isBuffered) {
+        value = raw;
+        title = `模型执行（非流式输出缓冲）: ${raw.toFixed(2)}s`;
+      } else {
+        value = execSeg;
+        title =
+          ttftSeg > 0
+            ? `模型执行（首字后）: ${execSeg.toFixed(2)}s（总执行 ${raw.toFixed(2)}s）`
+            : `模型执行: ${raw.toFixed(2)}s`;
+      }
     }
     if (value <= 0) continue;
     items.push({ key, zh, label, value, title });
@@ -119,7 +140,9 @@ function hasPhaseTimings(timings?: PhaseTimings | null): boolean {
   return (
     phaseTimingEntries(timings).length > 0 ||
     Boolean(timings.process_warm_hit) ||
-    Boolean(timings.session_resume_hit)
+    Boolean(timings.session_resume_hit) ||
+    Boolean(timings.output_buffered) ||
+    Boolean(timings.agent_transport)
   );
 }
 
@@ -127,6 +150,7 @@ function PhaseFlame({ timings }: { timings?: PhaseTimings | null }) {
   if (!timings || !hasPhaseTimings(timings)) return null;
   const entries = phaseTimingEntries(timings);
   const sum = entries.reduce((acc, item) => acc + item.value, 0);
+  const buffered = isBufferedOutput(timings);
   return (
     <div className="flame" data-telemetry="phase_timings">
       {entries.length > 0 && (
@@ -157,6 +181,24 @@ function PhaseFlame({ timings }: { timings?: PhaseTimings | null }) {
         {timings.session_resume_hit && (
           <span className="pill pill-resume" data-hit="session_resume_hit">
             会话续跑
+          </span>
+        )}
+        {buffered && (
+          <span className="pill pill-buffered" data-hit="output_buffered">
+            非流式缓冲
+          </span>
+        )}
+        {timings.agent_transport && (
+          <span
+            className="pill pill-transport"
+            data-transport={timings.agent_transport}
+            title={
+              timings.pool_miss_reason
+                ? `传输: ${timings.agent_transport}（连接池未命中: ${timings.pool_miss_reason}）`
+                : `传输: ${timings.agent_transport}`
+            }
+          >
+            传输 {timings.agent_transport}
           </span>
         )}
       </div>

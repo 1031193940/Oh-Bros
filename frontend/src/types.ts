@@ -171,6 +171,8 @@ export type PhaseTimings = {
   prepare_s?: number;
   worktree_s?: number;
   hydrate_s?: number;
+  baseline_s?: number;
+  spawn_s?: number;
   ttft_s?: number;
   agent_exec_s?: number;
   checks_s?: number;
@@ -179,6 +181,9 @@ export type PhaseTimings = {
   dead_air_s?: number;
   process_warm_hit?: boolean;
   session_resume_hit?: boolean;
+  output_buffered?: boolean;
+  agent_transport?: string;
+  pool_miss_reason?: string;
 };
 
 export type RatchetEvent = {
