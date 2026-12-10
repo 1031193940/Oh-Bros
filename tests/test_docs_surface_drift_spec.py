@@ -53,6 +53,28 @@ MODEL_VISIBLE_TOOLS = SERVER_TOOLS | {DASHBOARD_TOOL}
 CONCRETE_UI_TOOLS = set(UI_TOOL_NAMES)
 
 
+def _arena_skill_text() -> str:
+    return (PLUGIN_DIR / "skills/bros-arena/SKILL.md").read_text(encoding="utf-8")
+
+
+def _arena_phase_section(heading: str) -> str:
+    """Extract exactly one `## Phase X` section body (up to the next `## ` heading)."""
+    match = re.search(
+        rf"^{re.escape(heading)}\b[^\n]*\n(?P<body>.*?)(?=^## |\Z)",
+        _arena_skill_text(),
+        re.MULTILINE | re.DOTALL,
+    )
+    assert match is not None, f"bros-arena SKILL.md is missing the `{heading}` section"
+    return match.group("body")
+
+
+def _arena_phase_f_bullet(marker: str) -> str:
+    """Extract one Phase F bullet body (from `marker` up to the next `- ` bullet line)."""
+    phase_f = _arena_phase_section("## Phase F")
+    assert marker in phase_f, f"Phase F is missing the bullet: {marker}"
+    return phase_f.split(marker, 1)[1].split("\n- ", 1)[0]
+
+
 def test_readme_anchors_schema_version_and_tool_surface() -> None:
     readme = README.read_text(encoding="utf-8")
     assert f"Schema v{SCHEMA_VERSION}" in readme
@@ -203,27 +225,29 @@ def test_bros_how_documents_read_only_exploration_and_bros_why_redirect() -> Non
 
 
 def test_bros_arena_documents_best_of_n_checklist_competing_group_and_hidden_rubric() -> None:
-    text = (PLUGIN_DIR / "skills/bros-arena/SKILL.md").read_text(encoding="utf-8")
+    text = _arena_skill_text()
     assert "`Frame` → `Fan out` → `Cross-judge` → `Pick` → `Graft` → `Verify`" in text
-    assert "competing_group" in text
-    assert "strictly hidden" in text
-    # Candidates and the cross-judge must be explicitly EXECUTED for both executor kinds.
-    assert "oh-bros exec <task_id>" in text
-    assert "oh_bros_native_ack" in text and "oh_bros_report_submit" in text
+    # Phase A keeps the Rubric strictly hidden from Phase B candidates.
+    assert "strictly hidden" in _arena_phase_section("## Phase A")
+    # Phase B: candidates execute under one `competing_group` for BOTH executor kinds.
+    phase_b = _arena_phase_section("## Phase B")
+    assert "competing_group" in phase_b
+    assert "oh-bros exec <task_id>" in phase_b
+    assert "oh_bros_native_ack" in phase_b and "oh_bros_report_submit" in phase_b
+    # Phase C: the independent cross-judge is explicitly EXECUTED for both executor kinds.
+    phase_c = _arena_phase_section("## Phase C")
+    assert "oh-bros exec <task_id>" in phase_c
+    assert "oh_bros_native_ack" in phase_c and "oh_bros_report_submit" in phase_c
 
 
 def test_bros_arena_phase_f_splits_code_and_design_arena_verification() -> None:
-    """Phase F must separate code arenas (frozen checks + `bros-review` + `oh-bros apply`)
-    from read-only design arenas (Rubric/codebase verification, optional `bros-interrogate`,
-    delivered directly with no `oh-bros apply`)."""
-    text = (PLUGIN_DIR / "skills/bros-arena/SKILL.md").read_text(encoding="utf-8")
-    assert "## Phase F" in text
-    phase_f = text.split("## Phase F", 1)[1]
-    assert '**Code arenas (`access="write"`)**' in phase_f
-    assert "bros-review" in phase_f and "before `oh-bros apply`" in phase_f
-    assert '**Design / architecture arenas (`role="design", access="read_only"`)**' in phase_f
-    assert "`bros-interrogate`" in phase_f
-    assert "no `oh-bros apply`" in phase_f
+    """Phase F must separate code arenas (`bros-review` + `oh-bros apply`) from read-only
+    design arenas; each bullet is checked in isolation so deletions cannot be masked."""
+    code = _arena_phase_f_bullet('**Code arenas (`access="write"`)**')
+    assert "bros-review" in code and "before `oh-bros apply`" in code
+    design = _arena_phase_f_bullet('**Design / architecture arenas (`role="design", access="read_only"`)**')
+    assert "`bros-interrogate`" in design
+    assert "no `oh-bros apply`" in design
 
 
 def test_bros_interrogate_documents_report_only_verified_findings() -> None:

@@ -25,7 +25,7 @@ from oh_bros.paths import APP_NAME, OhBrosPaths, ensure_dirs, load_yaml_file, re
 from oh_bros.routing.policy import load_routing_policy_safe
 from oh_bros.routing.router import Router
 from oh_bros.storage.sqlite_ledger import Ledger, pid_is_alive
-from oh_bros.workspace.isolation import is_reparse_or_symlink
+from oh_bros.workspace.isolation import _win32_final_path_for_fd, is_reparse_or_symlink
 
 # Skills bundled into the installed plugin (single source of truth for setup, docs & tests).
 PLUGIN_SKILL_NAMES: tuple[str, ...] = (
@@ -55,14 +55,19 @@ def _write_path_components(dest_dir: Path, target: Path) -> list[Path]:
 
 
 def _assert_no_reparse_on_write_path(dest_dir: Path, target: Path) -> None:
-    """Fail closed BEFORE any `.mkdir()`/`.write_text()`: refuse to create or modify `target`
+    """Fail closed BEFORE any `.mkdir()`/file write: refuse to create or modify `target`
     (at or under `dest_dir`) when `dest_dir` itself, any existing intermediate component, or
     `target` is a symlink/junction/reparse point — or cannot be safely lstat-ed (OSError) —
-    so a stale/hostile link can never redirect plugin asset writes outside `dest_dir`."""
+    so a stale/hostile link can never redirect plugin asset writes outside `dest_dir`.
+    Uses strict `os.lstat`: only FileNotFoundError counts as "missing" (`os.path.lexists` swallows errors)."""
     for comp in _write_path_components(dest_dir, target):
         try:
-            if not os.path.lexists(comp):
-                break  # A missing component means nothing deeper exists yet to check.
+            os.lstat(comp)
+        except FileNotFoundError:
+            break  # A missing component means nothing deeper exists yet to check.
+        except OSError as exc:
+            raise OSError(f"Refusing to write plugin asset through unverified path: {comp}") from exc
+        try:
             flagged = is_reparse_or_symlink(comp)
         except OSError as exc:
             raise OSError(
@@ -70,6 +75,77 @@ def _assert_no_reparse_on_write_path(dest_dir: Path, target: Path) -> None:
             ) from exc
         if flagged:
             raise OSError(f"Refusing to write plugin asset through symlink/reparse path: {comp}")
+
+
+# POSIX fd-bound writes: `dir_fd` + O_NOFOLLOW bind resolution to an open directory descriptor.
+_FD_BOUND_WRITE = (
+    sys.platform != "win32"
+    and hasattr(os, "O_NOFOLLOW")
+    and hasattr(os, "O_DIRECTORY")
+    and os.open in getattr(os, "supports_dir_fd", frozenset())
+)
+
+
+def _write_plugin_text(dest_dir: Path, target: Path, text: str) -> None:
+    """Write UTF-8 `text` to `target` (at or under `dest_dir`), fd-bound to the verified path (TOCTOU-safe)."""
+    _assert_no_reparse_on_write_path(dest_dir, target)
+    parents = _write_path_components(dest_dir, target.parent)[1:]
+    # Create missing parents one at a time, re-checking each (a swapped link is rejected before descending).
+    for comp in parents:
+        _assert_no_reparse_on_write_path(dest_dir, comp)
+        comp.mkdir(exist_ok=True)
+    data = text.encode("utf-8")
+    if _FD_BOUND_WRITE:
+        _write_plugin_text_dirfd(dest_dir, target, parents, data)
+    elif sys.platform == "win32":
+        _write_plugin_text_win32(dest_dir, target, data)
+    else:
+        # No fd-binding primitive on this platform: the reparse assert above still applies.
+        target.write_bytes(data)
+
+
+def _write_plugin_text_dirfd(dest_dir: Path, target: Path, parents: list[Path], data: bytes) -> None:
+    """POSIX: walk verified components with `dir_fd` + `O_NOFOLLOW`, writing through the bound descriptor."""
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    cloexec = getattr(os, "O_CLOEXEC", 0)
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | nofollow | cloexec
+    fd = os.open(str(dest_dir), dir_flags)
+    try:
+        for comp in parents:
+            nxt = os.open(comp.name, dir_flags, dir_fd=fd)
+            os.close(fd)
+            fd = nxt
+        out_flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | nofollow | cloexec
+        with os.fdopen(os.open(target.name, out_flags, 0o644, dir_fd=fd), "wb") as f:
+            f.write(data)
+    finally:
+        os.close(fd)
+
+
+def _write_plugin_text_win32(dest_dir: Path, target: Path, data: bytes) -> None:
+    """Windows: open WITHOUT O_TRUNC, verify the handle's final NT path, then truncate + write via that handle."""
+    fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o644)
+    try:
+        final_path = _win32_final_path_for_fd(fd)
+        contained = False
+        if final_path is not None:
+            try:
+                contained = Path(final_path).resolve().is_relative_to(dest_dir.resolve())
+            except (OSError, ValueError):
+                contained = False
+        try:
+            reparse_free = not is_reparse_or_symlink(target)
+        except OSError:
+            reparse_free = False
+        if not contained or not reparse_free:
+            raise OSError(f"Refusing to write plugin asset through unverified path: {target}")
+        with os.fdopen(fd, "wb") as f:
+            fd = -1  # ownership moved to the file object; finally must not close it twice
+            f.truncate(0)
+            f.write(data)
+    finally:
+        if fd >= 0:
+            os.close(fd)
 
 
 def _resolve_installed_executables() -> tuple[str, list[str], str, str]:
@@ -127,11 +203,8 @@ def _copy_plugin_assets(
         *(f"skills/{name}/SKILL.md" for name in PLUGIN_SKILL_NAMES),
     ):
         src = plugin_root.joinpath(rel)
-        target = dest_dir / rel
-        # Validate the FULL write path BEFORE creating parent dirs or modifying the file.
-        _assert_no_reparse_on_write_path(dest_dir, target)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
+        # `_write_plugin_text` validates the FULL write path and binds the write to it.
+        _write_plugin_text(dest_dir, dest_dir / rel, src.read_text(encoding="utf-8"))
 
     # Remove obsolete legacy skill dirs during in-place setup/upgrade. Fail closed:
     # only verified real (non-symlink) directories are removed, and a verified legacy
@@ -153,7 +226,15 @@ def _copy_plugin_assets(
             if not confirmed_real_dir:
                 continue
             _safe_remove_tree(legacy_dir)
-            if os.path.lexists(legacy_dir):
+            try:
+                os.lstat(legacy_dir)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                raise OSError(
+                    f"Failed to verify removal of obsolete legacy skill directory: {legacy_dir}"
+                ) from exc
+            else:
                 raise OSError(f"Failed to remove obsolete legacy skill directory: {legacy_dir}")
 
     # Render mcp_config.json (propagate OH_BROS_DATA_DIR ONLY when explicitly set in os.environ)
@@ -170,10 +251,8 @@ def _copy_plugin_assets(
         }
     }
     mcp_cfg_path = dest_dir / "mcp_config.json"
-    _assert_no_reparse_on_write_path(dest_dir, mcp_cfg_path)
-    mcp_cfg_path.write_text(
-        json.dumps(mcp_cfg, indent=2, ensure_ascii=False) + "\n",
-        encoding="utf-8",
+    _write_plugin_text(
+        dest_dir, mcp_cfg_path, json.dumps(mcp_cfg, indent=2, ensure_ascii=False) + "\n"
     )
 
     # Prefer a system interpreter so the shim can run during upgrades.
@@ -238,10 +317,8 @@ def _copy_plugin_assets(
         }
     }
     hooks_path = dest_dir / "hooks.json"
-    _assert_no_reparse_on_write_path(dest_dir, hooks_path)
-    hooks_path.write_text(
-        json.dumps(hooks_cfg, indent=2, ensure_ascii=False) + "\n",
-        encoding="utf-8",
+    _write_plugin_text(
+        dest_dir, hooks_path, json.dumps(hooks_cfg, indent=2, ensure_ascii=False) + "\n"
     )
 
 

@@ -5,6 +5,7 @@ and full `setup` -> `uninstall --purge` zero-residue lifecycle.
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -14,7 +15,13 @@ from oh_bros import mcp_server
 from oh_bros.contracts import TaskBrief
 from oh_bros.paths import OhBrosPaths, resolve_paths
 from oh_bros.runner import execute_task
-from oh_bros.setup_cmd import PLUGIN_SKILL_NAMES, clean_safe_worktrees, run_setup, run_uninstall
+from oh_bros.setup_cmd import (
+    PLUGIN_SKILL_NAMES,
+    _write_plugin_text,
+    clean_safe_worktrees,
+    run_setup,
+    run_uninstall,
+)
 from oh_bros.storage.artifacts import MCP_MAX_BYTES, cap_mcp_json
 from oh_bros.storage.sqlite_ledger import Ledger
 from oh_bros.workspace.isolation import (
@@ -369,6 +376,92 @@ def test_setup_raises_when_verified_legacy_skill_dir_cannot_be_removed(
     with pytest.raises(OSError, match="Failed to remove obsolete legacy skill directory"):
         run_setup(host="antigravity", scope="global", probe=False, paths=paths)
     assert (legacy_dir / "SKILL.md").read_text(encoding="utf-8") == "locked\n"
+
+
+def test_setup_fail_closed_when_lstat_raises_permission_error_on_write_path(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """`os.lstat` PermissionError on the write path must fail loudly (never misread as "missing")."""
+    paths = OhBrosPaths(
+        data_dir=tmp_path / "data",
+        config_dir=tmp_path / "config",
+        cache_dir=tmp_path / "cache",
+        db_path=tmp_path / "data" / "oh-bros.sqlite",
+        runs_dir=tmp_path / "data" / "runs",
+        default_worktree_root=tmp_path / "wt",
+        global_plugin_dir=tmp_path / "plugins" / "oh-bros",
+    )
+    skills_root = paths.global_plugin_dir / "skills"
+    skills_root.mkdir(parents=True)
+
+    real_lstat = os.lstat
+
+    def fake_lstat(path, *args, **kwargs):
+        if Path(path) == skills_root:
+            raise PermissionError("simulated lstat permission failure")
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", fake_lstat)
+    with pytest.raises(OSError, match="Refusing to write plugin asset through unverified path"):
+        run_setup(host="antigravity", scope="global", probe=False, paths=paths)
+    # The unverified skills root must never be written through.
+    assert not (skills_root / "bros-why" / "SKILL.md").exists()
+
+
+def test_setup_fail_closed_when_lstat_raises_permission_error_after_legacy_removal(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Post-removal `os.lstat` PermissionError must fail loudly (never misread as "removed")."""
+    paths = OhBrosPaths(
+        data_dir=tmp_path / "data",
+        config_dir=tmp_path / "config",
+        cache_dir=tmp_path / "cache",
+        db_path=tmp_path / "data" / "oh-bros.sqlite",
+        runs_dir=tmp_path / "data" / "runs",
+        default_worktree_root=tmp_path / "wt",
+        global_plugin_dir=tmp_path / "plugins" / "oh-bros",
+    )
+    skills_root = paths.global_plugin_dir / "skills"
+    legacy_dir = skills_root / "review"
+    legacy_dir.mkdir(parents=True)
+    (legacy_dir / "SKILL.md").write_text("locked\n", encoding="utf-8")
+
+    real_lstat = os.lstat
+    removed = {"done": False}
+
+    def spy_remove_tree(target):
+        # Simulate a locked dir whose deletion silently accomplishes nothing.
+        removed["done"] = True
+
+    monkeypatch.setattr("oh_bros.setup_cmd._safe_remove_tree", spy_remove_tree)
+
+    def fake_lstat(path, *args, **kwargs):
+        if removed["done"] and Path(path) == legacy_dir:
+            raise PermissionError("simulated post-removal lstat failure")
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", fake_lstat)
+    with pytest.raises(OSError, match="Failed to verify removal of obsolete legacy skill directory"):
+        run_setup(host="antigravity", scope="global", probe=False, paths=paths)
+    assert (legacy_dir / "SKILL.md").read_text(encoding="utf-8") == "locked\n"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="fd-bound final-path verification is win32-only")
+def test_write_plugin_text_refuses_when_final_path_escapes_dest_dir(tmp_path: Path, monkeypatch) -> None:
+    """A final NT path outside `dest_dir` must close the fd and raise WITHOUT writing (fail-closed)."""
+    dest_dir = tmp_path / "dest"
+    dest_dir.mkdir()
+    target = dest_dir / "plugin.json"
+    external = tmp_path / "external.json"
+    external.write_text("original\n", encoding="utf-8")
+
+    # Force the fd probe to report a final path outside `dest_dir` for the opened handle.
+    monkeypatch.setattr("oh_bros.setup_cmd._win32_final_path_for_fd", lambda fd: str(external))
+
+    with pytest.raises(OSError, match="Refusing to write plugin asset through unverified path"):
+        _write_plugin_text(dest_dir, target, "malicious payload")
+    assert external.read_text(encoding="utf-8") == "original\n"  # never truncated or written
+    assert target.read_text(encoding="utf-8") == ""  # created empty, payload refused
 
 
 def test_read_only_workspace_violation_detection(tmp_path: Path) -> None:
