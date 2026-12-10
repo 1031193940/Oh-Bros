@@ -895,7 +895,13 @@ def hydrate_workspace(
                     assert stamp_data is not None
                     raw_targets = stamp_data.get("allowed_reparse_targets")
                     raw_identities = stamp_data.get("allowed_reparse_target_identities")
-                    if isinstance(raw_targets, dict) and isinstance(raw_identities, dict):
+                    # The stamp digest only covers `.venv/`; a Node/Cargo env symlink can have changed
+                    # since the stamp was written, so cached link metadata is trusted only when no
+                    # other hydrated env dir exists. Otherwise `_collect_env_reparse_info` runs fresh.
+                    other_env_dir_exists = any(
+                        os.path.lexists(work_dir / name) for name in _HYDRATED_ENV_DIRS if name != ".venv"
+                    )
+                    if isinstance(raw_targets, dict) and isinstance(raw_identities, dict) and not other_env_dir_exists:
                         stamp_env_info = (
                             {str(k): str(v) for k, v in raw_targets.items()},
                             {str(k): dict(v) for k, v in raw_identities.items() if isinstance(v, dict)},

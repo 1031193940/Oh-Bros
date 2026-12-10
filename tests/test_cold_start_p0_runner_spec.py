@@ -32,17 +32,19 @@ def _ac(cid: str, mode: str = "must_pass") -> AcceptanceCriterion:
     return AcceptanceCriterion(id=cid, text=cid, mode=mode, check=f"check-{cid}")  # type: ignore[arg-type]
 
 
-def _agent(agent_id: str = "codex") -> AgentRecord:
+def _agent(agent_id: str = "codex", capabilities: list[str] | None = None) -> AgentRecord:
     return AgentRecord(
         agent_id=agent_id, adapter=agent_id, display_name=agent_id, vendor=agent_id, family=agent_id,
         selected_binary=sys.executable, version="1.2.3", health="L2", auth_state="verified",
-        default_model="default", capabilities=["code_read", "code_write"],
+        default_model="default", capabilities=capabilities or ["code_read", "code_write"],
     )
 
 
-def _task(repo: Path, brief: TaskBrief, agent_id: str = "codex") -> tuple[Ledger, str]:
+def _task(
+    repo: Path, brief: TaskBrief, agent_id: str = "codex", capabilities: list[str] | None = None,
+) -> tuple[Ledger, str]:
     db = Ledger(resolve_paths().db_path)
-    db.save_agent_record(_agent(agent_id))
+    db.save_agent_record(_agent(agent_id, capabilities))
     row, _ = db.prepare_task(
         run_id=RUN, request_id=f"req-{uuid.uuid4().hex[:10]}", project_root=str(repo), brief=brief,
         agent_id=agent_id, family=agent_id, model=None, effort=None,
@@ -300,6 +302,45 @@ def test_watchdog_budget_is_not_shrunk_by_pre_spawn_work(
 
     assert result.state.value == "succeeded", result.observed.failure_detail
     assert seen == [240.0], "watchdog must receive the full brief budget, not budget minus pre-spawn time"
+
+
+def test_multi_round_watchdog_budget_is_anchored_at_first_execution_round(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = _repo(tmp_path)
+    brief = TaskBrief(goal="Resume inspection", timeout_s=240)
+    _db, tid = _task(repo, brief, capabilities=["code_read", "code_write", "resume"])
+    offset = [0.0]
+    real_monotonic = time.monotonic
+    monkeypatch.setattr(time, "monotonic", lambda: real_monotonic() + offset[0])
+    seen: list[float] = []
+
+    class _SpyWatchdog(runner.ActivityWatchdog):
+        def __init__(self, **kwargs: Any) -> None:
+            seen.append(float(kwargs["total_timeout_s"]))
+            super().__init__(**kwargs)
+            self.verdict = "dead_tool_hang"
+
+        def check(self) -> tuple[bool, str]:
+            return False, ""
+
+    def fake_reader(io_state: runner._RoundIOState) -> None:
+        # Simulate one long turn per round; the second round is an auto-resume.
+        offset[0] += 50.0
+        now = time.monotonic()
+        io_state.first_event_ts = io_state.first_protocol_ts = io_state.first_content_ts = now
+        io_state.session_id = "sid-resume"
+        io_state.tool_use_count = 1
+        io_state.events.append(NormalizedEvent(kind="final", text=REPORT))
+
+    monkeypatch.setattr(runner, "ActivityWatchdog", _SpyWatchdog)
+    monkeypatch.setattr(runner, "spawn_managed_process", lambda *a, **kw: _Worker())
+    monkeypatch.setattr(runner, "_run_stdout_reader", fake_reader)
+    result = runner.execute_task(tid, paths=resolve_paths())
+    assert result.state.value == "succeeded", result.observed.failure_detail
+    assert len(seen) == 2, "the dead-tool hang must trigger exactly one auto-resume round"
+    assert seen[0] == 240.0, "round 0 must start with the full brief budget"
+    assert 180.0 < seen[1] < 240.0, "round 1 must spend from the shared execution budget"
 
 
 def test_baseline_filters_modes_and_reports_baseline_seconds(

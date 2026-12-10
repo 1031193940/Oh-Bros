@@ -1367,20 +1367,38 @@ def _make_check_slot_root(work_dir: Path) -> Path:
     """
     prefix = "c-" if _IS_WINDOWS else "oh-bros-checks-"
     system_tmp = str(tempfile.gettempdir())
+    system_tmp_inside = is_path_within(Path(system_tmp), work_dir)
     candidates: list[Path] = []
     if _IS_WINDOWS:
         anchor = Path(os.path.abspath(work_dir)).anchor
         candidates = [Path(anchor) / ".oh-bros-tmp"] if anchor else []
         candidates.append(resolve_paths().cache_dir / "t")
     for parent in candidates:
-        if is_path_within(parent, work_dir) or len(str(parent)) >= len(system_tmp):
+        if is_path_within(parent, work_dir):
+            continue
+        if _IS_WINDOWS and not system_tmp_inside and len(str(parent)) >= len(system_tmp):
             continue
         try:
             parent.mkdir(parents=True, exist_ok=True)
             return Path(tempfile.mkdtemp(prefix=prefix, dir=str(parent)))
         except OSError:
             continue
-    return Path(tempfile.mkdtemp(prefix=prefix))
+    if not system_tmp_inside:
+        return Path(tempfile.mkdtemp(prefix=prefix))
+    # System TEMP lives inside the workspace: every fallback must stay outside `work_dir`, and a slot root is never created there.
+    for parent in (
+        resolve_paths().cache_dir / "t",
+        Path(os.path.abspath(work_dir)).parent,
+        Path.home() / ".oh-bros-tmp",
+    ):
+        if is_path_within(parent, work_dir):
+            continue
+        try:
+            parent.mkdir(parents=True, exist_ok=True)
+            return Path(tempfile.mkdtemp(prefix=prefix, dir=str(parent)))
+        except OSError:
+            continue
+    raise RuntimeError("No writable check-slot temp root outside work_dir is available")
 
 
 def verify_with_frozen_overlay(

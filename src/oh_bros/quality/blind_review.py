@@ -574,8 +574,8 @@ def _read_context_texts_git_batch(
             continue
         if any(is_secret_filename(part) for part in rel.replace("\\", "/").split("/") if part):
             continue
-        # `--batch` is line-delimited; a filename containing LF cannot be expressed safely.
-        (deferred if "\n" in rel else requests).append(rel)
+        # `--batch` is line-delimited; LF/CR in a filename cannot be expressed safely.
+        (deferred if "\n" in rel or "\r" in rel else requests).append(rel)
     limit = max(1, int(max_bytes))
     if not requests:
         return _read_context_texts_git_per_file(root, git_ref, deferred, max_bytes=limit)
@@ -591,7 +591,7 @@ def _read_context_texts_git_batch(
             cwd=str(root),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
             creationflags=_GIT_CREATE_NO_WINDOW,
         )
         stdin, stdout = proc.stdin, proc.stdout

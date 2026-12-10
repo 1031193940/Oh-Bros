@@ -1190,11 +1190,18 @@ def _count_git_changed_lines(
     if not pathspecs:
         return 0
 
+    diff_args = [
+        "-c", "core.quotePath=false", "diff", "--numstat", "-z", "--ignore-cr-at-eol", "--no-renames",
+    ]
     try:
-        diff_res = _run_git_stop(
-            repo_top,
-            ["-c", "core.quotePath=false", "diff", "--numstat", "-z", "--ignore-cr-at-eol", "--no-renames", "HEAD", "--", *pathspecs],
-        )
+        diff_res = _run_git_stop(repo_top, [*diff_args, "HEAD", "--", *pathspecs])
+        if diff_res.returncode != 0:
+            head_res = _run_git_stop(repo_top, ["rev-parse", "--verify", "--quiet", "HEAD"])
+            if head_res.returncode != 0:
+                # Unborn HEAD (initial repo): diff against Git's empty tree so staged/tracked core
+                # files still count; untracked files are added by the `ls-files` block below.
+                empty_tree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+                diff_res = _run_git_stop(repo_top, [*diff_args, empty_tree, "--", *pathspecs])
     except (OSError, subprocess.SubprocessError):
         return 0
     if diff_res.returncode != 0:

@@ -81,9 +81,29 @@ def _is_direct_entrypoint() -> bool:
 
 
 def _sanitized_sys_path() -> list[str]:
-    blocked = {os.path.normcase(os.path.realpath(os.getcwd()))}
-    blocked.update(os.path.normcase(os.path.realpath(p)) for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p)
-    return [p for p in sys.path if p not in ("", ".") and os.path.isabs(p) and os.path.normcase(os.path.realpath(p)) not in blocked]
+    cwd_real = os.path.normcase(os.path.realpath(os.getcwd()))
+    shim_dir = os.path.normcase(os.path.realpath(os.path.dirname(os.path.abspath(__file__))))
+    blocked = {cwd_real, shim_dir}
+    blocked.update(
+        os.path.normcase(os.path.realpath(p))
+        for p in os.environ.get("PYTHONPATH", "").split(os.pathsep)
+        if p
+    )
+    sanitized: list[str] = []
+    for entry in sys.path:
+        if entry in ("", ".") or not os.path.isabs(entry):
+            continue
+        entry_real = os.path.normcase(os.path.realpath(entry))
+        if entry_real in blocked:
+            continue
+        try:
+            # Any workspace root or subdirectory under CWD could shadow transitive imports.
+            if os.path.commonpath([entry_real, cwd_real]) == cwd_real:
+                continue
+        except ValueError:
+            pass  # Different Windows drives cannot contain the CWD.
+        sanitized.append(entry)
+    return sanitized
 
 
 def _oh_bros_origin_is_safe() -> bool:
@@ -144,7 +164,8 @@ def _try_in_process(command: list[str], event: str, stdin_bytes: bytes, timeout:
     try:
         if not _is_direct_entrypoint() or command[1:] != ["-m", "oh_bros.hooks_cmd", event]:
             return None
-        same = os.path.normcase(os.path.realpath(sys.executable)) == os.path.normcase(os.path.realpath(command[0]))
+        # Lexical comparison only: distinct POSIX venvs share a realpath through `bin/python` symlinks.
+        same = os.path.normcase(os.path.abspath(sys.executable)) == os.path.normcase(os.path.abspath(command[0]))
         return _run_in_process(event, stdin_bytes, timeout) if same else None
     except Exception:
         return None

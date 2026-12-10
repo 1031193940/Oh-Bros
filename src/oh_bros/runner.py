@@ -3543,6 +3543,7 @@ def _run_claimed_attempt(
             and ws.base_commit
             and brief.handoff_mode != "carry_diff"
             and reuse_dir is None
+            and not hydration.copied_env_files
         )
         if pack_brief is not None and not skip_context_pack:
             pack_cache_dir = paths.cache_dir / "context_packs"
@@ -3727,6 +3728,9 @@ def _run_claimed_attempt(
     total_waited_s = waited_s
     prev_round_failure_sig = str(task_row.get("last_failure_sig") or "")
     ratchet_seen_triggers: set[str] = set()
+    # Anchored after pre-spawn prep + channel wait at the first execution round; inner-heal and
+    # auto-resume rounds then spend from this single wall budget instead of multiplying it.
+    exec_budget_start: float | None = None
 
     for _spawn_round in range(max(3, brief.max_inner_heal + 2)):
         blocked = kimi_project_config_preflight(ws.work_dir, paths=paths, agent_id=adapter_kind)
@@ -3898,6 +3902,10 @@ def _run_claimed_attempt(
                             f"Task '{task_id}' aborted after channel lease wait; upstream non-Git "
                             "integration snapshot changed while waiting for channel lease."
                         )
+        round_started = time.monotonic()
+        if exec_budget_start is None:
+            exec_budget_start = round_started
+        exec_elapsed_s = max(0.0, round_started - exec_budget_start)
         append_logs = bool(inner_heal_rounds or auto_resume_count)
         timed_out_reason = ""
         exit_code = -1
@@ -3933,9 +3941,8 @@ def _run_claimed_attempt(
                 buffers_tool_start=False,
             )
             watchdog = ActivityWatchdog(
-                # The wall budget belongs to worker execution: pre-spawn worktree/hydrate/baseline/channel
-                # waits must never shrink the watchdog window before the process even starts.
-                total_timeout_s=float(brief.timeout_s),
+                # Shared execution budget: round 0 starts at zero elapsed, later rounds shrink.
+                total_timeout_s=max(0.0, float(brief.timeout_s) - exec_elapsed_s),
                 tool_idle_timeout_s=float(brief.tool_idle_timeout_s),
                 reasoning_timeout_s=float(brief.reasoning_timeout_s),
                 **acp_wd_extra,
@@ -4063,7 +4070,7 @@ def _run_claimed_attempt(
                 buffers_tool_start=bool(getattr(adapter, "buffers_tool_start", False)),
             )
             watchdog = ActivityWatchdog(
-                total_timeout_s=float(brief.timeout_s),
+                total_timeout_s=max(0.0, float(brief.timeout_s) - exec_elapsed_s),
                 tool_idle_timeout_s=float(brief.tool_idle_timeout_s),
                 reasoning_timeout_s=float(brief.reasoning_timeout_s),
                 **wd_extra,

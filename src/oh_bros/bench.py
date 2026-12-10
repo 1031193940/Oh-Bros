@@ -1852,10 +1852,10 @@ def _run_benchmark1_offline() -> dict[str, Any]:
             short_base: Path | None = None
             if sys.platform == "win32" and len(str(root)) > 110:
                 for parent in (Path(root.anchor) / ".oh-bros-tmp", Path(tempfile.gettempdir()) / "ob1"):
+                    if len(str(parent)) >= len(str(root)):
+                        continue
                     try:
                         parent.mkdir(parents=True, exist_ok=True)
-                        if len(str(parent)) >= len(str(root)):
-                            continue
                         short_base = Path(tempfile.mkdtemp(prefix="b1-", dir=parent))
                         break
                     except OSError:

@@ -6,6 +6,7 @@ import io
 import json
 import os
 import runpy
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -14,7 +15,6 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 SHIM = ROOT / "src/oh_bros/assets/plugin/hook_shim.py"
-MIRRORED_SHIM = ROOT / "plugins/oh-bros/hook_shim.py"
 
 
 def test_hook_shim_fast_path_runs_in_process(
@@ -85,8 +85,59 @@ def test_hook_shim_blocks_cwd_and_pythonpath_package_hijack(tmp_path: Path) -> N
     assert not marker.exists()
 
 
-def test_hook_shim_sources_are_byte_identical() -> None:
-    assert SHIM.read_bytes() == MIRRORED_SHIM.read_bytes()
+@pytest.mark.skipif(os.name == "nt", reason="POSIX venv interpreters are symlinks to a shared base")
+def test_hook_shim_does_not_run_in_process_for_distinct_symlinked_venvs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    venv_a, venv_b = tmp_path / "venv-a" / "bin", tmp_path / "venv-b" / "bin"
+    for bindir in (venv_a, venv_b):
+        bindir.mkdir(parents=True)
+        (bindir / "python").symlink_to(sys.executable)
+    monkeypatch.setattr(sys, "executable", str(venv_a / "python"))
+    command = [str(venv_b / "python"), "-m", "oh_bros.hooks_cmd", "pre-tool"]
+    monkeypatch.setattr(sys, "orig_argv", [sys.executable, str(SHIM), *command], raising=False)
+    namespace = runpy.run_path(str(SHIM))
+
+    def _unexpected_in_process(*args: object, **kwargs: object) -> None:
+        raise AssertionError("distinct symlinked venvs must not share the in-process fast path")
+
+    monkeypatch.setitem(namespace, "_run_in_process", _unexpected_in_process)
+    assert namespace["_try_in_process"](command, "pre-tool", b"{}", 4) is None
+
+
+def test_hook_shim_sanitized_sys_path_strips_shim_dir_cwd_and_pythonpath(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cwd = tmp_path / "repo"
+    cwd.mkdir()
+    shim_dir = SHIM.parent
+    pythonpath_dir = tmp_path / "pythonpath-site"
+    outside = tmp_path.parent / "outside-p0-hooks-site"
+    monkeypatch.chdir(cwd)
+    monkeypatch.setenv("PYTHONPATH", str(pythonpath_dir))
+    namespace = runpy.run_path(str(SHIM))
+    entries = [
+        "", ".", "relative-site", str(cwd), str(cwd / "src"), str(shim_dir), str(pythonpath_dir), str(outside),
+    ]
+    monkeypatch.setattr(sys, "path", entries)
+    assert namespace["_sanitized_sys_path"]() == [str(outside)]
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git is required")
+def test_stop_line_count_counts_staged_and_untracked_on_unborn_head(tmp_path: Path) -> None:
+    from oh_bros import hooks_cmd
+
+    repo = tmp_path / "unborn-repo"
+    repo.mkdir()
+    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+    staged = repo / "src" / "staged.py"
+    untracked = repo / "src" / "untracked.py"
+    staged.parent.mkdir()
+    staged.write_text("a = 1\nb = 2\nc = 3\n", encoding="utf-8")
+    untracked.write_text("x = 1\ny = 2\n", encoding="utf-8")
+    subprocess.run(["git", "add", "src/staged.py"], cwd=repo, check=True, capture_output=True)
+    assert subprocess.run(["git", "rev-parse", "--verify", "HEAD"], cwd=repo, capture_output=True).returncode != 0
+    assert hooks_cmd._count_git_changed_lines([str(staged), str(untracked)], str(repo)) == 5
 
 
 def test_hooks_cmd_cold_import_avoids_heavy_modules(tmp_path: Path) -> None:

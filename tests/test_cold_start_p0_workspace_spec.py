@@ -5,15 +5,17 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from oh_bros.contracts import AcceptanceCriterion, TaskBrief
 from oh_bros.paths import resolve_paths
-from oh_bros.quality import baseline
+from oh_bros.quality import baseline, verifier
 from oh_bros.storage.sqlite_ledger import Ledger
 from oh_bros.workspace import context_pack, hydrate, isolation, scope_guard, worktree_pool
 from oh_bros.workspace.project_contract import ProjectContract
@@ -180,6 +182,55 @@ def test_hydrate_stamp_caches_editable_and_env_walk_and_warm_hit_skips_both(
     assert warm.steps_run == ["uv_sync:warm_hit", "python:editable_root_verified"]
     assert verify_calls == [work]  # the 204ms probe subprocess was skipped
     assert len(collect_calls) == 1  # the redundant full env walk was skipped on the warm hit
+
+
+def test_hydrate_warm_hit_recollects_env_links_when_another_env_dir_exists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    work = _fake_python_workspace(tmp_path)
+    cfg = ProjectContract()
+    collect_calls: list[Path] = []
+    monkeypatch.setattr(hydrate.shutil, "which", lambda name: "fixture-uv" if name == "uv" else None)
+    monkeypatch.setattr(
+        hydrate, "_run_cmd", lambda argv, *, cwd, **kwargs: subprocess.CompletedProcess(argv, 0, "", "")
+    )
+    monkeypatch.setattr(hydrate, "verify_python_editable_root", lambda *a, **kw: (True, "ok"))
+    real_collect = hydrate._collect_env_reparse_info
+
+    def collect(work_dir: Path) -> tuple[dict[str, str], dict[str, dict[str, object]]]:
+        collect_calls.append(work_dir)
+        return real_collect(work_dir)
+
+    monkeypatch.setattr(hydrate, "_collect_env_reparse_info", collect)
+    args = dict(work_dir=work, project_root=work, attempt_dir=tmp_path / "attempt", read_only=False, contract=cfg)
+    assert hydrate.hydrate_workspace(**args).ok
+    assert len(collect_calls) == 1
+
+    # `node_modules` is outside the `.venv` stamp digest: cached link metadata must not be trusted.
+    (work / "node_modules").mkdir()
+    warm = hydrate.hydrate_workspace(**args)
+    assert warm.ok
+    assert warm.steps_run[0] == "uv_sync:warm_hit"
+    assert len(collect_calls) == 2
+
+
+def test_make_check_slot_root_stays_outside_work_dir_when_system_temp_is_inside(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    work = tmp_path / "work"
+    inside_tmp = work / "tmp"
+    inside_tmp.mkdir(parents=True)
+    monkeypatch.setattr(verifier.tempfile, "gettempdir", lambda: str(inside_tmp))
+    monkeypatch.setattr(verifier, "_IS_WINDOWS", False)
+    monkeypatch.setattr(verifier, "resolve_paths", lambda: SimpleNamespace(cache_dir=work / "cache"))
+
+    slot = verifier._make_check_slot_root(work)
+    try:
+        assert slot.is_dir()
+        assert not verifier.is_path_within(slot, work)
+        assert list(inside_tmp.iterdir()) == []
+    finally:
+        shutil.rmtree(slot, ignore_errors=True)
 
 
 def test_hydrate_stamp_is_not_written_before_a_failed_editable_check(
