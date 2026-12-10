@@ -215,6 +215,7 @@ def test_bros_why_documents_record_based_investigation() -> None:
     assert "**Direct Record**" in text
     assert "**Inferences**" in text
     assert "oh_bros_native_ack" in text and "oh_bros_report_submit" in text
+    assert "`worktree_path` when present" in text  # read-only native:research receipts omit worktree_path
 
 
 def test_bros_how_documents_read_only_exploration_and_bros_why_redirect() -> None:
@@ -222,6 +223,7 @@ def test_bros_how_documents_read_only_exploration_and_bros_why_redirect() -> Non
     assert "Strictly read-only: never modify code" in text
     assert "`bros-why`" in text
     assert "oh_bros_native_ack" in text and "oh_bros_report_submit" in text
+    assert "`worktree_path` when present" in text  # read-only native:research receipts omit worktree_path
 
 
 def test_bros_arena_documents_best_of_n_checklist_competing_group_and_hidden_rubric() -> None:

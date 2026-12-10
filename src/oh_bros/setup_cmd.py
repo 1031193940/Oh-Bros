@@ -49,6 +49,8 @@ def _write_path_components(dest_dir: Path, target: Path) -> list[Path]:
         rel_parts = target.relative_to(dest_dir).parts
     except ValueError as exc:
         raise OSError(f"Refusing to write plugin asset outside plugin dir {dest_dir}: {target}") from exc
+    if ".." in rel_parts:
+        raise OSError(f"Refusing to write plugin asset with parent traversal '..': {target}")
     components = [dest_dir]
     cur = dest_dir
     for part in rel_parts:

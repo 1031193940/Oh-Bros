@@ -476,6 +476,17 @@ def test_write_plugin_text_refuses_out_of_tree_target(tmp_path: Path) -> None:
     assert not outside.exists()  # nothing was ever created outside the plugin dir
 
 
+def test_write_plugin_text_refuses_parent_traversal_segments(tmp_path: Path) -> None:
+    """A `target` with `..` segments must fail closed BEFORE any syscall: the refusal happens
+    inside `_write_path_components`, so no intermediate dir or escaped file is ever created."""
+    dest_dir = tmp_path / "dest"
+    dest_dir.mkdir()
+    with pytest.raises(OSError, match="parent traversal"):
+        _write_plugin_text(dest_dir, dest_dir / "sub" / ".." / ".." / "outside.json", "nope")
+    assert not (dest_dir / "sub").exists()  # no intermediate component was ever created
+    assert not (dest_dir.parent / "outside.json").exists()  # nothing escaped the plugin dir
+
+
 def test_read_only_workspace_violation_detection(tmp_path: Path) -> None:
     proj = tmp_path / "repo"
     proj.mkdir()

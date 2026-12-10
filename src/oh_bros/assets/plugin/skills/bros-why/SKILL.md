@@ -40,8 +40,8 @@ state, each entry with SHA, date, author, and PR link.
    files=[...], background="<harvested commit/PR record>")`. If `executor == "cli"`,
    run background `oh-bros exec <task_id>` and stop calling tools until woken; if
    `executor == "native"` (e.g. `native:research`), call `oh_bros_native_ack(run_id,
-   task_id)`, invoke the built-in subagent with `[oh-bros task=<task_id>]` and the
-   allocated `worktree_path`, then submit its findings via `oh_bros_report_submit(...)`.
+   task_id)`, invoke the built-in subagent with `[oh-bros task=<task_id>]` (and the
+   allocated `worktree_path` when present), then submit its findings via `oh_bros_report_submit(...)`.
 3. When woken, inspect `oh_bros_status(run_id)` and pull detailed reports with
    `oh_bros_artifact(ref, offset, limit)`; close out the read-only tasks with
    `oh_bros_decide(...)`.

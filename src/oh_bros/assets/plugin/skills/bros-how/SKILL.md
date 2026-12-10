@@ -37,8 +37,8 @@ exploring — the user can redirect. Strictly read-only: never modify code.
    worker AND every step-3 worker): if `executor == "cli"`, run background
    `oh-bros exec <task_id>` (all workers in parallel); if `executor == "native"`
    (e.g. `native:research`), call `oh_bros_native_ack(run_id, task_id)`, invoke the
-   built-in subagent with `[oh-bros task=<task_id>]` and the allocated
-   `worktree_path`, then submit the walkthrough via `oh_bros_report_submit(...)`.
+   built-in subagent with `[oh-bros task=<task_id>]` (and the allocated
+   `worktree_path` when present), then submit the walkthrough via `oh_bros_report_submit(...)`.
 5. When woken, collect results with `oh_bros_status(run_id)` and
    `oh_bros_artifact(ref, offset, limit)`; close out the read-only tasks with
    `oh_bros_decide(...)`.
