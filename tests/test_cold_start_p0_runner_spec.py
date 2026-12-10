@@ -1,0 +1,423 @@
+"""P0 runner wiring: baseline mode gating, watchdog decoupling, fast paths, honest telemetry."""
+
+from __future__ import annotations
+
+import io
+import json
+import math
+import os
+import subprocess
+import sys
+import time
+import uuid
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from oh_bros import runner
+from oh_bros.adapters.base import NormalizedEvent
+from oh_bros.contracts import AcceptanceCriterion, AgentRecord, TaskBrief, VerificationCheckResult
+from oh_bros.execution.sandbox_policy import SANDBOX_NATIVE
+from oh_bros.paths import resolve_paths
+from oh_bros.storage.sqlite_ledger import Ledger
+from oh_bros.workspace import context_pack
+
+RUN = "r-p0-runner"
+REPORT = "## Status\ndone\n\n## Summary\nChecked the module."
+
+
+def _ac(cid: str, mode: str = "must_pass") -> AcceptanceCriterion:
+    return AcceptanceCriterion(id=cid, text=cid, mode=mode, check=f"check-{cid}")  # type: ignore[arg-type]
+
+
+def _agent(agent_id: str = "codex") -> AgentRecord:
+    return AgentRecord(
+        agent_id=agent_id, adapter=agent_id, display_name=agent_id, vendor=agent_id, family=agent_id,
+        selected_binary=sys.executable, version="1.2.3", health="L2", auth_state="verified",
+        default_model="default", capabilities=["code_read", "code_write"],
+    )
+
+
+def _task(repo: Path, brief: TaskBrief, agent_id: str = "codex") -> tuple[Ledger, str]:
+    db = Ledger(resolve_paths().db_path)
+    db.save_agent_record(_agent(agent_id))
+    row, _ = db.prepare_task(
+        run_id=RUN, request_id=f"req-{uuid.uuid4().hex[:10]}", project_root=str(repo), brief=brief,
+        agent_id=agent_id, family=agent_id, model=None, effort=None,
+    )
+    return db, row["task_id"]
+
+
+def _repo(tmp_path: Path, *, baseline_required: bool = False) -> Path:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (repo / ".oh-bros.yaml").write_text(
+        json.dumps({"hydration": {"mode": "none"}, "verification": {"baseline_required": baseline_required}}),
+        encoding="utf-8",
+    )
+    return repo
+
+
+def _git_repo(tmp_path: Path) -> Path:
+    repo = _repo(tmp_path)
+    git = ["git", "-c", "user.name=Spec", "-c", "user.email=test@example.invalid"]
+    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+    subprocess.run([*git, "add", "."], cwd=repo, check=True, capture_output=True)
+    subprocess.run([*git, "commit", "-m", "seed"], cwd=repo, check=True, capture_output=True)
+    return repo
+
+
+class _Worker:
+    def __init__(self, lines: list[str] | None = None) -> None:
+        payload = "".join(line + "\n" for line in (lines or []))
+        self.popen = SimpleNamespace(
+            stdout=io.BytesIO(payload.encode("utf-8")), stderr=io.BytesIO(b""), returncode=0,
+        )
+
+    def poll(self) -> int | None:
+        return self.popen.returncode
+
+    def terminate_tree(self) -> None:
+        self.popen.returncode = 137
+
+    def close(self) -> None:
+        pass
+
+
+def _codex_lines() -> list[str]:
+    return [
+        json.dumps({"type": "thread.started", "thread_id": "thread-1"}),
+        json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": REPORT}}),
+    ]
+
+
+def _stub_pack(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
+    calls: list[dict[str, Any]] = []
+
+    def fake_pack(**kwargs: Any) -> SimpleNamespace:
+        calls.append(kwargs)
+        return SimpleNamespace(pack_id="pack-1", rendered_markdown="", included_files=[], cache_hit=False)
+
+    monkeypatch.setattr(runner, "build_context_pack", fake_pack)
+    return calls
+
+
+def _stub_verify(
+    monkeypatch: pytest.MonkeyPatch, *, delay_s: float = 1.0, reported_s: float = 9.0,
+) -> dict[str, Any]:
+    captured: dict[str, Any] = {}
+    offset = [0.0]
+
+    def fake_verify(**kwargs: Any) -> SimpleNamespace:
+        captured.update(kwargs)
+        offset[0] += delay_s
+        checks = [
+            VerificationCheckResult(
+                id=str(ac.id), cmd=str(ac.check or ""), exit_code=0, passed=True,
+                mode=ac.mode or "", duration_s=reported_s,
+            )
+            for ac in kwargs["checks"]
+        ]
+        return SimpleNamespace(
+            checks=checks, all_passed=True, test_tampering_detected=False, tampered_files=[],
+            preexisting_failures=[], newly_failed_cases=[], overlay_errors=[], hidden_added_files=[],
+            unrestored_artifacts=[], parallel_workers=4,
+        )
+
+    monkeypatch.setattr(runner, "verify_with_frozen_overlay", fake_verify)
+    # Keep the delay visible to `_build_phase_timings`'s monotonic clock.
+    real_monotonic = time.monotonic
+    monkeypatch.setattr(time, "monotonic", lambda: real_monotonic() + offset[0])
+    return captured
+
+
+@pytest.fixture(autouse=True)
+def _git_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+
+# ── Phase timing projection ─────────────────────────────────────────────────
+
+
+def test_build_phase_timings_accounts_baseline_as_active_work(monkeypatch: pytest.MonkeyPatch) -> None:
+    real_monotonic = time.monotonic
+    origin = real_monotonic()
+    monkeypatch.setattr(time, "monotonic", lambda: origin + 10.0)
+    phase = runner._build_phase_timings(
+        start_ts=origin,
+        prepare_s=1.0,
+        worktree_s=2.0,
+        hydrate_s=0.5,
+        baseline_s=3.0,
+        spawn_s=0.25,
+        ttft_s=2.5,
+        agent_exec_s=1.5,
+        checks_s=1.0,
+        integration_s=0.5,
+        output_buffered=True,
+        agent_transport="  kimi-cli  ",
+        pool_miss_reason="  single_invocation  ",
+    )
+    active = 1.0 + 2.0 + 0.5 + 3.0 + 1.5 + 1.0 + 0.5
+    assert phase["baseline_s"] == 3.0
+    assert phase["spawn_s"] == 0.25
+    assert phase["output_buffered"] is True
+    assert phase["agent_transport"] == "kimi-cli"
+    assert phase["pool_miss_reason"] == "single_invocation"
+    assert phase["dead_air_s"] == pytest.approx(max(0.0, phase["total_s"] - active), abs=1e-9)
+    assert phase["dead_air_s"] < phase["baseline_s"]
+
+
+# ── CLI stream phase separation ─────────────────────────────────────────────
+
+
+class _LineAdapter:
+    def parse_event_line(self, line: str) -> NormalizedEvent:
+        payload = json.loads(line)
+        return NormalizedEvent(kind=payload["kind"], text=payload.get("text", ""))
+
+
+class _Tracker:
+    def record_event(self, *args: Any, **kwargs: Any) -> None:
+        pass
+
+
+class _Watchdog:
+    def mark_event(self, **kwargs: Any) -> None:
+        pass
+
+    def mark_stdout_activity(self) -> None:
+        pass
+
+
+def _reader_state(tmp_path: Path, lines: list[str]) -> runner._RoundIOState:
+    mp = SimpleNamespace(
+        popen=SimpleNamespace(
+            stdout=io.BytesIO(("".join(line + "\n" for line in lines)).encode("utf-8")),
+            stderr=io.BytesIO(b""),
+        ),
+    )
+    return runner._RoundIOState(
+        mp=mp, adapter=_LineAdapter(), watchdog=_Watchdog(), tracker=_Tracker(),  # type: ignore[arg-type]
+        events_file=tmp_path / "events.ndjson", stderr_file=tmp_path / "stderr.log",
+        append_logs=False, sandbox_mode=SANDBOX_NATIVE,
+    )
+
+
+def test_cli_reader_separates_protocol_startup_from_content(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    stamps = iter([10.0, 11.0])
+    monkeypatch.setattr(time, "monotonic", lambda: next(stamps))
+    state = _reader_state(tmp_path, [json.dumps({"kind": "session_started"}), json.dumps({"kind": "message"})])
+
+    runner._run_stdout_reader(state)
+
+    assert state.first_event_ts == 10.0
+    assert state.first_protocol_ts == 10.0
+    assert state.first_content_ts == 11.0
+
+
+def test_cli_reader_leaves_content_unset_when_only_protocol_frames_arrive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(time, "monotonic", lambda: 20.0)
+    state = _reader_state(tmp_path, [json.dumps({"kind": "other"}), json.dumps({"kind": "other"})])
+
+    runner._run_stdout_reader(state)
+
+    assert state.first_event_ts == 20.0
+    assert state.first_protocol_ts == 20.0
+    assert state.first_content_ts is None
+
+
+# ── Full runner wiring ──────────────────────────────────────────────────────
+
+
+def test_cli_runner_reports_honest_spawn_ttft_and_buffered_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = _repo(tmp_path)
+    _db, tid = _task(repo, TaskBrief(goal="Inspect module"))
+    offset = [0.0]
+    real_monotonic = time.monotonic
+    monkeypatch.setattr(time, "monotonic", lambda: real_monotonic() + offset[0])
+    monkeypatch.setattr(runner, "spawn_managed_process", lambda *a, **kw: _Worker())
+
+    def fake_reader(io_state: runner._RoundIOState) -> None:
+        # Simulate a 5.5s turn that only surfaces content at process exit.
+        offset[0] += 5.5
+        now = time.monotonic()
+        io_state.first_event_ts = now - 0.2
+        io_state.first_protocol_ts = now - 0.2
+        io_state.first_content_ts = now
+        io_state.events.append(NormalizedEvent(kind="final", text=REPORT))
+
+    monkeypatch.setattr(runner, "_run_stdout_reader", fake_reader)
+
+    result = runner.execute_task(tid, paths=resolve_paths())
+
+    assert result.state.value == "succeeded", result.observed.failure_detail
+    phase = result.observed.phase_timings
+    assert phase["spawn_s"] == pytest.approx(5.3, abs=0.1)
+    assert phase["ttft_s"] == pytest.approx(5.5, abs=0.1)
+    assert phase["output_buffered"] is True
+    assert phase["agent_transport"] == "codex"
+    assert phase["pool_miss_reason"] == "not_acp"
+
+
+def test_watchdog_budget_is_not_shrunk_by_pre_spawn_work(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = _repo(tmp_path)
+    db, tid = _task(
+        repo, TaskBrief(goal="Inspect module", access="write", write_scope=["app.py"], timeout_s=240),
+    )
+    _stub_pack(monkeypatch)
+    offset = [0.0]
+    real_monotonic = time.monotonic
+    monkeypatch.setattr(time, "monotonic", lambda: real_monotonic() + offset[0])
+    seen: list[float] = []
+
+    class _SpyWatchdog(runner.ActivityWatchdog):
+        def __init__(self, **kwargs: Any) -> None:
+            seen.append(float(kwargs["total_timeout_s"]))
+            super().__init__(**kwargs)
+
+    real_prepare = runner.prepare_isolated_workspace
+
+    def delayed_prepare(*args: Any, **kwargs: Any) -> Any:
+        offset[0] += 120.0
+        return real_prepare(*args, **kwargs)
+
+    monkeypatch.setattr(runner, "prepare_isolated_workspace", delayed_prepare)
+    monkeypatch.setattr(runner, "ActivityWatchdog", _SpyWatchdog)
+    monkeypatch.setattr(runner, "spawn_managed_process", lambda *a, **kw: _Worker(_codex_lines()))
+
+    result = runner.execute_task(tid, paths=resolve_paths())
+
+    assert result.state.value == "succeeded", result.observed.failure_detail
+    assert seen == [240.0], "watchdog must receive the full brief budget, not budget minus pre-spawn time"
+
+
+def test_baseline_filters_modes_and_reports_baseline_seconds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = _repo(tmp_path, baseline_required=True)
+    must = _ac("must", "must_pass")
+    red_to_green = _ac("r2g", "red_to_green")
+    brief = TaskBrief(
+        goal="Change app", access="write", write_scope=["app.py"],
+        acceptance_criteria=[must, red_to_green], timeout_s=300,
+    )
+    captured: dict[str, Any] = {}
+    offset = [0.0]
+    real_monotonic = time.monotonic
+    monkeypatch.setattr(time, "monotonic", lambda: real_monotonic() + offset[0])
+
+    def fake_baseline(**kwargs: Any) -> dict[str, Any]:
+        captured.update(kwargs)
+        offset[0] += 2.0
+        return {}
+
+    monkeypatch.setattr(runner, "ensure_baseline", fake_baseline)
+    monkeypatch.setattr(runner, "spawn_managed_process", lambda *a, **kw: _Worker(_codex_lines()))
+    _stub_pack(monkeypatch)
+    _stub_verify(monkeypatch)
+    db, tid = _task(repo, brief)
+
+    result = runner.execute_task(tid, paths=resolve_paths())
+
+    assert result.state.value == "succeeded", result.observed.failure_detail
+    assert [c.id for c in captured["checks"]] == ["r2g"]
+    assert [c.id for c in captured["cache_only_checks"]] == ["must"]
+    phase = result.observed.phase_timings
+    assert phase["baseline_s"] == pytest.approx(2.0, abs=0.1)
+    active = sum(
+        phase[key]
+        for key in ("prepare_s", "worktree_s", "hydrate_s", "baseline_s", "agent_exec_s", "checks_s", "integration_s")
+    )
+    assert math.isclose(phase["dead_air_s"], max(0.0, phase["total_s"] - active), abs_tol=1e-6)
+
+
+def test_bare_read_only_inspection_skips_context_pack(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = _repo(tmp_path)
+    db, tid = _task(repo, TaskBrief(goal="Inspect module"))
+    calls = _stub_pack(monkeypatch)
+    monkeypatch.setattr(runner, "spawn_managed_process", lambda *a, **kw: _Worker(_codex_lines()))
+
+    result = runner.execute_task(tid, paths=resolve_paths())
+
+    assert result.state.value == "succeeded", result.observed.failure_detail
+    assert calls == [], "a bare read-only inspection has nothing to pack"
+
+
+def test_clean_git_worktree_context_pack_assumes_clean(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = _git_repo(tmp_path)
+    _db, tid = _task(
+        repo, TaskBrief(goal="Change app", access="write", write_scope=["app.py"], timeout_s=300),
+    )
+    calls: list[dict[str, Any]] = []
+    real_pack = context_pack.build_context_pack
+
+    def spy_pack(**kwargs: Any) -> Any:
+        calls.append(kwargs)
+        return real_pack(**kwargs)
+
+    def boom(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("assume_clean must skip the git status probe")
+
+    monkeypatch.setattr(runner, "build_context_pack", spy_pack)
+    monkeypatch.setattr(context_pack, "_git_dirty_paths", boom)
+    monkeypatch.setattr(runner, "spawn_managed_process", lambda *a, **kw: _Worker(_codex_lines()))
+
+    result = runner.execute_task(tid, paths=resolve_paths())
+
+    assert result.state.value == "succeeded", result.observed.failure_detail
+    assert calls and calls[0]["assume_clean"] is True
+
+
+def test_carry_diff_disables_assume_clean(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = _git_repo(tmp_path)
+    brief = TaskBrief(
+        goal="Carry edits", access="write", write_scope=["app.py"], timeout_s=300,
+        handoff_mode="carry_diff", carry_patch_path=str(tmp_path / "missing.patch"),
+    )
+    _db, tid = _task(repo, brief)
+    calls = _stub_pack(monkeypatch)
+    monkeypatch.setattr(runner, "spawn_managed_process", lambda *a, **kw: _Worker(_codex_lines()))
+
+    result = runner.execute_task(tid, paths=resolve_paths())
+
+    assert result.state.value == "succeeded", result.observed.failure_detail
+    assert calls and calls[0]["assume_clean"] is False
+
+
+def test_verify_runs_parallel_and_checks_s_uses_wall_clock_span(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = _repo(tmp_path)
+    brief = TaskBrief(
+        goal="Change app", access="write", write_scope=["app.py"],
+        acceptance_criteria=[_ac("unit")], timeout_s=300,
+    )
+    db, tid = _task(repo, brief)
+    _stub_pack(monkeypatch)
+    captured = _stub_verify(monkeypatch, delay_s=2.0, reported_s=9.0)
+    monkeypatch.setattr(runner, "spawn_managed_process", lambda *a, **kw: _Worker(_codex_lines()))
+
+    result = runner.execute_task(tid, paths=resolve_paths())
+
+    assert result.state.value == "succeeded", result.observed.failure_detail
+    assert captured["max_parallel_checks"] == 4
+    phase = result.observed.phase_timings
+    assert phase["checks_s"] == pytest.approx(2.0, abs=0.2)
+    assert phase["checks_s"] < sum(c.duration_s for c in result.observed.checks)

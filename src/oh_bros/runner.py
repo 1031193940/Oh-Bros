@@ -76,7 +76,12 @@ from oh_bros.execution.sandbox_policy import (
 )
 from oh_bros.execution.watchdog import ActivityWatchdog
 from oh_bros.paths import OhBrosPaths, ensure_dirs, load_yaml_file, resolve_paths, resolve_worktree_root
-from oh_bros.quality.baseline import compute_frozen_dir_digest, ensure_baseline, is_launch_failure
+from oh_bros.quality.baseline import (
+    compute_frozen_dir_digest,
+    ensure_baseline,
+    filter_prespawn_baseline_checks,
+    is_launch_failure,
+)
 from oh_bros.quality.blind_review import (
     BLIND_REVIEW_MAX_DIFF_CHARS,
     build_blind_review_pack,
@@ -174,6 +179,11 @@ _ACTIVE_SELFCHECK_REFCOUNTS: dict[Path, int] = {}
 _HOST_TAMPERING_DETAIL = "Critical host metadata modified under worktree_unconfined: "
 _SHELL_TOOLS = frozenset({"command_execution", "pwsh", "bash", "shell"})
 _FILE_INSPECTION_TOOLS = frozenset({"read", "grep", "glob"})
+# CLI stream phases: startup/protocol frames prove the process is alive, while content frames are what a
+# user actually sees. Keeping them apart makes `spawn_s` (process start -> protocol) honest and lets
+# `ttft_s` measure the first real content frame instead of a silent handshake.
+_PROTOCOL_EVENT_KINDS = frozenset({"session_started", "other"})
+_CONTENT_EVENT_KINDS = frozenset({"message", "tool_start", "tool_end", "thinking_delta", "final"})
 _NON_GIT_BASELINE_SKIP_DIRS = frozenset({".git", ".venv", "node_modules", ".oh-bros-cargo-target", "__pycache__"})
 _NON_GIT_INTEGRATION_EXCLUDES: tuple[str, ...] = (
     ".oh-bros-verify-deferred.json",
@@ -430,6 +440,8 @@ class _RoundIOState:
     stderr_chunks: list[str] = field(default_factory=list)
     tool_use_count: int = 0
     first_event_ts: float | None = None
+    first_protocol_ts: float | None = None
+    first_content_ts: float | None = None
 
 
 def _run_stdout_reader(io_state: _RoundIOState) -> None:
@@ -468,9 +480,14 @@ def _run_stdout_reader(io_state: _RoundIOState) -> None:
                     pass
                 io_state.stdout_chunks.append(text_line)
                 if ev_list:
+                    event_ts = time.monotonic()
                     if io_state.first_event_ts is None:
-                        io_state.first_event_ts = time.monotonic()
+                        io_state.first_event_ts = event_ts
                     for ev in ev_list:
+                        if ev.kind in _PROTOCOL_EVENT_KINDS and io_state.first_protocol_ts is None:
+                            io_state.first_protocol_ts = event_ts
+                        if ev.kind in _CONTENT_EVENT_KINDS and io_state.first_content_ts is None:
+                            io_state.first_content_ts = event_ts
                         io_state.events.append(ev)
                         if ev.session_id and not io_state.session_id:
                             io_state.session_id = ev.session_id
@@ -2229,6 +2246,11 @@ def _build_phase_timings(
     agent_exec_s: float = 0.0,
     checks_s: float = 0.0,
     integration_s: float = 0.0,
+    baseline_s: float = 0.0,
+    spawn_s: float = 0.0,
+    output_buffered: bool = False,
+    agent_transport: str = "",
+    pool_miss_reason: str = "",
     process_warm_hit: bool = False,
     session_resume_hit: bool = False,
 ) -> dict[str, Any]:
@@ -2240,9 +2262,15 @@ def _build_phase_timings(
     p_exec = _non_neg_s(agent_exec_s)
     p_checks = _non_neg_s(checks_s)
     p_integration = _non_neg_s(integration_s)
-    active_sum = p_prepare + p_worktree + p_hydrate + p_exec + p_checks + p_integration
+    # Pre-spawn baseline work is real work: account for it explicitly instead of dropping it into dead air.
+    p_baseline = _non_neg_s(baseline_s)
+    p_spawn = _non_neg_s(spawn_s)
+    active_sum = p_prepare + p_worktree + p_hydrate + p_baseline + p_exec + p_checks + p_integration
     p_dead_air = _non_neg_s(raw_total - active_sum)
-    p_total = max(raw_total, p_prepare, p_worktree, p_hydrate, p_ttft, p_exec, p_checks, p_integration, p_dead_air)
+    p_total = max(
+        raw_total, p_prepare, p_worktree, p_hydrate, p_ttft, p_baseline, p_spawn,
+        p_exec, p_checks, p_integration, p_dead_air,
+    )
     return AttemptPhaseTimings(
         prepare_s=p_prepare,
         worktree_s=p_worktree,
@@ -2253,6 +2281,11 @@ def _build_phase_timings(
         integration_s=p_integration,
         total_s=p_total,
         dead_air_s=p_dead_air,
+        baseline_s=p_baseline,
+        spawn_s=p_spawn,
+        output_buffered=bool(output_buffered),
+        agent_transport=str(agent_transport or "").strip()[:64],
+        pool_miss_reason=str(pool_miss_reason or "").strip()[:64],
         process_warm_hit=bool(process_warm_hit),
         session_resume_hit=bool(session_resume_hit),
     ).model_dump()
@@ -2643,6 +2676,11 @@ def execute_task(
                     ttft_s=float(phase_state.get("ttft_s", 0.0)),
                     agent_exec_s=float(phase_state.get("agent_exec_s", 0.0)),
                     checks_s=float(phase_state.get("checks_s", 0.0)),
+                    baseline_s=float(phase_state.get("baseline_s", 0.0)),
+                    spawn_s=float(phase_state.get("spawn_s", 0.0)),
+                    output_buffered=bool(phase_state.get("output_buffered", False)),
+                    agent_transport=str(phase_state.get("agent_transport", "")),
+                    pool_miss_reason=str(phase_state.get("pool_miss_reason", "")),
                     process_warm_hit=bool(phase_state.get("process_warm_hit", False)),
                     session_resume_hit=bool(phase_state.get("session_resume_hit", False)),
                 )
@@ -2805,6 +2843,11 @@ def _run_claimed_attempt(
             ttft_s=float(phase_state.get("ttft_s", 0.0)),
             agent_exec_s=float(phase_state.get("agent_exec_s", 0.0)),
             checks_s=float(phase_state.get("checks_s", 0.0)),
+            baseline_s=float(phase_state.get("baseline_s", 0.0)),
+            spawn_s=float(phase_state.get("spawn_s", 0.0)),
+            output_buffered=bool(phase_state.get("output_buffered", False)),
+            agent_transport=str(phase_state.get("agent_transport", "")),
+            pool_miss_reason=str(phase_state.get("pool_miss_reason", "")),
             process_warm_hit=bool(phase_state.get("process_warm_hit", False)),
             session_resume_hit=bool(phase_state.get("session_resume_hit", False)),
         )
@@ -2858,8 +2901,14 @@ def _run_claimed_attempt(
     # ── Step 3: isolated workspace (lease already held) ─────────────────────
     worktree_s = 0.0
     hydrate_s = 0.0
+    baseline_s = 0.0
     ttft_s = 0.0
     ttft_recorded = False
+    spawn_s = 0.0
+    spawn_recorded = False
+    output_buffered = False
+    agent_transport = ""
+    pool_miss_reason = ""
     agent_exec_s = 0.0
     checks_s = 0.0
     is_read_only = brief.access == AccessMode.READ_ONLY
@@ -3412,16 +3461,25 @@ def _run_claimed_attempt(
                 )
         baseline_map: dict[str, dict[str, Any]] = {}
         if not is_read_only and contract.verification.baseline_required and all_checks:
-            baseline_map = ensure_baseline(
-                ledger=ledger,
-                project_root=project_root,
-                base_commit=ws.base_commit,
-                baseline_cwd=ws.work_dir,
-                checks=all_checks,
-                contract=contract,
-                extra_env=hydration.extra_env,
-                frozen_digest=compute_frozen_dir_digest(freeze_dir),
-            )
+            # Only differential modes need a real pre-spawn run; `must_pass`/`expect_red` are cache-only
+            # lookups, so a cold cache never pays for commands whose baseline verdict is never consulted.
+            prespawn_checks, cache_only_checks = filter_prespawn_baseline_checks(all_checks)
+            baseline_start = time.monotonic()
+            try:
+                baseline_map = ensure_baseline(
+                    ledger=ledger,
+                    project_root=project_root,
+                    base_commit=ws.base_commit,
+                    baseline_cwd=ws.work_dir,
+                    checks=prespawn_checks,
+                    cache_only_checks=cache_only_checks,
+                    contract=contract,
+                    extra_env=hydration.extra_env,
+                    frozen_digest=compute_frozen_dir_digest(freeze_dir),
+                )
+            finally:
+                baseline_s = _non_neg_s(time.monotonic() - baseline_start)
+                phase_state["baseline_s"] = baseline_s
 
         # Step 6: Optional `carry_diff` patch apply (only when explicitly requested on reroute)
         if brief.handoff_mode == "carry_diff" and brief.carry_patch_path and ws.mode == "git_worktree":
@@ -3476,7 +3534,17 @@ def _run_claimed_attempt(
 
         context_pack_markdown = ""
         pack_brief = _prepare_context_pack_brief(brief, review_meta=review_meta, all_checks=all_checks)
-        if pack_brief is not None:
+        # A bare read-only inspection has nothing to pack; building it only pays stat/walk costs.
+        skip_context_pack = is_read_only and not brief.files and not brief.write_scope and not all_checks
+        # A pooled/new Git worktree at `base_commit` is pristine by construction (no carried edits, no
+        # resumed directory), so the pack builder can trust that instead of spawning `git status`.
+        assume_clean = bool(
+            ws.mode == "git_worktree"
+            and ws.base_commit
+            and brief.handoff_mode != "carry_diff"
+            and reuse_dir is None
+        )
+        if pack_brief is not None and not skip_context_pack:
             pack_cache_dir = paths.cache_dir / "context_packs"
             ctx_pack = build_context_pack(
                 work_dir=ws.work_dir,
@@ -3488,6 +3556,7 @@ def _run_claimed_attempt(
                 baseline_map=baseline_map,
                 cache_dir=pack_cache_dir,
                 allowed_paths=(brief.review_paths or None) if brief.role == TaskRole.VERIFY_REVIEW else None,
+                assume_clean=assume_clean,
             )
             if brief.role != TaskRole.VERIFY_REVIEW or (ctx_pack.included_files and ctx_pack.rendered_markdown.strip()):
                 context_pack_markdown = ctx_pack.rendered_markdown
@@ -3555,6 +3624,8 @@ def _run_claimed_attempt(
     acp_disabled_for_attempt = False
     acp_fallback_reason = ""
     adapter_kind = agent.adapter or agent.agent_id
+    output_buffered = adapter_kind == "generic_cli"
+    phase_state["output_buffered"] = output_buffered
     resume_access = brief.access
     if adapter_kind == "kimi-code" and resume_sid and is_read_only:
         # A retained worktree belongs to a write attempt. A caller-supplied
@@ -3862,7 +3933,9 @@ def _run_claimed_attempt(
                 buffers_tool_start=False,
             )
             watchdog = ActivityWatchdog(
-                total_timeout_s=max(0.0, brief.timeout_s - (time.monotonic() - start_ts)),
+                # The wall budget belongs to worker execution: pre-spawn worktree/hydrate/baseline/channel
+                # waits must never shrink the watchdog window before the process even starts.
+                total_timeout_s=float(brief.timeout_s),
                 tool_idle_timeout_s=float(brief.tool_idle_timeout_s),
                 reasoning_timeout_s=float(brief.reasoning_timeout_s),
                 **acp_wd_extra,
@@ -3921,8 +3994,16 @@ def _run_claimed_attempt(
                     acp_round_s = _non_neg_s(time.monotonic() - acp_spawn_ts)
                     agent_exec_s = _non_neg_s(agent_exec_s + acp_round_s)
                     phase_state["agent_exec_s"] = agent_exec_s
+                    acp_first_ts = getattr(acp_result, "first_event_ts", None)
+                    if (
+                        not spawn_recorded
+                        and isinstance(acp_first_ts, (int, float))
+                        and not isinstance(acp_first_ts, bool)
+                    ):
+                        spawn_s = _non_neg_s(float(acp_first_ts) - acp_spawn_ts)
+                        phase_state["spawn_s"] = spawn_s
+                        spawn_recorded = True
                     if not ttft_recorded and (acp_result.first_event_ts is not None or acp_result.events):
-                        acp_first_ts = getattr(acp_result, "first_event_ts", None)
                         if isinstance(acp_first_ts, (int, float)) and not isinstance(acp_first_ts, bool):
                             ttft_s = _non_neg_s(float(acp_first_ts) - acp_spawn_ts)
                         else:
@@ -3982,7 +4063,7 @@ def _run_claimed_attempt(
                 buffers_tool_start=bool(getattr(adapter, "buffers_tool_start", False)),
             )
             watchdog = ActivityWatchdog(
-                total_timeout_s=max(0.0, brief.timeout_s - (time.monotonic() - start_ts)),
+                total_timeout_s=float(brief.timeout_s),
                 tool_idle_timeout_s=float(brief.tool_idle_timeout_s),
                 reasoning_timeout_s=float(brief.reasoning_timeout_s),
                 **wd_extra,
@@ -4121,13 +4202,41 @@ def _run_claimed_attempt(
                 except Exception as exc:
                     worker_error = exc
                 finally:
-                    cli_round_s = _non_neg_s(time.monotonic() - cli_spawn_ts)
+                    cli_exit_ts = time.monotonic()
+                    cli_round_s = _non_neg_s(cli_exit_ts - cli_spawn_ts)
                     agent_exec_s = _non_neg_s(agent_exec_s + cli_round_s)
                     phase_state["agent_exec_s"] = agent_exec_s
-                    if not ttft_recorded and io_state is not None and io_state.first_event_ts is not None:
-                        ttft_s = _non_neg_s(io_state.first_event_ts - cli_spawn_ts)
-                        phase_state["ttft_s"] = ttft_s
-                        ttft_recorded = True
+                    if io_state is not None:
+                        spawn_ref_ts = (
+                            io_state.first_protocol_ts
+                            if io_state.first_protocol_ts is not None
+                            else io_state.first_event_ts
+                        )
+                        if not spawn_recorded and spawn_ref_ts is not None:
+                            spawn_s = _non_neg_s(spawn_ref_ts - cli_spawn_ts)
+                            phase_state["spawn_s"] = spawn_s
+                            spawn_recorded = True
+                        # First real content frame is TTFT; a stream that only emits protocol frames
+                        # (session handshakes / unparsed `other`) still gets an honest first-event fallback.
+                        ttft_ref_ts = (
+                            io_state.first_content_ts
+                            if io_state.first_content_ts is not None
+                            else io_state.first_event_ts
+                        )
+                        if not ttft_recorded and ttft_ref_ts is not None:
+                            ttft_s = _non_neg_s(ttft_ref_ts - cli_spawn_ts)
+                            phase_state["ttft_s"] = ttft_s
+                            ttft_recorded = True
+                        if (
+                            not output_buffered
+                            and io_state.first_content_ts is not None
+                            and cli_round_s >= 5.0
+                            and abs(io_state.first_content_ts - cli_exit_ts) <= 1.0
+                        ):
+                            # A long turn whose only content lands at process exit is a buffered pipe:
+                            # the adapter saw everything at the end, not incrementally as a live stream.
+                            output_buffered = True
+                            phase_state["output_buffered"] = True
 
         # Release the scarce model-channel quota lease IMMEDIATELY after inference (BEFORE Step 8/9 checks).
         if release_channel_slot is not None:
@@ -4176,6 +4285,25 @@ def _run_claimed_attempt(
                     phase_state["session_resume_hit"] = True
 
         common_obs["inner_heal_rounds"] = inner_heal_rounds
+        if acp_result is not None:
+            agent_transport = "kimi-acp"
+        elif adapter_kind == "kimi-code":
+            agent_transport = "kimi-cli"
+        elif adapter_kind == "generic_cli":
+            agent_transport = "generic_cli"
+        else:
+            agent_transport = str(adapter_kind or "")
+        if process_warm_hit:
+            pool_miss_reason = "warm_hit"
+        elif adapter_kind != "kimi-code":
+            pool_miss_reason = "not_acp"
+        elif inner_heal_rounds == 0 and auto_resume_count == 0:
+            # A single ACP invocation has no second turn that could observe a warm transport.
+            pool_miss_reason = "single_invocation"
+        else:
+            pool_miss_reason = "cold_pool"
+        phase_state["agent_transport"] = agent_transport
+        phase_state["pool_miss_reason"] = pool_miss_reason
         if acp_result is not None:
             if acp_result.input_tokens is not None:
                 common_obs["input_tokens"] = common_obs.get("input_tokens", 0) + acp_result.input_tokens
@@ -4375,6 +4503,11 @@ def _run_claimed_attempt(
                 ttft_s=ttft_s,
                 agent_exec_s=agent_exec_s,
                 checks_s=checks_s,
+                baseline_s=baseline_s,
+                spawn_s=spawn_s,
+                output_buffered=output_buffered,
+                agent_transport=agent_transport,
+                pool_miss_reason=pool_miss_reason,
                 process_warm_hit=process_warm_hit,
                 session_resume_hit=session_resume_hit,
             )
@@ -4551,12 +4684,13 @@ def _run_claimed_attempt(
                 ver_summary = verify_with_frozen_overlay(
                     work_dir=ws.work_dir, project_root=project_root, checks=all_checks, contract=contract,
                     freeze_dir=freeze_dir, baseline_map=baseline_map, extra_env=hydration.extra_env,
+                    max_parallel_checks=4,
                     **_supported_kwargs(verify_with_frozen_overlay, direct_workspace=(ws.mode == "direct")),
                 )
             finally:
+                # Wall-clock span (not the sum of parallel check durations) is the honest phase duration.
                 checks_span_s = _non_neg_s(time.monotonic() - checks_start)
-                checks_sum_s = sum(max(0.0, float(c.duration_s)) for c in ver_summary.checks) if ver_summary is not None else 0.0
-                checks_s = _non_neg_s(checks_s + max(checks_span_s, checks_sum_s))
+                checks_s = _non_neg_s(checks_s + checks_span_s)
                 phase_state["checks_s"] = checks_s
 
         with selfcheck_lock:
@@ -4857,6 +4991,11 @@ def _run_claimed_attempt(
             ttft_s=ttft_s,
             agent_exec_s=agent_exec_s,
             checks_s=checks_s,
+            baseline_s=baseline_s,
+            spawn_s=spawn_s,
+            output_buffered=output_buffered,
+            agent_transport=agent_transport,
+            pool_miss_reason=pool_miss_reason,
             process_warm_hit=process_warm_hit,
             session_resume_hit=session_resume_hit,
         )
