@@ -17,6 +17,8 @@ from oh_bros.paths import OhBrosPaths, resolve_paths
 from oh_bros.runner import execute_task
 from oh_bros.setup_cmd import (
     PLUGIN_SKILL_NAMES,
+    _remove_legacy_skill_dir,
+    _win32_paths_exact_equal,
     _write_plugin_text,
     clean_safe_worktrees,
     run_setup,
@@ -371,8 +373,10 @@ def test_setup_raises_when_verified_legacy_skill_dir_cannot_be_removed(
     legacy_dir.mkdir(parents=True)
     (legacy_dir / "SKILL.md").write_text("locked\n", encoding="utf-8")
 
-    # Simulate a locked dir whose deletion silently accomplishes nothing.
-    monkeypatch.setattr("oh_bros.setup_cmd._safe_remove_tree", lambda target: None)
+    # Simulate a locked dir whose handle-bound deletion silently accomplishes nothing.
+    monkeypatch.setattr(
+        "oh_bros.setup_cmd._remove_legacy_skill_dir", lambda dest_dir, legacy, *, dest_real: None
+    )
     with pytest.raises(OSError, match="Failed to remove obsolete legacy skill directory"):
         run_setup(host="antigravity", scope="global", probe=False, paths=paths)
     assert (legacy_dir / "SKILL.md").read_text(encoding="utf-8") == "locked\n"
@@ -429,11 +433,11 @@ def test_setup_fail_closed_when_lstat_raises_permission_error_after_legacy_remov
     real_lstat = os.lstat
     removed = {"done": False}
 
-    def spy_remove_tree(target):
-        # Simulate a locked dir whose deletion silently accomplishes nothing.
+    def spy_remove_legacy(dest_dir, legacy, *, dest_real):
+        # Simulate a locked dir whose handle-bound deletion silently accomplishes nothing.
         removed["done"] = True
 
-    monkeypatch.setattr("oh_bros.setup_cmd._safe_remove_tree", spy_remove_tree)
+    monkeypatch.setattr("oh_bros.setup_cmd._remove_legacy_skill_dir", spy_remove_legacy)
 
     def fake_lstat(path, *args, **kwargs):
         if removed["done"] and Path(path) == legacy_dir:
@@ -485,6 +489,107 @@ def test_write_plugin_text_refuses_parent_traversal_segments(tmp_path: Path) -> 
         _write_plugin_text(dest_dir, dest_dir / "sub" / ".." / ".." / "outside.json", "nope")
     assert not (dest_dir / "sub").exists()  # no intermediate component was ever created
     assert not (dest_dir.parent / "outside.json").exists()  # nothing escaped the plugin dir
+
+
+def test_project_setup_refuses_symlinked_agents_plugins_ancestor(tmp_path: Path) -> None:
+    """Project-scoped `run_setup` must fail closed BEFORE creating/writing/deleting anything
+    when `.agents/plugins` is a symlink/junction to a shared dir (even if `oh-bros` is normal)."""
+    paths = OhBrosPaths(
+        data_dir=tmp_path / "data",
+        config_dir=tmp_path / "config",
+        cache_dir=tmp_path / "cache",
+        db_path=tmp_path / "data" / "oh-bros.sqlite",
+        runs_dir=tmp_path / "data" / "runs",
+        default_worktree_root=tmp_path / "wt",
+        global_plugin_dir=tmp_path / "global_plugin",
+    )
+    shared = tmp_path / "shared_plugins"
+    shared_review = shared / "oh-bros" / "skills" / "review"
+    shared_review.mkdir(parents=True)
+    (shared_review / "SKILL.md").write_text("shared review\n", encoding="utf-8")
+
+    proj = tmp_path / "proj"
+    (proj / ".agents").mkdir(parents=True)
+    try:
+        _make_dir_link(shared, proj / ".agents" / "plugins")
+    except OSError as exc:
+        pytest.skip(f"OS denied dir link creation: {exc}")
+
+    with pytest.raises(OSError, match="Refusing to write plugin asset"):
+        run_setup(host="antigravity", scope="project", project_dir=proj, probe=False, paths=paths)
+    assert (shared_review / "SKILL.md").read_text(encoding="utf-8") == "shared review\n"
+    assert not (shared / "oh-bros" / "skills" / "bros-why").exists()
+
+
+def test_remove_legacy_skill_dir_fails_closed_on_handle_verification_error(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """`_remove_legacy_skill_dir` must refuse and leave files untouched on handle verification failure."""
+    dest_dir = tmp_path / "plugin"
+    legacy_dir = dest_dir / "skills" / "review"
+    legacy_dir.mkdir(parents=True)
+    (legacy_dir / "SKILL.md").write_text("keep me\n", encoding="utf-8")
+
+    wrong_dest = tmp_path / "other"
+    wrong_dest.mkdir()
+    with pytest.raises(OSError):
+        _remove_legacy_skill_dir(dest_dir, "review", dest_real=wrong_dest.resolve())
+    assert (legacy_dir / "SKILL.md").read_text(encoding="utf-8") == "keep me\n"
+
+    if sys.platform == "win32":
+        def failing_handle(path: Path, expected: Path):
+            raise OSError(f"simulated handle mismatch: {path} != {expected}")
+
+        monkeypatch.setattr("oh_bros.setup_cmd._win32_open_verified_dir", failing_handle)
+        with pytest.raises(OSError, match="simulated handle mismatch"):
+            _remove_legacy_skill_dir(dest_dir, "review", dest_real=dest_dir.resolve())
+        assert (legacy_dir / "SKILL.md").read_text(encoding="utf-8") == "keep me\n"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Win32 parent-handle verification is win32-only")
+def test_write_plugin_text_win32_fails_before_open_creat_when_parent_handle_fails(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """On Win32, parent handle failure must raise BEFORE `os.open(..., O_CREAT)` (no stray file)."""
+    dest_dir = tmp_path / "dest"
+    dest_dir.mkdir()
+    target = dest_dir / "new_asset.json"
+    nested = dest_dir / "sub" / "new_asset.json"
+    open_calls: list[object] = []
+
+    def fail_parent(path: Path, expected: Path):
+        raise OSError(f"simulated parent handle failure: {path}")
+
+    def spy_open(*args, **kwargs):
+        open_calls.append(args)
+        raise AssertionError("os.open should never be called after parent handle failure")
+
+    monkeypatch.setattr("oh_bros.setup_cmd._win32_open_verified_dir", fail_parent)
+    monkeypatch.setattr(os, "open", spy_open)
+
+    with pytest.raises(OSError, match="simulated parent handle failure"):
+        _write_plugin_text(dest_dir, target, "payload")
+    assert not target.exists()
+    assert open_calls == []
+
+    with pytest.raises(OSError, match="simulated parent handle failure"):
+        _write_plugin_text(dest_dir, nested, "payload")
+    assert not nested.parent.exists()
+    assert not nested.exists()
+    assert open_calls == []
+
+
+def test_win32_paths_exact_equal_rejects_case_mismatch_and_accepts_extended_prefix() -> None:
+    """`_win32_paths_exact_equal` rejects case mismatches while accepting exact and `\\\\?\\` forms."""
+    expected = Path(r"C:\Project\skills\review")
+    assert _win32_paths_exact_equal(r"C:\Project\skills\review", expected)
+    assert _win32_paths_exact_equal(r"\\?\C:\Project\skills\review", expected)
+    assert _win32_paths_exact_equal(r"\\?\c:\Project\skills\review\\", expected)
+    assert _win32_paths_exact_equal("C:/Project/skills/review", expected)
+    assert _win32_paths_exact_equal(r"\\?\UNC\srv\share\Project\skills", Path(r"\\srv\share\Project\skills"))
+    assert not _win32_paths_exact_equal(r"C:\project\skills\review", expected)
+    assert not _win32_paths_exact_equal(r"\\?\C:\Project\Skills\review", expected)
+    assert not _win32_paths_exact_equal(r"D:\Project\skills\review", expected)
 
 
 def test_read_only_workspace_violation_detection(tmp_path: Path) -> None:

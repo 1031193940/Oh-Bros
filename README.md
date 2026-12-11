@@ -49,7 +49,7 @@ oh-bros doctor --probe
 - **`bros-arena`** — best-of-N competing synthesis: N cross-family flagship candidates solve one locked brief (`competing_group`), an independent cross-judge scores them against a strictly hidden rubric, and the orchestrator picks a base, grafts the best losing ideas, and verifies.
 - **`bros-interrogate`** — adversarial multi-agent falsification of designs/RFCs/plans/code changes; every finding is independently verified against real code/execution, dropped claims are counted with reasons, and output is strictly report-only (never satisfies `review_ok`; contrasts with `bros-review`).
 
-On in-place setup/upgrade, obsolete legacy `orchestrate` / `review` skill directories left by older installs are removed automatically; symlink- or junction-flagged paths are never touched.
+On in-place setup/upgrade, obsolete legacy `orchestrate` / `review` skill directories left by older installs are removed automatically (bound to the verified plugin directory; top-level legacy symlink/junction directories are left untouched, and any symlink or junction entry inside a normal legacy directory is unlinked without touching its target).
 
 ## Dashboard (MCP App)
 
