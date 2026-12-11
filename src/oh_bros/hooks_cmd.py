@@ -34,7 +34,7 @@ _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
 _SHORT_C_FLAG_RE = re.compile(r"^-[a-z]*c$", re.IGNORECASE)
 _ABS_OR_REL_PATH_PREFIX_RE = re.compile(r"^(?:[A-Za-z]:[/\\]|\\\\|/|\.\.?[/\\])")
 
-_BLOCKED_CLIS = frozenset({"claude", "codex", "dsh", "deepseek-harness", "kimi", "kimi-code"})
+_BLOCKED_CLIS = frozenset({"claude", "codex", "dsh", "deepseek-harness", "kimi", "kimi-code", "omp", "cursor-agent"})
 _UV_RUN_VALUE_FLAGS = frozenset({
     "--directory", "--project", "--python", "--with", "--with-editable", "--with-requirements",
     "--extra", "--group", "--only-group", "--env-file", "--index", "--index-url", "--extra-index-url",
@@ -612,6 +612,17 @@ def _cli_basename(token: str) -> str:
     return leaf
 
 
+def _is_blocked_cli_token(token: str) -> bool:
+    head = _cli_basename(token)
+    if head in _BLOCKED_CLIS:
+        return True
+    if head == "agent":
+        parts = [part.casefold() for part in re.split(r"[/\\]", token.strip()) if part]
+        if len(parts) >= 2 and parts[-2] == "cursor-agent":
+            return True
+    return False
+
+
 def _is_single_executable_path_token(token: str) -> bool:
     """True when `token` looks like a single executable path rather than a multi-token shell script."""
     stripped = token.strip()
@@ -639,7 +650,7 @@ def _tokens_invoke_direct_cli(tokens: list[tuple[str, int, int]], segment: str, 
 
     rest = tokens[idx:]
     head = _cli_basename(rest[0][0])
-    if head in _BLOCKED_CLIS:
+    if _is_blocked_cli_token(rest[0][0]):
         return True
 
     if head == "cmd":
@@ -650,7 +661,7 @@ def _tokens_invoke_direct_cli(tokens: list[tuple[str, int, int]], segment: str, 
                     return False
                 if len(tail) == 1:
                     single = tail[0][0]
-                    if _is_single_executable_path_token(single) and _cli_basename(single) in _BLOCKED_CLIS:
+                    if _is_single_executable_path_token(single) and _is_blocked_cli_token(single):
                         return True
                     return _command_invokes_direct_cli(single, depth + 1, shell_dialect="cmd")
                 raw_inner = segment[tail[0][1]:].strip()
@@ -667,7 +678,7 @@ def _tokens_invoke_direct_cli(tokens: list[tuple[str, int, int]], segment: str, 
                     return False
                 if len(tail) == 1:
                     single = tail[0][0]
-                    if _is_single_executable_path_token(single) and _cli_basename(single) in _BLOCKED_CLIS:
+                    if _is_single_executable_path_token(single) and _is_blocked_cli_token(single):
                         return True
                     return _command_invokes_direct_cli(single, depth + 1)
                 raw_inner = segment[tail[0][1]:].strip()
@@ -676,7 +687,7 @@ def _tokens_invoke_direct_cli(tokens: list[tuple[str, int, int]], segment: str, 
         for tok, _, _ in rest[1:]:
             if tok.startswith("-"):
                 continue
-            return _is_single_executable_path_token(tok) and _cli_basename(tok) in _BLOCKED_CLIS
+            return _is_single_executable_path_token(tok) and _is_blocked_cli_token(tok)
         return False
 
     if head in ("bash", "sh", "zsh", "dash"):

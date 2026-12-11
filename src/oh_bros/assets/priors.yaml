@@ -24,6 +24,26 @@ agents:
     tested_versions: ">=0.100.0,<1.0.0"
     remediation_auth: "Open Codex Desktop or run `codex login` to refresh OpenAI auth."
 
+  cursor-agent:
+    display_name: "Grok Build (Cursor Agent)"
+    vendor: cursor
+    family: cursor
+    executor: cli
+    capabilities: [code_read, code_write, shell, sandbox, resume]
+    efforts: [default]
+    default_effort: default
+    remediation_auth: "Run `cursor-agent login` or set `CURSOR_API_KEY` / `GROK_BUILD_API_KEY`."
+
+  omp:
+    display_name: Oh My Pi
+    vendor: omp
+    family: zhipu
+    executor: cli
+    capabilities: [code_read, code_write, shell]
+    efforts: [low, medium, high, xhigh, max]
+    default_effort: high
+    remediation_auth: "Run `omp login` (e.g. `omp login zhipu-coding-plan`) or set provider API key env vars."
+
   kimi-code:
     display_name: Kimi Code
     vendor: moonshot
@@ -83,34 +103,42 @@ fallback_chains:
     - native:research
     - claude-code
     - codex
+    - cursor-agent
+    - omp
     - deepseek-harness
     - kimi-code
   design:
     - claude-code
     - codex
+    - native:self
+    - cursor-agent
+    - omp
     - deepseek-harness
     - kimi-code
-    - native:self
   implement:
     - claude-code
     - codex
+    - native:self
+    - cursor-agent
+    - omp
     - deepseek-harness
     - kimi-code
-    - native:self
   verify_review:
     - claude-code
     - codex
-    - native:research
     - native:self
-    - kimi-code
+    - cursor-agent
+    - omp
     - deepseek-harness
+    - native:research
+    - kimi-code
   verify_ui:
     - native:browser
 
 tier_rules:
-  fast: "(?:^|[^a-z])(flash|haiku|mini|lite|nano|terra|luna)(?:$|[^a-z])"
-  flagship: '(?<![a-z0-9])(?:opus|astra|reasoner|gpt-5[._a-z0-9-]*|o[134]|deepseek-r1|pro|max|kimi-for-coding(?!-highspeed)|k3(?:\.\d+)?(?:-pro)?(?:-highspeed|-256k)?|kimi-k[23]\.[5-9])(?![a-z0-9])'
-  workhorse: "(?:^|[^a-z])(sonnet|sol|standard|chat|gpt-4o|deepseek-v3|kimi-for-coding-highspeed|kimi-k2)(?:$|[^a-z])"
+  fast: '(?:^|[^a-z])(?:flashx?|haiku|mini|lite|nano|terra|luna|grok-4(?:\.\d+)?-fast|composer-\d(?:\.\d+)?-fast|cursor-small|grok-code-fast)(?:$|[^a-z])'
+  flagship: '(?<![a-z0-9])(?:opus|astra|reasoner|gpt-5[._a-z0-9-]*|o[134]|deepseek-r1|pro|max|kimi-for-coding(?!-highspeed)|k3(?:\.\d+)?(?:-pro)?(?:-highspeed|-256k)?|kimi-k[23]\.[5-9]|glm-5(?:\.\d+)?(?:-highspeed)?(?!\.\d|-flash|-turbo|-fast|-air)|grok-4(?:\.\d+)?(?!\.\d|-turbo|-air|-fast)|composer-(?:[2-9]|1\.[5-9])(?:\.\d+)?(?!\.\d|-turbo|-air|-fast)|qwen(?:3\.\d+|4)(?:-max|-coder)?(?!-turbo|-air|-fast))(?![a-z0-9])'
+  workhorse: '(?:^|[^a-z])(sonnet|sol|standard|chat|gpt-4o|deepseek-v3|kimi-for-coding-highspeed|kimi-k2|glm-5(?:\.\d+)?-turbo|glm-5v-turbo|glm-4\.[5-9](?!-flash))(?:$|[^a-z])'
 
 role_risk_tier_matrix:
   explore:

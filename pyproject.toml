@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "oh-bros"
-version = "0.5.5"
+version = "0.5.7"
 description = "Cross-platform multi-agent orchestration workflow (MCP + CLI + Plugin) letting a primary orchestrator collaborate with Claude Code, Codex, DeepSeek Harness, and extensible coding agents."
 readme = "README.md"
 requires-python = ">=3.12"

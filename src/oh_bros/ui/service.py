@@ -68,7 +68,7 @@ _COUNT_STATES = ("running", "queued", "prepared", "succeeded", "accepted", "fail
 _SETTLED_STATES = frozenset({"accepted", "cancelled"})
 _MAX_CONFIG_BYTES = 1 << 20
 _MAX_PAGE_BYTES = 128 * 1024
-_MACHINE_KEYS = frozenset({"agents", "sandbox", "worktree_root", "host_model_family"})
+_MACHINE_KEYS = frozenset({"agents", "sandbox", "worktree_root", "host_model_family", "cursor_agent"})
 _MACHINE_AGENT_KEYS = frozenset({"binary", "candidates"})
 _HOST_FAMILY_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
 _PHASE_FLOAT_KEYS = (
@@ -103,6 +103,8 @@ _LOGIN_ARGV: dict[str, tuple[list[str], str]] = {
     "claude-code": (["auth", "login"], "claude auth login"),
     "codex": (["login"], "codex login"),
     "kimi-code": (["login"], "kimi login"),
+    "omp": (["login"], "omp login"),
+    "cursor-agent": (["login"], "cursor-agent login"),
 }
 _NPM_LOGIN_ENTRIES = {
     "codex": {"@openai/codex/bin/codex.js", "codex/bin/codex.js"},
@@ -734,7 +736,13 @@ def _agent_api_key_mode(env: dict[str, str]) -> bool:
 def _manual_binding_reason(adapter: str | None, config: dict[str, Any], env: dict[str, str]) -> str | None:
     if _agent_api_key_mode(env):
         return "api_key_or_unsupported"
-    home_key = {"codex": "CODEX_HOME", "kimi-code": "KIMI_CODE_HOME", "claude-code": "CLAUDE_CONFIG_DIR"}.get(adapter or "")
+    home_key = {
+        "codex": "CODEX_HOME",
+        "kimi-code": "KIMI_CODE_HOME",
+        "omp": "PI_CODING_AGENT_DIR",
+        "claude-code": "CLAUDE_CONFIG_DIR",
+        "cursor-agent": {"win32": "APPDATA", "darwin": None}.get(sys.platform, "XDG_CONFIG_HOME"),
+    }.get(adapter or "")
     if _credential_paths(config) and not any(
         key.upper() == home_key and env_override_has_value(key, value) for key, value in env.items()
     ):
@@ -799,10 +807,14 @@ def _config_guide_zh(adapter: str | None) -> str:
     if adapter == "claude-code":
         return ("请在独立终端运行 claude auth login 完成登录；使用 Bedrock 时配置 CLAUDE_CODE_USE_BEDROCK，"
                 "或使用 API Key 时配置 ANTHROPIC_API_KEY。")
+    if adapter == "cursor-agent":
+        return "请在独立终端运行 cursor-agent login 完成登录；也可配置 CURSOR_API_KEY 或 GROK_BUILD_API_KEY。"
     if adapter == "codex":
         return "请在独立终端运行 codex login 完成登录；也可配置 OPENAI_API_KEY。"
     if adapter == "kimi-code":
         return "请在独立终端运行 kimi login 完成登录；也可配置 KIMI_API_KEY。"
+    if adapter == "omp":
+        return "运行 `omp login`（如 `omp login zhipu-coding-plan`）或在 `PI_CODING_AGENT_DIR` 中配置模型凭证。"
     if adapter == "deepseek-harness":
         return "请配置 DEEPSEEK_API_KEY 或完善 deepseek-harness 桌面配置后重新检测。"
     return "请在 custom_agents.yaml 中为该智能体配置凭证环境变量后重新检测。"
@@ -2251,8 +2263,10 @@ def _resolve_node_exe(cmd_dir: Path) -> Path | None:
     return None
 
 
-def _resolve_login_argv(r: AgentRecord, login_args: list[str]) -> list[str] | None:
-    """Fail-closed argv resolution: verified `.exe`, or a verified npm `.cmd` shim -> `[node_exe, entry_js]`.
+def _resolve_login_argv(
+    r: AgentRecord, login_args: list[str], *, launcher_env: dict[str, str] | None = None,
+) -> list[str] | None:
+    """Resolve a verified executable or the direct Node entrypoint for a trusted Windows shim.
 
     Returns `None` when the binary is not safely resolvable (caller falls back to the manual guide).
     """
@@ -2268,9 +2282,24 @@ def _resolve_login_argv(r: AgentRecord, login_args: list[str]) -> list[str] | No
             return None
         if path.suffix.lower() == ".exe" and path.resolve().suffix.lower() == ".exe":
             return [str(path), *login_args]
+        cmd_dir = path.parent.resolve()
+        if (r.adapter or r.agent_id) == "cursor-agent" and path.suffix.lower() in (".cmd", ".bat", ".ps1"):
+            from oh_bros.adapters.cursor_agent import resolve_cursor_agent_direct_launch
+
+            direct = resolve_cursor_agent_direct_launch(path)
+            if direct is None:
+                return None
+            direct_argv, direct_env = direct
+            cursor_node, cursor_entry = (Path(arg).resolve(strict=True) for arg in direct_argv)
+            if cmd_dir not in cursor_node.parents or cmd_dir not in cursor_entry.parents:
+                return None
+            if cursor_node.name.lower() != "node.exe" or cursor_entry.name.lower() != "index.js":
+                return None
+            if launcher_env is not None:
+                launcher_env.update(direct_env)
+            return [str(cursor_node), str(cursor_entry), *login_args]
         if path.suffix.lower() not in (".cmd", ".bat"):
             return None
-        cmd_dir = path.parent.resolve()
         match = _NPM_SHIM_ENTRY_RE.search(path.read_text(encoding="utf-8", errors="replace"))
         if match is None:
             return None
@@ -2324,11 +2353,23 @@ def launch_agent_login(agent_id: Any, *, paths: OhBrosPaths | None = None) -> di
                             "command_display": display, "status": "running", "deduplicated": True,
                             "message_zh": "该账号的登录窗口已在运行中。"}
                 job["status"] = "exited_unchanged"
-        argv = _resolve_login_argv(record, login_args)
+        launcher_env: dict[str, str] = {}
+        if adapter == "cursor-agent":
+            argv = _resolve_login_argv(record, login_args, launcher_env=launcher_env)
+        else:
+            argv = _resolve_login_argv(record, login_args)
         if argv is None:
             return _manual_login_guide(record, adapter, env, paths, "binary_not_trusted")
-        child_env = apply_safe_env_overrides(dict(os.environ), env, adapter_kind=adapter,
-                                             strip_inherited_auth=bool(credential_paths) or any(is_identity_env_key(k) for k in env))
+        isolate = bool(credential_paths) or any(is_identity_env_key(k) for k in env)
+        if adapter == "omp":
+            from oh_bros.adapters.omp import build_omp_env
+
+            # Keep the login console interactive (no PI_NO_PTY) while neutralizing an
+            # absolute PI_CONFIG_DIR and isolating any bound custom omp identity.
+            child_env = build_omp_env(os.environ, env, strip_inherited_auth=isolate, set_no_pty=False)
+        else:
+            child_env = apply_safe_env_overrides({**os.environ, **launcher_env}, env, adapter_kind=adapter,
+                                                 strip_inherited_auth=isolate)
         cwd = paths.data_dir if paths.data_dir.is_dir() else Path(tempfile.gettempdir())
         try:
             if os.name == "nt":
