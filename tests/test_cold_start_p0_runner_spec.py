@@ -23,7 +23,8 @@ from oh_bros.contracts import AcceptanceCriterion, AgentRecord, FailureKind, Tas
 from oh_bros.execution.sandbox_policy import SANDBOX_NATIVE
 from oh_bros.paths import resolve_paths
 from oh_bros.storage.sqlite_ledger import Ledger
-from oh_bros.workspace import context_pack
+from oh_bros.workspace import context_pack, isolation
+from oh_bros.workspace.isolation import PreparedWorkspace
 
 RUN = "r-p0-runner"
 REPORT = "## Status\ndone\n\n## Summary\nChecked the module."
@@ -968,6 +969,39 @@ def test_runner_forwards_hydration_reparse_target_identities_to_workspace(
 
     assert result.state.value == "succeeded", result.observed.failure_detail
     assert prepared and prepared[0].allowed_reparse_target_identities == identity
+
+
+def test_bounded_non_git_observation_enforces_reparse_target_identities(tmp_path: Path) -> None:
+    work, outside = tmp_path / "work", tmp_path / "outside"
+    (work / "src").mkdir(parents=True)
+    (work / "src" / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+    outside.mkdir()
+    link = work / "node_modules"
+    if os.name == "nt":
+        import _winapi
+
+        _winapi.CreateJunction(str(outside), str(link))
+    else:
+        link.symlink_to(outside, target_is_directory=True)
+    target = os.readlink(link)
+    identity = isolation._capture_link_target_identity(link)
+    assert identity is not None and identity["target_realpath"] == isolation._norm_link_target(target)
+    ws = PreparedWorkspace(
+        mode="dir_snapshot", work_dir=work, project_root=work,
+        allowed_reparse={"node_modules"},
+        allowed_reparse_targets={"node_modules": target},
+        # Same recorded target path string, but a stale inode: observation must flag it.
+        allowed_reparse_target_identities={
+            "node_modules": {**identity, "target_ino": identity["target_ino"] + 1},
+        },
+    )
+
+    obs = runner._observe_bounded_non_git_workspace(
+        ws, read_only=True, write_scope=[], exclude_patterns=(), max_files=None, max_bytes=None,
+        preflight_dest_parent=tmp_path / "staging",
+    )
+
+    assert obs.reparse_violations == ["node_modules"]
 
 
 @pytest.mark.parametrize(("build_delay_s", "expect_spawn"), [(4.0, True), (6.0, False)])

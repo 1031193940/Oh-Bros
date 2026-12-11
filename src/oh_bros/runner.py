@@ -1636,6 +1636,7 @@ def _observe_bounded_non_git_workspace(
         ws.work_dir,
         ws.allowed_reparse,
         allowed_targets=dict(ws.allowed_reparse_targets),
+        allowed_identities=ws.allowed_reparse_target_identities or None,
     )
     preflight_snapshot_budget(
         ws.work_dir,
