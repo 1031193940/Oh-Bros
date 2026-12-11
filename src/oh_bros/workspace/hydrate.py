@@ -1039,8 +1039,12 @@ def _has_executable_pth_files(work_dir: Path) -> bool:
     return False
 
 
-def _cached_env_links_valid(work_dir: Path, raw_targets: dict[Any, Any]) -> bool:
-    """Every cached link must still exist AND keep its recorded target (tiny set: always re-readlink)."""
+def _cached_env_links_valid(
+    work_dir: Path,
+    raw_targets: dict[Any, Any],
+    raw_identities: dict[Any, Any] | None = None,
+) -> bool:
+    """Every cached link must still exist, keep its recorded target, and match its recorded target identity."""
     for rel, expected in raw_targets.items():
         full = work_dir / str(rel)
         try:
@@ -1048,6 +1052,12 @@ def _cached_env_links_valid(work_dir: Path, raw_targets: dict[Any, Any]) -> bool
                 return False
             if _norm_link_target(os.readlink(full)) != str(expected):
                 return False
+            if raw_identities is not None:
+                expected_identity = raw_identities.get(rel)
+                if not isinstance(expected_identity, dict):
+                    return False
+                if _capture_reparse_target_identity(Path(os.path.realpath(full))) != expected_identity:
+                    return False
         except OSError:
             return False
     return True
@@ -1167,11 +1177,16 @@ def hydrate_workspace(
     stamp_env_info: tuple[dict[str, str], dict[str, dict[str, Any]]] | None = None
     trust_data: dict[str, Any] | None = None
     py_hydration_active = False
+    node_hydration_active = False
     warm_hit = False
     pre_venv_targets: dict[str, str] = {}
     pre_venv_identities: dict[str, dict[str, Any]] = {}
+    post_venv_targets: dict[str, str] = {}
+    post_venv_identities: dict[str, dict[str, Any]] = {}
     pre_node_targets: dict[str, str] = {}
     pre_node_identities: dict[str, dict[str, Any]] = {}
+    post_node_targets: dict[str, str] = {}
+    post_node_identities: dict[str, dict[str, Any]] = {}
 
     if hcfg.mode == "none":
         return result
@@ -1219,7 +1234,7 @@ def hydrate_workspace(
                             isinstance(raw_targets, dict)
                             and isinstance(raw_identities, dict)
                             and not other_env_dir_exists
-                            and _cached_env_links_valid(work_dir, raw_targets)
+                            and _cached_env_links_valid(work_dir, raw_targets, raw_identities)
                         ):
                             stamp_env_info = (
                                 {str(k): str(v) for k, v in raw_targets.items()},
@@ -1247,6 +1262,9 @@ def hydrate_workspace(
                         result.error = f"Python uv sync failed: {(res.stderr or res.stdout).strip()[:300]}"
                         return result
                     result.steps_run.append("python:uv_sync")
+                    post_venv_targets, post_venv_identities = _collect_env_reparse_info(
+                        work_dir, env_dirs=(".venv",)
+                    )
                     stamp_dirty = True
                 if hcfg.python.verify_editable_root:
                     if (
@@ -1289,6 +1307,10 @@ def hydrate_workspace(
         node_strat = hcfg.node.strategy
         has_pnpm = (work_dir / "pnpm-lock.yaml").exists()
         has_npm = (work_dir / "package-lock.json").exists()
+        node_hydration_active = (
+            node_strat in ("npm_ci", "pnpm_offline")
+            or (node_strat == "auto" and (has_pnpm or has_npm))
+        )
         main_nm = project_root / "node_modules"
         wt_nm = work_dir / "node_modules"
         node_env = build_isolated_env(work_dir=work_dir, project_root=project_root)
@@ -1385,6 +1407,9 @@ def hydrate_workspace(
                             result.error = f"pnpm install failed: {(res.stderr or res.stdout).strip()[:300]}"
                             return result
                         result.steps_run.append("node:pnpm_offline")
+                        post_node_targets, post_node_identities = _collect_env_reparse_info(
+                            work_dir, env_dirs=("node_modules",)
+                        )
                 elif node_strat == "npm_ci" or (node_strat == "auto" and has_npm):
                     npm = shutil.which("npm")
                     if npm:
@@ -1394,6 +1419,9 @@ def hydrate_workspace(
                             result.error = f"npm ci failed: {(res.stderr or res.stdout).strip()[:300]}"
                             return result
                         result.steps_run.append("node:npm_ci")
+                        post_node_targets, post_node_identities = _collect_env_reparse_info(
+                            work_dir, env_dirs=("node_modules",)
+                        )
         except subprocess.TimeoutExpired:
             result.ok = False
             result.error = "Node dependency hydration timed out after 180s."
@@ -1488,6 +1516,7 @@ def hydrate_workspace(
         # pre-spawn baseline links returned by `_collect_env_reparse_info` as-is.
         hydration_active = (
             py_hydration_active
+            or node_hydration_active
             or any(step.startswith("node:") for step in result.steps_run)
             or bool(hcfg.custom_commands)
         )
@@ -1509,16 +1538,20 @@ def hydrate_workspace(
                 in_venv
                 and venv_installed
                 and (
-                    pre_venv_targets.get(rel) != env_targets[rel]
-                    or pre_venv_identities.get(rel) != ident
+                    pre_venv_targets.get(rel) != post_venv_targets.get(rel)
+                    or pre_venv_identities.get(rel) != post_venv_identities.get(rel)
                 )
+                and env_targets[rel] == post_venv_targets.get(rel)
+                and ident == post_venv_identities.get(rel)
             ) or (
                 in_node
                 and node_installed
                 and (
-                    pre_node_targets.get(rel) != env_targets[rel]
-                    or pre_node_identities.get(rel) != ident
+                    pre_node_targets.get(rel) != post_node_targets.get(rel)
+                    or pre_node_identities.get(rel) != post_node_identities.get(rel)
                 )
+                and env_targets[rel] == post_node_targets.get(rel)
+                and ident == post_node_identities.get(rel)
             )
             if fresh_install_link:
                 continue
@@ -1535,7 +1568,10 @@ def hydrate_workspace(
                 and isinstance(recorded_ident, dict)
                 and recorded_ident == ident
             )
-            target_real = str(ident.get("target_realpath") or "")
+            try:
+                target_real = os.path.realpath(work_dir / rel)
+            except (OSError, ValueError):
+                target_real = str(ident.get("target_realpath") or "")
             if recorded_match or (
                 is_path_within(target_real, work_dir) and not is_path_within(work_dir, target_real)
             ):

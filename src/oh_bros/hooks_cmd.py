@@ -1104,15 +1104,18 @@ def _run_git_stop(
             timeout=_STOP_GIT_TIMEOUT_S,
             creationflags=subprocess.CREATE_NO_WINDOW,
         )
-    return subprocess.run(
+    result: subprocess.CompletedProcess[bytes] = subprocess.run(
         ["git", *args],
         cwd=str(cwd),
-        input=stdin_text,
+        input=stdin_text.encode("utf-8") if stdin_text is not None else None,
         capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
         timeout=_STOP_GIT_TIMEOUT_S,
+    )
+    return subprocess.CompletedProcess(
+        result.args,
+        result.returncode,
+        os.fsdecode(result.stdout),
+        os.fsdecode(result.stderr),
     )
 
 

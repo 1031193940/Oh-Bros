@@ -429,6 +429,32 @@ def test_stop_line_count_counts_staged_and_untracked_on_sha256_unborn_head(
     assert hooks_cmd._count_git_changed_lines([str(staged), str(untracked)], str(repo)) == 5
 
 
+def test_run_git_stop_posix_preserves_cr_and_non_utf8_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from oh_bros import hooks_cmd
+
+    captured: dict[str, object] = {}
+    stdout = b"name\r\n\xff.py\r\n"
+    stderr = b"\xfe"
+
+    def fake_run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        captured.update(kwargs)
+        return subprocess.CompletedProcess(argv, 0, stdout, stderr)
+
+    monkeypatch.setattr(hooks_cmd.sys, "platform", "linux")
+    if sys.getfilesystemencodeerrors() != "surrogateescape":
+        # The POSIX branch is exercised on Windows too; emulate POSIX `os.fsdecode` semantics there.
+        monkeypatch.setattr(hooks_cmd.os, "fsdecode", lambda raw: raw.decode("utf-8", "surrogateescape"))
+    monkeypatch.setattr(hooks_cmd.subprocess, "run", fake_run)
+    result = hooks_cmd._run_git_stop(tmp_path, ["status"], stdin_text="line\r\n")
+
+    assert captured["input"] == "line\r\n".encode("utf-8")
+    assert "text" not in captured and "encoding" not in captured and "errors" not in captured
+    assert result.stdout == stdout.decode("utf-8", "surrogateescape") and "\r\n" in result.stdout
+    assert result.stderr == stderr.decode("utf-8", "surrogateescape")
+
+
 def test_hooks_cmd_cold_import_avoids_heavy_modules(tmp_path: Path) -> None:
     script = (
         "import sys\n"

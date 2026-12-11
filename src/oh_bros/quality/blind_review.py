@@ -479,7 +479,13 @@ def _is_ignored_or_secret_parts(parts: Sequence[str]) -> bool:
     return any(p in _SKIP_DIRS or p.lower() in _SKIP_DIRS_LOWER or is_secret_filename(p) for p in parts)
 
 
-def _safe_walk_context_files(root: Path, root_resolved: Path, *, max_files: int = _MAX_CONTEXT_SCAN_FILES) -> list[str]:
+def _safe_walk_context_files(
+    root: Path,
+    root_resolved: Path,
+    *,
+    max_files: int = _MAX_CONTEXT_SCAN_FILES,
+    state: dict[str, bool] | None = None,
+) -> list[str]:
     """Walk `root` safely without following symlinks/junctions, skipping ignored dirs & secrets."""
     found: list[str] = []
     if not root.is_dir():
@@ -499,9 +505,11 @@ def _safe_walk_context_files(root: Path, root_resolved: Path, *, max_files: int 
             except (OSError, ValueError):
                 continue
             if not _is_ignored_or_secret_parts(rel.split("/")):
-                found.append(rel)
                 if len(found) >= max_files:
+                    if state is not None:
+                        state["truncated"] = True
                     return sorted(found)
+                found.append(rel)
     return sorted(found)
 
 
@@ -781,7 +789,11 @@ def _read_context_texts_git_batch(
 
 
 def _list_context_files_git(
-    root: Path, git_ref: str, *, max_files: int = _MAX_CONTEXT_SCAN_FILES,
+    root: Path,
+    git_ref: str,
+    *,
+    max_files: int = _MAX_CONTEXT_SCAN_FILES,
+    state: dict[str, bool] | None = None,
 ) -> list[str]:
     """List repository files from the exact committed tree bound to `git_ref`."""
     result = _run_git(root, ["ls-tree", "-r", "-z", "--name-only", git_ref])
@@ -791,9 +803,11 @@ def _list_context_files_git(
     for rel in result.stdout.split("\0"):
         if not rel or _is_ignored_or_secret_parts(rel.split("/")):
             continue
-        found.append(rel)
         if len(found) >= max_files:
+            if state is not None:
+                state["truncated"] = True
             break
+        found.append(rel)
     return sorted(found)
 
 
@@ -1071,10 +1085,12 @@ def _build_self_contained_context(
         for r in modified_files
     )
     if modified_symbols or has_stems:
+        list_state: dict[str, bool] = {"truncated": False}
         safe_files = (
-            _list_context_files_git(context_root, git_ref)
-            if git_ref else _safe_walk_context_files(context_root, root_resolved)
+            _list_context_files_git(context_root, git_ref, state=list_state)
+            if git_ref else _safe_walk_context_files(context_root, root_resolved, state=list_state)
         )
+        truncated = truncated or list_state.get("truncated", False)
         callers, callers_truncated = _scan_context_reverse_callers(
             context_root, root_resolved, modified_symbols, safe_files, git_ref=git_ref,
         )

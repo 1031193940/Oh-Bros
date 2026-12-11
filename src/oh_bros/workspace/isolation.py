@@ -17,6 +17,7 @@ from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from oh_bros.paths import OhBrosPaths, resolve_worktree_root
 from oh_bros.workspace.scope_lock import path_matches_any, path_matches_pattern
@@ -221,12 +222,13 @@ _SECRET_SUFFIXES = (".pem", ".key")
 def _norm_link_target(target: str) -> str:
     """Normalize symlink/junction target strings across Windows prefixes, slashes, and case."""
     s = target
-    low = s.lower()
-    if low.startswith(("\\\\?\\unc\\", "\\??\\unc\\", "//?/unc/", "/??/unc/")):
-        s = "//" + s[8:]
-    elif s.startswith(("\\\\?\\", "\\??\\", "//?/", "/??/")):
-        s = s[4:]
-    s = s.replace("\\", "/")
+    if IS_WINDOWS:
+        low = s.lower()
+        if low.startswith(("\\\\?\\unc\\", "\\??\\unc\\", "//?/unc/", "/??/unc/")):
+            s = "//" + s[8:]
+        elif s.startswith(("\\\\?\\", "\\??\\", "//?/", "/??/")):
+            s = s[4:]
+        s = s.replace("\\", "/")
     if s.endswith("/") and s not in ("/", "//") and not (len(s) == 3 and s[1:] == ":/"):
         s = s.rstrip("/")
     if IS_WINDOWS:
@@ -269,6 +271,35 @@ def _link_resolves_strictly_inside(full: Path, root_real: str) -> bool:
     return _strictly_inside_root(str(full), root_real)
 
 
+def _capture_link_target_identity(full: Path) -> dict[str, Any] | None:
+    """Capture the live final target identity of a link, failing closed on missing/symlinked targets."""
+    try:
+        real_str = os.path.realpath(full)
+        real_path = Path(real_str)
+        if is_reparse_or_symlink(real_path):
+            return None
+        st = os.lstat(real_path)
+        if stat.S_ISLNK(st.st_mode):
+            return None
+    except OSError:
+        return None
+    norm_real = _norm_link_target(real_str)
+    if not norm_real:
+        return None
+    return {
+        "target_realpath": norm_real,
+        "target_dev": int(st.st_dev),
+        "target_ino": int(st.st_ino),
+        "target_is_dir": bool(stat.S_ISDIR(st.st_mode)),
+    }
+
+
+def _link_identity_matches(full: Path, expected: dict[str, Any]) -> bool:
+    actual = _capture_link_target_identity(full)
+    keys = ("target_realpath", "target_dev", "target_ino", "target_is_dir")
+    return actual is not None and all(actual[key] == expected.get(key) for key in keys)
+
+
 def _is_link_allowed(
     full: Path,
     rel: str,
@@ -276,22 +307,28 @@ def _is_link_allowed(
     root_real: str,
     allowed_rel: set[str],
     norm_targets: dict[str, str] | None,
+    allowed_identities: dict[str, dict[str, Any]] | None,
     inside_real_env: bool,
 ) -> bool:
+    expected_identity = allowed_identities.get(rel) if allowed_identities is not None else None
     # Strict precedence: if `rel` has an expected target, it MUST match (never fall back to `allowed_rel`).
     if norm_targets is not None and rel in norm_targets:
         try:
             actual = os.readlink(full)
         except OSError:
             return False
-        return _norm_link_target(actual) == norm_targets[rel]
-    # Links INSIDE a real env dir are allowed ONLY via matching `allowed_targets` (checked above)
-    # OR (`allowed_targets is None` AND resolved realpath stays strictly inside `root`), never `allowed_rel`.
-    if inside_real_env:
-        return norm_targets is None and _link_resolves_strictly_inside(full, root_real)
-    if rel in allowed_rel:
-        return True
-    return False
+        if _norm_link_target(actual) != norm_targets[rel]:
+            return False
+        allowed = True
+    elif inside_real_env:
+        # Links INSIDE a real env dir are allowed ONLY via matching `allowed_targets` (checked above)
+        # OR (`allowed_targets is None` AND resolved realpath stays strictly inside `root`), never `allowed_rel`.
+        allowed = norm_targets is None and _link_resolves_strictly_inside(full, root_real)
+    else:
+        allowed = rel in allowed_rel
+    if not allowed:
+        return False
+    return expected_identity is None or _link_identity_matches(full, expected_identity)
 
 
 def scan_reparse_points(
@@ -299,6 +336,7 @@ def scan_reparse_points(
     allowed_rel_paths: set[str] | None = None,
     *,
     allowed_targets: dict[str, str] | None = None,
+    allowed_identities: dict[str, dict[str, Any]] | None = None,
 ) -> list[str]:
     """Walk `root` without following links and report any unauthorized symlinks/junctions.
 
@@ -310,6 +348,11 @@ def scan_reparse_points(
     norm_targets: dict[str, str] | None = (
         {k.replace("\\", "/").lstrip("/"): _norm_link_target(v) for k, v in allowed_targets.items()}
         if allowed_targets is not None
+        else None
+    )
+    norm_identities: dict[str, dict[str, Any]] | None = (
+        {k.replace("\\", "/").lstrip("/"): v for k, v in allowed_identities.items()}
+        if allowed_identities is not None
         else None
     )
     violations: list[str] = []
@@ -352,6 +395,7 @@ def scan_reparse_points(
                     root_real=root_real,
                     allowed_rel=allowed_rel,
                     norm_targets=norm_targets,
+                    allowed_identities=norm_identities,
                     inside_real_env=inside_real_env,
                 ):
                     violations.append(rel)
@@ -532,6 +576,7 @@ class PreparedWorkspace:
     baseline_hashes: dict[str, str] = field(default_factory=dict)
     allowed_reparse: set[str] = field(default_factory=set)
     allowed_reparse_targets: dict[str, str] = field(default_factory=dict)
+    allowed_reparse_target_identities: dict[str, dict[str, Any]] = field(default_factory=dict)
     baseline_dir: Path | None = None
     owns_baseline_dir: bool = False
 
@@ -1394,6 +1439,7 @@ def observe_workspace_changes(
         ws.work_dir,
         ws.allowed_reparse,
         allowed_targets=merged_targets,
+        allowed_identities=ws.allowed_reparse_target_identities or None,
     )
 
     if ws.mode == "git_worktree" and ws.base_commit:

@@ -849,7 +849,17 @@ class WorktreePool:
         # `git clean` does not descend into an initialized submodule, so a dirty submodule survives both
         # commands above. Never stamp such a slot clean: release destroys it instead of pooling it.
         r3 = _run_git(wt, ["status", "--porcelain", "--untracked-files=no", "--ignore-submodules=none"])
-        return r3.returncode == 0 and not (r3.stdout or "").strip()
+        if r3.returncode != 0 or (r3.stdout or "").strip():
+            return False
+        # Even a clean initialized submodule may retain ignored build artifacts that neither `git clean`
+        # nor `git status` reports. `submodule status` prefixes uninitialized entries with `-`.
+        r4 = _run_git(wt, ["submodule", "status", "--recursive"])
+        if r4.returncode != 0:
+            return False
+        return not any(
+            line.strip() and not line.strip().startswith("-")
+            for line in (r4.stdout or "").splitlines()
+        )
 
     def _destroy_worktree(self, repo_root: Path, work_dir: Path) -> None:
         _run_git(repo_root, ["worktree", "remove", "--force", str(work_dir)])

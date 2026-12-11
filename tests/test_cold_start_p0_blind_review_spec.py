@@ -166,6 +166,43 @@ def test_p0_blind_review_batches_reverse_caller_git_reads(git_repo, monkeypatch)
     assert _count(calls, "git", "cat-file", "--batch") + _count(calls, "git", "show") <= 2
 
 
+def test_context_file_enumeration_reports_max_files_truncation(
+    git_repo, tmp_path: Path,
+) -> None:
+    root, _base, tip = git_repo
+    git_state: dict[str, bool] = {}
+    listed = review._list_context_files_git(root, tip, max_files=2, state=git_state)
+    assert len(listed) == 2 and git_state["truncated"] is True
+
+    plain = tmp_path / "plain"
+    (plain / "src").mkdir(parents=True)
+    (plain / "src" / "a.py").write_text("A = 1\n", encoding="utf-8")
+    (plain / "src" / "b.py").write_text("B = 1\n", encoding="utf-8")
+    exact_state: dict[str, bool] = {}
+    assert len(review._safe_walk_context_files(plain, plain.resolve(), max_files=2, state=exact_state)) == 2
+    assert exact_state.get("truncated", False) is False
+
+    capped_state: dict[str, bool] = {}
+    capped = review._safe_walk_context_files(plain, plain.resolve(), max_files=1, state=capped_state)
+    assert len(capped) == 1 and capped_state["truncated"] is True
+
+
+def test_build_context_propagates_enumeration_truncation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def capped(root: Path, git_ref: str, *, max_files: int = 0, state: dict[str, bool] | None = None) -> list[str]:
+        if state is not None:
+            state["truncated"] = True
+        return []
+
+    monkeypatch.setattr(review, "_list_context_files_git", capped)
+    monkeypatch.setattr(review, "_read_context_text_git", lambda *a, **kw: (None, False))
+    patch = "@@ -1,2 +1,2 @@\n def f():\n-    return 1\n+    return 2\n"
+    assert review._build_self_contained_context(
+        tmp_path, [("core.py", patch)], git_ref="HEAD",
+    ) == ("", 0, True)
+
+
 def test_read_context_text_git_caps_stream_and_reaps(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

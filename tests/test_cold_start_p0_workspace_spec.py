@@ -269,6 +269,27 @@ def test_hydrate_node_steps_clear_pre_node_editable_root_verification(
     assert trust["editable_root_verified"] is False
 
 
+def test_hydrate_node_only_reused_node_modules_still_filters_external_links(tmp_path: Path) -> None:
+    work = tmp_path / "node-work"
+    put(work / "package-lock.json", "{}")
+    outside, inside = tmp_path / "outside", work / "inside-target"
+    outside.mkdir()
+    inside.mkdir()
+    node_modules = work / "node_modules"
+    node_modules.mkdir()
+    _directory_link(node_modules / "borrowed", outside)
+    _directory_link(node_modules / "own", inside)
+
+    result = hydrate.hydrate_workspace(
+        work_dir=work, project_root=work, attempt_dir=tmp_path / "attempt", read_only=False,
+        contract=ProjectContract(),
+    )
+
+    assert result.ok and result.steps_run == []
+    assert "node_modules/borrowed" not in result.allowed_reparse_targets
+    assert "node_modules/own" in result.allowed_reparse_targets
+
+
 def test_hydrate_worker_stamp_cannot_forge_security_fields(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -585,6 +606,40 @@ def test_hydrate_uv_sync_does_not_authorize_pre_existing_external_venv_link(
     assert ".venv/site-packages/borrowed" not in trust["allowed_reparse_targets"]
 
 
+def test_hydrate_node_install_cannot_authorize_venv_link_changed_after_uv_sync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    work = _fake_python_workspace(tmp_path)
+    put(work / "package-lock.json", "{}")
+    first, outside = tmp_path / "first", tmp_path / "outside"
+    first.mkdir()
+    outside.mkdir()
+    link = work / ".venv/site-packages/relinked"
+    _directory_link(link, first)
+
+    def fake_run(argv, *, cwd, **kwargs):
+        if "ci" in argv:
+            hydrate.remove_entry(link)
+            _directory_link(link, outside)  # Node lifecycle script rewrites a link uv never touched
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(hydrate, "resolve_paths", lambda: SimpleNamespace(cache_dir=tmp_path / "cache"))
+    monkeypatch.setattr(
+        hydrate.shutil, "which",
+        lambda name: "fixture-uv" if name == "uv" else ("fixture-npm" if name == "npm" else None),
+    )
+    monkeypatch.setattr(hydrate, "_run_cmd", fake_run)
+    monkeypatch.setattr(hydrate, "verify_python_editable_root", lambda *a, **kw: (True, "ok"))
+
+    result = hydrate.hydrate_workspace(
+        work_dir=work, project_root=work, attempt_dir=tmp_path / "attempt", read_only=False,
+        contract=ProjectContract(),
+    )
+
+    assert result.ok and "python:uv_sync" in result.steps_run and "node:npm_ci" in result.steps_run
+    assert ".venv/site-packages/relinked" not in result.allowed_reparse_targets
+
+
 # ── P0-5: isolation scan fast-path ─────────────────────────────────────────
 
 
@@ -631,6 +686,35 @@ def test_scan_reparse_points_flags_git_links_as_violations(tmp_path: Path) -> No
     _directory_link(root / "nested" / ".git", outside)
 
     assert isolation.scan_reparse_points(root) == [".git", "nested/.git"]
+
+
+def test_norm_link_target_keeps_literal_backslashes_on_posix(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(isolation, "IS_WINDOWS", False)
+    assert isolation._norm_link_target("/tmp/root\\literal") == "/tmp/root\\literal"
+
+
+def test_cached_and_scanned_links_reject_replaced_target_identity(tmp_path: Path) -> None:
+    root, outside = tmp_path / "root", tmp_path / "outside"
+    outside.mkdir()
+    link = root / "node_modules"
+    _directory_link(link, outside)
+    expected_target = hydrate._norm_link_target(os.readlink(link))
+    identity = hydrate._capture_reparse_target_identity(outside)
+    assert identity is not None
+
+    assert hydrate._cached_env_links_valid(root, {"node_modules": expected_target}, {"node_modules": identity})
+    assert isolation.scan_reparse_points(
+        root, {"node_modules"}, allowed_targets={"node_modules": expected_target},
+        allowed_identities={"node_modules": identity},
+    ) == []
+    replaced = dict(identity, target_ino=identity["target_ino"] + 1)
+    assert not hydrate._cached_env_links_valid(
+        root, {"node_modules": expected_target}, {"node_modules": replaced}
+    )
+    assert isolation.scan_reparse_points(
+        root, {"node_modules"}, allowed_targets={"node_modules": expected_target},
+        allowed_identities={"node_modules": replaced},
+    ) == ["node_modules"]
 
 
 def test_workspace_modules_use_sys_platform() -> None:
@@ -716,6 +800,38 @@ def test_pool_reset_rejects_dirty_initialized_submodule(
     assert pool._reset_pooled_worktree(tmp_path / "slot", "base") is False
     assert calls[2] == ["status", "--porcelain", "--untracked-files=no", "--ignore-submodules=none"]
     assert all("reset" not in args for args in calls)
+
+
+def test_pool_reset_rejects_clean_initialized_submodule(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[list[str]] = []
+
+    def fake_git(cwd: Path, args: list[str], timeout: float = 30.0) -> subprocess.CompletedProcess[str]:
+        calls.append(args)
+        if "submodule" in args:
+            return subprocess.CompletedProcess(args, 0, " abc123 deps/submodule\n", "")
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    monkeypatch.setattr(worktree_pool, "_run_git", fake_git)
+    pool = worktree_pool.WorktreePool()
+    assert pool._reset_pooled_worktree(tmp_path / "slot", "base") is False
+    assert calls[2] == ["status", "--porcelain", "--untracked-files=no", "--ignore-submodules=none"]
+    assert calls[3] == ["submodule", "status", "--recursive"]
+    assert all("reset" not in args for args in calls)
+
+
+def test_pool_reset_allows_uninitialized_submodule(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_git(cwd: Path, args: list[str], timeout: float = 30.0) -> subprocess.CompletedProcess[str]:
+        if "submodule" in args:
+            return subprocess.CompletedProcess(args, 0, "-abc123 deps/submodule\n", "")
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    monkeypatch.setattr(worktree_pool, "_run_git", fake_git)
+    pool = worktree_pool.WorktreePool()
+    assert pool._reset_pooled_worktree(tmp_path / "slot", "base") is True
 
 
 def test_pool_reset_removes_untracked_nested_git_repository(tmp_path: Path) -> None:
