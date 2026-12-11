@@ -78,7 +78,8 @@ def _plain_project(tmp_path: Path, contract: dict | None = None) -> Path:
 
 
 def _py_cmd(exit_code: int) -> str:
-    return f'"{sys.executable}" -c "import sys; sys.exit({exit_code})"'
+    # `raise` keeps the command non-vacuous (`classify_check_kind` must not treat it as a no-op).
+    return f'"{sys.executable}" -c "raise SystemExit({exit_code})"'
 
 
 def _marker_cmd(marker: Path, exit_code: int) -> str:
@@ -325,7 +326,11 @@ def test_extract_cli_read_files_common_schemas(tmp_path):
         {"type": "tool_call_update", "kind": "read", "rawInput": {"AbsolutePath": "src/acp.py"}},
         {
             "type": "content_block_start",
-            "content_block": {"type": "tool_use", "name": "view_file", "input": {"Path": "src/view.py"}},
+            "content_block": {"type": "tool_use", "name": "view_file", "input": {"Path": "src/view_start.py"}},
+        },
+        {
+            "type": "item.completed",
+            "item": {"type": "tool_call", "name": "view_file", "arguments": {"Path": "src/view.py"}},
         },
         {
             "type": "item.completed",
@@ -362,51 +367,78 @@ def test_extract_cli_read_files_ignores_symlinked_log(tmp_path):
 def test_extract_cli_read_files_real_acp_schema_filters_non_read_tools(tmp_path):
     from oh_bros.quality.review_replay import extract_cli_read_files
 
+    def acp(update: dict) -> dict:
+        return {"type": "acp.update", "sessionUpdate": update["sessionUpdate"], "update": update}
+
     events = [
-        {
-            "type": "acp.update",
-            "sessionUpdate": "tool_call",
-            "update": {
+        # Start events never credit on their own: the path is held until completion.
+        acp(
+            {
                 "sessionUpdate": "tool_call",
+                "toolCallId": "read-1",
                 "kind": "read",
                 "locations": [{"path": "src/app.py"}],
                 "rawInput": {"path": "src/app.py"},
-            },
-        },
-        {
-            "type": "acp.update",
-            "sessionUpdate": "tool_call",
-            "update": {
+            }
+        ),
+        acp(
+            {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "read-1",
+                "status": "completed",
+                "kind": "read",
+            }
+        ),
+        # A denied/failed read never credits, even after its start event.
+        acp(
+            {
                 "sessionUpdate": "tool_call",
+                "toolCallId": "read-2",
                 "title": "View docs/guide.md",
                 "locations": [{"path": "docs/guide.md"}],
-            },
-        },
-        {
-            "type": "acp.update",
-            "sessionUpdate": "tool_call",
-            "update": {
+            }
+        ),
+        acp(
+            {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "read-2",
+                "status": "failed",
+            }
+        ),
+        # isError also invalidates a completed update.
+        acp(
+            {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "read-3",
+                "status": "completed",
+                "kind": "read",
+                "isError": True,
+                "rawInput": {"path": "src/errored.py"},
+            }
+        ),
+        acp(
+            {
                 "sessionUpdate": "tool_call",
+                "toolCallId": "exec-1",
                 "kind": "execute",
                 "locations": [{"path": "src/executed.py"}],
                 "rawInput": {"path": "src/executed.py"},
-            },
-        },
-        {
-            "type": "acp.update",
-            "sessionUpdate": "tool_call",
-            "update": {
+            }
+        ),
+        acp(
+            {
                 "sessionUpdate": "tool_call",
+                "toolCallId": "edit-1",
                 "kind": "edit",
                 "locations": [{"path": "src/edited.py"}],
                 "rawInput": {"path": "src/edited.py"},
-            },
-        },
+            }
+        ),
     ]
     log = tmp_path / "events.ndjson"
     log.write_text("\n".join(json.dumps(event) for event in events), encoding="utf-8")
 
-    assert extract_cli_read_files(log) == ["src/app.py", "docs/guide.md"]
+    assert extract_cli_read_files(log) == ["src/app.py"]
 
 
 # ── Scoped frozen-check replay ───────────────────────────────────────────────
@@ -1268,7 +1300,7 @@ def test_report_submit_truncated_pack_with_host_reads_passes(db, tmp_path):
     attempt_dir = paths.runs_dir / RUN / "tasks" / task_id / "a1"
     attempt_dir.mkdir(parents=True)
     (attempt_dir / HOST_READ_FILES_NAME).write_text(
-        json.dumps({"path": "src\\hooks_cmd.py"}) + "\n", encoding="utf-8"
+        json.dumps({"path": str(root / OMITTED)}) + "\n", encoding="utf-8"
     )
 
     _submit(task_id, "Verdict: pass\nInspected src/app.py:1 and src/hooks_cmd.py:2.")
@@ -1276,7 +1308,7 @@ def test_report_submit_truncated_pack_with_host_reads_passes(db, tmp_path):
     observed = _stored_observed(db, task_id)
     assert observed["review_verdict"] == "pass"
     assert observed["review_coverage_ok"] is True
-    assert observed["review_read_files"] == [OMITTED]
+    assert observed["review_read_files"] == [str(root / OMITTED).replace("\\", "/")]
     assert observed["uncovered_diff_files"] == []
 
 
@@ -2075,3 +2107,402 @@ def test_report_submit_integration_host_read_outside_worktree_is_rejected(db, tm
     assert observed["review_verdict"] == "unverified"
     assert observed["review_coverage_ok"] is False
     assert observed["uncovered_diff_files"] == [OMITTED]
+
+
+# ── R4: isolation, whole-worktree drift, read lifecycle, check semantics ─────
+
+
+def test_materialize_isolated_workspace_skips_git_pointer_file(tmp_path):
+    """A linked worktree's root `.git` FILE must never be copied into the replay tree."""
+    import shutil
+
+    from oh_bros.quality.review_replay import _materialize_isolated_workspace
+
+    root = tmp_path / "linked-worktree"
+    (root / "src").mkdir(parents=True)
+    (root / ".git").write_text("gitdir: C:/real/repo/.git/worktrees/linked\n", encoding="utf-8")
+    (root / ".gitignore").write_text("build/\n", encoding="utf-8")
+    (root / "src" / "app.py").write_text("amount = 2\n", encoding="utf-8")
+
+    copied = _materialize_isolated_workspace(root)
+    try:
+        assert not (copied / ".git").exists()
+        assert (copied / ".gitignore").read_text(encoding="utf-8") == "build/\n"
+        assert (copied / "src" / "app.py").read_text(encoding="utf-8") == "amount = 2\n"
+    finally:
+        shutil.rmtree(copied, ignore_errors=True)
+
+
+def test_replay_task_id_git_worktree_detects_out_of_scope_post_pack_edit(db, tmp_path):
+    """The live diff must cover the FULL worktree: an out-of-write-scope post-pack edit is stale."""
+    from oh_bros import bench
+    from oh_bros.paths import resolve_paths
+    from oh_bros.quality.blind_review import build_blind_review_pack, parse_blind_review_pack_metadata
+    from oh_bros.workspace.integrator import export_task_patch_git
+
+    marker = tmp_path / "ran.txt"
+    target_wt = _git_repo(tmp_path / "target", {"src/a.py": "a = 1\n"})
+    base = bench._run_git(target_wt, "rev-parse", "HEAD").stdout.strip()
+    root = _plain_project(tmp_path)
+    task_id, brief = _target_task(
+        db, root, request_id="git-full-live-diff", check=_marker_cmd(marker, 0)
+    )
+    scoped = brief.model_copy(update={"write_scope": ["src/a.py"]})
+    with closing(sqlite3.connect(db.db_path)) as conn, conn:
+        conn.execute(
+            "UPDATE tasks SET brief_json=? WHERE task_id=?",
+            (scoped.model_dump_json(), task_id),
+        )
+    (target_wt / "src" / "a.py").write_text("a = 2\n", encoding="utf-8")
+    artifact = tmp_path / "task.diff"
+    export_task_patch_git(target_wt, base, artifact, write_scope=["src/a.py"])
+    _patch_result_observed(
+        db, task_id, {"diff_files": ["src/a.py"], "diff_artifact_ref": str(artifact)}
+    )
+    db.set_task_base_commit_used(task_id, base)
+    db.set_task_paths(task_id, worktree_path=str(target_wt))
+    pack = build_blind_review_pack(
+        RUN, target=task_id, ledger=db, paths=resolve_paths(), include_context_pack=False
+    )
+    # Post-pack edit to a file OUTSIDE the task's write scope: the old export ignored it.
+    (target_wt / "tests").mkdir()
+    (target_wt / "tests" / "test_a.py").write_text(
+        "def test_a():\n    assert True\n", encoding="utf-8"
+    )
+
+    receipts = _replay(
+        db,
+        root,
+        review_target=task_id,
+        review_text="Verdict: fail\nAC-1 regressed.",
+        verdict="fail",
+        findings=[ParsedFinding(severity="high", criterion_id="AC-1")],
+        meta=parse_blind_review_pack_metadata(pack.pack_path),
+    )
+
+    assert [receipt.verdict for receipt in receipts] == ["inconclusive"]
+    assert "live target worktree diff" in receipts[0].excerpt
+    assert not marker.is_file()
+
+
+def test_replay_task_id_non_git_worktree_post_pack_edit_is_stale(db, tmp_path):
+    """A non-Git task worktree is re-diffed against `baseline_snapshot`; any drift is stale."""
+    from oh_bros.native_verify import _snapshot_diff
+    from oh_bros.paths import resolve_paths
+    from oh_bros.quality.blind_review import build_blind_review_pack, parse_blind_review_pack_metadata
+
+    paths = resolve_paths()
+    marker = tmp_path / "ran.txt"
+    baseline = paths.runs_dir / RUN / "baseline_snapshot"
+    (baseline / "src").mkdir(parents=True)
+    (baseline / "src" / "a.py").write_text("a = 1\n", encoding="utf-8")
+    worktree = tmp_path / "non-git-worktree"
+    (worktree / "src").mkdir(parents=True)
+    (worktree / "src" / "a.py").write_text("a = 2\n", encoding="utf-8")
+
+    root = _plain_project(tmp_path)
+    task_id, _brief = _target_task(
+        db, root, request_id="non-git-live-diff", check=_marker_cmd(marker, 1)
+    )
+    artifact = tmp_path / "task.diff"
+    artifact.write_bytes(_snapshot_diff(baseline, worktree, ["src/a.py"]))
+    _patch_result_observed(
+        db,
+        task_id,
+        {
+            "cwd": str(worktree),
+            "diff_files": ["src/a.py"],
+            "diff_artifact_ref": str(artifact),
+        },
+    )
+    db.set_task_paths(task_id, worktree_path=str(worktree))
+    pack = build_blind_review_pack(
+        RUN, target=task_id, ledger=db, paths=paths, include_context_pack=False
+    )
+    meta = parse_blind_review_pack_metadata(pack.pack_path)
+
+    # Fresh tree: the live snapshot hash matches the pack and the check actually runs.
+    fresh = _replay(
+        db,
+        root,
+        review_target=task_id,
+        review_text="Verdict: fail\nAC-1 regressed.",
+        verdict="fail",
+        findings=[ParsedFinding(severity="high", criterion_id="AC-1")],
+        meta=meta,
+    )
+    assert [receipt.verdict for receipt in fresh] == ["reproduced"], fresh[0].excerpt
+    assert marker.is_file()
+    marker.unlink()
+
+    # Post-pack mutation in a SECOND file changes the live snapshot diff -> stale, never re-run.
+    (worktree / "src" / "b.py").write_text("b = 1\n", encoding="utf-8")
+    receipts = _replay(
+        db,
+        root,
+        review_target=task_id,
+        review_text="Verdict: fail\nAC-1 regressed.",
+        verdict="fail",
+        findings=[ParsedFinding(severity="high", criterion_id="AC-1")],
+        meta=meta,
+    )
+    assert [receipt.verdict for receipt in receipts] == ["inconclusive"]
+    assert "live target worktree diff" in receipts[0].excerpt
+    assert not marker.is_file()
+
+
+def test_extract_cli_read_files_tracks_lifecycle_and_failures(tmp_path):
+    from oh_bros.quality.review_replay import extract_cli_read_files
+
+    events = [
+        # Codex `item.started` is pending; only the clean `item.completed` credits the path.
+        {
+            "type": "item.started",
+            "item": {
+                "id": "c1",
+                "type": "tool_call",
+                "name": "read_file",
+                "arguments": {"path": "src/pending.py"},
+            },
+        },
+        {"type": "item.completed", "item": {"id": "c1", "type": "tool_call", "name": "read_file"}},
+        # A completed but FAILED call never credits (and discards its pending path).
+        {
+            "type": "item.started",
+            "item": {
+                "id": "c2",
+                "type": "tool_call",
+                "name": "read_file",
+                "arguments": {"path": "src/failed.py"},
+            },
+        },
+        {
+            "type": "item.completed",
+            "item": {"id": "c2", "type": "tool_call", "name": "read_file", "status": "failed"},
+        },
+        # `tool_start`/`tool_end` correlate by id even when the end event carries no paths.
+        {
+            "type": "tool_start",
+            "tool_call_id": "c3",
+            "name": "read_file",
+            "input": {"path": "src/tool.py"},
+        },
+        {"type": "tool_end", "tool_call_id": "c3", "status": "completed"},
+        # A start with no completion is never credited.
+        {
+            "type": "tool_start",
+            "tool_call_id": "c4",
+            "name": "read_file",
+            "input": {"path": "src/never_completed.py"},
+        },
+        # Explicit failure indicators invalidate otherwise-completed reads.
+        {
+            "type": "item.completed",
+            "item": {
+                "id": "c5",
+                "type": "tool_call",
+                "name": "read_file",
+                "arguments": {"path": "src/exit_code.py"},
+                "exit_code": 1,
+            },
+        },
+        {
+            "type": "item.completed",
+            "item": {
+                "id": "c6",
+                "type": "tool_call",
+                "name": "read_file",
+                "arguments": {"path": "src/error_dict.py"},
+                "error": {"message": "denied"},
+            },
+        },
+        {
+            "type": "item.completed",
+            "item": {
+                "id": "c7",
+                "type": "tool_call",
+                "name": "read_file",
+                "arguments": {"path": "src/denied.py"},
+                "status": "denied",
+            },
+        },
+    ]
+    log = tmp_path / "events.ndjson"
+    log.write_text("\n".join(json.dumps(event) for event in events), encoding="utf-8")
+
+    assert extract_cli_read_files(log) == ["src/pending.py", "src/tool.py"]
+
+
+def test_replay_passing_workspace_diff_vacuous_check_is_contradicted(db, tmp_path):
+    """A zero-test/no-op check can never PASS a review, even with no failure evidence."""
+    root = _plain_project(tmp_path)
+    vacuous = f'"{sys.executable}" -c "print(\'Ran 0 tests\')"'
+    receipts = _replay(
+        db,
+        root,
+        review_target="workspace_diff",
+        review_text="Verdict: pass\nInspected src/app.py:1.",
+        verdict="pass",
+        findings=[ParsedFinding(severity="high", criterion_id="gate")],
+        meta={
+            "diff_sha256": _live_workspace_sha(root),
+            "approved_check_specs": json.dumps(
+                {"gate": {"cmd": vacuous, "mode": "must_pass", "kind": "behavioral"}}
+            ),
+        },
+    )
+
+    assert [receipt.verdict for receipt in receipts] == ["contradicted"]
+    assert receipts[0].exit_code == 0
+
+
+def test_replay_expect_red_mode_inverts_exit_semantics(db, tmp_path):
+    """`expect_red`: a clean red exit PASSES the check; `rc == 0` means it FAILED."""
+    red_marker = tmp_path / "red.txt"
+    green_marker = tmp_path / "green.txt"
+    root = _plain_project(tmp_path)
+    live = _live_workspace_sha(root)
+
+    def meta(marker: Path, exit_code: int) -> dict[str, str]:
+        return {
+            "diff_sha256": live,
+            "approved_check_specs": json.dumps(
+                {
+                    "red-gate": {
+                        "cmd": _marker_cmd(marker, exit_code),
+                        "mode": "expect_red",
+                        "kind": "",
+                    }
+                }
+            ),
+        }
+
+    # Failing review claims the check fails. A clean red exit means it actually PASSED.
+    contradicted = _replay(
+        db,
+        root,
+        review_target="workspace_diff",
+        review_text="Verdict: fail\nred-gate broke.",
+        verdict="fail",
+        findings=[ParsedFinding(severity="high", criterion_id="red-gate")],
+        meta=meta(red_marker, 1),
+    )
+    assert [receipt.verdict for receipt in contradicted] == ["contradicted"]
+    assert red_marker.is_file()
+
+    # Failing review claims the check fails; `rc == 0` means the expected failure DID occur.
+    reproduced = _replay(
+        db,
+        root,
+        review_target="workspace_diff",
+        review_text="Verdict: fail\ngreen-gate broke.",
+        verdict="fail",
+        findings=[ParsedFinding(severity="high", criterion_id="red-gate")],
+        meta=meta(green_marker, 0),
+    )
+    assert [receipt.verdict for receipt in reproduced] == ["reproduced"]
+    assert green_marker.is_file()
+
+
+def test_replay_passing_workspace_diff_skips_expect_red_auto_run(db, tmp_path):
+    marker = tmp_path / "auto-red.txt"
+    root = _plain_project(
+        tmp_path,
+        _frozen_contract(
+            [{"id": "red-gate", "cmd": _marker_cmd(marker, 1), "mode": "expect_red"}]
+        ),
+    )
+    receipts = _replay(
+        db,
+        root,
+        review_target="workspace_diff",
+        review_text="Verdict: pass\nInspected src/app.py:1.",
+        verdict="pass",
+        meta={"diff_sha256": _live_workspace_sha(root)},
+    )
+
+    assert receipts == []
+    assert not marker.exists()
+
+
+def test_replay_contract_none_equivalents_and_post_pack_creation(db, tmp_path):
+    """`''`/`none` both mean "no contract"; creating `.oh-bros.yaml` after packing is stale."""
+    from oh_bros.paths import resolve_paths
+    from oh_bros.quality.blind_review import build_blind_review_pack, parse_blind_review_pack_metadata
+
+    paths = resolve_paths()
+    marker = tmp_path / "contract-gate.txt"
+    root = _plain_project(tmp_path)
+    live = _live_workspace_sha(root)
+    db.ensure_run(RUN, str(root))
+    pack = build_blind_review_pack(
+        RUN, target="workspace_diff", ledger=db, paths=paths, include_context_pack=False
+    )
+    assert pack.diff_sha256 == live
+    meta = parse_blind_review_pack_metadata(pack.pack_path)
+    assert meta["contract_sha256"] == "none"
+    legacy_empty = dict(meta)
+    legacy_empty["contract_sha256"] = ""
+
+    check_specs = {
+        "gate": {"cmd": _marker_cmd(marker, 0), "mode": "must_pass", "kind": ""}
+    }
+    fresh_meta = {**legacy_empty, "approved_check_specs": json.dumps(check_specs)}
+    fresh = _replay(
+        db,
+        root,
+        review_target="workspace_diff",
+        review_text="Verdict: pass\nInspected src/app.py:1.",
+        verdict="pass",
+        findings=[ParsedFinding(severity="high", criterion_id="gate")],
+        meta=fresh_meta,
+    )
+    assert [receipt.verdict for receipt in fresh] == ["reproduced"]
+    assert marker.is_file()
+    marker.unlink()
+
+    # A brand-new contract after packing must invalidate the review, even from `none`.
+    (root / ".oh-bros.yaml").write_text(
+        json.dumps(_frozen_contract([{"id": "gate", "cmd": _marker_cmd(marker, 0)}])),
+        encoding="utf-8",
+    )
+    stale = _replay(
+        db,
+        root,
+        review_target="workspace_diff",
+        review_text="Verdict: pass\nInspected src/app.py:1.",
+        verdict="pass",
+        findings=[ParsedFinding(severity="high", criterion_id="gate")],
+        meta={**meta, "approved_check_specs": json.dumps(check_specs)},
+    )
+    assert [receipt.verdict for receipt in stale] == ["inconclusive"]
+    assert "project contract sha256" in stale[0].excerpt
+    assert not marker.is_file()
+
+
+def test_replay_legacy_pack_without_contract_key_skips_contract_staleness(db, tmp_path):
+    """A legacy pack with NO `contract_sha256` key keeps backward-compatible replay behavior."""
+    marker = tmp_path / "legacy-gate.txt"
+    root = _plain_project(tmp_path)
+    (root / ".oh-bros.yaml").write_text(json.dumps(_frozen_contract([])), encoding="utf-8")
+    live = _live_workspace_sha(root)
+
+    receipts = _replay(
+        db,
+        root,
+        review_target="workspace_diff",
+        review_text="Verdict: pass\nInspected src/app.py:1.",
+        verdict="pass",
+        findings=[ParsedFinding(severity="high", criterion_id="gate")],
+        meta={
+            "diff_sha256": live,
+            "approved_check_specs": json.dumps(
+                {"gate": {"cmd": _marker_cmd(marker, 0), "mode": "must_pass", "kind": ""}}
+            ),
+        },
+    )
+
+    assert [receipt.verdict for receipt in receipts] == ["reproduced"]
+    assert not receipts[0].excerpt.startswith("stale review target binding:")
+    assert marker.is_file()
+

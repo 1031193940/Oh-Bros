@@ -25,6 +25,8 @@ from pydantic import ValidationError
 from oh_bros.contracts import (
     AcceptanceCriterion,
     AccessMode,
+    CheckKind,
+    CheckMode,
     ParsedFinding,
     ReviewReplayReceipt,
     TaskBrief,
@@ -38,15 +40,28 @@ from oh_bros.quality.baseline import (
     run_trusted_check_command,
 )
 from oh_bros.quality.blind_review import (
+    _SKIP_DIRS,
+    _visible,
     compute_contract_sha256,
     compute_live_workspace_diff_sha256,
     compute_patch_diff_sha256,
     compute_spec_digest,
 )
 from oh_bros.quality.review_orchestrator import extract_cited_criterion_ids
-from oh_bros.quality.verifier import _replay_env, resolve_freeze_dir, verify_with_frozen_overlay
+from oh_bros.quality.verifier import (
+    _replay_env,
+    classify_check_kind,
+    is_clean_red_exit,
+    resolve_check_mode,
+    resolve_freeze_dir,
+    verify_with_frozen_overlay,
+)
 from oh_bros.storage.sqlite_ledger import Ledger
-from oh_bros.workspace.isolation import _run_git, is_reparse_or_symlink
+from oh_bros.workspace.isolation import (
+    _run_git,
+    is_reparse_or_symlink,
+    snapshot_directory_hashes,
+)
 from oh_bros.workspace.project_contract import ProjectContract, load_project_contract
 from oh_bros.workspace.scope_lock import scopes_overlap
 
@@ -60,6 +75,49 @@ _TOOL_ARG_KEYS = ("input", "args", "arguments", "rawInput", "raw_input", "parame
 _ACP_TOOL_TYPES = frozenset({"tool_call", "tool_call_update"})
 _EXPLICIT_NON_READ_KINDS = frozenset({"execute", "edit", "write", "delete", "bash", "shell"})
 _READ_TITLE_PREFIXES = ("read ", "view ")
+# Tool-call lifecycle events: a read path is credited ONLY after a clean completion.
+_TOOL_START_TYPES = frozenset(
+    {
+        "item.started",
+        "tool_start",
+        "tool_call_start",
+        "tool_call_started",
+        "tool_use_start",
+        "content_block_start",
+    }
+)
+_TOOL_END_TYPES = frozenset(
+    {
+        "item.completed",
+        "tool_end",
+        "tool_call_end",
+        "tool_call_completed",
+        "tool_use_end",
+        "tool_completed",
+        "tool_finished",
+        "content_block_stop",
+    }
+)
+_TOOL_UPDATE_TYPES = frozenset({"item.updated", "tool_call_update", "tool_updated", "content_block_delta"})
+_FAILURE_STATUSES = frozenset(
+    {"failed", "failure", "error", "errored", "denied", "cancelled", "canceled", "rejected", "aborted"}
+)
+_PENDING_STATUSES = frozenset(
+    {"pending", "in_progress", "in-progress", "running", "queued", "started", "starting"}
+)
+_COMPLETED_STATUSES = frozenset({"completed", "complete", "success", "succeeded", "done", "ok", "finished"})
+_CALL_ID_KEYS = (
+    "toolCallId",
+    "tool_call_id",
+    "callId",
+    "call_id",
+    "toolUseId",
+    "tool_use_id",
+    "itemId",
+    "item_id",
+    "id",
+)
+_CHECK_MODES = frozenset({"must_pass", "red_to_green", "expect_red", "no_regression"})
 _UNKNOWN_CRITERION_EXCERPT = "criterion_id not in approved frozen catalog"
 _STALE_PREFIX = "stale review target binding"
 _FROZEN_SNAPSHOT_MISSING_EXCERPT = "frozen-test snapshot missing or unreadable"
@@ -103,6 +161,43 @@ def parse_approved_checks(review_meta: Mapping[str, str]) -> dict[str, str] | No
         cmd = value.strip()
         if criterion_id and cmd:
             out[criterion_id] = cmd
+    return out
+
+
+def _normalize_check_spec(raw: Any) -> dict[str, str] | None:
+    """Validate one pinned `(cmd, mode, kind)` entry; malformed entries are dropped."""
+    if not isinstance(raw, Mapping):
+        return None
+    cmd = raw.get("cmd")
+    if not isinstance(cmd, str) or not cmd.strip():
+        return None
+    mode = raw.get("mode")
+    kind = raw.get("kind")
+    normalized_mode = mode.strip() if isinstance(mode, str) and mode.strip() in _CHECK_MODES else ""
+    normalized_kind = (
+        kind.strip() if isinstance(kind, str) and kind.strip() in ("behavioral", "static") else ""
+    )
+    return {"cmd": cmd.strip(), "mode": normalized_mode, "kind": normalized_kind}
+
+
+def parse_approved_check_specs(review_meta: Mapping[str, str]) -> dict[str, dict[str, str]] | None:
+    """Decode the pack-pinned `approved_check_specs` catalog; `None` means absent (legacy pack)."""
+    if "approved_check_specs" not in review_meta:
+        return None
+    raw = review_meta.get("approved_check_specs")
+    try:
+        decoded = json.loads(raw) if isinstance(raw, str) else raw
+    except (TypeError, ValueError, RecursionError):
+        return {}
+    if not isinstance(decoded, Mapping):
+        return {}
+    out: dict[str, dict[str, str]] = {}
+    for key, value in decoded.items():
+        if not isinstance(key, str) or not key.strip():
+            continue
+        spec = _normalize_check_spec(value)
+        if spec is not None:
+            out[key.strip()] = spec
     return out
 
 
@@ -181,16 +276,107 @@ def _node_args(node: Mapping[str, Any]) -> Mapping[str, Any] | None:
     return None
 
 
-def _collect_read_paths(node: Any, out: list[str], seen: set[str], depth: int = 0) -> None:
-    """Walk one decoded event, collecting host-observed read paths from common CLI schemas."""
-    if depth > 8:
+def _node_status(node: Mapping[str, Any]) -> str:
+    for key in ("status", "state", "phase", "outcome"):
+        value = node.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip().casefold()
+    return ""
+
+
+def _node_call_id(node: Mapping[str, Any]) -> str:
+    for key in _CALL_ID_KEYS:
+        value = node.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+        if isinstance(value, int) and not isinstance(value, bool):
+            return str(value)
+    return ""
+
+
+def _has_failure_indicator(node: Mapping[str, Any]) -> bool:
+    if _node_status(node) in _FAILURE_STATUSES:
+        return True
+    is_error = node.get("isError")
+    if is_error is True or (isinstance(is_error, str) and is_error.strip().casefold() == "true"):
+        return True
+    for key in ("exit_code", "exitCode"):
+        value = node.get(key)
+        if isinstance(value, int) and not isinstance(value, bool) and value != 0:
+            return True
+    error = node.get("error")
+    if isinstance(error, Mapping):
+        return bool(error)
+    if isinstance(error, str):
+        return bool(error.strip())
+    if isinstance(error, list):
+        return bool(error)
+    return False
+
+
+def _node_phase(node: Mapping[str, Any], inherited_phase: str) -> str:
+    session_update = str(node.get("sessionUpdate") or "").strip().casefold()
+    if session_update == "tool_call":
+        return "start"
+    if session_update == "tool_call_update":
+        return "update"
+    node_type = str(node.get("type") or "").strip().casefold()
+    if node_type in _TOOL_START_TYPES:
+        return "start"
+    if node_type in _TOOL_END_TYPES:
+        return "end"
+    if node_type in _TOOL_UPDATE_TYPES:
+        return "update"
+    return inherited_phase
+
+
+def _state_phase(phase: str, status: str) -> str:
+    if status in _PENDING_STATUSES:
+        return "start"
+    if status in _COMPLETED_STATUSES:
+        return "end"
+    return phase
+
+
+def _collect_read_paths(
+    node: Any,
+    out: list[str],
+    seen: set[str],
+    pending: dict[str, list[str]] | None = None,
+    depth: int = 0,
+    *,
+    inherited_phase: str = "single",
+    inherited_status: str = "",
+    inherited_call_id: str = "",
+    inherited_failed: bool = False,
+) -> None:
+    """Walk one decoded event, crediting read paths ONLY for cleanly completed tool calls.
+
+    Tool calls are correlated by `call_id`/`toolCallId` so a `tool_start`/ACP `tool_call`/Codex
+    `item.started` event never credits a path before its completion. Any failure indicator
+    (`status` failed/denied/..., `isError`, non-zero `exit_code`, non-empty `error`) discards the
+    pending read instead of crediting it. Single-event records (no lifecycle/status metadata) keep
+    the legacy behavior.
+    """
+    if depth > 12:
         return
     if isinstance(node, list):
         for item in node:
-            _collect_read_paths(item, out, seen, depth + 1)
+            _collect_read_paths(
+                item,
+                out,
+                seen,
+                pending,
+                depth + 1,
+                inherited_phase=inherited_phase,
+                inherited_status=inherited_status,
+                inherited_call_id=inherited_call_id,
+                inherited_failed=inherited_failed,
+            )
         return
     if not isinstance(node, Mapping):
         return
+    pending = pending if pending is not None else {}
     kind_low = str(node.get("kind") or "").strip().lower()
     title_low = str(node.get("title") or "").strip().lower()
     session_update = str(node.get("sessionUpdate") or "").strip().lower()
@@ -201,13 +387,19 @@ def _collect_read_paths(node: Any, out: list[str], seen: set[str], depth: int = 
         or (session_update in _ACP_TOOL_TYPES and title_low.startswith(_READ_TITLE_PREFIXES))
     )
 
+    status = _node_status(node) or inherited_status
+    call_id = _node_call_id(node) or inherited_call_id
+    failed = inherited_failed or _has_failure_indicator(node)
+    phase = _state_phase(_node_phase(node, inherited_phase), status)
+
+    paths: list[str] = []
+
     def add(raw: Any) -> None:
         if not isinstance(raw, str):
             return
         normalized = _normalize_read_path(raw)
-        if normalized and normalized not in seen:
-            seen.add(normalized)
-            out.append(normalized)
+        if normalized and normalized not in paths:
+            paths.append(normalized)
 
     # Read receipts are extracted ONLY from confirmed read tools. Execute/edit/write/delete tools
     # never leak their `locations`/`rawInput` paths into review coverage evidence.
@@ -224,16 +416,81 @@ def _collect_read_paths(node: Any, out: list[str], seen: set[str], depth: int = 
         args = _node_args(node)
         if args is not None:
             add(_path_from_args(args))
+        if call_id and pending.get(call_id):
+            for path in pending[call_id]:
+                add(path)
+
+    if not is_read_tool and call_id and pending.get(call_id):
+        # A completion/update event may carry only the call id (e.g. `tool_end`): its start
+        # event already recorded the paths, so replay them here.
+        for path in pending[call_id]:
+            add(path)
+
+    def credit() -> None:
+        for path in paths:
+            if path and path not in seen:
+                seen.add(path)
+                out.append(path)
+
+    is_tracked_read = is_read_tool or (bool(call_id) and call_id in pending)
+    if is_tracked_read and (paths or call_id):
+        if failed:
+            # A failed/denied/cancelled call (or any event carrying error evidence) never credits,
+            # and its pending start paths are discarded rather than replayed on a later event.
+            if call_id:
+                pending.pop(call_id, None)
+            paths = []
+        elif phase == "start":
+            if call_id:
+                merged = pending.setdefault(call_id, [])
+                for path in paths:
+                    if path not in merged:
+                        merged.append(path)
+            paths = []
+        elif phase == "end":
+            credit()
+            if call_id:
+                pending.pop(call_id, None)
+            paths = []
+        elif phase == "update":
+            if status in _PENDING_STATUSES:
+                if call_id:
+                    merged = pending.setdefault(call_id, [])
+                    for path in paths:
+                        if path not in merged:
+                            merged.append(path)
+                paths = []
+            else:
+                credit()
+                if call_id:
+                    pending.pop(call_id, None)
+                paths = []
+        else:
+            credit()
+            if call_id:
+                pending.pop(call_id, None)
+            paths = []
     for value in node.values():
         if isinstance(value, (Mapping, list)):
-            _collect_read_paths(value, out, seen, depth + 1)
+            _collect_read_paths(
+                value,
+                out,
+                seen,
+                pending,
+                depth + 1,
+                inherited_phase=phase,
+                inherited_status=status,
+                inherited_call_id=call_id,
+                inherited_failed=failed,
+            )
 
 
 def extract_cli_read_files(events_path: Path | None) -> list[str]:
     """Extract host-observed file-read paths from an external CLI worker's `events.ndjson`.
 
     Missing files, symlinked/reparse-point logs, and malformed JSON lines are ignored. Paths are
-    POSIX-normalized and deduplicated in first-seen order.
+    POSIX-normalized and deduplicated in first-seen order. A path is only credited once the read
+    tool call completes cleanly; failed/denied/pending calls are never evidence.
     """
     if events_path is None:
         return []
@@ -246,6 +503,7 @@ def extract_cli_read_files(events_path: Path | None) -> list[str]:
         return []
     out: list[str] = []
     seen: set[str] = set()
+    pending: dict[str, list[str]] = {}
     for line in lines:
         if not line.strip():
             continue
@@ -253,7 +511,15 @@ def extract_cli_read_files(events_path: Path | None) -> list[str]:
             event = json.loads(line)
         except (TypeError, ValueError, RecursionError):
             continue
-        _collect_read_paths(event, out, seen)
+        event_type = str(event.get("type") or "").strip().casefold() if isinstance(event, Mapping) else ""
+        phase = "single"
+        if event_type in _TOOL_START_TYPES:
+            phase = "start"
+        elif event_type in _TOOL_END_TYPES:
+            phase = "end"
+        elif event_type in _TOOL_UPDATE_TYPES:
+            phase = "update"
+        _collect_read_paths(event, out, seen, pending, inherited_phase=phase)
     return out
 
 
@@ -393,6 +659,28 @@ def _live_integration_manifest_state(run_dir: Path, integration_worktree: Path) 
         return None
 
 
+def _effective_review_paths(
+    review_paths: list[str] | None, target_brief: TaskBrief | None
+) -> list[str] | None:
+    """The pack's path scope: an explicit `review_paths`, else the target brief's (legacy packs)."""
+    if review_paths:
+        return list(review_paths)
+    if target_brief is not None and target_brief.review_paths:
+        return list(target_brief.review_paths)
+    return None
+
+
+def _diff_patch_file_names(diff_text: str) -> list[str]:
+    """Every `b/` path named by a `diff --git` header (the FULL live diff inventory)."""
+    names: set[str] = set()
+    for chunk in re.split(r"(?m)^(?=diff --git )", diff_text):
+        header = chunk.partition("\n")[0]
+        pair = re.fullmatch(r"diff --git a/(.+?) b/(.+)", header)
+        if pair is not None:
+            names.add(pair.group(2))
+    return sorted(names)
+
+
 def _live_task_worktree_diff_sha256(
     target_row: Mapping[str, Any],
     target_brief: TaskBrief,
@@ -400,12 +688,15 @@ def _live_task_worktree_diff_sha256(
     *,
     review_paths: list[str] | None = None,
 ) -> str | None:
-    """Canonical hash of the target worktree's CURRENT diff vs its recorded base commit.
+    """Canonical hash of the target worktree's FULL CURRENT diff vs its recorded base commit.
 
     The observed `diff.patch` artifact was produced by `export_task_patch_git(...)`, so replaying the
     same export from the live worktree and hashing it with the pack's canonical algorithm proves no
-    uncommitted post-pack edit slipped into the reviewed tree. `None` means the diff is not Git-bound
-    (plain directory) or could not be recomputed (fail closed at the caller).
+    uncommitted post-pack edit slipped into the reviewed tree. The export is deliberately NOT limited
+    to `write_scope` and NOT filtered by the old pack's `target_diff_files`: an edit to any second
+    file (in scope, out of scope, tracked or untracked) must change this hash. Only the review's own
+    `review_paths` scope may filter it, exactly like the pack hash. `None` means the diff is not
+    Git-bound (plain directory) or could not be recomputed (fail closed at the caller).
     """
     raw = str(target_row.get("worktree_path") or "").strip()
     if not raw:
@@ -421,25 +712,76 @@ def _live_task_worktree_diff_sha256(
 
         with tempfile.TemporaryDirectory(prefix="ohbros-live-task-diff-") as scratch:
             patch = Path(scratch) / "diff.patch"
-            export_task_patch_git(
-                worktree,
-                base_commit,
-                patch,
-                write_scope=list(target_brief.write_scope),
-            )
+            export_task_patch_git(worktree, base_commit, patch)
             diff_text = (
                 patch.read_text(encoding="utf-8", errors="replace") if patch.is_file() else ""
             )
     except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError):
         return None
-    effective_paths = (
-        list(review_paths) if review_paths else (list(target_brief.review_paths) or None)
-    )
     return compute_patch_diff_sha256(
         diff_text,
-        _task_target_files(target_row, meta_target_files),
-        review_paths=effective_paths,
+        _diff_patch_file_names(diff_text),
+        review_paths=_effective_review_paths(review_paths, target_brief),
     )
+
+
+def _live_snapshot_task_diff_sha256(
+    worktree: Path,
+    run_dir: Path,
+    target_brief: TaskBrief,
+    *,
+    review_paths: list[str] | None = None,
+) -> str | None:
+    """Canonical hash of a NON-Git task worktree's live diff against the run baseline snapshot.
+
+    The non-Git `diff.patch` artifact is `native_verify._snapshot_diff(baseline, worktree, touched)`,
+    so replay re-exports the same snapshot diff from the live tree. Comparing content hashes first
+    means ANY post-pack mutation (a second edited file, a new file, a deletion) changes the file set
+    and therefore the hash; `None` when the baseline snapshot is absent/unreadable (fail closed).
+    """
+    baseline = run_dir / "baseline_snapshot"
+    try:
+        if not baseline.is_dir() or not _is_safe_exec_dir(worktree):
+            return None
+        from oh_bros.native_verify import _snapshot_diff
+
+        effective_paths = _effective_review_paths(review_paths, target_brief)
+
+        def _tracked(rel: str) -> bool:
+            return rel.split("/", 1)[0] not in _SKIP_DIRS and _visible(rel, effective_paths)
+
+        before = {
+            rel: digest
+            for rel, digest in snapshot_directory_hashes(baseline).items()
+            if _tracked(rel)
+        }
+        after = {
+            rel: digest
+            for rel, digest in snapshot_directory_hashes(worktree).items()
+            if _tracked(rel)
+        }
+        names = sorted(rel for rel in before.keys() | after.keys() if before.get(rel) != after.get(rel))
+        if not names:
+            return compute_patch_diff_sha256("", [], effective_paths)
+        # The artifact is read with `read_text()` (universal newlines) by pack build and canonical
+        # hashing, so normalize CRLF here as well or a Windows worktree would always look stale.
+        diff_text = (
+            _snapshot_diff(baseline, worktree, names)
+            .decode("utf-8", errors="replace")
+            .replace("\r\n", "\n")
+            .replace("\r", "\n")
+        )
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError):
+        return None
+    return compute_patch_diff_sha256(diff_text, names, effective_paths)
+
+
+def _normalized_contract_digest(value: str | None) -> str:
+    """Normalize a contract digest; `''`/absent-at-pack-time and `'none'` both mean 'no contract'."""
+    text = str(value or "").strip()
+    if not text or text.casefold() == "none":
+        return "none"
+    return text.casefold()
 
 
 def _staleness_reason(
@@ -452,16 +794,22 @@ def _staleness_reason(
     meta_state: str,
     meta_spec: str,
     meta_diff: str,
-    meta_contract: str = "",
+    meta_contract: str | None = None,
     meta_target_files: list[str] | None = None,
     review_paths: list[str] | None = None,
 ) -> str | None:
-    """Return a human-readable binding mismatch, or `None` when the review target is still fresh."""
-    if meta_contract:
-        live_contract = compute_contract_sha256(project_root)
-        if live_contract != meta_contract:
+    """Return a human-readable binding mismatch, or `None` when the review target is still fresh.
+
+    `meta_contract is None` means the pack predates `contract_sha256` (legacy pack: no contract
+    check). `''` and `'none'` are equivalent and mean "no contract existed at pack time", so a
+    post-pack `.oh-bros.yaml` creation is detected as stale.
+    """
+    if meta_contract is not None:
+        meta_contract_norm = _normalized_contract_digest(meta_contract)
+        live_contract = _normalized_contract_digest(compute_contract_sha256(project_root))
+        if live_contract != meta_contract_norm:
             return (
-                f"project contract sha256 {live_contract!r} does not match pack {meta_contract!r}"
+                f"project contract sha256 {live_contract!r} does not match pack {meta_contract_norm!r}"
             )
     tasks = ledger.list_tasks(run_id)
     if review_target == "integration":
@@ -536,24 +884,40 @@ def _staleness_reason(
         elif observed_diff and meta_diff != observed_diff:
             return f"diff_sha256 {meta_diff!r} does not match target {observed_diff!r}"
         # The saved `diff.patch` artifact can be stale relative to the live worktree: edits made after
-        # the pack was built never touch that file. A Git-bound worktree is therefore re-exported and
-        # hashed with the SAME canonical algorithm; any drift is a stale binding.
+        # the pack was built never touch that file. A Git-bound worktree is re-exported (FULL diff) and
+        # hashed with the SAME canonical algorithm; a non-Git worktree is re-diffed against the run
+        # baseline snapshot. Any drift -- including a second edited file outside `write_scope` -- is a
+        # stale binding. `review_paths` is the only permitted filter, exactly like the pack hash.
         worktree_raw = str(target_row.get("worktree_path") or "").strip()
         if worktree_raw:
             worktree = Path(worktree_raw)
-            if _is_safe_exec_dir(worktree) and _git_head_commit(worktree) is not None:
-                live_diff = _live_task_worktree_diff_sha256(
-                    target_row,
-                    target_brief,
-                    meta_target_files,
-                    review_paths=list(review_paths) if review_paths else None,
-                )
-                if not live_diff:
-                    return "cannot compute live target worktree diff sha256"
-                if live_diff != meta_diff:
-                    return (
-                        f"live target worktree diff {live_diff!r} does not match pack {meta_diff!r}"
+            if _is_safe_exec_dir(worktree):
+                if _git_head_commit(worktree) is not None:
+                    live_diff = _live_task_worktree_diff_sha256(
+                        target_row,
+                        target_brief,
+                        meta_target_files,
+                        review_paths=list(review_paths) if review_paths else None,
                     )
+                    if not live_diff:
+                        return "cannot compute live target worktree diff sha256"
+                    if live_diff != meta_diff:
+                        return (
+                            f"live target worktree diff {live_diff!r} does not match pack {meta_diff!r}"
+                        )
+                elif (paths.runs_dir / run_id / "baseline_snapshot").is_dir():
+                    live_snapshot = _live_snapshot_task_diff_sha256(
+                        worktree,
+                        paths.runs_dir / run_id,
+                        target_brief,
+                        review_paths=list(review_paths) if review_paths else None,
+                    )
+                    if not live_snapshot:
+                        return "cannot compute live target worktree diff sha256"
+                    if live_snapshot != meta_diff:
+                        return (
+                            f"live target worktree diff {live_snapshot!r} does not match pack {meta_diff!r}"
+                        )
     if meta_spec:
         expected_spec = compute_spec_digest([target_brief])
         if meta_spec != expected_spec:
@@ -561,26 +925,43 @@ def _staleness_reason(
     return None
 
 
-def _approved_catalog(
+def _catalog_spec(
+    criterion_id: str, cmd: str, mode: CheckMode | None, kind: CheckKind | None
+) -> dict[str, str] | None:
+    cid = str(criterion_id or "").strip()
+    command = str(cmd or "").strip()
+    if not cid or not command:
+        return None
+    resolved_mode = resolve_check_mode(cid, mode)
+    normalized_kind = str(kind or "").strip() if isinstance(kind, str) else ""
+    if normalized_kind not in ("behavioral", "static"):
+        normalized_kind = ""
+    return {"cmd": command, "mode": resolved_mode, "kind": normalized_kind}
+
+
+def _approved_catalog_specs(
     contract: ProjectContract,
     tasks: Sequence[Mapping[str, Any]],
     target_row: Mapping[str, Any] | None = None,
     *,
     review_target: str = "",
     target_files: list[str] | None = None,
-) -> dict[str, str]:
-    """Host-approved `criterion_id -> cmd` map, scoped strictly to the reviewed target.
+) -> dict[str, dict[str, str]]:
+    """Host-approved `criterion_id -> (cmd, mode, kind)` map, scoped to the reviewed target.
 
-    Legacy (pre-`approved_checks`) packs resolve commands from the live contract, so this catalog
-    must never admit an UNRELATED task's acceptance criteria: a task-id review sees only the target
-    brief, and integration/live-workspace reviews see only the integrated write briefs.
+    Legacy (pre-`approved_check_specs`) packs resolve commands from the live contract, so this
+    catalog must never admit an UNRELATED task's acceptance criteria: a task-id review sees only the
+    target brief, and integration/live-workspace reviews see only the integrated write briefs.
     """
-    catalog: dict[str, str] = {}
+    catalog: dict[str, dict[str, str]] = {}
+
+    def add(criterion_id: Any, cmd: Any, mode: Any, kind: Any) -> None:
+        spec = _catalog_spec(str(criterion_id or ""), str(cmd or ""), mode, kind)
+        if spec is not None:
+            catalog.setdefault(str(criterion_id).strip(), spec)
+
     for spec in contract.verification.frozen_checks:
-        criterion_id = str(spec.id or "").strip()
-        cmd = str(spec.cmd or "").strip()
-        if criterion_id and cmd:
-            catalog.setdefault(criterion_id, cmd)
+        add(spec.id, spec.cmd, spec.mode, spec.kind)
     briefs: list[TaskBrief] = []
     scope = [str(name).strip() for name in (target_files or []) if str(name).strip()]
     if target_row is not None:
@@ -593,17 +974,28 @@ def _approved_catalog(
     for gate in contract.verification.path_gates:
         if scope and not scopes_overlap(gate.paths, scope):
             continue
-        criterion_id = str(gate.id or "").strip()
-        cmd = str(gate.cmd or "").strip()
-        if criterion_id and cmd:
-            catalog.setdefault(criterion_id, cmd)
+        add(gate.id, gate.cmd, gate.mode, gate.kind)
     for brief in briefs:
         for criterion in brief.acceptance_criteria:
-            criterion_id = str(criterion.id or "").strip()
-            cmd = (criterion.check or "").strip()
-            if criterion_id and cmd:
-                catalog.setdefault(criterion_id, cmd)
+            add(criterion.id, criterion.check, criterion.mode, criterion.kind)
     return catalog
+
+
+def _approved_catalog(
+    contract: ProjectContract,
+    tasks: Sequence[Mapping[str, Any]],
+    target_row: Mapping[str, Any] | None = None,
+    *,
+    review_target: str = "",
+    target_files: list[str] | None = None,
+) -> dict[str, str]:
+    """Legacy `criterion_id -> cmd` view of :func:`_approved_catalog_specs`."""
+    return {
+        criterion_id: spec["cmd"]
+        for criterion_id, spec in _approved_catalog_specs(
+            contract, tasks, target_row, review_target=review_target, target_files=target_files
+        ).items()
+    }
 
 
 def _requested_criteria(
@@ -613,6 +1005,7 @@ def _requested_criteria(
     findings: Sequence[ParsedFinding],
     review_verdict: str,
     contract: ProjectContract,
+    check_modes: Mapping[str, str] | None = None,
 ) -> list[str]:
     verdict = review_verdict.strip().lower()
     if verdict == "fail":
@@ -621,7 +1014,16 @@ def _requested_criteria(
         requested: list[str] = []
         for spec in contract.verification.frozen_checks:
             criterion_id = str(spec.id or "").strip()
-            if criterion_id and criterion_id not in requested:
+            if not criterion_id:
+                continue
+            # A pack-pinned `expect_red` check must never auto-run for a passing review; the mode is
+            # honored even when the live contract has since changed.
+            mode = (check_modes or {}).get(criterion_id) or resolve_check_mode(
+                criterion_id, spec.mode
+            )
+            if mode == "expect_red":
+                continue
+            if criterion_id not in requested:
                 requested.append(criterion_id)
         for criterion_id in extract_cited_criterion_ids(review_text, findings):
             if criterion_id not in requested:
@@ -691,6 +1093,10 @@ def _materialize_isolated_workspace(project_root: Path) -> Path:
             if rel_dir != Path("."):
                 target_dir.mkdir(parents=True, exist_ok=True)
             for name in filenames:
+                if name.casefold() == ".git":
+                    # A linked worktree's root `.git` is a FILE pointing at the real gitdir. Copying
+                    # it would let a replayed check (`git add`) mutate the real worktree index.
+                    continue
                 source = current / name
                 try:
                     if is_reparse_or_symlink(source) or not stat.S_ISREG(os.lstat(source).st_mode):
@@ -992,18 +1398,30 @@ def replay_cited_frozen_checks(
     frozen-test snapshot so tampered tests cannot fake a passing check.
     """
     contract = load_project_contract(project_root)
+    approved_specs = parse_approved_check_specs(review_meta)
     approved_checks = parse_approved_checks(review_meta)
+    pinned_modes = (
+        {criterion_id: spec.get("mode", "") for criterion_id, spec in approved_specs.items()}
+        if approved_specs is not None
+        else None
+    )
     requested = _requested_criteria(
         review_target=review_target,
         review_text=review_text,
         findings=findings,
         review_verdict=review_verdict,
         contract=contract,
+        check_modes=pinned_modes,
     )
     meta_state = str(review_meta.get("integration_state_id") or "").strip()
     meta_spec = str(review_meta.get("spec_digest") or "").strip()
     meta_diff = str(review_meta.get("diff_sha256") or "").strip()
-    meta_contract = str(review_meta.get("contract_sha256") or "").strip()
+    # `None` = legacy pack without the key (no check); `'none'`/`''` = pack had no contract.
+    if "contract_sha256" in review_meta:
+        raw_contract = review_meta.get("contract_sha256")
+        meta_contract: str | None = raw_contract if isinstance(raw_contract, str) else "none"
+    else:
+        meta_contract = None
     meta_target_files = parse_pack_file_list(review_meta, "target_diff_files")
     effective_review_paths = list(review_paths) if review_paths else None
 
@@ -1068,11 +1486,28 @@ def replay_cited_frozen_checks(
         if review_target not in ("integration", "workspace_diff")
         else None
     )
-    if approved_checks is not None:
-        # Pack-pinned commands only: never re-resolve a cited ID against live `.oh-bros.yaml`.
-        catalog = dict(approved_checks)
+    if approved_specs is not None:
+        # Pack-pinned commands AND semantics: never re-resolve a cited ID against the live contract.
+        catalog = {criterion_id: dict(spec) for criterion_id, spec in approved_specs.items()}
+    elif approved_checks is not None:
+        # Legacy pack: commands are pinned, but mode/kind must come from target-scoped metadata.
+        live_specs = _approved_catalog_specs(
+            contract,
+            tasks,
+            target_row=target_row,
+            review_target=review_target,
+            target_files=meta_target_files,
+        )
+        catalog = {}
+        for criterion_id, cmd in approved_checks.items():
+            live = live_specs.get(criterion_id, {})
+            catalog[criterion_id] = {
+                "cmd": cmd,
+                "mode": str(live.get("mode") or resolve_check_mode(criterion_id, None)),
+                "kind": str(live.get("kind") or ""),
+            }
     else:
-        catalog = _approved_catalog(
+        catalog = _approved_catalog_specs(
             contract,
             tasks,
             target_row=target_row,
@@ -1080,13 +1515,17 @@ def replay_cited_frozen_checks(
             target_files=meta_target_files,
         )
     target_brief = _brief_or_none(target_row) if target_row is not None else None
+
+    def _cmd_for(criterion_id: str) -> str:
+        return str(catalog.get(criterion_id, {}).get("cmd") or "")
+
     isolated_workspace: Path | None = None
     if review_target == "workspace_diff":
         if not _is_safe_exec_dir(project_root):
             return [
                 _receipt(
                     criterion_id,
-                    cmd=catalog.get(criterion_id, ""),
+                    cmd=catalog.get(criterion_id, {}).get("cmd", ""),
                     verdict="inconclusive",
                     meta_state=meta_state,
                     meta_spec=meta_spec,
@@ -1101,7 +1540,7 @@ def replay_cited_frozen_checks(
             return [
                 _receipt(
                     criterion_id,
-                    cmd=catalog.get(criterion_id, ""),
+                    cmd=catalog.get(criterion_id, {}).get("cmd", ""),
                     verdict="inconclusive",
                     meta_state=meta_state,
                     meta_spec=meta_spec,
@@ -1140,7 +1579,7 @@ def replay_cited_frozen_checks(
             return [
                 _receipt(
                     criterion_id,
-                    cmd=catalog.get(criterion_id, ""),
+                    cmd=catalog.get(criterion_id, {}).get("cmd", ""),
                     verdict="inconclusive",
                     meta_state=meta_state,
                     meta_spec=meta_spec,
@@ -1151,7 +1590,8 @@ def replay_cited_frozen_checks(
             ]
         receipts: list[ReviewReplayReceipt] = []
         for criterion_id in requested:
-            cmd = catalog.get(criterion_id, "")
+            spec = catalog.get(criterion_id, {})
+            cmd = str(spec.get("cmd") or "")
             if not cmd:
                 receipts.append(
                     _receipt(
@@ -1165,6 +1605,11 @@ def replay_cited_frozen_checks(
                     )
                 )
                 continue
+            check_mode = str(spec.get("mode") or resolve_check_mode(criterion_id, None))
+            raw_kind = str(spec.get("kind") or "")
+            pinned_kind: CheckKind | None = (
+                "behavioral" if raw_kind == "behavioral" else ("static" if raw_kind == "static" else None)
+            )
             if exec_cwd is None:
                 receipts.append(
                     _receipt(
@@ -1201,13 +1646,29 @@ def replay_cited_frozen_checks(
                     )
                 )
                 continue
+            effective_kind = classify_check_kind(cmd, explicit_kind=pinned_kind, excerpt=output)
             verdict: Literal["reproduced", "contradicted", "inconclusive"]
             if rc == TIMEOUT_EXIT_CODE or is_launch_failure(rc, output):
                 verdict = "inconclusive"
+            elif effective_kind == "vacuous":
+                # A no-op / zero-test command cannot carry evidence: it must never PASS a review,
+                # and on a failing review it can never prove the claimed failure either.
+                verdict = "contradicted" if not failing_review else "inconclusive"
             elif tampered_files and failing_review:
                 # A green cited check under a tampered tree proves nothing either way: tampering
                 # elsewhere can hide a real failure, so it must never be recorded as `reproduced`.
                 verdict = "reproduced" if rc != 0 else "inconclusive"
+            elif check_mode == "expect_red":
+                # `expect_red` inverts the exit-code semantics: a CLEAN RED exit means the check
+                # PASSED, while `rc == 0` means the expected failure did not occur (check FAILED).
+                check_passed = is_clean_red_exit(rc, output)
+                if failing_review:
+                    if check_passed:
+                        verdict = "contradicted"
+                    else:
+                        verdict = "reproduced" if rc == 0 else "inconclusive"
+                else:
+                    verdict = "reproduced" if check_passed else "contradicted"
             elif failing_review:
                 verdict = "reproduced" if rc != 0 else "contradicted"
             else:
@@ -1236,6 +1697,7 @@ def replay_cited_frozen_checks(
 
 __all__ = [
     "extract_cli_read_files",
+    "parse_approved_check_specs",
     "parse_approved_checks",
     "parse_pack_file_list",
     "replay_cited_frozen_checks",

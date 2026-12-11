@@ -14,7 +14,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from oh_bros.contracts import AcceptanceCriterion, AccessMode, TaskBrief
+from oh_bros.contracts import (
+    AcceptanceCriterion,
+    AccessMode,
+    CheckKind,
+    CheckMode,
+    TaskBrief,
+)
 from oh_bros.discovery.engine import resolve_host_native_family
 from oh_bros.paths import OhBrosPaths, resolve_paths
 from oh_bros.storage.artifacts import write_text_atomic
@@ -287,57 +293,96 @@ def compute_contract_sha256(project_root: Path) -> str:
     return ""
 
 
+def _check_spec(
+    criterion_id: str, cmd: str, mode: CheckMode | None, kind: CheckKind | None
+) -> dict[str, str] | None:
+    """One pinned `(cmd, mode, kind)` entry; `mode` is resolved exactly like verification does."""
+    cid = str(criterion_id or "").strip()
+    command = str(cmd or "").strip()
+    if not cid or not command:
+        return None
+    normalized_kind = str(kind or "").strip() if isinstance(kind, str) else ""
+    if normalized_kind not in ("behavioral", "static"):
+        normalized_kind = ""
+    return {
+        "cmd": command,
+        "mode": resolve_check_mode(cid, mode),
+        "kind": normalized_kind,
+    }
+
+
+def _task_scoped_approved_check_specs(
+    target_brief: TaskBrief,
+    contract: ProjectContract,
+    target_files: Sequence[str],
+) -> dict[str, dict[str, str]]:
+    """`{criterion_id: {cmd, mode, kind}}` for exactly the checks a task-scoped review may replay.
+
+    `expect_red` entries are deliberately kept: a FAILING review may cite one, and replay must then
+    invert its exit-code semantics. Auto-passing `workspace_diff` runs filter them out by mode.
+    """
+    specs: dict[str, dict[str, str]] = {}
+
+    def add(criterion_id: Any, cmd: Any, mode: Any, kind: Any) -> None:
+        spec = _check_spec(str(criterion_id or ""), str(cmd or ""), mode, kind)
+        if spec is not None:
+            specs.setdefault(str(criterion_id).strip(), spec)
+
+    for spec in contract.verification.frozen_checks:
+        add(spec.id, spec.cmd, spec.mode, spec.kind)
+    scope = [str(name).strip() for name in target_files if str(name).strip()]
+    scope.extend(str(name).strip() for name in target_brief.write_scope if str(name).strip())
+    for gate in contract.verification.path_gates:
+        if scope and not scopes_overlap(gate.paths, scope):
+            continue
+        add(gate.id, gate.cmd, gate.mode, gate.kind)
+    for criterion in target_brief.acceptance_criteria:
+        add(criterion.id, criterion.check, criterion.mode, criterion.kind)
+    return specs
+
+
 def _task_scoped_approved_checks(
     target_brief: TaskBrief,
     contract: ProjectContract,
     target_files: Sequence[str],
 ) -> dict[str, str]:
     """`{criterion_id: cmd}` for exactly the checks a task-scoped review may replay."""
-    catalog: dict[str, str] = {}
-    for spec in contract.verification.frozen_checks:
-        criterion_id = str(spec.id or "").strip()
-        cmd = str(spec.cmd or "").strip()
-        if criterion_id and cmd:
-            catalog.setdefault(criterion_id, cmd)
-    scope = [str(name).strip() for name in target_files if str(name).strip()]
-    scope.extend(str(name).strip() for name in target_brief.write_scope if str(name).strip())
-    for gate in contract.verification.path_gates:
-        if scope and not scopes_overlap(gate.paths, scope):
-            continue
-        criterion_id = str(gate.id or "").strip()
-        cmd = str(gate.cmd or "").strip()
-        if criterion_id and cmd:
-            catalog.setdefault(criterion_id, cmd)
-    for criterion in target_brief.acceptance_criteria:
-        criterion_id = str(criterion.id or "").strip()
-        cmd = (criterion.check or "").strip()
-        if criterion_id and cmd:
-            catalog.setdefault(criterion_id, cmd)
-    return catalog
+    return {
+        criterion_id: spec["cmd"]
+        for criterion_id, spec in _task_scoped_approved_check_specs(
+            target_brief, contract, target_files
+        ).items()
+    }
 
 
-def _merged_approved_checks(
+def _merged_approved_check_specs(
     integrated: Sequence[tuple[str, TaskBrief]],
     contract: ProjectContract,
     target_files: Sequence[str],
-) -> dict[str, str]:
-    """`merge_effective_checks(...)` for integration/live-workspace packs, pinned as `{id: cmd}`.
+) -> dict[str, dict[str, str]]:
+    """`merge_effective_checks(...)` for integration/live-workspace packs, pinned with semantics.
 
-    Mirrors `integrator._collect_integration_checks`: empty/`expect_red` criteria are skipped, identical
+    Mirrors `integrator._collect_integration_checks`: empty criteria are skipped, identical
     `(cmd, eff_mode, kind)` duplicates are merged, and a colliding NON-project task id is namespaced
     as `<task_id>:<ac.id>` so two normal integrated tasks can reuse `unit`/`ac-1` without tripping
-    `merge_effective_checks`'s `project_check_id_conflict`.
+    `merge_effective_checks`'s `project_check_id_conflict`. `expect_red` brief checks are excluded
+    from the merge (as upstream does) but ARE recorded in the specs catalog so a failing review can
+    replay them with inverted semantics; they are never in the backward-compatible `approved_checks`.
     """
     project_ids = {fc.id for fc in contract.verification.frozen_checks} | {
         gate.id for gate in contract.verification.path_gates
     }
     brief_checks: list[AcceptanceCriterion] = []
+    expect_red_checks: list[tuple[str, AcceptanceCriterion]] = []
     seen: dict[str, tuple[str, str, str]] = {}
     for task_id, brief in integrated:
         for ac in brief.acceptance_criteria:
             cmd = (ac.check or "").strip()
             eff_mode = resolve_check_mode(ac.id, ac.mode)
-            if not cmd or eff_mode == "expect_red":
+            if not cmd:
+                continue
+            if eff_mode == "expect_red":
+                expect_red_checks.append((task_id, ac))
                 continue
             candidate = ac
             signature = (cmd, eff_mode, ac.kind or "")
@@ -354,13 +399,37 @@ def _merged_approved_checks(
         contract,
         scope_paths=[str(name) for name in target_files if str(name).strip()] or None,
     )
-    catalog: dict[str, str] = {}
+    specs: dict[str, dict[str, str]] = {}
     for criterion in merged:
         criterion_id = str(criterion.id or "").strip()
-        cmd = (criterion.check or "").strip()
-        if criterion_id and cmd and resolve_check_mode(criterion.id, criterion.mode) != "expect_red":
-            catalog.setdefault(criterion_id, cmd)
-    return catalog
+        spec = _check_spec(criterion_id, str(criterion.check or ""), criterion.mode, criterion.kind)
+        if spec is not None:
+            specs.setdefault(criterion_id, spec)
+    for task_id, criterion in expect_red_checks:
+        criterion_id = str(criterion.id or "").strip()
+        if not criterion_id:
+            continue
+        if criterion_id in specs or criterion_id in project_ids:
+            criterion_id = f"{task_id}:{criterion_id}"
+        spec = _check_spec(criterion_id, str(criterion.check or ""), criterion.mode, criterion.kind)
+        if spec is not None:
+            specs.setdefault(criterion_id, spec)
+    return specs
+
+
+def _merged_approved_checks(
+    integrated: Sequence[tuple[str, TaskBrief]],
+    contract: ProjectContract,
+    target_files: Sequence[str],
+) -> dict[str, str]:
+    """Backward-compatible `{criterion_id: cmd}` view (no `expect_red` entries)."""
+    return {
+        criterion_id: spec["cmd"]
+        for criterion_id, spec in _merged_approved_check_specs(
+            integrated, contract, target_files
+        ).items()
+        if spec.get("mode") != "expect_red"
+    }
 
 
 def _sanitize_text(text: str) -> str:
@@ -1288,17 +1357,32 @@ def build_blind_review_pack(
     # snapshot, so a post-pack `.oh-bros.yaml` edit can never swap a check command behind a review.
     contract_root = Path(str(run_row["project_root"]))
     contract = load_project_contract(contract_root)
-    contract_sha256 = compute_contract_sha256(contract_root)
+    contract_sha256 = compute_contract_sha256(contract_root) or "none"
     if target in ("integration", "workspace_diff"):
-        approved_checks = _merged_approved_checks(selected_pairs, contract, target_diff_files)
+        approved_check_specs = _merged_approved_check_specs(
+            selected_pairs, contract, target_diff_files
+        )
+        approved_checks = {
+            criterion_id: spec["cmd"]
+            for criterion_id, spec in approved_check_specs.items()
+            if spec.get("mode") != "expect_red"
+        }
     elif selected_briefs:
-        approved_checks = _task_scoped_approved_checks(
+        approved_check_specs = _task_scoped_approved_check_specs(
             selected_briefs[0], contract, target_diff_files
         )
+        approved_checks = {
+            criterion_id: spec["cmd"]
+            for criterion_id, spec in approved_check_specs.items()
+        }
     else:
         approved_checks = {}
+        approved_check_specs = {}
     approved_checks_json = json.dumps(
         approved_checks, ensure_ascii=False, separators=(",", ":"), sort_keys=True
+    )
+    approved_check_specs_json = json.dumps(
+        approved_check_specs, ensure_ascii=False, separators=(",", ":"), sort_keys=True
     )
     context_body = ""
     context_chars = 0
@@ -1321,6 +1405,7 @@ def build_blind_review_pack(
         f"target_diff_files: {json.dumps(target_diff_files)}",
         f"p0_p1_omitted_files: {json.dumps(p0_p1_omitted_files)}",
         f"approved_checks: {approved_checks_json}",
+        f"approved_check_specs: {approved_check_specs_json}",
         f"contract_sha256: {contract_sha256}",
         f"context_chars: {context_chars}",
         f"context_truncated: {json.dumps(context_truncated)}",

@@ -1141,6 +1141,10 @@ def _record_native_review_read(payload: dict[str, Any]) -> None:
         if not candidate.is_absolute():
             candidate = Path(workspace_root) / candidate
         recorded_path = os.path.abspath(str(candidate))
+    elif not Path(os.path.expanduser(raw_path)).is_absolute():
+        # No declared workspace => a bare relative receipt has no verifiable source tree (it could
+        # be the reviewer's own base worktree). Fail closed instead of logging an unbound path.
+        return
     line = json.dumps(
         {"ts": _utc_now_iso(), "tool": tool_name, "path": recorded_path}, ensure_ascii=False
     ) + "\n"

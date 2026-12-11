@@ -478,6 +478,9 @@ def _trusted_read_paths(
         return []
     roots = _normalized_expected_roots(expected_root)
     bind_root = expected_root is not None
+    if bind_root and not roots:
+        # An explicitly bound but EMPTY root set can never verify any receipt: fail closed.
+        return []
     trusted: list[str] = []
     seen: set[str] = set()
     for raw in read_files:
@@ -494,7 +497,9 @@ def _trusted_read_paths(
             else:
                 normalized = _normalize_evidence_path(text)
         else:
-            if bind_root and _has_parent_traversal(text):
+            if bind_root:
+                # A bare relative receipt cannot be proven to belong to the reviewed tree (the
+                # reviewer's own base worktree could be its source), so it is never trusted.
                 continue
             normalized = _normalize_evidence_path(text)
         if normalized and normalized not in seen:

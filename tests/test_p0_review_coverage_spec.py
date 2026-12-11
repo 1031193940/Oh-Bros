@@ -544,8 +544,18 @@ def test_expected_root_binds_absolute_read_receipts(tmp_path):
     assert rejected.coverage_ok is False
     assert rejected.uncovered_diff_files == ["src/app.py"]
 
+    # A bound root means bare relative receipts are UNVERIFIABLE (their source tree is unknown):
+    # they must never be credited, even when the relative text looks target-relative.
     relative = evaluate_review_evidence(text, read_files=["src/app.py"], expected_root=str(root), **common)
-    assert relative.effective_verdict == "pass"
+    assert relative.effective_verdict == "unverified"
+    assert relative.coverage_ok is False
+    assert relative.uncovered_diff_files == ["src/app.py"]
+
+    # An explicitly bound but EMPTY root set fails closed: nothing can be verified inside it.
+    empty_root = evaluate_review_evidence(text, read_files=[inside], expected_root=[], **common)
+    assert empty_root.effective_verdict == "unverified"
+    assert empty_root.coverage_ok is False
+    assert empty_root.uncovered_diff_files == ["src/app.py"]
 
     # Backward compatibility: without `expected_root`, absolute receipts keep working.
     legacy = evaluate_review_evidence(text, read_files=[outside], **common)
@@ -833,6 +843,34 @@ def test_no_task_and_no_workspace_records_nothing(tmp_path, paths):
     assert not log_path.exists()
 
 
+def test_relative_read_without_workspace_root_is_not_recorded(tmp_path, paths):
+    """A bare relative receipt has no verifiable source tree: fail closed (never log it unbound)."""
+    from oh_bros.hooks_cmd import HOST_READ_FILES_NAME, handle_post_tool, load_host_read_files
+
+    task_id = _native_review_task(
+        tmp_path, run_id="hooks-unbound-relative", request_id="unbound-relative"
+    )
+    attempt_dir = paths.runs_dir / "hooks-unbound-relative" / "tasks" / task_id / "a1"
+    handle_post_tool(
+        {
+            "task_id": f"[oh-bros task={task_id}]",
+            "toolCall": {"name": "read_file", "args": {"Path": "src/app.py"}},
+        }
+    )
+    assert not (attempt_dir / HOST_READ_FILES_NAME).exists()
+
+    # An ABSOLUTE receipt is self-describing, so it is still recorded without a workspace root.
+    absolute = _workspace_read(tmp_path, "src/app.py")
+    handle_post_tool(
+        {
+            "task_id": f"[oh-bros task={task_id}]",
+            "toolCall": {"name": "read_file", "args": {"Path": absolute}},
+        }
+    )
+    assert load_host_read_files(attempt_dir) == [absolute]
+
+
+
 def test_two_concurrent_reviews_without_task_token_record_nothing(tmp_path, paths):
     from oh_bros.hooks_cmd import HOST_READ_FILES_NAME, handle_post_tool
 
@@ -1005,6 +1043,51 @@ def test_pack_pins_target_scoped_approved_checks_and_contract_sha(tmp_path, path
         "PG-IN": "gate-in",
     }
     assert meta["contract_sha256"] == hashlib.sha256(contract_file.read_bytes()).hexdigest()
+
+
+def test_pack_pins_approved_check_specs_with_mode_and_kind(tmp_path, paths):
+    """Every pinned check carries `(cmd, mode, kind)`; `expect_red` is replayable but auto-pass-excluded."""
+    from oh_bros.quality import blind_review as blind
+
+    contract = _contract(
+        [
+            {"id": "FZ", "cmd": "frozen-cmd"},
+            {"id": "RED", "cmd": "red-cmd", "mode": "expect_red", "kind": "behavioral"},
+        ]
+    )
+    (tmp_path / ".oh-bros.yaml").write_text(json.dumps(contract), encoding="utf-8")
+    ledger, _task_id = _task_with_diff(tmp_path, ["src/app.py"], ["a"], request_id="specs")
+
+    built = blind.build_blind_review_pack(
+        RUN, target="workspace_diff", ledger=ledger, paths=paths, include_context_pack=False
+    )
+    meta = blind.parse_blind_review_pack_metadata(built.pack_path)
+
+    specs = json.loads(meta["approved_check_specs"])
+    assert specs["FZ"] == {"cmd": "frozen-cmd", "mode": "no_regression", "kind": ""}
+    assert specs["RED"] == {"cmd": "red-cmd", "mode": "expect_red", "kind": "behavioral"}
+    # Backward-compatible command-only catalog never auto-runs an `expect_red` check.
+    approved = json.loads(meta["approved_checks"])
+    assert approved["FZ"] == "frozen-cmd"
+    assert "RED" not in approved
+
+
+def test_pack_without_contract_pins_contract_sha256_none(tmp_path, paths):
+    """No `.oh-bros.yaml` at pack time is recorded explicitly as `none`, never as an empty string."""
+    from oh_bros.quality import blind_review as blind
+
+    ledger = _ledger()
+    ledger.ensure_run("p0-review-no-contract", str(tmp_path))
+    built = blind.build_blind_review_pack(
+        "p0-review-no-contract",
+        target="workspace_diff",
+        ledger=ledger,
+        paths=paths,
+        include_context_pack=False,
+    )
+    meta = blind.parse_blind_review_pack_metadata(built.pack_path)
+    assert meta["contract_sha256"] == "none"
+    assert "approved_check_specs" in meta
 
 
 def test_workspace_diff_pack_approved_checks_are_merged_and_target_scoped(tmp_path, paths):
