@@ -9,6 +9,7 @@ import os
 import stat
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -18,9 +19,12 @@ from oh_bros.paths import OhBrosPaths, resolve_paths
 from oh_bros.runner import execute_task
 from oh_bros.setup_cmd import (
     PLUGIN_SKILL_NAMES,
+    _copy_plugin_assets,
     _remove_legacy_skill_dir,
+    _supports_posix_fd_bound_write,
     _win32_paths_exact_equal,
     _write_plugin_text,
+    _write_plugin_text_dirfd,
     clean_safe_worktrees,
     run_setup,
     run_uninstall,
@@ -875,3 +879,191 @@ def test_clean_stale_ledger_symlink_unregistered_dash_t_and_cancelled_write(tmp_
     assert (personal / "secret.txt").read_text(encoding="utf-8") == "mine"
     assert (archive / "notes.txt").read_text(encoding="utf-8") == "keep"
     assert (cancelled_wt / "wip.py").read_text(encoding="utf-8") == "x = 1\n"
+
+
+def test_supports_posix_fd_bound_write_cpython312_capability_set() -> None:
+    cap312 = {os.open, os.rename, os.mkdir, os.unlink, os.rmdir, os.stat}
+    assert _supports_posix_fd_bound_write(
+        platform_name="linux", supports_dir_fd=cap312, has_nofollow=True, has_directory=True
+    )
+    assert not _supports_posix_fd_bound_write(
+        platform_name="linux", supports_dir_fd=cap312 - {os.rename}, has_nofollow=True, has_directory=True
+    )
+    assert not _supports_posix_fd_bound_write(
+        platform_name="win32", supports_dir_fd=cap312, has_nofollow=True, has_directory=True
+    )
+    assert not _supports_posix_fd_bound_write(
+        platform_name="linux", supports_dir_fd=cap312, has_nofollow=False, has_directory=True
+    )
+
+
+def test_run_setup_global_env_var_refuses_symlink_without_injected_paths(tmp_path: Path, monkeypatch) -> None:
+    real_target = tmp_path / "real_env_target"
+    real_target.mkdir()
+    alias = tmp_path / "env_alias"
+    try:
+        _make_dir_link(real_target, alias)
+    except OSError as exc:
+        pytest.skip(f"OS denied dir link creation: {exc}")
+
+    monkeypatch.setenv("OH_BROS_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("OH_BROS_CONFIG_DIR", str(tmp_path / "config"))
+    monkeypatch.setenv("OH_BROS_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv("OH_BROS_GLOBAL_PLUGIN_DIR", str(alias / "plugins" / "oh-bros"))
+    assert resolve_paths().global_plugin_dir == alias / "plugins" / "oh-bros"
+
+    with pytest.raises(OSError, match="Refusing to write plugin asset"):
+        run_setup(host="antigravity", scope="global", probe=False)
+    assert list(real_target.iterdir()) == []
+
+
+def test_run_setup_project_refuses_symlink_project_dir(tmp_path: Path, monkeypatch) -> None:
+    real_proj = tmp_path / "real_proj"
+    real_proj.mkdir()
+    symlink_proj = tmp_path / "symlink_proj"
+    try:
+        _make_dir_link(real_proj, symlink_proj)
+    except OSError as exc:
+        pytest.skip(f"OS denied dir link creation: {exc}")
+
+    monkeypatch.setenv("OH_BROS_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("OH_BROS_CONFIG_DIR", str(tmp_path / "config"))
+    monkeypatch.setenv("OH_BROS_CACHE_DIR", str(tmp_path / "cache"))
+    with pytest.raises(OSError, match="Refusing to write plugin asset"):
+        run_setup(host="antigravity", scope="project", project_dir=symlink_proj, probe=False)
+    assert list(real_proj.iterdir()) == []
+
+
+def test_global_setup_refuses_outer_symlink_above_config_and_plugin_dir(tmp_path: Path) -> None:
+    real_outer = tmp_path / "real_outer"
+    real_outer.mkdir()
+    outer_link = tmp_path / "outer_link"
+    try:
+        _make_dir_link(real_outer, outer_link)
+    except OSError as exc:
+        pytest.skip(f"OS denied dir link creation: {exc}")
+
+    paths = OhBrosPaths(
+        data_dir=tmp_path / "data",
+        config_dir=outer_link / "sub" / "config",
+        cache_dir=tmp_path / "cache",
+        db_path=tmp_path / "data" / "oh-bros.sqlite",
+        runs_dir=tmp_path / "data" / "runs",
+        default_worktree_root=tmp_path / "wt",
+        global_plugin_dir=outer_link / "sub" / "plugins" / "oh-bros",
+    )
+    with pytest.raises(OSError, match="Refusing to write plugin asset"):
+        run_setup(host="antigravity", scope="global", probe=False, paths=paths)
+    assert not (real_outer / "sub" / "plugins").exists()
+
+    with pytest.raises(OSError, match="Refusing to write plugin asset"):
+        _copy_plugin_assets(
+            paths.global_plugin_dir,
+            mcp_cmd="x", mcp_args=[], cli_path="x", py_exe="x",
+            anchor_root=outer_link / "sub",
+        )
+    assert not (real_outer / "sub" / "plugins").exists()
+
+
+def test_setup_preflight_writes_zero_assets_when_skills_is_hostile_link(tmp_path: Path) -> None:
+    paths = _test_paths(tmp_path, tmp_path / "plugins" / "oh-bros")
+    plugin_dir = paths.global_plugin_dir
+    plugin_dir.mkdir(parents=True)
+    external = tmp_path / "external_preflight"
+    external.mkdir()
+    try:
+        _make_dir_link(external, plugin_dir / "skills")
+    except OSError as exc:
+        pytest.skip(f"OS denied dir link creation: {exc}")
+
+    with pytest.raises(OSError, match="Refusing to write plugin asset"):
+        run_setup(host="antigravity", scope="global", probe=False, paths=paths)
+    for rel in ("plugin.json", "hook_shim.py", "rules/AGENTS.md", "mcp_config.json", "hooks.json"):
+        assert not (plugin_dir / rel).exists()
+    assert list(external.iterdir()) == []
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Win32 read-only hard-link protection is win32-only")
+def test_win32_legacy_cleanup_refuses_readonly_hard_linked_file(tmp_path: Path) -> None:
+    paths = _test_paths(tmp_path, tmp_path / "plugins" / "oh-bros")
+    outside = tmp_path / "outside_ro.txt"
+    outside.write_text("keep ro\n", encoding="utf-8")
+    legacy_dir = paths.global_plugin_dir / "skills" / "review"
+    legacy_dir.mkdir(parents=True)
+    linked = legacy_dir / "linked_ro.txt"
+    try:
+        os.link(outside, linked)
+    except OSError as exc:
+        pytest.skip(f"Filesystem denied hard link creation: {exc}")
+    os.chmod(outside, stat.S_IREAD)
+    try:
+        with pytest.raises(OSError, match="hard-linked legacy file"):
+            run_setup(host="antigravity", scope="global", probe=False, paths=paths)
+        assert not (os.lstat(outside).st_mode & stat.S_IWRITE)
+        assert linked.exists() and outside.read_text(encoding="utf-8") == "keep ro\n"
+    finally:
+        os.chmod(outside, stat.S_IWRITE)
+
+
+def test_posix_write_plugin_text_dirfd_preserves_mode_and_uses_dirfd_replace(tmp_path: Path, monkeypatch) -> None:
+    written = bytearray()
+    fchmod_calls: list[tuple[int, int]] = []
+    replace_calls: list[tuple[str, str, int | None, int | None]] = []
+
+    class _FakeFile:
+        def __enter__(self) -> _FakeFile:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            pass
+
+        def write(self, data: bytes) -> int:
+            written.extend(data)
+            return len(data)
+
+    monkeypatch.setattr(os, "O_NOFOLLOW", 0x20000, raising=False)
+    monkeypatch.setattr(os, "O_DIRECTORY", 0x10000, raising=False)
+    monkeypatch.setattr(os, "lstat", lambda name, *, dir_fd=None: SimpleNamespace(st_mode=stat.S_IFREG | 0o600))
+    monkeypatch.setattr(os, "open", lambda name, flags, mode=0o777, *, dir_fd=None: 42)
+    monkeypatch.setattr(os, "fchmod", lambda fd, mode: fchmod_calls.append((fd, mode)), raising=False)
+    monkeypatch.setattr(os, "fdopen", lambda fd, mode="r": _FakeFile())
+    monkeypatch.setattr(
+        os,
+        "replace",
+        lambda src, dst, *, src_dir_fd=None, dst_dir_fd=None: replace_calls.append((src, dst, src_dir_fd, dst_dir_fd)),
+    )
+
+    _write_plugin_text_dirfd(tmp_path, tmp_path / "plugin.json", [], b'{"ok": true}\n', dest_fd=10)
+    assert fchmod_calls == [(42, 0o600)]
+    assert bytes(written) == b'{"ok": true}\n'
+    assert len(replace_calls) == 1 and replace_calls[0][1:] == ("plugin.json", 10, 10)
+    assert replace_calls[0][0].startswith(".oh-bros-tmp-")
+
+
+def test_clean_safe_worktrees_does_not_report_removed_when_lstat_raises_permission_error(
+    tmp_path: Path, monkeypatch
+) -> None:
+    paths = _test_paths(tmp_path, tmp_path / "plugins" / "oh-bros")
+    orphan = paths.default_worktree_root / "oh-bros--t-0000000077"
+    orphan.mkdir(parents=True)
+    (orphan / "a.txt").write_text("locked", encoding="utf-8")
+
+    real_lstat = os.lstat
+    attempted = {"flag": False}
+
+    def noop_remove(target: Path) -> None:
+        attempted["flag"] = True
+
+    def fake_lstat(path, *args, **kwargs):
+        if attempted["flag"] and Path(path) == orphan:
+            raise PermissionError("simulated lstat permission denied")
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr("oh_bros.setup_cmd._safe_remove_tree", noop_remove)
+    monkeypatch.setattr(os, "lstat", fake_lstat)
+    res = clean_safe_worktrees(paths, remove_empty_default_root=False)
+    assert res["ok"] is True and attempted["flag"] is True
+    assert str(orphan) not in res["removed"]
+    assert str(orphan) in res["skipped"]
+    assert res["approx_mb_freed"] == 0.0
+    assert real_lstat(orphan) is not None

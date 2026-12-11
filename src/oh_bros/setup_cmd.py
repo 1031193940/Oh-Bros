@@ -11,7 +11,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from contextlib import closing, contextmanager, suppress
 from datetime import datetime, timezone
 from importlib import resources
@@ -84,14 +84,62 @@ def _assert_no_reparse_on_write_path(dest_dir: Path, target: Path) -> None:
             raise OSError(f"Refusing to write plugin asset through symlink/reparse path: {comp}")
 
 
+def _is_macos_os_root_symlink(comp: Path) -> bool:
+    """Allow only macOS's standard root OS symlinks (`/tmp`, `/var`, `/etc` -> `private/*`)."""
+    if sys.platform != "darwin" or comp not in (Path("/tmp"), Path("/var"), Path("/etc")):
+        return False
+    try:
+        target = os.readlink(comp)
+    except OSError:
+        return False
+    return target in (f"private/{comp.name}", f"/private/{comp.name}")
+
+
+def _assert_no_reparse_ancestors(path: Path) -> None:
+    """Fail closed if any existing ancestor from filesystem root down to `path` is a symlink/reparse point."""
+    abs_path = Path(os.path.abspath(str(path)))
+    cur = Path(abs_path.anchor)
+    for part in abs_path.relative_to(cur).parts:
+        cur = cur / part
+        try:
+            os.lstat(cur)
+        except FileNotFoundError:
+            break
+        except OSError as exc:
+            raise OSError(f"Refusing to write plugin asset through unverified path: {cur}") from exc
+        try:
+            flagged = is_reparse_or_symlink(cur)
+        except OSError as exc:
+            raise OSError(f"Refusing to write plugin asset through symlink/reparse path: {cur}") from exc
+        if flagged and not _is_macos_os_root_symlink(cur):
+            raise OSError(f"Refusing to write plugin asset through symlink/reparse path: {cur}")
+
+
+def _supports_posix_fd_bound_write(
+    *,
+    platform_name: str = sys.platform,
+    supports_dir_fd: Collection[object] | None = None,
+    has_nofollow: bool | None = None,
+    has_directory: bool | None = None,
+) -> bool:
+    """Return True when POSIX `dir_fd` + `O_NOFOLLOW`/`O_DIRECTORY` primitives are available.
+
+    CPython 3.12 registers `HAVE_RENAMEAT` on `os.rename` only (not `os.replace`), even though
+    `os.replace` shares `renameat` and accepts `src_dir_fd`/`dst_dir_fd`."""
+    if platform_name == "win32":
+        return False
+    if has_nofollow is None:
+        has_nofollow = hasattr(os, "O_NOFOLLOW")
+    if has_directory is None:
+        has_directory = hasattr(os, "O_DIRECTORY")
+    if not (has_nofollow and has_directory):
+        return False
+    supported = getattr(os, "supports_dir_fd", frozenset()) if supports_dir_fd is None else supports_dir_fd
+    return {os.open, os.rename, os.mkdir, os.unlink, os.rmdir, os.stat}.issubset(supported)
+
+
 # POSIX fd-bound writes: `dir_fd` + O_NOFOLLOW bind resolution to an open directory descriptor.
-_FD_BOUND_WRITE = (
-    sys.platform != "win32"
-    and hasattr(os, "O_NOFOLLOW")
-    and hasattr(os, "O_DIRECTORY")
-    and os.open in getattr(os, "supports_dir_fd", frozenset())
-    and os.replace in getattr(os, "supports_dir_fd", frozenset())
-)
+_FD_BOUND_WRITE = _supports_posix_fd_bound_write()
 
 
 def _posix_dir_flags() -> int:
@@ -253,6 +301,7 @@ def _write_plugin_text_dirfd(
                 os.close(parent_fd)
             parent_fd = nxt
             owns_parent = True
+        existing_mode: int | None = None
         try:
             existing_st = os.lstat(target.name, dir_fd=parent_fd)
         except FileNotFoundError:
@@ -260,15 +309,19 @@ def _write_plugin_text_dirfd(
         else:
             if stat.S_ISLNK(existing_st.st_mode):
                 raise OSError(f"Refusing to write plugin asset through symlink/reparse path: {target}")
+            existing_mode = stat.S_IMODE(existing_st.st_mode)
         tmp_name = f".oh-bros-tmp-{secrets.token_hex(6)}"
         out_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow | cloexec
         out_fd = os.open(tmp_name, out_flags, 0o644, dir_fd=parent_fd)
         created_tmp = True
         try:
             try:
+                fchmod = getattr(os, "fchmod", None)
+                if existing_mode is not None and fchmod is not None:
+                    fchmod(out_fd, existing_mode)
                 f = os.fdopen(out_fd, "wb")
             except Exception:
-                os.close(out_fd)  # fdopen failed -> close exactly once (no double-close)
+                os.close(out_fd)  # fchmod/fdopen failed -> close exactly once (no double-close)
                 raise
             with f:
                 f.write(data)
@@ -335,9 +388,9 @@ def _remove_dirfd_children(dir_fd: int, dir_flags: int) -> None:
                 _remove_dirfd_children(child_fd, dir_flags)
                 if not os.path.samestat(os.lstat(name, dir_fd=dir_fd), os.fstat(child_fd)):
                     raise OSError(f"Refusing rmdir after directory entry changed: {name}")
+                os.rmdir(name, dir_fd=dir_fd)
             finally:
                 os.close(child_fd)
-            os.rmdir(name, dir_fd=dir_fd)
 
 
 def _remove_win32_verified_dir_tree(cur: Path, expected_cur: Path) -> None:
@@ -355,10 +408,15 @@ def _remove_win32_verified_dir_tree(cur: Path, expected_cur: Path) -> None:
             else:
                 try:
                     os.unlink(ep)
-                except PermissionError:
+                except PermissionError as exc:
                     if is_reparse_or_symlink(ep):
                         _unlink_reparse_only(ep)
                     else:
+                        st = os.lstat(ep)
+                        if st.st_nlink > 1:
+                            raise OSError(
+                                f"Refusing to clear read-only attribute on hard-linked legacy file: {ep}"
+                            ) from exc
                         os.chmod(ep, stat.S_IWRITE)
                         os.unlink(ep)
         if getattr(os.lstat(cur), "st_file_attributes", 0) & 0x1:
@@ -389,9 +447,9 @@ def _remove_legacy_skill_dir(dest_dir: Path, legacy: str, *, dest_real: Path, de
                         raise OSError(
                             f"Refusing rmdir after legacy skill directory changed: {dest_dir / 'skills' / legacy}"
                         )
+                    os.rmdir(legacy, dir_fd=skills_fd)
                 finally:
                     os.close(legacy_fd)
-                os.rmdir(legacy, dir_fd=skills_fd)
             finally:
                 os.close(skills_fd)
         finally:
@@ -430,8 +488,10 @@ def _open_prepared_plugin_root(
     """Create/verify `dest_dir` (checking ancestors from `anchor_root` when given) and hold its
     verified root fd/handle open across all plugin writes and legacy cleanup."""
     if anchor_root is None:
+        _assert_no_reparse_ancestors(dest_dir)
         _assert_no_reparse_on_write_path(dest_dir, dest_dir)
         dest_dir.mkdir(parents=True, exist_ok=True)
+        _assert_no_reparse_ancestors(dest_dir)
         _assert_no_reparse_on_write_path(dest_dir, dest_dir)
         dest_real = dest_dir.resolve()
         if _FD_BOUND_WRITE:
@@ -449,9 +509,11 @@ def _open_prepared_plugin_root(
             return
         raise OSError("Refusing plugin directory setup on platform lacking handle-bound primitives.")
 
+    _assert_no_reparse_ancestors(anchor_root)
     _assert_no_reparse_on_write_path(anchor_root, dest_dir)
     if not anchor_root.exists():
         anchor_root.mkdir(parents=True, exist_ok=True)
+        _assert_no_reparse_ancestors(anchor_root)
         _assert_no_reparse_on_write_path(anchor_root, anchor_root)
     anchor_real = anchor_root.resolve()
     components = _write_path_components(anchor_root, dest_dir)[1:]
@@ -543,13 +605,17 @@ def _copy_plugin_assets_locked(
     _ = (cli_path, paths)
     plugin_root = resources.files("oh_bros.assets").joinpath("plugin")
 
-    # Copy static markdown/json/python assets
-    for rel in (
+    static_rels = (
         "plugin.json",
         "hook_shim.py",
         "rules/AGENTS.md",
         *(f"skills/{name}/SKILL.md" for name in PLUGIN_SKILL_NAMES),
-    ):
+    )
+    for rel in (*static_rels, "mcp_config.json", "hooks.json"):
+        _assert_no_reparse_on_write_path(dest_dir, dest_dir / rel)
+
+    # Copy static markdown/json/python assets
+    for rel in static_rels:
         src = plugin_root.joinpath(rel)
         # `_write_plugin_text` validates the FULL write path and binds the write to it.
         _write_plugin_text(
@@ -706,11 +772,18 @@ def run_setup(
 
     if host == "antigravity":
         if scope == "project":
-            base = (project_dir or Path.cwd()).resolve()
+            raw_base = (
+                Path(os.path.abspath(os.path.expanduser(str(project_dir))))
+                if project_dir is not None
+                else Path.cwd()
+            )
+            _assert_no_reparse_ancestors(raw_base)
+            base = raw_base.resolve()
             plugin_dir = base / ".agents" / "plugins" / APP_NAME
             anchor_root: Path | None = base
         else:
             plugin_dir = paths.global_plugin_dir
+            _assert_no_reparse_ancestors(plugin_dir)
             anchor_root = _resolve_global_anchor_root(plugin_dir, paths.config_dir)
         _copy_plugin_assets(
             plugin_dir,
@@ -1069,10 +1142,23 @@ def _unlink_reparse_only(path: Path) -> None:
             os.rmdir(path)
 
 
+def _path_still_exists_strict(path: Path) -> bool:
+    """Return False ONLY when `os.lstat(path)` confirms FileNotFoundError (fail closed on other OSError)."""
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
 def _safe_remove_tree(target: Path) -> None:
     """Remove `target` without ever descending into symlinks or Windows NTFS junctions."""
+    if not _path_still_exists_strict(target):
+        return
     try:
-        if not os.path.lexists(target) or is_reparse_or_symlink(target):
+        if is_reparse_or_symlink(target):
             return
     except OSError:
         return
@@ -1250,7 +1336,7 @@ def clean_safe_worktrees(
             skipped.append(path_str)
 
     for root in roots:
-        if not os.path.lexists(root):
+        if not _path_still_exists_strict(root):
             continue
         root_lex, root_real = _path_forms(root)
         if (
@@ -1295,7 +1381,7 @@ def clean_safe_worktrees(
 
             entry_size = _dir_size_no_follow(entry)
             _safe_remove_tree(entry)
-            if not os.path.lexists(entry):
+            if not _path_still_exists_strict(entry):
                 removed.append(str(entry))
                 bytes_freed += entry_size
             else:
