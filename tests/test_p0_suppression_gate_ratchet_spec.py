@@ -1378,3 +1378,210 @@ def test_owd_dependency_escape_still_excuses_non_gate_dependency_manifest():
     )
     assert owd is None
 
+
+# ── R4 fix 1: A8 must not net away YAML scope-widening ──────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "path,old,new,kind",
+    [
+        (
+            ".github/workflows/ci.yml",
+            "jobs:\n  build:\n    steps:\n      - run: make\n        continue-on-error: true",
+            "jobs:\n  build:\n    continue-on-error: true\n    steps:\n      - run: make",
+            "continue_on_error",
+        ),
+        (
+            ".gitlab-ci.yml",
+            "lint:\n  script: make\n  rules:\n    - when: always\n      allow_failure: true",
+            "lint:\n  allow_failure: true\n  script: make\n  rules:\n    - when: always",
+            "allow_failure",
+        ),
+    ],
+)
+def test_a8_yaml_scope_widening_to_shallower_indent_is_never_netted(path, old, new, kind):
+    """Deleting a deep step-level soft-fail must not cancel a shallower job-level addition."""
+    outcome = _ratchet(_diff(old, new, path))
+    assert outcome.risk_after == RiskLevel.HIGH
+    assert "A8" in outcome.matched_triggers
+    signal = next(signal for signal in outcome.gate_erosion_signals if signal["kind"] == kind)
+    assert signal["file"] == path
+    assert signal["text"].strip() in {"continue-on-error: true", "allow_failure: true"}
+
+
+@pytest.mark.parametrize(
+    "path,old,new",
+    [
+        (
+            ".github/workflows/ci.yml",
+            "jobs:\n  build:\n    continue-on-error: true\n    steps:\n      - run: make",
+            "jobs:\n  build:\n    steps:\n      - run: make\n        continue-on-error: true",
+        ),
+        (
+            ".gitlab-ci.yml",
+            "lint:\n  allow_failure: true\n  script: make",
+            "lint:\n  script: make\n  nested:\n    allow_failure: true",
+        ),
+    ],
+)
+def test_a8_yaml_scope_narrowing_to_deeper_indent_stays_neutral(path, old, new):
+    """Moving an existing soft-fail to the SAME or a deeper scope is still a pure move."""
+    outcome = _ratchet(_diff(old, new, path))
+    assert "A8" not in outcome.matched_triggers
+    assert outcome.gate_erosion_signals == []
+
+
+def test_a8_yaml_tab_and_deeper_indent_expansion_stays_neutral():
+    # Tabs are expanded before comparison: a tab-indented removal at the same logical scope still
+    # cancels a deeper re-indentation.
+    old = "jobs:\n\tsteps:\n\t\tcontinue-on-error: true"
+    new = "jobs:\n\tsteps:\n\t\t\tcontinue-on-error: true"
+    outcome = _ratchet(_diff(old, new, ".github/workflows/ci.yml"))
+    assert "A8" not in outcome.matched_triggers
+
+
+# ── R4 fix 2: deletion-only triple-quote removal activates a Python suppression ──────────────
+
+
+@pytest.mark.parametrize(
+    "suppression,kind",
+    [
+        ("# flake8: noqa", "flake8_noqa"),
+        ("# noqa", "noqa"),
+        ("# type: ignore", "type_ignore"),
+    ],
+)
+def test_a7_deletion_only_triple_quote_removal_activates_suppression(
+    tmp_path, suppression, kind
+):
+    old = f'"""\n{suppression}\n"""\nvalue = 1\n'
+    new = f"{suppression}\nvalue = 1\n"
+    _write(tmp_path, "pkg/mod.py", new)
+    patch = _diff(old, new, "pkg/mod.py")
+    added_body_lines = [
+        line for line in patch.splitlines() if line.startswith("+") and not line.startswith("+++")
+    ]
+    # The context line with the suppression already existed: the diff only deletes `\"\"\"`.
+    assert added_body_lines == []
+
+    outcome = _ratchet(patch, project_root=tmp_path, changed_files=["pkg/mod.py"])
+    assert "A7" in outcome.matched_triggers
+    assert outcome.risk_after == RiskLevel.HIGH
+    assert len(outcome.gate_erosion_signals) == 1
+    signal = outcome.gate_erosion_signals[0]
+    assert signal["kind"] == kind
+    assert signal["blanket"] is True
+    assert signal["line"] == 1
+    assert signal["file"] == "pkg/mod.py"
+
+
+def test_a7_deletion_only_removed_real_comment_is_not_an_addition(tmp_path):
+    _write(tmp_path, "pkg/mod.py", "value = 1\n")
+    outcome = _ratchet(
+        _diff("# noqa\nvalue = 1", "value = 1"),
+        project_root=tmp_path,
+        changed_files=["pkg/mod.py"],
+    )
+    assert "A7" not in outcome.matched_triggers
+    assert outcome.gate_erosion_signals == []
+
+
+def test_a7_deletion_only_activation_falls_back_without_project_root():
+    # No on-disk post-image: the diff-only fallback is kept and cannot see the activation, but it
+    # must never crash or fabricate a removal-side suppression.
+    patch = _diff('"""\n# noqa\n"""\nvalue = 1', "# noqa\nvalue = 1")
+    outcome = _ratchet(patch)
+    assert "A7" not in outcome.matched_triggers
+
+
+# ── R4 fix 3: A8 gate surfaces fail closed on uninspectable/missing diff evidence ───────────
+
+
+def _binary_section(path: str) -> str:
+    return f"diff --git a/{path} b/{path}\nBinary files a/{path} and b/{path} differ\n"
+
+
+@pytest.mark.parametrize("risk", [RiskLevel.MEDIUM, RiskLevel.HIGH, RiskLevel.CRITICAL])
+@pytest.mark.parametrize(
+    "gate_path", [".github/workflows/ci.yml", "package.json", "Makefile", "pyproject.toml"]
+)
+@pytest.mark.parametrize("diff_mode", ["none", "empty", "zero_byte_artifact"])
+def test_owd_non_low_gate_surface_missing_or_empty_diff_fails_closed(
+    risk, gate_path, diff_mode, tmp_path
+):
+    brief = TaskBrief(
+        goal="update gate",
+        risk=risk,
+        access=AccessMode.WRITE,
+        write_scope=[gate_path],
+        # Dependency escape may excuse S7, but never missing A8 evidence for a gate surface.
+        allow_dependency_changes=True,
+    )
+    observed_kwargs: dict[str, Any] = {"diff_files": [gate_path]}
+    diff_text: str | None = None
+    if diff_mode == "empty":
+        diff_text = ""
+    elif diff_mode == "zero_byte_artifact":
+        artifact = tmp_path / "empty.patch"
+        artifact.write_text("", encoding="utf-8")
+        observed_kwargs["diff_artifact_ref"] = str(artifact)
+
+    owd = detect_one_way_door(
+        task_row={"task_id": "t-gate-missing", "state": TaskState.SUCCEEDED.value},
+        observed=_obs(**observed_kwargs),
+        brief=brief,
+        # Fully contracted: evidence may not be waved away for an uninspected gate surface.
+        contract_paths=[gate_path],
+        diff_text=diff_text,
+    )
+    assert owd is not None and owd.reason == "uncontracted_api_or_security"
+    assert owd.escalation_payload.get("missing_diff_evidence") is True
+    assert gate_path in owd.escalation_payload.get("uncovered_paths", [])
+
+
+@pytest.mark.parametrize("risk", [RiskLevel.MEDIUM, RiskLevel.HIGH, RiskLevel.CRITICAL])
+def test_owd_non_low_gate_surface_absent_from_diff_headers_fails_closed(risk):
+    gate_path = ".github/workflows/ci.yml"
+    covered_patch = _diff("value = 1", "value = 2", "pkg/a.py")
+    brief = TaskBrief(
+        goal="update gate",
+        risk=risk,
+        access=AccessMode.WRITE,
+        write_scope=["pkg/a.py", gate_path],
+    )
+    owd = detect_one_way_door(
+        task_row={"task_id": "t-gate-uncovered", "state": TaskState.SUCCEEDED.value},
+        observed=_obs(diff_files=["pkg/a.py", gate_path]),
+        brief=brief,
+        contract_paths=["pkg/a.py", gate_path],
+        diff_text=covered_patch,
+    )
+    assert owd is not None and owd.reason == "uncontracted_api_or_security"
+    assert owd.escalation_payload.get("missing_diff_evidence") is True
+    assert gate_path in owd.escalation_payload.get("uncovered_paths", [])
+
+
+@pytest.mark.parametrize("risk", ALL_RISKS)
+@pytest.mark.parametrize(
+    "gate_path", [".github/workflows/ci.yml", ".oh-bros.yaml", "package.json", "Makefile"]
+)
+def test_owd_contracted_binary_gate_surface_still_fails_closed(risk, gate_path):
+    """Contract paths never exempt a binary A8 gate surface, even on LOW tasks."""
+    brief = TaskBrief(
+        goal="update gate",
+        risk=risk,
+        access=AccessMode.WRITE,
+        write_scope=[gate_path],
+    )
+    owd = detect_one_way_door(
+        task_row={"task_id": "t-gate-binary", "state": TaskState.SUCCEEDED.value},
+        observed=_obs(diff_files=[gate_path]),
+        brief=brief,
+        contract_paths=[gate_path],
+        diff_text=_binary_section(gate_path),
+    )
+    assert owd is not None and owd.reason == "uncontracted_api_or_security"
+    assert owd.escalation_payload.get("missing_diff_evidence") is True
+    assert gate_path in owd.escalation_payload.get("uninspectable_binary_paths", [])
+
+

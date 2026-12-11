@@ -2379,7 +2379,9 @@ def detect_one_way_door(
             if _diff_section_is_binary(fsection)
             and not _is_doc_only_path(fpath)
             and not _is_binary_asset_path(fpath)
-            and not _path_is_contracted(fpath, contract_paths)
+            # An A8 gate surface is NEVER exempt: a binary CI/workflow/manifest diff cannot be
+            # inspected for gate loosening, so contract_paths must not make it silently pass.
+            and (is_gate_surface_path(fpath) or not _path_is_contracted(fpath, contract_paths))
         ]
         uninspectable_binary_set = set(uninspectable_binary_files)
         covered_diff_files = {
@@ -2408,9 +2410,19 @@ def detect_one_way_door(
         # manifests and A8 gate surfaces.  `allow_dependency_changes` may excuse S7 evidence for
         # them, but it must NEVER silence missing diff evidence: A8 can then be neither inspected
         # nor waived, so the task stays fail-closed.
-        gate_surface_touched = any(
-            is_gate_surface_path(path)
-            for path in (*observed_files, *observed_diff_files)
+        gate_surface_paths: list[str] = []
+        for raw_gate_path in (*observed_files, *observed_diff_files):
+            norm_gate = _normalize_rel(raw_gate_path)
+            if norm_gate and is_gate_surface_path(norm_gate) and norm_gate not in gate_surface_paths:
+                gate_surface_paths.append(norm_gate)
+        gate_surface_touched = bool(gate_surface_paths)
+        # Missing/empty diff text (including a readable 0-byte artifact or an empty diff produced
+        # for an oversized untracked gate manifest) or a touched gate surface whose content was
+        # never inspected (absent from the parsed diff headers, or header-only/truncated/binary)
+        # means A8 was never evaluated.  Fail closed instead of assuming the gate is intact.
+        gate_surface_uncovered = gate_surface_touched and (
+            not has_diff_text
+            or any(path not in covered_diff_files for path in gate_surface_paths)
         )
         dependency_escape_clears_evidence = dependency_escape and not gate_surface_touched
         if (
@@ -2458,6 +2470,7 @@ def detect_one_way_door(
                     has_diff_text
                     and (bool(uncovered_diff_non_doc) or bool(uncovered_uncontracted_non_doc))
                 )
+                or gate_surface_uncovered
             )
         if missing_diff_evidence:
             uncovered_report = (

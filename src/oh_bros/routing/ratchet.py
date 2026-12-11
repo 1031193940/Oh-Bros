@@ -2030,6 +2030,90 @@ def _python_removed_suppressions(
     return found
 
 
+def _python_full_image_suppressions(source: str) -> list[_Suppression] | None:
+    """Every suppression carried by a REAL `COMMENT` token of a full Python source file.
+
+    Returns `None` when the source cannot be tokenized so callers keep the raw-scan fallback.
+    """
+    comments = _python_full_file_comment_lines(source)
+    if comments is None:
+        return None
+    lines = _source_lines(source)
+    found: list[_Suppression] = []
+    for lineno, comment in sorted(comments.items()):
+        if not 1 <= lineno <= len(lines):
+            continue
+        found.extend(_python_comment_suppressions(comment, lineno, lines[lineno - 1].strip()))
+    return found
+
+
+def _python_full_image_new_suppressions(
+    path: str,
+    *,
+    removed_items: Sequence[tuple[int, str]],
+    project_root: Path | None,
+    hunks: Sequence[_Hunk],
+) -> tuple[list[_Suppression], set[str]] | None:
+    """A7 for one Python file: diff the REAL COMMENT suppressions of post-image vs pre-image.
+
+    Scanning only added diff lines cannot see a suppression that was already present as text but
+    only became a real `COMMENT` token when the surrounding `\"\"\"` delimiters were deleted (zero
+    added lines in the unified diff).  When the on-disk post-image is verified against every hunk
+    and the pre-image can be cleanly reverse-reconstructed, both full files are tokenized and
+    compared directly: suppressions are paired by (kind, rule_key), exact line matches first, so a
+    same-file move stays neutral while a newly active comment (even on unchanged hunk context) is
+    reported at its post-image line.
+
+    Returns `(new_suppressions, coded_removed_tools)`, or `None` when the post-image is absent/
+    mismatched or the pre-image cannot be reconstructed (callers keep the raw-scan fallback).
+    """
+    post_source = _read_post_image_source(project_root, path)
+    if post_source is None:
+        return None
+    file_hunks = [hunk for hunk in hunks if hunk.path == path]
+    pre_source = _reconstruct_pre_image_source(post_source, file_hunks)
+    if pre_source is None:
+        return None
+    post_suppressions = _python_full_image_suppressions(post_source)
+    pre_suppressions = _python_full_image_suppressions(pre_source)
+    if post_suppressions is None or pre_suppressions is None:
+        return None
+    pre_pool: dict[tuple[str, str], list[_Suppression]] = {}
+    for suppression in pre_suppressions:
+        pre_pool.setdefault((suppression.kind, suppression.rule_key), []).append(suppression)
+    unmatched: list[_Suppression] = []
+    for suppression in post_suppressions:
+        bucket = pre_pool.get((suppression.kind, suppression.rule_key))
+        if bucket:
+            exact = next(
+                (
+                    index
+                    for index, prior in enumerate(bucket)
+                    if prior.lineno == suppression.lineno
+                ),
+                -1,
+            )
+            if exact >= 0:
+                bucket.pop(exact)
+                continue
+        unmatched.append(suppression)
+    new_suppressions: list[_Suppression] = []
+    for suppression in unmatched:
+        bucket = pre_pool.get((suppression.kind, suppression.rule_key))
+        if bucket:
+            # Same key removed and re-added elsewhere in the file: a move, not a new suppression.
+            bucket.pop(0)
+            continue
+        new_suppressions.append(suppression)
+    removed_line_numbers = {lineno for lineno, _raw in removed_items}
+    coded_removed_tools = {
+        suppression.tool
+        for suppression in pre_suppressions
+        if not suppression.blanket and suppression.lineno in removed_line_numbers
+    }
+    return new_suppressions, coded_removed_tools
+
+
 def _suppression_additions(
     parsed: "_ParsedDiff",
     *,
@@ -2040,6 +2124,11 @@ def _suppression_additions(
     The comparison is ALWAYS per file (never a repo-wide `added - removed` net): deleting a
     suppression in `a.py` and adding it in `b.py` still reports `b.py`.  Moving the exact same
     suppression line inside one file (1 removed + 1 added with the same key) is neutral.
+
+    EVERY touched Python file is inspected (added OR removed lines), not only files with added
+    lines: deleting just the `\"\"\"` delimiters around an existing `# noqa` / `# flake8: noqa` /
+    `# type: ignore` turns that unchanged context line into a real suppression with zero added
+    lines in the unified diff.
     """
     added_lines: dict[str, list[tuple[int, str]]] = {}
     for path, text, lineno in parsed.added:
@@ -2052,70 +2141,90 @@ def _suppression_additions(
 
     signals: list[dict[str, Any]] = []
     any_blanket = False
-    for path, added_items in added_lines.items():
+    for path in dict.fromkeys([*added_lines, *removed_lines]):
         if _is_doc_or_ignored_suppression_path(path):
             continue
         suffix = Path(_normalized_suppression_path(path)).suffix.lower()
         if suffix not in _SUPPRESSION_SCAN_SUFFIXES:
             continue
-        added_suppressions: list[_Suppression] = []
+        added_items = added_lines.get(path, [])
+        removed_items = removed_lines.get(path, ())
+        coded_removed_tools: set[str] = set()
+        new_suppressions: list[_Suppression] | None = None
         if suffix in _PYTHON_SOURCE_SUFFIXES:
-            source = _read_post_image_source(project_root, path)
-            comment_lines = _python_full_file_comment_lines(source) if source is not None else None
-            file_lines = _source_lines(source) if source is not None else []
-            for lineno, raw in sorted(added_items):
-                # Trust the full-file tokenize map ONLY when the on-disk post-image really lines
-                # up with this hunk's `(lineno, raw)`.  An auto-reverted patch leaves the old file
-                # on disk, so trusting the stale map would silently drop reverted out-of-scope
-                # suppressions; fall back to the raw line scan in that case.
-                if (
-                    comment_lines is not None
-                    and 1 <= lineno <= len(file_lines)
-                    and file_lines[lineno - 1] == raw
-                ):
-                    comment = comment_lines.get(lineno)
-                    if not comment:
-                        continue
-                    added_suppressions.extend(
-                        _python_comment_suppressions(comment, lineno, file_lines[lineno - 1].strip())
-                    )
-                else:
-                    added_suppressions.extend(_line_suppressions(suffix, lineno, raw))
-        else:
-            for lineno, raw in sorted(added_items):
-                added_suppressions.extend(_line_suppressions(suffix, lineno, raw))
-        if not added_suppressions:
-            continue
-        removed_suppressions: list[_Suppression] = []
-        if suffix in _PYTHON_SOURCE_SUFFIXES:
-            removed_suppressions = _python_removed_suppressions(
+            full_image = _python_full_image_new_suppressions(
                 path,
-                removed_lines.get(path, ()),
+                removed_items=removed_items,
                 project_root=project_root,
                 hunks=parsed.hunks,
             )
-        else:
-            for lineno, raw in removed_lines.get(path, ()):
-                removed_suppressions.extend(_line_suppressions(suffix, lineno, raw))
+            if full_image is not None:
+                new_suppressions, coded_removed_tools = full_image
+        if new_suppressions is None:
+            # Fallback for files without a trustworthy on-disk post-image / reconstructible
+            # pre-image (`project_root is None`, reverted patches, truncated/deletion-only hunks).
+            added_suppressions: list[_Suppression] = []
+            if suffix in _PYTHON_SOURCE_SUFFIXES:
+                source = _read_post_image_source(project_root, path)
+                comment_lines = _python_full_file_comment_lines(source) if source is not None else None
+                file_lines = _source_lines(source) if source is not None else []
+                for lineno, raw in sorted(added_items):
+                    # Trust the full-file tokenize map ONLY when the on-disk post-image really
+                    # lines up with this hunk's `(lineno, raw)`.  An auto-reverted patch leaves
+                    # the old file on disk, so trusting the stale map would silently drop
+                    # reverted out-of-scope suppressions; fall back to the raw line scan.
+                    if (
+                        comment_lines is not None
+                        and 1 <= lineno <= len(file_lines)
+                        and file_lines[lineno - 1] == raw
+                    ):
+                        comment = comment_lines.get(lineno)
+                        if not comment:
+                            continue
+                        added_suppressions.extend(
+                            _python_comment_suppressions(
+                                comment, lineno, file_lines[lineno - 1].strip()
+                            )
+                        )
+                    else:
+                        added_suppressions.extend(_line_suppressions(suffix, lineno, raw))
+            else:
+                for lineno, raw in sorted(added_items):
+                    added_suppressions.extend(_line_suppressions(suffix, lineno, raw))
+            if not added_suppressions:
+                continue
+            removed_suppressions: list[_Suppression] = []
+            if suffix in _PYTHON_SOURCE_SUFFIXES:
+                removed_suppressions = _python_removed_suppressions(
+                    path,
+                    removed_items,
+                    project_root=project_root,
+                    hunks=parsed.hunks,
+                )
+            else:
+                for lineno, raw in removed_items:
+                    removed_suppressions.extend(_line_suppressions(suffix, lineno, raw))
 
-        removed_counts: dict[tuple[str, str], int] = {}
-        for suppression in removed_suppressions:
-            key = (suppression.kind, suppression.rule_key)
-            removed_counts[key] = removed_counts.get(key, 0) + 1
-        grouped: dict[tuple[str, str], list[_Suppression]] = {}
-        for suppression in added_suppressions:
-            grouped.setdefault((suppression.kind, suppression.rule_key), []).append(suppression)
-        new_suppressions: list[_Suppression] = []
-        for key, items in grouped.items():
-            net = len(items) - removed_counts.get(key, 0)
-            if net > 0:
-                new_suppressions.extend(items[len(items) - net:])
+            removed_counts: dict[tuple[str, str], int] = {}
+            for suppression in removed_suppressions:
+                key = (suppression.kind, suppression.rule_key)
+                removed_counts[key] = removed_counts.get(key, 0) + 1
+            grouped: dict[tuple[str, str], list[_Suppression]] = {}
+            for suppression in added_suppressions:
+                grouped.setdefault((suppression.kind, suppression.rule_key), []).append(suppression)
+            new_suppressions = []
+            for key, items in grouped.items():
+                net = len(items) - removed_counts.get(key, 0)
+                if net > 0:
+                    new_suppressions.extend(items[len(items) - net:])
+            coded_removed_tools = {
+                suppression.tool
+                for suppression in removed_suppressions
+                if not suppression.blanket
+            }
         if not new_suppressions:
             continue
         new_suppressions.sort(key=lambda suppression: suppression.lineno)
-        coded_removed_tools = {
-            suppression.tool for suppression in removed_suppressions if not suppression.blanket
-        }
         per_file: list[dict[str, Any]] = []
         for suppression in new_suppressions:
             broadened = bool(suppression.blanket and suppression.tool in coded_removed_tools)
@@ -2133,6 +2242,24 @@ def _suppression_additions(
         # Hard cap per file: the trigger is still reported even when signals are truncated.
         signals.extend(per_file[:25])
     return signals, any_blanket
+
+
+def _line_indentation_width(text: str) -> int:
+    """Leading indentation width with tabs expanded to the next 8-column stop (YAML scope depth)."""
+    width = 0
+    for char in text:
+        if char == " ":
+            width += 1
+        elif char == "\t":
+            width += 8 - (width % 8)
+        else:
+            break
+    return width
+
+
+def _is_yaml_path(path: str) -> bool:
+    """True for YAML sources (`.yml`/`.yaml`), where indentation encodes scope."""
+    return Path(_normalized_suppression_path(path)).suffix.lower() in _CI_YAML_SUFFIXES
 
 
 def _gate_loosening_signals(parsed: "_ParsedDiff") -> list[dict[str, Any]]:
@@ -2156,9 +2283,19 @@ def _gate_loosening_signals(parsed: "_ParsedDiff") -> list[dict[str, Any]]:
         })
 
     removed_trimmed: dict[str, Counter[str]] = {}
+    # YAML scope is encoded by indentation: keep the per-line widths so a removal can only cancel
+    # an addition at the SAME or a DEEPER indentation (never a shallower, broader parent scope).
+    removed_yaml_indents: dict[str, dict[str, list[int]]] = {}
     for path, text, _lineno in parsed.removed:
-        if path:
-            removed_trimmed.setdefault(path, Counter())[text.strip()] += 1
+        if not path:
+            continue
+        trimmed = text.strip()
+        if _is_yaml_path(path):
+            removed_yaml_indents.setdefault(path, {}).setdefault(trimmed, []).append(
+                _line_indentation_width(text)
+            )
+        else:
+            removed_trimmed.setdefault(path, Counter())[trimmed] += 1
 
     for path, text, lineno in parsed.added:
         if not path or lineno is None or _is_doc_or_ignored_suppression_path(path):
@@ -2185,12 +2322,29 @@ def _gate_loosening_signals(parsed: "_ParsedDiff") -> list[dict[str, Any]]:
         if not line_signals:
             continue
         # Net identical removed/added lines per file: a pure re-indentation of an existing CI line
-        # is not a NEW gate loosening.
-        remaining = removed_trimmed.get(path)
+        # is not a NEW gate loosening.  For YAML the indentation IS the scope: moving
+        # `continue-on-error: true` / `allow_failure: true` from a deep step level to a shallower
+        # job/workflow level widens the soft-fail scope, so a step-level deletion must never
+        # cancel a shallower job-level addition.
         trimmed = text.strip()
-        if remaining is not None and remaining[trimmed] > 0:
-            remaining[trimmed] -= 1
-            continue
+        if _is_yaml_path(path):
+            candidates = removed_yaml_indents.get(path, {}).get(trimmed)
+            if candidates:
+                added_indent = _line_indentation_width(text)
+                match_index = -1
+                for index, removed_indent in enumerate(candidates):
+                    if removed_indent <= added_indent and (
+                        match_index < 0 or removed_indent > candidates[match_index]
+                    ):
+                        match_index = index
+                if match_index >= 0:
+                    candidates.pop(match_index)
+                    continue
+        else:
+            remaining = removed_trimmed.get(path)
+            if remaining is not None and remaining[trimmed] > 0:
+                remaining[trimmed] -= 1
+                continue
         for kind, raw_text in line_signals:
             _add(path, lineno, kind, raw_text)
 
