@@ -78,17 +78,20 @@ def resolve_paths() -> OhBrosPaths:
         default_data = base_home / "data"
         default_config = base_home / "config"
         default_cache = base_home / "cache"
+        default_cache_lexical = base_home / "cache"
     else:
         default_data = Path(user_data_dir(APP_NAME, appauthor=False)).resolve()
         default_config = Path(user_config_dir(APP_NAME, appauthor=False)).resolve()
-        default_cache = Path(user_cache_dir(APP_NAME, appauthor=False)).resolve()
+        raw_user_cache = user_cache_dir(APP_NAME, appauthor=False)
+        default_cache = Path(raw_user_cache).resolve()
+        default_cache_lexical = _lexical_path(raw_user_cache)
 
     data_dir = _env_path("OH_BROS_DATA_DIR") or plugin_data or default_data
     config_dir = _env_path("OH_BROS_CONFIG_DIR") or default_config
     cache_dir = _env_path("OH_BROS_CACHE_DIR") or default_cache
-    raw_cache_dir = _env_path_unresolved("OH_BROS_CACHE_DIR")
+    raw_cache_dir = _env_path_unresolved("OH_BROS_CACHE_DIR") or default_cache_lexical
 
-    default_wt = _env_path_unresolved("OH_BROS_WORKTREE_ROOT") or ((raw_cache_dir or cache_dir) / "wt")
+    default_wt = _env_path_unresolved("OH_BROS_WORKTREE_ROOT") or (raw_cache_dir / "wt")
 
     global_plugin_dir = _env_path_unresolved("OH_BROS_GLOBAL_PLUGIN_DIR") or (
         Path.home() / ".gemini" / "config" / "plugins" / APP_NAME

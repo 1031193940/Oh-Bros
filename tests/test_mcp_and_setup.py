@@ -1261,3 +1261,31 @@ def test_win32_verified_delete_accepts_short_leaf_alias_and_rejects_case_mismatc
         with _win32_open_verified_dir(short_leaf, short_leaf, allow_short_leaf=True) as h:
             assert h > 0
         assert _remove_verified_dir_from_root(short_leaf) is True and not long_dir.exists()
+
+
+def test_run_uninstall_purge_preserves_symlinked_default_cache_worktrees_without_env_overrides(
+    tmp_path: Path, monkeypatch
+) -> None:
+    real_cache, cache_link = tmp_path / "real_posix_cache", tmp_path / "posix_cache_link"
+    pool_keep = real_cache / "wt" / "pool" / "keep.txt"
+    pool_keep.parent.mkdir(parents=True)
+    pool_keep.write_text("keep pool\n", encoding="utf-8")
+    try:
+        _make_dir_link(real_cache, cache_link)
+    except OSError as exc:
+        pytest.skip(f"OS denied dir link creation: {exc}")
+    data_dir, cfg_dir, plugin_dir = tmp_path / "data", tmp_path / "config", tmp_path / "plugins" / "oh-bros"
+    for d in (data_dir, cfg_dir, plugin_dir):
+        d.mkdir(parents=True)
+    for k in ("PLUGIN_DATA", "OH_BROS_DATA_DIR", "OH_BROS_CONFIG_DIR", "OH_BROS_CACHE_DIR", "OH_BROS_WORKTREE_ROOT"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("OH_BROS_GLOBAL_PLUGIN_DIR", str(plugin_dir))
+    monkeypatch.setattr("oh_bros.paths.platform.system", lambda: "Linux")
+    for fn, p in (("user_data_dir", data_dir), ("user_config_dir", cfg_dir), ("user_cache_dir", cache_link)):
+        monkeypatch.setattr(f"oh_bros.paths.{fn}", lambda *a, _p=p, **kw: str(_p))
+    paths = resolve_paths()
+    assert paths.cache_dir == real_cache.resolve() and paths.default_worktree_root == cache_link / "wt"
+    res = run_uninstall(scope="global", purge=True)
+    assert res["ok"] is True and str(cache_link) not in res["removed"] and str(real_cache) not in res["removed"]
+    assert real_cache.is_dir() and is_reparse_or_symlink(cache_link) and pool_keep.read_text(encoding="utf-8") == "keep pool\n"
+    assert not plugin_dir.exists() and not data_dir.exists() and not cfg_dir.exists()
