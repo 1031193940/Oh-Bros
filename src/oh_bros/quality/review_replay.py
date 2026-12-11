@@ -1172,6 +1172,55 @@ def _resolve_exec_cwd(
     return None
 
 
+def _integration_batch_changed_files(
+    *,
+    run_id: str,
+    paths: OhBrosPaths,
+    run_row: Mapping[str, Any],
+    tasks: Sequence[Mapping[str, Any]],
+    meta_target_files: list[str] | None,
+) -> list[str]:
+    """FULL batch's integrated changed files, matching `integrator._collect_integration_checks`.
+
+    A sharded integration pack's `target_diff_files` is filtered to the review's `review_paths`, but
+    the integrator materializes its frozen-test snapshot from EVERY file the merged batch changed:
+    path gates matching files outside this shard still contribute their `frozen_paths`. Replay must
+    resolve that same full list, otherwise it hashes a different freeze directory and fails closed
+    with a spurious `frozen-test snapshot missing or unreadable`.
+    """
+    run_dir = paths.runs_dir / run_id
+    raw = str(run_row.get("integration_worktree") or "").strip()
+    int_wt = Path(raw) if raw else None
+    if int_wt is not None and _is_safe_exec_dir(int_wt):
+        base_commit = str(run_row.get("base_commit") or "").strip() or None
+        try:
+            from oh_bros.workspace.integrator import _integrated_changed_files
+
+            resolved = _integrated_changed_files(run_dir, int_wt, base_commit=base_commit)
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError):
+            resolved = []
+        if resolved:
+            return list(resolved)
+    observed_files: set[str] = set()
+    for task in tasks:
+        if not task.get("integrated"):
+            continue
+        brief = _brief_or_none(task)
+        if brief is None or brief.access != AccessMode.WRITE:
+            continue
+        observed = _observed_mapping(task)
+        for key in ("diff_files", "untracked_files"):
+            values = observed.get(key)
+            if not isinstance(values, list):
+                continue
+            for value in values:
+                if isinstance(value, str) and value.strip():
+                    observed_files.add(value.strip())
+    if observed_files:
+        return sorted(observed_files)
+    return list(meta_target_files or [])
+
+
 def _replay_frozen_patterns(
     *,
     review_target: str,
@@ -1570,7 +1619,18 @@ def replay_cited_frozen_checks(
             target_row=target_row,
             target_brief=target_brief,
             contract=contract,
-            changed_files=meta_target_files,
+            # The integrator's snapshot covers the FULL batch, never just this shard's pack files.
+            changed_files=(
+                _integration_batch_changed_files(
+                    run_id=run_id,
+                    paths=paths,
+                    run_row=run_row,
+                    tasks=tasks,
+                    meta_target_files=meta_target_files,
+                )
+                if review_target == "integration"
+                else meta_target_files
+            ),
         )
     try:
         if freeze_required and freeze_dir is None:

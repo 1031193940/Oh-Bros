@@ -1994,6 +1994,97 @@ def test_replay_integration_missing_freeze_snapshot_fails_closed(db, tmp_path):
     assert not marker.exists()
 
 
+def test_replay_sharded_integration_uses_full_batch_freeze_snapshot(db, tmp_path):
+    """A `review_paths` shard must still resolve the integrator's FULL-batch freeze snapshot.
+
+    The integrator materializes the integration snapshot from EVERY file the merged batch changed
+    (here `src/auth.py` AND `src/billing/pay.py`), so both `path_gates` contribute frozen paths.
+    The sharded pack lists only `src/auth.py`; replaying with that filtered subset computes a
+    different freeze-dir hash and wrongly fails closed with a missing snapshot.
+    """
+    from oh_bros import bench
+    from oh_bros.paths import resolve_paths
+    from oh_bros.quality.blind_review import compute_spec_digest
+    from oh_bros.quality.verifier import freeze_test_paths
+
+    marker = tmp_path / "sharded-check-ran.txt"
+    contract = _frozen_contract(
+        [],
+        path_gates=[
+            {
+                "id": "PG-AUTH",
+                "paths": ["src/auth.py"],
+                "frozen_paths": ["tests/test_core.py"],
+                "cmd": _marker_cmd(marker, 0),
+            },
+            {
+                "id": "PG-BILL",
+                "paths": ["src/billing/**"],
+                "frozen_paths": ["tests/test_billing.py"],
+                "cmd": _py_cmd(0),
+            },
+        ],
+    )
+    root = _git_repo(
+        tmp_path,
+        {
+            "src/auth.py": "auth = 1\n",
+            "src/billing/pay.py": "pay = 1\n",
+            "tests/test_core.py": "assert True\n",
+            "tests/test_billing.py": "assert True\n",
+            ".oh-bros.yaml": json.dumps(contract),
+        },
+    )
+    base = bench._run_git(root, "rev-parse", "HEAD").stdout.strip()
+    (root / "src" / "auth.py").write_text("auth = 2\n", encoding="utf-8")
+    (root / "src" / "billing" / "pay.py").write_text("pay = 2\n", encoding="utf-8")
+    bench._run_git(root, "add", "-A")
+    bench._run_git(
+        root,
+        "-c",
+        "user.name=OhBrosBench",
+        "-c",
+        "user.email=bench@example.invalid",
+        "commit",
+        "-m",
+        "batch",
+    )
+    branch = bench._run_git(root, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+    tip = bench._run_git(root, "rev-parse", "HEAD").stdout.strip()
+    db.ensure_run(RUN, str(root))
+    db.set_run_integration_info(RUN, branch=branch, worktree=str(root))
+    with closing(sqlite3.connect(db.db_path)) as conn, conn:
+        conn.execute("UPDATE runs SET base_commit=? WHERE run_id=?", (base, RUN))
+    freeze_test_paths(
+        source_root=root,
+        run_dir=resolve_paths().runs_dir / RUN,
+        frozen_paths=["tests/test_core.py", "tests/test_billing.py"],
+        base_commit=base,
+    )
+    meta = {
+        "integration_state_id": f"git:{tip}",
+        "spec_digest": compute_spec_digest([]),
+        "diff_sha256": DIFF_SHA,
+        # Sharded pack: only this review's shard, not the second gate's changed file.
+        "target_diff_files": json.dumps(["src/auth.py"]),
+    }
+
+    receipts = _replay(
+        db,
+        root,
+        review_target="integration",
+        review_text="Verdict: fail\nPG-AUTH regressed.",
+        verdict="fail",
+        findings=[ParsedFinding(severity="high", criterion_id="PG-AUTH")],
+        meta=meta,
+        review_paths=["src/auth.py"],
+    )
+
+    assert [receipt.verdict for receipt in receipts] == ["contradicted"], receipts[0].excerpt
+    assert receipts[0].excerpt != "frozen-test snapshot missing or unreadable"
+    assert marker.is_file()
+
+
 def test_replay_task_id_tampering_with_green_check_is_inconclusive(db, tmp_path):
     """Tampering elsewhere never turns a GREEN cited check into a `reproduced` failure."""
     import sys as _sys

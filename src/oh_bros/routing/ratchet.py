@@ -1981,10 +1981,15 @@ def _removed_lines_inside_triple_quotes(hunks: Sequence[_Hunk]) -> set[tuple[str
         state: str | None = None
         old_lineno = hunk.old_start
         for prefix, text in hunk.lines:
-            if prefix in ("-", " "):
-                if prefix == "-" and state is not None:
-                    inside.add((hunk.path, old_lineno))
-                old_lineno += 1
+            # ONLY pre-image lines may advance the pre-image lexer state. A `+` line is the
+            # POST-image: feeding it here would let an interleaved `+ """` close the pre-image
+            # triple quote early, so a following removed docstring `noqa` line is misread as a
+            # real removed suppression and can cancel a genuinely added one.
+            if prefix not in ("-", " "):
+                continue
+            if prefix == "-" and state is not None:
+                inside.add((hunk.path, old_lineno))
+            old_lineno += 1
             state = _triple_quote_state_after_line(text, state)
     return inside
 

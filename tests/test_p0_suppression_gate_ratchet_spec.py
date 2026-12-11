@@ -134,6 +134,33 @@ def test_a7_python_multiline_string_with_bracket_is_not_tokenized_as_hunk(tmp_pa
     assert "type_ignore" not in kinds
 
 
+def test_a7_interleaved_added_triple_quote_never_cancels_added_noqa():
+    """A POST-image `+ \"\"\"` must never advance the PRE-image triple-quote lexer state.
+
+    Diff-only path (`project_root=None`): the pre-image docstring opens at the first `- \"\"\"`,
+    so `- doc # noqa` is docstring text, NOT a removed suppression.  If the interleaved `+ \"\"\"`
+    closes the pre-image state, that fake removal cancels the genuine `+ x = 1  # noqa` and A7
+    silently disappears.
+    """
+    patch = (
+        "diff --git a/pkg/mod.py b/pkg/mod.py\n"
+        "--- a/pkg/mod.py\n"
+        "+++ b/pkg/mod.py\n"
+        "@@ -1,4 +1,2 @@\n"
+        '-"""\n'
+        "-doc line 1\n"
+        '+"""\n'
+        "-doc # noqa\n"
+        '-"""\n'
+        "+x = 1  # noqa\n"
+    )
+    outcome = _ratchet(patch)
+    assert "A7" in outcome.matched_triggers
+    assert outcome.risk_after == RiskLevel.HIGH
+    assert _kinds(outcome) == {"noqa"}
+    assert [signal["line"] for signal in outcome.gate_erosion_signals] == [2]
+
+
 def test_a7_markdown_and_docs_tree_never_trigger():
     md_patch = _diff("docs", "# noqa\n//nolint\ncontinue-on-error: true", "README.md")
     md_outcome = _ratchet(md_patch)
