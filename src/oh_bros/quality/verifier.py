@@ -22,9 +22,11 @@ import hashlib
 import json
 import os
 import posixpath
+import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -37,20 +39,28 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
-from oh_bros.contracts import AcceptanceCriterion, CheckMode, RiskLevel, VerificationCheckResult
+from oh_bros.contracts import (
+    AcceptanceCriterion,
+    CheckKind,
+    CheckMode,
+    ObservedCheckKind,
+    RiskLevel,
+    VerificationCheckResult,
+)
 from oh_bros.quality.baseline import (
     TIMEOUT_CASE,
     TIMEOUT_EXIT_CODE,
     _set_env_ci,
     capture_tree_state,
     is_launch_failure,
+    parse_failed_test_cases,
     restore_tree_state,
     run_trusted_check_command,
 )
 from oh_bros.routing.ratchet import evaluate_diff_ast_ratchet
 from oh_bros.storage.artifacts import write_text_atomic
 from oh_bros.workspace.hydrate import is_path_within, remove_entry, resolve_inside
-from oh_bros.workspace.isolation import is_reparse_or_symlink
+from oh_bros.workspace.isolation import _run_git, is_reparse_or_symlink
 from oh_bros.workspace.project_contract import ProjectContract
 from oh_bros.workspace.scope_lock import path_matches_pattern, scopes_overlap
 
@@ -783,6 +793,81 @@ class _FrozenOverlay:
 # ── Check mode resolution & effective check merging ─────────────────────────
 
 _NON_RED_EXIT_CODES = frozenset({0, 2, 3, 4, 5, TIMEOUT_EXIT_CODE})
+_RED_TO_GREEN_MARKER = " [red_to_green requires failing baseline]"
+_BASE_REPLAY_REJECT_MARKER = " [base test-patch replay did not fail cleanly]"
+_CANDIDATE_ADDED_TEST_MARKER = " [candidate failed with added regression test]"
+
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9:;<=>?]*[ -/]*[@-~]")
+# A crashed setup/collection/import is never a clean red: it proves nothing about the candidate.
+_CRASH_MARKERS = (
+    "syntaxerror",
+    "indentationerror",
+    "taberror",
+    "modulenotfounderror",
+    "importerror",
+    "filenotfounderror",
+    "no module named",
+    "cannot find module",
+    "command not found",
+    "error: could not compile",
+    "error collecting",
+    "usage: pytest",
+    "unrecognized arguments:",
+)
+_STATIC_COMMANDS = frozenset(
+    {
+        "ruff", "mypy", "dmypy", "pyright", "basedpyright", "flake8", "pylint", "eslint", "biome",
+        "tsc", "golangci-lint", "shellcheck", "hadolint",
+    }
+)
+_BEHAVIORAL_COMMANDS = frozenset(
+    {
+        "pytest", "unittest", "nose", "tox", "nox", "jest", "vitest", "mocha", "ava", "playwright",
+        "cypress", "ctest",
+    }
+)
+_CARGO_STATIC_SUBCOMMANDS = frozenset({"check", "clippy", "fmt"})
+_PACKAGE_TEST_COMMANDS = frozenset({"npm", "pnpm", "yarn", "bun"})
+_SHELL_WRAPPERS = frozenset(
+    {"sh", "bash", "dash", "zsh", "ksh", "cmd", "pwsh", "powershell", "powershell_ise"}
+)
+_RUNNER_VALUE_OPTIONS = frozenset(
+    {"--extra", "--with", "--python", "--project", "--directory", "--package", "--index", "-p", "--env-file"}
+)
+_TRIVIAL_HEAD_COMMANDS = frozenset({"true", ":", "echo", "printf", "write-output"})
+# Flags that make a test runner show help/version/collection only: zero tests execute, so the exit
+# code can never carry behavioral evidence about the candidate.
+_ZERO_TEST_FLAGS = frozenset(
+    {
+        "--help",
+        "-h",
+        "--version",
+        "-V",
+        "--collect-only",
+        "--co",
+        "--no-run",
+        "--list-tests",
+        "--listTests",
+    }
+)
+# `go test -c` only compiles the test binary and `-list` only enumerates test names: zero tests run.
+_GO_ZERO_TEST_FLAGS = frozenset({"-c", "-list", "--list"})
+_TEST_COUNT_RE = re.compile(
+    r"(?:\b\d+\s+passed\b|\b\d+\s+failed\b|\bRan\s+\d+\s+tests?\b|\bTests:\s*\d+\b|"
+    r"\btest result:\s*ok\.\s*\d+\s+passed\b|^\s*---\s+(?:PASS|FAIL):)",
+    re.IGNORECASE | re.MULTILINE,
+)
+# A `python -c` payload only EXECUTES tests when it actually invokes a runner.  A bare module
+# mention (`import pytest`) runs zero tests and must never classify as behavioral.
+_PYTHON_PAYLOAD_RUNNER_MAIN_RE = re.compile(r"\b(?:pytest|unittest)\.main\s*\(", re.IGNORECASE)
+_PYTHON_PAYLOAD_SUBPROCESS_RE = re.compile(
+    r"\b(?:subprocess\.[A-Za-z_]\w*|os\.system|os\.popen)\s*\(", re.IGNORECASE
+)
+_PYTHON_PAYLOAD_TEST_RUNNER_RE = re.compile(
+    r"\b(?:pytest|py\.test|unittest|nosetests?|tox|nox|jest|vitest|mocha|ava|ctest)\b"
+    r"|\b(?:npm|pnpm|yarn|bun|cargo|go|dotnet|mvn|gradle)\b[^\n]*\btest\b",
+    re.IGNORECASE,
+)
 
 
 def resolve_check_mode(check_id: str, explicit_mode: CheckMode | None) -> CheckMode:
@@ -792,9 +877,735 @@ def resolve_check_mode(check_id: str, explicit_mode: CheckMode | None) -> CheckM
     return "must_pass" if check_id.startswith("spec") else "no_regression"
 
 
-def is_clean_red_exit(rc: int, out: str) -> bool:
-    """Return True iff `rc`/`out` represents a genuine test/assertion failure (never pass/infra/launch)."""
-    return rc not in _NON_RED_EXIT_CODES and not is_launch_failure(rc, out)
+def _strip_ansi(text: str) -> str:
+    return _ANSI_ESCAPE_RE.sub("", text or "")
+
+
+def _command_basename(command: str) -> str:
+    name = command.strip().strip('"').strip("'").replace("\\", "/").rsplit("/", 1)[-1].lower()
+    for suffix in (".exe", ".cmd", ".bat", ".ps1"):
+        if name.endswith(suffix):
+            return name[: -len(suffix)]
+    return name
+
+
+def _is_python_command(name: str) -> bool:
+    return name == "py" or re.fullmatch(r"python(?:\d+(?:\.\d+)*)?", name) is not None
+
+
+def _tokenize_command_spans(cmd: str) -> list[tuple[str, int, int]]:
+    """Tokenize a shell command quote-aware, returning `(token, start, end)` for each token."""
+    spans: list[tuple[str, int, int]] = []
+    buffer: list[str] = []
+    start = -1
+    quote: str | None = None
+    index = 0
+    length = len(cmd)
+    while index < length:
+        char = cmd[index]
+        if quote is not None:
+            if char == quote:
+                quote = None
+                index += 1
+                continue
+            # Inside double quotes ONLY a `\"` escape is honoured. Consuming arbitrary backslashes
+            # would mangle Windows paths (`"C:\Program Files\Python\python.exe"`), which then lose
+            # their interpreter/static-tool basename and dodge vacuous/static classification.
+            if quote == '"' and char == "\\" and index + 1 < length and cmd[index + 1] == '"':
+                buffer.append('"')
+                index += 2
+                continue
+            buffer.append(char)
+            index += 1
+            continue
+        if char in "'\"":
+            if start < 0:
+                start = index
+            quote = char
+            index += 1
+            continue
+        if char.isspace():
+            if start >= 0:
+                spans.append(("".join(buffer), start, index))
+                buffer = []
+                start = -1
+            index += 1
+            continue
+        if start < 0:
+            start = index
+        buffer.append(char)
+        index += 1
+    if start >= 0:
+        spans.append(("".join(buffer), start, length))
+    return spans
+
+
+def _top_level_segments(cmd: str) -> list[tuple[str, str]]:
+    """Split `cmd` on unquoted `;`, `|`, `||`, `&&` and newlines as `(separator, segment)` pairs."""
+    segments: list[tuple[str, str]] = []
+    separator = ""
+    buffer: list[str] = []
+    quote: str | None = None
+    index = 0
+    length = len(cmd)
+    while index < length:
+        char = cmd[index]
+        if quote is not None:
+            buffer.append(char)
+            if char == quote:
+                quote = None
+            elif char == "\\" and quote == '"' and index + 1 < length:
+                buffer.append(cmd[index + 1])
+                index += 2
+                continue
+            index += 1
+            continue
+        if char in "'\"":
+            quote = char
+            buffer.append(char)
+            index += 1
+            continue
+        if cmd.startswith("||", index) or cmd.startswith("&&", index):
+            segments.append((separator, "".join(buffer)))
+            separator = cmd[index : index + 2]
+            buffer = []
+            index += 2
+            continue
+        if char in ";|\n":
+            segments.append((separator, "".join(buffer)))
+            separator = char
+            buffer = []
+            index += 1
+            continue
+        buffer.append(char)
+        index += 1
+    segments.append((separator, "".join(buffer)))
+    return segments
+
+
+def _tokens_without_comment(segment: str) -> list[str]:
+    tokens = [token for token, _start, _end in _tokenize_command_spans(segment)]
+    for index, token in enumerate(tokens):
+        if token.startswith("#"):
+            return tokens[:index]
+    return tokens
+
+
+def _has_exit_masking(cmd: str) -> bool:
+    """True when a top-level `||` / `;` / newline fallback swallows the real exit code.
+
+    The trailing segment is inspected AFTER shell-wrapper / runner unwrapping, so
+    `pytest || sh -c "true"`, `pytest || python -c "pass"`, `pytest ; echo pass` and
+    `pytest\\ntrue` are masked exactly like `pytest || true`.  A trivial no-op on the LEFT of a
+    `||` (`echo "1 passed" || pytest tests/`, `true || pytest`) short-circuits the right-hand
+    command, which therefore never executes: that is exit masking too.
+    """
+    segments = _top_level_segments(cmd)
+    for index, (separator, segment) in enumerate(segments):
+        if separator not in ("||", ";", "\n"):
+            continue
+        if _is_trivial_noop_segment(segment):
+            return True
+        if separator == "||" and index > 0 and _is_trivial_noop_segment(segments[index - 1][1]):
+            return True
+    return False
+
+
+def _strip_outer_quotes(text: str) -> str:
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in "'\"":
+        return text[1:-1]
+    return text
+
+
+def _unwrap_shell_command(cmd: str) -> str | None:
+    """Return the payload of a `sh -c` / `bash -c` / `cmd /c` / `pwsh -c` wrapper, if any."""
+    spans = _tokenize_command_spans(cmd)
+    if not spans or _command_basename(spans[0][0]) not in _SHELL_WRAPPERS:
+        return None
+    for token, _start, end in spans[1:]:
+        if token.lower() in {"-c", "/c", "-command", "-lc"}:
+            remainder = cmd[end:].strip()
+            return _strip_outer_quotes(remainder) if remainder else None
+    return None
+
+
+def _unwrap_shell_chain(cmd: str) -> str:
+    text = cmd.strip()
+    for _ in range(4):
+        inner = _unwrap_shell_command(text)
+        if inner is None or not inner.strip() or inner.strip() == text:
+            break
+        text = inner.strip()
+    return text
+
+
+def _is_trivial_exit_call(call: ast.Call) -> bool:
+    if call.keywords or len(call.args) > 1:
+        return False
+    if not call.args:
+        return True
+    argument = call.args[0]
+    return isinstance(argument, ast.Constant) and (argument.value is None or argument.value == 0)
+
+
+def _is_trivial_python_payload(payload: str) -> bool:
+    """True when a `python -c` payload can only yield a no-op exit status.
+
+    Import-only payloads (`python -c "import pytest"`) execute ZERO tests, so they are vacuous
+    evidence even though they mention a test runner.  The AST body may contain only imports,
+    `pass`, bare constants, `print(...)` and `exit(0)`/`quit(0)`/`sys.exit(0)`; assertions, raises,
+    control flow, assignments and every other call make the payload non-trivial (fail closed).
+    """
+    text = payload.strip()
+    if not text:
+        return True
+    try:
+        tree = ast.parse(text, mode="exec")
+    except (SyntaxError, ValueError):
+        return re.fullmatch(r"(?:pass|exit\s*\(\s*0?\s*\)|print\s*\(.*\))", text, re.DOTALL) is not None
+    for statement in tree.body:
+        if isinstance(statement, (ast.Pass, ast.Import, ast.ImportFrom)):
+            continue
+        if not isinstance(statement, ast.Expr):
+            return False
+        value = statement.value
+        if isinstance(value, ast.Constant):
+            continue
+        if not isinstance(value, ast.Call):
+            return False
+        func = value.func
+        if isinstance(func, ast.Name):
+            name = func.id
+        elif isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
+            name = f"{func.value.id}.{func.attr}"
+        else:
+            return False
+        if name == "print":
+            continue
+        if name in {"exit", "quit", "sys.exit"}:
+            if not _is_trivial_exit_call(value):
+                return False
+            continue
+        return False
+    return True
+
+
+def _is_trivial_noop_tokens(tokens: list[str]) -> bool:
+    if not tokens:
+        return False
+    head = _command_basename(tokens[0])
+    arguments = tokens[1:]
+    if head in {"true", ":"}:
+        return True
+    if head == "exit":
+        return not arguments or arguments == ["0"]
+    if head in _TRIVIAL_HEAD_COMMANDS:
+        return True
+    if _is_python_command(head) and "-c" in arguments:
+        index = arguments.index("-c")
+        return index + 1 < len(arguments) and _is_trivial_python_payload(arguments[index + 1])
+    return False
+
+
+def _is_trivial_noop(segment: str) -> bool:
+    return _is_trivial_noop_tokens(_tokens_without_comment(segment))
+
+
+def _is_zero_test_invocation(tokens: list[str]) -> bool:
+    """True when these effective tokens invoke a test runner with help/version/list/dry-run flags.
+
+    Such an invocation exits 0 without ever executing a test, so it is vacuous evidence no matter
+    how the excerpt looks (`pytest --collect-only`, `python -m unittest --help`,
+    `cargo test --no-run`, `go test -c`).
+    """
+    if not tokens:
+        return False
+    head = _command_basename(tokens[0])
+    rest = tokens[1:]
+    if head == "cargo":
+        return "test" in rest and any(token in _ZERO_TEST_FLAGS for token in rest)
+    if head == "go":
+        # `go help test` prints the help text and `go test -h` / `go test --help` print usage:
+        # none of them compiles or runs a test, so they are vacuous, NEVER behavioral.
+        if rest[:1] == ["help"] and "test" in rest:
+            return True
+        return "test" in rest and any(
+            token in _GO_ZERO_TEST_FLAGS
+            or token in _ZERO_TEST_FLAGS
+            or token.startswith("-list=")
+            for token in rest
+        )
+    if head in _PACKAGE_TEST_COMMANDS:
+        return "test" in rest and any(token in _ZERO_TEST_FLAGS for token in rest)
+    if head in {"dotnet", "mvn", "gradle", "gradlew"}:
+        return "test" in rest and any(token in _ZERO_TEST_FLAGS for token in rest)
+    if head in _BEHAVIORAL_COMMANDS:
+        return any(token in _ZERO_TEST_FLAGS for token in rest)
+    return False
+
+
+def _strip_outer_grouping(segment: str) -> str:
+    """Strip matching outer `(...)` / `{ ...; }` wrappers from one command segment.
+
+    Shell grouping does not change the exit status its payload produces, so `(true)`, `(exit 0)`
+    and `{ :; }` must be recognised exactly like their bare forms.
+    """
+    text = segment.strip()
+    for _ in range(4):
+        if len(text) >= 2 and text[0] == "(" and text[-1] == ")":
+            depth = 0
+            balanced = False
+            for index, char in enumerate(text):
+                if char == "(":
+                    depth += 1
+                elif char == ")":
+                    depth -= 1
+                    if depth == 0:
+                        balanced = index == len(text) - 1
+                        break
+                    if depth < 0:
+                        break
+            if balanced:
+                text = text[1:-1].strip()
+                continue
+        if len(text) >= 2 and text[0] == "{" and text[-1] == "}":
+            inner = text[1:-1].strip()
+            if inner.endswith(";"):
+                inner = inner[:-1].strip()
+            text = inner
+            continue
+        break
+    return text
+
+
+def _is_trivial_noop_segment(segment: str) -> bool:
+    """True when one top-level segment can only yield a masked/no-op exit status.
+
+    Unwraps shell wrappers and package/interpreter runners (`sh -c "true"`, `uv run python -c "pass"`)
+    and strips matching outer `(...)` / `{ ...; }` grouping (`pytest || (true)`) so a fallback can
+    never launder a failing check through indirection.
+    """
+    text = segment.strip()
+    if not text:
+        return False
+    grouped = _strip_outer_grouping(text)
+    if grouped != text:
+        inner_segments = [part.strip() for _separator, part in _top_level_segments(grouped)]
+        inner_segments = [part for part in inner_segments if part]
+        if not inner_segments:
+            return False
+        if len(inner_segments) > 1:
+            return _is_vacuous_command(grouped, depth=1)
+        text = inner_segments[0]
+    if _is_trivial_noop(text):
+        return True
+    tokens = _effective_command_tokens(text)
+    return _is_trivial_noop_tokens(tokens) or _is_zero_test_invocation(tokens)
+
+
+def _is_vacuous_command(cmd: str, *, depth: int = 0) -> bool:
+    text = _strip_ansi(cmd).strip()
+    if not text:
+        return False
+    if _has_exit_masking(text):
+        return True
+    # Split BEFORE unwrapping a shell wrapper: `sh -c "pytest tests/" || sh -c "true"` must be split
+    # on the unquoted `||`. Unwrapping the raw text first would swallow the `||` payload and corrupt
+    # the inner quotes, hiding the vacuous fallback.
+    segments = [segment.strip() for _separator, segment in _top_level_segments(text)]
+    segments = [segment for segment in segments if segment]
+    if segments and all(_is_trivial_noop_segment(segment) for segment in segments):
+        return True
+    # A shell wrapper can hide a fully masked/vacuous inner command anywhere in a chain, e.g.
+    # `echo ok && sh -c "pytest tests/ || true"`.  Every segment is unwrapped, not just a
+    # single-command string; recursion is bounded by the depth guard.
+    if depth < 4:
+        for segment in segments:
+            unwrapped = _unwrap_shell_command(segment)
+            if unwrapped is None:
+                continue
+            inner = unwrapped.strip()
+            if inner and inner != segment and _is_vacuous_command(inner, depth=depth + 1):
+                return True
+    if len(segments) != 1:
+        # A real command chained behind a no-op (`echo ok | pytest`) is not itself a no-op.
+        return False
+    segment = segments[0]
+    # A trivial payload hidden behind package/interpreter runners (`uv run python -c "pass"`).
+    tokens = _effective_command_tokens(segment)
+    return _is_trivial_noop_tokens(tokens) or _is_zero_test_invocation(tokens)
+
+
+def _skip_runner_options(tokens: list[str]) -> list[str]:
+    index = 0
+    while index < len(tokens) and tokens[index].startswith("-"):
+        option = tokens[index]
+        index += 1
+        if option in _RUNNER_VALUE_OPTIONS and index < len(tokens):
+            index += 1
+    return tokens[index:]
+
+
+def _effective_command_tokens(cmd: str) -> list[str]:
+    """Command tokens after stripping shell wrappers and package/interpreter runners."""
+    text = _unwrap_shell_chain(_strip_ansi(cmd))
+    tokens = [token for token, _start, _end in _tokenize_command_spans(text)]
+    while tokens and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tokens[0]):
+        tokens = tokens[1:]
+    for _ in range(8):
+        if not tokens:
+            break
+        head = _command_basename(tokens[0])
+        if head in {"uv", "poetry", "pipenv"} and len(tokens) > 1 and tokens[1] == "run":
+            tokens = _skip_runner_options(tokens[2:])
+            continue
+        if head in {"npx", "pnpx", "bunx"}:
+            tokens = _skip_runner_options(tokens[1:])
+            continue
+        if head in {"pnpm", "yarn", "npm"} and len(tokens) > 2 and tokens[1] == "exec":
+            tokens = _skip_runner_options(tokens[2:])
+            continue
+        if _is_python_command(head) and len(tokens) > 2 and tokens[1] == "-m":
+            tokens = tokens[2:]
+            continue
+        break
+    return tokens
+
+
+def _command_is_static(tokens: list[str]) -> bool:
+    if not tokens:
+        return False
+    head = _command_basename(tokens[0])
+    rest = [token.lower() for token in tokens[1:]]
+    if head in _STATIC_COMMANDS:
+        return True
+    if head == "black":
+        return "--check" in rest
+    if head == "isort":
+        return "--check" in rest or "--check-only" in rest
+    if head == "prettier":
+        return "--check" in rest
+    if head == "cargo":
+        return bool(rest) and rest[0] in _CARGO_STATIC_SUBCOMMANDS
+    return head == "go" and bool(rest) and rest[0] == "vet"
+
+
+def _embedded_test_runner(cmd: str, tokens: list[str]) -> bool:
+    if _is_zero_test_invocation(tokens):
+        # Help/version/collect-only/list invocations execute ZERO tests: they are vacuous
+        # evidence and must never be upgraded to behavioral (`go help test`, `go test -h`).
+        return False
+    head = _command_basename(tokens[0]) if tokens else ""
+    rest = [token.lower() for token in tokens[1:]]
+    lowered = _strip_ansi(cmd).casefold()
+    if head in _BEHAVIORAL_COMMANDS:
+        return True
+    if head in {"cargo", "go", "dotnet", "mvn", "gradle", "gradlew"}:
+        return "test" in rest
+    if head in _PACKAGE_TEST_COMMANDS:
+        return "test" in rest
+    if "subprocess" in lowered and any(name in lowered for name in _PACKAGE_TEST_COMMANDS):
+        return re.search(r"\btest\b", lowered) is not None
+    if _is_python_command(head) and "-c" in rest:
+        # Only a real test-execution invocation counts: `pytest.main(...)` / `unittest.main(...)`,
+        # or a `subprocess`/`os.system` call that actually names a test runner.  A bare
+        # `import pytest` (or any other module mention) executes zero tests.
+        if _PYTHON_PAYLOAD_RUNNER_MAIN_RE.search(lowered) is not None:
+            return True
+        return (
+            _PYTHON_PAYLOAD_SUBPROCESS_RE.search(lowered) is not None
+            and _PYTHON_PAYLOAD_TEST_RUNNER_RE.search(lowered) is not None
+        )
+    return False
+
+
+def _excerpt_shows_test_execution(excerpt: str) -> bool:
+    return _TEST_COUNT_RE.search(_strip_ansi(excerpt)) is not None
+
+
+def classify_check_kind(
+    cmd: str, *, explicit_kind: CheckKind | None = None, excerpt: str = ""
+) -> ObservedCheckKind:
+    """Classify an acceptance check as behavioral, static, vacuous or unclassified.
+
+    Step 1 is deliberately absolute: a vacuous no-op command (or an exit-masking suffix such as
+    `pytest || true`) ALWAYS wins, even when an explicit `kind` says behavioral/static, because its
+    exit code cannot carry evidence about the candidate. Zero-test invocations (`pytest --help`,
+    `--collect-only`, `--version`, `cargo test --no-run`, ...) are vacuous for the same reason.
+    """
+    command = cmd or ""
+    if _is_vacuous_command(command):
+        return "vacuous"
+    if explicit_kind in ("behavioral", "static"):
+        return explicit_kind
+    tokens = _effective_command_tokens(command)
+    if _command_is_static(tokens):
+        return "static"
+    if _embedded_test_runner(command, tokens) or _excerpt_shows_test_execution(excerpt):
+        return "behavioral"
+    return "unclassified"
+
+
+def _has_individual_test_failure(out: str) -> bool:
+    for case in parse_failed_test_cases(out):
+        if "::" in case:
+            return True
+        if case and not _fold(case).endswith(".py"):
+            return True
+    return False
+
+
+def is_clean_red_exit(rc: int, out: str, *, cmd: str = "") -> bool:
+    """Return True iff `rc`/`out` represents a genuine test/assertion failure (never pass/infra/launch).
+
+    Syntax/import/collection/missing-tool crashes are rejected UNLESS at least one individual test case
+    failed: a crashed harness proves nothing about the candidate. `cmd` is optional and keyword-only so
+    existing two-argument callers keep working.
+    """
+    _ = cmd  # accepted for command-aware diagnostics; classification stays rc/output driven
+    if rc in _NON_RED_EXIT_CODES or is_launch_failure(rc, out):
+        return False
+    text = _strip_ansi(out)
+    lowered = text.casefold()
+    if any(marker in lowered for marker in _CRASH_MARKERS) and not _has_individual_test_failure(text):
+        return False
+    return True
+
+
+def _matching_test_patch_files(changed_files: Sequence[str], contract: ProjectContract) -> list[str]:
+    patterns = list(contract.verification.regression_test_paths)
+    matched: list[str] = []
+    for raw in changed_files:
+        rel = _normalize_rel(str(raw))
+        if not rel or rel.startswith("../"):
+            continue
+        if any(_pattern_matches(rel, pattern) for pattern in patterns) and rel not in matched:
+            matched.append(rel)
+    return matched
+
+
+def _env_lookup(env: Mapping[str, str], name: str) -> str:
+    """Case-insensitive env lookup (Windows PATH/PYTHONPATH key casing is caller-dependent)."""
+    if name in env:
+        return env[name]
+    if _IS_WINDOWS:
+        folded = name.casefold()
+        for key, value in env.items():
+            if key.casefold() == folded:
+                return value
+    return ""
+
+
+def _replay_env(
+    *,
+    work_dir: Path,
+    project_root: Path,
+    tree: Path,
+    extra_env: dict[str, str] | None,
+) -> dict[str, str]:
+    """Environment for the base-tree replay: repo venv for tooling, base tree for imports.
+
+    The candidate repo's `.venv` is preserved (`VIRTUAL_ENV` / `UV_PROJECT_ENVIRONMENT` / `PATH`) so
+    `pytest` and `uv run` launch without a cold download, but `PYTHONPATH` is forced to the extracted
+    `base_commit` tree. Otherwise an editable install (`.pth` finder) in that venv still points at
+    `work_dir/src` and the replay would import the FIXED candidate code instead of the old code.
+    """
+    env: dict[str, str] = dict(extra_env or {})
+    venv_root = next(
+        (root for root in (work_dir / ".venv", project_root / ".venv") if root.is_dir()),
+        None,
+    )
+    if venv_root is not None:
+        venv_bin = venv_root / ("Scripts" if _IS_WINDOWS else "bin")
+        _set_env_ci(env, {"VIRTUAL_ENV": str(venv_root), "UV_PROJECT_ENVIRONMENT": str(venv_root)})
+        if venv_bin.is_dir():
+            current_path = _env_lookup(env, "PATH") or os.environ.get("PATH", "")
+            entries = [str(venv_bin)]
+            entries.extend(entry for entry in current_path.split(os.pathsep) if entry.strip())
+            _set_env_ci(env, {"PATH": os.pathsep.join(dict.fromkeys(entries))})
+    tree_src = tree / "src"
+    import_roots = [str(tree_src), str(tree)] if tree_src.is_dir() else [str(tree)]
+    import_roots.extend(
+        entry for entry in _env_lookup(env, "PYTHONPATH").split(os.pathsep) if entry
+    )
+    _set_env_ci(env, {"PYTHONPATH": os.pathsep.join(dict.fromkeys(import_roots))})
+    return env
+
+
+def _extract_base_tree_safely(tar: tarfile.TarFile, tree: Path) -> None:
+    """Extract a `git archive` tar member-by-member without ever following a link out of `tree`.
+
+    `TarFile.extractall(filter="data")` raises on repos with tracked escaping/absolute symlinks and
+    aborts the WHOLE archive, which used to turn a red-replay into "failed to extract base tree".
+    Unsafe links are skipped; safe members are still extracted so the replay remains meaningful.
+    """
+    for member in tar.getmembers():
+        normalized = posixpath.normpath(member.name.replace("\\", "/"))
+        if normalized in ("", ".") or normalized.startswith("/") or normalized.startswith("../"):
+            continue
+        target = resolve_inside(tree, normalized)
+        if target is None:
+            continue
+        if member.isdir():
+            if os.path.lexists(target) and (is_reparse_or_symlink(target) or not target.is_dir()):
+                remove_entry(target)
+            target.mkdir(parents=True, exist_ok=True)
+            continue
+        if member.issym():
+            link = member.linkname.replace("\\", "/")
+            if link.startswith("/") or re.match(r"^[A-Za-z]:", link):
+                continue
+            resolved = posixpath.normpath(posixpath.join(posixpath.dirname(normalized), link))
+            if resolved in ("", ".", "..") or resolved.startswith("../") or resolved.startswith("/"):
+                continue
+            if os.path.lexists(target):
+                remove_entry(target)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                os.symlink(link, target)
+            except OSError:
+                continue  # Windows without symlink privilege: omit the link, never abort the replay
+            continue
+        if member.islnk():
+            linked = posixpath.normpath(member.linkname.replace("\\", "/"))
+            source = resolve_inside(tree, linked) if linked and not linked.startswith("/") else None
+            if source is None or not source.is_file() or is_reparse_or_symlink(source):
+                continue
+            if os.path.lexists(target):
+                remove_entry(target)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, target)
+            continue
+        if not member.isfile():
+            continue  # device / FIFO / socket entries are never needed for a test replay
+        stream = tar.extractfile(member)
+        if stream is None:
+            continue
+        if os.path.lexists(target) and (is_reparse_or_symlink(target) or target.is_dir()):
+            remove_entry(target)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with stream, target.open("wb") as handle:
+            shutil.copyfileobj(stream, handle)
+        try:
+            os.chmod(target, member.mode & 0o777)
+        except OSError:
+            pass
+
+
+def replay_test_patch_on_base(
+    *,
+    ac: AcceptanceCriterion,
+    work_dir: Path,
+    project_root: Path,
+    base_commit: str,
+    contract: ProjectContract,
+    changed_files: Sequence[str],
+    extra_env: dict[str, str] | None = None,
+) -> tuple[bool, int | None, str]:
+    """Replay ONLY the changed regression tests on a clean tree extracted at `base_commit`.
+
+    Production edits are never copied onto the base tree: the replay must demonstrate that the new
+    tests are genuinely red for the OLD code. Returns `(clean_red, rc, output)`; no matching test
+    files is a clean rejection with `rc=None` and an explanatory reason.
+    """
+    matched = _matching_test_patch_files(changed_files, contract)
+    if not matched:
+        return False, None, "no test files changed for base replay"
+    command = (ac.check or "").strip()
+    if not command:
+        return False, None, "no check command for base replay"
+    tmp_root = Path(tempfile.mkdtemp(prefix="oh-bros-base-replay-"))
+    try:
+        archive = tmp_root / "base.tar"
+        tree = tmp_root / "tree"
+        tree.mkdir()
+        try:
+            archived = _run_git(
+                project_root, ["archive", "--format=tar", "-o", str(archive), base_commit], timeout=120.0
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return False, None, f"git archive failed for base commit: {exc}"
+        if archived.returncode != 0 or not archive.is_file():
+            detail = (archived.stderr or archived.stdout).strip()[:300] or f"exit {archived.returncode}"
+            return False, None, f"git archive failed for base commit: {detail}"
+        try:
+            with tarfile.open(archive, "r:") as tar:
+                _extract_base_tree_safely(tar, tree)
+        except (tarfile.TarError, OSError) as exc:
+            return False, None, f"failed to extract base tree: {exc}"
+        for rel in matched:
+            source = resolve_inside(work_dir, rel)
+            target = resolve_inside(tree, rel)
+            if source is None or target is None:
+                continue
+            if not source.is_file() or is_reparse_or_symlink(source):
+                if os.path.lexists(target):
+                    remove_entry(target)
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if os.path.lexists(target) and (is_reparse_or_symlink(target) or target.is_dir()):
+                remove_entry(target)
+            shutil.copy2(source, target)
+        rc, out, _failed_cases = run_trusted_check_command(
+            command,
+            cwd=tree,
+            project_root=project_root,
+            env_allowlist=contract.verification.env_allowlist,
+            extra_env=_replay_env(
+                work_dir=work_dir, project_root=project_root, tree=tree, extra_env=extra_env
+            ),
+        )
+        return is_clean_red_exit(rc, out, cmd=command), rc, out
+    finally:
+        shutil.rmtree(tmp_root, ignore_errors=True)
+
+
+def _check_field(check: VerificationCheckResult | Mapping[str, Any], key: str) -> Any:
+    if isinstance(check, Mapping):
+        return check.get(key)
+    return getattr(check, key, None)
+
+
+def evaluate_refactor_behavioral_pin(
+    checks: Sequence[VerificationCheckResult | Mapping[str, Any]],
+    *,
+    a5_triggered: bool = False,
+    explicit_kinds: Mapping[str, CheckKind | None] | None = None,
+) -> tuple[bool, str]:
+    """C9: a refactor needs at least one GREEN behavioral (test-executing) check.
+
+    A5 (test weakening / assertion removal) can never be compensated by any other green check.
+    `explicit_kinds` lets callers supply the brief's declared `AcceptanceCriterion.kind` by check id
+    for observations whose stored `kind` is empty/unclassified; the vacuous-first classifier still
+    cannot be talked into accepting a no-op or exit-masked command. Defaults to `None` so existing
+    two-argument callers keep working unchanged.
+    """
+    if a5_triggered:
+        return False, "refactor_test_weakening_a5"
+    declared = explicit_kinds or {}
+    for check in checks:
+        passed = _check_field(check, "passed")
+        exit_code = _check_field(check, "exit_code")
+        if passed is not True or not isinstance(exit_code, int) or isinstance(exit_code, bool) or exit_code != 0:
+            continue
+        cmd_text = str(_check_field(check, "cmd") or "")
+        # Vacuous-first invariant: a stored/declared "behavioral" kind can never rescue a no-op,
+        # zero-test (`pytest --help`) or exit-masked (`pytest || true`) command.
+        if _is_vacuous_command(cmd_text):
+            continue
+        stored_kind = _check_field(check, "kind")
+        if isinstance(stored_kind, str) and stored_kind in ("behavioral", "static", "vacuous"):
+            effective_kind = stored_kind
+        else:
+            effective_kind = classify_check_kind(
+                cmd_text,
+                explicit_kind=declared.get(str(_check_field(check, "id") or "")),
+                excerpt=str(_check_field(check, "excerpt") or ""),
+            )
+        if effective_kind == "behavioral":
+            return True, ""
+    return False, "refactor_missing_behavioral_pin"
+
 
 
 def merge_effective_checks(
@@ -1307,6 +2118,7 @@ def _execute_check(
     new_fails = [c for c in failed_cases if c not in preexisting]
 
     excerpt = out[-300:]
+    kind = classify_check_kind(ac.check, explicit_kind=ac.kind, excerpt=out)
     if eff_mode == "must_pass":
         passed = rc == 0
     elif eff_mode == "expect_red":
@@ -1322,7 +2134,7 @@ def _execute_check(
             passed = True
         else:
             passed = False
-            excerpt = f"{excerpt} [red_to_green requires failing baseline]"
+            excerpt = f"{excerpt}{_RED_TO_GREEN_MARKER}"
     else:  # "no_regression"
         if rc == 0:
             passed = True
@@ -1341,6 +2153,10 @@ def _execute_check(
             passed = True  # still red, but only with failures that were already red at baseline
         else:
             passed = False
+    if kind == "vacuous":
+        # A no-op / exit-masked check can never be green evidence, whatever its (masked) exit code.
+        passed = False
+        excerpt = f"{excerpt} [vacuous check rejected]"
 
     return _CheckExecution(
         result=VerificationCheckResult(
@@ -1352,10 +2168,49 @@ def _execute_check(
             mode=eff_mode,
             baseline_exit_code=base_rc,
             duration_s=check_duration_s,
+            kind=kind,
         ),
         preexisting=preexisting,
         new_fails=new_fails,
     )
+
+
+def _baseline_is_clean_red(base_info: dict[str, object] | None) -> bool:
+    if base_info is None:
+        return False
+    raw_rc = base_info.get("exit_code")
+    if not isinstance(raw_rc, int) or isinstance(raw_rc, bool):
+        return False
+    return is_clean_red_exit(raw_rc, str(base_info.get("excerpt") or ""))
+
+
+def _rerun_candidate_check(
+    ac: AcceptanceCriterion,
+    *,
+    work_dir: Path,
+    project_root: Path,
+    contract: ProjectContract,
+    extra_env: dict[str, str] | None,
+) -> tuple[int, str, list[str], list[str], list[str]]:
+    """Re-run `ac.check` on the restored candidate tree, then undo every artifact it created.
+
+    Returns `(exit_code, output, failed_cases, cleaned, unrestorable)`. Used when a hidden
+    worker-added test must be visible again before a `red_to_green` verdict can be certified.
+    `failed_cases` are propagated into `VerificationSummary.newly_failed_cases` so the runtime
+    ratchet (T5) always observes tests that only fail WITH the worker's added test visible.
+    """
+    state = capture_tree_state(work_dir)
+    try:
+        rc, out, failed_cases = run_trusted_check_command(
+            ac.check or "",
+            cwd=work_dir,
+            project_root=project_root,
+            env_allowlist=contract.verification.env_allowlist,
+            extra_env=extra_env,
+        )
+    finally:
+        cleaned, unrestorable = restore_tree_state(state)
+    return rc, out, failed_cases, cleaned, unrestorable
 
 
 def verify_with_frozen_overlay(
@@ -1369,6 +2224,9 @@ def verify_with_frozen_overlay(
     extra_env: dict[str, str] | None = None,
     direct_workspace: bool = False,
     max_parallel_checks: int = 1,
+    base_commit: str | None = None,
+    task_profile: str | None = None,
+    changed_files: Sequence[str] | None = None,
 ) -> VerificationSummary:
     """Run acceptance checks with frozen tests overlaid on top of candidate code (anti-test-tampering).
 
@@ -1380,7 +2238,16 @@ def verify_with_frozen_overlay(
     When `max_parallel_checks > 1`, independent checks run concurrently in isolated per-slot temp
     directories (never sharing temp/coverage files), while the frozen overlay and tree restoration remain
     strictly applied for the whole batch. `summary.checks` always preserves the exact input order.
+
+    `base_commit` + `changed_files` enable single-task base-tree test-patch replay: a `red_to_green`
+    check that is green on the candidate but not cleanly red at baseline is re-run on a clean
+    `base_commit` tree with ONLY the changed regression tests copied in. Production edits are never
+    replayed, so a new test that also passes on the old code is rejected. A worker-added regression
+    test hidden by the frozen overlay is re-run against the restored candidate first (with tree-state
+    cleanup) and only certified when that run is green AND the base replay is cleanly red.
+    `task_profile` is accepted for callers that scope the replay by profile.
     """
+    _ = task_profile  # accepted for profile-scoped callers; replay eligibility is evidence-driven
     summary = VerificationSummary()
     # An explicitly supplied frozen snapshot MUST be validated before the direct-workspace early
     # return: `direct_workspace=True` with an empty check list previously reported success even
@@ -1480,9 +2347,13 @@ def verify_with_frozen_overlay(
     if freeze_dir is not None and insp.manifest is not None and (insp.changed or insp.deleted or insp.added):
         overlay = _FrozenOverlay(work_dir, freeze_dir, overlay=insp.changed + insp.deleted, hide=insp.added)
     slot_root: Path | None = None
+    base_map = baseline_map or {}
+    replay_base = base_commit.strip() if isinstance(base_commit, str) and base_commit.strip() else ""
+    replay_files = [str(path) for path in changed_files] if changed_files else []
+    ordered: list[_CheckExecution] = []
+    overlay_ok = True
 
     try:
-        overlay_ok = True
         if overlay is not None:
             try:
                 overlay.apply()
@@ -1490,7 +2361,6 @@ def verify_with_frozen_overlay(
                 overlay.errors.append(f"overlay apply failed: {exc}")
             overlay_ok = not overlay.errors
 
-        base_map = baseline_map or {}
         if not overlay_ok:
             for ac in runnable:
                 base_info = base_map.get(ac.id)
@@ -1572,8 +2442,6 @@ def verify_with_frozen_overlay(
                     c for c in execution.new_fails if c not in summary.newly_failed_cases
                 )
                 summary.checks.append(execution.result)
-            if any(not execution.result.passed for execution in ordered):
-                summary.all_passed = False
             summary.sum_check_s = round(sum(c.duration_s for c in summary.checks), 4)
             summary.wall_clock_s = round(max(0.0, wall_end - wall_start), 4)
     finally:
@@ -1588,14 +2456,126 @@ def verify_with_frozen_overlay(
             summary.cleaned_artifacts = cleaned
             summary.unrestored_artifacts = unrestorable
 
+    # Base-tree replay MUST run after `overlay.restore()` + artifact cleanup: a worker-added or
+    # modified regression test under a frozen path is hidden/overlaid during the checks above, so
+    # replaying while the overlay is active could not read the candidate's test file at all.
+    matched_test_files = _matching_test_patch_files(replay_files, contract)
+    hidden_keys = {_lookup_key(rel) for rel in summary.hidden_added_files}
+    hidden_regression_test = any(_lookup_key(rel) in hidden_keys for rel in matched_test_files)
+    if (
+        ordered
+        and overlay_ok
+        and not summary.overlay_errors
+        and not summary.unrestored_artifacts
+        and not summary.test_tampering_detected
+    ):
+        for execution, ac in zip(ordered, runnable, strict=True):
+            result = execution.result
+            if result.mode != "red_to_green" or result.kind == "vacuous":
+                continue
+            # A hidden worker-added test named DIRECTLY on the command line (`pytest tests/test_x.py`)
+            # makes the frozen run exit 4/5: the file is not visible, so zero tests execute.  That is
+            # not a real failure of the frozen suite, so let the post-restore candidate re-run decide.
+            # Real test failures (rc=1 or non-empty `new_fails`) are never rescued this way.
+            hidden_rerun = bool(
+                hidden_regression_test and result.exit_code in (4, 5) and not execution.new_fails
+            )
+            if result.exit_code != 0 and not hidden_rerun:
+                continue
+            can_replay = bool(replay_base and replay_files and matched_test_files)
+            base_is_red = _baseline_is_clean_red(base_map.get(ac.id))
+            if hidden_regression_test:
+                # The frozen overlay HID the worker's new regression test while this check ran, so a
+                # green exit proves only that the FROZEN tests pass. Re-run against the restored
+                # candidate (fixed code + the worker's added test) before certifying red_to_green; the
+                # run is wrapped in tree-state capture/restore so its artifacts never leak.
+                (
+                    cand_rc,
+                    cand_out,
+                    cand_failed_cases,
+                    cand_cleaned,
+                    cand_unrestorable,
+                ) = _rerun_candidate_check(
+                    ac,
+                    work_dir=work_dir,
+                    project_root=project_root,
+                    contract=contract,
+                    extra_env=extra_env,
+                )
+                summary.cleaned_artifacts.extend(
+                    rel for rel in cand_cleaned if rel not in summary.cleaned_artifacts
+                )
+                summary.unrestored_artifacts.extend(
+                    rel for rel in cand_unrestorable if rel not in summary.unrestored_artifacts
+                )
+                if cand_rc != 0 or cand_unrestorable:
+                    # Surface the added-test failures to the T5 runtime ratchet even though the
+                    # frozen overlay hid them from the primary check run.
+                    for case in cand_failed_cases:
+                        if (
+                            case not in summary.preexisting_failures
+                            and case not in summary.newly_failed_cases
+                        ):
+                            summary.newly_failed_cases.append(case)
+                    result.exit_code = cand_rc
+                    result.passed = False
+                    result.base_patch_replayed = False
+                    cleaned_excerpt = result.excerpt.replace(_RED_TO_GREEN_MARKER, "")
+                    result.excerpt = f"{cleaned_excerpt}{_CANDIDATE_ADDED_TEST_MARKER}"
+                    continue
+                # Green WITH the worker's added test visible: normalise the hidden-run rc=4/5 (or
+                # the already-green rc=0) to a green candidate run. The verdict is NOT certified
+                # here: `result.passed` stays fail-closed until the baseline/replay proof below.
+                result.exit_code = 0
+                result.excerpt = cand_out[-300:]
+            if base_is_red:
+                # The trusted baseline was ALREADY a clean red for this check, so the red_to_green
+                # transition is proven without a base-tree replay (this also covers non-Git snapshot
+                # workspaces, where no `base_commit` exists to replay).
+                result.passed = True
+                continue
+            if not can_replay:
+                # No `base_commit` is available to prove the red_to_green claim. Only a hidden
+                # worker-added test needs the replay verdict rewritten; otherwise preserve the
+                # fail-closed `_execute_check` result (already `passed=False` with the
+                # red_to_green marker) untouched.
+                if hidden_regression_test:
+                    result.passed = False
+                    result.base_patch_replayed = False
+                    cleaned_excerpt = result.excerpt.replace(_RED_TO_GREEN_MARKER, "")
+                    result.excerpt = f"{cleaned_excerpt}{_BASE_REPLAY_REJECT_MARKER}"
+                continue
+            replayed_red, replay_rc, _replay_out = replay_test_patch_on_base(
+                ac=ac,
+                work_dir=work_dir,
+                project_root=project_root,
+                base_commit=replay_base,
+                contract=contract,
+                changed_files=replay_files,
+                extra_env=extra_env,
+            )
+            result.base_patch_replayed = True
+            result.baseline_exit_code = replay_rc
+            result.passed = replayed_red
+            cleaned_excerpt = result.excerpt.replace(_RED_TO_GREEN_MARKER, "")
+            result.excerpt = (
+                cleaned_excerpt
+                if replayed_red
+                else f"{cleaned_excerpt}{_BASE_REPLAY_REJECT_MARKER}"
+            )
     if summary.unrestored_artifacts:
         # Checks mutated files we could not restore: the tree no longer matches the candidate, so
         # this verification must never be exported as a passing proof.
-        summary.all_passed = False
         summary.diagnostics.append(
             "Checks left unrestorable workspace mutations: "
             + ", ".join(summary.unrestored_artifacts)
         )
-    if summary.test_tampering_detected or summary.overlay_errors:
-        summary.all_passed = False
+    # Recompute from the authoritative post-restore state (checks + tampering + overlay/cleanup
+    # failures) so replay verdicts and previously-failed checks can never be left stale.
+    summary.all_passed = (
+        not summary.test_tampering_detected
+        and not summary.overlay_errors
+        and not summary.unrestored_artifacts
+        and all(check.passed for check in summary.checks)
+    )
     return summary

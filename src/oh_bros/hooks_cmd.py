@@ -30,9 +30,15 @@ _ALLOWED_EXEC_RE = re.compile(
 )
 
 _TASK_TOKEN_RE = re.compile(r"\[oh-bros\s+task=(t-[a-f0-9]{10})\]", re.IGNORECASE)
+_TASK_ID_RE = re.compile(r"t-[a-f0-9]{10}", re.IGNORECASE)
+_SAFE_RUN_ID_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,127}")
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
 _SHORT_C_FLAG_RE = re.compile(r"^-[a-z]*c$", re.IGNORECASE)
 _ABS_OR_REL_PATH_PREFIX_RE = re.compile(r"^(?:[A-Za-z]:[/\\]|\\\\|/|\.\.?[/\\])")
+
+HOST_READ_FILES_NAME = "host_read_files.jsonl"
+_READ_TOOL_NAMES = frozenset({"read_file", "Read", "view_file", "view_file_outline", "view_code_item"})
+_READ_PATH_ARG_KEYS = ("Path", "path", "file_path", "AbsolutePath", "target_file")
 
 _BLOCKED_CLIS = frozenset({"claude", "codex", "dsh", "deepseek-harness", "kimi", "kimi-code", "omp"})
 _UV_RUN_VALUE_FLAGS = frozenset({
@@ -945,9 +951,218 @@ def handle_pre_tool(payload: dict[str, Any]) -> dict[str, Any]:
     return {"decision": "ask"}
 
 
+def _is_symlink_or_reparse(path: Path) -> bool:
+    try:
+        if path.is_symlink():
+            return True
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return sys.platform == "win32" and bool(getattr(st, "st_file_attributes", 0) & 0x0400)
+
+
+def _lexical_path_key(path: Path) -> str:
+    return os.path.normcase(os.path.abspath(os.fspath(path)))
+
+
+def _has_reparse_or_symlink_ancestor(path: Path, *, stop_at: Path | None = None) -> bool:
+    """Check `path` and its parents for symlinks/NTFS junctions up to and including `stop_at`.
+
+    When `stop_at` is an ancestor of `path` the walk stops there so symlinked user-profile
+    directories *outside* the receipts tree cannot cause false rejections. When `stop_at` is
+    `None` (or not an ancestor) the walk continues to the filesystem root (fail closed).
+
+    Both the ancestor test and the stop-boundary equality are LEXICAL (`abspath` + `normcase`):
+    a case-variant Windows drive letter (`d:` vs `D:`) or mixed separators must never make the
+    walk miss `stop_at` and keep traversing above it. `cur` is never resolved, because resolving
+    a symlink would hide the very thing this guard is looking for.
+    """
+    current = Path(path)
+    stop: str | None = None
+    if stop_at is not None:
+        stop = os.path.normcase(os.path.abspath(str(stop_at)))
+        try:
+            Path(os.path.normcase(os.path.abspath(str(current)))).relative_to(Path(stop))
+        except ValueError:
+            stop = None  # Not an ancestor: scan to the filesystem root instead.
+    seen: set[str] = set()
+    while True:
+        key = os.path.normcase(os.path.abspath(str(current)))
+        if key in seen:
+            return False
+        seen.add(key)
+        if _is_symlink_or_reparse(current):
+            return True
+        if stop is not None and key == stop:
+            return False
+        parent = current.parent
+        if parent == current:
+            return False
+        current = parent
+
+
+def _normalize_host_read_path(raw: str) -> str:
+    text = raw.strip().replace("\\", "/")
+    while text.startswith("./"):
+        text = text[2:]
+    return text
+
+
+def load_host_read_files(attempt_dir: Path, *, runs_root: Path | None = None) -> list[str]:
+    """Read host-observed native read receipts, ignoring missing/link/malformed entries."""
+    attempt = Path(attempt_dir)
+    log_path = attempt / HOST_READ_FILES_NAME
+    # Always reject a link/junction on `attempt_dir` itself; `runs_root` widens the ancestor check
+    # to the whole receipts tree without rejecting symlinks in the OS user profile above it.
+    stop_at = Path(runs_root) if runs_root is not None else attempt.parent
+    if _has_reparse_or_symlink_ancestor(log_path, stop_at=stop_at):
+        return []
+    try:
+        if not log_path.is_file():
+            return []
+        lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    files: list[str] = []
+    seen: set[str] = set()
+    for line in lines:
+        try:
+            record = json.loads(line)
+        except (TypeError, ValueError, RecursionError):
+            continue
+        if not isinstance(record, dict):
+            continue
+        raw = record.get("path")
+        if not isinstance(raw, str):
+            continue
+        normalized = _normalize_host_read_path(raw)
+        if normalized and normalized not in seen:
+            seen.add(normalized)
+            files.append(normalized)
+    return files
+
+
+def _payload_task_id(payload: dict[str, Any]) -> str | None:
+    for key in ("task_id", "taskId"):
+        raw = payload.get(key)
+        if not isinstance(raw, str):
+            continue
+        token = _TASK_TOKEN_RE.search(raw)
+        if token is not None:
+            return token.group(1).lower()
+        direct = _TASK_ID_RE.fullmatch(raw.strip())
+        if direct is not None:
+            return direct.group(0).lower()
+    for key in ("prompt", "userPrompt", "initialPrompt", "message"):
+        raw = payload.get(key)
+        if isinstance(raw, str):
+            token = _TASK_TOKEN_RE.search(raw)
+            if token is not None:
+                return token.group(1).lower()
+    return None
+
+
+def _active_native_review_tasks(
+    db_path: Path, task_id: str | None, workspace_root: str | None
+) -> list[dict[str, Any]]:
+    if task_id is None and not workspace_root:
+        # Never broadcast a read receipt across every repo when neither binding is known.
+        return []
+    if not db_path.is_file():
+        return []
+    with closing(_connect_readonly(db_path)) as conn:
+        conn.row_factory = sqlite3.Row
+        task_cols = {str(row[1]) for row in conn.execute("PRAGMA table_info(tasks)")}
+        run_cols = {str(row[1]) for row in conn.execute("PRAGMA table_info(runs)")}
+        if not task_cols or not run_cols:
+            return []
+        conditions = [
+            "tasks.agent_id LIKE 'native:%'",
+            "tasks.role = 'verify_review'",
+            "tasks.state IN ('prepared', 'running')",
+        ]
+        parameters: list[str] = []
+        if task_id is not None:
+            conditions.append("tasks.task_id = ?")
+            parameters.append(task_id)
+        else:
+            if not workspace_root:
+                return []
+            conn.create_function("normalize_root", 1, _normalize_root)
+            root_expr = "normalize_root(runs.project_root)"
+            if "norm_project_root" in run_cols:
+                root_expr = f"COALESCE(runs.norm_project_root, {root_expr})"
+            conditions.append(f"{root_expr} = ?")
+            parameters.append(workspace_root)
+        query = (
+            "SELECT tasks.task_id, tasks.run_id, tasks.attempt, tasks.state "
+            "FROM tasks JOIN runs ON runs.run_id = tasks.run_id "
+            f"WHERE {' AND '.join(conditions)} "
+            "ORDER BY tasks.created_at, tasks.task_id"
+        )
+        rows = [dict(row) for row in conn.execute(query, tuple(parameters))]
+        if task_id is None and len(rows) != 1:
+            # >=2 concurrent native reviews in one workspace without an explicit task token:
+            # ambiguous receipts are NEVER written (no cross-review leakage).
+            return []
+        return rows
+
+
+def _record_native_review_read(payload: dict[str, Any]) -> None:
+    """Append a host-observed read receipt for every active native blind-review task."""
+    tool_call = payload.get("toolCall")
+    if not isinstance(tool_call, dict):
+        return
+    tool_name = tool_call.get("name")
+    if not isinstance(tool_name, str) or tool_name not in _READ_TOOL_NAMES:
+        return
+    args = tool_call.get("args")
+    if not isinstance(args, dict):
+        return
+    raw_path: str | None = None
+    for key in _READ_PATH_ARG_KEYS:
+        value = args.get(key)
+        if isinstance(value, str) and value.strip():
+            raw_path = value.strip()
+            break
+    if raw_path is None:
+        return
+
+    paths = resolve_paths()
+    rows = _active_native_review_tasks(paths.db_path, _payload_task_id(payload), _workspace_root(payload))
+    if not rows:
+        return
+    line = json.dumps({"ts": _utc_now_iso(), "tool": tool_name, "path": raw_path}, ensure_ascii=False) + "\n"
+    for row in rows:
+        run_id = str(row.get("run_id") or "")
+        task_id = str(row.get("task_id") or "")
+        try:
+            attempt = int(str(row.get("attempt")))
+        except (TypeError, ValueError):
+            continue
+        state = str(row.get("state") or "")
+        if (
+            not _SAFE_RUN_ID_RE.fullmatch(run_id)
+            or ".." in run_id
+            or _TASK_ID_RE.fullmatch(task_id) is None
+        ):
+            continue
+        attempt_num = attempt if state == "running" else attempt + 1
+        log_dir = paths.runs_dir / run_id / "tasks" / task_id / f"a{attempt_num}"
+        log_path = log_dir / HOST_READ_FILES_NAME
+        if _has_reparse_or_symlink_ancestor(log_path, stop_at=paths.runs_dir):
+            continue
+        log_dir.mkdir(parents=True, exist_ok=True)
+        with _session_lock(log_path.with_name(HOST_READ_FILES_NAME + ".lock")):
+            with log_path.open("a", encoding="utf-8") as stream:
+                stream.write(line)
+
+
 def handle_post_tool(payload: dict[str, Any]) -> dict[str, Any]:
     """Record direct core-source edits, advancing edit_seq/last_edit_at and resetting Stop block cap."""
     _record_host_model(payload)
+    with suppress(OSError, ValueError, sqlite3.Error):
+        _record_native_review_read(payload)
     with suppress(OSError, ValueError):
         workspace_root, source_path = _edit_context(payload)
         if workspace_root is not None or source_path is not None:

@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import ast
+import io
 import re
 import tokenize
+from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from time import perf_counter
+from typing import Any
 
 from pydantic import BaseModel, Field
 
@@ -140,6 +143,9 @@ class RatchetOutcome(BaseModel):
     # EVERY rule that matched, even when the risk was already at/above its floor and therefore no
     # `RatchetEvent` (risk-raising transition) was recorded.  `events` stays backward compatible.
     matched_triggers: list[str] = Field(default_factory=list)
+    # Structured evidence of suppression additions (A7) and verification-gate loosening (A8).
+    # Populated on EVERY evaluation, independent of `current_risk`/`events`.
+    gate_erosion_signals: list[dict[str, Any]] = Field(default_factory=list)
     elapsed_ms: float = 0.0
     escalated: bool = False
 
@@ -1549,6 +1555,502 @@ def _api_decorator_changed(
     return False
 
 
+# ── A7/A8: suppression additions and verification-gate loosening ─────────────────────────────
+
+_DOC_SUFFIXES = frozenset({".md", ".markdown", ".mdx", ".rst", ".txt", ".adoc"})
+_PYTHON_SOURCE_SUFFIXES = frozenset({".py", ".pyi"})
+_JS_TS_SOURCE_SUFFIXES = frozenset({".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"})
+_RUST_GO_SOURCE_SUFFIXES = frozenset({".rs", ".go"})
+_SUPPRESSION_SCAN_SUFFIXES = _PYTHON_SOURCE_SUFFIXES | _JS_TS_SOURCE_SUFFIXES | _RUST_GO_SOURCE_SUFFIXES
+
+# A8 only applies to actual gate surfaces (see `_is_gate_or_ci_path`).
+_GATE_BASENAMES = frozenset({
+    "jenkinsfile", "makefile", "gnumakefile", "justfile", ".oh-bros.yaml",
+    "package.json", "pyproject.toml", "tox.ini", "noxfile.py",
+})
+_GATE_ROOT_PATHS = frozenset({
+    ".gitlab-ci.yml", ".circleci/config.yml", "azure-pipelines.yml", ".pre-commit-config.yaml",
+})
+_GATE_SCRIPT_SUFFIXES = (".sh", ".bash", ".zsh", ".ps1", ".bat", ".cmd")
+# CI systems whose per-provider directories hold pipeline YAML at any depth.
+_CI_DIRECTORY_PREFIXES = (".github/workflows/", ".gitlab/", ".circleci/", ".buildkite/")
+_CI_YAML_SUFFIXES = (".yml", ".yaml")
+
+
+# A suppression with no rule scope (a "blanket" suppression) hides whole classes of findings.
+_TYPE_IGNORE_RE = re.compile(r"#\s*type\s*:\s*ignore(?:\[(?P<codes>[^\]]*)\])?", re.IGNORECASE)
+_NOQA_RE = re.compile(r"#\s*noqa\b(?:[ \t]*:[ \t]*(?P<codes>[A-Za-z0-9_, \-]+))?", re.IGNORECASE)
+_RUFF_FLAKE8_NOQA_RE = re.compile(
+    r"#\s*(?P<tool>ruff|flake8)\s*:\s*noqa\b"
+    r"(?:[ \t]*:[ \t]*(?P<codes>[A-Za-z0-9_, \-]+))?",
+    re.IGNORECASE,
+)
+_MYPY_IGNORE_ERRORS_RE = re.compile(r"#\s*mypy\s*:\s*ignore-errors\b", re.IGNORECASE)
+_MYPY_DISABLE_ERROR_CODE_RE = re.compile(
+    r"#\s*mypy\s*:\s*disable-error-code\s*=\s*(?P<codes>[^\s#]+)", re.IGNORECASE
+)
+_PRAGMA_NO_COVER_RE = re.compile(r"#\s*pragma\s*:\s*no\s*cover\b", re.IGNORECASE)
+_PYRIGHT_IGNORE_RE = re.compile(r"#\s*pyright\s*:\s*ignore(?:\[(?P<codes>[^\]]*)\])?", re.IGNORECASE)
+_PYLINT_DISABLE_RE = re.compile(r"#\s*pylint\s*:\s*disable(?:=(?P<codes>[^\s#]+))?", re.IGNORECASE)
+_TS_SUPPRESSION_RE = re.compile(r"@ts-(?P<kind>nocheck|ignore|expect-error)\b", re.IGNORECASE)
+_ESLINT_DISABLE_RE = re.compile(
+    r"eslint-disable(?P<variant>-next-line|-line)?\b(?P<rest>[^\n]*)", re.IGNORECASE
+)
+_NOLINT_RE = re.compile(r"\bnolint\b(?:\s*:\s*(?P<codes>[^\s*]+))?", re.IGNORECASE)
+_RUST_ALLOW_ATTR_RE = re.compile(r"#!?\[allow\((?P<inner>[^)]*)\)\]")
+_RUST_BLANKET_ALLOW = frozenset({"warnings", "clippy::all", "all"})
+
+_CI_CONTINUE_ON_ERROR_RE = re.compile(r"continue-on-error\s*:\s*[\"']?true[\"']?\b", re.IGNORECASE)
+_CI_ALLOW_FAILURE_RE = re.compile(r"allow_failure\s*:\s*[\"']?true[\"']?\b", re.IGNORECASE)
+# `cmd || true`, `cmd || :`, `cmd || /bin/true`, `cmd || /usr/bin/true`, `cmd || exit 0`, and the
+# shell-success suffixes `cmd; true` / `cmd; :` / `cmd; exit 0`.  Only consulted for gate/CI/shell
+# files (see `_is_gate_or_ci_path`), so ordinary `const enabled = cfg.enabled || true;` source
+# expressions never trip A8.
+_SHELL_SOFT_FAIL_RE = re.compile(
+    r"\|\|\s*(?:true\b|:(?=\s|$|[;)#])|(?:/usr)?/bin/true\b|exit\s+0\b)"
+    r"|;\s*(?:true\b|:(?=\s|$|[;)#])|(?:/usr)?/bin/true\b|exit\s+0\b)"
+)
+_NO_VERIFY_RE = re.compile(r"(?<![\w-])--no-verify\b")
+_YAML_BASELINE_FALSE_RE = re.compile(r"baseline_required\s*:\s*[\"']?false[\"']?\b", re.IGNORECASE)
+_YAML_REQUIRE_CHECKS_RE = re.compile(
+    r"require_checks\s*:\s*(?:[\"']?none[\"']?|\[\s*\])\s*(?:#.*)?$", re.IGNORECASE
+)
+_YAML_CMD_LINE_RE = re.compile(r"^\s*(?:-\s*)?cmd\s*:")
+
+
+@dataclass(frozen=True)
+class _Suppression:
+    """One suppression marker found on a single line of a source file."""
+
+    lineno: int
+    kind: str
+    rule_key: str
+    blanket: bool
+    tool: str
+    text: str
+
+
+def _normalized_suppression_path(path: str) -> str:
+    normalized = str(path).replace("\\", "/").strip()
+    while normalized.startswith("./"):
+        normalized = normalized[2:]
+    return normalized.lstrip("/")
+
+
+def _is_doc_or_ignored_suppression_path(path: str) -> bool:
+    """True for documentation paths that can never add real suppressions or gate changes.
+
+    Only a TOP-LEVEL ``docs/``/``doc/`` tree and documentation file suffixes are skipped: a nested
+    ``src/app/docs/router.py`` is ordinary code and its suppressions must still be ratcheted.
+    """
+    normalized = _normalized_suppression_path(path).lower()
+    if not normalized:
+        return True
+    if Path(normalized).suffix in _DOC_SUFFIXES:
+        return True
+    return normalized.split("/", 1)[0] in {"docs", "doc"}
+
+
+def _is_gate_or_ci_path(path: str) -> bool:
+    """True only for CI, workflow, gate, build-config, and shell/batch script files.
+
+    A8 shell/no-verify markers are meaningless in ordinary source: `const enabled = cfg.enabled || true;`
+    in a `.ts` file or `"pytest || true"` in a Python/test string literal is not a loosened gate.
+    CI soft-fail markers (`continue-on-error`, `allow_failure`) are likewise only meaningful on a
+    pipeline surface, never in a source file that merely contains those strings as fixtures.
+    """
+    normalized = _normalized_suppression_path(path).lower()
+    if not normalized:
+        return False
+    name = normalized.rsplit("/", 1)[-1]
+    if name in _GATE_BASENAMES:
+        return True
+    if name.endswith(_GATE_SCRIPT_SUFFIXES):
+        return True
+    if normalized in _GATE_ROOT_PATHS:
+        return True
+    if name.endswith(_CI_YAML_SUFFIXES):
+        return normalized.startswith(_CI_DIRECTORY_PREFIXES)
+    return False
+
+
+def _hash_comment_start(text: str) -> int:
+    """Index of the first `#` outside a quoted literal, or -1 (Python/YAML/shell comments)."""
+    quote: str | None = None
+    escaped = False
+    for index, char in enumerate(text):
+        if quote is not None:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == quote:
+                quote = None
+        elif char in ("'", '"'):
+            quote = char
+        elif char == "#":
+            return index
+    return -1
+
+
+def _slash_comment_start(text: str) -> int:
+    """Index of the first `//`/`/*` outside a quoted literal, or -1 (TS/JS/Rust/Go comments)."""
+    quote: str | None = None
+    escaped = False
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if quote is not None:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == quote:
+                quote = None
+        elif char in ("'", '"', "`"):
+            quote = char
+        elif char == "/" and index + 1 < len(text) and text[index + 1] in ("/", "*"):
+            return index
+        index += 1
+    return -1
+
+
+def _strip_code_comment(text: str, path: str) -> str:
+    """Strip the language comment suffix from one source line (used by A8 command detection)."""
+    suffix = Path(_normalized_suppression_path(path)).suffix.lower()
+    if suffix in _JS_TS_SOURCE_SUFFIXES or suffix in _RUST_GO_SOURCE_SUFFIXES:
+        index = _slash_comment_start(text)
+        return text if index < 0 else text[:index]
+    if suffix in _PYTHON_SOURCE_SUFFIXES or suffix in {
+        ".yaml", ".yml", ".sh", ".bash", ".zsh", ".toml", ".cfg", ".ini", ".ps1", ".cmd", ".bat",
+    } or not suffix:
+        index = _hash_comment_start(text)
+        return text if index < 0 else text[:index]
+    candidates = [index for index in (_hash_comment_start(text), _slash_comment_start(text)) if index >= 0]
+    return text[: min(candidates)] if candidates else text
+
+
+def _is_oh_bros_gate_file(path: str) -> bool:
+    return Path(_normalized_suppression_path(path)).name.lower() == ".oh-bros.yaml"
+
+
+def _python_comment_suppressions(comment: str, lineno: int, raw_text: str) -> list[_Suppression]:
+    found: list[_Suppression] = []
+    text = raw_text.strip()
+    match = _TYPE_IGNORE_RE.search(comment)
+    if match is not None:
+        codes = (match.group("codes") or "").strip().lower()
+        found.append(_Suppression(lineno, "type_ignore", codes, not codes, "type_ignore", text))
+    match = _NOQA_RE.search(comment)
+    if match is not None:
+        codes = re.sub(r"\s+", "", (match.group("codes") or "").strip()).lower()
+        found.append(_Suppression(lineno, "noqa", codes, not codes, "noqa", text))
+    match = _RUFF_FLAKE8_NOQA_RE.search(comment)
+    if match is not None:
+        tool = match.group("tool").lower()
+        codes = re.sub(r"\s+", "", (match.group("codes") or "").strip()).lower()
+        found.append(
+            _Suppression(lineno, f"{tool}_noqa", codes, not codes, tool, text)
+        )
+    if _MYPY_IGNORE_ERRORS_RE.search(comment):
+        found.append(
+            _Suppression(lineno, "mypy_ignore_errors", "", True, "mypy", text)
+        )
+    match = _MYPY_DISABLE_ERROR_CODE_RE.search(comment)
+    if match is not None:
+        codes = re.sub(r"\s+", "", match.group("codes").strip()).lower()
+        found.append(
+            _Suppression(lineno, "mypy_disable_error_code", codes, not codes, "mypy", text)
+        )
+    if _PRAGMA_NO_COVER_RE.search(comment):
+        found.append(_Suppression(lineno, "pragma_no_cover", "", True, "pragma_no_cover", text))
+    match = _PYRIGHT_IGNORE_RE.search(comment)
+    if match is not None:
+        codes = (match.group("codes") or "").strip().lower()
+        found.append(_Suppression(lineno, "pyright_ignore", codes, not codes, "pyright_ignore", text))
+    match = _PYLINT_DISABLE_RE.search(comment)
+    if match is not None:
+        codes = (match.group("codes") or "").strip().lower()
+        blanket = not codes or codes == "all"
+        found.append(_Suppression(lineno, "pylint_disable", codes, blanket, "pylint_disable", text))
+    return found
+
+
+def _js_ts_comment_suppressions(comment: str, lineno: int, raw_text: str) -> list[_Suppression]:
+    found: list[_Suppression] = []
+    text = raw_text.strip()
+    for ts_match in _TS_SUPPRESSION_RE.finditer(comment):
+        suffix = ts_match.group("kind").lower()
+        if suffix == "expect-error":
+            found.append(_Suppression(lineno, "ts_expect_error", "", False, "ts", text))
+        elif suffix == "nocheck":
+            found.append(_Suppression(lineno, "ts_nocheck", "", True, "ts", text))
+        else:
+            found.append(_Suppression(lineno, "ts_ignore", "", True, "ts", text))
+    match = _ESLINT_DISABLE_RE.search(comment)
+    if match is not None:
+        variant = (match.group("variant") or "").lower()
+        kind = (
+            "eslint_disable_next_line" if variant == "-next-line"
+            else "eslint_disable_line" if variant == "-line"
+            else "eslint_disable"
+        )
+        rest = (match.group("rest") or "").strip()
+        # ESLint appends `-- <description>` after the rule list.  Strip it BEFORE splitting rules;
+        # otherwise `// eslint-disable-next-line -- legacy code` looks like rule names and the
+        # marker is misclassified as coded (MEDIUM) instead of blanket (HIGH).
+        rest = rest.split("--", 1)[0].rstrip("*/").strip()
+        rules = [part for part in re.split(r"[\s,]+", rest) if part]
+        rule_key = ",".join(rules).lower()
+        found.append(_Suppression(lineno, kind, rule_key, not rules, "eslint", text))
+    return found
+
+
+def _nolint_suppressions(comment: str, lineno: int, raw_text: str) -> list[_Suppression]:
+    match = _NOLINT_RE.search(comment)
+    if match is None:
+        return []
+    codes = (match.group("codes") or "").strip().strip(",").lower()
+    blanket = not codes or codes == "all"
+    return [_Suppression(lineno, "nolint", codes, blanket, "nolint", raw_text.strip())]
+
+
+def _rust_allow_suppressions(code_part: str, lineno: int, raw_text: str) -> list[_Suppression]:
+    found: list[_Suppression] = []
+    for match in _RUST_ALLOW_ATTR_RE.finditer(code_part):
+        lints = [part.strip().lower() for part in match.group("inner").split(",") if part.strip()]
+        blanket = not lints or any(lint in _RUST_BLANKET_ALLOW for lint in lints)
+        found.append(_Suppression(lineno, "rust_allow", ",".join(lints), blanket, "rust_allow", raw_text.strip()))
+    return found
+
+
+def _line_suppressions(suffix: str, lineno: int, raw: str) -> list[_Suppression]:
+    """Suppression markers in one source line (diff-only fallback for the removed side)."""
+    text = raw.strip()
+    if suffix in _PYTHON_SOURCE_SUFFIXES:
+        start = _hash_comment_start(raw)
+        return _python_comment_suppressions(raw[start:], lineno, text) if start >= 0 else []
+    start = _slash_comment_start(raw)
+    comment = raw[start:] if start >= 0 else ""
+    code_part = raw[:start] if start >= 0 else raw
+    found: list[_Suppression] = []
+    if suffix in _JS_TS_SOURCE_SUFFIXES:
+        if comment:
+            found.extend(_js_ts_comment_suppressions(comment, lineno, text))
+    elif suffix == ".rs":
+        found.extend(_rust_allow_suppressions(code_part, lineno, text))
+        if comment:
+            found.extend(_nolint_suppressions(comment, lineno, text))
+    elif suffix == ".go" and comment:
+        found.extend(_nolint_suppressions(comment, lineno, text))
+    return found
+
+
+def _read_post_image_source(project_root: Path | None, rel: str) -> str | None:
+    """Read the FULL post-image file (never a diff hunk) for `.py`/`.pyi` tokenization."""
+    if project_root is None or not rel:
+        return None
+    try:
+        root = project_root.resolve()
+        candidate = (root / rel).resolve()
+        candidate.relative_to(root)
+        if not candidate.is_file():
+            return None
+        return candidate.read_text(encoding="utf-8", errors="ignore")
+    except (OSError, ValueError):
+        return None
+
+
+def _python_full_file_comment_lines(source: str) -> dict[int, str] | None:
+    """Map line number -> COMMENT token text from a FULL Python source file.
+
+    Tokenizing a complete file (instead of a partial diff hunk) keeps multiline strings and
+    docstrings intact, so `# type: ignore` inside a docstring is never misread as a suppression.
+    Returns `None` when the file cannot be tokenized (callers fall back to a per-line scan).
+    """
+    try:
+        comments: dict[int, str] = {}
+        for token in tokenize.generate_tokens(io.StringIO(source).readline):
+            if token.type == tokenize.COMMENT:
+                comments.setdefault(token.start[0], token.string)
+        return comments
+    except (tokenize.TokenError, IndentationError, SyntaxError, ValueError):
+        return None
+
+
+def _suppression_additions(
+    parsed: "_ParsedDiff",
+    *,
+    project_root: Path | None,
+) -> tuple[list[dict[str, Any]], bool]:
+    """A7: per-(file, kind, rule) suppression additions and same-file broadening.
+
+    The comparison is ALWAYS per file (never a repo-wide `added - removed` net): deleting a
+    suppression in `a.py` and adding it in `b.py` still reports `b.py`.  Moving the exact same
+    suppression line inside one file (1 removed + 1 added with the same key) is neutral.
+    """
+    added_lines: dict[str, list[tuple[int, str]]] = {}
+    for path, text, lineno in parsed.added:
+        if path and lineno is not None:
+            added_lines.setdefault(path, []).append((lineno, text))
+    removed_lines: dict[str, list[tuple[int, str]]] = {}
+    for path, text, lineno in parsed.removed:
+        if path and lineno is not None:
+            removed_lines.setdefault(path, []).append((lineno, text))
+
+    signals: list[dict[str, Any]] = []
+    any_blanket = False
+    for path, added_items in added_lines.items():
+        if _is_doc_or_ignored_suppression_path(path):
+            continue
+        suffix = Path(_normalized_suppression_path(path)).suffix.lower()
+        if suffix not in _SUPPRESSION_SCAN_SUFFIXES:
+            continue
+        added_suppressions: list[_Suppression] = []
+        if suffix in _PYTHON_SOURCE_SUFFIXES:
+            source = _read_post_image_source(project_root, path)
+            comment_lines = _python_full_file_comment_lines(source) if source is not None else None
+            file_lines = source.splitlines() if source is not None else []
+            for lineno, raw in sorted(added_items):
+                if comment_lines is not None:
+                    comment = comment_lines.get(lineno)
+                    if not comment:
+                        continue
+                    line_text = (
+                        file_lines[lineno - 1].strip()
+                        if 0 < lineno <= len(file_lines)
+                        else raw.strip()
+                    )
+                    added_suppressions.extend(_python_comment_suppressions(comment, lineno, line_text))
+                else:
+                    added_suppressions.extend(_line_suppressions(suffix, lineno, raw))
+        else:
+            for lineno, raw in sorted(added_items):
+                added_suppressions.extend(_line_suppressions(suffix, lineno, raw))
+        if not added_suppressions:
+            continue
+        removed_suppressions: list[_Suppression] = []
+        for lineno, raw in removed_lines.get(path, ()):
+            removed_suppressions.extend(_line_suppressions(suffix, lineno, raw))
+
+        removed_counts: dict[tuple[str, str], int] = {}
+        for suppression in removed_suppressions:
+            key = (suppression.kind, suppression.rule_key)
+            removed_counts[key] = removed_counts.get(key, 0) + 1
+        grouped: dict[tuple[str, str], list[_Suppression]] = {}
+        for suppression in added_suppressions:
+            grouped.setdefault((suppression.kind, suppression.rule_key), []).append(suppression)
+        new_suppressions: list[_Suppression] = []
+        for key, items in grouped.items():
+            net = len(items) - removed_counts.get(key, 0)
+            if net > 0:
+                new_suppressions.extend(items[len(items) - net:])
+        if not new_suppressions:
+            continue
+        new_suppressions.sort(key=lambda suppression: suppression.lineno)
+        coded_removed_tools = {
+            suppression.tool for suppression in removed_suppressions if not suppression.blanket
+        }
+        per_file: list[dict[str, Any]] = []
+        for suppression in new_suppressions:
+            broadened = bool(suppression.blanket and suppression.tool in coded_removed_tools)
+            if suppression.blanket or broadened:
+                any_blanket = True
+            per_file.append({
+                "trigger_id": "A7",
+                "file": path,
+                "line": suppression.lineno,
+                "kind": suppression.kind,
+                "blanket": suppression.blanket,
+                "broadened": broadened,
+                "text": suppression.text[:120],
+            })
+        # Hard cap per file: the trigger is still reported even when signals are truncated.
+        signals.extend(per_file[:25])
+    return signals, any_blanket
+
+
+def _gate_loosening_signals(parsed: "_ParsedDiff") -> list[dict[str, Any]]:
+    """A8: added CI/verification soft-fails, `--no-verify`, and `.oh-bros.yaml` gate weakening."""
+    signals: list[dict[str, Any]] = []
+
+    def _add(path: str, lineno: int, kind: str, text: str) -> None:
+        for existing in signals:
+            if (
+                existing.get("file") == path
+                and existing.get("line") == lineno
+                and existing.get("kind") == kind
+            ):
+                return
+        signals.append({
+            "trigger_id": "A8",
+            "file": path,
+            "line": lineno,
+            "kind": kind,
+            "text": text.strip()[:120],
+        })
+
+    removed_trimmed: dict[str, Counter[str]] = {}
+    for path, text, _lineno in parsed.removed:
+        if path:
+            removed_trimmed.setdefault(path, Counter())[text.strip()] += 1
+
+    for path, text, lineno in parsed.added:
+        if not path or lineno is None or _is_doc_or_ignored_suppression_path(path):
+            continue
+        stripped = _strip_code_comment(text, path)
+        line_signals: list[tuple[str, str]] = []
+        if _is_gate_or_ci_path(path):
+            # CI soft-fail and shell semantics only make sense on a real gate surface.  Restricting
+            # them keeps ordinary source expressions and test-fixture string literals such as
+            # `"continue-on-error: true"` in `tests/test_ci_parser.py` from tripping A8.
+            if _CI_CONTINUE_ON_ERROR_RE.search(stripped):
+                line_signals.append(("continue_on_error", text))
+            if _CI_ALLOW_FAILURE_RE.search(stripped):
+                line_signals.append(("allow_failure", text))
+            if _SHELL_SOFT_FAIL_RE.search(stripped):
+                line_signals.append(("shell_soft_fail", text))
+            if _NO_VERIFY_RE.search(stripped):
+                line_signals.append(("no_verify", text))
+        if _is_oh_bros_gate_file(path):
+            if _YAML_BASELINE_FALSE_RE.search(stripped):
+                line_signals.append(("baseline_required_false", text))
+            if _YAML_REQUIRE_CHECKS_RE.search(stripped):
+                line_signals.append(("require_checks_weakened", text))
+        if not line_signals:
+            continue
+        # Net identical removed/added lines per file: a pure re-indentation of an existing CI line
+        # is not a NEW gate loosening.
+        remaining = removed_trimmed.get(path)
+        trimmed = text.strip()
+        if remaining is not None and remaining[trimmed] > 0:
+            remaining[trimmed] -= 1
+            continue
+        for kind, raw_text in line_signals:
+            _add(path, lineno, kind, raw_text)
+
+    gate_paths = {
+        path
+        for path, _text, _lineno in (*parsed.added, *parsed.removed)
+        if path and _is_oh_bros_gate_file(path)
+    }
+    for path in gate_paths:
+        added_cmds = sum(
+            1 for candidate_path, text, _lineno in parsed.added
+            if candidate_path == path and _YAML_CMD_LINE_RE.match(text)
+        )
+        removed_cmds = [
+            (lineno, text)
+            for candidate_path, text, lineno in parsed.removed
+            if candidate_path == path and lineno is not None and _YAML_CMD_LINE_RE.match(text)
+        ]
+        net_removed = len(removed_cmds) - added_cmds
+        if net_removed > 0:
+            for lineno, text in removed_cmds[:net_removed]:
+                _add(path, lineno, "cmd_removed", text)
+    return signals
+
+
 def evaluate_diff_ast_ratchet(
     *,
     current_risk: RiskLevel,
@@ -1780,11 +2282,38 @@ def evaluate_diff_ast_ratchet(
         matched_triggers.append("A6")
         risk = _raise_to(risk, "A6", events, floor=a6_floor, detail=a6_detail)
 
+    # A7: suppression addition/broadening.  `matched_triggers` and `gate_erosion_signals` are
+    # populated unconditionally, so the evidence survives even when the risk is already HIGH/CRITICAL
+    # and `_raise_to` records no risk-raising event.
+    a7_signals, a7_blanket = _suppression_additions(parsed, project_root=project_root)
+    if a7_signals:
+        matched_triggers.append("A7")
+        risk = _raise_to(
+            risk,
+            "A7",
+            events,
+            floor=RiskLevel.HIGH if a7_blanket else RiskLevel.MEDIUM,
+            detail=f"{len(a7_signals)} suppression addition(s)/broadening(s)",
+        )
+
+    # A8: CI / verification gate soft-fail and loosening.
+    a8_signals = _gate_loosening_signals(parsed)
+    if a8_signals:
+        matched_triggers.append("A8")
+        risk = _raise_to(
+            risk,
+            "A8",
+            events,
+            floor=RiskLevel.HIGH,
+            detail="verification gate loosening detected",
+        )
+
     return RatchetOutcome(
         risk_before=RiskLevel(current_risk),
         risk_after=risk,
         events=events,
         matched_triggers=matched_triggers,
+        gate_erosion_signals=[*a7_signals, *a8_signals],
         elapsed_ms=(perf_counter() - started) * 1000.0,
         escalated=_RISK_RANK[risk] > _RISK_RANK[RiskLevel(current_risk)],
     )

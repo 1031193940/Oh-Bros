@@ -712,6 +712,53 @@ def _record_review_finding_patterns_in_tx(
     return len(best)
 
 
+_DOC_SUFFIXES = (".md", ".mdx", ".rst", ".txt", ".adoc")
+
+
+def _is_doc_path(rel: str) -> bool:
+    normalized = str(rel).replace("\\", "/").strip().lstrip("/").lower()
+    if not normalized:
+        return False
+    parts = normalized.split("/")
+    if parts[0] in {"docs", "doc"}:
+        return True
+    name = parts[-1]
+    if name.startswith(("readme", "changelog", "license", "notice", "contributing")):
+        return True
+    return name.endswith(_DOC_SUFFIXES)
+
+
+def _observation_a5_triggered(observed: dict[str, Any]) -> bool:
+    """True when the observed runtime ratchet recorded the A5 test-weakening trigger."""
+    raw_triggers = observed.get("matched_ratchet_triggers") or []
+    if isinstance(raw_triggers, list):
+        for trigger in raw_triggers:
+            if str(trigger).strip().upper() == "A5":
+                return True
+    raw_events = observed.get("ratchet_events") or []
+    if isinstance(raw_events, list):
+        for event in raw_events:
+            if isinstance(event, str):
+                if event.strip().upper() == "A5":
+                    return True
+                continue
+            if isinstance(event, dict):
+                for value in event.values():
+                    if isinstance(value, str) and value.strip().upper() == "A5":
+                        return True
+    return False
+
+
+def _non_doc_files_modified(observed: dict[str, Any]) -> bool:
+    for key in ("diff_files", "untracked_files"):
+        files = observed.get(key) or []
+        if isinstance(files, list) and any(
+            isinstance(path, str) and path.strip() and not _is_doc_path(path) for path in files
+        ):
+            return True
+    return False
+
+
 class Ledger:
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
@@ -2218,7 +2265,9 @@ class Ledger:
         conn: sqlite3.Connection, task: sqlite3.Row, observed: dict[str, Any], regression_test_paths: list[str] | None,
     ) -> bool:
         paths = VerificationConfig().regression_test_paths if regression_test_paths is None else regression_test_paths
-        patterns = [*paths, "pyproject.toml", ".oh-bros.yaml"]
+        # Config manifests (`pyproject.toml`, `.oh-bros.yaml`) are never regression evidence: a bugfix
+        # can only be guarded by a changed test file or a genuine red_to_green/spec behavioral check.
+        patterns = list(paths)
 
         def matches(report: dict[str, Any]) -> bool:
             for key in ("diff_files", "untracked_files"):
@@ -2319,12 +2368,18 @@ class Ledger:
                 reasons.append("head_moved")
             if obs.get("budget_violations"):
                 reasons.append("diff_budget_exceeded")
-            # The verifier imports this ledger via baseline, so resolve modes lazily.
-            from oh_bros.quality.verifier import resolve_check_mode
+            # The verifier imports this ledger via baseline, so resolve modes/kinds lazily.
+            from oh_bros.quality.verifier import (
+                classify_check_kind,
+                evaluate_refactor_behavioral_pin,
+                resolve_check_mode,
+            )
 
             modes = {ac.id: ac.mode for ac in brief.acceptance_criteria} if brief else {}
+            explicit_kinds = {ac.id: ac.kind for ac in brief.acceptance_criteria} if brief else {}
             observed_ids: set[str] = set()
             failed_checks: list[str] = []
+            vacuous_checks: list[str] = []
             regression_check = False
             for check in obs.get("checks", []):
                 if not isinstance(check, dict):
@@ -2336,14 +2391,51 @@ class Ledger:
                 mode = resolve_check_mode(check_id, explicit)
                 rc = check.get("exit_code")
                 green = isinstance(rc, int) and not isinstance(rc, bool) and rc == 0
+                stored_kind = check.get("kind")
+                command = str(check.get("cmd") or "")
+                excerpt = str(check.get("excerpt") or "")
+                if stored_kind == "vacuous":
+                    effective_kind = "vacuous"
+                elif stored_kind == "behavioral":
+                    effective_kind = classify_check_kind(command, explicit_kind="behavioral", excerpt=excerpt)
+                elif stored_kind == "static":
+                    effective_kind = classify_check_kind(command, explicit_kind="static", excerpt=excerpt)
+                else:
+                    effective_kind = classify_check_kind(
+                        command, explicit_kind=explicit_kinds.get(check_id), excerpt=excerpt
+                    )
+                if effective_kind == "vacuous":
+                    vacuous_checks.append(check_id)
                 if check.get("passed") is not True or (mode in ("must_pass", "red_to_green") and not green):
                     failed_checks.append(check_id)
-                elif green and (mode == "red_to_green" or (explicit is None and check_id.startswith("spec"))):
-                    regression_check = True
+                elif green and mode == "red_to_green":
+                    # Explicit red_to_green evidence is valid unless the command was a masked no-op.
+                    if effective_kind != "vacuous":
+                        regression_check = True
+                elif green and explicit is None and check_id.startswith("spec"):
+                    # A `spec*` id is only regression evidence when it actually exercised behavior;
+                    # `spec-lint` running `ruff check` is static and must not satisfy the guard.
+                    if effective_kind not in ("static", "vacuous"):
+                        regression_check = True
             if is_write and (missing := required - observed_ids):
                 reasons.append(f"missing_checks={sorted(missing)[:5]}")
+            if vacuous_checks:
+                reasons.append("vacuous_check")
             if bugfix and not regression_check and not Ledger._has_regression_file(conn, task, obs, regression_test_paths):
                 reasons.append("missing_regression_guard")
+            if (
+                is_write
+                and brief is not None
+                and normalize_task_profile(brief.task_profile) == TaskProfile.REFACTOR.value
+            ):
+                a5_triggered = _observation_a5_triggered(obs)
+                observed_checks = obs.get("checks", [])
+                if a5_triggered or observed_checks or _non_doc_files_modified(obs):
+                    pin_ok, pin_reason = evaluate_refactor_behavioral_pin(
+                        observed_checks, a5_triggered=a5_triggered, explicit_kinds=explicit_kinds
+                    )
+                    if not pin_ok:
+                        reasons.append(pin_reason)
             if failed_checks:
                 reasons.append(f"failed_checks={failed_checks[:5]}")
             if reasons:

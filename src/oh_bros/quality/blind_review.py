@@ -8,6 +8,7 @@ import json
 import os
 import re
 import stat
+import subprocess
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -88,6 +89,47 @@ def _diff_risk_priority(rel: str) -> int:
         return 1
     return 3
 
+
+def _normalize_target_path(raw: str) -> str:
+    text = str(raw).strip().replace("\\", "/")
+    while text.startswith("./"):
+        text = text[2:]
+    return text.lstrip("/")
+
+
+def suggest_review_shards(
+    diff_files: Sequence[str],
+    omitted_files: Sequence[str] = (),
+    *,
+    max_files_per_shard: int = 8,
+) -> list[list[str]]:
+    """Deterministically partition changed files into review-budget-sized shards.
+
+    P0/P1 files omitted from the packed diff are surfaced first (a reviewer must inspect them via
+    host-observed reads); the remaining files are grouped by ``(risk priority, top-level dir)`` and
+    chunked in sorted order so repeated calls always yield identical shard guidance.
+    """
+    limit = max(1, int(max_files_per_shard))
+    ordered = sorted({_normalize_target_path(name) for name in diff_files if str(name).strip()})
+    omitted = {_normalize_target_path(name) for name in omitted_files if str(name).strip()}
+    prioritized = sorted(
+        name for name in ordered if name in omitted and _diff_risk_priority(name) <= 1
+    )
+    prioritized_set = set(prioritized)
+    groups: dict[tuple[int, str], list[str]] = {}
+    for name in ordered:
+        if name in prioritized_set:
+            continue
+        top_dir = name.split("/", 1)[0] if "/" in name else ""
+        groups.setdefault((_diff_risk_priority(name), top_dir), []).append(name)
+    shards: list[list[str]] = [
+        prioritized[index : index + limit] for index in range(0, len(prioritized), limit)
+    ]
+    for key in sorted(groups):
+        files = sorted(groups[key])
+        shards.extend(files[index : index + limit] for index in range(0, len(files), limit))
+    return shards
+
 # Sanitize any accidental author/model fingerprints in commit headers or diff headers
 _REDACT_PATTERNS = [
     re.compile(r"(?i)\b(?:kimi[- ]?code(?:/[\w.-]+)?|kimi[- ]?(?:for-coding|k[23])[\w.-]*|k3\.1[- ]?pro(?:-highspeed)?|moonshot)\b"),
@@ -150,6 +192,8 @@ class BlindReviewPack:
     diff_files_count: int = 0
     truncated: bool = False
     omitted_files: list[str] = field(default_factory=list)
+    target_diff_files: list[str] = field(default_factory=list)
+    p0_p1_omitted_files: list[str] = field(default_factory=list)
     integration_state_id: str | None = None
     diff_sha256: str = ""
     spec_digest: str = ""
@@ -196,16 +240,23 @@ def compute_spec_digest(briefs: list[TaskBrief]) -> str:
     Binds a review verdict to the exact specification it judged (lightweight release binding): any AC change
     yields a different digest, so a stale review cannot silently vouch for a revised spec.
     """
-    payload = [
-        {
-            "acceptance_criteria": [
-                {"id": ac.id, "text": ac.text, "check": ac.check or "", "mode": ac.mode} for ac in b.acceptance_criteria
-            ],
-            "non_goals": list(b.non_goals),
-            "frozen_paths": sorted(b.frozen_paths),
-        }
-        for b in briefs
-    ]
+    payload = []
+    for b in briefs:
+        criteria: list[dict[str, Any]] = []
+        for ac in b.acceptance_criteria:
+            entry: dict[str, Any] = {"id": ac.id, "text": ac.text, "check": ac.check or "", "mode": ac.mode}
+            # Backward compatible: omitted `kind` keeps the historical digest byte-identical, while an
+            # explicit `static`/`behavioral` kind binds the verdict to the check semantics it judged.
+            if ac.kind is not None:
+                entry["kind"] = ac.kind
+            criteria.append(entry)
+        payload.append(
+            {
+                "acceptance_criteria": criteria,
+                "non_goals": list(b.non_goals),
+                "frozen_paths": sorted(b.frozen_paths),
+            }
+        )
     canonical = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
     return hashlib.sha1(canonical.encode("utf-8")).hexdigest()[:12]
 
@@ -263,11 +314,117 @@ def _add_file_section(rel: str, data: bytes) -> str:
     header = f"diff --git a/{rel} b/{rel}\nnew file mode 100644\n--- /dev/null\n+++ b/{rel}\n"
     truncated = "\\ (truncated)\n" if len(data) > _MAX_UNTRACKED_FILE_BYTES else ""
     if _is_probably_binary(data):
-        return header + f"Binary file {rel} not shown\n" + truncated
+        # Binary content is never embedded, but its digest MUST change the pack diff hash when the
+        # asset bytes change (otherwise a stale review would vouch for a different binary).
+        file_sha = hashlib.sha256(data).hexdigest()
+        return header + f"Binary file {rel} not shown (sha256={file_sha})\n" + truncated
     text = data[:_MAX_UNTRACKED_FILE_BYTES].decode("utf-8", errors="replace")
     lines = text.splitlines()
     body = "".join(f"+{line}\n" for line in lines)
     return header + f"@@ -0,0 +1,{len(lines)} @@\n" + body + truncated
+
+
+def _select_patch_chunks(
+    diff_text: str,
+    diff_files: Sequence[str],
+    review_paths: list[str] | None,
+) -> dict[str, str]:
+    """Select verified per-file diff chunks (ONE selection algorithm for packing and hashing)."""
+    patches: dict[str, str] = {}
+    visible_files = {name for name in diff_files if _visible(name, review_paths)}
+    ordered_diff_files = sorted(visible_files, key=len, reverse=True)
+    for chunk in re.split(r"(?m)^(?=diff --git )", diff_text):
+        header = chunk.partition("\n")[0]
+        if not header.startswith("diff --git a/"):
+            continue
+        if re.search(r"[^\n]diff --git [^\n]+\n(?:--- |Binary file )", chunk):
+            continue  # Legacy snapshot patch with a missing file boundary.
+        metadata = chunk.partition("\n@@")[0]
+        meta_old = set(re.findall(r"(?m)^(?:rename|copy) from (.+)$", metadata)) | set(
+            re.findall(r"(?m)^--- a/([^\t\n]+)", metadata)
+        )
+        meta_new = set(re.findall(r"(?m)^(?:rename|copy) to (.+)$", metadata)) | set(
+            re.findall(r"(?m)^\+\+\+ b/([^\t\n]+)", metadata)
+        )
+        aliases = [*meta_old, *meta_new]
+        candidates: list[tuple[str, str]] = []
+        for cand in ordered_diff_files:
+            suffix = f" b/{cand}"
+            if header.endswith(suffix) and len(header) > len("diff --git a/") + len(suffix):
+                cand_old = header[len("diff --git a/") : -len(suffix)]
+                if (
+                    _visible(cand_old, review_paths)
+                    and (not meta_old or cand_old in meta_old)
+                    and (not meta_new or cand in meta_new)
+                    and all(name in (cand_old, cand) for name in aliases)
+                ):
+                    candidates.append((cand_old, cand))
+        if not candidates:
+            pair = re.fullmatch(r"diff --git a/(.+?) b/(.+)", header)
+            if pair:
+                cand_old, cand_new = pair.groups()
+                if (
+                    cand_new in visible_files
+                    and _visible(cand_old, review_paths)
+                    and all(name in (cand_old, cand_new) for name in aliases)
+                ):
+                    candidates.append((cand_old, cand_new))
+        if len(candidates) > 1 and not aliases:
+            self_matches = [c for c in candidates if c[0] == c[1]]
+            if len(self_matches) == 1:
+                candidates = self_matches
+        if len(candidates) == 1:
+            patches[candidates[0][1]] = chunk
+    return patches
+
+
+def _ordered_patch_items(patches: dict[str, str]) -> list[tuple[str, str]]:
+    """Deterministic risk-first ordering used both for rendering and hashing."""
+    return sorted(patches.items(), key=lambda item: (_diff_risk_priority(item[0]), item[0]))
+
+
+def _patch_items_sha256(ordered_patches: Sequence[tuple[str, str]]) -> str:
+    diff_hash = hashlib.sha256()
+    for _name, patch in ordered_patches:
+        diff_hash.update(patch.encode("utf-8"))
+    return diff_hash.hexdigest()
+
+
+def compute_patch_diff_sha256(
+    diff_text: str,
+    diff_files: Sequence[str],
+    review_paths: list[str] | None = None,
+) -> str:
+    """Canonical SHA-256 over the exact per-file chunks embedded in a blind review pack.
+
+    Shared by :func:`build_blind_review_pack` and review replay/live-workspace checks so the
+    selection, ordering, and hashing algorithm can never drift between them.
+    """
+    return _patch_items_sha256(_ordered_patch_items(_select_patch_chunks(diff_text, diff_files, review_paths)))
+
+
+def compute_live_workspace_diff_sha256(
+    project_root: Path,
+    *,
+    run_dir: Path | None = None,
+    review_paths: list[str] | None = None,
+) -> str | None:
+    """Return the canonical live-workspace ``diff_sha256`` or ``None`` when it cannot be inspected."""
+    root = Path(project_root)
+    try:
+        if not root.is_dir():
+            return None
+        is_git, toplevel, _ = detect_git_repo(root)
+        if is_git and toplevel is not None:
+            diff_text, diff_files = _workspace_diff_git(toplevel, review_paths, "HEAD")
+        else:
+            baseline = (Path(run_dir) / "baseline_snapshot") if run_dir is not None else None
+            if baseline is None or not baseline.is_dir():
+                return None
+            diff_text, diff_files = _workspace_diff_snapshot(root, baseline, review_paths)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return compute_patch_diff_sha256(diff_text, sorted(diff_files), review_paths)
 
 
 def _pathspec_batch_len(batch: list[str]) -> int:
@@ -448,7 +605,8 @@ def _workspace_diff_snapshot(project_root: Path, baseline: Path | None, paths: l
             sections.append(f"diff --git a/{rel} b/{rel}\n# {before.get(rel)}..{current.get(rel)}\n\\ (truncated)\n")
             continue
         if _is_probably_binary(old) or _is_probably_binary(new):
-            section = f"diff --git a/{rel} b/{rel}\nBinary file {rel} changed\n"
+            digest = current.get(rel) or before.get(rel) or ""
+            section = f"diff --git a/{rel} b/{rel}\nBinary file {rel} changed (sha256={digest})\n"
         else:
             diff = difflib.unified_diff(
                 old.decode("utf-8", errors="replace").splitlines(),
@@ -1002,66 +1160,25 @@ def build_blind_review_pack(
 
     reported = diff_files
     diff_files = {name for name in reported if _visible(name, review_paths)}
-    patches: dict[str, str] = {}
-    ordered_diff_files = sorted(diff_files, key=len, reverse=True)
-    for chunk in re.split(r"(?m)^(?=diff --git )", diff_text):
-        header = chunk.partition("\n")[0]
-        if not header.startswith("diff --git a/"):
-            continue
-        if re.search(r"[^\n]diff --git [^\n]+\n(?:--- |Binary file )", chunk):
-            continue  # Legacy snapshot patch with a missing file boundary.
-        metadata = chunk.partition("\n@@")[0]
-        meta_old = set(re.findall(r"(?m)^(?:rename|copy) from (.+)$", metadata)) | set(
-            re.findall(r"(?m)^--- a/([^\t\n]+)", metadata)
-        )
-        meta_new = set(re.findall(r"(?m)^(?:rename|copy) to (.+)$", metadata)) | set(
-            re.findall(r"(?m)^\+\+\+ b/([^\t\n]+)", metadata)
-        )
-        aliases = [*meta_old, *meta_new]
-        candidates: list[tuple[str, str]] = []
-        for cand in ordered_diff_files:
-            suffix = f" b/{cand}"
-            if header.endswith(suffix) and len(header) > len("diff --git a/") + len(suffix):
-                cand_old = header[len("diff --git a/") : -len(suffix)]
-                if (
-                    _visible(cand_old, review_paths)
-                    and (not meta_old or cand_old in meta_old)
-                    and (not meta_new or cand in meta_new)
-                    and all(name in (cand_old, cand) for name in aliases)
-                ):
-                    candidates.append((cand_old, cand))
-        if not candidates:
-            pair = re.fullmatch(r"diff --git a/(.+?) b/(.+)", header)
-            if pair:
-                cand_old, cand_new = pair.groups()
-                if (
-                    cand_new in diff_files
-                    and _visible(cand_old, review_paths)
-                    and all(name in (cand_old, cand_new) for name in aliases)
-                ):
-                    candidates.append((cand_old, cand_new))
-        if len(candidates) > 1 and not aliases:
-            self_matches = [c for c in candidates if c[0] == c[1]]
-            if len(self_matches) == 1:
-                candidates = self_matches
-        if len(candidates) == 1:
-            patches[candidates[0][1]] = chunk
+    # ONE patch selection/ordering/hash algorithm (shared with replay + live-workspace checks).
+    patches = _select_patch_chunks(diff_text, sorted(diff_files), review_paths)
     # No unlabeled `+`-only fallback: raw text is never attached without a verified `diff --git` /
     # `+++ b/<file>` boundary matching the target file.
     diff_parts = []
     omitted = sorted(diff_files.difference(patches))
     remaining = _MAX_DIFF_CHARS
-    diff_hash = hashlib.sha256()
-    ordered_patches = sorted(patches.items(), key=lambda item: (_diff_risk_priority(item[0]), item[0]))
+    ordered_patches = _ordered_patch_items(patches)
+    diff_sha256 = compute_patch_diff_sha256(diff_text, sorted(diff_files), review_paths)
     for name, patch in ordered_patches:
         section = _sanitize_text(patch)
-        diff_hash.update(patch.encode("utf-8"))
         diff_parts.append(section[:remaining])
         if len(section) > remaining or not patch or patch.rstrip("\n").endswith("\n\\ (truncated)"):
             omitted.append(name)
         remaining = max(0, remaining - len(section))
     sanitized_diff = "".join(diff_parts)
-    diff_sha256 = diff_hash.hexdigest()
+    target_diff_files = sorted({_normalize_target_path(name) for name in diff_files})
+    omitted = sorted({_normalize_target_path(name) for name in omitted})
+    p0_p1_omitted_files = sorted(name for name in omitted if _diff_risk_priority(name) <= 1)
     spec_digest = compute_spec_digest(selected_briefs)
     context_body = ""
     context_chars = 0
@@ -1081,6 +1198,8 @@ def build_blind_review_pack(
         f"integration_state_id: {state_id or ''}",
         f"truncated: {json.dumps(bool(omitted))}",
         f"omitted_files: {json.dumps(omitted)}",
+        f"target_diff_files: {json.dumps(target_diff_files)}",
+        f"p0_p1_omitted_files: {json.dumps(p0_p1_omitted_files)}",
         f"context_chars: {context_chars}",
         f"context_truncated: {json.dumps(context_truncated)}",
         "",
@@ -1125,6 +1244,7 @@ def build_blind_review_pack(
         pack_path=pack_path,
         implementer_families=sorted(implementer_families),
         diff_files_count=len(diff_files), truncated=bool(omitted), omitted_files=omitted,
+        target_diff_files=target_diff_files, p0_p1_omitted_files=p0_p1_omitted_files,
         integration_state_id=state_id, diff_sha256=diff_sha256, spec_digest=spec_digest,
         context_chars=context_chars, context_truncated=context_truncated,
     )

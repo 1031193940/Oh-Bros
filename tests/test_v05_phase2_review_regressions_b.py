@@ -198,8 +198,9 @@ def _complete_integration_review(
     *,
     key: str,
     agent: str,
-    report_body: str = "Inspected pkg/amount.py:1.\nVerdict: pass",
+    report_body: str | None = None,
 ) -> str:
+    body = report_body or "Inspected pkg/amount.py:1.\nVerdict: pass"
     prep = json.loads(
         mcp.oh_bros_prepare(
             RUN,
@@ -216,9 +217,18 @@ def _complete_integration_review(
     assert prep["ok"], prep
     tid = prep["task_id"]
     if agent.startswith("native:"):
-        sub = json.loads(mcp.oh_bros_report_submit(RUN, tid, f"## Status\ndone\n## Summary\n{report_body}"))
+        sub = json.loads(mcp.oh_bros_report_submit(RUN, tid, f"## Status\ndone\n## Summary\n{body}"))
         assert sub["ok"], sub
     else:
+        if report_body is not None:
+            # CLI reviewers replay their stdout from `custom_agents.yaml`: rewrite only this agent's
+            # scripted command so its observed citations match the diff actually under review. P0-3
+            # target coverage stays fully enforced — nothing here bypasses the verifier.
+            config_path = resolve_paths().config_dir / "custom_agents.yaml"
+            cfg = json.loads(config_path.read_text(encoding="utf-8"))
+            output = f"## Status\ndone\n## Summary\n{body}"
+            cfg["agents"][agent] = {"args": ["-B", "-c", f"print({json.dumps(output)})\n"]}
+            config_path.write_text(json.dumps(cfg), encoding="utf-8")
         res = runner.execute_task(tid)
         assert res.state == TaskState.SUCCEEDED, res.observed
     return tid
@@ -249,13 +259,20 @@ def test_integrator_release_gate_enforces_ratcheted_low_to_high_and_override(env
     assert res0["ok"] is False and res0["error"] == "release_gate_blocked"
 
     # 1 independent passing review: blocked without override, allowed with override (waiving 2nd family only).
-    _complete_integration_review(env_repo, key="rev-1", agent="native:research")
+    # The ratcheted LOW->HIGH write only touched `pkg/auth.py`, so both reviewers must cite that target.
+    _complete_integration_review(
+        env_repo, key="rev-1", agent="native:research",
+        report_body="Inspected pkg/auth.py:1.\nVerdict: pass",
+    )
     res1_no_ov = integrator.apply_run_to_main(RUN, mode="apply", ledger=_db())
     assert res1_no_ov["ok"] is False and res1_no_ov["error"] == "release_gate_blocked"
     assert "insufficient_independent_reviews" in res1_no_ov["reasons"]
 
     # 2nd independent passing review unlocks apply without override.
-    _complete_integration_review(env_repo, key="rev-2", agent="reader-ds")
+    _complete_integration_review(
+        env_repo, key="rev-2", agent="reader-ds",
+        report_body="Inspected pkg/auth.py:1.\nVerdict: pass",
+    )
     gate2 = integrator._evaluate_release_gate(_db().get_run(RUN), run_dir, _db())
     assert gate2["review_ok"] is True
     assert gate2["delivery_gate"]["allowed"] is True

@@ -1,0 +1,1548 @@
+"""P0-3 Part 2 spec: scoped frozen-check replay + runner/MCP evidence wiring."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import sys
+from contextlib import closing
+from pathlib import Path
+
+import pytest
+
+from oh_bros.contracts import AcceptanceCriterion, AccessMode, AgentRecord, ModelOption, ParsedFinding, TaskBrief
+
+RUN = "p0-replay"
+SOURCE = "pkg/amount.py"
+OMITTED = "src/hooks_cmd.py"
+TARGET_FILES = ["src/app.py", OMITTED]
+DIFF_SHA = "a" * 64
+
+
+# ── Fixtures / helpers ────────────────────────────────────────────────────────
+
+
+@pytest.fixture
+def db():
+    from oh_bros.paths import ensure_dirs, resolve_paths
+    from oh_bros.storage.sqlite_ledger import Ledger
+
+    paths = resolve_paths()
+    ensure_dirs(paths)
+    return Ledger(paths.db_path)
+
+
+def _save_agent(db) -> None:
+    options = [
+        ModelOption(
+            slug="openai-flagship",
+            family="openai",
+            provider="openai",
+            tier="flagship",
+            tier_src="explicit",
+            credential="verified",
+            efforts=["medium", "high", "xhigh"],
+        )
+    ]
+    db.save_agent_record(
+        AgentRecord(
+            agent_id="codex",
+            display_name="codex",
+            family="openai",
+            vendor="openai",
+            selected_binary=sys.executable,
+            health="L3",
+            auth_state="verified",
+            capabilities=["code_read", "code_write", "ui_verify", "shell"],
+            model_options=options,
+            default_model="openai-flagship",
+            efforts=["medium", "high", "xhigh"],
+        )
+    )
+
+
+def _git_repo(tmp_path: Path, files: dict[str, str]) -> Path:
+    from oh_bros import bench
+
+    root = tmp_path / "repo"
+    bench._init_git_repo(root, files)
+    return root
+
+
+def _plain_project(tmp_path: Path, contract: dict | None = None) -> Path:
+    root = tmp_path / "project"
+    root.mkdir(parents=True, exist_ok=True)
+    if contract is not None:
+        (root / ".oh-bros.yaml").write_text(json.dumps(contract), encoding="utf-8")
+    return root
+
+
+def _py_cmd(exit_code: int) -> str:
+    return f'"{sys.executable}" -c "import sys; sys.exit({exit_code})"'
+
+
+def _marker_cmd(marker: Path, exit_code: int) -> str:
+    code = f"from pathlib import Path; Path({str(marker)!r}).write_text('ran'); raise SystemExit({exit_code})"
+    return f'"{sys.executable}" -c {json.dumps(code)}'
+
+
+def _cwd_record_cmd(exit_code: int, record: Path | None = None) -> str:
+    """Python one-liner recording its CWD; `record` defaults to `replay_cwd.txt` inside the CWD."""
+    target = str(record) if record is not None else "replay_cwd.txt"
+    code = (
+        "import os, sys; from pathlib import Path; "
+        f"Path({target!r}).write_text(os.getcwd()); "
+        f"sys.exit({exit_code})"
+    )
+    return f'"{sys.executable}" -c {json.dumps(code)}'
+
+
+def _frozen_contract(checks: list[dict], *, path_gates: list[dict] | None = None) -> dict:
+    verification: dict = {"baseline_required": False, "frozen_checks": checks}
+    if path_gates is not None:
+        verification["path_gates"] = path_gates
+    return {"hydration": {"mode": "none"}, "verification": verification}
+
+
+def _patch_result_observed(db, task_id: str, observed: dict) -> None:
+    with closing(sqlite3.connect(db.db_path)) as conn, conn:
+        row = conn.execute("SELECT result_json FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+        data = json.loads(row[0]) if row and row[0] else {}
+        data.setdefault("observed", {}).update(observed)
+        conn.execute("UPDATE tasks SET result_json=? WHERE task_id=?", (json.dumps(data), task_id))
+
+
+def _target_task(
+    db,
+    root: Path,
+    *,
+    request_id: str,
+    check: str | None = None,
+    observed_diff: str = DIFF_SHA,
+    frozen_paths: list[str] | None = None,
+    criterion_id: str = "AC-1",
+    run_id: str = RUN,
+) -> tuple[str, TaskBrief]:
+    criteria = [AcceptanceCriterion(id=criterion_id, text="Invariant holds", check=check)] if check else []
+    brief = TaskBrief(
+        goal="Implement amount",
+        access=AccessMode.READ_ONLY,
+        acceptance_criteria=criteria,
+        frozen_paths=frozen_paths or [],
+    )
+    row, _ = db.prepare_task(
+        run_id=run_id,
+        request_id=request_id,
+        project_root=str(root),
+        brief=brief,
+        agent_id="codex",
+        family="openai",
+        model=None,
+        effort=None,
+    )
+    task_id = str(row["task_id"])
+    _patch_result_observed(db, task_id, {"diff_sha256": observed_diff, "cwd": str(root)})
+    return task_id, brief
+
+
+def _replay(
+    db,
+    root: Path,
+    *,
+    review_target: str,
+    review_text: str,
+    verdict: str,
+    meta: dict[str, str],
+    findings: list[ParsedFinding] | None = None,
+    work_dir: Path | None = None,
+    review_paths: list[str] | None = None,
+    run_id: str = RUN,
+):
+    from oh_bros.paths import resolve_paths
+    from oh_bros.quality.review_replay import replay_cited_frozen_checks
+
+    return replay_cited_frozen_checks(
+        run_id=run_id,
+        review_target=review_target,
+        review_text=review_text,
+        findings=findings or [],
+        review_verdict=verdict,
+        review_meta=meta,
+        ledger=db,
+        paths=resolve_paths(),
+        project_root=root,
+        work_dir=work_dir,
+        review_paths=review_paths,
+    )
+
+
+def _write_pack(
+    paths,
+    run_id: str,
+    *,
+    target: str,
+    target_files: list[str],
+    omitted: list[str],
+    diff_sha: str = DIFF_SHA,
+    spec_digest: str | None = None,
+) -> Path:
+    reviews_dir = paths.runs_dir / run_id / "reviews"
+    reviews_dir.mkdir(parents=True, exist_ok=True)
+    lines = [
+        "# Blind Review Pack",
+        f"review_target: {target}",
+        f"diff_sha256: {diff_sha}",
+        f"spec_digest: {spec_digest or ''}",
+        "integration_state_id: ",
+        f"truncated: {json.dumps(bool(omitted))}",
+        f"omitted_files: {json.dumps(omitted)}",
+        f"target_diff_files: {json.dumps(target_files)}",
+        f"p0_p1_omitted_files: {json.dumps(omitted)}",
+    ]
+    pack = reviews_dir / f"blind-{target}-spec.md"
+    pack.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return pack
+
+
+def _native_review_task(db, root: Path, pack: Path, *, request_id: str = "review") -> str:
+    brief = TaskBrief(
+        goal="Review the workspace diff",
+        role="verify_review",
+        access=AccessMode.READ_ONLY,
+        review_target="workspace_diff",
+        upstream_refs=[str(pack)],
+    )
+    row, _ = db.prepare_task(
+        run_id=RUN,
+        request_id=request_id,
+        project_root=str(root),
+        brief=brief,
+        agent_id="native:reviewer",
+        family="openai",
+        model=None,
+        effort=None,
+    )
+    return str(row["task_id"])
+
+
+def _submit(task_id: str, report: str, *, files_touched: list[str] | None = None) -> dict:
+    from oh_bros.mcp_server import oh_bros_report_submit
+
+    payload = json.loads(
+        oh_bros_report_submit(RUN, task_id, report, files_touched=files_touched or [], duration_s=1.0)
+    )
+    assert payload["ok"], payload
+    return payload
+
+
+def _stored_observed(db, task_id: str) -> dict:
+    row = db.get_task(task_id)
+    assert row is not None and row.get("result_json")
+    return json.loads(row["result_json"])["observed"]
+
+
+# ── Pack metadata parsing ─────────────────────────────────────────────────────
+
+
+def test_parse_pack_file_list_absent_key_is_none():
+    from oh_bros.quality.review_replay import parse_pack_file_list
+
+    assert parse_pack_file_list({"target_diff_files": "[]"}, "p0_p1_omitted_files") is None
+
+
+def test_parse_pack_file_list_decodes_and_deduplicates_strings():
+    from oh_bros.quality.review_replay import parse_pack_file_list
+
+    raw = json.dumps(["src/app.py", "", "src/app.py", "src\\lib.py", 7, "  src/ok.py  "])
+    assert parse_pack_file_list({"target_diff_files": raw}, "target_diff_files") == [
+        "src/app.py",
+        "src\\lib.py",
+        "src/ok.py",
+    ]
+
+
+def test_parse_pack_file_list_malformed_returns_empty_list():
+    from oh_bros.quality.review_replay import parse_pack_file_list
+
+    for raw in ("not json", "", "[1,", "null", "{}", '"x"'):
+        assert parse_pack_file_list({"p0_p1_omitted_files": raw}, "p0_p1_omitted_files") == []
+    assert parse_pack_file_list({"p0_p1_omitted_files": "[]"}, "p0_p1_omitted_files") == []
+
+
+# ── MCP spec view: optional acceptance-criterion kind ───────────────────────
+
+
+def test_spec_view_omits_absent_kind_and_detects_explicit_kind_mismatch():
+    """Pre-P0 briefs keep their idempotency view; an explicit `kind` still changes the judged spec."""
+    from oh_bros import mcp_server as mcp
+
+    absent = TaskBrief(
+        goal="goal",
+        acceptance_criteria=[AcceptanceCriterion(id="unit", text="check passes")],
+    )
+    absent_criteria = mcp._spec_view(absent)["acceptance_criteria"]
+    assert absent_criteria == [{"id": "unit", "text": "check passes", "check": None, "mode": None}]
+
+    explicit = TaskBrief(
+        goal="goal",
+        acceptance_criteria=[AcceptanceCriterion(id="unit", text="check passes", kind="behavioral")],
+    )
+    explicit_criteria = mcp._spec_view(explicit)["acceptance_criteria"]
+    assert explicit_criteria[0]["kind"] == "behavioral"
+    assert absent_criteria != explicit_criteria
+
+    row = {"brief_json": absent.model_dump_json(), "tier": None}
+    same = TaskBrief(goal="goal", acceptance_criteria=[AcceptanceCriterion(id="unit", text="check passes")])
+    assert mcp._reroute_spec_changed(row, same, new_tier=None, rework_reason="", escalated_from=None) is False
+    assert mcp._reroute_spec_changed(row, explicit, new_tier=None, rework_reason="", escalated_from=None) is True
+
+
+# ── External CLI read receipts ───────────────────────────────────────────────
+
+
+def test_extract_cli_read_files_common_schemas(tmp_path):
+    from oh_bros.quality.review_replay import extract_cli_read_files
+
+    events = [
+        {
+            "type": "assistant",
+            "message": {
+                "content": [{"type": "tool_use", "name": "Read", "input": {"file_path": "src\\app.py"}}]
+            },
+        },
+        {
+            "type": "item.completed",
+            "item": {"type": "tool_call", "name": "read_file", "arguments": {"path": "./src/lib.py"}},
+        },
+        {"type": "tool_call", "kind": "read", "locations": [{"path": "src/app.py"}, {"path": "docs/guide.md"}]},
+        {"type": "tool_call_update", "kind": "read", "rawInput": {"AbsolutePath": "src/acp.py"}},
+        {
+            "type": "content_block_start",
+            "content_block": {"type": "tool_use", "name": "view_file", "input": {"Path": "src/view.py"}},
+        },
+        {
+            "type": "item.completed",
+            "item": {"type": "tool_call", "name": "shell", "arguments": {"path": "src/ignored.py"}},
+        },
+    ]
+    log = tmp_path / "events.ndjson"
+    log.write_text("\n".join(json.dumps(event) for event in events) + "\nnot json\n", encoding="utf-8")
+
+    assert extract_cli_read_files(log) == [
+        "src/app.py",
+        "src/lib.py",
+        "docs/guide.md",
+        "src/acp.py",
+        "src/view.py",
+    ]
+    assert extract_cli_read_files(None) == []
+    assert extract_cli_read_files(tmp_path / "missing.ndjson") == []
+
+
+def test_extract_cli_read_files_ignores_symlinked_log(tmp_path):
+    from oh_bros.quality.review_replay import extract_cli_read_files
+
+    real = tmp_path / "real.ndjson"
+    real.write_text(json.dumps({"type": "tool_call", "locations": [{"path": "src/app.py"}]}), encoding="utf-8")
+    link = tmp_path / "events.ndjson"
+    try:
+        link.symlink_to(real)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks are not available on this host")
+    assert extract_cli_read_files(link) == []
+
+
+def test_extract_cli_read_files_real_acp_schema_filters_non_read_tools(tmp_path):
+    from oh_bros.quality.review_replay import extract_cli_read_files
+
+    events = [
+        {
+            "type": "acp.update",
+            "sessionUpdate": "tool_call",
+            "update": {
+                "sessionUpdate": "tool_call",
+                "kind": "read",
+                "locations": [{"path": "src/app.py"}],
+                "rawInput": {"path": "src/app.py"},
+            },
+        },
+        {
+            "type": "acp.update",
+            "sessionUpdate": "tool_call",
+            "update": {
+                "sessionUpdate": "tool_call",
+                "title": "View docs/guide.md",
+                "locations": [{"path": "docs/guide.md"}],
+            },
+        },
+        {
+            "type": "acp.update",
+            "sessionUpdate": "tool_call",
+            "update": {
+                "sessionUpdate": "tool_call",
+                "kind": "execute",
+                "locations": [{"path": "src/executed.py"}],
+                "rawInput": {"path": "src/executed.py"},
+            },
+        },
+        {
+            "type": "acp.update",
+            "sessionUpdate": "tool_call",
+            "update": {
+                "sessionUpdate": "tool_call",
+                "kind": "edit",
+                "locations": [{"path": "src/edited.py"}],
+                "rawInput": {"path": "src/edited.py"},
+            },
+        },
+    ]
+    log = tmp_path / "events.ndjson"
+    log.write_text("\n".join(json.dumps(event) for event in events), encoding="utf-8")
+
+    assert extract_cli_read_files(log) == ["src/app.py", "docs/guide.md"]
+
+
+# ── Scoped frozen-check replay ───────────────────────────────────────────────
+
+
+def test_replay_fail_cited_approved_check_reproduces(db, tmp_path):
+    marker = tmp_path / "ran.txt"
+    check = _marker_cmd(marker, 1)
+    root = _plain_project(tmp_path)
+    task_id, brief = _target_task(db, root, request_id="replay-fail", check=check)
+    from oh_bros.quality.blind_review import compute_spec_digest
+
+    receipts = _replay(
+        db,
+        root,
+        review_target=task_id,
+        review_text="Verdict: fail\nInvariant broken at pkg/amount.py:3.",
+        verdict="fail",
+        findings=[ParsedFinding(severity="high", criterion_id="AC-1")],
+        meta={
+            "spec_digest": compute_spec_digest([brief]),
+            "diff_sha256": DIFF_SHA,
+        },
+    )
+
+    assert len(receipts) == 1
+    receipt = receipts[0]
+    assert receipt.criterion_id == "AC-1"
+    assert receipt.cmd == check
+    assert receipt.verdict == "reproduced"
+    assert receipt.exit_code == 1
+    assert receipt.diff_sha256 == DIFF_SHA
+    assert marker.is_file()
+
+
+def test_replay_fail_cited_approved_check_contradicted(db, tmp_path):
+    marker = tmp_path / "ran.txt"
+    check = _marker_cmd(marker, 0)
+    root = _plain_project(tmp_path)
+    task_id, brief = _target_task(db, root, request_id="replay-pass", check=check)
+    from oh_bros.quality.blind_review import compute_spec_digest
+
+    receipts = _replay(
+        db,
+        root,
+        review_target=task_id,
+        review_text="Verdict: fail\nInvariant broken.",
+        verdict="fail",
+        findings=[ParsedFinding(severity="high", criterion_id="AC-1")],
+        meta={"spec_digest": compute_spec_digest([brief]), "diff_sha256": DIFF_SHA},
+    )
+
+    assert [receipt.verdict for receipt in receipts] == ["contradicted"]
+    assert receipts[0].exit_code == 0
+    assert marker.is_file()
+
+
+def test_replay_catalog_includes_path_gates(db, tmp_path):
+    marker = tmp_path / "gate.txt"
+    gate_cmd = _marker_cmd(marker, 0)
+    root = _plain_project(
+        tmp_path,
+        _frozen_contract([], path_gates=[{"id": "PG-1", "paths": ["src/**"], "cmd": gate_cmd}]),
+    )
+    task_id, brief = _target_task(db, root, request_id="replay-gate")
+    from oh_bros.quality.blind_review import compute_spec_digest
+
+    receipts = _replay(
+        db,
+        root,
+        review_target=task_id,
+        review_text="Verdict: fail\nPath gate regressed.",
+        verdict="fail",
+        findings=[ParsedFinding(severity="high", criterion_id="PG-1")],
+        meta={"spec_digest": compute_spec_digest([brief]), "diff_sha256": DIFF_SHA},
+    )
+
+    assert [receipt.verdict for receipt in receipts] == ["contradicted"]
+    assert receipts[0].cmd == gate_cmd
+    assert marker.is_file()
+
+
+def test_replay_unknown_criterion_and_raw_argv_never_execute(db, tmp_path):
+    approved_marker = tmp_path / "approved.txt"
+    raw_marker = tmp_path / "raw.txt"
+    approved = _marker_cmd(approved_marker, 0)
+    raw_command = _marker_cmd(raw_marker, 0)
+    root = _plain_project(tmp_path, _frozen_contract([{"id": "gate", "cmd": approved}]))
+    task_id, brief = _target_task(db, root, request_id="replay-unknown")
+    from oh_bros.quality.blind_review import compute_spec_digest
+
+    receipts = _replay(
+        db,
+        root,
+        review_target=task_id,
+        review_text="Verdict: fail\nAC-1 broke.",
+        verdict="fail",
+        findings=[ParsedFinding(severity="high", criterion_id=raw_command)],
+        meta={"spec_digest": compute_spec_digest([brief]), "diff_sha256": DIFF_SHA},
+    )
+
+    assert [receipt.verdict for receipt in receipts] == ["inconclusive"]
+    assert all(receipt.cmd == "" for receipt in receipts)
+    assert all(receipt.excerpt == "criterion_id not in approved frozen catalog" for receipt in receipts)
+    assert not approved_marker.exists()
+    assert not raw_marker.exists()
+
+
+def _integration_repo(tmp_path: Path, db, *, check: str) -> tuple[Path, str]:
+    from oh_bros import bench
+
+    root = _git_repo(tmp_path, {SOURCE: "amount = 1\n", ".oh-bros.yaml": json.dumps(_frozen_contract(
+        [{"id": "gate", "cmd": check}]
+    ))})
+    db.ensure_run(RUN, str(root))
+    branch = bench._run_git(root, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+    db.set_run_integration_info(RUN, branch=branch)
+    return root, branch
+
+
+def test_replay_stale_integration_state_never_executes(db, tmp_path):
+    marker = tmp_path / "ran.txt"
+    root, _branch = _integration_repo(tmp_path, db, check=_marker_cmd(marker, 0))
+    from oh_bros.quality.blind_review import compute_spec_digest
+
+    meta = {
+        "integration_state_id": "git:" + "0" * 40,
+        "spec_digest": compute_spec_digest([]),
+        "diff_sha256": DIFF_SHA,
+    }
+    receipts = _replay(
+        db,
+        root,
+        review_target="integration",
+        review_text="Verdict: fail\ncriterion broke.",
+        verdict="fail",
+        findings=[ParsedFinding(severity="high", criterion_id="gate")],
+        meta=meta,
+    )
+
+    assert [receipt.verdict for receipt in receipts] == ["inconclusive"]
+    assert all(receipt.excerpt.startswith("stale review target binding:") for receipt in receipts)
+    assert all(receipt.state_id == meta["integration_state_id"] for receipt in receipts)
+    assert not marker.exists()
+
+
+def test_replay_stale_integration_spec_digest_never_executes(db, tmp_path):
+    from oh_bros import bench
+
+    marker = tmp_path / "ran.txt"
+    root, _branch = _integration_repo(tmp_path, db, check=_marker_cmd(marker, 0))
+    tip = bench._run_git(root, "rev-parse", "HEAD").stdout.strip()
+    receipts = _replay(
+        db,
+        root,
+        review_target="integration",
+        review_text="Verdict: fail\ncriterion broke.",
+        verdict="fail",
+        findings=[ParsedFinding(severity="high", criterion_id="gate")],
+        meta={"integration_state_id": f"git:{tip}", "spec_digest": "deadbeefcafe", "diff_sha256": DIFF_SHA},
+    )
+
+    assert [receipt.verdict for receipt in receipts] == ["inconclusive"]
+    assert any("spec_digest" in receipt.excerpt for receipt in receipts)
+    assert not marker.exists()
+
+
+def test_replay_non_git_manifest_integration_resolves_worktree(db, tmp_path):
+    """A `manifest-sha256:` integration state must replay in the non-Git integration worktree."""
+    from oh_bros.quality.blind_review import compute_spec_digest
+
+    marker = tmp_path / "ran.txt"
+    check = _marker_cmd(marker, 1)
+    root = _plain_project(tmp_path, _frozen_contract([{"id": "gate", "cmd": check}]))
+    worktree = tmp_path / "non-git-integration"
+    worktree.mkdir()
+    assert not (worktree / ".git").exists()
+    db.ensure_run(RUN, str(root))
+    db.set_run_integration_info(RUN, worktree=str(worktree))
+
+    receipts = _replay(
+        db,
+        root,
+        review_target="integration",
+        review_text="Verdict: fail\ncriterion broke.",
+        verdict="fail",
+        findings=[ParsedFinding(severity="high", criterion_id="gate")],
+        meta={
+            "integration_state_id": "manifest-sha256:" + "f" * 64,
+            "spec_digest": compute_spec_digest([]),
+            "diff_sha256": DIFF_SHA,
+        },
+    )
+
+    assert [receipt.verdict for receipt in receipts] == ["reproduced"]
+    assert not receipts[0].excerpt.startswith("stale review target binding:")
+    assert marker.is_file()
+
+
+def test_replay_integration_missing_worktree_never_falls_back_to_project_root(db, tmp_path):
+    from oh_bros import bench
+    from oh_bros.quality.blind_review import compute_spec_digest
+
+    marker = tmp_path / "ran.txt"
+    root, _branch = _integration_repo(tmp_path, db, check=_marker_cmd(marker, 0))
+    tip = bench._run_git(root, "rev-parse", "HEAD").stdout.strip()
+    assert (root / ".oh-bros.yaml").is_file()
+
+    receipts = _replay(
+        db,
+        root,
+        review_target="integration",
+        review_text="Verdict: fail\ncriterion broke.",
+        verdict="fail",
+        findings=[ParsedFinding(severity="high", criterion_id="gate")],
+        meta={
+            "integration_state_id": f"git:{tip}",
+            "spec_digest": compute_spec_digest([]),
+            "diff_sha256": DIFF_SHA,
+        },
+    )
+
+    assert [receipt.verdict for receipt in receipts] == ["inconclusive"]
+    assert all("replay working directory" in receipt.excerpt for receipt in receipts)
+    assert not marker.exists()
+
+
+def test_replay_integration_head_mismatch_never_runs_or_falls_back(db, tmp_path):
+    from oh_bros import bench
+    from oh_bros.quality.blind_review import compute_spec_digest
+
+    marker = tmp_path / "ran.txt"
+    root, _branch = _integration_repo(tmp_path, db, check=_marker_cmd(marker, 0))
+    tip = bench._run_git(root, "rev-parse", "HEAD").stdout.strip()
+    other_worktree = tmp_path / "other-integration-worktree"
+    other_tip = bench._init_git_repo(other_worktree, {SOURCE: "amount = 7\n"})
+    assert other_tip != tip
+    db.set_run_integration_info(RUN, worktree=str(other_worktree))
+
+    receipts = _replay(
+        db,
+        root,
+        review_target="integration",
+        review_text="Verdict: fail\ncriterion broke.",
+        verdict="fail",
+        findings=[ParsedFinding(severity="high", criterion_id="gate")],
+        meta={
+            "integration_state_id": f"git:{tip}",
+            "spec_digest": compute_spec_digest([]),
+            "diff_sha256": DIFF_SHA,
+        },
+    )
+
+    assert [receipt.verdict for receipt in receipts] == ["inconclusive"]
+    assert any("working directory" in receipt.excerpt for receipt in receipts)
+    assert not marker.exists()
+
+
+def test_replay_stale_task_diff_sha256_never_executes(db, tmp_path):
+    marker = tmp_path / "ran.txt"
+    root = _plain_project(tmp_path)
+    task_id, brief = _target_task(db, root, request_id="replay-stale-diff", check=_marker_cmd(marker, 0))
+    from oh_bros.quality.blind_review import compute_spec_digest
+
+    receipts = _replay(
+        db,
+        root,
+        review_target=task_id,
+        review_text="Verdict: fail\ncriterion broke.",
+        verdict="fail",
+        findings=[ParsedFinding(severity="high", criterion_id="AC-1")],
+        meta={"spec_digest": compute_spec_digest([brief]), "diff_sha256": "b" * 64},
+    )
+
+    assert [receipt.verdict for receipt in receipts] == ["inconclusive"]
+    assert any("diff_sha256" in receipt.excerpt for receipt in receipts)
+    assert not marker.exists()
+
+
+def test_replay_task_id_empty_review_meta_fails_closed(db, tmp_path):
+    """`mcp_server` resets `review_meta={}` on a bad pack: an unbound task-id review must not run."""
+    marker = tmp_path / "ran.txt"
+    root = _plain_project(tmp_path)
+    task_id, _brief = _target_task(
+        db, root, request_id="replay-empty-meta", check=_marker_cmd(marker, 0)
+    )
+
+    receipts = _replay(
+        db,
+        root,
+        review_target=task_id,
+        review_text="Verdict: fail\nAC-1 regressed.",
+        verdict="fail",
+        findings=[ParsedFinding(severity="high", criterion_id="AC-1")],
+        meta={},
+    )
+
+    assert [receipt.verdict for receipt in receipts] == ["inconclusive"]
+    assert receipts[0].excerpt == (
+        "stale review target binding: missing task_id review target binding"
+    )
+    assert not marker.is_file()
+
+
+def test_replay_approved_catalog_prioritizes_target_task_acceptance_criteria(db, tmp_path):
+    """Another task's same `ac-1` must never shadow the reviewed target task's `ac-1`."""
+    first_marker = tmp_path / "first-task.txt"
+    target_marker = tmp_path / "target-task.txt"
+    first_cmd = _marker_cmd(first_marker, 0)
+    target_cmd = _marker_cmd(target_marker, 0)
+    root = _plain_project(tmp_path)
+    _first_id, _first_brief = _target_task(
+        db, root, request_id="catalog-first", check=first_cmd, criterion_id="ac-1"
+    )
+    target_id, target_brief = _target_task(
+        db, root, request_id="catalog-target", check=target_cmd, criterion_id="ac-1"
+    )
+    from oh_bros.quality.blind_review import compute_spec_digest
+
+    receipts = _replay(
+        db,
+        root,
+        review_target=target_id,
+        review_text="Verdict: fail\nac-1 regressed.",
+        verdict="fail",
+        findings=[ParsedFinding(severity="high", criterion_id="ac-1")],
+        meta={"spec_digest": compute_spec_digest([target_brief]), "diff_sha256": DIFF_SHA},
+    )
+
+    assert [receipt.verdict for receipt in receipts] == ["contradicted"]
+    assert receipts[0].cmd == target_cmd
+    assert target_marker.is_file()
+    assert not first_marker.is_file()
+
+
+def test_replay_task_id_real_pack_binds_patch_hash_and_runs_in_target_worktree(db, tmp_path):
+    from oh_bros.paths import resolve_paths
+    from oh_bros.quality.blind_review import (
+        build_blind_review_pack,
+        parse_blind_review_pack_metadata,
+    )
+    from oh_bros.workspace.isolation import compute_workspace_diff_sha256
+
+    paths = resolve_paths()
+    root = _plain_project(tmp_path)
+    worktree = tmp_path / "isolated-worktree"
+    (worktree / "src").mkdir(parents=True)
+    (worktree / "src" / "app.py").write_text("amount = 2\n", encoding="utf-8")
+    artifact = tmp_path / "task.diff"
+    artifact.write_text(
+        "diff --git a/src/app.py b/src/app.py\n"
+        "--- a/src/app.py\n"
+        "+++ b/src/app.py\n"
+        "@@ -1 +1 @@\n"
+        "-amount = 1\n"
+        "+amount = 2\n",
+        encoding="utf-8",
+    )
+    cwd_record = tmp_path / "recorded-cwd.txt"
+    task_id, _brief = _target_task(
+        db,
+        root,
+        request_id="replay-task-real-pack",
+        check=_cwd_record_cmd(1, cwd_record),
+        observed_diff=compute_workspace_diff_sha256(worktree, ["src/app.py"]),
+    )
+    _patch_result_observed(
+        db,
+        task_id,
+        {
+            "cwd": str(worktree),
+            "diff_files": ["src/app.py"],
+            "diff_artifact_ref": str(artifact),
+        },
+    )
+    db.set_task_paths(task_id, worktree_path=str(worktree))
+
+    pack = build_blind_review_pack(
+        RUN, target=task_id, ledger=db, paths=paths, include_context_pack=False
+    )
+    # The pack binds a canonical PATCH hash while observed.diff_sha256 is the WORKSPACE hash.
+    assert pack.diff_sha256 != _stored_observed(db, task_id)["diff_sha256"]
+
+    receipts = _replay(
+        db,
+        root,
+        review_target=task_id,
+        review_text="Verdict: fail\nAC-1 broke at src/app.py:1.",
+        verdict="fail",
+        findings=[ParsedFinding(severity="high", criterion_id="AC-1")],
+        meta=parse_blind_review_pack_metadata(pack.pack_path),
+    )
+
+    assert [receipt.verdict for receipt in receipts] == ["reproduced"]
+    assert not receipts[0].excerpt.startswith("stale review target binding:")
+    assert cwd_record.is_file()
+    assert Path(cwd_record.read_text(encoding="utf-8")).resolve() == worktree.resolve()
+    assert not (worktree / "replay_cwd.txt").exists()
+    assert not (root / "replay_cwd.txt").exists()
+
+
+def test_replay_stale_workspace_diff_missing_diff_never_executes(db, tmp_path):
+    marker = tmp_path / "ran.txt"
+    root = _plain_project(tmp_path, _frozen_contract([{"id": "gate", "cmd": _marker_cmd(marker, 0)}]))
+    receipts = _replay(
+        db,
+        root,
+        review_target="workspace_diff",
+        review_text="Verdict: pass\nInspected src/app.py:1.",
+        verdict="pass",
+        meta={"diff_sha256": ""},
+    )
+
+    assert [receipt.criterion_id for receipt in receipts] == ["gate"]
+    assert [receipt.verdict for receipt in receipts] == ["inconclusive"]
+    assert receipts[0].excerpt.startswith("stale review target binding:")
+    assert not marker.exists()
+
+
+def _workspace_diff_pack(db, tmp_path, *, cwd_record: Path | None = None):
+    from oh_bros.paths import resolve_paths
+    from oh_bros.quality.blind_review import build_blind_review_pack
+
+    paths = resolve_paths()
+    root = _git_repo(
+        tmp_path,
+        {
+            SOURCE: "amount = 1\n",
+            ".oh-bros.yaml": json.dumps(
+                _frozen_contract([{"id": "gate", "cmd": _cwd_record_cmd(0, cwd_record)}])
+            ),
+        },
+    )
+    (root / SOURCE).write_text("amount = 2\n", encoding="utf-8")
+    db.ensure_run(RUN, str(root))
+    pack = build_blind_review_pack(
+        RUN, target="workspace_diff", ledger=db, paths=paths, include_context_pack=False
+    )
+    return root, pack
+
+
+def test_replay_workspace_diff_runs_in_live_project_root_ignoring_work_dir(db, tmp_path):
+    from oh_bros.quality.blind_review import parse_blind_review_pack_metadata
+
+    cwd_record = tmp_path / "recorded-cwd.txt"
+    root, pack = _workspace_diff_pack(db, tmp_path, cwd_record=cwd_record)
+    reviewer_dir = tmp_path / "reviewer-clean-checkout"
+    reviewer_dir.mkdir()
+
+    receipts = _replay(
+        db,
+        root,
+        review_target="workspace_diff",
+        review_text="Verdict: pass\nInspected pkg/amount.py:1.",
+        verdict="pass",
+        meta=parse_blind_review_pack_metadata(pack.pack_path),
+        work_dir=reviewer_dir,
+    )
+
+    assert [receipt.verdict for receipt in receipts] == ["reproduced"]
+    assert cwd_record.is_file()
+    assert Path(cwd_record.read_text(encoding="utf-8")).resolve() == root.resolve()
+    assert not (reviewer_dir / "replay_cwd.txt").exists()
+    assert not (root / "replay_cwd.txt").exists()
+
+
+def test_replay_workspace_diff_post_pack_mutation_is_stale(db, tmp_path):
+    from oh_bros.quality.blind_review import parse_blind_review_pack_metadata
+
+    root, pack = _workspace_diff_pack(db, tmp_path)
+    meta = parse_blind_review_pack_metadata(pack.pack_path)
+    (root / SOURCE).write_text("amount = 3\n", encoding="utf-8")
+
+    receipts = _replay(
+        db,
+        root,
+        review_target="workspace_diff",
+        review_text="Verdict: pass\nInspected pkg/amount.py:1.",
+        verdict="pass",
+        meta=meta,
+    )
+
+    assert [receipt.verdict for receipt in receipts] == ["inconclusive"]
+    assert all("live workspace_diff" in receipt.excerpt for receipt in receipts)
+    assert not (root / "replay_cwd.txt").exists()
+
+
+def test_replay_workspace_diff_pass_failing_check_is_contradicted(db, tmp_path):
+    marker = tmp_path / "ran.txt"
+    check = _marker_cmd(marker, 1)
+    root = _plain_project(tmp_path, _frozen_contract([{"id": "gate", "cmd": check}]))
+    receipts = _replay(
+        db,
+        root,
+        review_target="workspace_diff",
+        review_text="Verdict: pass\nInspected src/app.py:1.",
+        verdict="pass",
+        meta={"diff_sha256": DIFF_SHA},
+    )
+
+    assert [receipt.criterion_id for receipt in receipts] == ["gate"]
+    assert [receipt.verdict for receipt in receipts] == ["contradicted"]
+    assert receipts[0].exit_code == 1
+    assert receipts[0].cmd == check
+    assert marker.is_file()
+
+
+def test_replay_workspace_diff_pass_caps_approved_checks_at_five(db, tmp_path):
+    checks = [{"id": f"gate-{index}", "cmd": _py_cmd(0)} for index in range(7)]
+    root = _plain_project(tmp_path, _frozen_contract(checks))
+    receipts = _replay(
+        db,
+        root,
+        review_target="workspace_diff",
+        review_text="Verdict: pass\nInspected src/app.py:1.",
+        verdict="pass",
+        meta={"diff_sha256": DIFF_SHA},
+    )
+
+    assert [receipt.criterion_id for receipt in receipts] == [f"gate-{index}" for index in range(5)]
+    assert [receipt.verdict for receipt in receipts] == ["reproduced"] * 5
+
+
+def test_replay_workspace_diff_scoped_review_paths_ignores_unrelated_dirty_file(db, tmp_path):
+    """A dirty file outside `review_paths` must never make a scoped review look stale."""
+    from oh_bros.paths import resolve_paths
+    from oh_bros.quality.blind_review import build_blind_review_pack, parse_blind_review_pack_metadata
+
+    paths = resolve_paths()
+    root = _git_repo(
+        tmp_path,
+        {
+            "src/a.py": "a = 1\n",
+            "src/b.py": "b = 1\n",
+            ".oh-bros.yaml": json.dumps(_frozen_contract([{"id": "gate", "cmd": _py_cmd(0)}])),
+        },
+    )
+    (root / "src" / "a.py").write_text("a = 2\n", encoding="utf-8")
+    (root / "src" / "b.py").write_text("b = 2\n", encoding="utf-8")
+    db.ensure_run(RUN, str(root))
+    pack = build_blind_review_pack(
+        RUN,
+        target="workspace_diff",
+        ledger=db,
+        paths=paths,
+        review_paths=["src/a.py"],
+        include_context_pack=False,
+    )
+
+    receipts = _replay(
+        db,
+        root,
+        review_target="workspace_diff",
+        review_text="Verdict: pass\nInspected src/a.py:1.",
+        verdict="pass",
+        meta=parse_blind_review_pack_metadata(pack.pack_path),
+        review_paths=["src/a.py"],
+    )
+
+    assert [receipt.criterion_id for receipt in receipts] == ["gate"]
+    assert [receipt.verdict for receipt in receipts] == ["reproduced"]
+    assert not receipts[0].excerpt.startswith("stale review target binding:")
+
+
+def test_replay_workspace_diff_review_paths_aligns_spec_digest_with_integrated_briefs(db, tmp_path):
+    """Scoped replay binds `spec_digest` to `_integrated_write_briefs(tasks)` like the pack does."""
+    from oh_bros.paths import resolve_paths
+    from oh_bros.quality.blind_review import (
+        build_blind_review_pack,
+        compute_spec_digest,
+        parse_blind_review_pack_metadata,
+    )
+
+    paths = resolve_paths()
+    root = _git_repo(
+        tmp_path,
+        {
+            SOURCE: "amount = 1\n",
+            "src/a.py": "a = 1\n",
+            "src/b.py": "b = 1\n",
+            ".oh-bros.yaml": json.dumps(_frozen_contract([{"id": "gate", "cmd": _py_cmd(0)}])),
+        },
+    )
+    (root / "src" / "a.py").write_text("a = 2\n", encoding="utf-8")
+    (root / "src" / "b.py").write_text("b = 2\n", encoding="utf-8")
+    db.ensure_run(RUN, str(root))
+    write_id = _prepare_write(db, root, request_id="scoped-spec-write")
+    db.mark_task_integrated(run_id=RUN, task_id=write_id, status="merged", commit_sha="0" * 40)
+    write_row = db.get_task(write_id)
+    assert write_row is not None
+    write_brief = TaskBrief.model_validate_json(write_row["brief_json"])
+    expected_spec = compute_spec_digest([write_brief])
+    assert expected_spec != compute_spec_digest([])
+
+    pack = build_blind_review_pack(
+        RUN,
+        target="workspace_diff",
+        ledger=db,
+        paths=paths,
+        review_paths=["src/a.py"],
+        include_context_pack=False,
+    )
+    meta = parse_blind_review_pack_metadata(pack.pack_path)
+    assert meta["spec_digest"] == expected_spec
+
+    receipts = _replay(
+        db,
+        root,
+        review_target="workspace_diff",
+        review_text="Verdict: pass\nInspected src/a.py:1.",
+        verdict="pass",
+        meta=meta,
+        review_paths=["src/a.py"],
+    )
+
+    assert [receipt.verdict for receipt in receipts] == ["reproduced"]
+    assert not receipts[0].excerpt.startswith("stale review target binding:")
+
+
+def test_replay_cleans_check_created_artifacts_in_exec_cwd(db, tmp_path):
+    """Replay captures/restores the tree, so checks never dirty the reviewed workspace."""
+    from oh_bros.paths import resolve_paths
+    from oh_bros.quality.blind_review import build_blind_review_pack, parse_blind_review_pack_metadata
+
+    paths = resolve_paths()
+    code = (
+        "from pathlib import Path; "
+        f"Path({SOURCE!r}).write_text('amount = 99' + chr(10)); "
+        "Path('.coverage').write_text('cov'); "
+        "Path('replay_cwd.txt').write_text('tmp')"
+    )
+    artifact_cmd = f'"{sys.executable}" -c {json.dumps(code)}'
+    root = _git_repo(
+        tmp_path,
+        {
+            SOURCE: "amount = 1\n",
+            ".oh-bros.yaml": json.dumps(_frozen_contract([{"id": "gate", "cmd": artifact_cmd}])),
+        },
+    )
+    (root / SOURCE).write_text("amount = 2\n", encoding="utf-8")
+    db.ensure_run(RUN, str(root))
+    pack = build_blind_review_pack(
+        RUN,
+        target="workspace_diff",
+        ledger=db,
+        paths=paths,
+        review_paths=[SOURCE],
+        include_context_pack=False,
+    )
+
+    receipts = _replay(
+        db,
+        root,
+        review_target="workspace_diff",
+        review_text=f"Verdict: pass\nInspected {SOURCE}:1.",
+        verdict="pass",
+        meta=parse_blind_review_pack_metadata(pack.pack_path),
+        review_paths=[SOURCE],
+    )
+
+    assert [receipt.verdict for receipt in receipts] == ["reproduced"]
+    assert not (root / ".coverage").exists()
+    assert not (root / "replay_cwd.txt").exists()
+    assert (root / SOURCE).read_text(encoding="utf-8") == "amount = 2\n"
+
+
+def test_replay_task_id_overlays_frozen_tests_on_tampered_worktree(db, tmp_path):
+    """A tampered worker test can never turn a legitimate `fail` finding into `contradicted`."""
+    from oh_bros.paths import resolve_paths
+    from oh_bros.quality.blind_review import compute_spec_digest
+    from oh_bros.quality.verifier import freeze_test_paths
+
+    paths = resolve_paths()
+    root = _plain_project(tmp_path)
+    base = "c" * 40
+    frozen_source = tmp_path / "frozen-source"
+    (frozen_source / "tests").mkdir(parents=True)
+    (frozen_source / "tests" / "test_gate.py").write_text("raise SystemExit(1)\n", encoding="utf-8")
+    freeze_dir = freeze_test_paths(
+        source_root=frozen_source,
+        run_dir=paths.runs_dir / RUN,
+        frozen_paths=["tests/**"],
+        base_commit=base,
+    )
+    assert freeze_dir is not None and (freeze_dir / "manifest.json").is_file()
+
+    worktree = tmp_path / "worker-worktree"
+    (worktree / "tests").mkdir(parents=True)
+    tampered = "raise SystemExit(0)\n"
+    (worktree / "tests" / "test_gate.py").write_text(tampered, encoding="utf-8")
+
+    check = f'"{sys.executable}" tests/test_gate.py'
+    task_id, brief = _target_task(
+        db,
+        root,
+        request_id="replay-frozen-overlay",
+        check=check,
+        frozen_paths=["tests/**"],
+    )
+    db.set_task_base_commit_used(task_id, base)
+    db.set_task_paths(task_id, worktree_path=str(worktree))
+
+    receipts = _replay(
+        db,
+        root,
+        review_target=task_id,
+        review_text="Verdict: fail\nAC-1 regressed.",
+        verdict="fail",
+        findings=[ParsedFinding(severity="high", criterion_id="AC-1")],
+        meta={"spec_digest": compute_spec_digest([brief]), "diff_sha256": DIFF_SHA},
+    )
+
+    assert [receipt.verdict for receipt in receipts] == ["reproduced"]
+    assert receipts[0].exit_code == 1
+    assert "tampering" in receipts[0].excerpt
+    # The frozen overlay and the tree-state restore leave the worker's exact bytes in place.
+    assert (worktree / "tests" / "test_gate.py").read_text(encoding="utf-8") == tampered
+
+
+def test_replay_passing_integration_and_task_reviews_return_no_receipts(db, tmp_path):
+    marker = tmp_path / "ran.txt"
+    root = _plain_project(tmp_path, _frozen_contract([{"id": "gate", "cmd": _marker_cmd(marker, 0)}]))
+    task_id, _brief = _target_task(db, root, request_id="replay-noop")
+
+    assert _replay(
+        db, root, review_target="integration", review_text="Verdict: pass", verdict="pass",
+        meta={"integration_state_id": "", "diff_sha256": DIFF_SHA},
+    ) == []
+    assert _replay(
+        db, root, review_target=task_id, review_text="Verdict: pass", verdict="pass",
+        meta={"diff_sha256": DIFF_SHA},
+    ) == []
+    assert not marker.exists()
+
+
+# ── MCP report-submit wiring ─────────────────────────────────────────────────
+
+
+def test_report_submit_read_only_clears_diff_files(db, tmp_path):
+    from oh_bros.paths import resolve_paths
+
+    paths = resolve_paths()
+    root = _plain_project(tmp_path)
+    pack = _write_pack(paths, RUN, target="workspace_diff", target_files=["src/app.py"], omitted=[])
+    task_id = _native_review_task(db, root, pack)
+
+    _submit(task_id, "Verdict: pass\nInspected src/app.py:1.", files_touched=["src/app.py"])
+
+    observed = _stored_observed(db, task_id)
+    assert observed["diff_files"] == []
+    assert observed["review_verdict"] == "pass"
+
+
+def test_report_submit_truncated_pack_with_host_reads_passes(db, tmp_path):
+    from oh_bros.hooks_cmd import HOST_READ_FILES_NAME
+    from oh_bros.paths import resolve_paths
+
+    paths = resolve_paths()
+    root = _plain_project(tmp_path)
+    pack = _write_pack(
+        paths, RUN, target="workspace_diff", target_files=TARGET_FILES, omitted=[OMITTED]
+    )
+    task_id = _native_review_task(db, root, pack)
+    attempt_dir = paths.runs_dir / RUN / "tasks" / task_id / "a1"
+    attempt_dir.mkdir(parents=True)
+    (attempt_dir / HOST_READ_FILES_NAME).write_text(
+        json.dumps({"path": "src\\hooks_cmd.py"}) + "\n", encoding="utf-8"
+    )
+
+    _submit(task_id, "Verdict: pass\nInspected src/app.py:1 and src/hooks_cmd.py:2.")
+
+    observed = _stored_observed(db, task_id)
+    assert observed["review_verdict"] == "pass"
+    assert observed["review_coverage_ok"] is True
+    assert observed["review_read_files"] == [OMITTED]
+    assert observed["uncovered_diff_files"] == []
+
+
+def test_report_submit_truncated_pack_missing_host_read_is_unverified(db, tmp_path):
+    from oh_bros.paths import resolve_paths
+
+    paths = resolve_paths()
+    root = _plain_project(tmp_path)
+    pack = _write_pack(
+        paths, RUN, target="workspace_diff", target_files=TARGET_FILES, omitted=[OMITTED]
+    )
+    task_id = _native_review_task(db, root, pack)
+
+    _submit(task_id, "Verdict: pass\nInspected src/app.py:1 and src/hooks_cmd.py:2.")
+
+    observed = _stored_observed(db, task_id)
+    assert observed["review_verdict"] == "unverified"
+    assert observed["review_coverage_ok"] is False
+    assert observed["uncovered_diff_files"] == [OMITTED]
+    assert observed["review_read_files"] == []
+
+
+def test_report_submit_pass_citing_never_changed_file_is_unverified(db, tmp_path):
+    from oh_bros.hooks_cmd import HOST_READ_FILES_NAME
+    from oh_bros.paths import resolve_paths
+
+    paths = resolve_paths()
+    root = _plain_project(tmp_path)
+    pack = _write_pack(
+        paths, RUN, target="workspace_diff", target_files=TARGET_FILES, omitted=[OMITTED]
+    )
+    task_id = _native_review_task(db, root, pack)
+    attempt_dir = paths.runs_dir / RUN / "tasks" / task_id / "a1"
+    attempt_dir.mkdir(parents=True)
+    (attempt_dir / HOST_READ_FILES_NAME).write_text(
+        json.dumps({"path": OMITTED}) + "\n", encoding="utf-8"
+    )
+
+    _submit(task_id, "Verdict: pass\nInspected never_changed.py:12 and README.md:3.")
+
+    observed = _stored_observed(db, task_id)
+    assert observed["review_verdict"] == "unverified"
+    assert observed["review_coverage_ok"] is False
+    assert observed["uncovered_diff_files"] == sorted(TARGET_FILES)
+
+
+def test_report_submit_workspace_diff_replay_contradiction_downgrades(db, tmp_path):
+    from oh_bros.paths import resolve_paths
+
+    paths = resolve_paths()
+    marker = tmp_path / "replayed.txt"
+    root = _plain_project(
+        tmp_path, _frozen_contract([{"id": "replay-gate", "cmd": _marker_cmd(marker, 1)}])
+    )
+    pack = _write_pack(paths, RUN, target="workspace_diff", target_files=[SOURCE], omitted=[])
+    task_id = _native_review_task(db, root, pack)
+
+    _submit(task_id, "Verdict: pass\nInspected pkg/amount.py:1; no regression found.")
+
+    observed = _stored_observed(db, task_id)
+    assert observed["review_verdict"] == "fail"
+    assert observed["review_coverage_ok"] is True
+    assert [receipt["criterion_id"] for receipt in observed["replay_receipts"]] == ["replay-gate"]
+    assert [receipt["verdict"] for receipt in observed["replay_receipts"]] == ["contradicted"]
+    assert marker.is_file()
+
+
+def test_report_submit_workspace_diff_replay_inconclusive_downgrades(db, tmp_path):
+    from oh_bros.paths import resolve_paths
+    from oh_bros.quality.blind_review import build_blind_review_pack
+
+    paths = resolve_paths()
+    marker = tmp_path / "replayed.txt"
+    root = _git_repo(
+        tmp_path,
+        {
+            SOURCE: "amount = 1\n",
+            ".oh-bros.yaml": json.dumps(
+                _frozen_contract([{"id": "replay-gate", "cmd": _marker_cmd(marker, 0)}])
+            ),
+        },
+    )
+    (root / SOURCE).write_text("amount = 2\n", encoding="utf-8")
+    db.ensure_run(RUN, str(root))
+    pack = build_blind_review_pack(
+        RUN, target="workspace_diff", ledger=db, paths=paths, include_context_pack=False
+    )
+    # Post-pack mutation: the live workspace no longer matches the reviewed state.
+    (root / SOURCE).write_text("amount = 3\n", encoding="utf-8")
+    task_id = _native_review_task(db, root, pack.pack_path)
+
+    _submit(task_id, "Verdict: pass\nInspected pkg/amount.py:1; no regression found.")
+
+    observed = _stored_observed(db, task_id)
+    assert observed["review_verdict"] == "unverified"
+    assert observed["review_coverage_ok"] is True
+    assert [receipt["verdict"] for receipt in observed["replay_receipts"]] == ["inconclusive"]
+    assert "live workspace_diff" in observed["replay_receipts"][0]["excerpt"]
+    assert not marker.exists()
+
+
+def test_report_submit_target_mismatch_resets_pack_metadata(db, tmp_path):
+    from oh_bros.paths import resolve_paths
+
+    paths = resolve_paths()
+    root = _plain_project(tmp_path)
+    pack = _write_pack(
+        paths,
+        RUN,
+        target="integration",
+        target_files=TARGET_FILES,
+        omitted=[OMITTED],
+    )
+    task_id = _native_review_task(db, root, pack)
+
+    _submit(task_id, "Verdict: pass\nInspected src/app.py:1 and src/hooks_cmd.py:2.")
+
+    observed = _stored_observed(db, task_id)
+    # Mismatched pack `truncated`/`target_diff_files`/`p0_p1_omitted_files` never leak into evidence.
+    assert observed["review_coverage_ok"] is True
+    assert observed["uncovered_diff_files"] == []
+    assert observed["diff_sha256"] == ""
+
+
+# ── Runner wiring ────────────────────────────────────────────────────────────
+
+
+def _prepare_write(db, root: Path, *, request_id: str = "write", task_profile: str | None = None) -> str:
+    brief = TaskBrief(
+        goal="Adjust amount",
+        risk="low",
+        access=AccessMode.WRITE,
+        write_scope=[SOURCE],
+        acceptance_criteria=[AcceptanceCriterion(id="check", text="Check the amount", check="echo ok")],
+        task_profile=task_profile,
+    )
+    row, _ = db.prepare_task(
+        run_id=RUN,
+        request_id=request_id,
+        project_root=str(root),
+        brief=brief,
+        agent_id="codex",
+        family="openai",
+        model="openai-flagship",
+        effort="xhigh",
+    )
+    return str(row["task_id"])
+
+
+def test_runner_forwards_base_replay_context(db, tmp_path, monkeypatch):
+    from oh_bros import runner
+    from oh_bros.quality import verifier
+    from test_windows_sandbox_policy import _RecordedWorker
+
+    _save_agent(db)
+    root = _git_repo(
+        tmp_path,
+        {SOURCE: "amount = 1\n", ".oh-bros.yaml": '{"hydration":{"mode":"none"},"verification":{"baseline_required":false}}'},
+    )
+    captured: dict = {}
+
+    def fake_verify(**kwargs):
+        captured.update(kwargs)
+        return verifier.VerificationSummary(all_passed=True)
+
+    def write_and_report(*args, cwd, **kwargs):
+        (Path(cwd) / SOURCE).write_text("amount = 2\n", encoding="utf-8")
+        return _RecordedWorker(
+            [{"type": "item.completed", "item": {"type": "agent_message", "text": "## Status\ndone\n\n## Summary\nChanged."}}]
+        )
+
+    task_id = _prepare_write(db, root, task_profile="bugfix")
+    monkeypatch.setattr(runner, "spawn_managed_process", write_and_report)
+    monkeypatch.setattr(runner, "verify_with_frozen_overlay", fake_verify)
+
+    observed = runner.execute_task(task_id).observed
+
+    assert observed.exit_code == 0
+    assert captured["base_commit"]
+    assert captured["task_profile"] == "bugfix"
+    assert captured["changed_files"] == [SOURCE]
+
+
+def test_runner_cli_review_persists_coverage_reads_and_replay(db, tmp_path, monkeypatch):
+    from oh_bros import runner
+    from oh_bros.paths import resolve_paths
+    from oh_bros.quality.blind_review import build_blind_review_pack
+    from test_windows_sandbox_policy import _RecordedWorker
+
+    _save_agent(db)
+    paths = resolve_paths()
+    marker = tmp_path / "replayed.txt"
+    root = _git_repo(
+        tmp_path,
+        {
+            SOURCE: "amount = 1\n",
+            ".oh-bros.yaml": json.dumps(
+                _frozen_contract([{"id": "replay-gate", "cmd": _marker_cmd(marker, 1)}])
+            ),
+        },
+    )
+    (root / SOURCE).write_text("amount = 2\n", encoding="utf-8")
+    db.ensure_run(RUN, str(root))
+    pack = build_blind_review_pack(
+        RUN, target="workspace_diff", ledger=db, paths=paths, include_context_pack=False
+    ).pack_path
+    review_brief = TaskBrief(
+        goal="Review the amount change",
+        role="verify_review",
+        access=AccessMode.READ_ONLY,
+        review_target="workspace_diff",
+        upstream_refs=[str(pack)],
+    )
+    row, _ = db.prepare_task(
+        run_id=RUN,
+        request_id="cli-review",
+        project_root=str(root),
+        brief=review_brief,
+        agent_id="codex",
+        family="openai",
+        model="openai-flagship",
+        effort="xhigh",
+    )
+    task_id = str(row["task_id"])
+    report = "## Status\ndone\n\n## Summary\nReviewed.\n\nVerdict: pass\nInspected pkg/amount.py:1."
+    events = [
+        {
+            "type": "assistant",
+            "message": {"content": [{"type": "tool_use", "name": "Read", "input": {"file_path": SOURCE}}]},
+        },
+        {"type": "item.completed", "item": {"type": "agent_message", "text": report}},
+    ]
+
+    def read_and_report(*args, cwd, **kwargs):
+        return _RecordedWorker(events)
+
+    monkeypatch.setattr(runner, "spawn_managed_process", read_and_report)
+
+    observed = runner.execute_task(task_id).observed
+
+    stored = _stored_observed(db, task_id)
+    for snapshot in (observed.model_dump(), stored):
+        assert snapshot["review_coverage_ok"] is True
+        assert snapshot["uncovered_diff_files"] == []
+        assert snapshot["review_read_files"] == [SOURCE]
+        assert [receipt["verdict"] for receipt in snapshot["replay_receipts"]] == ["contradicted"]
+        assert snapshot["review_verdict"] == "fail"
+    assert marker.is_file()
+
+
+def test_runner_workspace_diff_replay_inconclusive_downgrades_to_unverified(db, tmp_path, monkeypatch):
+    from oh_bros import runner
+    from oh_bros.paths import resolve_paths
+    from oh_bros.quality.blind_review import build_blind_review_pack
+    from test_windows_sandbox_policy import _RecordedWorker
+
+    _save_agent(db)
+    paths = resolve_paths()
+    marker = tmp_path / "replayed.txt"
+    root = _git_repo(
+        tmp_path,
+        {
+            SOURCE: "amount = 1\n",
+            ".oh-bros.yaml": json.dumps(
+                _frozen_contract([{"id": "replay-gate", "cmd": _marker_cmd(marker, 0)}])
+            ),
+        },
+    )
+    (root / SOURCE).write_text("amount = 2\n", encoding="utf-8")
+    db.ensure_run(RUN, str(root))
+    pack = build_blind_review_pack(
+        RUN, target="workspace_diff", ledger=db, paths=paths, include_context_pack=False
+    ).pack_path
+    # Mutate the live workspace AFTER the pack was built: replay must detect the stale binding.
+    (root / SOURCE).write_text("amount = 3\n", encoding="utf-8")
+    review_brief = TaskBrief(
+        goal="Review the amount change",
+        role="verify_review",
+        access=AccessMode.READ_ONLY,
+        review_target="workspace_diff",
+        upstream_refs=[str(pack)],
+    )
+    row, _ = db.prepare_task(
+        run_id=RUN,
+        request_id="cli-review-stale",
+        project_root=str(root),
+        brief=review_brief,
+        agent_id="codex",
+        family="openai",
+        model="openai-flagship",
+        effort="xhigh",
+    )
+    task_id = str(row["task_id"])
+    report = "## Status\ndone\n\n## Summary\nReviewed.\n\nVerdict: pass\nInspected pkg/amount.py:1."
+
+    def read_and_report(*args, cwd, **kwargs):
+        return _RecordedWorker(
+            [{"type": "item.completed", "item": {"type": "agent_message", "text": report}}]
+        )
+
+    monkeypatch.setattr(runner, "spawn_managed_process", read_and_report)
+
+    observed = runner.execute_task(task_id).observed
+
+    stored = _stored_observed(db, task_id)
+    for snapshot in (observed.model_dump(), stored):
+        assert snapshot["review_verdict"] == "unverified"
+        assert [receipt["verdict"] for receipt in snapshot["replay_receipts"]] == ["inconclusive"]
+        assert "live workspace_diff" in snapshot["replay_receipts"][0]["excerpt"]
+
+
+def test_runner_cli_task_id_review_includes_target_worktree_in_expected_roots(
+    db, tmp_path, monkeypatch
+):
+    from oh_bros import runner
+    from oh_bros.paths import resolve_paths
+    from test_windows_sandbox_policy import _RecordedWorker
+
+    _save_agent(db)
+    paths = resolve_paths()
+    root = _git_repo(
+        tmp_path,
+        {SOURCE: "amount = 1\n", ".oh-bros.yaml": json.dumps(_frozen_contract([]))},
+    )
+    db.ensure_run(RUN, str(root))
+    target_id = _prepare_write(db, root, request_id="cli-task-review-target")
+    target_worktree = tmp_path / "target-worktree"
+    target_worktree.mkdir()
+    db.set_task_paths(target_id, worktree_path=str(target_worktree))
+    pack = _write_pack(paths, RUN, target=target_id, target_files=[SOURCE], omitted=[])
+    review_brief = TaskBrief(
+        goal="Review the target task",
+        role="verify_review",
+        access=AccessMode.READ_ONLY,
+        review_target=target_id,
+        upstream_refs=[str(pack)],
+    )
+    row, _ = db.prepare_task(
+        run_id=RUN,
+        request_id="cli-task-review",
+        project_root=str(root),
+        brief=review_brief,
+        agent_id="codex",
+        family="openai",
+        model="openai-flagship",
+        effort="xhigh",
+    )
+    review_task_id = str(row["task_id"])
+    report = (
+        "## Status\ndone\n\n## Summary\nReviewed.\n\n"
+        "Verdict: pass\nInspected pkg/amount.py:1; invariant holds."
+    )
+    captured: dict = {}
+    real_evaluate = runner.evaluate_review_evidence
+
+    def capture(*args, **kwargs):
+        captured.update(kwargs)
+        return real_evaluate(*args, **kwargs)
+
+    def read_and_report(*args, cwd, **kwargs):
+        return _RecordedWorker(
+            [{"type": "item.completed", "item": {"type": "agent_message", "text": report}}]
+        )
+
+    monkeypatch.setattr(runner, "evaluate_review_evidence", capture)
+    monkeypatch.setattr(runner, "spawn_managed_process", read_and_report)
+
+    runner.execute_task(review_task_id)
+
+    assert captured["expected_root"] is not None
+    assert str(target_worktree) in [str(entry) for entry in captured["expected_root"]]
