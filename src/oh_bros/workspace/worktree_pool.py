@@ -23,7 +23,7 @@ from typing import Any, Literal
 
 from oh_bros.paths import OhBrosPaths, load_yaml_file, resolve_worktree_root
 from oh_bros.storage.sqlite_ledger import Ledger, pid_is_alive
-from oh_bros.workspace.hydrate import _read_regular_small_text, compute_lockfile_digest, remove_entry
+from oh_bros.workspace.hydrate import _open_regular_pth, _read_regular_small_text, compute_lockfile_digest, remove_entry
 from oh_bros.workspace.isolation import IS_WINDOWS, _run_git, is_reparse_or_symlink
 
 MAX_POOL_PER_KEY = 4
@@ -240,30 +240,79 @@ def _is_link_stat(st: os.stat_result) -> bool:
     )
 
 
-def _worktree_tree_digest(slot: Path, *, max_entries: int = 20000) -> str | None:
-    """Zero-spawn SHA-256 over the paths `git clean -ffdx` can remove/modify in `slot`.
+def _worktree_gitdir(slot: Path) -> Path | None:
+    """Resolve the real Git dir for a worktree without following a hostile `.git` link."""
+    dotgit = slot / ".git"
+    try:
+        if is_reparse_or_symlink(dotgit):
+            return None
+        if dotgit.is_dir():
+            return dotgit
+        text = _read_regular_small_text(dotgit)
+        if not text or not text.lower().startswith("gitdir:"):
+            return None
+        raw = text[len("gitdir:"):].strip()
+        if not raw:
+            return None
+        gitdir = Path(raw)
+        return gitdir if gitdir.is_absolute() else slot / gitdir
+    except (OSError, ValueError):
+        return None
 
-    Top-level `.git` and kept env dirs are skipped (they survive a reset), but an untracked *nested*
-    `.git` is hashed, so a clean stamp can never hide a hostile embedded repository. Any scan error or
-    more than `max_entries` entries fails closed with `None`.
+
+def _worktree_index_digest(gitdir: Path, *, max_bytes: int = 16 * 1024 * 1024) -> str | None:
+    """Content-hash the worktree index; `"missing"` is a distinct sentinel that never matches a digest."""
+    index_path = gitdir / "index"
+    if not os.path.lexists(index_path):
+        return "missing"
+    try:
+        if is_reparse_or_symlink(index_path):
+            return None
+        stream = _open_regular_pth(index_path)
+        if stream is None:
+            return None
+        hasher, total = hashlib.sha256(), 0
+        with stream:
+            while chunk := stream.read(65536):
+                total += len(chunk)
+                if total > max_bytes:
+                    return None
+                hasher.update(chunk)
+        return "sha256:" + hasher.hexdigest()
+    except OSError:
+        return None
+
+
+def _worktree_tree_digest(
+    slot: Path, *, max_entries: int = 20000, max_bytes: int = 32 * 1024 * 1024
+) -> str | None:
+    """Zero-spawn SHA-256 over the tree `git clean -ffdx` can remove/modify in `slot`.
+
+    Top-level `.git` and kept env dirs are skipped, but untracked nested `.git` dirs are hashed. Regular
+    files are content-hashed in bounded chunks (FIFOs open non-blockingly), so same-size/same-mtime edits
+    are detected. The listing is bounded BEFORE sorting; any error/cap overrun fails closed with `None`.
     """
     hasher = hashlib.sha256()
     entry_count = 0
+    total_bytes = 0
     stack: list[tuple[Path, str]] = [(slot, "")]
     try:
         while stack:
             directory, prefix = stack.pop()
             with os.scandir(directory) as scanned:
-                entries = sorted(scanned, key=lambda entry: entry.name)
+                entries: list[os.DirEntry[str]] = []
+                for entry in scanned:
+                    if not prefix and entry.name == ".git":
+                        continue
+                    entries.append(entry)
+                    if entry_count + len(entries) > max_entries:
+                        return None
+                entries.sort(key=lambda entry: entry.name)
             for entry in entries:
-                if not prefix and entry.name == ".git":
-                    continue
                 st = entry.stat(follow_symlinks=False)
                 if entry.name in _KEEP_EXCLUDES and entry.is_dir(follow_symlinks=False) and not _is_link_stat(st):
                     continue
                 entry_count += 1
-                if entry_count > max_entries:
-                    return None
                 rel = f"{prefix}{entry.name}"
                 hasher.update(rel.encode("utf-8", "surrogatepass"))
                 hasher.update(b"\0")
@@ -275,6 +324,20 @@ def _worktree_tree_digest(slot: Path, *, max_entries: int = 20000) -> str | None
                     hasher.update(b"\0")
                 elif stat.S_ISDIR(st.st_mode):
                     stack.append((Path(entry.path), rel + "/"))
+                elif stat.S_ISREG(st.st_mode):
+                    stream = _open_regular_pth(Path(entry.path))
+                    if stream is None:
+                        return None
+                    with stream:
+                        while True:
+                            chunk = stream.read(65536)
+                            if not chunk:
+                                break
+                            total_bytes += len(chunk)
+                            if total_bytes > max_bytes:
+                                return None
+                            hasher.update(len(chunk).to_bytes(4, "big"))
+                            hasher.update(chunk)
         return hasher.hexdigest()
     except (OSError, ValueError):
         return None
@@ -319,32 +382,28 @@ class WorktreePool:
     @staticmethod
     def _worktree_head(slot: Path) -> str | None:
         """Read the worktree's detached HEAD without spawning Git (linked worktrees use a `.git` file)."""
-        dotgit = slot / ".git"
+        gitdir = _worktree_gitdir(slot)
+        if gitdir is None:
+            return None
         try:
-            if is_reparse_or_symlink(dotgit):
-                return None
-            if dotgit.is_dir():
-                head_file = dotgit / "HEAD"
-            else:
-                text = _read_regular_small_text(dotgit)
-                if not text or not text.lower().startswith("gitdir:"):
-                    return None
-                gitdir_raw = text[len("gitdir:"):].strip()
-                if not gitdir_raw:
-                    return None
-                gitdir = Path(gitdir_raw)
-                if not gitdir.is_absolute():
-                    gitdir = slot / gitdir
-                head_file = gitdir / "HEAD"
-            head = _read_regular_small_text(head_file)
+            return _read_regular_small_text(gitdir / "HEAD") or None
         except (OSError, ValueError):
             return None
-        return head or None
 
     def _write_clean_stamp(self, bucket: Path, slot: Path, base_commit: str) -> None:
         """Record that `slot` was reset AND cleaned to `base_commit` (validated against live HEAD on acquire)."""
+        gitdir = _worktree_gitdir(slot)
+        index_digest = _worktree_index_digest(gitdir) if gitdir is not None else None
+        env_clear = True
+        # A tracked env file survives `git clean -e .venv` and is invisible to the tree digest.
+        if gitdir is not None and os.path.lexists(gitdir / "index"):
+            try:
+                r_env = _run_git(slot, ["ls-files", "-z", "--", *_KEEP_EXCLUDES])
+                env_clear = r_env.returncode == 0 and (r_env.stdout or "") == ""
+            except (OSError, subprocess.SubprocessError):
+                env_clear = False
         tree_digest = _worktree_tree_digest(slot)
-        if tree_digest is None:
+        if not env_clear or index_digest is None or tree_digest is None:
             self._remove_clean_stamp(bucket, slot)
             return
         head = self._worktree_head(slot)
@@ -353,6 +412,7 @@ class WorktreePool:
             "head": head or "",
             "clean": True,
             "tree_digest": tree_digest,
+            "index_digest": index_digest,
             "pid": os.getpid(),
             "cleaned_at": time.time(),
         }
@@ -395,6 +455,12 @@ class WorktreePool:
             return False
         tree_digest = data.get("tree_digest")
         if not isinstance(tree_digest, str) or not tree_digest:
+            return False
+        index_digest = data.get("index_digest")
+        if not isinstance(index_digest, str) or not index_digest:
+            return False
+        gitdir = _worktree_gitdir(slot)
+        if gitdir is None or _worktree_index_digest(gitdir) != index_digest:
             return False
         if _worktree_tree_digest(slot) != tree_digest:
             return False
@@ -875,13 +941,13 @@ class WorktreePool:
             if os.path.lexists(work_dir):
                 if poisoned:
                     self._remove_clean_stamp(bucket, work_dir)
-                    self._destroy_worktree(repo_root, work_dir)
                     destroyed = True
+                    self._destroy_worktree(repo_root, work_dir)
                 else:
                     if not self._reset_pooled_worktree(work_dir, base_commit):
                         self._remove_clean_stamp(bucket, work_dir)
-                        self._destroy_worktree(repo_root, work_dir)
                         destroyed = True
+                        self._destroy_worktree(repo_root, work_dir)
                     else:
                         # Persisted under `_locks` (outside the worktree) so `git clean` cannot erase it.
                         self._write_clean_stamp(bucket, work_dir, base_commit)
@@ -933,10 +999,14 @@ class WorktreePool:
             return False
 
     def _destroy_worktree(self, repo_root: Path, work_dir: Path) -> None:
-        _run_git(repo_root, ["worktree", "remove", "--force", str(work_dir)])
-        if work_dir.exists():
+        try:
+            _run_git(repo_root, ["worktree", "remove", "--force", str(work_dir)])
+        except (OSError, subprocess.SubprocessError):
+            # A timed-out/launch-failed `worktree remove` must never skip the filesystem fallback.
+            pass
+        if os.path.lexists(work_dir):
             try:
-                shutil.rmtree(work_dir)
+                remove_entry(work_dir)
             except OSError as exc:
                 # Queue for deferred retry (handles transient Windows Defender / file locks)
                 if self.ledger is not None:

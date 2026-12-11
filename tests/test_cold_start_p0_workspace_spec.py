@@ -985,6 +985,111 @@ def test_pool_clean_stamp_binds_tree_digest_and_legacy_marker_forces_reset(
     assert not (slot / worktree_pool._LEGACY_MARKER).exists()
 
 
+def _pool_repo_with_slot(root: Path, *, tracked: dict[str, str] | None = None) -> tuple[Path, Path, Path, str]:
+    root.mkdir(parents=True, exist_ok=True)
+    repo, bucket = root / "repo", root / "bucket"
+    repo.mkdir()
+    assert worktree_pool._run_git(repo, ["init"]).returncode == 0
+    put(repo / "tracked.txt", "AAAA\n")
+    for name, body in (tracked or {}).items():
+        put(repo / name, body)
+    assert worktree_pool._run_git(repo, ["add", "-f", "."]).returncode == 0
+    commit = ["-c", "user.name=PoolTest", "-c", "user.email=pool@example.invalid",
+              "-c", "commit.gpgsign=false", "commit", "-m", "seed"]
+    assert worktree_pool._run_git(repo, commit).returncode == 0
+    base = worktree_pool._run_git(repo, ["rev-parse", "HEAD"]).stdout.strip()
+    bucket.mkdir()
+    slot = bucket / "slot-content"
+    added = worktree_pool._run_git(
+        repo, ["-c", "core.longpaths=true", "worktree", "add", "--detach", str(slot), base]
+    )
+    assert added.returncode == 0, added.stderr
+    return repo, slot, bucket, base
+
+
+def test_pool_clean_stamp_hashes_file_bytes_and_refuses_tracked_env_files(tmp_path: Path) -> None:
+    _, slot, bucket, base = _pool_repo_with_slot(tmp_path / "plain")
+    pool = worktree_pool.WorktreePool()
+    pool._write_clean_stamp(bucket, slot, base)
+    assert pool._clean_stamp_matches(bucket, slot, base) is True
+    target, before = slot / "tracked.txt", (slot / "tracked.txt").stat()
+    target.write_bytes(b"B" * (before.st_size - 1) + b"\n")  # same size/mtime, different bytes
+    os.utime(target, ns=(before.st_atime_ns, before.st_mtime_ns))
+    after = target.stat()
+    assert (after.st_size, after.st_mtime_ns) == (before.st_size, before.st_mtime_ns)
+    assert pool._clean_stamp_matches(bucket, slot, base) is False
+    _, env_slot, env_bucket, env_base = _pool_repo_with_slot(
+        tmp_path / "env", tracked={".venv/.gitignore": "*\n"}
+    )
+    pool._write_clean_stamp(env_bucket, env_slot, env_base)
+    # A tracked file inside `_KEEP_EXCLUDES` survives `git clean` and is invisible to the tree digest.
+    assert not pool._clean_stamp_path(env_bucket, env_slot).exists()
+    assert pool._clean_stamp_matches(env_bucket, env_slot, env_base) is False
+
+
+def test_pool_clean_stamp_binds_git_index_digest(tmp_path: Path) -> None:
+    _, slot, bucket, base = _pool_repo_with_slot(tmp_path)
+    pool = worktree_pool.WorktreePool()
+    pool._write_clean_stamp(bucket, slot, base)
+    stamp = json.loads(pool._clean_stamp_path(bucket, slot).read_text(encoding="utf-8"))
+    assert stamp["index_digest"].startswith("sha256:") and pool._clean_stamp_matches(bucket, slot, base) is True
+    assert worktree_pool._run_git(slot, ["rm", "--cached", "tracked.txt"]).returncode == 0
+    assert (slot / "tracked.txt").read_text(encoding="utf-8") == "AAAA\n"
+    assert pool._clean_stamp_matches(bucket, slot, base) is False
+    pool._write_clean_stamp(bucket, slot, base)  # rebind the stamp to the rewritten index
+    gitdir = worktree_pool._worktree_gitdir(slot)
+    assert gitdir is not None
+    (gitdir / "index").unlink()
+    assert pool._clean_stamp_matches(bucket, slot, base) is False  # "missing" never matches a digest
+
+
+def test_pool_poisoned_destroy_failure_keeps_maintenance_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo, bucket = tmp_path / "repo", tmp_path / "bucket"
+    repo.mkdir()
+    gitdir = put(tmp_path / "gitdir/HEAD", "base\n").parent
+    slot = put(bucket / "slot-poisoned/.git", f"gitdir: {gitdir}\n").parent
+    monkeypatch.setattr(worktree_pool, "_pool_bucket", lambda *a, **kw: bucket)
+    pool = worktree_pool.WorktreePool()
+    pool.max_pool = 1
+    lock = pool._lock_path(bucket, slot)
+    pool._acquired[pool._slot_key(slot)] = (None, pool._write_lock(lock, None, lease_mode="pid"))
+
+    def timeout(repo_root: Path, work_dir: Path) -> None:
+        raise subprocess.TimeoutExpired(["git", "worktree", "remove"], 1)
+
+    monkeypatch.setattr(pool, "_destroy_worktree", timeout)
+    with pytest.raises(subprocess.TimeoutExpired):
+        pool.release(repo_root=repo, work_dir=slot, base_commit="base", poisoned=True)
+    assert slot.exists() and lock.exists()  # a still-present poisoned slot keeps its maintenance lock
+    target = tmp_path / "fresh"
+    monkeypatch.setattr(pool, "_create_fixed_path_slot", lambda *a, **kw: None)
+    monkeypatch.setattr(worktree_pool, "_run_git",
+                        lambda c, a, timeout=30.0: subprocess.CompletedProcess(a, 0, "", ""))
+    assert pool.acquire(repo_root=repo, base_commit="base", target_dir=target) == (target, False)
+
+
+def test_pool_tree_digest_bounds_wide_directory_before_sorting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[int] = []
+
+    class WideScan:
+        def __enter__(self) -> WideScan:
+            return self
+
+        def __exit__(self, *args: object) -> bool:
+            return False
+
+        def __iter__(self):
+            for index in range(10000):
+                seen.append(index)
+                yield SimpleNamespace(name=f"entry-{index:05d}")
+
+    monkeypatch.setattr(worktree_pool.os, "scandir", lambda path: WideScan())
+    assert worktree_pool._worktree_tree_digest(tmp_path, max_entries=4) is None
+    assert len(seen) == 5  # aborted on the 5th name: no 10k-entry materialization/sort
+
+
 def test_pool_reset_timeout_and_release_exception_never_leak_maintenance_lock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
