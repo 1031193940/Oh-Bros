@@ -483,7 +483,7 @@ def test_setup_only_propagates_explicit_data_dir(plugin, paths, monkeypatch):
 
 
 def test_compact_plugin_rules(plugin):
-    assert read(plugin / "plugin.json")["version"] == "0.5.4"
+    assert read(plugin / "plugin.json")["version"] == "0.5.5"
     rules = (plugin / "rules/AGENTS.md").read_text("utf-8")
     assert re.findall(r"^(\d+)\.\s", rules, re.M) == list("12345")
     assert re.search(r"^4\.\s+\*\*Severity-Gated Review Convergence \(Rule 11\)\*\*", rules, re.M)
