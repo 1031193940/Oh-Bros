@@ -3370,6 +3370,9 @@ def _run_claimed_attempt(
         phase_state["hydrate_s"] = hydrate_s
         ws.allowed_reparse.update(hydration.allowed_reparse)
         ws.allowed_reparse_targets.update(hydration.allowed_reparse_targets)
+        ws_idents = getattr(ws, "allowed_reparse_target_identities", None)
+        if isinstance(ws_idents, dict):
+            ws_idents.update(hydration.allowed_reparse_target_identities)
         if not hydration.ok:
             poisoned_workspace = True
             obs = _observed(
@@ -3994,6 +3997,17 @@ def _run_claimed_attempt(
             pre_turn_fallback_reason: str | None = None
             acp_dispatched_state: dict[str, bool] = {"dispatched": False}
             acp_spawn_ts = time.monotonic()
+            acp_extra_kwargs = _supported_kwargs(
+                run_acp_turn,
+                dispatched_state=acp_dispatched_state,
+                on_poll_tick=_poll_selfcheck if selfcheck_portal is not None else None,
+            )
+            try:
+                # Only an explicit `dispatched_state` parameter is dispatch-aware: a legacy `**kwargs`
+                # mock accepts the kwarg but never reports crossing the session/prompt boundary.
+                acp_tracks_dispatch = "dispatched_state" in inspect.signature(run_acp_turn).parameters
+            except (TypeError, ValueError):
+                acp_tracks_dispatch = False
             try:
                 acp_dispatch = run_acp_turn if acp_remaining_s > 0.0 else None
                 acp_result = acp_dispatch(
@@ -4014,11 +4028,7 @@ def _run_claimed_attempt(
                     stderr_file=stderr_file,
                     append_logs=append_logs,
                     lease_lost=lease_lost,
-                    **_supported_kwargs(
-                        run_acp_turn,
-                        dispatched_state=acp_dispatched_state,
-                        on_poll_tick=_poll_selfcheck if selfcheck_portal is not None else None,
-                    ),
+                    **acp_extra_kwargs,
                 ) if acp_dispatch is not None else None
             except Exception as exc:
                 acp_did_dispatch = bool(
@@ -4043,7 +4053,9 @@ def _run_claimed_attempt(
                     except OSError:
                         pass
             finally:
-                if acp_dispatched_state["dispatched"] or (acp_result is not None and not acp_result.fallback_to_cli):
+                if acp_dispatched_state["dispatched"] or (
+                    not acp_tracks_dispatch and acp_result is not None and not acp_result.fallback_to_cli
+                ):
                     acp_attempted = True
                 if acp_result is not None and not acp_result.fallback_to_cli:
                     acp_round_s = _non_neg_s(time.monotonic() - acp_spawn_ts)

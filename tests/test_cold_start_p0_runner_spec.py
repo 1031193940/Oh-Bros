@@ -923,6 +923,53 @@ def test_kimi_acp_fallback_with_lease_lost_skips_cli_and_records_empty_transport
     assert result.observed.failure_kind.value == "cancelled" and result.observed.phase_timings["agent_transport"] == ""
 
 
+@pytest.mark.parametrize(("dispatched", "expected"), [(False, ""), (True, "kimi-acp")])
+def test_acp_dispatch_telemetry_requires_crossing_prompt_boundary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dispatched: bool, expected: str,
+) -> None:
+    repo = _repo(tmp_path)
+    _db, tid = _task(repo, TaskBrief(goal="Inspect module"), agent_id="kimi-code")
+
+    def pre_prompt_acp(*, dispatched_state: dict[str, bool], **kwargs: Any) -> runner.ACPTurnResult:
+        dispatched_state["dispatched"] = dispatched
+        return runner.ACPTurnResult(final_text=REPORT, timed_out_reason="timeout", exit_code=137)
+
+    monkeypatch.setattr(runner, "run_acp_turn", pre_prompt_acp)
+    monkeypatch.setattr(runner, "spawn_managed_process", lambda *a, **kw: pytest.fail("must not start CLI"))
+
+    result = runner.execute_task(tid, paths=resolve_paths())
+
+    assert result.observed.phase_timings["agent_transport"] == expected
+
+
+def test_runner_forwards_hydration_reparse_target_identities_to_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = _repo(tmp_path)
+    _db, tid = _task(repo, TaskBrief(goal="Edit app", access="write", write_scope=["app.py"]))
+    identity = {"node_modules": {"volume": 1, "file_id": 2}}
+    monkeypatch.setattr(
+        runner, "hydrate_workspace",
+        lambda **kw: runner.HydrationResult(allowed_reparse_target_identities=identity),
+    )
+    prepared: list[Any] = []
+    real_prepare = runner.prepare_isolated_workspace
+
+    def prepare_with_identity_field(*args: Any, **kwargs: Any) -> Any:
+        ws = real_prepare(*args, **kwargs)
+        ws.allowed_reparse_target_identities = {}  # peer Slice A adds this field to PreparedWorkspace
+        prepared.append(ws)
+        return ws
+
+    monkeypatch.setattr(runner, "prepare_isolated_workspace", prepare_with_identity_field)
+    monkeypatch.setattr(runner, "spawn_managed_process", lambda *a, **kw: _Worker(_codex_lines()))
+
+    result = runner.execute_task(tid, paths=resolve_paths())
+
+    assert result.state.value == "succeeded", result.observed.failure_detail
+    assert prepared and prepared[0].allowed_reparse_target_identities == identity
+
+
 @pytest.mark.parametrize(("build_delay_s", "expect_spawn"), [(4.0, True), (6.0, False)])
 def test_cli_watchdog_recomputes_budget_after_slow_build_invocation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, build_delay_s: float, expect_spawn: bool) -> None:
     from oh_bros.adapters.codex import CodexAdapter
