@@ -2396,10 +2396,11 @@ class Ledger:
                 excerpt = str(check.get("excerpt") or "")
                 if stored_kind == "vacuous":
                     effective_kind = "vacuous"
-                elif stored_kind == "behavioral":
-                    effective_kind = classify_check_kind(command, explicit_kind="behavioral", excerpt=excerpt)
-                elif stored_kind == "static":
-                    effective_kind = classify_check_kind(command, explicit_kind="static", excerpt=excerpt)
+                elif stored_kind in ("behavioral", "static"):
+                    # The verifier classified `kind` against the FULL stdout; `excerpt` is only the
+                    # last 300 chars and may end in a zero-test summary (Rust `Doc-tests`), which
+                    # must never downgrade an already verified run.
+                    effective_kind = classify_check_kind(command, explicit_kind=stored_kind)
                 else:
                     effective_kind = classify_check_kind(
                         command, explicit_kind=explicit_kinds.get(check_id), excerpt=excerpt

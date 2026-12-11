@@ -1593,16 +1593,17 @@ def test_evaluate_refactor_behavioral_pin_rejects_vacuous_stored_behavioral(cmd:
     "excerpt",
     ["Ran 0 tests in 0.000s\n\nOK", "no tests ran", "collected 0 items", "0 passed", "0 tests"],
 )
-def test_evaluate_refactor_behavioral_pin_rejects_zero_test_excerpt(excerpt: str) -> None:
-    # A green `unittest discover -p no_matching.py` run executes ZERO tests: even a stored
-    # behavioral kind cannot turn that into the C9 refactor pin.
+def test_evaluate_refactor_behavioral_pin_rejects_legacy_zero_test_excerpt(excerpt: str) -> None:
+    # A green `unittest discover -p no_matching.py` run executes ZERO tests: when the observed check
+    # carries NO stored kind (legacy/manual dict), the truncated excerpt is the only evidence and the
+    # C9 refactor pin must reject it.
     zero = VerificationCheckResult(
         id="unit",
         cmd="python -m unittest discover -p no_matching.py",
         exit_code=0,
         passed=True,
         excerpt=excerpt,
-        kind="behavioral",
+        kind="",
     )
     assert verifier.evaluate_refactor_behavioral_pin([zero]) == (
         False,
@@ -1611,6 +1612,51 @@ def test_evaluate_refactor_behavioral_pin_rejects_zero_test_excerpt(excerpt: str
     # A genuine positive count in the same excerpt still satisfies the pin.
     real = zero.model_copy(update={"excerpt": f"{excerpt}\n1 passed"})
     assert verifier.evaluate_refactor_behavioral_pin([real]) == (True, "")
+
+
+def test_rust_cargo_test_doc_test_tail_keeps_stored_behavioral_green(tmp_path: Path) -> None:
+    # A real green Rust `cargo test` run persists only `out[-300:]`; when the 10 unit tests pass but
+    # the tail is the `Doc-tests` summary (`running 0 tests` / `0 passed`), the stored kind was still
+    # classified against the FULL stdout and must not be downgraded to vacuous.
+    rust_tail = (
+        "Doc-tests oh_bros\n\nrunning 0 tests\n\n"
+        "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n"
+    )
+    excerpt = rust_tail.rjust(300)[-300:]
+    assert "running 0 tests" in excerpt and "0 passed" in excerpt
+
+    ledger = Ledger(tmp_path / "rust_doc_tail.db")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    row = _prepare(
+        ledger, repo, "rust-doc-tail",
+        acceptance_criteria=[_make_ac("unit", "cargo test")], write_scope=["src/lib.rs"],
+    )
+    task_id = str(row["task_id"])
+    _commit(
+        ledger, task_id,
+        diff_files=["src/lib.rs"],
+        checks=[_make_check("unit", cmd="cargo test", excerpt=excerpt, kind="behavioral")],
+    )
+    assert _accept(ledger, task_id)["state"] == TaskState.ACCEPTED.value
+
+    stored_behavioral = VerificationCheckResult(
+        id="unit", cmd="cargo test", exit_code=0, passed=True, excerpt=excerpt, kind="behavioral",
+    )
+    assert verifier.evaluate_refactor_behavioral_pin([stored_behavioral]) == (True, "")
+    # Legacy (no stored kind) still trusts the excerpt, and a stored vacuous kind always loses.
+    legacy = stored_behavioral.model_copy(
+        update={"kind": "", "excerpt": "Ran 0 tests in 0.000s\n\nOK"}
+    )
+    assert verifier.evaluate_refactor_behavioral_pin([legacy]) == (
+        False,
+        "refactor_missing_behavioral_pin",
+    )
+    stored_vacuous = stored_behavioral.model_copy(update={"kind": "vacuous"})
+    assert verifier.evaluate_refactor_behavioral_pin([stored_vacuous]) == (
+        False,
+        "refactor_missing_behavioral_pin",
+    )
 
 
 # ── native_verify: base-tree replay context forwarding ──────────────────────

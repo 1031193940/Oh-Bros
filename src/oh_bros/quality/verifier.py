@@ -1699,15 +1699,22 @@ def evaluate_refactor_behavioral_pin(
         # zero-test (`pytest --help`) or exit-masked (`pytest || true`) command.
         if _is_vacuous_command(cmd_text):
             continue
-        excerpt = str(_check_field(check, "excerpt") or "")
-        # A green run that reports ZERO executed tests (`Ran 0 tests`, `0 passed`) is not a
-        # behavioral pin, even when the stored kind says "behavioral".
-        if _excerpt_is_zero_test_only(excerpt):
-            continue
         stored_kind = _check_field(check, "kind")
-        if isinstance(stored_kind, str) and stored_kind in ("behavioral", "static", "vacuous"):
-            effective_kind = stored_kind
+        excerpt = str(_check_field(check, "excerpt") or "")
+        if stored_kind == "behavioral":
+            # `_execute_check` classified this against the FULL stdout; the excerpt is only its
+            # 300-char tail, so a trailing zero-test summary (Rust `Doc-tests`) must never
+            # downgrade an already verified behavioral run.
+            effective_kind: ObservedCheckKind = classify_check_kind(cmd_text, explicit_kind="behavioral")
+        elif stored_kind == "static":
+            effective_kind = classify_check_kind(cmd_text, explicit_kind="static")
+        elif stored_kind == "vacuous":
+            effective_kind = "vacuous"
         else:
+            # Legacy/missing stored kind: the truncated excerpt is the only evidence available, so
+            # a green zero-test run (`Ran 0 tests`, `0 passed`) stays vacuous.
+            if _excerpt_is_zero_test_only(excerpt):
+                continue
             effective_kind = classify_check_kind(
                 cmd_text,
                 explicit_kind=declared.get(str(_check_field(check, "id") or "")),

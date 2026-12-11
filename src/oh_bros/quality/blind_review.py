@@ -20,7 +20,7 @@ from oh_bros.paths import OhBrosPaths, resolve_paths
 from oh_bros.storage.artifacts import write_text_atomic
 from oh_bros.storage.sqlite_ledger import Ledger, validate_run_id
 from oh_bros.workspace.context_pack import _open_file_fd_safe
-from oh_bros.quality.verifier import merge_effective_checks
+from oh_bros.quality.verifier import merge_effective_checks, resolve_check_mode
 from oh_bros.workspace.isolation import (
     _run_git,
     detect_git_repo,
@@ -317,14 +317,38 @@ def _task_scoped_approved_checks(
 
 
 def _merged_approved_checks(
-    briefs: list[TaskBrief],
+    integrated: Sequence[tuple[str, TaskBrief]],
     contract: ProjectContract,
     target_files: Sequence[str],
 ) -> dict[str, str]:
-    """`merge_effective_checks(...)` for integration/live-workspace packs, pinned as `{id: cmd}`."""
+    """`merge_effective_checks(...)` for integration/live-workspace packs, pinned as `{id: cmd}`.
+
+    Mirrors `integrator._collect_integration_checks`: empty/`expect_red` criteria are skipped, identical
+    `(cmd, eff_mode, kind)` duplicates are merged, and a colliding NON-project task id is namespaced
+    as `<task_id>:<ac.id>` so two normal integrated tasks can reuse `unit`/`ac-1` without tripping
+    `merge_effective_checks`'s `project_check_id_conflict`.
+    """
+    project_ids = {fc.id for fc in contract.verification.frozen_checks} | {
+        gate.id for gate in contract.verification.path_gates
+    }
     brief_checks: list[AcceptanceCriterion] = []
-    for brief in briefs:
-        brief_checks.extend(brief.acceptance_criteria)
+    seen: dict[str, tuple[str, str, str]] = {}
+    for task_id, brief in integrated:
+        for ac in brief.acceptance_criteria:
+            cmd = (ac.check or "").strip()
+            eff_mode = resolve_check_mode(ac.id, ac.mode)
+            if not cmd or eff_mode == "expect_red":
+                continue
+            candidate = ac
+            signature = (cmd, eff_mode, ac.kind or "")
+            prev = seen.get(candidate.id)
+            if prev is not None:
+                if prev == signature:
+                    continue
+                if candidate.id not in project_ids:
+                    candidate = candidate.model_copy(update={"id": f"{task_id}:{candidate.id}"})
+            seen[candidate.id] = signature
+            brief_checks.append(candidate)
     merged, _frozen = merge_effective_checks(
         brief_checks,
         contract,
@@ -334,7 +358,7 @@ def _merged_approved_checks(
     for criterion in merged:
         criterion_id = str(criterion.id or "").strip()
         cmd = (criterion.check or "").strip()
-        if criterion_id and cmd:
+        if criterion_id and cmd and resolve_check_mode(criterion.id, criterion.mode) != "expect_red":
             catalog.setdefault(criterion_id, cmd)
     return catalog
 
@@ -1192,10 +1216,12 @@ def build_blind_review_pack(
             raise KeyError(f"Review target task '{target}' not found in run '{run_id}'.")
 
     selected_briefs: list[TaskBrief] = []
+    selected_pairs: list[tuple[str, TaskBrief]] = []
     for t in selected_tasks:
         implementer_families.add(str(t["family"]))
         brief = TaskBrief.model_validate_json(t["brief_json"])
         selected_briefs.append(brief)
+        selected_pairs.append((str(t["task_id"]), brief))
         goals.append(f"- `{t['task_id']}`: {brief.goal}")
         for ac in brief.acceptance_criteria:
             ac_lines.append(f"- **{ac.id}**: {ac.text}" + (f" (`{ac.check}`)" if ac.check else ""))
@@ -1264,7 +1290,7 @@ def build_blind_review_pack(
     contract = load_project_contract(contract_root)
     contract_sha256 = compute_contract_sha256(contract_root)
     if target in ("integration", "workspace_diff"):
-        approved_checks = _merged_approved_checks(selected_briefs, contract, target_diff_files)
+        approved_checks = _merged_approved_checks(selected_pairs, contract, target_diff_files)
     elif selected_briefs:
         approved_checks = _task_scoped_approved_checks(
             selected_briefs[0], contract, target_diff_files

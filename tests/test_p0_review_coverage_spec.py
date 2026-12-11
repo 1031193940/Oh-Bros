@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from oh_bros.contracts import AccessMode, ParsedFinding, RiskLevel, TaskBrief
+from oh_bros.contracts import AcceptanceCriterion, AccessMode, ParsedFinding, RiskLevel, TaskBrief
 from oh_bros.paths import ensure_dirs, resolve_paths
 
 RUN = "p0-review-coverage"
@@ -188,6 +188,49 @@ def test_pack_without_truncation_reports_empty_p0_p1_omitted(tmp_path, paths):
     assert built.truncated is False
     metadata = blind.parse_blind_review_pack_metadata(built.pack_path)
     assert json.loads(metadata["p0_p1_omitted_files"]) == []
+
+
+def test_integration_pack_merges_duplicate_task_check_ids(tmp_path, paths):
+    """Two integrated tasks may reuse `unit` for DIFFERENT commands without breaking the pack."""
+    from oh_bros.quality import blind_review as blind
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    run_id = "p0-review-duplicate-check-ids"
+    ledger = _ledger()
+    ledger.ensure_run(run_id, str(repo))
+    task_ids: list[str] = []
+    for suffix, cmd in (("a", "pytest -q tests/a"), ("b", "pytest -q tests/b")):
+        row, _ = ledger.prepare_task(
+            run_id=run_id,
+            request_id=f"dup-{suffix}",
+            project_root=str(repo),
+            brief=TaskBrief(
+                goal=f"edit {suffix}",
+                access=AccessMode.WRITE,
+                write_scope=[f"src/{suffix}.py"],
+                acceptance_criteria=[
+                    AcceptanceCriterion(id="unit", text="unit", check=cmd, mode="must_pass")
+                ],
+            ),
+            agent_id="codex",
+            family="openai",
+            model=None,
+            effort=None,
+        )
+        task_ids.append(str(row["task_id"]))
+        with closing(sqlite3.connect(ledger.db_path)) as conn, conn:
+            conn.execute(
+                "UPDATE tasks SET integrated=1, state='accepted' WHERE task_id=?",
+                (str(row["task_id"]),),
+            )
+
+    built = blind.build_blind_review_pack(
+        run_id, target="integration", ledger=ledger, paths=paths, include_context_pack=False
+    )
+    approved = json.loads(blind.parse_blind_review_pack_metadata(built.pack_path)["approved_checks"])
+    assert approved["unit"] == "pytest -q tests/a"
+    assert approved[f"{task_ids[1]}:unit"] == "pytest -q tests/b"
 
 
 def test_suggest_review_shards_prioritizes_p0_p1_omitted_files():
