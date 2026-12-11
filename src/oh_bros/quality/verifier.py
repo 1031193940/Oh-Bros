@@ -871,11 +871,8 @@ _ZERO_TEST_OUTPUT_RE = re.compile(
 _FAILED_NODEID_RE = re.compile(r"^\s*FAILED\s+\S+::\S+", re.MULTILINE)
 _ERROR_LINE_RE = re.compile(r"^\s*ERROR\s+", re.MULTILINE)
 # A `python -c` payload only EXECUTES tests when it actually invokes a runner.  A bare module
-# mention (`import pytest`) runs zero tests and must never classify as behavioral.
-_PYTHON_PAYLOAD_RUNNER_MAIN_RE = re.compile(r"\b(?:pytest|unittest)\.main\s*\(", re.IGNORECASE)
-_PYTHON_PAYLOAD_SUBPROCESS_RE = re.compile(
-    r"\b(?:subprocess\.[A-Za-z_]\w*|os\.system|os\.popen)\s*\(", re.IGNORECASE
-)
+# mention (`import pytest`) runs zero tests and must never classify as behavioral.  The AST
+# analyzer renders each subprocess/os.system call and matches its argv text against this pattern.
 _PYTHON_PAYLOAD_TEST_RUNNER_RE = re.compile(
     r"\b(?:pytest|py\.test|unittest|nosetests?|tox|nox|jest|vitest|mocha|ava|ctest)\b"
     r"|\b(?:npm|pnpm|yarn|bun|cargo|go|dotnet|mvn|gradle)\b[^\n]*\btest\b",
@@ -954,15 +951,22 @@ def _tokenize_command_spans(cmd: str) -> list[tuple[str, int, int]]:
 
 
 def _top_level_segments(cmd: str) -> list[tuple[str, str]]:
-    """Split `cmd` on unquoted `;`, `|`, `||`, `&&`, standalone `&` and newlines.
+    """Split `cmd` on unquoted `;`, `|`, `|&`, `||`, `&&`, standalone `&` and newlines.
 
-    Shell redirections are NOT separators: the `&` in `2>&1`, `0<&3`, `&>file` and `|&` is part of
-    an operator, not a background separator, so it never produces a standalone `&` segment.
+    Shell redirections are NOT separators: the `&` in `2>&1`, `0<&3`, `&>file` is part of an
+    operator, not a background separator, so it never produces a standalone `&` segment.  Bash's
+    two-character stderr+stdout pipe `|&` stays ONE operator (never a `|` plus a stray `&`).
+
+    Unquoted `(...)` and `{ ... }` grouping is tracked so separators INSIDE a grouped block do not
+    shatter the outer segment before `_strip_outer_grouping` can unwrap it: `pytest || { :; }` is
+    two segments (`pytest` and `{ :; }`), never three.
     """
     segments: list[tuple[str, str]] = []
     separator = ""
     buffer: list[str] = []
     quote: str | None = None
+    paren_depth = 0
+    brace_depth = 0
     index = 0
     length = len(cmd)
     while index < length:
@@ -982,6 +986,37 @@ def _top_level_segments(cmd: str) -> list[tuple[str, str]]:
             buffer.append(char)
             index += 1
             continue
+        if char == "(":
+            paren_depth += 1
+            buffer.append(char)
+            index += 1
+            continue
+        if char == ")":
+            paren_depth = max(0, paren_depth - 1)
+            buffer.append(char)
+            index += 1
+            continue
+        if char == "{":
+            brace_depth += 1
+            buffer.append(char)
+            index += 1
+            continue
+        if char == "}":
+            brace_depth = max(0, brace_depth - 1)
+            buffer.append(char)
+            index += 1
+            continue
+        if paren_depth or brace_depth:
+            # A separator inside `(...)` / `{ ... }` belongs to the grouped payload.
+            buffer.append(char)
+            index += 1
+            continue
+        if cmd.startswith("|&", index):
+            segments.append((separator, "".join(buffer)))
+            separator = "|&"
+            buffer = []
+            index += 2
+            continue
         if cmd.startswith("||", index) or cmd.startswith("&&", index):
             segments.append((separator, "".join(buffer)))
             separator = cmd[index : index + 2]
@@ -991,8 +1026,8 @@ def _top_level_segments(cmd: str) -> list[tuple[str, str]]:
         if char == "&":
             previous = cmd[index - 1] if index > 0 else ""
             following = cmd[index + 1] if index + 1 < length else ""
-            if previous in "<>|" or following == ">":
-                buffer.append(char)  # `>&`, `<&`, `|&` / `&>` redirection operators
+            if previous in "<>" or following == ">":
+                buffer.append(char)  # `>&`, `<&` / `&>` redirection operators
                 index += 1
                 continue
             segments.append((separator, "".join(buffer)))
@@ -1021,18 +1056,18 @@ def _tokens_without_comment(segment: str) -> list[str]:
 
 
 def _has_exit_masking(cmd: str) -> bool:
-    """True when a top-level `||` / `;` / newline / pipe / `&` fallback swallows the real exit code.
+    """True when a top-level `||` / `;` / newline / pipe / `|&` / `&` fallback swallows the exit code.
 
     The following segment is inspected AFTER shell-wrapper / runner unwrapping, so
     `pytest || sh -c "true"`, `pytest || python -c "pass"`, `pytest ; echo pass`,
-    `pytest\\ntrue`, `pytest | echo 1 passed`, `pytest | true`, `pytest & exit 0` and
+    `pytest\\ntrue`, `pytest | echo 1 passed`, `pytest |& true`, `pytest & exit 0` and
     `pytest & echo ok` are all masked.  A trivial no-op on the LEFT of a `||`
     (`echo "1 passed" || pytest tests/`, `true || pytest`) short-circuits the right-hand
     command, which therefore never executes: that is exit masking too.
     """
     segments = _top_level_segments(cmd)
     for index, (separator, segment) in enumerate(segments):
-        if separator not in ("||", ";", "\n", "|", "&"):
+        if separator not in ("||", ";", "\n", "|", "|&", "&"):
             continue
         if _is_trivial_noop_segment(segment):
             return True
@@ -1232,6 +1267,10 @@ def _is_trivial_noop_segment(segment: str) -> bool:
         text = inner_segments[0]
     if _is_trivial_noop(text):
         return True
+    # A `python -c` payload that runs tests but throws away their exit status always exits 0,
+    # so it is a no-op fallback exactly like `true` (e.g. `pytest || python -c "...main([])"`).
+    if _segment_discards_runner_exit(text):
+        return True
     tokens = _effective_command_tokens(text)
     return _is_trivial_noop_tokens(tokens) or _is_zero_test_invocation(tokens)
 
@@ -1247,6 +1286,11 @@ def _is_vacuous_command(cmd: str, *, depth: int = 0) -> bool:
     # the inner quotes, hiding the vacuous fallback.
     segments = [segment.strip() for _separator, segment in _top_level_segments(text)]
     segments = [segment for segment in segments if segment]
+    # Exit-masking runners (`pytest.main()` discarded, `unittest.main(exit=False)`, unchecked
+    # `subprocess.run(...)`) always exit 0, even after a failing run: reject them BEFORE any
+    # excerpt test-count evidence is consulted.
+    if any(_segment_discards_runner_exit(segment) for segment in segments):
+        return True
     if segments and all(_is_trivial_noop_segment(segment) for segment in segments):
         return True
     # A shell wrapper can hide a fully masked/vacuous inner command anywhere in a chain, e.g.
@@ -1333,37 +1377,175 @@ def _python_dash_c_payload(tokens: list[str]) -> str:
     return ""
 
 
-def _unittest_main_disables_exit(call: ast.Call) -> bool:
-    for keyword in call.keywords:
-        if keyword.arg == "exit" and isinstance(keyword.value, ast.Constant):
-            return keyword.value.value is False
-    return False
+def _dotted_name(node: ast.expr) -> str:
+    """Return the dotted name of a `Name`/`Attribute` chain (empty for any other expression)."""
+    parts: list[str] = []
+    current: ast.expr = node
+    while isinstance(current, ast.Attribute):
+        parts.append(current.attr)
+        current = current.value
+    if isinstance(current, ast.Name):
+        parts.append(current.id)
+        return ".".join(reversed(parts))
+    return ""
 
 
-def _runner_main_ignores_status(payload: str) -> bool:
-    """True when a `python -c` payload calls a test runner's `main()` as a bare expression.
+def _is_falsy_constant(node: ast.expr) -> bool:
+    """True for `False`, `0`, `None`, `''` and any other literal with a falsy value."""
+    return isinstance(node, ast.Constant) and not node.value
 
-    `pytest.main(...)` RETURNS the exit status instead of raising it, so a bare call statement
-    discards it and the process always exits 0 (test failures become invisible).  `unittest.main()`
-    exits on its own unless `exit=False` is passed, which likewise discards the result when bare.
-    Calls whose value is propagated (`sys.exit(pytest.main(...))`, `raise SystemExit(...)`,
-    `assert ... == 0`, `rc = ...; sys.exit(rc)`) are valid and stay behavioral.
+
+def _has_truthy_check(call: ast.Call) -> bool:
+    """True only for a literal truthy `check=` keyword (`subprocess.run(..., check=True)`)."""
+    return any(
+        keyword.arg == "check" and isinstance(keyword.value, ast.Constant) and bool(keyword.value.value)
+        for keyword in call.keywords
+    )
+
+
+def _call_names_test_runner(call: ast.Call) -> bool:
+    """True when a subprocess/os.system call's rendered argv text names a test runner."""
+    return _PYTHON_PAYLOAD_TEST_RUNNER_RE.search(ast.unparse(call)) is not None
+
+
+def _runner_call_kind(call: ast.Call) -> str | None:
+    """Classify one AST call as a runner invocation that does or does not carry exit status.
+
+    `pytest.main(...)` returns its status and `unittest.main(exit=<falsy>)` returns instead of
+    exiting, so both DISCARD the outcome unless it is propagated explicitly.  `unittest.main()`
+    (default) and `check_call` / `check_output` raise on failure, as does `subprocess.run(check=True)`.
     """
-    try:
-        tree = ast.parse(payload, mode="exec")
-    except (SyntaxError, ValueError):
-        return False
+    name = _dotted_name(call.func)
+    if name == "pytest.main":
+        return "pytest_main"
+    if name == "unittest.main":
+        falsy_exit = any(
+            keyword.arg == "exit" and _is_falsy_constant(keyword.value) for keyword in call.keywords
+        )
+        return "unittest_main_no_exit" if falsy_exit else "unittest_main"
+    if name == "subprocess.run":
+        return "subprocess_checked" if _has_truthy_check(call) else "subprocess_run"
+    if name in {"subprocess.check_call", "subprocess.check_output"}:
+        return "subprocess_checked"
+    if name in {"subprocess.call", "subprocess.Popen", "os.system", "os.popen"}:
+        return "subprocess_status"
+    return None
+
+
+def _assigned_status_names(tree: ast.Module, call: ast.Call) -> set[str]:
+    """Names bound to the runner call's return value (`rc = pytest.main(...)`)."""
+    names: set[str] = set()
     for node in ast.walk(tree):
-        if not isinstance(node, ast.Expr) or not isinstance(node.value, ast.Call):
-            continue
-        func = node.value.func
-        if not isinstance(func, ast.Attribute) or not isinstance(func.value, ast.Name):
-            continue
-        if func.attr != "main" or func.value.id not in {"pytest", "unittest"}:
-            continue
-        if func.value.id == "pytest" or _unittest_main_disables_exit(node.value):
-            return True
+        if isinstance(node, ast.Assign):
+            if any(inner is call for inner in ast.walk(node.value)):
+                names.update(target.id for target in node.targets if isinstance(target, ast.Name))
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            if isinstance(node.target, ast.Name) and any(inner is call for inner in ast.walk(node.value)):
+                names.add(node.target.id)
+    return names
+
+
+def _expression_mentions(node: ast.expr, call: ast.Call, names: set[str]) -> bool:
+    """True when `node` contains the runner call itself or a variable bound to its result."""
+    return any(
+        inner is call or (isinstance(inner, ast.Name) and inner.id in names) for inner in ast.walk(node)
+    )
+
+
+def _statements_exit_nonzero(statements: Sequence[ast.stmt]) -> bool:
+    """True when a branch raises or calls an exit helper (making a failed status observable)."""
+    return any(
+        isinstance(inner, ast.Raise)
+        or (
+            isinstance(inner, ast.Call)
+            and _dotted_name(inner.func) in {"sys.exit", "exit", "quit"}
+        )
+        for statement in statements
+        for inner in ast.walk(statement)
+    )
+
+
+def _status_is_propagated(tree: ast.Module, call: ast.Call) -> bool:
+    """True when a runner result is passed to an exit, raised, asserted or checked in a failing branch."""
+    names = _assigned_status_names(tree, call)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            if _dotted_name(node.func) in {"sys.exit", "exit", "quit"} and any(
+                _expression_mentions(argument, call, names) for argument in node.args
+            ):
+                return True
+        elif isinstance(node, ast.Raise):
+            exception = node.exc
+            if (
+                isinstance(exception, ast.Call)
+                and _dotted_name(exception.func).rsplit(".", 1)[-1] == "SystemExit"
+                and any(_expression_mentions(argument, call, names) for argument in exception.args)
+            ):
+                return True
+        elif isinstance(node, ast.Assert):
+            if _expression_mentions(node.test, call, names):
+                return True
+        elif isinstance(node, ast.If):
+            if _expression_mentions(node.test, call, names) and (
+                _statements_exit_nonzero(node.body) or _statements_exit_nonzero(node.orelse)
+            ):
+                return True
     return False
+
+
+@dataclass(frozen=True)
+class _PythonPayloadAnalysis:
+    """AST verdict for one `python -c` payload."""
+
+    invokes_runner: bool
+    discards_exit: bool
+
+
+def _analyze_python_payload(payload: str) -> _PythonPayloadAnalysis:
+    """Inspect a `python -c` payload with a real AST (never raw regex over source text).
+
+    String literals that merely spell `pytest.main()` / `subprocess.run(...)` are data, not calls,
+    so they can never be upgraded to behavioral evidence.
+    """
+    text = payload.strip()
+    if not text:
+        return _PythonPayloadAnalysis(invokes_runner=False, discards_exit=False)
+    try:
+        tree = ast.parse(text, mode="exec")
+    except (SyntaxError, ValueError):
+        return _PythonPayloadAnalysis(invokes_runner=False, discards_exit=False)
+    invokes_runner = False
+    discards_exit = False
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        kind = _runner_call_kind(node)
+        if kind is None:
+            continue
+        if kind.startswith("subprocess_") and not _call_names_test_runner(node):
+            continue
+        invokes_runner = True
+        if kind in {"unittest_main", "subprocess_checked"}:
+            continue
+        if not _status_is_propagated(tree, node):
+            discards_exit = True
+    return _PythonPayloadAnalysis(invokes_runner=invokes_runner, discards_exit=discards_exit)
+
+
+def _python_payload_discards_runner_exit(payload: str) -> bool:
+    """True when a `python -c` payload executes tests but throws away their exit status.
+
+    Such a command exits 0 even when the tests fail, so it is exit-masking evidence: it must be
+    classified vacuous BEFORE any captured test-count excerpt can be trusted.
+    """
+    analysis = _analyze_python_payload(payload)
+    return analysis.invokes_runner and analysis.discards_exit
+
+
+def _segment_discards_runner_exit(segment: str) -> bool:
+    """True when one command segment is a `python -c` invocation that discards a runner's status."""
+    tokens = _effective_command_tokens(segment)
+    return _python_payload_discards_runner_exit(_python_dash_c_payload(tokens))
 
 
 def _embedded_test_runner(cmd: str, tokens: list[str]) -> bool:
@@ -1373,27 +1555,17 @@ def _embedded_test_runner(cmd: str, tokens: list[str]) -> bool:
         return False
     head = _command_basename(tokens[0]) if tokens else ""
     rest = [token.lower() for token in tokens[1:]]
-    lowered = _strip_ansi(cmd).casefold()
     if head in _BEHAVIORAL_COMMANDS:
         return True
     if head in {"cargo", "go", "dotnet", "mvn", "gradle", "gradlew"}:
         return "test" in rest
     if head in _PACKAGE_TEST_COMMANDS:
         return "test" in rest
-    if "subprocess" in lowered and any(name in lowered for name in _PACKAGE_TEST_COMMANDS):
-        return re.search(r"\btest\b", lowered) is not None
     if _is_python_command(head) and "-c" in rest:
-        # Only a real test-execution invocation counts: `pytest.main(...)` / `unittest.main(...)`,
-        # or a `subprocess`/`os.system` call that actually names a test runner.  A bare
-        # `import pytest` (or any other module mention) executes zero tests.
-        if _runner_main_ignores_status(_python_dash_c_payload(tokens)):
-            return False
-        if _PYTHON_PAYLOAD_RUNNER_MAIN_RE.search(lowered) is not None:
-            return True
-        return (
-            _PYTHON_PAYLOAD_SUBPROCESS_RE.search(lowered) is not None
-            and _PYTHON_PAYLOAD_TEST_RUNNER_RE.search(lowered) is not None
-        )
+        # Only an AST-proven runner invocation whose exit status is actually propagated counts.
+        # A bare `import pytest` (or a string literal mentioning one) executes zero tests.
+        analysis = _analyze_python_payload(_python_dash_c_payload(tokens))
+        return analysis.invokes_runner and not analysis.discards_exit
     return False
 
 

@@ -142,6 +142,63 @@ def test_pipe_and_background_exit_masking_is_vacuous(
     assert verifier.classify_check_kind(cmd, explicit_kind=explicit_kind, excerpt="10 passed") == "vacuous"
 
 
+# R4 bypass counterexamples (1): bash's two-character `|&` pipe (`|& true` is NOT a pipe to a
+# backgrounded `& true`) and grouped `{ ...; }` / `(...)` fallbacks must stay ONE segment so the
+# grouped payload is unwrapped instead of being shattered into non-trivial pieces.
+PIPE_STDERR_AND_GROUPING_MASKING_CASES = [
+    "pytest tests/ |& true",
+    "pytest tests/ |& echo 1 passed",
+    "pytest tests/ || { :; }",
+    "pytest tests/ || { true; }",
+    "pytest tests/ || (echo ok; true)",
+    "pytest tests/ || (true && true)",
+    "{ :; }",
+]
+
+
+@pytest.mark.parametrize("cmd", PIPE_STDERR_AND_GROUPING_MASKING_CASES)
+@pytest.mark.parametrize("explicit_kind", [None, "behavioral", "static"])
+def test_pipe_stderr_and_grouped_fallback_masking_is_vacuous(
+    cmd: str, explicit_kind: str | None
+) -> None:
+    assert verifier.classify_check_kind(cmd, explicit_kind=explicit_kind, excerpt="10 passed") == "vacuous"
+
+
+@pytest.mark.parametrize(
+    ("cmd", "right_hand"),
+    [
+        ("pytest tests/ |& true", "true"),
+        ("pytest tests/ |& echo 1 passed", "echo 1 passed"),
+    ],
+)
+def test_pipe_stderr_is_one_separator_and_keeps_the_right_hand_segment(
+    cmd: str, right_hand: str
+) -> None:
+    # Splitting `|&` as `|` + `&` would yield a bogus `& true` segment and hide the masking.
+    segments = verifier._top_level_segments(cmd)
+    assert [separator for separator, _segment in segments] == ["", "|&"]
+    assert segments[-1][1].strip() == right_hand
+    assert verifier._has_exit_masking(cmd) is True
+
+
+@pytest.mark.parametrize(
+    ("cmd", "grouped_segment"),
+    [
+        ("pytest tests/ || { :; }", "{ :; }"),
+        ("pytest tests/ || { true; }", "{ true; }"),
+        ("pytest tests/ || (echo ok; true)", "(echo ok; true)"),
+        ("pytest tests/ || (true && true)", "(true && true)"),
+    ],
+)
+def test_grouped_blocks_stay_one_top_level_segment(cmd: str, grouped_segment: str) -> None:
+    # Separators INSIDE unquoted `(...)` / `{ ... }` belong to the grouped payload: the outer
+    # `||` fallback must remain a single segment so `_strip_outer_grouping` can unwrap it.
+    segments = verifier._top_level_segments(cmd)
+    assert [separator for separator, _segment in segments] == ["", "||"]
+    assert segments[-1][1].strip() == grouped_segment
+    assert verifier._strip_outer_grouping(grouped_segment) != grouped_segment
+
+
 @pytest.mark.parametrize(
     "cmd", ["pytest tests/ 2>&1", "pytest tests/ &> out.txt", "cat 0<&3", "pytest tests/ |& tee out.txt"]
 )
@@ -220,6 +277,119 @@ def test_status_propagating_runner_main_stays_behavioral(payload: str) -> None:
     cmd = f'python -c "{payload}"'
     assert verifier._embedded_test_runner(cmd, verifier._effective_command_tokens(cmd)) is True
     assert verifier.classify_check_kind(cmd) == "behavioral"
+
+
+# R4 bypass counterexamples (2): `python -c` payloads are inspected with a real AST.  Text inside a
+# string literal is DATA, never a runner invocation.  These commands are shell-quoted with single
+# quotes so the payload can safely contain double-quoted string literals.
+STRING_LITERAL_RUNNER_PAYLOADS = [
+    'x = "pytest.main()"',
+    'x = "unittest.main(exit=False)"',
+    'print("subprocess.run([pytest], check=True)")',
+    'message = "rc = pytest.main([\\"tests\\"])"',
+]
+
+
+@pytest.mark.parametrize("payload", STRING_LITERAL_RUNNER_PAYLOADS)
+def test_string_literal_runner_mentions_are_never_behavioral(payload: str) -> None:
+    assert "'" not in payload
+    cmd = f"python -c '{payload}'"
+    tokens = verifier._effective_command_tokens(cmd)
+    assert verifier._python_dash_c_payload(tokens) == payload
+    assert verifier._embedded_test_runner(cmd, tokens) is False
+    assert verifier.classify_check_kind(cmd) != "behavioral"
+
+
+# R4 bypass counterexamples (3): a `python -c` payload that invokes a test runner while discarding
+# its exit status always exits 0, even after a failing run.  It must be vacuous BEFORE any excerpt
+# test-count evidence is consulted.
+DISCARDING_RUNNER_EXIT_PAYLOADS = [
+    "import pytest; pytest.main(['tests'])",
+    "import pytest; rc = pytest.main(['tests'])",
+    "import unittest; unittest.main(exit=False)",
+    "import unittest; unittest.main(exit=0)",
+    "import unittest; unittest.main(exit=None)",
+    "import unittest; unittest.main(exit='')",
+    "import subprocess; subprocess.run(['pytest', 'tests/'])",
+    "import subprocess; subprocess.run(['pytest', 'tests/'], check=False)",
+    "import subprocess; subprocess.call(['pytest', 'tests/'])",
+    "import subprocess; subprocess.Popen(['pytest', 'tests/'])",
+    "import os; os.system('pytest tests/')",
+]
+
+
+@pytest.mark.parametrize("payload", DISCARDING_RUNNER_EXIT_PAYLOADS)
+def test_exit_discarding_python_runner_payload_is_vacuous(payload: str) -> None:
+    cmd = f'python -c "{payload}"'
+    assert verifier._python_payload_discards_runner_exit(payload) is True
+    assert verifier._embedded_test_runner(cmd, verifier._effective_command_tokens(cmd)) is False
+    failing_excerpt = "Ran 1 test in 0.01s\n\nFAILED (failures=1)"
+    assert verifier.classify_check_kind(cmd) == "vacuous"
+    # A captured failing-test excerpt must NEVER rescue a command whose exit code is always 0.
+    assert verifier.classify_check_kind(cmd, excerpt=failing_excerpt) == "vacuous"
+    assert verifier.classify_check_kind(cmd, excerpt="10 passed") == "vacuous"
+    for explicit_kind in ("behavioral", "static"):
+        assert verifier.classify_check_kind(
+            cmd, explicit_kind=explicit_kind, excerpt=failing_excerpt
+        ) == "vacuous"
+
+
+# R4: status propagation for subprocess/os.system must be AST-proven, not just text-matched.
+PROPAGATING_SUBPROCESS_PAYLOADS = [
+    "import subprocess; subprocess.run(['pytest', 'tests/'], check=True)",
+    "import subprocess, sys; sys.exit(subprocess.run(['pytest', 'tests/']).returncode)",
+    "import subprocess; result = subprocess.run(['pytest', 'tests/']); assert result.returncode == 0",
+    "import subprocess, sys; sys.exit(subprocess.call(['pytest', 'tests/']))",
+    "import subprocess, sys; raise SystemExit(subprocess.call(['pytest', 'tests/']))",
+    "import subprocess; proc = subprocess.run(['pytest', 'tests/'])\nif proc.returncode:\n    raise SystemExit(1)",
+    "import subprocess; subprocess.check_call(['pytest', 'tests/'])",
+    "import subprocess; subprocess.check_output(['pytest', 'tests/'])",
+    "import os, sys; sys.exit(os.system('pytest tests/'))",
+]
+
+
+@pytest.mark.parametrize("payload", PROPAGATING_SUBPROCESS_PAYLOADS)
+def test_status_propagating_subprocess_payload_stays_behavioral(payload: str) -> None:
+    cmd = f'python -c "{payload}"'
+    assert verifier._python_payload_discards_runner_exit(payload) is False
+    assert verifier._embedded_test_runner(cmd, verifier._effective_command_tokens(cmd)) is True
+    assert verifier.classify_check_kind(cmd) == "behavioral"
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "import unittest; assert unittest.main(exit=False).result.wasSuccessful()",
+        "import unittest, sys\nif not unittest.main(exit=False).result.wasSuccessful():\n    sys.exit(1)",
+        "import unittest, sys; result = unittest.main(exit=False); sys.exit(not result.result.wasSuccessful())",
+        "import unittest, sys; sys.exit(unittest.main(exit=False))",
+    ],
+)
+def test_checked_unittest_main_exit_false_stays_behavioral(payload: str) -> None:
+    # `exit=False` is only safe when the returned result is checked and a failure still exits non-zero.
+    cmd = f'python -c "{payload}"'
+    assert verifier._python_payload_discards_runner_exit(payload) is False
+    assert verifier._embedded_test_runner(cmd, verifier._effective_command_tokens(cmd)) is True
+    assert verifier.classify_check_kind(cmd) == "behavioral"
+
+
+def test_frontend_check_subprocess_run_check_true_payload_is_not_exit_discarding() -> None:
+    contract = load_project_contract(REPO_ROOT)
+    gates = [gate for gate in contract.verification.path_gates if gate.id == "frontend-check"]
+    if not gates:
+        pytest.skip("workspace contract does not define the frontend-check gate")
+    gate = gates[0]
+    tokens = verifier._effective_command_tokens(gate.cmd)
+    payload = verifier._python_dash_c_payload(tokens)
+    assert "subprocess.run" in payload and "check=True" in payload
+    assert verifier._python_payload_discards_runner_exit(payload) is False
+    assert verifier._embedded_test_runner(gate.cmd, tokens) is True
+    assert verifier.classify_check_kind(gate.cmd) == "behavioral"
+    # Dropping `check=True` from the same wrapper must be detected as exit-masking.
+    unchecked_payload = payload.replace(", check=True", "")
+    assert unchecked_payload != payload
+    assert verifier._python_payload_discards_runner_exit(unchecked_payload) is True
+    assert verifier.classify_check_kind(gate.cmd.replace(", check=True", "")) == "vacuous"
 
 
 STATIC_CASES = [
