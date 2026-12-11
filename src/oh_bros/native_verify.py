@@ -50,6 +50,10 @@ from oh_bros.workspace.scope_lock import path_matches_pattern
 _SNAPSHOT_ENV_DIRS = {".venv", "node_modules", ".oh-bros-cargo-target", "__pycache__"}
 _MANAGED_HYDRATION_SKIP_DIRS = _SNAPSHOT_ENV_DIRS | {".git"}
 _MAX_REFRESH_BACKUP_BYTES = 256 * 1024 * 1024  # 256 MiB total rollback backup cap
+# Bound the best-effort untracked-file diff synthesis so evidence collection can never read an
+# unbounded file into memory (a huge generated artifact must not wedge verification).
+_MAX_UNTRACKED_DIFF_FILE_BYTES = 4 * 1024 * 1024
+_MAX_UNTRACKED_DIFF_TOTAL_BYTES = 8 * 1024 * 1024
 _DISK_FULL_HINTS = (
     "no space left", "disk full", "not enough space", "insufficient disk", "disk quota",
     "winerror 39", "winerror 112", "winerror 1295",
@@ -2920,6 +2924,118 @@ def _snapshot_diff(snapshot: Path, work: Path, names: list[str]) -> bytes:
     return b"".join(chunks)
 
 
+def _read_untracked_file_for_diff(root: Path, rel: str, *, max_bytes: int) -> bytes | None:
+    """Read a bounded regular non-symlink file beneath `root` via an OS file descriptor.
+
+    Parent segments are checked with `lstat` and rejected when they are symlinks/reparse points;
+    the leaf is re-checked through `fstat` after opening so a link swap cannot redirect the read.
+    Returns `None` for missing, non-regular, oversized, or unreadable paths.
+    """
+    parts = rel.split("/")
+    if not parts or any(part in ("", ".", "..") for part in parts):
+        return None
+    current = root
+    for part in parts[:-1]:
+        current = current / part
+        try:
+            st = os.lstat(current)
+        except OSError:
+            return None
+        if is_reparse_or_symlink(current) or not stat.S_ISDIR(st.st_mode):
+            return None
+    target = current / parts[-1]
+    try:
+        if is_reparse_or_symlink(target):
+            return None
+        st = os.lstat(target)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(target, flags)
+    except OSError:
+        return None
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode) or fst.st_size > max_bytes:
+            return None
+        chunks: list[bytes] = []
+        remaining = max_bytes + 1
+        while remaining > 0:
+            chunk = os.read(fd, min(64 * 1024, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        data = b"".join(chunks)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    if len(data) > max_bytes:
+        return None
+    return data
+
+
+def _new_untracked_file_diff_section(rel: str, data: bytes) -> str:
+    """Render one standard `new file mode 100644` unified-diff section."""
+    body = data.decode("utf-8", errors="replace")
+    lines = body.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    trailing_newline = body.endswith("\n")
+    section = [
+        f"diff --git a/{rel} b/{rel}",
+        "new file mode 100644",
+        "--- /dev/null",
+        f"+++ b/{rel}",
+        f"@@ -0,0 +1,{len(lines)} @@",
+    ]
+    section.extend(f"+{line}" for line in lines)
+    if not trailing_newline:
+        section.append("\\ No newline at end of file")
+    return "\n".join(section) + "\n"
+
+
+def _synthesize_untracked_diff_text(work: Path, rels: Sequence[str]) -> str:
+    """Synthesize `new file` diff sections for untracked regular non-binary files.
+
+    `git diff HEAD` ignores untracked files even when `git status -uall` lists them, so without
+    this the A1/A3/A5/A7/A8 ratchets would inspect a wholly incomplete diff for newly created
+    CI/gate/Python files.  Read failures, links, binaries and oversized files are skipped: they
+    carry no textual suppression/gate evidence and must never crash evidence collection.
+    """
+    sections: list[str] = []
+    seen: set[str] = set()
+    total_bytes = 0
+    for raw_rel in sorted(rels):
+        rel = _norm_git_rel(raw_rel)
+        if (
+            not rel
+            or rel in seen
+            or Path(rel).is_absolute()
+            or "\n" in rel
+            or "\r" in rel
+            or "\t" in rel
+            or ".." in Path(rel).parts
+        ):
+            continue
+        seen.add(rel)
+        remaining = _MAX_UNTRACKED_DIFF_TOTAL_BYTES - total_bytes
+        if remaining <= 0:
+            break
+        data = _read_untracked_file_for_diff(
+            work, rel, max_bytes=min(_MAX_UNTRACKED_DIFF_FILE_BYTES, remaining)
+        )
+        if not data or b"\x00" in data:
+            continue
+        total_bytes += len(data)
+        sections.append(_new_untracked_file_diff_section(rel, data))
+    return "".join(sections)
+
+
 def _fallback_workspace_diff_text(
     *,
     work: Path,
@@ -2929,9 +3045,10 @@ def _fallback_workspace_diff_text(
 ) -> str:
     """Best-effort real diff for the main-workspace fallbacks so AST ratchets still evaluate.
 
-    `git diff HEAD -- <files>` is used for Git workspaces; a non-Git baseline snapshot is diffed
-    against the live tree.  Returning an empty string on any read failure keeps verification
-    authoritative while never crashing evidence collection.
+    `git diff HEAD -- <files>` is used for Git workspaces, augmented with synthesized `new file`
+    sections for untracked files (`git diff HEAD` never shows them); a non-Git baseline snapshot
+    is diffed against the live tree.  Returning an empty string on any read failure keeps
+    verification authoritative while never crashing evidence collection.
     """
     names = [
         name
@@ -2941,12 +3058,26 @@ def _fallback_workspace_diff_text(
     if not names:
         return ""
     if use_git:
+        tracked_diff = ""
         try:
-            return _git(
+            tracked_diff = _git(
                 work, "--literal-pathspecs", "diff", "HEAD", "--no-renames", "--", *names
             ).decode("utf-8", errors="replace")
         except (OSError, RuntimeError, SubprocessError):
-            return ""
+            tracked_diff = ""
+        untracked_names: list[str] = []
+        try:
+            raw_untracked = _git(
+                work,
+                "--literal-pathspecs", "ls-files", "--others", "--exclude-standard", "-z",
+                "--", *names,
+            )
+            untracked_names = [os.fsdecode(item) for item in raw_untracked.split(b"\0") if item]
+        except (OSError, RuntimeError, SubprocessError):
+            untracked_names = []
+        if tracked_diff and not tracked_diff.endswith("\n"):
+            tracked_diff += "\n"
+        return tracked_diff + _synthesize_untracked_diff_text(work, untracked_names)
     if snapshot is not None and snapshot.is_dir() and not is_reparse_or_symlink(snapshot):
         try:
             return _snapshot_diff(snapshot, work, names).decode("utf-8", errors="replace")

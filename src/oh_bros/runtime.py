@@ -47,7 +47,7 @@ from oh_bros.contracts import (
 from oh_bros.paths import OhBrosPaths, resolve_paths
 from oh_bros.quality.blind_review import compute_spec_digest
 from oh_bros.quality.verifier import resolve_check_mode
-from oh_bros.routing.ratchet import evaluate_diff_ast_ratchet
+from oh_bros.routing.ratchet import evaluate_diff_ast_ratchet, is_gate_surface_path
 from oh_bros.routing.triage import triage_task_brief
 from oh_bros.storage.artifacts import write_text_atomic
 from oh_bros.storage.sqlite_ledger import Ledger, normalize_project_root
@@ -2404,7 +2404,20 @@ def detect_one_way_door(
         )
         has_diff_text = bool(effective_diff.strip())
         has_explicit_diff_artifact = bool(observed is not None and observed.diff_artifact_ref)
-        if brief.access != AccessMode.WRITE or ast_outcome is not None or dependency_escape:
+        # `pyproject.toml`, `Makefile`, `GNUmakefile` and `package.json` are simultaneously dependency
+        # manifests and A8 gate surfaces.  `allow_dependency_changes` may excuse S7 evidence for
+        # them, but it must NEVER silence missing diff evidence: A8 can then be neither inspected
+        # nor waived, so the task stays fail-closed.
+        gate_surface_touched = any(
+            is_gate_surface_path(path)
+            for path in (*observed_files, *observed_diff_files)
+        )
+        dependency_escape_clears_evidence = dependency_escape and not gate_surface_touched
+        if (
+            brief.access != AccessMode.WRITE
+            or ast_outcome is not None
+            or dependency_escape_clears_evidence
+        ):
             missing_diff_evidence = False
         elif brief_risk == RiskLevel.LOW:
             # LOW keeps the original fail-closed evidence matrix byte-for-byte.

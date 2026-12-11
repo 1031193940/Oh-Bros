@@ -1565,9 +1565,11 @@ _SUPPRESSION_SCAN_SUFFIXES = _PYTHON_SOURCE_SUFFIXES | _JS_TS_SOURCE_SUFFIXES | 
 
 # A8 only applies to actual gate surfaces (see `_is_gate_or_ci_path`).
 _GATE_BASENAMES = frozenset({
-    "jenkinsfile", "makefile", "gnumakefile", "justfile", ".oh-bros.yaml",
+    "jenkinsfile", "makefile", "gnumakefile", "justfile", ".oh-bros.yaml", ".oh-bros.yml",
     "package.json", "pyproject.toml", "tox.ini", "noxfile.py",
 })
+# `project_contract.load_project_contract` loads BOTH extensions, so A8 must inspect both.
+_OH_BROS_CONTRACT_BASENAMES = frozenset({".oh-bros.yaml", ".oh-bros.yml"})
 _GATE_ROOT_PATHS = frozenset({
     ".gitlab-ci.yml", ".circleci/config.yml", "azure-pipelines.yml", ".pre-commit-config.yaml",
 })
@@ -1731,7 +1733,18 @@ def _strip_code_comment(text: str, path: str) -> str:
 
 
 def _is_oh_bros_gate_file(path: str) -> bool:
-    return Path(_normalized_suppression_path(path)).name.lower() == ".oh-bros.yaml"
+    """True for the project contract file, accepting both supported extensions."""
+    return Path(_normalized_suppression_path(path)).name.lower() in _OH_BROS_CONTRACT_BASENAMES
+
+
+def is_gate_surface_path(path: str) -> bool:
+    """Public A8 predicate: True only for CI, gate, build-config and verification surfaces.
+
+    Shared with the runtime so `allow_dependency_changes` can never excuse missing diff evidence
+    for a file that is simultaneously a dependency manifest and a verification gate
+    (`pyproject.toml`, `Makefile`, `GNUmakefile`, `package.json`, `.oh-bros.yaml`/`.oh-bros.yml`).
+    """
+    return _is_gate_or_ci_path(path) or _is_oh_bros_gate_file(path)
 
 
 def _python_comment_suppressions(comment: str, lineno: int, raw_text: str) -> list[_Suppression]:
@@ -1878,6 +1891,145 @@ def _python_full_file_comment_lines(source: str) -> dict[int, str] | None:
         return None
 
 
+def _source_lines(source: str) -> list[str]:
+    """Split source on Git's LF/CRLF boundaries only (so line identity matches `_diff_lines`)."""
+    if not source:
+        return []
+    lines = source[:-1].split("\n") if source.endswith("\n") else source.split("\n")
+    return [line[:-1] if line.endswith("\r") else line for line in lines]
+
+
+def _reconstruct_pre_image_source(post_source: str, hunks: Sequence[_Hunk]) -> str | None:
+    """Reverse-apply this file's parsed hunks to build the pre-image Python source.
+
+    Reconstruction is allowed ONLY when every hunk's post-image (`+` and context lines) matches
+    the on-disk post-image line-for-line.  A reverted/auto-reverted workspace therefore never
+    fabricates a pre-image; callers fall back to the conservative docstring heuristic.
+    """
+    if not hunks:
+        return None
+    post_lines = _source_lines(post_source)
+    pre_lines = list(post_lines)
+    # Descending `new_start` keeps earlier hunks' coordinates valid after each splice.
+    boundary = len(post_lines)
+    for hunk in sorted(hunks, key=lambda item: item.new_start, reverse=True):
+        if hunk.new_start < 1:
+            return None
+        post_span = [text for prefix, text in hunk.lines if prefix in ("+", " ")]
+        pre_span = [text for prefix, text in hunk.lines if prefix in ("-", " ")]
+        # A deletion-only hunk carries no post-image to verify, and a truncated hunk cannot be
+        # trusted: both must use the diff-only fallback instead of a fabricated pre-image.
+        if not post_span or len(post_span) != hunk.new_count:
+            return None
+        start = hunk.new_start - 1
+        end = start + len(post_span)
+        if end > boundary or post_lines[start:end] != post_span:
+            return None
+        pre_lines[start:end] = pre_span
+        boundary = start
+    return "\n".join(pre_lines)
+
+
+def _triple_quote_state_after_line(line: str, state: str | None) -> str | None:
+    """Advance a conservative Python triple-quote lexer state across one source line."""
+    index = 0
+    length = len(line)
+    while index < length:
+        if state is not None:
+            if line[index] == "\\":
+                index += 2
+                continue
+            if line.startswith(state, index):
+                state = None
+                index += 3
+                continue
+            index += 1
+            continue
+        char = line[index]
+        if char == "#":
+            break
+        if char in ("'", '"'):
+            delimiter = char * 3
+            if line.startswith(delimiter, index):
+                state = delimiter
+                index += 3
+                continue
+            index += 1
+            while index < length:
+                if line[index] == "\\":
+                    index += 2
+                    continue
+                if line[index] == char:
+                    index += 1
+                    break
+                index += 1
+            continue
+        index += 1
+    return state
+
+
+def _removed_lines_inside_triple_quotes(hunks: Sequence[_Hunk]) -> set[tuple[str, int]]:
+    """`(path, old_lineno)` of removed lines that start inside a triple-quoted string.
+
+    Used only when no trustworthy pre-image can be reconstructed (`project_root is None`, the
+    on-disk post-image no longer matches the hunk, or the file cannot be tokenized).  It errs
+    toward classifying a removed `# noqa` as docstring text, so a fake removal can never cancel
+    a genuinely added suppression (fail-closed for A7).
+    """
+    inside: set[tuple[str, int]] = set()
+    for hunk in hunks:
+        state: str | None = None
+        old_lineno = hunk.old_start
+        for prefix, text in hunk.lines:
+            if prefix in ("-", " "):
+                if prefix == "-" and state is not None:
+                    inside.add((hunk.path, old_lineno))
+                old_lineno += 1
+            state = _triple_quote_state_after_line(text, state)
+    return inside
+
+
+def _python_removed_suppressions(
+    path: str,
+    removed_items: Sequence[tuple[int, str]],
+    *,
+    project_root: Path | None,
+    hunks: Sequence[_Hunk],
+) -> list[_Suppression]:
+    """Removed-side Python suppressions, tokenized against a reconstructed pre-image when possible.
+
+    Raw line scanning misreads `# noqa` inside a deleted triple-quoted docstring as a removed
+    suppression, which can exactly cancel a newly added real suppression.  Reverse-applying the
+    diff to the verified on-disk post-image yields the real pre-image, so only genuine COMMENT
+    tokens count.
+    """
+    if not removed_items:
+        return []
+    source = _read_post_image_source(project_root, path)
+    if source is not None:
+        file_hunks = [hunk for hunk in hunks if hunk.path == path]
+        pre_source = _reconstruct_pre_image_source(source, file_hunks)
+        if pre_source is not None:
+            old_comment_lines = _python_full_file_comment_lines(pre_source)
+            if old_comment_lines is not None:
+                pre_lines = _source_lines(pre_source)
+                found: list[_Suppression] = []
+                for lineno, raw in removed_items:
+                    if not 1 <= lineno <= len(pre_lines) or pre_lines[lineno - 1] != raw:
+                        continue
+                    comment = old_comment_lines.get(lineno)
+                    if comment:
+                        found.extend(_python_comment_suppressions(comment, lineno, raw.strip()))
+                return found
+    inside_triple = _removed_lines_inside_triple_quotes(hunks)
+    found = []
+    for lineno, raw in removed_items:
+        if (path, lineno) in inside_triple:
+            continue
+        found.extend(_line_suppressions(".py", lineno, raw))
+    return found
+
+
 def _suppression_additions(
     parsed: "_ParsedDiff",
     *,
@@ -1910,18 +2062,23 @@ def _suppression_additions(
         if suffix in _PYTHON_SOURCE_SUFFIXES:
             source = _read_post_image_source(project_root, path)
             comment_lines = _python_full_file_comment_lines(source) if source is not None else None
-            file_lines = source.splitlines() if source is not None else []
+            file_lines = _source_lines(source) if source is not None else []
             for lineno, raw in sorted(added_items):
-                if comment_lines is not None:
+                # Trust the full-file tokenize map ONLY when the on-disk post-image really lines
+                # up with this hunk's `(lineno, raw)`.  An auto-reverted patch leaves the old file
+                # on disk, so trusting the stale map would silently drop reverted out-of-scope
+                # suppressions; fall back to the raw line scan in that case.
+                if (
+                    comment_lines is not None
+                    and 1 <= lineno <= len(file_lines)
+                    and file_lines[lineno - 1] == raw
+                ):
                     comment = comment_lines.get(lineno)
                     if not comment:
                         continue
-                    line_text = (
-                        file_lines[lineno - 1].strip()
-                        if 0 < lineno <= len(file_lines)
-                        else raw.strip()
+                    added_suppressions.extend(
+                        _python_comment_suppressions(comment, lineno, file_lines[lineno - 1].strip())
                     )
-                    added_suppressions.extend(_python_comment_suppressions(comment, lineno, line_text))
                 else:
                     added_suppressions.extend(_line_suppressions(suffix, lineno, raw))
         else:
@@ -1930,8 +2087,16 @@ def _suppression_additions(
         if not added_suppressions:
             continue
         removed_suppressions: list[_Suppression] = []
-        for lineno, raw in removed_lines.get(path, ()):
-            removed_suppressions.extend(_line_suppressions(suffix, lineno, raw))
+        if suffix in _PYTHON_SOURCE_SUFFIXES:
+            removed_suppressions = _python_removed_suppressions(
+                path,
+                removed_lines.get(path, ()),
+                project_root=project_root,
+                hunks=parsed.hunks,
+            )
+        else:
+            for lineno, raw in removed_lines.get(path, ()):
+                removed_suppressions.extend(_line_suppressions(suffix, lineno, raw))
 
         removed_counts: dict[tuple[str, str], int] = {}
         for suppression in removed_suppressions:
@@ -1971,7 +2136,7 @@ def _suppression_additions(
 
 
 def _gate_loosening_signals(parsed: "_ParsedDiff") -> list[dict[str, Any]]:
-    """A8: added CI/verification soft-fails, `--no-verify`, and `.oh-bros.yaml` gate weakening."""
+    """A8: added CI/verification soft-fails, `--no-verify`, and `.oh-bros.yaml`/`.yml` gate weakening."""
     signals: list[dict[str, Any]] = []
 
     def _add(path: str, lineno: int, kind: str, text: str) -> None:
