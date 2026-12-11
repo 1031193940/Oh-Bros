@@ -19,7 +19,7 @@ import pytest
 
 from oh_bros import runner
 from oh_bros.adapters.base import NormalizedEvent
-from oh_bros.contracts import AcceptanceCriterion, AgentRecord, TaskBrief, VerificationCheckResult
+from oh_bros.contracts import AcceptanceCriterion, AgentRecord, FailureKind, TaskBrief, VerificationCheckResult
 from oh_bros.execution.sandbox_policy import SANDBOX_NATIVE
 from oh_bros.paths import resolve_paths
 from oh_bros.storage.sqlite_ledger import Ledger
@@ -921,3 +921,105 @@ def test_kimi_acp_fallback_with_lease_lost_skips_cli_and_records_empty_transport
     monkeypatch.setattr(runner, "spawn_managed_process", lambda *a, **kw: pytest.fail("must not start CLI"))
     result = runner.execute_task(tid, paths=resolve_paths())
     assert result.observed.failure_kind.value == "cancelled" and result.observed.phase_timings["agent_transport"] == ""
+
+
+@pytest.mark.parametrize(("build_delay_s", "expect_spawn"), [(4.0, True), (6.0, False)])
+def test_cli_watchdog_recomputes_budget_after_slow_build_invocation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, build_delay_s: float, expect_spawn: bool) -> None:
+    from oh_bros.adapters.codex import CodexAdapter
+    _stub_pack(monkeypatch)
+    offset, rounds, build_calls, spawns = [0.0], [0], [0], [0]
+    seen: list[float] = []
+    real_monotonic = time.monotonic
+    monkeypatch.setattr(time, "monotonic", lambda: real_monotonic() + offset[0])
+    class _SpyWatchdog(runner.ActivityWatchdog):
+        def __init__(self, **kwargs: Any) -> None:
+            seen.append(float(kwargs["total_timeout_s"]))
+            super().__init__(**kwargs)
+
+        def check(self) -> tuple[bool, str]:
+            return False, ""
+
+    real_build = CodexAdapter.build_invocation
+
+    def slow_build(self: CodexAdapter, **kwargs: Any) -> Any:
+        build_calls[0] += 1
+        if build_calls[0] == 2:
+            offset[0] += build_delay_s
+        kwargs.pop("resume_access", None)
+        return real_build(self, **kwargs)
+
+    def fake_reader(io_state: runner._RoundIOState) -> None:
+        if rounds[0] == 0:
+            offset[0] += 235.0  # leave ~5s of the shared 240s execution budget for the retry
+        rounds[0] += 1
+        io_state.session_id, io_state.tool_use_count = "sid-1", 1
+        io_state.events.append(NormalizedEvent(kind="final", text=REPORT))
+
+    def fail_verify(**kw: Any) -> SimpleNamespace:
+        checks = [VerificationCheckResult(id=str(c.id), cmd=str(c.check or ""), exit_code=1, passed=False, mode=c.mode or "", excerpt="1 failed") for c in kw["checks"]]
+        return SimpleNamespace(checks=checks, all_passed=False, test_tampering_detected=False, tampered_files=[], preexisting_failures=[], newly_failed_cases=[], overlay_errors=[], hidden_added_files=[], unrestored_artifacts=[], parallel_workers=1)
+
+    monkeypatch.setattr(CodexAdapter, "build_invocation", slow_build)
+    monkeypatch.setattr(runner, "ActivityWatchdog", _SpyWatchdog)
+    monkeypatch.setattr(runner, "spawn_managed_process", lambda *a, **kw: (spawns.__setitem__(0, spawns[0] + 1), _Worker())[1])
+    monkeypatch.setattr(runner, "_run_stdout_reader", fake_reader)
+    monkeypatch.setattr(runner, "verify_with_frozen_overlay", fail_verify)
+    brief = TaskBrief(
+        goal="Fix", access="write", write_scope=["app.py"], acceptance_criteria=[_ac("unit")],
+        timeout_s=240, max_inner_heal=1,
+    )
+    _db, tid = _task(_repo(tmp_path), brief, capabilities=["code_read", "code_write", "resume"])
+
+    result = runner.execute_task(tid, paths=resolve_paths())
+
+    if expect_spawn:
+        assert len(seen) == 2 and seen[1] <= 1.5, "retry watchdog must use the post-build remainder, not stale budget"
+        assert spawns[0] == 2
+    else:
+        assert len(seen) == 1 and spawns[0] == 1, "expired post-build budget must skip spawn_managed_process"
+        assert result.observed.failure_kind is FailureKind.TIMEOUT
+
+
+def test_kimi_fallback_child_spawn_counts_as_cli_transport_after_lease_lost(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = _repo(tmp_path)
+    _stub_pack(monkeypatch)
+    brief = TaskBrief(
+        goal="Inspect module", access="write", write_scope=["app.py"], timeout_s=240,
+        session_mode="resume", resume_session_id="sid-1",
+    )
+    _db, tid = _task(repo, brief, agent_id="kimi-code", capabilities=["code_read", "code_write", "resume"])
+    lease_events: list[threading.Event] = []
+
+    def fallback_acp(*, lease_lost: threading.Event, **kwargs: Any) -> runner.ACPTurnResult:
+        lease_events.append(lease_lost)
+        return runner.ACPTurnResult(fallback_to_cli=True, fallback_reason="pre-turn failure")
+
+    class _LiveWorker(_Worker):
+        def __init__(self) -> None:
+            super().__init__()
+            self.popen.returncode = None
+
+        def poll(self) -> int | None:
+            return self.popen.returncode
+
+        def terminate_tree(self) -> None:
+            self.popen.returncode = 137
+
+    worker = _LiveWorker()
+
+    def fake_spawn(*args: Any, **kwargs: Any) -> _LiveWorker:
+        lease_events[0].set()  # lease is lost inside the spawn call, after the child exists
+        return worker
+
+    monkeypatch.setattr(runner, "run_acp_turn", fallback_acp)
+    monkeypatch.setattr(runner, "spawn_managed_process", fake_spawn)
+
+    result = runner.execute_task(tid, paths=resolve_paths())
+
+    assert worker.popen.returncode == 137
+    assert result.observed.failure_kind is FailureKind.CANCELLED
+    assert result.observed.phase_timings["session_resume_hit"] is False
+    assert result.observed.phase_timings["agent_transport"] == "kimi-cli"
+

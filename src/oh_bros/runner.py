@@ -3949,6 +3949,7 @@ def _run_claimed_attempt(
         acp_result: ACPTurnResult | None = None
         io_state: _RoundIOState | None = None
         cli_process_started = False
+        cli_process_spawned = False
         cli_resume_args_emitted = False
         prestart_lease_lost = False
         cli_exit_ts: float | None = None
@@ -3975,23 +3976,30 @@ def _run_claimed_attempt(
                     adapter_kind=adapter_kind,
                 )
             acp_env.update(hydration.extra_env)
+            budget_now = time.monotonic()
+            if exec_budget_start is None:
+                exec_budget_start = budget_now
+            acp_remaining_s = float(brief.timeout_s) - (budget_now - exec_budget_start)
             acp_wd_extra = _supported_kwargs(
                 ActivityWatchdog,
                 effort=(task_row.get("effort") or "high"),
                 buffers_tool_start=False,
             )
-            watchdog = ActivityWatchdog(
+            watchdog = None if acp_remaining_s <= 0.0 else ActivityWatchdog(
                 # Shared execution budget: ACP is the first execution phase of this round.
                 total_timeout_s=acp_remaining_s,
                 tool_idle_timeout_s=float(brief.tool_idle_timeout_s),
                 reasoning_timeout_s=float(brief.reasoning_timeout_s),
                 **acp_wd_extra,
             )
+            if acp_remaining_s <= 0.0:
+                timed_out_reason, budget_exhausted_before_spawn = "timeout", True
             pre_turn_fallback_reason: str | None = None
             acp_dispatched_state: dict[str, bool] = {"dispatched": False}
             acp_spawn_ts = time.monotonic()
             try:
-                acp_result = run_acp_turn(
+                acp_dispatch = run_acp_turn if acp_remaining_s > 0.0 else None
+                acp_result = acp_dispatch(
                     binary=agent.selected_binary,
                     work_dir=ws.work_dir,
                     attempt_dir=attempt_dir,
@@ -4014,7 +4022,7 @@ def _run_claimed_attempt(
                         dispatched_state=acp_dispatched_state,
                         on_poll_tick=_poll_selfcheck if selfcheck_portal is not None else None,
                     ),
-                )
+                ) if acp_dispatch is not None else None
             except Exception as exc:
                 acp_did_dispatch = bool(
                     acp_dispatched_state["dispatched"] or getattr(exc, "_acp_turn_dispatched", False)
@@ -4109,23 +4117,26 @@ def _run_claimed_attempt(
                 return reject_invocation(FailureKind.PERMISSION_BLOCKED, str(exc))
             spec.env.update(hydration.extra_env)
             last_message_file = spec.last_message_file
-
+            cli_resume_args_emitted = bool(resume_sid) and _cli_spec_emits_resume_args(adapter, spec, resume_sid)
+            budget_now = time.monotonic()
+            if exec_budget_start is None:
+                exec_budget_start = budget_now
+            cli_remaining_s = float(brief.timeout_s) - (budget_now - exec_budget_start)
             wd_extra = _supported_kwargs(
                 ActivityWatchdog,
                 effort=(task_row.get("effort") or "high"),
                 buffers_tool_start=bool(getattr(adapter, "buffers_tool_start", False)),
             )
-            watchdog = ActivityWatchdog(
+            watchdog = None if cli_remaining_s <= 0.0 else ActivityWatchdog(
                 # Fresh remaining budget: ACP may have consumed time before falling back in this round.
                 total_timeout_s=cli_remaining_s,
                 tool_idle_timeout_s=float(brief.tool_idle_timeout_s),
                 reasoning_timeout_s=float(brief.reasoning_timeout_s),
                 **wd_extra,
             )
-            cli_resume_args_emitted = bool(resume_sid) and _cli_spec_emits_resume_args(adapter, spec, resume_sid)
-            prestart_lease_lost = lease_lost.is_set()
-            if not prestart_lease_lost and exec_budget_start is not None and float(brief.timeout_s) - (time.monotonic() - exec_budget_start) <= 0.0:
+            if cli_remaining_s <= 0.0:
                 timed_out_reason, budget_exhausted_before_spawn = "timeout", True
+            prestart_lease_lost = lease_lost.is_set()
             if not prestart_lease_lost and not budget_exhausted_before_spawn:
                 cli_spawn_ts = time.monotonic()
                 try:
@@ -4133,11 +4144,11 @@ def _run_claimed_attempt(
                         spec.argv, cwd=spec.cwd, env=spec.env, stdin_bytes=spec.stdin_bytes,
                         stdout_target=subprocess.PIPE, stderr_target=subprocess.PIPE,
                     )
+                    cli_process_spawned = True
+                    cli_attempted = True
                     if lease_lost.is_set():
                         prestart_lease_lost = True
                     cli_process_started = not prestart_lease_lost
-                    if cli_process_started:
-                        cli_attempted = True
                     io_state = _RoundIOState(
                         mp=mp,
                         adapter=adapter,
@@ -4365,10 +4376,10 @@ def _run_claimed_attempt(
                     phase_state["session_resume_hit"] = True
 
         common_obs["inner_heal_rounds"] = inner_heal_rounds
-        if (acp_result is not None and acp_attempted) or (acp_attempted and not cli_process_started):
+        if (acp_result is not None and acp_attempted) or (acp_attempted and not cli_process_spawned):
             agent_transport = "kimi-acp"
         elif adapter_kind == "kimi-code":
-            agent_transport = "kimi-cli" if (cli_process_started or cli_attempted) else ""
+            agent_transport = "kimi-cli" if (cli_process_spawned or cli_attempted) else ""
         elif adapter_kind == "generic_cli":
             agent_transport = "generic_cli"
         else:
