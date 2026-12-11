@@ -369,4 +369,4 @@ def test_ac4_5_snapshot_apply_requires_independent_review(repo):
 def test_ac4_5_release_versions_agree():
     project = tomllib.loads((ROOT / "pyproject.toml").read_text("utf-8"))
     plugin = json.loads((ROOT / "src/oh_bros/assets/plugin/plugin.json").read_text("utf-8"))
-    assert project["project"]["version"] == __version__ == plugin["version"] == "0.5.4"
+    assert project["project"]["version"] == __version__ == plugin["version"] == "0.5.8"

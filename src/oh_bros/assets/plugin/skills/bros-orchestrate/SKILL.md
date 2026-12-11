@@ -1,20 +1,27 @@
 ---
-name: oh-bros-orchestrate
+name: bros-orchestrate
 description: >-
   Orchestrate multi-agent software engineering tasks via Oh-Bros. Use whenever a
   task benefits from discovering available coding agents (Claude Code, Codex,
-  DeepSeek Harness, Kimi Code, native subagents), splitting work by agent
-  strengths, running isolated parallel workers or autonomous DAGs, and
+  DeepSeek Harness, Kimi Code, Oh My Pi (`omp`), Grok Build (Cursor Agent), native subagents),
+  splitting work by agent strengths, running isolated parallel workers or autonomous DAGs, and
   synthesizing evidence-backed decisions. Don't use for trivial single-file edits
-  (<=50 lines, low risk), pure Q&A, or standalone diff review (use
-  `oh-bros-review`).
+  (<=50 lines, low risk), pure Q&A, standalone diff review (use `bros-review`),
+  historical rationale / commit & PR background (use `bros-why`), system
+  architecture / runtime walkthrough / placement questions (use `bros-how`),
+  multi-agent competing bakeoff & graft (use `bros-arena`), or adversarial
+  design/change falsification & verified-only audit (use `bros-interrogate`).
 ---
 
 # Oh-Bros Orchestration Procedure (v0.5 · Lossless Speed & Fail-High Edition)
 
 ## When NOT to Use
 - **Don't use** for trivial single-file glue/config tweaks (`≤50` lines, low risk) — take the Fast Path directly.
-- **Don't use** for standalone code review of an existing diff or branch — use `oh-bros-review`.
+- **Don't use** for standalone code review of an existing diff or branch — use `bros-review`.
+- **Don't use** for historical rationale or commit & PR background — use `bros-why`.
+- **Don't use** for system architecture, runtime walkthrough, or placement questions — use `bros-how`.
+- **Don't use** for a multi-agent competing bakeoff & graft — use `bros-arena`.
+- **Don't use** for adversarial design/change falsification & verified-only audit — use `bros-interrogate`.
 - **Don't use** for pure conceptual Q&A or read-only lookups that require no multi-agent coordination.
 
 ## 1. Discover Available Agents
@@ -124,14 +131,14 @@ When woken up:
 - **Retry halts** apply on the second consecutive identical deterministic failure (`halt="same_cause"`) or a third verbatim `continue` (`max_continues=2`). Revise the brief, acceptance criteria, or scope, reroute with `rework_reason`, split the task, or cancel. Infrastructure and liveness interruptions are exempt.
 
 ## 6. Integration-Layer / Workspace Blind Review & Safe Delivery
-- Follow `oh-bros-review` for lane-aware blind review: Shift-Left pre-gate skips review on failing checks/tampering; `FAST` runs 1 blocking flagship cross-family reviewer, `STANDARD` adds a hedged 2nd cross-family reviewer, and `DEEP` (`high`/`critical`) runs 2 blocking cross-family flagships in parallel over 64KB+64KB self-contained packs (with evidence-gated early stop and stateless round-1 delta re-review).
+- Follow `bros-review` for lane-aware blind review: Shift-Left pre-gate skips review on failing checks/tampering; `FAST` runs 1 blocking flagship cross-family reviewer, `STANDARD` adds a hedged 2nd cross-family reviewer, and `DEEP` (`high`/`critical`) runs 2 blocking cross-family flagships in parallel over 64KB+64KB self-contained packs (with evidence-gated early stop and stateless round-1 delta re-review).
 - For integrated multi-task runs, run full unsharded `review_target="integration"` (overlapped with `integrate_batch` verification); for direct Antigravity core-source edits in the main workspace, run `review_target="workspace_diff"`.
 - Verify the hard delivery gate (`verification_delivered ≥ required_review(risk_effective_final)`) and report accepted/verified artifacts, full batch frozen-test results, open questions, and current apply status.
 - Only run `oh-bros apply <run_id> --mode branch|patch|apply` after explicit user confirmation.
 
 ## 7. Read-Only Architecture Falsification (High-Risk Decisions)
 
-Use only for high-risk or one-way-door research, architecture, or selection tasks without deterministic tests.
+Use only for high-risk or one-way-door research, architecture, or selection tasks without deterministic tests. For multi-agent adversarial falsification of designs/decisions, `bros-interrogate` is the dedicated command/workflow — prefer it as the structured entry point, and keep the invariants below whenever such falsification runs inside an orchestrated wave.
 
 1. Pre-register decision criteria and falsification conditions before viewing conclusions.
 2. Dispatch two independent cross-family, read-only `explore` or `design` tasks. Keep their initial outputs out of each other's briefs.

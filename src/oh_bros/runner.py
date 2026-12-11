@@ -37,6 +37,7 @@ import tempfile
 import threading
 import time
 import uuid
+from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, closing, contextmanager, suppress
 from dataclasses import dataclass, field
@@ -559,6 +560,52 @@ def _run_stderr_reader(io_state: _RoundIOState) -> None:
         )
 
 
+def _unrecovered_native_tool_outputs(
+    events: list[NormalizedEvent],
+    tool_outputs: list[str],
+    *,
+    sandbox_mode: str,
+    exit_code: int,
+    event_errors: list[str],
+) -> list[str]:
+    """Drop failed shell outputs that a later successful shell command superseded.
+
+    Codex can self-heal an initial WindowsApps ``pwsh.exe`` spawn rejection by retrying through
+    ``cmd.exe``. Those transient failures must not classify an otherwise successful native run as
+    ``SANDBOX_BROKEN``; failures after the last successful shell (or without one) remain fatal.
+    """
+    if (
+        sandbox_mode != SANDBOX_NATIVE
+        or exit_code != 0
+        or event_errors
+        or not tool_outputs
+    ):
+        return list(tool_outputs)
+    tool_calls: dict[str, str] = {}
+    last_ok_shell_idx = -1
+    failed_shell_entries: list[tuple[int, str]] = []
+    for idx, ev in enumerate(events):
+        if ev.kind == "tool_start":
+            if ev.call_id and ev.tool_name:
+                tool_calls[ev.call_id] = ev.tool_name
+        elif ev.kind == "tool_end":
+            name = (ev.tool_name or tool_calls.get(ev.call_id or "", "")).lower()
+            if name in _SHELL_TOOLS and ev.exit_code == 0:
+                last_ok_shell_idx = idx
+            elif name in _SHELL_TOOLS and ev.exit_code != 0 and ev.text:
+                failed_shell_entries.append((idx, ev.text))
+    if last_ok_shell_idx < 0 or not failed_shell_entries:
+        return list(tool_outputs)
+    recovered = Counter(text for idx, text in failed_shell_entries if idx < last_ok_shell_idx)
+    remaining: list[str] = []
+    for text in tool_outputs:
+        if recovered[text] > 0:
+            recovered[text] -= 1
+        else:
+            remaining.append(text)
+    return remaining
+
+
 def compute_failure_signature(
     *,
     failure_kind: FailureKind,
@@ -956,12 +1003,12 @@ def _ensure_run_baseline_snapshot(
 def _adapter_supports_direct_read_only(agent: AgentRecord, paths: OhBrosPaths) -> tuple[bool, str]:
     """True when the CLI adapter enforces read-only mode without needing an isolated directory copy.
 
-    Built-in adapters (`claude-code`, `codex`, `deepseek-harness`) always enforce native read-only
+    Built-in adapters (`claude-code`, `codex`, `deepseek-harness`, `cursor-agent`) enforce native read-only
     sandboxes. Custom `generic_cli` agents qualify only when `read_only_args` is explicitly declared
     in `custom_agents.yaml`; unsandboxed custom CLIs fall back to the budget-guarded snapshot path.
     """
     kind = str(agent.adapter or agent.agent_id)
-    if kind in ("claude-code", "codex", "deepseek-harness"):
+    if kind in ("claude-code", "codex", "deepseek-harness", "cursor-agent"):
         return True, f"builtin_readonly_sandbox:{kind}"
     custom_cfg = load_yaml_file(paths.config_dir / "custom_agents.yaml")
     agents_map = custom_cfg.get("agents", {})
@@ -2733,6 +2780,46 @@ def kimi_project_config_preflight(
     return FailureKind.PERMISSION_BLOCKED, "Repository Kimi agents or MCP config require kimi.allow_project_config in machine.yaml."
 
 
+def omp_project_config_preflight(
+    work_dir: Path, *, paths: OhBrosPaths | None = None, machine_cfg: dict[str, Any] | None = None,
+    agent_id: str = "omp",
+) -> tuple[FailureKind, str] | None:
+    if agent_id != "omp":
+        return None
+    root = work_dir / ".omp"
+    if not ((root / "mcp.json").exists() or (root / "extensions").is_dir()):
+        return None
+    if machine_cfg is None:
+        machine_cfg = load_yaml_file((paths or resolve_paths()).config_dir / "machine.yaml")
+    config = machine_cfg.get("omp")
+    if isinstance(config, dict) and config.get("allow_project_config") is True:
+        return None
+    return (
+        FailureKind.PERMISSION_BLOCKED,
+        "Repository omp extensions or MCP config require omp.allow_project_config in machine.yaml.",
+    )
+
+
+def cursor_agent_project_config_preflight(
+    work_dir: Path, *, paths: OhBrosPaths | None = None, machine_cfg: dict[str, Any] | None = None,
+    agent_id: str = "cursor-agent",
+) -> tuple[FailureKind, str] | None:
+    if agent_id != "cursor-agent":
+        return None
+    root = work_dir / ".cursor"
+    if not ((root / "mcp.json").exists() or (root / "hooks.json").exists()):
+        return None
+    if machine_cfg is None:
+        machine_cfg = load_yaml_file((paths or resolve_paths()).config_dir / "machine.yaml")
+    config = machine_cfg.get("cursor_agent")
+    if isinstance(config, dict) and config.get("allow_project_config") is True:
+        return None
+    return (
+        FailureKind.PERMISSION_BLOCKED,
+        "Repository Cursor Agent hooks or MCP config require cursor_agent.allow_project_config in machine.yaml.",
+    )
+
+
 def _session_has_write_provenance(ledger: Ledger, task_row: dict[str, Any], session_id: str) -> bool:
     """Return True if `task_row` or any ledger task bound to `session_id` ran with WRITE access (fail-closed)."""
     if task_row.get("worktree_path"):
@@ -3652,10 +3739,10 @@ def _run_claimed_attempt(
     output_buffered = adapter_kind == "generic_cli"
     phase_state["output_buffered"] = output_buffered
     resume_access = brief.access
-    if adapter_kind == "kimi-code" and resume_sid and is_read_only:
+    session_label = {"kimi-code": "A Kimi", "omp": "An omp", "cursor-agent": "A cursor-agent"}.get(adapter_kind)
+    if session_label and resume_sid and is_read_only:
         # A retained worktree belongs to a write attempt. A caller-supplied
-        # session outside this task's ledger binding also lacks read-only provenance
-        # for CLI `-S` resume (which cannot attach `--agent-file`).
+        # session outside this task's ledger binding also lacks read-only provenance.
         if task_row.get("worktree_path") or resume_sid != task_row.get("session_id"):
             resume_access = AccessMode.WRITE
 
@@ -3763,15 +3850,21 @@ def _run_claimed_attempt(
         blocked = kimi_project_config_preflight(ws.work_dir, paths=paths, agent_id=adapter_kind)
         if blocked:
             return reject_invocation(*blocked)
+        blocked = omp_project_config_preflight(ws.work_dir, paths=paths, agent_id=adapter_kind)
+        if blocked:
+            return reject_invocation(*blocked)
+        blocked = cursor_agent_project_config_preflight(ws.work_dir, paths=paths, agent_id=adapter_kind)
+        if blocked:
+            return reject_invocation(*blocked)
         if (
-            adapter_kind == "kimi-code"
+            session_label
             and resume_sid
             and is_read_only
             and _session_has_write_provenance(ledger, task_row, resume_sid)
         ):
             return reject_invocation(
                 FailureKind.PERMISSION_BLOCKED,
-                "A Kimi write session cannot resume with read-only access.",
+                f"{session_label} write session cannot resume with read-only access.",
             )
         rem_before_wait = _remaining_exec_budget_s()
         budget_exhausted_before_spawn = rem_before_wait is not None and rem_before_wait <= 0.0
@@ -4532,6 +4625,13 @@ def _run_claimed_attempt(
             else:
                 failure_detail = "Event-stream activity watchdog triggered (likely hung tool/sandbox)."
         else:
+            tool_outputs = _unrecovered_native_tool_outputs(
+                events,
+                tool_outputs,
+                sandbox_mode=sandbox_mode,
+                exit_code=exit_code,
+                event_errors=event_errors,
+            )
             classify_kwargs = _supported_kwargs(
                 classify_failure, event_errors=list(event_errors), tool_outputs=tool_outputs
             )

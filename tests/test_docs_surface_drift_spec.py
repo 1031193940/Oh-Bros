@@ -17,6 +17,7 @@ import pytest
 from oh_bros import bench_suites
 from oh_bros.bench import VALID_SUITES
 from oh_bros.cli import build_parser
+from oh_bros.setup_cmd import PLUGIN_SKILL_NAMES
 from oh_bros.storage.sqlite_ledger import SCHEMA_VERSION
 from oh_bros.ui.app_tools import UI_TOOL_NAMES
 
@@ -26,7 +27,7 @@ MCP_SERVER_PY = REPO_ROOT / "src" / "oh_bros" / "mcp_server.py"
 APP_TOOLS_PY = REPO_ROOT / "src" / "oh_bros" / "ui" / "app_tools.py"
 PLUGIN_DIR = REPO_ROOT / "plugins" / "oh-bros"
 PACKAGED_PLUGIN_DIR = REPO_ROOT / "src" / "oh_bros" / "assets" / "plugin"
-DOC_SURFACES = ("rules/AGENTS.md", "skills/orchestrate/SKILL.md", "skills/review/SKILL.md")
+DOC_SURFACES = ("rules/AGENTS.md", *(f"skills/{name}/SKILL.md" for name in PLUGIN_SKILL_NAMES))
 OH_BROS_TOKEN_RE = re.compile(r"\boh_bros_[a-z0-9_]+\b")
 
 
@@ -52,12 +53,61 @@ MODEL_VISIBLE_TOOLS = SERVER_TOOLS | {DASHBOARD_TOOL}
 CONCRETE_UI_TOOLS = set(UI_TOOL_NAMES)
 
 
+def _arena_skill_text() -> str:
+    return (PLUGIN_DIR / "skills/bros-arena/SKILL.md").read_text(encoding="utf-8")
+
+
+def _arena_phase_section(heading: str) -> str:
+    """Extract exactly one `## Phase X` section body (up to the next `## ` heading)."""
+    match = re.search(
+        rf"^{re.escape(heading)}\b[^\n]*\n(?P<body>.*?)(?=^## |\Z)",
+        _arena_skill_text(),
+        re.MULTILINE | re.DOTALL,
+    )
+    assert match is not None, f"bros-arena SKILL.md is missing the `{heading}` section"
+    return match.group("body")
+
+
+def _arena_phase_f_bullet(marker: str) -> str:
+    """Extract one Phase F bullet body (from `marker` up to the next `- ` bullet line)."""
+    phase_f = _arena_phase_section("## Phase F")
+    assert marker in phase_f, f"Phase F is missing the bullet: {marker}"
+    return phase_f.split(marker, 1)[1].split("\n- ", 1)[0]
+
+
 def test_readme_anchors_schema_version_and_tool_surface() -> None:
     readme = README.read_text(encoding="utf-8")
     assert f"Schema v{SCHEMA_VERSION}" in readme
     assert f"{len(SERVER_TOOLS)}-tool MCP server" in readme
     missing = sorted(name for name in MODEL_VISIBLE_TOOLS if name not in readme)
     assert not missing, f"README omits registered model-visible MCP tools: {missing}"
+
+
+def test_readme_documents_exactly_the_plugin_skill_names() -> None:
+    """README must name every `bros-*` skill in PLUGIN_SKILL_NAMES and no stale pre-rename ids."""
+    readme = README.read_text(encoding="utf-8")
+    missing = [name for name in PLUGIN_SKILL_NAMES if name not in readme]
+    assert not missing, f"README omits plugin skills: {missing}"
+    for stale in ("oh-bros-orchestrate", "oh-bros-review"):
+        assert stale not in readme, f"README still references stale skill id `{stale}`"
+
+
+def test_readme_plugin_skills_bullet_list_matches_plugin_skill_names() -> None:
+    """The bullet list under `## Plugin Skills (`bros-*`)` must enumerate exactly
+    PLUGIN_SKILL_NAMES, so deleting a skill bullet cannot be masked by cross-references
+    elsewhere in the README (e.g. a `bros-why` mention inside the `bros-how` bullet)."""
+    readme = README.read_text(encoding="utf-8")
+    section = re.search(
+        r"^## Plugin Skills \(`bros-\*`\)\s*\n(?P<body>.*?)(?=^## )",
+        readme,
+        re.MULTILINE | re.DOTALL,
+    )
+    assert section is not None, "README is missing the `## Plugin Skills (`bros-*`)` section"
+    bullets = re.findall(r"^- \*\*`(bros-[a-z-]+)`\*\*", section.group("body"), re.MULTILINE)
+    assert len(bullets) == len(set(bullets)), f"duplicate plugin skill bullets: {bullets}"
+    assert set(bullets) == set(PLUGIN_SKILL_NAMES), (
+        f"plugin skill bullet drift: bullets={sorted(bullets)} vs PLUGIN_SKILL_NAMES={sorted(PLUGIN_SKILL_NAMES)}"
+    )
 
 
 def test_bench_suite_choices_track_valid_suites() -> None:
@@ -126,7 +176,7 @@ def test_plugin_docs_concrete_ui_tool_identifiers_registered(rel: str) -> None:
 
 def test_orchestrate_skill_documents_non_deferred_write_task_finalization() -> None:
     """Reverting the Item 1 clarification (read-only accept is a no-op) must fail this drift test."""
-    text = (PLUGIN_DIR / "skills/orchestrate/SKILL.md").read_text(encoding="utf-8")
+    text = (PLUGIN_DIR / "skills/bros-orchestrate/SKILL.md").read_text(encoding="utf-8")
     assert "`integrate_batch` is NOT a standalone interactive MCP tool" in text
     assert "non-deferred final **write-task**" in text
     assert 'oh_bros_decide(decision="accept", defer_integration_verify=False)' in text
@@ -134,3 +184,83 @@ def test_orchestrate_skill_documents_non_deferred_write_task_finalization() -> N
         "accepting a read-only task produces no new merge and triggers 0 integration checks per `integrator.py`"
         in text
     )
+
+
+def test_plugin_skills_dirs_match_plugin_skill_names_without_legacy_dirs() -> None:
+    """Both the source and packaged plugin must carry exactly the 6 `bros-*` skills and no legacy dirs."""
+    for base in (PLUGIN_DIR, PACKAGED_PLUGIN_DIR):
+        skills_root = base / "skills"
+        assert skills_root.is_dir(), f"skills dir missing: {skills_root}"
+        names = {entry.name for entry in skills_root.iterdir() if entry.is_dir()}
+        assert names == set(PLUGIN_SKILL_NAMES), f"skill set drift under {skills_root}"
+        for legacy in ("orchestrate", "review"):
+            assert not (skills_root / legacy).exists(), f"legacy skill dir still present: {skills_root / legacy}"
+
+
+@pytest.mark.parametrize("skill", PLUGIN_SKILL_NAMES)
+def test_skill_frontmatter_name_matches_dir_and_has_no_stale_skill_tokens(skill: str) -> None:
+    text = (PLUGIN_DIR / "skills" / skill / "SKILL.md").read_text(encoding="utf-8")
+    match = re.search(r"^name:\s*(\S+)\s*$", text, re.MULTILINE)
+    assert match is not None, f"{skill}: missing YAML frontmatter `name:`"
+    assert match.group(1) == skill, f"{skill}: frontmatter name {match.group(1)!r} does not match directory"
+    for stale in ("oh-bros-orchestrate", "oh-bros-review"):
+        assert stale not in text, f"{skill} still references stale skill id `{stale}`"
+
+
+def test_bros_why_documents_record_based_investigation() -> None:
+    text = (PLUGIN_DIR / "skills/bros-why/SKILL.md").read_text(encoding="utf-8")
+    assert "git log" in text and "gh pr view" in text  # commits & PRs are harvested first
+    assert "git log -L <start>,<end>:<file>" in text  # canonical line-range form
+    assert "git log -L <file>:<lines>" not in text  # never the invalid reversed form
+    assert "**Direct Record**" in text
+    assert "**Inferences**" in text
+    assert "oh_bros_native_ack" in text and "oh_bros_report_submit" in text
+    assert "`worktree_path` when present" in text  # read-only native:research receipts omit worktree_path
+
+
+def test_bros_how_documents_read_only_exploration_and_bros_why_redirect() -> None:
+    text = (PLUGIN_DIR / "skills/bros-how/SKILL.md").read_text(encoding="utf-8")
+    assert "Strictly read-only: never modify code" in text
+    assert "`bros-why`" in text
+    assert "oh_bros_native_ack" in text and "oh_bros_report_submit" in text
+    assert "`worktree_path` when present" in text  # read-only native:research receipts omit worktree_path
+
+
+def test_bros_arena_documents_best_of_n_checklist_competing_group_and_hidden_rubric() -> None:
+    text = _arena_skill_text()
+    assert "`Frame` → `Fan out` → `Cross-judge` → `Pick` → `Graft` → `Verify`" in text
+    # Phase A keeps the Rubric strictly hidden from Phase B candidates.
+    assert "strictly hidden" in _arena_phase_section("## Phase A")
+    # Phase B: candidates execute under one `competing_group` for BOTH executor kinds.
+    phase_b = _arena_phase_section("## Phase B")
+    assert "competing_group" in phase_b
+    assert "oh-bros exec <task_id>" in phase_b
+    assert "oh_bros_native_ack" in phase_b and "oh_bros_report_submit" in phase_b
+    # Phase C: the independent cross-judge is explicitly EXECUTED for both executor kinds.
+    phase_c = _arena_phase_section("## Phase C")
+    assert "oh-bros exec <task_id>" in phase_c
+    assert "oh_bros_native_ack" in phase_c and "oh_bros_report_submit" in phase_c
+
+
+def test_bros_arena_phase_f_splits_code_and_design_arena_verification() -> None:
+    """Phase F must separate code arenas (`bros-review` + `oh-bros apply`) from read-only
+    design arenas; each bullet is checked in isolation so deletions cannot be masked."""
+    code = _arena_phase_f_bullet('**Code arenas (`access="write"`)**')
+    assert "bros-review" in code and "before `oh-bros apply`" in code
+    assert "explicit user confirmation" in code
+    design = _arena_phase_f_bullet('**Design / architecture arenas (`role="design", access="read_only"`)**')
+    assert "`bros-interrogate`" in design
+    assert "no `oh-bros apply`" in design
+    assert "no code-diff" in design
+    assert "no code-diff `bros-review`" in design
+
+
+def test_bros_interrogate_documents_report_only_verified_findings() -> None:
+    text = (PLUGIN_DIR / "skills/bros-interrogate/SKILL.md").read_text(encoding="utf-8")
+    assert "Report-only" in text
+    assert "Independently verify EVERY claim" in text
+    assert "dropped counts" in text and "reasons" in text
+    assert "Contrast with `bros-review`" in text
+    # Adversaries must be explicitly EXECUTED for both executor kinds before waiting.
+    assert "oh-bros exec <task_id>" in text
+    assert "oh_bros_native_ack" in text and "oh_bros_report_submit" in text

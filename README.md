@@ -1,6 +1,6 @@
 # Oh-Bros
 
-**Oh-Bros** (`oh-bros` / `oh-bros-mcp`) is a cross-platform, zero-daemon multi-agent orchestration toolkit (MCP Server + CLI + Antigravity Plugin) that enables a primary orchestrator (such as Antigravity) to dynamically discover, route, supervise, verify, and collaborate with heterogeneous local & remote coding agents (**Claude Code**, **Codex**, **DeepSeek Harness**, native subagents, and custom CLI/ACP adapters).
+**Oh-Bros** (`oh-bros` / `oh-bros-mcp`) is a cross-platform, zero-daemon multi-agent orchestration toolkit (MCP Server + CLI + Antigravity Plugin) that enables a primary orchestrator (such as Antigravity) to dynamically discover, route, supervise, verify, and collaborate with heterogeneous local & remote coding agents (**Claude Code**, **Codex**, **DeepSeek Harness**, **Kimi Code**, **Grok Build (`cursor-agent`)**, **Oh My Pi (`omp`)** with GLM / Zhipu (`zhipu`), native subagents, and custom CLI/ACP adapters).
 
 ## Quick Install & Setup
 
@@ -33,10 +33,23 @@ oh-bros doctor --probe
 ## Core Architecture
 
 - **Zero-Daemon Host-Supervised Execution**: Stateless 8-tool MCP server (`oh_bros_discover`, `oh_bros_prepare`, `oh_bros_prepare_dag`, `oh_bros_status`, `oh_bros_decide`, `oh_bros_artifact`, `oh_bros_report_submit`, `oh_bros_native_ack`) plus the `oh_bros_dashboard` MCP App backed by SQLite WAL (Schema v6) + Fencing Token leases + atomic FIFO `lease_queue`; execution runs as native host-supervised background `oh-bros exec <task_id>` with cross-platform process-tree cleanup (Win32 nested Job Object / POSIX process groups).
-- **4-Layer Orthogonal Multi-Model & Multi-Channel Architecture**: Strictly decouples **Harness / Adapter** (`claude-code`, `codex`, `deepseek-harness`, `generic_cli`, `native`), **Provider Channel** (canonical `channel_key` shared across channel/model circuit breakers, quota buckets, and FIFO concurrency limits), **ModelOption** (version-agnostic 3-layer `flagship | workhorse | fast` Tier routing + true model `family` for cross-family blind review), and **Worker Pool** (configurable `max_global` / `max_per_account` / `per_channel` concurrency).
-- **Declarative Extensibility**: Reuse built-in adapters in `~/.oh-bros/config/custom_agents.yaml` (`adapter: claude-code | codex | deepseek-harness | generic_cli` with fail-closed credential isolation & spawn-time `${env:VAR}` injection) and supplement uncached model slugs for any `(agent_id, provider)` via `model_catalog` in `~/.oh-bros/config/preferences.yaml`.
+- **4-Layer Orthogonal Multi-Model & Multi-Channel Architecture**: Strictly decouples **Harness / Adapter** (`claude-code`, `codex`, `deepseek-harness`, `cursor-agent`, `generic_cli`, `native`), **Provider Channel** (canonical `channel_key` shared across channel/model circuit breakers, quota buckets, and FIFO concurrency limits), **ModelOption** (version-agnostic 3-layer `flagship | workhorse | fast` Tier routing + true model `family` for cross-family blind review), and **Worker Pool** (configurable `max_global` / `max_per_account` / `per_channel` concurrency).
+- **Declarative Extensibility**: Reuse built-in adapters in `~/.oh-bros/config/custom_agents.yaml` (`adapter: claude-code | codex | deepseek-harness | omp | cursor-agent | generic_cli` with fail-closed credential isolation & spawn-time `${env:VAR}` injection) and supplement uncached model slugs for any `(agent_id, provider)` via `model_catalog` in `~/.oh-bros/config/preferences.yaml`.
 - **M2 Quality, Isolation & Safe Integration Pipeline**: Parallel write-scope locks + cross-run overlap warnings, `.oh-bros.yaml` dependency hydration with Python editable false-green guard, baseline differential verification + frozen-test anti-tampering overlay, out-of-scope auto-archive & revert, topological integration worktree merge, sanitized cross-family blind review (`integration` / `workspace_diff` / `task_id`), `clean_base` / `carry_diff` reroute handoff, explicit user-confirmed `oh-bros apply` / `oh-bros rollback` with cross-process repo lock, and Player-Coach soft lifecycle Hook guardrails.
 - **DSH Cordis Isolation**: Per-attempt `--patch <overlay.yml>` isolation with Desktop credential reuse and `oh-bros calibrate dsh` session-resume verification.
+
+## Plugin Skills (`bros-*`)
+
+`oh-bros setup` bundles six `bros-*` skills into the plugin, each with a clear boundary:
+
+- **`bros-orchestrate`** — the default orchestration workflow: discovery, triage, parallel workers / DAGs, evidence adjudication, blind review, and safe delivery for non-trivial or multi-file code changes (trivial ≤50-line low-risk single-file edits stay on the Fast Path).
+- **`bros-review`** — independent cross-family blind code review with three distinct targets: candidate diffs (`review_target="<task_id>"`), direct orchestrator workspace edits (`review_target="workspace_diff"`), and integrated branch diffs (`review_target="integration"`); only a full unsharded `review_target="integration"` review earns the `review_ok` release gate for `oh-bros apply`.
+- **`bros-why`** — historical record investigation (commits, PRs, docs/ADRs) answering *why* code or a decision looks the way it does; separates the direct record from explicitly labeled inferences.
+- **`bros-how`** — strictly read-only runtime architecture walkthroughs and placement/ownership questions, building a senior-engineer mental model (historical rationale redirects to `bros-why`).
+- **`bros-arena`** — best-of-N competing synthesis: N cross-family flagship candidates solve one locked brief (`competing_group`), an independent cross-judge scores them against a strictly hidden rubric, and the orchestrator picks a base, grafts the best losing ideas, and verifies.
+- **`bros-interrogate`** — adversarial multi-agent falsification of designs/RFCs/plans/code changes; every finding is independently verified against real code/execution, dropped claims are counted with reasons, and output is strictly report-only (never satisfies `review_ok`; contrasts with `bros-review`).
+
+On in-place setup/upgrade, obsolete legacy `orchestrate` / `review` skill directories left by older installs are removed automatically (bound to the verified plugin directory; top-level legacy symlink/junction directories are left untouched, and any symlink or junction entry inside a normal legacy directory is unlinked without touching its target).
 
 ## Dashboard (MCP App)
 

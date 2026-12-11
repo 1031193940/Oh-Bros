@@ -1,15 +1,17 @@
 ---
-name: oh-bros-review
+name: bros-review
 description: >-
   Run an independent cross-family blind code review via Oh-Bros. Use when reviewing
   candidate diffs, integrated branch diffs, or workspace diffs containing orchestrator
   edits without author anchoring bias. Don't use for open-ended architecture proposals
-  or multi-file implementation — redirect those to `oh-bros-orchestrate`.
+  or multi-file implementation — redirect those to `bros-orchestrate`. For adversarial
+  design/RFC/architecture falsification or verified-only stress-testing without
+  release-gate binding, use `bros-interrogate`.
 ---
 
 # Oh-Bros Cross-Family Blind Review (v0.5 · High-Speed High-Catch Edition)
 
-> **When NOT to Use**: Do not use `oh-bros-review` for greenfield architecture proposals, RFC design debates, or multi-file feature implementation — redirect those to `oh-bros-orchestrate` (read-only architecture falsification / implementation workflows).
+> **When NOT to Use**: Do not use `bros-review` for greenfield architecture proposals, RFC design debates, or multi-file feature implementation — redirect those to `bros-orchestrate` (read-only architecture falsification / implementation workflows). For adversarial design/RFC/architecture falsification or verified-only stress-testing without release-gate binding, use `bros-interrogate` instead.
 
 1. **Shift-Left Pre-Gate & Target Selection**: First enforce the Shift-Left pre-gate (`should_dispatch_blind_review`) — do NOT dispatch a blind review while deterministic checks are red or while scope, revert, reparse, head-moved, or test-tampering violations remain unresolved. Once deterministic verification is clean (or overlapped with `integrate_batch`), prepare read-only review task(s) via `oh_bros_prepare` with:
    - `role="verify_review"`

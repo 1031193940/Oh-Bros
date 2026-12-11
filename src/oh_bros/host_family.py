@@ -12,13 +12,18 @@ from oh_bros.paths import OhBrosPaths, load_yaml_file, resolve_paths
 
 
 def infer_model_family(model_name: str | None, fallback: str = "unknown") -> str:
-    """Identify the model behind a provider or proxy from its name."""
+    """Identify the model behind a provider or proxy from its name.
+
+    Model-name markers are evaluated before provider markers so a provider or proxy
+    prefix (for example ``vertexai/`` or ``zai/``) can never shadow the model family.
+    """
     name = (model_name or "").strip().casefold()
-    if name in {"openai", "anthropic", "google", "deepseek"}:
+    if name in {"openai", "anthropic", "google", "deepseek", "zhipu", "xai", "qwen", "minimax", "moonshot", "cursor"}:
         return name
-    if "kimi" in name or "moonshot" in name or re.match(r"^k[23](?:\.\d+)?(?:-|$)", name):
+    # Model-name markers first.
+    if "kimi" in name or re.match(r"^k[23](?:\.\d+)?(?:-|$)", name):
         return "moonshot"
-    if "deepseek" in name:
+    if "deepseek-" in name:
         return "deepseek"
     if "claude" in name or re.search(r"(?<![a-z0-9])(?:opus|sonnet|haiku)(?![a-z0-9])", name):
         return "anthropic"
@@ -28,6 +33,29 @@ def infer_model_family(model_name: str | None, fallback: str = "unknown") -> str
         return "openai"
     if "gemini" in name:
         return "google"
+    if "glm-" in name or re.search(r"(?<![a-z0-9])glm(?![a-z0-9])", name):
+        return "zhipu"
+    if "grok" in name:
+        return "xai"
+    if "qwen" in name:
+        return "qwen"
+    if "minimax" in name:
+        return "minimax"
+    if re.search(r"(?<![a-z0-9])composer(?:-[a-z0-9._-]+)?(?![a-z0-9])", name):
+        return "cursor"
+    # Provider markers second, only when no model-name marker matched.
+    if "moonshot" in name:
+        return "moonshot"
+    if "deepseek" in name:
+        return "deepseek"
+    if "zhipu" in name or "bigmodel" in name or re.search(r"(?<![a-z0-9])z-?ai(?![a-z0-9])", name):
+        return "zhipu"
+    if re.search(r"(?<![a-z0-9])x-?ai(?![a-z0-9])", name):
+        return "xai"
+    if "dashscope" in name or "alibaba-coding-plan" in name:
+        return "qwen"
+    if "cursor" in name:
+        return "cursor"
     return fallback
 
 

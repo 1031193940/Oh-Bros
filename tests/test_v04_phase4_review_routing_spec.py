@@ -57,14 +57,14 @@ def test_shipped_review_chain_preserves_workhorse_research() -> None:
     priors = load_priors()
     assert priors["agents"]["native:research"]["default_tier"] == "workhorse"
     assert priors["fallback_chains"]["verify_review"] == [
-        "claude-code", "codex", "native:research", "native:self", "kimi-code", "deepseek-harness",
+        "claude-code", "codex", "native:self", "cursor-agent", "omp", "deepseek-harness", "native:research", "kimi-code",
     ]
 
 
 @pytest.mark.parametrize(("excluded", "expected_id", "family"), [
-    (["openai"], "kimi-code", "moonshot"),
+    (["openai"], "deepseek-harness", "deepseek"),
     (["google"], "codex", "openai"),
-    (["openai", "google"], "kimi-code", "moonshot"),
+    (["openai", "google"], "deepseek-harness", "deepseek"),
 ])
 def test_flagship_review_uses_first_eligible_family(router, excluded, expected_id, family):
     save_yaml_file(router.paths.config_dir / "preferences.yaml", {
@@ -147,7 +147,7 @@ def test_blind_review_pack_instructs_diff_first_bounded_reads(router, tmp_path: 
 
 
 def _review_skill() -> str:
-    return files("oh_bros").joinpath("assets", "plugin", "skills", "review", "SKILL.md").read_text(encoding="utf-8")
+    return files("oh_bros").joinpath("assets", "plugin", "skills", "bros-review", "SKILL.md").read_text(encoding="utf-8")
 
 
 def test_review_skill_instructs_diff_first_bounded_reads() -> None:

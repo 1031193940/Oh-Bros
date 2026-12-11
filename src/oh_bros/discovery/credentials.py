@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import sys
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
@@ -28,12 +29,18 @@ _IDENTITY_DIRECTORIES = {
     "CLAUDE_CONFIG_DIR": (".credentials.json", "settings.json", ".claude.json"),
     "KIMI_CODE_HOME": ("config.toml",),
     "CODEX_HOME": ("auth.json", "config.toml"),
+    "CURSOR_CONFIG_DIR": ("cli-config.json",),
+    "PI_CODING_AGENT_DIR": ("agent.db", "config.yml", "models.yml", "models.db"),
+    "PI_CONFIG_DIR": ("agent/agent.db", "agent/config.yml", "agent/models.yml"),
+    "OMP_DIR": ("agent/agent.db", "agent/config.yml", "agent/models.yml"),
     "DSH_HOME": ("llm-deepseek", "profiles/desktop/cordis.patch.yml", "profiles/headless/cordis.yml"),
 }
 _DEFAULT_IDENTITY_ENV_KEYS = {
     "claude-code": ("CLAUDE_CONFIG_DIR", "AWS_PROFILE", "ANTHROPIC_BASE_URL"),
     "kimi-code": ("KIMI_CODE_HOME",),
+    "omp": ("PI_CODING_AGENT_DIR", "PI_CONFIG_DIR", "OMP_DIR"),
     "codex": ("CODEX_HOME", "OPENAI_BASE_URL", "CODEX_BASE_URL"),
+    "cursor-agent": ("CURSOR_CONFIG_DIR", "CURSOR_API_ENDPOINT"),
     "deepseek-harness": ("DSH_HOME", "DEEPSEEK_BASE_URL", "DSH_BASE_URL"),
 }
 _MODEL_ENV_KEYS = {
@@ -50,12 +57,19 @@ def _real_path(path: str | Path) -> str:
     return os.path.normcase(os.path.realpath(Path(path).expanduser()))
 
 
+def _identity_directory(key: str, value: str) -> Path:
+    path = Path(value).expanduser()
+    return Path.home() / path if key.upper() == "PI_CONFIG_DIR" and not path.is_absolute() else path
+
+
 def credential_metadata_env(
     adapter: str, env_overrides: dict[str, Any] | None = None, *, include_defaults: bool = True,
 ) -> dict[str, str]:
     """Expose non-secret model and identity settings plus markers for credential presence."""
     overrides = {key.upper(): value for key, value in (env_overrides or {}).items()}
     settings = _MODEL_ENV_KEYS | set(_IDENTITY_DIRECTORIES)
+    if adapter == "cursor-agent":
+        settings.update(("APPDATA", "XDG_CONFIG_HOME"))
     env = apply_safe_env_overrides(
         {key: os.environ[key] for key in settings if include_defaults and key in os.environ},
         {key: value for key, value in overrides.items() if key in settings},
@@ -75,7 +89,7 @@ def credential_binding_missing(
     keys = [key for key in _identity_keys(overrides) if key.upper() in _IDENTITY_DIRECTORIES]
     env = apply_safe_env_overrides({}, {key: overrides[key] for key in keys})
     return any(not Path(path).expanduser().exists() for path in credential_paths or []) or any(
-        not env.get(key) or not Path(env[key]).expanduser().is_dir()
+        not env.get(key) or not _identity_directory(key, env[key]).is_dir()
         for key in keys
     )
 
@@ -97,7 +111,7 @@ def derive_account_fingerprint(
     for key in keys:
         value = env.get(key, "")
         if value and key.upper() in _IDENTITY_DIRECTORIES:
-            value = _real_path(value)
+            value = _real_path(_identity_directory(key, value))
         identity.append(f"{key.upper()}={value}")
     return hashlib.sha256(repr(identity).encode("utf-8")).hexdigest()[:10]
 
@@ -106,7 +120,43 @@ def kimi_credential_files(root: Path) -> list[Path]:
     return sorted(path for path in (root / "credentials").glob("*.json") if path.is_file())
 
 
+def resolve_omp_agent_dir(env: Mapping[str, str] | None = None, *, allow_default_paths: bool = True) -> Path | None:
+    settings = os.environ if env is None else env
+    if directory := settings.get("PI_CODING_AGENT_DIR"):
+        return Path(directory).expanduser()
+    if root := settings.get("OMP_DIR"):
+        return Path(root).expanduser() / "agent"
+    if config := settings.get("PI_CONFIG_DIR"):
+        return _identity_directory("PI_CONFIG_DIR", config) / "agent"
+    return Path.home() / ".omp" / "agent" if allow_default_paths else None
+
+
+def resolve_cursor_config_dir(env: Mapping[str, str] | None = None) -> Path:
+    settings = os.environ if env is None else env
+    if directory := settings.get("CURSOR_CONFIG_DIR"):
+        return Path(directory).expanduser()
+    if root := settings.get("XDG_CONFIG_HOME"):
+        return Path(root).expanduser() / "cursor"
+    return Path.home() / ".cursor"
+
+
+def cursor_auth_file(env: Mapping[str, str] | None = None) -> Path:
+    settings = os.environ if env is None else env
+    if sys.platform == "win32":
+        roaming = settings.get("APPDATA") or Path.home() / "AppData" / "Roaming"
+        return Path(roaming) / "Cursor" / "auth.json"
+    if sys.platform == "darwin":
+        return Path.home() / ".cursor" / "auth.json"
+    root = settings.get("XDG_CONFIG_HOME") or Path.home() / ".config"
+    return Path(root).expanduser() / "cursor" / "auth.json"
+
+
 def _candidate_auth_files(agent_id: str) -> list[Path]:
+    if agent_id == "cursor-agent":
+        return [cursor_auth_file(), resolve_cursor_config_dir() / "cli-config.json"]
+    if agent_id == "omp":
+        directory = resolve_omp_agent_dir()
+        return [directory / name for name in ("agent.db", "config.yml", "models.yml")] if directory else []
     home = Path.home()
     if agent_id == "kimi-code":
         root = Path(os.environ.get("KIMI_CODE_HOME") or home / ".kimi-code").expanduser()
@@ -156,7 +206,7 @@ def capture_credential_fingerprint(
         candidates = [Path(path) for path in credential_paths or []]
         for key in identity_keys:
             if identity_env.get(key) and key in _IDENTITY_DIRECTORIES:
-                directory = Path(identity_env[key])
+                directory = _identity_directory(key, identity_env[key])
                 candidates.extend(directory / name for name in _IDENTITY_DIRECTORIES[key])
                 if key == "KIMI_CODE_HOME":
                     candidates.extend(kimi_credential_files(directory.expanduser()))
@@ -167,7 +217,7 @@ def capture_credential_fingerprint(
     for key in identity_keys:
         value = identity_env.get(key, "")
         if value and key in _IDENTITY_DIRECTORIES:
-            value = _real_path(value)
+            value = _real_path(_identity_directory(key, value))
         identity_digest = hashlib.sha256(value.encode("utf-8")).hexdigest()
         hasher.update(f"identity:{key}={identity_digest}\n".encode("utf-8"))
 

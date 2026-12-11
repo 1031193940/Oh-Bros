@@ -18,6 +18,35 @@ from typing import Any, Literal
 APP_NAME = "oh-bros"
 
 
+class _PlatformProxy:
+    """Zero-import shim for `platform.system()`; preserves test monkeypatching."""
+
+    @staticmethod
+    def system() -> str:
+        return "Windows" if (sys.platform == "win32" or os.name == "nt") else sys.platform
+
+
+platform = _PlatformProxy()
+
+
+def user_data_dir(appname: str, appauthor: str | Literal[False] | None = False) -> str:
+    from platformdirs import user_data_dir as _user_data_dir
+
+    return _user_data_dir(appname, appauthor=appauthor)
+
+
+def user_config_dir(appname: str, appauthor: str | Literal[False] | None = False) -> str:
+    from platformdirs import user_config_dir as _user_config_dir
+
+    return _user_config_dir(appname, appauthor=appauthor)
+
+
+def user_cache_dir(appname: str, appauthor: str | Literal[False] | None = False) -> str:
+    from platformdirs import user_cache_dir as _user_cache_dir
+
+    return _user_cache_dir(appname, appauthor=appauthor)
+
+
 # Kept as a frozen dataclass (not NamedTuple) because callers use dataclasses.replace()
 # on OhBrosPaths (for example the UI config router).
 @dataclass(frozen=True)
@@ -38,12 +67,45 @@ def _env_path(key: str) -> Path | None:
     return None
 
 
+def _lexical_path(raw: str) -> Path:
+    """Expand `~` and anchor relative paths without resolving symlinks or folding `'..'`."""
+    expanded = os.path.expanduser(raw.strip())
+    p = Path(expanded)
+    return (p if p.is_absolute() else Path.cwd() / p) if ".." in p.parts else Path(os.path.abspath(expanded))
+
+
 def _env_path_unresolved(key: str) -> Path | None:
     """Resolve an env path to an absolute lexical path without following final symlinks/junctions."""
     raw = os.environ.get(key)
-    if raw and raw.strip():
-        return Path(os.path.abspath(os.path.expanduser(raw.strip())))
-    return None
+    return _lexical_path(raw) if raw and raw.strip() else None
+
+
+def _platform_default_raw(kind: Literal["data", "config", "cache"]) -> str | None:
+    """Return raw OS-default path string via lazy platformdirs, or `None` on Windows/unsupported."""
+    if platform.system() == "Windows":
+        return None
+    resolver = {
+        "data": user_data_dir,
+        "config": user_config_dir,
+        "cache": user_cache_dir,
+    }[kind]
+    try:
+        return resolver(APP_NAME, appauthor=False)
+    except NotImplementedError:
+        return None
+
+
+def resolve_state_dirs_lexical() -> tuple[Path, Path, Path]:
+    """Return `(data_dir, config_dir, cache_dir)` lexically without resolving symlinks or folding `'..'`."""
+    def _default_lex(kind: Literal["data", "config", "cache"]) -> Path:
+        raw = _platform_default_raw(kind)
+        return _lexical_path(raw) if raw is not None else (Path.home() / ".oh-bros" / kind)
+
+    return (
+        _env_path_unresolved("OH_BROS_DATA_DIR") or _env_path_unresolved("PLUGIN_DATA") or _default_lex("data"),
+        _env_path_unresolved("OH_BROS_CONFIG_DIR") or _default_lex("config"),
+        _env_path_unresolved("OH_BROS_CACHE_DIR") or _default_lex("cache"),
+    )
 
 
 def _platform_default(kind: Literal["data", "config", "cache"]) -> Path:
@@ -52,20 +114,8 @@ def _platform_default(kind: Literal["data", "config", "cache"]) -> Path:
     Synthetic ``sys.platform`` values can make platformdirs' Windows backend raise
     ``NotImplementedError``; fall back to the home-relative layout used on Windows.
     """
-    fallback = Path.home() / ".oh-bros" / kind
-    if sys.platform == "win32" or os.name == "nt":
-        return fallback
-    try:
-        from platformdirs import user_cache_dir, user_config_dir, user_data_dir
-
-        resolver = {
-            "data": user_data_dir,
-            "config": user_config_dir,
-            "cache": user_cache_dir,
-        }[kind]
-        return Path(resolver(APP_NAME, appauthor=False)).resolve()
-    except NotImplementedError:
-        return fallback
+    raw = _platform_default_raw(kind)
+    return Path(raw).resolve() if raw is not None else (Path.home() / ".oh-bros" / kind)
 
 
 def resolve_paths() -> OhBrosPaths:
@@ -79,15 +129,26 @@ def resolve_paths() -> OhBrosPaths:
     data_override = _env_path("OH_BROS_DATA_DIR") or _env_path("PLUGIN_DATA")
     config_override = _env_path("OH_BROS_CONFIG_DIR")
     cache_override = _env_path("OH_BROS_CACHE_DIR")
+    raw_cache_override = _env_path_unresolved("OH_BROS_CACHE_DIR")
 
     data_dir = data_override or _platform_default("data")
     config_dir = config_override or _platform_default("config")
-    cache_dir = cache_override or _platform_default("cache")
-    raw_cache_dir = _env_path_unresolved("OH_BROS_CACHE_DIR")
+    if cache_override is not None and raw_cache_override is not None:
+        cache_dir = cache_override
+        raw_cache_dir = raw_cache_override
+    else:
+        raw_user_cache = _platform_default_raw("cache")
+        if raw_user_cache is not None:
+            cache_dir = cache_override or Path(raw_user_cache).resolve()
+            raw_cache_dir = raw_cache_override or _lexical_path(raw_user_cache)
+        else:
+            fallback_cache = Path.home() / ".oh-bros" / "cache"
+            cache_dir = cache_override or fallback_cache
+            raw_cache_dir = raw_cache_override or fallback_cache
 
-    default_wt = _env_path_unresolved("OH_BROS_WORKTREE_ROOT") or ((raw_cache_dir or cache_dir) / "wt")
+    default_wt = _env_path_unresolved("OH_BROS_WORKTREE_ROOT") or (raw_cache_dir / "wt")
 
-    global_plugin_dir = _env_path("OH_BROS_GLOBAL_PLUGIN_DIR") or (
+    global_plugin_dir = _env_path_unresolved("OH_BROS_GLOBAL_PLUGIN_DIR") or (
         Path.home() / ".gemini" / "config" / "plugins" / APP_NAME
     )
 
@@ -119,7 +180,7 @@ def resolve_worktree_root(project_root: Path, paths: OhBrosPaths | None = None) 
     machine_cfg = load_yaml_file(paths.config_dir / "machine.yaml")
     configured = machine_cfg.get("worktree_root")
     if isinstance(configured, str) and configured.strip():
-        return Path(os.path.abspath(os.path.expanduser(configured.strip())))
+        return _lexical_path(configured)
 
     if sys.platform == "win32":
         drive = project_root.resolve().drive
