@@ -55,6 +55,9 @@ _STOP_FAST_PATH_LINE_LIMIT = 50
 _STOP_MAX_PATHSPECS = 64
 _STOP_MAX_BLOCKS = 2
 _STOP_GIT_TIMEOUT_S = 2.5
+_LINE_COUNT_FIRST_CHUNK = 8192
+_LINE_COUNT_CHUNK = 65536
+_LINE_COUNT_SCAN_CAP = 1_048_576
 _RO_SQLITE_TIMEOUT_S = 0.25
 
 
@@ -1119,26 +1122,39 @@ def _run_git_stop(
     )
 
 
-def _count_text_lines_in_file(path: Path) -> int:
+def _count_text_lines_in_file(path: Path, *, max_lines: int | None = None) -> int:
+    """Count text lines in O(1) memory, optionally stopping as soon as `max_lines` is provable.
+
+    A cap on bytes scanned bounds the work for a huge single-line file with no newline: once either the
+    line cap or the byte cap is reached the answer is clamped to `max_lines` (callers only need `> 50`).
+    """
     try:
         st = os.lstat(path)
         if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
             return 0
         if sys.platform == "win32" and (getattr(st, "st_file_attributes", 0) & 0x0400):
             return 0
+        line_count = 0
+        total_bytes = 0
+        last_byte = b""
         with path.open("rb") as stream:
-            data = stream.read()
+            chunk = stream.read(_LINE_COUNT_FIRST_CHUNK)
+            if not chunk or b"\x00" in chunk:
+                return 0
+            while chunk:
+                total_bytes += len(chunk)
+                line_count += chunk.count(b"\n")
+                last_byte = chunk[-1:]
+                if max_lines is not None and (
+                    line_count >= max_lines or total_bytes >= _LINE_COUNT_SCAN_CAP
+                ):
+                    return max_lines
+                chunk = stream.read(_LINE_COUNT_CHUNK)
     except OSError:
         return 0
-    if not data or b"\x00" in data[:8192]:
+    if not last_byte:
         return 0
-    normalized = data.replace(b"\r\n", b"\n")
-    lines = normalized[:-1].split(b"\n") if normalized.endswith(b"\n") else normalized.split(b"\n")
-    return len(lines)
-
-
-def _sum_text_lines(repo_top: Path, pathspecs: list[str]) -> int:
-    return sum(_count_text_lines_in_file(repo_top / rel) for rel in pathspecs)
+    return line_count if last_byte == b"\n" else line_count + 1
 
 
 def _count_git_changed_lines(
@@ -1216,16 +1232,16 @@ def _count_git_changed_lines(
         diff_res = _run_git_stop(repo_top, [*diff_args, "HEAD", "--", *pathspecs])
     except (OSError, subprocess.SubprocessError):
         # A failed diff on a large tracked deletion must still trip review (`> 50`), never report 1.
-        return max(_sum_text_lines(repo_top, pathspecs), stop_floor)
+        return stop_floor
     if diff_res.returncode != 0:
         try:
             head_res = _run_git_stop(repo_top, ["rev-parse", "--verify", "--quiet", "HEAD"])
             sym_res = _run_git_stop(repo_top, ["symbolic-ref", "-q", "HEAD"])
         except (OSError, subprocess.SubprocessError):
-            return max(_sum_text_lines(repo_top, pathspecs), stop_floor)
+            return stop_floor
         if head_res.returncode != 1 or sym_res.returncode != 0:
-            # Committed repo or corrupt metadata: fail closed by counting real text AND the floor.
-            return max(_sum_text_lines(repo_top, pathspecs), stop_floor)
+            # Committed repo or corrupt metadata: fail closed with the stop floor, no file rescan.
+            return stop_floor
         # Genuine unborn HEAD: symbolically on a branch that does not resolve to a commit yet.
         try:
             empty_tree_res = _run_git_stop(
@@ -1233,12 +1249,12 @@ def _count_git_changed_lines(
             )
             empty_tree = (empty_tree_res.stdout or "").strip()
             if empty_tree_res.returncode != 0 or not empty_tree:
-                return max(_sum_text_lines(repo_top, pathspecs), stop_floor)
+                return stop_floor
             diff_res = _run_git_stop(repo_top, [*diff_args, empty_tree, "--", *pathspecs])
         except (OSError, subprocess.SubprocessError):
-            return max(_sum_text_lines(repo_top, pathspecs), stop_floor)
+            return stop_floor
         if diff_res.returncode != 0:
-            return max(_sum_text_lines(repo_top, pathspecs), stop_floor)
+            return stop_floor
 
     total_lines = 0
     for rec in (diff_res.stdout or "").split("\0"):
@@ -1271,10 +1287,10 @@ def _count_git_changed_lines(
         }
         for rel in pathspecs:
             if os.path.normcase(rel) not in tracked_set:
-                total_lines += _count_text_lines_in_file(repo_top / rel)
+                total_lines += _count_text_lines_in_file(repo_top / rel, max_lines=stop_floor)
     else:
         # `git ls-files` failed: never skip untracked files, fail closed with the larger count.
-        total_lines = max(total_lines, _sum_text_lines(repo_top, pathspecs), stop_floor)
+        total_lines = max(total_lines, stop_floor)
 
     return total_lines
 

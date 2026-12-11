@@ -176,6 +176,54 @@ def _read_hydrate_trust(work_dir: Path, core_payload: dict[str, str]) -> dict[st
         return None
     return data
 
+
+def _read_hydrate_link_trust(work_dir: Path) -> tuple[dict[str, str], dict[str, dict[str, Any]]]:
+    """Read Hub-owned link approvals even after the Python stamp/core digest drifted.
+
+    The record lives outside `work_dir`, so workers cannot forge it; every link is re-validated against its
+    exact target + inode identity by the caller before it is honored.
+    """
+    trust_path = _hydrate_trust_path(work_dir)
+    if is_path_within(trust_path, work_dir):
+        return {}, {}
+    try:
+        data = json.loads(trust_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}, {}
+    if not isinstance(data, dict):
+        return {}, {}
+    raw_targets = data.get("allowed_reparse_targets")
+    raw_identities = data.get("allowed_reparse_target_identities")
+    if not isinstance(raw_targets, dict) or not isinstance(raw_identities, dict):
+        return {}, {}
+    targets = {str(k): str(v) for k, v in raw_targets.items()}
+    identities = {str(k): dict(v) for k, v in raw_identities.items() if isinstance(v, dict)}
+    return targets, identities
+
+
+def _write_hydrate_link_trust(
+    work_dir: Path,
+    env_targets: dict[str, str],
+    env_identities: dict[str, dict[str, Any]],
+) -> None:
+    """Persist Hub-approved link metadata without claiming any verified Python-editable state."""
+    trust_path = _hydrate_trust_path(work_dir)
+    if is_path_within(trust_path, work_dir):
+        return  # never write Hub trust records inside a worker-writable worktree
+    data: dict[str, Any] = {}
+    try:
+        existing = json.loads(trust_path.read_text(encoding="utf-8"))
+        if isinstance(existing, dict):
+            data = existing
+    except (OSError, ValueError):
+        pass
+    data["allowed_reparse_targets"] = dict(env_targets)
+    data["allowed_reparse_target_identities"] = dict(env_identities)
+    try:
+        write_text_atomic(trust_path, json.dumps(data, indent=2, ensure_ascii=False))
+    except OSError:
+        pass  # A missing trust record only forces safe cold probes later.
+
 def _hydrate_stamp_payload(
     work_dir: Path,
     contract: ProjectContract,
@@ -1503,6 +1551,12 @@ def hydrate_workspace(
 
     # 6. Record all links inside real hydrated `.venv/`, `node_modules/`, `.oh-bros-cargo-target/`
     #    ONLY when full target identity capture succeeded. A warm hit reuses the walk cached in its stamp.
+    hydration_active = (
+        py_hydration_active
+        or node_hydration_active
+        or any(step.startswith("node:") for step in result.steps_run)
+        or bool(hcfg.custom_commands)
+    )
     if stamp_env_info is not None:
         env_targets, env_identities = stamp_env_info
     else:
@@ -1514,18 +1568,11 @@ def hydrate_workspace(
         # targets; never promote an unverified external link into the result or the Hub trust record.
         # With NO hydration active (bare worktree), preserve the historical behavior of recording the
         # pre-spawn baseline links returned by `_collect_env_reparse_info` as-is.
-        hydration_active = (
-            py_hydration_active
-            or node_hydration_active
-            or any(step.startswith("node:") for step in result.steps_run)
-            or bool(hcfg.custom_commands)
-        )
         venv_installed = "python:uv_sync" in result.steps_run
         node_installed = any(step.startswith("node:") for step in result.steps_run)
-        recorded_targets = (trust_data or {}).get("allowed_reparse_targets")
-        recorded_identities = (trust_data or {}).get("allowed_reparse_target_identities")
-        recorded_targets = recorded_targets if isinstance(recorded_targets, dict) else {}
-        recorded_identities = recorded_identities if isinstance(recorded_identities, dict) else {}
+        # Hub-owned approvals survive Python stamp drift (e.g. a lockfile change forces a cold uv sync but
+        # must not revoke an external store link that still matches its exact target + inode identity).
+        recorded_targets, recorded_identities = _read_hydrate_link_trust(work_dir)
         for rel in list(env_targets) if hydration_active else []:
             ident = env_identities.get(rel)
             if ident is None:
@@ -1598,6 +1645,12 @@ def hydrate_workspace(
             editable_verified_sources=editable_verified_sources,
             env_reparse_info=(env_targets, env_identities),
         )
+    elif hydration_active and not reused_worktree and (
+        any(step.startswith("node:") for step in result.steps_run) or bool(hcfg.custom_commands)
+    ):
+        # Pure Node/custom slots have no Python stamp to piggyback on; persist their Hub-approved external
+        # store links so a warm slot reuse does not silently drop them on the next filtering pass.
+        _write_hydrate_link_trust(work_dir, env_targets, env_identities)
 
     # Persist manifest OUTSIDE worktree so it never pollutes git diff
     manifest_path = attempt_dir / "hydration_manifest.json"

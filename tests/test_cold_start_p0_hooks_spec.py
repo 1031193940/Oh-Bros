@@ -390,6 +390,36 @@ def test_stop_line_count_fails_closed_on_git_errors(
     assert result == expected
 
 
+def test_stop_line_count_streams_bounded_and_never_rescans_on_git_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from oh_bros import hooks_cmd
+
+    huge = tmp_path / "huge.py"
+    huge.write_text("x" * (hooks_cmd._LINE_COUNT_SCAN_CAP + 1024), encoding="utf-8")
+    assert hooks_cmd._count_text_lines_in_file(huge, max_lines=51) == 51  # byte cap stops a no-newline file
+    assert hooks_cmd._count_text_lines_in_file(huge) == 1
+    many = tmp_path / "many.py"
+    many.write_text("line\n" * 100, encoding="utf-8")
+    assert hooks_cmd._count_text_lines_in_file(many, max_lines=51) == 51
+    assert hooks_cmd._count_text_lines_in_file(many) == 100
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    source = repo / "a.py"
+    source.write_text("x = 1\n" * 4, encoding="utf-8")
+
+    def timeout(*args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        raise subprocess.TimeoutExpired(["git"], 1)
+
+    monkeypatch.setattr(hooks_cmd, "_run_git_stop", timeout)
+    monkeypatch.setattr(
+        hooks_cmd, "_count_text_lines_in_file",
+        lambda *a, **kw: pytest.fail("a Git error must fail closed without rescanning files"),
+    )
+    assert hooks_cmd._count_git_changed_lines([str(source)], str(repo), repo_top=repo) == 51
+
+
 @pytest.mark.skipif(shutil.which("git") is None, reason="git is required")
 def test_stop_line_count_counts_staged_and_untracked_on_unborn_head(tmp_path: Path) -> None:
     from oh_bros import hooks_cmd

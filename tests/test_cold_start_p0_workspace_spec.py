@@ -606,6 +606,66 @@ def test_hydrate_uv_sync_does_not_authorize_pre_existing_external_venv_link(
     assert ".venv/site-packages/borrowed" not in trust["allowed_reparse_targets"]
 
 
+def test_hydrate_hub_link_trust_survives_python_stamp_drift(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    work = _fake_python_workspace(tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    link = work / ".venv/site-packages/approved"
+    monkeypatch.setattr(hydrate, "resolve_paths", lambda: SimpleNamespace(cache_dir=tmp_path / "cache"))
+    monkeypatch.setattr(hydrate.shutil, "which", lambda name: "fixture-uv" if name == "uv" else None)
+
+    def fake_run(argv, *, cwd, **kwargs):
+        if not os.path.lexists(Path(cwd) / ".venv/site-packages/approved"):
+            _directory_link(link, outside)  # `uv sync` creates the external store link on the cold run
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(hydrate, "_run_cmd", fake_run)
+    monkeypatch.setattr(hydrate, "verify_python_editable_root", lambda *a, **kw: (True, "ok"))
+    args = dict(work_dir=work, project_root=work, attempt_dir=tmp_path / "attempt", read_only=False,
+                contract=ProjectContract())
+
+    first = hydrate.hydrate_workspace(**args)
+    assert first.ok and ".venv/site-packages/approved" in first.allowed_reparse_targets
+    trust = json.loads(hydrate._hydrate_trust_path(work).read_text(encoding="utf-8"))
+    assert ".venv/site-packages/approved" in trust["allowed_reparse_targets"]
+
+    put(work / "uv.lock", "lock-v2")  # core_digest drift forces a cold uv sync (no warm hit)
+    drifted = hydrate.hydrate_workspace(**args)
+    assert drifted.ok and drifted.steps_run[0] == "python:uv_sync"
+    assert ".venv/site-packages/approved" in drifted.allowed_reparse_targets
+
+
+def test_hydrate_custom_command_persists_external_link_trust_for_warm_reuse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    work = _fake_python_workspace(tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    created = {"done": False}
+
+    def fake_run(argv, *, cwd, **kwargs):
+        if not created["done"]:
+            created["done"] = True
+            _directory_link(Path(cwd) / "node_modules" / "store", outside)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(hydrate, "resolve_paths", lambda: SimpleNamespace(cache_dir=tmp_path / "cache"))
+    monkeypatch.setattr(hydrate, "_run_cmd", fake_run)
+    cfg = ProjectContract.model_validate({"hydration": {"mode": "custom", "custom_commands": ["echo ok"]}})
+    args = dict(work_dir=work, project_root=work, attempt_dir=tmp_path / "attempt", read_only=False, contract=cfg)
+
+    first = hydrate.hydrate_workspace(**args)
+    assert first.ok and "node_modules/store" in first.allowed_reparse_targets
+    trust = json.loads(hydrate._hydrate_trust_path(work).read_text(encoding="utf-8"))
+    assert "node_modules/store" in trust["allowed_reparse_targets"]
+
+    second = hydrate.hydrate_workspace(**args)  # the command no longer touches the link
+    assert second.ok and second.steps_run == ["custom:echo ok"]
+    assert "node_modules/store" in second.allowed_reparse_targets
+
+
 def test_hydrate_node_install_cannot_authorize_venv_link_changed_after_uv_sync(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -896,6 +956,61 @@ def test_pool_release_stamp_lets_same_base_acquire_skip_reset(
     acquired = pool.acquire(repo_root=repo, base_commit="base", target_dir=tmp_path / "unused")
     assert acquired == (slot, True)
     assert resets == []
+
+
+def test_pool_clean_stamp_binds_tree_digest_and_legacy_marker_forces_reset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo, bucket = tmp_path / "repo", tmp_path / "bucket"
+    repo.mkdir()
+    slot, _ = _slot_with_detached_head(bucket, "slot-digest", "base")
+    monkeypatch.setattr(worktree_pool, "_pool_bucket", lambda *a, **kw: bucket)
+    pool = worktree_pool.WorktreePool()
+    pool.max_pool = 1
+    pool._write_clean_stamp(bucket, slot, "base")
+    stamp = json.loads(pool._clean_stamp_path(bucket, slot).read_text(encoding="utf-8"))
+    assert isinstance(stamp["tree_digest"], str) and stamp["tree_digest"]
+    assert pool._clean_stamp_matches(bucket, slot, "base") is True
+    put(slot / "nested/.git/HEAD", "ref: refs/heads/hostile\n")
+    assert pool._clean_stamp_matches(bucket, slot, "base") is False  # a nested `.git` is never skipped
+
+    monkeypatch.setattr(pool, "_clean_stamp_matches", lambda *a, **kw: True)
+    put(slot / worktree_pool._LEGACY_MARKER, "stale")
+    generation = pool._write_lock(pool._lock_path(bucket, slot), None, lease_mode="pid")
+    monkeypatch.setattr(pool, "_claim_free_slot", lambda *a, **kw: [(slot, generation)])
+    resets: list[Path] = []
+    monkeypatch.setattr(pool, "_reset_pooled_worktree", lambda *a, **kw: resets.append(a[0]) or True)
+    assert pool.acquire(repo_root=repo, base_commit="base", target_dir=tmp_path / "unused") == (slot, True)
+    assert resets == [slot]  # a legacy busy marker forces a reset even with a matching clean stamp
+    assert not (slot / worktree_pool._LEGACY_MARKER).exists()
+
+
+def test_pool_reset_timeout_and_release_exception_never_leak_maintenance_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pool = worktree_pool.WorktreePool()
+
+    def timeout(cwd: Path, args: list[str], timeout: float = 30.0) -> subprocess.CompletedProcess[str]:
+        raise subprocess.TimeoutExpired(args, 1)
+
+    monkeypatch.setattr(worktree_pool, "_run_git", timeout)
+    assert pool._reset_pooled_worktree(tmp_path / "slot", "base") is False
+
+    repo, bucket = tmp_path / "repo", tmp_path / "bucket"
+    repo.mkdir()
+    slot, _ = _slot_with_detached_head(bucket, "slot-lock", "base")
+    monkeypatch.setattr(worktree_pool, "_pool_bucket", lambda *a, **kw: bucket)
+    lock = pool._lock_path(bucket, slot)
+    generation = pool._write_lock(lock, None, lease_mode="pid")
+    pool._acquired[pool._slot_key(slot)] = (None, generation)
+
+    def explode(*args: object, **kwargs: object) -> bool:
+        raise RuntimeError("unexpected reset failure")
+
+    monkeypatch.setattr(pool, "_reset_pooled_worktree", explode)
+    with pytest.raises(RuntimeError):
+        pool.release(repo_root=repo, work_dir=slot, base_commit="base")
+    assert not lock.exists()  # `finally` always releases the maintenance PID lock
 
 
 def test_pool_acquire_clears_clean_stamp_so_dead_borrower_reset_drops_dirty_files(

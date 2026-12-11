@@ -11,6 +11,8 @@ import json
 import os
 import shutil
 import sqlite3
+import stat
+import subprocess
 import threading
 import time
 import uuid
@@ -231,6 +233,53 @@ def load_max_worktree_pool(paths: OhBrosPaths | None) -> int:
     return max(0, min(val, 64))
 
 
+def _is_link_stat(st: os.stat_result) -> bool:
+    """True for symlinks/reparse points even when the platform reports `S_IFDIR` for a junction."""
+    return stat.S_ISLNK(st.st_mode) or bool(
+        IS_WINDOWS and (getattr(st, "st_file_attributes", 0) & 0x0400)
+    )
+
+
+def _worktree_tree_digest(slot: Path, *, max_entries: int = 20000) -> str | None:
+    """Zero-spawn SHA-256 over the paths `git clean -ffdx` can remove/modify in `slot`.
+
+    Top-level `.git` and kept env dirs are skipped (they survive a reset), but an untracked *nested*
+    `.git` is hashed, so a clean stamp can never hide a hostile embedded repository. Any scan error or
+    more than `max_entries` entries fails closed with `None`.
+    """
+    hasher = hashlib.sha256()
+    entry_count = 0
+    stack: list[tuple[Path, str]] = [(slot, "")]
+    try:
+        while stack:
+            directory, prefix = stack.pop()
+            with os.scandir(directory) as scanned:
+                entries = sorted(scanned, key=lambda entry: entry.name)
+            for entry in entries:
+                if not prefix and entry.name == ".git":
+                    continue
+                st = entry.stat(follow_symlinks=False)
+                if entry.name in _KEEP_EXCLUDES and entry.is_dir(follow_symlinks=False) and not _is_link_stat(st):
+                    continue
+                entry_count += 1
+                if entry_count > max_entries:
+                    return None
+                rel = f"{prefix}{entry.name}"
+                hasher.update(rel.encode("utf-8", "surrogatepass"))
+                hasher.update(b"\0")
+                for value in (st.st_mode, st.st_size, st.st_mtime_ns):
+                    hasher.update(str(value).encode("ascii"))
+                    hasher.update(b"\0")
+                if _is_link_stat(st):
+                    hasher.update(os.readlink(entry.path).encode("utf-8", "surrogatepass"))
+                    hasher.update(b"\0")
+                elif stat.S_ISDIR(st.st_mode):
+                    stack.append((Path(entry.path), rel + "/"))
+        return hasher.hexdigest()
+    except (OSError, ValueError):
+        return None
+
+
 class WorktreePool:
     """Manages reusable hydrated Git worktrees keyed by `(repo_hash, lockfile_digest)`."""
 
@@ -294,11 +343,16 @@ class WorktreePool:
 
     def _write_clean_stamp(self, bucket: Path, slot: Path, base_commit: str) -> None:
         """Record that `slot` was reset AND cleaned to `base_commit` (validated against live HEAD on acquire)."""
+        tree_digest = _worktree_tree_digest(slot)
+        if tree_digest is None:
+            self._remove_clean_stamp(bucket, slot)
+            return
         head = self._worktree_head(slot)
         payload = {
             "base_commit": str(base_commit),
             "head": head or "",
             "clean": True,
+            "tree_digest": tree_digest,
             "pid": os.getpid(),
             "cleaned_at": time.time(),
         }
@@ -338,6 +392,11 @@ class WorktreePool:
         head = self._worktree_head(slot)
         stamp_head = str(data.get("head") or "")
         if not head or not stamp_head:
+            return False
+        tree_digest = data.get("tree_digest")
+        if not isinstance(tree_digest, str) or not tree_digest:
+            return False
+        if _worktree_tree_digest(slot) != tree_digest:
             return False
         expected = str(base_commit).casefold()
         return head.casefold() == expected and stamp_head.casefold() == expected
@@ -517,8 +576,13 @@ class WorktreePool:
                         self._ambiguous_slots.add(resolved_entry)
                         if self._prior_slot_generations.get(resolved_entry, 0) < 1:
                             self._prior_slot_generations[resolved_entry] = 1
-                    (entry / _LEGACY_MARKER).unlink(missing_ok=True)
-                    clean_hit = self._clean_stamp_matches(bucket, entry, base_commit)
+                    legacy_marker_existed = os.path.lexists(entry / _LEGACY_MARKER)
+                    if legacy_marker_existed:
+                        (entry / _LEGACY_MARKER).unlink(missing_ok=True)
+                    # A stale cross-process busy marker means the tree state is not trustworthy even if a
+                    # clean stamp still matches: always reset so a tracked marker is restored and an
+                    # untracked one is removed by `git clean`.
+                    clean_hit = not legacy_marker_existed and self._clean_stamp_matches(bucket, entry, base_commit)
                     # Invalidate the stamp BEFORE lending: a dirty borrower that dies without releasing
                     # must not leave a stamp that makes the next borrower skip its reset. If it cannot
                     # be removed, the slot is unverifiable/broken and must never be handed out.
@@ -807,27 +871,28 @@ class WorktreePool:
 
         # From here on a concurrent borrower cannot claim the slot: its lock is a live maintenance PID lock.
         destroyed = False
-        reset_ok = False
-        if os.path.lexists(work_dir):
-            if poisoned:
-                self._remove_clean_stamp(bucket, work_dir)
-                self._destroy_worktree(repo_root, work_dir)
-                destroyed = True
-            else:
-                reset_ok = self._reset_pooled_worktree(work_dir, base_commit)
-                if not reset_ok:
+        try:
+            if os.path.lexists(work_dir):
+                if poisoned:
                     self._remove_clean_stamp(bucket, work_dir)
                     self._destroy_worktree(repo_root, work_dir)
                     destroyed = True
                 else:
-                    # Persisted under `_locks` (outside the worktree) so `git clean` cannot erase it.
-                    self._write_clean_stamp(bucket, work_dir, base_commit)
-
-        with self._bucket_mutex(bucket):
-            current = self._read_lock(lock)
-            if current is not None and maint_gen is not None and current.get("generation") == maint_gen:
-                if not destroyed or not os.path.lexists(work_dir):
-                    lock.unlink(missing_ok=True)
+                    if not self._reset_pooled_worktree(work_dir, base_commit):
+                        self._remove_clean_stamp(bucket, work_dir)
+                        self._destroy_worktree(repo_root, work_dir)
+                        destroyed = True
+                    else:
+                        # Persisted under `_locks` (outside the worktree) so `git clean` cannot erase it.
+                        self._write_clean_stamp(bucket, work_dir, base_commit)
+        finally:
+            # ALWAYS release the maintenance PID lock, even if an unexpected exception escapes the
+            # reset/destroy path: a leaked lock would make the slot permanently unreclaimable.
+            with self._bucket_mutex(bucket):
+                current = self._read_lock(lock)
+                if current is not None and maint_gen is not None and current.get("generation") == maint_gen:
+                    if not destroyed or not os.path.lexists(work_dir):
+                        lock.unlink(missing_ok=True)
         return True
 
     def _reset_pooled_worktree(self, wt: Path, base_commit: str) -> bool:
@@ -835,31 +900,37 @@ class WorktreePool:
         # `reset --hard` is redundant and was two extra Git spawns per pooled reset.
         # Pin `core.hooksPath`: a repo `post-checkout` hook must NEVER run during a pooled reset (it could
         # rewrite a tracked file AFTER checkout but BEFORE the `.clean.json` stamp records the tree clean).
-        r1 = _run_git(wt, ["-c", f"core.hooksPath={os.devnull}", "checkout", "--force", "--detach", base_commit])
-        if r1.returncode != 0:
+        try:
+            r1 = _run_git(
+                wt, ["-c", f"core.hooksPath={os.devnull}", "checkout", "--force", "--detach", base_commit]
+            )
+            if r1.returncode != 0:
+                return False
+            # `-ffdx` (double force) also removes untracked NESTED Git repositories; plain `-fdx` refuses
+            # to delete embedded repos, leaving hostile `.git` dirs in a slot that is then stamped clean.
+            clean_args = ["clean", "-ffdx"]
+            for ex in _KEEP_EXCLUDES:
+                clean_args.extend(["-e", ex])
+            r2 = _run_git(wt, clean_args)
+            if r2.returncode != 0:
+                return False
+            # `git clean` does not descend into an initialized submodule, so a dirty submodule survives both
+            # commands above. Never stamp such a slot clean: release destroys it instead of pooling it.
+            r3 = _run_git(wt, ["status", "--porcelain", "--untracked-files=no", "--ignore-submodules=none"])
+            if r3.returncode != 0 or (r3.stdout or "").strip():
+                return False
+            # Even a clean initialized submodule may retain ignored build artifacts that neither `git clean`
+            # nor `git status` reports. `submodule status` prefixes uninitialized entries with `-`.
+            r4 = _run_git(wt, ["submodule", "status", "--recursive"])
+            if r4.returncode != 0:
+                return False
+            return not any(
+                line.strip() and not line.strip().startswith("-")
+                for line in (r4.stdout or "").splitlines()
+            )
+        except (OSError, subprocess.SubprocessError):
+            # A timeout/launch failure must never leak the maintenance PID lock through an exception.
             return False
-        # `-ffdx` (double force) also removes untracked NESTED Git repositories; plain `-fdx` refuses
-        # to delete embedded repos, leaving hostile `.git` dirs in a slot that is then stamped clean.
-        clean_args = ["clean", "-ffdx"]
-        for ex in _KEEP_EXCLUDES:
-            clean_args.extend(["-e", ex])
-        r2 = _run_git(wt, clean_args)
-        if r2.returncode != 0:
-            return False
-        # `git clean` does not descend into an initialized submodule, so a dirty submodule survives both
-        # commands above. Never stamp such a slot clean: release destroys it instead of pooling it.
-        r3 = _run_git(wt, ["status", "--porcelain", "--untracked-files=no", "--ignore-submodules=none"])
-        if r3.returncode != 0 or (r3.stdout or "").strip():
-            return False
-        # Even a clean initialized submodule may retain ignored build artifacts that neither `git clean`
-        # nor `git status` reports. `submodule status` prefixes uninitialized entries with `-`.
-        r4 = _run_git(wt, ["submodule", "status", "--recursive"])
-        if r4.returncode != 0:
-            return False
-        return not any(
-            line.strip() and not line.strip().startswith("-")
-            for line in (r4.stdout or "").splitlines()
-        )
 
     def _destroy_worktree(self, repo_root: Path, work_dir: Path) -> None:
         _run_git(repo_root, ["worktree", "remove", "--force", str(work_dir)])
