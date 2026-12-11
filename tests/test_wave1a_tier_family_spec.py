@@ -47,7 +47,7 @@ from oh_bros.storage.sqlite_ledger import Ledger
 @pytest.fixture()
 def spec_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> OhBrosPaths:
     """Hermetic Oh-Bros roots with every built-in CLI locator returning nothing."""
-    for name in ("locate_claude_code", "locate_codex", "locate_deepseek_harness", "locate_kimi_code"):
+    for name in ("locate_claude_code", "locate_codex", "locate_deepseek_harness", "locate_kimi_code", "locate_omp"):
         monkeypatch.setattr(engine_module, name, lambda *_args, **_kwargs: [])
     if hasattr(engine_module, "_quick_windows_codex_candidates"):
         monkeypatch.setattr(engine_module, "_quick_windows_codex_candidates", lambda *_args, **_kwargs: [])

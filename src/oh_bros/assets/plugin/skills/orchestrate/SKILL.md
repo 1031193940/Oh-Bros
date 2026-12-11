@@ -3,7 +3,7 @@ name: oh-bros-orchestrate
 description: >-
   Orchestrate multi-agent software engineering tasks via Oh-Bros. Use whenever a
   task benefits from discovering available coding agents (Claude Code, Codex,
-  DeepSeek Harness, Kimi Code, native subagents), splitting work by agent
+  DeepSeek Harness, Kimi Code, Oh My Pi (`omp`), native subagents), splitting work by agent
   strengths, running isolated parallel workers or autonomous DAGs, and
   synthesizing evidence-backed decisions. Don't use for trivial single-file edits
   (<=50 lines, low risk), pure Q&A, or standalone diff review (use

@@ -306,6 +306,14 @@ class Router:
         ):
             return "kimi-code shell tools require worktree_unconfined in write mode"
 
+        if (
+            (agent.agent_id == "omp" or agent.adapter == "omp")
+            and brief.access == AccessMode.WRITE
+            and brief.requires_shell
+            and sandbox_mode != SANDBOX_WORKTREE_UNCONFINED
+        ):
+            return "omp shell tools require worktree_unconfined in write mode"
+
         probe = agent.mode_probes.get(mode)
         if (
             brief.requires_shell

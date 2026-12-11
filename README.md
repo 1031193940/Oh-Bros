@@ -1,6 +1,6 @@
 # Oh-Bros
 
-**Oh-Bros** (`oh-bros` / `oh-bros-mcp`) is a cross-platform, zero-daemon multi-agent orchestration toolkit (MCP Server + CLI + Antigravity Plugin) that enables a primary orchestrator (such as Antigravity) to dynamically discover, route, supervise, verify, and collaborate with heterogeneous local & remote coding agents (**Claude Code**, **Codex**, **DeepSeek Harness**, native subagents, and custom CLI/ACP adapters).
+**Oh-Bros** (`oh-bros` / `oh-bros-mcp`) is a cross-platform, zero-daemon multi-agent orchestration toolkit (MCP Server + CLI + Antigravity Plugin) that enables a primary orchestrator (such as Antigravity) to dynamically discover, route, supervise, verify, and collaborate with heterogeneous local & remote coding agents (**Claude Code**, **Codex**, **DeepSeek Harness**, **Kimi Code**, **Oh My Pi (`omp`)** with GLM / Zhipu (`zhipu`), native subagents, and custom CLI/ACP adapters).
 
 ## Quick Install & Setup
 

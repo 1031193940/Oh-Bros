@@ -34,7 +34,7 @@ _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
 _SHORT_C_FLAG_RE = re.compile(r"^-[a-z]*c$", re.IGNORECASE)
 _ABS_OR_REL_PATH_PREFIX_RE = re.compile(r"^(?:[A-Za-z]:[/\\]|\\\\|/|\.\.?[/\\])")
 
-_BLOCKED_CLIS = frozenset({"claude", "codex", "dsh", "deepseek-harness", "kimi", "kimi-code"})
+_BLOCKED_CLIS = frozenset({"claude", "codex", "dsh", "deepseek-harness", "kimi", "kimi-code", "omp"})
 _UV_RUN_VALUE_FLAGS = frozenset({
     "--directory", "--project", "--python", "--with", "--with-editable", "--with-requirements",
     "--extra", "--group", "--only-group", "--env-file", "--index", "--index-url", "--extra-index-url",

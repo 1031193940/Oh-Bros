@@ -103,6 +103,7 @@ _LOGIN_ARGV: dict[str, tuple[list[str], str]] = {
     "claude-code": (["auth", "login"], "claude auth login"),
     "codex": (["login"], "codex login"),
     "kimi-code": (["login"], "kimi login"),
+    "omp": (["login"], "omp login"),
 }
 _NPM_LOGIN_ENTRIES = {
     "codex": {"@openai/codex/bin/codex.js", "codex/bin/codex.js"},
@@ -734,7 +735,7 @@ def _agent_api_key_mode(env: dict[str, str]) -> bool:
 def _manual_binding_reason(adapter: str | None, config: dict[str, Any], env: dict[str, str]) -> str | None:
     if _agent_api_key_mode(env):
         return "api_key_or_unsupported"
-    home_key = {"codex": "CODEX_HOME", "kimi-code": "KIMI_CODE_HOME", "claude-code": "CLAUDE_CONFIG_DIR"}.get(adapter or "")
+    home_key = {"codex": "CODEX_HOME", "kimi-code": "KIMI_CODE_HOME", "omp": "PI_CODING_AGENT_DIR", "claude-code": "CLAUDE_CONFIG_DIR"}.get(adapter or "")
     if _credential_paths(config) and not any(
         key.upper() == home_key and env_override_has_value(key, value) for key, value in env.items()
     ):
@@ -803,6 +804,8 @@ def _config_guide_zh(adapter: str | None) -> str:
         return "请在独立终端运行 codex login 完成登录；也可配置 OPENAI_API_KEY。"
     if adapter == "kimi-code":
         return "请在独立终端运行 kimi login 完成登录；也可配置 KIMI_API_KEY。"
+    if adapter == "omp":
+        return "运行 `omp login`（如 `omp login zhipu-coding-plan`）或在 `PI_CODING_AGENT_DIR` 中配置模型凭证。"
     if adapter == "deepseek-harness":
         return "请配置 DEEPSEEK_API_KEY 或完善 deepseek-harness 桌面配置后重新检测。"
     return "请在 custom_agents.yaml 中为该智能体配置凭证环境变量后重新检测。"
@@ -2327,8 +2330,16 @@ def launch_agent_login(agent_id: Any, *, paths: OhBrosPaths | None = None) -> di
         argv = _resolve_login_argv(record, login_args)
         if argv is None:
             return _manual_login_guide(record, adapter, env, paths, "binary_not_trusted")
-        child_env = apply_safe_env_overrides(dict(os.environ), env, adapter_kind=adapter,
-                                             strip_inherited_auth=bool(credential_paths) or any(is_identity_env_key(k) for k in env))
+        isolate = bool(credential_paths) or any(is_identity_env_key(k) for k in env)
+        if adapter == "omp":
+            from oh_bros.adapters.omp import build_omp_env
+
+            # Keep the login console interactive (no PI_NO_PTY) while neutralizing an
+            # absolute PI_CONFIG_DIR and isolating any bound custom omp identity.
+            child_env = build_omp_env(os.environ, env, strip_inherited_auth=isolate, set_no_pty=False)
+        else:
+            child_env = apply_safe_env_overrides(dict(os.environ), env, adapter_kind=adapter,
+                                                 strip_inherited_auth=isolate)
         cwd = paths.data_dir if paths.data_dir.is_dir() else Path(tempfile.gettempdir())
         try:
             if os.name == "nt":

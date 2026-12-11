@@ -375,6 +375,28 @@ def locate_kimi_code(machine_cfg: dict[str, Any]) -> list[BinaryCandidate]:
     return _dedupe_candidates(out)
 
 
+def locate_omp(machine_cfg: dict[str, Any]) -> list[BinaryCandidate]:
+    out = _locate_from_machine_override("omp", machine_cfg)
+    names = ["omp.exe", "omp"] if IS_WINDOWS else ["omp"]
+    out.extend(_locate_on_path(names))
+    directories = []
+    if install := os.environ.get("PI_INSTALL_DIR"):
+        directories.append(Path(install).expanduser())
+    if IS_WINDOWS and (local := os.environ.get("LOCALAPPDATA")):
+        directories.append(Path(local) / "omp")
+    directories.append(Path.home() / ".local" / "bin")
+    if not IS_WINDOWS:
+        directories.extend([Path("/opt/homebrew/bin"), Path("/usr/local/bin")])
+    for directory in directories:
+        for name in names:
+            path = directory / name
+            if path.is_file():
+                ok, error = _check_accessible(path)
+                out.append(BinaryCandidate(path=str(path), source="known", entry_type=_entry_type_for(path),
+                                           accessible=ok, error=error))
+    return _dedupe_candidates(out)
+
+
 def locate_deepseek_harness(machine_cfg: dict[str, Any]) -> list[BinaryCandidate]:
     out = _locate_from_machine_override("deepseek-harness", machine_cfg)
     out.extend(_locate_on_path(["dsh", "deepseek-harness"]))

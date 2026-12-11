@@ -2741,6 +2741,26 @@ def kimi_project_config_preflight(
     return FailureKind.PERMISSION_BLOCKED, "Repository Kimi agents or MCP config require kimi.allow_project_config in machine.yaml."
 
 
+def omp_project_config_preflight(
+    work_dir: Path, *, paths: OhBrosPaths | None = None, machine_cfg: dict[str, Any] | None = None,
+    agent_id: str = "omp",
+) -> tuple[FailureKind, str] | None:
+    if agent_id != "omp":
+        return None
+    root = work_dir / ".omp"
+    if not ((root / "mcp.json").exists() or (root / "extensions").is_dir()):
+        return None
+    if machine_cfg is None:
+        machine_cfg = load_yaml_file((paths or resolve_paths()).config_dir / "machine.yaml")
+    config = machine_cfg.get("omp")
+    if isinstance(config, dict) and config.get("allow_project_config") is True:
+        return None
+    return (
+        FailureKind.PERMISSION_BLOCKED,
+        "Repository omp extensions or MCP config require omp.allow_project_config in machine.yaml.",
+    )
+
+
 def _session_has_write_provenance(ledger: Ledger, task_row: dict[str, Any], session_id: str) -> bool:
     """Return True if `task_row` or any ledger task bound to `session_id` ran with WRITE access (fail-closed)."""
     if task_row.get("worktree_path"):
@@ -3706,6 +3726,9 @@ def _run_claimed_attempt(
 
     for _spawn_round in range(max(3, brief.max_inner_heal + 2)):
         blocked = kimi_project_config_preflight(ws.work_dir, paths=paths, agent_id=adapter_kind)
+        if blocked:
+            return reject_invocation(*blocked)
+        blocked = omp_project_config_preflight(ws.work_dir, paths=paths, agent_id=adapter_kind)
         if blocked:
             return reject_invocation(*blocked)
         if (

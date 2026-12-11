@@ -1,7 +1,7 @@
 {
   "name": "oh-bros",
   "displayName": "Oh-Bros",
-  "version": "0.5.5",
+  "version": "0.5.6",
   "description": "Dynamic multi-agent orchestration workflow letting Antigravity discover, route, supervise, and cross-review work across Claude Code, Codex, DeepSeek Harness, and extensible coding agents.",
   "suggestedPrompts": [
     "Discover all available coding agents and check their readiness",

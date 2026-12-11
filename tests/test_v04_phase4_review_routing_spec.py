@@ -57,14 +57,14 @@ def test_shipped_review_chain_preserves_workhorse_research() -> None:
     priors = load_priors()
     assert priors["agents"]["native:research"]["default_tier"] == "workhorse"
     assert priors["fallback_chains"]["verify_review"] == [
-        "claude-code", "codex", "native:research", "native:self", "kimi-code", "deepseek-harness",
+        "claude-code", "codex", "native:self", "omp", "deepseek-harness", "native:research", "kimi-code",
     ]
 
 
 @pytest.mark.parametrize(("excluded", "expected_id", "family"), [
-    (["openai"], "kimi-code", "moonshot"),
+    (["openai"], "deepseek-harness", "deepseek"),
     (["google"], "codex", "openai"),
-    (["openai", "google"], "kimi-code", "moonshot"),
+    (["openai", "google"], "deepseek-harness", "deepseek"),
 ])
 def test_flagship_review_uses_first_eligible_family(router, excluded, expected_id, family):
     save_yaml_file(router.paths.config_dir / "preferences.yaml", {

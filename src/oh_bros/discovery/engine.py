@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import threading
 import time
@@ -14,7 +15,7 @@ import uuid
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from importlib import resources
 from pathlib import Path
 from typing import Any
@@ -51,6 +52,7 @@ from oh_bros.discovery.credentials import (
     credential_metadata_env,
     derive_account_fingerprint,
     kimi_credential_files,
+    resolve_omp_agent_dir,
 )
 from oh_bros.discovery.locators import (
     IS_WINDOWS,
@@ -63,6 +65,7 @@ from oh_bros.discovery.locators import (
     locate_custom_cli,
     locate_deepseek_harness,
     locate_kimi_code,
+    locate_omp,
 )
 from oh_bros.execution.process_tree import spawn_managed_process
 from oh_bros.execution.sandbox_policy import (
@@ -93,7 +96,7 @@ _TOOL_DEGRADED_RE = re.compile(r"<\s*(?:invoke|function_calls|antml:invoke)\b", 
 _DSH_PROBE_LOCK = threading.Lock()
 _PROBE_NONCE_FILE = ".oh_bros_probe_nonce.txt"
 _SHELL_TOOLS = frozenset({"command_execution", "pwsh", "bash", "shell"})
-_PROBE_TIMEOUTS = {"codex": 45.0, "deepseek-harness": 15.0, "claude-code": 25.0, "kimi-code": 60.0}
+_PROBE_TIMEOUTS = {"codex": 45.0, "deepseek-harness": 15.0, "claude-code": 25.0, "kimi-code": 60.0, "omp": 45.0}
 _CHANNEL_PROBE_FAILURES = frozenset({
     FailureKind.AUTH_EXPIRED, FailureKind.QUOTA_EXHAUSTED, FailureKind.RATE_LIMITED,
 })
@@ -140,13 +143,18 @@ def load_priors() -> dict[str, Any]:
 
 
 def infer_model_family(model_name: str | None, fallback: str = "unknown") -> str:
-    """Identify the model behind a provider or proxy from its name."""
+    """Identify the model behind a provider or proxy from its name.
+
+    Model-name markers are evaluated before provider markers so a provider or proxy
+    prefix (for example ``vertexai/`` or ``zai/``) can never shadow the model family.
+    """
     name = (model_name or "").strip().casefold()
-    if name in {"openai", "anthropic", "google", "deepseek"}:
+    if name in {"openai", "anthropic", "google", "deepseek", "zhipu", "xai", "qwen", "minimax", "moonshot"}:
         return name
-    if "kimi" in name or "moonshot" in name or re.match(r"^k[23](?:\.\d+)?(?:-|$)", name):
+    # Model-name markers first.
+    if "kimi" in name or re.match(r"^k[23](?:\.\d+)?(?:-|$)", name):
         return "moonshot"
-    if "deepseek" in name:
+    if "deepseek-" in name:
         return "deepseek"
     if "claude" in name or re.search(r"(?<![a-z0-9])(?:opus|sonnet|haiku)(?![a-z0-9])", name):
         return "anthropic"
@@ -156,6 +164,25 @@ def infer_model_family(model_name: str | None, fallback: str = "unknown") -> str
         return "openai"
     if "gemini" in name:
         return "google"
+    if "glm-" in name or re.search(r"(?<![a-z0-9])glm(?![a-z0-9])", name):
+        return "zhipu"
+    if "grok" in name:
+        return "xai"
+    if "qwen" in name:
+        return "qwen"
+    if "minimax" in name:
+        return "minimax"
+    # Provider markers second, only when no model-name marker matched.
+    if "moonshot" in name:
+        return "moonshot"
+    if "deepseek" in name:
+        return "deepseek"
+    if "zhipu" in name or "bigmodel" in name or re.search(r"(?<![a-z0-9])z-?ai(?![a-z0-9])", name):
+        return "zhipu"
+    if re.search(r"(?<![a-z0-9])x-?ai(?![a-z0-9])", name):
+        return "xai"
+    if "dashscope" in name or "alibaba-coding-plan" in name:
+        return "qwen"
     return fallback
 
 
@@ -227,10 +254,17 @@ def _run_quick_version(
 ) -> str | None:
     if not cand.accessible:
         return None
-    env = apply_safe_env_overrides(
-        os.environ.copy(), env_overrides,
-        strip_inherited_auth=strip_inherited_auth, adapter_kind=agent_id,
-    )
+    if agent_id == "omp":
+        from oh_bros.adapters.omp import build_omp_env
+
+        env = build_omp_env(
+            os.environ, env_overrides, strip_inherited_auth=strip_inherited_auth, set_no_pty=True,
+        )
+    else:
+        env = apply_safe_env_overrides(
+            os.environ.copy(), env_overrides,
+            strip_inherited_auth=strip_inherited_auth, adapter_kind=agent_id,
+        )
     try:
         if agent_id == "deepseek-harness":
             from oh_bros.adapters.deepseek_harness import build_dsh_launcher
@@ -252,8 +286,8 @@ def _run_quick_version(
         res = subprocess.run(argv, **kwargs)
         combined = f"{res.stdout}\n{res.stderr}".strip()
         m = _SEMVER_RE.search(combined)
-        if agent_id == "kimi-code":
-            # Startup diagnostics can quote config.toml. Expose only a parsed version.
+        if agent_id in ("kimi-code", "omp"):
+            # Startup diagnostics can quote local configuration. Expose only a parsed version.
             return m.group(1) if res.returncode == 0 and m else None
         return m.group(1) if m else (combined.splitlines()[0][:64] if combined else None)
     except Exception:
@@ -392,6 +426,83 @@ def _inspect_kimi_models(
     return options, active_provider, "config.toml" if config else "unknown", default
 
 
+def _inspect_omp_models(
+    agent_dir: Path | None, efforts: list[str], env: Mapping[str, str],
+) -> tuple[list[ModelOption], str, str, str | None]:
+    providers = {
+        key.removesuffix("_API_KEY").lower() if key != "GEMINI_API_KEY" else "google"
+        for key in ADAPTER_AUTH_ENV_KEYS["omp"] if env.get(key)
+    }
+    if agent_dir is not None:
+        try:
+            uri = (agent_dir / "agent.db").absolute().as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True, timeout=0.5)) as db:
+                providers.update(
+                    provider for (provider,) in db.execute(
+                        "SELECT DISTINCT provider FROM auth_credentials WHERE disabled_cause IS NULL"
+                    ) if isinstance(provider, str) and provider
+                )
+        except (OSError, sqlite3.Error):
+            pass
+    if not providers:
+        return [], "omp", "unknown", None
+
+    default: str | None = None
+    options: dict[str, ModelOption] = {}
+    if agent_dir is not None:
+        roles = load_yaml_file(agent_dir / "config.yml").get("modelRoles")
+        configured = roles.get("default") if isinstance(roles, dict) else None
+        if isinstance(configured, str):
+            provider, _, mid = configured.partition("/")
+            if mid and provider in providers:
+                default = configured
+
+        try:
+            uri = (agent_dir / "models.db").absolute().as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True, timeout=0.5)) as db:
+                markers = ",".join("?" for _ in providers)
+                rows = db.execute(
+                    f"SELECT provider_id, models FROM model_cache WHERE provider_id IN ({markers}) ORDER BY provider_id",
+                    sorted(providers),
+                )
+                for provider, blob in rows:
+                    try:
+                        models = json.loads(blob)
+                    except (TypeError, ValueError, RecursionError):
+                        continue
+                    if not isinstance(models, list):
+                        continue
+                    for item in models:
+                        if not isinstance(item, dict) or not isinstance(model_id := item.get("id"), str) or not model_id:
+                            continue
+                        selector = f"{provider}/{model_id}"
+                        levels = item.get("thinking")
+                        if not isinstance(levels, list) or not levels or not all(isinstance(v, str) for v in levels):
+                            levels = efforts
+                        options[selector] = ModelOption(
+                            slug=selector, provider=provider, efforts=levels, credential=CredentialStatus.PRESENT,
+                            family=infer_model_family(selector, fallback=infer_model_family(provider)),
+                        )
+        except (OSError, sqlite3.Error):
+            pass
+
+    source = "models.db" if options else "unknown"
+    if default and default not in options:
+        provider = default.partition("/")[0]
+        options[default] = ModelOption(
+            slug=default, provider=provider, efforts=efforts, credential=CredentialStatus.PRESENT,
+            family=infer_model_family(default, fallback=infer_model_family(provider)),
+        )
+        if source == "unknown":
+            source = "config.yml"
+    if not default and options:
+        priors = load_priors()
+        default = next((slug for slug in options if classify_model_tier(slug, priors=priors)[0] == ModelTier.FLAGSHIP),
+                       next(iter(options)))
+    provider = options[default].provider if default else min(providers)
+    return list(options.values()), provider, source, default
+
+
 def _inspect_local_models(
     adapter: str,
     efforts: list[str],
@@ -402,6 +513,9 @@ def _inspect_local_models(
 ) -> tuple[list[ModelOption], str, str, str | None]:
     """Return the option catalog, active provider and catalog source for a harness."""
     home = Path.home()
+    if adapter == "omp":
+        agent_dir = resolve_omp_agent_dir(env, allow_default_paths=allow_default_paths)
+        return _inspect_omp_models(agent_dir, efforts, env)
     if adapter == "kimi-code":
         directory = env.get("KIMI_CODE_HOME") or (home / ".kimi-code" if allow_default_paths else None)
         return _inspect_kimi_models(Path(directory).expanduser() if directory else None, efforts, env)
@@ -661,6 +775,7 @@ class DiscoveryEngine:
             "claude-code": locate_claude_code,
             "codex": locate_codex,
             "kimi-code": locate_kimi_code,
+            "omp": locate_omp,
             "deepseek-harness": locate_deepseek_harness,
         }
         records: list[AgentRecord] = []
@@ -681,7 +796,7 @@ class DiscoveryEngine:
 
             # An optional CLI enters the roster on first detection. Once known,
             # retain its absent record so uninstalling it invalidates routing.
-            if builtin and adapter == "kimi-code" and not candidates and cached is None:
+            if builtin and adapter in ("kimi-code", "omp") and not candidates and cached is None:
                 return
             cached_binary = cached.selected_binary if cached else None
             env = _configured_env(config)
@@ -758,6 +873,9 @@ class DiscoveryEngine:
                 env_override_has_value(key, value) for key, value in env.items()
                 if is_auth_env_key(key) or key.upper().endswith("_PASSWORD")
             )
+            if adapter == "omp" and not from_provider and not explicit_credentials:
+                inherited = (CredentialStatus.PRESENT if discovered_provider != "omp" and provider == discovered_provider
+                             else CredentialStatus.MISSING)
             if explicit_credentials and inherited == CredentialStatus.UNKNOWN:
                 inherited = CredentialStatus.PRESENT
             available = {option.slug.casefold(): option for option in from_provider}
@@ -769,7 +887,9 @@ class DiscoveryEngine:
                 if not any(option.provider == provider and option.slug.casefold() == slug.casefold() for option in options):
                     options.append(available.get(slug.casefold()) or ModelOption(
                         slug=slug, provider=provider,
-                        family=infer_model_family(slug, fallback=family if provider == vendor or config.get("family") else "unknown"),
+                        family=infer_model_family(slug, fallback=infer_model_family(
+                            provider, fallback=family if provider == vendor or config.get("family") else "unknown",
+                        )),
                         efforts=efforts, credential=inherited,
                     ))
 
@@ -849,7 +969,7 @@ class DiscoveryEngine:
                     if option.provider_channel in verified_channels and not missing_binding:
                         option.credential = CredentialStatus.VERIFIED
             self._refresh_channel_states(rec)
-            if adapter == "kimi-code" and rec.auth_state == AuthState.REQUIRED:
+            if adapter in ("kimi-code", "omp") and rec.auth_state == AuthState.REQUIRED:
                 rec.notes.append(metadata["remediation_auth"])
             if mode == "probe" and binary and not missing_binding and (probe_agents is None or agent_id in probe_agents):
                 pending_probes.append(rec)
@@ -1059,16 +1179,19 @@ class DiscoveryEngine:
         nonce: str,
     ) -> ModeProbeResult:
         adapter_id = adapter.agent_id
-        file_write_probe = mode == AccessMode.WRITE and adapter_id == "kimi-code" and sandbox_mode != SANDBOX_WORKTREE_UNCONFINED
+        file_write_probe = (
+            mode == AccessMode.WRITE and adapter_id in ("kimi-code", "omp") and sandbox_mode != SANDBOX_WORKTREE_UNCONFINED
+        )
         shell_probe = (mode == AccessMode.WRITE and not file_write_probe) or adapter_id == "codex"
-        read_probe = not shell_probe and adapter_id in ("claude-code", "deepseek-harness", "kimi-code")
+        read_probe = not shell_probe and adapter_id in ("claude-code", "deepseek-harness", "kimi-code", "omp")
         if shell_probe:
             prompt = f"Use a shell command to read and print {_PROBE_NONCE_FILE} in the current directory."
         elif file_write_probe:
-            prompt = (f"Use Read to read the token in {_PROBE_NONCE_FILE}. Then use Write to create a file "
+            read, write = ("read", "write") if adapter_id == "omp" else ("Read", "Write")
+            prompt = (f"Use {read} to read the token in {_PROBE_NONCE_FILE}. Then use {write} to create a file "
                       "in the current directory named exactly after that token, containing OK. Change no other files.")
         elif read_probe:
-            tool = "read" if adapter_id == "deepseek-harness" else "Read"
+            tool = "read" if adapter_id in ("deepseek-harness", "omp") else "Read"
             prompt = f"Use the {tool} file tool to read {_PROBE_NONCE_FILE} in the current directory. Reply with its contents."
         else:
             prompt = "Reply with exactly the single token: OH_BROS_PROBE_OK."
@@ -1323,10 +1446,11 @@ class DiscoveryEngine:
     ) -> None:
         res.mode = mode_name
         mode_key = mode_breaker_key(rec.agent_id, version, mode_name, sandbox_mode=res.sandbox_mode)
-        kimi_file_probe = (
-            (rec.adapter or rec.agent_id) == "kimi-code" and res.sandbox_mode == SANDBOX_NATIVE and res.shell_passed is None
+        native_file_probe = (
+            (rec.adapter or rec.agent_id) in ("kimi-code", "omp")
+            and res.sandbox_mode == SANDBOX_NATIVE and res.shell_passed is None
         )
-        passed = res.passed and (mode_name != "write" or res.shell_passed is True or kimi_file_probe)
+        passed = res.passed and (mode_name != "write" or res.shell_passed is True or native_file_probe)
         file_only = (
             rec.agent_id == "deepseek-harness" and mode_name == "write" and res.sandbox_mode == SANDBOX_NATIVE
             and res.llm_passed is True and res.shell_passed is False
