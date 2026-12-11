@@ -42,6 +42,20 @@ PLUGIN_SKILL_NAMES: tuple[str, ...] = (
 _LEGACY_SKILL_DIRS: tuple[str, ...] = ("orchestrate", "review")
 
 
+def _reject_dotdot(raw: Path | str) -> Path:
+    """Reject any `'..'` traversal segment BEFORE `os.path.abspath` lexical folding."""
+    expanded = os.path.expanduser(str(raw))
+    if ".." in Path(expanded).parts:
+        raise OSError(f"Refusing path containing '..' traversal segment: {raw}")
+    return Path(os.path.abspath(expanded))
+
+
+def _raw_env_dir(key: str) -> Path | None:
+    """Read an env-var directory lexically (no `.resolve()`) after rejecting `'..'` segments."""
+    raw = os.environ.get(key)
+    return _reject_dotdot(raw.strip()) if raw and raw.strip() else None
+
+
 def _write_path_components(dest_dir: Path, target: Path) -> list[Path]:
     """`dest_dir` plus every component from `dest_dir` down to `target` (inclusive).
 
@@ -274,6 +288,7 @@ if sys.platform == "win32":
         k32.CreateFileW.argtypes, k32.CreateFileW.restype = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE], wintypes.HANDLE
         k32.GetFileInformationByHandle.argtypes, k32.GetFileInformationByHandle.restype = [wintypes.HANDLE, ctypes.POINTER(_BY_HANDLE_FILE_INFORMATION)], wintypes.BOOL
         k32.GetFinalPathNameByHandleW.argtypes, k32.GetFinalPathNameByHandleW.restype = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD], wintypes.DWORD
+        k32.GetShortPathNameW.argtypes, k32.GetShortPathNameW.restype = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD], wintypes.DWORD
         k32.SetFileInformationByHandle.argtypes, k32.SetFileInformationByHandle.restype = [wintypes.HANDLE, wintypes.INT, wintypes.LPVOID, wintypes.DWORD], wintypes.BOOL
         k32.CloseHandle.argtypes, k32.CloseHandle.restype = [wintypes.HANDLE], wintypes.BOOL
         return k32
@@ -306,7 +321,7 @@ if sys.platform == "win32":
         if not _win32_k32().SetFileInformationByHandle(wintypes.HANDLE(handle), 0, ctypes.byref(basic), ctypes.sizeof(basic)):
             _win32_raise(f"Failed to clear read-only attribute on handle: {path}")
 
-    def _win32_delete_verified_file(path: Path, expected_path: Path) -> None:
+    def _win32_delete_verified_file(path: Path, expected_path: Path, *, refuse_all_hardlinks: bool = True) -> None:
         k32 = _win32_k32()
         handle = _win32_open_handle(k32, path, 0x00010180)
         try:
@@ -319,6 +334,8 @@ if sys.platform == "win32":
                 return
             if attrs & 0x10:
                 raise OSError(f"Refusing file delete on directory: {path}")
+            if refuse_all_hardlinks and int(bhi.nNumberOfLinks) > 1:
+                raise OSError(f"Refusing to delete hard-linked legacy file: {path}")
             if attrs & 0x1:
                 if int(bhi.nNumberOfLinks) > 1:
                     raise OSError(f"Refusing to clear read-only attribute on hard-linked legacy file: {path}")
@@ -326,6 +343,30 @@ if sys.platform == "win32":
             _win32_mark_handle_for_delete(handle, path)
         finally:
             k32.CloseHandle(wintypes.HANDLE(handle))
+
+
+def _win32_short_path_name(path: Path) -> str | None:
+    if sys.platform == "win32":
+        get_short, raw_path, buf_len = _win32_k32().GetShortPathNameW, os.fspath(path), 512
+        while True:
+            buf = ctypes.create_unicode_buffer(buf_len)
+            res = int(get_short(raw_path, buf, buf_len))
+            if res == 0 or res > 65536:
+                return None
+            if res < buf_len:
+                return str(buf.value)
+            buf_len = res + 1
+    return None
+
+
+def _win32_is_verified_short_alias(part: str, norm_path: Path, cur_canonical: Path) -> bool:
+    if "~" not in part or norm_path == cur_canonical or norm_path.name.casefold() == part.casefold():
+        return False
+    if not _win32_paths_exact_equal(str(norm_path.parent), cur_canonical):
+        return False
+    short_raw = _win32_short_path_name(norm_path)
+    short_name = Path(_normalize_win32_path(short_raw)).name if short_raw else ""
+    return "~" in short_name and short_name.casefold() == part.casefold()
 
 
 def _win32_mkdir_chain(root: Path, components: list[Path], root_real: Path) -> None:
@@ -468,7 +509,7 @@ def _remove_dirfd_children(dir_fd: int, dir_flags: int) -> None:
                 os.close(child_fd)
 
 
-def _remove_win32_verified_dir_tree(cur: Path, expected_cur: Path) -> None:
+def _remove_win32_verified_dir_tree(cur: Path, expected_cur: Path, *, refuse_all_hardlinks: bool = True) -> None:
     """Win32: remove `cur` recursively while holding verified no-FILE_SHARE_DELETE dir handles,
     deleting each verified file/reparse/dir atomically on its single open handle."""
     if sys.platform == "win32":
@@ -479,9 +520,9 @@ def _remove_win32_verified_dir_tree(cur: Path, expected_cur: Path) -> None:
                 ep, ep_expected = cur / entry.name, expected_cur / entry.name
                 entry_attrs = getattr(entry.stat(follow_symlinks=False), "st_file_attributes", 0)
                 if (entry_attrs & 0x400) or not (entry_attrs & 0x10):
-                    _win32_delete_verified_file(ep, ep_expected)
+                    _win32_delete_verified_file(ep, ep_expected, refuse_all_hardlinks=refuse_all_hardlinks)
                 else:
-                    _remove_win32_verified_dir_tree(ep, ep_expected)
+                    _remove_win32_verified_dir_tree(ep, ep_expected, refuse_all_hardlinks=refuse_all_hardlinks)
             cur_attrs = int(_win32_get_handle_info(handle, cur).dwFileAttributes)
             if cur_attrs & 0x1:
                 _win32_clear_readonly_on_handle(handle, cur_attrs, cur)
@@ -547,12 +588,12 @@ def _resolve_global_anchor_root(plugin_dir: Path, config_dir: Path) -> Path:
 
 @contextmanager
 def _open_prepared_plugin_root(
-    dest_dir: Path, *, anchor_root: Path | None = None
+    dest_dir: Path, *, anchor_root: Path | None = None, create_missing: bool = True
 ) -> Iterator[tuple[Path, int | None]]:
     """Walk root-to-target via unbroken handle/fd chain, creating missing dirs under verified parents."""
-    abs_dest = Path(os.path.abspath(str(dest_dir)))
+    abs_dest = _reject_dotdot(dest_dir)
     if anchor_root is not None:
-        _write_path_components(Path(os.path.abspath(str(anchor_root))), abs_dest)
+        _write_path_components(_reject_dotdot(anchor_root), abs_dest)
     root_anchor = Path(abs_dest.anchor)
     rel_parts = abs_dest.relative_to(root_anchor).parts
 
@@ -579,7 +620,7 @@ def _open_prepared_plugin_root(
                         try:
                             nxt = os.open(seg, dir_flags, dir_fd=fd)
                         except FileNotFoundError:
-                            if is_os_alias:
+                            if is_os_alias or not create_missing:
                                 _refuse(cur_lex)
                             _check_hook(cur_lex)
                             with suppress(FileExistsError):
@@ -613,6 +654,8 @@ def _open_prepared_plugin_root(
                 try:
                     os.lstat(cur_path)
                 except FileNotFoundError:
+                    if not create_missing:
+                        raise
                     _check_hook(cur_lex)
                     with suppress(FileExistsError):
                         os.mkdir(cur_path)
@@ -620,8 +663,7 @@ def _open_prepared_plugin_root(
                     raise OSError(f"Refusing to write plugin asset through unverified path: {cur_path}") from exc
                 final_raw = _open_locked(cur_path)
                 norm_path = Path(_normalize_win32_path(final_raw))
-                short_ok = "~" in part and norm_path != cur_canonical and _win32_paths_exact_equal(str(norm_path.parent), cur_canonical)
-                if not (_win32_paths_exact_equal(final_raw, cur_path) or short_ok):
+                if not (_win32_paths_exact_equal(final_raw, cur_path) or _win32_is_verified_short_alias(part, norm_path, cur_canonical)):
                     _refuse(cur_path)
                 _check_hook(cur_lex)
                 cur_canonical = norm_path
@@ -851,6 +893,9 @@ def run_setup(
     probe: bool = False,
     paths: OhBrosPaths | None = None,
 ) -> dict[str, Any]:
+    explicit_paths = paths is not None
+    checked_project_dir = _reject_dotdot(project_dir) if project_dir is not None else None
+    raw_global_plugin = _raw_env_dir("OH_BROS_GLOBAL_PLUGIN_DIR") if not explicit_paths else None
     paths = paths or resolve_paths()
     mcp_cmd, mcp_args, cli_path, py_exe = _resolve_installed_executables()
 
@@ -865,15 +910,11 @@ def run_setup(
 
     if host == "antigravity":
         if scope == "project":
-            raw_base = (
-                Path(os.path.abspath(os.path.expanduser(str(project_dir))))
-                if project_dir is not None
-                else Path.cwd()
-            )
+            raw_base = checked_project_dir if checked_project_dir is not None else Path.cwd()
             plugin_dir = raw_base / ".agents" / "plugins" / APP_NAME
             anchor_root: Path | None = raw_base
         else:
-            plugin_dir = paths.global_plugin_dir
+            plugin_dir = raw_global_plugin or paths.global_plugin_dir
             anchor_root = _resolve_global_anchor_root(plugin_dir, paths.config_dir)
         installed_dir = _copy_plugin_assets(
             plugin_dir,
@@ -1513,6 +1554,44 @@ def run_clean(*, project_dir: Path | None = None, paths: OhBrosPaths | None = No
     return list(result.get("removed", []))
 
 
+def _remove_verified_dir_from_root(target: Path) -> bool:
+    """Handle/fd-bound root-to-parent verified directory removal (no detached `shutil.rmtree`)."""
+    abs_target = _reject_dotdot(target)
+    if abs_target == Path(abs_target.anchor) or not abs_target.name:
+        raise OSError(f"Refusing to remove filesystem root: {abs_target}")
+    if not _path_still_exists_strict(abs_target):
+        return False
+    if not _FD_BOUND_WRITE and sys.platform != "win32":
+        raise OSError("Refusing directory removal on platform lacking handle-bound primitives.")
+    try:
+        with _open_prepared_plugin_root(abs_target.parent, create_missing=False) as (parent_canonical, parent_fd):
+            if _FD_BOUND_WRITE:
+                assert parent_fd is not None
+                dir_flags = _posix_dir_flags()
+                try:
+                    st = os.lstat(abs_target.name, dir_fd=parent_fd)
+                except FileNotFoundError:
+                    return False
+                if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or is_reparse_or_symlink(abs_target):
+                    return False
+                target_fd = os.open(abs_target.name, dir_flags, dir_fd=parent_fd)
+                try:
+                    _remove_dirfd_children(target_fd, dir_flags)
+                    if not os.path.samestat(os.lstat(abs_target.name, dir_fd=parent_fd), os.fstat(target_fd)):
+                        raise OSError(f"Refusing rmdir after directory entry changed: {abs_target}")
+                    os.rmdir(abs_target.name, dir_fd=parent_fd)
+                finally:
+                    os.close(target_fd)
+            elif sys.platform == "win32":
+                target_path = parent_canonical / abs_target.name
+                if not _path_still_exists_strict(target_path) or is_reparse_or_symlink(target_path) or is_reparse_or_symlink(abs_target):
+                    return False
+                _remove_win32_verified_dir_tree(target_path, target_path, refuse_all_hardlinks=False)
+    except OSError:
+        return False
+    return not _path_still_exists_strict(abs_target)
+
+
 def run_uninstall(
     *,
     scope: str = "global",
@@ -1521,35 +1600,37 @@ def run_uninstall(
     paths: OhBrosPaths | None = None,
 ) -> dict[str, Any]:
     """Cleanly remove installed plugin files, worktrees, and (with --purge) all state/config/cache dirs."""
+    explicit_paths = paths is not None
+    checked_project_dir = _reject_dotdot(project_dir) if project_dir is not None else None
+    global_override = _raw_env_dir("OH_BROS_GLOBAL_PLUGIN_DIR") if (not explicit_paths and scope in ("global", "all")) else None
+    purge_overrides = (
+        (_raw_env_dir("OH_BROS_DATA_DIR") or _raw_env_dir("PLUGIN_DATA"), _raw_env_dir("OH_BROS_CONFIG_DIR"), _raw_env_dir("OH_BROS_CACHE_DIR"))
+        if (purge and not explicit_paths) else (None, None, None)
+    )
     paths = paths or resolve_paths()
     removed: list[str] = []
 
     def _remove_dir_checked(target: Path) -> None:
-        if not _path_still_exists_strict(target):
-            return
-        with suppress(OSError):
-            if is_reparse_or_symlink(target) or _has_reparse_or_symlink_component(target):
-                return
-            shutil.rmtree(target, ignore_errors=True)
-            if not _path_still_exists_strict(target):
+        with suppress(OSError, ValueError):
+            if _remove_verified_dir_from_root(target):
                 removed.append(str(target))
 
     if scope in ("global", "all"):
-        _remove_dir_checked(paths.global_plugin_dir)
+        _remove_dir_checked(global_override or paths.global_plugin_dir)
 
     if scope in ("project", "all"):
-        base = Path(os.path.abspath(os.path.expanduser(str(project_dir)))) if project_dir is not None else Path.cwd()
+        base = checked_project_dir if checked_project_dir is not None else Path.cwd()
         _remove_dir_checked(base / ".agents" / "plugins" / APP_NAME)
 
-    removed.extend(run_clean(project_dir=project_dir, paths=paths))
+    removed.extend(run_clean(project_dir=checked_project_dir, paths=paths))
 
     if purge:
-        for d in (paths.data_dir, paths.config_dir, paths.cache_dir):
+        for d in (purge_overrides[0] or paths.data_dir, purge_overrides[1] or paths.config_dir, purge_overrides[2] or paths.cache_dir):
             _remove_dir_checked(d)
         # Also remove parent ~/.oh-bros folder if empty after purging subdirs
         parent_home = Path.home() / ".oh-bros"
         with suppress(OSError):
-            if _path_still_exists_strict(parent_home) and not is_reparse_or_symlink(parent_home) and not any(parent_home.iterdir()):
+            if _path_still_exists_strict(parent_home) and not _has_reparse_or_symlink_component(parent_home) and not any(parent_home.iterdir()):
                 parent_home.rmdir()
                 if not _path_still_exists_strict(parent_home):
                     removed.append(str(parent_home))

@@ -21,9 +21,12 @@ from oh_bros.setup_cmd import (
     PLUGIN_SKILL_NAMES,
     _assert_no_reparse_on_write_path,
     _copy_plugin_assets,
+    _open_prepared_plugin_root,
     _remove_legacy_skill_dir,
     _supports_posix_fd_bound_write,
+    _win32_is_verified_short_alias,
     _win32_paths_exact_equal,
+    _win32_short_path_name,
     _write_plugin_text,
     _write_plugin_text_dirfd,
     clean_safe_worktrees,
@@ -1112,3 +1115,72 @@ def test_run_uninstall_refuses_symlinked_global_plugin_dir_and_omits_from_remove
     res = run_uninstall(scope="global", purge=False, paths=_test_paths(tmp_path, link_plugin))
     assert res["ok"] is True and str(link_plugin) not in res["removed"]
     assert is_reparse_or_symlink(link_plugin) and (real_plugin / "keep.txt").read_text(encoding="utf-8") == "preserve target\n"
+
+
+def test_run_uninstall_purge_refuses_symlinked_env_config_dir_without_injected_paths(tmp_path: Path, monkeypatch) -> None:
+    real_cfg, cfg_link = tmp_path / "real_config", tmp_path / "config_link"
+    real_cfg.mkdir()
+    (real_cfg / "keep.yaml").write_text("keep: true\n", encoding="utf-8")
+    try:
+        _make_dir_link(real_cfg, cfg_link)
+    except OSError as exc:
+        pytest.skip(f"OS denied dir link creation: {exc}")
+    data_dir, cache_dir, plugin_dir = tmp_path / "data", tmp_path / "cache", tmp_path / "plugins" / "oh-bros"
+    for d in (data_dir, cache_dir, plugin_dir):
+        d.mkdir(parents=True)
+    for k, v in (("OH_BROS_DATA_DIR", data_dir), ("OH_BROS_CONFIG_DIR", cfg_link), ("OH_BROS_CACHE_DIR", cache_dir), ("OH_BROS_WORKTREE_ROOT", tmp_path / "wt"), ("OH_BROS_GLOBAL_PLUGIN_DIR", plugin_dir)):
+        monkeypatch.setenv(k, str(v))
+    assert resolve_paths().config_dir == real_cfg.resolve()
+    res = run_uninstall(scope="global", purge=True)
+    assert res["ok"] is True and str(cfg_link) not in res["removed"] and str(real_cfg) not in res["removed"]
+    assert is_reparse_or_symlink(cfg_link) and (real_cfg / "keep.yaml").read_text(encoding="utf-8") == "keep: true\n"
+    assert not plugin_dir.exists() and not data_dir.exists() and not cache_dir.exists()
+
+
+def test_open_prepared_root_and_run_setup_reject_dotdot_traversal_before_folding(tmp_path: Path, monkeypatch) -> None:
+    dotdot_dest = tmp_path / "sub" / ".." / "plugins" / "oh-bros"
+    with pytest.raises(OSError, match=r"\.\."), _open_prepared_plugin_root(dotdot_dest):
+        pass
+    with pytest.raises(OSError, match=r"\.\."), _open_prepared_plugin_root(tmp_path / "plugins" / "oh-bros", anchor_root=tmp_path / "sub" / ".."):
+        pass
+    for k, v in (("OH_BROS_DATA_DIR", tmp_path / "data"), ("OH_BROS_CONFIG_DIR", tmp_path / "config"), ("OH_BROS_CACHE_DIR", tmp_path / "cache"), ("OH_BROS_GLOBAL_PLUGIN_DIR", dotdot_dest)):
+        monkeypatch.setenv(k, str(v))
+    with pytest.raises(OSError, match=r"\.\."):
+        run_setup(host="antigravity", scope="global", probe=False)
+    monkeypatch.delenv("OH_BROS_GLOBAL_PLUGIN_DIR", raising=False)
+    with pytest.raises(OSError, match=r"\.\."):
+        run_setup(host="antigravity", scope="project", project_dir=tmp_path / "sub" / ".." / "proj", probe=False)
+    assert not (tmp_path / "plugins").exists() and not (tmp_path / "proj").exists()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Win32 hard-link refusal is win32-only")
+def test_win32_legacy_cleanup_refuses_writable_hard_linked_file(tmp_path: Path) -> None:
+    paths = _test_paths(tmp_path, tmp_path / "plugins" / "oh-bros")
+    outside, legacy_dir = tmp_path / "outside_rw.txt", paths.global_plugin_dir / "skills" / "review"
+    outside.write_text("keep writable\n", encoding="utf-8")
+    legacy_dir.mkdir(parents=True)
+    linked = legacy_dir / "linked_rw.txt"
+    try:
+        os.link(outside, linked)
+    except OSError as exc:
+        pytest.skip(f"Filesystem denied hard link creation: {exc}")
+    assert os.lstat(outside).st_mode & stat.S_IWRITE
+    with pytest.raises(OSError, match="hard-linked legacy file"):
+        run_setup(host="antigravity", scope="global", probe=False, paths=paths)
+    assert linked.exists() and outside.read_text(encoding="utf-8") == "keep writable\n"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Win32 8.3 short-alias verification is win32-only")
+def test_win32_is_verified_short_alias_rejects_tilde_case_mismatch_and_accepts_short_name(tmp_path: Path, monkeypatch) -> None:
+    base = tmp_path.resolve()
+    tilde_dir, long_dir = base / "Build~Debug", base / "VeryLongDirectoryNameForAlias"
+    tilde_dir.mkdir()
+    long_dir.mkdir()
+    assert not _win32_is_verified_short_alias("build~debug", tilde_dir, base)
+    assert not _win32_is_verified_short_alias("BOGUS~9", long_dir, base)
+    real_short = _win32_short_path_name(long_dir)
+    if real_short and "~" in Path(real_short).name:
+        assert _win32_is_verified_short_alias(Path(real_short).name, long_dir, base)
+    monkeypatch.setattr("oh_bros.setup_cmd._win32_short_path_name", lambda p: str(base / "VERYLO~1") if p == long_dir else str(p))
+    assert _win32_is_verified_short_alias("VERYLO~1", long_dir, base) and _win32_is_verified_short_alias("verylo~1", long_dir, base)
+    assert not _win32_is_verified_short_alias("VERYLO~2", long_dir, base) and not _win32_is_verified_short_alias("build~debug", tilde_dir, base)
