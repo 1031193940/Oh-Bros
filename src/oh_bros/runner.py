@@ -3995,12 +3995,12 @@ def _run_claimed_attempt(
                     ),
                 )
             except Exception as exc:
-                if (
-                    acp_dispatched_state["dispatched"]
-                    or getattr(exc, "_acp_turn_dispatched", False)
-                    or lease_lost.is_set()
-                ):
-                    acp_attempted = True
+                acp_did_dispatch = bool(
+                    acp_dispatched_state["dispatched"] or getattr(exc, "_acp_turn_dispatched", False)
+                )
+                if acp_did_dispatch or lease_lost.is_set():
+                    if acp_did_dispatch:
+                        acp_attempted = True
                     worker_error = exc
                 else:
                     pre_turn_fallback_reason = f"pre-turn exception: {type(exc).__name__}: {exc}"
@@ -4336,7 +4336,7 @@ def _run_claimed_attempt(
         if acp_result is not None or (acp_attempted and not cli_process_started):
             agent_transport = "kimi-acp"
         elif adapter_kind == "kimi-code":
-            agent_transport = "kimi-cli"
+            agent_transport = "kimi-cli" if cli_process_started else ""
         elif adapter_kind == "generic_cli":
             agent_transport = "generic_cli"
         else:
@@ -4428,7 +4428,8 @@ def _run_claimed_attempt(
                 liveness_diag["context_used"] = acp_result.context_used
             if acp_result.context_size is not None:
                 liveness_diag["context_size"] = acp_result.context_size
-        remaining_wall_s = brief.timeout_s - (time.monotonic() - start_ts)
+        budget_origin = exec_budget_start if exec_budget_start is not None else start_ts
+        remaining_wall_s = brief.timeout_s - (time.monotonic() - budget_origin)
         if (
             is_read_only
             and wd_verdict == "dead_tool_hang"
@@ -4504,7 +4505,7 @@ def _run_claimed_attempt(
 
         selfcheck_still_running = False
         if not lease_lost.is_set() and not timed_out_reason:
-            join_timeout_s = _selfcheck_join_timeout_s(brief.timeout_s, time.monotonic() - start_ts)
+            join_timeout_s = _selfcheck_join_timeout_s(brief.timeout_s, time.monotonic() - budget_origin)
             if not _join_in_flight_selfcheck(join_timeout_s):
                 selfcheck_still_running = True
             if lease_lost.is_set():
@@ -5003,7 +5004,7 @@ def _run_claimed_attempt(
 
         failed_checks = [c for c in ver_summary.checks if not c.passed] if ver_summary else []
         if (inner_heal_rounds < brief.max_inner_heal and not is_read_only and session_id
-                and "resume" in agent.capabilities and not lease_lost.is_set() and time.monotonic() - start_ts < brief.timeout_s
+                and "resume" in agent.capabilities and not lease_lost.is_set() and time.monotonic() - budget_origin < brief.timeout_s
                 and final_state == TaskState.FAILED and failure_kind == FailureKind.NONE and failed_checks
                 and all(not is_launch_failure(c.exit_code, c.excerpt) and (is_clean_red_exit(c.exit_code, c.excerpt)
                         or (c.exit_code == 0 and c.mode == "expect_red")) for c in failed_checks)

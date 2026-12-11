@@ -891,9 +891,9 @@ def _has_reparse_component_inside(root: Path, target: Path) -> bool:
 
 
 def _has_executable_pth_files(work_dir: Path) -> bool:
-    """True when a `.pth` file may execute code (`import ...`), so its external finder `.py` is unhashed.
+    """True when a `.pth` may execute code (`import ...`) or add a search root outside `work_dir`.
 
-    Fails CLOSED: a symlink/reparse `.pth`, a non-regular or oversized file, or ANY `OSError` returns True.
+    Fails CLOSED: a symlink/reparse `.pth`, a non-regular or oversized file, or ANY `OSError`/`ValueError` returns True.
     """
     venv = work_dir / ".venv"
     site_dirs = [venv / "site-packages", venv / "Lib" / "site-packages", venv / "lib" / "site-packages"]
@@ -902,6 +902,7 @@ def _has_executable_pth_files(work_dir: Path) -> bool:
     except OSError:
         pass
     try:
+        work_real = os.path.realpath(work_dir)
         for site in site_dirs:
             try:
                 if is_reparse_or_symlink(site):
@@ -926,9 +927,15 @@ def _has_executable_pth_files(work_dir: Path) -> bool:
                 except OSError:
                     return True
                 for line in data.decode("utf-8", errors="replace").splitlines():
-                    if line.strip().startswith(("import ", "import\t")):
+                    stripped = line.strip()
+                    if not stripped or stripped.startswith("#"):
+                        continue
+                    if stripped.startswith(("import ", "import\t")):
                         return True
-    except OSError:
+                    entry = Path(stripped) if os.path.isabs(stripped) else (site / stripped)
+                    if not is_path_within(os.path.realpath(entry), work_real):
+                        return True
+    except (OSError, ValueError):
         return True
     return False
 

@@ -1029,3 +1029,51 @@ def test_reused_worktree_never_publishes_editable_trust_into_hub_cache(tmp_path:
     assert hydrate.hydrate_workspace(**args, reused_worktree=True).ok and verify_calls == [work, work]
     assert json.loads(trust_path.read_text(encoding="utf-8"))["editable_root_verified"] is False
     assert hydrate.hydrate_workspace(**args, reused_worktree=False).ok and verify_calls == [work, work, work]
+
+
+def test_pool_worktree_head_and_clean_stamp_reject_oversized_or_non_regular_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    bucket, main, pool = tmp_path / "b", tmp_path / "main", worktree_pool.WorktreePool()
+    linked, gitdir = _slot_with_detached_head(bucket, "linked", "b" * 40)
+    put(main / ".git/HEAD", "a" * 40 + "\n")
+    assert pool._worktree_head(main) == "a" * 40 and pool._worktree_head(linked) == "b" * 40
+    put(main / ".git/HEAD", "a" * 4097)
+    put(linked / ".git", f"gitdir: {gitdir}\n" + " " * 4097)
+    _directory_link(tmp_path / "link_slot/.git", gitdir)
+    assert pool._worktree_head(main) is None and pool._worktree_head(linked) is None and pool._worktree_head(tmp_path / "link_slot") is None
+    put(main / ".git/HEAD", "a" * 40 + "\n")
+    put(linked / ".git", f"gitdir: {gitdir}\n")
+    stamp = pool._clean_stamp_path(bucket, linked)
+    put(stamp, json.dumps({"clean": True, "base_commit": "b" * 40, "head": "b" * 40, "pad": "x" * 4097}))
+    assert pool._clean_stamp_matches(bucket, linked, "b" * 40) is False
+    pool._write_clean_stamp(bucket, linked, "b" * 40)
+    opened, real_open, real_fstat = set(), os.open, os.fstat
+    monkeypatch.setattr(hydrate.os, "open", lambda p, f, *a, **kw: (fd := real_open(p, f, *a, **kw), opened.add(fd) if Path(str(p)) in {main / ".git/HEAD", linked / ".git", stamp} else None)[0])
+    monkeypatch.setattr(hydrate.os, "fstat", lambda fd: SimpleNamespace(st_mode=hydrate.stat.S_IFIFO) if fd in opened else real_fstat(fd))
+    assert pool._worktree_head(main) is None and pool._worktree_head(linked) is None and not pool._clean_stamp_matches(bucket, linked, "b" * 40)
+
+
+def test_pool_cold_adoption_omits_clean_stamp_so_first_borrow_restores_tracked_venv(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo, bucket, cold = tmp_path / "repo", tmp_path / "bucket", tmp_path / "cold"
+    put(repo / ".venv/.gitignore", "*\n")
+    for args in (["init"], ["add", "-f", ".venv/.gitignore"], ["-c", "user.name=T", "-c", "user.email=t@e.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "s"]):
+        assert worktree_pool._run_git(repo, args).returncode == 0
+    base = worktree_pool._run_git(repo, ["rev-parse", "HEAD"]).stdout.strip()
+    assert worktree_pool._run_git(repo, ["worktree", "add", "--detach", str(cold), base]).returncode == 0
+    monkeypatch.setattr(worktree_pool, "_pool_bucket", lambda *a, **kw: bucket)
+    pool = worktree_pool.WorktreePool()
+    pool.max_pool = 1
+    pool.release(repo_root=repo, work_dir=cold, base_commit=base)
+    adopted = next(p for p in bucket.iterdir() if p.is_dir() and p.name != worktree_pool._LOCKS_DIRNAME)
+    assert not (adopted / ".venv").exists() and not pool._clean_stamp_path(bucket, adopted).exists()
+    assert pool.acquire(repo_root=repo, base_commit=base, target_dir=tmp_path / "unused") == (adopted, True) and (adopted / ".venv/.gitignore").is_file()
+
+
+def test_has_executable_pth_files_rejects_external_pure_path_roots(tmp_path: Path) -> None:
+    work, outside = _fake_python_workspace(tmp_path), tmp_path / "outside_src"
+    (work / "src").mkdir()
+    outside.mkdir()
+    pth = put(work / ".venv/site-packages/editable.pth", f"# comment\n\n{work / 'src'}\n")
+    assert hydrate._has_executable_pth_files(work) is False
+    for raw in (f"{outside}\n", "../../../outside_src\n"):
+        put(pth, raw)
+        assert hydrate._has_executable_pth_files(work) is True

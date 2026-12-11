@@ -832,3 +832,50 @@ def test_kimi_acp_dispatch_exception_records_acp_transport(tmp_path: Path, monke
     row = db.get_task(tid)
     assert row is not None and row["result_json"]
     assert json.loads(row["result_json"])["observed"]["phase_timings"]["agent_transport"] == "kimi-acp"
+
+
+def test_post_prep_budget_checks_anchor_on_exec_budget_start(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo, offset, sc_elapsed, hang, ro_rounds, v_calls = _repo(tmp_path), [0.0], [], [True], [0], [0]
+    real_mono, real_prep, real_sc = time.monotonic, runner.prepare_isolated_workspace, runner._selfcheck_join_timeout_s
+    monkeypatch.setattr(time, "monotonic", lambda: real_mono() + offset[0])
+    monkeypatch.setattr(runner, "prepare_isolated_workspace", lambda *a, **kw: (offset.__setitem__(0, offset[0] + 260.0), real_prep(*a, **kw))[1])
+    monkeypatch.setattr(runner, "_selfcheck_join_timeout_s", lambda lim, el: (sc_elapsed.append(el), real_sc(lim, el))[1])
+    class _SpyWD(runner.ActivityWatchdog):
+        def __init__(self, **kw: Any) -> None:
+            super().__init__(**kw)
+            self.verdict = "dead_tool_hang" if hang[0] else None
+        def check(self) -> tuple[bool, str]:
+            return False, ""
+    def fake_reader(io_state: runner._RoundIOState) -> None:
+        ro_rounds[0] += 1
+        io_state.session_id, io_state.tool_use_count = "sid-1", 1
+        io_state.events.append(NormalizedEvent(kind="final", text=REPORT))
+    monkeypatch.setattr(runner, "ActivityWatchdog", _SpyWD)
+    monkeypatch.setattr(runner, "spawn_managed_process", lambda *a, **kw: _Worker())
+    monkeypatch.setattr(runner, "_run_stdout_reader", fake_reader)
+    _, ro_tid = _task(repo, TaskBrief(goal="Inspect", timeout_s=240), capabilities=["code_read", "code_write", "resume"])
+    assert runner.execute_task(ro_tid, paths=resolve_paths()).state.value == "succeeded" and ro_rounds[0] == 2
+    hang[0] = False
+    _stub_pack(monkeypatch)
+    def fake_verify(**kw: Any) -> SimpleNamespace:
+        v_calls[0] += 1
+        ok = v_calls[0] >= 2
+        checks = [VerificationCheckResult(id=str(c.id), cmd=str(c.check or ""), exit_code=0 if ok else 1, passed=ok, mode=c.mode or "", excerpt="" if ok else "1 failed") for c in kw["checks"]]
+        return SimpleNamespace(checks=checks, all_passed=ok, test_tampering_detected=False, tampered_files=[], preexisting_failures=[], newly_failed_cases=[], overlay_errors=[], hidden_added_files=[], unrestored_artifacts=[], parallel_workers=1)
+    monkeypatch.setattr(runner, "verify_with_frozen_overlay", fake_verify)
+    _, w_tid = _task(repo, TaskBrief(goal="Fix", access="write", write_scope=["app.py"], acceptance_criteria=[_ac("unit")], timeout_s=240, max_inner_heal=1), capabilities=["code_read", "code_write", "resume"])
+    w_res = runner.execute_task(w_tid, paths=resolve_paths())
+    assert w_res.state.value == "succeeded" and w_res.observed.inner_heal_rounds == 1 and sc_elapsed and all(el < 30.0 for el in sc_elapsed)
+
+
+def test_kimi_pre_dispatch_acp_exception_with_lease_lost_records_empty_transport(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    db, tid = _task(_repo(tmp_path), TaskBrief(goal="Inspect module"), agent_id="kimi-code")
+    def pre_dispatch_fail(*, lease_lost: threading.Event, **kwargs: Any) -> runner.ACPTurnResult:
+        lease_lost.set()
+        raise RuntimeError("pre-dispatch acp fail")
+    monkeypatch.setattr(runner, "run_acp_turn", pre_dispatch_fail)
+    monkeypatch.setattr(runner, "spawn_managed_process", lambda *a, **kw: pytest.fail("must not fall back to CLI"))
+    with pytest.raises(RuntimeError, match="pre-dispatch acp fail"):
+        runner.execute_task(tid, paths=resolve_paths())
+    row = db.get_task(tid)
+    assert row is not None and row["result_json"] and json.loads(row["result_json"])["observed"]["phase_timings"]["agent_transport"] == ""

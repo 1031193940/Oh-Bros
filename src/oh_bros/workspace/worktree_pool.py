@@ -21,7 +21,7 @@ from typing import Any, Literal
 
 from oh_bros.paths import OhBrosPaths, load_yaml_file, resolve_worktree_root
 from oh_bros.storage.sqlite_ledger import Ledger, pid_is_alive
-from oh_bros.workspace.hydrate import compute_lockfile_digest, remove_entry
+from oh_bros.workspace.hydrate import _read_regular_small_text, compute_lockfile_digest, remove_entry
 from oh_bros.workspace.isolation import IS_WINDOWS, _run_git, is_reparse_or_symlink
 
 MAX_POOL_PER_KEY = 4
@@ -272,20 +272,23 @@ class WorktreePool:
         """Read the worktree's detached HEAD without spawning Git (linked worktrees use a `.git` file)."""
         dotgit = slot / ".git"
         try:
-            if dotgit.is_file():
-                text = dotgit.read_text(encoding="utf-8", errors="replace").strip()
-                if not text.lower().startswith("gitdir:"):
+            if is_reparse_or_symlink(dotgit):
+                return None
+            if dotgit.is_dir():
+                head_file = dotgit / "HEAD"
+            else:
+                text = _read_regular_small_text(dotgit)
+                if not text or not text.lower().startswith("gitdir:"):
                     return None
-                gitdir = Path(text[len("gitdir:"):].strip())
+                gitdir_raw = text[len("gitdir:"):].strip()
+                if not gitdir_raw:
+                    return None
+                gitdir = Path(gitdir_raw)
                 if not gitdir.is_absolute():
                     gitdir = slot / gitdir
                 head_file = gitdir / "HEAD"
-            elif dotgit.is_dir():
-                head_file = dotgit / "HEAD"
-            else:
-                return None
-            head = head_file.read_text(encoding="utf-8", errors="replace").strip()
-        except OSError:
+            head = _read_regular_small_text(head_file)
+        except (OSError, ValueError):
             return None
         return head or None
 
@@ -322,7 +325,10 @@ class WorktreePool:
     def _clean_stamp_matches(self, bucket: Path, slot: Path, base_commit: str) -> bool:
         """True only when the last successful release cleaned this exact commit and HEAD is unchanged."""
         try:
-            data = json.loads(self._clean_stamp_path(bucket, slot).read_text(encoding="utf-8"))
+            raw = _read_regular_small_text(self._clean_stamp_path(bucket, slot))
+            if not raw:
+                return False
+            data = json.loads(raw)
         except (OSError, ValueError):
             return False
         if not isinstance(data, dict) or data.get("clean") is not True:
@@ -724,8 +730,8 @@ class WorktreePool:
                             remove_entry(venv)
                         else:
                             shutil.rmtree(venv)
-                    # The slot is clean at this commit; the next same-base acquire can skip its reset.
-                    self._write_clean_stamp(bucket, dest, base_commit)
+                    # Leave `.clean.json` absent after deleting `.venv` so the first borrow runs reset.
+                    self._remove_clean_stamp(bucket, dest)
                 except OSError:
                     cleanup_failed = True
                     self._remove_clean_stamp(bucket, dest)
