@@ -1085,9 +1085,9 @@ def _active_native_review_tasks(
         if task_id is not None:
             conditions.append("tasks.task_id = ?")
             parameters.append(task_id)
-        else:
-            if not workspace_root:
-                return []
+        if workspace_root:
+            # Even with an explicit task token, a payload-declared workspace must match the run's
+            # project root: a token from repo A must never harvest reads performed in repo B.
             conn.create_function("normalize_root", 1, _normalize_root)
             root_expr = "normalize_root(runs.project_root)"
             if "norm_project_root" in run_cols:
@@ -1129,10 +1129,21 @@ def _record_native_review_read(payload: dict[str, Any]) -> None:
         return
 
     paths = resolve_paths()
-    rows = _active_native_review_tasks(paths.db_path, _payload_task_id(payload), _workspace_root(payload))
+    workspace_root = _workspace_root(payload)
+    rows = _active_native_review_tasks(paths.db_path, _payload_task_id(payload), workspace_root)
     if not rows:
         return
-    line = json.dumps({"ts": _utc_now_iso(), "tool": tool_name, "path": raw_path}, ensure_ascii=False) + "\n"
+    recorded_path = raw_path
+    if workspace_root:
+        # Receipts are version-bound to the reviewed tree: store an absolute path resolved against
+        # the declared workspace so a relative receipt can never be reinterpreted later.
+        candidate = Path(os.path.expanduser(raw_path))
+        if not candidate.is_absolute():
+            candidate = Path(workspace_root) / candidate
+        recorded_path = os.path.abspath(str(candidate))
+    line = json.dumps(
+        {"ts": _utc_now_iso(), "tool": tool_name, "path": recorded_path}, ensure_ascii=False
+    ) + "\n"
     for row in rows:
         run_id = str(row.get("run_id") or "")
         task_id = str(row.get("task_id") or "")

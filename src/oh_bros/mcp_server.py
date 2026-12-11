@@ -73,7 +73,11 @@ from oh_bros.paths import OhBrosPaths, ensure_dirs, load_yaml_file, resolve_path
 from oh_bros.quality.blind_review import build_blind_review_pack, parse_blind_review_pack_metadata
 from oh_bros.quality.handoff import build_reroute_handoff
 from oh_bros.quality.report_parser import parse_claimed_report
-from oh_bros.quality.review_orchestrator import evaluate_review_evidence, should_dispatch_blind_review
+from oh_bros.quality.review_orchestrator import (
+    evaluate_review_evidence,
+    resolve_expected_read_roots,
+    should_dispatch_blind_review,
+)
 from oh_bros.quality.review_replay import parse_pack_file_list, replay_cited_frozen_checks
 from oh_bros.quality.verifier import merge_effective_checks
 from oh_bros.routing import circuit_breaker as _cb
@@ -4219,17 +4223,17 @@ def oh_bros_report_submit(
         )
         target_diff_files = parse_pack_file_list(review_meta, "target_diff_files")
         p0_p1_omitted = parse_pack_file_list(review_meta, "p0_p1_omitted_files")
-        expected_roots: list[str] = [str(run_row["project_root"])]
-        if brief.review_target == "integration":
-            integration_worktree = str(run_row.get("integration_worktree") or "").strip()
-            if integration_worktree:
-                expected_roots.append(integration_worktree)
-        elif brief.review_target and brief.review_target != "workspace_diff":
-            reviewed_row = ledger.get_task(brief.review_target)
-            if reviewed_row is not None:
-                reviewed_worktree = str(reviewed_row.get("worktree_path") or "").strip()
-                if reviewed_worktree:
-                    expected_roots.append(reviewed_worktree)
+        reviewed_row = (
+            ledger.get_task(brief.review_target)
+            if brief.review_target and brief.review_target not in ("integration", "workspace_diff")
+            else None
+        )
+        expected_roots = resolve_expected_read_roots(
+            review_target=str(brief.review_target or ""),
+            run_row=run_row,
+            project_root=run_row["project_root"],
+            target_row=reviewed_row,
+        )
         host_reads = load_host_read_files(report_file.parent, runs_root=paths.runs_dir)
         review_ev = evaluate_review_evidence(
             raw_report,

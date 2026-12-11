@@ -138,6 +138,11 @@ def _make_directory_link(link: Path, target: Path) -> None:
     pytest.skip("directory symlinks/junctions are not available on this host")
 
 
+def _workspace_read(root: Path, rel: str) -> str:
+    """Absolute receipt path the hook records (workspace root is normcased/realpathed)."""
+    return os.path.normcase(os.path.abspath(str(root / rel))).replace("\\", "/")
+
+
 # ── Blind-review pack coverage metadata ────────────────────────────────────────
 
 
@@ -677,7 +682,7 @@ def test_handle_post_tool_records_native_review_reads(tmp_path, paths):
     log_path = attempt_dir / HOST_READ_FILES_NAME
     assert log_path.is_file()
     assert len(log_path.read_text(encoding="utf-8").splitlines()) == 2
-    assert load_host_read_files(attempt_dir) == ["src/app.py"]
+    assert load_host_read_files(attempt_dir) == [_workspace_read(tmp_path, "src/app.py")]
 
 
 def test_running_native_review_records_current_attempt(tmp_path, paths):
@@ -692,7 +697,7 @@ def test_running_native_review_records_current_attempt(tmp_path, paths):
     )
 
     task_dir = paths.runs_dir / RUN / "tasks" / task_id
-    assert load_host_read_files(task_dir / "a3") == ["src/app.py"]
+    assert load_host_read_files(task_dir / "a3") == [_workspace_read(tmp_path, "src/app.py")]
     assert not (task_dir / "a4" / HOST_READ_FILES_NAME).exists()
 
 
@@ -710,7 +715,7 @@ def test_explicit_task_token_targets_only_that_review(tmp_path, paths):
     )
 
     assert load_host_read_files(paths.runs_dir / "coverage-second" / "tasks" / second / "a1") == [
-        "src/app.py"
+        _workspace_read(tmp_path, "src/app.py")
     ]
     first_log = paths.runs_dir / "coverage-first" / "tasks" / first / "a1" / HOST_READ_FILES_NAME
     assert not first_log.exists()
@@ -817,7 +822,7 @@ def test_explicit_task_token_isolates_concurrent_reviews(tmp_path, paths):
 
     first_dir = paths.runs_dir / "hooks-explicit-first" / "tasks" / first / "a1"
     second_log = paths.runs_dir / "hooks-explicit-second" / "tasks" / second / "a1" / HOST_READ_FILES_NAME
-    assert load_host_read_files(first_dir) == ["src/app.py"]
+    assert load_host_read_files(first_dir) == [_workspace_read(tmp_path, "src/app.py")]
     assert not second_log.exists()
 
 
@@ -862,7 +867,7 @@ def test_symlinked_attempt_dir_is_rejected_by_record_and_load(tmp_path, paths):
                 "toolCall": {"name": "read_file", "args": {"Path": "src/app.py"}},
             }
         )
-        assert load_host_read_files(attempt_dir) == ["src/app.py"]
+        assert load_host_read_files(attempt_dir) == [_workspace_read(tmp_path, "src/app.py")]
 
 
 def test_has_reparse_or_symlink_ancestor_normalizes_case_variant_stop_at(
@@ -901,4 +906,177 @@ def test_has_reparse_or_symlink_ancestor_normalizes_case_variant_stop_at(
         hooks_cmd, "_is_symlink_or_reparse", lambda path: Path(path) == stop_at
     )
     assert hooks_cmd._has_reparse_or_symlink_ancestor(log_path, stop_at=case_variant) is True
+
+
+# ── R3: pack-pinned catalog / contract digest / strict read roots ─────────────
+
+
+def _contract(checks: list[dict], path_gates: list[dict] | None = None) -> dict:
+    verification: dict = {"baseline_required": False, "frozen_checks": checks}
+    if path_gates is not None:
+        verification["path_gates"] = path_gates
+    return {"hydration": {"mode": "none"}, "verification": verification}
+
+
+def test_pack_pins_target_scoped_approved_checks_and_contract_sha(tmp_path, paths):
+    import hashlib
+
+    from oh_bros.contracts import AcceptanceCriterion
+    from oh_bros.quality import blind_review as blind
+
+    contract = _contract(
+        [{"id": "FZ", "cmd": "frozen-cmd", "frozen_paths": ["tests/**"]}],
+        path_gates=[
+            {"id": "PG-IN", "paths": ["src/**"], "cmd": "gate-in"},
+            {"id": "PG-OUT", "paths": ["vendor/**"], "cmd": "gate-out"},
+        ],
+    )
+    contract_file = tmp_path / ".oh-bros.yaml"
+    contract_file.write_text(json.dumps(contract), encoding="utf-8")
+    ledger, task_id = _task_with_diff(
+        tmp_path, ["src/app.py", "docs/guide.md"], ["a", "b"], request_id="pinned-catalog"
+    )
+    row = ledger.get_task(task_id)
+    brief = TaskBrief.model_validate_json(row["brief_json"]).model_copy(
+        update={
+            "write_scope": ["src/**"],
+            "acceptance_criteria": [
+                AcceptanceCriterion(id="AC-1", text="x", check="brief-cmd")
+            ],
+        }
+    )
+    with closing(sqlite3.connect(ledger.db_path)) as conn, conn:
+        conn.execute(
+            "UPDATE tasks SET brief_json=? WHERE task_id=?",
+            (brief.model_dump_json(), task_id),
+        )
+
+    built = blind.build_blind_review_pack(
+        RUN, target=task_id, ledger=ledger, paths=paths, include_context_pack=False
+    )
+    meta = blind.parse_blind_review_pack_metadata(built.pack_path)
+
+    assert json.loads(meta["approved_checks"]) == {
+        "AC-1": "brief-cmd",
+        "FZ": "frozen-cmd",
+        "PG-IN": "gate-in",
+    }
+    assert meta["contract_sha256"] == hashlib.sha256(contract_file.read_bytes()).hexdigest()
+
+
+def test_workspace_diff_pack_approved_checks_are_merged_and_target_scoped(tmp_path, paths):
+    from oh_bros.quality import blind_review as blind
+
+    workspace = tmp_path / "workspace"
+    (workspace / "src").mkdir(parents=True)
+    (workspace / "src" / "app.py").write_text("value = 1\n", encoding="utf-8")
+    (workspace / ".oh-bros.yaml").write_text(
+        json.dumps(
+            _contract(
+                [{"id": "FZ", "cmd": "frozen-cmd"}],
+                path_gates=[
+                    {"id": "PG-IN", "paths": ["src/**"], "cmd": "gate-in"},
+                    {"id": "PG-OUT", "paths": ["vendor/**"], "cmd": "gate-out"},
+                ],
+            )
+        ),
+        encoding="utf-8",
+    )
+    ledger = _ledger()
+    ledger.ensure_run("p0-review-merged-catalog", str(workspace))
+
+    built = blind.build_blind_review_pack(
+        "p0-review-merged-catalog",
+        target="workspace_diff",
+        ledger=ledger,
+        paths=paths,
+        include_context_pack=False,
+    )
+    approved = json.loads(
+        blind.parse_blind_review_pack_metadata(built.pack_path)["approved_checks"]
+    )
+
+    assert approved == {"FZ": "frozen-cmd", "PG-IN": "gate-in"}
+
+
+def test_resolve_expected_read_roots_binds_only_the_reviewed_tree(tmp_path):
+    from oh_bros.quality.review_orchestrator import resolve_expected_read_roots
+
+    project = tmp_path / "project"
+    int_wt = tmp_path / "integration"
+    target_wt = tmp_path / "target"
+    other_cwd = tmp_path / "observed"
+    run_row = {"integration_worktree": str(int_wt)}
+
+    assert resolve_expected_read_roots(
+        review_target="workspace_diff", run_row=run_row, project_root=project
+    ) == [str(project)]
+    assert resolve_expected_read_roots(
+        review_target="integration", run_row=run_row, project_root=project
+    ) == [str(int_wt)]
+    assert resolve_expected_read_roots(
+        review_target="integration", run_row={}, project_root=project
+    ) == []
+    task_row = {"worktree_path": str(target_wt)}
+    assert resolve_expected_read_roots(
+        review_target="t-0123456789", run_row=run_row, project_root=project, target_row=task_row
+    ) == [str(target_wt)]
+    observed_only = {
+        "worktree_path": "",
+        "result_json": json.dumps({"observed": {"cwd": str(other_cwd)}}),
+    }
+    assert resolve_expected_read_roots(
+        review_target="t-0123456789",
+        run_row=run_row,
+        project_root=project,
+        target_row=observed_only,
+    ) == [str(other_cwd)]
+    assert resolve_expected_read_roots(
+        review_target="", run_row=run_row, project_root=project
+    ) == [str(project)]
+    # A relative receipt is rejected under `integration` unless it really is in the worktree.
+    from oh_bros.quality.review_orchestrator import evaluate_review_evidence
+
+    roots = resolve_expected_read_roots(
+        review_target="integration", run_row=run_row, project_root=project
+    )
+    base_read = evaluate_review_evidence(
+        "Verdict: pass\nInspected src/app.py:1.",
+        diff_truncated=True,
+        tool_use_count=0,
+        target_diff_files=["src/app.py"],
+        omitted_files=["src/app.py"],
+        read_files=[str(project / "src" / "app.py")],
+        expected_root=roots,
+    )
+    assert base_read.effective_verdict == "unverified" and base_read.coverage_ok is False
+
+
+def test_handle_post_tool_rejects_cross_repo_explicit_task_token(tmp_path, paths):
+    from oh_bros.hooks_cmd import HOST_READ_FILES_NAME, handle_post_tool, load_host_read_files
+
+    task_id = _native_review_task(tmp_path)
+    other = tmp_path / "other-repo"
+    other.mkdir()
+    handle_post_tool(
+        {
+            "workspaceRoot": str(other),
+            "task_id": f"[oh-bros task={task_id}]",
+            "toolCall": {"name": "read_file", "args": {"Path": "src/app.py"}},
+        }
+    )
+    assert not (
+        paths.runs_dir / RUN / "tasks" / task_id / "a1" / HOST_READ_FILES_NAME
+    ).exists()
+
+    handle_post_tool(
+        {
+            "workspaceRoot": str(tmp_path),
+            "task_id": f"[oh-bros task={task_id}]",
+            "toolCall": {"name": "read_file", "args": {"Path": "src/app.py"}},
+        }
+    )
+    attempt_dir = paths.runs_dir / RUN / "tasks" / task_id / "a1"
+    assert load_host_read_files(attempt_dir) == [_workspace_read(tmp_path, "src/app.py")]
+
 

@@ -9,11 +9,13 @@ task or cancel a peer reviewer.
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import posixpath
 import re
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
@@ -513,6 +515,57 @@ def _read_covers_omitted(read_paths: Sequence[str], target: str, *, exact: bool)
     return any(_path_matches_target(read_path, target) for read_path in read_paths)
 
 
+def _observed_cwd_from_row(task_row: Any) -> str:
+    """Best-effort `observed.cwd` for a stored task row (empty when unavailable/unreadable)."""
+    if not isinstance(task_row, Mapping):
+        return ""
+    raw = task_row.get("result_json")
+    if not isinstance(raw, str) or not raw:
+        return ""
+    try:
+        decoded = json.loads(raw)
+    except (TypeError, ValueError, RecursionError):
+        return ""
+    if not isinstance(decoded, Mapping):
+        return ""
+    observed = decoded.get("observed")
+    if not isinstance(observed, Mapping):
+        return ""
+    cwd = observed.get("cwd")
+    return cwd.strip() if isinstance(cwd, str) else ""
+
+
+def resolve_expected_read_roots(
+    *,
+    review_target: str,
+    run_row: Mapping[str, Any] | None,
+    project_root: Path | str,
+    target_row: Mapping[str, Any] | None = None,
+) -> list[str]:
+    """Expected tree roots that host-observed read receipts must resolve inside.
+
+    Binding receipts to the EXACT reviewed tree is what stops a reviewer's own base-commit worktree
+    (or the live project root) from spoofing a read of the integration/target worktree:
+
+    - ``workspace_diff`` (and legacy empty targets) -> the live ``project_root`` only;
+    - ``integration`` -> ``integration_worktree`` only;
+    - a task id -> that task's ``worktree_path``, else its host-observed ``cwd``, only.
+    """
+    target = str(review_target or "").strip()
+    if target == "integration":
+        integration_worktree = str((run_row or {}).get("integration_worktree") or "").strip()
+        return [integration_worktree] if integration_worktree else []
+    if target and target != "workspace_diff":
+        if target_row is None:
+            return []
+        worktree = str(target_row.get("worktree_path") or "").strip()
+        if worktree:
+            return [worktree]
+        observed_cwd = _observed_cwd_from_row(target_row)
+        return [observed_cwd] if observed_cwd else []
+    return [str(project_root)]
+
+
 def evaluate_review_evidence(
     review_text: str,
     *,
@@ -993,5 +1046,6 @@ __all__ = [
     "evaluate_review_evidence",
     "extract_cited_criterion_ids",
     "plan_review_dispatch",
+    "resolve_expected_read_roots",
     "should_dispatch_blind_review",
 ]

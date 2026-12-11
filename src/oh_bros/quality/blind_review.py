@@ -14,12 +14,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from oh_bros.contracts import AccessMode, TaskBrief
+from oh_bros.contracts import AcceptanceCriterion, AccessMode, TaskBrief
 from oh_bros.discovery.engine import resolve_host_native_family
 from oh_bros.paths import OhBrosPaths, resolve_paths
 from oh_bros.storage.artifacts import write_text_atomic
 from oh_bros.storage.sqlite_ledger import Ledger, validate_run_id
 from oh_bros.workspace.context_pack import _open_file_fd_safe
+from oh_bros.quality.verifier import merge_effective_checks
 from oh_bros.workspace.isolation import (
     _run_git,
     detect_git_repo,
@@ -27,8 +28,9 @@ from oh_bros.workspace.isolation import (
     is_secret_filename,
     snapshot_directory_hashes,
 )
+from oh_bros.workspace.project_contract import ProjectContract, load_project_contract
 
-from oh_bros.workspace.scope_lock import path_matches_any
+from oh_bros.workspace.scope_lock import path_matches_any, scopes_overlap
 
 # Legacy default for callers without native host information.
 WORKSPACE_DIFF_IMPLICIT_FAMILY = "google"
@@ -259,6 +261,82 @@ def compute_spec_digest(briefs: list[TaskBrief]) -> str:
         )
     canonical = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
     return hashlib.sha1(canonical.encode("utf-8")).hexdigest()[:12]
+
+
+_CONTRACT_FILENAMES = (".oh-bros.yaml", ".oh-bros.yml")
+_CONTRACT_UNREADABLE = "unreadable"
+
+
+def compute_contract_sha256(project_root: Path) -> str:
+    """SHA-256 of the live project contract bytes ('' when absent, ``unreadable`` if unreadable).
+
+    Packs pin this digest so review replay can prove the contract that produced the approved
+    check catalog is byte-identical to the live one; any post-pack YAML edit makes replay stale.
+    """
+    root = Path(project_root)
+    for name in _CONTRACT_FILENAMES:
+        candidate = root / name
+        try:
+            if not candidate.exists():
+                continue
+            if is_reparse_or_symlink(candidate) or not candidate.is_file():
+                return _CONTRACT_UNREADABLE
+            return hashlib.sha256(candidate.read_bytes()).hexdigest()
+        except OSError:
+            return _CONTRACT_UNREADABLE
+    return ""
+
+
+def _task_scoped_approved_checks(
+    target_brief: TaskBrief,
+    contract: ProjectContract,
+    target_files: Sequence[str],
+) -> dict[str, str]:
+    """`{criterion_id: cmd}` for exactly the checks a task-scoped review may replay."""
+    catalog: dict[str, str] = {}
+    for spec in contract.verification.frozen_checks:
+        criterion_id = str(spec.id or "").strip()
+        cmd = str(spec.cmd or "").strip()
+        if criterion_id and cmd:
+            catalog.setdefault(criterion_id, cmd)
+    scope = [str(name).strip() for name in target_files if str(name).strip()]
+    scope.extend(str(name).strip() for name in target_brief.write_scope if str(name).strip())
+    for gate in contract.verification.path_gates:
+        if scope and not scopes_overlap(gate.paths, scope):
+            continue
+        criterion_id = str(gate.id or "").strip()
+        cmd = str(gate.cmd or "").strip()
+        if criterion_id and cmd:
+            catalog.setdefault(criterion_id, cmd)
+    for criterion in target_brief.acceptance_criteria:
+        criterion_id = str(criterion.id or "").strip()
+        cmd = (criterion.check or "").strip()
+        if criterion_id and cmd:
+            catalog.setdefault(criterion_id, cmd)
+    return catalog
+
+
+def _merged_approved_checks(
+    briefs: list[TaskBrief],
+    contract: ProjectContract,
+    target_files: Sequence[str],
+) -> dict[str, str]:
+    """`merge_effective_checks(...)` for integration/live-workspace packs, pinned as `{id: cmd}`."""
+    brief_checks: list[AcceptanceCriterion] = []
+    for brief in briefs:
+        brief_checks.extend(brief.acceptance_criteria)
+    merged, _frozen = merge_effective_checks(
+        brief_checks,
+        contract,
+        scope_paths=[str(name) for name in target_files if str(name).strip()] or None,
+    )
+    catalog: dict[str, str] = {}
+    for criterion in merged:
+        criterion_id = str(criterion.id or "").strip()
+        cmd = (criterion.check or "").strip()
+        if criterion_id and cmd:
+            catalog.setdefault(criterion_id, cmd)
+    return catalog
 
 
 def _sanitize_text(text: str) -> str:
@@ -1180,6 +1258,22 @@ def build_blind_review_pack(
     omitted = sorted({_normalize_target_path(name) for name in omitted})
     p0_p1_omitted_files = sorted(name for name in omitted if _diff_risk_priority(name) <= 1)
     spec_digest = compute_spec_digest(selected_briefs)
+    # Pack-pinned approved check catalog + contract digest: replay resolves commands ONLY from this
+    # snapshot, so a post-pack `.oh-bros.yaml` edit can never swap a check command behind a review.
+    contract_root = Path(str(run_row["project_root"]))
+    contract = load_project_contract(contract_root)
+    contract_sha256 = compute_contract_sha256(contract_root)
+    if target in ("integration", "workspace_diff"):
+        approved_checks = _merged_approved_checks(selected_briefs, contract, target_diff_files)
+    elif selected_briefs:
+        approved_checks = _task_scoped_approved_checks(
+            selected_briefs[0], contract, target_diff_files
+        )
+    else:
+        approved_checks = {}
+    approved_checks_json = json.dumps(
+        approved_checks, ensure_ascii=False, separators=(",", ":"), sort_keys=True
+    )
     context_body = ""
     context_chars = 0
     context_truncated = False
@@ -1200,6 +1294,8 @@ def build_blind_review_pack(
         f"omitted_files: {json.dumps(omitted)}",
         f"target_diff_files: {json.dumps(target_diff_files)}",
         f"p0_p1_omitted_files: {json.dumps(p0_p1_omitted_files)}",
+        f"approved_checks: {approved_checks_json}",
+        f"contract_sha256: {contract_sha256}",
         f"context_chars: {context_chars}",
         f"context_truncated: {json.dumps(context_truncated)}",
         "",

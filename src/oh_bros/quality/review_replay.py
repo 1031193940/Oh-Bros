@@ -9,9 +9,13 @@ acceptance criteria) and runs ONLY those commands, bound to the exact reviewed s
 from __future__ import annotations
 
 import json
+import os
 import re
+import shutil
 import sqlite3
+import stat
 import subprocess
+import tempfile
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal
@@ -34,12 +38,13 @@ from oh_bros.quality.baseline import (
     run_trusted_check_command,
 )
 from oh_bros.quality.blind_review import (
+    compute_contract_sha256,
     compute_live_workspace_diff_sha256,
     compute_patch_diff_sha256,
     compute_spec_digest,
 )
 from oh_bros.quality.review_orchestrator import extract_cited_criterion_ids
-from oh_bros.quality.verifier import resolve_freeze_dir, verify_with_frozen_overlay
+from oh_bros.quality.verifier import _replay_env, resolve_freeze_dir, verify_with_frozen_overlay
 from oh_bros.storage.sqlite_ledger import Ledger
 from oh_bros.workspace.isolation import _run_git, is_reparse_or_symlink
 from oh_bros.workspace.project_contract import ProjectContract, load_project_contract
@@ -57,8 +62,48 @@ _EXPLICIT_NON_READ_KINDS = frozenset({"execute", "edit", "write", "delete", "bas
 _READ_TITLE_PREFIXES = ("read ", "view ")
 _UNKNOWN_CRITERION_EXCERPT = "criterion_id not in approved frozen catalog"
 _STALE_PREFIX = "stale review target binding"
+_FROZEN_SNAPSHOT_MISSING_EXCERPT = "frozen-test snapshot missing or unreadable"
+_BINDING_CRITERION_ID = "workspace_diff:binding"
+# Directories never copied into the isolated `workspace_diff` replay tree (build/cache state that is
+# not reviewed source and would only slow the copy or expose writable environment state).
+_ISOLATED_REPLAY_SKIP_DIRS_CASEFOLD = frozenset(
+    name.casefold()
+    for name in (
+        ".git",
+        ".venv",
+        "node_modules",
+        "__pycache__",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".tox",
+        ".nox",
+    )
+)
 # Git commit SHAs are 40 (SHA-1) or 64 (SHA-256) hex chars; short refs may be as short as 7.
 _GIT_STATE_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
+
+
+def parse_approved_checks(review_meta: Mapping[str, str]) -> dict[str, str] | None:
+    """Decode the pack-pinned `approved_checks` catalog; `None` means absent (legacy pack)."""
+    if "approved_checks" not in review_meta:
+        return None
+    raw = review_meta.get("approved_checks")
+    try:
+        decoded = json.loads(raw) if isinstance(raw, str) else raw
+    except (TypeError, ValueError, RecursionError):
+        return {}
+    if not isinstance(decoded, Mapping):
+        return {}
+    out: dict[str, str] = {}
+    for key, value in decoded.items():
+        if not isinstance(key, str) or not isinstance(value, str):
+            continue
+        criterion_id = key.strip()
+        cmd = value.strip()
+        if criterion_id and cmd:
+            out[criterion_id] = cmd
+    return out
 
 
 def parse_pack_file_list(review_meta: Mapping[str, str], key: str) -> list[str] | None:
@@ -338,6 +383,65 @@ def _canonical_patch_diff_sha256(
     )
 
 
+def _live_integration_manifest_state(run_dir: Path, integration_worktree: Path) -> str | None:
+    """Recompute a non-Git integration tree's manifest fingerprint, or `None` when impossible."""
+    try:
+        from oh_bros.workspace.integrator import _integration_state_id
+
+        return str(_integration_state_id(run_dir, integration_worktree, git=False))
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError, sqlite3.Error, subprocess.SubprocessError):
+        return None
+
+
+def _live_task_worktree_diff_sha256(
+    target_row: Mapping[str, Any],
+    target_brief: TaskBrief,
+    meta_target_files: list[str] | None,
+    *,
+    review_paths: list[str] | None = None,
+) -> str | None:
+    """Canonical hash of the target worktree's CURRENT diff vs its recorded base commit.
+
+    The observed `diff.patch` artifact was produced by `export_task_patch_git(...)`, so replaying the
+    same export from the live worktree and hashing it with the pack's canonical algorithm proves no
+    uncommitted post-pack edit slipped into the reviewed tree. `None` means the diff is not Git-bound
+    (plain directory) or could not be recomputed (fail closed at the caller).
+    """
+    raw = str(target_row.get("worktree_path") or "").strip()
+    if not raw:
+        return None
+    worktree = Path(raw)
+    if not _is_safe_exec_dir(worktree) or _git_head_commit(worktree) is None:
+        return None
+    base_commit = str(target_row.get("base_commit_used") or "").strip() or _git_head_commit(worktree)
+    if not base_commit:
+        return None
+    try:
+        from oh_bros.workspace.integrator import export_task_patch_git
+
+        with tempfile.TemporaryDirectory(prefix="ohbros-live-task-diff-") as scratch:
+            patch = Path(scratch) / "diff.patch"
+            export_task_patch_git(
+                worktree,
+                base_commit,
+                patch,
+                write_scope=list(target_brief.write_scope),
+            )
+            diff_text = (
+                patch.read_text(encoding="utf-8", errors="replace") if patch.is_file() else ""
+            )
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError):
+        return None
+    effective_paths = (
+        list(review_paths) if review_paths else (list(target_brief.review_paths) or None)
+    )
+    return compute_patch_diff_sha256(
+        diff_text,
+        _task_target_files(target_row, meta_target_files),
+        review_paths=effective_paths,
+    )
+
+
 def _staleness_reason(
     *,
     run_id: str,
@@ -348,20 +452,43 @@ def _staleness_reason(
     meta_state: str,
     meta_spec: str,
     meta_diff: str,
+    meta_contract: str = "",
     meta_target_files: list[str] | None = None,
     review_paths: list[str] | None = None,
 ) -> str | None:
     """Return a human-readable binding mismatch, or `None` when the review target is still fresh."""
+    if meta_contract:
+        live_contract = compute_contract_sha256(project_root)
+        if live_contract != meta_contract:
+            return (
+                f"project contract sha256 {live_contract!r} does not match pack {meta_contract!r}"
+            )
     tasks = ledger.list_tasks(run_id)
     if review_target == "integration":
         if not meta_state:
             return "missing integration_state_id"
-        tip = _resolve_integration_tip(ledger.get_run(run_id) or {}, project_root, ledger, run_id)
-        if tip:
-            if meta_state != tip and _strip_git_prefix(meta_state) != _strip_git_prefix(tip):
+        run_row = ledger.get_run(run_id) or {}
+        branch = str(run_row.get("integration_branch") or "").strip()
+        int_wt_raw = str(run_row.get("integration_worktree") or "").strip()
+        int_wt = Path(int_wt_raw) if int_wt_raw else None
+        if _is_git_state(meta_state) and branch:
+            tip = _resolve_integration_tip(run_row, project_root, ledger, run_id)
+            if not tip:
+                return "cannot resolve the current integration tip"
+            if _strip_git_prefix(meta_state).casefold() != _strip_git_prefix(tip).casefold():
                 return f"integration_state_id {meta_state!r} does not match current tip {tip!r}"
-        elif meta_state.lower().startswith("git:"):
-            return "cannot resolve the current integration tip"
+        else:
+            # A `manifest-sha256:...` state (or a run without an integration branch) is bound to the
+            # non-Git tree fingerprint; it must be recomputed from the live tree, never trusted.
+            if int_wt is None:
+                return "cannot compute live integration state: integration worktree is missing"
+            live_state = _live_integration_manifest_state(paths.runs_dir / run_id, int_wt)
+            if not live_state:
+                return "cannot compute live integration state"
+            if live_state != meta_state:
+                return (
+                    f"integration_state_id {meta_state!r} does not match live state {live_state!r}"
+                )
         expected_spec = compute_spec_digest(_integrated_write_briefs(tasks))
         if meta_spec != expected_spec:
             return f"spec_digest {meta_spec!r} does not match integrated spec {expected_spec!r}"
@@ -376,7 +503,9 @@ def _staleness_reason(
             run_dir=paths.runs_dir / run_id,
             review_paths=list(review_paths) if review_paths else None,
         )
-        if live_sha is not None and live_sha != meta_diff:
+        if live_sha is None:
+            return "cannot compute live workspace_diff sha256"
+        if live_sha != meta_diff:
             return f"live workspace_diff {live_sha!r} does not match pack {meta_diff!r}"
         if meta_spec:
             expected_spec = compute_spec_digest(_integrated_write_briefs(tasks))
@@ -406,6 +535,25 @@ def _staleness_reason(
                 return f"diff_sha256 {meta_diff!r} does not match canonical patch hash {canonical_diff!r}"
         elif observed_diff and meta_diff != observed_diff:
             return f"diff_sha256 {meta_diff!r} does not match target {observed_diff!r}"
+        # The saved `diff.patch` artifact can be stale relative to the live worktree: edits made after
+        # the pack was built never touch that file. A Git-bound worktree is therefore re-exported and
+        # hashed with the SAME canonical algorithm; any drift is a stale binding.
+        worktree_raw = str(target_row.get("worktree_path") or "").strip()
+        if worktree_raw:
+            worktree = Path(worktree_raw)
+            if _is_safe_exec_dir(worktree) and _git_head_commit(worktree) is not None:
+                live_diff = _live_task_worktree_diff_sha256(
+                    target_row,
+                    target_brief,
+                    meta_target_files,
+                    review_paths=list(review_paths) if review_paths else None,
+                )
+                if not live_diff:
+                    return "cannot compute live target worktree diff sha256"
+                if live_diff != meta_diff:
+                    return (
+                        f"live target worktree diff {live_diff!r} does not match pack {meta_diff!r}"
+                    )
     if meta_spec:
         expected_spec = compute_spec_digest([target_brief])
         if meta_spec != expected_spec:
@@ -417,11 +565,15 @@ def _approved_catalog(
     contract: ProjectContract,
     tasks: Sequence[Mapping[str, Any]],
     target_row: Mapping[str, Any] | None = None,
+    *,
+    review_target: str = "",
+    target_files: list[str] | None = None,
 ) -> dict[str, str]:
-    """Host-approved `criterion_id -> cmd` map; contract specs win over task acceptance criteria.
+    """Host-approved `criterion_id -> cmd` map, scoped strictly to the reviewed target.
 
-    The reviewed target task's own acceptance criteria are registered BEFORE every other task, so
-    another task's identically-named `ac-1` can never shadow the criterion being reviewed.
+    Legacy (pre-`approved_checks`) packs resolve commands from the live contract, so this catalog
+    must never admit an UNRELATED task's acceptance criteria: a task-id review sees only the target
+    brief, and integration/live-workspace reviews see only the integrated write briefs.
     """
     catalog: dict[str, str] = {}
     for spec in contract.verification.frozen_checks:
@@ -429,23 +581,23 @@ def _approved_catalog(
         cmd = str(spec.cmd or "").strip()
         if criterion_id and cmd:
             catalog.setdefault(criterion_id, cmd)
+    briefs: list[TaskBrief] = []
+    scope = [str(name).strip() for name in (target_files or []) if str(name).strip()]
+    if target_row is not None:
+        brief = _brief_or_none(target_row)
+        if brief is not None:
+            briefs.append(brief)
+            scope.extend(str(name).strip() for name in brief.write_scope if str(name).strip())
+    elif review_target in ("integration", "workspace_diff"):
+        briefs.extend(_integrated_write_briefs(tasks))
     for gate in contract.verification.path_gates:
+        if scope and not scopes_overlap(gate.paths, scope):
+            continue
         criterion_id = str(gate.id or "").strip()
         cmd = str(gate.cmd or "").strip()
         if criterion_id and cmd:
             catalog.setdefault(criterion_id, cmd)
-    ordered: list[Mapping[str, Any]] = []
-    if target_row is not None:
-        ordered.append(target_row)
-    target_id = str((target_row or {}).get("task_id") or "")
-    for task in tasks:
-        if task is target_row or (target_id and str(task.get("task_id") or "") == target_id):
-            continue
-        ordered.append(task)
-    for task in ordered:
-        brief = _brief_or_none(task)
-        if brief is None:
-            continue
+    for brief in briefs:
         for criterion in brief.acceptance_criteria:
             criterion_id = str(criterion.id or "").strip()
             cmd = (criterion.check or "").strip()
@@ -500,6 +652,60 @@ def _git_head_commit(candidate: Path) -> str | None:
     return output.splitlines()[0].strip() if output else None
 
 
+def _git_worktree_clean(candidate: Path) -> bool:
+    """True only when the worktree has ZERO uncommitted mutations (tracked or untracked)."""
+    try:
+        result = _run_git(candidate, ["status", "--porcelain"])
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0 and not (result.stdout or "").strip()
+
+
+def _materialize_isolated_workspace(project_root: Path) -> Path:
+    """Copy `project_root` regular files into a throw-away temp tree for `workspace_diff` replay.
+
+    Only regular non-symlink files are copied; build/VCS/cache directories (`.git`, `.venv`,
+    `node_modules`, `__pycache__`, pytest/mypy/ruff/tox/nox caches) and all symlinks/reparse points
+    are skipped, so the copy can neither escape the source tree nor expose link targets. The live
+    project root is only READ -- replay commands and tree restoration never touch it.
+    """
+    root = Path(project_root)
+    destination = Path(tempfile.mkdtemp(prefix="ohbros-review-replay-"))
+    try:
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+            current = Path(dirpath)
+            rel_dir = current.relative_to(root)
+            kept: list[str] = []
+            for name in dirnames:
+                if name.casefold() in _ISOLATED_REPLAY_SKIP_DIRS_CASEFOLD:
+                    continue
+                child = current / name
+                try:
+                    if is_reparse_or_symlink(child):
+                        continue
+                except OSError:
+                    continue
+                kept.append(name)
+            dirnames[:] = sorted(kept)
+            target_dir = destination / rel_dir
+            if rel_dir != Path("."):
+                target_dir.mkdir(parents=True, exist_ok=True)
+            for name in filenames:
+                source = current / name
+                try:
+                    if is_reparse_or_symlink(source) or not stat.S_ISREG(os.lstat(source).st_mode):
+                        continue
+                    target = target_dir / name
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(source, target)
+                except (OSError, ValueError):
+                    continue
+    except BaseException:
+        shutil.rmtree(destination, ignore_errors=True)
+        raise
+    return destination
+
+
 def _resolve_exec_cwd(
     *,
     review_target: str,
@@ -511,17 +717,15 @@ def _resolve_exec_cwd(
 ) -> Path | None:
     """Resolve the TRUE reviewed tree for replay; `project_root` is never a stale fallback.
 
-    - `workspace_diff`: the pack hashes the LIVE dirty `project_root`, so replay MUST run there
-      (an explicit `work_dir`, e.g. a reviewer's clean checkout, is ignored on purpose).
+    - `workspace_diff`: `None` -- replay ALWAYS materializes an isolated temporary copy instead of
+      executing in the live project root (an explicit `work_dir`, e.g. a reviewer's clean checkout,
+      is never the reviewed tree either).
     - `integration`: strictly `run_row["integration_worktree"]`, proven to exist/safe and, when the
-      pack is Git-bound, to have the exact `HEAD` commit recorded in `meta_state`.
+      pack is Git-bound, to have the exact clean `HEAD` commit recorded in `meta_state`.
     - task id: strictly `target_row["worktree_path"]`, else an observed `cwd` that still exists.
     """
     if review_target == "workspace_diff":
-        return project_root if _is_safe_exec_dir(project_root) else None
-    if work_dir is not None:
-        candidate = Path(work_dir)
-        return candidate if _is_safe_exec_dir(candidate) else None
+        return None
     if review_target == "integration":
         raw = str(run_row.get("integration_worktree") or "").strip()
         if not raw:
@@ -536,22 +740,29 @@ def _resolve_exec_cwd(
             head = _git_head_commit(candidate)
             if head is None or head.casefold() != expected_head.casefold():
                 return None
+            if not _git_worktree_clean(candidate):
+                return None
         return candidate
-    raw = str((target_row or {}).get("worktree_path") or "").strip()
-    if raw:
-        candidate = Path(raw)
-        return candidate if _is_safe_exec_dir(candidate) else None
-    # No isolated worktree was recorded: only a host-observed `cwd` can identify the reviewed
-    # tree. `project_root` itself is never used as a fallback.
-    observed_cwd = ""
     if target_row is not None:
+        raw = str(target_row.get("worktree_path") or "").strip()
+        if raw:
+            candidate = Path(raw)
+            return candidate if _is_safe_exec_dir(candidate) else None
+        # No isolated worktree was recorded: only a host-observed `cwd` can identify the reviewed
+        # tree. `project_root` itself is never used as a fallback.
+        observed_cwd = ""
         value = _observed_mapping(target_row).get("cwd")
         if isinstance(value, str):
             observed_cwd = value.strip()
-    if observed_cwd:
-        candidate = Path(observed_cwd)
-        if _is_safe_exec_dir(candidate):
-            return candidate
+        if observed_cwd:
+            candidate = Path(observed_cwd)
+            if _is_safe_exec_dir(candidate):
+                return candidate
+        return None
+    # Legacy caller with no resolvable reviewed tree: only an explicit `work_dir` may be used.
+    if work_dir is not None:
+        candidate = Path(work_dir)
+        return candidate if _is_safe_exec_dir(candidate) else None
     return None
 
 
@@ -561,18 +772,24 @@ def _replay_frozen_patterns(
     tasks: Sequence[Mapping[str, Any]],
     target_brief: TaskBrief | None,
     contract: ProjectContract,
+    changed_files: Sequence[str] | None = None,
 ) -> list[str]:
     """Frozen path patterns the reviewed tree's pre-dispatch snapshot was created from.
 
     Mirrors the runner/integrator freeze inputs: a task snapshot covers the task brief's
     `frozen_paths` plus the contract checks that apply to that task, while an integration snapshot
-    covers the contract's frozen patterns plus every integrated writer's `frozen_paths`.
+    covers the contract's frozen patterns plus every integrated writer's `frozen_paths`. Path gates
+    are scoped to `changed_files` exactly like `integrator._collect_integration_checks`, otherwise
+    the freeze directory digest (a hash of the pattern list) can never match the integrator's.
     """
     patterns: list[str] = []
     if review_target == "integration":
         for spec in contract.verification.frozen_checks:
             patterns.extend(spec.frozen_paths)
+        scope = [str(name).strip() for name in (changed_files or []) if str(name).strip()]
         for gate in contract.verification.path_gates:
+            if not scope or not scopes_overlap(gate.paths, scope):
+                continue
             patterns.extend(gate.frozen_paths)
         for task in tasks:
             if not task.get("integrated"):
@@ -603,25 +820,28 @@ def _resolve_replay_freeze_dir(
     target_row: Mapping[str, Any] | None,
     target_brief: TaskBrief | None,
     contract: ProjectContract,
-) -> Path | None:
-    """Existing pre-dispatch frozen snapshot for the reviewed tree, or `None`.
+    changed_files: Sequence[str] | None = None,
+) -> tuple[Path | None, bool]:
+    """`(existing frozen snapshot, required)` for the reviewed tree.
 
     Integration and task-ID replay execute inside a tree that may contain tampered test files, so the
     snapshot must be overlaid for those targets. `workspace_diff` reviews the live workspace by
-    definition and therefore never uses an overlay.
+    definition and therefore never uses an overlay. When patterns are required but the snapshot is
+    missing/corrupt, the caller MUST fail closed rather than run untrusted worktree tests.
     """
     if review_target == "workspace_diff":
-        return None
+        return None, False
     if review_target != "integration" and target_row is None:
-        return None
+        return None, False
     patterns = _replay_frozen_patterns(
         review_target=review_target,
         tasks=tasks,
         target_brief=target_brief,
         contract=contract,
+        changed_files=changed_files,
     )
     if not patterns:
-        return None
+        return None, False
     if review_target == "integration":
         base_commit = str(run_row.get("base_commit") or "").strip()
     else:
@@ -634,11 +854,11 @@ def _resolve_replay_freeze_dir(
         frozen_paths=patterns,
     )
     if candidate is None or not candidate.is_dir():
-        return None
+        return None, True
     # A present-but-corrupt manifest is passed through on purpose: verification fails closed on it.
     if not (candidate / "manifest.json").is_file():
-        return None
-    return candidate
+        return None, True
+    return candidate, True
 
 
 def _run_replay_check(
@@ -649,16 +869,36 @@ def _run_replay_check(
     project_root: Path,
     contract: ProjectContract,
     freeze_dir: Path | None,
+    isolated_workspace: bool = False,
 ) -> tuple[int, str, list[str]]:
     """Execute one approved check in `exec_cwd` with tree-state hygiene and frozen-test overlay.
 
-    Returns `(exit_code, output, tampered_files)`. `exec_cwd` is captured before the command and
-    restored afterwards, so check-created artifacts (`.coverage`, caches, temp files) and edits the
-    check makes never leak into the reviewed tree. When a pre-dispatch frozen snapshot exists,
+    Returns `(exit_code, output, tampered_files)`. When `isolated_workspace` is true (`workspace_diff`)
+    the tree is a throw-away copy: it is deleted by the caller, the live project root is never a
+    capture/restore target, and the replay env is built by `verifier._replay_env` so `UV_NO_SYNC=1`
+    is forced, the repo `.venv` is reused read-only, and `PYTHONPATH` prefers the copy over the live
+    root. Otherwise `exec_cwd` is captured before the command and restored afterwards, so
+    check-created artifacts (`.coverage`, caches, temp files) and edits the check makes never leak
+    into the reviewed tree. When a pre-dispatch frozen snapshot exists,
     `verify_with_frozen_overlay` swaps the frozen test bytes back in for the run, so a tampered test
-    in the tree can never produce a false green. Without a snapshot, the module-level
-    `run_trusted_check_command` stays patchable for unit tests.
+    in the tree can never produce a false green.
     """
+    if isolated_workspace:
+        replay_env = _replay_env(
+            work_dir=exec_cwd,
+            project_root=project_root,
+            tree=exec_cwd,
+            extra_env={"PYTHONPATH": str(project_root)},
+        )
+        rc, output, _failed_cases = run_trusted_check_command(
+            cmd,
+            cwd=exec_cwd,
+            project_root=project_root,
+            env_allowlist=list(contract.verification.env_allowlist),
+            extra_env=replay_env,
+            timeout_s=_REPLAY_TIMEOUT_S,
+        )
+        return rc, output, []
     state = capture_tree_state(exec_cwd)
     try:
         if freeze_dir is not None:
@@ -745,11 +985,14 @@ def replay_cited_frozen_checks(
     bound to the pack's state BEFORE any command runs: stale or unknown IDs are `inconclusive`.
 
     `review_paths` is the same path scope the blind-review pack was built with (`None` for legacy
-    unscoped packs), so the live/canonical diff hash binds to the exact reviewed view. Replay
-    execution is wrapped in tree-state capture/restore, and task-ID/integration targets overlay their
-    pre-dispatch frozen-test snapshot so tampered tests cannot fake a passing check.
+    unscoped packs), so the live/canonical diff hash binds to the exact reviewed view. Commands are
+    resolved ONLY from the pack-pinned `approved_checks` catalog when present (legacy packs fall back
+    to a strictly target-scoped live catalog). `workspace_diff` replay runs inside an isolated
+    temporary copy of the live tree; task-ID/integration targets overlay their pre-dispatch
+    frozen-test snapshot so tampered tests cannot fake a passing check.
     """
     contract = load_project_contract(project_root)
+    approved_checks = parse_approved_checks(review_meta)
     requested = _requested_criteria(
         review_target=review_target,
         review_text=review_text,
@@ -757,29 +1000,53 @@ def replay_cited_frozen_checks(
         review_verdict=review_verdict,
         contract=contract,
     )
-    if not requested:
-        return []
-
     meta_state = str(review_meta.get("integration_state_id") or "").strip()
     meta_spec = str(review_meta.get("spec_digest") or "").strip()
     meta_diff = str(review_meta.get("diff_sha256") or "").strip()
+    meta_contract = str(review_meta.get("contract_sha256") or "").strip()
     meta_target_files = parse_pack_file_list(review_meta, "target_diff_files")
     effective_review_paths = list(review_paths) if review_paths else None
-    try:
-        stale_reason = _staleness_reason(
-            run_id=run_id,
-            review_target=review_target,
-            ledger=ledger,
-            project_root=project_root,
-            paths=paths,
-            meta_state=meta_state,
-            meta_spec=meta_spec,
-            meta_diff=meta_diff,
-            meta_target_files=meta_target_files,
-            review_paths=effective_review_paths,
-        )
-    except (OSError, sqlite3.Error, ValueError) as exc:
-        stale_reason = f"state binding could not be verified: {exc}"
+
+    def _binding_staleness() -> str | None:
+        try:
+            return _staleness_reason(
+                run_id=run_id,
+                review_target=review_target,
+                ledger=ledger,
+                project_root=project_root,
+                paths=paths,
+                meta_state=meta_state,
+                meta_spec=meta_spec,
+                meta_diff=meta_diff,
+                meta_contract=meta_contract,
+                meta_target_files=meta_target_files,
+                review_paths=effective_review_paths,
+            )
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            return f"state binding could not be verified: {exc}"
+
+    verdict_text = review_verdict.strip().lower()
+    failing_review = verdict_text == "fail"
+    if not requested:
+        # A passing `workspace_diff` review with an EMPTY frozen-check list still must be bound to
+        # the reviewed state: otherwise a stale/unbound `pass` would silently approve the workspace.
+        if review_target == "workspace_diff" and verdict_text == "pass":
+            stale_reason = _binding_staleness()
+            if stale_reason is not None:
+                return [
+                    _receipt(
+                        _BINDING_CRITERION_ID,
+                        cmd="",
+                        verdict="inconclusive",
+                        meta_state=meta_state,
+                        meta_spec=meta_spec,
+                        meta_diff=meta_diff,
+                        excerpt=f"{_STALE_PREFIX}: {stale_reason}",
+                    )
+                ]
+        return []
+
+    stale_reason = _binding_staleness()
     if stale_reason is not None:
         return [
             _receipt(
@@ -801,110 +1068,175 @@ def replay_cited_frozen_checks(
         if review_target not in ("integration", "workspace_diff")
         else None
     )
-    catalog = _approved_catalog(contract, tasks, target_row=target_row)
+    if approved_checks is not None:
+        # Pack-pinned commands only: never re-resolve a cited ID against live `.oh-bros.yaml`.
+        catalog = dict(approved_checks)
+    else:
+        catalog = _approved_catalog(
+            contract,
+            tasks,
+            target_row=target_row,
+            review_target=review_target,
+            target_files=meta_target_files,
+        )
     target_brief = _brief_or_none(target_row) if target_row is not None else None
-    exec_cwd = _resolve_exec_cwd(
-        review_target=review_target,
-        run_row=run_row,
-        project_root=project_root,
-        work_dir=work_dir,
-        target_row=target_row,
-        meta_state=meta_state,
-    )
-    freeze_dir = _resolve_replay_freeze_dir(
-        review_target=review_target,
-        run_id=run_id,
-        paths=paths,
-        run_row=run_row,
-        tasks=tasks,
-        target_row=target_row,
-        target_brief=target_brief,
-        contract=contract,
-    )
-    failing_review = review_verdict.strip().lower() == "fail"
-    receipts: list[ReviewReplayReceipt] = []
-    for criterion_id in requested:
-        cmd = catalog.get(criterion_id, "")
-        if not cmd:
-            receipts.append(
+    isolated_workspace: Path | None = None
+    if review_target == "workspace_diff":
+        if not _is_safe_exec_dir(project_root):
+            return [
                 _receipt(
                     criterion_id,
-                    cmd="",
-                    verdict="inconclusive",
-                    meta_state=meta_state,
-                    meta_spec=meta_spec,
-                    meta_diff=meta_diff,
-                    excerpt=_UNKNOWN_CRITERION_EXCERPT,
-                )
-            )
-            continue
-        if exec_cwd is None:
-            receipts.append(
-                _receipt(
-                    criterion_id,
-                    cmd=cmd,
+                    cmd=catalog.get(criterion_id, ""),
                     verdict="inconclusive",
                     meta_state=meta_state,
                     meta_spec=meta_spec,
                     meta_diff=meta_diff,
                     excerpt="replay working directory is missing or not a directory",
                 )
-            )
-            continue
+                for criterion_id in requested
+            ]
         try:
-            rc, output, tampered_files = _run_replay_check(
-                criterion_id=criterion_id,
-                cmd=cmd,
-                exec_cwd=exec_cwd,
-                project_root=project_root,
-                contract=contract,
-                freeze_dir=freeze_dir,
-            )
-        except (OSError, ValueError, subprocess.SubprocessError) as exc:
-            receipts.append(
+            isolated_workspace = _materialize_isolated_workspace(project_root)
+        except (OSError, ValueError) as exc:
+            return [
                 _receipt(
                     criterion_id,
-                    cmd=cmd,
+                    cmd=catalog.get(criterion_id, ""),
                     verdict="inconclusive",
                     meta_state=meta_state,
                     meta_spec=meta_spec,
                     meta_diff=meta_diff,
-                    excerpt=f"replay could not run: {exc}"[:400],
+                    excerpt=f"replay could not create an isolated workspace: {exc}"[:400],
+                )
+                for criterion_id in requested
+            ]
+        exec_cwd: Path | None = isolated_workspace
+        freeze_dir: Path | None = None
+        freeze_required = False
+    else:
+        exec_cwd = _resolve_exec_cwd(
+            review_target=review_target,
+            run_row=run_row,
+            project_root=project_root,
+            work_dir=work_dir,
+            target_row=target_row,
+            meta_state=meta_state,
+        )
+        freeze_dir, freeze_required = _resolve_replay_freeze_dir(
+            review_target=review_target,
+            run_id=run_id,
+            paths=paths,
+            run_row=run_row,
+            tasks=tasks,
+            target_row=target_row,
+            target_brief=target_brief,
+            contract=contract,
+            changed_files=meta_target_files,
+        )
+    try:
+        if freeze_required and freeze_dir is None:
+            # A required snapshot that is missing/unreadable must NEVER degrade to running the
+            # worktree's own (possibly tampered) test files.
+            return [
+                _receipt(
+                    criterion_id,
+                    cmd=catalog.get(criterion_id, ""),
+                    verdict="inconclusive",
+                    meta_state=meta_state,
+                    meta_spec=meta_spec,
+                    meta_diff=meta_diff,
+                    excerpt=_FROZEN_SNAPSHOT_MISSING_EXCERPT,
+                )
+                for criterion_id in requested
+            ]
+        receipts: list[ReviewReplayReceipt] = []
+        for criterion_id in requested:
+            cmd = catalog.get(criterion_id, "")
+            if not cmd:
+                receipts.append(
+                    _receipt(
+                        criterion_id,
+                        cmd="",
+                        verdict="inconclusive",
+                        meta_state=meta_state,
+                        meta_spec=meta_spec,
+                        meta_diff=meta_diff,
+                        excerpt=_UNKNOWN_CRITERION_EXCERPT,
+                    )
+                )
+                continue
+            if exec_cwd is None:
+                receipts.append(
+                    _receipt(
+                        criterion_id,
+                        cmd=cmd,
+                        verdict="inconclusive",
+                        meta_state=meta_state,
+                        meta_spec=meta_spec,
+                        meta_diff=meta_diff,
+                        excerpt="replay working directory is missing or not a directory",
+                    )
+                )
+                continue
+            try:
+                rc, output, tampered_files = _run_replay_check(
+                    criterion_id=criterion_id,
+                    cmd=cmd,
+                    exec_cwd=exec_cwd,
+                    project_root=project_root,
+                    contract=contract,
+                    freeze_dir=freeze_dir,
+                    isolated_workspace=isolated_workspace is not None,
+                )
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                receipts.append(
+                    _receipt(
+                        criterion_id,
+                        cmd=cmd,
+                        verdict="inconclusive",
+                        meta_state=meta_state,
+                        meta_spec=meta_spec,
+                        meta_diff=meta_diff,
+                        excerpt=f"replay could not run: {exc}"[:400],
+                    )
+                )
+                continue
+            verdict: Literal["reproduced", "contradicted", "inconclusive"]
+            if rc == TIMEOUT_EXIT_CODE or is_launch_failure(rc, output):
+                verdict = "inconclusive"
+            elif tampered_files and failing_review:
+                # A green cited check under a tampered tree proves nothing either way: tampering
+                # elsewhere can hide a real failure, so it must never be recorded as `reproduced`.
+                verdict = "reproduced" if rc != 0 else "inconclusive"
+            elif failing_review:
+                verdict = "reproduced" if rc != 0 else "contradicted"
+            else:
+                verdict = "contradicted" if rc != 0 else "reproduced"
+            excerpt = " ".join(output.split())[:400]
+            if tampered_files and verdict in ("reproduced", "inconclusive"):
+                note = "frozen-test tampering detected: " + ", ".join(tampered_files)
+                excerpt = f"{excerpt} [{note}]"[:400] if excerpt else f"[{note}]"[:400]
+            receipts.append(
+                _receipt(
+                    criterion_id,
+                    cmd=cmd,
+                    verdict=verdict,
+                    meta_state=meta_state,
+                    meta_spec=meta_spec,
+                    meta_diff=meta_diff,
+                    exit_code=rc,
+                    excerpt=excerpt,
                 )
             )
-            continue
-        verdict: Literal["reproduced", "contradicted", "inconclusive"]
-        if rc == TIMEOUT_EXIT_CODE or is_launch_failure(rc, output):
-            verdict = "inconclusive"
-        elif tampered_files and failing_review:
-            # The frozen test bytes prove the cited criterion is broken; a tampered test can only
-            # hide that, never contradict the finding.
-            verdict = "reproduced"
-        elif failing_review:
-            verdict = "reproduced" if rc != 0 else "contradicted"
-        else:
-            verdict = "contradicted" if rc != 0 else "reproduced"
-        excerpt = " ".join(output.split())[:400]
-        if verdict == "reproduced" and tampered_files:
-            note = "frozen-test tampering detected: " + ", ".join(tampered_files)
-            excerpt = f"{excerpt} [{note}]"[:400] if excerpt else f"[{note}]"[:400]
-        receipts.append(
-            _receipt(
-                criterion_id,
-                cmd=cmd,
-                verdict=verdict,
-                meta_state=meta_state,
-                meta_spec=meta_spec,
-                meta_diff=meta_diff,
-                exit_code=rc,
-                excerpt=excerpt,
-            )
-        )
-    return receipts
+        return receipts
+    finally:
+        if isolated_workspace is not None:
+            shutil.rmtree(isolated_workspace, ignore_errors=True)
 
 
 __all__ = [
     "extract_cli_read_files",
+    "parse_approved_checks",
     "parse_pack_file_list",
     "replay_cited_frozen_checks",
 ]

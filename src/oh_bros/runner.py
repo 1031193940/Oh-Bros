@@ -91,7 +91,7 @@ from oh_bros.quality.report_parser import (
     parse_claimed_report,
     render_worker_prompt,
 )
-from oh_bros.quality.review_orchestrator import evaluate_review_evidence
+from oh_bros.quality.review_orchestrator import evaluate_review_evidence, resolve_expected_read_roots
 from oh_bros.quality.review_replay import extract_cli_read_files, parse_pack_file_list, replay_cited_frozen_checks
 from oh_bros.quality.selfcheck_portal import SELFCHECK_REQUEST_NAME, SelfCheckPortal
 from oh_bros.quality.verifier import freeze_test_paths, is_clean_red_exit, merge_effective_checks, verify_with_frozen_overlay
@@ -1577,6 +1577,26 @@ def _read_regular_file_bytes_bounded(
         return b"".join(chunks), total
     finally:
         os.close(fd)
+
+
+def _absolute_read_paths(read_paths: Sequence[str], work_dir: Path) -> list[str]:
+    """Resolve relative CLI read receipts against the reviewer's own worktree.
+
+    A relative receipt is only meaningful inside the tree the CLI actually ran in. Converting it to
+    an absolute path BEFORE evidence evaluation lets the reviewed-tree `expected_root` reject reads
+    that physically belong to the reviewer's base-commit worktree rather than the reviewed
+    integration/target worktree.
+    """
+    resolved: list[str] = []
+    for raw in read_paths:
+        text = str(raw).strip()
+        if not text:
+            continue
+        candidate = Path(os.path.expanduser(text))
+        if not candidate.is_absolute():
+            candidate = Path(work_dir) / candidate
+        resolved.append(os.path.abspath(str(candidate)))
+    return resolved
 
 
 def _compute_bounded_workspace_diff_sha256(
@@ -4971,20 +4991,25 @@ def _run_claimed_attempt(
             )
             target_diff_files = parse_pack_file_list(review_meta, "target_diff_files")
             p0_p1_omitted = parse_pack_file_list(review_meta, "p0_p1_omitted_files")
-            cli_reads = extract_cli_read_files(events_file)
-            expected_roots = [str(ws.work_dir), str(project_root)]
-            integration_worktree = str(run_row.get("integration_worktree") or "").strip()
-            if integration_worktree:
-                expected_roots.append(integration_worktree)
+            # Resolve relative CLI receipts against the reviewer's own worktree FIRST: an absolute
+            # out-of-tree receipt can never masquerade as a read of the reviewed tree.
+            cli_reads = _absolute_read_paths(extract_cli_read_files(events_file), ws.work_dir)
             review_target = str(brief.review_target or "").strip()
-            if review_target and review_target not in ("integration", "workspace_diff"):
-                # Match mcp_server.py submit-time evidence: a task-id review may rely on host reads
-                # performed inside the reviewed task's own isolated worktree.
-                reviewed_row = ledger.get_task(review_target)
-                if reviewed_row is not None:
-                    reviewed_worktree = str(reviewed_row.get("worktree_path") or "").strip()
-                    if reviewed_worktree:
-                        expected_roots.append(reviewed_worktree)
+            reviewed_row = (
+                ledger.get_task(review_target)
+                if review_target and review_target not in ("integration", "workspace_diff")
+                else None
+            )
+            if review_target:
+                expected_roots = resolve_expected_read_roots(
+                    review_target=review_target,
+                    run_row=run_row,
+                    project_root=project_root,
+                    target_row=reviewed_row,
+                )
+            else:
+                # Legacy verification task without a review target: the reviewer's own tree.
+                expected_roots = [str(ws.work_dir)]
             review_ev = evaluate_review_evidence(
                 final_text,
                 diff_truncated=diff_truncated,
