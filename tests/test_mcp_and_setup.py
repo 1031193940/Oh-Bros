@@ -23,13 +23,16 @@ from oh_bros.setup_cmd import (
     _copy_plugin_assets,
     _open_prepared_plugin_root,
     _remove_legacy_skill_dir,
+    _remove_verified_dir_from_root,
     _supports_posix_fd_bound_write,
     _win32_is_verified_short_alias,
+    _win32_open_verified_dir,
     _win32_paths_exact_equal,
     _win32_short_path_name,
     _write_plugin_text,
     _write_plugin_text_dirfd,
     clean_safe_worktrees,
+    run_clean,
     run_setup,
     run_uninstall,
 )
@@ -1184,3 +1187,77 @@ def test_win32_is_verified_short_alias_rejects_tilde_case_mismatch_and_accepts_s
     monkeypatch.setattr("oh_bros.setup_cmd._win32_short_path_name", lambda p: str(base / "VERYLO~1") if p == long_dir else str(p))
     assert _win32_is_verified_short_alias("VERYLO~1", long_dir, base) and _win32_is_verified_short_alias("verylo~1", long_dir, base)
     assert not _win32_is_verified_short_alias("VERYLO~2", long_dir, base) and not _win32_is_verified_short_alias("build~debug", tilde_dir, base)
+
+
+def test_run_uninstall_purge_preserves_lexical_posix_default_symlink_config_dir(tmp_path: Path, monkeypatch) -> None:
+    real_cfg, cfg_link = tmp_path / "real_posix_cfg", tmp_path / "posix_cfg_link"
+    real_cfg.mkdir()
+    (real_cfg / "keep.yaml").write_text("keep: true\n", encoding="utf-8")
+    try:
+        _make_dir_link(real_cfg, cfg_link)
+    except OSError as exc:
+        pytest.skip(f"OS denied dir link creation: {exc}")
+    data_dir, cache_dir, plugin_dir = tmp_path / "data", tmp_path / "cache", tmp_path / "plugins" / "oh-bros"
+    for d in (data_dir, cache_dir, plugin_dir):
+        d.mkdir(parents=True)
+    for k in ("OH_BROS_DATA_DIR", "OH_BROS_CONFIG_DIR", "OH_BROS_CACHE_DIR"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("OH_BROS_WORKTREE_ROOT", str(tmp_path / "wt"))
+    monkeypatch.setenv("OH_BROS_GLOBAL_PLUGIN_DIR", str(plugin_dir))
+    monkeypatch.setattr("oh_bros.paths.platform.system", lambda: "Linux")
+    for fn, p in (("user_data_dir", data_dir), ("user_config_dir", cfg_link), ("user_cache_dir", cache_dir)):
+        monkeypatch.setattr(f"oh_bros.paths.{fn}", lambda *a, _p=p, **kw: str(_p))
+    assert resolve_paths().config_dir == real_cfg.resolve()
+    res = run_uninstall(scope="global", purge=True)
+    assert res["ok"] is True and str(cfg_link) not in res["removed"] and str(real_cfg) not in res["removed"]
+    assert is_reparse_or_symlink(cfg_link) and (real_cfg / "keep.yaml").read_text(encoding="utf-8") == "keep: true\n"
+    assert not plugin_dir.exists() and not data_dir.exists() and not cache_dir.exists()
+
+
+def test_dotdot_worktree_and_global_plugin_env_not_folded_in_clean_and_uninstall(tmp_path: Path, monkeypatch) -> None:
+    wt_entry, plugin_dir = tmp_path / "wt" / "oh-bros--t-0000000011", tmp_path / "plugin"
+    for d in (tmp_path / "stage", wt_entry, plugin_dir):
+        d.mkdir(parents=True)
+    (wt_entry / "keep.txt").write_text("wt keep\n", encoding="utf-8")
+    (plugin_dir / "keep.txt").write_text("plugin keep\n", encoding="utf-8")
+    monkeypatch.setenv("OH_BROS_WORKTREE_ROOT", str(tmp_path / "stage" / ".." / "wt"))
+    monkeypatch.setenv("OH_BROS_GLOBAL_PLUGIN_DIR", str(tmp_path / "stage" / ".." / "plugin"))
+    paths = resolve_paths()
+    assert ".." in paths.default_worktree_root.parts and ".." in paths.global_plugin_dir.parts
+    clean_res = clean_safe_worktrees(paths)
+    assert clean_res["removed"] == [] and str(paths.default_worktree_root) in clean_res["skipped"] and run_clean() == []
+    un_res = run_uninstall(scope="global", purge=False, paths=resolve_paths())
+    assert un_res["ok"] is True and un_res["removed"] == []
+    assert (wt_entry / "keep.txt").exists() and (plugin_dir / "keep.txt").exists()
+
+
+def test_unrelated_dotdot_global_plugin_env_allows_project_and_generic_setup(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("OH_BROS_GLOBAL_PLUGIN_DIR", str(tmp_path / "stage" / ".." / "plugin"))
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    proj_res = run_setup(host="antigravity", scope="project", project_dir=proj, probe=False)
+    assert proj_res["scope"] == "project" and (proj / ".agents" / "plugins" / "oh-bros" / "plugin.json").exists()
+    assert "generic_mcp_config" in run_setup(host="generic-mcp", scope="global", probe=False)
+    assert not (tmp_path / "plugin").exists()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Win32 8.3 short-leaf delete is win32-only")
+def test_win32_verified_delete_accepts_short_leaf_alias_and_rejects_case_mismatch(tmp_path: Path) -> None:
+    base = tmp_path.resolve()
+    tilde_dir, long_dir = base / "Build~Debug", base / "VeryLongDirectoryNameForAlias"
+    tilde_dir.mkdir()
+    (tilde_dir / "keep.txt").write_text("keep\n", encoding="utf-8")
+    (long_dir / "nested").mkdir(parents=True)
+    (long_dir / "nested" / "child.txt").write_text("bye\n", encoding="utf-8")
+    wrong_case = base / "build~debug"
+    with pytest.raises(OSError, match="mismatched final path"), _win32_open_verified_dir(wrong_case, wrong_case, allow_short_leaf=True):
+        pass
+    assert _remove_verified_dir_from_root(wrong_case) is False and (tilde_dir / "keep.txt").exists()
+    real_short = _win32_short_path_name(long_dir)
+    if real_short and "~" in Path(real_short).name:
+        short_leaf = base / Path(real_short).name
+        with pytest.raises(OSError, match="mismatched final path"), _win32_open_verified_dir(short_leaf, short_leaf, allow_short_leaf=False):
+            pass
+        with _win32_open_verified_dir(short_leaf, short_leaf, allow_short_leaf=True) as h:
+            assert h > 0
+        assert _remove_verified_dir_from_root(short_leaf) is True and not long_dir.exists()

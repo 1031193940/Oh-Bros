@@ -37,12 +37,33 @@ def _env_path(key: str) -> Path | None:
     return None
 
 
+def _lexical_path(raw: str) -> Path:
+    """Expand `~` and anchor relative paths without resolving symlinks or folding `'..'`."""
+    expanded = os.path.expanduser(raw.strip())
+    p = Path(expanded)
+    return (p if p.is_absolute() else Path.cwd() / p) if ".." in p.parts else Path(os.path.abspath(expanded))
+
+
 def _env_path_unresolved(key: str) -> Path | None:
     """Resolve an env path to an absolute lexical path without following final symlinks/junctions."""
     raw = os.environ.get(key)
-    if raw and raw.strip():
-        return Path(os.path.abspath(os.path.expanduser(raw.strip())))
-    return None
+    return _lexical_path(raw) if raw and raw.strip() else None
+
+
+def resolve_state_dirs_lexical() -> tuple[Path, Path, Path]:
+    """Return `(data_dir, config_dir, cache_dir)` lexically without resolving symlinks or folding `'..'`."""
+    if platform.system() == "Windows":
+        base = Path.home() / ".oh-bros"
+        d_data, d_cfg, d_cache = base / "data", base / "config", base / "cache"
+    else:
+        d_data = _lexical_path(user_data_dir(APP_NAME, appauthor=False))
+        d_cfg = _lexical_path(user_config_dir(APP_NAME, appauthor=False))
+        d_cache = _lexical_path(user_cache_dir(APP_NAME, appauthor=False))
+    return (
+        _env_path_unresolved("OH_BROS_DATA_DIR") or _env_path_unresolved("PLUGIN_DATA") or d_data,
+        _env_path_unresolved("OH_BROS_CONFIG_DIR") or d_cfg,
+        _env_path_unresolved("OH_BROS_CACHE_DIR") or d_cache,
+    )
 
 
 def resolve_paths() -> OhBrosPaths:
@@ -101,7 +122,7 @@ def resolve_worktree_root(project_root: Path, paths: OhBrosPaths | None = None) 
     machine_cfg = load_yaml_file(paths.config_dir / "machine.yaml")
     configured = machine_cfg.get("worktree_root")
     if isinstance(configured, str) and configured.strip():
-        return Path(os.path.abspath(os.path.expanduser(configured.strip())))
+        return _lexical_path(configured)
 
     if platform.system() == "Windows":
         drive = project_root.resolve().drive

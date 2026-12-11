@@ -23,7 +23,7 @@ from oh_bros.contracts import (
     HealthLevel, ModelTier, RiskLevel, TaskBrief, TaskRole,
 )
 from oh_bros.discovery.engine import DiscoveryEngine, resolve_host_native_family
-from oh_bros.paths import APP_NAME, OhBrosPaths, ensure_dirs, load_yaml_file, resolve_paths, resolve_worktree_root
+from oh_bros.paths import APP_NAME, OhBrosPaths, _lexical_path, ensure_dirs, load_yaml_file, resolve_paths, resolve_state_dirs_lexical, resolve_worktree_root
 from oh_bros.routing.policy import load_routing_policy_safe
 from oh_bros.routing.router import Router
 from oh_bros.storage.sqlite_ledger import Ledger, pid_is_alive
@@ -48,12 +48,6 @@ def _reject_dotdot(raw: Path | str) -> Path:
     if ".." in Path(expanded).parts:
         raise OSError(f"Refusing path containing '..' traversal segment: {raw}")
     return Path(os.path.abspath(expanded))
-
-
-def _raw_env_dir(key: str) -> Path | None:
-    """Read an env-var directory lexically (no `.resolve()`) after rejecting `'..'` segments."""
-    raw = os.environ.get(key)
-    return _reject_dotdot(raw.strip()) if raw and raw.strip() else None
 
 
 def _write_path_components(dest_dir: Path, target: Path) -> list[Path]:
@@ -189,7 +183,7 @@ def _resolved_path_matches(path: Path, expected: Path) -> bool:
 
 
 @contextmanager
-def _win32_open_verified_dir(path: Path, expected: Path, *, delete_access: bool = False) -> Iterator[int]:
+def _win32_open_verified_dir(path: Path, expected: Path, *, delete_access: bool = False, allow_short_leaf: bool = False) -> Iterator[int]:
     """Win32: open `path` without FILE_SHARE_DELETE and verify non-reparse dir + exact final path."""
     if sys.platform != "win32":
         raise OSError("_win32_open_verified_dir is only supported on win32")
@@ -245,7 +239,11 @@ def _win32_open_verified_dir(path: Path, expected: Path, *, delete_access: bool 
                 final_path = buf.value
                 break
             buf_len = res + 1
-        if final_path is None or not _win32_paths_exact_equal(final_path, expected):
+        alias_ok = bool(
+            final_path and allow_short_leaf and path.name.casefold() == expected.name.casefold()
+            and _win32_is_verified_short_alias(expected.name, Path(_normalize_win32_path(final_path)), expected.parent)
+        )
+        if final_path is None or not (_win32_paths_exact_equal(final_path, expected) or alias_ok):
             raise OSError(f"Refusing directory handle with mismatched final path: {path}")
         yield handle
     finally:
@@ -509,11 +507,17 @@ def _remove_dirfd_children(dir_fd: int, dir_flags: int) -> None:
                 os.close(child_fd)
 
 
-def _remove_win32_verified_dir_tree(cur: Path, expected_cur: Path, *, refuse_all_hardlinks: bool = True) -> None:
+def _remove_win32_verified_dir_tree(cur: Path, expected_cur: Path, *, refuse_all_hardlinks: bool = True, allow_short_leaf: bool = False) -> None:
     """Win32: remove `cur` recursively while holding verified no-FILE_SHARE_DELETE dir handles,
     deleting each verified file/reparse/dir atomically on its single open handle."""
     if sys.platform == "win32":
-        with _win32_open_verified_dir(cur, expected_cur, delete_access=True) as handle:
+        cm = _win32_open_verified_dir(cur, expected_cur, delete_access=True, allow_short_leaf=True) if allow_short_leaf else _win32_open_verified_dir(cur, expected_cur, delete_access=True)
+        with cm as handle:
+            if allow_short_leaf:
+                final_raw = _win32_final_path_for_handle(handle)
+                if final_raw is None:
+                    raise OSError(f"Refusing directory handle without final path: {cur}")
+                cur = expected_cur = Path(_normalize_win32_path(final_raw))
             with os.scandir(cur) as it:
                 entries = list(it)
             for entry in entries:
@@ -893,9 +897,7 @@ def run_setup(
     probe: bool = False,
     paths: OhBrosPaths | None = None,
 ) -> dict[str, Any]:
-    explicit_paths = paths is not None
     checked_project_dir = _reject_dotdot(project_dir) if project_dir is not None else None
-    raw_global_plugin = _raw_env_dir("OH_BROS_GLOBAL_PLUGIN_DIR") if not explicit_paths else None
     paths = paths or resolve_paths()
     mcp_cmd, mcp_args, cli_path, py_exe = _resolve_installed_executables()
 
@@ -914,7 +916,7 @@ def run_setup(
             plugin_dir = raw_base / ".agents" / "plugins" / APP_NAME
             anchor_root: Path | None = raw_base
         else:
-            plugin_dir = raw_global_plugin or paths.global_plugin_dir
+            plugin_dir = _reject_dotdot(paths.global_plugin_dir)
             anchor_root = _resolve_global_anchor_root(plugin_dir, paths.config_dir)
         installed_dir = _copy_plugin_assets(
             plugin_dir,
@@ -1091,7 +1093,10 @@ def _has_reparse_or_symlink_component(path: Path) -> bool:
 
 def _add_managed_lexical_path(target: set[str], raw: Path | str) -> None:
     """Record a ledger-referenced managed path strictly lexically and NEVER across symlinks/junctions."""
-    candidate = Path(os.path.abspath(os.path.expanduser(str(raw))))
+    expanded = os.path.expanduser(str(raw))
+    if ".." in Path(expanded).parts:
+        return
+    candidate = Path(os.path.abspath(expanded))
     if _has_reparse_or_symlink_component(candidate):
         return
     target.add(_norm_clean_path(candidate, resolve=False))
@@ -1435,17 +1440,17 @@ def clean_safe_worktrees(
     raw_roots: list[Path] = [paths.default_worktree_root]
     env_wt = os.environ.get("OH_BROS_WORKTREE_ROOT")
     if env_wt and env_wt.strip():
-        raw_roots.append(Path(os.path.abspath(os.path.expanduser(env_wt.strip()))))
+        raw_roots.append(_lexical_path(env_wt))
     else:
         env_cache = os.environ.get("OH_BROS_CACHE_DIR")
         if env_cache and env_cache.strip():
-            raw_roots.append(Path(os.path.abspath(os.path.expanduser(env_cache.strip()))) / "wt")
+            raw_roots.append(_lexical_path(env_cache) / "wt")
     if project_dir is not None:
         with suppress(OSError, RuntimeError, ValueError):
             raw_roots.append(resolve_worktree_root(Path(project_dir).expanduser(), paths=paths))
     configured = load_yaml_file(paths.config_dir / "machine.yaml").get("worktree_root")
     if isinstance(configured, str) and configured.strip():
-        raw_roots.append(Path(os.path.abspath(os.path.expanduser(configured.strip()))))
+        raw_roots.append(_lexical_path(configured))
     for proj in db_project_roots:
         with suppress(OSError, RuntimeError, ValueError):
             raw_roots.append(resolve_worktree_root(proj, paths=paths))
@@ -1454,6 +1459,10 @@ def clean_safe_worktrees(
     roots: list[Path] = []
     symlinked_root_targets: set[str] = set()
     for root in raw_roots:
+        if ".." in Path(os.path.expanduser(str(root))).parts:
+            if str(root) not in skipped:
+                skipped.append(str(root))
+            continue
         key = _norm_clean_path(root, resolve=False)
         if _has_reparse_or_symlink_component(root):
             symlinked_root_targets.add(_norm_clean_path(root, resolve=True))
@@ -1461,7 +1470,7 @@ def clean_safe_worktrees(
             seen_roots.add(key)
             roots.append(root)
 
-    default_root_lex = _norm_clean_path(paths.default_worktree_root, resolve=False)
+    default_root_lex = None if ".." in Path(os.path.expanduser(str(paths.default_worktree_root))).parts else _norm_clean_path(paths.default_worktree_root, resolve=False)
 
     def _skip(path_str: str) -> None:
         if path_str not in skipped:
@@ -1586,7 +1595,7 @@ def _remove_verified_dir_from_root(target: Path) -> bool:
                 target_path = parent_canonical / abs_target.name
                 if not _path_still_exists_strict(target_path) or is_reparse_or_symlink(target_path) or is_reparse_or_symlink(abs_target):
                     return False
-                _remove_win32_verified_dir_tree(target_path, target_path, refuse_all_hardlinks=False)
+                _remove_win32_verified_dir_tree(target_path, target_path, refuse_all_hardlinks=False, allow_short_leaf=True)
     except OSError:
         return False
     return not _path_still_exists_strict(abs_target)
@@ -1602,11 +1611,6 @@ def run_uninstall(
     """Cleanly remove installed plugin files, worktrees, and (with --purge) all state/config/cache dirs."""
     explicit_paths = paths is not None
     checked_project_dir = _reject_dotdot(project_dir) if project_dir is not None else None
-    global_override = _raw_env_dir("OH_BROS_GLOBAL_PLUGIN_DIR") if (not explicit_paths and scope in ("global", "all")) else None
-    purge_overrides = (
-        (_raw_env_dir("OH_BROS_DATA_DIR") or _raw_env_dir("PLUGIN_DATA"), _raw_env_dir("OH_BROS_CONFIG_DIR"), _raw_env_dir("OH_BROS_CACHE_DIR"))
-        if (purge and not explicit_paths) else (None, None, None)
-    )
     paths = paths or resolve_paths()
     removed: list[str] = []
 
@@ -1616,7 +1620,7 @@ def run_uninstall(
                 removed.append(str(target))
 
     if scope in ("global", "all"):
-        _remove_dir_checked(global_override or paths.global_plugin_dir)
+        _remove_dir_checked(paths.global_plugin_dir)
 
     if scope in ("project", "all"):
         base = checked_project_dir if checked_project_dir is not None else Path.cwd()
@@ -1625,7 +1629,8 @@ def run_uninstall(
     removed.extend(run_clean(project_dir=checked_project_dir, paths=paths))
 
     if purge:
-        for d in (purge_overrides[0] or paths.data_dir, purge_overrides[1] or paths.config_dir, purge_overrides[2] or paths.cache_dir):
+        purge_dirs = (paths.data_dir, paths.config_dir, paths.cache_dir) if explicit_paths else resolve_state_dirs_lexical()
+        for d in purge_dirs:
             _remove_dir_checked(d)
         # Also remove parent ~/.oh-bros folder if empty after purging subdirs
         parent_home = Path.home() / ".oh-bros"
