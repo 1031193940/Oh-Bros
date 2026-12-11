@@ -3958,11 +3958,8 @@ def _run_claimed_attempt(
         # Step 7a: Native `kimi acp` bidirectional JSON-RPC streaming bridge (with automatic CLI fallback)
         acp_remaining_s = 0.0
         if adapter_kind == "kimi-code" and not acp_disabled_for_attempt and agent.selected_binary and not budget_exhausted_before_spawn:
-            budget_now = time.monotonic()
-            if exec_budget_start is None:
-                exec_budget_start = budget_now
-            acp_remaining_s = float(brief.timeout_s) - (budget_now - exec_budget_start)
-            if acp_remaining_s <= 0.0:
+            rem_pre_acp = _remaining_exec_budget_s()
+            if rem_pre_acp is not None and rem_pre_acp <= 0.0:
                 timed_out_reason, budget_exhausted_before_spawn = "timeout", True
         if adapter_kind == "kimi-code" and not acp_disabled_for_attempt and agent.selected_binary and not budget_exhausted_before_spawn:
             build_env_fn = getattr(adapter, "build_env", None)
@@ -4089,11 +4086,8 @@ def _run_claimed_attempt(
         # Step 7b: Standard CLI child inside OS Process-Tree Job Object + Event Activity Watchdog
         cli_remaining_s = 0.0
         if acp_result is None and worker_error is None and not lease_lost.is_set() and not budget_exhausted_before_spawn:
-            budget_now = time.monotonic()
-            if exec_budget_start is None:
-                exec_budget_start = budget_now
-            cli_remaining_s = float(brief.timeout_s) - (budget_now - exec_budget_start)
-            if cli_remaining_s <= 0.0:
+            rem_pre_cli = _remaining_exec_budget_s()
+            if rem_pre_cli is not None and rem_pre_cli <= 0.0:
                 timed_out_reason, budget_exhausted_before_spawn = "timeout", True
         if acp_result is None and worker_error is None and not lease_lost.is_set() and not budget_exhausted_before_spawn:
             try:
