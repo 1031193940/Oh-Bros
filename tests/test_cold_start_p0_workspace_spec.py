@@ -819,6 +819,7 @@ def _slot_with_detached_head(bucket: Path, name: str, base_commit: str) -> tuple
     gitdir = bucket / "_gitdirs" / name
     gitdir.mkdir(parents=True)
     (gitdir / "HEAD").write_text(base_commit + "\n", encoding="utf-8")
+    (gitdir / "index").write_bytes(b"DIRC")
     (slot / ".git").write_text(f"gitdir: {gitdir}\n", encoding="utf-8")
     return slot, gitdir
 
@@ -938,6 +939,7 @@ def test_pool_release_stamp_lets_same_base_acquire_skip_reset(
     slot, _ = _slot_with_detached_head(bucket, "slot-clean", "base")
     monkeypatch.setattr(worktree_pool, "_pool_bucket", lambda *a, **kw: bucket)
     monkeypatch.setattr(worktree_pool, "pid_is_alive", lambda pid: True)
+    monkeypatch.setattr(worktree_pool, "_has_tracked_env_files", lambda *a, **kw: False)
     pool = worktree_pool.WorktreePool()
     pool.max_pool = 1
     lock = pool._lock_path(bucket, slot)
@@ -965,6 +967,7 @@ def test_pool_clean_stamp_binds_tree_digest_and_legacy_marker_forces_reset(
     repo.mkdir()
     slot, _ = _slot_with_detached_head(bucket, "slot-digest", "base")
     monkeypatch.setattr(worktree_pool, "_pool_bucket", lambda *a, **kw: bucket)
+    monkeypatch.setattr(worktree_pool, "_has_tracked_env_files", lambda *a, **kw: False)
     pool = worktree_pool.WorktreePool()
     pool.max_pool = 1
     pool._write_clean_stamp(bucket, slot, "base")
@@ -1169,6 +1172,98 @@ def test_pool_destroy_state_machine_defers_borrow_and_retries_cleanup(
     assert pool.drain_cleanup_queue(repo) == 1
     assert not slot.exists() and not lock.exists()
     assert ledger.list_cleanup_queue() == []
+
+
+def test_pool_poisoned_release_pins_destroying_under_bucket_mutex(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    bucket = tmp_path / "bucket"
+    slot, _ = _slot_with_detached_head(bucket, "slot-atomic", "base")
+    monkeypatch.setattr(worktree_pool, "_pool_bucket", lambda *a, **kw: bucket)
+    pool, modes = worktree_pool.WorktreePool(), []
+    lock, real_write = pool._lock_path(bucket, slot), pool._write_lock
+    pool._acquired[pool._slot_key(slot)] = (None, real_write(lock, None, lease_mode="pid"))
+
+    def spy(lock_path: Path, task_id: str | None, lease_mode: str = "pid") -> str:
+        modes.append(lease_mode)
+        return real_write(lock_path, task_id, lease_mode=lease_mode)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(pool, "_write_lock", spy)
+    monkeypatch.setattr(pool, "_destroy_worktree", lambda r, p: modes.append(str((pool._read_lock(lock) or {}).get("lease_mode"))))
+    pool.release(repo_root=tmp_path / "repo", work_dir=slot, base_commit="base", poisoned=True)
+    assert modes[:2] == ["destroying", "destroying"] and "pid" not in modes
+    assert (pool._read_lock(lock) or {}).get("lease_mode") == "destroy"
+
+
+def test_pool_reclaims_orphaned_destroy_locks_without_queue_entry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo, original, bucket, base = _pool_repo_with_slot(tmp_path)
+    assert worktree_pool._run_git(repo, ["worktree", "remove", "--force", str(original)]).returncode == 0
+    monkeypatch.setattr(worktree_pool, "_pool_bucket", lambda *a, **kw: bucket)
+    monkeypatch.setattr(worktree_pool, "pid_is_alive", lambda pid: False)
+    pool = worktree_pool.WorktreePool(Ledger(tmp_path / "ledger.sqlite"))
+    pool.max_pool = 1
+    orphan = put(bucket / "slot-orphan/debris.txt", "leftover\n").parent
+    orphan_lock = pool._lock_path(bucket, orphan)
+    put(orphan_lock, json.dumps({"pid": 999999, "lease_mode": "destroying", "generation": "dead"}))
+    acquired, from_pool = pool.acquire(repo_root=repo, base_commit=base, target_dir=tmp_path / "cold")
+    assert not from_pool and acquired.parent == bucket and not orphan.exists() and not orphan_lock.exists()
+    orphan2 = put(bucket / "slot-orphan2/debris.txt", "leftover\n").parent
+    orphan2_lock = pool._lock_path(bucket, orphan2)
+    put(orphan2_lock, json.dumps({"pid": 999999, "lease_mode": "destroy", "generation": "settled"}))
+    assert pool.drain_cleanup_queue(repo) == 1 and not orphan2.exists() and not orphan2_lock.exists()
+
+
+def test_pool_cold_adoption_venv_cleanup_failure_keeps_destroy_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo, slot, bucket, base = _pool_repo_with_slot(tmp_path)
+    put(slot / ".venv/keep.txt", "stale\n")
+    cold = tmp_path / "cold"
+    assert worktree_pool._run_git(repo, ["worktree", "move", str(slot), str(cold)]).returncode == 0
+    monkeypatch.setattr(worktree_pool, "_pool_bucket", lambda *a, **kw: bucket)
+    ledger = Ledger(tmp_path / "ledger.sqlite")
+    pool, real_rmtree, modes = worktree_pool.WorktreePool(ledger), shutil.rmtree, []
+    pool.max_pool = 1
+
+    def deny_venv(path: object, *args: object, **kwargs: object) -> None:
+        if Path(path).name == ".venv":
+            raise PermissionError("venv still locked")
+        real_rmtree(path, *args, **kwargs)  # type: ignore[arg-type]
+
+    def failed_destroy(repo_root: Path, path: Path) -> None:
+        modes.append(str((pool._read_lock(pool._lock_path(bucket, path)) or {}).get("lease_mode")))
+        ledger.enqueue_cleanup(str(path), "git_worktree", "locked")
+
+    def deny_remove(path: Path) -> None:
+        raise PermissionError("still locked")
+
+    monkeypatch.setattr(worktree_pool.shutil, "rmtree", deny_venv)
+    monkeypatch.setattr(pool, "_destroy_worktree", failed_destroy)
+    pool.release(repo_root=repo, work_dir=cold, base_commit=base)
+    adopted = next(p for p in bucket.iterdir() if p.is_dir() and p.name != worktree_pool._LOCKS_DIRNAME)
+    lock = pool._lock_path(bucket, adopted)
+    assert modes == ["destroying"] and (pool._read_lock(lock) or {}).get("lease_mode") == "destroy"
+    assert [Path(i["path"]) for i in ledger.list_cleanup_queue()] == [adopted]
+    target = tmp_path / "fresh"
+    assert pool.acquire(repo_root=repo, base_commit=base, target_dir=target) == (target, False)
+    assert adopted.exists() and (pool._read_lock(lock) or {}).get("lease_mode") == "destroy"
+    monkeypatch.setattr(worktree_pool, "_run_git", lambda c, a, timeout=30.0: subprocess.CompletedProcess(a, 0, "", ""))
+    monkeypatch.setattr(worktree_pool, "remove_entry", deny_remove)
+    assert pool.drain_cleanup_queue(repo) == 0 and len(ledger.list_cleanup_queue()) == 1
+    assert (pool._read_lock(lock) or {}).get("lease_mode") == "destroy"
+    monkeypatch.setattr(worktree_pool, "remove_entry", hydrate.remove_entry)
+    assert pool.drain_cleanup_queue(repo) == 1 and not adopted.exists() and not lock.exists()
+
+
+def test_pool_missing_index_fails_closed_without_clean_stamp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _, slot, bucket, base = _pool_repo_with_slot(tmp_path)
+    gitdir = worktree_pool._worktree_gitdir(slot)
+    assert gitdir is not None
+    (gitdir / "index").unlink()
+    pool = worktree_pool.WorktreePool()
+    monkeypatch.setattr(worktree_pool, "_has_tracked_env_files", lambda *a, **kw: False)
+    assert worktree_pool._worktree_index_digest(gitdir) is None
+    pool._write_clean_stamp(bucket, slot, base)
+    stamp = pool._clean_stamp_path(bucket, slot)
+    assert not stamp.exists()
+    put(stamp, json.dumps({"clean": True, "base_commit": base, "head": base, "tree_digest": "forged", "index_digest": "missing"}))
+    assert pool._clean_stamp_matches(bucket, slot, base) is False
 
 
 def test_pool_tree_digest_bounds_wide_directory_before_sorting(
@@ -1521,6 +1616,7 @@ def test_reused_worktree_never_publishes_editable_trust_into_hub_cache(tmp_path:
 
 def test_pool_worktree_head_and_clean_stamp_reject_oversized_or_non_regular_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     bucket, main, pool = tmp_path / "b", tmp_path / "main", worktree_pool.WorktreePool()
+    monkeypatch.setattr(worktree_pool, "_has_tracked_env_files", lambda *a, **kw: False)
     linked, gitdir = _slot_with_detached_head(bucket, "linked", "b" * 40)
     put(main / ".git/HEAD", "a" * 40 + "\n")
     assert pool._worktree_head(main) == "a" * 40 and pool._worktree_head(linked) == "b" * 40
