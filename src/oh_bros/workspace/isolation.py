@@ -138,9 +138,10 @@ def is_reparse_or_symlink(path: Path) -> bool:
     return False
 
 
-# Tests model links by monkeypatching `is_reparse_or_symlink`; keep that hook working while the production
-# path classifies entries straight from `os.scandir` metadata.
+# Tests model links/walk errors by monkeypatching `is_reparse_or_symlink` or `os.walk`; keep those hooks
+# working while the production path classifies entries straight from `os.scandir` metadata.
 _IS_REPARSE_OR_SYMLINK_IMPL = is_reparse_or_symlink
+_OS_WALK_IMPL = os.walk
 
 
 def _win32_final_path_for_fd(fd: int) -> str | None:
@@ -362,6 +363,42 @@ def scan_reparse_points(
         return violations
 
     root_real = os.path.realpath(root)
+    if os.walk is not _OS_WALK_IMPL:
+        def _fail_walk(err: OSError) -> None:
+            raise err
+
+        for dirpath, dirnames, filenames in os.walk(root, topdown=True, onerror=_fail_walk, followlinks=False):
+            dp = Path(dirpath)
+            rel_parts = () if dp == root else dp.relative_to(root).parts
+            keep_dirs: list[str] = []
+            for d in list(dirnames):
+                full = dp / d
+                is_link = is_reparse_or_symlink(full)
+                if d == ".git" and not is_link:
+                    continue
+                rel = "/".join((*rel_parts, d))
+                if is_link:
+                    if not _is_link_allowed(
+                        full, rel, root_real=root_real, allowed_rel=allowed_rel,
+                        norm_targets=norm_targets, allowed_identities=norm_identities,
+                        inside_real_env=any(part in _ENV_MANAGED_DIRS for part in rel_parts),
+                    ):
+                        violations.append(rel)
+                    continue
+                keep_dirs.append(d)
+            dirnames[:] = keep_dirs
+            for fn in filenames:
+                full = dp / fn
+                if is_reparse_or_symlink(full):
+                    rel = "/".join((*rel_parts, fn))
+                    if not _is_link_allowed(
+                        full, rel, root_real=root_real, allowed_rel=allowed_rel,
+                        norm_targets=norm_targets, allowed_identities=norm_identities,
+                        inside_real_env=any(part in _ENV_MANAGED_DIRS for part in rel_parts),
+                    ):
+                        violations.append(rel)
+        return sorted(violations)
+
     patched_detector = is_reparse_or_symlink is not _IS_REPARSE_OR_SYMLINK_IMPL
 
     def _entry_is_link(de: os.DirEntry[str], st: os.stat_result) -> bool:
