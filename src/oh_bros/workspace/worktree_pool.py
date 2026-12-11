@@ -261,13 +261,29 @@ def _worktree_gitdir(slot: Path) -> Path | None:
 
 
 def _worktree_index_digest(gitdir: Path, *, max_bytes: int = 16 * 1024 * 1024) -> str | None:
-    """Content-hash the worktree index; `"missing"` is a distinct sentinel that never matches a digest."""
+    """Content-hash the worktree index; `"missing"` never matches. Split indexes fail closed."""
     index_path = gitdir / "index"
     if not os.path.lexists(index_path):
         return "missing"
     try:
         if is_reparse_or_symlink(index_path):
             return None
+        dirs = [gitdir]
+        commondir = gitdir / "commondir"
+        if commondir.is_file():
+            raw = _read_regular_small_text(commondir)
+            if not raw:
+                return None
+            common = Path(raw.strip())
+            if not common.is_absolute():
+                common = gitdir / common
+            if common != gitdir:
+                dirs.append(common)
+        for directory in dirs:
+            with os.scandir(directory) as scanned:
+                for count, entry in enumerate(scanned, 1):
+                    if count > 4096 or entry.name.startswith("sharedindex."):
+                        return None
         stream = _open_regular_pth(index_path)
         if stream is None:
             return None
@@ -281,6 +297,42 @@ def _worktree_index_digest(gitdir: Path, *, max_bytes: int = 16 * 1024 * 1024) -
         return "sha256:" + hasher.hexdigest()
     except OSError:
         return None
+
+
+def _has_tracked_env_files(slot: Path, *, timeout: float = 10.0) -> bool | None:
+    """True iff a TOP-LEVEL kept env dir has a tracked file; `None` fails closed.
+
+    Reads one stdout byte, so a huge tracked tree can never force full buffering.
+    """
+    proc: subprocess.Popen[bytes] | None = None
+    timer: threading.Timer | None = None
+    try:
+        proc = subprocess.Popen(
+            ["git", "-c", f"core.hooksPath={os.devnull}", "ls-files", "-z", "--", *_KEEP_EXCLUDES],
+            cwd=str(slot),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if IS_WINDOWS else 0,
+        )
+        assert proc.stdout is not None
+        timer = threading.Timer(timeout, proc.kill)
+        timer.start()
+        if proc.stdout.read(1):
+            return True
+        return False if proc.wait(timeout=timeout) == 0 else None
+    except (OSError, subprocess.SubprocessError):
+        return None
+    finally:
+        if timer is not None:
+            timer.cancel()
+        if proc is not None:
+            try:
+                proc.kill()
+                proc.wait(timeout=5)
+            except (OSError, subprocess.SubprocessError):
+                pass
+            if proc.stdout is not None:
+                proc.stdout.close()
 
 
 def _worktree_tree_digest(
@@ -310,7 +362,12 @@ def _worktree_tree_digest(
                 entries.sort(key=lambda entry: entry.name)
             for entry in entries:
                 st = entry.stat(follow_symlinks=False)
-                if entry.name in _KEEP_EXCLUDES and entry.is_dir(follow_symlinks=False) and not _is_link_stat(st):
+                if (
+                    not prefix
+                    and entry.name in _KEEP_EXCLUDES
+                    and entry.is_dir(follow_symlinks=False)
+                    and not _is_link_stat(st)
+                ):
                     continue
                 entry_count += 1
                 rel = f"{prefix}{entry.name}"
@@ -394,16 +451,16 @@ class WorktreePool:
         """Record that `slot` was reset AND cleaned to `base_commit` (validated against live HEAD on acquire)."""
         gitdir = _worktree_gitdir(slot)
         index_digest = _worktree_index_digest(gitdir) if gitdir is not None else None
-        env_clear = True
-        # A tracked env file survives `git clean -e .venv` and is invisible to the tree digest.
-        if gitdir is not None and os.path.lexists(gitdir / "index"):
-            try:
-                r_env = _run_git(slot, ["ls-files", "-z", "--", *_KEEP_EXCLUDES])
-                env_clear = r_env.returncode == 0 and (r_env.stdout or "") == ""
-            except (OSError, subprocess.SubprocessError):
-                env_clear = False
+        if gitdir is None or index_digest is None:
+            # No digest means the index state is unknowable (missing/hostile/split): never spawn Git.
+            self._remove_clean_stamp(bucket, slot)
+            return
+        # A tracked env file survives `git clean -e /<dir>` and is invisible to the tree digest.
+        if os.path.lexists(gitdir / "index") and _has_tracked_env_files(slot) is not False:
+            self._remove_clean_stamp(bucket, slot)
+            return
         tree_digest = _worktree_tree_digest(slot)
-        if not env_clear or index_digest is None or tree_digest is None:
+        if tree_digest is None:
             self._remove_clean_stamp(bucket, slot)
             return
         head = self._worktree_head(slot)
@@ -519,6 +576,9 @@ class WorktreePool:
         info = self._read_lock(lock)
         if info is None:
             return False
+        if info.get("lease_mode") in ("destroying", "destroy"):
+            # Pending/settled destruction is never reclaimable, even after the PID dies; only the queue clears it.
+            return True
         if info.get("lease_mode") == "task":
             # Task-scoped persistent write lease: never reclaimed by dead-PID checks. It is LIVE unless the
             # owning task is finalized (`cancelled`, or `accepted` with `integrated`). Missing ledger / task
@@ -550,7 +610,11 @@ class WorktreePool:
         return pid_is_alive(pid)
 
     @staticmethod
-    def _write_lock(lock: Path, task_id: str | None, lease_mode: Literal["pid", "task"] = "pid") -> str:
+    def _write_lock(
+        lock: Path,
+        task_id: str | None,
+        lease_mode: Literal["pid", "task", "destroying", "destroy"] = "pid",
+    ) -> str:
         payload = {
             "pid": os.getpid(),
             "task_id": task_id,
@@ -661,9 +725,13 @@ class WorktreePool:
                     self._prior_slot_generations[resolved_entry] = (
                         self._prior_slot_generations.get(resolved_entry, 0) + 1
                     )
+                    entry_lock = self._lock_path(bucket, entry)
+                    self._write_lock(entry_lock, None, lease_mode="destroying")
                     self._destroy_worktree(repo_root, entry)
-                    if not os.path.lexists(entry):
-                        self._lock_path(bucket, entry).unlink(missing_ok=True)
+                    if os.path.lexists(entry):
+                        self._write_lock(entry_lock, None, lease_mode="destroy")
+                    else:
+                        entry_lock.unlink(missing_ok=True)
             # No reusable slot: mint a fresh fixed-path slot directly under the bucket when capacity remains.
             created = self._create_fixed_path_slot(bucket, repo_root, base_commit, task_id, lease_mode)
             if created is not None:
@@ -942,11 +1010,13 @@ class WorktreePool:
                 if poisoned:
                     self._remove_clean_stamp(bucket, work_dir)
                     destroyed = True
+                    maint_gen = self._write_lock(lock, None, lease_mode="destroying")
                     self._destroy_worktree(repo_root, work_dir)
                 else:
                     if not self._reset_pooled_worktree(work_dir, base_commit):
                         self._remove_clean_stamp(bucket, work_dir)
                         destroyed = True
+                        maint_gen = self._write_lock(lock, None, lease_mode="destroying")
                         self._destroy_worktree(repo_root, work_dir)
                     else:
                         # Persisted under `_locks` (outside the worktree) so `git clean` cannot erase it.
@@ -957,7 +1027,10 @@ class WorktreePool:
             with self._bucket_mutex(bucket):
                 current = self._read_lock(lock)
                 if current is not None and maint_gen is not None and current.get("generation") == maint_gen:
-                    if not destroyed or not os.path.lexists(work_dir):
+                    if destroyed and os.path.lexists(work_dir):
+                        # Failed destruction stays unborrowable until the cleanup queue retries it.
+                        self._write_lock(lock, None, lease_mode="destroy")
+                    else:
                         lock.unlink(missing_ok=True)
         return True
 
@@ -976,7 +1049,8 @@ class WorktreePool:
             # to delete embedded repos, leaving hostile `.git` dirs in a slot that is then stamped clean.
             clean_args = ["clean", "-ffdx"]
             for ex in _KEEP_EXCLUDES:
-                clean_args.extend(["-e", ex])
+                # Anchor to the worktree root so clean and the tree digest agree on nested kept dirs.
+                clean_args.extend(["-e", f"/{ex}"])
             r2 = _run_git(wt, clean_args)
             if r2.returncode != 0:
                 return False
@@ -1070,16 +1144,29 @@ class WorktreePool:
             if self._selfcheck_guard_is_live(bucket, slot):
                 # Background selfcheck is still active on this slot: defer deletion without dropping the item.
                 return False
-            if lock.exists() and self._lock_is_live(lock):
+            info = self._read_lock(lock) if lock.exists() else None
+            mode = (info or {}).get("lease_mode")
+            if mode == "destroying":
+                try:
+                    pid = int((info or {}).get("pid", 0) or 0)
+                except (TypeError, ValueError):
+                    pid = 0
+                if pid_is_alive(pid):
+                    # The owner is still destroying: defer without dropping the cleanup item.
+                    return False
+            elif mode != "destroy" and self._lock_is_live(lock):
                 # Re-borrowed by a live task: the queued cleanup is stale, the slot is NOT garbage.
                 ledger.remove_cleanup_item(int(item["id"]))
                 return True
-            maint_gen = self._write_lock(lock, None, lease_mode="pid")
+            maint_gen = self._write_lock(lock, None, lease_mode="destroying")
         try:
             if repo_root and item.get("mode") == "git_worktree":
-                _run_git(repo_root, ["worktree", "remove", "--force", str(slot)])
-            if slot.exists():
-                shutil.rmtree(slot)
+                try:
+                    _run_git(repo_root, ["worktree", "remove", "--force", str(slot)])
+                except (OSError, subprocess.SubprocessError):
+                    pass
+            if os.path.lexists(slot):
+                remove_entry(slot)
             ledger.remove_cleanup_item(int(item["id"]))
             self._acquired.pop(self._slot_key(slot), None)
             resolved_slot = self._resolved_slot(slot)
@@ -1094,4 +1181,8 @@ class WorktreePool:
             with self._bucket_mutex(bucket):
                 current = self._read_lock(lock)
                 if current is not None and current.get("generation") == maint_gen:
-                    lock.unlink(missing_ok=True)
+                    if os.path.lexists(slot):
+                        # Still present: keep it unborrowable and eligible for a future drain retry.
+                        self._write_lock(lock, None, lease_mode="destroy")
+                    else:
+                        lock.unlink(missing_ok=True)
