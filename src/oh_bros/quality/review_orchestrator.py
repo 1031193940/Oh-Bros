@@ -9,9 +9,13 @@ task or cancel a peer reviewer.
 
 from __future__ import annotations
 
+import json
 import math
+import os
+import posixpath
 import re
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
@@ -32,7 +36,7 @@ from oh_bros.routing.ratchet import evaluate_diff_ast_ratchet
 _SLOW_API_LATENCY_S = 180.0
 _DEFAULT_UNKNOWN_LATENCY_S = 120.0
 _BAD_HEALTH = frozenset({"", "absent", "broken", "down"})
-_HIGH_AST_TRIGGERS = frozenset({"A1", "A2", "A3", "A5"})
+_HIGH_AST_TRIGGERS = frozenset({"A1", "A2", "A3", "A5", "A7", "A8"})
 _DELTA_MAX_LOC = 60
 _DELTA_MAX_FINDINGS = 3
 
@@ -41,8 +45,13 @@ _CODE_SUFFIXES = frozenset({
     "rb", "php", "sql", "sh", "ps1", "yaml", "yml", "toml", "json", "md", "lock", "txt", "cfg",
     "ini", "xml", "html", "css",
 })
-_PATH_RE = re.compile(r"(?<![\w./\\-])((?:[\w.\\-]+[/\\])*[\w.-]+\.[A-Za-z][A-Za-z0-9]{0,7})(?::(\d+))?")
+_PATH_RE = re.compile(
+    r"(?<![\w./\\-])((?:[A-Za-z]:)?[/\\]?(?:[\w.\\-]+[/\\])*[\w.-]+\.[A-Za-z][A-Za-z0-9]{0,7})(?::(\d+))?"
+)
 _VERDICT_RE = re.compile(r"(?im)\bverdict\b\s*[:=]\s*[*_`\"']*\s*([A-Za-z][A-Za-z _-]*)")
+_CRITERION_MARKER_RE = re.compile(
+    r"(?i)(?:criterion_id|criterion)\s*[:=]\s*[`\"']?([A-Za-z0-9._-]+)|\[ac:([A-Za-z0-9._-]+)\]"
+)
 _SEVERITY_RE = re.compile(r"\[\s*(?:blocker|high)\s*\]", re.IGNORECASE)
 _LIST_PREFIX_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s*")
 _TAG_RE = re.compile(r"(?<![A-Za-z0-9_])\[\s*[A-Za-z][A-Za-z0-9 _-]{0,32}\s*\]")
@@ -85,6 +94,8 @@ class ReviewEvidenceCheck(BaseModel):
     has_concrete_high_or_blocker: bool
     cited_paths: list[str] = Field(default_factory=list)
     reasons: list[str] = Field(default_factory=list)
+    coverage_ok: bool = True
+    uncovered_diff_files: list[str] = Field(default_factory=list)
 
 
 class ReviewerOutcome(BaseModel):
@@ -346,17 +357,239 @@ def _parse_raw_verdict(review_text: str) -> str:
     return re.sub(r"[\s-]+", "_", token).strip("_") or "unknown"
 
 
+def _normalize_evidence_path(raw: str) -> str:
+    text = str(raw).strip().replace("\\", "/")
+    while text.startswith("./"):
+        text = text[2:]
+    return text.lstrip("/")
+
+
+def _comparison_path(raw: str) -> str:
+    normalized = _normalize_evidence_path(raw)
+    return normalized.casefold() if os.name == "nt" else normalized
+
+
+def _path_matches_target(candidate: str, target: str) -> bool:
+    """Match an inspected path against a target-relative path (basename-only matches excluded)."""
+    cand = _comparison_path(candidate)
+    tgt = _comparison_path(target)
+    if not cand or not tgt:
+        return False
+    return cand == tgt or cand.endswith("/" + tgt)
+
+
+def _target_suffix_matches(candidate: str, target: str) -> bool:
+    cand = _comparison_path(candidate)
+    tgt = _comparison_path(target)
+    return bool(cand) and bool(tgt) and tgt.endswith("/" + cand)
+
+
+def _matches_any_target(candidate: str, targets: Sequence[str]) -> bool:
+    if any(_path_matches_target(candidate, target) for target in targets):
+        return True
+    # A short citation (e.g. `foo.py` or `pkg/foo.py`) is accepted only when it uniquely
+    # identifies one target; a generic basename shared by several files never counts.
+    return sum(1 for target in targets if _target_suffix_matches(candidate, target)) == 1
+
+
+def _normalized_unique(raw_values: Sequence[str] | None) -> list[str]:
+    normalized: list[str] = []
+    if raw_values is None:
+        return normalized
+    seen: set[str] = set()
+    for raw in raw_values:
+        value = _normalize_evidence_path(raw)
+        if value and value not in seen:
+            seen.add(value)
+            normalized.append(value)
+    return normalized
+
+
+_ABSOLUTE_READ_PATH_RE = re.compile(r"^(?:/|[A-Za-z]:/)")
+
+
+def _normalized_absolute_read_path(raw: str) -> str | None:
+    text = str(raw).strip().replace("\\", "/")
+    if not _ABSOLUTE_READ_PATH_RE.match(text):
+        return None
+    normalized = posixpath.normpath(text)
+    return normalized.casefold() if os.name == "nt" else normalized
+
+
+def _normalized_expected_roots(expected_root: str | Sequence[str] | None) -> list[str]:
+    if expected_root is None:
+        return []
+    raw_values: Sequence[str] = [expected_root] if isinstance(expected_root, str) else expected_root
+    roots: list[str] = []
+    for raw in raw_values:
+        if not isinstance(raw, str):
+            continue
+        text = raw.strip().replace("\\", "/")
+        if not text:
+            continue
+        normalized = posixpath.normpath(text).rstrip("/") or "/"
+        if os.name == "nt":
+            normalized = normalized.casefold()
+        if normalized not in roots:
+            roots.append(normalized)
+    return roots
+
+
+def _has_parent_traversal(raw: str) -> bool:
+    """True when a relative read receipt contains a `..` segment (an attempt to escape the root)."""
+    return any(segment == ".." for segment in str(raw).strip().replace("\\", "/").split("/"))
+
+
+def _relative_path_inside_roots(path: str, roots: Sequence[str]) -> str | None:
+    """Relativize a normalized absolute path to its deepest matching expected root, else `None`.
+
+    Relativizing (rather than matching by suffix) is what keeps `/repo/vendor/src/auth.py` from
+    satisfying an omitted `src/auth.py` while `/repo/src/auth.py` still does.
+    """
+    norm = path.rstrip("/") or "/"
+    best_root = ""
+    best_relative: str | None = None
+    for root in roots:
+        if root == "/":
+            relative = norm.lstrip("/")
+        elif norm == root:
+            relative = ""
+        elif norm.startswith(root + "/"):
+            relative = norm[len(root) + 1 :]
+        else:
+            continue
+        if best_relative is None or len(root) > len(best_root):
+            best_root = root
+            best_relative = relative
+    return best_relative
+
+
+def _trusted_read_paths(
+    read_files: Sequence[str] | None,
+    expected_root: str | Sequence[str] | None,
+) -> list[str]:
+    """Normalize read receipts into expected-root-relative paths.
+
+    When a root is given, absolute receipts are relativized to the deepest matching root (never
+    compared by string suffix), and both out-of-root absolutes and relative `..` traversal are
+    dropped. Without a root, receipts keep the legacy normalization for backward compatibility.
+    """
+    if read_files is None:
+        return []
+    roots = _normalized_expected_roots(expected_root)
+    bind_root = expected_root is not None
+    if bind_root and not roots:
+        # An explicitly bound but EMPTY root set can never verify any receipt: fail closed.
+        return []
+    trusted: list[str] = []
+    seen: set[str] = set()
+    for raw in read_files:
+        text = str(raw).strip()
+        if not text:
+            continue
+        absolute = _normalized_absolute_read_path(text)
+        if absolute is not None:
+            if bind_root:
+                relative = _relative_path_inside_roots(absolute, roots)
+                if relative is None:
+                    continue
+                normalized = _normalize_evidence_path(relative)
+            else:
+                normalized = _normalize_evidence_path(text)
+        else:
+            if bind_root:
+                # A bare relative receipt cannot be proven to belong to the reviewed tree (the
+                # reviewer's own base worktree could be its source), so it is never trusted.
+                continue
+            normalized = _normalize_evidence_path(text)
+        if normalized and normalized not in seen:
+            seen.add(normalized)
+            trusted.append(normalized)
+    return trusted
+
+
+def _read_covers_omitted(read_paths: Sequence[str], target: str, *, exact: bool) -> bool:
+    """Whether a trusted receipt covers one omitted diff file.
+
+    Under an explicit expected root the receipt was already relativized, so only an exact path may
+    satisfy the omission; legacy callers keep the historical suffix-matching semantics.
+    """
+    if exact:
+        expected = _comparison_path(target)
+        return any(_comparison_path(read_path) == expected for read_path in read_paths)
+    return any(_path_matches_target(read_path, target) for read_path in read_paths)
+
+
+def _observed_cwd_from_row(task_row: Any) -> str:
+    """Best-effort `observed.cwd` for a stored task row (empty when unavailable/unreadable)."""
+    if not isinstance(task_row, Mapping):
+        return ""
+    raw = task_row.get("result_json")
+    if not isinstance(raw, str) or not raw:
+        return ""
+    try:
+        decoded = json.loads(raw)
+    except (TypeError, ValueError, RecursionError):
+        return ""
+    if not isinstance(decoded, Mapping):
+        return ""
+    observed = decoded.get("observed")
+    if not isinstance(observed, Mapping):
+        return ""
+    cwd = observed.get("cwd")
+    return cwd.strip() if isinstance(cwd, str) else ""
+
+
+def resolve_expected_read_roots(
+    *,
+    review_target: str,
+    run_row: Mapping[str, Any] | None,
+    project_root: Path | str,
+    target_row: Mapping[str, Any] | None = None,
+) -> list[str]:
+    """Expected tree roots that host-observed read receipts must resolve inside.
+
+    Binding receipts to the EXACT reviewed tree is what stops a reviewer's own base-commit worktree
+    (or the live project root) from spoofing a read of the integration/target worktree:
+
+    - ``workspace_diff`` (and legacy empty targets) -> the live ``project_root`` only;
+    - ``integration`` -> ``integration_worktree`` only;
+    - a task id -> that task's ``worktree_path``, else its host-observed ``cwd``, only.
+    """
+    target = str(review_target or "").strip()
+    if target == "integration":
+        integration_worktree = str((run_row or {}).get("integration_worktree") or "").strip()
+        return [integration_worktree] if integration_worktree else []
+    if target and target != "workspace_diff":
+        if target_row is None:
+            return []
+        worktree = str(target_row.get("worktree_path") or "").strip()
+        if worktree:
+            return [worktree]
+        observed_cwd = _observed_cwd_from_row(target_row)
+        return [observed_cwd] if observed_cwd else []
+    return [str(project_root)]
+
+
 def evaluate_review_evidence(
     review_text: str,
     *,
     diff_truncated: bool,
     tool_use_count: int = 0,
+    target_diff_files: Sequence[str] | None = None,
+    omitted_files: Sequence[str] | None = None,
+    read_files: Sequence[str] | None = None,
+    expected_root: str | Sequence[str] | None = None,
 ) -> ReviewEvidenceCheck:
-    """Parse a reviewer verdict and enforce the inspected-path / diff-visibility evidence floor."""
+    """Parse a reviewer verdict and enforce inspected-path, coverage and diff-visibility floors."""
     raw_verdict = _parse_raw_verdict(review_text)
     cited_paths = _cited_paths(review_text)
     concrete = _concrete_high_or_blocker(review_text)
     reasons: list[str] = []
+    coverage_ok = True
+    uncovered_diff_files: list[str] = []
+    norm_targets = _normalized_unique(target_diff_files)
+    trusted_reads = _trusted_read_paths(read_files, expected_root)
 
     if concrete:
         reasons.append("concrete high/blocker finding cites a path with a line and substantive evidence")
@@ -365,8 +598,32 @@ def evaluate_review_evidence(
     elif raw_verdict in _PASS_RAW:
         if not cited_paths:
             reasons.append("pass verdict cites no concrete inspected path")
-        if diff_truncated and tool_use_count == 0:
-            reasons.append("pass verdict on a truncated diff without any reviewer tool use")
+        if (
+            norm_targets
+            and cited_paths
+            and not any(_matches_any_target(path, norm_targets) for path in cited_paths)
+        ):
+            coverage_ok = False
+            uncovered_diff_files = sorted(norm_targets)
+            reasons.append("pass verdict cites no file from target_diff_files")
+        if diff_truncated:
+            norm_omitted = _normalized_unique(omitted_files)
+            if omitted_files is not None and norm_omitted:
+                missing_omitted = [
+                    name
+                    for name in norm_omitted
+                    if not _read_covers_omitted(trusted_reads, name, exact=expected_root is not None)
+                ]
+                if missing_omitted and (read_files is not None or tool_use_count == 0):
+                    coverage_ok = False
+                    uncovered_diff_files = sorted(set(uncovered_diff_files) | set(missing_omitted))
+                    reasons.append("pass verdict on truncated diff did not read required omitted files")
+            elif tool_use_count == 0 and not trusted_reads:
+                # Legacy callers (`omitted_files is None`) and truncated-only-on-P2/P3 packs keep
+                # the original zero-evidence guard: a pass on a clipped diff needs some evidence.
+                # The root-filtered receipts are used so an out-of-root host read can never pose as
+                # evidence for the reviewed tree.
+                reasons.append("pass verdict on a truncated diff without any reviewer tool use")
         if reasons:
             effective = "unverified"
             evidence_ok = False
@@ -390,7 +647,31 @@ def evaluate_review_evidence(
         has_concrete_high_or_blocker=concrete,
         cited_paths=cited_paths,
         reasons=reasons,
+        coverage_ok=coverage_ok,
+        uncovered_diff_files=uncovered_diff_files,
     )
+
+
+def extract_cited_criterion_ids(review_text: str, findings: Sequence[Any] = ()) -> list[str]:
+    """Collect acceptance-criterion IDs from parsed findings and explicit review-text markers."""
+    ids: list[str] = []
+
+    def add(raw: Any) -> None:
+        if not isinstance(raw, str):
+            return
+        value = raw.strip()
+        if value and value not in ids:
+            ids.append(value)
+
+    for finding in findings:
+        if isinstance(finding, Mapping):
+            add(finding.get("criterion_id"))
+        else:
+            add(getattr(finding, "criterion_id", None))
+    for match in _CRITERION_MARKER_RE.finditer(review_text or ""):
+        add(match.group(1) or match.group(2))
+    return ids
+
 
 
 def _outcome_evidence(outcome: ReviewerOutcome) -> ReviewEvidenceCheck:
@@ -768,6 +1049,8 @@ __all__ = [
     "check_delta_rereview_eligibility",
     "evaluate_early_stop",
     "evaluate_review_evidence",
+    "extract_cited_criterion_ids",
     "plan_review_dispatch",
+    "resolve_expected_read_roots",
     "should_dispatch_blind_review",
 ]

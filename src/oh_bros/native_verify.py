@@ -22,10 +22,11 @@ from typing import Any
 from uuid import uuid4
 
 from oh_bros import runner as _runner
-from oh_bros.contracts import AcceptanceCriterion, AccessMode, FailureKind, ObservedReport, TaskBrief, TaskState
+from oh_bros.contracts import AcceptanceCriterion, AccessMode, FailureKind, ObservedReport, RiskLevel, TaskBrief, TaskState
 from oh_bros.paths import OhBrosPaths, resolve_worktree_root
 from oh_bros.quality.baseline import baseline_cache_key, baseline_identity, compute_frozen_dir_digest, effective_allowlist_env, ensure_baseline
 from oh_bros.quality.verifier import detect_test_tampering, freeze_test_paths, resolve_freeze_dir, verify_with_frozen_overlay
+from oh_bros.routing.ratchet import evaluate_diff_ast_ratchet, evaluate_runtime_ratchet, persist_ratchet_events
 from oh_bros.runner import (
     _NON_GIT_INTEGRATION_EXCLUDES, _budget_violations, _collect_all_checks_and_frozen, _ensure_run_baseline_snapshot,
     _expand_dependency_ancestors, _file_mutex, _integrated_upstream_tip, _resolve_non_git_integration_snapshot,
@@ -49,6 +50,10 @@ from oh_bros.workspace.scope_lock import path_matches_pattern
 _SNAPSHOT_ENV_DIRS = {".venv", "node_modules", ".oh-bros-cargo-target", "__pycache__"}
 _MANAGED_HYDRATION_SKIP_DIRS = _SNAPSHOT_ENV_DIRS | {".git"}
 _MAX_REFRESH_BACKUP_BYTES = 256 * 1024 * 1024  # 256 MiB total rollback backup cap
+# Bound the best-effort untracked-file diff synthesis so evidence collection can never read an
+# unbounded file into memory (a huge generated artifact must not wedge verification).
+_MAX_UNTRACKED_DIFF_FILE_BYTES = 4 * 1024 * 1024
+_MAX_UNTRACKED_DIFF_TOTAL_BYTES = 8 * 1024 * 1024
 _DISK_FULL_HINTS = (
     "no space left", "disk full", "not enough space", "insufficient disk", "disk quota",
     "winerror 39", "winerror 112", "winerror 1295",
@@ -2919,6 +2924,168 @@ def _snapshot_diff(snapshot: Path, work: Path, names: list[str]) -> bytes:
     return b"".join(chunks)
 
 
+def _read_untracked_file_for_diff(root: Path, rel: str, *, max_bytes: int) -> bytes | None:
+    """Read a bounded regular non-symlink file beneath `root` via an OS file descriptor.
+
+    Parent segments are checked with `lstat` and rejected when they are symlinks/reparse points;
+    the leaf is re-checked through `fstat` after opening so a link swap cannot redirect the read.
+    Returns `None` for missing, non-regular, oversized, or unreadable paths.
+    """
+    parts = rel.split("/")
+    if not parts or any(part in ("", ".", "..") for part in parts):
+        return None
+    current = root
+    for part in parts[:-1]:
+        current = current / part
+        try:
+            st = os.lstat(current)
+        except OSError:
+            return None
+        if is_reparse_or_symlink(current) or not stat.S_ISDIR(st.st_mode):
+            return None
+    target = current / parts[-1]
+    try:
+        if is_reparse_or_symlink(target):
+            return None
+        st = os.lstat(target)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(target, flags)
+    except OSError:
+        return None
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode) or fst.st_size > max_bytes:
+            return None
+        chunks: list[bytes] = []
+        remaining = max_bytes + 1
+        while remaining > 0:
+            chunk = os.read(fd, min(64 * 1024, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        data = b"".join(chunks)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    if len(data) > max_bytes:
+        return None
+    return data
+
+
+def _new_untracked_file_diff_section(rel: str, data: bytes) -> str:
+    """Render one standard `new file mode 100644` unified-diff section."""
+    body = data.decode("utf-8", errors="replace")
+    lines = body.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    trailing_newline = body.endswith("\n")
+    section = [
+        f"diff --git a/{rel} b/{rel}",
+        "new file mode 100644",
+        "--- /dev/null",
+        f"+++ b/{rel}",
+        f"@@ -0,0 +1,{len(lines)} @@",
+    ]
+    section.extend(f"+{line}" for line in lines)
+    if not trailing_newline:
+        section.append("\\ No newline at end of file")
+    return "\n".join(section) + "\n"
+
+
+def _synthesize_untracked_diff_text(work: Path, rels: Sequence[str]) -> str:
+    """Synthesize `new file` diff sections for untracked regular non-binary files.
+
+    `git diff HEAD` ignores untracked files even when `git status -uall` lists them, so without
+    this the A1/A3/A5/A7/A8 ratchets would inspect a wholly incomplete diff for newly created
+    CI/gate/Python files.  Read failures, links, binaries and oversized files are skipped: they
+    carry no textual suppression/gate evidence and must never crash evidence collection.
+    """
+    sections: list[str] = []
+    seen: set[str] = set()
+    total_bytes = 0
+    for raw_rel in sorted(rels):
+        rel = _norm_git_rel(raw_rel)
+        if (
+            not rel
+            or rel in seen
+            or Path(rel).is_absolute()
+            or "\n" in rel
+            or "\r" in rel
+            or "\t" in rel
+            or ".." in Path(rel).parts
+        ):
+            continue
+        seen.add(rel)
+        remaining = _MAX_UNTRACKED_DIFF_TOTAL_BYTES - total_bytes
+        if remaining <= 0:
+            break
+        data = _read_untracked_file_for_diff(
+            work, rel, max_bytes=min(_MAX_UNTRACKED_DIFF_FILE_BYTES, remaining)
+        )
+        if not data or b"\x00" in data:
+            continue
+        total_bytes += len(data)
+        sections.append(_new_untracked_file_diff_section(rel, data))
+    return "".join(sections)
+
+
+def _fallback_workspace_diff_text(
+    *,
+    work: Path,
+    snapshot: Path | None,
+    files: Sequence[str],
+    use_git: bool,
+) -> str:
+    """Best-effort real diff for the main-workspace fallbacks so AST ratchets still evaluate.
+
+    `git diff HEAD -- <files>` is used for Git workspaces, augmented with synthesized `new file`
+    sections for untracked files (`git diff HEAD` never shows them); a non-Git baseline snapshot
+    is diffed against the live tree.  Returning an empty string on any read failure keeps
+    verification authoritative while never crashing evidence collection.
+    """
+    names = [
+        name
+        for name in dict.fromkeys(files)
+        if name and not Path(name).is_absolute() and ".." not in Path(name).parts
+    ]
+    if not names:
+        return ""
+    if use_git:
+        tracked_diff = ""
+        try:
+            tracked_diff = _git(
+                work, "--literal-pathspecs", "diff", "HEAD", "--no-renames", "--", *names
+            ).decode("utf-8", errors="replace")
+        except (OSError, RuntimeError, SubprocessError):
+            tracked_diff = ""
+        untracked_names: list[str] = []
+        try:
+            raw_untracked = _git(
+                work,
+                "--literal-pathspecs", "ls-files", "--others", "--exclude-standard", "-z",
+                "--", *names,
+            )
+            untracked_names = [os.fsdecode(item) for item in raw_untracked.split(b"\0") if item]
+        except (OSError, RuntimeError, SubprocessError):
+            untracked_names = []
+        if tracked_diff and not tracked_diff.endswith("\n"):
+            tracked_diff += "\n"
+        return tracked_diff + _synthesize_untracked_diff_text(work, untracked_names)
+    if snapshot is not None and snapshot.is_dir() and not is_reparse_or_symlink(snapshot):
+        try:
+            return _snapshot_diff(snapshot, work, names).decode("utf-8", errors="replace")
+        except (OSError, ValueError):
+            return ""
+    return ""
+
+
 def _record_budget(obs: ObservedReport, ws: PreparedWorkspace, brief: TaskBrief, contract: ProjectContract) -> None:
     touched = sorted(set(obs.diff_files) | set(obs.untracked_files))
     obs.diff_sha256 = compute_workspace_diff_sha256(ws.work_dir, touched)
@@ -2928,6 +3095,64 @@ def _record_budget(obs: ObservedReport, ws: PreparedWorkspace, brief: TaskBrief,
     if obs.budget_violations:
         obs.failure_signature = "diff_budget_exceeded"
         raise ValueError("diff_budget_exceeded: " + ", ".join(obs.budget_violations))
+
+
+def _record_native_ratchet(
+    obs: ObservedReport,
+    *,
+    brief: TaskBrief,
+    ledger: Ledger,
+    run_id: str,
+    task_id: str,
+    project_root: Path,
+    patch_refs: Sequence[str | Path] = (),
+    changed_files: Sequence[str] = (),
+    diff_text: str = "",
+) -> None:
+    """Record runtime + diff/AST ratchet evidence on every native:self write submission.
+
+    The diff side combines the exported task patch with the reverted-patch artifact (if the scope
+    guard produced one), so A7/A8 findings on reverted-but-observed edits are never lost.
+    `diff_text` carries real diff bytes when no patch artifact was produced (fallback paths).
+    """
+    diff_parts: list[str] = [diff_text] if diff_text else []
+    for raw_ref in patch_refs:
+        if not raw_ref:
+            continue
+        try:
+            patch_path = Path(raw_ref)
+            if patch_path.is_file():
+                diff_parts.append(patch_path.read_bytes().decode("utf-8", errors="replace"))
+        except OSError:
+            continue
+    runtime_outcome = evaluate_runtime_ratchet(
+        current_risk=RiskLevel(ledger.get_effective_risk(task_id, default_risk=brief.risk.value)),
+        observed=obs,
+        brief=brief,
+        inner_heal_rounds=obs.inner_heal_rounds,
+        same_cause_triggered=False,
+    )
+    runtime_effective = persist_ratchet_events(
+        ledger, run_id=run_id, task_id=task_id, outcome=runtime_outcome
+    )
+    ast_outcome = evaluate_diff_ast_ratchet(
+        current_risk=runtime_effective,
+        diff_text="\n".join(part for part in diff_parts if part),
+        project_root=project_root,
+        changed_files=list(changed_files) or None,
+    )
+    effective = persist_ratchet_events(ledger, run_id=run_id, task_id=task_id, outcome=ast_outcome)
+    obs.risk_effective = effective.value
+    obs.ratchet_events = ledger.get_risk_ratchet(task_id)
+    obs.matched_ratchet_triggers = sorted(
+        {
+            *runtime_outcome.matched_triggers,
+            *(event.trigger_id for event in runtime_outcome.events),
+            *ast_outcome.matched_triggers,
+            *(event.trigger_id for event in ast_outcome.events),
+        }
+    )
+    obs.gate_erosion_signals = list(ast_outcome.gate_erosion_signals)
 
 
 def verify_native_write_submission(task_row: dict, run_row: dict, brief: TaskBrief, *, attempt: int,
@@ -2959,6 +3184,22 @@ def verify_native_write_submission(task_row: dict, run_row: dict, brief: TaskBri
             obs.diff_files = [(project / p).resolve().relative_to(root.resolve()).as_posix() for p in files_touched]
             if obs.diff_files and not head and not (run_dir / "baseline_snapshot").is_dir():
                 raise ValueError("Missing native workspace baseline for reported edits.")
+            fallback_diff = _fallback_workspace_diff_text(
+                work=root,
+                snapshot=run_dir / "baseline_snapshot",
+                files=obs.diff_files,
+                use_git=bool(head),
+            )
+            _record_native_ratchet(
+                obs,
+                brief=brief,
+                ledger=ledger,
+                run_id=task_row["run_id"],
+                task_id=task_row["task_id"],
+                project_root=root,
+                changed_files=obs.diff_files,
+                diff_text=fallback_diff,
+            )
             _record_budget(obs, legacy, brief, contract)
             return claimed_state, obs
         meta = task_dir / "native_workspace.json"
@@ -3088,6 +3329,22 @@ def verify_native_write_submission(task_row: dict, run_row: dict, brief: TaskBri
                     raise ValueError("Claimed edits are in the main workspace; executable checks require isolated edits.")
                 obs.diff_files = sorted(claimed_paths)
                 main = PreparedWorkspace(ws.mode, git_root if base else project, project, base, baseline_dir=run_dir / "baseline_snapshot")
+                fallback_diff = _fallback_workspace_diff_text(
+                    work=main.work_dir,
+                    snapshot=run_dir / "baseline_snapshot",
+                    files=obs.diff_files,
+                    use_git=bool(base),
+                )
+                _record_native_ratchet(
+                    obs,
+                    brief=brief,
+                    ledger=ledger,
+                    run_id=task_row["run_id"],
+                    task_id=task_row["task_id"],
+                    project_root=main.work_dir,
+                    changed_files=obs.diff_files,
+                    diff_text=fallback_diff,
+                )
                 _record_budget(obs, main, brief, contract)
                 return claimed_state, obs
         obs.cwd = str(work)
@@ -3120,6 +3377,16 @@ def verify_native_write_submission(task_row: dict, run_row: dict, brief: TaskBri
         obs.head_moved = before.head_moved or after.head_moved
         obs.tampered_files, obs.test_tampering_detected = tampered, bool(tampered)
         if obs.reparse_violations or obs.head_moved or obs.revert_failures:
+            # T6 must be persisted on the failure path, BEFORE the raise below.
+            _record_native_ratchet(
+                obs,
+                brief=brief,
+                ledger=ledger,
+                run_id=task_row["run_id"],
+                task_id=task_row["task_id"],
+                project_root=work,
+                changed_files=sorted({*obs.diff_files, *obs.untracked_files}),
+            )
             raise ValueError("Native workspace failed scope, reparse or HEAD verification.")
         patch = attempt_dir / "diff.patch"
         excluded_artifacts = sorted(
@@ -3139,7 +3406,25 @@ def verify_native_write_submission(task_row: dict, run_row: dict, brief: TaskBri
         else:
             write_bytes_atomic(patch, _snapshot_diff(snapshot, work, after.diff_files + after.untracked_files))
         obs.diff_artifact_ref = str(patch)
-        _record_budget(obs, ws, brief, contract)
+        try:
+            _record_budget(obs, ws, brief, contract)
+        except ValueError as exc:
+            if not str(exc).startswith("diff_budget_exceeded"):
+                raise
+            # T7 (`obs.tampered_files`) and AST A7/A8 evidence must survive a budget-exceeded
+            # rejection: the early raise used to skip `_record_native_ratchet`, silently losing
+            # tampering and gate-erosion signals on over-budget native writes.
+            _record_native_ratchet(
+                obs,
+                brief=brief,
+                ledger=ledger,
+                run_id=task_row["run_id"],
+                task_id=task_row["task_id"],
+                project_root=work,
+                patch_refs=(patch, reverted.reverted_patch_ref or ""),
+                changed_files=sorted({*obs.diff_files, *obs.untracked_files}),
+            )
+            raise
         manifest = attempt_dir / "hydration_manifest.json"
         if excluded_artifacts or (
             base
@@ -3178,14 +3463,36 @@ def verify_native_write_submission(task_row: dict, run_row: dict, brief: TaskBri
                 )
                 if cached is not None:
                     baseline_map[ac.id] = cached
-        result = verify_with_frozen_overlay(work_dir=work, project_root=project, checks=checks, contract=contract,
-                                            freeze_dir=freeze_dir, baseline_map=baseline_map, extra_env=extra_env)
+        result = verify_with_frozen_overlay(
+            work_dir=work,
+            project_root=project,
+            checks=checks,
+            contract=contract,
+            freeze_dir=freeze_dir,
+            baseline_map=baseline_map,
+            extra_env=extra_env,
+            base_commit=base,
+            task_profile=brief.task_profile,
+            changed_files=sorted(set(obs.diff_files) | set(obs.untracked_files)),
+        )
         obs.checks = result.checks
         obs.tampered_files = sorted(set(tampered) | set(result.tampered_files))
         obs.test_tampering_detected = bool(obs.tampered_files) or result.test_tampering_detected
         obs.preexisting_failures, obs.newly_failed_cases = result.preexisting_failures, result.newly_failed_cases
         obs.overlay_errors, obs.unrestored_artifacts = result.overlay_errors, result.unrestored_artifacts
         obs.hidden_added_files = result.hidden_added_files
+        # Ratchet evidence must see the VERIFIED observation: newly failing cases (T5) and
+        # overlay/frozen test tampering (T7) only exist after verification populated `obs`.
+        _record_native_ratchet(
+            obs,
+            brief=brief,
+            ledger=ledger,
+            run_id=task_row["run_id"],
+            task_id=task_row["task_id"],
+            project_root=work,
+            patch_refs=(patch, reverted.reverted_patch_ref or ""),
+            changed_files=sorted({*obs.diff_files, *obs.untracked_files}),
+        )
         if not result.all_passed or obs.test_tampering_detected or any(not check.passed for check in obs.checks):
             raise ValueError("Native workspace verification failed.")
     except (OSError, ValueError, KeyError, TypeError, RuntimeError, SubprocessError) as exc:

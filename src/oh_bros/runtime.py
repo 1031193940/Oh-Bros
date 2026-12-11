@@ -47,7 +47,7 @@ from oh_bros.contracts import (
 from oh_bros.paths import OhBrosPaths, resolve_paths
 from oh_bros.quality.blind_review import compute_spec_digest
 from oh_bros.quality.verifier import resolve_check_mode
-from oh_bros.routing.ratchet import evaluate_diff_ast_ratchet
+from oh_bros.routing.ratchet import evaluate_diff_ast_ratchet, is_gate_surface_path
 from oh_bros.routing.triage import triage_task_brief
 from oh_bros.storage.artifacts import write_text_atomic
 from oh_bros.storage.sqlite_ledger import Ledger, normalize_project_root
@@ -99,7 +99,10 @@ ONE_WAY_DOOR_TRIGGERS: frozenset[str] = frozenset(
 )
 
 # Ratchet triggers that represent API/schema/security boundary movement.
-_CONTRACT_RATCHET_TRIGGERS = frozenset({"S7", "A1", "A3"})
+_CONTRACT_RATCHET_TRIGGERS = frozenset({"S7", "A1", "A3", "A8"})
+# A8 (CI/verification gate loosening) is never bypassable: not by contract_paths, not by
+# `allow_dependency_changes`, and not by `safety_override_reason`.
+_GATE_LOOSENING_TRIGGERS = frozenset({"A8"})
 _CHECKPOINT_NAME = "runtime_state.json"
 _MAX_CHECKPOINT_READ_BYTES = 16 * 1024 * 1024
 _INTERRUPT_PRIORITY: dict[str, int] = {
@@ -2207,11 +2210,21 @@ def detect_one_way_door(
             detail="Same deterministic root cause repeated; automatic retries halted.",
         )
 
-    if brief.risk == RiskLevel.LOW and not brief.allow_dependency_changes:
+    # Contract-boundary movement is inspected at EVERY risk level: A8 (gate loosening) must stop
+    # even when the brief is LOW/HIGH/CRITICAL, and uncontracted A1/A3/S7 paths are not risk-scoped.
+    brief_risk = RiskLevel(brief.risk)
+    observed_files = _observed_paths(observed) if observed is not None else []
+    dependency_only_change = bool(observed_files) and all(
+        _is_build_or_dependency_path(path) for path in observed_files
+    )
+    # `allow_dependency_changes` only excuses dependency-only S7 evidence; never A1/A3/A8.
+    dependency_escape = bool(brief.allow_dependency_changes) and dependency_only_change
+    if brief_risk in _RISK_RANK:
         trigger_ids: list[str] = []
         evidence_paths: list[str] = []
         evidence_by_trigger: dict[str, list[str]] = {}
         all_observed_ratchet_ids: set[str] = set()
+        gate_erosion_signals: list[dict[str, Any]] = []
         if observed is not None:
             for event in observed.ratchet_events:
                 tid = str(event.get("trigger_id") or "")
@@ -2227,8 +2240,19 @@ def detect_one_way_door(
                         bucket = evidence_by_trigger.setdefault(tid, [])
                         if ev_ref not in bucket:
                             bucket.append(ev_ref)
+            for raw_tid in observed.matched_ratchet_triggers:
+                tid = str(raw_tid or "")
+                if not tid:
+                    continue
+                all_observed_ratchet_ids.add(tid)
+                if tid in _CONTRACT_RATCHET_TRIGGERS and tid not in trigger_ids:
+                    trigger_ids.append(tid)
+            for signal in observed.gate_erosion_signals:
+                if isinstance(signal, Mapping) and signal.get("trigger_id") == "A8":
+                    entry = dict(signal)
+                    if entry not in gate_erosion_signals:
+                        gate_erosion_signals.append(entry)
 
-        observed_files = _observed_paths(observed) if observed is not None else []
         observed_diff_files: list[str] = []
         if observed is not None:
             for raw_diff_file in observed.diff_files:
@@ -2263,6 +2287,11 @@ def detect_one_way_door(
                 sec_triggers, _sec_ev = _extract_outcome_triggers(sec_outcome)
                 if "A3" not in sec_triggers and _diff_has_unmasked_a3(fsection):
                     sec_triggers.append("A3")
+                for signal in getattr(sec_outcome, "gate_erosion_signals", ()) or ():
+                    if isinstance(signal, Mapping) and signal.get("trigger_id") == "A8":
+                        entry = dict(signal)
+                        if entry not in gate_erosion_signals:
+                            gate_erosion_signals.append(entry)
                 if "A1" in sec_triggers and not _is_doc_only_path(fpath):
                     if fpath not in a1_diff_files:
                         a1_diff_files.append(fpath)
@@ -2304,6 +2333,42 @@ def detect_one_way_door(
             for ev_ref in outcome_evidence:
                 if ev_ref and ev_ref not in evidence_paths:
                     evidence_paths.append(ev_ref)
+            for signal in getattr(resolved_ast, "gate_erosion_signals", ()) or ():
+                if isinstance(signal, Mapping) and signal.get("trigger_id") == "A8":
+                    entry = dict(signal)
+                    if entry not in gate_erosion_signals:
+                        gate_erosion_signals.append(entry)
+
+        if dependency_escape and "S7" in trigger_ids:
+            trigger_ids = [tid for tid in trigger_ids if tid != "S7"]
+
+        # A8 is a HARD stop at every risk level: contract_paths, allow_dependency_changes and
+        # safety_override_reason can never relax a loosened verification gate.
+        if "A8" in trigger_ids or gate_erosion_signals:
+            if "A8" not in trigger_ids:
+                trigger_ids.append("A8")
+            gate_files = sorted(
+                {
+                    str(signal.get("file") or "")
+                    for signal in gate_erosion_signals
+                    if signal.get("file")
+                }
+            )
+            return OneWayDoorInterrupt(
+                reason="uncontracted_api_or_security",
+                task_id=task_id,
+                detail=(
+                    "Verification gate loosening detected (A8); a relaxed CI/verification gate "
+                    "requires an explicit operator decision."
+                ),
+                escalation_payload={
+                    "trigger_ids": trigger_ids,
+                    "gate_erosion_signals": gate_erosion_signals,
+                    "affected_paths": gate_files,
+                    "contract_paths": list(contract_paths),
+                    "missing_diff_evidence": False,
+                },
+            )
 
         # Fail closed when diff evidence is missing, unreadable, truncated (header-only), uses
         # opaque binary diff format on non-asset source/config files, or only partially covers
@@ -2314,7 +2379,9 @@ def detect_one_way_door(
             if _diff_section_is_binary(fsection)
             and not _is_doc_only_path(fpath)
             and not _is_binary_asset_path(fpath)
-            and not _path_is_contracted(fpath, contract_paths)
+            # An A8 gate surface is NEVER exempt: a binary CI/workflow/manifest diff cannot be
+            # inspected for gate loosening, so contract_paths must not make it silently pass.
+            and (is_gate_surface_path(fpath) or not _path_is_contracted(fpath, contract_paths))
         ]
         uninspectable_binary_set = set(uninspectable_binary_files)
         covered_diff_files = {
@@ -2338,10 +2405,35 @@ def detect_one_way_door(
             for tid in all_observed_ratchet_ids
         )
         has_diff_text = bool(effective_diff.strip())
-        missing_diff_evidence = (
-            brief.access == AccessMode.WRITE
-            and ast_outcome is None
-            and (
+        has_explicit_diff_artifact = bool(observed is not None and observed.diff_artifact_ref)
+        # `pyproject.toml`, `Makefile`, `GNUmakefile` and `package.json` are simultaneously dependency
+        # manifests and A8 gate surfaces.  `allow_dependency_changes` may excuse S7 evidence for
+        # them, but it must NEVER silence missing diff evidence: A8 can then be neither inspected
+        # nor waived, so the task stays fail-closed.
+        gate_surface_paths: list[str] = []
+        for raw_gate_path in (*observed_files, *observed_diff_files):
+            norm_gate = _normalize_rel(raw_gate_path)
+            if norm_gate and is_gate_surface_path(norm_gate) and norm_gate not in gate_surface_paths:
+                gate_surface_paths.append(norm_gate)
+        gate_surface_touched = bool(gate_surface_paths)
+        # Missing/empty diff text (including a readable 0-byte artifact or an empty diff produced
+        # for an oversized untracked gate manifest) or a touched gate surface whose content was
+        # never inspected (absent from the parsed diff headers, or header-only/truncated/binary)
+        # means A8 was never evaluated.  Fail closed instead of assuming the gate is intact.
+        gate_surface_uncovered = gate_surface_touched and (
+            not has_diff_text
+            or any(path not in covered_diff_files for path in gate_surface_paths)
+        )
+        dependency_escape_clears_evidence = dependency_escape and not gate_surface_touched
+        if (
+            brief.access != AccessMode.WRITE
+            or ast_outcome is not None
+            or dependency_escape_clears_evidence
+        ):
+            missing_diff_evidence = False
+        elif brief_risk == RiskLevel.LOW:
+            # LOW keeps the original fail-closed evidence matrix byte-for-byte.
+            missing_diff_evidence = (
                 bool(uninspectable_binary_files)
                 or (
                     bool(observed_files)
@@ -2366,7 +2458,20 @@ def detect_one_way_door(
                     )
                 )
             )
-        )
+        else:
+            # MEDIUM/HIGH/CRITICAL synthetic observations with NO diff evidence at all are not an
+            # A1/A3/S7/A8 claim (unit tests commit ObservedReports directly).  Only an EXPLICIT but
+            # unreadable diff artifact, an uninspectable binary section, or a truncated/partial diff
+            # for uncontracted non-doc files still fails closed.
+            missing_diff_evidence = (
+                bool(uninspectable_binary_files)
+                or (has_explicit_diff_artifact and diff_artifact_unreadable)
+                or (
+                    has_diff_text
+                    and (bool(uncovered_diff_non_doc) or bool(uncovered_uncontracted_non_doc))
+                )
+                or gate_surface_uncovered
+            )
         if missing_diff_evidence:
             uncovered_report = (
                 uncovered_diff_non_doc
@@ -2395,6 +2500,11 @@ def detect_one_way_door(
                 },
             )
 
+        # An explicit operator safety override is respected ONLY for uncontracted A1/A3 movement on
+        # MEDIUM/HIGH/CRITICAL tasks.  It never waives S7, and never A8.
+        if brief_risk != RiskLevel.LOW and str(brief.safety_override_reason or "").strip():
+            trigger_ids = [tid for tid in trigger_ids if tid not in ("A1", "A3")]
+
         triage = triage_task_brief(brief)
         if trigger_ids or triage.requires_needs_decision:
             affected: list[str] = []
@@ -2404,7 +2514,9 @@ def detect_one_way_door(
                     if p and p not in affected:
                         affected.append(p)
 
-            has_s7_or_triage = ("S7" in trigger_ids) or triage.requires_needs_decision
+            has_s7_or_triage = ("S7" in trigger_ids) or (
+                triage.requires_needs_decision and not dependency_escape
+            )
             has_a3 = "A3" in trigger_ids
             has_a1 = "A1" in trigger_ids
 
@@ -2443,12 +2555,18 @@ def detect_one_way_door(
 
             outside = [path for path in affected if path and not _path_is_contracted(path, contract_paths)]
             if (not affected and (has_s7_or_triage or has_a3)) or outside:
+                detail = (
+                    "Low-risk task moved an uncontracted API/schema/security boundary."
+                    if brief_risk == RiskLevel.LOW
+                    else "Task moved an uncontracted API/schema/security boundary."
+                )
                 return OneWayDoorInterrupt(
                     reason="uncontracted_api_or_security",
                     task_id=task_id,
-                    detail="Low-risk task moved an uncontracted API/schema/security boundary.",
+                    detail=detail,
                     escalation_payload={
                         "trigger_ids": trigger_ids,
+                        "gate_erosion_signals": gate_erosion_signals,
                         "affected_paths": affected,
                         "uncontracted_paths": outside,
                         "contract_paths": list(contract_paths),

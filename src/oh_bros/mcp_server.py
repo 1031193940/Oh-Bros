@@ -67,12 +67,18 @@ from oh_bros.contracts import (
 )
 from oh_bros.discovery.engine import DiscoveryEngine
 from oh_bros.execution.sandbox_policy import SANDBOX_WORKTREE_UNCONFINED
+from oh_bros.hooks_cmd import load_host_read_files
 from oh_bros.native_verify import prepare_native_write_workspace, verify_native_write_submission
 from oh_bros.paths import OhBrosPaths, ensure_dirs, load_yaml_file, resolve_paths, resolve_worktree_root
 from oh_bros.quality.blind_review import build_blind_review_pack, parse_blind_review_pack_metadata
 from oh_bros.quality.handoff import build_reroute_handoff
 from oh_bros.quality.report_parser import parse_claimed_report
-from oh_bros.quality.review_orchestrator import evaluate_review_evidence, should_dispatch_blind_review
+from oh_bros.quality.review_orchestrator import (
+    evaluate_review_evidence,
+    resolve_expected_read_roots,
+    should_dispatch_blind_review,
+)
+from oh_bros.quality.review_replay import parse_pack_file_list, replay_cited_frozen_checks
 from oh_bros.quality.verifier import merge_effective_checks
 from oh_bros.recursion_guard import (
     _check_recursion_guard as _check_recursion_guard,
@@ -3012,7 +3018,7 @@ def _previous_failure_kind(task_row: dict[str, Any]) -> str:
 
 def _spec_view(brief: TaskBrief) -> dict[str, Any]:
     """The contract a worker is judged against (handoff/session/routing bookkeeping deliberately excluded)."""
-    return brief.model_dump(
+    view = brief.model_dump(
         mode="json",
         include={
             "goal", "acceptance_criteria", "non_goals", "access", "write_scope", "frozen_paths",
@@ -3022,6 +3028,14 @@ def _spec_view(brief: TaskBrief) -> dict[str, Any]:
             "safety_override_reason",
         },
     )
+    # `kind` is optional P0 metadata: a caller that omits it must keep the pre-P0 idempotency view, so
+    # an absent (`None`) kind is stripped instead of serialized. Explicit non-None kinds stay visible
+    # and therefore still participate in reroute spec-change detection.
+    view["acceptance_criteria"] = [
+        {key: value for key, value in criterion.items() if not (key == "kind" and value is None)}
+        for criterion in view.get("acceptance_criteria") or []
+    ]
+    return view
 
 
 def _reroute_spec_changed(
@@ -4111,7 +4125,7 @@ def oh_bros_report_submit(
         exit_code=0 if succeeded else 1,
         duration_s=round(duration, 2),
         failure_kind=FailureKind.NONE if succeeded else FailureKind.CRASH,
-        diff_files=touched,
+        diff_files=[] if brief.access == AccessMode.READ_ONLY else touched,
         report_artifact_ref=str(report_file),
     )
     state = TaskState.SUCCEEDED if succeeded else TaskState.FAILED
@@ -4167,7 +4181,9 @@ def oh_bros_report_submit(
                 observed.spec_digest = review_meta.get("spec_digest", "")
                 observed.diff_sha256 = review_meta.get("diff_sha256", "")
             else:
-                # Fail closed: never rebuild a pack against a newer tree at submit time.
+                # Fail closed: never rebuild a pack against a newer tree at submit time, and never
+                # let mismatched pack metadata leak into evidence/replay binding decisions.
+                review_meta = {}
                 observed.review_target = brief.review_target
                 observed.integration_state_id = None
                 observed.spec_digest = ""
@@ -4175,12 +4191,52 @@ def oh_bros_report_submit(
         diff_truncated = (
             str(review_meta.get("diff_truncated") or review_meta.get("truncated") or "").strip().lower() == "true"
         )
+        target_diff_files = parse_pack_file_list(review_meta, "target_diff_files")
+        p0_p1_omitted = parse_pack_file_list(review_meta, "p0_p1_omitted_files")
+        reviewed_row = (
+            ledger.get_task(brief.review_target)
+            if brief.review_target and brief.review_target not in ("integration", "workspace_diff")
+            else None
+        )
+        expected_roots = resolve_expected_read_roots(
+            review_target=str(brief.review_target or ""),
+            run_row=run_row,
+            project_root=run_row["project_root"],
+            target_row=reviewed_row,
+        )
+        host_reads = load_host_read_files(report_file.parent, runs_root=paths.runs_dir)
         review_ev = evaluate_review_evidence(
             raw_report,
             diff_truncated=diff_truncated,
             tool_use_count=int(observed.tool_use_count or 0),
+            target_diff_files=target_diff_files,
+            omitted_files=p0_p1_omitted,
+            read_files=host_reads if (p0_p1_omitted is not None or host_reads) else None,
+            expected_root=expected_roots,
         )
         observed.review_verdict = review_ev.effective_verdict
+        observed.review_coverage_ok = review_ev.coverage_ok
+        observed.uncovered_diff_files = list(review_ev.uncovered_diff_files)
+        observed.review_read_files = host_reads
+        if brief.review_target:
+            receipts = replay_cited_frozen_checks(
+                run_id=run_id,
+                review_target=brief.review_target,
+                review_text=raw_report,
+                findings=claimed.findings,
+                review_verdict=observed.review_verdict,
+                review_meta=review_meta,
+                ledger=ledger,
+                paths=paths,
+                project_root=Path(str(run_row["project_root"])),
+                review_paths=brief.review_paths or None,
+            )
+            observed.replay_receipts = receipts
+            if brief.review_target == "workspace_diff" and observed.review_verdict == "pass":
+                if any(receipt.verdict == "contradicted" for receipt in receipts):
+                    observed.review_verdict = "fail"
+                elif any(receipt.verdict == "inconclusive" for receipt in receipts):
+                    observed.review_verdict = "unverified"
 
     if state == TaskState.SUCCEEDED and claimed.status == "needs_decision":
         # Native ambiguity must block an accidental `accept` exactly like a CLI worker's needs_decision.

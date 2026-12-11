@@ -7,7 +7,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-from oh_bros.contracts import CheckMode
+from oh_bros.contracts import CheckKind, CheckMode
 from oh_bros.paths import load_yaml_file
 
 DEFAULT_PROTECTED_PATHS = [
@@ -50,6 +50,7 @@ class FrozenCheckSpec(BaseModel):
     cmd: str
     frozen_paths: list[str] = Field(default_factory=list)
     mode: CheckMode | None = None
+    kind: CheckKind | None = None
 
 
 class PathGateSpec(BaseModel):
@@ -58,6 +59,7 @@ class PathGateSpec(BaseModel):
     cmd: str
     frozen_paths: list[str] = Field(default_factory=list)
     mode: CheckMode | None = None
+    kind: CheckKind | None = None
 
 
 class VerificationConfig(BaseModel):

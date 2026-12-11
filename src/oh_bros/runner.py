@@ -56,6 +56,7 @@ from oh_bros.contracts import (
     ClaimedReport,
     FailureKind,
     ObservedReport,
+    ReviewReplayReceipt,
     RiskLevel,
     TaskBrief,
     TaskExecutionResult,
@@ -95,7 +96,8 @@ from oh_bros.quality.report_parser import (
     parse_claimed_report,
     render_worker_prompt,
 )
-from oh_bros.quality.review_orchestrator import evaluate_review_evidence
+from oh_bros.quality.review_orchestrator import evaluate_review_evidence, resolve_expected_read_roots
+from oh_bros.quality.review_replay import extract_cli_read_files, parse_pack_file_list, replay_cited_frozen_checks
 from oh_bros.quality.selfcheck_portal import SELFCHECK_REQUEST_NAME, SelfCheckPortal
 from oh_bros.quality.verifier import freeze_test_paths, is_clean_red_exit, merge_effective_checks, verify_with_frozen_overlay
 from oh_bros.routing import circuit_breaker as _cb
@@ -1592,6 +1594,26 @@ def _read_regular_file_bytes_bounded(
         return b"".join(chunks), total
     finally:
         os.close(fd)
+
+
+def _absolute_read_paths(read_paths: Sequence[str], work_dir: Path) -> list[str]:
+    """Resolve relative CLI read receipts against the reviewer's own worktree.
+
+    A relative receipt is only meaningful inside the tree the CLI actually ran in. Converting it to
+    an absolute path BEFORE evidence evaluation lets the reviewed-tree `expected_root` reject reads
+    that physically belong to the reviewer's base-commit worktree rather than the reviewed
+    integration/target worktree.
+    """
+    resolved: list[str] = []
+    for raw in read_paths:
+        text = str(raw).strip()
+        if not text:
+            continue
+        candidate = Path(os.path.expanduser(text))
+        if not candidate.is_absolute():
+            candidate = Path(work_dir) / candidate
+        resolved.append(os.path.abspath(str(candidate)))
+    return resolved
 
 
 def _compute_bounded_workspace_diff_sha256(
@@ -3846,6 +3868,11 @@ def _run_claimed_attempt(
     def _remaining_exec_budget_s() -> float | None:
         return None if exec_budget_start is None else float(brief.timeout_s) - (time.monotonic() - exec_budget_start)
 
+    # Every match is accumulated across rounds regardless of the current risk level: a trigger that
+    # fired while the task was already HIGH/CRITICAL must still be persisted on the ObservedReport.
+    ratchet_matched_triggers: set[str] = set()
+    gate_erosion_signals: list[dict[str, Any]] = []
+
     for _spawn_round in range(max(3, brief.max_inner_heal + 2)):
         blocked = kimi_project_config_preflight(ws.work_dir, paths=paths, agent_id=adapter_kind)
         if blocked:
@@ -4729,6 +4756,8 @@ def _run_claimed_attempt(
                 )
                 if sc_rt.events:
                     persist_ratchet_events(ledger, run_id=task_row["run_id"], task_id=task_id, outcome=sc_rt)
+                ratchet_matched_triggers.update(sc_rt.matched_triggers)
+                ratchet_matched_triggers.update(event.trigger_id for event in sc_rt.events)
             sc_final_risk = RiskLevel(ledger.get_effective_risk(task_id, default_risk=sc_risk.value))
             sc_ratchet_events = ledger.get_risk_ratchet(task_id)
             observed = _observed(
@@ -4754,6 +4783,8 @@ def _run_claimed_attempt(
                 phase_timings=phase_timings,
                 risk_effective=sc_final_risk.value,
                 ratchet_events=sc_ratchet_events,
+                matched_ratchet_triggers=sorted(ratchet_matched_triggers),
+                gate_erosion_signals=list(gate_erosion_signals),
                 **common_obs,
             )
             result = finish_attempt(state=final_state, obs=observed, claimed=claimed)
@@ -4883,7 +4914,13 @@ def _run_claimed_attempt(
                 ver_summary = verify_with_frozen_overlay(
                     work_dir=ws.work_dir, project_root=project_root, checks=all_checks, contract=contract,
                     freeze_dir=freeze_dir, baseline_map=baseline_map, extra_env=hydration.extra_env,
-                    **_supported_kwargs(verify_with_frozen_overlay, direct_workspace=(ws.mode == "direct")),
+                    **_supported_kwargs(
+                        verify_with_frozen_overlay,
+                        direct_workspace=(ws.mode == "direct"),
+                        base_commit=ws.base_commit,
+                        task_profile=brief.task_profile,
+                        changed_files=sorted(set(ws_obs.diff_files) | set(ws_obs.untracked_files)),
+                    ),
                 )
             finally:
                 # Wall-clock span (not the sum of parallel check durations) is the honest phase duration.
@@ -5120,6 +5157,13 @@ def _run_claimed_attempt(
                         ],
                     }
                 )
+            ratchet_matched_triggers.update(rt_outcome.matched_triggers)
+            ratchet_matched_triggers.update(event.trigger_id for event in rt_outcome.events)
+            ratchet_matched_triggers.update(ast_outcome.matched_triggers)
+            ratchet_matched_triggers.update(event.trigger_id for event in ast_outcome.events)
+            for signal in ast_outcome.gate_erosion_signals:
+                if signal not in gate_erosion_signals:
+                    gate_erosion_signals.append(signal)
             if rt_outcome.events:
                 persist_ratchet_events(ledger, run_id=task_row["run_id"], task_id=task_id, outcome=rt_outcome)
                 ratchet_seen_triggers.update(ev.trigger_id for ev in rt_outcome.events)
@@ -5198,16 +5242,66 @@ def _run_claimed_attempt(
             session_resume_hit=session_resume_hit,
         )
         review_verdict = ""
+        review_coverage_ok: bool | None = None
+        uncovered_diff_files: list[str] = []
+        review_read_files: list[str] = []
+        replay_receipts: list[ReviewReplayReceipt] = []
         if brief.role == TaskRole.VERIFY_REVIEW:
             diff_truncated = (
                 str(review_meta.get("diff_truncated") or review_meta.get("truncated") or "").strip().lower() == "true"
             )
+            target_diff_files = parse_pack_file_list(review_meta, "target_diff_files")
+            p0_p1_omitted = parse_pack_file_list(review_meta, "p0_p1_omitted_files")
+            # Resolve relative CLI receipts against the reviewer's own worktree FIRST: an absolute
+            # out-of-tree receipt can never masquerade as a read of the reviewed tree.
+            cli_reads = _absolute_read_paths(extract_cli_read_files(events_file), ws.work_dir)
+            review_target = str(brief.review_target or "").strip()
+            reviewed_row = (
+                ledger.get_task(review_target)
+                if review_target and review_target not in ("integration", "workspace_diff")
+                else None
+            )
+            if review_target:
+                expected_roots = resolve_expected_read_roots(
+                    review_target=review_target,
+                    run_row=run_row,
+                    project_root=project_root,
+                    target_row=reviewed_row,
+                )
+            else:
+                # Legacy verification task without a review target: the reviewer's own tree.
+                expected_roots = [str(ws.work_dir)]
             review_ev = evaluate_review_evidence(
                 final_text,
                 diff_truncated=diff_truncated,
                 tool_use_count=tool_use_count,
+                target_diff_files=target_diff_files,
+                omitted_files=p0_p1_omitted,
+                read_files=cli_reads if (p0_p1_omitted is not None or cli_reads) else None,
+                expected_root=expected_roots,
             )
             review_verdict = review_ev.effective_verdict
+            review_coverage_ok = review_ev.coverage_ok
+            uncovered_diff_files = list(review_ev.uncovered_diff_files)
+            review_read_files = cli_reads
+            if brief.review_target:
+                replay_receipts = replay_cited_frozen_checks(
+                    run_id=str(task_row["run_id"]),
+                    review_target=brief.review_target,
+                    review_text=final_text,
+                    findings=claimed.findings,
+                    review_verdict=review_verdict,
+                    review_meta=review_meta,
+                    ledger=ledger,
+                    paths=paths,
+                    project_root=project_root,
+                    review_paths=brief.review_paths or None,
+                )
+                if brief.review_target == "workspace_diff" and review_verdict == "pass":
+                    if any(receipt.verdict == "contradicted" for receipt in replay_receipts):
+                        review_verdict = "fail"
+                    elif any(receipt.verdict == "inconclusive" for receipt in replay_receipts):
+                        review_verdict = "unverified"
         observed = _observed(
             agent_id=agent.agent_id,
             family=routed_family,
@@ -5227,6 +5321,10 @@ def _run_claimed_attempt(
             integration_state_id=review_meta.get("integration_state_id") or None,
             spec_digest=review_meta.get("spec_digest", ""),
             review_verdict=review_verdict,
+            review_coverage_ok=review_coverage_ok,
+            uncovered_diff_files=uncovered_diff_files,
+            review_read_files=review_read_files,
+            replay_receipts=replay_receipts,
             failure_kind=failure_kind,
             failure_detail=failure_detail,
             tool_degraded=tool_degraded,
@@ -5258,6 +5356,8 @@ def _run_claimed_attempt(
             phase_timings=phase_timings,
             risk_effective=final_effective_risk.value,
             ratchet_events=persisted_ratchet_events,
+            matched_ratchet_triggers=sorted(ratchet_matched_triggers),
+            gate_erosion_signals=list(gate_erosion_signals),
             **common_obs,
         )
         result = finish_attempt(state=final_state, obs=observed, claimed=claimed)

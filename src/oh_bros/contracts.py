@@ -268,6 +268,8 @@ class AgentRecord(BaseModel):
 
 
 CheckMode = Literal["must_pass", "red_to_green", "expect_red", "no_regression"]
+CheckKind = Literal["behavioral", "static"]
+ObservedCheckKind = Literal["behavioral", "static", "vacuous", "unclassified", ""]
 
 
 class AcceptanceCriterion(BaseModel):
@@ -275,6 +277,7 @@ class AcceptanceCriterion(BaseModel):
     text: str
     check: str | None = None
     mode: CheckMode | None = None
+    kind: CheckKind | None = None
 
 
 class TaskBrief(BaseModel):
@@ -332,6 +335,7 @@ class ParsedFinding(BaseModel):
     kind: str = "note"
     location: str = ""
     detail: str = ""
+    criterion_id: str | None = None
 
 
 class ClaimedReport(BaseModel):
@@ -352,6 +356,21 @@ class VerificationCheckResult(BaseModel):
     mode: CheckMode | Literal[""] = ""
     baseline_exit_code: int | None = None
     duration_s: float = 0.0
+    kind: ObservedCheckKind = ""
+    base_patch_replayed: bool = False
+
+
+class ReviewReplayReceipt(BaseModel):
+    """Host-observed evidence that a review criterion was independently replayed."""
+
+    criterion_id: str
+    cmd: str
+    verdict: Literal["reproduced", "contradicted", "inconclusive"]
+    exit_code: int | None = None
+    excerpt: str = ""
+    state_id: str = ""
+    spec_digest: str = ""
+    diff_sha256: str = ""
 
 
 class AttemptPhaseTimings(BaseModel):
@@ -435,6 +454,12 @@ class ObservedReport(BaseModel):
     context_pack_cache_hit: bool = False
     risk_effective: str = ""
     ratchet_events: list[dict[str, Any]] = Field(default_factory=list)
+    matched_ratchet_triggers: list[str] = Field(default_factory=list)
+    gate_erosion_signals: list[dict[str, Any]] = Field(default_factory=list)
+    review_coverage_ok: bool | None = None
+    uncovered_diff_files: list[str] = Field(default_factory=list)
+    review_read_files: list[str] = Field(default_factory=list)
+    replay_receipts: list[ReviewReplayReceipt] = Field(default_factory=list)
 
 
 class TaskExecutionResult(BaseModel):
