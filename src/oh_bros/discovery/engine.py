@@ -32,7 +32,7 @@ from oh_bros.adapters.base import (
     env_override_has_value,
     is_auth_env_key,
 )
-from oh_bros.adapters.cursor_agent import _cursor_model_effort, build_cursor_agent_launcher
+from oh_bros.adapters.cursor_agent import CursorSandboxPolicyError, _cursor_model_effort, build_cursor_agent_launcher
 from oh_bros.contracts import (
     AccessMode,
     AgentRecord,
@@ -1279,21 +1279,27 @@ class DiscoveryEngine:
             prompt += " Do not edit any files."
 
         efforts = (active.efforts if active else None) or rec.efforts
-        spec = adapter.build_invocation(
-            agent=rec,
-            brief=TaskBrief(goal=prompt, access=mode),
-            prompt_text=prompt,
-            cwd=probe_dir,
-            attempt_dir=probe_dir,
-            model=rec.default_model if rec.default_model != "default" else None,
-            effort="low" if "low" in efforts else None,
-            resume_session_id=None,
-            fallback_write_sandbox=False,
-            provider=active.provider if active else None,
-            env_overrides=env_overrides,
-            sandbox_mode=sandbox_mode,
-            disable_shell_tools=read_probe,
-        )
+        try:
+            spec = adapter.build_invocation(
+                agent=rec,
+                brief=TaskBrief(goal=prompt, access=mode),
+                prompt_text=prompt,
+                cwd=probe_dir,
+                attempt_dir=probe_dir,
+                model=rec.default_model if rec.default_model != "default" else None,
+                effort="low" if "low" in efforts else None,
+                resume_session_id=None,
+                fallback_write_sandbox=False,
+                provider=active.provider if active else None,
+                env_overrides=env_overrides,
+                sandbox_mode=sandbox_mode,
+                disable_shell_tools=read_probe,
+            )
+        except CursorSandboxPolicyError as exc:
+            return ModeProbeResult(
+                mode=mode.value, passed=False, sandbox_mode=sandbox_mode, reason=str(exc),
+                remediation=exc.remediation.replace("<config_dir>/machine.yaml", str(self.paths.config_dir / "machine.yaml")),
+            )
         if adapter_id == "codex" and isinstance(spec.argv, list):
             spec.argv.insert(-1, "--ephemeral")
         pre_host_meta = (

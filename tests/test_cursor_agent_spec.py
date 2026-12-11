@@ -31,6 +31,7 @@ from oh_bros.contracts import (
     TaskRole,
 )
 from oh_bros.discovery import credentials, locators
+from oh_bros.execution import sandbox_policy
 from oh_bros.execution.sandbox_policy import SANDBOX_NATIVE, SANDBOX_WORKTREE_UNCONFINED
 from oh_bros.paths import ensure_dirs, resolve_paths, save_yaml_file
 from oh_bros.storage.sqlite_ledger import Ledger
@@ -191,8 +192,16 @@ def assert_config(spec, attempt_dir, deny):
     assert permissions == {"allow": [], "deny": deny}
 
 
+def set_cursor_platform(monkeypatch, platform):
+    monkeypatch.setattr(sandbox_policy, "sys", SimpleNamespace(platform=platform))
+    monkeypatch.setattr(cursor_agent, "IS_WINDOWS", platform == "win32")
+
+
+@pytest.mark.parametrize("platform", ["linux", "darwin", "win32"])
 @pytest.mark.parametrize("fallback", [False, True])
-def test_read_only_invocation(tmp_path, invoke, fallback):
+def test_read_only_invocation(tmp_path, invoke, fallback, platform, monkeypatch):
+    set_cursor_platform(monkeypatch, platform)
+    sandbox = "disabled" if platform == "win32" else "enabled"
     spec = invoke(fallback_write_sandbox=fallback, sandbox_mode=SANDBOX_WORKTREE_UNCONFINED)
     argv = spec.argv
     assert isinstance(argv, list)
@@ -200,20 +209,35 @@ def test_read_only_invocation(tmp_path, invoke, fallback):
     assert {"--force", "--yolo", "--approve-mcps"}.isdisjoint(argv)
     for flag, value in (
         ("--output-format", "stream-json"), ("--workspace", str(tmp_path / "project")),
-        ("--mode", "ask"), ("--sandbox", "enabled"),
+        ("--mode", "ask"), ("--sandbox", sandbox),
     ):
         assert argv[argv.index(flag) + 1] == value
+    assert argv == [
+        str(tmp_path / "cursor-agent.exe"), "--print", "--output-format", "stream-json",
+        "--workspace", str(tmp_path / "project"), "--trust", "--mode", "ask", "--sandbox", sandbox,
+    ]
     assert spec.stdin_bytes == "第一行\nsnow 雪 🚀".encode("utf-8")
     assert_config(spec, tmp_path / "attempt", ["Mcp(*)", "Shell(*)"])
 
 
+@pytest.mark.parametrize("platform", ["linux", "darwin", "win32"])
 @pytest.mark.parametrize(("mode", "sandbox"), [(SANDBOX_NATIVE, "enabled"), (SANDBOX_WORKTREE_UNCONFINED, "disabled")])
 @pytest.mark.parametrize("disable_shell", [False, True])
-def test_write_invocation(tmp_path, invoke, mode, sandbox, disable_shell):
+def test_write_invocation(tmp_path, invoke, mode, sandbox, disable_shell, platform, monkeypatch):
+    set_cursor_platform(monkeypatch, platform)
+    if platform == "win32" and mode == SANDBOX_NATIVE:
+        with pytest.raises(ValueError, match="cursor-agent has no OS sandbox on Windows") as error:
+            invoke(AccessMode.WRITE, sandbox_mode=mode, disable_shell_tools=disable_shell)
+        assert "sandbox: { per_agent: { cursor-agent: worktree_unconfined } } in <config_dir>/machine.yaml" in str(error.value)
+        return
     spec = invoke(AccessMode.WRITE, sandbox_mode=mode, disable_shell_tools=disable_shell)
     assert {"--print", "--trust", "--force"} <= set(spec.argv)
     assert "--approve-mcps" not in spec.argv
     assert spec.argv[spec.argv.index("--sandbox") + 1] == sandbox
+    assert spec.argv == [
+        str(tmp_path / "cursor-agent.exe"), "--print", "--output-format", "stream-json",
+        "--workspace", str(tmp_path / "project"), "--trust", "--force", "--sandbox", sandbox,
+    ]
     assert_config(spec, tmp_path / "attempt", ["Mcp(*)", "Shell(*)"] if disable_shell else ["Mcp(*)"])
 
 
@@ -224,14 +248,21 @@ def test_nondefault_account_strips_inherited_auth(monkeypatch, invoke):
     assert AUTH_KEYS.isdisjoint(invoke(account="team").env)
 
 
-def test_bound_config_preserved(tmp_path, invoke):
+@pytest.mark.parametrize("platform", ["linux", "darwin", "win32"])
+@pytest.mark.parametrize("key", ["CURSOR_CONFIG_DIR", "cursor_config_dir"])
+def test_bound_config_preserved(tmp_path, invoke, platform, key, monkeypatch):
+    set_cursor_platform(monkeypatch, platform)
     directory = tmp_path / "bound"
     directory.mkdir()
     config = directory / "cli-config.json"
     content = b'{"userSetting": true}\n'
     config.write_bytes(content)
-    spec = invoke(account="team", env_overrides={"CURSOR_CONFIG_DIR": str(directory)})
-    assert spec.env["CURSOR_CONFIG_DIR"] == str(directory)
+    if platform == "win32":
+        with pytest.raises(ValueError, match=r"Shell\(\*\).*Mcp\(\*\).*CURSOR_CONFIG_DIR"):
+            invoke(account="team", env_overrides={key: str(directory)})
+    else:
+        spec = invoke(account="team", env_overrides={key: str(directory)})
+        assert spec.env[key] == str(directory)
     assert config.read_bytes() == content
 
 
@@ -895,7 +926,7 @@ def test_task_scoped_cursor_config_preserves_chats_and_refreshes_deny(tmp_path, 
     task_dir = tmp_path / "tasks" / "t-1"
     expected_dir = task_dir / "cursor_config"
 
-    spec1 = invoke(AccessMode.WRITE, attempt_dir=task_dir / "a1", disable_shell_tools=False)
+    spec1 = invoke(AccessMode.WRITE, attempt_dir=task_dir / "a1", sandbox_mode=SANDBOX_WORKTREE_UNCONFINED)
     assert Path(spec1.env["CURSOR_CONFIG_DIR"]) == expected_dir
     assert json.loads((expected_dir / "cli-config.json").read_text(encoding="utf-8"))["permissions"] == {
         "allow": [], "deny": ["Mcp(*)"],
@@ -906,7 +937,7 @@ def test_task_scoped_cursor_config_preserves_chats_and_refreshes_deny(tmp_path, 
     chat_db.write_bytes(b"sqlite-session-state")
 
     spec2 = invoke(
-        AccessMode.WRITE, attempt_dir=task_dir / "a2", disable_shell_tools=True,
+        AccessMode.WRITE, attempt_dir=task_dir / "a2", disable_shell_tools=True, sandbox_mode=SANDBOX_WORKTREE_UNCONFINED,
         resume_session_id="s1", resume_access=AccessMode.WRITE,
     )
     assert Path(spec2.env["CURSOR_CONFIG_DIR"]) == expected_dir
@@ -920,7 +951,7 @@ def test_task_scoped_cursor_config_preserves_chats_and_refreshes_deny(tmp_path, 
 
 
 def test_case_insensitive_cursor_config_dir_opt_out_non_windows(tmp_path, monkeypatch, invoke):
-    monkeypatch.setattr(cursor_agent, "IS_WINDOWS", False)
+    set_cursor_platform(monkeypatch, "linux")
     directory = tmp_path / "bound-lower"
     directory.mkdir()
     config = directory / "cli-config.json"

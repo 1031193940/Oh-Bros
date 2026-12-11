@@ -19,7 +19,7 @@ from oh_bros.adapters.base import (
 from oh_bros.adapters.kimi_code import _extract_text_content
 from oh_bros.contracts import AccessMode, AgentRecord, TaskBrief
 from oh_bros.discovery.locators import IS_WINDOWS
-from oh_bros.execution.sandbox_policy import SANDBOX_NATIVE, SANDBOX_WORKTREE_UNCONFINED
+from oh_bros.execution.sandbox_policy import SANDBOX_NATIVE, SANDBOX_WORKTREE_UNCONFINED, agent_has_vendor_os_sandbox
 
 _VERSION_DIR = re.compile(r"(\d{4})\.(\d{1,2})\.(\d{1,2})(?:-(\d{2})-(\d{2})-(\d{2}))?-[a-fA-F0-9]+")
 _RESULT_CASES = ("success", "failure", "rejected", "permissionDenied", "spawnError", "timeout", "error")
@@ -158,6 +158,17 @@ def _tool_event(obj: dict[str, Any]) -> NormalizedEvent:
     return event
 
 
+CURSOR_WRITE_OPT_IN_REQUIRED = "cursor-agent has no OS sandbox on Windows. Write access requires machine.yaml opt-in."
+
+
+class CursorSandboxPolicyError(ValueError):
+    """The requested Cursor invocation cannot satisfy the host sandbox policy."""
+
+    def __init__(self, reason: str, remediation: str) -> None:
+        super().__init__(f"{reason} {remediation}")
+        self.remediation = remediation
+
+
 class CursorAgentAdapter(AccessAwareSessionStreamAdapter):
     agent_id = "cursor-agent"
     buffers_tool_start = False
@@ -173,10 +184,20 @@ class CursorAgentAdapter(AccessAwareSessionStreamAdapter):
             raise ValueError("A cursor-agent write session cannot resume with read-only access.")
         assert agent.selected_binary, "cursor-agent binary missing"
         args = ["--print", "--output-format", "stream-json", "--workspace", str(cwd), "--trust"]
+        has_os_sandbox = agent_has_vendor_os_sandbox(self.agent_id)
         if read_only:
-            args.extend(["--mode", "ask", "--sandbox", "enabled"])
+            # Windows blind review relies solely on ask mode and the Shell/Mcp deny rules below.
+            args.extend(["--mode", "ask", "--sandbox", "enabled" if has_os_sandbox else "disabled"])
+        elif sandbox_mode == SANDBOX_WORKTREE_UNCONFINED:
+            args.extend(["--force", "--sandbox", "disabled"])
+        elif has_os_sandbox:
+            args.extend(["--force", "--sandbox", "enabled"])
         else:
-            args.extend(["--force", "--sandbox", "disabled" if sandbox_mode == SANDBOX_WORKTREE_UNCONFINED else "enabled"])
+            raise CursorSandboxPolicyError(
+                CURSOR_WRITE_OPT_IN_REQUIRED,
+                f"Set sandbox: {{ per_agent: {{ {agent.agent_id}: worktree_unconfined }} }} "
+                "in <config_dir>/machine.yaml and use an isolated worktree.",
+            )
         if resume_session_id:
             args.extend(["--resume", resume_session_id])
         if model and model != "default":
@@ -200,6 +221,12 @@ class CursorAgentAdapter(AccessAwareSessionStreamAdapter):
             k.upper() == "CURSOR_CONFIG_DIR" and env_override_has_value(k, v)
             for k, v in overrides.items()
         )
+        if read_only and not has_os_sandbox and has_custom_config_dir:
+            # Refuse a bound profile: overwriting user permissions or skipping the deny rules is unsafe.
+            raise CursorSandboxPolicyError(
+                "Windows read-only cursor-agent requires managed Shell(*) and Mcp(*) deny rules.",
+                "Remove the custom CURSOR_CONFIG_DIR binding to use the attempt's cli-config.json.",
+            )
         if not has_custom_config_dir:
             deny = ["Mcp(*)"]
             if read_only or disable_shell_tools:

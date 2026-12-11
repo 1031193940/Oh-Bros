@@ -107,6 +107,21 @@ def _dsh_result(tool: str, text: str, **fields: object) -> dict:
     return {"type": "tool_result", "tool": tool, "callId": "call-1", "result": text, **fields}
 
 
+@pytest.mark.parametrize("platform", ["win32", "linux", "darwin", "freebsd"])
+@pytest.mark.parametrize("agent_id", ["cursor-agent", "codex", "kimi-code", "deepseek-harness", "omp", "claude-code", "custom"])
+def test_agent_has_vendor_os_sandbox(agent_id, platform):
+    assert sandbox_policy.agent_has_vendor_os_sandbox(agent_id, platform=platform) is (
+        agent_id != "cursor-agent" or platform != "win32"
+    )
+
+
+def test_read_only_cursor_policy_stays_native_with_write_opt_in(local_paths, tmp_path):
+    _opt_in(local_paths, "cursor-agent")
+    assert resolve_sandbox_mode(
+        agent_id="cursor-agent", access=AccessMode.READ_ONLY, cwd=tmp_path, project_root=tmp_path, paths=local_paths,
+    ) == (SANDBOX_NATIVE, "read_only_forced_native")
+
+
 @pytest.mark.parametrize("config_source", ["missing", "preferences", "project", "global", "wildcard"])
 def test_requires_per_agent_machine_opt_in(local_paths: OhBrosPaths, tmp_path: Path, config_source: str) -> None:
     project = tmp_path / "project"
@@ -497,6 +512,17 @@ def test_runner_quarantines_worker_after_critical_host_metadata_mutation(
     resumed = runner.execute_task(task_id, paths=local_paths)
     assert resumed.state == TaskState.FAILED
     assert resumed.observed.failure_detail == result.observed.failure_detail
+
+
+def test_runner_rejects_windows_cursor_native_write_before_spawn(local_paths, tmp_path, monkeypatch):
+    monkeypatch.setattr(sandbox_policy, "sys", SimpleNamespace(platform="win32"))
+    _, task_id = _prepare_write(local_paths, tmp_path / "project", _agent("cursor-agent"), monkeypatch)
+    monkeypatch.setattr(runner, "spawn_managed_process", lambda *a, **kw: pytest.fail("native write spawned"))
+    result = runner.execute_task(task_id, paths=local_paths)
+    assert result.observed.failure_kind == FailureKind.PERMISSION_BLOCKED
+    assert result.observed.sandbox_mode_used == SANDBOX_NATIVE
+    assert "cursor-agent has no OS sandbox on Windows" in result.observed.failure_detail
+    assert "sandbox: { per_agent: { cursor-agent: worktree_unconfined } }" in result.observed.failure_detail
 
 
 def test_runner_keeps_sandbox_in_crash_report(local_paths, tmp_path, monkeypatch):

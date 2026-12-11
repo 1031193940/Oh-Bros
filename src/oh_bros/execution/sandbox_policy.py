@@ -1,9 +1,10 @@
 """Pure, centralized Windows worker-sandbox policy guard.
 
-Every decision about running a worker outside its vendor OS sandbox (`worktree_unconfined`) MUST go through
+Every decision to grant `worktree_unconfined` write access MUST go through
 `resolve_sandbox_mode`, which enforces four hard gates in order:
 
-1. Read-only tasks are ALWAYS `native` (never unconfined, never escalated).
+1. Read-only tasks are ALWAYS `native`. On Windows, cursor-agent has no vendor OS sandbox.
+   Its accepted read-only blind-review mode relies solely on ask mode and Shell/Mcp deny rules.
 2. Only an explicit per-agent opt-in in `<config_dir>/machine.yaml` (`sandbox.per_agent.<agent_id>`) counts.
    `preferences.yaml`, project `.oh-bros.yaml`, and any global / wildcard `sandbox.mode` are ignored on purpose.
 3. The worker cwd must be an isolated directory (inside the worktree root, the runs dir, or an explicitly allowed
@@ -22,6 +23,7 @@ import hashlib
 import os
 import re
 import stat
+import sys
 import tempfile
 from pathlib import Path
 
@@ -63,6 +65,12 @@ SANDBOX_ERROR_PATTERNS = re.compile(
 _MAX_HOOK_FILES = 2000
 _HASH_CHUNK = 1 << 16
 _UNREADABLE = "<unreadable>"
+
+
+def agent_has_vendor_os_sandbox(agent_id: str, *, platform: str | None = None) -> bool:
+    """Whether policy can request the adapter's native sandbox on this platform."""
+    host = sys.platform if platform is None else platform
+    return not (agent_id == "cursor-agent" and host == "win32")
 
 
 def detect_sandbox_error_signature(text: str) -> str | None:
@@ -321,6 +329,7 @@ __all__ = [
     "SANDBOX_NATIVE",
     "SANDBOX_WORKTREE_UNCONFINED",
     "VALID_SANDBOX_MODES",
+    "agent_has_vendor_os_sandbox",
     "detect_sandbox_error_signature",
     "diff_critical_host_metadata",
     "get_configured_agent_sandbox_mode",

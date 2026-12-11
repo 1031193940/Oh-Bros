@@ -113,6 +113,7 @@ def _format_tier_summary(models_by_tier: object, min_tier: str = "fast") -> str:
 
 
 def _print_doctor_table(report: dict) -> None:
+    from oh_bros.adapters.cursor_agent import CURSOR_WRITE_OPT_IN_REQUIRED
     from oh_bros.execution.sandbox_policy import SANDBOX_NATIVE, SANDBOX_WORKTREE_UNCONFINED
     from oh_bros.routing.policy import RoutingPolicy
 
@@ -140,6 +141,8 @@ def _print_doctor_table(report: dict) -> None:
             unconfined_active |= unconfined
             if probe["passed"]:
                 status = "OK(unconfined)" if unconfined else "OK"
+            elif mode == "write" and (probe.get("reason") or "").startswith(CURSOR_WRITE_OPT_IN_REQUIRED):
+                status = "requires machine.yaml opt-in (no OS sandbox on Windows)"
             elif (
                 mode == "write" and a["agent_id"] == "deepseek-harness" and sandbox_mode == SANDBOX_NATIVE
                 and probe.get("llm_passed") is True and probe.get("shell_passed") is False
