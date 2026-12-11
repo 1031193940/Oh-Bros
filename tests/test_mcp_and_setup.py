@@ -19,6 +19,7 @@ from oh_bros.paths import OhBrosPaths, resolve_paths
 from oh_bros.runner import execute_task
 from oh_bros.setup_cmd import (
     PLUGIN_SKILL_NAMES,
+    _assert_no_reparse_on_write_path,
     _copy_plugin_assets,
     _remove_legacy_skill_dir,
     _supports_posix_fd_bound_write,
@@ -954,7 +955,10 @@ def test_global_setup_refuses_outer_symlink_above_config_and_plugin_dir(tmp_path
     )
     with pytest.raises(OSError, match="Refusing to write plugin asset"):
         run_setup(host="antigravity", scope="global", probe=False, paths=paths)
+    assert not (real_outer / "sub" / "config").exists()
     assert not (real_outer / "sub" / "plugins").exists()
+    assert list(real_outer.iterdir()) == []
+    assert not paths.data_dir.exists()
 
     with pytest.raises(OSError, match="Refusing to write plugin asset"):
         _copy_plugin_assets(
@@ -962,7 +966,7 @@ def test_global_setup_refuses_outer_symlink_above_config_and_plugin_dir(tmp_path
             mcp_cmd="x", mcp_args=[], cli_path="x", py_exe="x",
             anchor_root=outer_link / "sub",
         )
-    assert not (real_outer / "sub" / "plugins").exists()
+    assert list(real_outer.iterdir()) == []
 
 
 def test_setup_preflight_writes_zero_assets_when_skills_is_hostile_link(tmp_path: Path) -> None:
@@ -1067,3 +1071,44 @@ def test_clean_safe_worktrees_does_not_report_removed_when_lstat_raises_permissi
     assert str(orphan) in res["skipped"]
     assert res["approx_mb_freed"] == 0.0
     assert real_lstat(orphan) is not None
+
+
+def test_setup_preflight_rejects_existing_directory_at_planned_asset_path(tmp_path: Path) -> None:
+    paths = _test_paths(tmp_path, tmp_path / "plugins" / "oh-bros")
+    plugin_dir, legacy_dir = paths.global_plugin_dir, paths.global_plugin_dir / "skills" / "review"
+    (plugin_dir / "hooks.json").mkdir(parents=True)
+    legacy_dir.mkdir(parents=True)
+    (legacy_dir / "SKILL.md").write_text("legacy keep\n", encoding="utf-8")
+    with pytest.raises(OSError, match="Refusing to overwrite directory with plugin asset file"):
+        run_setup(host="antigravity", scope="global", probe=False, paths=paths)
+    assert all(not (plugin_dir / r).exists() for r in ("plugin.json", "hook_shim.py", "rules/AGENTS.md", "mcp_config.json"))
+    assert (plugin_dir / "hooks.json").is_dir() and (legacy_dir / "SKILL.md").read_text(encoding="utf-8") == "legacy keep\n"
+
+
+def test_assert_no_reparse_on_write_path_allows_macos_tmp_root_symlink(monkeypatch) -> None:
+    monkeypatch.setattr(sys, "platform", "darwin")
+    tmp_root = Path("/tmp")
+    monkeypatch.setattr(
+        os, "lstat",
+        lambda p, *a, **kw: SimpleNamespace(st_mode=stat.S_IFLNK | 0o777) if Path(p) == tmp_root else (_ for _ in ()).throw(FileNotFoundError(p)),
+    )
+    monkeypatch.setattr("oh_bros.setup_cmd.is_reparse_or_symlink", lambda p: Path(p) == tmp_root)
+    monkeypatch.setattr(os, "readlink", lambda p: "private/tmp" if Path(p) == tmp_root else "/evil")
+    _assert_no_reparse_on_write_path(tmp_root, tmp_root / "oh-bros" / "plugin.json")
+    monkeypatch.setattr(os, "readlink", lambda p: "/evil/tmp")
+    with pytest.raises(OSError, match="Refusing to write plugin asset through symlink/reparse path"):
+        _assert_no_reparse_on_write_path(tmp_root, tmp_root / "oh-bros" / "plugin.json")
+
+
+def test_run_uninstall_refuses_symlinked_global_plugin_dir_and_omits_from_removed(tmp_path: Path) -> None:
+    real_plugin, link_plugin = tmp_path / "real_plugin", tmp_path / "plugins" / "oh-bros"
+    real_plugin.mkdir()
+    (real_plugin / "keep.txt").write_text("preserve target\n", encoding="utf-8")
+    link_plugin.parent.mkdir(parents=True)
+    try:
+        _make_dir_link(real_plugin, link_plugin)
+    except OSError as exc:
+        pytest.skip(f"OS denied dir link creation: {exc}")
+    res = run_uninstall(scope="global", purge=False, paths=_test_paths(tmp_path, link_plugin))
+    assert res["ok"] is True and str(link_plugin) not in res["removed"]
+    assert is_reparse_or_symlink(link_plugin) and (real_plugin / "keep.txt").read_text(encoding="utf-8") == "preserve target\n"

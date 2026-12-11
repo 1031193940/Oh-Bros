@@ -12,11 +12,11 @@ import stat
 import subprocess
 import sys
 from collections.abc import Collection, Iterator
-from contextlib import closing, contextmanager, suppress
+from contextlib import ExitStack, closing, contextmanager, suppress
 from datetime import datetime, timezone
 from importlib import resources
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 from oh_bros.contracts import (
     AccessMode, AgentRecord, AuthState, BreakerState, CredentialStatus, ExecutorKind,
@@ -80,7 +80,7 @@ def _assert_no_reparse_on_write_path(dest_dir: Path, target: Path) -> None:
             raise OSError(
                 f"Refusing to write plugin asset through symlink/reparse path: {comp}"
             ) from exc
-        if flagged:
+        if flagged and not _is_macos_os_root_symlink(comp):
             raise OSError(f"Refusing to write plugin asset through symlink/reparse path: {comp}")
 
 
@@ -206,7 +206,7 @@ def _win32_open_verified_dir(path: Path, expected: Path, *, delete_access: bool 
 
     # FILE_LIST_DIRECTORY (0x1) [+ DELETE (0x10000)], share READ|WRITE (0x3, NO FILE_SHARE_DELETE 0x4),
     # OPEN_EXISTING (3), FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT (0x02200000).
-    desired_access = 0x00010001 if delete_access else 0x1
+    desired_access = 0x00010181 if delete_access else 0x1  # +READ_ATTRS|WRITE_ATTRS|DELETE on delete_access
     raw_h = create_file(os.fspath(path), desired_access, 0x3, None, 3, 0x02200000, None)
     if raw_h in (None, 0, ctypes.c_void_p(-1).value):
         err = ctypes.get_last_error()
@@ -239,18 +239,93 @@ def _win32_open_verified_dir(path: Path, expected: Path, *, delete_access: bool 
 
 
 def _win32_mark_handle_for_delete(handle: int, path: Path) -> None:
-    """Win32: mark an open verified directory handle for deletion via FileDispositionInfo (4)."""
+    """Win32: mark an open verified directory/file handle for deletion via FileDispositionInfo (4)."""
+    if sys.platform == "win32":
+        delete_flag = ctypes.c_ubyte(1)
+        if not _win32_k32().SetFileInformationByHandle(wintypes.HANDLE(handle), 4, ctypes.byref(delete_flag), 1):
+            _win32_raise(f"Failed to mark directory handle for deletion: {path}")
+
+
+if sys.platform == "win32":
     import ctypes
     from ctypes import wintypes
 
-    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    set_info = k32.SetFileInformationByHandle
-    set_info.argtypes = [wintypes.HANDLE, wintypes.INT, wintypes.LPVOID, wintypes.DWORD]
-    set_info.restype = wintypes.BOOL
-    delete_flag = ctypes.c_ubyte(1)
-    if not set_info(wintypes.HANDLE(handle), 4, ctypes.byref(delete_flag), 1):
+    class _BY_HANDLE_FILE_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("dwFileAttributes", wintypes.DWORD), ("ftCreationTime", wintypes.FILETIME),
+            ("ftLastAccessTime", wintypes.FILETIME), ("ftLastWriteTime", wintypes.FILETIME),
+            ("dwVolumeSerialNumber", wintypes.DWORD), ("nFileSizeHigh", wintypes.DWORD),
+            ("nFileSizeLow", wintypes.DWORD), ("nNumberOfLinks", wintypes.DWORD),
+            ("nFileIndexHigh", wintypes.DWORD), ("nFileIndexLow", wintypes.DWORD),
+        ]
+
+    class _FILE_BASIC_INFO(ctypes.Structure):
+        _fields_ = [
+            ("CreationTime", ctypes.c_longlong), ("LastAccessTime", ctypes.c_longlong),
+            ("LastWriteTime", ctypes.c_longlong), ("ChangeTime", ctypes.c_longlong), ("FileAttributes", wintypes.DWORD),
+        ]
+
+    def _win32_raise(msg: str) -> NoReturn:
         err = ctypes.get_last_error()
-        raise ctypes.WinError(err) if err else OSError(f"Failed to mark directory handle for deletion: {path}")
+        raise ctypes.WinError(err) if err else OSError(msg)
+
+    def _win32_k32() -> Any:
+        k32: Any = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateFileW.argtypes, k32.CreateFileW.restype = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE], wintypes.HANDLE
+        k32.GetFileInformationByHandle.argtypes, k32.GetFileInformationByHandle.restype = [wintypes.HANDLE, ctypes.POINTER(_BY_HANDLE_FILE_INFORMATION)], wintypes.BOOL
+        k32.GetFinalPathNameByHandleW.argtypes, k32.GetFinalPathNameByHandleW.restype = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD], wintypes.DWORD
+        k32.SetFileInformationByHandle.argtypes, k32.SetFileInformationByHandle.restype = [wintypes.HANDLE, wintypes.INT, wintypes.LPVOID, wintypes.DWORD], wintypes.BOOL
+        k32.CloseHandle.argtypes, k32.CloseHandle.restype = [wintypes.HANDLE], wintypes.BOOL
+        return k32
+
+    def _win32_open_handle(k32: Any, path: Path, access: int) -> int:
+        raw_h = k32.CreateFileW(os.fspath(path), access, 0x3, None, 3, 0x02200000, None)
+        if raw_h in (None, 0, ctypes.c_void_p(-1).value):
+            _win32_raise(f"Failed to open handle: {path}")
+        return int(raw_h)
+
+    def _win32_get_handle_info(handle: int, path: Path) -> _BY_HANDLE_FILE_INFORMATION:
+        info = _BY_HANDLE_FILE_INFORMATION()
+        if not _win32_k32().GetFileInformationByHandle(wintypes.HANDLE(handle), ctypes.byref(info)):
+            _win32_raise(f"Failed to inspect handle: {path}")
+        return info
+
+    def _win32_final_path_for_handle(handle: int) -> str | None:
+        get_final, buf_len = _win32_k32().GetFinalPathNameByHandleW, 512
+        while True:
+            buf = ctypes.create_unicode_buffer(buf_len)
+            res = int(get_final(wintypes.HANDLE(handle), buf, buf_len, 0))
+            if res == 0 or res > 65536:
+                return None
+            if res < buf_len:
+                return str(buf.value)
+            buf_len = res + 1
+
+    def _win32_clear_readonly_on_handle(handle: int, attrs: int, path: Path) -> None:
+        basic = _FILE_BASIC_INFO(0, 0, 0, 0, (attrs & ~0x1) or 0x80)
+        if not _win32_k32().SetFileInformationByHandle(wintypes.HANDLE(handle), 0, ctypes.byref(basic), ctypes.sizeof(basic)):
+            _win32_raise(f"Failed to clear read-only attribute on handle: {path}")
+
+    def _win32_delete_verified_file(path: Path, expected_path: Path) -> None:
+        k32 = _win32_k32()
+        handle = _win32_open_handle(k32, path, 0x00010180)
+        try:
+            bhi, final_path = _win32_get_handle_info(handle, path), _win32_final_path_for_handle(handle)
+            if final_path is None or not _win32_paths_exact_equal(final_path, expected_path):
+                raise OSError(f"Refusing file delete with mismatched final path: {path}")
+            attrs = int(bhi.dwFileAttributes)
+            if attrs & 0x400:
+                _win32_mark_handle_for_delete(handle, path)
+                return
+            if attrs & 0x10:
+                raise OSError(f"Refusing file delete on directory: {path}")
+            if attrs & 0x1:
+                if int(bhi.nNumberOfLinks) > 1:
+                    raise OSError(f"Refusing to clear read-only attribute on hard-linked legacy file: {path}")
+                _win32_clear_readonly_on_handle(handle, attrs, path)
+            _win32_mark_handle_for_delete(handle, path)
+        finally:
+            k32.CloseHandle(wintypes.HANDLE(handle))
 
 
 def _win32_mkdir_chain(root: Path, components: list[Path], root_real: Path) -> None:
@@ -395,33 +470,22 @@ def _remove_dirfd_children(dir_fd: int, dir_flags: int) -> None:
 
 def _remove_win32_verified_dir_tree(cur: Path, expected_cur: Path) -> None:
     """Win32: remove `cur` recursively while holding verified no-FILE_SHARE_DELETE dir handles,
-    deleting each verified dir atomically via SetFileInformationByHandle(FileDispositionInfo)."""
-    with _win32_open_verified_dir(cur, expected_cur, delete_access=True) as handle:
-        with os.scandir(cur) as it:
-            entries = list(it)
-        for entry in entries:
-            ep = cur / entry.name
-            if is_reparse_or_symlink(ep):
-                _unlink_reparse_only(ep)
-            elif entry.is_dir(follow_symlinks=False):
-                _remove_win32_verified_dir_tree(ep, expected_cur / entry.name)
-            else:
-                try:
-                    os.unlink(ep)
-                except PermissionError as exc:
-                    if is_reparse_or_symlink(ep):
-                        _unlink_reparse_only(ep)
-                    else:
-                        st = os.lstat(ep)
-                        if st.st_nlink > 1:
-                            raise OSError(
-                                f"Refusing to clear read-only attribute on hard-linked legacy file: {ep}"
-                            ) from exc
-                        os.chmod(ep, stat.S_IWRITE)
-                        os.unlink(ep)
-        if getattr(os.lstat(cur), "st_file_attributes", 0) & 0x1:
-            os.chmod(cur, stat.S_IWRITE)
-        _win32_mark_handle_for_delete(handle, cur)
+    deleting each verified file/reparse/dir atomically on its single open handle."""
+    if sys.platform == "win32":
+        with _win32_open_verified_dir(cur, expected_cur, delete_access=True) as handle:
+            with os.scandir(cur) as it:
+                entries = list(it)
+            for entry in entries:
+                ep, ep_expected = cur / entry.name, expected_cur / entry.name
+                entry_attrs = getattr(entry.stat(follow_symlinks=False), "st_file_attributes", 0)
+                if (entry_attrs & 0x400) or not (entry_attrs & 0x10):
+                    _win32_delete_verified_file(ep, ep_expected)
+                else:
+                    _remove_win32_verified_dir_tree(ep, ep_expected)
+            cur_attrs = int(_win32_get_handle_info(handle, cur).dwFileAttributes)
+            if cur_attrs & 0x1:
+                _win32_clear_readonly_on_handle(handle, cur_attrs, cur)
+            _win32_mark_handle_for_delete(handle, cur)
 
 
 def _remove_legacy_skill_dir(dest_dir: Path, legacy: str, *, dest_real: Path, dest_fd: int | None = None) -> None:
@@ -485,65 +549,85 @@ def _resolve_global_anchor_root(plugin_dir: Path, config_dir: Path) -> Path:
 def _open_prepared_plugin_root(
     dest_dir: Path, *, anchor_root: Path | None = None
 ) -> Iterator[tuple[Path, int | None]]:
-    """Create/verify `dest_dir` (checking ancestors from `anchor_root` when given) and hold its
-    verified root fd/handle open across all plugin writes and legacy cleanup."""
-    if anchor_root is None:
-        _assert_no_reparse_ancestors(dest_dir)
-        _assert_no_reparse_on_write_path(dest_dir, dest_dir)
-        dest_dir.mkdir(parents=True, exist_ok=True)
-        _assert_no_reparse_ancestors(dest_dir)
-        _assert_no_reparse_on_write_path(dest_dir, dest_dir)
-        dest_real = dest_dir.resolve()
-        if _FD_BOUND_WRITE:
-            root_fd = os.open(str(dest_dir), _posix_dir_flags())
-            try:
-                if not os.path.samestat(os.fstat(root_fd), os.lstat(dest_real)):
-                    raise OSError(f"Refusing plugin setup through unverified plugin dir: {dest_dir}")
-                yield dest_real, root_fd
-            finally:
-                os.close(root_fd)
-            return
-        if sys.platform == "win32":
-            with _win32_open_verified_dir(dest_dir, dest_real):
-                yield dest_real, None
-            return
-        raise OSError("Refusing plugin directory setup on platform lacking handle-bound primitives.")
+    """Walk root-to-target via unbroken handle/fd chain, creating missing dirs under verified parents."""
+    abs_dest = Path(os.path.abspath(str(dest_dir)))
+    if anchor_root is not None:
+        _write_path_components(Path(os.path.abspath(str(anchor_root))), abs_dest)
+    root_anchor = Path(abs_dest.anchor)
+    rel_parts = abs_dest.relative_to(root_anchor).parts
 
-    _assert_no_reparse_ancestors(anchor_root)
-    _assert_no_reparse_on_write_path(anchor_root, dest_dir)
-    if not anchor_root.exists():
-        anchor_root.mkdir(parents=True, exist_ok=True)
-        _assert_no_reparse_ancestors(anchor_root)
-        _assert_no_reparse_on_write_path(anchor_root, anchor_root)
-    anchor_real = anchor_root.resolve()
-    components = _write_path_components(anchor_root, dest_dir)[1:]
-    expected_dest = anchor_real / dest_dir.relative_to(anchor_root)
+    def _refuse(path: Path, exc: BaseException | None = None) -> NoReturn:
+        raise OSError(f"Refusing to write plugin asset through symlink/reparse path: {path}") from exc
+
+    def _check_hook(lex_path: Path) -> None:
+        try:
+            flagged = is_reparse_or_symlink(lex_path)
+        except OSError as exc:
+            _refuse(lex_path, exc)
+        if flagged:
+            _refuse(lex_path)
+
     if _FD_BOUND_WRITE:
         dir_flags = _posix_dir_flags()
-        fd = os.open(str(anchor_root), dir_flags)
+        fd, cur_lex, cur_canonical = os.open(str(root_anchor), dir_flags), root_anchor, root_anchor
         try:
-            if not os.path.samestat(os.fstat(fd), os.lstat(anchor_real)):
-                raise OSError(f"Refusing plugin setup through unverified anchor root: {anchor_root}")
-            for comp in components:
-                _assert_no_reparse_on_write_path(anchor_root, comp)
-                with suppress(FileExistsError):
-                    os.mkdir(comp.name, dir_fd=fd)
-                nxt = os.open(comp.name, dir_flags, dir_fd=fd)
-                os.close(fd)
-                fd = nxt
-            _assert_no_reparse_on_write_path(anchor_root, dest_dir)
-            if not os.path.samestat(os.fstat(fd), os.lstat(expected_dest)):
-                raise OSError(f"Refusing plugin setup through unverified plugin dir: {dest_dir}")
-            yield expected_dest, fd
+            for part in rel_parts:
+                cur_lex = cur_lex / part
+                is_os_alias = _is_macos_os_root_symlink(cur_lex)
+                for seg in (("private", part) if is_os_alias else (part,)):
+                    try:
+                        try:
+                            nxt = os.open(seg, dir_flags, dir_fd=fd)
+                        except FileNotFoundError:
+                            if is_os_alias:
+                                _refuse(cur_lex)
+                            _check_hook(cur_lex)
+                            with suppress(FileExistsError):
+                                os.mkdir(seg, dir_fd=fd)
+                            nxt = os.open(seg, dir_flags, dir_fd=fd)
+                    except OSError as exc:
+                        _refuse(cur_lex, exc)
+                    os.close(fd)
+                    fd, cur_canonical = nxt, cur_canonical / seg
+                if not is_os_alias:
+                    _check_hook(cur_lex)
+            yield cur_canonical, fd
         finally:
             os.close(fd)
         return
+
     if sys.platform == "win32":
-        _win32_mkdir_chain(anchor_root, components, anchor_real)
-        _assert_no_reparse_on_write_path(anchor_root, dest_dir)
-        with _win32_open_verified_dir(dest_dir, expected_dest):
-            yield dest_dir.resolve(), None
+        k32 = _win32_k32()
+        with ExitStack() as stack:
+            def _open_locked(path: Path) -> str:
+                h = _win32_open_handle(k32, path, 0x1)
+                stack.callback(k32.CloseHandle, wintypes.HANDLE(h))
+                attrs, final_raw = int(_win32_get_handle_info(h, path).dwFileAttributes), _win32_final_path_for_handle(h)
+                if (attrs & 0x400) or not (attrs & 0x10) or final_raw is None:
+                    _refuse(path)
+                return final_raw
+
+            cur_canonical, cur_lex = Path(_normalize_win32_path(_open_locked(root_anchor))), root_anchor
+            for part in rel_parts:
+                cur_lex, cur_path = cur_lex / part, cur_canonical / part
+                try:
+                    os.lstat(cur_path)
+                except FileNotFoundError:
+                    _check_hook(cur_lex)
+                    with suppress(FileExistsError):
+                        os.mkdir(cur_path)
+                except OSError as exc:
+                    raise OSError(f"Refusing to write plugin asset through unverified path: {cur_path}") from exc
+                final_raw = _open_locked(cur_path)
+                norm_path = Path(_normalize_win32_path(final_raw))
+                short_ok = "~" in part and norm_path != cur_canonical and _win32_paths_exact_equal(str(norm_path.parent), cur_canonical)
+                if not (_win32_paths_exact_equal(final_raw, cur_path) or short_ok):
+                    _refuse(cur_path)
+                _check_hook(cur_lex)
+                cur_canonical = norm_path
+            yield cur_canonical, None
         return
+
     raise OSError("Refusing plugin directory setup on platform lacking handle-bound primitives.")
 
 
@@ -587,15 +671,16 @@ def _copy_plugin_assets(
     py_exe: str,
     paths: OhBrosPaths | None = None,
     anchor_root: Path | None = None,
-) -> None:
+) -> Path:
     """Render bundled plugin assets into `dest_dir` with machine-resolved absolute executables."""
-    # Fail closed BEFORE creating anything (including ancestors from `anchor_root`), then hold
-    # the verified canonical root fd/handle open across ALL writes and legacy cleanup below.
+    # Fail closed BEFORE creating anything via an unbroken root-to-target handle/fd walk, then
+    # hold the verified canonical root fd/handle open across ALL writes and legacy cleanup below.
     with _open_prepared_plugin_root(dest_dir, anchor_root=anchor_root) as (dest_real, root_fd):
         _copy_plugin_assets_locked(
-            dest_dir, dest_real=dest_real, root_fd=root_fd,
+            dest_real, dest_real=dest_real, root_fd=root_fd,
             mcp_cmd=mcp_cmd, mcp_args=mcp_args, cli_path=cli_path, py_exe=py_exe, paths=paths,
         )
+        return dest_real
 
 
 def _copy_plugin_assets_locked(
@@ -612,7 +697,16 @@ def _copy_plugin_assets_locked(
         *(f"skills/{name}/SKILL.md" for name in PLUGIN_SKILL_NAMES),
     )
     for rel in (*static_rels, "mcp_config.json", "hooks.json"):
-        _assert_no_reparse_on_write_path(dest_dir, dest_dir / rel)
+        target = dest_dir / rel
+        _assert_no_reparse_on_write_path(dest_dir, target)
+        try:
+            st = os.lstat(target)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise OSError(f"Refusing to write plugin asset through unverified path: {target}") from exc
+        if stat.S_ISDIR(st.st_mode):
+            raise OSError(f"Refusing to overwrite directory with plugin asset file: {target}")
 
     # Copy static markdown/json/python assets
     for rel in static_rels:
@@ -688,7 +782,7 @@ def _copy_plugin_assets_locked(
         if found and "windowsapps" not in found.casefold():
             shim_python = found
             break
-    shim_args = [shim_python, str((dest_dir / "hook_shim.py").resolve()), py_exe]
+    shim_args = [shim_python, str(dest_real / "hook_shim.py"), py_exe]
     if sys.platform == "win32":
         shim_cmd = " ".join(f'"{arg}"' for arg in shim_args)
     else:
@@ -758,7 +852,6 @@ def run_setup(
     paths: OhBrosPaths | None = None,
 ) -> dict[str, Any]:
     paths = paths or resolve_paths()
-    ensure_dirs(paths)
     mcp_cmd, mcp_args, cli_path, py_exe = _resolve_installed_executables()
 
     result: dict[str, Any] = {
@@ -777,15 +870,12 @@ def run_setup(
                 if project_dir is not None
                 else Path.cwd()
             )
-            _assert_no_reparse_ancestors(raw_base)
-            base = raw_base.resolve()
-            plugin_dir = base / ".agents" / "plugins" / APP_NAME
-            anchor_root: Path | None = base
+            plugin_dir = raw_base / ".agents" / "plugins" / APP_NAME
+            anchor_root: Path | None = raw_base
         else:
             plugin_dir = paths.global_plugin_dir
-            _assert_no_reparse_ancestors(plugin_dir)
             anchor_root = _resolve_global_anchor_root(plugin_dir, paths.config_dir)
-        _copy_plugin_assets(
+        installed_dir = _copy_plugin_assets(
             plugin_dir,
             mcp_cmd=mcp_cmd,
             mcp_args=mcp_args,
@@ -794,7 +884,7 @@ def run_setup(
             paths=paths,
             anchor_root=anchor_root,
         )
-        result["plugin_dir"] = str(plugin_dir)
+        result["plugin_dir"] = str(installed_dir)
     elif host == "generic-mcp":
         snippet = {
             "mcpServers": {
@@ -805,6 +895,7 @@ def run_setup(
             }
         }
         result["generic_mcp_config"] = snippet
+    ensure_dirs(paths)
 
     # Run doctor automatically as part of setup
     doctor_res = run_doctor(probe=probe, paths=paths)
@@ -1433,28 +1524,34 @@ def run_uninstall(
     paths = paths or resolve_paths()
     removed: list[str] = []
 
-    if scope in ("global", "all") and paths.global_plugin_dir.exists():
-        shutil.rmtree(paths.global_plugin_dir, ignore_errors=True)
-        removed.append(str(paths.global_plugin_dir))
+    def _remove_dir_checked(target: Path) -> None:
+        if not _path_still_exists_strict(target):
+            return
+        with suppress(OSError):
+            if is_reparse_or_symlink(target) or _has_reparse_or_symlink_component(target):
+                return
+            shutil.rmtree(target, ignore_errors=True)
+            if not _path_still_exists_strict(target):
+                removed.append(str(target))
+
+    if scope in ("global", "all"):
+        _remove_dir_checked(paths.global_plugin_dir)
 
     if scope in ("project", "all"):
-        base = (project_dir or Path.cwd()).resolve()
-        proj_plugin = base / ".agents" / "plugins" / APP_NAME
-        if proj_plugin.exists():
-            shutil.rmtree(proj_plugin, ignore_errors=True)
-            removed.append(str(proj_plugin))
+        base = Path(os.path.abspath(os.path.expanduser(str(project_dir)))) if project_dir is not None else Path.cwd()
+        _remove_dir_checked(base / ".agents" / "plugins" / APP_NAME)
 
     removed.extend(run_clean(project_dir=project_dir, paths=paths))
 
     if purge:
         for d in (paths.data_dir, paths.config_dir, paths.cache_dir):
-            if d.exists():
-                shutil.rmtree(d, ignore_errors=True)
-                removed.append(str(d))
+            _remove_dir_checked(d)
         # Also remove parent ~/.oh-bros folder if empty after purging subdirs
         parent_home = Path.home() / ".oh-bros"
-        if parent_home.exists() and not any(parent_home.iterdir()):
-            parent_home.rmdir()
-            removed.append(str(parent_home))
+        with suppress(OSError):
+            if _path_still_exists_strict(parent_home) and not is_reparse_or_symlink(parent_home) and not any(parent_home.iterdir()):
+                parent_home.rmdir()
+                if not _path_still_exists_strict(parent_home):
+                    removed.append(str(parent_home))
 
     return {"ok": True, "removed": removed, "purged": purge}
