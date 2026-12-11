@@ -122,6 +122,38 @@ def test_zero_test_and_exit_masking_bypasses_are_vacuous(
     assert verifier.classify_check_kind(cmd, explicit_kind=explicit_kind, excerpt="10 passed") == "vacuous"
 
 
+# R3 bypass counterexamples: piping/backgrounding the real check into a no-op hides its exit status.
+PIPE_AND_BACKGROUND_MASKING_CASES = [
+    "pytest tests/ | echo 1 passed",
+    "pytest tests/ | true",
+    "pytest tests/ | exit 0",
+    "pytest tests/ & exit 0",
+    "pytest tests/ & echo ok",
+    "pytest tests/ &",
+    'pytest tests/ & python -c "pass"',
+]
+
+
+@pytest.mark.parametrize("cmd", PIPE_AND_BACKGROUND_MASKING_CASES)
+@pytest.mark.parametrize("explicit_kind", [None, "behavioral", "static"])
+def test_pipe_and_background_exit_masking_is_vacuous(
+    cmd: str, explicit_kind: str | None
+) -> None:
+    assert verifier.classify_check_kind(cmd, explicit_kind=explicit_kind, excerpt="10 passed") == "vacuous"
+
+
+@pytest.mark.parametrize(
+    "cmd", ["pytest tests/ 2>&1", "pytest tests/ &> out.txt", "cat 0<&3", "pytest tests/ |& tee out.txt"]
+)
+def test_redirection_operators_are_not_background_separators(cmd: str) -> None:
+    # `2>&1`, `&>`, `<&` and `|&` are redirections/pipes, NOT standalone `&` separators: a plain
+    # `pytest 2>&1` must never be misread as backgrounded/masked.
+    separators = [separator for separator, _segment in verifier._top_level_segments(cmd)]
+    assert "&" not in separators
+    assert verifier._has_exit_masking(cmd) is False
+    assert verifier.classify_check_kind(cmd) != "vacuous"
+
+
 def test_quoted_windows_static_tool_path_stays_static() -> None:
     # A `\"`-only unescape keeps Windows backslashes intact, so the tool basename is still `ruff`.
     cmd = r'"E:\Git\Oh-Bros\.venv\Scripts\ruff.exe" check src'
@@ -152,6 +184,42 @@ def test_python_dash_c_runner_invocation_is_behavioral() -> None:
     assert verifier.classify_check_kind(
         "python -c \"import subprocess, sys; sys.exit(subprocess.call(['npm', 'test']))\""
     ) == "behavioral"
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "import pytest; pytest.main(['tests'])",
+        "import unittest; unittest.main(exit=False)",
+        "import pytest\nif True:\n    pytest.main(['tests'])",
+    ],
+)
+def test_bare_runner_main_ignoring_its_status_is_not_behavioral(payload: str) -> None:
+    # `pytest.main()` RETURNS the exit status and `unittest.main(exit=False)` returns instead of
+    # exiting: a bare expression statement discards it, so the process always exits 0.
+    cmd = f'python -c "{payload}"'
+    tokens = verifier._effective_command_tokens(cmd)
+    assert verifier._embedded_test_runner(cmd, tokens) is False
+    assert verifier.classify_check_kind(cmd) != "behavioral"
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "import pytest, sys; sys.exit(pytest.main(['tests']))",
+        "import pytest, sys; raise SystemExit(pytest.main(['tests']))",
+        "import pytest, sys; rc = pytest.main(['tests']); sys.exit(rc)",
+        "import pytest; assert pytest.main(['tests']) == 0",
+        "import pytest; sys.exit(0 if pytest.main(['tests']) == 0 else 1)",
+        "import unittest; unittest.main()",
+        "import unittest, sys; sys.exit(unittest.main(exit=False))",
+        "import subprocess, sys; sys.exit(subprocess.call(['npm', 'test']))",
+    ],
+)
+def test_status_propagating_runner_main_stays_behavioral(payload: str) -> None:
+    cmd = f'python -c "{payload}"'
+    assert verifier._embedded_test_runner(cmd, verifier._effective_command_tokens(cmd)) is True
+    assert verifier.classify_check_kind(cmd) == "behavioral"
 
 
 STATIC_CASES = [
@@ -243,6 +311,46 @@ def test_real_test_counts_in_excerpt_are_behavioral(excerpt: str) -> None:
 @pytest.mark.parametrize("cmd", ["unit", "custom-tool --run", "", "   "])
 def test_unknown_commands_are_unclassified(cmd: str) -> None:
     assert verifier.classify_check_kind(cmd) == "unclassified"
+
+
+@pytest.mark.parametrize(
+    "excerpt",
+    [
+        "Ran 0 tests in 0.000s\n\nOK",
+        "no tests ran in 0.01s",
+        "collected 0 items",
+        "0 passed in 0.01s",
+        "test result: ok. 0 passed; 0 failed; 0 ignored",
+        "0 tests",
+        "\x1b[32m0 passed\x1b[0m",
+    ],
+)
+@pytest.mark.parametrize("explicit_kind", [None, "behavioral", "static"])
+def test_zero_test_excerpts_are_vacuous_never_behavioral(
+    excerpt: str, explicit_kind: str | None
+) -> None:
+    # A green run that executed ZERO tests is vacuous evidence, even if a kind was declared.
+    assert verifier.classify_check_kind(
+        "./scripts/run-suite.sh", explicit_kind=explicit_kind, excerpt=excerpt
+    ) == "vacuous"
+
+
+def test_zero_test_summary_does_not_override_a_positive_count() -> None:
+    # `0 failed` alongside a real positive count is a normal green run, not a zero-test run.
+    assert verifier.classify_check_kind(
+        "./scripts/run-suite.sh", excerpt="1 passed; 0 failed"
+    ) == "behavioral"
+    assert verifier.classify_check_kind(
+        "./scripts/run-suite.sh", excerpt="10 passed, 0 failed"
+    ) == "behavioral"
+
+
+def test_unittest_discover_with_no_matching_tests_is_vacuous() -> None:
+    # `python -m unittest discover -p no_matching.py` prints `Ran 0 tests\nOK` and exits 0.
+    assert verifier.classify_check_kind(
+        "python -m unittest discover -p no_matching.py",
+        excerpt="Ran 0 tests in 0.000s\n\nOK",
+    ) == "vacuous"
 
 
 @pytest.mark.parametrize("cmd", ["unit", "custom-tool --run"])
@@ -349,6 +457,31 @@ def test_clean_red_rejects_crashes_without_an_individual_test_failure(out: str) 
 
 def test_clean_red_crash_marker_does_not_mask_a_real_test_failure() -> None:
     out = "SyntaxError: unrelated log noise\nFAILED tests/test_x.py::test_y - AssertionError"
+    assert verifier.is_clean_red_exit(1, out, cmd="pytest -q") is True
+
+
+@pytest.mark.parametrize(
+    "out",
+    [
+        "ERROR tests/test_x.py::test_x - FileNotFoundError: [Errno 2] No such file",
+        "ERROR tests/test_x.py::test_x - RuntimeError: fixture blew up",
+        "ERROR tests/test_x.py::test_x - assert 1 == 2",
+        "ERROR tests/test_x.py - RuntimeError: collection failed",
+        "ERROR    root:test_log.py:12 captured log line, not a test id",
+        "FAILED tests/test_x.py - collection failed\nERROR tests/test_x.py::test_x - RuntimeError",
+    ],
+)
+def test_clean_red_rejects_error_lines_without_a_failed_nodeid(out: str) -> None:
+    # A fixture/setup/collection `ERROR <nodeid>` is NOT an individual assertion failure: only an
+    # explicit `FAILED <nodeid>` line may waive crash diagnostics.
+    assert verifier.is_clean_red_exit(1, out, cmd="pytest -q") is False
+
+
+def test_clean_red_accepts_error_alongside_a_real_failed_nodeid() -> None:
+    out = (
+        "ERROR tests/test_x.py::test_fixture - FileNotFoundError\n"
+        "FAILED tests/test_x.py::test_y - AssertionError: assert 1 == 2"
+    )
     assert verifier.is_clean_red_exit(1, out, cmd="pytest -q") is True
 
 
@@ -902,6 +1035,59 @@ def test_base_tree_replay_activates_repo_venv_and_prefers_base_tree_imports(
     assert str(repo / "src") not in pythonpath
 
 
+def test_replay_env_always_disables_uv_sync(tmp_path: Path) -> None:
+    # `uv run` would otherwise sync `UV_PROJECT_ENVIRONMENT` in place and plant a dangling editable
+    # `.pth` for the temp replay tree inside the warm/live `.venv`.
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    env = verifier._replay_env(
+        work_dir=tmp_path, project_root=tmp_path, tree=tree,
+        extra_env={"UV_NO_SYNC": "0"},  # caller must never be able to re-enable the sync
+    )
+    folded = {key.casefold(): value for key, value in env.items()}
+    assert folded["uv_no_sync"] == "1"
+
+
+def test_replay_env_rejects_a_linked_worktree_venv_and_uses_the_project_venv(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    work = tmp_path / "work"
+    (work / ".venv" / ("Scripts" if os.name == "nt" else "bin")).mkdir(parents=True)
+    project = tmp_path / "project"
+    project_venv = project / ".venv"
+    (project_venv / ("Scripts" if os.name == "nt" else "bin")).mkdir(parents=True)
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    monkeypatch.setattr(
+        verifier,
+        "is_reparse_or_symlink",
+        lambda path: Path(path) == work / ".venv",
+    )
+    env = verifier._replay_env(work_dir=work, project_root=project, tree=tree, extra_env=None)
+    folded = {key.casefold(): value for key, value in env.items()}
+    assert folded["uv_no_sync"] == "1"
+    # The symlinked/reparse worktree `.venv` is skipped; the real project `.venv` is used.
+    assert folded["virtual_env"] == str(project_venv)
+    assert folded["uv_project_environment"] == str(project_venv)
+    project_bin = project_venv / ("Scripts" if os.name == "nt" else "bin")
+    assert folded["path"].split(os.pathsep)[0] == str(project_bin)
+
+
+def test_replay_env_never_activates_a_venv_that_is_a_link(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    (repo / ".venv").mkdir(parents=True)
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    monkeypatch.setattr(verifier, "is_reparse_or_symlink", lambda path: True)
+    env = verifier._replay_env(work_dir=repo, project_root=repo, tree=tree, extra_env=None)
+    folded = {key.casefold(): value for key, value in env.items()}
+    assert folded["uv_no_sync"] == "1"
+    assert "virtual_env" not in folded
+    assert "uv_project_environment" not in folded
+
+
 def test_safe_base_tree_extraction_skips_escaping_and_absolute_symlinks(tmp_path: Path) -> None:
     archive = tmp_path / "base.tar"
     with tarfile.open(archive, "w") as tar:
@@ -935,6 +1121,64 @@ def test_safe_base_tree_extraction_skips_escaping_and_absolute_symlinks(tmp_path
     assert not (tree / "evil.txt").exists()
     assert not (tmp_path / "evil.txt").exists()
     assert not (tmp_path / "outside").exists()
+
+
+# ── merge_effective_checks: project kinds are forwarded, never dropped ──────
+
+
+def test_merge_effective_checks_forwards_frozen_and_gate_kinds() -> None:
+    contract = ProjectContract.model_validate(
+        {
+            "verification": {
+                "frozen_checks": [
+                    {"id": "spec-unit", "cmd": "pytest -q", "kind": "behavioral"},
+                ],
+                "path_gates": [
+                    {"id": "lint", "cmd": "ruff check", "paths": ["src/**"], "kind": "static"},
+                ],
+            }
+        }
+    )
+    merged, _frozen = verifier.merge_effective_checks([], contract, scope_paths=["src/app.py"])
+    assert {ac.id: ac.kind for ac in merged} == {"spec-unit": "behavioral", "lint": "static"}
+
+
+def test_merge_effective_checks_preserves_brief_kind_and_fills_a_missing_one() -> None:
+    contract = ProjectContract.model_validate(
+        {
+            "verification": {
+                "frozen_checks": [
+                    {"id": "unit", "cmd": "pytest -q", "kind": "behavioral"},
+                    {"id": "probe", "cmd": "custom-runner", "kind": "behavioral"},
+                ],
+            }
+        }
+    )
+    brief = [
+        AcceptanceCriterion(id="unit", text="unit", check="pytest -q", kind="behavioral"),
+        # A brief check with no kind picks up the project's explicit kind on dedupe.
+        AcceptanceCriterion(id="probe", text="probe", check="custom-runner"),
+    ]
+    merged, _frozen = verifier.merge_effective_checks(brief, contract)
+    assert {ac.id: ac.kind for ac in merged} == {"unit": "behavioral", "probe": "behavioral"}
+
+
+@pytest.mark.parametrize("source", ["frozen", "gate"])
+def test_merge_effective_checks_rejects_conflicting_kinds(source: str) -> None:
+    conflict = {"id": "unit", "cmd": "pytest -q", "kind": "static"}
+    contract = ProjectContract.model_validate(
+        {
+            "verification": {
+                "frozen_checks": [conflict] if source == "frozen" else [
+                    {"id": "unit", "cmd": "pytest -q"}
+                ],
+                "path_gates": [{**conflict, "paths": ["src/**"]}] if source == "gate" else [],
+            }
+        }
+    )
+    brief = [AcceptanceCriterion(id="unit", text="unit", check="pytest -q", kind="behavioral")]
+    with pytest.raises(ValueError, match=r"^project_check_id_conflict: unit$"):
+        verifier.merge_effective_checks(brief, contract, scope_paths=["src/app.py"])
 
 
 # ── Ledger accept-gate evidence (regression guard, vacuous, refactor pin) ───
@@ -1085,6 +1329,74 @@ def test_bugfix_guard_rejects_spec_prefixed_static_check(tmp_path: Path) -> None
     )
     with pytest.raises(ConflictError, match="missing_regression_guard"):
         _accept(ledger, task_id)
+
+
+@pytest.mark.parametrize(
+    ("ac", "check"),
+    [
+        # A static `red_to_green` check proves nothing about behavior.
+        (_make_ac("verify-fix", "ruff check", mode="red_to_green"),
+         _make_check("verify-fix", cmd="ruff check", mode="red_to_green")),
+        # An unclassified `red_to_green` command (e.g. a build/compile wrapper) is not behavioral.
+        (_make_ac("verify-fix", "compile-all", mode="red_to_green"),
+         _make_check("verify-fix", cmd="compile-all", mode="red_to_green")),
+        # A static `spec*` check is not regression evidence.
+        (_make_ac("spec-lint", "ruff check"),
+         _make_check("spec-lint", cmd="ruff check")),
+        # A `spec*` command that cannot be classified as a test runner is not regression evidence.
+        (_make_ac("spec-compile", "compile-all"),
+         _make_check("spec-compile", cmd="compile-all")),
+        # `Ran 0 tests` / `OK` with rc=0 is vacuous, never behavioral regression evidence.
+        (_make_ac("spec-verify", "python -m unittest discover -p no_matching.py"),
+         _make_check(
+             "spec-verify",
+             cmd="python -m unittest discover -p no_matching.py",
+             excerpt="Ran 0 tests in 0.000s\n\nOK",
+         )),
+    ],
+)
+def test_bugfix_guard_rejects_non_behavioral_regression_evidence(
+    tmp_path: Path, ac: AcceptanceCriterion, check: VerificationCheckResult
+) -> None:
+    ledger = Ledger(tmp_path / "non_behavioral_guard.db")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    row = _prepare(
+        ledger, repo, f"bf-{ac.id}", task_profile="bugfix",
+        acceptance_criteria=[ac], write_scope=["src/bug_non_behavioral.py"],
+    )
+    task_id = str(row["task_id"])
+    _commit(
+        ledger, task_id,
+        diff_files=["src/bug_non_behavioral.py"],
+        checks=[check],
+    )
+    with pytest.raises(ConflictError, match="missing_regression_guard|vacuous_check"):
+        _accept(ledger, task_id)
+
+
+@pytest.mark.parametrize(
+    ("ac", "check"),
+    [
+        (_make_ac("verify-fix", "pytest -q", mode="red_to_green"),
+         _make_check("verify-fix", cmd="pytest -q", mode="red_to_green", excerpt="2 passed")),
+        (_make_ac("spec-verify", "pytest -q"),
+         _make_check("spec-verify", cmd="pytest -q", excerpt="2 passed")),
+    ],
+)
+def test_bugfix_guard_admits_behavioral_regression_evidence(
+    tmp_path: Path, ac: AcceptanceCriterion, check: VerificationCheckResult
+) -> None:
+    ledger = Ledger(tmp_path / "behavioral_guard.db")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    row = _prepare(
+        ledger, repo, f"bf-ok-{ac.id}", task_profile="bugfix",
+        acceptance_criteria=[ac], write_scope=["src/bug_behavioral.py"],
+    )
+    task_id = str(row["task_id"])
+    _commit(ledger, task_id, diff_files=["src/bug_behavioral.py"], checks=[check])
+    assert _accept(ledger, task_id)["state"] == TaskState.ACCEPTED.value
 
 
 def test_vacuous_observed_check_blocks_accept(tmp_path: Path) -> None:
@@ -1275,6 +1587,30 @@ def test_evaluate_refactor_behavioral_pin_rejects_vacuous_stored_behavioral(cmd:
         id="probe", cmd="custom-runner", exit_code=0, passed=True, kind="behavioral",
     )
     assert verifier.evaluate_refactor_behavioral_pin([custom]) == (True, "")
+
+
+@pytest.mark.parametrize(
+    "excerpt",
+    ["Ran 0 tests in 0.000s\n\nOK", "no tests ran", "collected 0 items", "0 passed", "0 tests"],
+)
+def test_evaluate_refactor_behavioral_pin_rejects_zero_test_excerpt(excerpt: str) -> None:
+    # A green `unittest discover -p no_matching.py` run executes ZERO tests: even a stored
+    # behavioral kind cannot turn that into the C9 refactor pin.
+    zero = VerificationCheckResult(
+        id="unit",
+        cmd="python -m unittest discover -p no_matching.py",
+        exit_code=0,
+        passed=True,
+        excerpt=excerpt,
+        kind="behavioral",
+    )
+    assert verifier.evaluate_refactor_behavioral_pin([zero]) == (
+        False,
+        "refactor_missing_behavioral_pin",
+    )
+    # A genuine positive count in the same excerpt still satisfies the pin.
+    real = zero.model_copy(update={"excerpt": f"{excerpt}\n1 passed"})
+    assert verifier.evaluate_refactor_behavioral_pin([real]) == (True, "")
 
 
 # ── native_verify: base-tree replay context forwarding ──────────────────────

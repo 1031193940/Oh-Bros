@@ -53,7 +53,6 @@ from oh_bros.quality.baseline import (
     _set_env_ci,
     capture_tree_state,
     is_launch_failure,
-    parse_failed_test_cases,
     restore_tree_state,
     run_trusted_check_command,
 )
@@ -852,11 +851,25 @@ _ZERO_TEST_FLAGS = frozenset(
 )
 # `go test -c` only compiles the test binary and `-list` only enumerates test names: zero tests run.
 _GO_ZERO_TEST_FLAGS = frozenset({"-c", "-list", "--list"})
+# Only POSITIVE, non-zero counts prove that tests actually executed. `Ran 0 tests`, `0 passed`,
+# `collected 0 items` and `test result: ok. 0 passed` are green runs with zero behavioral evidence.
 _TEST_COUNT_RE = re.compile(
-    r"(?:\b\d+\s+passed\b|\b\d+\s+failed\b|\bRan\s+\d+\s+tests?\b|\bTests:\s*\d+\b|"
-    r"\btest result:\s*ok\.\s*\d+\s+passed\b|^\s*---\s+(?:PASS|FAIL):)",
+    r"(?:\b[1-9]\d*\s+passed\b|\b[1-9]\d*\s+failed\b|\bRan\s+[1-9]\d*\s+tests?\b|"
+    r"\bTests:\s*[1-9]\d*\b|\btest result:\s*ok\.\s*[1-9]\d*\s+passed\b|"
+    r"^\s*---\s+(?:PASS|FAIL):)",
     re.IGNORECASE | re.MULTILINE,
 )
+# Explicit "nothing ran" summaries. A run reporting one of these (without any positive count) must
+# never be read as behavioral evidence, even when its exit code is 0.
+_ZERO_TEST_OUTPUT_RE = re.compile(
+    r"(?:\bRan\s+0\s+tests?\b|\bno\s+tests?\s+ran\b|\bcollected\s+0\s+items?\b|"
+    r"\b0\s+passed\b|\b0\s+tests?\b)",
+    re.IGNORECASE,
+)
+# `ERROR <nodeid>` is a fixture/setup/collection crash, never an individual assertion failure.
+# Only an explicit `FAILED <nodeid>` line may waive crash/launch diagnostics.
+_FAILED_NODEID_RE = re.compile(r"^\s*FAILED\s+\S+::\S+", re.MULTILINE)
+_ERROR_LINE_RE = re.compile(r"^\s*ERROR\s+", re.MULTILINE)
 # A `python -c` payload only EXECUTES tests when it actually invokes a runner.  A bare module
 # mention (`import pytest`) runs zero tests and must never classify as behavioral.
 _PYTHON_PAYLOAD_RUNNER_MAIN_RE = re.compile(r"\b(?:pytest|unittest)\.main\s*\(", re.IGNORECASE)
@@ -941,7 +954,11 @@ def _tokenize_command_spans(cmd: str) -> list[tuple[str, int, int]]:
 
 
 def _top_level_segments(cmd: str) -> list[tuple[str, str]]:
-    """Split `cmd` on unquoted `;`, `|`, `||`, `&&` and newlines as `(separator, segment)` pairs."""
+    """Split `cmd` on unquoted `;`, `|`, `||`, `&&`, standalone `&` and newlines.
+
+    Shell redirections are NOT separators: the `&` in `2>&1`, `0<&3`, `&>file` and `|&` is part of
+    an operator, not a background separator, so it never produces a standalone `&` segment.
+    """
     segments: list[tuple[str, str]] = []
     separator = ""
     buffer: list[str] = []
@@ -971,6 +988,18 @@ def _top_level_segments(cmd: str) -> list[tuple[str, str]]:
             buffer = []
             index += 2
             continue
+        if char == "&":
+            previous = cmd[index - 1] if index > 0 else ""
+            following = cmd[index + 1] if index + 1 < length else ""
+            if previous in "<>|" or following == ">":
+                buffer.append(char)  # `>&`, `<&`, `|&` / `&>` redirection operators
+                index += 1
+                continue
+            segments.append((separator, "".join(buffer)))
+            separator = "&"
+            buffer = []
+            index += 1
+            continue
         if char in ";|\n":
             segments.append((separator, "".join(buffer)))
             separator = char
@@ -992,19 +1021,23 @@ def _tokens_without_comment(segment: str) -> list[str]:
 
 
 def _has_exit_masking(cmd: str) -> bool:
-    """True when a top-level `||` / `;` / newline fallback swallows the real exit code.
+    """True when a top-level `||` / `;` / newline / pipe / `&` fallback swallows the real exit code.
 
-    The trailing segment is inspected AFTER shell-wrapper / runner unwrapping, so
-    `pytest || sh -c "true"`, `pytest || python -c "pass"`, `pytest ; echo pass` and
-    `pytest\\ntrue` are masked exactly like `pytest || true`.  A trivial no-op on the LEFT of a
-    `||` (`echo "1 passed" || pytest tests/`, `true || pytest`) short-circuits the right-hand
+    The following segment is inspected AFTER shell-wrapper / runner unwrapping, so
+    `pytest || sh -c "true"`, `pytest || python -c "pass"`, `pytest ; echo pass`,
+    `pytest\\ntrue`, `pytest | echo 1 passed`, `pytest | true`, `pytest & exit 0` and
+    `pytest & echo ok` are all masked.  A trivial no-op on the LEFT of a `||`
+    (`echo "1 passed" || pytest tests/`, `true || pytest`) short-circuits the right-hand
     command, which therefore never executes: that is exit masking too.
     """
     segments = _top_level_segments(cmd)
     for index, (separator, segment) in enumerate(segments):
-        if separator not in ("||", ";", "\n"):
+        if separator not in ("||", ";", "\n", "|", "&"):
             continue
         if _is_trivial_noop_segment(segment):
+            return True
+        # `pytest tests/ &` backgrounds the real check: the shell reports success immediately.
+        if separator == "&" and not segment.strip():
             return True
         if separator == "||" and index > 0 and _is_trivial_noop_segment(segments[index - 1][1]):
             return True
@@ -1290,6 +1323,49 @@ def _command_is_static(tokens: list[str]) -> bool:
     return head == "go" and bool(rest) and rest[0] == "vet"
 
 
+def _python_dash_c_payload(tokens: list[str]) -> str:
+    """Return the `<payload>` of a `python -c <payload>` invocation (empty when absent)."""
+    if not tokens or not _is_python_command(_command_basename(tokens[0])):
+        return ""
+    for index, token in enumerate(tokens[1:], start=1):
+        if token == "-c" and index + 1 < len(tokens):
+            return tokens[index + 1]
+    return ""
+
+
+def _unittest_main_disables_exit(call: ast.Call) -> bool:
+    for keyword in call.keywords:
+        if keyword.arg == "exit" and isinstance(keyword.value, ast.Constant):
+            return keyword.value.value is False
+    return False
+
+
+def _runner_main_ignores_status(payload: str) -> bool:
+    """True when a `python -c` payload calls a test runner's `main()` as a bare expression.
+
+    `pytest.main(...)` RETURNS the exit status instead of raising it, so a bare call statement
+    discards it and the process always exits 0 (test failures become invisible).  `unittest.main()`
+    exits on its own unless `exit=False` is passed, which likewise discards the result when bare.
+    Calls whose value is propagated (`sys.exit(pytest.main(...))`, `raise SystemExit(...)`,
+    `assert ... == 0`, `rc = ...; sys.exit(rc)`) are valid and stay behavioral.
+    """
+    try:
+        tree = ast.parse(payload, mode="exec")
+    except (SyntaxError, ValueError):
+        return False
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Expr) or not isinstance(node.value, ast.Call):
+            continue
+        func = node.value.func
+        if not isinstance(func, ast.Attribute) or not isinstance(func.value, ast.Name):
+            continue
+        if func.attr != "main" or func.value.id not in {"pytest", "unittest"}:
+            continue
+        if func.value.id == "pytest" or _unittest_main_disables_exit(node.value):
+            return True
+    return False
+
+
 def _embedded_test_runner(cmd: str, tokens: list[str]) -> bool:
     if _is_zero_test_invocation(tokens):
         # Help/version/collect-only/list invocations execute ZERO tests: they are vacuous
@@ -1310,6 +1386,8 @@ def _embedded_test_runner(cmd: str, tokens: list[str]) -> bool:
         # Only a real test-execution invocation counts: `pytest.main(...)` / `unittest.main(...)`,
         # or a `subprocess`/`os.system` call that actually names a test runner.  A bare
         # `import pytest` (or any other module mention) executes zero tests.
+        if _runner_main_ignores_status(_python_dash_c_payload(tokens)):
+            return False
         if _PYTHON_PAYLOAD_RUNNER_MAIN_RE.search(lowered) is not None:
             return True
         return (
@@ -1323,6 +1401,17 @@ def _excerpt_shows_test_execution(excerpt: str) -> bool:
     return _TEST_COUNT_RE.search(_strip_ansi(excerpt)) is not None
 
 
+def _excerpt_is_zero_test_only(excerpt: str) -> bool:
+    """True for an explicit zero-test run summary that has no positive test count.
+
+    `Ran 0 tests`, `no tests ran`, `collected 0 items`, `0 passed` and `test result: ok. 0 passed`
+    prove that NO test ran; such an excerpt is vacuous evidence even on exit code 0.  An excerpt
+    that also reports a positive count (`1 passed; 0 failed`) is not zero-test-only.
+    """
+    text = _strip_ansi(excerpt or "")
+    return _ZERO_TEST_OUTPUT_RE.search(text) is not None and _TEST_COUNT_RE.search(text) is None
+
+
 def classify_check_kind(
     cmd: str, *, explicit_kind: CheckKind | None = None, excerpt: str = ""
 ) -> ObservedCheckKind:
@@ -1331,10 +1420,13 @@ def classify_check_kind(
     Step 1 is deliberately absolute: a vacuous no-op command (or an exit-masking suffix such as
     `pytest || true`) ALWAYS wins, even when an explicit `kind` says behavioral/static, because its
     exit code cannot carry evidence about the candidate. Zero-test invocations (`pytest --help`,
-    `--collect-only`, `--version`, `cargo test --no-run`, ...) are vacuous for the same reason.
+    `--collect-only`, `--version`, `cargo test --no-run`, ...) are vacuous for the same reason, as is
+    an excerpt that reports zero executed tests (`Ran 0 tests`, `0 passed`, `collected 0 items`).
     """
     command = cmd or ""
     if _is_vacuous_command(command):
+        return "vacuous"
+    if _excerpt_is_zero_test_only(excerpt):
         return "vacuous"
     if explicit_kind in ("behavioral", "static"):
         return explicit_kind
@@ -1347,27 +1439,31 @@ def classify_check_kind(
 
 
 def _has_individual_test_failure(out: str) -> bool:
-    for case in parse_failed_test_cases(out):
-        if "::" in case:
-            return True
-        if case and not _fold(case).endswith(".py"):
-            return True
-    return False
+    """True only for an explicit `FAILED <nodeid>` line from a test runner.
+
+    `ERROR <nodeid>` is a fixture/setup/collection crash: a node id alone never makes it an
+    individual assertion failure, so it must not waive crash diagnostics.
+    """
+    return _FAILED_NODEID_RE.search(out) is not None
 
 
 def is_clean_red_exit(rc: int, out: str, *, cmd: str = "") -> bool:
     """Return True iff `rc`/`out` represents a genuine test/assertion failure (never pass/infra/launch).
 
     Syntax/import/collection/missing-tool crashes are rejected UNLESS at least one individual test case
-    failed: a crashed harness proves nothing about the candidate. `cmd` is optional and keyword-only so
-    existing two-argument callers keep working.
+    failed (`FAILED <nodeid>`). `ERROR <nodeid>` is a fixture/setup error, so an output with an ERROR
+    line and no FAILED nodeid is never a clean red. `cmd` is optional and keyword-only so existing
+    two-argument callers keep working.
     """
     _ = cmd  # accepted for command-aware diagnostics; classification stays rc/output driven
     if rc in _NON_RED_EXIT_CODES or is_launch_failure(rc, out):
         return False
     text = _strip_ansi(out)
     lowered = text.casefold()
-    if any(marker in lowered for marker in _CRASH_MARKERS) and not _has_individual_test_failure(text):
+    has_failed_case = _has_individual_test_failure(text)
+    if _ERROR_LINE_RE.search(text) is not None and not has_failed_case:
+        return False
+    if any(marker in lowered for marker in _CRASH_MARKERS) and not has_failed_case:
         return False
     return True
 
@@ -1409,10 +1505,20 @@ def _replay_env(
     `pytest` and `uv run` launch without a cold download, but `PYTHONPATH` is forced to the extracted
     `base_commit` tree. Otherwise an editable install (`.pth` finder) in that venv still points at
     `work_dir/src` and the replay would import the FIXED candidate code instead of the old code.
+
+    `UV_NO_SYNC=1` is ALWAYS set: `uv run` otherwise syncs `UV_PROJECT_ENVIRONMENT` in place, writing
+    an editable `.pth` for the throw-away temp tree that `finally` deletes, corrupting the warm
+    worktree/live-repo `.venv`. A `.venv` that is a symlink or Windows reparse point/junction is
+    rejected outright so the replay can never write through a link into the real environment.
     """
     env: dict[str, str] = dict(extra_env or {})
+    _set_env_ci(env, {"UV_NO_SYNC": "1"})
     venv_root = next(
-        (root for root in (work_dir / ".venv", project_root / ".venv") if root.is_dir()),
+        (
+            root
+            for root in (work_dir / ".venv", project_root / ".venv")
+            if root.is_dir() and not is_reparse_or_symlink(root)
+        ),
         None,
     )
     if venv_root is not None:
@@ -1593,6 +1699,11 @@ def evaluate_refactor_behavioral_pin(
         # zero-test (`pytest --help`) or exit-masked (`pytest || true`) command.
         if _is_vacuous_command(cmd_text):
             continue
+        excerpt = str(_check_field(check, "excerpt") or "")
+        # A green run that reports ZERO executed tests (`Ran 0 tests`, `0 passed`) is not a
+        # behavioral pin, even when the stored kind says "behavioral".
+        if _excerpt_is_zero_test_only(excerpt):
+            continue
         stored_kind = _check_field(check, "kind")
         if isinstance(stored_kind, str) and stored_kind in ("behavioral", "static", "vacuous"):
             effective_kind = stored_kind
@@ -1600,7 +1711,7 @@ def evaluate_refactor_behavioral_pin(
             effective_kind = classify_check_kind(
                 cmd_text,
                 explicit_kind=declared.get(str(_check_field(check, "id") or "")),
-                excerpt=str(_check_field(check, "excerpt") or ""),
+                excerpt=excerpt,
             )
         if effective_kind == "behavioral":
             return True, ""
@@ -1618,8 +1729,8 @@ def merge_effective_checks(
     """Merge brief checks with project `frozen_checks` and overlapping `path_gates`.
 
     Identical IDs deduplicate ONLY when stripped `cmd` and resolved `CheckMode` match (unioning
-    `frozen_paths`). Any same-ID command/empty-command or resolved-mode conflict raises
-    `ValueError(f"project_check_id_conflict: {id}")`.
+    `frozen_paths`) and any explicit non-None `kind` values agree. Any same-ID command/empty-command,
+    resolved-mode or `kind` conflict raises `ValueError(f"project_check_id_conflict: {id}")`.
     """
     if not include_project_checks:
         return list(brief_checks), []
@@ -1646,8 +1757,16 @@ def merge_effective_checks(
                     raise ValueError(f"project_check_id_conflict: {ac.id}")
             elif cmd != prev_cmd or mode != prev_mode:
                 raise ValueError(f"project_check_id_conflict: {ac.id}")
+            existing_kind = merged[idx].kind
+            if existing_kind is not None and ac.kind is not None and existing_kind != ac.kind:
+                raise ValueError(f"project_check_id_conflict: {ac.id}")
+            updates: dict[str, Any] = {}
             if merged[idx].mode is None and ac.mode is not None:
-                merged[idx] = merged[idx].model_copy(update={"mode": ac.mode})
+                updates["mode"] = ac.mode
+            if existing_kind is None and ac.kind is not None:
+                updates["kind"] = ac.kind
+            if updates:
+                merged[idx] = merged[idx].model_copy(update=updates)
             if is_project and not prev_is_project:
                 seen[ac.id] = (idx, prev_cmd, prev_mode, True)
             return
@@ -1659,7 +1778,7 @@ def merge_effective_checks(
 
     for fc in contract.verification.frozen_checks:
         _register(
-            AcceptanceCriterion(id=fc.id, text=fc.id, check=fc.cmd, mode=fc.mode),
+            AcceptanceCriterion(id=fc.id, text=fc.id, check=fc.cmd, mode=fc.mode, kind=fc.kind),
             is_project=True,
         )
         _add_frozen(fc.frozen_paths)
@@ -1668,7 +1787,9 @@ def merge_effective_checks(
         for gate in contract.verification.path_gates:
             if scopes_overlap(gate.paths, scope_paths):
                 _register(
-                    AcceptanceCriterion(id=gate.id, text=gate.id, check=gate.cmd, mode=gate.mode),
+                    AcceptanceCriterion(
+                        id=gate.id, text=gate.id, check=gate.cmd, mode=gate.mode, kind=gate.kind
+                    ),
                     is_project=True,
                 )
                 _add_frozen(gate.frozen_paths)
@@ -2471,15 +2592,18 @@ def verify_with_frozen_overlay(
     ):
         for execution, ac in zip(ordered, runnable, strict=True):
             result = execution.result
-            if result.mode != "red_to_green" or result.kind == "vacuous":
+            if result.mode != "red_to_green":
                 continue
             # A hidden worker-added test named DIRECTLY on the command line (`pytest tests/test_x.py`)
-            # makes the frozen run exit 4/5: the file is not visible, so zero tests execute.  That is
-            # not a real failure of the frozen suite, so let the post-restore candidate re-run decide.
-            # Real test failures (rc=1 or non-empty `new_fails`) are never rescued this way.
+            # makes the frozen run exit 4/5: the file is not visible, so zero tests execute (and the
+            # excerpt is classified vacuous).  That is not a real failure of the frozen suite, so let
+            # the post-restore candidate re-run decide. Real test failures (rc=1 or non-empty
+            # `new_fails`) are never rescued this way.
             hidden_rerun = bool(
                 hidden_regression_test and result.exit_code in (4, 5) and not execution.new_fails
             )
+            if result.kind == "vacuous" and not hidden_rerun:
+                continue
             if result.exit_code != 0 and not hidden_rerun:
                 continue
             can_replay = bool(replay_base and replay_files and matched_test_files)
@@ -2520,6 +2644,9 @@ def verify_with_frozen_overlay(
                     result.exit_code = cand_rc
                     result.passed = False
                     result.base_patch_replayed = False
+                    result.kind = classify_check_kind(
+                        ac.check or "", explicit_kind=ac.kind, excerpt=cand_out
+                    )
                     cleaned_excerpt = result.excerpt.replace(_RED_TO_GREEN_MARKER, "")
                     result.excerpt = f"{cleaned_excerpt}{_CANDIDATE_ADDED_TEST_MARKER}"
                     continue
@@ -2528,6 +2655,15 @@ def verify_with_frozen_overlay(
                 # here: `result.passed` stays fail-closed until the baseline/replay proof below.
                 result.exit_code = 0
                 result.excerpt = cand_out[-300:]
+                # Re-classify from the actual candidate output: the frozen run's zero-test excerpt
+                # (hidden file) must not leave a passing candidate permanently vacuous.
+                result.kind = classify_check_kind(
+                    ac.check or "", explicit_kind=ac.kind, excerpt=cand_out
+                )
+                if result.kind == "vacuous":
+                    result.passed = False
+                    result.excerpt = f"{result.excerpt} [vacuous check rejected]"
+                    continue
             if base_is_red:
                 # The trusted baseline was ALREADY a clean red for this check, so the red_to_green
                 # transition is proven without a base-tree replay (this also covers non-Git snapshot

@@ -2409,13 +2409,15 @@ class Ledger:
                 if check.get("passed") is not True or (mode in ("must_pass", "red_to_green") and not green):
                     failed_checks.append(check_id)
                 elif green and mode == "red_to_green":
-                    # Explicit red_to_green evidence is valid unless the command was a masked no-op.
-                    if effective_kind != "vacuous":
+                    # Explicit red_to_green evidence is valid only when the check actually exercised
+                    # behavior: a masked no-op OR a static/unclassified command proves nothing.
+                    if effective_kind == "behavioral":
                         regression_check = True
                 elif green and explicit is None and check_id.startswith("spec"):
                     # A `spec*` id is only regression evidence when it actually exercised behavior;
-                    # `spec-lint` running `ruff check` is static and must not satisfy the guard.
-                    if effective_kind not in ("static", "vacuous"):
+                    # `spec-lint` running `ruff check` is static (and `spec-compile` unclassified)
+                    # and must not satisfy the guard.
+                    if effective_kind == "behavioral":
                         regression_check = True
             if is_write and (missing := required - observed_ids):
                 reasons.append(f"missing_checks={sorted(missing)[:5]}")
