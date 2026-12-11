@@ -381,7 +381,7 @@ def parse_cursor_agent_models_output(text: str) -> tuple[list[str], str | None]:
             continue
         if row.casefold() in {"model", "models", "id", "name", "slug"}:
             continue
-        match = re.fullmatch(r"([A-Za-z0-9._:/\[\]=,-]+)(\s+-\s+.+|\s+\(.*\)|\s{2,}\S.*)?", row)
+        match = re.fullmatch(r"([A-Za-z0-9._:/,-]+(?:\[[^\[\]]*\])?)(\s+-\s+.+|\s+\(.*\)|\s{2,}\S.*)?", row)
         if not match:
             continue
         slug, label = match.groups("")

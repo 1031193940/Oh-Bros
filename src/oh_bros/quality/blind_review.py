@@ -90,7 +90,7 @@ def _diff_risk_priority(rel: str) -> int:
 
 # Sanitize any accidental author/model fingerprints in commit headers or diff headers
 _REDACT_PATTERNS = [
-    re.compile(r"(?i)\b(?:cursor[- ]agent|grok[- ]build|grok[- ]?(?:\d|code)[\w.-]*|composer-\d[\w.-]*|xai)\b"),
+    re.compile(r"(?i)\b(?:cursor[-_ ]?agent[\w.-]*|grok[-_ ]?build[\w.-]*|grok[- ]?(?:\d|code)[\w.-]*|composer-\d[\w.-]*|xai)\b"),
     re.compile(r"(?i)\b(?:kimi[- ]?code(?:/[\w.-]+)?|kimi[- ]?(?:for-coding|k[23])[\w.-]*|k3\.1[- ]?pro(?:-highspeed)?|moonshot)\b"),
     re.compile(r"(?i)\b(claude[- ]?code|claude[- ]?opus[^\s]*|claude[- ]?sonnet[^\s]*|codex|gpt-6[^\s]*|deepseek[- ]?harness|antigravity)\b"),
     re.compile(r"(?i)\b(?:oh[- ]?my[- ]?pi|omp[- ]?glm|zhipu(?:ai)?(?:[- ]?coding[- ]?plan)?|z\.ai|glm[- ]?[45](?:\.\d+)?(?:[- ]?(?:flashx?|turbo|air|highspeed|v))?)\b"),

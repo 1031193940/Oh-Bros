@@ -196,11 +196,20 @@ class CursorAgentAdapter(AccessAwareSessionStreamAdapter):
         )
         for key, value in launcher_env.items():
             env.setdefault(key, value)
-        if not env_override_has_value("CURSOR_CONFIG_DIR", overrides.get("CURSOR_CONFIG_DIR")):
+        has_custom_config_dir = any(
+            k.upper() == "CURSOR_CONFIG_DIR" and env_override_has_value(k, v)
+            for k, v in overrides.items()
+        )
+        if not has_custom_config_dir:
             deny = ["Mcp(*)"]
             if read_only or disable_shell_tools:
                 deny.append("Shell(*)")
-            config_dir = attempt_dir / "cursor_config"
+            # chats/ session state lives under CURSOR_CONFIG_DIR while auth.json remains independent.
+            config_dir = (
+                attempt_dir.parent / "cursor_config"
+                if re.fullmatch(r"a\d+", attempt_dir.name)
+                else attempt_dir / "cursor_config"
+            )
             config_dir.mkdir(parents=True, exist_ok=True)
             (config_dir / "cli-config.json").write_text(
                 json.dumps({"version": 1, "permissions": {"allow": [], "deny": deny}}), encoding="utf-8",

@@ -23,9 +23,12 @@ from oh_bros.contracts import (
     AuthState,
     BinaryCandidate,
     CredentialStatus,
+    ExecutorKind,
     FailureKind,
+    ModelOption,
     ModelTier,
     TaskBrief,
+    TaskRole,
 )
 from oh_bros.discovery import credentials, locators
 from oh_bros.execution.sandbox_policy import SANDBOX_NATIVE, SANDBOX_WORKTREE_UNCONFINED
@@ -167,11 +170,14 @@ def invoke(tmp_path):
     workspace.mkdir()
 
     def build(access=AccessMode.READ_ONLY, *, account="default", **overrides):
-        args = dict(model=None, effort=None, resume_session_id=None, fallback_write_sandbox=False)
+        args = dict(
+            attempt_dir=tmp_path / "attempt", model=None, effort=None,
+            resume_session_id=None, fallback_write_sandbox=False,
+        )
         return CursorAgentAdapter().build_invocation(
             agent=agent(tmp_path / "cursor-agent.exe", account_fingerprint=account),
             brief=TaskBrief(goal="Inspect workspace", access=access),
-            prompt_text="第一行\nsnow 雪 🚀", cwd=workspace, attempt_dir=tmp_path / "attempt",
+            prompt_text="第一行\nsnow 雪 🚀", cwd=workspace,
             **(args | overrides),
         )
 
@@ -562,6 +568,7 @@ def test_cursor_catalog_model_tiers(slug, tier):
         "claude-opus-4-8[effort=high]",
     ),
     (["- grok-4 - Grok 4 (default)", "• composer-2"], ["grok-4", "composer-2"], "grok-4"),
+    (["gpt-5.4[reasoning=high, context=1m] (default)"], ["gpt-5.4[reasoning=high, context=1m]"], "gpt-5.4[reasoning=high, context=1m]"),
 ])
 def test_models_output_parser(rows, slugs, active):
     from oh_bros.discovery import engine
@@ -800,19 +807,28 @@ def test_registered_adapter_supports_direct_read_only(tmp_path):
 
 def test_cli_hook_blocks_cursor_agent():
     assert "cursor-agent" in hooks_cmd._BLOCKED_CLIS and "agent" not in hooks_cmd._BLOCKED_CLIS
-    for command, decision in (("cursor-agent --version", "deny"), ("agent --version", "ask")):
+    for command, decision in (
+        ("cursor-agent --version", "deny"),
+        (r"C:\Users\me\AppData\Local\cursor-agent\agent.cmd --print", "deny"),
+        ("/opt/cursor-agent/agent --print", "deny"),
+        (r"cmd /c C:\Users\me\AppData\Local\cursor-agent\agent.cmd --print", "deny"),
+        ("pwsh -Command /opt/cursor-agent/agent", "deny"),
+        ("agent --version", "ask"),
+    ):
         payload = {"toolCall": {"name": "run_command", "args": {"CommandLine": command}}}
         assert hooks_cmd.handle_pre_tool(payload)["decision"] == decision
 
 
 @pytest.mark.parametrize("identity", [
     "cursor-agent", "grok-build", "Grok Build", "Cursor Agent", "grok-4.7", "composer-2", "grok-code-fast", "xAI",
+    "CursorAgentAdapter", "cursor_agent", "cursor_agent.py", "GrokBuild",
 ])
 def test_blind_review_redacts_cursor_identity(identity):
     from oh_bros.quality.blind_review import sanitize_blind_review_text
 
     cleaned = sanitize_blind_review_text(f"Reviewed by {identity} for correctness.")
     assert cleaned == "Reviewed by [REDACTED_AUTHOR] for correctness."
+    assert sanitize_blind_review_text("Move the cursor and notify the agent.") == "Move the cursor and notify the agent."
 
 
 @pytest.mark.parametrize(("platform", "auth_key"), [("win32", "APPDATA"), ("linux", "XDG_CONFIG_HOME"), ("darwin", None)])
@@ -873,3 +889,126 @@ def test_ui_login_rechecks_both_resolved_paths(login_shim, tmp_path, monkeypatch
     env = {}
     assert service._resolve_login_argv(record, ["login"], launcher_env=env) is None
     assert env == {}
+
+
+def test_task_scoped_cursor_config_preserves_chats_and_refreshes_deny(tmp_path, invoke):
+    task_dir = tmp_path / "tasks" / "t-1"
+    expected_dir = task_dir / "cursor_config"
+
+    spec1 = invoke(AccessMode.WRITE, attempt_dir=task_dir / "a1", disable_shell_tools=False)
+    assert Path(spec1.env["CURSOR_CONFIG_DIR"]) == expected_dir
+    assert json.loads((expected_dir / "cli-config.json").read_text(encoding="utf-8"))["permissions"] == {
+        "allow": [], "deny": ["Mcp(*)"],
+    }
+
+    chat_db = expected_dir / "chats" / "s1" / "store.db"
+    chat_db.parent.mkdir(parents=True, exist_ok=True)
+    chat_db.write_bytes(b"sqlite-session-state")
+
+    spec2 = invoke(
+        AccessMode.WRITE, attempt_dir=task_dir / "a2", disable_shell_tools=True,
+        resume_session_id="s1", resume_access=AccessMode.WRITE,
+    )
+    assert Path(spec2.env["CURSOR_CONFIG_DIR"]) == expected_dir
+    assert chat_db.read_bytes() == b"sqlite-session-state"
+    assert json.loads((expected_dir / "cli-config.json").read_text(encoding="utf-8"))["permissions"] == {
+        "allow": [], "deny": ["Mcp(*)", "Shell(*)"],
+    }
+
+    standalone = invoke(AccessMode.READ_ONLY, attempt_dir=tmp_path / "attempt")
+    assert Path(standalone.env["CURSOR_CONFIG_DIR"]) == tmp_path / "attempt" / "cursor_config"
+
+
+def test_case_insensitive_cursor_config_dir_opt_out_non_windows(tmp_path, monkeypatch, invoke):
+    monkeypatch.setattr(cursor_agent, "IS_WINDOWS", False)
+    directory = tmp_path / "bound-lower"
+    directory.mkdir()
+    config = directory / "cli-config.json"
+    content = b'{"userSetting": true}\n'
+    config.write_bytes(content)
+
+    spec = invoke(account="team", env_overrides={"cursor_config_dir": str(directory)})
+    assert spec.env["cursor_config_dir"] == str(directory)
+    assert "CURSOR_CONFIG_DIR" not in spec.env
+    assert not (tmp_path / "attempt" / "cursor_config").exists()
+    assert config.read_bytes() == content
+
+
+def test_router_riq_effort_floor_rejects_unranked_cursor_default_on_deliverables(tmp_path):
+    from oh_bros.routing.router import Router
+
+    paths = resolve_paths()
+    ensure_dirs(paths)
+    router = Router(Ledger(paths.db_path), paths)
+    binary = tmp_path / "cursor-agent.exe"
+    binary.touch()
+
+    def cursor_option(slug: str, family: str, efforts: list[str]) -> ModelOption:
+        return ModelOption(
+            slug=slug, provider="cursor", provider_channel="cursor:default", family=family,
+            tier=ModelTier.FLAGSHIP, tier_src="explicit", credential=CredentialStatus.PRESENT, efforts=efforts,
+        )
+
+    composer = cursor_option("composer-2", "cursor", ["default"])
+    cursor_only = agent(
+        binary, health="L3", auth_state=AuthState.VERIFIED, capabilities=["code_read", "code_write"],
+        efforts=["default"], default_model="composer-2", model_options=[composer],
+    )
+    deliverable_roles = (TaskRole.DESIGN, TaskRole.IMPLEMENT, TaskRole.VERIFY_REVIEW)
+    for role in deliverable_roles:
+        access = AccessMode.WRITE if role == TaskRole.IMPLEMENT else AccessMode.READ_ONLY
+        write_scope = ["src/app.py"] if access == AccessMode.WRITE else []
+        decision = router.route(
+            TaskBrief(goal="deliver", role=role, risk="medium", access=access, write_scope=write_scope),
+            [cursor_only],
+        )
+        assert decision.selected_agent is None
+        assert any("cannot meet min_effort" in reason for reason in decision.filtered_out.values())
+
+    for slug, family, efforts in (
+        ("claude-opus-4-8[effort=high]", "anthropic", ["high"]),
+        ("gpt-5-xhigh", "openai", ["xhigh"]),
+        ("sonnet-4-thinking", "anthropic", ["high"]),
+    ):
+        mixed = agent(
+            binary, health="L3", auth_state=AuthState.VERIFIED, capabilities=["code_read", "code_write"],
+            efforts=["default"], default_model="composer-2",
+            model_options=[composer, cursor_option(slug, family, efforts)],
+        )
+        for role in deliverable_roles:
+            access = AccessMode.WRITE if role == TaskRole.IMPLEMENT else AccessMode.READ_ONLY
+            write_scope = ["src/app.py"] if access == AccessMode.WRITE else []
+            decision = router.route(
+                TaskBrief(goal="deliver", role=role, risk="medium", access=access, write_scope=write_scope),
+                [mixed],
+            )
+            assert decision.selected_agent is not None and decision.selected_model == slug
+            assert any(
+                "composer-2" in key and "cannot meet min_effort" in reason
+                for key, reason in decision.filtered_out.items()
+            )
+
+    explore = router.route(
+        TaskBrief(goal="explore", role=TaskRole.EXPLORE, risk="low", access=AccessMode.READ_ONLY),
+        [cursor_only],
+    )
+    assert explore.selected_agent is not None and explore.selected_model == "composer-2"
+
+    native_opt = ModelOption(
+        slug="native-flagship", provider="google", provider_channel="google:default", family="google",
+        tier=ModelTier.FLAGSHIP, tier_src="explicit", credential=CredentialStatus.PRESENT, efforts=["default"],
+    )
+    native_self = AgentRecord(
+        agent_id="native:self", display_name="Native Self", vendor="google", family="google",
+        executor=ExecutorKind.NATIVE, selected_binary="native", health="L3", auth_state=AuthState.VERIFIED,
+        capabilities=["code_read", "code_write"], efforts=["default"], default_model="native-flagship",
+        model_options=[native_opt],
+    )
+    native_decision = router.route(
+        TaskBrief(
+            goal="implement", role=TaskRole.IMPLEMENT, risk="medium",
+            access=AccessMode.WRITE, write_scope=["src/app.py"],
+        ),
+        [native_self],
+    )
+    assert native_decision.selected_agent is not None and native_decision.selected_agent.agent_id == "native:self"

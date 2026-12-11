@@ -533,9 +533,15 @@ class Router:
                         known_effort_ranks = [
                             EFFORT_RANK[effort] for effort in declared_efforts if effort in EFFORT_RANK
                         ]
-                        if (
-                            hard_effort_floor and not is_critical
-                            and known_effort_ranks and max(known_effort_ranks) < EFFORT_RANK["high"]
+                        is_cursor_agent = agent.agent_id == "cursor-agent" or agent.adapter == "cursor-agent"
+                        if hard_effort_floor and not is_critical and (
+                            (known_effort_ranks and max(known_effort_ranks) < EFFORT_RANK["high"])
+                            or (
+                                (not pinned or is_cursor_agent)
+                                and agent.executor != ExecutorKind.NATIVE
+                                and declared_efforts
+                                and not known_effort_ranks
+                            )
                         ):
                             reason = f"cannot meet min_effort '{effort_floor}'"
                         elif effort_met or effort_action == "clamp_max":
