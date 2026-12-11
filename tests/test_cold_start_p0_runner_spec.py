@@ -879,3 +879,45 @@ def test_kimi_pre_dispatch_acp_exception_with_lease_lost_records_empty_transport
         runner.execute_task(tid, paths=resolve_paths())
     row = db.get_task(tid)
     assert row is not None and row["result_json"] and json.loads(row["result_json"])["observed"]["phase_timings"]["agent_transport"] == ""
+
+
+def test_inner_heal_channel_wait_caps_to_remaining_budget_and_skips_spawn_on_expiry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo, offset, spawns, wait_timeouts, slots, released = _repo(tmp_path), [0.0], [0], [], [], []
+    real_mono, real_wait, real_release = time.monotonic, runner._wait_for_channel_lease, Ledger.release_lease
+    monkeypatch.setattr(time, "monotonic", lambda: real_mono() + offset[0])
+    _stub_pack(monkeypatch)
+    def spy_wait(*args: Any, **kwargs: Any) -> tuple[str | None, float]:
+        wait_timeouts.append(float(kwargs["timeout_s"]))
+        slot, waited = real_wait(*args, **kwargs)
+        if len(wait_timeouts) == 2:
+            offset[0] += 10.0  # exhaust the remaining ~5s budget during round-2 channel wait
+        slots.append(slot)
+        return slot, waited
+    def fake_reader(io_state: runner._RoundIOState) -> None:
+        offset[0] += 95.0
+        io_state.session_id = "sid-1"
+        io_state.events.append(NormalizedEvent(kind="final", text=REPORT))
+    def fail_verify(**kw: Any) -> SimpleNamespace:
+        checks = [VerificationCheckResult(id=str(c.id), cmd=str(c.check or ""), exit_code=1, passed=False, mode=c.mode or "", excerpt="1 failed") for c in kw["checks"]]
+        return SimpleNamespace(checks=checks, all_passed=False, test_tampering_detected=False, tampered_files=[], preexisting_failures=[], newly_failed_cases=[], overlay_errors=[], hidden_added_files=[], unrestored_artifacts=[], parallel_workers=1)
+    monkeypatch.setattr(runner, "_wait_for_channel_lease", spy_wait)
+    monkeypatch.setattr(Ledger, "release_lease", lambda self, sid: (released.append(sid), real_release(self, sid))[1])
+    monkeypatch.setattr(runner, "spawn_managed_process", lambda *a, **kw: (spawns.__setitem__(0, spawns[0] + 1), _Worker())[1])
+    monkeypatch.setattr(runner, "_run_stdout_reader", fake_reader)
+    monkeypatch.setattr(runner, "verify_with_frozen_overlay", fail_verify)
+    brief = TaskBrief(goal="Fix", access="write", write_scope=["app.py"], acceptance_criteria=[_ac("unit")], timeout_s=100, max_inner_heal=1)
+    _db, tid = _task(repo, brief, capabilities=["code_read", "code_write", "resume"])
+    result = runner.execute_task(tid, paths=resolve_paths())
+    assert len(wait_timeouts) == 2 and 0.0 < wait_timeouts[1] <= 6.0 and spawns[0] == 1
+    assert slots[1] is not None and slots[1] in released and result.observed.failure_kind.value == "timeout"
+
+
+def test_kimi_acp_fallback_with_lease_lost_skips_cli_and_records_empty_transport(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _db, tid = _task(_repo(tmp_path), TaskBrief(goal="Inspect module"), agent_id="kimi-code")
+    def fallback_acp(*, lease_lost: threading.Event, **kwargs: Any) -> runner.ACPTurnResult:
+        lease_lost.set()
+        return runner.ACPTurnResult(fallback_to_cli=True, fallback_reason="pre-turn failure")
+    monkeypatch.setattr(runner, "run_acp_turn", fallback_acp)
+    monkeypatch.setattr(runner, "spawn_managed_process", lambda *a, **kw: pytest.fail("must not start CLI"))
+    result = runner.execute_task(tid, paths=resolve_paths())
+    assert result.observed.failure_kind.value == "cancelled" and result.observed.phase_timings["agent_transport"] == ""

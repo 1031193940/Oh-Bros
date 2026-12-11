@@ -30,6 +30,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import threading
 import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -206,10 +207,13 @@ def _hydrate_stamp_payload(
 def _read_hydrate_stamp(work_dir: Path, contract: ProjectContract) -> dict[str, Any] | None:
     """Validated CORE stamp payload; worker-writable security fields are intentionally stripped."""
     stamp = work_dir / ".venv" / ".oh-bros-hydrate.stamp"
-    if not stamp.is_file():
+    if is_reparse_or_symlink(stamp):
         return None
     try:
-        data = json.loads(stamp.read_text(encoding="utf-8"))
+        raw = _read_regular_small_text(stamp, max_bytes=65536)
+        if raw is None:
+            return None
+        data = json.loads(raw)
     except (OSError, ValueError):
         return None
     if not isinstance(data, dict):
@@ -234,6 +238,8 @@ def _write_hydrate_stamp(
     contract: ProjectContract,
     *,
     editable_root_verified: bool | None = None,
+    editable_packages: list[str] | None = None,
+    editable_verified_sources: list[dict[str, Any]] | None = None,
     env_reparse_info: tuple[dict[str, str], dict[str, dict[str, Any]]] | None = None,
 ) -> None:
     stamp = work_dir / ".venv" / ".oh-bros-hydrate.stamp"
@@ -248,13 +254,16 @@ def _write_hydrate_stamp(
     if is_path_within(trust_path, work_dir):
         return  # never write Hub trust records inside a worker-writable worktree
     core_keys = ("lockfile_digest", "work_dir", "python_version", "venv_manifest_digest", "contract_digest")
-    trust = {
+    trust: dict[str, Any] = {
         "core_digest": _hydrate_core_digest({key: payload[key] for key in core_keys}),
         "editable_root_verified": bool(payload["editable_root_verified"]),
         "head": _read_worktree_head(work_dir) or "",
         "allowed_reparse_targets": dict(payload["allowed_reparse_targets"]),
         "allowed_reparse_target_identities": dict(payload["allowed_reparse_target_identities"]),
     }
+    if trust["editable_root_verified"] and editable_packages is not None and editable_verified_sources is not None:
+        trust["editable_packages"] = list(editable_packages)
+        trust["editable_verified_sources"] = [dict(src) for src in editable_verified_sources]
     try:
         write_text_atomic(trust_path, json.dumps(trust, indent=2, ensure_ascii=False))
     except OSError:
@@ -760,6 +769,9 @@ _PROBE_SCRIPT = (
 )
 
 
+_LAST_EDITABLE_PROBE_SOURCES = threading.local()
+
+
 def verify_python_editable_root(
     work_dir: Path,
     package_name: str | None = None,
@@ -774,6 +786,7 @@ def verify_python_editable_root(
     The probe runs with the same isolated environment as verification checks, so an inherited
     `PYTHONPATH` can neither fake a pass nor fake a failure.
     """
+    _LAST_EDITABLE_PROBE_SOURCES.result = None
     venv_dir = work_dir / ".venv"
     if is_reparse_or_symlink(venv_dir):
         target = os.path.realpath(venv_dir)
@@ -785,6 +798,7 @@ def verify_python_editable_root(
 
     pkgs = _detect_python_package_names(work_dir, package_name)
     if not pkgs:
+        _LAST_EDITABLE_PROBE_SOURCES.result = {"packages": [], "sources": []}
         return True, "no src/<pkg> detected"
     py_exe = worktree_venv_bin(work_dir) / ("python.exe" if IS_WINDOWS else "python")
     if not py_exe.exists():
@@ -815,8 +829,7 @@ def verify_python_editable_root(
             f"worktree '{resolved_work}'! Never share main repo .venv.",
         )
 
-    resolved: list[str] = []
-    missing: list[str] = []
+    resolved, missing, verified_sources, seen_sources, unverifiable_source = [], [], [], set(), False
     for pkg in pkgs:
         rec = data.get("packages", {}).get(pkg) or {}
         locations = [str(x) for x in rec.get("locations") or []]
@@ -830,6 +843,20 @@ def verify_python_editable_root(
                 f"FALSE-GREEN GUARD TRIGGERED: package '{pkg}' imported from '{outside[0]}' "
                 f"which is OUTSIDE worktree '{resolved_work}'! Never share main repo .venv.",
             )
+        for loc in locations:
+            key = _norm(loc)
+            if key in seen_sources:
+                continue
+            seen_sources.add(key)
+            try:
+                st = os.lstat(loc)
+            except OSError:
+                unverifiable_source = True
+                continue
+            if not _is_reparse_stat(st) and (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)):
+                verified_sources.append({"path": loc, "is_dir": stat.S_ISDIR(st.st_mode)})
+            else:
+                unverifiable_source = True
         resolved.append(f"{pkg} -> {locations[0]}")
 
     if missing and (package_name or not resolved):
@@ -837,7 +864,45 @@ def verify_python_editable_root(
     detail = "; ".join(resolved)
     if missing:
         detail += f" (not importable, ignored: {', '.join(missing)})"
+    _LAST_EDITABLE_PROBE_SOURCES.result = (
+        {"packages": list(pkgs), "sources": verified_sources}
+        if not missing and not unverifiable_source and not any("." in p for p in pkgs) and verified_sources
+        else None
+    )
     return True, detail
+
+
+def _editable_verified_sources_valid(work_dir: Path, package_name: str | None, trust_data: dict[str, Any]) -> bool:
+    """Confirm every module/package source verified by the cached editable-root probe still exists safely."""
+    live_pkgs = _detect_python_package_names(work_dir, package_name)
+    cached_pkgs, cached_sources = trust_data.get("editable_packages"), trust_data.get("editable_verified_sources")
+    if any("." in p for p in live_pkgs) or not isinstance(cached_pkgs, list) or not isinstance(cached_sources, list):
+        return False
+    if not all(isinstance(p, str) for p in cached_pkgs) or cached_pkgs != live_pkgs:
+        return False
+    if not live_pkgs:
+        return len(cached_sources) == 0
+    if not cached_sources:
+        return False
+    try:
+        work_real = Path(os.path.realpath(work_dir))
+    except OSError:
+        return False
+    for entry in cached_sources:
+        if not isinstance(entry, dict) or not isinstance(entry.get("path"), str) or not entry["path"] or not isinstance(entry.get("is_dir"), bool):
+            return False
+        p, is_dir = Path(entry["path"]), entry["is_dir"]
+        try:
+            if not p.is_absolute() or not is_path_within(p, work_real) or _has_reparse_component_inside(work_real, p):
+                return False
+            st = os.lstat(p)
+            if stat.S_ISLNK(st.st_mode) or is_reparse_or_symlink(p) or not is_path_within(os.path.realpath(p), work_real):
+                return False
+            if (not stat.S_ISDIR(st.st_mode)) if is_dir else (not stat.S_ISREG(st.st_mode)):
+                return False
+        except (OSError, ValueError):
+            return False
+    return True
 
 
 # ── Hydration ───────────────────────────────────────────────────────────────
@@ -1061,6 +1126,8 @@ def hydrate_workspace(
     # Stamp state shared by the Python hydration block and the final env-link collection pass.
     stamp_dirty = False
     editable_root_verified = False
+    editable_packages: list[str] | None = None
+    editable_verified_sources: list[dict[str, Any]] | None = None
     stamp_env_info: tuple[dict[str, str], dict[str, dict[str, Any]]] | None = None
     trust_data: dict[str, Any] | None = None
     py_hydration_active = False
@@ -1147,10 +1214,14 @@ def hydrate_workspace(
                         and bool(live_head)
                         and trust_data.get("head") == live_head
                         and not _has_executable_pth_files(work_dir)
+                        and _editable_verified_sources_valid(work_dir, hcfg.python.package_import_name, trust_data)
                     ):
                         editable_root_verified = True
+                        editable_packages = list(trust_data["editable_packages"])
+                        editable_verified_sources = list(trust_data["editable_verified_sources"])
                         result.steps_run.append("python:editable_root_verified")
                     else:
+                        _LAST_EDITABLE_PROBE_SOURCES.result = None
                         result.editable_probe_ran = True
                         ok_root, detail = verify_python_editable_root(
                             work_dir, hcfg.python.package_import_name, project_root=project_root
@@ -1160,6 +1231,14 @@ def hydrate_workspace(
                             result.error = detail
                             return result
                         editable_root_verified = True
+                        probe_meta = getattr(_LAST_EDITABLE_PROBE_SOURCES, "result", None)
+                        if isinstance(probe_meta, dict):
+                            editable_packages = list(probe_meta["packages"])
+                            editable_verified_sources = list(probe_meta["sources"])
+                        elif not _detect_python_package_names(work_dir, hcfg.python.package_import_name):
+                            editable_packages, editable_verified_sources = [], []
+                        else:
+                            editable_packages = editable_verified_sources = None
                         stamp_dirty = True
                         result.steps_run.append("python:editable_root_verified")
 
@@ -1277,6 +1356,7 @@ def hydrate_workspace(
             # `npm ci` lifecycle scripts can create links and re-point the editable install: the
             # pre-Node verdict is stale, so the Hub trust record must never cache it as verified.
             editable_root_verified = False
+            editable_packages = editable_verified_sources = None
             # A link may have been created/changed after the stamp's cached walk: recollect (fail-closed).
             stamp_env_info = None
             stamp_dirty = True
@@ -1311,6 +1391,7 @@ def hydrate_workspace(
         # Custom commands can create links and re-point the editable install/HEAD: never cache
         # a pre-command verdict or the stamp's cached link walk.
         editable_root_verified = False
+        editable_packages = editable_verified_sources = None
         stamp_env_info = None
         stamp_dirty = True
 
@@ -1414,6 +1495,8 @@ def hydrate_workspace(
             work_dir,
             contract,
             editable_root_verified=editable_root_verified,
+            editable_packages=editable_packages,
+            editable_verified_sources=editable_verified_sources,
             env_reparse_info=(env_targets, env_identities),
         )
 

@@ -1077,3 +1077,35 @@ def test_has_executable_pth_files_rejects_external_pure_path_roots(tmp_path: Pat
     for raw in (f"{outside}\n", "../../../outside_src\n"):
         put(pth, raw)
         assert hydrate._has_executable_pth_files(work) is True
+
+
+def test_hydrate_editable_trust_invalidated_when_generated_module_deleted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    work, probe_calls = _fake_python_workspace(tmp_path), []
+    gen = put(work / "src/gen_mod.py", "X = 1\n")
+    put(work / ".venv/site-packages/editable.pth", f"{work / 'src'}\n")
+    cfg = ProjectContract.model_validate({"hydration": {"mode": "auto", "python": {"package_import_name": "gen_mod"}}})
+    monkeypatch.setattr(hydrate, "resolve_paths", lambda: SimpleNamespace(cache_dir=tmp_path / "cache"))
+    monkeypatch.setattr(hydrate.shutil, "which", lambda name: "fixture-uv" if name == "uv" else None)
+    def fake_run(argv: list[str], *, cwd: Path, **kw: object) -> subprocess.CompletedProcess[str]:
+        if argv[0] == "fixture-uv":
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        probe_calls.append(list(argv))
+        rec = {"locations": [os.path.realpath(gen)], "error": None} if gen.exists() else {"locations": [], "error": "module not found"}
+        out = hydrate._PROBE_MARKER + repr({"prefix": os.path.realpath(work / ".venv"), "packages": {"gen_mod": rec}})
+        return subprocess.CompletedProcess(argv, 0, out + "\n", "")
+    monkeypatch.setattr(hydrate, "_run_cmd", fake_run)
+    args = dict(work_dir=work, project_root=work, attempt_dir=tmp_path / "attempt", read_only=False, contract=cfg)
+    cold = hydrate.hydrate_workspace(**args)
+    warm = hydrate.hydrate_workspace(**args)
+    assert cold.ok and cold.editable_probe_ran and warm.ok and not warm.editable_probe_ran and len(probe_calls) == 1
+    gen.unlink()  # simulate `git clean -ffdx` at the same HEAD + .venv + .pth
+    after_clean = hydrate.hydrate_workspace(**args)
+    assert not after_clean.ok and after_clean.editable_probe_ran and len(probe_calls) == 2
+
+
+def test_read_hydrate_stamp_rejects_oversized_stamp_file(tmp_path: Path) -> None:
+    work, cfg = _fake_python_workspace(tmp_path), ProjectContract()
+    hydrate._write_hydrate_stamp(work, cfg, editable_root_verified=True)
+    assert hydrate._read_hydrate_stamp(work, cfg) is not None
+    put(work / ".venv/.oh-bros-hydrate.stamp", json.dumps({**hydrate._hydrate_stamp_core_payload(work, cfg), "pad": "x" * 70000}))
+    assert hydrate._read_hydrate_stamp(work, cfg) is None

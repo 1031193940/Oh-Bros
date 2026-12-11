@@ -3642,6 +3642,7 @@ def _run_claimed_attempt(
     auto_resume_count = 0
     acp_disabled_for_attempt = False
     acp_attempted = False
+    cli_attempted = False
     acp_fallback_reason = ""
     adapter_kind = agent.adapter or agent.agent_id
     output_buffered = adapter_kind == "generic_cli"
@@ -3751,6 +3752,9 @@ def _run_claimed_attempt(
     # auto-resume rounds then spend from this single wall budget instead of multiplying it.
     exec_budget_start: float | None = None
 
+    def _remaining_exec_budget_s() -> float | None:
+        return None if exec_budget_start is None else float(brief.timeout_s) - (time.monotonic() - exec_budget_start)
+
     for _spawn_round in range(max(3, brief.max_inner_heal + 2)):
         blocked = kimi_project_config_preflight(ws.work_dir, paths=paths, agent_id=adapter_kind)
         if blocked:
@@ -3765,15 +3769,23 @@ def _run_claimed_attempt(
                 FailureKind.PERMISSION_BLOCKED,
                 "A Kimi write session cannot resume with read-only access.",
             )
-        if use_decoupled_leases:
+        rem_before_wait = _remaining_exec_budget_s()
+        budget_exhausted_before_spawn = rem_before_wait is not None and rem_before_wait <= 0.0
+        chan_slot: str | None = None
+        if use_decoupled_leases and not budget_exhausted_before_spawn:
+            round_lease_timeout_s = min(lease_wait_timeout_s, max(0.0, rem_before_wait)) if rem_before_wait is not None else lease_wait_timeout_s
+            budget_capped_lease_wait = rem_before_wait is not None and rem_before_wait < lease_wait_timeout_s
             chan_slot, chan_waited_s = _wait_for_channel_lease(
                 ledger, task_id=task_id, attempt=attempt, bucket_key=bucket_key,
-                max_global=max_global, max_bucket=chan_limit, timeout_s=lease_wait_timeout_s, lease_lost=lease_lost,
+                max_global=max_global, max_bucket=chan_limit, timeout_s=round_lease_timeout_s, lease_lost=lease_lost,
                 max_parallel_writers=max_parallel_writers,
             )
             total_waited_s = round(total_waited_s + chan_waited_s, 3)
             common_obs["queue_waited_s"] = total_waited_s
-            if lease_lost.is_set() or chan_slot is None:
+            rem_on_miss = _remaining_exec_budget_s()
+            if chan_slot is None and not lease_lost.is_set() and (budget_capped_lease_wait or (rem_on_miss is not None and rem_on_miss <= 0.0)):
+                budget_exhausted_before_spawn = True
+            elif lease_lost.is_set() or chan_slot is None:
                 if chan_slot:
                     ledger.release_lease(chan_slot)
                 fresh_unmodified = not lease_lost.is_set() and inner_heal_rounds == 0 and auto_resume_count == 0
@@ -3813,6 +3825,7 @@ def _run_claimed_attempt(
                     duration_s=round(time.monotonic() - start_ts, 2), failure_kind=kind, failure_detail=detail, **common_obs,
                 )
                 return finish_attempt(state=TaskState.INTERRUPTED, obs=obs)
+        if use_decoupled_leases and not budget_exhausted_before_spawn and chan_slot is not None:
             if set_channel_slot is not None:
                 set_channel_slot(chan_slot)
 
@@ -3820,7 +3833,7 @@ def _run_claimed_attempt(
                 nonlocal released, poisoned_workspace
                 if release_channel_slot is not None:
                     release_channel_slot()
-                else:
+                elif chan_slot is not None:
                     ledger.release_lease(chan_slot)
                 fresh_unmodified = inner_heal_rounds == 0 and auto_resume_count == 0
                 poisoned_workspace = not fresh_unmodified
@@ -3921,8 +3934,11 @@ def _run_claimed_attempt(
                             f"Task '{task_id}' aborted after channel lease wait; upstream non-Git "
                             "integration snapshot changed while waiting for channel lease."
                         )
+            rem_after_wait = _remaining_exec_budget_s()
+            if rem_after_wait is not None and rem_after_wait <= 0.0:
+                budget_exhausted_before_spawn = True
         append_logs = bool(inner_heal_rounds or auto_resume_count)
-        timed_out_reason = ""
+        timed_out_reason = "timeout" if budget_exhausted_before_spawn else ""
         exit_code = -1
         last_message_file: Path | None = None
         pre_host_meta = (
@@ -3939,7 +3955,15 @@ def _run_claimed_attempt(
         watchdog: Any = None
 
         # Step 7a: Native `kimi acp` bidirectional JSON-RPC streaming bridge (with automatic CLI fallback)
-        if adapter_kind == "kimi-code" and not acp_disabled_for_attempt and agent.selected_binary:
+        acp_remaining_s = 0.0
+        if adapter_kind == "kimi-code" and not acp_disabled_for_attempt and agent.selected_binary and not budget_exhausted_before_spawn:
+            budget_now = time.monotonic()
+            if exec_budget_start is None:
+                exec_budget_start = budget_now
+            acp_remaining_s = float(brief.timeout_s) - (budget_now - exec_budget_start)
+            if acp_remaining_s <= 0.0:
+                timed_out_reason, budget_exhausted_before_spawn = "timeout", True
+        if adapter_kind == "kimi-code" and not acp_disabled_for_attempt and agent.selected_binary and not budget_exhausted_before_spawn:
             build_env_fn = getattr(adapter, "build_env", None)
             if callable(build_env_fn):
                 acp_env = build_env_fn(agent=agent, effort=task_row.get("effort"), env_overrides=env_overrides)
@@ -3956,12 +3980,9 @@ def _run_claimed_attempt(
                 effort=(task_row.get("effort") or "high"),
                 buffers_tool_start=False,
             )
-            budget_now = time.monotonic()
-            if exec_budget_start is None:
-                exec_budget_start = budget_now
             watchdog = ActivityWatchdog(
                 # Shared execution budget: ACP is the first execution phase of this round.
-                total_timeout_s=max(0.0, float(brief.timeout_s) - (budget_now - exec_budget_start)),
+                total_timeout_s=acp_remaining_s,
                 tool_idle_timeout_s=float(brief.tool_idle_timeout_s),
                 reasoning_timeout_s=float(brief.reasoning_timeout_s),
                 **acp_wd_extra,
@@ -4017,7 +4038,7 @@ def _run_claimed_attempt(
                     except OSError:
                         pass
             finally:
-                if acp_dispatched_state["dispatched"]:
+                if acp_dispatched_state["dispatched"] or (acp_result is not None and not acp_result.fallback_to_cli):
                     acp_attempted = True
                 if acp_result is not None and not acp_result.fallback_to_cli:
                     acp_round_s = _non_neg_s(time.monotonic() - acp_spawn_ts)
@@ -4058,7 +4079,15 @@ def _run_claimed_attempt(
                 append_logs = True
 
         # Step 7b: Standard CLI child inside OS Process-Tree Job Object + Event Activity Watchdog
-        if acp_result is None and worker_error is None and not lease_lost.is_set():
+        cli_remaining_s = 0.0
+        if acp_result is None and worker_error is None and not lease_lost.is_set() and not budget_exhausted_before_spawn:
+            budget_now = time.monotonic()
+            if exec_budget_start is None:
+                exec_budget_start = budget_now
+            cli_remaining_s = float(brief.timeout_s) - (budget_now - exec_budget_start)
+            if cli_remaining_s <= 0.0:
+                timed_out_reason, budget_exhausted_before_spawn = "timeout", True
+        if acp_result is None and worker_error is None and not lease_lost.is_set() and not budget_exhausted_before_spawn:
             try:
                 spec = adapter.build_invocation(
                     agent=agent,
@@ -4086,19 +4115,18 @@ def _run_claimed_attempt(
                 effort=(task_row.get("effort") or "high"),
                 buffers_tool_start=bool(getattr(adapter, "buffers_tool_start", False)),
             )
-            budget_now = time.monotonic()
-            if exec_budget_start is None:
-                exec_budget_start = budget_now
             watchdog = ActivityWatchdog(
                 # Fresh remaining budget: ACP may have consumed time before falling back in this round.
-                total_timeout_s=max(0.0, float(brief.timeout_s) - (budget_now - exec_budget_start)),
+                total_timeout_s=cli_remaining_s,
                 tool_idle_timeout_s=float(brief.tool_idle_timeout_s),
                 reasoning_timeout_s=float(brief.reasoning_timeout_s),
                 **wd_extra,
             )
             cli_resume_args_emitted = bool(resume_sid) and _cli_spec_emits_resume_args(adapter, spec, resume_sid)
             prestart_lease_lost = lease_lost.is_set()
-            if not prestart_lease_lost:
+            if not prestart_lease_lost and exec_budget_start is not None and float(brief.timeout_s) - (time.monotonic() - exec_budget_start) <= 0.0:
+                timed_out_reason, budget_exhausted_before_spawn = "timeout", True
+            if not prestart_lease_lost and not budget_exhausted_before_spawn:
                 cli_spawn_ts = time.monotonic()
                 try:
                     mp = spawn_managed_process(
@@ -4108,6 +4136,8 @@ def _run_claimed_attempt(
                     if lease_lost.is_set():
                         prestart_lease_lost = True
                     cli_process_started = not prestart_lease_lost
+                    if cli_process_started:
+                        cli_attempted = True
                     io_state = _RoundIOState(
                         mp=mp,
                         adapter=adapter,
@@ -4289,6 +4319,8 @@ def _run_claimed_attempt(
         # Release the scarce model-channel quota lease IMMEDIATELY after inference (BEFORE Step 8/9 checks).
         if release_channel_slot is not None:
             release_channel_slot()
+        elif chan_slot is not None:
+            ledger.release_lease(chan_slot)
 
         if acp_result is not None:
             events = list(acp_result.events)
@@ -4333,10 +4365,10 @@ def _run_claimed_attempt(
                     phase_state["session_resume_hit"] = True
 
         common_obs["inner_heal_rounds"] = inner_heal_rounds
-        if acp_result is not None or (acp_attempted and not cli_process_started):
+        if (acp_result is not None and acp_attempted) or (acp_attempted and not cli_process_started):
             agent_transport = "kimi-acp"
         elif adapter_kind == "kimi-code":
-            agent_transport = "kimi-cli" if cli_process_started else ""
+            agent_transport = "kimi-cli" if (cli_process_started or cli_attempted) else ""
         elif adapter_kind == "generic_cli":
             agent_transport = "generic_cli"
         else:
