@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 import shlex
 import shutil
 import sqlite3
@@ -89,6 +90,7 @@ _FD_BOUND_WRITE = (
     and hasattr(os, "O_NOFOLLOW")
     and hasattr(os, "O_DIRECTORY")
     and os.open in getattr(os, "supports_dir_fd", frozenset())
+    and os.replace in getattr(os, "supports_dir_fd", frozenset())
 )
 
 
@@ -125,7 +127,7 @@ def _resolved_path_matches(path: Path, expected: Path) -> bool:
 
 
 @contextmanager
-def _win32_open_verified_dir(path: Path, expected: Path) -> Iterator[int]:
+def _win32_open_verified_dir(path: Path, expected: Path, *, delete_access: bool = False) -> Iterator[int]:
     """Win32: open `path` without FILE_SHARE_DELETE and verify non-reparse dir + exact final path."""
     if sys.platform != "win32":
         raise OSError("_win32_open_verified_dir is only supported on win32")
@@ -154,9 +156,10 @@ def _win32_open_verified_dir(path: Path, expected: Path) -> Iterator[int]:
     get_final.argtypes, get_final.restype = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD], wintypes.DWORD
     close_handle.argtypes, close_handle.restype = [wintypes.HANDLE], wintypes.BOOL
 
-    # FILE_LIST_DIRECTORY (0x1), share READ|WRITE (0x3, NO FILE_SHARE_DELETE 0x4),
+    # FILE_LIST_DIRECTORY (0x1) [+ DELETE (0x10000)], share READ|WRITE (0x3, NO FILE_SHARE_DELETE 0x4),
     # OPEN_EXISTING (3), FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT (0x02200000).
-    raw_h = create_file(os.fspath(path), 0x1, 0x3, None, 3, 0x02200000, None)
+    desired_access = 0x00010001 if delete_access else 0x1
+    raw_h = create_file(os.fspath(path), desired_access, 0x3, None, 3, 0x02200000, None)
     if raw_h in (None, 0, ctypes.c_void_p(-1).value):
         err = ctypes.get_last_error()
         raise ctypes.WinError(err) if err else OSError(f"Failed to open directory handle: {path}")
@@ -187,6 +190,21 @@ def _win32_open_verified_dir(path: Path, expected: Path) -> Iterator[int]:
         close_handle(wintypes.HANDLE(handle))
 
 
+def _win32_mark_handle_for_delete(handle: int, path: Path) -> None:
+    """Win32: mark an open verified directory handle for deletion via FileDispositionInfo (4)."""
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    set_info = k32.SetFileInformationByHandle
+    set_info.argtypes = [wintypes.HANDLE, wintypes.INT, wintypes.LPVOID, wintypes.DWORD]
+    set_info.restype = wintypes.BOOL
+    delete_flag = ctypes.c_ubyte(1)
+    if not set_info(wintypes.HANDLE(handle), 4, ctypes.byref(delete_flag), 1):
+        err = ctypes.get_last_error()
+        raise ctypes.WinError(err) if err else OSError(f"Failed to mark directory handle for deletion: {path}")
+
+
 def _win32_mkdir_chain(root: Path, components: list[Path], root_real: Path) -> None:
     """Win32: create each directory in `components` while holding its verified parent handle."""
     for comp in components:
@@ -195,7 +213,9 @@ def _win32_mkdir_chain(root: Path, components: list[Path], root_real: Path) -> N
             comp.mkdir(exist_ok=True)
 
 
-def _write_plugin_text(dest_dir: Path, target: Path, text: str, *, dest_real: Path | None = None) -> None:
+def _write_plugin_text(
+    dest_dir: Path, target: Path, text: str, *, dest_real: Path | None = None, dest_fd: int | None = None
+) -> None:
     """Write UTF-8 `text` to `target` (at or under `dest_dir`), fd-bound to the verified path (TOCTOU-safe).
     `dest_real` is the canonical `dest_dir` pinned once by the caller (defaults to a fresh resolve)."""
     _assert_no_reparse_on_write_path(dest_dir, target)
@@ -205,7 +225,7 @@ def _write_plugin_text(dest_dir: Path, target: Path, text: str, *, dest_real: Pa
     data = text.encode("utf-8")
     if _FD_BOUND_WRITE:
         # POSIX: parents are created via `dir_fd`-relative `os.mkdir` inside the bound walk.
-        _write_plugin_text_dirfd(dest_dir, target, parents, data)
+        _write_plugin_text_dirfd(dest_dir, target, parents, data, dest_fd=dest_fd)
     elif sys.platform == "win32":
         _win32_mkdir_chain(dest_dir, parents, dest_real)
         _write_plugin_text_win32(dest_dir, target, data, dest_real=dest_real)
@@ -214,64 +234,91 @@ def _write_plugin_text(dest_dir: Path, target: Path, text: str, *, dest_real: Pa
         raise OSError("Refusing plugin write on platform lacking fd-bound no-follow write primitives.")
 
 
-def _write_plugin_text_dirfd(dest_dir: Path, target: Path, parents: list[Path], data: bytes) -> None:
-    """POSIX: walk verified components with `dir_fd` + `O_NOFOLLOW`, writing through the bound descriptor.
-    Missing parents are created via `dir_fd`-relative `os.mkdir` (never a path-based `mkdir`)."""
+def _write_plugin_text_dirfd(
+    dest_dir: Path, target: Path, parents: list[Path], data: bytes, *, dest_fd: int | None = None
+) -> None:
+    """POSIX: walk verified components with `dir_fd` + `O_NOFOLLOW`, writing via an O_EXCL temp
+    file and `os.replace` on `parent_fd` (never truncating an existing or hard-linked inode)."""
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     cloexec = getattr(os, "O_CLOEXEC", 0)
-    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | nofollow | cloexec
-    fd = os.open(str(dest_dir), dir_flags)
+    dir_flags = _posix_dir_flags()
+    parent_fd = os.open(str(dest_dir), dir_flags) if dest_fd is None else dest_fd
+    owns_parent = dest_fd is None
     try:
         for comp in parents:
-            try:
-                os.mkdir(comp.name, dir_fd=fd)
-            except FileExistsError:
-                pass
-            nxt = os.open(comp.name, dir_flags, dir_fd=fd)
-            os.close(fd)
-            fd = nxt
-        out_flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | nofollow | cloexec
-        out_fd = os.open(target.name, out_flags, 0o644, dir_fd=fd)
+            with suppress(FileExistsError):
+                os.mkdir(comp.name, dir_fd=parent_fd)
+            nxt = os.open(comp.name, dir_flags, dir_fd=parent_fd)
+            if owns_parent:
+                os.close(parent_fd)
+            parent_fd = nxt
+            owns_parent = True
         try:
-            f = os.fdopen(out_fd, "wb")
-        except Exception:
-            os.close(out_fd)  # fdopen failed -> close exactly once (no double-close)
-            raise
-        with f:
-            f.write(data)
+            existing_st = os.lstat(target.name, dir_fd=parent_fd)
+        except FileNotFoundError:
+            pass
+        else:
+            if stat.S_ISLNK(existing_st.st_mode):
+                raise OSError(f"Refusing to write plugin asset through symlink/reparse path: {target}")
+        tmp_name = f".oh-bros-tmp-{secrets.token_hex(6)}"
+        out_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow | cloexec
+        out_fd = os.open(tmp_name, out_flags, 0o644, dir_fd=parent_fd)
+        created_tmp = True
+        try:
+            try:
+                f = os.fdopen(out_fd, "wb")
+            except Exception:
+                os.close(out_fd)  # fdopen failed -> close exactly once (no double-close)
+                raise
+            with f:
+                f.write(data)
+            os.replace(tmp_name, target.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+            created_tmp = False
+        finally:
+            if created_tmp:
+                with suppress(OSError):
+                    os.unlink(tmp_name, dir_fd=parent_fd)
     finally:
-        os.close(fd)
+        if owns_parent:
+            os.close(parent_fd)
 
 
 def _write_plugin_text_win32(dest_dir: Path, target: Path, data: bytes, *, dest_real: Path) -> None:
-    """Windows: hold a verified no-FILE_SHARE_DELETE handle on `target.parent` across `os.open`
-    (WITHOUT O_TRUNC), require the file handle's final NT path to case-exactly equal the canonical
-    target AND `samestat(fstat, lstat)`, then truncate + write via that handle."""
+    """Windows: hold a verified no-FILE_SHARE_DELETE handle on `target.parent`, write to an
+    O_EXCL temp file after final-path + lstat verification, then atomically `os.replace`."""
     expected_parent = dest_real / target.parent.relative_to(dest_dir)
-    expected_final = dest_real / target.relative_to(dest_dir)
     with _win32_open_verified_dir(target.parent, expected_parent):
-        fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o644)
+        _assert_no_reparse_on_write_path(dest_dir, target)
+        tmp_path = target.parent / f".oh-bros-tmp-{secrets.token_hex(6)}"
+        expected_tmp = expected_parent / tmp_path.name
+        fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o644)
+        created_tmp = True
         try:
             final_path = _win32_final_path_for_fd(fd)
-            canonical_match = final_path is not None and _win32_paths_exact_equal(final_path, expected_final)
+            canonical_match = final_path is not None and _win32_paths_exact_equal(final_path, expected_tmp)
             try:
-                reparse_free = not is_reparse_or_symlink(target)
+                reparse_free = not is_reparse_or_symlink(tmp_path)
             except OSError:
                 reparse_free = False
             try:
-                same_file = os.path.samestat(os.fstat(fd), os.lstat(target))
+                same_file = os.path.samestat(os.fstat(fd), os.lstat(tmp_path))
             except OSError:
                 same_file = False
             if not canonical_match or not reparse_free or not same_file:
                 raise OSError(f"Refusing to write plugin asset through unverified path: {target}")
-            _assert_no_reparse_on_write_path(dest_dir, target)
             with os.fdopen(fd, "wb") as f:
                 fd = -1  # ownership moved to the file object; finally must not close it twice
-                f.truncate(0)
                 f.write(data)
+            _assert_no_reparse_on_write_path(dest_dir, target)
+            os.replace(tmp_path, target)
+            created_tmp = False
         finally:
             if fd >= 0:
                 os.close(fd)
+            if created_tmp:
+                with suppress(OSError):
+                    if not is_reparse_or_symlink(tmp_path):
+                        os.unlink(tmp_path)
 
 
 def _remove_dirfd_children(dir_fd: int, dir_flags: int) -> None:
@@ -286,14 +333,17 @@ def _remove_dirfd_children(dir_fd: int, dir_flags: int) -> None:
             child_fd = os.open(name, dir_flags, dir_fd=dir_fd)
             try:
                 _remove_dirfd_children(child_fd, dir_flags)
+                if not os.path.samestat(os.lstat(name, dir_fd=dir_fd), os.fstat(child_fd)):
+                    raise OSError(f"Refusing rmdir after directory entry changed: {name}")
             finally:
                 os.close(child_fd)
             os.rmdir(name, dir_fd=dir_fd)
 
 
 def _remove_win32_verified_dir_tree(cur: Path, expected_cur: Path) -> None:
-    """Win32: remove `cur` recursively while holding verified no-FILE_SHARE_DELETE dir handles."""
-    with _win32_open_verified_dir(cur, expected_cur):
+    """Win32: remove `cur` recursively while holding verified no-FILE_SHARE_DELETE dir handles,
+    deleting each verified dir atomically via SetFileInformationByHandle(FileDispositionInfo)."""
+    with _win32_open_verified_dir(cur, expected_cur, delete_access=True) as handle:
         with os.scandir(cur) as it:
             entries = list(it)
         for entry in entries:
@@ -311,26 +361,23 @@ def _remove_win32_verified_dir_tree(cur: Path, expected_cur: Path) -> None:
                     else:
                         os.chmod(ep, stat.S_IWRITE)
                         os.unlink(ep)
-    try:
-        os.rmdir(cur)
-    except PermissionError:
-        if is_reparse_or_symlink(cur):
-            raise
-        os.chmod(cur, stat.S_IWRITE)
-        os.rmdir(cur)
+        if getattr(os.lstat(cur), "st_file_attributes", 0) & 0x1:
+            os.chmod(cur, stat.S_IWRITE)
+        _win32_mark_handle_for_delete(handle, cur)
 
 
-def _remove_legacy_skill_dir(dest_dir: Path, legacy: str, *, dest_real: Path) -> None:
+def _remove_legacy_skill_dir(dest_dir: Path, legacy: str, *, dest_real: Path, dest_fd: int | None = None) -> None:
     """Handle-bound removal of an obsolete legacy skill dir under `dest_dir / 'skills' / legacy`."""
     if not legacy or Path(legacy).name != legacy or legacy in (".", ".."):
         raise OSError(f"Refusing invalid legacy skill directory name: {legacy!r}")
     if _FD_BOUND_WRITE:
         dir_flags = _posix_dir_flags()
-        dest_fd = os.open(str(dest_dir), dir_flags)
+        owns_dest_fd = dest_fd is None
+        root_fd = os.open(str(dest_dir), dir_flags) if dest_fd is None else dest_fd
         try:
-            if not os.path.samestat(os.fstat(dest_fd), os.lstat(dest_real)):
+            if not os.path.samestat(os.fstat(root_fd), os.lstat(dest_real)):
                 raise OSError(f"Refusing legacy skill removal through unverified plugin dir: {dest_dir}")
-            skills_fd = os.open("skills", dir_flags, dir_fd=dest_fd)
+            skills_fd = os.open("skills", dir_flags, dir_fd=root_fd)
             try:
                 st = os.lstat(legacy, dir_fd=skills_fd)
                 if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
@@ -338,13 +385,18 @@ def _remove_legacy_skill_dir(dest_dir: Path, legacy: str, *, dest_real: Path) ->
                 legacy_fd = os.open(legacy, dir_flags, dir_fd=skills_fd)
                 try:
                     _remove_dirfd_children(legacy_fd, dir_flags)
+                    if not os.path.samestat(os.lstat(legacy, dir_fd=skills_fd), os.fstat(legacy_fd)):
+                        raise OSError(
+                            f"Refusing rmdir after legacy skill directory changed: {dest_dir / 'skills' / legacy}"
+                        )
                 finally:
                     os.close(legacy_fd)
                 os.rmdir(legacy, dir_fd=skills_fd)
             finally:
                 os.close(skills_fd)
         finally:
-            os.close(dest_fd)
+            if owns_dest_fd:
+                os.close(root_fd)
     elif sys.platform == "win32":
         skills_dir, expected_skills = dest_dir / "skills", dest_real / "skills"
         with _win32_open_verified_dir(dest_dir, dest_real), _win32_open_verified_dir(skills_dir, expected_skills):
@@ -353,17 +405,49 @@ def _remove_legacy_skill_dir(dest_dir: Path, legacy: str, *, dest_real: Path) ->
         raise OSError("Refusing legacy skill removal on platform lacking handle-bound primitives.")
 
 
-def _prepare_plugin_dest_dir(dest_dir: Path, *, anchor_root: Path | None) -> Path:
-    """Create `dest_dir` safely (checking ancestors from `anchor_root` when given) and pin `dest_real`."""
+def _resolve_global_anchor_root(plugin_dir: Path, config_dir: Path) -> Path:
+    """Choose an ancestor root for validating global plugin installation paths (never None)."""
+    if plugin_dir.is_relative_to(config_dir):
+        return config_dir
+    home = Path.home()
+    try:
+        common = Path(os.path.commonpath([config_dir, plugin_dir]))
+    except ValueError:
+        common = None
+    if common is not None and common != Path(common.anchor) and common != home:
+        return common
+    if plugin_dir.is_relative_to(home):
+        return home
+    if not plugin_dir.parents:
+        return plugin_dir
+    return plugin_dir.parents[min(2, len(plugin_dir.parents) - 1)]
+
+
+@contextmanager
+def _open_prepared_plugin_root(
+    dest_dir: Path, *, anchor_root: Path | None = None
+) -> Iterator[tuple[Path, int | None]]:
+    """Create/verify `dest_dir` (checking ancestors from `anchor_root` when given) and hold its
+    verified root fd/handle open across all plugin writes and legacy cleanup."""
     if anchor_root is None:
         _assert_no_reparse_on_write_path(dest_dir, dest_dir)
         dest_dir.mkdir(parents=True, exist_ok=True)
         _assert_no_reparse_on_write_path(dest_dir, dest_dir)
         dest_real = dest_dir.resolve()
+        if _FD_BOUND_WRITE:
+            root_fd = os.open(str(dest_dir), _posix_dir_flags())
+            try:
+                if not os.path.samestat(os.fstat(root_fd), os.lstat(dest_real)):
+                    raise OSError(f"Refusing plugin setup through unverified plugin dir: {dest_dir}")
+                yield dest_real, root_fd
+            finally:
+                os.close(root_fd)
+            return
         if sys.platform == "win32":
             with _win32_open_verified_dir(dest_dir, dest_real):
-                pass
-        return dest_real
+                yield dest_real, None
+            return
+        raise OSError("Refusing plugin directory setup on platform lacking handle-bound primitives.")
 
     _assert_no_reparse_on_write_path(anchor_root, dest_dir)
     if not anchor_root.exists():
@@ -371,10 +455,13 @@ def _prepare_plugin_dest_dir(dest_dir: Path, *, anchor_root: Path | None) -> Pat
         _assert_no_reparse_on_write_path(anchor_root, anchor_root)
     anchor_real = anchor_root.resolve()
     components = _write_path_components(anchor_root, dest_dir)[1:]
+    expected_dest = anchor_real / dest_dir.relative_to(anchor_root)
     if _FD_BOUND_WRITE:
         dir_flags = _posix_dir_flags()
         fd = os.open(str(anchor_root), dir_flags)
         try:
+            if not os.path.samestat(os.fstat(fd), os.lstat(anchor_real)):
+                raise OSError(f"Refusing plugin setup through unverified anchor root: {anchor_root}")
             for comp in components:
                 _assert_no_reparse_on_write_path(anchor_root, comp)
                 with suppress(FileExistsError):
@@ -382,18 +469,20 @@ def _prepare_plugin_dest_dir(dest_dir: Path, *, anchor_root: Path | None) -> Pat
                 nxt = os.open(comp.name, dir_flags, dir_fd=fd)
                 os.close(fd)
                 fd = nxt
+            _assert_no_reparse_on_write_path(anchor_root, dest_dir)
+            if not os.path.samestat(os.fstat(fd), os.lstat(expected_dest)):
+                raise OSError(f"Refusing plugin setup through unverified plugin dir: {dest_dir}")
+            yield expected_dest, fd
         finally:
             os.close(fd)
-    elif sys.platform == "win32":
-        _win32_mkdir_chain(anchor_root, components, anchor_real)
-    else:
-        raise OSError("Refusing plugin directory setup on platform lacking handle-bound primitives.")
-
-    _assert_no_reparse_on_write_path(anchor_root, dest_dir)
+        return
     if sys.platform == "win32":
-        with _win32_open_verified_dir(dest_dir, anchor_real / dest_dir.relative_to(anchor_root)):
-            return dest_dir.resolve()
-    return dest_dir.resolve()
+        _win32_mkdir_chain(anchor_root, components, anchor_real)
+        _assert_no_reparse_on_write_path(anchor_root, dest_dir)
+        with _win32_open_verified_dir(dest_dir, expected_dest):
+            yield dest_dir.resolve(), None
+        return
+    raise OSError("Refusing plugin directory setup on platform lacking handle-bound primitives.")
 
 
 def _resolve_installed_executables() -> tuple[str, list[str], str, str]:
@@ -438,10 +527,20 @@ def _copy_plugin_assets(
     anchor_root: Path | None = None,
 ) -> None:
     """Render bundled plugin assets into `dest_dir` with machine-resolved absolute executables."""
+    # Fail closed BEFORE creating anything (including ancestors from `anchor_root`), then hold
+    # the verified canonical root fd/handle open across ALL writes and legacy cleanup below.
+    with _open_prepared_plugin_root(dest_dir, anchor_root=anchor_root) as (dest_real, root_fd):
+        _copy_plugin_assets_locked(
+            dest_dir, dest_real=dest_real, root_fd=root_fd,
+            mcp_cmd=mcp_cmd, mcp_args=mcp_args, cli_path=cli_path, py_exe=py_exe, paths=paths,
+        )
+
+
+def _copy_plugin_assets_locked(
+    dest_dir: Path, *, dest_real: Path, root_fd: int | None, mcp_cmd: str,
+    mcp_args: list[str], cli_path: str, py_exe: str, paths: OhBrosPaths | None = None,
+) -> None:
     _ = (cli_path, paths)
-    # Fail closed BEFORE creating anything (including ancestors from `anchor_root`), then pin
-    # the canonical root ONCE for every exact-match containment check below.
-    dest_real = _prepare_plugin_dest_dir(dest_dir, anchor_root=anchor_root)
     plugin_root = resources.files("oh_bros.assets").joinpath("plugin")
 
     # Copy static markdown/json/python assets
@@ -453,7 +552,9 @@ def _copy_plugin_assets(
     ):
         src = plugin_root.joinpath(rel)
         # `_write_plugin_text` validates the FULL write path and binds the write to it.
-        _write_plugin_text(dest_dir, dest_dir / rel, src.read_text(encoding="utf-8"), dest_real=dest_real)
+        _write_plugin_text(
+            dest_dir, dest_dir / rel, src.read_text(encoding="utf-8"), dest_real=dest_real, dest_fd=root_fd
+        )
 
     # Remove obsolete legacy skill dirs during in-place setup/upgrade. Fail closed:
     # only verified real (non-symlink) directories are removed via handle-bound traversal,
@@ -483,7 +584,7 @@ def _copy_plugin_assets(
                 continue  # Cannot safely classify -> fail closed and leave it untouched.
             if not confirmed_real_dir:
                 continue
-            _remove_legacy_skill_dir(dest_dir, legacy, dest_real=dest_real)
+            _remove_legacy_skill_dir(dest_dir, legacy, dest_real=dest_real, dest_fd=root_fd)
             try:
                 os.lstat(legacy_dir)
             except FileNotFoundError:
@@ -511,7 +612,7 @@ def _copy_plugin_assets(
     mcp_cfg_path = dest_dir / "mcp_config.json"
     _write_plugin_text(
         dest_dir, mcp_cfg_path, json.dumps(mcp_cfg, indent=2, ensure_ascii=False) + "\n",
-        dest_real=dest_real,
+        dest_real=dest_real, dest_fd=root_fd,
     )
 
     # Prefer a system interpreter so the shim can run during upgrades.
@@ -578,7 +679,7 @@ def _copy_plugin_assets(
     hooks_path = dest_dir / "hooks.json"
     _write_plugin_text(
         dest_dir, hooks_path, json.dumps(hooks_cfg, indent=2, ensure_ascii=False) + "\n",
-        dest_real=dest_real,
+        dest_real=dest_real, dest_fd=root_fd,
     )
 
 
@@ -610,7 +711,7 @@ def run_setup(
             anchor_root: Path | None = base
         else:
             plugin_dir = paths.global_plugin_dir
-            anchor_root = paths.config_dir if plugin_dir.is_relative_to(paths.config_dir) else None
+            anchor_root = _resolve_global_anchor_root(plugin_dir, paths.config_dir)
         _copy_plugin_assets(
             plugin_dir,
             mcp_cmd=mcp_cmd,

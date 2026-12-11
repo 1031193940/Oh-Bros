@@ -34,6 +34,11 @@ description: >-
 - Default read-only mode: `oh_bros_prepare(role="verify_review",
   access="read_only")` WITHOUT `review_target`, so Shift-Left code-diff locks never
   block pure design/plan interrogation.
+- Uncommitted workspace changes: isolated Oh-Bros worktrees branch from `HEAD` and do
+  NOT include uncommitted working-tree edits — when interrogating uncommitted changes,
+  either pass `review_target="workspace_diff"` or explicitly attach the `git diff` /
+  changed snippets into the brief so adversaries audit the real edits instead of stale
+  `HEAD`.
 - Optional executable stress-testing: disposable `competing_group` write probes
   scoped to scratch/test probe paths, ALWAYS `cancel`led via `oh_bros_decide` after
   collecting repro commands — never accepted or merged.

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import sys
 from pathlib import Path
 
@@ -375,7 +376,8 @@ def test_setup_raises_when_verified_legacy_skill_dir_cannot_be_removed(
 
     # Simulate a locked dir whose handle-bound deletion silently accomplishes nothing.
     monkeypatch.setattr(
-        "oh_bros.setup_cmd._remove_legacy_skill_dir", lambda dest_dir, legacy, *, dest_real: None
+        "oh_bros.setup_cmd._remove_legacy_skill_dir",
+        lambda dest_dir, legacy, *, dest_real, dest_fd=None: None,
     )
     with pytest.raises(OSError, match="Failed to remove obsolete legacy skill directory"):
         run_setup(host="antigravity", scope="global", probe=False, paths=paths)
@@ -433,7 +435,7 @@ def test_setup_fail_closed_when_lstat_raises_permission_error_after_legacy_remov
     real_lstat = os.lstat
     removed = {"done": False}
 
-    def spy_remove_legacy(dest_dir, legacy, *, dest_real):
+    def spy_remove_legacy(dest_dir, legacy, *, dest_real, dest_fd=None):
         # Simulate a locked dir whose handle-bound deletion silently accomplishes nothing.
         removed["done"] = True
 
@@ -537,7 +539,7 @@ def test_remove_legacy_skill_dir_fails_closed_on_handle_verification_error(
     assert (legacy_dir / "SKILL.md").read_text(encoding="utf-8") == "keep me\n"
 
     if sys.platform == "win32":
-        def failing_handle(path: Path, expected: Path):
+        def failing_handle(path: Path, expected: Path, *, delete_access: bool = False):
             raise OSError(f"simulated handle mismatch: {path} != {expected}")
 
         monkeypatch.setattr("oh_bros.setup_cmd._win32_open_verified_dir", failing_handle)
@@ -557,7 +559,7 @@ def test_write_plugin_text_win32_fails_before_open_creat_when_parent_handle_fail
     nested = dest_dir / "sub" / "new_asset.json"
     open_calls: list[object] = []
 
-    def fail_parent(path: Path, expected: Path):
+    def fail_parent(path: Path, expected: Path, *, delete_access: bool = False):
         raise OSError(f"simulated parent handle failure: {path}")
 
     def spy_open(*args, **kwargs):
@@ -590,6 +592,109 @@ def test_win32_paths_exact_equal_rejects_case_mismatch_and_accepts_extended_pref
     assert not _win32_paths_exact_equal(r"C:\project\skills\review", expected)
     assert not _win32_paths_exact_equal(r"\\?\C:\Project\Skills\review", expected)
     assert not _win32_paths_exact_equal(r"D:\Project\skills\review", expected)
+
+
+def _test_paths(tmp_path: Path, plugin_dir: Path) -> OhBrosPaths:
+    return OhBrosPaths(
+        data_dir=tmp_path / "data", config_dir=tmp_path / "config", cache_dir=tmp_path / "cache",
+        db_path=tmp_path / "data" / "oh-bros.sqlite", runs_dir=tmp_path / "data" / "runs",
+        default_worktree_root=tmp_path / "wt", global_plugin_dir=plugin_dir,
+    )
+
+
+def test_global_setup_refuses_symlinked_or_reparse_ancestor(tmp_path: Path, monkeypatch) -> None:
+    """Global `run_setup(scope='global')` validates ancestors and refuses symlinked/reparse ones."""
+    real_root = tmp_path / "real_target"
+    real_review = real_root / "plugins" / "oh-bros" / "skills" / "review"
+    real_review.mkdir(parents=True)
+    (real_review / "SKILL.md").write_text("keep global target\n", encoding="utf-8")
+
+    alias = tmp_path / "alias"
+    try:
+        _make_dir_link(real_root, alias)
+    except OSError:
+        alias.mkdir()
+    else:
+        with pytest.raises(OSError, match="Refusing to write plugin asset"):
+            run_setup(host="antigravity", scope="global", probe=False, paths=_test_paths(tmp_path, alias / "plugins" / "oh-bros"))
+        assert (real_review / "SKILL.md").read_text(encoding="utf-8") == "keep global target\n"
+        assert not (real_root / "plugins" / "oh-bros" / "plugin.json").exists()
+
+    flagged_alias = tmp_path / "flagged_alias"
+    flagged_review = flagged_alias / "plugins" / "oh-bros" / "skills" / "review"
+    flagged_review.mkdir(parents=True)
+    (flagged_review / "SKILL.md").write_text("keep flagged\n", encoding="utf-8")
+    monkeypatch.setattr(
+        "oh_bros.setup_cmd.is_reparse_or_symlink",
+        lambda p: True if Path(p) == flagged_alias else is_reparse_or_symlink(p),
+    )
+    with pytest.raises(OSError, match="Refusing to write plugin asset"):
+        run_setup(host="antigravity", scope="global", probe=False, paths=_test_paths(tmp_path, flagged_alias / "plugins" / "oh-bros"))
+    assert (flagged_review / "SKILL.md").read_text(encoding="utf-8") == "keep flagged\n"
+    assert not (flagged_alias / "plugins" / "oh-bros" / "plugin.json").exists()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Win32 final-path verification is win32-only")
+def test_write_plugin_text_win32_final_path_failure_leaves_no_target_or_temp(tmp_path: Path, monkeypatch) -> None:
+    """Win32 final-path validation failure leaves NO empty target file and NO `.oh-bros-tmp-*` files."""
+    dest_dir, external = tmp_path / "dest", tmp_path / "external.json"
+    dest_dir.mkdir()
+    external.write_text("original\n", encoding="utf-8")
+    target = dest_dir / "plugin.json"
+    monkeypatch.setattr("oh_bros.setup_cmd._win32_final_path_for_fd", lambda fd: str(external))
+
+    with pytest.raises(OSError, match="Refusing to write plugin asset through unverified path"):
+        _write_plugin_text(dest_dir, target, '{"name": "oh-bros"}\n')
+    assert not target.exists() and list(dest_dir.glob(".oh-bros-tmp-*")) == [] and list(dest_dir.iterdir()) == []
+    assert external.read_text(encoding="utf-8") == "original\n"
+
+
+def test_write_plugin_text_replaces_hard_link_without_modifying_outside_file(tmp_path: Path) -> None:
+    """`_write_plugin_text` replaces a hard-linked target atomically without modifying `outside`."""
+    dest_dir = tmp_path / "dest"
+    dest_dir.mkdir()
+    outside = tmp_path / "outside_secret.txt"
+    outside.write_text("outside bytes must stay intact\n", encoding="utf-8")
+    target = dest_dir / "plugin.json"
+    try:
+        os.link(outside, target)
+    except OSError as exc:
+        pytest.skip(f"Filesystem denied hard link creation: {exc}")
+
+    _write_plugin_text(dest_dir, target, '{"replaced": true}\n')
+    assert target.read_text(encoding="utf-8") == '{"replaced": true}\n'
+    assert outside.read_text(encoding="utf-8") == "outside bytes must stay intact\n"
+    assert not os.path.samefile(target, outside) and list(dest_dir.glob(".oh-bros-tmp-*")) == []
+
+
+def test_setup_unlinks_nested_link_inside_legacy_dir_without_touching_external_target(tmp_path: Path) -> None:
+    """Nested NTFS junction/symlink inside legacy `skills/review` is unlinked while external target survives."""
+    paths = _test_paths(tmp_path, tmp_path / "plugins" / "oh-bros")
+    legacy_dir = paths.global_plugin_dir / "skills" / "review"
+    legacy_dir.mkdir(parents=True)
+    (legacy_dir / "SKILL.md").write_text("legacy review\n", encoding="utf-8")
+    if sys.platform == "win32":
+        ro_sub = legacy_dir / "ro_sub"
+        ro_sub.mkdir()
+        ro_file = ro_sub / "ro.txt"
+        ro_file.write_text("readonly\n", encoding="utf-8")
+        os.chmod(ro_file, stat.S_IREAD)
+        os.chmod(ro_sub, stat.S_IREAD)
+
+    external = tmp_path / "external_nested_target"
+    external.mkdir()
+    sentinel = external / "keep.txt"
+    sentinel.write_text("do not touch external\n", encoding="utf-8")
+    try:
+        _make_dir_link(external, legacy_dir / "nested_link")
+    except OSError as exc:
+        pytest.skip(f"OS denied dir link creation: {exc}")
+
+    run_setup(host="antigravity", scope="global", probe=False, paths=paths)
+    assert not legacy_dir.exists() and external.is_dir()
+    assert sentinel.read_text(encoding="utf-8") == "do not touch external\n"
+    for skill in PLUGIN_SKILL_NAMES:
+        assert (paths.global_plugin_dir / "skills" / skill / "SKILL.md").exists()
 
 
 def test_read_only_workspace_violation_detection(tmp_path: Path) -> None:
