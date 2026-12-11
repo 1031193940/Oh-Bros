@@ -135,7 +135,9 @@ def _fake_python_workspace(tmp_path: Path) -> Path:
     put(work / ".venv/pyvenv.cfg", "version = 3.12.1\n")
     bindir = hydrate.worktree_venv_bin(work)
     bindir.mkdir(parents=True, exist_ok=True)
-    put(bindir / ("python.exe" if os.name == "nt" else "python"), b"")
+    py = put(bindir / ("python.exe" if hydrate.IS_WINDOWS else "python"), b"")
+    if os.name != "nt":
+        py.chmod(0o755)
     (work / ".venv/site-packages").mkdir(parents=True, exist_ok=True)
     return work
 
@@ -1752,3 +1754,68 @@ def test_read_hydrate_stamp_rejects_oversized_stamp_file(tmp_path: Path) -> None
     assert hydrate._read_hydrate_stamp(work, cfg) is not None
     put(work / ".venv/.oh-bros-hydrate.stamp", json.dumps({**hydrate._hydrate_stamp_core_payload(work, cfg), "pad": "x" * 70000}))
     assert hydrate._read_hydrate_stamp(work, cfg) is None
+
+
+def test_pool_cold_adoption_destroying_lock_and_interrupt_reclaim(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo, slot, bucket, base = _pool_repo_with_slot(tmp_path)
+    put(slot / ".venv/keep.txt", "stale\n")
+    assert worktree_pool._run_git(repo, ["worktree", "move", str(slot), str(cold := tmp_path / "cold")]).returncode == 0
+    pool, seen, real_git = worktree_pool.WorktreePool(), [], worktree_pool._run_git
+    pool.max_pool = 1
+    monkeypatch.setattr(worktree_pool, "_pool_bucket", lambda *a, **kw: bucket)
+    monkeypatch.setattr(worktree_pool, "_run_git", lambda c, a, timeout=30.0: (seen.append((pool._read_lock(pool._lock_path(bucket, Path(a[3]))) or {}).get("lease_mode")) if a[:2] == ["worktree", "move"] else None, real_git(c, a, timeout=timeout))[1])
+    with monkeypatch.context() as m, pytest.raises(KeyboardInterrupt):
+        m.setattr(worktree_pool.shutil, "rmtree", lambda *a, **kw: (_ for _ in ()).throw(KeyboardInterrupt()))
+        pool.release(repo_root=repo, work_dir=cold, base_commit=base)
+    adopted = next(p for p in bucket.iterdir() if p.is_dir() and p.name != worktree_pool._LOCKS_DIRNAME)
+    lock = pool._lock_path(bucket, adopted)
+    assert seen == ["destroying"] and (pool._read_lock(lock) or {}).get("lease_mode") == "destroy" and pool._claim_free_slot(bucket, None) == []
+    pool._write_lock(lock, None, lease_mode="destroying")
+    monkeypatch.setattr(worktree_pool, "pid_is_alive", lambda pid: False)
+    assert pool._reclaim_pending_destroys(bucket, repo) == 1 and not adopted.exists() and not lock.exists()
+
+
+def test_drain_cleanup_queue_isolates_repo_buckets_and_resolves_owner_when_unscoped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OH_BROS_WORKTREE_ROOT", str(tmp_path / "wt"))
+    paths, ledger = resolve_paths(), Ledger(tmp_path / "ledger.sqlite")
+    (repo_a, sa0, _, _), (repo_b, sb0, _, base_b) = _pool_repo_with_slot(tmp_path / "a"), _pool_repo_with_slot(tmp_path / "b")
+    ba, bb = worktree_pool._pool_bucket(repo_a, paths), worktree_pool._pool_bucket(repo_b, paths)
+    oa, ob, qb, pool = ba / "slot-oa", bb / "slot-ob", bb / "slot-qb", worktree_pool.WorktreePool(ledger, paths)
+    for r, args, bkt, sl in ((repo_a, ["worktree", "move", str(sa0), str(oa)], ba, oa), (repo_b, ["worktree", "move", str(sb0), str(qb)], bb, qb), (repo_b, ["worktree", "add", "--detach", str(ob), base_b], bb, ob)):
+        bkt.mkdir(parents=True, exist_ok=True)
+        assert worktree_pool._run_git(r, args).returncode == 0
+        pool._write_lock(pool._lock_path(bkt, sl), None, lease_mode="destroy")
+    ledger.enqueue_cleanup(str(qb), "git_worktree")
+    assert pool.drain_cleanup_queue(repo_a) == 1 and not oa.exists() and ob.exists() and qb.exists() and [Path(i["path"]) for i in ledger.list_cleanup_queue()] == [qb]
+    assert pool.drain_cleanup_queue(None) == 2 and not ob.exists() and not qb.exists() and ledger.list_cleanup_queue() == []
+    assert all(n not in worktree_pool._run_git(repo_b, ["worktree", "list", "--porcelain"]).stdout for n in ("slot-ob", "slot-qb"))
+
+
+def test_drain_cleanup_queue_isolates_sqlite_mutex_errors_and_retries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo, bucket, ledger = put(tmp_path / "repo/.keep", b"").parent, tmp_path / "bucket", Ledger(tmp_path / "ledger.sqlite")
+    orphan, queued = put(bucket / "slot-o/x", "1").parent, put(bucket / "slot-q/x", "2").parent
+    pool, seen, real_rm = worktree_pool.WorktreePool(ledger), [], worktree_pool.remove_entry
+    monkeypatch.setattr(worktree_pool, "_pool_bucket", lambda *a, **kw: bucket)
+    for sl in (orphan, queued):
+        pool._write_lock(pool._lock_path(bucket, sl), None, lease_mode="destroy")
+    ledger.enqueue_cleanup(str(queued), "git_worktree")
+    with monkeypatch.context() as m:
+        m.setattr(pool, "_bucket_mutex", lambda _b: (_ for _ in ()).throw(worktree_pool.sqlite3.OperationalError("locked")))
+        assert pool.drain_cleanup_queue(repo) == 0 and orphan.exists() and queued.exists() and len(ledger.list_cleanup_queue()) == 1
+    monkeypatch.setattr(worktree_pool, "remove_entry", lambda p: (seen.append((pool._read_lock(pool._lock_path(bucket, queued)) or {}).get("lease_mode")) if p == queued else None, real_rm(p)))
+    assert pool.drain_cleanup_queue(repo) == 2 and seen == ["destroying"] and not orphan.exists() and not queued.exists() and ledger.list_cleanup_queue() == []
+
+
+def test_hydrate_entry_signature_mode_bits_and_posix_exec_check(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    h1, h2 = hashlib.sha256(), hashlib.sha256()
+    for h, mode in ((h1, 0o755), (h2, 0o644)):
+        hydrate._entry_signature(h, "bin/python", SimpleNamespace(st_mode=hydrate.stat.S_IFREG | mode, st_size=12))  # type: ignore[arg-type]
+    assert h1.digest() != h2.digest()
+    monkeypatch.setattr(hydrate, "IS_WINDOWS", False)
+    work, calls = _fake_python_workspace(tmp_path), []
+    for obj, attr, fn in ((hydrate, "resolve_paths", lambda: SimpleNamespace(cache_dir=tmp_path / "cache")), (hydrate.shutil, "which", lambda n: "uv" if n == "uv" else None), (hydrate, "_run_cmd", lambda argv, *, cwd, **kw: subprocess.CompletedProcess(argv, 0, "", "")), (hydrate, "verify_python_editable_root", lambda w, *a, **kw: (calls.append(w), (True, "ok"))[1]), (hydrate.os, "access", lambda p, m: True)):
+        monkeypatch.setattr(obj, attr, fn)
+    args = dict(work_dir=work, project_root=work, attempt_dir=tmp_path / "attempt", read_only=False, contract=ProjectContract())
+    assert hydrate.hydrate_workspace(**args).ok and hydrate.hydrate_workspace(**args).steps_run[0] == "uv_sync:warm_hit" and calls == [work]
+    monkeypatch.setattr(hydrate.os, "access", lambda p, m: m != os.X_OK)
+    assert (warm := hydrate.hydrate_workspace(**args)).ok and warm.steps_run[0] == "uv_sync:warm_hit" and warm.editable_probe_ran and calls == [work, work]

@@ -260,6 +260,22 @@ def _worktree_gitdir(slot: Path) -> Path | None:
         return None
 
 
+def _slot_repo_root(slot: Path) -> Path | None:
+    """Resolve the owning Git repo root for a linked worktree without following symlinks."""
+    gitdir = _worktree_gitdir(slot)
+    try:
+        if gitdir is None or is_reparse_or_symlink(gitdir) or is_reparse_or_symlink(gitdir / "commondir"):
+            return None
+        if not (text := (_read_regular_small_text(gitdir / "commondir") or "").strip()):
+            return None
+        common = Path(text) if Path(text).is_absolute() else gitdir / text
+        if is_reparse_or_symlink(common) or not (resolved := common.resolve()).is_dir():
+            return None
+        return resolved.parent if resolved.name == ".git" else resolved
+    except (OSError, ValueError):
+        return None
+
+
 def _worktree_index_digest(gitdir: Path, *, max_bytes: int = 16 * 1024 * 1024) -> str | None:
     """Content-hash the worktree index. Missing or split indexes fail closed."""
     index_path = gitdir / "index"
@@ -905,7 +921,7 @@ class WorktreePool:
                     if len(existing_pooled) < self.max_pool:
                         cand = bucket / f"slot-{uuid.uuid4().hex[:10]}"
                         lock = self._lock_path(bucket, cand)
-                        self._write_lock(lock, None)
+                        self._write_lock(lock, None, lease_mode="destroying")
                         try:
                             mv = _run_git(repo_root, ["worktree", "move", str(work_dir), str(cand)])
                             if mv.returncode == 0 and cand.exists():
@@ -932,7 +948,7 @@ class WorktreePool:
                 dest = None
 
             if moved and dest is not None:
-                cleanup_failed = False
+                cleanup_done = False
                 try:
                     (dest / _LEGACY_MARKER).unlink(missing_ok=True)
                     # venv launchers / editable `.pth` files still point at the OLD path -> force clean re-hydration
@@ -943,15 +959,12 @@ class WorktreePool:
                         else:
                             shutil.rmtree(venv)
                     # Leave `.clean.json` absent after deleting `.venv` so the first borrow runs reset.
-                    self._remove_clean_stamp(bucket, dest)
+                    cleanup_done = self._remove_clean_stamp(bucket, dest)
                 except OSError:
-                    cleanup_failed = True
                     self._remove_clean_stamp(bucket, dest)
-                    # Pin the slot as destroying BEFORE attempting removal so no borrower can claim it.
-                    self._write_lock(self._lock_path(bucket, dest), None, lease_mode="destroying")
                     self._destroy_worktree(repo_root, dest)
                 finally:
-                    if cleanup_failed and os.path.lexists(dest):
+                    if not cleanup_done and os.path.lexists(dest):
                         # Cleanup failed: settled `destroy` stays unborrowable and keeps its cleanup row.
                         try:
                             self._write_lock(self._lock_path(bucket, dest), None, lease_mode="destroy")
@@ -1122,7 +1135,11 @@ class WorktreePool:
             except Exception:
                 pass
         reclaimed = 0
-        for lock in sorted(locks_dir.glob("*.lock")):
+        try:
+            lock_files = sorted(locks_dir.glob("*.lock"))
+        except OSError:
+            return 0
+        for lock in lock_files:
             slot = bucket / lock.name[:-5]
             if self._slot_key(slot) in queued:
                 continue
@@ -1144,13 +1161,14 @@ class WorktreePool:
                     elif mode != "destroy":
                         continue
                     maint_gen = self._write_lock(lock, None, lease_mode="destroying")
-                if repo_root is not None:
-                    self._destroy_worktree(repo_root, slot)
+                owner = _slot_repo_root(slot) or repo_root
+                if owner is not None:
+                    self._destroy_worktree(owner, slot)
                 if os.path.lexists(slot):
                     remove_entry(slot)
                 if not os.path.lexists(slot):
                     reclaimed += 1
-            except (OSError, subprocess.SubprocessError):
+            except (OSError, sqlite3.Error, subprocess.SubprocessError):
                 pass
             finally:
                 if maint_gen is not None:
@@ -1175,23 +1193,19 @@ class WorktreePool:
         if self.ledger is None:
             return 0
         cleaned = 0
-        seen_buckets: set[str] = set()
+        repo_bucket: Path | None = None
         if repo_root is not None:
             repo_bucket = _pool_bucket(repo_root, paths=self.paths)
-            seen_buckets.add(self._slot_key(repo_bucket))
             cleaned += self._reclaim_pending_destroys(repo_bucket, repo_root)
-        if self.paths is not None:
-            pool_root = (
-                resolve_worktree_root(repo_root, paths=self.paths)
-                if repo_root is not None
-                else self.paths.default_worktree_root
-            )
-            pool_dir = pool_root / "pool"
+        elif self.paths is not None:
+            pool_dir = self.paths.default_worktree_root / "pool"
             if pool_dir.is_dir():
-                for candidate in sorted(pool_dir.iterdir()):
-                    if candidate.is_dir() and (key := self._slot_key(candidate)) not in seen_buckets:
-                        seen_buckets.add(key)
-                        cleaned += self._reclaim_pending_destroys(candidate, repo_root)
+                try:
+                    for candidate in sorted(pool_dir.iterdir()):
+                        if candidate.is_dir():
+                            cleaned += self._reclaim_pending_destroys(candidate, None)
+                except OSError:
+                    pass
         for item in self.ledger.list_cleanup_queue():
             p = Path(item["path"])
             if not p.exists():
@@ -1213,13 +1227,16 @@ class WorktreePool:
                 except (OSError, ValueError):
                     bucket = None
             if bucket is not None:
+                if repo_root is not None and repo_bucket is not None and self._slot_key(bucket) != self._slot_key(repo_bucket):
+                    continue
                 if self._drain_pooled_cleanup_item(repo_root, bucket, p, item):
                     cleaned += 1
                 continue
             if is_worktree_busy_in_selfcheck(p, paths=self.paths):
                 continue
-            if repo_root and item.get("mode") == "git_worktree":
-                _run_git(repo_root, ["worktree", "remove", "--force", str(p)])
+            owner = _slot_repo_root(p) or repo_root
+            if owner and item.get("mode") == "git_worktree":
+                _run_git(owner, ["worktree", "remove", "--force", str(p)])
             try:
                 if p.exists():
                     shutil.rmtree(p)
@@ -1237,29 +1254,30 @@ class WorktreePool:
         if ledger is None:
             return False
         lock = self._lock_path(bucket, slot)
-        with self._bucket_mutex(bucket):
-            if self._selfcheck_guard_is_live(bucket, slot):
-                # Background selfcheck is still active on this slot: defer deletion without dropping the item.
-                return False
-            info = self._read_lock(lock) if lock.exists() else None
-            mode = (info or {}).get("lease_mode")
-            if mode == "destroying":
-                try:
-                    pid = int((info or {}).get("pid", 0) or 0)
-                except (TypeError, ValueError):
-                    pid = 0
-                if pid_is_alive(pid):
-                    # The owner is still destroying: defer without dropping the cleanup item.
-                    return False
-            elif mode != "destroy" and self._lock_is_live(lock):
-                # Re-borrowed by a live task: the queued cleanup is stale, the slot is NOT garbage.
-                ledger.remove_cleanup_item(int(item["id"]))
-                return True
-            maint_gen = self._write_lock(lock, None, lease_mode="destroying")
         try:
-            if repo_root and item.get("mode") == "git_worktree":
+            with self._bucket_mutex(bucket):
+                if self._selfcheck_guard_is_live(bucket, slot):
+                    return False
+                info = self._read_lock(lock) if lock.exists() else None
+                mode = (info or {}).get("lease_mode")
+                if mode == "destroying":
+                    try:
+                        pid = int((info or {}).get("pid", 0) or 0)
+                    except (TypeError, ValueError):
+                        pid = 0
+                    if pid_is_alive(pid):
+                        return False
+                elif mode != "destroy" and self._lock_is_live(lock):
+                    ledger.remove_cleanup_item(int(item["id"]))
+                    return True
+                maint_gen = self._write_lock(lock, None, lease_mode="destroying")
+        except (OSError, sqlite3.Error):
+            return False
+        try:
+            owner = _slot_repo_root(slot) or repo_root
+            if owner and item.get("mode") == "git_worktree":
                 try:
-                    _run_git(repo_root, ["worktree", "remove", "--force", str(slot)])
+                    _run_git(owner, ["worktree", "remove", "--force", str(slot)])
                 except (OSError, subprocess.SubprocessError):
                     pass
             if os.path.lexists(slot):
@@ -1275,11 +1293,13 @@ class WorktreePool:
             ledger.bump_cleanup_retry(int(item["id"]))
             return False
         finally:
-            with self._bucket_mutex(bucket):
-                current = self._read_lock(lock)
-                if current is not None and current.get("generation") == maint_gen:
-                    if os.path.lexists(slot):
-                        # Still present: keep it unborrowable and eligible for a future drain retry.
-                        self._write_lock(lock, None, lease_mode="destroy")
-                    else:
-                        lock.unlink(missing_ok=True)
+            try:
+                with self._bucket_mutex(bucket):
+                    current = self._read_lock(lock)
+                    if current is not None and current.get("generation") == maint_gen:
+                        if os.path.lexists(slot):
+                            self._write_lock(lock, None, lease_mode="destroy")
+                        else:
+                            lock.unlink(missing_ok=True)
+            except (OSError, sqlite3.Error):
+                pass

@@ -230,7 +230,7 @@ def test_drain_cleanup_queue_removes_stale_slot_under_maintenance_lock(
 
     monkeypatch.setattr(worktree_pool.shutil, "rmtree", tracking_rmtree)
     assert pool.drain_cleanup_queue() == 1
-    assert observed and observed[0]["lease_mode"] == "pid" and observed[0]["task_id"] is None
+    assert observed and observed[0]["lease_mode"] == "destroying" and observed[0]["task_id"] is None
     assert observed[0]["generation"] != "dead-gen"
     assert not slot.exists() and not lock.exists()
     assert ledger.list_cleanup_queue() == []

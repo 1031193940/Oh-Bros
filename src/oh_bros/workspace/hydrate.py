@@ -391,6 +391,8 @@ def _entry_signature(hasher: Any, label: str, st: os.stat_result) -> None:
         hasher.update(b"file\0")
         hasher.update(str(int(st.st_size)).encode("ascii"))
         hasher.update(b"\0")
+        hasher.update(f"{stat.S_IMODE(st.st_mode):o}".encode("ascii"))
+        hasher.update(b"\0")
 
 
 def _is_reparse_stat(st: os.stat_result) -> bool:
@@ -1322,6 +1324,7 @@ def hydrate_workspace(
                         and trust_data.get("editable_root_verified") is True
                         and bool(live_head)
                         and trust_data.get("head") == live_head
+                        and (IS_WINDOWS or os.access(worktree_venv_bin(work_dir) / "python", os.X_OK))
                         and not _has_executable_pth_files(work_dir)
                         and _editable_verified_sources_valid(work_dir, hcfg.python.package_import_name, trust_data)
                     ):
