@@ -491,9 +491,9 @@ def test_compact_plugin_rules(plugin):
 
 
 def test_packaged_skills(plugin):
-    review, orch = ((plugin / f"skills/{name}/SKILL.md").read_text("utf-8").lower() for name in ("review", "orchestrate"))
+    review, orch = ((plugin / f"skills/{name}/SKILL.md").read_text("utf-8").lower() for name in ("bros-review", "bros-orchestrate"))
     assert re.search(r"(?m)^(?:[#*\s]*(?:step\s+)?)5[.):\s][^\n]*rule 11", review)
-    assert all(term in review for term in ("review_paths", "review_ok", "oh-bros-orchestrate", "shard"))
+    assert all(term in review for term in ("review_paths", "review_ok", "bros-orchestrate", "shard"))
     assert re.search(r"unsharded|unfiltered|full.{0,30}review", review) and re.search(r"scoped|sub.audit|partial", review)
     assert all(term in orch for term in ("michelin", "competing_group", "cross-family", "oh_bros_native_ack", "bugfix"))
     assert re.search(r"expect_red.*red_to_green.*path_gates", orch, re.S)

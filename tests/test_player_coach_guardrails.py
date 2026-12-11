@@ -428,7 +428,7 @@ def test_resolve_installed_executables_preserves_venv_python_symlink(
 
 def test_review_skill_clarifies_integration_target_for_release_gate(paths: OhBrosPaths, tmp_path: Path) -> None:
     plugin_dir = Path(run_setup(scope="project", project_dir=tmp_path, paths=paths)["plugin_dir"])
-    review_text = (plugin_dir / "skills" / "review" / "SKILL.md").read_text(encoding="utf-8")
+    review_text = (plugin_dir / "skills" / "bros-review" / "SKILL.md").read_text(encoding="utf-8")
     assert 'review_target="integration"' in review_text
     assert 'review_target="workspace_diff"' in review_text
     assert "oh-bros apply" in review_text and "review_ok" in review_text
