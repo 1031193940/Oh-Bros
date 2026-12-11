@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import sys
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
@@ -28,6 +29,7 @@ _IDENTITY_DIRECTORIES = {
     "CLAUDE_CONFIG_DIR": (".credentials.json", "settings.json", ".claude.json"),
     "KIMI_CODE_HOME": ("config.toml",),
     "CODEX_HOME": ("auth.json", "config.toml"),
+    "CURSOR_CONFIG_DIR": ("cli-config.json",),
     "PI_CODING_AGENT_DIR": ("agent.db", "config.yml", "models.yml", "models.db"),
     "PI_CONFIG_DIR": ("agent/agent.db", "agent/config.yml", "agent/models.yml"),
     "OMP_DIR": ("agent/agent.db", "agent/config.yml", "agent/models.yml"),
@@ -38,6 +40,7 @@ _DEFAULT_IDENTITY_ENV_KEYS = {
     "kimi-code": ("KIMI_CODE_HOME",),
     "omp": ("PI_CODING_AGENT_DIR", "PI_CONFIG_DIR", "OMP_DIR"),
     "codex": ("CODEX_HOME", "OPENAI_BASE_URL", "CODEX_BASE_URL"),
+    "cursor-agent": ("CURSOR_CONFIG_DIR", "CURSOR_API_ENDPOINT"),
     "deepseek-harness": ("DSH_HOME", "DEEPSEEK_BASE_URL", "DSH_BASE_URL"),
 }
 _MODEL_ENV_KEYS = {
@@ -65,6 +68,8 @@ def credential_metadata_env(
     """Expose non-secret model and identity settings plus markers for credential presence."""
     overrides = {key.upper(): value for key, value in (env_overrides or {}).items()}
     settings = _MODEL_ENV_KEYS | set(_IDENTITY_DIRECTORIES)
+    if adapter == "cursor-agent":
+        settings.update(("APPDATA", "XDG_CONFIG_HOME"))
     env = apply_safe_env_overrides(
         {key: os.environ[key] for key in settings if include_defaults and key in os.environ},
         {key: value for key, value in overrides.items() if key in settings},
@@ -126,7 +131,29 @@ def resolve_omp_agent_dir(env: Mapping[str, str] | None = None, *, allow_default
     return Path.home() / ".omp" / "agent" if allow_default_paths else None
 
 
+def resolve_cursor_config_dir(env: Mapping[str, str] | None = None) -> Path:
+    settings = os.environ if env is None else env
+    if directory := settings.get("CURSOR_CONFIG_DIR"):
+        return Path(directory).expanduser()
+    if root := settings.get("XDG_CONFIG_HOME"):
+        return Path(root).expanduser() / "cursor"
+    return Path.home() / ".cursor"
+
+
+def cursor_auth_file(env: Mapping[str, str] | None = None) -> Path:
+    settings = os.environ if env is None else env
+    if sys.platform == "win32":
+        roaming = settings.get("APPDATA") or Path.home() / "AppData" / "Roaming"
+        return Path(roaming) / "Cursor" / "auth.json"
+    if sys.platform == "darwin":
+        return Path.home() / ".cursor" / "auth.json"
+    root = settings.get("XDG_CONFIG_HOME") or Path.home() / ".config"
+    return Path(root).expanduser() / "cursor" / "auth.json"
+
+
 def _candidate_auth_files(agent_id: str) -> list[Path]:
+    if agent_id == "cursor-agent":
+        return [cursor_auth_file(), resolve_cursor_config_dir() / "cli-config.json"]
     if agent_id == "omp":
         directory = resolve_omp_agent_dir()
         return [directory / name for name in ("agent.db", "config.yml", "models.yml")] if directory else []

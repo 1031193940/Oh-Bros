@@ -80,7 +80,7 @@ def _locate_from_machine_override(agent_id: str, machine_cfg: dict[str, Any]) ->
 
     out: list[BinaryCandidate] = []
     for raw in raw_paths:
-        p = Path(raw).expanduser()
+        p = Path(os.path.abspath(os.path.expanduser(raw)))
         ok, err = _check_accessible(p)
         out.append(
             BinaryCandidate(
@@ -99,7 +99,7 @@ def _locate_on_path(names: list[str]) -> list[BinaryCandidate]:
     for name in names:
         found = shutil.which(name)
         if found:
-            p = Path(found)
+            p = Path(os.path.abspath(found))
             ok, err = _check_accessible(p)
             out.append(
                 BinaryCandidate(
@@ -352,6 +352,27 @@ def locate_codex(machine_cfg: dict[str, Any]) -> list[BinaryCandidate]:
                     )
                 )
 
+    return _dedupe_candidates(out)
+
+
+def locate_cursor_agent(machine_cfg: dict[str, Any]) -> list[BinaryCandidate]:
+    out = _locate_from_machine_override("cursor-agent", machine_cfg)
+    names = ["cursor-agent.exe", "cursor-agent.cmd", "cursor-agent"] if IS_WINDOWS else ["cursor-agent"]
+    out.extend(_locate_on_path(names))
+    local_bin = Path.home() / ".local" / "bin"
+    known = []
+    if IS_WINDOWS:
+        if local := os.environ.get("LOCALAPPDATA"):
+            install = Path(local) / "cursor-agent"
+            known.extend([install / "cursor-agent.cmd", install / "agent.cmd"])
+        known.extend([local_bin / "cursor-agent.exe", local_bin / "cursor-agent.cmd"])
+    else:
+        known.extend([local_bin / "cursor-agent", Path("/opt/homebrew/bin/cursor-agent"), Path("/usr/local/bin/cursor-agent")])
+    for path in known:
+        if path.is_file():
+            ok, error = _check_accessible(path)
+            out.append(BinaryCandidate(path=str(path), source="known", entry_type=_entry_type_for(path),
+                                       accessible=ok, error=error))
     return _dedupe_candidates(out)
 
 

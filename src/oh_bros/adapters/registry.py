@@ -8,6 +8,7 @@ from typing import Any
 from oh_bros.adapters.base import SessionStreamAdapter
 from oh_bros.adapters.claude_code import ClaudeCodeAdapter
 from oh_bros.adapters.codex import CodexAdapter
+from oh_bros.adapters.cursor_agent import CursorAgentAdapter
 from oh_bros.adapters.deepseek_harness import DeepSeekHarnessAdapter
 from oh_bros.adapters.generic_cli import GenericCLIAdapter
 from oh_bros.adapters.kimi_code import KimiCodeAdapter
@@ -18,6 +19,7 @@ from oh_bros.paths import OhBrosPaths, load_yaml_file, resolve_paths
 _BUILTIN_ADAPTERS: dict[str, Callable[[], SessionStreamAdapter]] = {
     "claude-code": ClaudeCodeAdapter,
     "codex": CodexAdapter,
+    "cursor-agent": CursorAgentAdapter,
     "kimi-code": KimiCodeAdapter,
     "omp": OmpAdapter,
     "deepseek-harness": DeepSeekHarnessAdapter,

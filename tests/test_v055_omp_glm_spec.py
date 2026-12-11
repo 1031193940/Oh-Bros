@@ -497,7 +497,9 @@ def test_discovery_omp_record_never_contains_sqlite_secrets(
     monkeypatch.setattr(engine_module, "locate_omp", lambda *_a, **_k: [
         BinaryCandidate(path=str(binary), source="known", entry_type="exe"),
     ])
-    for name in ("locate_claude_code", "locate_codex", "locate_deepseek_harness", "locate_kimi_code"):
+    for name in (
+        "locate_claude_code", "locate_codex", "locate_deepseek_harness", "locate_kimi_code", "locate_cursor_agent",
+    ):
         monkeypatch.setattr(engine_module, name, lambda *_a, **_k: [])
     monkeypatch.setattr(engine_module, "_quick_windows_codex_candidates", lambda *_a, **_k: [], raising=False)
     monkeypatch.setattr(sqlite3, "connect", observed_connect)
@@ -554,7 +556,9 @@ def _discover_with_omp_binary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setattr(engine_module, "locate_omp", lambda *_a, **_k: [
         BinaryCandidate(path=str(binary), source="known", entry_type="exe"),
     ])
-    for name in ("locate_claude_code", "locate_codex", "locate_deepseek_harness", "locate_kimi_code"):
+    for name in (
+        "locate_claude_code", "locate_codex", "locate_deepseek_harness", "locate_kimi_code", "locate_cursor_agent",
+    ):
         monkeypatch.setattr(engine_module, name, lambda *_a, **_k: [])
     monkeypatch.setattr(engine_module, "_quick_windows_codex_candidates", lambda *_a, **_k: [], raising=False)
     paths = resolve_paths()
@@ -646,11 +650,11 @@ def test_priors_ship_omp_and_capability_ordered_chains() -> None:
     assert priors["agents"]["native:research"]["default_tier"] == "workhorse"
 
     assert priors["fallback_chains"] == {
-        "explore": ["native:research", "claude-code", "codex", "omp", "deepseek-harness", "kimi-code"],
-        "design": ["claude-code", "codex", "native:self", "omp", "deepseek-harness", "kimi-code"],
-        "implement": ["claude-code", "codex", "native:self", "omp", "deepseek-harness", "kimi-code"],
+        "explore": ["native:research", "claude-code", "codex", "cursor-agent", "omp", "deepseek-harness", "kimi-code"],
+        "design": ["claude-code", "codex", "native:self", "cursor-agent", "omp", "deepseek-harness", "kimi-code"],
+        "implement": ["claude-code", "codex", "native:self", "cursor-agent", "omp", "deepseek-harness", "kimi-code"],
         "verify_review": [
-            "claude-code", "codex", "native:self", "omp", "deepseek-harness", "native:research", "kimi-code",
+            "claude-code", "codex", "native:self", "cursor-agent", "omp", "deepseek-harness", "native:research", "kimi-code",
         ],
         "verify_ui": ["native:browser"],
     }

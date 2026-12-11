@@ -7,7 +7,9 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 import subprocess
+import sys
 import threading
 import time
 import tomllib
@@ -30,6 +32,7 @@ from oh_bros.adapters.base import (
     env_override_has_value,
     is_auth_env_key,
 )
+from oh_bros.adapters.cursor_agent import _cursor_model_effort, build_cursor_agent_launcher
 from oh_bros.contracts import (
     AccessMode,
     AgentRecord,
@@ -50,8 +53,10 @@ from oh_bros.discovery.credentials import (
     capture_default_channel_fingerprint,
     credential_binding_missing,
     credential_metadata_env,
+    cursor_auth_file,
     derive_account_fingerprint,
     kimi_credential_files,
+    resolve_cursor_config_dir,
     resolve_omp_agent_dir,
 )
 from oh_bros.discovery.locators import (
@@ -62,6 +67,7 @@ from oh_bros.discovery.locators import (
     _locate_on_path,
     locate_claude_code,
     locate_codex,
+    locate_cursor_agent,
     locate_custom_cli,
     locate_deepseek_harness,
     locate_kimi_code,
@@ -96,7 +102,8 @@ _TOOL_DEGRADED_RE = re.compile(r"<\s*(?:invoke|function_calls|antml:invoke)\b", 
 _DSH_PROBE_LOCK = threading.Lock()
 _PROBE_NONCE_FILE = ".oh_bros_probe_nonce.txt"
 _SHELL_TOOLS = frozenset({"command_execution", "pwsh", "bash", "shell"})
-_PROBE_TIMEOUTS = {"codex": 45.0, "deepseek-harness": 15.0, "claude-code": 25.0, "kimi-code": 60.0, "omp": 45.0}
+_PROBE_TIMEOUTS = {"codex": 45.0, "deepseek-harness": 15.0, "claude-code": 25.0, "kimi-code": 60.0,
+                   "omp": 45.0, "cursor-agent": 45.0}
 _CHANNEL_PROBE_FAILURES = frozenset({
     FailureKind.AUTH_EXPIRED, FailureKind.QUOTA_EXHAUSTED, FailureKind.RATE_LIMITED,
 })
@@ -149,7 +156,7 @@ def infer_model_family(model_name: str | None, fallback: str = "unknown") -> str
     prefix (for example ``vertexai/`` or ``zai/``) can never shadow the model family.
     """
     name = (model_name or "").strip().casefold()
-    if name in {"openai", "anthropic", "google", "deepseek", "zhipu", "xai", "qwen", "minimax", "moonshot"}:
+    if name in {"openai", "anthropic", "google", "deepseek", "zhipu", "xai", "qwen", "minimax", "moonshot", "cursor"}:
         return name
     # Model-name markers first.
     if "kimi" in name or re.match(r"^k[23](?:\.\d+)?(?:-|$)", name):
@@ -172,6 +179,8 @@ def infer_model_family(model_name: str | None, fallback: str = "unknown") -> str
         return "qwen"
     if "minimax" in name:
         return "minimax"
+    if re.search(r"(?<![a-z0-9])composer(?:-[a-z0-9._-]+)?(?![a-z0-9])", name):
+        return "cursor"
     # Provider markers second, only when no model-name marker matched.
     if "moonshot" in name:
         return "moonshot"
@@ -183,6 +192,8 @@ def infer_model_family(model_name: str | None, fallback: str = "unknown") -> str
         return "xai"
     if "dashscope" in name or "alibaba-coding-plan" in name:
         return "qwen"
+    if "cursor" in name:
+        return "cursor"
     return fallback
 
 
@@ -254,6 +265,8 @@ def _run_quick_version(
 ) -> str | None:
     if not cand.accessible:
         return None
+    if agent_id == "cursor-agent" and IS_WINDOWS and env_overrides:
+        env_overrides = {key.upper(): value for key, value in env_overrides.items()}
     if agent_id == "omp":
         from oh_bros.adapters.omp import build_omp_env
 
@@ -271,6 +284,10 @@ def _run_quick_version(
 
             argv, launcher_env, _ = build_dsh_launcher(cand.path, cand.entry_type, ["--version"])
             env.update(launcher_env)
+        elif agent_id == "cursor-agent":
+            argv, launcher_env, _ = build_cursor_agent_launcher(cand.path, cand.entry_type, ["--version"])
+            for key, value in launcher_env.items():
+                env.setdefault(key, value)
         else:
             argv = [cand.path, "--version"]
         kwargs: dict[str, Any] = {
@@ -286,7 +303,7 @@ def _run_quick_version(
         res = subprocess.run(argv, **kwargs)
         combined = f"{res.stdout}\n{res.stderr}".strip()
         m = _SEMVER_RE.search(combined)
-        if agent_id in ("kimi-code", "omp"):
+        if agent_id in ("kimi-code", "omp", "cursor-agent"):
             # Startup diagnostics can quote local configuration. Expose only a parsed version.
             return m.group(1) if res.returncode == 0 and m else None
         return m.group(1) if m else (combined.splitlines()[0][:64] if combined else None)
@@ -353,6 +370,112 @@ def _kimi_provider_authenticated(settings: dict[str, Any], have_login: bool) -> 
         ):
             return have_login
     return _nonempty_string(oauth) if isinstance(oauth, str) else bool(oauth)
+
+
+def parse_cursor_agent_models_output(text: str) -> tuple[list[str], str | None]:
+    slugs: dict[str, None] = {}
+    current = default = None
+    for row in re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", text).splitlines():
+        row = re.sub(r"^[-*•]\s+", "", row.strip())
+        if row.casefold().startswith(("available models", "no models available", "tip:")):
+            continue
+        if row.casefold() in {"model", "models", "id", "name", "slug"}:
+            continue
+        match = re.fullmatch(r"([A-Za-z0-9._:/\[\]=,-]+)(\s+-\s+.+|\s+\(.*\)|\s{2,}\S.*)?", row)
+        if not match:
+            continue
+        slug, label = match.groups("")
+        slugs[slug] = None
+        for flags in re.findall(r"\(([^()]*)\)", label.casefold()):
+            markers = {flag.strip() for flag in flags.split(",")}
+            if "current" in markers:
+                current = slug
+            if "default" in markers:
+                default = slug
+    return list(slugs), current or default
+
+
+def _cursor_auth_present(path: Path) -> bool:
+    try:
+        metadata = path.stat()
+        return stat.S_ISREG(metadata.st_mode) and metadata.st_size > 2
+    except OSError:
+        return False
+
+
+def _infer_cursor_model_efforts(slug: str, fallback: list[str]) -> list[str]:
+    effort = _cursor_model_effort(slug)
+    return [effort] if effort else list(fallback)
+
+
+def _inspect_cursor_agent_models(
+    candidate: BinaryCandidate | None, efforts: list[str], env_overrides: dict[str, str], *,
+    bound: bool, cached: AgentRecord | None, fetch_live: bool,
+    credential_paths: list[str] | None = None,
+) -> tuple[list[ModelOption], str, str, str | None]:
+    if IS_WINDOWS:
+        env_overrides = {key.upper(): value for key, value in env_overrides.items()}
+    settings = credential_metadata_env("cursor-agent", env_overrides, include_defaults=not bound)
+    config_dir = resolve_cursor_config_dir(settings) if not bound or settings.get("CURSOR_CONFIG_DIR") else None
+    auth_files = [Path(p).expanduser() for p in (credential_paths or [])]
+    if (
+        not bound
+        or (IS_WINDOWS and settings.get("APPDATA"))
+        or (sys.platform not in ("win32", "darwin") and settings.get("XDG_CONFIG_HOME"))
+    ):
+        auth_files.append(cursor_auth_file(settings))
+    has_auth = any(settings.get(key) for key in ADAPTER_AUTH_ENV_KEYS["cursor-agent"]) or any(
+        _cursor_auth_present(path) for path in auth_files
+    )
+    credential = CredentialStatus.PRESENT if has_auth else CredentialStatus.MISSING
+    config = _read_json_dict(config_dir / "cli-config.json") if config_dir is not None else {}
+    default = None
+    source = "inferred"
+    for key in ("model", "selectedModel"):
+        model = config.get(key)
+        if isinstance(model, dict) and isinstance(slug := model.get("modelId"), str) and slug.strip():
+            default, source = slug.strip(), "cli-config.json"
+            break
+
+    slugs = []
+    if not fetch_live and cached:
+        slugs = [opt.slug for opt in cached.model_options if opt.provider == "cursor" and opt.catalog_src != "user"]
+        if slugs:
+            default = default or (cached.default_model if cached.default_model in slugs else None)
+            source = cached.models_source
+    if fetch_live and has_auth and candidate and candidate.accessible:
+        try:
+            argv, launcher_env, _ = build_cursor_agent_launcher(candidate.path, candidate.entry_type, ["models"])
+            env = apply_safe_env_overrides(
+                os.environ.copy(), env_overrides, strip_inherited_auth=bound, adapter_kind="cursor-agent",
+            )
+            for key, value in launcher_env.items():
+                env.setdefault(key, value)
+            platform_kwargs: dict[str, Any] = {"creationflags": _CREATE_NO_WINDOW} if IS_WINDOWS else {}
+            res = subprocess.run(
+                argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=8, env=env, **platform_kwargs,
+            )
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            pass
+        else:
+            slugs, active = parse_cursor_agent_models_output(res.stdout) if res.returncode == 0 else ([], None)
+            if slugs:
+                source, default = "cursor-agent models", active or default or slugs[0]
+            else:
+                failure, _ = classify_failure(exit_code=res.returncode, stdout_text=res.stdout, stderr_text=res.stderr)
+                if failure == FailureKind.AUTH_EXPIRED or re.search(
+                    r"(?:authentication|login)\s+required|unauthenticated|not\s+authenticated",
+                    f"{res.stdout}\n{res.stderr}", re.IGNORECASE,
+                ):
+                    credential = CredentialStatus.MISSING
+    default = default or (slugs[0] if slugs else "default")
+    options = [
+        ModelOption(slug=slug, provider="cursor", family=infer_model_family(slug, fallback="cursor"),
+                    credential=credential, efforts=_infer_cursor_model_efforts(slug, efforts))
+        for slug in dict.fromkeys([*slugs, default])
+    ]
+    return options, "cursor", source, default
 
 
 def _inspect_kimi_models(
@@ -774,6 +897,7 @@ class DiscoveryEngine:
         locators = {
             "claude-code": locate_claude_code,
             "codex": locate_codex,
+            "cursor-agent": locate_cursor_agent,
             "kimi-code": locate_kimi_code,
             "omp": locate_omp,
             "deepseek-harness": locate_deepseek_harness,
@@ -796,7 +920,7 @@ class DiscoveryEngine:
 
             # An optional CLI enters the roster on first detection. Once known,
             # retain its absent record so uninstalling it invalidates routing.
-            if builtin and adapter in ("kimi-code", "omp") and not candidates and cached is None:
+            if builtin and adapter in ("kimi-code", "omp", "cursor-agent") and not candidates and cached is None:
                 return
             cached_binary = cached.selected_binary if cached else None
             env = _configured_env(config)
@@ -812,22 +936,32 @@ class DiscoveryEngine:
             )
             missing_binding = credential_binding_missing(credential_paths, env)
             bound = account != "default"
+            fetch_versions = mode != "quick" and (mode != "probe" or probe_agents is None or agent_id in probe_agents)
             selected = _select_best_candidate(
                 adapter,
                 candidates,
-                fetch_versions=mode != "quick" and (mode != "probe" or probe_agents is None or agent_id in probe_agents),
+                fetch_versions=fetch_versions,
                 preferred_path=cached_binary,
                 env_overrides=env,
                 strip_inherited_auth=bound,
             )
-            local_env = credential_metadata_env(adapter, env, include_defaults=not bound)
             codex_proxy = adapter == "codex" and _codex_uses_proxy(env)
             if codex_proxy and not config.get("family"):
                 family = "unknown"
-            options, discovered_provider, source, discovered_default = _inspect_local_models(
-                adapter, efforts, local_env, allow_default_paths=not bound,
-                codex_proxy_family=family if codex_proxy else None,
-            )
+            if adapter == "cursor-agent":
+                options, discovered_provider, source, discovered_default = _inspect_cursor_agent_models(
+                    selected, efforts, env, bound=bound,
+                    cached=cached if cached and selected and cached.selected_binary == selected.path
+                    and cached.account_fingerprint == account else None,
+                    fetch_live=mode in ("full", "probe") and fetch_versions and not missing_binding,
+                    credential_paths=credential_paths,
+                )
+            else:
+                local_env = credential_metadata_env(adapter, env, include_defaults=not bound)
+                options, discovered_provider, source, discovered_default = _inspect_local_models(
+                    adapter, efforts, local_env, allow_default_paths=not bound,
+                    codex_proxy_family=family if codex_proxy else None,
+                )
             provider = str(config.get("provider") or discovered_provider or vendor).strip().lower()
             if not config.get("vendor") and provider == discovered_provider and (
                 provider == "anthropic-custom" or adapter == "codex"
@@ -965,11 +1099,21 @@ class DiscoveryEngine:
                 verified_channels = {
                     option.provider_channel for option in cached_same.model_options if option.credential == CredentialStatus.VERIFIED
                 }
+                cached_cursor_missing = (
+                    adapter == "cursor-agent" and not fetch_versions and any(
+                        opt.provider_channel == channel and opt.credential == CredentialStatus.MISSING
+                        for opt in cached_same.model_options
+                    )
+                )
                 for option in rec.model_options:
+                    if cached_cursor_missing and option.provider_channel == channel:
+                        option.credential = CredentialStatus.MISSING
+                    if adapter == "cursor-agent" and option.credential == CredentialStatus.MISSING:
+                        continue
                     if option.provider_channel in verified_channels and not missing_binding:
                         option.credential = CredentialStatus.VERIFIED
             self._refresh_channel_states(rec)
-            if adapter in ("kimi-code", "omp") and rec.auth_state == AuthState.REQUIRED:
+            if adapter in ("kimi-code", "omp", "cursor-agent") and rec.auth_state == AuthState.REQUIRED:
                 rec.notes.append(metadata["remediation_auth"])
             if mode == "probe" and binary and not missing_binding and (probe_agents is None or agent_id in probe_agents):
                 pending_probes.append(rec)
@@ -1183,7 +1327,7 @@ class DiscoveryEngine:
             mode == AccessMode.WRITE and adapter_id in ("kimi-code", "omp") and sandbox_mode != SANDBOX_WORKTREE_UNCONFINED
         )
         shell_probe = (mode == AccessMode.WRITE and not file_write_probe) or adapter_id == "codex"
-        read_probe = not shell_probe and adapter_id in ("claude-code", "deepseek-harness", "kimi-code", "omp")
+        read_probe = not shell_probe and adapter_id in ("claude-code", "deepseek-harness", "kimi-code", "omp", "cursor-agent")
         if shell_probe:
             prompt = f"Use a shell command to read and print {_PROBE_NONCE_FILE} in the current directory."
         elif file_write_probe:
@@ -1191,7 +1335,7 @@ class DiscoveryEngine:
             prompt = (f"Use {read} to read the token in {_PROBE_NONCE_FILE}. Then use {write} to create a file "
                       "in the current directory named exactly after that token, containing OK. Change no other files.")
         elif read_probe:
-            tool = "read" if adapter_id in ("deepseek-harness", "omp") else "Read"
+            tool = "read" if adapter_id in ("deepseek-harness", "omp", "cursor-agent") else "Read"
             prompt = f"Use the {tool} file tool to read {_PROBE_NONCE_FILE} in the current directory. Reply with its contents."
         else:
             prompt = "Reply with exactly the single token: OH_BROS_PROBE_OK."

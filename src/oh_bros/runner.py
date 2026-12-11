@@ -986,12 +986,12 @@ def _ensure_run_baseline_snapshot(
 def _adapter_supports_direct_read_only(agent: AgentRecord, paths: OhBrosPaths) -> tuple[bool, str]:
     """True when the CLI adapter enforces read-only mode without needing an isolated directory copy.
 
-    Built-in adapters (`claude-code`, `codex`, `deepseek-harness`) always enforce native read-only
+    Built-in adapters (`claude-code`, `codex`, `deepseek-harness`, `cursor-agent`) enforce native read-only
     sandboxes. Custom `generic_cli` agents qualify only when `read_only_args` is explicitly declared
     in `custom_agents.yaml`; unsandboxed custom CLIs fall back to the budget-guarded snapshot path.
     """
     kind = str(agent.adapter or agent.agent_id)
-    if kind in ("claude-code", "codex", "deepseek-harness"):
+    if kind in ("claude-code", "codex", "deepseek-harness", "cursor-agent"):
         return True, f"builtin_readonly_sandbox:{kind}"
     custom_cfg = load_yaml_file(paths.config_dir / "custom_agents.yaml")
     agents_map = custom_cfg.get("agents", {})
@@ -2761,6 +2761,26 @@ def omp_project_config_preflight(
     )
 
 
+def cursor_agent_project_config_preflight(
+    work_dir: Path, *, paths: OhBrosPaths | None = None, machine_cfg: dict[str, Any] | None = None,
+    agent_id: str = "cursor-agent",
+) -> tuple[FailureKind, str] | None:
+    if agent_id != "cursor-agent":
+        return None
+    root = work_dir / ".cursor"
+    if not ((root / "mcp.json").exists() or (root / "hooks.json").exists()):
+        return None
+    if machine_cfg is None:
+        machine_cfg = load_yaml_file((paths or resolve_paths()).config_dir / "machine.yaml")
+    config = machine_cfg.get("cursor_agent")
+    if isinstance(config, dict) and config.get("allow_project_config") is True:
+        return None
+    return (
+        FailureKind.PERMISSION_BLOCKED,
+        "Repository Cursor Agent hooks or MCP config require cursor_agent.allow_project_config in machine.yaml.",
+    )
+
+
 def _session_has_write_provenance(ledger: Ledger, task_row: dict[str, Any], session_id: str) -> bool:
     """Return True if `task_row` or any ledger task bound to `session_id` ran with WRITE access (fail-closed)."""
     if task_row.get("worktree_path"):
@@ -3623,10 +3643,10 @@ def _run_claimed_attempt(
     acp_fallback_reason = ""
     adapter_kind = agent.adapter or agent.agent_id
     resume_access = brief.access
-    if adapter_kind == "kimi-code" and resume_sid and is_read_only:
+    session_label = {"kimi-code": "A Kimi", "omp": "An omp", "cursor-agent": "A cursor-agent"}.get(adapter_kind)
+    if session_label and resume_sid and is_read_only:
         # A retained worktree belongs to a write attempt. A caller-supplied
-        # session outside this task's ledger binding also lacks read-only provenance
-        # for CLI `-S` resume (which cannot attach `--agent-file`).
+        # session outside this task's ledger binding also lacks read-only provenance.
         if task_row.get("worktree_path") or resume_sid != task_row.get("session_id"):
             resume_access = AccessMode.WRITE
 
@@ -3731,15 +3751,18 @@ def _run_claimed_attempt(
         blocked = omp_project_config_preflight(ws.work_dir, paths=paths, agent_id=adapter_kind)
         if blocked:
             return reject_invocation(*blocked)
+        blocked = cursor_agent_project_config_preflight(ws.work_dir, paths=paths, agent_id=adapter_kind)
+        if blocked:
+            return reject_invocation(*blocked)
         if (
-            adapter_kind == "kimi-code"
+            session_label
             and resume_sid
             and is_read_only
             and _session_has_write_provenance(ledger, task_row, resume_sid)
         ):
             return reject_invocation(
                 FailureKind.PERMISSION_BLOCKED,
-                "A Kimi write session cannot resume with read-only access.",
+                f"{session_label} write session cannot resume with read-only access.",
             )
         if use_decoupled_leases:
             chan_slot, chan_waited_s = _wait_for_channel_lease(
