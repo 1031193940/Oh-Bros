@@ -612,10 +612,12 @@ def _iter_context_texts_git_per_file(
                 if state is not None:
                     state["truncated"] = True  # remaining unread paths were never scanned
                 return  # shared batch fallback budget exhausted
-        text, _ = _read_context_text_git(
+        text, file_truncated = _read_context_text_git(
             root, git_ref, rel, max_bytes=max_bytes, timeout_s=timeout_s, state=state,
         )
         if text is not None:
+            if file_truncated and state is not None:
+                state["truncated"] = True
             yield rel, text
 
 
@@ -689,11 +691,13 @@ def _iter_context_texts_git_batch(
                     if state is not None:
                         state["truncated"] = True  # this and every later path were never scanned
                     return
-                text, _ = _read_context_text_git(
+                text, file_truncated = _read_context_text_git(
                     root, git_ref, rel, max_bytes=limit, timeout_s=remaining, state=state,
                 )
                 processed.add(rel)
                 if text is not None:
+                    if file_truncated and state is not None:
+                        state["truncated"] = True
                     yield rel, text
                 continue
             # Flush per request: never fill the input pipe while git is blocked writing a large blob.
@@ -736,6 +740,8 @@ def _iter_context_texts_git_batch(
             data = b"".join(chunks)
             if _is_probably_binary(data):
                 continue
+            if size > limit and state is not None:
+                state["truncated"] = True
             yield rel, data[:limit].decode("utf-8", errors="replace")
         stdin.close()
         ok = proc.wait(timeout=_GIT_BATCH_TIMEOUT_S) == 0 and not timed_out
@@ -979,7 +985,9 @@ def _scan_context_reverse_callers(
             for rel in sorted(safe_files):
                 if Path(rel).suffix.lower() not in _CALLER_SUFFIXES:
                     continue
-                safe_text, _ = _read_context_text_safe(root, root_resolved, rel)
+                safe_text, safe_truncated = _read_context_text_safe(root, root_resolved, rel)
+                if safe_text is not None and safe_truncated:
+                    truncated = True
                 if safe_text and _scan(rel, safe_text):
                     break
     finally:

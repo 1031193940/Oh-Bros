@@ -560,6 +560,24 @@ def test_stop_line_count_diffs_symlink_leaf_at_its_own_path(tmp_path: Path) -> N
     assert hooks_cmd._count_git_changed_lines([str(tracked)], str(repo), repo_top=repo) > 50
 
 
+@pytest.mark.skipif(os.name == "nt" or shutil.which("git") is None, reason="literal backslash is a POSIX filename char")
+def test_stop_line_count_preserves_literal_backslash_posix_filename(tmp_path: Path) -> None:
+    from oh_bros import hooks_cmd
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+    source = repo / "src" / r"a\b.py"  # one literal filename, not a directory separator
+    source.parent.mkdir()
+    source.write_text("x = 1\n", encoding="utf-8")
+    options = ["-c", "user.name=Spec", "-c", "user.email=spec@example.invalid", "-c", "commit.gpgsign=false"]
+    subprocess.run(["git", *options, "add", "."], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", *options, "commit", "-m", "seed"], cwd=repo, check=True, capture_output=True)
+    source.write_text("x = 1\n" * 60, encoding="utf-8")
+
+    assert hooks_cmd._count_git_changed_lines([str(source)], str(repo), repo_top=repo) > 50
+
+
 def test_hook_shim_posix_keeps_backslashes_and_rejects_prefix_lib(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -844,7 +844,12 @@ class WorktreePool:
         for ex in _KEEP_EXCLUDES:
             clean_args.extend(["-e", ex])
         r2 = _run_git(wt, clean_args)
-        return r2.returncode == 0
+        if r2.returncode != 0:
+            return False
+        # `git clean` does not descend into an initialized submodule, so a dirty submodule survives both
+        # commands above. Never stamp such a slot clean: release destroys it instead of pooling it.
+        r3 = _run_git(wt, ["status", "--porcelain", "--untracked-files=no", "--ignore-submodules=none"])
+        return r3.returncode == 0 and not (r3.stdout or "").strip()
 
     def _destroy_worktree(self, repo_root: Path, work_dir: Path) -> None:
         _run_git(repo_root, ["worktree", "remove", "--force", str(work_dir)])

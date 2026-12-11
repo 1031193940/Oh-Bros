@@ -384,3 +384,39 @@ def test_iter_batch_preserves_exact_order_for_crlf_deferred_paths(
     assert [rel for rel, _ in out] == paths  # deferred paths keep their exact sorted slot
     assert [rel for rel, _ in reads] == ["a\rb.py", "m.py", "c\nd.py", "q.py"]
     assert reads[-1][1] <= reads[0][1]  # one shared deadline across deferred/fallback reads
+
+
+def test_oversized_blob_and_text_set_truncated_on_batch_and_per_file_scans(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init")
+    _git(repo, "config", "user.name", "Spec")
+    _git(repo, "config", "user.email", "spec@example.invalid")
+    _git(repo, "config", "core.autocrlf", "false")
+    _git(repo, "config", "commit.gpgsign", "false")
+    (repo / "big.py").write_text("x = 1\n" * 10, encoding="utf-8", newline="\n")
+    _commit(repo, "seed")
+
+    batch_state: dict[str, bool] = {}
+    batch = dict(review._iter_context_texts_git_batch(repo, "HEAD", ["big.py"], max_bytes=10, state=batch_state))
+    assert len(batch["big.py"]) == 10 and batch_state["truncated"] is True
+
+    per_file_state: dict[str, bool] = {}
+    per_file = list(
+        review._iter_context_texts_git_per_file(repo, "HEAD", ["big.py"], max_bytes=10, state=per_file_state)
+    )
+    assert len(per_file[0][1]) == 10 and per_file_state["truncated"] is True
+
+    (tmp_path / "caller.py").write_text("value(1)\n" * 20, encoding="utf-8")
+    real_read = review._read_context_text_safe
+
+    def read_small(root: Path, root_resolved: Path, rel: str, *, max_bytes: int = 512 * 1024):
+        return real_read(root, root_resolved, rel, max_bytes=10)
+
+    monkeypatch.setattr(review, "_read_context_text_safe", read_small)
+    callers, truncated = review._scan_context_reverse_callers(
+        tmp_path, tmp_path.resolve(), [{"name": "value", "file": "a.py", "line": 1}], ["caller.py"],
+    )
+    assert callers and truncated is True

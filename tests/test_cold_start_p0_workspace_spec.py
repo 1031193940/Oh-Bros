@@ -148,6 +148,7 @@ def test_hydrate_stamp_caches_editable_and_env_walk_and_warm_hit_skips_both(
     verify_calls: list[Path] = []
     collect_calls: list[Path] = []
 
+    monkeypatch.setattr(hydrate, "resolve_paths", lambda: SimpleNamespace(cache_dir=tmp_path / "cache"))
     monkeypatch.setattr(hydrate.shutil, "which", lambda name: "fixture-uv" if name == "uv" else None)
 
     def sync(argv: list[str], *, cwd: Path, **kwargs: object) -> subprocess.CompletedProcess[str]:
@@ -161,9 +162,12 @@ def test_hydrate_stamp_caches_editable_and_env_walk_and_warm_hit_skips_both(
 
     real_collect = hydrate._collect_env_reparse_info
 
-    def collect(work_dir: Path) -> tuple[dict[str, str], dict[str, dict[str, object]]]:
-        collect_calls.append(work_dir)
-        return real_collect(work_dir)
+    def collect(
+        work_dir: Path, env_dirs: tuple[str, ...] = hydrate._HYDRATED_ENV_DIRS,
+    ) -> tuple[dict[str, str], dict[str, dict[str, object]]]:
+        if env_dirs == hydrate._HYDRATED_ENV_DIRS:
+            collect_calls.append(work_dir)
+        return real_collect(work_dir, env_dirs=env_dirs)
 
     monkeypatch.setattr(hydrate, "verify_python_editable_root", verify)
     monkeypatch.setattr(hydrate, "_collect_env_reparse_info", collect)
@@ -175,9 +179,12 @@ def test_hydrate_stamp_caches_editable_and_env_walk_and_warm_hit_skips_both(
     assert verify_calls == [work] and len(collect_calls) == 1
     stamp = json.loads((work / ".venv/.oh-bros-hydrate.stamp").read_text(encoding="utf-8"))
     assert stamp["editable_root_verified"] is True
-    assert stamp["allowed_reparse"] == []
-    assert stamp["allowed_reparse_targets"] == {}
-    assert stamp["allowed_reparse_target_identities"] == {}
+    # The worker-writable stamp stays compact; full link metadata lives only in Hub trust.
+    assert set(stamp).isdisjoint({"allowed_reparse", "allowed_reparse_targets", "allowed_reparse_target_identities"})
+    trust = json.loads(hydrate._hydrate_trust_path(work).read_text(encoding="utf-8"))
+    assert trust["editable_root_verified"] is True
+    assert trust["allowed_reparse_targets"] == {}
+    assert trust["allowed_reparse_target_identities"] == {}
 
     warm = hydrate.hydrate_workspace(**args)
     assert warm.ok
@@ -555,6 +562,29 @@ def test_hydrate_filters_links_per_fresh_env_dir_and_hub_trust(
     assert "node_modules/borrowed" not in trust["allowed_reparse_targets"]
 
 
+def test_hydrate_uv_sync_does_not_authorize_pre_existing_external_venv_link(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    work = _fake_python_workspace(tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    _directory_link(work / ".venv/site-packages/borrowed", outside)
+    monkeypatch.setattr(hydrate, "resolve_paths", lambda: SimpleNamespace(cache_dir=tmp_path / "cache"))
+    monkeypatch.setattr(hydrate.shutil, "which", lambda name: "fixture-uv" if name == "uv" else None)
+    monkeypatch.setattr(hydrate, "_run_cmd", lambda argv, *, cwd, **kw: subprocess.CompletedProcess(argv, 0, "", ""))
+    monkeypatch.setattr(hydrate, "verify_python_editable_root", lambda *a, **kw: (True, "ok"))
+
+    result = hydrate.hydrate_workspace(
+        work_dir=work, project_root=work, attempt_dir=tmp_path / "attempt", read_only=False,
+        contract=ProjectContract(),
+    )
+
+    assert result.ok and "python:uv_sync" in result.steps_run
+    assert ".venv/site-packages/borrowed" not in result.allowed_reparse_targets
+    trust = json.loads(hydrate._hydrate_trust_path(work).read_text(encoding="utf-8"))
+    assert ".venv/site-packages/borrowed" not in trust["allowed_reparse_targets"]
+
+
 # ── P0-5: isolation scan fast-path ─────────────────────────────────────────
 
 
@@ -666,6 +696,25 @@ def test_pool_reset_pins_hooks_path_and_skips_redundant_hard_reset(
         "-c", f"core.hooksPath={os.devnull}", "checkout", "--force", "--detach", "base",
     ]
     assert calls[1][:2] == ["clean", "-ffdx"]
+    assert all("reset" not in args for args in calls)
+
+
+def test_pool_reset_rejects_dirty_initialized_submodule(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[list[str]] = []
+
+    def fake_git(cwd: Path, args: list[str], timeout: float = 30.0) -> subprocess.CompletedProcess[str]:
+        calls.append(args)
+        # `git clean` leaves initialized submodule working trees alone; status must catch the dirt.
+        if "status" in args:
+            return subprocess.CompletedProcess(args, 0, " M deps/submodule\0", "")
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    monkeypatch.setattr(worktree_pool, "_run_git", fake_git)
+    pool = worktree_pool.WorktreePool()
+    assert pool._reset_pooled_worktree(tmp_path / "slot", "base") is False
+    assert calls[2] == ["status", "--porcelain", "--untracked-files=no", "--ignore-submodules=none"]
     assert all("reset" not in args for args in calls)
 
 
@@ -1101,6 +1150,65 @@ def test_hydrate_editable_trust_invalidated_when_generated_module_deleted(tmp_pa
     gen.unlink()  # simulate `git clean -ffdx` at the same HEAD + .venv + .pth
     after_clean = hydrate.hydrate_workspace(**args)
     assert not after_clean.ok and after_clean.editable_probe_ran and len(probe_calls) == 2
+
+
+def test_hydrate_editable_trust_invalidated_when_raw_alias_is_deleted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    work = _fake_python_workspace(tmp_path)
+    package = work / "src" / "alias_pkg"
+    package.mkdir(parents=True)
+    put(package / "__init__.py", "VALUE = 1\n")
+    alias = work / "alias_pkg"
+    _directory_link(alias, package)
+
+    def fake_run(argv: list[str], *, cwd: Path, **kw: object) -> subprocess.CompletedProcess[str]:
+        rec = {
+            "raw_locations": [os.path.abspath(alias)],
+            "locations": [os.path.realpath(package)],
+            "error": None,
+        }
+        out = hydrate._PROBE_MARKER + repr(
+            {"prefix": os.path.realpath(work / ".venv"), "packages": {"alias_pkg": rec}}
+        )
+        return subprocess.CompletedProcess(argv, 0, out + "\n", "")
+
+    monkeypatch.setattr(hydrate, "_run_cmd", fake_run)
+    assert hydrate.verify_python_editable_root(work, "alias_pkg")[0] is True
+    sources = hydrate._LAST_EDITABLE_PROBE_SOURCES.result["sources"]
+    assert sources == [{"path": os.path.realpath(package), "raw_path": str(alias), "is_dir": True}]
+    trust = {"editable_packages": ["alias_pkg"], "editable_verified_sources": sources}
+    assert hydrate._editable_verified_sources_valid(work, "alias_pkg", trust) is True
+
+    if os.name == "nt":
+        os.rmdir(alias)
+    else:
+        alias.unlink()
+    assert hydrate._editable_verified_sources_valid(work, "alias_pkg", trust) is False
+
+
+def test_hydrate_local_stamp_stays_compact_while_hub_trust_keeps_full_link_maps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    work, cfg = _fake_python_workspace(tmp_path), ProjectContract()
+    monkeypatch.setattr(hydrate, "resolve_paths", lambda: SimpleNamespace(cache_dir=tmp_path / "cache"))
+    targets = {f".venv/site-packages/link_{i}": "C:/outside/" + "x" * 400 for i in range(80)}
+    identities = {
+        rel: {"target_realpath": target, "target_dev": 1, "target_ino": i, "target_is_dir": True}
+        for i, (rel, target) in enumerate(targets.items())
+    }
+    hydrate._write_hydrate_stamp(
+        work, cfg, editable_root_verified=True, env_reparse_info=(targets, identities),
+    )
+
+    stamp_path = work / ".venv/.oh-bros-hydrate.stamp"
+    stamp = json.loads(stamp_path.read_text(encoding="utf-8"))
+    assert stamp_path.stat().st_size < 65536
+    assert hydrate._read_hydrate_stamp(work, cfg) is not None
+    assert set(stamp).isdisjoint({"allowed_reparse", "allowed_reparse_targets", "allowed_reparse_target_identities"})
+    trust = json.loads(hydrate._hydrate_trust_path(work).read_text(encoding="utf-8"))
+    assert trust["allowed_reparse_targets"] == targets
+    assert trust["allowed_reparse_target_identities"] == identities
 
 
 def test_read_hydrate_stamp_rejects_oversized_stamp_file(tmp_path: Path) -> None:

@@ -249,11 +249,15 @@ def _write_hydrate_stamp(
         editable_root_verified=editable_root_verified,
         env_reparse_info=env_reparse_info,
     )
-    write_text_atomic(stamp, json.dumps(payload, indent=2, ensure_ascii=False))
+    core_keys = ("lockfile_digest", "work_dir", "python_version", "venv_manifest_digest", "contract_digest")
+    # Keep the worker-writable local stamp compact (it is capped at 64 KiB on read). The full link
+    # metadata lives only in the Hub-owned trust record, which is read without that cap.
+    local_payload = {key: payload[key] for key in core_keys}
+    local_payload["editable_root_verified"] = payload["editable_root_verified"]
+    write_text_atomic(stamp, json.dumps(local_payload, indent=2, ensure_ascii=False))
     trust_path = _hydrate_trust_path(work_dir)
     if is_path_within(trust_path, work_dir):
         return  # never write Hub trust records inside a worker-writable worktree
-    core_keys = ("lockfile_digest", "work_dir", "python_version", "venv_manifest_digest", "contract_digest")
     trust: dict[str, Any] = {
         "core_digest": _hydrate_core_digest({key: payload[key] for key in core_keys}),
         "editable_root_verified": bool(payload["editable_root_verified"]),
@@ -763,6 +767,7 @@ _PROBE_SCRIPT = (
     "        locs = list(spec.submodule_search_locations or [])\n"
     "        if spec.origin and os.path.isabs(spec.origin):\n"
     "            locs.insert(0, spec.origin)\n"
+    "        rec['raw_locations'] = [os.path.abspath(p) for p in locs]\n"
     "        rec['locations'] = [os.path.realpath(p) for p in locs]\n"
     "    res['packages'][name] = rec\n"
     f"print({_PROBE_MARKER!r} + ascii(res))\n"
@@ -833,6 +838,10 @@ def verify_python_editable_root(
     for pkg in pkgs:
         rec = data.get("packages", {}).get(pkg) or {}
         locations = [str(x) for x in rec.get("locations") or []]
+        raw_locations = [str(x) for x in rec.get("raw_locations") or locations]
+        if len(raw_locations) != len(locations):
+            unverifiable_source = True
+            raw_locations = locations
         if rec.get("error") or not locations:
             missing.append(f"{pkg} ({rec.get('error') or 'no location'})")
             continue
@@ -843,8 +852,11 @@ def verify_python_editable_root(
                 f"FALSE-GREEN GUARD TRIGGERED: package '{pkg}' imported from '{outside[0]}' "
                 f"which is OUTSIDE worktree '{resolved_work}'! Never share main repo .venv.",
             )
-        for loc in locations:
-            key = _norm(loc)
+        for raw_loc, loc in zip(raw_locations, locations):
+            if os.path.normcase(os.path.realpath(raw_loc)) != os.path.normcase(loc):
+                unverifiable_source = True
+                continue
+            key = (_norm(loc), os.path.normcase(raw_loc))
             if key in seen_sources:
                 continue
             seen_sources.add(key)
@@ -854,7 +866,9 @@ def verify_python_editable_root(
                 unverifiable_source = True
                 continue
             if not _is_reparse_stat(st) and (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)):
-                verified_sources.append({"path": loc, "is_dir": stat.S_ISDIR(st.st_mode)})
+                verified_sources.append(
+                    {"path": loc, "raw_path": raw_loc, "is_dir": stat.S_ISDIR(st.st_mode)}
+                )
             else:
                 unverifiable_source = True
         resolved.append(f"{pkg} -> {locations[0]}")
@@ -889,9 +903,16 @@ def _editable_verified_sources_valid(work_dir: Path, package_name: str | None, t
     except OSError:
         return False
     for entry in cached_sources:
-        if not isinstance(entry, dict) or not isinstance(entry.get("path"), str) or not entry["path"] or not isinstance(entry.get("is_dir"), bool):
+        if (
+            not isinstance(entry, dict)
+            or not isinstance(entry.get("path"), str)
+            or not entry["path"]
+            or not isinstance(entry.get("raw_path"), str)
+            or not entry["raw_path"]
+            or not isinstance(entry.get("is_dir"), bool)
+        ):
             return False
-        p, is_dir = Path(entry["path"]), entry["is_dir"]
+        p, raw_p, is_dir = Path(entry["path"]), Path(entry["raw_path"]), entry["is_dir"]
         try:
             if not p.is_absolute() or not is_path_within(p, work_real) or _has_reparse_component_inside(work_real, p):
                 return False
@@ -899,6 +920,19 @@ def _editable_verified_sources_valid(work_dir: Path, package_name: str | None, t
             if stat.S_ISLNK(st.st_mode) or is_reparse_or_symlink(p) or not is_path_within(os.path.realpath(p), work_real):
                 return False
             if (not stat.S_ISDIR(st.st_mode)) if is_dir else (not stat.S_ISREG(st.st_mode)):
+                return False
+            if (
+                not raw_p.is_absolute()
+                or not (
+                    is_path_within(raw_p, work_real)
+                    or is_path_within(raw_p, Path(os.path.abspath(work_dir)))
+                )
+            ):
+                return False
+            st_raw = os.stat(raw_p)
+            if (not stat.S_ISDIR(st_raw.st_mode)) if is_dir else (not stat.S_ISREG(st_raw.st_mode)):
+                return False
+            if os.path.normcase(os.path.realpath(raw_p)) != os.path.normcase(str(p)):
                 return False
         except (OSError, ValueError):
             return False
@@ -1019,11 +1053,13 @@ def _cached_env_links_valid(work_dir: Path, raw_targets: dict[Any, Any]) -> bool
     return True
 
 
-def _collect_env_reparse_info(work_dir: Path) -> tuple[dict[str, str], dict[str, dict[str, Any]]]:
+def _collect_env_reparse_info(
+    work_dir: Path, env_dirs: tuple[str, ...] = _HYDRATED_ENV_DIRS,
+) -> tuple[dict[str, str], dict[str, dict[str, Any]]]:
     """Record normalized link targets and final target identities inside real hydrated env dirs."""
     recorded: dict[str, str] = {}
     identities: dict[str, dict[str, Any]] = {}
-    for env_name in _HYDRATED_ENV_DIRS:
+    for env_name in env_dirs:
         env_dir = work_dir / env_name
         if not env_dir.is_dir() or is_reparse_or_symlink(env_dir):
             continue
@@ -1132,6 +1168,10 @@ def hydrate_workspace(
     trust_data: dict[str, Any] | None = None
     py_hydration_active = False
     warm_hit = False
+    pre_venv_targets: dict[str, str] = {}
+    pre_venv_identities: dict[str, dict[str, Any]] = {}
+    pre_node_targets: dict[str, str] = {}
+    pre_node_identities: dict[str, dict[str, Any]] = {}
 
     if hcfg.mode == "none":
         return result
@@ -1186,6 +1226,9 @@ def hydrate_workspace(
                                 {str(k): dict(v) for k, v in raw_identities.items() if isinstance(v, dict)},
                             )
                 else:
+                    pre_venv_targets, pre_venv_identities = _collect_env_reparse_info(
+                        work_dir, env_dirs=(".venv",)
+                    )
                     sync_env = build_isolated_env(work_dir=work_dir, project_root=project_root)
                     try:
                         args = [uv_bin, "sync", *hcfg.python.extra_args]
@@ -1325,6 +1368,9 @@ def hydrate_workspace(
                                         }
                                     )
             elif not os.path.lexists(wt_nm):
+                pre_node_targets, pre_node_identities = _collect_env_reparse_info(
+                    work_dir, env_dirs=("node_modules",)
+                )
                 if node_strat == "pnpm_offline" or (node_strat == "auto" and has_pnpm):
                     pnpm = shutil.which("pnpm")
                     if pnpm:
@@ -1445,19 +1491,36 @@ def hydrate_workspace(
             or any(step.startswith("node:") for step in result.steps_run)
             or bool(hcfg.custom_commands)
         )
-        fresh_env_dirs = {
-            ".venv": "python:uv_sync" in result.steps_run,
-            "node_modules": any(step.startswith("node:") for step in result.steps_run),
-        }
+        venv_installed = "python:uv_sync" in result.steps_run
+        node_installed = any(step.startswith("node:") for step in result.steps_run)
         recorded_targets = (trust_data or {}).get("allowed_reparse_targets")
         recorded_identities = (trust_data or {}).get("allowed_reparse_target_identities")
         recorded_targets = recorded_targets if isinstance(recorded_targets, dict) else {}
         recorded_identities = recorded_identities if isinstance(recorded_identities, dict) else {}
         for rel in list(env_targets) if hydration_active else []:
-            if fresh_env_dirs.get(rel.split("/", 1)[0], False):
-                continue
             ident = env_identities.get(rel)
             if ident is None:
+                continue
+            in_venv = rel == ".venv" or rel.startswith(".venv/")
+            in_node = rel == "node_modules" or rel.startswith("node_modules/")
+            # An install step proves only links whose target/identity it actually changed. A pre-existing
+            # external link left by a crashed borrower must not be laundered by an unrelated `uv sync`.
+            fresh_install_link = (
+                in_venv
+                and venv_installed
+                and (
+                    pre_venv_targets.get(rel) != env_targets[rel]
+                    or pre_venv_identities.get(rel) != ident
+                )
+            ) or (
+                in_node
+                and node_installed
+                and (
+                    pre_node_targets.get(rel) != env_targets[rel]
+                    or pre_node_identities.get(rel) != ident
+                )
+            )
+            if fresh_install_link:
                 continue
             # Custom commands may authorize only links they created/changed; a read-only command
             # (e.g. `echo ok`) must never vouch for untouched pre-existing external links.

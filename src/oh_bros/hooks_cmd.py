@@ -1189,7 +1189,9 @@ def _count_git_changed_lines(
             file_norm = os.path.normcase(leaf)
             if os.path.commonpath([file_norm, repo_top_norm]) != repo_top_norm:
                 continue
-            rel = os.path.relpath(leaf, repo_top_real).replace("\\", "/")
+            rel = os.path.relpath(leaf, repo_top_real)
+            if os.name == "nt":
+                rel = rel.replace("\\", "/")
             if not rel or rel in (".", "..") or rel.startswith("../"):
                 continue
         except (OSError, ValueError):
@@ -1203,7 +1205,8 @@ def _count_git_changed_lines(
         return 0
 
     diff_args = [
-        "-c", "core.quotePath=false", "diff", "--numstat", "-z", "--ignore-cr-at-eol", "--no-renames",
+        "--literal-pathspecs", "-c", "core.quotePath=false",
+        "diff", "--numstat", "-z", "--ignore-cr-at-eol", "--no-renames",
     ]
     stop_floor = _STOP_FAST_PATH_LINE_LIMIT + 1
     try:
@@ -1252,14 +1255,14 @@ def _count_git_changed_lines(
     try:
         tracked_res = _run_git_stop(
             repo_top,
-            ["-c", "core.quotePath=false", "ls-files", "-z", "--", *pathspecs],
+            ["--literal-pathspecs", "-c", "core.quotePath=false", "ls-files", "-z", "--", *pathspecs],
         )
     except (OSError, subprocess.SubprocessError):
         tracked_res = None
 
     if tracked_res is not None and tracked_res.returncode == 0:
         tracked_set = {
-            os.path.normcase(p.replace("\\", "/"))
+            os.path.normcase(p.replace("\\", "/") if os.name == "nt" else p)
             for p in (tracked_res.stdout or "").split("\0")
             if p
         }
