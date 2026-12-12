@@ -51,8 +51,9 @@ class ClaudeCodeAdapter:
     agent_id = "claude-code"
 
     def __init__(self) -> None:
-        # `result` carries session totals; avoid double-counting when assistant messages already reported usage.
-        self._assistant_usage_seen = False
+        # Stateless by design: `runner._extract_round_usage` deduplicates per round, so no
+        # cross-round/instance state can leak between resumed sessions.
+        pass
 
     def build_invocation(
         self,
@@ -151,10 +152,9 @@ class ClaudeCodeAdapter:
             if not isinstance(usage_raw, dict):
                 msg = obj.get("message")
                 usage_raw = msg.get("usage") if isinstance(msg, dict) else None
-            # Prefer per-assistant usage when present; `result` is the aggregate fallback for a silent round.
-            usage = (None, None, None, None) if self._assistant_usage_seen else _claude_usage(usage_raw)
-            self._assistant_usage_seen = False
-            total_in, cached_in, total_out, reasoning_out = usage
+            # Emit normalized usage unconditionally; the runner deduplicates it against assistant
+            # usage within the same round, so no state is needed here.
+            total_in, cached_in, total_out, reasoning_out = _claude_usage(usage_raw)
             return NormalizedEvent(
                 kind="error" if is_err else "final",
                 session_id=str(sid) if sid else None,
@@ -171,8 +171,6 @@ class ClaudeCodeAdapter:
             content = msg.get("content", []) if isinstance(msg, dict) else []
             usage_raw = msg.get("usage") if isinstance(msg, dict) else None
             total_in, cached_in, total_out, reasoning_out = _claude_usage(usage_raw)
-            if any(value is not None for value in (total_in, cached_in, total_out, reasoning_out)):
-                self._assistant_usage_seen = True
             if isinstance(content, list):
                 tool_blocks = [
                     block for block in content
@@ -211,6 +209,16 @@ class ClaudeCodeAdapter:
                         output_tokens=total_out,
                         reasoning_output_tokens=reasoning_out,
                     )
+            # Thinking-only / empty assistant frame: still report its usage.
+            return NormalizedEvent(
+                kind="other",
+                session_id=str(sid) if sid else None,
+                raw=obj,
+                input_tokens=total_in,
+                cached_input_tokens=cached_in,
+                output_tokens=total_out,
+                reasoning_output_tokens=reasoning_out,
+            )
 
         if ev_type == "user":
             msg = obj.get("message", {})

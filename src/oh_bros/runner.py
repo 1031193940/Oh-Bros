@@ -2420,13 +2420,79 @@ def _extract_round_usage(
                 continue
             usage = raw.get("usage")
             if isinstance(usage, dict):
-                in_tok = _usage_int(usage, "input_tokens") or in_tok
-                cached_tok = _usage_int(usage, "cached_input_tokens") or cached_tok
-                out_tok = _usage_int(usage, "output_tokens") or out_tok
-                reasoning_tok = _usage_int(usage, "reasoning_output_tokens") or reasoning_tok
+                value = _usage_int(usage, "input_tokens")
+                if value is not None:
+                    in_tok = value
+                value = _usage_int(usage, "cached_input_tokens")
+                if value is not None:
+                    cached_tok = value
+                value = _usage_int(usage, "output_tokens")
+                if value is not None:
+                    out_tok = value
+                value = _usage_int(usage, "reasoning_output_tokens")
+                if value is not None:
+                    reasoning_tok = value
                 rc = raw.get("total_cost_usd", usage.get("cost_usd"))
                 if isinstance(rc, (int, float)) and not isinstance(rc, bool):
                     cost_usd = float(rc)
+        return in_tok, cached_tok, out_tok, reasoning_tok, cost_usd
+
+    if adapter_kind == "claude-code":
+        # The adapter is stateless and always emits `result` usage, so round-level dedup lives here:
+        # if ANY non-final assistant frame reported usage, `result` is an aggregate duplicate.
+        def _has_normalized(ev: NormalizedEvent) -> bool:
+            return any(
+                value is not None
+                for value in (
+                    ev.input_tokens,
+                    ev.cached_input_tokens,
+                    ev.output_tokens,
+                    ev.reasoning_output_tokens,
+                )
+            )
+
+        assistant_usage_seen = any(
+            ev.kind not in ("final", "error")
+            and (ev.raw or {}).get("type") != "result"
+            and _has_normalized(ev)
+            for ev in events
+        )
+        for ev in events:
+            raw = ev.raw or {}
+            is_result = raw.get("type") == "result" or ev.kind in ("final", "error")
+            if is_result and assistant_usage_seen:
+                continue
+            if _has_normalized(ev):
+                if ev.input_tokens is not None:
+                    in_tok = (in_tok or 0) + ev.input_tokens
+                if ev.cached_input_tokens is not None:
+                    cached_tok = (cached_tok or 0) + ev.cached_input_tokens
+                if ev.output_tokens is not None:
+                    out_tok = (out_tok or 0) + ev.output_tokens
+                if ev.reasoning_output_tokens is not None:
+                    reasoning_tok = (reasoning_tok or 0) + ev.reasoning_output_tokens
+                if ev.cost_usd is not None:
+                    cost_usd = (cost_usd or 0.0) + ev.cost_usd
+                continue
+            if not is_result:
+                continue
+            usage = raw.get("usage")
+            if isinstance(usage, dict):
+                ri = _usage_int(usage, "input_tokens")
+                rcached = _usage_int(usage, "cached_input_tokens")
+                ro = _usage_int(usage, "output_tokens")
+                rreason = _usage_int(usage, "reasoning_output_tokens")
+                if ri is not None:
+                    in_tok = (in_tok or 0) + ri
+                if rcached is not None:
+                    cached_tok = (cached_tok or 0) + rcached
+                if ro is not None:
+                    out_tok = (out_tok or 0) + ro
+                if rreason is not None:
+                    reasoning_tok = (reasoning_tok or 0) + rreason
+                rc = raw.get("total_cost_usd", usage.get("cost_usd"))
+                if isinstance(rc, (int, float)) and not isinstance(rc, bool):
+                    cost_usd = (cost_usd or 0.0) + float(rc)
         return in_tok, cached_tok, out_tok, reasoning_tok, cost_usd
 
     if adapter_kind == "deepseek-harness":
@@ -2567,6 +2633,67 @@ def _effective_max_tool_calls(
     return _ROLE_TOOL_CALL_DEFAULTS.get(role, 75)
 
 
+def _post_exit_tool_budget_abort(
+    *,
+    live_guard_aborted: bool,
+    exit_code: int,
+    completed_turn: bool,
+    tool_use_count: int,
+    max_tool_calls: int,
+) -> bool:
+    """Reconcile a budget abort after the child exits: only a LIVE guard kill counts.
+
+    A worker that exits cleanly with a completed turn has finished its work; reaching
+    `max_tool_calls` in that case must never rewrite a healthy attempt into a budget failure.
+    Post-exit counts (and unrelated non-zero exits) are never proof of a budget kill.
+    """
+    if live_guard_aborted:
+        return True
+    return False
+
+
+def _latest_feedback_block(extra_instructions: str) -> str:
+    """Return the text of the LAST `\\n\\n[Feedback]\\n...` block, if any."""
+    text = extra_instructions or ""
+    marker = "\n\n[Feedback]\n"
+    index = text.rfind(marker)
+    if index >= 0:
+        return text[index + len(marker):].strip()
+    stripped = text.strip()
+    prefix = "[Feedback]\n"
+    if stripped.startswith(prefix):
+        return stripped[len(prefix):].strip()
+    return ""
+
+
+def _resolve_resume_feedback(
+    *,
+    feedback: str,
+    brief: TaskBrief,
+    ledger: Ledger,
+    run_id: str,
+    task_id: str,
+) -> str:
+    """Resolve the feedback a resumed turn must deliver: kwarg -> brief block -> latest continue decision."""
+    resolved = (feedback or "").strip()
+    if resolved:
+        return resolved
+    resolved = _latest_feedback_block(brief.extra_instructions)
+    if resolved:
+        return resolved
+    try:
+        decisions = ledger.list_decisions(run_id, task_id=task_id, limit=50)
+    except Exception:
+        return ""
+    for decision in decisions:
+        if str(decision.get("decision") or "").strip().lower() != "continue":
+            continue
+        candidate = str(decision.get("feedback") or "").strip()
+        if candidate:
+            return candidate
+    return ""
+
+
 def _adapter_supports_resume(adapter: Any, agent: AgentRecord, resume_sid: str | None) -> bool:
     """True when this adapter can genuinely continue `resume_sid` inside the same session transcript."""
     if not isinstance(resume_sid, str) or not resume_sid.strip():
@@ -2654,6 +2781,28 @@ def _live_review_target_state(
     return state_id, compute_spec_digest(briefs)
 
 
+def _live_review_target_diff_sha256(*, run_id: str, target: str, ledger: Ledger) -> str:
+    """Current observed `diff_sha256` of a specific review-target task."""
+    try:
+        tasks = ledger.list_tasks(run_id)
+    except Exception:
+        return ""
+    for task in tasks:
+        if str(task.get("task_id")) != target:
+            continue
+        raw = task.get("result_json")
+        if not isinstance(raw, str) or not raw.strip():
+            return ""
+        try:
+            parsed = json.loads(raw)
+        except (TypeError, ValueError):
+            return ""
+        observed = parsed.get("observed") if isinstance(parsed, dict) else None
+        value = observed.get("diff_sha256") if isinstance(observed, dict) else None
+        return value if isinstance(value, str) else ""
+    return ""
+
+
 def _select_blind_review_pack(
     refs: Sequence[Path],
     *,
@@ -2666,8 +2815,18 @@ def _select_blind_review_pack(
     """Pick the newest upstream blind pack whose state/spec still matches the live target."""
     if brief.role != TaskRole.VERIFY_REVIEW or not brief.review_target:
         return None, {}
+    target = str(brief.review_target)
+    if target == "workspace_diff":
+        # A live workspace can change after any cached pack was written; always rebuild.
+        return None, {}
     expected_state, expected_spec = _live_review_target_state(
-        run_id=run_id, target=brief.review_target, ledger=ledger, paths=paths
+        run_id=run_id, target=target, ledger=ledger, paths=paths
+    )
+    is_task_target = target not in ("integration", "workspace_diff")
+    expected_diff = (
+        _live_review_target_diff_sha256(run_id=run_id, target=target, ledger=ledger)
+        if is_task_target
+        else ""
     )
     for ref in reversed(list(refs)):
         if ref.parent != run_dir / "reviews" or not ref.name.startswith("blind-") or not ref.is_file():
@@ -2676,11 +2835,13 @@ def _select_blind_review_pack(
             meta = parse_blind_review_pack_metadata(ref)
         except OSError:
             continue
-        if not meta or meta.get("review_target") != brief.review_target:
+        if not meta or meta.get("review_target") != target:
             continue
         if (meta.get("integration_state_id") or "") != (expected_state or ""):
             continue
         if (meta.get("spec_digest") or "") != expected_spec:
+            continue
+        if is_task_target and (meta.get("diff_sha256") or "") != expected_diff:
             continue
         return ref, meta
     return None, {}
@@ -3947,7 +4108,16 @@ def _run_claimed_attempt(
 
         if use_resume_delta:
             prompt_text = _render_resume_delta_prompt(
-                brief, feedback=feedback, task_id=task_id, attempt=attempt
+                brief,
+                feedback=_resolve_resume_feedback(
+                    feedback=feedback,
+                    brief=brief,
+                    ledger=ledger,
+                    run_id=task_row["run_id"],
+                    task_id=task_id,
+                ),
+                task_id=task_id,
+                attempt=attempt,
             )
         else:
             prompt_text = render_worker_prompt(
@@ -4767,7 +4937,18 @@ def _run_claimed_attempt(
         if io_state is not None and io_state.sandbox_abort:
             sandbox_aborted = True
             sandbox_signature = io_state.last_sandbox_signature
-        if max_tool_calls > 0 and tool_use_count >= max_tool_calls and not tool_budget_aborted:
+        if (
+            max_tool_calls > 0
+            and _post_exit_tool_budget_abort(
+                live_guard_aborted=tool_budget_aborted,
+                exit_code=exit_code,
+                completed_turn=any(
+                    ev.kind in ("final", "message") and bool(ev.text) for ev in events
+                ),
+                tool_use_count=tool_use_count,
+                max_tool_calls=max_tool_calls,
+            )
+        ):
             tool_budget_aborted = True
             tool_budget_detail = (
                 f"tool_call_budget_exceeded: {tool_use_count}/{max_tool_calls} tool calls "
@@ -4966,7 +5147,7 @@ def _run_claimed_attempt(
             )[:400]
         elif not timed_out_reason and tool_budget_aborted:
             tool_degraded = False
-            failure_kind = FailureKind.TOOL_DEGRADED
+            failure_kind = FailureKind.TIMEOUT
             failure_detail = tool_budget_detail[:400]
 
         selfcheck_still_running = False
@@ -5270,6 +5451,10 @@ def _run_claimed_attempt(
         )
 
         if failure_kind in (FailureKind.NONE, FailureKind.LEASE_TIMEOUT):
+            pass
+        elif tool_budget_aborted:
+            # A caller-configured tool budget is not an agent defect; it must never open the
+            # permanent (no-cooldown) mode breaker and brick a healthy agent across runs.
             pass
         elif failure_kind in (FailureKind.TOOL_DEGRADED, FailureKind.SANDBOX_BROKEN):
             breakers.record_failure(

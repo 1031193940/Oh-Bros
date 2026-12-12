@@ -192,6 +192,20 @@ def _stop_max_blocks_total() -> int:
         return _STOP_MAX_BLOCKS_TOTAL
 
 
+def _stop_cap_unblock_message(*, total_blocks: int, total_cap: int) -> str:
+    """Distinguish the short 2-block burst cap from the session-wide ceiling."""
+    if total_blocks >= total_cap:
+        return (
+            f"Oh-Bros Stop hook reached its {total_cap}-block session cap without a fresh passing "
+            "external-family review (oh-bros apply still enforces Release Gate)."
+        )
+    return (
+        f"Oh-Bros Stop hook reached its {_STOP_MAX_BLOCKS}-block burst cap without a fresh passing "
+        f"external-family review; the {total_cap}-block session cap still applies "
+        "(oh-bros apply still enforces Release Gate)."
+    )
+
+
 def _read_session(path: Path) -> dict[str, Any]:
     with suppress(FileNotFoundError, ValueError):
         state = json.loads(path.read_text(encoding="utf-8"))
@@ -1752,9 +1766,8 @@ def handle_stop(payload: dict[str, Any]) -> dict[str, Any]:
                 _write_session(session_path, state)
             return {
                 "decision": "allow",
-                "systemMessage": (
-                    f"Oh-Bros Stop hook reached its {total_cap}-block session cap without a fresh passing "
-                    "external-family review (oh-bros apply still enforces Release Gate)."
+                "systemMessage": _stop_cap_unblock_message(
+                    total_blocks=total_blocks, total_cap=total_cap
                 ),
             }
     return {"decision": "allow"}

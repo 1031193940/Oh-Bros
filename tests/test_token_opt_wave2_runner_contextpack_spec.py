@@ -128,6 +128,40 @@ def test_handoff_effective_mode_never_instructs_clean_base_for_carry_diff(tmp_pa
     assert "Clean baseline" in clean_text
 
 
+def test_precomputed_carry_patch_is_authoritative_and_never_reexported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from oh_bros.workspace import integrator
+
+    paths = SimpleNamespace(runs_dir=tmp_path / "runs")
+    patch = tmp_path / "precomputed-carry.patch"
+    verified = b"diff --git a/src/app.py b/src/app.py\n+verified\n"
+    patch.write_bytes(verified)
+    (tmp_path / "worktree").mkdir()
+    row = {
+        "task_id": "t-precomputed", "attempt": 1, "worktree_path": str(tmp_path / "worktree"),
+        "base_commit_used": "a" * 40,
+        "brief_json": TaskBrief(goal="carry", access=AccessMode.WRITE, write_scope=["src/"]).model_dump_json(),
+    }
+    monkeypatch.setattr(
+        integrator, "export_task_patch_git",
+        lambda *_a, **_kw: pytest.fail("precomputed carry patch must never be re-exported"),
+    )
+    kwargs = dict(
+        run_id="r-precomputed", task_row=row, feedback="continue", handoff_mode="carry_diff",
+        paths=paths, precomputed_carry_patch_path=patch,
+    )
+    first = build_reroute_handoff(**kwargs, unique_token="pre")
+    assert first.carry_patch_path == str(patch) and patch.read_bytes() == verified
+    text = first.handoff_doc_path.read_text(encoding="utf-8")
+    assert "Partial Patch Pre-Applied" in text and "no carry patch is attached" not in text
+
+    row["worktree_path"] = str(tmp_path / "already-cleaned-worktree")
+    second = build_reroute_handoff(**kwargs, unique_token="gone")
+    assert second.carry_patch_path == str(patch) and patch.read_bytes() == verified
+    assert "Partial Patch Pre-Applied" in second.handoff_doc_path.read_text(encoding="utf-8")
+
+
 # ── Runner helper contracts ─────────────────────────────────────────────────
 
 
@@ -165,6 +199,33 @@ def test_resume_delta_prompt_is_compact_and_scope_only() -> None:
     assert "Apply the failing parser test fix." in prompt
     assert "full brief/pack is already in the resumed session transcript" in prompt
     assert "Pre-Hydrated Workspace Context" not in prompt
+
+
+def test_resume_feedback_resolution_prefers_kwarg_then_brief_then_ledger() -> None:
+    brief = TaskBrief(
+        goal="Fix the parser regression",
+        extra_instructions="note\n\n[Feedback]\nfirst pass\n\n[Feedback]\nuse the latest brief feedback",
+    )
+    ledger = SimpleNamespace(list_decisions=lambda *_a, **_kw: [
+        {"decision": "reroute", "feedback": "not a continue"},
+        {"decision": "continue", "feedback": "ledger feedback"},
+    ])
+    resolve = runner._resolve_resume_feedback
+    assert resolve(feedback="explicit", brief=brief, ledger=ledger, run_id="r", task_id="t") == "explicit"
+    assert resolve(feedback="", brief=brief, ledger=ledger, run_id="r", task_id="t") == "use the latest brief feedback"
+    blank = brief.model_copy(update={"extra_instructions": ""})
+    assert resolve(feedback="", brief=blank, ledger=ledger, run_id="r", task_id="t") == "ledger feedback"
+
+
+def test_resume_delta_delivers_feedback_stored_in_brief(lab: Any, worker: Any) -> None:
+    tid = phase1.task(
+        lab, "resume-brief-feedback", files=["core.py"], session_mode="resume",
+        resume_session_id="sid-brief-feedback",
+        extra_instructions="Earlier note\n\n[Feedback]\nApply the orchestrator feedback.",
+    )
+    result = lab.runner.execute_task(tid, paths=lab.paths)
+    assert result.state.value == "succeeded", result.observed.failure_detail
+    assert "Apply the orchestrator feedback." in worker.turns[-1][1]
 
 
 def test_parse_event_line_normalizes_list_and_none() -> None:
@@ -212,6 +273,24 @@ def test_dsh_round_usage_takes_max_of_step_sum_and_final() -> None:
         4,
         0.5,
     )
+
+
+def test_claude_round_usage_dedups_result_after_any_assistant_usage() -> None:
+    usage = {"input_tokens": 100, "cached_input_tokens": 20, "output_tokens": 50}
+    assistant = NormalizedEvent(
+        kind="other", raw={"type": "assistant"},
+        input_tokens=10, cached_input_tokens=2, output_tokens=3, reasoning_output_tokens=1,
+    )
+    result = NormalizedEvent(
+        kind="final", raw={"type": "result", "usage": usage},
+        input_tokens=100, cached_input_tokens=20, output_tokens=50,
+    )
+    # Neither the result's normalized fields nor its raw usage may be added on top.
+    assert runner._extract_round_usage([assistant, result], adapter_kind="claude-code") == (10, 2, 3, 1, None)
+    # A silent round falls back to the result aggregate exactly once, including raw-only frames.
+    assert runner._extract_round_usage([result], adapter_kind="claude-code") == (100, 20, 50, None, None)
+    raw_only = [NormalizedEvent(kind="final", raw={"type": "result", "usage": usage})]
+    assert runner._extract_round_usage(raw_only, adapter_kind="claude-code") == (100, 20, 50, None, None)
 
 
 def _io_state(tmp_path: Path) -> runner._RoundIOState:
@@ -282,6 +361,40 @@ def test_blind_pack_selection_scans_reverse_and_requires_live_state(
     assert runner._select_blind_review_pack(
         [old, newest], run_id="phase1", run_dir=run_dir, brief=brief, ledger=SimpleNamespace(), paths=paths
     ) == (None, {})
+
+
+def test_blind_pack_selection_rebuilds_workspace_diff_and_checks_task_diff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_dir = tmp_path / "runs" / "phase1"
+    reviews = run_dir / "reviews"
+    reviews.mkdir(parents=True)
+
+    def write_pack(name: str, target: str, spec: str, diff_sha: str) -> Path:
+        path = reviews / name
+        path.write_text(
+            f"# Blind Review\nreview_target: {target}\nintegration_state_id: \n"
+            f"spec_digest: {spec}\ndiff_sha256: {diff_sha}\n\n(empty diff)\n",
+            encoding="utf-8",
+        )
+        return path
+
+    paths, ledger = SimpleNamespace(runs_dir=run_dir.parent), SimpleNamespace()
+    select = runner._select_blind_review_pack
+    monkeypatch.setattr(runner, "_live_review_target_state", lambda **_kw: ("", "spec-live"))
+    workspace_brief = TaskBrief(goal="review", role=TaskRole.VERIFY_REVIEW, review_target="workspace_diff")
+    workspace_pack = write_pack("blind-workspace.md", "workspace_diff", "spec-live", "diff-live")
+    assert select([workspace_pack], run_id="phase1", run_dir=run_dir, brief=workspace_brief,
+                  ledger=ledger, paths=paths) == (None, {})
+
+    task_brief = TaskBrief(goal="review", role=TaskRole.VERIFY_REVIEW, review_target="t-target")
+    task_pack = write_pack("blind-task.md", "t-target", "spec-live", "diff-current")
+    monkeypatch.setattr(runner, "_live_review_target_diff_sha256", lambda **_kw: "diff-current")
+    assert select([task_pack], run_id="phase1", run_dir=run_dir, brief=task_brief,
+                  ledger=ledger, paths=paths)[0] == task_pack
+    monkeypatch.setattr(runner, "_live_review_target_diff_sha256", lambda **_kw: "diff-stale")
+    assert select([task_pack], run_id="phase1", run_dir=run_dir, brief=task_brief,
+                  ledger=ledger, paths=paths) == (None, {})
 
 
 # ── Runner integration behavior ─────────────────────────────────────────────
@@ -432,11 +545,25 @@ def test_tool_call_budget_aborts_before_wall_timeout(
     started = time.monotonic()
     result = lab.runner.execute_task(tid, paths=lab.paths)
     elapsed = time.monotonic() - started
-    assert result.state.value == "failed"
-    assert result.observed.failure_kind == FailureKind.TOOL_DEGRADED
+    assert result.state.value == "interrupted"
+    assert result.observed.failure_kind == FailureKind.TIMEOUT
     assert result.observed.failure_detail.startswith("tool_call_budget_exceeded:")
     assert result.observed.tool_use_count >= 2
     assert elapsed < 20.0
+    # A caller-configured budget must never permanently open a mode breaker.
+    assert not any(
+        str(breaker.get("key", "")).startswith("mode:") for breaker in lab.db.list_breakers()
+    )
+
+
+def test_post_exit_tool_budget_reconciliation_only_honors_the_live_guard() -> None:
+    reconcile = runner._post_exit_tool_budget_abort
+    assert reconcile(live_guard_aborted=False, exit_code=0, completed_turn=True,
+                     tool_use_count=9, max_tool_calls=2) is False
+    assert reconcile(live_guard_aborted=False, exit_code=1, completed_turn=False,
+                     tool_use_count=9, max_tool_calls=2) is False
+    assert reconcile(live_guard_aborted=True, exit_code=137, completed_turn=False,
+                     tool_use_count=2, max_tool_calls=2) is True
 
 
 def test_sandbox_three_strikes_aborts_before_wall_timeout(

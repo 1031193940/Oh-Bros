@@ -192,6 +192,9 @@ def test_reroute_resolves_carry_patch_before_handoff_and_dedups_history(
         feedback = kwargs.get("feedback", "")
         summary = f"[Reroute Handoff | mode={mode}] {feedback} latest"
         if mode == "carry_diff":
+            # The already-verified bytes must be handed to the builder, not re-exported.
+            precomputed = kwargs.get("precomputed_carry_patch_path")
+            assert precomputed is not None and Path(precomputed) == patch
             # The patch must already exist when the handoff text is rendered.
             assert patch.is_file() and patch.stat().st_size > 0
             return RerouteHandoff(doc, summary, str(patch))
@@ -270,6 +273,11 @@ def test_stop_hook_total_block_cap_survives_new_edits(
     edit("src/second.py")
     assert hooks_cmd.handle_stop(payload)["decision"] == "continue"
     assert hooks_cmd.handle_stop(payload)["decision"] == "continue"
+
+    burst = hooks_cmd.handle_stop(payload)
+    assert burst["decision"] == "allow"
+    assert "2-block burst cap" in burst["systemMessage"]
+    assert "3-block session cap still applies" in burst["systemMessage"]
 
     state_path = resolve_paths().data_dir / "hook_sessions" / "conv-wave3-total.json"
     state = json.loads(state_path.read_text(encoding="utf-8"))

@@ -3607,6 +3607,9 @@ def oh_bros_decide(
             )
             if prepared_patch is None:
                 final_handoff_mode = "clean_base"
+        precomputed_kwargs: dict[str, Any] = {}
+        if final_handoff_mode == "carry_diff" and prepared_patch is not None:
+            precomputed_kwargs["precomputed_carry_patch_path"] = prepared_patch
         try:
             handoff = build_reroute_handoff(
                 run_id=run_id,
@@ -3617,6 +3620,7 @@ def oh_bros_decide(
                 base_commit=run_row.get("base_commit") if run_row else None,
                 paths=paths,
                 **handoff_kwargs,
+                **precomputed_kwargs,
             )
         except (OSError, ValueError, RuntimeError) as exc:
             return _err(f"Failed to build reroute handoff: {exc}")

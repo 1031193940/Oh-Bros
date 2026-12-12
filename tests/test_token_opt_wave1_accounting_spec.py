@@ -98,6 +98,8 @@ def test_codex_bool_usage_values_are_ignored() -> None:
         {"type": "turn.completed", "usage": {"input_tokens": True, "cached_input_tokens": True}},
     )
     assert event.input_tokens is None and event.cached_input_tokens is None
+    zero = _event(CodexAdapter(), {"type": "turn.completed", "usage": {"input_tokens": 0, "output_tokens": 4}})
+    assert (zero.input_tokens, zero.output_tokens) == (0, 4)
 
 
 def test_dsh_step_usage_adds_cache_read_and_write_to_input() -> None:
@@ -235,16 +237,47 @@ def test_claude_message_usage_and_result_fallback_avoid_double_counting() -> Non
     )
     assert (message.input_tokens, message.cached_input_tokens, message.output_tokens) == (6, 2, 4)
 
-    # The result aggregate is skipped when per-assistant usage was already emitted.
-    suppressed = _event(
+    # The adapter is stateless: a later result frame still carries its normalized usage; the
+    # runner's round-level dedup (not adapter state) prevents double-counting.
+    repeated = _event(
         adapter,
         {"type": "result", "result": "done", "usage": {"input_tokens": 1000, "output_tokens": 500}},
     )
-    assert (suppressed.input_tokens, suppressed.output_tokens) == (None, None)
+    assert (repeated.input_tokens, repeated.output_tokens) == (1000, 500)
 
-    # A later silent round still falls back to the result aggregate.
+    # A later silent round still reports its own usage (no cross-round suppression).
     fallback = _event(adapter, {"type": "result", "usage": {"input_tokens": 1}})
     assert fallback.input_tokens == 1
+
+
+def test_claude_thinking_only_assistant_usage_is_attached_and_never_leaks_state() -> None:
+    adapter = ClaudeCodeAdapter()
+    thinking = _event(
+        adapter,
+        {
+            "type": "assistant",
+            "message": {
+                "content": [{"type": "thinking", "thinking": "considering"}],
+                "usage": {
+                    "input_tokens": 4,
+                    "cache_read_input_tokens": 6,
+                    "output_tokens": 2,
+                    "reasoning_output_tokens": 1,
+                },
+            },
+        },
+    )
+    assert thinking.kind == "other"
+    assert (
+        thinking.input_tokens,
+        thinking.cached_input_tokens,
+        thinking.output_tokens,
+        thinking.reasoning_output_tokens,
+    ) == (10, 6, 2, 1)
+
+    # Reusing the adapter for the next round must not suppress that round's result usage.
+    result = _event(adapter, {"type": "result", "usage": {"input_tokens": 7, "output_tokens": 3}})
+    assert (result.input_tokens, result.output_tokens) == (7, 3)
 
 
 def test_omp_message_end_usage_includes_cache_read_and_write() -> None:
