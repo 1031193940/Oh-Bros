@@ -3593,6 +3593,7 @@ def oh_bros_decide(
                 except (TypeError, ValueError, RecursionError):
                     pass
         final_handoff_mode: Literal["clean_base", "carry_diff"] = safe_handoff_mode
+        prepared_patch: Path | None = None
         if final_handoff_mode == "carry_diff":
             # Resolve and materialize the patch first; the handoff doc must describe the state that
             # the next worker will actually inherit.
@@ -3619,23 +3620,28 @@ def oh_bros_decide(
             )
         except (OSError, ValueError, RuntimeError) as exc:
             return _err(f"Failed to build reroute handoff: {exc}")
-        if final_handoff_mode == "carry_diff" and not handoff.carry_patch_path:
-            # The builder could not attach the preflight patch (e.g. worktree raced away). Rebuild
-            # a truthful clean-base handoff instead of returning carry_diff text with no patch.
-            final_handoff_mode = "clean_base"
-            try:
-                handoff = build_reroute_handoff(
-                    run_id=run_id,
-                    task_row=handoff_task_row,
-                    feedback=feedback,
-                    handoff_mode="clean_base",
-                    effective_handoff_mode="clean_base",
-                    base_commit=run_row.get("base_commit") if run_row else None,
-                    paths=paths,
-                    **handoff_kwargs,
-                )
-            except (OSError, ValueError, RuntimeError) as exc:
-                return _err(f"Failed to build reroute handoff: {exc}")
+        if final_handoff_mode == "carry_diff":
+            if prepared_patch is not None and (norm_handoff == "auto" or not handoff.carry_patch_path):
+                # `auto` MUST publish the single-FD verified bytes; never trust the builder's own
+                # worktree re-export (which could observe a post-verification disk swap).
+                handoff.carry_patch_path = str(prepared_patch)
+            elif not handoff.carry_patch_path:
+                # The builder could not attach the preflight patch (e.g. worktree raced away). Rebuild
+                # a truthful clean-base handoff instead of returning carry_diff text with no patch.
+                final_handoff_mode = "clean_base"
+                try:
+                    handoff = build_reroute_handoff(
+                        run_id=run_id,
+                        task_row=handoff_task_row,
+                        feedback=feedback,
+                        handoff_mode="clean_base",
+                        effective_handoff_mode="clean_base",
+                        base_commit=run_row.get("base_commit") if run_row else None,
+                        paths=paths,
+                        **handoff_kwargs,
+                    )
+                except (OSError, ValueError, RuntimeError) as exc:
+                    return _err(f"Failed to build reroute handoff: {exc}")
         if final_handoff_mode == "clean_base":
             handoff.carry_patch_path = None
         safe_handoff_mode = final_handoff_mode

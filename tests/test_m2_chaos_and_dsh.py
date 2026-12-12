@@ -53,7 +53,7 @@ from oh_bros.execution.watchdog import ActivityWatchdog
 from oh_bros.paths import OhBrosPaths, ensure_dirs, resolve_paths
 from oh_bros.quality.report_parser import parse_claimed_report
 from oh_bros.runner import execute_task
-from oh_bros.storage.artifacts import MCP_MAX_BYTES, cap_mcp_json
+from oh_bros.storage.artifacts import ARTIFACT_MAX_BYTES, ARTIFACT_SAFE_MAX_BYTES, MCP_MAX_BYTES, cap_mcp_json
 from oh_bros.storage.sqlite_ledger import (
     SCHEMA_VERSION,
     ConflictError,
@@ -942,7 +942,7 @@ def test_artifact_rejects_paths_outside_data_dir(
 def test_artifact_inside_data_dir_paginates_utf8_safely(oh_env: OhBrosPaths) -> None:
     art = oh_env.runs_dir / "r-art" / "tasks" / "t-0000000001" / "a1" / "report.md"
     art.parent.mkdir(parents=True)
-    text = "前言\n" + "中" * 2000
+    text = "前言\n" + "中" * 6000
     art.write_bytes(text.encode("utf-8"))
     total = len(text.encode("utf-8"))
 
@@ -960,9 +960,9 @@ def test_artifact_inside_data_dir_paginates_utf8_safely(oh_env: OhBrosPaths) -> 
     offset, seen, pages = 0, 0, 0
     while True:
         raw = mcp_server.oh_bros_artifact(str(art), offset=offset, limit=10**9)
-        assert _nbytes(raw) <= MCP_MAX_BYTES
+        assert _nbytes(raw) <= ARTIFACT_MAX_BYTES
         page = json.loads(raw)
-        assert page["bytes_read"] <= 3200
+        assert page["bytes_read"] <= ARTIFACT_SAFE_MAX_BYTES
         seen += page["bytes_read"]
         pages += 1
         if not page["has_more"]:
@@ -981,7 +981,7 @@ def test_artifact_page_of_json_heavy_file_keeps_content(oh_env: OhBrosPaths) -> 
     art.write_bytes(b'"' * 5000)
     raw = mcp_server.oh_bros_artifact(str(art), offset=0, limit=3200)
     page = json.loads(raw)
-    assert _nbytes(raw) <= MCP_MAX_BYTES
+    assert _nbytes(raw) <= ARTIFACT_MAX_BYTES
     assert page.get("content"), f"page content lost: {page}"
     assert page.get("next_offset") is not None, f"no pagination cursor: {page}"
 

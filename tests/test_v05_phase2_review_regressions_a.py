@@ -519,7 +519,7 @@ def test_caller_truncation_is_reported(tmp_path):
     assert found and truncated and len(found) == blind._MAX_CONTEXT_CALLERS_PER_SYMBOL
 
     rendered, _, context_truncated = blind._build_self_contained_context(
-        root, [("pkg/mod.py", patch)],
+        root, [("pkg/mod.py", patch)], include_callers_and_tests=True,
     )
     assert rendered and context_truncated
 
@@ -538,7 +538,9 @@ def test_pack_header_exposes_caller_truncation(paths, tmp_path):
     put(repo, "caller.py", "".join(f"value_{i} = target({i})\n" for i in range(130)))
     ledger = ledger_for(paths)
     ledger.ensure_run("caller-cap", str(repo))
-    pack = blind.build_blind_review_pack("caller-cap", target="workspace_diff", ledger=ledger, paths=paths)
+    pack = blind.build_blind_review_pack(
+        "caller-cap", target="workspace_diff", ledger=ledger, paths=paths, include_callers_and_tests=True
+    )
     assert pack.context_truncated
     assert "context_truncated: true" in pack.pack_path.read_text(encoding="utf-8")
 
