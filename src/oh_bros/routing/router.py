@@ -7,6 +7,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from oh_bros.adapters.cursor_agent import is_grok_model
 from oh_bros.contracts import (
     AccessMode,
     AgentRecord,
@@ -231,6 +232,7 @@ class Router:
         return list(self.priors.get("fallback_chains", {}).get(role.value, []))
 
     def _options(self, agent: AgentRecord, preferences: dict[str, Any]) -> list[ModelOption]:
+        cursor = agent.agent_id == "cursor-agent" or agent.adapter == "cursor-agent"
         if agent.model_options:
             options = []
             record_channel = resolve_channel_key(
@@ -239,6 +241,8 @@ class Router:
             )
             record_provider = record_channel.split(":", 1)[0]
             for option in agent.model_options:
+                if cursor and not is_grok_model(option.slug):
+                    continue  # Older persisted records can still contain non-Grok options.
                 raw_channel = option.provider_channel if option.provider_channel != "default" else None
                 provider = option.provider or (
                     raw_channel.split(":", 1)[0] if raw_channel and ":" in raw_channel else record_provider
@@ -253,6 +257,11 @@ class Router:
                     "provider": provider, "provider_channel": channel, "account_fingerprint": account,
                 }))
             return options
+
+        if cursor:
+            # Grok Build is Grok-only: with no Grok slug discovered it stays unroutable instead of
+            # falling back to the CLI's own `default` model.
+            return []
 
         status = {
             AuthState.VERIFIED: CredentialStatus.VERIFIED,

@@ -14,8 +14,11 @@ host terminal is never bricked.
 import sys
 
 # Only the C built-in OS module may be imported before `sys.path` is sanitized: any `.py`
-# stdlib module (including `os`) could otherwise come from an attacker-controlled PYTHONPATH.
-_os_builtin: object | None = None
+# stdlib module (including `os` and `__future__`) could otherwise come from an attacker-controlled
+# PYTHONPATH or CWD. PEP 585/604 annotations stay quoted instead of using PEP 563 future
+# annotations (which emit a runtime `__future__` import before `sys.path` sanitization),
+# keeping this shim importable on legacy Python 3.8/3.9 without weakening import isolation.
+_os_builtin: "object | None" = None
 try:
     _os_builtin = __import__("nt" if sys.platform == "win32" else "posix")
 except ImportError:  # pragma: no cover - every CPython build ships one of these
@@ -41,9 +44,9 @@ def _boot_is_abs(entry: str) -> bool:
     )
 
 
-def _boot_abs_norm(entry: str) -> str | None:
+def _boot_abs_norm(entry: str) -> "str | None":
     """Resolve `entry` against the C-level CWD into a normalized absolute path (no `os.path`)."""
-    cwd: str | bytes = ""
+    cwd: "str | bytes" = ""
     if not _boot_is_abs(entry):
         try:
             cwd = _os_builtin.getcwd()  # type: ignore[union-attr]
@@ -75,7 +78,7 @@ def _boot_abs_norm(entry: str) -> str | None:
             raw = (cwd_raw if drive.casefold() == cwd_drive.casefold() else drive) + "/" + rest
     if not raw.startswith("/") and not (len(raw) > 1 and raw[1] == ":"):
         raw = cwd_raw + "/" + raw
-    parts: list[str] = []
+    parts: "list[str]" = []
     for part in raw.split("/"):
         if part == "..":
             parts = parts[:-1]
@@ -85,7 +88,7 @@ def _boot_abs_norm(entry: str) -> str | None:
     return _boot_norm(prefix + "/".join(parts))
 
 
-def _pythonpath_entries() -> set[str]:
+def _pythonpath_entries() -> "set[str]":
     """Raw PYTHONPATH entries, read through the C OS module (never `os.environ`).
 
     `posix.environ` exposes `bytes` keys/values while Windows' `nt.environ` uses `str`, so probe
@@ -93,7 +96,7 @@ def _pythonpath_entries() -> set[str]:
     Relative entries are also resolved against the boot CWD, matching how CPython absolutizes
     them in `sys.path` before this shim runs.
     """
-    raw_values: list[str] = []
+    raw_values: "list[str]" = []
     try:
         environ = getattr(_os_builtin, "environ", None)
         if environ is not None:
@@ -109,7 +112,7 @@ def _pythonpath_entries() -> set[str]:
     except (AttributeError, OSError, UnicodeError):
         pass
     separator = ";" if sys.platform == "win32" else ":"
-    entries: set[str] = set()
+    entries: "set[str]" = set()
     for raw in raw_values:
         for raw_entry in raw.split(separator):
             entry = raw_entry or "."  # empty PYTHONPATH segment means CWD in CPython
@@ -165,14 +168,14 @@ def _is_core_stdlib_path(entry: str) -> bool:
     return False
 
 
-def _boot_safe_sys_path(entries: list[str]) -> list[str]:
+def _boot_safe_sys_path(entries: "list[str]") -> "list[str]":
     """Keep only interpreter-prefix entries that are NOT attacker-supplied via PYTHONPATH.
 
     Core stdlib roots survive even when PYTHONPATH names the exact same directory: stripping them
     would leave the shim unable to `import json` before its own fallback JSON can ever run.
     """
     blocked = _pythonpath_entries()
-    safe: list[str] = []
+    safe: "list[str]" = []
     for entry in entries:
         collapsed = _boot_abs_norm(entry) if _boot_is_abs(entry) else None
         if collapsed and _is_interpreter_prefix_path(collapsed) and (
@@ -198,7 +201,7 @@ _PY_SINGLE_FLAGS = frozenset({
 _PY_COMBINED_FLAG_CHARS = frozenset("BEIPOsSuvqbdix")
 
 
-def _entrypoint_arg(args: list[object]) -> tuple[int, str]:
+def _entrypoint_arg(args: "list[object]") -> "tuple[int, str]":
     """Find the first script operand after Python options: `(index, kind)`; kind is script/module/unknown/none."""
     index = 0
     while index < len(args):
@@ -268,7 +271,7 @@ from pathlib import Path  # noqa: E402
 from typing import Any  # noqa: E402
 
 
-def _fallback_output(event: str) -> dict[str, str]:
+def _fallback_output(event: str) -> "dict[str, str]":
     if event == "pre-tool":
         return {"decision": "ask"}
     if event == "stop":
@@ -294,7 +297,7 @@ def _write_stdout_bytes(data: bytes) -> None:
         sys.stdout.flush()
 
 
-def _resolve_command(argv: list[str]) -> tuple[list[str], str]:
+def _resolve_command(argv: "list[str]") -> "tuple[list[str], str]":
     event = argv[-1]
     if len(argv) >= 4:
         # Backward-compatible 4-arg layout: [hook_shim.py, cli_exe, py_exe, event]
@@ -306,7 +309,7 @@ def _resolve_command(argv: list[str]) -> tuple[list[str], str]:
     return [runtime, "-m", "oh_bros.hooks_cmd", event], event
 
 
-def _build_safe_env() -> dict[str, str]:
+def _build_safe_env() -> "dict[str, str]":
     env = dict(os.environ)
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
@@ -315,7 +318,7 @@ def _build_safe_env() -> dict[str, str]:
     return env
 
 
-def _sanitized_sys_path() -> list[str]:
+def _sanitized_sys_path() -> "list[str]":
     cwd_real = os.path.normcase(os.path.realpath(os.getcwd()))
     shim_dir = os.path.normcase(os.path.realpath(os.path.dirname(os.path.abspath(__file__))))
     blocked = {cwd_real, shim_dir}
@@ -324,7 +327,7 @@ def _sanitized_sys_path() -> list[str]:
         for p in os.environ.get("PYTHONPATH", "").split(os.pathsep)
         if p
     )
-    sanitized: list[str] = []
+    sanitized: "list[str]" = []
     source_path = _BOOT_SYS_PATH if __name__ == "__main__" else sys.path
     for entry in source_path:
         if entry in ("", ".") or not os.path.isabs(entry):
@@ -371,7 +374,7 @@ def _start_watchdog(event: str, timeout: int, stdout: Any) -> threading.Timer:
     return timer
 
 
-def _run_in_process(event: str, stdin_bytes: bytes, timeout: int) -> int | None:
+def _run_in_process(event: str, stdin_bytes: bytes, timeout: int) -> "int | None":
     stdin, stdout, path = sys.stdin, sys.stdout, list(sys.path)
     captured = io.BytesIO()
     stream = io.TextIOWrapper(captured, encoding="utf-8", write_through=True)
@@ -398,7 +401,7 @@ def _run_in_process(event: str, stdin_bytes: bytes, timeout: int) -> int | None:
     return None
 
 
-def _try_in_process(command: list[str], event: str, stdin_bytes: bytes, timeout: int) -> int | None:
+def _try_in_process(command: "list[str]", event: str, stdin_bytes: bytes, timeout: int) -> "int | None":
     try:
         if os.environ.get("PYTHONPATH", "").strip():
             return None
@@ -423,7 +426,7 @@ def main() -> int:
     if in_process_status is not None:
         return in_process_status
 
-    run_kwargs: dict[str, Any] = {
+    run_kwargs: "dict[str, Any]" = {
         "input": stdin_bytes,
         "capture_output": True,
         "timeout": timeout,

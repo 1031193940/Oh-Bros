@@ -31,6 +31,7 @@ from oh_bros.contracts import (
     TaskRole,
 )
 from oh_bros.discovery import credentials, locators
+from oh_bros.execution import sandbox_policy
 from oh_bros.execution.sandbox_policy import SANDBOX_NATIVE, SANDBOX_WORKTREE_UNCONFINED
 from oh_bros.paths import ensure_dirs, resolve_paths, save_yaml_file
 from oh_bros.storage.sqlite_ledger import Ledger
@@ -39,6 +40,8 @@ from oh_bros.workspace import hydrate
 AUTH_KEYS = {"CURSOR_API_KEY", "GROK_BUILD_API_KEY", "CURSOR_AUTH_TOKEN", "GROK_BUILD_AUTH_TOKEN"}
 IDENTITY_KEYS = {"CURSOR_CONFIG_DIR", "CURSOR_API_ENDPOINT"}
 PARAM_MODEL = "gpt-5.4[reasoning=high,context=1m]"
+GROK_MODEL = "grok-4.7"
+GROK_PARAM_MODEL = "grok-4.7[reasoning=high,context=1m]"
 
 
 @pytest.fixture(autouse=True)
@@ -175,7 +178,7 @@ def invoke(tmp_path):
             resume_session_id=None, fallback_write_sandbox=False,
         )
         return CursorAgentAdapter().build_invocation(
-            agent=agent(tmp_path / "cursor-agent.exe", account_fingerprint=account),
+            agent=agent(tmp_path / "cursor-agent.exe", account_fingerprint=account, default_model=GROK_MODEL),
             brief=TaskBrief(goal="Inspect workspace", access=access),
             prompt_text="第一行\nsnow 雪 🚀", cwd=workspace,
             **(args | overrides),
@@ -191,8 +194,16 @@ def assert_config(spec, attempt_dir, deny):
     assert permissions == {"allow": [], "deny": deny}
 
 
+def set_cursor_platform(monkeypatch, platform):
+    monkeypatch.setattr(sandbox_policy, "sys", SimpleNamespace(platform=platform))
+    monkeypatch.setattr(cursor_agent, "IS_WINDOWS", platform == "win32")
+
+
+@pytest.mark.parametrize("platform", ["linux", "darwin", "win32"])
 @pytest.mark.parametrize("fallback", [False, True])
-def test_read_only_invocation(tmp_path, invoke, fallback):
+def test_read_only_invocation(tmp_path, invoke, fallback, platform, monkeypatch):
+    set_cursor_platform(monkeypatch, platform)
+    sandbox = "disabled" if platform == "win32" else "enabled"
     spec = invoke(fallback_write_sandbox=fallback, sandbox_mode=SANDBOX_WORKTREE_UNCONFINED)
     argv = spec.argv
     assert isinstance(argv, list)
@@ -200,20 +211,37 @@ def test_read_only_invocation(tmp_path, invoke, fallback):
     assert {"--force", "--yolo", "--approve-mcps"}.isdisjoint(argv)
     for flag, value in (
         ("--output-format", "stream-json"), ("--workspace", str(tmp_path / "project")),
-        ("--mode", "ask"), ("--sandbox", "enabled"),
+        ("--mode", "ask"), ("--sandbox", sandbox),
     ):
         assert argv[argv.index(flag) + 1] == value
+    assert argv == [
+        str(tmp_path / "cursor-agent.exe"), "--print", "--output-format", "stream-json",
+        "--workspace", str(tmp_path / "project"), "--trust", "--mode", "ask", "--sandbox", sandbox,
+        "--model", GROK_MODEL,
+    ]
     assert spec.stdin_bytes == "第一行\nsnow 雪 🚀".encode("utf-8")
     assert_config(spec, tmp_path / "attempt", ["Mcp(*)", "Shell(*)"])
 
 
+@pytest.mark.parametrize("platform", ["linux", "darwin", "win32"])
 @pytest.mark.parametrize(("mode", "sandbox"), [(SANDBOX_NATIVE, "enabled"), (SANDBOX_WORKTREE_UNCONFINED, "disabled")])
 @pytest.mark.parametrize("disable_shell", [False, True])
-def test_write_invocation(tmp_path, invoke, mode, sandbox, disable_shell):
+def test_write_invocation(tmp_path, invoke, mode, sandbox, disable_shell, platform, monkeypatch):
+    set_cursor_platform(monkeypatch, platform)
+    if platform == "win32" and mode == SANDBOX_NATIVE:
+        with pytest.raises(ValueError, match="cursor-agent has no OS sandbox on Windows") as error:
+            invoke(AccessMode.WRITE, sandbox_mode=mode, disable_shell_tools=disable_shell)
+        assert "sandbox: { per_agent: { cursor-agent: worktree_unconfined } } in <config_dir>/machine.yaml" in str(error.value)
+        return
     spec = invoke(AccessMode.WRITE, sandbox_mode=mode, disable_shell_tools=disable_shell)
     assert {"--print", "--trust", "--force"} <= set(spec.argv)
     assert "--approve-mcps" not in spec.argv
     assert spec.argv[spec.argv.index("--sandbox") + 1] == sandbox
+    assert spec.argv == [
+        str(tmp_path / "cursor-agent.exe"), "--print", "--output-format", "stream-json",
+        "--workspace", str(tmp_path / "project"), "--trust", "--force", "--sandbox", sandbox,
+        "--model", GROK_MODEL,
+    ]
     assert_config(spec, tmp_path / "attempt", ["Mcp(*)", "Shell(*)"] if disable_shell else ["Mcp(*)"])
 
 
@@ -224,18 +252,25 @@ def test_nondefault_account_strips_inherited_auth(monkeypatch, invoke):
     assert AUTH_KEYS.isdisjoint(invoke(account="team").env)
 
 
-def test_bound_config_preserved(tmp_path, invoke):
+@pytest.mark.parametrize("platform", ["linux", "darwin", "win32"])
+@pytest.mark.parametrize("key", ["CURSOR_CONFIG_DIR", "cursor_config_dir"])
+def test_bound_config_preserved(tmp_path, invoke, platform, key, monkeypatch):
+    set_cursor_platform(monkeypatch, platform)
     directory = tmp_path / "bound"
     directory.mkdir()
     config = directory / "cli-config.json"
     content = b'{"userSetting": true}\n'
     config.write_bytes(content)
-    spec = invoke(account="team", env_overrides={"CURSOR_CONFIG_DIR": str(directory)})
-    assert spec.env["CURSOR_CONFIG_DIR"] == str(directory)
+    if platform == "win32":
+        with pytest.raises(ValueError, match=r"Shell\(\*\).*Mcp\(\*\).*CURSOR_CONFIG_DIR"):
+            invoke(account="team", env_overrides={key: str(directory)})
+    else:
+        spec = invoke(account="team", env_overrides={key: str(directory)})
+        assert spec.env[key] == str(directory)
     assert config.read_bytes() == content
 
 
-@pytest.mark.parametrize("slug", ["composer-2", PARAM_MODEL])
+@pytest.mark.parametrize("slug", ["grok-4.1", GROK_PARAM_MODEL])
 def test_resume_and_model_are_distinct_arguments(invoke, slug):
     argv = invoke(resume_session_id="sid-1", resume_access=AccessMode.READ_ONLY, model=slug).argv
     assert argv[argv.index("--resume") + 1] == "sid-1"
@@ -243,10 +278,10 @@ def test_resume_and_model_are_distinct_arguments(invoke, slug):
 
 
 @pytest.mark.parametrize(("model", "effort", "expect_note"), [
-    ("composer-2", "default", False), ("composer-2", "high", True), (None, "low", True),
-    ("claude-opus-4-8[context=1m,effort=HIGH]", "high", False), (PARAM_MODEL, "high", False),
-    ("gpt-5-xhigh[context=1m]", "xhigh", False), ("sonnet-4-thinking", "high", False),
-    ("gpt-5-high[reasoning=low]", "high", True), ("gpt-5[other_effort=high]", "high", True),
+    (GROK_MODEL, "default", False), ("grok-4", "high", True), (None, "low", True),
+    ("grok-4.7[context=1m,effort=HIGH]", "high", False), (GROK_PARAM_MODEL, "high", False),
+    ("grok-4-xhigh[context=1m]", "xhigh", False), ("grok-4-thinking", "high", False),
+    ("grok-5-high[reasoning=low]", "high", True), ("grok-5[other_effort=high]", "high", True),
 ])
 def test_invocation_reports_unencoded_effort(invoke, model, effort, expect_note):
     spec = invoke(model=model, effort=effort)
@@ -583,7 +618,9 @@ def test_inspect_bound_cursor_models_uses_selected_config_and_own_auth(tmp_path,
     monkeypatch.setenv("CURSOR_API_KEY", "unrelated-account")
     directory = tmp_path / "bound"
     directory.mkdir()
-    (directory / "cli-config.json").write_text(json.dumps({"selectedModel": {"modelId": PARAM_MODEL}}), encoding="utf-8")
+    (directory / "cli-config.json").write_text(
+        json.dumps({"selectedModel": {"modelId": GROK_PARAM_MODEL}}), encoding="utf-8",
+    )
     (directory / "auth.json").write_bytes(b"ignored")
     simulated = SimpleNamespace(platform=platform)
     monkeypatch.setattr(engine, "sys", simulated)
@@ -602,11 +639,13 @@ def test_inspect_bound_cursor_models_uses_selected_config_and_own_auth(tmp_path,
     for key, value in home_env.items():
         cases.append(({key: value}, [], CredentialStatus.PRESENT if key == auth_key else CredentialStatus.MISSING))
     for env, paths, expected in cases:
-        options, provider, source, default = engine._inspect_cursor_agent_models(
+        options, provider, source, default, credential = engine._inspect_cursor_agent_models(
             None, ["default"], base_env | env, bound=True, cached=None, fetch_live=False, credential_paths=paths,
         )
-        assert (provider, source, default) == ("cursor", "cli-config.json", PARAM_MODEL)
-        assert [(o.slug, o.family, o.efforts, o.credential) for o in options] == [(PARAM_MODEL, "openai", ["high"], expected)]
+        assert (provider, source, default, credential) == ("cursor", "cli-config.json", GROK_PARAM_MODEL, expected)
+        assert [(o.slug, o.family, o.efforts, o.credential) for o in options] == [
+            (GROK_PARAM_MODEL, "xai", ["high"], expected),
+        ]
 
 
 def test_bound_cursor_credential_paths_without_config_dir_runs_live_models(discovery, tmp_path, monkeypatch):
@@ -630,14 +669,13 @@ def test_bound_cursor_credential_paths_without_config_dir_runs_live_models(disco
         raise AssertionError(f"Unexpected command: {argv}")
 
     monkeypatch.setattr(engine.subprocess, "run", fake_run)
-    options, provider, source, default = engine._inspect_cursor_agent_models(
+    options, provider, source, default, credential = engine._inspect_cursor_agent_models(
         candidate, ["high"], {}, bound=True, cached=None, fetch_live=True, credential_paths=[str(cred_file)],
     )
-    assert (provider, source, default) == ("cursor", "cursor-agent models", "grok-4")
-    assert [(o.slug, o.family, o.credential) for o in options] == [
-        ("grok-4", "xai", CredentialStatus.PRESENT),
-        ("composer-2", "cursor", CredentialStatus.PRESENT),
-    ]
+    assert (provider, source, default, credential) == (
+        "cursor", "cursor-agent models", "grok-4", CredentialStatus.PRESENT,
+    )
+    assert [(o.slug, o.family, o.credential) for o in options] == [("grok-4", "xai", CredentialStatus.PRESENT)]
     assert calls == [[str(binary), "models"]]
 
     calls.clear()
@@ -657,10 +695,8 @@ def test_bound_cursor_credential_paths_without_config_dir_runs_live_models(disco
     assert record.account_fingerprint != "default"
     assert record.auth_state == AuthState.VERIFIED
     assert record.default_model == "grok-4"
-    assert {o.slug: o.credential for o in record.model_options} == {
-        "grok-4": CredentialStatus.PRESENT,
-        "composer-2": CredentialStatus.PRESENT,
-    }
+    assert {o.slug: o.credential for o in record.model_options} == {"grok-4": CredentialStatus.PRESENT}
+    assert "composer-2" not in record.models
     assert [str(binary), "models"] in calls
 
 
@@ -735,14 +771,10 @@ def test_full_fetch_and_quick_catalog_reuse(installed_cursor, monkeypatch):
         record = discover(mode)
         assert record.selected_binary == str(binary)
         assert record.models_source == "cursor-agent models"
-        assert record.default_model == "composer-2"
+        assert record.default_model == "grok-4.7"
         assert record.efforts == ["default"]
         assert {o.credential for o in record.model_options} == {CredentialStatus.PRESENT}
-        assert {o.slug: (o.family, o.efforts) for o in record.model_options} == {
-            "composer-2": ("cursor", ["default"]), "grok-4.7": ("xai", ["default"]),
-            PARAM_MODEL: ("openai", ["high"]), "gpt-5-xhigh": ("openai", ["xhigh"]),
-            "sonnet-4-thinking": ("anthropic", ["high"]),
-        }
+        assert {o.slug: (o.family, o.efforts) for o in record.model_options} == {"grok-4.7": ("xai", ["default"])}
     assert calls == [[str(binary), "models"]]
 
 
@@ -761,12 +793,12 @@ def test_auth_failure_survives_quick_refresh_until_login_changes(installed_curso
     denied = discover("full")
     for record in (denied, discover("quick")):
         assert record.auth_state == AuthState.REQUIRED
-        assert {o.credential for o in record.model_options} == {CredentialStatus.MISSING}
+        assert record.model_options == []
         assert any("cursor-agent login" in note for note in record.notes)
     auth.write_bytes(b"refreshed test credential")
     recovered = discover("quick")
     assert recovered.credential_fingerprint.digest != denied.credential_fingerprint.digest
-    assert {o.credential for o in recovered.model_options} == {CredentialStatus.PRESENT}
+    assert recovered.model_options == []
     assert recovered.auth_state == AuthState.VERIFIED
     assert calls == [[str(binary), "models"]]
 
@@ -895,7 +927,7 @@ def test_task_scoped_cursor_config_preserves_chats_and_refreshes_deny(tmp_path, 
     task_dir = tmp_path / "tasks" / "t-1"
     expected_dir = task_dir / "cursor_config"
 
-    spec1 = invoke(AccessMode.WRITE, attempt_dir=task_dir / "a1", disable_shell_tools=False)
+    spec1 = invoke(AccessMode.WRITE, attempt_dir=task_dir / "a1", sandbox_mode=SANDBOX_WORKTREE_UNCONFINED)
     assert Path(spec1.env["CURSOR_CONFIG_DIR"]) == expected_dir
     assert json.loads((expected_dir / "cli-config.json").read_text(encoding="utf-8"))["permissions"] == {
         "allow": [], "deny": ["Mcp(*)"],
@@ -906,7 +938,7 @@ def test_task_scoped_cursor_config_preserves_chats_and_refreshes_deny(tmp_path, 
     chat_db.write_bytes(b"sqlite-session-state")
 
     spec2 = invoke(
-        AccessMode.WRITE, attempt_dir=task_dir / "a2", disable_shell_tools=True,
+        AccessMode.WRITE, attempt_dir=task_dir / "a2", disable_shell_tools=True, sandbox_mode=SANDBOX_WORKTREE_UNCONFINED,
         resume_session_id="s1", resume_access=AccessMode.WRITE,
     )
     assert Path(spec2.env["CURSOR_CONFIG_DIR"]) == expected_dir
@@ -920,7 +952,7 @@ def test_task_scoped_cursor_config_preserves_chats_and_refreshes_deny(tmp_path, 
 
 
 def test_case_insensitive_cursor_config_dir_opt_out_non_windows(tmp_path, monkeypatch, invoke):
-    monkeypatch.setattr(cursor_agent, "IS_WINDOWS", False)
+    set_cursor_platform(monkeypatch, "linux")
     directory = tmp_path / "bound-lower"
     directory.mkdir()
     config = directory / "cli-config.json"
@@ -949,10 +981,10 @@ def test_router_riq_effort_floor_rejects_unranked_cursor_default_on_deliverables
             tier=ModelTier.FLAGSHIP, tier_src="explicit", credential=CredentialStatus.PRESENT, efforts=efforts,
         )
 
-    composer = cursor_option("composer-2", "cursor", ["default"])
+    unranked = cursor_option(GROK_MODEL, "xai", ["default"])
     cursor_only = agent(
         binary, health="L3", auth_state=AuthState.VERIFIED, capabilities=["code_read", "code_write"],
-        efforts=["default"], default_model="composer-2", model_options=[composer],
+        efforts=["default"], default_model=GROK_MODEL, model_options=[unranked],
     )
     deliverable_roles = (TaskRole.DESIGN, TaskRole.IMPLEMENT, TaskRole.VERIFY_REVIEW)
     for role in deliverable_roles:
@@ -965,15 +997,15 @@ def test_router_riq_effort_floor_rejects_unranked_cursor_default_on_deliverables
         assert decision.selected_agent is None
         assert any("cannot meet min_effort" in reason for reason in decision.filtered_out.values())
 
-    for slug, family, efforts in (
-        ("claude-opus-4-8[effort=high]", "anthropic", ["high"]),
-        ("gpt-5-xhigh", "openai", ["xhigh"]),
-        ("sonnet-4-thinking", "anthropic", ["high"]),
+    for slug, efforts in (
+        (GROK_PARAM_MODEL, ["high"]),
+        ("grok-4.7-xhigh", ["xhigh"]),
+        ("grok-4-thinking", ["high"]),
     ):
         mixed = agent(
             binary, health="L3", auth_state=AuthState.VERIFIED, capabilities=["code_read", "code_write"],
-            efforts=["default"], default_model="composer-2",
-            model_options=[composer, cursor_option(slug, family, efforts)],
+            efforts=["default"], default_model=GROK_MODEL,
+            model_options=[unranked, cursor_option(slug, "xai", efforts)],
         )
         for role in deliverable_roles:
             access = AccessMode.WRITE if role == TaskRole.IMPLEMENT else AccessMode.READ_ONLY
@@ -984,7 +1016,7 @@ def test_router_riq_effort_floor_rejects_unranked_cursor_default_on_deliverables
             )
             assert decision.selected_agent is not None and decision.selected_model == slug
             assert any(
-                "composer-2" in key and "cannot meet min_effort" in reason
+                GROK_MODEL in key and "cannot meet min_effort" in reason
                 for key, reason in decision.filtered_out.items()
             )
 
@@ -992,7 +1024,7 @@ def test_router_riq_effort_floor_rejects_unranked_cursor_default_on_deliverables
         TaskBrief(goal="explore", role=TaskRole.EXPLORE, risk="low", access=AccessMode.READ_ONLY),
         [cursor_only],
     )
-    assert explore.selected_agent is not None and explore.selected_model == "composer-2"
+    assert explore.selected_agent is not None and explore.selected_model == GROK_MODEL
 
     native_opt = ModelOption(
         slug="native-flagship", provider="google", provider_channel="google:default", family="google",

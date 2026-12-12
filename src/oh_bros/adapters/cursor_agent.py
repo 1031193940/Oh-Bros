@@ -7,7 +7,7 @@ import math
 import os
 import re
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 
 from oh_bros.adapters.base import (
     AccessAwareSessionStreamAdapter,
@@ -19,7 +19,8 @@ from oh_bros.adapters.base import (
 from oh_bros.adapters.kimi_code import _extract_text_content
 from oh_bros.contracts import AccessMode, AgentRecord, TaskBrief
 from oh_bros.discovery.locators import IS_WINDOWS
-from oh_bros.execution.sandbox_policy import SANDBOX_NATIVE, SANDBOX_WORKTREE_UNCONFINED
+from oh_bros.execution.sandbox_policy import SANDBOX_NATIVE, SANDBOX_WORKTREE_UNCONFINED, agent_has_vendor_os_sandbox
+from oh_bros.host_family import infer_model_family
 
 _VERSION_DIR = re.compile(r"(\d{4})\.(\d{1,2})\.(\d{1,2})(?:-(\d{2})-(\d{2})-(\d{2}))?-[a-fA-F0-9]+")
 _RESULT_CASES = ("success", "failure", "rejected", "permissionDenied", "spawnError", "timeout", "error")
@@ -158,6 +159,47 @@ def _tool_event(obj: dict[str, Any]) -> NormalizedEvent:
     return event
 
 
+CURSOR_WRITE_OPT_IN_REQUIRED = "cursor-agent has no OS sandbox on Windows. Write access requires machine.yaml opt-in."
+
+
+class CursorSandboxPolicyError(ValueError):
+    """The requested Cursor invocation cannot satisfy the host sandbox policy."""
+
+    def __init__(self, reason: str, remediation: str) -> None:
+        super().__init__(f"{reason} {remediation}")
+        self.remediation = remediation
+
+
+class CursorModelPolicyError(CursorSandboxPolicyError):
+    """The resolved model is not a Grok model; Grok Build only supports xAI Grok models."""
+
+
+_UNSET_MODELS = frozenset({"auto", "default"})
+_GROK_SLUG_RE = re.compile(r"(?:cursor-)?grok(?:[-.][a-z0-9._-]*)?")
+
+
+def is_grok_model(slug: str | None) -> TypeGuard[str]:
+    """True for an explicit xAI Grok model slug; `auto`, `default` and empty never qualify."""
+    base = re.sub(r"(?:\[[^\[\]]*\])+$", "", (slug or "").strip().casefold())
+    return _GROK_SLUG_RE.fullmatch(base) is not None and infer_model_family(base) == "xai"
+
+
+def resolve_grok_model(model: str | None, default_model: str | None) -> str:
+    """Return the Grok slug Grok Build runs with, or raise CursorModelPolicyError (fail closed).
+
+    `auto`, `default` and an empty pin defer to the agent default, which must itself be a Grok slug.
+    """
+    slug = (model or "").strip()
+    if not slug or slug.casefold() in _UNSET_MODELS:
+        slug = (default_model or "").strip()
+    if not is_grok_model(slug):
+        raise CursorModelPolicyError(
+            f"Grok Build only supports Grok models; '{slug or 'default'}' is not a Grok model.",
+            "Pin a Grok model slug (for example 'grok-4.7') or rerun discovery to refresh the Grok default.",
+        )
+    return slug
+
+
 class CursorAgentAdapter(AccessAwareSessionStreamAdapter):
     agent_id = "cursor-agent"
     buffers_tool_start = False
@@ -173,16 +215,27 @@ class CursorAgentAdapter(AccessAwareSessionStreamAdapter):
             raise ValueError("A cursor-agent write session cannot resume with read-only access.")
         assert agent.selected_binary, "cursor-agent binary missing"
         args = ["--print", "--output-format", "stream-json", "--workspace", str(cwd), "--trust"]
+        has_os_sandbox = agent_has_vendor_os_sandbox(self.agent_id)
         if read_only:
-            args.extend(["--mode", "ask", "--sandbox", "enabled"])
+            # Windows blind review relies solely on ask mode and the Shell/Mcp deny rules below.
+            args.extend(["--mode", "ask", "--sandbox", "enabled" if has_os_sandbox else "disabled"])
+        elif sandbox_mode == SANDBOX_WORKTREE_UNCONFINED:
+            args.extend(["--force", "--sandbox", "disabled"])
+        elif has_os_sandbox:
+            args.extend(["--force", "--sandbox", "enabled"])
         else:
-            args.extend(["--force", "--sandbox", "disabled" if sandbox_mode == SANDBOX_WORKTREE_UNCONFINED else "enabled"])
+            raise CursorSandboxPolicyError(
+                CURSOR_WRITE_OPT_IN_REQUIRED,
+                f"Set sandbox: {{ per_agent: {{ {agent.agent_id}: worktree_unconfined }} }} "
+                "in <config_dir>/machine.yaml and use an isolated worktree.",
+            )
         if resume_session_id:
             args.extend(["--resume", resume_session_id])
-        if model and model != "default":
-            args.extend(["--model", model])
+        # Grok Build is Grok-only: the model is always explicit and never a non-Grok CLI default.
+        grok_model = resolve_grok_model(model, agent.default_model)
+        args.extend(["--model", grok_model])
         argv, launcher_env, notes = build_cursor_agent_launcher(agent.selected_binary, agent.selected_entry_type, args)
-        if effort and effort != "default" and effort.casefold() != _cursor_model_effort(model or ""):
+        if effort and effort != "default" and effort.casefold() != _cursor_model_effort(grok_model):
             notes.append(
                 f"Cursor Agent CLI selects reasoning effort via model variant slugs; standalone effort '{effort}' "
                 "was not passed as a CLI flag."
@@ -200,6 +253,12 @@ class CursorAgentAdapter(AccessAwareSessionStreamAdapter):
             k.upper() == "CURSOR_CONFIG_DIR" and env_override_has_value(k, v)
             for k, v in overrides.items()
         )
+        if read_only and not has_os_sandbox and has_custom_config_dir:
+            # Refuse a bound profile: overwriting user permissions or skipping the deny rules is unsafe.
+            raise CursorSandboxPolicyError(
+                "Windows read-only cursor-agent requires managed Shell(*) and Mcp(*) deny rules.",
+                "Remove the custom CURSOR_CONFIG_DIR binding to use the attempt's cli-config.json.",
+            )
         if not has_custom_config_dir:
             deny = ["Mcp(*)"]
             if read_only or disable_shell_tools:
