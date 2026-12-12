@@ -254,6 +254,11 @@ class Router:
                 }))
             return options
 
+        if agent.agent_id == "cursor-agent" or agent.adapter == "cursor-agent":
+            # Grok Build is Grok-only: with no Grok slug discovered it stays unroutable instead of
+            # falling back to the CLI's own `default` model.
+            return []
+
         status = {
             AuthState.VERIFIED: CredentialStatus.VERIFIED,
             AuthState.UNKNOWN: CredentialStatus.PRESENT,

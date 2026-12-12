@@ -7,7 +7,7 @@ import math
 import os
 import re
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 
 from oh_bros.adapters.base import (
     AccessAwareSessionStreamAdapter,
@@ -20,6 +20,7 @@ from oh_bros.adapters.kimi_code import _extract_text_content
 from oh_bros.contracts import AccessMode, AgentRecord, TaskBrief
 from oh_bros.discovery.locators import IS_WINDOWS
 from oh_bros.execution.sandbox_policy import SANDBOX_NATIVE, SANDBOX_WORKTREE_UNCONFINED, agent_has_vendor_os_sandbox
+from oh_bros.host_family import infer_model_family
 
 _VERSION_DIR = re.compile(r"(\d{4})\.(\d{1,2})\.(\d{1,2})(?:-(\d{2})-(\d{2})-(\d{2}))?-[a-fA-F0-9]+")
 _RESULT_CASES = ("success", "failure", "rejected", "permissionDenied", "spawnError", "timeout", "error")
@@ -169,6 +170,35 @@ class CursorSandboxPolicyError(ValueError):
         self.remediation = remediation
 
 
+class CursorModelPolicyError(CursorSandboxPolicyError):
+    """The resolved model is not a Grok model; Grok Build only supports xAI Grok models."""
+
+
+_UNSET_MODELS = frozenset({"auto", "default"})
+
+
+def is_grok_model(slug: str | None) -> TypeGuard[str]:
+    """True for an explicit xAI Grok model slug; `auto`, `default` and empty never qualify."""
+    slug = (slug or "").strip()
+    return bool(slug) and slug.casefold() not in _UNSET_MODELS and infer_model_family(slug) == "xai"
+
+
+def resolve_grok_model(model: str | None, default_model: str | None) -> str:
+    """Return the Grok slug Grok Build runs with, or raise CursorModelPolicyError (fail closed).
+
+    `auto`, `default` and an empty pin defer to the agent default, which must itself be a Grok slug.
+    """
+    slug = (model or "").strip()
+    if not slug or slug.casefold() in _UNSET_MODELS:
+        slug = (default_model or "").strip()
+    if not is_grok_model(slug):
+        raise CursorModelPolicyError(
+            f"Grok Build only supports Grok models; '{slug or 'default'}' is not a Grok model.",
+            "Pin a Grok model slug (for example 'grok-4.7') or rerun discovery to refresh the Grok default.",
+        )
+    return slug
+
+
 class CursorAgentAdapter(AccessAwareSessionStreamAdapter):
     agent_id = "cursor-agent"
     buffers_tool_start = False
@@ -200,10 +230,11 @@ class CursorAgentAdapter(AccessAwareSessionStreamAdapter):
             )
         if resume_session_id:
             args.extend(["--resume", resume_session_id])
-        if model and model != "default":
-            args.extend(["--model", model])
+        # Grok Build is Grok-only: the model is always explicit and never a non-Grok CLI default.
+        grok_model = resolve_grok_model(model, agent.default_model)
+        args.extend(["--model", grok_model])
         argv, launcher_env, notes = build_cursor_agent_launcher(agent.selected_binary, agent.selected_entry_type, args)
-        if effort and effort != "default" and effort.casefold() != _cursor_model_effort(model or ""):
+        if effort and effort != "default" and effort.casefold() != _cursor_model_effort(grok_model):
             notes.append(
                 f"Cursor Agent CLI selects reasoning effort via model variant slugs; standalone effort '{effort}' "
                 "was not passed as a CLI flag."

@@ -28,7 +28,7 @@ def test_windows_cursor_doctor_probes(opt_in, tmp_path, monkeypatch, capsys):
         save_yaml_file(paths.config_dir / "machine.yaml", {"sandbox": {"per_agent": {"cursor-agent": "worktree_unconfined"}}})
     record = AgentRecord(
         agent_id="cursor-agent", adapter="cursor-agent", display_name="Cursor Agent", vendor="cursor",
-        family="cursor", selected_binary="cursor-agent.exe",
+        family="cursor", selected_binary="cursor-agent.exe", default_model="grok-4.7",
     )
     engine = discovery.DiscoveryEngine(Ledger(paths.db_path), paths=paths)
     tools_used = []
