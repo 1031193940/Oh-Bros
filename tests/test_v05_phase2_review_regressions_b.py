@@ -454,7 +454,7 @@ def test_evaluate_early_stop_normalizes_family_casing() -> None:
             ReviewerOutcome(agent_id="cli-a", family="OpenAI", review_text=pass_text),
             ReviewerOutcome(agent_id="cli-b", family="openai", review_text=pass_text),
         ],
-        risk_effective=RiskLevel.HIGH,
+        risk_effective=RiskLevel.CRITICAL,
     )
     assert decision.action == "continue"
     assert decision.verified_pass_families == ["openai"]

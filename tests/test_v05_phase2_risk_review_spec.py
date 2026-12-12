@@ -420,7 +420,8 @@ def test_blind_context_contains_hunk_body_caller_and_related_test(db, tmp_path):
     from oh_bros.paths import resolve_paths
     from oh_bros.quality import blind_review as blind
 
-    assert blind.BLIND_REVIEW_MAX_DIFF_CHARS == blind.BLIND_REVIEW_MAX_CONTEXT_CHARS == 64_000
+    assert blind.BLIND_REVIEW_MAX_DIFF_CHARS == 64_000
+    assert blind.BLIND_REVIEW_MAX_CONTEXT_CHARS == 24_000
     root = tmp_path / "repo"
     paths = resolve_paths()
     db.ensure_run(RUN, str(root))
@@ -444,10 +445,10 @@ def test_blind_context_contains_hunk_body_caller_and_related_test(db, tmp_path):
         link.symlink_to(external.parent, target_is_directory=True)
     args = dict(target="workspace_diff", ledger=db, paths=paths)
     heading = "## Self-Contained Review Context"
-    pack = blind.build_blind_review_pack(RUN, **args)
+    pack = blind.build_blind_review_pack(RUN, **args, include_callers_and_tests=True)
     content = pack.pack_path.read_text(encoding="utf-8")
     context = content.split(heading, 1)[1]
-    assert 0 < pack.context_chars <= 64_000 and not pack.context_truncated
+    assert 0 < pack.context_chars <= 24_000 and not pack.context_truncated
     for token in ("def amount(n)", "first = n + 345", "return first + result + n", "amount(721)", "assert invoice_total == 7193"):
         assert token in context
     assert all(token not in context.lower() for token in ("codex", "secret_fixture", "escape_fixture"))
@@ -458,7 +459,7 @@ def test_blind_context_contains_hunk_body_caller_and_related_test(db, tmp_path):
     put(root, SOURCE, huge_body.replace("return n + 1", "return n + 2"))
     bounded = blind.build_blind_review_pack(RUN, **args)
     tail = bounded.pack_path.read_text(encoding="utf-8").split(heading, 1)[1].strip()
-    assert bounded.context_truncated and 0 < bounded.context_chars <= 64_000 and len(tail) <= 64_000
+    assert bounded.context_truncated and 0 < bounded.context_chars == len(tail) <= 24_000
 
 
 @pytest.mark.parametrize("fields,ok", [
@@ -539,7 +540,7 @@ def test_early_stop_counts_completed_distinct_verified_families(risk):
     assert (failed.action, failed.trigger_family) == ("cancel_peers_and_fix", "red")
     vague = a.model_copy(update={"review_text": "- [high][bug] Something looks odd.\nVerdict: fail"})
     assert decide(vague, running).action != "cancel_peers_and_fix"
-    required_two = risk in {"high", "critical"}
+    required_two = risk == "critical"
     assert decide(a).action == ("continue" if required_two else "approve")
     if required_two:
         assert decide(a, b.model_copy(update={"family": "red"})).action == "continue"
