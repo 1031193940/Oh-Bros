@@ -1,4 +1,9 @@
-"""Artifact read/write helpers with strict UTF-8 byte pagination and 4 KiB MCP cap."""
+"""Artifact read/write helpers with strict UTF-8 pagination.
+
+`cap_mcp_json` keeps the host-facing 4 KiB envelope for discovery/status/prepare/decide.
+`oh_bros_artifact` uses the wider, separately-bounded `ARTIFACT_MAX_BYTES` envelope so a normal
+report fits in one host turn instead of being split across many 2.8 KiB pages.
+"""
 
 from __future__ import annotations
 
@@ -9,7 +14,11 @@ from pathlib import Path
 from typing import Any
 
 MCP_MAX_BYTES = 4096
-ARTIFACT_PAGE_JSON_BYTES = 3600
+# Artifact pagination has its own envelope; MCP_MAX_BYTES remains the strict cap for every other tool.
+ARTIFACT_MAX_BYTES = 16_384
+# Content-byte ceiling below ARTIFACT_MAX_BYTES, leaving room for JSON metadata/escaping.
+ARTIFACT_SAFE_MAX_BYTES = 14_800
+ARTIFACT_PAGE_JSON_BYTES = ARTIFACT_MAX_BYTES
 
 # List-valued keys that may be progressively trimmed to honour the byte cap. `assumptions` is
 # first: non-blocking reversible assumptions must be shed before tasks/decisions are touched.
@@ -83,7 +92,7 @@ def read_artifact_slice(
     path: Path,
     *,
     offset: int = 0,
-    limit: int = 3072,
+    limit: int = 12_000,
     max_json_bytes: int = ARTIFACT_PAGE_JSON_BYTES,
 ) -> dict[str, Any]:
     """Read a bounded UTF-8 slice from an artifact file.
@@ -91,7 +100,7 @@ def read_artifact_slice(
     The byte slice is shrunk until `{"ok": true, **slice}` serializes within `max_json_bytes`, so JSON-escape-heavy
     content (quotes, backslashes, control chars) still yields a real page with an accurate `next_offset`.
     """
-    safe_limit = max(64, min(limit, 3200))
+    safe_limit = max(64, min(limit, ARTIFACT_SAFE_MAX_BYTES))
     safe_offset = max(0, offset)
     if not path.exists() or not path.is_file():
         return {

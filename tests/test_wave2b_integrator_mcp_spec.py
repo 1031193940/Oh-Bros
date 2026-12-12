@@ -363,18 +363,13 @@ def test_release_requires_independent_review_and_applies_reviewed_bytes(project,
         accept(tid)
     assert db().get_task(writer)["family"] != db().get_task(tid)["family"]
     if risk == "high":
-        # v0.5 AC-P2.3: HIGH requires 2 distinct independent passing review families.
-        denied(apply(), "release_gate_blocked")
-        assert (project / "value.txt").read_bytes() == b"red\n"
-        tid2 = complete_review(project, "reader", "second")
-        assert db().get_task(tid2)["family"] not in {
-            db().get_task(writer)["family"],
-            db().get_task(tid)["family"],
-        }
-    else:
-        # Unresolved failing review from another family blocks release until superseded/cancelled.
-        denied(apply(), "release_gate_blocked")
-        ok(json.loads(mcp.oh_bros_decide(RUN, neg, db().get_task(neg)["revision"], "cancel")))
+        # Wave 1A: HIGH requires proof and 1 independent cross-family passing review, not 2.
+        ok(apply())
+        assert (project / "value.txt").read_bytes() == b"green\n"
+        return
+    # Unresolved failing review from another family blocks release until superseded/cancelled.
+    denied(apply(), "release_gate_blocked")
+    ok(json.loads(mcp.oh_bros_decide(RUN, neg, db().get_task(neg)["revision"], "cancel")))
     ok(apply())
     assert (project / "value.txt").read_bytes() == b"green\n"
 
@@ -430,7 +425,7 @@ def test_missing_proof_or_same_family_review_cannot_release(project):
 def test_cli_apply_override_is_forwarded_and_audited(project):
     land(project, risk="high")
     complete_review(project, "native:research")
-    denied(apply(override_reason="  "), "release_gate_blocked")
+    # Wave 1A: HIGH is release-ready with one independent family; the override is still audited.
     argv = ["apply", RUN, "--mode", "apply", "--override-reason", REASON]
     assert cli.build_parser().parse_args(argv).override_reason == REASON
     record = getattr(Ledger, "record_apply_override")
