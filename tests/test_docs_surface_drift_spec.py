@@ -147,6 +147,19 @@ def test_packaged_plugin_files_stay_byte_identical(rel: str) -> None:
     assert source.read_bytes() == packaged.read_bytes(), f"packaged plugin drift: {rel}"
 
 
+@pytest.mark.parametrize(
+    ("relative_path", "max_bytes"),
+    [
+        ("rules/AGENTS.md", 2400),
+        ("skills/bros-orchestrate/SKILL.md", 7200),
+        ("skills/bros-review/SKILL.md", 3200),
+    ],
+)
+def test_host_prompt_byte_budget(relative_path: str, max_bytes: int) -> None:
+    actual_bytes = (PLUGIN_DIR / relative_path).stat().st_size
+    assert actual_bytes <= max_bytes, f"{relative_path}: {actual_bytes} bytes exceeds {max_bytes}"
+
+
 @pytest.mark.parametrize("rel", DOC_SURFACES)
 def test_plugin_docs_tool_identifiers_registered_and_integrate_batch_not_promised(rel: str) -> None:
     text = (PLUGIN_DIR / rel).read_text(encoding="utf-8")
