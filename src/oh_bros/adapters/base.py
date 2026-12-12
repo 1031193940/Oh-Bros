@@ -122,7 +122,9 @@ class NormalizedEvent:
     call_id: str | None = None
     exit_code: int | None = None
     input_tokens: int | None = None
+    cached_input_tokens: int | None = None
     output_tokens: int | None = None
+    reasoning_output_tokens: int | None = None
     cost_usd: float | None = None
 
 

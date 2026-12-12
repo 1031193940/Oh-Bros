@@ -278,7 +278,11 @@ class CodexAdapter:
         if ev_type == "turn.completed":
             usage = obj.get("usage")
             in_tok = _int_or_none(usage.get("input_tokens")) if isinstance(usage, dict) else None
+            cached_tok = _int_or_none(usage.get("cached_input_tokens")) if isinstance(usage, dict) else None
             out_tok = _int_or_none(usage.get("output_tokens")) if isinstance(usage, dict) else None
+            reasoning_tok = (
+                _int_or_none(usage.get("reasoning_output_tokens")) if isinstance(usage, dict) else None
+            )
             raw_cost = obj.get("total_cost_usd", usage.get("cost_usd") if isinstance(usage, dict) else None)
             cost_usd = _float_or_none(raw_cost)
             return NormalizedEvent(
@@ -286,7 +290,9 @@ class CodexAdapter:
                 session_id=str(tid) if tid else None,
                 raw=obj,
                 input_tokens=in_tok,
+                cached_input_tokens=cached_tok,
                 output_tokens=out_tok,
+                reasoning_output_tokens=reasoning_tok,
                 cost_usd=cost_usd,
             )
         if ev_type in ("error", "turn.failed"):

@@ -313,16 +313,33 @@ def _float_or_none(value: Any) -> float | None:
     return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
 
 
-def _extract_usage(obj: dict[str, Any]) -> tuple[int | None, int | None, float | None]:
+def _extract_usage(
+    obj: dict[str, Any],
+) -> tuple[int | None, int | None, float | None, int | None, int | None]:
     usage = obj.get("usage")
     if not isinstance(usage, dict):
-        return None, None, None
-    in_tok = _int_or_none(usage.get("inputTokens"))
-    if in_tok is None:
-        in_tok = _int_or_none(usage.get("input_tokens"))
+        return None, None, None, None, None
+    raw_in = _int_or_none(usage.get("inputTokens"))
+    if raw_in is None:
+        raw_in = _int_or_none(usage.get("input_tokens"))
+    cache_read = _int_or_none(usage.get("cacheReadTokens"))
+    if cache_read is None:
+        cache_read = _int_or_none(usage.get("cache_read_tokens"))
+    cache_write = _int_or_none(usage.get("cacheWriteTokens"))
+    if cache_write is None:
+        cache_write = _int_or_none(usage.get("cache_write_tokens"))
+    # DSH's `inputTokens` is the uncached portion only; expose the provider-total as `input_tokens`.
+    in_tok = (
+        (raw_in or 0) + (cache_read or 0) + (cache_write or 0)
+        if raw_in is not None or cache_read is not None or cache_write is not None
+        else None
+    )
     out_tok = _int_or_none(usage.get("outputTokens"))
     if out_tok is None:
         out_tok = _int_or_none(usage.get("output_tokens"))
+    reasoning_tok = _int_or_none(usage.get("reasoningOutputTokens"))
+    if reasoning_tok is None:
+        reasoning_tok = _int_or_none(usage.get("reasoning_output_tokens"))
     cost_usd = _float_or_none(obj.get("totalCostUsd"))
     if cost_usd is None:
         cost_usd = _float_or_none(obj.get("total_cost_usd"))
@@ -330,7 +347,7 @@ def _extract_usage(obj: dict[str, Any]) -> tuple[int | None, int | None, float |
         cost_usd = _float_or_none(usage.get("costUsd"))
     if cost_usd is None:
         cost_usd = _float_or_none(usage.get("cost_usd"))
-    return in_tok, out_tok, cost_usd
+    return in_tok, out_tok, cost_usd, cache_read, reasoning_tok
 
 
 def _tool_name(obj: dict[str, Any]) -> str:
@@ -438,7 +455,9 @@ class DeepSeekHarnessAdapter:
 
         if ev_type == "status":
             phase = str(obj.get("phase") or "").lower()
-            in_tok, out_tok, cost_usd = _extract_usage(obj) if phase == "step_end" else (None, None, None)
+            in_tok, out_tok, cost_usd, cached_tok, reasoning_tok = (
+                _extract_usage(obj) if phase == "step_end" else (None, None, None, None, None)
+            )
             reason = obj.get("reason")
             if isinstance(reason, dict) and reason.get("kind") == "error":
                 err = reason.get("error", {})
@@ -449,7 +468,9 @@ class DeepSeekHarnessAdapter:
                     text=msg,
                     raw=obj,
                     input_tokens=in_tok,
+                    cached_input_tokens=cached_tok,
                     output_tokens=out_tok,
+                    reasoning_output_tokens=reasoning_tok,
                     cost_usd=cost_usd,
                 )
             return NormalizedEvent(
@@ -457,7 +478,9 @@ class DeepSeekHarnessAdapter:
                 session_id=str(sid) if sid else None,
                 raw=obj,
                 input_tokens=in_tok,
+                cached_input_tokens=cached_tok,
                 output_tokens=out_tok,
+                reasoning_output_tokens=reasoning_tok,
                 cost_usd=cost_usd,
             )
 
@@ -497,14 +520,16 @@ class DeepSeekHarnessAdapter:
 
         if ev_type == "final":
             text = obj.get("text") or obj.get("result")
-            in_tok, out_tok, cost_usd = _extract_usage(obj)
+            in_tok, out_tok, cost_usd, cached_tok, reasoning_tok = _extract_usage(obj)
             return NormalizedEvent(
                 kind="final",
                 session_id=str(sid) if sid else None,
                 text=str(text) if isinstance(text, str) else None,
                 raw=obj,
                 input_tokens=in_tok,
+                cached_input_tokens=cached_tok,
                 output_tokens=out_tok,
+                reasoning_output_tokens=reasoning_tok,
                 cost_usd=cost_usd,
             )
 
