@@ -393,6 +393,7 @@ def build(repo: Path, head: str, cache: Path, brief: TaskBrief) -> context_pack.
         brief=brief,
         contract=ProjectContract(),
         cache_dir=cache,
+        include_callers=True,
     )
 
 
@@ -1780,8 +1781,8 @@ def test_r4_context_pack_v2_cache_key_and_strict_utf8_binary_filter(
             files=brief.files,
             grading_checks=pack_v2.grading_checks,
             baseline_map=pack_v2.baseline_excerpts,
-            max_chars=80_000,
-            max_lines_per_file=400,
+            max_chars=20_000,
+            max_lines_per_file=120,
         )
     assert v1_id != pack_v2.pack_id
 

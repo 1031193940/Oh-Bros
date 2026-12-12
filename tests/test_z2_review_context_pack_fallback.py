@@ -98,13 +98,14 @@ def test_review_paths_limit_files_and_skip_disjoint_targets(run_task):
     "other/b.py": "outside = compute()\n",
     "tests/check.py": "outside_check_body = 89\n",
 }], indirect=True)
-def test_review_scope_limits_callers_and_check_references(run_task):
+def test_review_scope_limits_files_and_check_references(run_task):
     args = dict(review_paths=["src/**"], acceptance_criteria=[phase1.criterion("gate", "python tests/check.py")])
     obs, prompt = run_task("with-callers", files=["src/a.py"], **args)
     pack = phase1.read_json(Path(obs["context_pack_ref"]))
     assert pack["included_files"] == ["src/a.py"]
-    assert [c["file"] for c in pack["symbol_callers"]] == ["src/use.py"]
-    assert "inside = compute()" in prompt and "other/b.py" not in prompt
+    # Wave 2B: noisy regex callers are opt-in; only the reviewed file body is inlined.
+    assert pack["symbol_callers"] == []
+    assert "def compute()" in prompt and "other/b.py" not in prompt
     assert "outside_check_body" not in prompt
     for name in ("disjoint-check", "cached-disjoint-check"):
         obs, prompt = run_task(name, files=["other/b.py"], **args)
@@ -168,8 +169,15 @@ def test_review_pack_empty_metadata(metadata, has_diff):
     ("", True),  # Older packs only reported the diff hash.
 ])
 def test_runner_reads_stored_review_metadata(lab, run_task, field, fallback):
-    path = phase1.put(lab.paths.runs_dir / "phase1" / "reviews", "blind-stored.md",
-                      f"# Blind Review\nreview_target: integration\ndiff_sha256: {_EMPTY_HASH}\n{field}\n\n(empty diff)")
+    state_id, spec_digest = lab.runner._live_review_target_state(
+        run_id="phase1", target="integration", ledger=lab.db, paths=lab.paths
+    )
+    path = phase1.put(
+        lab.paths.runs_dir / "phase1" / "reviews",
+        "blind-stored.md",
+        f"# Blind Review\nreview_target: integration\nintegration_state_id: {state_id}\n"
+        f"spec_digest: {spec_digest}\ndiff_sha256: {_EMPTY_HASH}\n{field}\n\n(empty diff)",
+    )
     with patch.object(lab.runner, "build_context_pack", wraps=build_context_pack) as build:
         obs, prompt = run_task("stored-pack", review_target="integration", upstream_refs=[str(path)], files=["core.py"])
     assert "(empty diff)" in prompt
@@ -201,7 +209,7 @@ def test_cache_key_preserves_v2_and_isolates_review_scopes(lab, tmp_path):
     payload = {
         "v": "v2", "repo_hash": hashlib.sha256(str(lab.repo.resolve()).encode()).hexdigest()[:16],
         "commit_or_fp": lab.head, "write_scope": [], "files": ["core.py"], "checks": [],
-        "baseline": {}, "max_chars": 80_000, "max_lines_per_file": 400,
+        "baseline": {}, "max_chars": 20_000, "max_lines_per_file": 120, "include_callers": False,
     }
     legacy_id = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:24]
     for scope in (None, []):

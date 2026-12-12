@@ -127,7 +127,7 @@ def test_pack_filters_explicit_secret_paths_ignored_directories_and_escape(pack_
 def test_pack_bodies_symbols_one_hop_and_effective_rubric(pack_args):
     from oh_bros.workspace.context_pack import build_context_pack
 
-    pack = build_context_pack(**pack_args)
+    pack = build_context_pack(**pack_args, include_callers=True)
     assert set(pack.included_files) >= {"src/core.py", "src/broken.py", "src/view.ts", "notes.txt"}
     defs = {d["name"]: d for d in pack.symbol_definitions}
     symbol = defs["total"]
@@ -153,7 +153,8 @@ def test_pack_strict_budget_priority_and_file_line_limit(pack_args):
         assert pack.truncated and pack.char_count == len(pack.rendered_markdown) <= limit
     assert all(s in pack.rendered_markdown for s in ("echo locked", "old.py::test_debt", "return price + 47"))
     pack = build_context_pack(**pack_args, max_lines_per_file=1)
-    assert "EXTRA_START" in pack.rendered_markdown and "EXTRA_TAIL" not in pack.rendered_markdown
+    assert "`5002 lines`" in pack.rendered_markdown
+    assert "EXTRA_START" not in pack.rendered_markdown and "EXTRA_TAIL" not in pack.rendered_markdown
 
 
 def test_prompt_and_observed_report_defaults():
@@ -657,12 +658,12 @@ def test_benchmark1_offline_cli_exercises_the_three_real_components(monkeypatch,
 
     packs, slots, steps, checks = [], [], [], []
 
-    def record(module, name, sink):
+    def record(module, name, sink, **inject):
         original = getattr(module, name)
 
         @wraps(original)
         def traced(*a, **kw):
-            result = original(*a, **kw)
+            result = original(*a, **{**inject, **kw})
             sink.append(result)
             return result
 
@@ -670,7 +671,8 @@ def test_benchmark1_offline_cli_exercises_the_three_real_components(monkeypatch,
             monkeypatch.setattr(bench, name, traced)
         monkeypatch.setattr(module, name, traced)
 
-    record(context_pack, "build_context_pack", packs)
+    # The offline benchmark's pack_ok gate explicitly checks caller extraction.
+    record(context_pack, "build_context_pack", packs, include_callers=True)
     record(worktree_pool.WorktreePool, "acquire", slots)
     record(hydrate, "hydrate_workspace", steps)
     record(selfcheck_portal.SelfCheckPortal, "poll_and_run", checks)
