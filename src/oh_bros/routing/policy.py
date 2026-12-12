@@ -14,7 +14,7 @@ from oh_bros.paths import OhBrosPaths, resolve_paths
 EFFORT_RANK: dict[str, int] = {"none": 0, "minimal": 1, "low": 2, "medium": 3, "high": 4, "xhigh": 5, "max": 6}
 ROUTING_PRESETS: dict[str, dict[str, Any]] = {
     "default": {"min_tier": "fast", "min_effort": None},
-    "no_fast": {"min_tier": "workhorse", "min_effort": "high"},
+    "no_fast": {"min_tier": "workhorse", "min_effort": None},
     "flagship": {"min_tier": "flagship", "min_effort": "high"},
 }
 EffortFloor = Literal["low", "medium", "high", "xhigh", "max"]

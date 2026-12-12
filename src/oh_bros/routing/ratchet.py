@@ -41,7 +41,7 @@ _A1_MARKERS = re.compile(
 )
 _API_DECORATOR_RE = re.compile(
     r"^\s*@\s*(?:(?:functools\.)?cached_property|property|classmethod|staticmethod"
-    r"|(?:abc\.)?abstractmethod|[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*\.(?:setter|deleter))\b"
+    r"|(?P<abstract>(?:abc\.)?abstractmethod)|[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*\.(?:setter|deleter))\b"
 )
 _A2_RE = re.compile(
     r"(\b(?:threading|asyncio|multiprocessing)\s*\."
@@ -152,13 +152,6 @@ class DeliveryGateResult(BaseModel):
     missing_requirements: list[str] = Field(default_factory=list)
 
 
-def _next_risk(risk: RiskLevel, steps: int = 1, floor: RiskLevel | None = None) -> RiskLevel:
-    index = min(_RISK_RANK[risk] + steps, len(_RISK_ORDER) - 1)
-    if floor is not None:
-        index = max(index, _RISK_RANK[floor])
-    return _RISK_ORDER[index]
-
-
 def _raise_to(
     current: RiskLevel,
     trigger_id: str,
@@ -180,17 +173,11 @@ def _escalate(
     trigger_id: str,
     events: list[RatchetEvent],
     *,
-    steps: int = 1,
-    floor: RiskLevel | None = None,
     detail: str = "",
 ) -> RiskLevel:
-    candidate = _next_risk(current, steps, floor)
-    if _RISK_RANK[candidate] <= _RISK_RANK[current]:
-        return current
-    events.append(RatchetEvent(
-        trigger_id=trigger_id, old_risk=current.value, new_risk=candidate.value, detail=detail,
-    ))
-    return candidate
+    """Raise an ordinary runtime signal by one level, up to HIGH."""
+    index = min(_RISK_RANK[current] + 1, _RISK_RANK[RiskLevel.HIGH])
+    return _raise_to(current, trigger_id, events, floor=_RISK_ORDER[index], detail=detail)
 
 
 def evaluate_runtime_ratchet(
@@ -227,10 +214,11 @@ def evaluate_runtime_ratchet(
         risk = _escalate(risk, "T5", events, detail="newly failing cases")
     if observed.reparse_violations or observed.head_moved:
         matched_triggers.append("T6")
-        risk = _escalate(risk, "T6", events, floor=RiskLevel.HIGH, detail="workspace HEAD moved / reparse failed")
+        floor = RiskLevel.CRITICAL if risk in (RiskLevel.HIGH, RiskLevel.CRITICAL) else RiskLevel.HIGH
+        risk = _raise_to(risk, "T6", events, floor=floor, detail="workspace HEAD moved / reparse failed")
     if observed.test_tampering_detected:
         matched_triggers.append("T7")
-        risk = _escalate(risk, "T7", events, steps=len(_RISK_ORDER), detail="test tampering detected")
+        risk = _raise_to(risk, "T7", events, floor=RiskLevel.CRITICAL, detail="test tampering detected")
 
     return RatchetOutcome(
         risk_before=RiskLevel(current_risk),
@@ -804,14 +792,12 @@ def _ast_public_signature_change_hits(
     for rel, line_numbers in _changed_lines_by_file(lines).items():
         if _is_test_file(rel):
             continue
-        if ast_cache is not None:
-            pub_lines = ast_cache.get_public_sig_lines(project_root, rel)
-            if pub_lines is not None and (line_numbers & pub_lines):
-                return True
-            continue
         spans = _get_spans(rel)
-        if spans is not None and (
-            line_numbers & {ln for start, end in spans for ln in range(start + 1, end + 1)}
+        # A newly added header brings its own parameter lines. Only continuations of
+        # existing headers count here; removed/replaced declarations are checked separately.
+        if spans and any(
+            start not in line_numbers and not line_numbers.isdisjoint(range(start + 1, end + 1))
+            for start, end in spans
         ):
             return True
     for rel, pairs in _hunk_deletion_anchors(hunks).items():
@@ -1194,7 +1180,7 @@ def _changed_within_multiline(
                 active, depth = False, 0
         else:
             match = header_re.search(text)
-            if match is not None:
+            if match is not None and not (public_only and prefix == "+"):
                 delta = _paren_delta(text)
                 if delta > 0:
                     allow = True
@@ -1410,6 +1396,7 @@ def _find_decorated_target_in_file(
 def _api_decorator_changed(
     hunks: Sequence[_Hunk],
     *,
+    added_declarations: set[tuple[str, int]],
     project_root: Path | None = None,
     ast_cache: _AstFileCache | None = None,
 ) -> bool:
@@ -1437,7 +1424,7 @@ def _api_decorator_changed(
             new_stack.append(ctx_entry)
         new_lineno = hunk.new_start
         for idx, (prefix, text) in enumerate(hunk.lines):
-            if prefix in "+-" and _API_DECORATOR_RE.match(text):
+            if prefix in "+-" and (decorator := _API_DECORATOR_RE.match(text)):
                 dec_indent = len(text) - len(text.lstrip())
                 active_stack = new_stack if prefix == "+" else old_stack
                 paren_depth = max(0, _paren_delta(text))
@@ -1492,7 +1479,12 @@ def _api_decorator_changed(
                         if target_kind == "class"
                         else _is_public_member_name(target_name)
                     )
-                    if is_public:
+                    added_target = (
+                        prefix == "+" and target_new_lineno is not None
+                        and (hunk.path, target_new_lineno) in added_declarations
+                    )
+                    # Adding an abstract method imposes a new requirement on subclasses.
+                    if is_public and (not added_target or decorator.group("abstract")):
                         scope: str | None = "module" if target_indent == 0 else None
                         if scope is None:
                             if (
@@ -1595,81 +1587,24 @@ def evaluate_diff_ast_ratchet(
     diff_scopes = _diff_decl_scopes(diff_text, fallback_path=fallback_path)
     ast_cache = _AstFileCache()
 
-    def _scope_for_decl(path: str, text: str, lineno: int | None, *, added_line: bool) -> str | None:
-        match = _DECL_RE.match(text)
-        if match is None:
-            return None
-        # `project_root` holds the POST-edit tree, so the AST can only speak for the added side.
-        # The removed side must always use the diff-derived scope: otherwise a public method moved
-        # into a nested local function at the same line number is misread as a local helper and A1
-        # is silently skipped.
-        if project_root is not None and added_line:
-            scope = _decl_scope_from_ast(
-                project_root, path, match.group("name"), lineno, ast_cache=ast_cache
-            )
-            if scope is not None:
-                return scope
-        if lineno is None:
-            return None
-        return diff_scopes.get((path, lineno, "added" if added_line else "removed"))
-
-    # A1: public API / signature / exports / route / CLI registration change.
-    #
-    # Public and function-local declarations MUST stay separate for BOTH the added and removed side:
-    # a `def label()` moved from a class body into a function body is a real API removal (the local
-    # nested def must not mask it), while deleting a pure local `def helper()` is not an API change.
-    removed_public_defs: dict[str, str] = {}
-    added_public_defs: dict[str, str] = {}
-    removed_public_kinds: dict[str, str] = {}
-    added_public_def = False
-    added_public_method = False
-    for path, text, _lineno in removed:
+    # Removing or replacing an existing public declaration is an A1 change. Use its
+    # original diff scope: the post-edit AST may place a different symbol at this line.
+    removed_public_decl = False
+    for path, text, lineno in removed:
         match = _DECL_RE.match(text)
         if match is None:
             continue
-        name = match.group("name")
-        if not text[:1].isspace():
-            if match.group("kind") in ("def", "class") and _is_public_name(name):
-                removed_public_defs[name] = text.strip()
-                removed_public_kinds[name] = "def"
-        elif _is_indented_public_method(
-            path, text, _scope_for_decl(path, text, _lineno, added_line=False)
-        ):
-            removed_public_defs[name] = text.strip()
-            removed_public_kinds[name] = "method"
-    for path, text, _lineno in added:
-        match = _DECL_RE.match(text)
-        if match is None:
-            continue
-        name = match.group("name")
-        if not text[:1].isspace():
-            if match.group("kind") in ("def", "class") and _is_public_name(name):
-                added_public_defs[name] = text.strip()
-                added_public_def = True
-        elif _is_indented_public_method(
-            path, text, _scope_for_decl(path, text, _lineno, added_line=True)
-        ):
-            added_public_defs[name] = text.strip()
-            added_public_method = True
-    # Any public declaration that disappeared (and was not re-added as public) is a breaking change.
-    removed_public_def = any(
-        kind == "def" and name not in added_public_defs
-        for name, kind in removed_public_kinds.items()
-    )
-    removed_public_method = any(
-        kind == "method" and name not in added_public_defs
-        for name, kind in removed_public_kinds.items()
-    )
-    signature_changed = any(
-        removed_public_defs[name] != added_public_defs[name]
-        for name in added_public_defs.keys() & removed_public_defs.keys()
-    )
+        scope = diff_scopes.get((path, lineno, "removed")) if lineno is not None else None
+        if (not text[:1].isspace() and _is_public_name(match.group("name"))) or _is_indented_public_method(path, text, scope):
+            removed_public_decl = True
+            break
     # A changed parameter line inside a multiline public `def`/`async def`/`class` signature is a
     # signature change even when the header itself is unchanged hunk context.  Three independent
     # detectors cover (a) the opening line being inside the hunk, (b) the public declaration being
     # named by the `@@ ... @@` context, and (c) the real AST signature span when `project_root` exists.
-    multiline_signature_changed = (
-        _changed_within_multiline(
+    a1 = (
+        removed_public_decl
+        or _changed_within_multiline(
             diff_text,
             _PUBLIC_MULTILINE_SIG_RE,
             public_only=True,
@@ -1684,17 +1619,10 @@ def evaluate_diff_ast_ratchet(
             project_root, added, hunks=parsed.hunks, ast_cache=ast_cache
         )
     )
-    a1 = (
-        added_public_def
-        or removed_public_def
-        or added_public_method
-        or removed_public_method
-        or multiline_signature_changed
-        or signature_changed
-    )
     a1_detail = "public API surface changed"
     if not a1 and _api_decorator_changed(
-        parsed.hunks, project_root=project_root, ast_cache=ast_cache
+        parsed.hunks, project_root=project_root, ast_cache=ast_cache,
+        added_declarations={(path, lineno) for path, lineno, side in diff_scopes if side == "added"},
     ):
         a1 = True
         a1_detail = (
@@ -1844,7 +1772,7 @@ def check_delivery_gate(
     independent = {
         family for family in families if family and family != "unknown" and family not in authors
     }
-    required = 1 if risk in (RiskLevel.LOW, RiskLevel.MEDIUM) else 2
+    required = 2 if risk == RiskLevel.CRITICAL else 1
     missing: list[str] = []
 
     if not full_verify_passed:
@@ -1861,9 +1789,8 @@ def check_delivery_gate(
                 missing.append("a delivered review verdict was not passing")
                 break
     if len(independent) < required:
-        waived = risk == RiskLevel.HIGH and bool(safety_override_reason.strip()) and len(independent) >= 1
-        if not waived:
-            missing.append(f"requires {required} independent review families, delivered {len(independent)}")
+        unit = "family" if required == 1 else "families"
+        missing.append(f"requires {required} independent review {unit}, delivered {len(independent)}")
 
     return DeliveryGateResult(
         allowed=not missing,

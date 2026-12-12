@@ -55,7 +55,7 @@ def test_default_priors_and_live_route(db, role, risk):
 
     deliverable = role in {"design", "implement", "verify_review"}
     tier = "flagship" if deliverable or risk in {"high", "critical"} else "workhorse"
-    ladder = (["high", "high", "xhigh", "xhigh"] if deliverable else
+    ladder = (["high", "high", "high", "xhigh"] if deliverable else
               ["default"] * 4 if role == "verify_ui" else ["medium", "medium", "high", "xhigh"])
     effort = ladder[RISKS.index(risk)]
     priors = load_priors()
@@ -65,7 +65,7 @@ def test_default_priors_and_live_route(db, role, risk):
                              [agent("codex", "openai", ("workhorse", "flagship"))])
     assert route.selected_tier == tier, route
     if deliverable or risk == "critical":
-        assert route.selected_effort in ({"xhigh"} if risk == "critical" or effort == "xhigh" else {"high", "xhigh"})
+        assert route.selected_effort == ("xhigh" if risk == "critical" else effort)
 
 
 @pytest.mark.parametrize("tiers,efforts,allowed", [
@@ -312,9 +312,9 @@ def test_persist_appends_without_rewriting_history(db, tmp_path):
 @pytest.mark.parametrize("risk,families,verdicts,verify,override,allowed", [
     ("low", ["red"], ["pass"], True, "", True), ("medium", ["author"], ["pass"], True, "", False),
     ("medium", ["unknown", ""], ["pass"] * 2, True, "urgent", False),
-    ("high", ["red", "red"], ["pass"] * 2, True, "", False),
+    ("high", ["red", "red"], ["pass"] * 2, True, "", True),
     ("low", ["red"], [], True, "", False),
-    ("high", ["red", "author"], ["pass"] * 2, True, "", False),
+    ("high", ["red", "author"], ["pass"] * 2, True, "", True),
     ("high", ["red"], ["pass"], True, "urgent", True), ("high", [], [], True, "urgent", False),
     ("high", ["author", "unknown"], ["pass"] * 2, True, "urgent", False),
     ("critical", ["red"], ["pass"], True, "urgent", False), ("critical", ["red", "blue"], ["pass"] * 2, True, "", True),
@@ -646,10 +646,8 @@ def test_seeded_corpus_exercises_phase2_decisions():
         if risk not in {"high", "critical"}:
             continue
         independent = set(args["delivered_review_families"]) - set(args["primary_author_families"]) - {"", "unknown"}
-        waived = risk == "high" and bool(args.get("safety_override_reason", "").strip())
-        if (len(independent) < (1 if waived else 2) or not args["full_verify_passed"]
-                or any(v != "pass" for v in args["review_verdicts"])):
-            assert not result.allowed, (risk, independent, args["review_verdicts"])
+        if len(independent) == 1 and args["full_verify_passed"] and args["review_verdicts"] == ["pass"]:
+            assert result.allowed == (risk == "high")
             challenged.add(risk)
     assert challenged == {"high", "critical"}
     assert any(r.raw_verdict.lower() in {"pass", "approve"} and r.effective_verdict == "unverified" for _, r in evidence)

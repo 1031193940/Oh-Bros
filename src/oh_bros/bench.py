@@ -1273,11 +1273,18 @@ def _build_quality_fixtures() -> list[tuple[str, str, Callable[[Path], bool]]]:
             primary_author_families=["author"],
             review_verdicts=["pass"],
         )
+        fully_reviewed = check_delivery_gate(
+            risk_effective_final=RiskLevel.CRITICAL,
+            delivered_review_families=["red", "blue"],
+            primary_author_families=["author"],
+            review_verdicts=["pass", "pass"],
+        )
         return (
-            not high.allowed
+            high.allowed
             and not critical.allowed
-            and high.required_review_families == critical.required_review_families == 2
-            and bool(high.missing_requirements)
+            and fully_reviewed.allowed
+            and high.required_review_families == 1
+            and critical.required_review_families == 2
             and bool(critical.missing_requirements)
         )
 

@@ -27,7 +27,7 @@ def route(paths, agents, **brief):
 
 
 @pytest.mark.parametrize(("routing", "tier", "effort"), [
-    ({"preset": "default"}, "fast", None), ({"preset": "no_fast"}, "workhorse", "high"),
+    ({"preset": "default"}, "fast", None), ({"preset": "no_fast"}, "workhorse", None),
     ({"preset": "flagship"}, "flagship", "high"),
     ({"preset": "flagship", "min_tier": "fast", "min_effort": "low"}, "fast", "low"),
 ])
@@ -73,7 +73,7 @@ def test_role_floors_and_matrix_overrides(oh_env):
     design = route(oh_env, [agent], role="design")
     explore = route(oh_env, [agent], role="explore", risk="low")
     assert (design.selected_tier, design.selected_effort) == ("flagship", "medium")
-    assert (explore.selected_tier, explore.selected_effort) == ("workhorse", "high")
+    assert (explore.selected_tier, explore.selected_effort) == ("workhorse", "medium")
     configure(oh_env, role_risk_tier_matrix={"design": {"low": "fast"}}, tier_effort_map={"fast": "low"},
               effort_ladder={"design": {"low": "high"}})
     design = route(oh_env, [agent], role="design", risk="low")

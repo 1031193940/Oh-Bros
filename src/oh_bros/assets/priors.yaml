@@ -169,8 +169,8 @@ role_risk_tier_matrix:
 
 tier_effort_map:
   fast: low
-  workhorse: high
-  flagship: xhigh
+  workhorse: medium
+  flagship: high
 
 effort_ladder:
   explore:
@@ -181,17 +181,17 @@ effort_ladder:
   design:
     low: high
     medium: high
-    high: xhigh
+    high: high
     critical: xhigh
   implement:
     low: high
     medium: high
-    high: xhigh
+    high: high
     critical: xhigh
   verify_review:
     low: high
     medium: high
-    high: xhigh
+    high: high
     critical: xhigh
   verify_ui:
     low: default
