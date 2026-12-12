@@ -33,6 +33,7 @@ from oh_bros.adapters.base import (
     is_auth_env_key,
 )
 from oh_bros.adapters.cursor_agent import (
+    CursorModelPolicyError,
     CursorSandboxPolicyError,
     _cursor_model_effort,
     build_cursor_agent_launcher,
@@ -353,19 +354,19 @@ _GROK_VERSION_RE = re.compile(r"\d+(?:\.\d+)*")
 _GROK_EFFORTS = ("low", "medium", "high", "xhigh", "max")  # ascending: `high`/`xhigh` outrank lower efforts
 
 
-def _grok_flagship_order(slug: str) -> tuple[bool, tuple[int, ...], bool, int, str]:
+def _grok_flagship_order(slug: str) -> tuple[bool, tuple[int, ...], bool, int, str, str]:
     """Sort key ranking the best Grok flagship first: versioned, highest version, non-`fast`, effort, slug."""
     base = slug.partition("[")[0].casefold()
     version = _GROK_VERSION_RE.search(base)
     effort = _cursor_model_effort(slug) or ""
-    # Negated so the highest version sorts first; the trailing 0 ranks `grok-4` below `grok-4.1`.
-    numbers = tuple(-int(part) for part in version.group().split(".")) + (0,) if version else ()
+    # Every negated component is <= 0. A terminator of 1 sorts a prefix after even a zero extension.
+    numbers = tuple(-int(part) for part in version.group().split(".")) + (1,) if version else ()
     return (
         version is None,
         numbers,
         "fast" in base,
         -_GROK_EFFORTS.index(effort) if effort in _GROK_EFFORTS else 0,
-        slug.casefold(),
+        slug.casefold(), slug,
     )
 
 
@@ -378,8 +379,7 @@ def select_grok_default(slugs: Sequence[str], configured: str | None = None) -> 
     """
     if is_grok_model(configured):
         return configured
-    ranked = sorted((slug for slug in slugs if is_grok_model(slug)), key=_grok_flagship_order)
-    return ranked[0] if ranked else None
+    return min((slug for slug in slugs if is_grok_model(slug)), key=_grok_flagship_order, default=None)
 
 
 def _first_grok_model(*candidates: str | None) -> str | None:
@@ -856,6 +856,10 @@ def _quick_windows_codex_candidates(machine: dict, cached: AgentRecord | None) -
     return _dedupe_candidates(candidates)
 
 
+class _CursorModelRejection(ModeProbeResult):
+    """Local policy refused the model before any probe could test the channel or sandbox."""
+
+
 class DiscoveryEngine:
     """Discovers available agents (<200ms L0 incremental) and manages L0-L3 probes."""
 
@@ -993,7 +997,7 @@ class DiscoveryEngine:
             inherited = max(
                 (option.credential for option in from_provider),
                 key=lambda status: _CREDENTIAL_RANK.get(status, -1),
-                default=CredentialStatus.UNKNOWN,
+                default=credential,
             )
             explicit_credentials = bool(credential_paths) or any(
                 env_override_has_value(key, value) for key, value in env.items()
@@ -1010,8 +1014,8 @@ class DiscoveryEngine:
             elif config.get("provider"):
                 options = from_provider.copy()
             for slug in dict.fromkeys([default_model, *listed_slugs]):
-                if slug == "default" and adapter == "cursor-agent":
-                    continue  # Grok Build never falls back to the CLI's own default model.
+                if adapter == "cursor-agent" and slug == "default" and not configured_default and not listed_slugs:
+                    continue  # Never manufacture an implicit Cursor CLI default.
                 if not any(option.provider == provider and option.slug.casefold() == slug.casefold() for option in options):
                     options.append(available.get(slug.casefold()) or ModelOption(
                         slug=slug, provider=provider,
@@ -1084,7 +1088,19 @@ class DiscoveryEngine:
                 scorecard=self.ledger.get_scorecard(agent_id),
                 notes=notes,
             )
-            self._supplement_catalog(rec, preferences, missing_binding)
+            self._supplement_catalog(rec, preferences, missing_binding, credential=credential)
+            if adapter == "cursor-agent":
+                # Apply the same policy after both custom_agents.yaml and preferences.yaml have contributed.
+                dropped = dict.fromkeys(o.slug for o in rec.model_options if not is_grok_model(o.slug))
+                if dropped:
+                    rec.notes.append(f"Grok Build dropped non-Grok configured models: {', '.join(dropped)}.")
+                    rec.model_options = [o for o in rec.model_options if o.slug not in dropped]
+                if not is_grok_model(rec.default_model):
+                    slugs = [o.slug for o in rec.model_options]
+                    preferred = discovered_default if discovered_default in slugs else None
+                    rec.default_model = select_grok_default(slugs, preferred) or "default"
+                if rec.model_options:
+                    rec.family = "xai"
             cached_cursor_missing = False
             if (
                 cached_same is not None
@@ -1110,18 +1126,21 @@ class DiscoveryEngine:
                     if option.provider_channel in verified_channels and not missing_binding:
                         option.credential = CredentialStatus.VERIFIED
             self._refresh_channel_states(rec)
-            if adapter == "cursor-agent" and not any(is_grok_model(option.slug) for option in rec.model_options):
+            empty_cursor = adapter == "cursor-agent" and not rec.model_options
+            if empty_cursor:
                 rec.notes.append("No Grok models available for Grok Build")
-                if not rec.model_options:
-                    # No ModelOption is left to carry the credential state of the implicit `default` option.
-                    rec.auth_state = (
-                        AuthState.REQUIRED
-                        if credential == CredentialStatus.MISSING or cached_cursor_missing
-                        else AuthState.VERIFIED
-                    )
+                expired = (
+                    rec.breaker is not None and rec.breaker.state == BreakerState.OPEN
+                    and rec.breaker.failure_kind == FailureKind.AUTH_EXPIRED
+                )
+                missing = missing_binding or credential == CredentialStatus.MISSING or cached_cursor_missing
+                rec.auth_state = AuthState.REQUIRED if missing or expired else AuthState.VERIFIED
             if adapter in ("kimi-code", "omp", "cursor-agent") and rec.auth_state == AuthState.REQUIRED:
                 rec.notes.append(metadata["remediation_auth"])
-            if mode == "probe" and binary and not missing_binding and (probe_agents is None or agent_id in probe_agents):
+            if (
+                mode == "probe" and binary and not missing_binding and not empty_cursor
+                and (probe_agents is None or agent_id in probe_agents)
+            ):
                 pending_probes.append(rec)
 
             self._summarize(rec, preferences)
@@ -1183,6 +1202,7 @@ class DiscoveryEngine:
 
     def _supplement_catalog(
         self, rec: AgentRecord, preferences: dict[str, Any], missing_binding: bool,
+        *, credential: CredentialStatus = CredentialStatus.UNKNOWN,
     ) -> None:
         catalog = preferences.get("model_catalog")
         entries = catalog.get(rec.agent_id) if isinstance(catalog, dict) else None
@@ -1226,7 +1246,7 @@ class DiscoveryEngine:
                     ),
                     credential=(
                         CredentialStatus.MISSING if missing_binding else
-                        template.credential if template else CredentialStatus.UNKNOWN
+                        template.credential if template else credential
                     ),
                     efforts=rec.efforts,
                     catalog_src="user",
@@ -1244,9 +1264,12 @@ class DiscoveryEngine:
 
     def _refresh_channel_states(self, rec: AgentRecord) -> None:
         fp = rec.credential_fingerprint
+        channels = {option.provider_channel for option in rec.model_options}
+        if not channels and rec.adapter == "cursor-agent":
+            channels.add(rec.provider_channel)
         channel_breakers = {
             channel: self.breakers.evaluate(channel_breaker_key(channel), current_cred_fingerprint=fp)
-            for channel in {option.provider_channel for option in rec.model_options}
+            for channel in channels
         }
         for option in rec.model_options:
             breaker = channel_breakers[option.provider_channel]
@@ -1364,6 +1387,10 @@ class DiscoveryEngine:
                 env_overrides=env_overrides,
                 sandbox_mode=sandbox_mode,
                 disable_shell_tools=read_probe,
+            )
+        except CursorModelPolicyError as exc:
+            return _CursorModelRejection(
+                mode=mode.value, passed=False, sandbox_mode=sandbox_mode, reason=str(exc), remediation=exc.remediation,
             )
         except CursorSandboxPolicyError as exc:
             return ModeProbeResult(
@@ -1600,6 +1627,8 @@ class DiscoveryEngine:
         mode_name: str,
         res: ModeProbeResult,
     ) -> None:
+        if isinstance(res, _CursorModelRejection):
+            return
         res.mode = mode_name
         mode_key = mode_breaker_key(rec.agent_id, version, mode_name, sandbox_mode=res.sandbox_mode)
         native_file_probe = (

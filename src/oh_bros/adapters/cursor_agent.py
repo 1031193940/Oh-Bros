@@ -175,12 +175,13 @@ class CursorModelPolicyError(CursorSandboxPolicyError):
 
 
 _UNSET_MODELS = frozenset({"auto", "default"})
+_GROK_SLUG_RE = re.compile(r"(?:cursor-)?grok(?:[-.][a-z0-9._-]*)?")
 
 
 def is_grok_model(slug: str | None) -> TypeGuard[str]:
     """True for an explicit xAI Grok model slug; `auto`, `default` and empty never qualify."""
-    slug = (slug or "").strip()
-    return bool(slug) and slug.casefold() not in _UNSET_MODELS and infer_model_family(slug) == "xai"
+    base = re.sub(r"(?:\[[^\[\]]*\])+$", "", (slug or "").strip().casefold())
+    return _GROK_SLUG_RE.fullmatch(base) is not None and infer_model_family(base) == "xai"
 
 
 def resolve_grok_model(model: str | None, default_model: str | None) -> str:

@@ -38,6 +38,7 @@ from oh_bros.execution import sandbox_policy
 from oh_bros.execution.sandbox_policy import SANDBOX_NATIVE
 from oh_bros.host_family import infer_model_family
 from oh_bros.paths import ensure_dirs, resolve_paths, save_yaml_file
+from oh_bros.routing.circuit_breaker import channel_breaker_key
 from oh_bros.routing.router import Router
 from oh_bros.storage.sqlite_ledger import Ledger
 from test_wave2b_runner_review_spec import _prepare, _project
@@ -48,6 +49,9 @@ CLAUDE = "claude-opus-5-thinking-high"
 NO_GROK_NOTE = "No Grok models available for Grok Build"
 MIXED_CATALOG = "\n".join([
     "auto",
+    "xai/auto",
+    "composer-2[provider=grok]",
+    "grokqwen-1",
     f"{CLAUDE} (current)",
     "composer-2 (default)",
     "gpt-5.4[reasoning=high,context=1m]",
@@ -187,7 +191,11 @@ def set_platform(monkeypatch, platform):
 
 
 @pytest.mark.parametrize(("slug", "expected"), [
-    (GROK, True), ("GROK-4.1-FAST", True), ("grok-code-fast", True), ("xai/grok-4", True), (" grok-4 ", True),
+    (GROK, True), ("GROK-4.1-FAST", True), ("grok-code-fast", True), ("xai/grok-4", False), (" grok-4 ", True),
+    ("grok", True), ("grok.4", True), ("grok-4.7-high-fast", True), ("cursor-grok-4.5-low", True),
+    ("grok-4.7[reasoning=high,context=1m]", True), ("grok-claude", False),
+    ("xai/auto", False), ("xai/default", False), ("auto[provider=xai]", False),
+    ("composer-2[provider=grok]", False), ("composer-grok-2", False), ("grokqwen-1", False),
     ("auto", False), ("default", False), ("", False), (None, False), (CLAUDE, False), ("gpt-5.4", False),
     ("composer-2", False), ("gemini-3-pro", False), ("kimi-k2.5", False), ("cursor-small", False),
 ])
@@ -200,6 +208,14 @@ def test_is_grok_model_accepts_only_explicit_grok_slugs(slug, expected):
     (["grok-4", GROK], None, GROK),
     ([GROK, "grok-4"], None, GROK),
     ([GROK, "grok-4.10"], None, "grok-4.10"),
+    (["grok-4.9", "grok-4.10"], None, "grok-4.10"),
+    (["grok-4", "grok-4.0.1"], None, "grok-4.0.1"),
+    (["grok-4.10.0.1", "grok-4.10"], None, "grok-4.10.0.1"),
+    (["grok-4-fast-max", "grok-4-low"], None, "grok-4-low"),
+    (["grok-4-low", "grok-4-medium", "grok-4-high", "grok-4-xhigh", "grok-4-max"], None, "grok-4-max"),
+    (["grok-4-z", "grok-4-a"], None, "grok-4-a"),
+    (["grok-4", "GROK-4"], None, "GROK-4"),
+    ([GROK, "composer-grok-9"], "xai/auto", GROK),
     (["grok-4", "grok-4.1"], None, "grok-4.1"),
     (["grok-4.1", "grok-4.7-fast"], None, "grok-4.7-fast"),
     (["grok-4.7-fast", GROK], None, GROK),
@@ -245,7 +261,7 @@ def test_cached_catalog_keeps_only_grok_models(tmp_path, monkeypatch, cursor_log
     monkeypatch.setattr(engine.subprocess, "run", lambda *a, **k: pytest.fail("a cached catalog must not run the CLI"))
     cached = cached_record([
         ("auto", "discovered"), (CLAUDE, "discovered"), ("composer-2", "discovered"), (GROK, "discovered"),
-        ("grok-4.1-fast", "discovered"), ("claude-user-slug", "user"),
+        ("grok-4.1-fast", "discovered"), ("claude-user-slug", "user"), ("auto[provider=xai]", "discovered"),
     ], default=default)
     options, provider, source, slug, credential = inspect_bound(cursor_login, None, cached=cached, fetch_live=False)
     assert [(o.slug, o.family, o.catalog_src) for o in options] == [
@@ -315,24 +331,105 @@ def test_missing_login_without_grok_models_stays_required(discovery, installed_c
         assert router.route(explore(), [record]).selected_agent is None
 
 
-def test_user_model_catalog_is_not_filtered_but_still_guarded(discovery, installed_cursor, tmp_path, monkeypatch):
+def test_empty_grok_probe_leaves_no_breakers_and_rediscovery_routes(discovery, installed_cursor, monkeypatch, router):
+    binary, _, discover = installed_cursor
+    fake_models(monkeypatch, binary, f"auto\n{CLAUDE}")
+    monkeypatch.setattr(discovery, "_exec_probe", lambda **kwargs: pytest.fail("empty catalog spawned a probe"))
+    empty = discover("probe")
+    assert discovery.ledger.list_breakers() == []
+    assert empty.mode_probes == {}
+    fake_models(monkeypatch, binary, GROK)
+    recovered = discover("full")
+    assert router.route(explore(agent="cursor-agent"), [recovered]).selected_model == GROK
+
+
+@pytest.mark.parametrize("agent_id", ["cursor-agent", "cursor-team"])
+def test_missing_login_blocks_configured_grok_pin(discovery, installed_cursor, monkeypatch, router, agent_id):
+    _, auth, _ = installed_cursor
+    auth.unlink()
+    monkeypatch.setattr(engine.subprocess, "run", lambda *a, **k: pytest.fail("no login: models must not run"))
+    if agent_id == "cursor-agent":
+        save_yaml_file(discovery.paths.config_dir / "preferences.yaml", {"model_catalog": {
+            agent_id: {"cursor": [GROK]},
+        }})
+    else:
+        save_yaml_file(discovery.paths.config_dir / "custom_agents.yaml", {"agents": {
+            agent_id: {"adapter": "cursor-agent", "models": [GROK]},
+        }})
+    for mode in ("full", "quick"):
+        record = next(rec for rec in discovery.discover(mode=mode) if rec.agent_id == agent_id)
+        decision = router.route(explore(agent=agent_id, model=GROK), [record])
+        assert (decision.selected_agent, decision.selected_model) == (None, None)
+        assert [(o.slug, o.credential) for o in record.model_options] == [(GROK, CredentialStatus.MISSING)]
+        assert record.auth_state == AuthState.REQUIRED
+
+
+def test_empty_catalog_requires_all_bound_credentials(discovery, installed_cursor, cursor_login):
+    directory, paths = cursor_login
+    save_yaml_file(discovery.paths.config_dir / "custom_agents.yaml", {"agents": {
+        "cursor-team": {"adapter": "cursor-agent", "credential_paths": [*paths, str(directory / "missing.json")]},
+    }})
+    record = next(rec for rec in discovery.discover(mode="quick") if rec.agent_id == "cursor-team")
+    assert record.model_options == []
+    assert record.auth_state == AuthState.REQUIRED
+    assert any("cursor-agent login" in note for note in record.notes)
+
+
+def test_empty_catalog_honours_channel_auth_breaker(discovery, installed_cursor):
+    _, _, discover = installed_cursor
+    initial = discover("quick")
+    key = channel_breaker_key(initial.provider_channel)
+    discovery.breakers.record_failure(
+        key=key, failure_kind=FailureKind.AUTH_EXPIRED, reason="expired", cred_fingerprint=initial.credential_fingerprint,
+    )
+    record = discover("quick")
+    assert record.model_options == []
+    assert record.auth_state == AuthState.REQUIRED
+    assert record.breaker.key == key
+    assert record.breaker.failure_kind == FailureKind.AUTH_EXPIRED
+
+
+@pytest.mark.parametrize("config, expected", [
+    ({"models": ["claude-opus-4-8"]}, []),
+    ({"model": "claude-opus-4-8"}, []),
+    ({"default_model": "claude-opus-4-8", "models": ["composer-grok-2", GROK]}, [GROK]),
+])
+def test_custom_cursor_drops_non_grok_models(discovery, installed_cursor, router, config, expected):
+    save_yaml_file(discovery.paths.config_dir / "custom_agents.yaml", {"agents": {
+        "cursor-team": {"adapter": "cursor-agent", **config},
+    }})
+    record = next(rec for rec in discovery.discover(mode="quick") if rec.agent_id == "cursor-team")
+    assert record.models == expected
+    assert record.default_model == (GROK if expected else "default")
+    assert any("claude-opus-4-8" in note for note in record.notes)
+    assert router.route(explore(agent="cursor-team", model="claude-opus-4-8"), [record]).selected_agent is None
+    if expected:
+        assert any("composer-grok-2" in note for note in record.notes)
+        assert router.route(explore(agent="cursor-team", model=GROK), [record]).selected_model == GROK
+    else:
+        assert NO_GROK_NOTE in record.notes
+
+
+def test_user_model_catalog_drops_non_grok_and_keeps_grok(discovery, installed_cursor, tmp_path, monkeypatch):
     binary, _, discover = installed_cursor
     save_yaml_file(discovery.paths.config_dir / "preferences.yaml", {"model_catalog": {"cursor-agent": {"cursor": [
-        CLAUDE, "grok-4.7-private",
+        CLAUDE, "grok-4.7-private", "xai/default",
     ]}}})
     fake_models(monkeypatch, binary, MIXED_CATALOG)
     expected = {
         "grok-4.1-fast": "discovered", GROK: "discovered", "grok-code-fast": "discovered",
-        CLAUDE: "user", "grok-4.7-private": "user",
+        "grok-4.7-private": "user",
     }
     records = [discover(mode) for mode in ("full", "quick")]
     assert [{o.slug: o.catalog_src for o in record.model_options} for record in records] == [expected, expected]
     assert all(record.default_model == GROK for record in records)
+    for record in records:
+        assert all(any(slug in note for note in record.notes) for slug in (CLAUDE, "xai/default"))
     routing = Router(Ledger(discovery.paths.db_path), discovery.paths)
     decision = routing.route(explore(model=CLAUDE), [records[0]])
-    assert (decision.selected_agent.agent_id, decision.selected_model) == ("cursor-agent", CLAUDE)
+    assert (decision.selected_agent, decision.selected_model) == (None, None)
     with pytest.raises(CursorModelPolicyError, match=re.escape(f"'{CLAUDE}' is not a Grok model")):
-        build(tmp_path, records[0], model=decision.selected_model)
+        build(tmp_path, records[0], model=CLAUDE)
     decision = routing.route(explore(model="grok-4.7-private"), [records[0]])
     assert decision.selected_model == "grok-4.7-private"
     argv = build(tmp_path, records[0], model=decision.selected_model).argv
@@ -340,6 +437,15 @@ def test_user_model_catalog_is_not_filtered_but_still_guarded(discovery, install
 
 
 # ── Router: pins and an empty Grok catalog ────────────────────────────────────
+
+
+@pytest.mark.parametrize("agent_id", ["cursor-agent", "cursor-team"])
+def test_router_filters_stale_mixed_cursor_options(router, agent_id):
+    record = grok_record(agent_id=agent_id)
+    bogus = "composer-2[provider=grok]"
+    record.model_options.insert(0, record.model_options[0].model_copy(update={"slug": bogus}))
+    assert [o.slug for o in router._options(record, {})] == [GROK]
+    assert router.route(explore(agent=agent_id, model=bogus), [record]).selected_agent is None
 
 
 @pytest.mark.parametrize("pinned_agent", ["cursor-agent", "auto"])
@@ -373,6 +479,8 @@ def test_router_leaves_grok_build_unroutable_without_grok_options(router):
 @pytest.mark.parametrize(("model", "default_model", "offending"), [
     (CLAUDE, GROK, CLAUDE),
     ("composer-2", GROK, "composer-2"),
+    ("xai/auto", GROK, "xai/auto"),
+    (None, "auto[provider=xai]", "auto[provider=xai]"),
     ("gpt-5.4[reasoning=high,context=1m]", GROK, "gpt-5.4[reasoning=high,context=1m]"),
     ("gemini-3-pro", None, "gemini-3-pro"),
     (None, CLAUDE, CLAUDE),
@@ -428,6 +536,7 @@ def test_effort_note_compares_against_the_resolved_model(tmp_path):
 
 
 def test_probe_reports_the_model_policy_without_spawning(tmp_path, monkeypatch):
+    set_platform(monkeypatch, "linux")
     paths = resolve_paths()
     ensure_dirs(paths)
     discovery_engine = engine.DiscoveryEngine(Ledger(paths.db_path), paths=paths)
@@ -438,6 +547,7 @@ def test_probe_reports_the_model_policy_without_spawning(tmp_path, monkeypatch):
     assert read_only.passed is False
     assert str(read_only.reason).startswith(f"Grok Build only supports Grok models; '{CLAUDE}' is not a Grok model.")
     assert record.mode_probes["write"].passed is False
+    assert discovery_engine.ledger.list_breakers() == []
 
 
 def test_runner_blocks_a_non_grok_default_before_spawn(tmp_path, monkeypatch):

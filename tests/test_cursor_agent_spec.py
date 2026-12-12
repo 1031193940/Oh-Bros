@@ -981,10 +981,10 @@ def test_router_riq_effort_floor_rejects_unranked_cursor_default_on_deliverables
             tier=ModelTier.FLAGSHIP, tier_src="explicit", credential=CredentialStatus.PRESENT, efforts=efforts,
         )
 
-    composer = cursor_option("composer-2", "cursor", ["default"])
+    unranked = cursor_option(GROK_MODEL, "xai", ["default"])
     cursor_only = agent(
         binary, health="L3", auth_state=AuthState.VERIFIED, capabilities=["code_read", "code_write"],
-        efforts=["default"], default_model="composer-2", model_options=[composer],
+        efforts=["default"], default_model=GROK_MODEL, model_options=[unranked],
     )
     deliverable_roles = (TaskRole.DESIGN, TaskRole.IMPLEMENT, TaskRole.VERIFY_REVIEW)
     for role in deliverable_roles:
@@ -997,15 +997,15 @@ def test_router_riq_effort_floor_rejects_unranked_cursor_default_on_deliverables
         assert decision.selected_agent is None
         assert any("cannot meet min_effort" in reason for reason in decision.filtered_out.values())
 
-    for slug, family, efforts in (
-        ("claude-opus-4-8[effort=high]", "anthropic", ["high"]),
-        ("gpt-5-xhigh", "openai", ["xhigh"]),
-        ("sonnet-4-thinking", "anthropic", ["high"]),
+    for slug, efforts in (
+        (GROK_PARAM_MODEL, ["high"]),
+        ("grok-4.7-xhigh", ["xhigh"]),
+        ("grok-4-thinking", ["high"]),
     ):
         mixed = agent(
             binary, health="L3", auth_state=AuthState.VERIFIED, capabilities=["code_read", "code_write"],
-            efforts=["default"], default_model="composer-2",
-            model_options=[composer, cursor_option(slug, family, efforts)],
+            efforts=["default"], default_model=GROK_MODEL,
+            model_options=[unranked, cursor_option(slug, "xai", efforts)],
         )
         for role in deliverable_roles:
             access = AccessMode.WRITE if role == TaskRole.IMPLEMENT else AccessMode.READ_ONLY
@@ -1016,7 +1016,7 @@ def test_router_riq_effort_floor_rejects_unranked_cursor_default_on_deliverables
             )
             assert decision.selected_agent is not None and decision.selected_model == slug
             assert any(
-                "composer-2" in key and "cannot meet min_effort" in reason
+                GROK_MODEL in key and "cannot meet min_effort" in reason
                 for key, reason in decision.filtered_out.items()
             )
 
@@ -1024,7 +1024,7 @@ def test_router_riq_effort_floor_rejects_unranked_cursor_default_on_deliverables
         TaskBrief(goal="explore", role=TaskRole.EXPLORE, risk="low", access=AccessMode.READ_ONLY),
         [cursor_only],
     )
-    assert explore.selected_agent is not None and explore.selected_model == "composer-2"
+    assert explore.selected_agent is not None and explore.selected_model == GROK_MODEL
 
     native_opt = ModelOption(
         slug="native-flagship", provider="google", provider_channel="google:default", family="google",
