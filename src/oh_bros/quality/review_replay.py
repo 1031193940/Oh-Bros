@@ -822,7 +822,7 @@ def _staleness_reason(
     `meta_review_policy_digest` is compared against the live contract threat model plus the run's
     finding adjudications so a post-pack policy change fails closed.
     """
-    if meta_review_policy_digest:
+    if meta_review_policy_digest is not None:
         live_policy = compute_review_policy_digest(
             load_project_contract(project_root),
             ledger.list_finding_adjudications(run_id),
@@ -1500,8 +1500,15 @@ def replay_cited_frozen_checks(
     else:
         meta_contract = None
     meta_target_files = parse_pack_file_list(review_meta, "target_diff_files")
-    raw_policy = str(review_meta.get("review_policy_digest") or "").strip()
-    meta_review_policy_digest: str | None = raw_policy or None
+    # `None` = legacy pack that omits the key entirely (no check); `''` is a real M3 pack built
+    # under default `local_trusted_host` and MUST still detect later policy drift (e.g. a finding
+    # adjudication recorded after the pack was built).
+    if "review_policy_digest" in review_meta:
+        meta_review_policy_digest: str | None = str(
+            review_meta.get("review_policy_digest") or ""
+        ).strip()
+    else:
+        meta_review_policy_digest = None
     effective_review_paths = list(review_paths) if review_paths else None
 
     def _binding_staleness() -> str | None:

@@ -363,6 +363,10 @@ class BlindReviewPack:
     contract_spec_digest: str = ""
     review_policy_digest: str = ""
     contract_sha256: str = ""
+    # Per-file UTF-8 patch byte sizes and Git rename pairs (`old -> new`, the shape
+    # :func:`plan_review_shards` expects) so shard planning never re-parses the diff.
+    file_patch_bytes: dict[str, int] = field(default_factory=dict)
+    renames: dict[str, str] = field(default_factory=dict)
 
 
 def pack_manifest_path(pack_path: Path) -> Path:
@@ -821,7 +825,10 @@ def _select_patch_chunks(
                 # outside `review_paths`: dropping the chunk would silently hide the renamed file.
                 is_rename = bool(meta_old and meta_new and cand_old != cand)
                 if (
-                    (_visible(cand_old, review_paths) or is_rename)
+                    (
+                        _visible(cand_old, review_paths)
+                        or (is_rename and _visible(cand_old, None))
+                    )
                     and (not meta_old or cand_old in meta_old)
                     and (not meta_new or cand in meta_new)
                     and all(name in (cand_old, cand) for name in aliases)
@@ -834,7 +841,10 @@ def _select_patch_chunks(
                 is_rename = bool(meta_old and meta_new and cand_old != cand_new)
                 if (
                     cand_new in visible_files
-                    and (_visible(cand_old, review_paths) or is_rename)
+                    and (
+                        _visible(cand_old, review_paths)
+                        or (is_rename and _visible(cand_old, None))
+                    )
                     and all(name in (cand_old, cand_new) for name in aliases)
                 ):
                     candidates.append((cand_old, cand_new))
@@ -845,6 +855,25 @@ def _select_patch_chunks(
         if len(candidates) == 1:
             patches[candidates[0][1]] = chunk
     return patches
+
+
+def _extract_diff_renames(diff_text: str) -> dict[str, str]:
+    """Return ``old -> new`` pairs from every Git rename/copy chunk in ``diff_text``.
+
+    This is the exact mapping :func:`plan_review_shards` accepts; only rename/copy metadata counts,
+    so an ordinary modified file can never be mistaken for a two-path pair.
+    """
+    renames: dict[str, str] = {}
+    for chunk in re.split(r"(?m)^(?=diff --git )", diff_text):
+        old_match = re.search(r"(?m)^(?:rename|copy) from (.+)$", chunk)
+        new_match = re.search(r"(?m)^(?:rename|copy) to (.+)$", chunk)
+        if not (old_match and new_match):
+            continue
+        old = _normalize_target_path(old_match.group(1))
+        new = _normalize_target_path(new_match.group(1))
+        if old and new and old != new:
+            renames[old] = new
+    return renames
 
 
 def _ordered_patch_items(patches: dict[str, str]) -> list[tuple[str, str]]:
@@ -954,7 +983,13 @@ def _workspace_diff_git(project_root: Path, paths: list[str] | None, *refs: str)
     for status in filter(None, fields):
         old = next(fields)
         new = next(fields) if status.startswith(("R", "C")) else old
-        if _visible(old, paths) and _visible(new, paths):
+        if status.startswith(("R", "C")):
+            # A rename/copy is reviewable when its NEW path is visible even if the OLD path sits
+            # outside `paths`; `_visible(old, None)` still blocks secret sources (e.g. `.env`).
+            included = _visible(old, None) and _visible(new, paths)
+        else:
+            included = _visible(old, paths) and _visible(new, paths)
+        if included:
             files.add(new)
             pairs.append((old, new))
     sections: list[str] = []
@@ -1941,17 +1976,29 @@ def _git_delta_pack_payload(
     delta, delta_file_set = _workspace_diff_git(root, None, prior, tip)
     target_diff_files = sorted({_normalize_target_path(name) for name in delta_file_set})
     patches = _select_patch_chunks(delta, target_diff_files, None)
-    omitted = sorted(set(target_diff_files).difference(patches))
-    p0_p1_omitted_files = sorted(name for name in omitted if _diff_risk_priority(name) <= 1)
+    ordered_patches = _ordered_patch_items(patches)
+    file_patch_bytes = {
+        name: len(patches.get(name, "").encode("utf-8")) for name in target_diff_files
+    }
+    renames = {
+        old: new
+        for old, new in _extract_diff_renames(delta).items()
+        if new in patches
+    }
     diff_sha256 = hashlib.sha256(delta.encode("utf-8")).hexdigest()
 
     integrated: list[tuple[str, TaskBrief]] = []
+    implementer_families: set[str] = set()
     for task in ledger.list_tasks(run_id):
         if not task.get("integrated"):
             continue
         brief = TaskBrief.model_validate_json(task["brief_json"])
         if brief.access == AccessMode.WRITE:
             integrated.append((str(task["task_id"]), brief))
+            family = str(task.get("family") or "").strip()
+            if family:
+                implementer_families.add(family)
+            implementer_families.update(extract_task_author_families(task))
     # MUST match `review_replay._integrated_write_briefs(...)` exactly so `_staleness_reason`'s
     # integration spec check never reports a false stale binding.
     spec_digest = compute_spec_digest([brief for _task_id, brief in integrated])
@@ -1980,30 +2027,80 @@ def _git_delta_pack_payload(
         rationale = _sanitize_spec_text(str(row.get("rationale") or "").strip())
         accepted_risks.append(f"[{disposition}] {finding_key}: {rationale}")
     state_id = f"git:{tip}"
-    content = build_delta_rereview_pack(
-        prior_findings=open_findings,
-        delta_diff=delta,
-        cumulative_hunks=None,
-        regression_proof=_integration_evidence(ledger, run_id, state_id, spec_digest),
-        max_chars=max_chars,
-        run_id=run_id,
-        review_target="integration",
-        diff_sha256=diff_sha256,
-        spec_digest=spec_digest,
-        contract_spec_digest=contract_spec_digest,
-        integration_state_id=state_id,
-        truncated=bool(omitted),
-        target_diff_files=target_diff_files,
-        omitted_files=omitted,
-        p0_p1_omitted_files=p0_p1_omitted_files,
-        approved_checks=approved_checks,
-        approved_check_specs=approved_check_specs,
-        contract_sha256=contract_sha256,
-        threat_model=contract.review.threat_model,
-        out_of_scope_assumptions=contract.review.out_of_scope_assumptions,
-        accepted_risks=accepted_risks,
-    )
+    regression_proof = _integration_evidence(ledger, run_id, state_id, spec_digest)
     policy_line = f"review_policy_digest: {review_policy_digest}\n"
+
+    def _render_delta(
+        delta_diff: str,
+        omitted_files: Sequence[str],
+        *,
+        truncated: bool,
+        max_chars_override: int | None = None,
+    ) -> str:
+        omitted_sorted = sorted(omitted_files)
+        return build_delta_rereview_pack(
+            prior_findings=open_findings,
+            delta_diff=delta_diff,
+            cumulative_hunks=None,
+            regression_proof=regression_proof,
+            max_chars=max_chars if max_chars_override is None else max_chars_override,
+            run_id=run_id,
+            review_target="integration",
+            diff_sha256=diff_sha256,
+            spec_digest=spec_digest,
+            contract_spec_digest=contract_spec_digest,
+            integration_state_id=state_id,
+            truncated=truncated,
+            target_diff_files=target_diff_files,
+            omitted_files=omitted_sorted,
+            p0_p1_omitted_files=[
+                name for name in omitted_sorted if _diff_risk_priority(name) <= 1
+            ],
+            approved_checks=approved_checks,
+            approved_check_specs=approved_check_specs,
+            contract_sha256=contract_sha256,
+            threat_model=contract.review.threat_model,
+            out_of_scope_assumptions=contract.review.out_of_scope_assumptions,
+            accepted_risks=accepted_risks,
+        )
+
+    # Reserve the exact non-diff overhead using a worst-case (all-files-omitted) header rendered
+    # uncapped, so the per-file delta budget can never be silently exceeded by the pack wrapper.
+    worst_case_omitted = sorted({_normalize_target_path(name) for name in target_diff_files})
+    probe = _render_delta(
+        "",
+        worst_case_omitted,
+        truncated=bool(worst_case_omitted),
+        max_chars_override=1_000_000_000,
+    )
+    overhead = len(probe) - len("(empty delta)") + len(policy_line)
+    remaining = max(0, max_chars - overhead)
+    omitted_set: set[str] = set(target_diff_files).difference(patches)
+    delta_parts: list[str] = []
+    shown_patches: list[tuple[str, str]] = []
+    for name, patch in ordered_patches:
+        section = _sanitize_text(patch)
+        if remaining and section:
+            shown_patches.append((name, patch))
+        delta_parts.append(section[:remaining])
+        if not section or len(section) > remaining:
+            omitted_set.add(_normalize_target_path(name))
+        remaining = max(0, remaining - len(section))
+    selected_delta = "".join(delta_parts)
+    omitted = sorted(omitted_set)
+    content = _render_delta(selected_delta, omitted, truncated=bool(omitted))
+    expected_uncapped = _render_delta(
+        selected_delta,
+        omitted,
+        truncated=bool(omitted),
+        max_chars_override=1_000_000_000,
+    )
+    if content != expected_uncapped:
+        # `build_delta_rereview_pack` still truncated (only possible when the wrapper overhead
+        # leaves no room at `max_chars`). Fail closed: surface every shown file as omitted and
+        # re-render the header so no `.md`, manifest, or bundle field claims a complete delta.
+        omitted = sorted({*omitted_set, *(name for name, _ in shown_patches)})
+        content = _render_delta(selected_delta, omitted, truncated=True)
     if policy_line not in content:
         content_lines = content.splitlines(keepends=True)
         for index, line in enumerate(content_lines):
@@ -2013,8 +2110,10 @@ def _git_delta_pack_payload(
         content = "".join(content_lines)
     identity = hashlib.sha256(content.encode("utf-8")).hexdigest()[:16]
     pack_path = paths.runs_dir / run_id / "reviews" / f"blind-delta-{identity}.md"
+    p0_p1_omitted_files = sorted(name for name in omitted if _diff_risk_priority(name) <= 1)
     pack = BlindReviewPack(
         pack_path=pack_path,
+        implementer_families=sorted(implementer_families),
         diff_files_count=len(target_diff_files),
         truncated=bool(omitted),
         omitted_files=omitted,
@@ -2026,6 +2125,8 @@ def _git_delta_pack_payload(
         contract_spec_digest=contract_spec_digest,
         review_policy_digest=review_policy_digest,
         contract_sha256=contract_sha256,
+        file_patch_bytes=file_patch_bytes,
+        renames=renames,
     )
     return content, pack, approved_checks, approved_check_specs
 
@@ -2292,6 +2393,14 @@ def build_blind_review_pack(
         remaining = max(0, remaining - len(section))
     sanitized_diff = "".join(diff_parts)
     target_diff_files = sorted({_normalize_target_path(name) for name in diff_files})
+    file_patch_bytes = {
+        name: len(patches.get(name, "").encode("utf-8")) for name in target_diff_files
+    }
+    renames = {
+        old: new
+        for old, new in _extract_diff_renames(diff_text).items()
+        if new in patches
+    }
     omitted = sorted({_normalize_target_path(name) for name in omitted})
     p0_p1_omitted_files = sorted(name for name in omitted if _diff_risk_priority(name) <= 1)
     spec_digest = compute_spec_digest(selected_briefs)
@@ -2443,4 +2552,5 @@ def build_blind_review_pack(
         context_chars=context_chars, context_truncated=context_truncated,
         manifest_path=manifest_path, contract_spec_digest=contract_spec_digest,
         review_policy_digest=review_policy_digest, contract_sha256=contract_sha256,
+        file_patch_bytes=file_patch_bytes, renames=renames,
     )

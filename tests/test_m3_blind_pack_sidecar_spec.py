@@ -443,3 +443,201 @@ def test_replay_fails_closed_when_review_policy_digest_drifts(tmp_path, paths):
     assert {receipt.verdict for receipt in receipts} == {"inconclusive"}
     assert all("review_policy_digest" in receipt.excerpt for receipt in receipts)
     assert all(receipt.cmd == "" for receipt in receipts)
+
+
+# ── (f) M3 R1 blind-review regression coverage ──────────────────────────────
+
+
+def test_select_patch_chunks_blocks_secret_source_but_keeps_cross_scope_rename():
+    secret = (
+        "diff --git a/.env b/src/config.example.txt\n"
+        "similarity index 90%\nrename from .env\nrename to src/config.example.txt\n"
+        "--- a/.env\n+++ b/src/config.example.txt\n@@ -1 +1 @@\n"
+        "-TOKEN=old\n+TOKEN=new\n"
+    )
+    assert blind._select_patch_chunks(secret, ["src/config.example.txt"], ["src/**"]) == {}
+    cross_scope = (
+        "diff --git a/docs/old.py b/src/new.py\n"
+        "similarity index 90%\nrename from docs/old.py\nrename to src/new.py\n"
+        "--- a/docs/old.py\n+++ b/src/new.py\n@@ -1 +1 @@\n"
+        "-old = 1\n+new = 2\n"
+    )
+    patches = blind._select_patch_chunks(cross_scope, ["src/new.py"], ["src/**"])
+    assert "src/new.py" in patches and "+new = 2" in patches["src/new.py"]
+
+
+def test_workspace_diff_git_blocks_secret_source_but_keeps_cross_scope_rename(tmp_path):
+    root = tmp_path / "rename-repo"
+    (root / "docs").mkdir(parents=True)
+    (root / "src").mkdir(parents=True)
+    (root / ".env").write_text("TOKEN=old\n", encoding="utf-8")
+    (root / "docs" / "old.py").write_text("old = 1\n", encoding="utf-8")
+    _git(root, "init")
+    _git(root, "add", "--force", ".")
+    _git(root, "commit", "-m", "base")
+    _git(root, "mv", ".env", "src/config.example.txt")
+    _git(root, "mv", "docs/old.py", "src/new.py")
+    _git(root, "commit", "-m", "renames")
+
+    diff_text, files = blind._workspace_diff_git(root, ["src/**"], "HEAD~1", "HEAD")
+    assert "src/new.py" in files
+    assert "src/config.example.txt" not in files
+    assert "diff --git a/docs/old.py b/src/new.py" in diff_text
+
+
+def test_delta_pack_populates_families_bytes_and_renames(tmp_path, paths):
+    root = tmp_path / "repo"
+    (root / "docs").mkdir(parents=True)
+    (root / "src").mkdir(parents=True)
+    (root / "docs" / "old.py").write_text("old = 1\n", encoding="utf-8")
+    (root / "src" / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+    _git(root, "init")
+    _git(root, "add", "--force", ".")
+    _git(root, "commit", "-m", "base")
+    base = _git(root, "rev-parse", "HEAD")
+    ledger = _ledger()
+    ledger.ensure_run(RUN, str(root), base_commit=base)
+    ledger.set_run_integration_info(
+        RUN, branch=_git(root, "rev-parse", "--abbrev-ref", "HEAD"), worktree=str(root)
+    )
+    brief = TaskBrief(goal="Rename and fix", access=AccessMode.WRITE, write_scope=["src/**"])
+    _prepare_task(ledger, root, brief, request_id="delta-rename", integrated=True)
+
+    _git(root, "mv", "docs/old.py", "src/new.py")
+    _git(root, "commit", "-m", "rename")
+    pack = blind.build_git_delta_review_pack_bundle(
+        ledger, RUN, root, f"git:{base}", paths=paths
+    )
+
+    assert pack.implementer_families == sorted(["openai"])
+    assert pack.renames == {"docs/old.py": "src/new.py"}
+    assert pack.file_patch_bytes["src/new.py"] > 0
+    plan = blind.plan_review_shards(
+        pack.target_diff_files,
+        file_patch_bytes=pack.file_patch_bytes,
+        renames=pack.renames,
+    )
+    assert any({"docs/old.py", "src/new.py"} <= set(shard) for shard in plan.shards)
+
+
+def test_workspace_pack_populates_bytes_and_renames(tmp_path, paths):
+    root = tmp_path / "repo"
+    (root / "docs").mkdir(parents=True)
+    (root / "src").mkdir(parents=True)
+    (root / "docs" / "old.py").write_text("old = 1\n", encoding="utf-8")
+    (root / "src" / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+    _git(root, "init")
+    _git(root, "add", "--force", ".")
+    _git(root, "commit", "-m", "base")
+    _git(root, "mv", "docs/old.py", "src/new.py")
+    ledger = _ledger()
+    ledger.ensure_run(RUN, str(root))
+
+    pack = blind.build_blind_review_pack(
+        RUN, target="workspace_diff", ledger=ledger, paths=paths, include_context_pack=False
+    )
+    assert pack.renames == {"docs/old.py": "src/new.py"}
+    assert pack.file_patch_bytes["src/new.py"] > 0
+    plan = blind.plan_review_shards(
+        pack.target_diff_files,
+        file_patch_bytes=pack.file_patch_bytes,
+        renames=pack.renames,
+    )
+    assert any({"docs/old.py", "src/new.py"} <= set(shard) for shard in plan.shards)
+
+
+def test_delta_pack_fails_closed_when_over_budget(tmp_path, paths):
+    root = tmp_path / "repo"
+    (root / "src").mkdir(parents=True)
+    (root / "src" / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+    _git(root, "init")
+    _git(root, "add", "--force", ".")
+    _git(root, "commit", "-m", "base")
+    base = _git(root, "rev-parse", "HEAD")
+    ledger = _ledger()
+    ledger.ensure_run(RUN, str(root), base_commit=base)
+    ledger.set_run_integration_info(
+        RUN, branch=_git(root, "rev-parse", "--abbrev-ref", "HEAD"), worktree=str(root)
+    )
+    brief = TaskBrief(goal="Add a hook gate", access=AccessMode.WRITE, write_scope=["src/**"])
+    _prepare_task(ledger, root, brief, request_id="delta-budget", integrated=True)
+
+    (root / "src" / "hooks_gate.py").write_text("GATE = True\n" * 5_000, encoding="utf-8")
+    _git(root, "add", "src/hooks_gate.py")
+    _git(root, "commit", "-m", "huge hook")
+    pack = blind.build_git_delta_review_pack_bundle(
+        ledger, RUN, root, f"git:{base}", paths=paths, max_chars=4_000
+    )
+
+    assert pack.truncated is True
+    assert "src/hooks_gate.py" in pack.omitted_files
+    assert pack.p0_p1_omitted_files == ["src/hooks_gate.py"]
+    content = pack.pack_path.read_text(encoding="utf-8")
+    assert "truncated: true" in content
+    meta = blind.parse_blind_review_pack_metadata(pack.pack_path)
+    assert json.loads(meta["truncated"]) is True
+    assert json.loads(meta["omitted_files"]) == pack.omitted_files
+    assert json.loads(meta["p0_p1_omitted_files"]) == ["src/hooks_gate.py"]
+    manifest = json.loads(pack.manifest_path.read_text(encoding="utf-8"))
+    assert manifest["omitted_files"] == pack.omitted_files
+    assert manifest["p0_p1_omitted_files"] == ["src/hooks_gate.py"]
+
+
+def test_replay_detects_empty_policy_drift_and_keeps_legacy_missing_key(tmp_path, paths):
+    contract = _contract([{"id": "gate", "cmd": f'"{sys.executable}" -c "print(1)"'}])
+    root = _project(tmp_path, contract)
+    _git(root, "init")
+    _git(root, "add", "--force", ".")
+    _git(root, "commit", "-m", "base")
+    ledger = _ledger()
+    ledger.ensure_run(RUN, str(root))
+    assert compute_review_policy_digest(load_project_contract(root)) == ""
+
+    # A pack built under default trust stored `review_policy_digest: ""`; a LATER adjudication
+    # changes the live policy and must invalidate that supposedly pinned review.
+    ledger.record_finding_adjudication(
+        RUN,
+        finding_key="review.finding.late",
+        disposition="accepted_risk",
+        rationale="recorded after the pack was built",
+    )
+    live_policy = compute_review_policy_digest(
+        load_project_contract(root), ledger.list_finding_adjudications(RUN)
+    )
+    assert live_policy
+    receipts = replay_cited_frozen_checks(
+        run_id=RUN,
+        review_target="workspace_diff",
+        review_text="Verdict: pass\nInspected src/app.py:1.",
+        findings=[],
+        review_verdict="pass",
+        review_meta={
+            "approved_checks": json.dumps({"gate": f'"{sys.executable}" -c "print(1)"'}),
+            "review_policy_digest": "",
+        },
+        ledger=ledger,
+        paths=paths,
+        project_root=root,
+    )
+    assert receipts
+    assert {receipt.verdict for receipt in receipts} == {"inconclusive"}
+    assert all("review_policy_digest" in receipt.excerpt for receipt in receipts)
+    assert all(receipt.cmd == "" for receipt in receipts)
+
+    # Legacy packs that omit the key entirely keep their historical behavior (no policy check).
+    live_sha = blind.compute_live_workspace_diff_sha256(root)
+    assert live_sha
+    assert (
+        _staleness_reason(
+            run_id=RUN,
+            review_target="workspace_diff",
+            ledger=ledger,
+            project_root=root,
+            paths=paths,
+            meta_state="",
+            meta_spec="",
+            meta_diff=live_sha,
+            meta_review_policy_digest=None,
+        )
+        is None
+    )
