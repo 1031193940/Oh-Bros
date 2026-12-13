@@ -124,7 +124,7 @@ from oh_bros.routing.ratchet import (
 from oh_bros.routing.router import _native_dsh_file_only
 from oh_bros.storage.artifacts import write_bytes_atomic, write_text_atomic
 from oh_bros.storage.mission_view import build_run_task_risk_meta, update_mission_file
-from oh_bros.storage.sqlite_ledger import ConflictError, Ledger
+from oh_bros.storage.sqlite_ledger import ConflictError, Ledger, extract_task_author_families
 from oh_bros.ui.live_state import LiveActivityTracker
 from oh_bros.workspace.context_pack import build_context_pack
 from oh_bros.workspace.hydrate import HydrationResult, hydrate_workspace, resolve_inside
@@ -2486,6 +2486,44 @@ def _is_selfcheck_worktree_active(path: Path, *, paths: OhBrosPaths | None = Non
 
 def _selfcheck_join_timeout_s(brief_timeout_s: float, elapsed_s: float) -> float:
     return max(0.0, float(brief_timeout_s) - max(0.0, float(elapsed_s)))
+
+
+def _timeout_salvage_eligible(
+    *,
+    is_read_only: bool,
+    salvage_on_timeout: bool,
+    failure_kind: FailureKind,
+    tool_budget_aborted: bool,
+    sandbox_fast_fail: bool,
+    sandbox_aborted: bool,
+    touched: Sequence[str],
+    portal_tampered: bool,
+    observed_scope_violations: Sequence[str],
+    revert_failures: Sequence[str],
+    budget_violations: Sequence[str],
+    reparse_violations: Sequence[str],
+    head_moved: bool,
+) -> bool:
+    """Fail-closed gate for host-salvaging a timed-out write attempt.
+
+    Only a clean, in-scope, non-empty diff may be salvaged. Any tampering, scope/revert/reparse
+    failure, budget abort or sandbox fail-fast keeps the attempt interrupted/failed.
+    """
+    return bool(
+        not is_read_only
+        and salvage_on_timeout
+        and failure_kind in (FailureKind.TIMEOUT, FailureKind.IDLE_TIMEOUT)
+        and not tool_budget_aborted
+        and not sandbox_fast_fail
+        and not sandbox_aborted
+        and bool(touched)
+        and not portal_tampered
+        and not observed_scope_violations
+        and not revert_failures
+        and not budget_violations
+        and not reparse_violations
+        and not head_moved
+    )
 
 
 def _build_phase_timings(
@@ -5549,8 +5587,41 @@ def _run_claimed_attempt(
                     **common_obs,
                 )
                 return finish_attempt(state=TaskState.INTERRUPTED, obs=obs)
-        elif _selfcheck_is_alive():
-            selfcheck_still_running = True
+        elif timed_out_reason:
+            if (
+                not lease_lost.is_set()
+                and not is_read_only
+                and bool(brief.salvage_on_timeout)
+                and _selfcheck_is_alive()
+            ):
+                salvage_join_s = min(
+                    15.0,
+                    max(5.0, float(brief.timeout_s) * 0.1),
+                    # Preserve the fast-abort invariant: a timed-out attempt must still return
+                    # promptly even when the portal is stuck (Phase-1 f5 regression).
+                    max(0.0, 4.0 - (time.monotonic() - start_ts)),
+                )
+                if not _join_in_flight_selfcheck(salvage_join_s) or lease_lost.is_set():
+                    selfcheck_still_running = True
+            elif _selfcheck_is_alive():
+                selfcheck_still_running = True
+
+        # Sticky portal verdict: capture it after any join so a tampered overlay can never be salvaged.
+        with selfcheck_lock:
+            portal_tampered_now = portal_tampering_detected
+            portal_tampered_files_now = set(portal_tampered_files)
+
+        routed_family = str(task_row.get("family") or agent.family)
+        author_family_sources: list[str] = (
+            list(extract_task_author_families(task_row))
+            if (brief.handoff_mode == "carry_diff" or not is_read_only)
+            else []
+        )
+        author_family_sources.extend(str(f) for f in brief.carried_author_families)
+        author_family_sources.extend((routed_family, agent.family))
+        observed_author_families = sorted(
+            {f.strip().casefold() for f in author_family_sources if f and f.strip()}
+        )
 
         if selfcheck_still_running:
             # Fail closed: never touch `ws.work_dir` (observe/revert/final verify) concurrently while
@@ -5631,6 +5702,7 @@ def _run_claimed_attempt(
                 ratchet_events=sc_ratchet_events,
                 matched_ratchet_triggers=sorted(ratchet_matched_triggers),
                 gate_erosion_signals=list(gate_erosion_signals),
+                author_families=observed_author_families,
                 **common_obs,
             )
             result = finish_attempt(state=final_state, obs=observed, claimed=claimed)
@@ -5735,9 +5807,29 @@ def _run_claimed_attempt(
         elif ws_obs.diff_text:
             write_text_atomic(diff_file, ws_obs.diff_text)
 
+        with selfcheck_lock:
+            portal_tampered_now = portal_tampering_detected
+            portal_tampered_files_now = set(portal_tampered_files)
+        observed_scope_violations = sorted(set(pre_obs.scope_violations) | set(revert_res.protected_violations))
+        timeout_salvage_eligible = _timeout_salvage_eligible(
+            is_read_only=is_read_only,
+            salvage_on_timeout=bool(brief.salvage_on_timeout),
+            failure_kind=failure_kind,
+            tool_budget_aborted=tool_budget_aborted,
+            sandbox_fast_fail=sandbox_fast_fail,
+            sandbox_aborted=sandbox_aborted,
+            touched=touched,
+            portal_tampered=portal_tampered_now,
+            observed_scope_violations=observed_scope_violations,
+            revert_failures=revert_failures,
+            budget_violations=budget_violations,
+            reparse_violations=ws_obs.reparse_violations,
+            head_moved=bool(ws_obs.head_moved),
+        )
+
         # Step 9: Frozen-overlay verification (anti-test-tampering + differential baseline + allowlisted .env)
         ver_summary = None
-        if failure_kind == FailureKind.NONE and all_checks and not revert_failures:
+        if (failure_kind == FailureKind.NONE or timeout_salvage_eligible) and all_checks and not revert_failures:
             checks_start = time.monotonic()
             try:
                 ver_summary = verify_with_frozen_overlay(
@@ -5764,12 +5856,28 @@ def _run_claimed_attempt(
         effective_tampered_files = sorted(
             set(ver_summary.tampered_files if ver_summary else []) | portal_tampered_files_now
         )
+        salvaged_from_timeout = bool(timeout_salvage_eligible and not effective_tampering)
 
         claimed = parse_claimed_report(final_text)
         breaker_reason = failure_detail
         if budget_violations:
             final_state = TaskState.FAILED
             failure_detail = "diff_budget_exceeded: " + ", ".join(budget_violations)
+        elif effective_tampering:
+            # Sticky anti-tampering verdict outranks timeout/interrupt classification: a tampered
+            # timeout must never stay INTERRUPTED or become a salvageable NEEDS_DECISION.
+            final_state = TaskState.FAILED
+            if not failure_detail:
+                detail_files = ", ".join(effective_tampered_files[:5])
+                failure_detail = (
+                    f"Frozen test tampering detected during attempt: {detail_files}"
+                    if detail_files
+                    else "Frozen test tampering detected during attempt."
+                )[:400]
+        elif salvaged_from_timeout:
+            # The host verified the timed-out diff and its checks are green: hold it for an
+            # explicit accept/continue decision while preserving the TIMEOUT failure kind.
+            final_state = TaskState.NEEDS_DECISION
         elif failure_kind in _INTERRUPT_KINDS:
             final_state = TaskState.INTERRUPTED
         elif failure_kind != FailureKind.NONE:
@@ -5779,15 +5887,6 @@ def _run_claimed_attempt(
             failure_detail = (
                 f"Out-of-scope edits could not be reverted: {', '.join(revert_failures[:5])}"
             )[:400]
-        elif effective_tampering:
-            final_state = TaskState.FAILED
-            if not failure_detail:
-                detail_files = ", ".join(effective_tampered_files[:5])
-                failure_detail = (
-                    f"Frozen test tampering detected during attempt: {detail_files}"
-                    if detail_files
-                    else "Frozen test tampering detected during attempt."
-                )[:400]
         elif ver_summary is not None and not ver_summary.all_passed:
             final_state = TaskState.FAILED
         elif ws_obs.reparse_violations or ws_obs.head_moved:
@@ -5901,7 +6000,6 @@ def _run_claimed_attempt(
                 cred_fingerprint=post_fp,
             )
 
-        observed_scope_violations = sorted(set(pre_obs.scope_violations) | set(revert_res.protected_violations))
         failure_signature = compute_failure_signature(
             failure_kind=failure_kind,
             checks=list(ver_summary.checks) if ver_summary else [],
@@ -5912,7 +6010,6 @@ def _run_claimed_attempt(
             reparse_violations=list(ws_obs.reparse_violations or []),
             head_moved=bool(ws_obs.head_moved),
         )
-        routed_family = str(task_row.get("family") or agent.family)
         round_same_cause = bool(failure_signature and failure_signature == prev_round_failure_sig)
         current_risk = RiskLevel(ledger.get_effective_risk(task_id, default_risk=brief.risk.value))
         if not is_read_only:
@@ -6046,6 +6143,8 @@ def _run_claimed_attempt(
 
         failed_checks = [c for c in ver_summary.checks if not c.passed] if ver_summary else []
         if (inner_heal_rounds < brief.max_inner_heal and not is_read_only and session_id
+                and failure_kind not in (FailureKind.TIMEOUT, FailureKind.IDLE_TIMEOUT)
+                and not salvaged_from_timeout
                 and "resume" in agent.capabilities and not lease_lost.is_set() and time.monotonic() - budget_origin < brief.timeout_s
                 and final_state == TaskState.FAILED and failure_kind == FailureKind.NONE and failed_checks
                 and all(not is_launch_failure(c.exit_code, c.excerpt) and (is_clean_red_exit(c.exit_code, c.excerpt)
@@ -6206,6 +6305,8 @@ def _run_claimed_attempt(
             ratchet_events=persisted_ratchet_events,
             matched_ratchet_triggers=sorted(ratchet_matched_triggers),
             gate_erosion_signals=list(gate_erosion_signals),
+            author_families=observed_author_families,
+            salvaged_from_timeout=salvaged_from_timeout,
             **common_obs,
         )
         result = finish_attempt(state=final_state, obs=observed, claimed=claimed)
