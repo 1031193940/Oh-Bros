@@ -461,6 +461,10 @@ class ObservedReport(BaseModel):
     review_target: str | None = None
     integration_state_id: str | None = None
     spec_digest: str = ""
+    # M3 Wave 2A: pack-pinned contract digest and review-policy digest (both default "" so every
+    # pre-M3 caller/report remains byte-compatible).
+    contract_sha256: str = ""
+    review_policy_digest: str = ""
     liveness_diagnostics: dict[str, Any] = Field(default_factory=dict)
     phase_timings: dict[str, Any] = Field(default_factory=dict)
     context_pack_ref: str | None = None

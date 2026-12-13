@@ -46,6 +46,7 @@ from oh_bros.quality.blind_review import (
     compute_live_workspace_diff_sha256,
     compute_patch_diff_sha256,
     compute_spec_digest,
+    parse_blind_review_pack_metadata,
 )
 from oh_bros.quality.review_orchestrator import extract_cited_criterion_ids
 from oh_bros.quality.verifier import (
@@ -62,7 +63,11 @@ from oh_bros.workspace.isolation import (
     is_reparse_or_symlink,
     snapshot_directory_hashes,
 )
-from oh_bros.workspace.project_contract import ProjectContract, load_project_contract
+from oh_bros.workspace.project_contract import (
+    ProjectContract,
+    compute_review_policy_digest,
+    load_project_contract,
+)
 from oh_bros.workspace.scope_lock import scopes_overlap
 
 _REPLAY_TIMEOUT_S = 120.0
@@ -199,6 +204,16 @@ def parse_approved_check_specs(review_meta: Mapping[str, str]) -> dict[str, dict
         if spec is not None:
             out[key.strip()] = spec
     return out
+
+
+def load_pack_replay_metadata(pack_path: Path) -> dict[str, str]:
+    """Load replay metadata for a blind-review pack, hydrating machine keys from its sidecar.
+
+    Delegates to :func:`parse_blind_review_pack_metadata`, which transparently merges the sibling
+    `*.manifest.json` without overriding any inline `.md` header key. Inline-header and
+    sidecar-only packs therefore replay through the exact same metadata shape.
+    """
+    return parse_blind_review_pack_metadata(Path(pack_path))
 
 
 def parse_pack_file_list(review_meta: Mapping[str, str], key: str) -> list[str] | None:
@@ -795,6 +810,7 @@ def _staleness_reason(
     meta_spec: str,
     meta_diff: str,
     meta_contract: str | None = None,
+    meta_review_policy_digest: str | None = None,
     meta_target_files: list[str] | None = None,
     review_paths: list[str] | None = None,
 ) -> str | None:
@@ -802,8 +818,20 @@ def _staleness_reason(
 
     `meta_contract is None` means the pack predates `contract_sha256` (legacy pack: no contract
     check). `''` and `'none'` are equivalent and mean "no contract existed at pack time", so a
-    post-pack `.oh-bros.yaml` creation is detected as stale.
+    post-pack `.oh-bros.yaml` creation is detected as stale. A non-empty
+    `meta_review_policy_digest` is compared against the live contract threat model plus the run's
+    finding adjudications so a post-pack policy change fails closed.
     """
+    if meta_review_policy_digest:
+        live_policy = compute_review_policy_digest(
+            load_project_contract(project_root),
+            ledger.list_finding_adjudications(run_id),
+        )
+        if live_policy != meta_review_policy_digest:
+            return (
+                f"review_policy_digest {meta_review_policy_digest!r} does not match live policy "
+                f"{live_policy!r}"
+            )
     if meta_contract is not None:
         meta_contract_norm = _normalized_contract_digest(meta_contract)
         live_contract = _normalized_contract_digest(compute_contract_sha256(project_root))
@@ -1472,6 +1500,8 @@ def replay_cited_frozen_checks(
     else:
         meta_contract = None
     meta_target_files = parse_pack_file_list(review_meta, "target_diff_files")
+    raw_policy = str(review_meta.get("review_policy_digest") or "").strip()
+    meta_review_policy_digest: str | None = raw_policy or None
     effective_review_paths = list(review_paths) if review_paths else None
 
     def _binding_staleness() -> str | None:
@@ -1486,6 +1516,7 @@ def replay_cited_frozen_checks(
                 meta_spec=meta_spec,
                 meta_diff=meta_diff,
                 meta_contract=meta_contract,
+                meta_review_policy_digest=meta_review_policy_digest,
                 meta_target_files=meta_target_files,
                 review_paths=effective_review_paths,
             )

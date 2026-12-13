@@ -12,7 +12,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Generator, Iterator, Sequence
+from collections.abc import Generator, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -37,7 +37,11 @@ from oh_bros.workspace.isolation import (
     is_secret_filename,
     snapshot_directory_hashes,
 )
-from oh_bros.workspace.project_contract import ProjectContract, load_project_contract
+from oh_bros.workspace.project_contract import (
+    ProjectContract,
+    compute_review_policy_digest,
+    load_project_contract,
+)
 
 from oh_bros.workspace.scope_lock import path_matches_any, scopes_overlap
 
@@ -45,7 +49,8 @@ from oh_bros.workspace.scope_lock import path_matches_any, scopes_overlap
 WORKSPACE_DIFF_IMPLICIT_FAMILY = "google"
 BLIND_REVIEW_MAX_DIFF_CHARS = 64_000
 BLIND_REVIEW_MAX_CONTEXT_CHARS = 24_000
-_MAX_SPEC_CHARS = 12_000
+_MAX_SPEC_CHARS = 8_000
+_MAX_SHARD_BYTES = 48_000
 _MAX_UNTRACKED_FILE_BYTES = BLIND_REVIEW_MAX_DIFF_CHARS
 _MAX_DIFF_CHARS = BLIND_REVIEW_MAX_DIFF_CHARS
 _MAX_CONTEXT_SCAN_FILES = 2000
@@ -111,38 +116,177 @@ def _normalize_target_path(raw: str) -> str:
     return text.lstrip("/")
 
 
+@dataclass
+class ReviewShardPlan:
+    """Byte-aware deterministic shard plan for review-budget-sized diff slices."""
+
+    shards: list[list[str]] = field(default_factory=list)
+    oversized_single_files: list[str] = field(default_factory=list)
+    shard_bytes: list[int] = field(default_factory=list)
+
+    @property
+    def oversized_single_file(self) -> list[str]:
+        """Singular compatibility alias for :attr:`oversized_single_files`."""
+        return self.oversized_single_files
+
+
+def _shard_units(
+    ordered: Sequence[str],
+    renames: Mapping[str, str] | None,
+) -> tuple[dict[str, list[str]], set[str]]:
+    """Build `primary_name -> [members]` rename units (an `old -> new` pair is never split)."""
+    rename_map = {
+        _normalize_target_path(new): _normalize_target_path(old)
+        for old, new in (renames or {}).items()
+        if str(old).strip() and str(new).strip()
+    }
+    ordered_set = set(ordered)
+    units: dict[str, list[str]] = {}
+    consumed_olds: set[str] = set()
+    for name in ordered:
+        old = rename_map.get(name)
+        if old and old != name and old not in rename_map:
+            # The old path usually is NOT part of `diff_files` (Git reports the rename target only),
+            # yet it must still travel in the same shard as its visible new path.
+            units[name] = [old, name]
+            if old in ordered_set:
+                consumed_olds.add(old)
+        else:
+            units[name] = [name]
+    for name in consumed_olds:
+        units.pop(name, None)
+    return units, consumed_olds
+
+
+def _pack_shard_units(
+    units: Sequence[list[str]],
+    *,
+    sizes: Mapping[str, int],
+    max_files: int,
+    max_bytes: int,
+    byte_capped: bool,
+) -> tuple[list[list[str]], list[int], list[str]]:
+    """Greedily pack rename/single units while preserving order, file count, and byte budget."""
+    shards: list[list[str]] = []
+    shard_bytes: list[int] = []
+    oversized: list[str] = []
+    current: list[str] = []
+    current_bytes = 0
+
+    def flush() -> None:
+        nonlocal current, current_bytes
+        if current:
+            shards.append(list(dict.fromkeys(current)))
+            shard_bytes.append(current_bytes)
+            current = []
+            current_bytes = 0
+
+    for unit in units:
+        members = list(dict.fromkeys(unit))
+        size = sum(sizes.get(name, 0) for name in members)
+        if byte_capped and size > max_bytes:
+            # A single file/rename unit that alone exceeds the byte budget: keep it isolated and
+            # honestly flag that review coverage relies on host-side reads of the omitted files.
+            flush()
+            shards.append(members)
+            shard_bytes.append(size)
+            oversized.extend(members)
+            continue
+        if current and (
+            len(dict.fromkeys([*current, *members])) > max_files
+            or (byte_capped and current_bytes + size > max_bytes)
+        ):
+            flush()
+        current.extend(members)
+        current_bytes += size
+    flush()
+    return shards, shard_bytes, oversized
+
+
+def plan_review_shards(
+    diff_files: Sequence[str],
+    omitted_files: Sequence[str] = (),
+    *,
+    file_patch_bytes: Mapping[str, int] | None = None,
+    renames: Mapping[str, str] | None = None,
+    max_files_per_shard: int = 8,
+    max_shard_bytes: int = _MAX_SHARD_BYTES,
+) -> ReviewShardPlan:
+    """Deterministically partition changed files into byte- and count-bounded review shards.
+
+    P0/P1 files omitted from the packed diff are surfaced first (a reviewer must inspect them via
+    host-observed reads); remaining files are grouped by ``(risk priority, top-level dir)`` so
+    repeated calls always yield identical shard guidance. Git rename units (``old -> new`` in
+    ``renames``) are always kept inside the SAME shard. When ``file_patch_bytes`` is supplied each
+    shard also respects ``max_shard_bytes``; a lone file/rename unit larger than that budget gets
+    its own shard and is recorded in :attr:`ReviewShardPlan.oversized_single_files`.
+    """
+    limit = max(1, int(max_files_per_shard))
+    byte_capped = file_patch_bytes is not None
+    max_bytes = max(0, int(max_shard_bytes))
+    ordered = sorted({_normalize_target_path(name) for name in diff_files if str(name).strip()})
+    omitted = {_normalize_target_path(name) for name in omitted_files if str(name).strip()}
+    sizes = {
+        _normalize_target_path(name): max(0, int(size))
+        for name, size in (file_patch_bytes or {}).items()
+    }
+    units, _consumed_olds = _shard_units(ordered, renames)
+    prioritized = sorted(
+        name for name in units if name in omitted and _diff_risk_priority(name) <= 1
+    )
+    prioritized_units = [units[name] for name in prioritized]
+    prioritized_members = {member for unit in prioritized_units for member in unit}
+    groups: dict[tuple[int, str], list[list[str]]] = {}
+    for name in sorted(units):
+        if name in prioritized or name in prioritized_members:
+            continue
+        top_dir = name.split("/", 1)[0] if "/" in name else ""
+        risk = min(_diff_risk_priority(member) for member in units[name])
+        groups.setdefault((risk, top_dir), []).append(units[name])
+
+    shards, shard_bytes, oversized = _pack_shard_units(
+        prioritized_units,
+        sizes=sizes,
+        max_files=limit,
+        max_bytes=max_bytes,
+        byte_capped=byte_capped,
+    )
+    for key in sorted(groups):
+        group_shards, group_bytes, group_oversized = _pack_shard_units(
+            groups[key],
+            sizes=sizes,
+            max_files=limit,
+            max_bytes=max_bytes,
+            byte_capped=byte_capped,
+        )
+        shards.extend(group_shards)
+        shard_bytes.extend(group_bytes)
+        oversized.extend(group_oversized)
+    return ReviewShardPlan(
+        shards=shards,
+        oversized_single_files=sorted(set(oversized)),
+        shard_bytes=shard_bytes,
+    )
+
+
 def suggest_review_shards(
     diff_files: Sequence[str],
     omitted_files: Sequence[str] = (),
     *,
     max_files_per_shard: int = 8,
+    file_patch_bytes: Mapping[str, int] | None = None,
+    renames: Mapping[str, str] | None = None,
+    max_shard_bytes: int = _MAX_SHARD_BYTES,
 ) -> list[list[str]]:
-    """Deterministically partition changed files into review-budget-sized shards.
-
-    P0/P1 files omitted from the packed diff are surfaced first (a reviewer must inspect them via
-    host-observed reads); the remaining files are grouped by ``(risk priority, top-level dir)`` and
-    chunked in sorted order so repeated calls always yield identical shard guidance.
-    """
-    limit = max(1, int(max_files_per_shard))
-    ordered = sorted({_normalize_target_path(name) for name in diff_files if str(name).strip()})
-    omitted = {_normalize_target_path(name) for name in omitted_files if str(name).strip()}
-    prioritized = sorted(
-        name for name in ordered if name in omitted and _diff_risk_priority(name) <= 1
-    )
-    prioritized_set = set(prioritized)
-    groups: dict[tuple[int, str], list[str]] = {}
-    for name in ordered:
-        if name in prioritized_set:
-            continue
-        top_dir = name.split("/", 1)[0] if "/" in name else ""
-        groups.setdefault((_diff_risk_priority(name), top_dir), []).append(name)
-    shards: list[list[str]] = [
-        prioritized[index : index + limit] for index in range(0, len(prioritized), limit)
-    ]
-    for key in sorted(groups):
-        files = sorted(groups[key])
-        shards.extend(files[index : index + limit] for index in range(0, len(files), limit))
-    return shards
+    """Backward-compatible shard list; see :func:`plan_review_shards` for byte-aware planning."""
+    return plan_review_shards(
+        diff_files,
+        omitted_files,
+        file_patch_bytes=file_patch_bytes,
+        renames=renames,
+        max_files_per_shard=max_files_per_shard,
+        max_shard_bytes=max_shard_bytes,
+    ).shards
 
 # Sanitize any accidental author/model fingerprints in commit headers or diff headers
 _REDACT_PATTERNS = [
@@ -214,18 +358,147 @@ class BlindReviewPack:
     spec_digest: str = ""
     context_chars: int = 0
     context_truncated: bool = False
+    # M3 Wave 2A machine manifest + contract/policy binding (all backward-compatible defaults).
+    manifest_path: Path | None = None
+    contract_spec_digest: str = ""
+    review_policy_digest: str = ""
+    contract_sha256: str = ""
+
+
+def pack_manifest_path(pack_path: Path) -> Path:
+    """Sibling machine manifest path for a blind-review pack (``<pack>.manifest.json``)."""
+    return pack_path.with_suffix(".manifest.json")
+
+
+# Machine-only header keys that may be hydrated from the sidecar manifest when a pack omits them.
+_MANIFEST_HYDRATED_KEYS = (
+    "approved_checks",
+    "approved_check_specs",
+    "target_diff_files",
+    "omitted_files",
+    "p0_p1_omitted_files",
+    "contract_spec_digest",
+    "review_policy_digest",
+    "contract_sha256",
+)
+# Prompt-only stripping: these bulky machine JSON header lines never need to reach the LLM.
+_PROMPT_STRIPPED_HEADER_KEYS = frozenset(
+    {
+        "approved_checks",
+        "approved_check_specs",
+        "target_diff_files",
+        "omitted_files",
+        "p0_p1_omitted_files",
+    }
+)
+
+
+def _read_pack_manifest(pack_path: Path) -> Mapping[str, Any] | None:
+    """Read the sibling manifest only when it is a regular file (never a symlink)."""
+    manifest_path = pack_manifest_path(pack_path)
+    try:
+        info = manifest_path.lstat()
+    except OSError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        return None
+    try:
+        decoded = json.loads(manifest_path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError, RecursionError):
+        return None
+    return decoded if isinstance(decoded, Mapping) else None
 
 
 def parse_blind_review_pack_metadata(pack_path: Path) -> dict[str, str]:
+    """Parse pack header metadata, transparently hydrating machine keys from the sidecar manifest.
+
+    Inline `.md` header keys always win; the sibling `*.manifest.json` only fills keys the header
+    does not already carry (legacy/streamed/sidecar-only packs). Dict/list manifest values are
+    serialized as compact JSON strings so every existing caller keeps the same shape.
+    """
     with pack_path.open(encoding="utf-8") as stream:
         next(stream, None)
-        fields = {}
+        fields: dict[str, str] = {}
         for line in stream:
             key, separator, value = line.rstrip("\n").partition(": ")
             if not separator:
                 break
             fields[key] = value
+    manifest = _read_pack_manifest(pack_path)
+    if manifest is not None:
+        for key in _MANIFEST_HYDRATED_KEYS:
+            if key in fields:
+                continue
+            manifest_value = manifest.get(key)
+            if manifest_value is None:
+                continue
+            fields[key] = (
+                manifest_value
+                if isinstance(manifest_value, str)
+                else json.dumps(
+                    manifest_value, ensure_ascii=False, separators=(",", ":"), sort_keys=True
+                )
+            )
     return fields
+
+
+def render_blind_pack_for_prompt(pack_path: Path) -> str:
+    """Render a pack for LLM prompt injection with bulky machine-only header lines stripped.
+
+    The on-disk `.md` and sibling `.manifest.json` stay byte-identical for C9 replay; only the
+    prompt view changes. `approved_checks` collapses to sorted criterion IDs (never raw commands)
+    and a compact P0/P1 omission hint is preserved so the reviewer still knows what to read.
+    """
+    text = pack_path.read_text(encoding="utf-8", errors="replace")
+    metadata = parse_blind_review_pack_metadata(pack_path)
+    try:
+        decoded_checks = json.loads(metadata.get("approved_checks") or "{}")
+    except (TypeError, ValueError, RecursionError):
+        decoded_checks = {}
+    approved_ids = (
+        sorted(key.strip() for key in decoded_checks if isinstance(key, str) and key.strip())
+        if isinstance(decoded_checks, Mapping)
+        else []
+    )
+    try:
+        decoded_omitted = json.loads(metadata.get("p0_p1_omitted_files") or "[]")
+    except (TypeError, ValueError, RecursionError):
+        decoded_omitted = []
+    omitted_files = (
+        [str(name) for name in decoded_omitted if str(name).strip()]
+        if isinstance(decoded_omitted, list)
+        else []
+    )
+
+    lines = text.splitlines(keepends=True)
+    header_end = 1 if lines else 0
+    for index in range(1, len(lines)):
+        if not lines[index].rstrip("\n").partition(": ")[1]:
+            break
+        header_end = index + 1
+    header, body = lines[:header_end], lines[header_end:]
+    rendered: list[str] = []
+    emitted_ids = False
+    for index, line in enumerate(header):
+        if index == 0:
+            rendered.append(line)
+            continue
+        key, separator, _value = line.partition(": ")
+        if separator and key in _PROMPT_STRIPPED_HEADER_KEYS:
+            if key == "approved_checks":
+                rendered.append(
+                    f"approved_check_ids: {json.dumps(approved_ids, ensure_ascii=False)}\n"
+                )
+                emitted_ids = True
+            elif key == "p0_p1_omitted_files" and omitted_files:
+                rendered.append(
+                    f"omitted_p0_p1_files: {json.dumps(omitted_files, ensure_ascii=False)}\n"
+                )
+            continue
+        rendered.append(line)
+    if not emitted_ids and header:
+        rendered.append(f"approved_check_ids: {json.dumps(approved_ids, ensure_ascii=False)}\n")
+    return "".join([*rendered, *body])
 
 
 def _visible(rel: str, paths: list[str] | None) -> bool:
@@ -453,6 +726,20 @@ def sanitize_blind_review_text(text: str) -> str:
     return _sanitize_text(text)
 
 
+# Spec-only redaction: task ids / review-round traces are internal identity and must never reach a
+# blind reviewer. Deliberately NOT applied to code diffs (identifiers/comments stay byte-exact).
+_SPEC_TASK_ID_RE = re.compile(r"\bt-[0-9a-f]{10}\b")
+_SPEC_ROUND_RE = re.compile(
+    r"(?i)\b(?:round\s*\d+|r[1-9]\d*\s*(?:review|fix|re-?review|blind|audit)|第\s*\d+\s*轮)\b"
+)
+
+
+def _sanitize_spec_text(text: str) -> str:
+    """Author/secret sanitization plus task-id and review-round scrubbing for spec prose."""
+    out = _SPEC_TASK_ID_RE.sub("[REDACTED_TASK]", _sanitize_text(text))
+    return _SPEC_ROUND_RE.sub("[REDACTED_ROUND]", out)
+
+
 def _is_probably_binary(data: bytes) -> bool:
     return b"\0" in data[:8000]
 
@@ -530,8 +817,11 @@ def _select_patch_chunks(
             suffix = f" b/{cand}"
             if header.endswith(suffix) and len(header) > len("diff --git a/") + len(suffix):
                 cand_old = header[len("diff --git a/") : -len(suffix)]
+                # A rename is reviewable when its NEW path is visible even if the OLD path sits
+                # outside `review_paths`: dropping the chunk would silently hide the renamed file.
+                is_rename = bool(meta_old and meta_new and cand_old != cand)
                 if (
-                    _visible(cand_old, review_paths)
+                    (_visible(cand_old, review_paths) or is_rename)
                     and (not meta_old or cand_old in meta_old)
                     and (not meta_new or cand in meta_new)
                     and all(name in (cand_old, cand) for name in aliases)
@@ -541,9 +831,10 @@ def _select_patch_chunks(
             pair = re.fullmatch(r"diff --git a/(.+?) b/(.+)", header)
             if pair:
                 cand_old, cand_new = pair.groups()
+                is_rename = bool(meta_old and meta_new and cand_old != cand_new)
                 if (
                     cand_new in visible_files
-                    and _visible(cand_old, review_paths)
+                    and (_visible(cand_old, review_paths) or is_rename)
                     and all(name in (cand_old, cand_new) for name in aliases)
                 ):
                     candidates.append((cand_old, cand_new))
@@ -1498,6 +1789,93 @@ def _build_self_contained_context(
     return rendered, len(rendered), truncated
 
 
+def _finding_adjudications(ledger: Ledger, run_id: str) -> list[dict[str, Any]]:
+    """Ledger adjudications with a defensive shape guard (lightweight test doubles may not be lists)."""
+    rows: object = ledger.list_finding_adjudications(run_id)
+    if not isinstance(rows, list):
+        return []
+    return [dict(row) for row in rows if isinstance(row, Mapping)]
+
+
+def _contract_spec_digest(
+    spec_digest: str, contract_sha256: str, review_policy_digest: str
+) -> str:
+    """12-char digest binding the reviewed spec to the contract and review policy."""
+    payload = f"{spec_digest}\0{contract_sha256}\0{review_policy_digest}".encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()[:12]
+
+
+def _threat_model_section(
+    contract: ProjectContract,
+    adjudications: Sequence[Mapping[str, Any]],
+) -> list[str]:
+    """Neutral Threat Model & Accepted Risk Scope section (empty when no threat model is set)."""
+    threat_model = str(contract.review.threat_model or "").strip()
+    if not threat_model:
+        return []
+    lines = [
+        "## Threat Model & Accepted Risk Scope",
+        "",
+        "Scope notes below never exempt a real high/blocker finding in the reviewed diff.",
+        "",
+        f"- **Threat Model**: `{_sanitize_spec_text(threat_model)}`",
+    ]
+    for assumption in contract.review.out_of_scope_assumptions:
+        text = _sanitize_spec_text(str(assumption).strip())
+        if text:
+            lines.append(f"- **Out of Scope**: {text}")
+    for row in adjudications:
+        finding_key = _sanitize_spec_text(str(row.get("finding_key") or "").strip())
+        if not finding_key:
+            continue
+        disposition = _sanitize_spec_text(str(row.get("disposition") or "").strip()) or "unknown"
+        rationale = _sanitize_spec_text(str(row.get("rationale") or "").strip())
+        lines.append(f"- [{disposition}] {finding_key}: {rationale}")
+    lines.append("")
+    return lines
+
+
+def _write_pack_manifest(
+    pack_path: Path,
+    *,
+    review_target: str,
+    diff_sha256: str,
+    spec_digest: str,
+    contract_spec_digest: str,
+    review_policy_digest: str,
+    integration_state_id: str | None,
+    contract_sha256: str,
+    target_diff_files: Sequence[str],
+    omitted_files: Sequence[str],
+    p0_p1_omitted_files: Sequence[str],
+    approved_checks: Mapping[str, str],
+    approved_check_specs: Mapping[str, Mapping[str, str]],
+) -> Path:
+    """Atomically write the sibling machine manifest consumed by replay/coverage tooling."""
+    manifest = {
+        "review_target": review_target,
+        "diff_sha256": diff_sha256,
+        "spec_digest": spec_digest,
+        "contract_spec_digest": contract_spec_digest,
+        "review_policy_digest": review_policy_digest,
+        "integration_state_id": integration_state_id or "",
+        "contract_sha256": contract_sha256,
+        "target_diff_files": list(target_diff_files),
+        "omitted_files": list(omitted_files),
+        "p0_p1_omitted_files": list(p0_p1_omitted_files),
+        "approved_checks": dict(approved_checks),
+        "approved_check_specs": {
+            criterion_id: dict(spec) for criterion_id, spec in approved_check_specs.items()
+        },
+    }
+    manifest_path = pack_manifest_path(pack_path)
+    write_text_atomic(
+        manifest_path,
+        json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True),
+    )
+    return manifest_path
+
+
 def _render_spec(objective: str, goals: list[str], criteria: list[str], non_goals: list[str]) -> str:
     sections = {
         "## Objective & Task Goals": "\n".join([f"- **Run Objective**: {objective or '(see task goals)'}", *goals]),
@@ -1537,12 +1915,20 @@ def _integration_evidence(ledger: Ledger, run_id: str, state_id: str | None, spe
     return _sanitize_text("\n".join(lines))
 
 
-def build_git_delta_review_pack(
-    ledger: Ledger, run_id: str, project_root: Path, prior_state_id: str, open_findings: Sequence[str] = (),
-) -> str:
-    """Render only committed changes since the previously reviewed integration SHA."""
+def _git_delta_pack_payload(
+    ledger: Ledger,
+    run_id: str,
+    project_root: Path,
+    prior_state_id: str,
+    open_findings: Sequence[str],
+    *,
+    paths: OhBrosPaths,
+    max_chars: int,
+) -> tuple[str, BlindReviewPack, dict[str, str], dict[str, dict[str, str]]]:
+    """Render a delta re-review pack with the FULL standard blind-pack metadata header."""
     from oh_bros.quality.review_orchestrator import build_delta_rereview_pack
 
+    validate_run_id(run_id)
     run = ledger.get_run(run_id)
     if run is None:
         raise KeyError(f"Run '{run_id}' not found.")
@@ -1552,11 +1938,177 @@ def build_git_delta_review_pack(
     if prior is None or head.returncode:
         raise ValueError("Delta review requires two resolvable Git commits.")
     tip = head.stdout.strip()
-    delta, _ = _workspace_diff_git(root, None, prior, tip)
-    return build_delta_rereview_pack(
-        prior_findings=open_findings, delta_diff=delta, cumulative_hunks=None,
-        regression_proof=_integration_evidence(ledger, run_id, f"git:{tip}", None),
+    delta, delta_file_set = _workspace_diff_git(root, None, prior, tip)
+    target_diff_files = sorted({_normalize_target_path(name) for name in delta_file_set})
+    patches = _select_patch_chunks(delta, target_diff_files, None)
+    omitted = sorted(set(target_diff_files).difference(patches))
+    p0_p1_omitted_files = sorted(name for name in omitted if _diff_risk_priority(name) <= 1)
+    diff_sha256 = hashlib.sha256(delta.encode("utf-8")).hexdigest()
+
+    integrated: list[tuple[str, TaskBrief]] = []
+    for task in ledger.list_tasks(run_id):
+        if not task.get("integrated"):
+            continue
+        brief = TaskBrief.model_validate_json(task["brief_json"])
+        if brief.access == AccessMode.WRITE:
+            integrated.append((str(task["task_id"]), brief))
+    # MUST match `review_replay._integrated_write_briefs(...)` exactly so `_staleness_reason`'s
+    # integration spec check never reports a false stale binding.
+    spec_digest = compute_spec_digest([brief for _task_id, brief in integrated])
+    contract_root = Path(str(run.get("project_root") or project_root))
+    contract = load_project_contract(contract_root)
+    contract_sha256 = compute_contract_sha256(contract_root) or "none"
+    adjudications = _finding_adjudications(ledger, run_id)
+    review_policy_digest = compute_review_policy_digest(contract, adjudications)
+    contract_spec_digest = _contract_spec_digest(
+        spec_digest, contract_sha256, review_policy_digest
     )
+    approved_check_specs = _merged_approved_check_specs(
+        integrated, contract, target_diff_files
+    )
+    approved_checks = {
+        criterion_id: spec["cmd"]
+        for criterion_id, spec in approved_check_specs.items()
+        if spec.get("mode") != "expect_red"
+    }
+    accepted_risks = []
+    for row in adjudications:
+        finding_key = _sanitize_spec_text(str(row.get("finding_key") or "").strip())
+        if not finding_key:
+            continue
+        disposition = _sanitize_spec_text(str(row.get("disposition") or "").strip()) or "unknown"
+        rationale = _sanitize_spec_text(str(row.get("rationale") or "").strip())
+        accepted_risks.append(f"[{disposition}] {finding_key}: {rationale}")
+    state_id = f"git:{tip}"
+    content = build_delta_rereview_pack(
+        prior_findings=open_findings,
+        delta_diff=delta,
+        cumulative_hunks=None,
+        regression_proof=_integration_evidence(ledger, run_id, state_id, spec_digest),
+        max_chars=max_chars,
+        run_id=run_id,
+        review_target="integration",
+        diff_sha256=diff_sha256,
+        spec_digest=spec_digest,
+        contract_spec_digest=contract_spec_digest,
+        integration_state_id=state_id,
+        truncated=bool(omitted),
+        target_diff_files=target_diff_files,
+        omitted_files=omitted,
+        p0_p1_omitted_files=p0_p1_omitted_files,
+        approved_checks=approved_checks,
+        approved_check_specs=approved_check_specs,
+        contract_sha256=contract_sha256,
+        threat_model=contract.review.threat_model,
+        out_of_scope_assumptions=contract.review.out_of_scope_assumptions,
+        accepted_risks=accepted_risks,
+    )
+    policy_line = f"review_policy_digest: {review_policy_digest}\n"
+    if policy_line not in content:
+        content_lines = content.splitlines(keepends=True)
+        for index, line in enumerate(content_lines):
+            if line.startswith("contract_spec_digest: "):
+                content_lines.insert(index + 1, policy_line)
+                break
+        content = "".join(content_lines)
+    identity = hashlib.sha256(content.encode("utf-8")).hexdigest()[:16]
+    pack_path = paths.runs_dir / run_id / "reviews" / f"blind-delta-{identity}.md"
+    pack = BlindReviewPack(
+        pack_path=pack_path,
+        diff_files_count=len(target_diff_files),
+        truncated=bool(omitted),
+        omitted_files=omitted,
+        target_diff_files=target_diff_files,
+        p0_p1_omitted_files=p0_p1_omitted_files,
+        integration_state_id=state_id,
+        diff_sha256=diff_sha256,
+        spec_digest=spec_digest,
+        contract_spec_digest=contract_spec_digest,
+        review_policy_digest=review_policy_digest,
+        contract_sha256=contract_sha256,
+    )
+    return content, pack, approved_checks, approved_check_specs
+
+
+def _persist_delta_pack(
+    content: str,
+    pack: BlindReviewPack,
+    approved_checks: Mapping[str, str],
+    approved_check_specs: Mapping[str, Mapping[str, str]],
+) -> BlindReviewPack:
+    write_text_atomic(pack.pack_path, content)
+    pack.manifest_path = _write_pack_manifest(
+        pack.pack_path,
+        review_target="integration",
+        diff_sha256=pack.diff_sha256,
+        spec_digest=pack.spec_digest,
+        contract_spec_digest=pack.contract_spec_digest,
+        review_policy_digest=pack.review_policy_digest,
+        integration_state_id=pack.integration_state_id,
+        contract_sha256=pack.contract_sha256,
+        target_diff_files=pack.target_diff_files,
+        omitted_files=pack.omitted_files,
+        p0_p1_omitted_files=pack.p0_p1_omitted_files,
+        approved_checks=approved_checks,
+        approved_check_specs=approved_check_specs,
+    )
+    return pack
+
+
+def build_git_delta_review_pack(
+    ledger: Ledger,
+    run_id: str,
+    project_root: Path,
+    prior_state_id: str,
+    open_findings: Sequence[str] = (),
+    *,
+    paths: OhBrosPaths | None = None,
+    write_pack: bool = False,
+    max_chars: int = BLIND_REVIEW_MAX_DIFF_CHARS,
+) -> str:
+    """Render only committed changes since the previously reviewed integration SHA.
+
+    `write_pack=True` also persists `blind-delta-<id>.md` plus its sibling
+    `blind-delta-<id>.manifest.json` under `run_dir/reviews`; the rendered string is still returned
+    for exact backward compatibility with existing callers.
+    """
+    resolved = paths or resolve_paths()
+    content, pack, approved_checks, approved_specs = _git_delta_pack_payload(
+        ledger,
+        run_id,
+        project_root,
+        prior_state_id,
+        open_findings,
+        paths=resolved,
+        max_chars=max_chars,
+    )
+    if write_pack:
+        _persist_delta_pack(content, pack, approved_checks, approved_specs)
+    return content
+
+
+def build_git_delta_review_pack_bundle(
+    ledger: Ledger,
+    run_id: str,
+    project_root: Path,
+    prior_state_id: str,
+    open_findings: Sequence[str] = (),
+    *,
+    paths: OhBrosPaths | None = None,
+    max_chars: int = BLIND_REVIEW_MAX_DIFF_CHARS,
+) -> BlindReviewPack:
+    """Build AND persist the delta review pack + sidecar manifest, returning the pack bundle."""
+    resolved = paths or resolve_paths()
+    content, pack, approved_checks, approved_specs = _git_delta_pack_payload(
+        ledger,
+        run_id,
+        project_root,
+        prior_state_id,
+        open_findings,
+        paths=resolved,
+        max_chars=max_chars,
+    )
+    return _persist_delta_pack(content, pack, approved_checks, approved_specs)
 
 
 def build_blind_review_pack(
@@ -1676,11 +2228,12 @@ def build_blind_review_pack(
         for ac in brief.acceptance_criteria:
             key = (ac.id, ac.text)
             if key not in criteria:
-                criteria[key] = f"- **{_sanitize_text(ac.id)}**: {_sanitize_text(ac.text)}" + (
-                    f" (`{_sanitize_text(ac.check)}`)" if ac.check else ""
+                criteria[key] = (
+                    f"- **{_sanitize_spec_text(ac.id)}**: {_sanitize_spec_text(ac.text)}"
+                    + (f" (`{_sanitize_spec_text(ac.check)}`)" if ac.check else "")
                 )
         for ng in brief.non_goals:
-            non_goals[f"- {_sanitize_text(ng)}"] = None
+            non_goals[f"- {_sanitize_spec_text(ng)}"] = None
 
         if t.get("result_json"):
             res = json.loads(t["result_json"])
@@ -1750,6 +2303,11 @@ def build_blind_review_pack(
     contract_sha256 = (
         (compute_contract_sha256(contract_root) or "none") if contract_root is not None else "none"
     )
+    adjudications = _finding_adjudications(ledger, run_id)
+    review_policy_digest = compute_review_policy_digest(contract, adjudications)
+    contract_spec_digest = _contract_spec_digest(
+        spec_digest, contract_sha256, review_policy_digest
+    )
     if target in ("integration", "workspace_diff"):
         approved_check_specs = _merged_approved_check_specs(
             selected_pairs, contract, target_diff_files
@@ -1776,13 +2334,13 @@ def build_blind_review_pack(
     approved_check_specs_json = json.dumps(
         approved_check_specs, ensure_ascii=False, separators=(",", ":"), sort_keys=True
     )
-    objective = _sanitize_text(run_row.get("objective") or "").strip()
+    objective = _sanitize_spec_text(run_row.get("objective") or "").strip()
     seen_goals = {objective, ""}
     goals = []
     shown_files = {name for name, _ in shown_patches}
     hidden_goals = 0
     for task, brief in zip(selected_tasks, selected_briefs, strict=True):
-        goal = _sanitize_text(brief.goal).strip()
+        goal = _sanitize_spec_text(brief.goal).strip()
         if goal in seen_goals:
             continue
         touched = task_files.get(task["task_id"])
@@ -1790,7 +2348,8 @@ def build_blind_review_pack(
             path_matches_any(name, brief.files + brief.write_scope) for name in shown_files
         )
         if relevant or (target == task["task_id"] and shown_files):
-            goals.append(f"- `{task['task_id']}`: {goal}")
+            # Task ids are internal routing identity: never expose them in the spec prose.
+            goals.append(f"- {goal}")
             seen_goals.add(goal)
         else:
             hidden_goals += 1
@@ -1825,6 +2384,8 @@ def build_blind_review_pack(
         f"approved_checks: {approved_checks_json}",
         f"approved_check_specs: {approved_check_specs_json}",
         f"contract_sha256: {contract_sha256}",
+        f"contract_spec_digest: {contract_spec_digest}",
+        f"review_policy_digest: {review_policy_digest}",
         f"context_chars: {context_chars}",
         f"context_truncated: {json.dumps(context_truncated)}",
         "",
@@ -1837,8 +2398,9 @@ def build_blind_review_pack(
         "",
         _render_spec(objective, goals, list(criteria.values()), list(non_goals)),
         "",
+        *_threat_model_section(contract, adjudications),
         "## Observed Verification Evidence (Hub-Verified)",
-        *(_sanitize_text(block) for block in observed_blocks or ["- *(none)*"]),
+        *(_sanitize_spec_text(block) for block in observed_blocks or ["- *(none)*"]),
         "",
         f"## Observed Diff ({len(diff_files)} file(s))",
         "```diff",
@@ -1857,6 +2419,21 @@ def build_blind_review_pack(
     identity = hashlib.sha256(content.encode()).hexdigest()[:16]
     pack_path = run_dir / "reviews" / f"blind-{_TARGET_SAFE_RE.sub('_', target)[:80]}-{identity}.md"
     write_text_atomic(pack_path, content)
+    manifest_path = _write_pack_manifest(
+        pack_path,
+        review_target=target,
+        diff_sha256=diff_sha256,
+        spec_digest=spec_digest,
+        contract_spec_digest=contract_spec_digest,
+        review_policy_digest=review_policy_digest,
+        integration_state_id=state_id,
+        contract_sha256=contract_sha256,
+        target_diff_files=target_diff_files,
+        omitted_files=omitted,
+        p0_p1_omitted_files=p0_p1_omitted_files,
+        approved_checks=approved_checks,
+        approved_check_specs=approved_check_specs,
+    )
     return BlindReviewPack(
         pack_path=pack_path,
         implementer_families=sorted(implementer_families),
@@ -1864,4 +2441,6 @@ def build_blind_review_pack(
         target_diff_files=target_diff_files, p0_p1_omitted_files=p0_p1_omitted_files,
         integration_state_id=state_id, diff_sha256=diff_sha256, spec_digest=spec_digest,
         context_chars=context_chars, context_truncated=context_truncated,
+        manifest_path=manifest_path, contract_spec_digest=contract_spec_digest,
+        review_policy_digest=review_policy_digest, contract_sha256=contract_sha256,
     )
