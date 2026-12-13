@@ -13,6 +13,7 @@ from typing import Any
 import pytest
 
 from oh_bros import cli, mcp_server, runner
+from oh_bros.adapters.base import NormalizedEvent
 from oh_bros.adapters.codex import CodexAdapter
 from oh_bros.contracts import (
     AccessMode,
@@ -78,6 +79,45 @@ class _BlockingWorker(_ExitedWorker):
     def terminate_tree(self) -> None:
         self.popen.returncode = 137
         self._killed.set()
+
+
+class _GatedStdout:
+    """Serve `early` bytes at once, then block until `release()` before serving `late` bytes.
+
+    Mimics a stdout pipe whose tail is still buffered in the OS when the runner kills the tree: the
+    reader thread only delivers those `late` frames during the post-exit join.
+    """
+
+    def __init__(self, early: bytes, late: bytes) -> None:
+        self._early = early
+        self._late = late
+        self._released = threading.Event()
+
+    def release(self) -> None:
+        self._released.set()
+
+    def read1(self, size: int) -> bytes:
+        if self._early:
+            out, self._early = self._early[:size], self._early[size:]
+            return out
+        if self._late:
+            self._released.wait()
+            out, self._late = self._late[:size], self._late[size:]
+            return out
+        return b""
+
+
+class _GatedWorker(_BlockingWorker):
+    """`_BlockingWorker` whose buffered stdout tail is released only by `terminate_tree()`."""
+
+    def __init__(self, early: bytes, late: bytes) -> None:
+        super().__init__(early)
+        self._gated = _GatedStdout(early, late)
+        self.popen = SimpleNamespace(stdout=self._gated, stderr=io.BytesIO(), returncode=None)
+
+    def terminate_tree(self) -> None:
+        super().terminate_tree()
+        self._gated.release()
 
 
 class _WatchdogDouble:
@@ -224,6 +264,52 @@ def test_stdout_only_sandbox_error_arms_watchdog_after_event_progress(tmp_path: 
     assert state.sandbox_error_tag == "windows_sandbox_spawn_error"
     assert wd.sandbox_errors == 1
     assert wd.calls[-2:] == ["mark_event", "record_sandbox_error"]
+
+
+def test_exit_zero_sandbox_signature_is_not_a_strike_and_never_leaks_call_ids(
+    tmp_path: Path,
+) -> None:
+    """`rg`/`git diff`/`pytest` matching the diagnostic text with exit 0 is a healthy tool call."""
+    wd = _watchdog()
+    events = _codex_events([("SetNamedSecurityInfoW failed: 5", 0)] * 3)
+    state, _ = _io_state(tmp_path, stdout=events, watchdog=wd)
+
+    runner._run_stdout_reader(state)
+
+    assert state.sandbox_abort is False
+    assert state.consecutive_sandbox_failures == 0
+    assert state.successful_tool_calls == 3
+    assert wd.active_call_ids == set(), "a healthy tool_end must still close its call id"
+    assert wd.in_tool_call is False
+    assert wd._sandbox_error_at is None
+    assert wd._sandbox_errors_observed is False
+
+
+def test_clean_file_read_signature_is_not_a_strike(tmp_path: Path) -> None:
+    state, _wd = _io_state(tmp_path)
+    state.tool_calls["read-1"] = "read"
+
+    for _ in range(3):
+        event = NormalizedEvent(
+            kind="tool_end", call_id="read-1", text="CreateProcessAsUserW failed: 5",
+        )
+        assert runner._observe_tool_health(state, event) is False
+
+    assert state.sandbox_abort is False
+    assert state.successful_tool_calls == 3
+
+
+def test_non_native_sandbox_signature_failure_is_not_a_strike(tmp_path: Path) -> None:
+    wd = _watchdog()
+    state, _ = _io_state(tmp_path, stdout=_codex_events([(_SPAWN_FAILURE, 1)] * 3), watchdog=wd)
+    state.sandbox_mode = SANDBOX_WORKTREE_UNCONFINED
+
+    runner._run_stdout_reader(state)
+
+    assert state.sandbox_abort is False
+    assert state.consecutive_sandbox_failures == 0
+    assert wd._sandbox_error_at is None
+    assert wd._sandbox_errors_observed is False
 
 
 def test_recovered_empty_success_shell_keeps_self_heal_rc0_green(tmp_path: Path) -> None:
@@ -505,6 +591,30 @@ def test_real_cpu_progress_after_sandbox_error_rearms_liveness() -> None:
 
     assert wd._last_progress_at > wd._sandbox_error_at
     assert wd._sandbox_hang_active() is False
+
+
+@pytest.mark.parametrize(("successful_shell_count", "armed"), [(0, True), (1, False)])
+def test_suppressed_sandbox_stderr_bytes_are_deduplicated_from_tree_io(
+    tmp_path: Path, successful_shell_count: int, armed: bool,
+) -> None:
+    wd = _watchdog(suspect_window_s=0.0)
+    line = f"{_SPAWN_FAILURE}\n"
+    state, _ = _io_state(tmp_path, stderr=line.encode(), watchdog=wd)
+    state.successful_shell_count = successful_shell_count
+    wd.record_sample(ProcessLivenessSample(source="win32_snapshot", reliable=True, tcp_established=False))
+
+    runner._run_stderr_reader(state)
+
+    assert (wd._sandbox_error_at is not None) is armed
+    suppressed = len(line.encode("utf-8"))
+    t2_before = wd.last_t2_at
+    wd.record_sample(ProcessLivenessSample(
+        source="win32_snapshot", reliable=True, tcp_established=False, tree_io_bytes=65_546,
+    ))
+    # Without the dedup the delta would reach the 64 KiB T2 threshold and fake local work.
+    assert wd._last_io_delta_bytes == 65_546 - suppressed
+    assert wd.last_t2_at == t2_before
+    assert wd._dup_stderr_bytes == 0
 
 
 # ── 4. Explicit `cancel(failure_attribution="hang")` liveness strike ──────────
@@ -965,6 +1075,82 @@ def test_codex_fallback_after_auto_resume_restores_prompt_and_events(
     assert _SPAWN_FAILURE not in events_log, "fallback events must not append onto the broken round"
     assert '"aggregated_output": "ok"' in events_log
     assert result.state == TaskState.SUCCEEDED
+
+
+def test_resume_delta_round_refuses_session_less_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`use_resume_delta` skips ContextPack/brief rendering: clearing `resume_sid` would be corrupt."""
+    monkeypatch.setattr(runner, "IS_WINDOWS", True)
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.delenv("OH_BROS_CODEX_FORCE_UNELEVATED", raising=False)
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex-home"))
+    paths = _paths(tmp_path, monkeypatch)
+    agent = _agent().model_copy(update={"capabilities": ["code_read", "code_write", "resume"]})
+    _agent_record, _ledger, task_id = _prepare_runner_task(
+        paths, tmp_path / "project", monkeypatch, agent=agent,
+        brief=TaskBrief(
+            goal="Inspect the original task", access=AccessMode.READ_ONLY, timeout_s=900.0,
+            session_mode="resume", resume_session_id="sess-resume",
+        ),
+    )
+    spawns: list[list[str]] = []
+
+    def _spawn(argv: Any, **kwargs: Any) -> Any:
+        spawns.append(list(argv))
+        return _ExitedWorker(_codex_events([(_SPAWN_FAILURE, 1)] * 3))
+
+    monkeypatch.setattr(runner, "spawn_managed_process", _spawn)
+
+    result = runner.execute_task(task_id, paths=paths)
+
+    assert len(spawns) == 1, "a Resume Delta round must never fall back to a brand-new session"
+    assert spawns[0][:2] == [sys.executable, "exec"] and "resume" in spawns[0]
+    assert result.observed.failure_kind == FailureKind.SANDBOX_BROKEN
+
+
+def test_tool_budget_abort_is_not_hijacked_by_post_exit_sandbox_frames(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A live budget kill stays TIMEOUT even when drained `tool_end` frames look like a sandbox abort."""
+    monkeypatch.setattr(runner, "IS_WINDOWS", True)
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.delenv("OH_BROS_CODEX_FORCE_UNELEVATED", raising=False)
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex-home"))
+    paths = _paths(tmp_path, monkeypatch)
+    agent, ledger, task_id = _prepare_runner_task(
+        paths, tmp_path / "project", monkeypatch,
+        brief=TaskBrief(goal="Edit", access=AccessMode.WRITE, write_scope=["result.txt"], max_tool_calls=1),
+    )
+    early = (
+        json.dumps({"type": "item.started", "item": {"type": "command_execution", "id": "call-0"}}).encode() + b"\n"
+    )
+    late = b"".join(
+        json.dumps({"type": "item.completed", "item": {
+            "type": "command_execution", "id": f"call-{index}",
+            "aggregated_output": _SPAWN_FAILURE, "exit_code": 1,
+        }}).encode() + b"\n"
+        for index in range(3)
+    )
+    worker = _GatedWorker(early, late)
+    spawns: list[list[str]] = []
+
+    def _spawn(argv: Any, **kwargs: Any) -> Any:
+        spawns.append(list(argv))
+        return worker
+
+    monkeypatch.setattr(runner, "spawn_managed_process", _spawn)
+
+    result = runner.execute_task(task_id, paths=paths)
+
+    assert len(spawns) == 1, "a tool-budget abort must never be bypassed by the unelevated fallback"
+    assert result.observed.failure_kind == FailureKind.TIMEOUT
+    assert result.observed.failure_detail.startswith("tool_call_budget_exceeded:")
+    assert result.state == TaskState.INTERRUPTED
+    key = mode_breaker_key(agent.agent_id, agent.version or "", "write", SANDBOX_NATIVE)
+    assert CircuitBreakerManager(ledger).evaluate(key).state == BreakerState.CLOSED, (
+        "Step 10 must agree with the TIMEOUT classification and not open the mode breaker"
+    )
 
 
 def test_codex_fallback_refuses_when_frozen_path_is_touched(

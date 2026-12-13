@@ -26,7 +26,8 @@ def _extract_text_content(content: Any) -> str | None:
 
 _ERROR_TYPES = ("error", "turn.failed", "session.error")
 _TERMINAL_QUOTA_RE = re.compile(
-    r"insufficient[_\s-]*balance|quota[_\s-]+exceeded|"
+    r"insufficient[_\s-]*balance\b|insufficient[_\s-]?quota\b|quota[_\s-]+exceeded|"
+    r"\b402\b|"
     r"resource[_\s-]exhausted.{0,64}\b(?:balance|quota|credit|billing)\b|"
     r"\b(?:balance|quota|credit|billing)\b.{0,64}resource[_\s-]exhausted",
     re.IGNORECASE,

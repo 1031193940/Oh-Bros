@@ -478,10 +478,20 @@ def _observe_tool_health(io_state: _RoundIOState, ev: NormalizedEvent) -> bool:
 
     A 3-strike run with zero successful tool calls means the sandbox cannot execute anything at all:
     continuing only burns tokens until the wall timeout, so the main poll loop terminates it early.
+
+    Only a NATIVE-mode tool call that genuinely failed may strike. A `exit_code == 0` output that merely
+    quotes a sandbox signature (`rg`/`git diff`/`pytest` matching the diagnostic pattern) and a clean
+    file read are healthy calls, never sandbox failures.
     """
     if ev.kind != "tool_end":
         return False
-    tag = detect_sandbox_error_signature(ev.text or "")
+    name = (ev.tool_name or io_state.tool_calls.get(ev.call_id or "", "")).lower()
+    clean_file_read = name in _FILE_INSPECTION_TOOLS and ev.exit_code in (None, 0)
+    tag = (
+        detect_sandbox_error_signature(ev.text or "")
+        if io_state.sandbox_mode == SANDBOX_NATIVE and ev.exit_code != 0 and not clean_file_read
+        else None
+    )
     if tag:
         if io_state.successful_tool_calls == 0:
             io_state.consecutive_sandbox_failures += 1
@@ -571,12 +581,12 @@ def _run_stdout_reader(io_state: _RoundIOState) -> None:
                         if ev.kind == "error" and ev.text:
                             io_state.event_errors.append(str(ev.text)[:2000])
                         sandbox_failure = _observe_tool_health(io_state, ev)
-                        # A shell sandbox failure keeps its progress event so the cutoff anchors after it;
-                        # a non-shell strike must not refresh liveness without arming `record_sandbox_error()`.
-                        if not (sandbox_failure and not sandbox_record_pending):
-                            io_state.watchdog.mark_event(event_type=ev.kind, call_id=ev.call_id)
+                        # ALWAYS close the watchdog's active call id, even for a non-shell sandbox
+                        # failure: leaking it would keep `in_tool_call` stuck forever.
+                        io_state.watchdog.mark_event(event_type=ev.kind, call_id=ev.call_id)
                         if sandbox_record_pending or sandbox_failure:
-                            # Arm after the event so mirrored stderr+stdout and stdout-only errors anchor the cutoff.
+                            # Arm AFTER the event so mirrored stderr+stdout and stdout-only errors anchor
+                            # the cutoff strictly at/after the failed tool event.
                             record_error = getattr(io_state.watchdog, "record_sandbox_error", None)
                             if callable(record_error):
                                 record_error()
@@ -632,11 +642,23 @@ def _run_stderr_reader(io_state: _RoundIOState) -> None:
                         io_state.sandbox_error_tag = "windows_sandbox_spawn_error"
                     elif io_state.sandbox_error_tag != "windows_sandbox_spawn_error":
                         io_state.sandbox_error_tag = sandbox_tag
+                    suppressed_bytes = len(text_line.encode("utf-8", errors="ignore"))
                     if io_state.successful_shell_count == 0:
                         io_state.stderr_sandbox_hits += 1
                         record_error = getattr(io_state.watchdog, "record_sandbox_error", None)
                         if callable(record_error):
-                            record_error()
+                            try:
+                                record_error(suppressed_bytes=suppressed_bytes)
+                            except TypeError:  # simple test doubles without the keyword
+                                record_error()
+                    else:
+                        # A mirrored error after a successful shell must not re-arm the sandbox cutoff,
+                        # but its bytes still have to be deduplicated from OS `tree_io_bytes` accounting.
+                        record_suppressed = getattr(
+                            io_state.watchdog, "record_suppressed_stderr_bytes", None
+                        )
+                        if callable(record_suppressed):
+                            record_suppressed(suppressed_bytes)
                     return
                 if callable(mark_err):
                     mark_err(text_line)
@@ -4911,15 +4933,13 @@ def _run_claimed_attempt(
                                 mp.terminate_tree()
                                 terminated_tree = True
                                 break
-                            if io_state.sandbox_abort or (
-                                io_state.sandbox_mode == SANDBOX_NATIVE
-                                and (
-                                    io_state.unrecovered_sandbox_streak >= 3
-                                    or (
-                                        io_state.stderr_sandbox_hits >= 3
-                                        and io_state.successful_shell_count == 0
-                                        and io_state.tool_use_count >= 2
-                                    )
+                            if io_state.sandbox_mode == SANDBOX_NATIVE and (
+                                io_state.sandbox_abort
+                                or io_state.unrecovered_sandbox_streak >= 3
+                                or (
+                                    io_state.stderr_sandbox_hits >= 3
+                                    and io_state.successful_shell_count == 0
+                                    and io_state.tool_use_count >= 2
                                 )
                             ):
                                 sandbox_aborted = True
@@ -5141,13 +5161,22 @@ def _run_claimed_attempt(
                 if not has_conflicting_sid and (clean_zero_exit or resumed_event_ok):
                     session_resume_hit = True
                     phase_state["session_resume_hit"] = True
-        if io_state is not None and io_state.sandbox_abort:
+        # Strict mutual exclusion: a live tool-budget kill is the root cause; sandbox strikes observed in
+        # frames buffered after the kill must never hijack the final classification/breaker decision.
+        if (
+            io_state is not None
+            and io_state.sandbox_mode == SANDBOX_NATIVE
+            and io_state.sandbox_abort
+            and not tool_budget_aborted
+        ):
             sandbox_aborted = True
             sandbox_signature = (
                 io_state.sandbox_error_tag or io_state.last_sandbox_signature or "unknown"
             )
         if (
             max_tool_calls > 0
+            and not sandbox_fast_fail
+            and not sandbox_aborted
             and _post_exit_tool_budget_abort(
                 live_guard_aborted=tool_budget_aborted,
                 exit_code=exit_code,
@@ -5306,7 +5335,7 @@ def _run_claimed_attempt(
         if not final_text and adapter_kind != "kimi-code":
             final_text = stdout_text.strip()
         write_text_atomic(report_file, final_text)
-        if sandbox_fast_fail or (not timed_out_reason and sandbox_aborted):
+        if (sandbox_fast_fail or (not timed_out_reason and sandbox_aborted)) and not tool_budget_aborted:
             # Streaming sandbox fail-fast: the managed process tree was terminated for a runaway
             # sandbox spawn error before it could burn further tool calls / tokens.
             tool_degraded = False
@@ -5403,6 +5432,11 @@ def _run_claimed_attempt(
             and (failure_detail.startswith("windows_sandbox:windows_sandbox_spawn_error") or spawn_error_seen)
             and not codex_unelevated_fallback_used
             and not codex_unelevated_active
+            # A Resume Delta round skips ContextPack/full-brief rendering: clearing `resume_sid` would send a
+            # delta prompt to a brand-new session, so such a round is never eligible for the fallback.
+            and not use_resume_delta
+            # A tool-budget abort must never be bypassed by the fallback resetting `tool_use_count = 0`.
+            and not tool_budget_aborted
             and (remaining_fallback_s is None or remaining_fallback_s > 0.0)
         ):
             if _selfcheck_is_alive() and not lease_lost.is_set():
@@ -5750,7 +5784,7 @@ def _run_claimed_attempt(
 
         if failure_kind in (FailureKind.NONE, FailureKind.LEASE_TIMEOUT):
             pass
-        elif tool_budget_aborted:
+        elif tool_budget_aborted and not sandbox_fast_fail and not sandbox_aborted:
             # A caller-configured tool budget is not an agent defect; it must never open the
             # permanent (no-cooldown) mode breaker and brick a healthy agent across runs.
             pass

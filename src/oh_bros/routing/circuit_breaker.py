@@ -38,7 +38,7 @@ _AUTH_PHRASES = re.compile(
 _AUTH_PATTERNS = re.compile(r"\b(?:401|403)\b|" + _AUTH_PHRASES.pattern, re.IGNORECASE)
 
 _QUOTA_PHRASES = re.compile(
-    r"(insufficient[_\s-]?quota|insufficient[_\s-]*balance|"
+    r"(insufficient[_\s-]?quota|insufficient[_\s-]*balance\b|"
     r"account[_\s-]+balance(?:\s+(?:is|remains?|too|was))?\s*(?:[:=]\s*)?(?:too\s+)?"
     r"\b(?:low|insufficient|zero|exhausted|depleted)\b|"
     r"\b(?:low|insufficient|zero|exhausted|depleted)\s+account[_\s-]+balance\b|"

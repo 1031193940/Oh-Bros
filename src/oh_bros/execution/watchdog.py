@@ -209,17 +209,27 @@ class ActivityWatchdog:
                 self.spin_started_at = None
                 self.state = "active"
 
-    def record_sandbox_error(self) -> None:
+    def record_sandbox_error(self, *, suppressed_bytes: int = 0) -> None:
         """Signal an observed Windows sandbox spawn error.
 
         The error itself must never refresh T2 liveness (callers skip `mark_stderr`); instead it arms a
         shorter `sandbox_hang` cutoff that only fires while counters stay incomplete and the process either
         has no ESTABLISHED remote socket or produced no stdout/event/worktree progress since the error.
+
+        `suppressed_bytes` (optional) accounts for the stderr bytes the caller withheld from `mark_stderr`,
+        so their writes can never fabricate T2 local work from OS `tree_io_bytes` churn.
         """
         if self._triggered:
             return
         self._sandbox_errors_observed = True
         self._sandbox_error_at = max(time.monotonic(), self.last_event_at, self._last_progress_at)
+        if suppressed_bytes > 0:
+            self._dup_stderr_bytes += suppressed_bytes
+
+    def record_suppressed_stderr_bytes(self, count: int) -> None:
+        """Account for mirrored stderr bytes that never reach `mark_stderr` (e.g. after a good shell)."""
+        if count > 0:
+            self._dup_stderr_bytes += count
 
     def _sandbox_hang_active(self) -> bool:
         silent_since_sandbox_error = (

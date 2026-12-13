@@ -160,6 +160,15 @@ def test_balance_inside_balancer_is_not_a_quota_phrase() -> None:
     assert isinstance(event, NormalizedEvent) and event.kind == "warning"
 
 
+def test_insufficient_balancer_permissions_is_auth_expired() -> None:
+    kind, detail = classify_failure(
+        exit_code=1,
+        stdout_text="",
+        stderr_text="HTTP 403 Forbidden: insufficient balancer permissions",
+    )
+    assert kind == FailureKind.AUTH_EXPIRED, detail
+
+
 @pytest.mark.parametrize("stderr", ["resource-exhausted", "resource exhausted"])
 def test_resource_exhausted_separator_variants_are_rate_limited(stderr: str) -> None:
     kind, detail = classify_failure(exit_code=1, stdout_text="", stderr_text=stderr)
@@ -175,6 +184,20 @@ def test_kimi_assistant_structured_code_without_error_field_is_error() -> None:
     assert (event.kind, event.text) == ("error", "insufficient_balance")
     prose = adapter.parse_event_line(json.dumps({
         "role": "assistant", "content": "The account balance is insufficient, so I will stop here.",
+    }))
+    assert isinstance(prose, NormalizedEvent) and prose.kind == "message"
+
+
+@pytest.mark.parametrize("code", [402, "insufficient_quota"])
+def test_kimi_assistant_terminal_quota_code_is_error(code: int | str) -> None:
+    from oh_bros.adapters.kimi_code import KimiCodeAdapter
+
+    adapter = KimiCodeAdapter()
+    event = adapter.parse_event_line(json.dumps({"role": "assistant", "code": code}))
+    assert isinstance(event, NormalizedEvent)
+    assert (event.kind, event.text) == ("error", str(code))
+    prose = adapter.parse_event_line(json.dumps({
+        "role": "assistant", "content": "The API said insufficient_quota (402); I will stop here.",
     }))
     assert isinstance(prose, NormalizedEvent) and prose.kind == "message"
 
