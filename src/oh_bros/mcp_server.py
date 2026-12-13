@@ -86,6 +86,7 @@ from oh_bros.recursion_guard import (
     check_recursion_guard as check_recursion_guard,
 )
 from oh_bros.routing import circuit_breaker as _cb
+from oh_bros.routing.circuit_breaker import CircuitBreakerManager, liveness_breaker_key
 from oh_bros.routing.lanes import select_lane
 from oh_bros.routing.policy import EFFORT_RANK, RoutingPolicy, load_routing_policy_safe, resolve_effort_for_option
 from oh_bros.routing.router import Router
@@ -3439,6 +3440,7 @@ def oh_bros_decide(
     escalate_tier: bool = False,
     override_reason: str = "",
     defer_integration_verify: bool = False,
+    failure_attribution: str | None = None,
 ) -> str:
     """Record an orchestrator decision (`accept` | `continue` | `reroute` | `cancel`) with revision CAS.
     - `accept`: releases write-scope lease and automatically drains topological integration merges!
@@ -3450,6 +3452,8 @@ def oh_bros_decide(
     at most 2 `continue`s per task (`max_continues_reached`); after the same deterministic failure twice
     (`same_root_cause_x2`) `continue` and a verbatim same-tier `reroute` are blocked (use `rework_reason`/tier
     escalation, change the spec, or cancel).
+    `cancel` accepts `failure_attribution="hang"` to also record a liveness strike against the agent's
+    liveness breaker (distinct-task strikes only; default `None` preserves the existing cancel behavior).
     """
     guard_err = _check_recursion_guard()
     if guard_err:
@@ -3877,6 +3881,19 @@ def oh_bros_decide(
     if explicit_override:
         extra_kwargs.update(_supported_kwargs(ledger.record_decision, override_reason=explicit_override))
 
+    # Resolve the liveness breaker key BEFORE committing the decision: a post-commit agent-record
+    # read/deserialization error must never leave a committed cancel without its liveness strike.
+    hang_strike_lkey: str | None = None
+    if dec_kind == DecisionKind.CANCEL and str(failure_attribution or "").strip().casefold() == "hang":
+        agent_id = str(task_row.get("agent_id") or "")
+        agent_record = ledger.get_agent_record(agent_id) if agent_id else None
+        model = task_row.get("model")
+        version: str | None = None
+        if agent_record is not None:
+            version = agent_record.version
+            model = model or agent_record.default_model
+        hang_strike_lkey = liveness_breaker_key(agent_id, version, model, task_row.get("effort"))
+
     try:
         updated = ledger.record_decision(
             run_id=run_id,
@@ -3896,6 +3913,14 @@ def oh_bros_decide(
             _discard_handoff(handoff)
         return _err(str(exc))
     _invalidate_quick_discovery_cache()
+
+    if hang_strike_lkey is not None:
+        CircuitBreakerManager(ledger).record_liveness_strike(
+            hang_strike_lkey,
+            task_id,
+            failure_kind=FailureKind.IDLE_TIMEOUT,
+            reason="Explicit cancel with failure_attribution='hang'.",
+        )
 
     integration_info: dict[str, Any] | None = None
     if dec_kind == DecisionKind.ACCEPT:

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 from collections.abc import Mapping
 from pathlib import Path
@@ -461,7 +462,17 @@ class DeepSeekHarnessAdapter:
             reason = obj.get("reason")
             if isinstance(reason, dict) and reason.get("kind") == "error":
                 err = reason.get("error", {})
-                msg = str(err.get("message") or err) if isinstance(err, dict) else str(err)
+                if isinstance(err, dict):
+                    msg = str(err.get("message") or err)
+                    codes: list[str] = []
+                    for value in (err.get("code"), err.get("type")):
+                        code = str(value).strip() if value is not None else ""
+                        if code and not re.search(rf"(?<!\w){re.escape(code)}(?!\w)", msg) and code not in codes:
+                            codes.append(code)
+                    if codes:
+                        msg = f"{' '.join(f'[{code}]' for code in codes)} {msg}"
+                else:
+                    msg = str(err)
                 return NormalizedEvent(
                     kind="error",
                     session_id=str(sid) if sid else None,

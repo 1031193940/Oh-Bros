@@ -56,9 +56,11 @@ class ActivityWatchdog:
     suspect_window_s: float = field(default=10.0, kw_only=True)
     buffers_tool_start: bool = field(default=False, kw_only=True)
     spin_budget_s: float = field(default=90.0, kw_only=True)
+    sandbox_hang_s: float = field(default=180.0, kw_only=True)
 
     def __post_init__(self) -> None:
         self.last_t2_at: float = self.last_event_at
+        self._last_progress_at: float = self.last_event_at
         self.verdict: str | None = None
         self.attribution: str | None = None
         self.state: str = "active"
@@ -78,6 +80,8 @@ class ActivityWatchdog:
         self._stderr_seen: deque[str] = deque(maxlen=64)
         self._dup_stderr_bytes: int = 0
         self._t2_active_since_t1: bool = False
+        self._sandbox_errors_observed: bool = False
+        self._sandbox_error_at: float | None = None
         self._triggered: bool = False
         self._terminal_reason: str = ""
         self._terminal_phase: str | None = None
@@ -103,6 +107,13 @@ class ActivityWatchdog:
         if self.buffered_active_ceiling_s is not None:
             return float(self.buffered_active_ceiling_s)
         return max(540.0, self._effective_remote_wait_ceiling())
+
+    def _advance_progress_ts(self, now: float) -> float:
+        """Return a timestamp strictly after any observed sandbox-error anchor."""
+        if self._sandbox_error_at is not None:
+            anchor = max(self.last_event_at, self._last_progress_at, self._sandbox_error_at)
+            return now if now > anchor else math.nextafter(anchor, math.inf)
+        return now
 
     def sampling_cadence_s(self) -> float:
         """Return steady 10s sampling cadence, tightening to 5s past 75% warning or during SUSPECT."""
@@ -134,7 +145,11 @@ class ActivityWatchdog:
         now = time.monotonic()
         # Windows `time.monotonic()` uses GetTickCount64 (~15.6ms resolution); advance by 1 ULP
         # when partial bytes arrive within the same tick so observers see monotonic progress.
-        self.last_event_at = now if now > self.last_event_at else math.nextafter(self.last_event_at, math.inf)
+        if self._sandbox_error_at is not None:
+            self.last_event_at = self._advance_progress_ts(now)
+        else:
+            self.last_event_at = now if now > self.last_event_at else math.nextafter(self.last_event_at, math.inf)
+        self._last_progress_at = self.last_event_at
         self.last_t2_at = max(self.last_t2_at, self.last_event_at)
         self._t2_active_since_t1 = False
         self.suspect_since = None
@@ -145,8 +160,12 @@ class ActivityWatchdog:
         if self._triggered:
             return
         now = time.monotonic()
-        self.last_event_at = now
-        self.last_t2_at = max(self.last_t2_at, now)
+        # A healthy event arriving within the same ~15.6ms Windows tick as `record_sandbox_error()`
+        # must still land strictly after `_sandbox_error_at`, so it reliably disarms the silent cutoff.
+        # Without an observed sandbox error, keep the plain event timestamp (no needless ULP drift).
+        self.last_event_at = self._advance_progress_ts(now)
+        self._last_progress_at = self.last_event_at
+        self.last_t2_at = max(self.last_t2_at, self.last_event_at)
         self._t2_active_since_t1 = False
         self.suspect_since = None
         self.spin_started_at = None
@@ -185,9 +204,39 @@ class ActivityWatchdog:
             self._stderr_seen.append(normalized)
             self.last_t2_at = now
             self._t2_active_since_t1 = True
-            self.suspect_since = None
-            self.spin_started_at = None
-            self.state = "active"
+            if not self._sandbox_hang_active():
+                self.suspect_since = None
+                self.spin_started_at = None
+                self.state = "active"
+
+    def record_sandbox_error(self) -> None:
+        """Signal an observed Windows sandbox spawn error.
+
+        The error itself must never refresh T2 liveness (callers skip `mark_stderr`); instead it arms a
+        shorter `sandbox_hang` cutoff that only fires while counters stay incomplete and the process either
+        has no ESTABLISHED remote socket or produced no stdout/event/worktree progress since the error.
+        """
+        if self._triggered:
+            return
+        self._sandbox_errors_observed = True
+        self._sandbox_error_at = max(time.monotonic(), self.last_event_at, self._last_progress_at)
+
+    def _sandbox_hang_active(self) -> bool:
+        silent_since_sandbox_error = (
+            self._sandbox_errors_observed
+            and self._sandbox_error_at is not None
+            and self.last_event_at <= self._sandbox_error_at
+            and self._last_progress_at <= self._sandbox_error_at
+        )
+        # Never cut healthy TCP-established remote reasoning just because counters are incomplete. A shorter
+        # `sandbox_hang` cutoff requires an observed sandbox spawn error AND incomplete counters, and either a
+        # dead (non-ESTABLISHED) remote socket or zero subsequent stdout/event/worktree progress.
+        return (
+            not self._last_counters_complete
+            and self._sandbox_errors_observed
+            and self._sandbox_error_at is not None
+            and (self.last_tcp_established is False or silent_since_sandbox_error)
+        )
 
     def record_sample(self, sample: ProcessLivenessSample) -> None:
         """Ingest an OS process-tree/socket/worktree sample and update T2 + spin trackers."""
@@ -268,6 +317,8 @@ class ActivityWatchdog:
             if self.spin_started_at is None:
                 self.spin_started_at = now
         else:
+            # Always drop stale spin evidence: an incomplete sample after a spin sample must never
+            # inherit `spin_started_at` and fabricate a `tool_spin` verdict.
             self.spin_started_at = None
             t2_progress = (
                 delta_tree_cpu_s >= 0.25
@@ -277,9 +328,18 @@ class ActivityWatchdog:
             )
             if t2_progress:
                 self.last_t2_at = now
+                real_progress = delta_tree_cpu_s >= 0.25 or worktree_changed
+                if real_progress:
+                    # Only real CPU/worktree work disarms a pending sandbox hang; stderr and ambiguous
+                    # IO/process-counter churn still count as T2 but never as sandbox progress.
+                    self._last_progress_at = self._advance_progress_ts(now)
                 self._t2_active_since_t1 = True
-                self.suspect_since = None
-                self.state = "active"
+            else:
+                real_progress = False
+            if real_progress or not self._sandbox_hang_active():
+                if t2_progress:
+                    self.suspect_since = None
+                    self.state = "active"
 
     def _build_diagnostics(self, now: float) -> dict[str, Any]:
         dead_reasoning_s = min(self.dead_reasoning_idle_s, self.reasoning_timeout_s)
@@ -342,6 +402,15 @@ class ActivityWatchdog:
 
         t2_anchor = max(self.last_event_at, self.last_t2_at)
         is_quiet = now >= self.last_event_at + 15.0 and now >= t2_anchor + 15.0
+
+        # Sandbox hang backstop applies in BOTH phases: a sandboxed shell can hang in TOOL_WAIT after a
+        # sandbox spawn error, where the normal dead-tool cutoff would otherwise win. It is evaluated before
+        # stderr-backed T2 activity so a benign stderr line cannot suppress the sandbox cutoff.
+        if self._sandbox_hang_active():
+            progress_anchor = max(self.last_event_at, self._last_progress_at)
+            if now >= progress_anchor + self.sandbox_hang_s:
+                attr = "agent_tool" if self.phase == "tool_wait" else "agent_environment"
+                return self._enter_or_fire_suspect(now, "sandbox_hang", attr)
 
         if self.phase == "tool_wait":
             # T3 TCP is strictly disabled in TOOL_WAIT.

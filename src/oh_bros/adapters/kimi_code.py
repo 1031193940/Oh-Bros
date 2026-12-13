@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +22,60 @@ def _extract_text_content(content: Any) -> str | None:
             if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str)
         ) or None
     return None
+
+
+_ERROR_TYPES = ("error", "turn.failed", "session.error")
+_TERMINAL_QUOTA_RE = re.compile(
+    r"insufficient[_\s-]*balance|quota[_\s-]+exceeded|"
+    r"resource[_\s-]exhausted.{0,64}\b(?:balance|quota|credit|billing)\b|"
+    r"\b(?:balance|quota|credit|billing)\b.{0,64}resource[_\s-]exhausted",
+    re.IGNORECASE,
+)
+_BARE_RATE_LIMIT_RE = re.compile(r"resource[_\s-]exhausted", re.IGNORECASE)
+
+
+def _error_event_text(obj: dict[str, Any], *, allow_bare_rate_limit: bool = True) -> str | None:
+    """Return the error text for a JSONL error frame, else None."""
+    ev_type = obj.get("type")
+    error = obj.get("error")
+
+    pieces: list[str] = []
+
+    def _append(value: str) -> None:
+        text = value.strip()
+        if text and text not in pieces:
+            pieces.append(text)
+
+    if isinstance(error, dict):
+        for key in ("code", "type"):
+            value = error.get(key)
+            if value is not None:
+                _append(str(value))
+        err_msg = error.get("message")
+        if isinstance(err_msg, str) and err_msg.strip():
+            _append(err_msg)
+    elif isinstance(error, str) and error.strip():
+        _append(error)
+    for key in ("code", "reason", "message"):
+        value = obj.get(key)
+        # Top-level `code` mirrors nested `error.code`: accept non-bool ints as well as strings.
+        if key == "code" and isinstance(value, int) and not isinstance(value, bool):
+            value = str(value)
+        if isinstance(value, str):
+            _append(value)
+
+    is_error_type = isinstance(ev_type, str) and ev_type in _ERROR_TYPES
+    if not is_error_type and not error:
+        text = " ".join(pieces)
+        if not pieces or not (
+            _TERMINAL_QUOTA_RE.search(text)
+            or (allow_bare_rate_limit and _BARE_RATE_LIMIT_RE.search(text))
+        ):
+            return None
+
+    if pieces:
+        return ": ".join(pieces)
+    return str(ev_type) if is_error_type else "error"
 
 
 def _write_agent_file(attempt_dir: Path, access: AccessMode, *, block_shell: bool) -> Path:
@@ -122,8 +177,24 @@ class KimiCodeAdapter(AccessAwareSessionStreamAdapter):
         if not isinstance(obj, dict):
             return None
         role = obj.get("role")
+        ev_type = obj.get("type")
+        if role == "meta" and ev_type == "turn.step.retrying":
+            # Transient retrying `resource_exhausted` stays a warning: only terminal quota phrases escalate.
+            retrying_text = _error_event_text(obj, allow_bare_rate_limit=False)
+            if retrying_text is not None and _TERMINAL_QUOTA_RE.search(retrying_text):
+                return NormalizedEvent(kind="error", text=retrying_text, raw=obj)
+            return NormalizedEvent(kind="warning", raw=obj)
+        if (isinstance(ev_type, str) and ev_type in _ERROR_TYPES) or bool(obj.get("error")):
+            # An assistant frame carrying an `error` object is a failure, not a normal message.
+            error_text = _error_event_text(obj)
+            fallback = ev_type if isinstance(ev_type, str) else "error"
+            return NormalizedEvent(kind="error", text=error_text or fallback, raw=obj)
         text = _extract_text_content(obj.get("content"))
         if role == "assistant":
+            if obj.get("code") is not None or obj.get("reason") is not None:
+                error_text = _error_event_text(obj)
+                if error_text is not None:
+                    return NormalizedEvent(kind="error", text=error_text, raw=obj)
             message = NormalizedEvent(kind="message", text=text, raw={**obj, "content": text})
             calls = obj.get("tool_calls")
             if not isinstance(calls, list) or not calls:
@@ -144,12 +215,13 @@ class KimiCodeAdapter(AccessAwareSessionStreamAdapter):
             call_id = obj.get("tool_call_id")
             return NormalizedEvent(kind="tool_end", call_id=call_id if isinstance(call_id, str) else None,
                                    text=text, raw={**obj, "content": text})
+        error_text = _error_event_text(obj)
+        if error_text is not None:
+            return NormalizedEvent(kind="error", text=error_text, raw=obj)
         if role == "meta":
-            if obj.get("type") == "session.resume_hint":
+            if ev_type == "session.resume_hint":
                 session_id = obj.get("session_id")
                 return NormalizedEvent(kind="final", session_id=session_id if isinstance(session_id, str) else None, raw=obj)
-            if obj.get("type") == "turn.step.retrying":
-                return NormalizedEvent(kind="warning", raw=obj)
         return NormalizedEvent(kind="other", raw=obj)
 
     def extract_final_text(
