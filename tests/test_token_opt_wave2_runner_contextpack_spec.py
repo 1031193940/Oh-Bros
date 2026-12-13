@@ -393,13 +393,194 @@ def test_blind_pack_selection_rebuilds_workspace_diff_and_checks_task_diff(
                   ledger=ledger, paths=paths) == (None, {})
 
     task_brief = TaskBrief(goal="review", role=TaskRole.VERIFY_REVIEW, review_target="t-target")
-    task_pack = write_pack("blind-task.md", "t-target", "spec-live", "diff-current")
-    monkeypatch.setattr(runner, "_live_review_target_diff_sha256", lambda **_kw: "diff-current")
+    task_pack = reviews / "blind-task.md"
+    task_pack.write_text(
+        "# Blind Review\nreview_target: t-target\nintegration_state_id: \n"
+        "spec_digest: spec-live\ndiff_sha256: diff-current\n"
+        "truncated: false\ntarget_diff_files: [\"src/a.py\"]\np0_p1_omitted_files: []\n",
+        encoding="utf-8",
+    )
+    target_write_brief = TaskBrief(goal="edit", access="write", write_scope=["src/a.py"])
+    # Executed task targets (any non-None result_json, including blank/corrupt) always rebuild;
+    # only an existing unexecuted row (`result_json is None`) preserves a caller-pinned pack.
+    unexecuted_ledger = SimpleNamespace(
+        list_tasks=lambda _run_id: [{
+            "task_id": "t-target",
+            "brief_json": target_write_brief.model_dump_json(),
+            "result_json": None,
+        }]
+    )
     assert select([task_pack], run_id="phase1", run_dir=run_dir, brief=task_brief,
-                  ledger=ledger, paths=paths)[0] == task_pack
-    monkeypatch.setattr(runner, "_live_review_target_diff_sha256", lambda **_kw: "diff-stale")
+                  ledger=unexecuted_ledger, paths=paths)[0] == task_pack
+    for bad_or_executed in (
+        SimpleNamespace(list_tasks=lambda _run_id: [{
+            "task_id": "t-target",
+            "brief_json": target_write_brief.model_dump_json(),
+            "result_json": json.dumps({"observed": {"diff_files": ["src/a.py"], "checks": [{"id": "c1", "passed": False, "exit_code": 1}]}}),
+        }]),
+        SimpleNamespace(list_tasks=lambda _run_id: [{
+            "task_id": "t-target",
+            "brief_json": target_write_brief.model_dump_json(),
+            "result_json": " ",
+        }]),
+        SimpleNamespace(list_tasks=lambda _run_id: [{"task_id": "t-target"}]),
+        SimpleNamespace(list_tasks=lambda _run_id: []),
+    ):
+        assert select([task_pack], run_id="phase1", run_dir=run_dir, brief=task_brief,
+                      ledger=bad_or_executed, paths=paths) == (None, {})
+
+    # Legacy or malformed truncated packs missing valid P0/P1 JSON string-list headers must never be reused.
+    legacy_trunc = reviews / "blind-legacy-trunc.md"
+    legacy_trunc.write_text(
+        "# Blind Review\nreview_target: workspace_diff\nintegration_state_id: \n"
+        "spec_digest: spec-live\ndiff_sha256: diff-live\ntruncated: true\nomitted_files: [\"src/a.py\"]\n",
+        encoding="utf-8",
+    )
+    missing_p0_only = reviews / "blind-missing-p0.md"
+    missing_p0_only.write_text(
+        "# Blind Review\nreview_target: workspace_diff\nintegration_state_id: \n"
+        "spec_digest: spec-live\ndiff_sha256: diff-live\ntruncated: true\n"
+        "target_diff_files: [\"src/a.py\"]\n",
+        encoding="utf-8",
+    )
+    missing_targets_only = reviews / "blind-missing-targets.md"
+    missing_targets_only.write_text(
+        "# Blind Review\nreview_target: workspace_diff\nintegration_state_id: \n"
+        "spec_digest: spec-live\ndiff_sha256: diff-live\ntruncated: true\n"
+        "p0_p1_omitted_files: [\"src/a.py\"]\n",
+        encoding="utf-8",
+    )
+    conflicting_trunc = reviews / "blind-conflicting-trunc.md"
+    conflicting_trunc.write_text(
+        "# Blind Review\nreview_target: workspace_diff\nintegration_state_id: \n"
+        "spec_digest: spec-live\ndiff_sha256: diff-live\ntruncated: false\ndiff_truncated: true\n",
+        encoding="utf-8",
+    )
+    malformed_p0_json = reviews / "blind-malformed-p0.md"
+    malformed_p0_json.write_text(
+        "# Blind Review\nreview_target: workspace_diff\nintegration_state_id: \n"
+        "spec_digest: spec-live\ndiff_sha256: diff-live\ntruncated: true\n"
+        "target_diff_files: [\"src/a.py\"]\np0_p1_omitted_files: {not-valid-json\n",
+        encoding="utf-8",
+    )
+    for bad_pack in (legacy_trunc, missing_p0_only, missing_targets_only, conflicting_trunc, malformed_p0_json):
+        assert select([bad_pack], run_id="phase1", run_dir=run_dir, brief=workspace_brief,
+                      ledger=ledger, paths=paths) == (None, {})
+    assert runner._is_review_pack_truncated({"truncated": "false", "diff_truncated": "true"}) is True
+    assert runner._is_review_pack_truncated({"truncated": "true", "diff_truncated": "false"}) is True
+    assert runner._is_review_pack_truncated({"truncated": "false", "diff_truncated": "false"}) is False
+    modern_trunc = reviews / "blind-modern-trunc.md"
+    modern_trunc.write_text(
+        "# Blind Review\nreview_target: workspace_diff\nintegration_state_id: \n"
+        "spec_digest: spec-live\ndiff_sha256: diff-live\ntruncated: true\n"
+        "target_diff_files: [\"src/a.py\"]\np0_p1_omitted_files: [\"src/a.py\"]\n",
+        encoding="utf-8",
+    )
+    assert select([legacy_trunc, missing_p0_only, missing_targets_only, conflicting_trunc, malformed_p0_json, modern_trunc],
+                  run_id="phase1", run_dir=run_dir, brief=workspace_brief,
+                  ledger=ledger, paths=paths)[0] == modern_trunc
+
+    # Ledger failure during initial _live_review_target_state lookup must also fail closed.
+    monkeypatch.undo()
+    failing_ledger = SimpleNamespace(
+        get_run=lambda _run_id: {},
+        list_tasks=lambda _run_id: (_ for _ in ()).throw(RuntimeError("db locked")),
+    )
     assert select([task_pack], run_id="phase1", run_dir=run_dir, brief=task_brief,
-                  ledger=ledger, paths=paths) == (None, {})
+                  ledger=failing_ledger, paths=paths) == (None, {})
+
+
+def test_task_target_review_rebuilds_when_check_outcome_changes_with_same_patch(
+    lab: Any, worker: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Even when a target task's retry has the exact same patch, a changed check outcome (PASS -> FAIL)
+    # must reach the reviewer via a freshly rebuilt blind pack (never reusing the earlier PASS pack).
+    from oh_bros.quality.blind_review import build_blind_review_pack
+
+    target_id = phase1.task(lab, "target-impl", access="write", write_scope=["core.py"])
+    diff_path = lab.paths.runs_dir / "phase1" / "tasks" / target_id / "a1" / "diff.patch"
+    diff_path.parent.mkdir(parents=True, exist_ok=True)
+    diff_path.write_text(
+        "diff --git a/core.py b/core.py\n--- a/core.py\n+++ b/core.py\n@@ -1 +1 @@\n-answer = 17\n+answer = 18\n",
+        encoding="utf-8",
+    )
+
+    def set_target_checks(passed: bool, rc: int) -> None:
+        obs = {
+            "diff_files": ["core.py"],
+            "untracked_files": [],
+            "diff_artifact_ref": str(diff_path),
+            "checks": [{"id": "unit", "passed": passed, "exit_code": rc}],
+        }
+        import sqlite3
+        from contextlib import closing
+
+        with closing(sqlite3.connect(lab.db.db_path)) as conn, conn:
+            conn.execute(
+                "UPDATE tasks SET result_json = ? WHERE task_id = ?",
+                (json.dumps({"observed": obs}), target_id),
+            )
+
+    set_target_checks(True, 0)
+    pass_pack = build_blind_review_pack("phase1", target=target_id, ledger=lab.db, paths=lab.paths).pack_path
+    assert "unit=PASS(rc=0)" in pass_pack.read_text(encoding="utf-8")
+
+    # Retry produces the exact same patch, but the check now FAILS.
+    set_target_checks(False, 1)
+    review_id = phase1.task(
+        lab,
+        "review-after-retry",
+        role="verify_review",
+        review_target=target_id,
+        upstream_refs=[str(pass_pack)],
+    )
+    monkeypatch.setattr(
+        lab.runner,
+        "evaluate_review_evidence",
+        lambda *_a, **_kw: SimpleNamespace(effective_verdict="pass", coverage_ok=True, uncovered_diff_files=[]),
+    )
+    result = lab.runner.execute_task(review_id, paths=lab.paths)
+    assert result.state.value == "succeeded", result.observed.failure_detail
+    prompt = worker.turns[-1][1]
+    assert "unit=FAIL(rc=1)" in prompt and "unit=PASS(rc=0)" not in prompt
+
+
+def test_resumed_verify_review_always_inlines_blind_pack_and_ledger_feedback(
+    lab: Any, worker: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A resumed verify_review must never suppress the blind review pack via use_resume_delta,
+    # AND must still forward feedback stored on the ledger's continue decision.
+    from oh_bros.contracts import DecisionKind
+
+    (lab.repo / "core.py").write_text("answer = 99\n", encoding="utf-8")
+    tid = phase1.task(
+        lab,
+        "resume-review-fresh-pack",
+        role="verify_review",
+        review_target="workspace_diff",
+        files=["core.py"],
+        session_mode="resume",
+        resume_session_id="sid-review",
+    )
+    row = lab.db.get_task(tid)
+    lab.db.record_decision(
+        run_id="phase1",
+        task_id=tid,
+        expected_revision=row["revision"],
+        decision=DecisionKind.CONTINUE,
+        feedback="Ledger continue feedback: check boundary conditions.",
+    )
+    monkeypatch.setattr(
+        lab.runner,
+        "evaluate_review_evidence",
+        lambda *_a, **_kw: SimpleNamespace(effective_verdict="pass", coverage_ok=True, uncovered_diff_files=[]),
+    )
+    result = lab.runner.execute_task(tid, paths=lab.paths)
+    assert result.state.value == "succeeded", result.observed.failure_detail
+    prompt = worker.turns[-1][1]
+    assert "Blind Review Pack" in prompt and "+answer = 99" in prompt
+    assert "Ledger continue feedback: check boundary conditions." in prompt
+    assert "Resume Delta" not in prompt
 
 
 # ── Runner integration behavior ─────────────────────────────────────────────

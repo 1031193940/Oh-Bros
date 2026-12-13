@@ -2803,26 +2803,39 @@ def _live_review_target_state(
     return state_id, compute_spec_digest(briefs)
 
 
-def _live_review_target_diff_sha256(*, run_id: str, target: str, ledger: Ledger) -> str:
-    """Current observed `diff_sha256` of a specific review-target task."""
+def _is_review_pack_truncated(review_meta: Mapping[str, str]) -> bool:
+    """Fail-closed truncation check shared by pack selection and review-evidence evaluation."""
+    return any(
+        str(review_meta.get(key) or "").strip().lower() == "true"
+        for key in ("diff_truncated", "truncated")
+    )
+
+
+def _has_valid_string_list_header(meta: Mapping[str, str], key: str) -> bool:
+    """True iff `meta[key]` exists and parses as a JSON list of strings (including `[]`)."""
+    raw = meta.get(key)
+    if raw is None:
+        return False
     try:
-        tasks = ledger.list_tasks(run_id)
+        parsed = json.loads(raw)
+    except (TypeError, ValueError, RecursionError):
+        return False
+    return isinstance(parsed, list) and all(isinstance(item, str) for item in parsed)
+
+
+def _task_target_has_unexecuted_row(*, run_id: str, target: str, ledger: Ledger) -> bool:
+    """True strictly when `target` exists in the ledger with `result_json is None` (pre-execution)."""
+    list_tasks = getattr(ledger, "list_tasks", None)
+    if not callable(list_tasks):
+        return False
+    try:
+        tasks = list_tasks(run_id)
     except Exception:
-        return ""
+        return False
     for task in tasks:
-        if str(task.get("task_id")) != target:
-            continue
-        raw = task.get("result_json")
-        if not isinstance(raw, str) or not raw.strip():
-            return ""
-        try:
-            parsed = json.loads(raw)
-        except (TypeError, ValueError):
-            return ""
-        observed = parsed.get("observed") if isinstance(parsed, dict) else None
-        value = observed.get("diff_sha256") if isinstance(observed, dict) else None
-        return value if isinstance(value, str) else ""
-    return ""
+        if str(task.get("task_id")) == target:
+            return "result_json" in task and task["result_json"] is None
+    return False
 
 
 def _select_blind_review_pack(
@@ -2834,19 +2847,23 @@ def _select_blind_review_pack(
     ledger: Ledger,
     paths: OhBrosPaths,
 ) -> tuple[Path | None, dict[str, str]]:
-    """Pick the newest upstream blind pack whose state/spec still matches the live target."""
+    """Pick the newest upstream blind pack whose state/spec/metadata still matches the live target."""
     if brief.role != TaskRole.VERIFY_REVIEW or not brief.review_target:
         return None, {}
     target = str(brief.review_target)
-    expected_state, expected_spec = _live_review_target_state(
-        run_id=run_id, target=target, ledger=ledger, paths=paths
-    )
-    is_task_target = target not in ("integration", "workspace_diff")
-    expected_diff = (
-        _live_review_target_diff_sha256(run_id=run_id, target=target, ledger=ledger)
-        if is_task_target
-        else ""
-    )
+    try:
+        expected_state, expected_spec = _live_review_target_state(
+            run_id=run_id, target=target, ledger=ledger, paths=paths
+        )
+    except Exception:
+        return None, {}
+    # Executed task targets always rebuild so fresh diff, file lists, and check PASS/FAIL evidence
+    # are never shadowed by a stale pack; only an existing unexecuted row (`result_json is None`)
+    # preserves a caller-pinned pack.
+    if target not in ("integration", "workspace_diff") and not _task_target_has_unexecuted_row(
+        run_id=run_id, target=target, ledger=ledger
+    ):
+        return None, {}
     for ref in reversed(list(refs)):
         if ref.parent != run_dir / "reviews" or not ref.name.startswith("blind-") or not ref.is_file():
             continue
@@ -2861,7 +2878,10 @@ def _select_blind_review_pack(
         pack_spec = (meta.get("spec_digest") or "").strip()
         if pack_spec and expected_spec and pack_spec != expected_spec:
             continue
-        if is_task_target and expected_diff and (meta.get("diff_sha256") or "") != expected_diff:
+        if _is_review_pack_truncated(meta) and not (
+            _has_valid_string_list_header(meta, "p0_p1_omitted_files")
+            and _has_valid_string_list_header(meta, "target_diff_files")
+        ):
             continue
         return ref, meta
     return None, {}
@@ -4033,6 +4053,7 @@ def _run_claimed_attempt(
         )
         use_resume_delta = bool(
             brief.session_mode == "resume"
+            and brief.role != TaskRole.VERIFY_REVIEW
             and _adapter_supports_resume(adapter, agent, resume_sid)
         )
 
@@ -4126,16 +4147,21 @@ def _run_claimed_attempt(
                 common_obs["context_pack_ref"] = str(pack_cache_dir / f"{ctx_pack.pack_id}.json")
                 common_obs["context_pack_cache_hit"] = bool(ctx_pack.cache_hit)
 
+        effective_feedback = (
+            _resolve_resume_feedback(
+                feedback=feedback,
+                brief=brief,
+                ledger=ledger,
+                run_id=task_row["run_id"],
+                task_id=task_id,
+            )
+            if brief.session_mode == "resume"
+            else feedback
+        )
         if use_resume_delta:
             prompt_text = _render_resume_delta_prompt(
                 brief,
-                feedback=_resolve_resume_feedback(
-                    feedback=feedback,
-                    brief=brief,
-                    ledger=ledger,
-                    run_id=task_row["run_id"],
-                    task_id=task_id,
-                ),
+                feedback=effective_feedback,
                 task_id=task_id,
                 attempt=attempt,
             )
@@ -4145,7 +4171,7 @@ def _run_claimed_attempt(
                 task_id=task_id,
                 attempt=attempt,
                 workspace_dir=str(ws.work_dir),
-                feedback=feedback,
+                feedback=effective_feedback,
                 **_supported_kwargs(render_worker_prompt, context_pack_markdown=context_pack_markdown),
             )
         write_text_atomic(prompt_file, prompt_text)
@@ -5746,9 +5772,7 @@ def _run_claimed_attempt(
         review_read_files: list[str] = []
         replay_receipts: list[ReviewReplayReceipt] = []
         if brief.role == TaskRole.VERIFY_REVIEW:
-            diff_truncated = (
-                str(review_meta.get("diff_truncated") or review_meta.get("truncated") or "").strip().lower() == "true"
-            )
+            diff_truncated = _is_review_pack_truncated(review_meta)
             target_diff_files = parse_pack_file_list(review_meta, "target_diff_files")
             p0_p1_omitted = parse_pack_file_list(review_meta, "p0_p1_omitted_files")
             # Resolve relative CLI receipts against the reviewer's own worktree FIRST: an absolute
