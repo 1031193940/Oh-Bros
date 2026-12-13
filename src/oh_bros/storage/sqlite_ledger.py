@@ -53,6 +53,8 @@ SCHEMA_VERSION = 6
 MAX_CONTINUES = 2
 SAME_ROOT_CAUSE_LIMIT = 2
 FENCE_LEASE_PREFIX = "__fence__:"
+_ADJUDICATION_DISPOSITIONS = frozenset({"accepted_risk", "out_of_scope", "deferred", "false_positive"})
+_ADJUDICATION_SEVERITIES = ("blocker", "high", "medium", "low", "info")
 
 # `oh_bros_prepare_dag` installs its per-batch `created_out` list here. `prepare_task` records a
 # task ID at the exact instant the INSERT commits, so a crash between creation and the prepare
@@ -217,6 +219,21 @@ CREATE TABLE IF NOT EXISTS finding_pattern_events (
     norm_project_root TEXT NOT NULL, pattern_key TEXT NOT NULL, event_key TEXT NOT NULL, created_at TEXT NOT NULL,
     PRIMARY KEY(norm_project_root, pattern_key, event_key)
 );
+
+CREATE TABLE IF NOT EXISTS finding_adjudications (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    finding_key TEXT NOT NULL,
+    severity TEXT NOT NULL DEFAULT 'medium',
+    disposition TEXT NOT NULL,
+    rationale TEXT NOT NULL DEFAULT '',
+    decided_by TEXT NOT NULL DEFAULT 'user',
+    created_at TEXT NOT NULL,
+    UNIQUE(run_id, finding_key),
+    FOREIGN KEY(run_id) REFERENCES runs(run_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_finding_adjudications_run
+    ON finding_adjudications(run_id, finding_key);
 
 CREATE TABLE IF NOT EXISTS baselines (
     repo_hash TEXT NOT NULL,
@@ -3327,6 +3344,75 @@ class Ledger:
                    ORDER BY occurrences DESC, pattern_key""", (root, min_occurrences),
             )
             return [dict(row) for row in rows]
+
+    def record_finding_adjudication(
+        self,
+        run_id: str,
+        *,
+        finding_key: str,
+        disposition: str,
+        rationale: str,
+        severity: str = "medium",
+        decided_by: str = "user",
+    ) -> dict[str, Any]:
+        key = finding_key.strip()
+        if not key:
+            raise ValueError("finding_key must not be empty")
+        clean_rationale = rationale.strip()
+        if not clean_rationale:
+            raise ValueError("rationale must not be empty")
+        clean_disposition = disposition.strip().casefold()
+        if clean_disposition not in _ADJUDICATION_DISPOSITIONS:
+            allowed = ", ".join(sorted(_ADJUDICATION_DISPOSITIONS))
+            raise ValueError(f"disposition must be one of: {allowed}")
+        clean_severity = severity.strip().casefold()
+        if clean_severity not in _ADJUDICATION_SEVERITIES:
+            allowed = ", ".join(_ADJUDICATION_SEVERITIES)
+            raise ValueError(f"severity must be one of: {allowed}")
+
+        now = utc_now_iso()
+        with self._tx(immediate=True) as conn:
+            run = conn.execute("SELECT 1 FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+            if run is None:
+                raise KeyError(f"Run '{run_id}' not found")
+            conn.execute(
+                """
+                INSERT INTO finding_adjudications(
+                    run_id, finding_key, severity, disposition, rationale, decided_by, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(run_id, finding_key) DO UPDATE SET
+                    severity = excluded.severity,
+                    disposition = excluded.disposition,
+                    rationale = excluded.rationale,
+                    decided_by = excluded.decided_by,
+                    created_at = excluded.created_at
+                """,
+                (run_id, key, clean_severity, clean_disposition, clean_rationale, decided_by, now),
+            )
+            conn.execute("UPDATE runs SET updated_at = ? WHERE run_id = ?", (now, run_id))
+            row = conn.execute(
+                "SELECT * FROM finding_adjudications WHERE run_id = ? AND finding_key = ?",
+                (run_id, key),
+            ).fetchone()
+            assert row is not None
+            return dict(row)
+
+    def list_finding_adjudications(self, run_id: str) -> list[dict[str, Any]]:
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT * FROM finding_adjudications WHERE run_id = ? ORDER BY finding_key ASC",
+                (run_id,),
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+    def delete_finding_adjudication(self, run_id: str, finding_key: str) -> bool:
+        with self._tx(immediate=True) as conn:
+            cur = conn.execute(
+                "DELETE FROM finding_adjudications WHERE run_id = ? AND finding_key = ?",
+                (run_id, finding_key.strip()),
+            )
+            return cur.rowcount > 0
 
     def record_apply_override(self, run_id: str, *, reason: str, detail: str = "") -> None:
         with self._tx(immediate=True) as conn:
