@@ -335,6 +335,37 @@ def test_select_blind_review_pack_rejects_stale_policy(tmp_path: Path) -> None:
     assert stale_meta == {}
 
 
+def test_select_blind_review_pack_rejects_stale_contract_sha(tmp_path: Path) -> None:
+    project = _project(tmp_path, git=True, config={"review": {"threat_model": "shared_host"}})
+    (project / "src" / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+    writer_brief = TaskBrief(
+        goal="Implement", access=AccessMode.WRITE, write_scope=["src/**"],
+        acceptance_criteria=[AcceptanceCriterion(id="AC1", text="keeps behavior", check="check-ac1")],
+    )
+    paths, ledger, writer_id = _prepare(project, writer_brief, "contract-writer", run_id="r-m3-contract")
+    _mark_integrated(ledger, writer_id)
+    pack = build_blind_review_pack("r-m3-contract", target="workspace_diff", ledger=ledger, paths=paths)
+    old_policy = compute_review_policy_digest(load_project_contract(project), [])
+    old_contract = compute_contract_sha256(project)
+    assert pack.contract_sha256 == old_contract
+    assert old_policy == pack.review_policy_digest
+
+    contract_path = project / ".oh-bros.yaml"
+    contract_path.write_text(
+        contract_path.read_text(encoding="utf-8") + "\n# byte-only contract drift\n",
+        encoding="utf-8",
+    )
+    assert compute_contract_sha256(project) != old_contract
+    assert compute_review_policy_digest(load_project_contract(project), []) == old_policy
+
+    selected, meta = runner._select_blind_review_pack(
+        [pack.pack_path], run_id="r-m3-contract", run_dir=paths.runs_dir / "r-m3-contract",
+        brief=_review_brief(), ledger=ledger, paths=paths,
+    )
+    assert selected is None
+    assert meta == {}
+
+
 def test_runner_inlines_compact_pack_and_persists_contract_bindings(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

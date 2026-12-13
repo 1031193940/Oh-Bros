@@ -91,6 +91,7 @@ from oh_bros.quality.baseline import (
 from oh_bros.quality.blind_review import (
     BLIND_REVIEW_MAX_DIFF_CHARS,
     build_blind_review_pack,
+    compute_contract_sha256,
     compute_spec_digest,
     parse_blind_review_pack_metadata,
     render_blind_pack_for_prompt,
@@ -3084,10 +3085,16 @@ def _select_blind_review_pack(
     # Packs pin the review threat model + finding adjudications. A pack built under an older policy
     # must never satisfy a review of the live policy; legacy packs without the key compare as "".
     live_policy_digest: str | None = None
+    live_contract_sha256: str | None = None
     get_run = getattr(ledger, "get_run", None)
     run_row = get_run(run_id) if callable(get_run) else None
-    project_root = run_row.get("project_root") if isinstance(run_row, Mapping) else None
-    if isinstance(project_root, str) and project_root:
+    raw_project_root = run_row.get("project_root") if isinstance(run_row, Mapping) else None
+    project_root = (
+        str(raw_project_root)
+        if isinstance(raw_project_root, (str, Path)) and str(raw_project_root).strip()
+        else ""
+    )
+    if project_root:
         list_adjudications = getattr(ledger, "list_finding_adjudications", None)
         adjudications = list_adjudications(run_id) if callable(list_adjudications) else []
         try:
@@ -3096,6 +3103,10 @@ def _select_blind_review_pack(
             )
         except (OSError, ValueError):
             live_policy_digest = None
+        try:
+            live_contract_sha256 = compute_contract_sha256(Path(project_root)) or "none"
+        except (OSError, ValueError):
+            live_contract_sha256 = None
     for ref in reversed(list(refs)):
         if ref.parent != run_dir / "reviews" or not ref.name.startswith("blind-") or not ref.is_file():
             continue
@@ -3107,6 +3118,13 @@ def _select_blind_review_pack(
             continue
         if live_policy_digest is not None and (
             str(meta.get("review_policy_digest") or "") != live_policy_digest
+        ):
+            continue
+        pack_contract_sha256 = str(meta.get("contract_sha256") or "").strip()
+        if (
+            live_contract_sha256 is not None
+            and pack_contract_sha256
+            and pack_contract_sha256 != live_contract_sha256
         ):
             continue
         if (meta.get("integration_state_id") or "") != (expected_state or ""):

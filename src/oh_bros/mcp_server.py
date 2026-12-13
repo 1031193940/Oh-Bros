@@ -1462,6 +1462,46 @@ def _prior_finding_texts(claimed: dict[str, Any]) -> list[str]:
     return findings
 
 
+def _diff_artifact_path(raw: str) -> str:
+    """Normalize a path from a unified-diff header (`b/...`, quotes, tab timestamp)."""
+    token = str(raw).strip().split("\t", 1)[0].strip()
+    if len(token) >= 2 and token[0] == '"' and token[-1] == '"':
+        token = token[1:-1]
+    token = token.replace("\\", "/")
+    if token.startswith(("a/", "b/")):
+        token = token[2:]
+    return _normalize_review_path(token)
+
+
+def _diff_artifact_additions(raw_ref: object) -> dict[str, int] | None:
+    """Parse actual per-file `+` counts from a readable unified-diff artifact."""
+    if not isinstance(raw_ref, (str, Path)) or not str(raw_ref).strip():
+        return None
+    try:
+        artifact = Path(raw_ref)
+        if not artifact.is_file():
+            return None
+        diff_text = artifact.read_text(encoding="utf-8", errors="replace")
+    except (OSError, ValueError):
+        return None
+    additions: dict[str, int] = {}
+    current = ""
+    for line in diff_text.splitlines():
+        if line.startswith("diff --git "):
+            current = ""
+            split_at = line.rfind(" b/")
+            if split_at >= 0:
+                current = _diff_artifact_path(line[split_at + 1:])
+            continue
+        if line.startswith("+++ "):
+            candidate = line[4:].strip()
+            current = "" if candidate == "/dev/null" else _diff_artifact_path(candidate)
+            continue
+        if current and line.startswith("+"):
+            additions[current] = additions.get(current, 0) + 1
+    return additions
+
+
 def _observed_file_additions(observed: dict[str, Any]) -> dict[str, int]:
     """Per-file non-test additions, with a `diff_files`/`added_lines` fallback for legacy rows."""
     for key in ("file_additions", "added_lines_by_file", "additions_by_file", "diff_additions", "added_lines"):
@@ -1479,6 +1519,9 @@ def _observed_file_additions(observed: dict[str, Any]) -> dict[str, int]:
                 additions[path] = additions.get(path, 0) + count
         if additions:
             return additions
+    artifact_additions = _diff_artifact_additions(observed.get("diff_artifact_ref"))
+    if artifact_additions is not None:
+        return artifact_additions
     raw_files = observed.get("diff_files")
     files = [_normalize_review_path(item) for item in raw_files if _normalize_review_path(item)] if isinstance(raw_files, list) else []
     try:
@@ -1567,11 +1610,19 @@ def _prior_full_integration_review(
     rounds = _group_review_rounds(reviews)
     reviews_dir = (paths.runs_dir / run_id / "reviews").resolve()
     for round_rows in reversed(rounds):
-        for task, brief, claimed, observed in reversed(round_rows):
+        eligible: list[dict[str, Any]] = []
+        round_state = ""
+        for task, brief, claimed, observed in round_rows:
             if brief.review_paths:
                 continue
             state_id = str(observed.get("integration_state_id") or "").strip()
             if _GIT_STATE_SHA_RE.fullmatch(state_id) is None:
+                continue
+            if str(observed.get("review_verdict") or "").strip().casefold() not in ("pass", "fail"):
+                continue
+            if observed.get("review_coverage_ok") is False:
+                continue
+            if round_state and state_id != round_state:
                 continue
             pack_ref: Path | None = None
             fallback_ref: Path | None = None
@@ -1596,10 +1647,43 @@ def _prior_full_integration_review(
                 continue
             if meta.get("review_target") != "integration":
                 continue
-            prev_files = parse_pack_file_list(meta, "target_diff_files") or []
-            return {"task": task, "brief": brief, "state_id": state_id, "pack_ref": pack_ref, "meta": meta,
-                    "prev_files": [_normalize_review_path(item) for item in prev_files],
-                    "findings": _prior_finding_texts(claimed), "round_index": 1 if len(rounds) == 1 else 2}
+            round_state = state_id
+            eligible.append({
+                "task": task,
+                "brief": brief,
+                "claimed": claimed,
+                "pack_ref": pack_ref,
+                "meta": meta,
+            })
+        if not eligible:
+            continue
+        findings: list[str] = []
+        prev_files: list[str] = []
+        spec_digest = ""
+        contract_spec_digest = ""
+        for item in eligible:
+            for finding in _prior_finding_texts(item["claimed"]):
+                if finding not in findings:
+                    findings.append(finding)
+            declared_files = parse_pack_file_list(item["meta"], "target_diff_files") or []
+            for name in declared_files:
+                normalized = _normalize_review_path(name)
+                if normalized and normalized not in prev_files:
+                    prev_files.append(normalized)
+            spec_digest = spec_digest or str(item["meta"].get("spec_digest") or "").strip()
+            contract_spec_digest = (
+                contract_spec_digest
+                or str(item["meta"].get("contract_spec_digest") or "").strip()
+            )
+        latest = eligible[-1]
+        meta = dict(latest["meta"])
+        if spec_digest and not str(meta.get("spec_digest") or "").strip():
+            meta["spec_digest"] = spec_digest
+        if contract_spec_digest and not str(meta.get("contract_spec_digest") or "").strip():
+            meta["contract_spec_digest"] = contract_spec_digest
+        return {"task": latest["task"], "brief": latest["brief"], "state_id": round_state,
+                "pack_ref": latest["pack_ref"], "meta": meta, "prev_files": prev_files,
+                "findings": findings, "round_index": 1 if len(rounds) == 1 else 2}
     return None
 
 
@@ -1662,7 +1746,7 @@ def _build_eligible_delta_pack(run_id: str, ledger: Ledger, paths: OhBrosPaths, 
         prev_was_full_unsharded=True,
         delta_diff_text=delta_diff,
         prev_risk=_effective_run_write_risk(ledger, run_id, tasks),
-        project_root=contract_root,
+        project_root=root,
         prev_contract_spec_digest=str(prior["meta"].get("contract_spec_digest") or "") or None,
         cur_contract_spec_digest=contract_spec_digest,
     )
@@ -2309,9 +2393,17 @@ def oh_bros_prepare(
     # Decision 3: never open an unbounded review loop (round_count == 0 is always allowed).
     if role_enum == TaskRole.VERIFY_REVIEW and review_target == "integration" and not brief.review_paths:
         convergence = _evaluate_run_review_convergence(run_id, ledger, contract)
+        same_open_round = False
+        if verified_state_id and convergence.round_count > 0:
+            rounds = _group_review_rounds(_completed_integration_reviews(ledger.list_tasks(run_id)))
+            same_open_round = bool(rounds) and any(
+                str(row[3].get("integration_state_id") or "").strip() == verified_state_id
+                for row in rounds[-1]
+            )
         if (
             convergence.round_count > 0
             and convergence.should_halt
+            and not (same_open_round and convergence.trigger.startswith("round_cap"))
             and not (brief.override_reason or "").strip()
             and not safety_override
         ):
@@ -2382,7 +2474,12 @@ def oh_bros_prepare(
         excl.extend(f for f in pack.implementer_families if f not in excl)
         brief = brief.model_copy(update={"upstream_refs": upstream_refs, "exclude_families": excl})
         if getattr(pack, "truncated", False):
-            shard_plan = plan_review_shards(pack.target_diff_files, pack.omitted_files)
+            shard_plan = plan_review_shards(
+                pack.target_diff_files,
+                pack.omitted_files,
+                file_patch_bytes=getattr(pack, "file_patch_bytes", None) or None,
+                renames=getattr(pack, "renames", None) or None,
+            )
             suggested_shards = shard_plan.shards[:6]
             oversized_single_files = shard_plan.oversized_single_files[:6]
 

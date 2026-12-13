@@ -125,7 +125,8 @@ def _seed_integration(ledger: Ledger, repo: Path, run_id: str, *, risk: str = "m
 
 def _seed_review(ledger: Ledger, repo: Path, run_id: str, request_id: str, *, state_id: str | None = None,
                  findings: list[dict[str, Any]] | None = None, pack: Path | None = None,
-                 base_commit: str | None = None) -> str:
+                 base_commit: str | None = None, review_verdict: str | None = "pass",
+                 review_coverage_ok: bool | None = True) -> str:
     brief = TaskBrief(goal="review integration", role=TaskRole.VERIFY_REVIEW, access=AccessMode.READ_ONLY,
                       review_target="integration", upstream_refs=[str(pack)] if pack is not None else [])
     row = _prepare_row(ledger, run_id, repo, request_id, brief, agent_id="reviewer-c",
@@ -133,6 +134,10 @@ def _seed_review(ledger: Ledger, repo: Path, run_id: str, request_id: str, *, st
     observed: dict[str, Any] = {"review_target": "integration"}
     if state_id:
         observed["integration_state_id"] = state_id
+    if review_verdict is not None:
+        observed["review_verdict"] = review_verdict
+    if review_coverage_ok is not None:
+        observed["review_coverage_ok"] = review_coverage_ok
     result = {"claimed": {"status": "done", "findings": findings or []}, "observed": observed}
     _sql(ledger.db_path, "UPDATE tasks SET state='succeeded', result_json=? WHERE task_id=?",
          (json.dumps(result), str(row["task_id"])))
@@ -235,7 +240,8 @@ def test_decide_persists_adjudications_and_rejects_malformed(project):
     assert len(ledger.list_finding_adjudications(run_id)) == 2
 
 
-def _prior_pack(paths, run_id: str, repo: Path, state_id: str, brief: TaskBrief, file: str) -> Path:
+def _prior_pack(paths, run_id: str, repo: Path, state_id: str, brief: TaskBrief, file: str,
+                *, name: str = "blind-prior.md") -> Path:
     spec = blind.compute_spec_digest([brief])
     contract = load_project_contract(repo)
     contract_sha = blind.compute_contract_sha256(repo) or "none"
@@ -247,7 +253,7 @@ def _prior_pack(paths, run_id: str, repo: Path, state_id: str, brief: TaskBrief,
         "target_diff_files": json.dumps([file]), "p0_p1_omitted_files": "[]",
         "contract_sha256": contract_sha, "review_policy_digest": policy,
     }
-    return _write_pack(paths.runs_dir / run_id / "reviews" / "blind-prior.md", fields)
+    return _write_pack(paths.runs_dir / run_id / "reviews" / name, fields)
 
 
 def _delta_run(project: Path, paths, run_id: str):
@@ -315,6 +321,71 @@ def test_delta_escalates_on_contract_spec_digest_drift(project, paths, monkeypat
     assert reply["review_pack_mode"] == "full" and "spec digest changed" in reply["delta_escalation_reason"]
 
 
+def test_delta_ast_check_reads_isolated_integration_worktree(project, paths, monkeypatch):
+    """A7/A1/A3 AST checks must see the integration branch post-image, not the main workspace."""
+    run_id = "m3s2c-delta-isolated-root"
+    ledger, _head = _delta_run(project, paths, run_id)
+    new_head = _commit(project, {"value.py": "x = 1\ny = 2\n"})
+    isolated = project.parent / "integration-worktree"
+    _git(project, "worktree", "add", "--detach", str(isolated), new_head)
+    ledger.set_run_integration_info(run_id, worktree=str(isolated))
+    captured: dict[str, Any] = {}
+
+    def fake_check(**kwargs: Any) -> SimpleNamespace:
+        captured.update(kwargs)
+        return SimpleNamespace(eligible=False, escalation_reason="captured for root assertion")
+
+    monkeypatch.setattr(mcp, "check_delta_rereview_eligibility", fake_check)
+    pack, reason = mcp._build_eligible_delta_pack(
+        run_id, ledger, paths, load_project_contract(project), project,
+        ledger.get_run(run_id), f"git:{new_head}",
+    )
+    assert pack is None
+    assert reason == "captured for root assertion"
+    assert captured["project_root"] == isolated
+
+
+def test_prior_full_review_rejects_unverified_and_unions_multi_reviewer_findings(project, paths):
+    run_id = "m3s2c-prior-union"
+    ledger = _db()
+    head, _ = _seed_integration(ledger, project, run_id)
+    integrated = next(task for task in ledger.list_tasks(run_id) if task.get("integrated"))
+    brief = TaskBrief.model_validate_json(integrated["brief_json"])
+    state = f"git:{head}"
+    pack_a = _prior_pack(paths, run_id, project, state, brief, "value.py",
+                         name="blind-prior-a.md")
+    pack_b = _prior_pack(paths, run_id, project, state, brief, "tests/test_value.py",
+                         name="blind-prior-b.md")
+    valid_a = {"severity": "high", "location": "value.py:1", "detail": "valid finding A"}
+    valid_b = {"severity": "medium", "location": "tests/test_value.py:2", "detail": "valid finding B"}
+    _seed_review(
+        ledger, project, run_id, "unverified", state_id=state, pack=pack_a,
+        findings=[{"severity": "high", "location": "value.py:1", "detail": "unverified finding"}],
+        review_verdict="unverified",
+    )
+    _seed_review(
+        ledger, project, run_id, "uncovered", state_id=state, pack=pack_a,
+        findings=[{"severity": "high", "location": "value.py:1", "detail": "uncovered finding"}],
+        review_coverage_ok=False,
+    )
+    _seed_review(ledger, project, run_id, "good-a", state_id=state, pack=pack_a,
+                 findings=[valid_a], base_commit=head)
+    _seed_review(ledger, project, run_id, "good-b", state_id=state, pack=pack_b,
+                 findings=[valid_b], base_commit=head)
+
+    prior = mcp._prior_full_integration_review(run_id, ledger, paths)
+    assert prior is not None
+    assert prior["state_id"] == state
+    assert prior["prev_files"] == ["value.py", "tests/test_value.py"]
+    assert len(prior["findings"]) == 2
+    assert any("valid finding A" in item for item in prior["findings"])
+    assert any("valid finding B" in item for item in prior["findings"])
+    assert not any("unverified finding" in item or "uncovered finding" in item
+                   for item in prior["findings"])
+    assert prior["meta"]["spec_digest"]
+    assert prior["meta"]["contract_spec_digest"]
+
+
 # (d) truncated review shard guidance.
 
 
@@ -328,6 +399,71 @@ def test_truncated_review_receipt_surfaces_suggested_shards(project, monkeypatch
     reply = _prepare(project, run_id, "shard-review", review_mode="full")
     assert reply["ok"] is True, reply
     assert reply["suggested_shards"] and all(isinstance(shard, list) for shard in reply["suggested_shards"])
+
+
+def test_truncated_pack_forwards_byte_sizes_and_rename_pairs(project, monkeypatch, tmp_path):
+    ledger = _db()
+    run_id = "m3s2c-shard-bytes"
+    head, _ = _seed_integration(ledger, project, run_id)
+    pack = _fake_pack(tmp_path, truncated=True)
+    pack.file_patch_bytes = {"src/a.py": 100, "src/b.py": 100, "src/omitted.py": 49_000}
+    pack.renames = {"src/a.py": "src/b.py"}
+    monkeypatch.setattr(mcp, "_evaluate_release_gate", lambda *args, **kwargs: _gate(f"git:{head}"))
+    monkeypatch.setattr(mcp, "build_blind_review_pack", lambda run_id, **kwargs: pack)
+
+    reply = _prepare(project, run_id, "shard-byte-review", review_mode="full")
+    assert reply["ok"] is True, reply
+    assert reply["oversized_single_files"] == ["src/omitted.py"]
+    assert any({"src/a.py", "src/b.py"} <= set(shard) for shard in reply["suggested_shards"])
+
+
+def test_same_state_second_reviewer_allowed_on_final_critical_round(project, monkeypatch, tmp_path):
+    ledger = _db()
+    run_id = "m3s2c-same-state-reviewer"
+    head, _ = _seed_integration(ledger, project, run_id, risk="critical")
+    for index in range(2):
+        _seed_review(ledger, project, run_id, f"critical-round-{index}",
+                     state_id=f"git:{str(index) * 40}")
+    _seed_review(ledger, project, run_id, "critical-final-first", state_id=f"git:{head}",
+                 base_commit=head)
+    monkeypatch.setattr(mcp, "_evaluate_release_gate", lambda *args, **kwargs: _gate(f"git:{head}"))
+    monkeypatch.setattr(mcp, "build_blind_review_pack",
+                        lambda run_id, **kwargs: _fake_pack(tmp_path))
+
+    reply = _prepare(project, run_id, "critical-final-second", review_mode="full")
+    assert reply["ok"] is True, reply
+    assert reply["review_pack_mode"] == "full"
+
+
+def test_observed_file_additions_parses_diff_artifact_per_file(tmp_path):
+    artifact = tmp_path / "diff.patch"
+    added_test_lines = "".join(f"+assert value == {index}\n" for index in range(150))
+    artifact.write_text(
+        "diff --git a/src/core.py b/src/core.py\n"
+        "--- a/src/core.py\n"
+        "+++ b/src/core.py\n"
+        "@@ -0,0 +1 @@\n"
+        "+VALUE = 1\n"
+        "diff --git a/tests/test_foo.py b/tests/test_foo.py\n"
+        "--- a/tests/test_foo.py\n"
+        "+++ b/tests/test_foo.py\n"
+        f"@@ -0,0 +1,{150} @@\n"
+        f"{added_test_lines}",
+        encoding="utf-8",
+    )
+    observed = {
+        "diff_files": ["src/core.py", "tests/test_foo.py"],
+        "added_lines": 151,
+        "diff_artifact_ref": str(artifact),
+    }
+    assert mcp._observed_file_additions(observed) == {
+        "src/core.py": 1,
+        "tests/test_foo.py": 150,
+    }
+    assert mcp._observed_file_additions({
+        "diff_files": ["src/core.py", "tests/test_foo.py"],
+        "added_lines": 151,
+    }) == {"src/core.py": 76, "tests/test_foo.py": 75}
 
 
 # (e) native review policy persistence.
