@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import math
@@ -4585,6 +4586,52 @@ def _parse_pytest_file_union(cmd: str) -> _PytestUnion | None:
     return _PytestUnion(prefix=prefix, flags=tuple(flags), files=tuple(files))
 
 
+def _file_has_static_pytest_item(path: Path) -> bool:
+    """True only when a test file statically declares an unconditional pytest item.
+
+    Missing/unreadable/non-Python files, helper-only modules, conditionally guarded tests and
+    `Test*` classes with an `__init__` are rejected so they are never absorbed into a multi-file
+    pytest bucket that could mask a standalone zero-test exit code (5).
+    """
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, SyntaxError, ValueError):
+        return False
+    testcase_names = {"TestCase"}
+    for node in tree.body:
+        if isinstance(node, ast.ImportFrom) and node.module == "unittest":
+            for alias in node.names:
+                if alias.name == "TestCase":
+                    testcase_names.add(alias.asname or alias.name)
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if node.name.startswith("test_"):
+                return True
+            continue
+        if not isinstance(node, ast.ClassDef):
+            continue
+        unittest_case = any(
+            (isinstance(base, ast.Attribute) and base.attr == "TestCase")
+            or (isinstance(base, ast.Name) and base.id in testcase_names)
+            for base in node.bases
+        )
+        has_test_method = any(
+            isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and child.name.startswith("test_")
+            for child in node.body
+        )
+        if not has_test_method:
+            continue
+        if unittest_case:
+            return True
+        has_init = any(
+            isinstance(child, ast.FunctionDef) and child.name == "__init__" for child in node.body
+        )
+        if node.name.startswith("Test") and not has_init:
+            return True
+    return False
+
+
 def _dedupe_checks(checks: list[AcceptanceCriterion]) -> list[_CheckAliasGroup]:
     """Group identical `(canonical tokens, effective mode, kind)` checks while retaining every alias."""
     groups: dict[tuple[Any, ...], _CheckAliasGroup] = {}
@@ -4603,9 +4650,16 @@ def _dedupe_checks(checks: list[AcceptanceCriterion]) -> list[_CheckAliasGroup]:
 
 
 def _incremental_prune(
-    checks: list[AcceptanceCriterion], plan: AffectedTestsPlan | None
+    checks: list[AcceptanceCriterion],
+    plan: AffectedTestsPlan | None,
+    *,
+    protected_ids: frozenset[str] = frozenset(),
 ) -> tuple[list[AcceptanceCriterion], bool]:
-    """Prune eligible `must_pass` whole-file pytest checks to the affected-test subset."""
+    """Prune eligible `must_pass` whole-file pytest checks to the affected-test subset.
+
+    `protected_ids` (project path gates) are never pruned or rewritten: a gate that only runs an
+    unaffected test file must still execute, otherwise incremental verification silently drops it.
+    """
     if plan is None or plan.mode != "affected" or not plan.selected_tests:
         return list(checks), False
     selected = {
@@ -4616,6 +4670,9 @@ def _incremental_prune(
     pruned: list[AcceptanceCriterion] = []
     omitted = False
     for ac in checks:
+        if ac.id in protected_ids:
+            pruned.append(ac)
+            continue
         if resolve_check_mode(ac.id, ac.mode) != "must_pass":
             pruned.append(ac)
             continue
@@ -4732,6 +4789,9 @@ def _run_checks_with_speedup(
             continue
         union = _parse_pytest_file_union(group.rep.check or "")
         if union is None:
+            continue
+        if not all(_file_has_static_pytest_item(work_dir / rel) for rel in union.files):
+            # Keep non-static/empty files standalone so pytest alone reports its real exit code.
             continue
         bucketable[index] = union
         files = grouped_files.setdefault((union.prefix, union.flags), [])
@@ -4924,6 +4984,7 @@ def _verify_integration(
         changed_files=changed_files,
     )
     incremental_possible = False
+    path_gate_ids = frozenset(g.id for g in contract.verification.path_gates)
     if affected_plan is not None and affected_plan.mode == "affected":
         try:
             early_checks, _ = _collect_integration_checks(
@@ -4932,7 +4993,9 @@ def _verify_integration(
         except ValueError:
             incremental_possible = False
         else:
-            _, incremental_possible = _incremental_prune(early_checks, affected_plan)
+            _, incremental_possible = _incremental_prune(
+                early_checks, affected_plan, protected_ids=path_gate_ids
+            )
     incremental_active = not batch_mode and (
         verify_scope == "incremental" or (verify_scope == "auto" and incremental_possible)
     )
@@ -5196,7 +5259,9 @@ def _verify_integration(
             outcome.verification_passed, outcome.verification_detail = False, f"Integration check conflict: {exc}"
             return checks_dicts
         if incremental_active:
-            effective_checks, _ = _incremental_prune(effective_checks, affected_plan)
+            effective_checks, _ = _incremental_prune(
+                effective_checks, affected_plan, protected_ids=path_gate_ids
+            )
         proof_effective_checks = list(effective_checks)
         proof_frozen_paths = list(merged_frozen)
         if not effective_checks:

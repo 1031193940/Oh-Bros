@@ -2594,6 +2594,10 @@ class Ledger:
                 reasons.append("head_moved")
             if obs.get("budget_violations"):
                 reasons.append("diff_budget_exceeded")
+            if obs.get("overlay_errors"):
+                reasons.append("overlay_errors")
+            if obs.get("unrestored_artifacts"):
+                reasons.append("unrestored_artifacts")
             # The verifier imports this ledger via baseline, so resolve modes/kinds lazily.
             from oh_bros.quality.verifier import (
                 classify_check_kind,

@@ -5856,7 +5856,13 @@ def _run_claimed_attempt(
         effective_tampered_files = sorted(
             set(ver_summary.tampered_files if ver_summary else []) | portal_tampered_files_now
         )
-        salvaged_from_timeout = bool(timeout_salvage_eligible and not effective_tampering)
+        has_overlay_integrity_error = bool(
+            ver_summary is not None
+            and (ver_summary.overlay_errors or ver_summary.unrestored_artifacts)
+        )
+        salvaged_from_timeout = bool(
+            timeout_salvage_eligible and not effective_tampering and not has_overlay_integrity_error
+        )
 
         claimed = parse_claimed_report(final_text)
         breaker_reason = failure_detail
@@ -5873,6 +5879,21 @@ def _run_claimed_attempt(
                     f"Frozen test tampering detected during attempt: {detail_files}"
                     if detail_files
                     else "Frozen test tampering detected during attempt."
+                )[:400]
+        elif has_overlay_integrity_error:
+            # A frozen-overlay failure means the checks did not run against the intended tree:
+            # never salvage, never stay INTERRUPTED, never let the attempt look green.
+            final_state = TaskState.FAILED
+            if not failure_detail:
+                detail_parts = [
+                    *[f"overlay_error={item}" for item in (ver_summary.overlay_errors if ver_summary else [])],
+                    *[
+                        f"unrestored_artifact={item}"
+                        for item in (ver_summary.unrestored_artifacts if ver_summary else [])
+                    ],
+                ]
+                failure_detail = (
+                    "Frozen test overlay integrity failure: " + ", ".join(detail_parts[:5])
                 )[:400]
         elif salvaged_from_timeout:
             # The host verified the timed-out diff and its checks are green: hold it for an

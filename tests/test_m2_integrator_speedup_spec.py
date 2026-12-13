@@ -35,6 +35,15 @@ def _check(check_id: str, check: str, mode: str = "must_pass") -> AcceptanceCrit
     return AcceptanceCriterion(id=check_id, text="", check=check, mode=mode)
 
 
+def _write_test_file(
+    root: Path, rel: str, body: str = "def test_ok():\n    assert True\n"
+) -> Path:
+    path = root / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(body, encoding="utf-8")
+    return path
+
+
 def _ok_summary(checks: list[AcceptanceCriterion]) -> VerificationSummary:
     return VerificationSummary(
         checks=[
@@ -87,17 +96,18 @@ def test_canonical_command_falls_back_on_unbalanced_quotes() -> None:
     assert integrator._canonicalize_check_command('pytest "unterminated') == ('pytest "unterminated',)
 
 
-def test_dedup_expands_every_alias_even_for_uv_prefix_variants(monkeypatch) -> None:
+def test_dedup_expands_every_alias_even_for_uv_prefix_variants(monkeypatch, tmp_path) -> None:
     calls: list[list[str]] = []
     _install_runner(monkeypatch, calls)
+    _write_test_file(tmp_path, "tests/test_a.py")
     checks = [
         _check("spec-a", "uv run --frozen pytest -q tests/test_a.py"),
         _check("spec-b", "uv run --extra dev pytest -q tests/test_a.py"),
     ]
     summary = integrator._run_checks_with_speedup(
         checks,
-        work_dir=Path("."),
-        project_root=Path("."),
+        work_dir=tmp_path,
+        project_root=tmp_path,
         contract=ProjectContract(),
         freeze_dir=None,
         baseline_map={},
@@ -125,8 +135,10 @@ def test_pytest_union_parser_rejects_filters_and_node_ids() -> None:
     assert integrator._parse_pytest_file_union("pytest -q") is None
 
 
-def test_must_pass_pytest_files_are_bucketed_once(monkeypatch) -> None:
+def test_must_pass_pytest_files_are_bucketed_once(monkeypatch, tmp_path) -> None:
     calls: list[list[AcceptanceCriterion]] = []
+    for rel in ("tests/test_a.py", "tests/test_b.py", "tests/test_c.py", "tests/test_d.py"):
+        _write_test_file(tmp_path, rel)
 
     def fake_verify(**kwargs):
         requested = kwargs["checks"]
@@ -142,8 +154,8 @@ def test_must_pass_pytest_files_are_bucketed_once(monkeypatch) -> None:
     ]
     summary = integrator._run_checks_with_speedup(
         checks,
-        work_dir=Path("."),
-        project_root=Path("."),
+        work_dir=tmp_path,
+        project_root=tmp_path,
         contract=ProjectContract(),
         freeze_dir=None,
         baseline_map={},
@@ -167,8 +179,10 @@ def test_must_pass_pytest_files_are_bucketed_once(monkeypatch) -> None:
     assert {c.id for c in summary.checks} == {"spec-a", "spec-b", "gate", "regression"}
 
 
-def test_failed_bucket_reruns_only_its_individual_checks(monkeypatch) -> None:
+def test_failed_bucket_reruns_only_its_individual_checks(monkeypatch, tmp_path) -> None:
     calls: list[list[str]] = []
+    _write_test_file(tmp_path, "tests/test_a.py")
+    _write_test_file(tmp_path, "tests/test_b.py")
 
     def fake_verify(**kwargs):
         requested = kwargs["checks"]
@@ -202,8 +216,8 @@ def test_failed_bucket_reruns_only_its_individual_checks(monkeypatch) -> None:
     ]
     summary = integrator._run_checks_with_speedup(
         checks,
-        work_dir=Path("."),
-        project_root=Path("."),
+        work_dir=tmp_path,
+        project_root=tmp_path,
         contract=ProjectContract(),
         freeze_dir=None,
         baseline_map={},
@@ -216,6 +230,58 @@ def test_failed_bucket_reruns_only_its_individual_checks(monkeypatch) -> None:
     by_id = {c.id: c for c in summary.checks}
     assert by_id["spec-a"].passed is True
     assert (by_id["spec-b"].passed, by_id["spec-b"].exit_code) == (False, 7)
+    assert not summary.all_passed
+
+
+def test_empty_test_file_is_never_merged_into_a_passing_bucket(monkeypatch, tmp_path) -> None:
+    _write_test_file(tmp_path, "tests/test_empty.py", "# helper module: no pytest items\n")
+    _write_test_file(tmp_path, "tests/test_real.py")
+    calls: list[list[AcceptanceCriterion]] = []
+
+    def fake_verify(**kwargs):
+        requested = kwargs["checks"]
+        calls.append(list(requested))
+        results = []
+        for ac in requested:
+            empty = "tests/test_empty.py" in (ac.check or "")
+            results.append(
+                VerificationCheckResult(
+                    id=ac.id,
+                    cmd=ac.check or "",
+                    exit_code=5 if empty else 0,
+                    passed=not empty,
+                    mode="must_pass",
+                    excerpt="no tests ran" if empty else "",
+                )
+            )
+        return VerificationSummary(checks=results)
+
+    monkeypatch.setattr(integrator, "verify_with_frozen_overlay", fake_verify)
+    checks = [
+        _check("spec-empty", "pytest -q tests/test_empty.py"),
+        _check("spec-real", "pytest -q tests/test_real.py"),
+    ]
+    summary = integrator._run_checks_with_speedup(
+        checks,
+        work_dir=tmp_path,
+        project_root=tmp_path,
+        contract=ProjectContract(),
+        freeze_dir=None,
+        baseline_map={},
+        extra_env=None,
+        max_parallel_checks=1,
+    )
+    assert len(calls) == 1
+    executed = {ac.id: ac.check or "" for ac in calls[0]}
+    assert executed["spec-empty"] == "pytest -q tests/test_empty.py"
+    bucket_text = " ".join(
+        cmd for check_id, cmd in executed.items()
+        if check_id.startswith(integrator._BUCKET_CHECK_PREFIX)
+    )
+    assert "tests/test_empty.py" not in bucket_text
+    by_id = {c.id: c for c in summary.checks}
+    assert (by_id["spec-empty"].passed, by_id["spec-empty"].exit_code) == (False, 5)
+    assert by_id["spec-real"].passed is True
     assert not summary.all_passed
 
 
@@ -239,6 +305,24 @@ def test_incremental_prune_keeps_non_candidates_and_reports_omission() -> None:
     assert by_id["regression"].check == "pytest -q tests/test_a.py tests/test_b.py"
     # A full-suite plan is never pruned.
     assert integrator._incremental_prune(checks, AffectedTestsPlan(mode="full")) == (checks, False)
+
+
+def test_incremental_prune_never_drops_a_path_gate_outside_selected_tests() -> None:
+    plan = AffectedTestsPlan(mode="affected", selected_tests=["tests/test_a.py"])
+    checks = [
+        _check("spec-a", "pytest -q tests/test_a.py tests/test_b.py"),
+        _check("gate-b", "pytest -q tests/test_b.py"),
+        _check("spec-c", "pytest -q tests/test_c.py"),
+    ]
+    pruned, omitted = integrator._incremental_prune(
+        checks, plan, protected_ids=frozenset({"gate-b"})
+    )
+    by_id = {ac.id: ac for ac in pruned}
+    # The path gate still runs its (unaffected) file verbatim.
+    assert by_id["gate-b"].check == "pytest -q tests/test_b.py"
+    assert by_id["spec-a"].check == "pytest -q tests/test_a.py"
+    assert "spec-c" not in by_id
+    assert omitted is True
 
 
 # ── Shared fake ledger/lock harness for `_verify_integration` ───────────────

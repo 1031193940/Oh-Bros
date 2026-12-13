@@ -30,9 +30,11 @@ from oh_bros.contracts import (
     ModelTier,
     TaskBrief,
     TaskState,
+    VerificationCheckResult,
 )
 from oh_bros.paths import ensure_dirs, resolve_paths
 from oh_bros.quality.selfcheck_portal import SELFCHECK_REQUEST_NAME
+from oh_bros.quality.verifier import VerificationSummary
 from oh_bros.storage.sqlite_ledger import ConflictError, Ledger
 
 RUN_ID = "m2s2"
@@ -475,7 +477,80 @@ def test_timeout_salvage_gate_rejects_tool_budget_flag() -> None:
         assert runner._timeout_salvage_eligible(**{**base, field: value}) is False, field
 
 
-# ── (f) author-family union persists across a carry_diff attempt ──
+# ── (f) overlay integrity errors fail closed on salvage and accept ──
+
+
+@pytest.mark.parametrize("field", ["overlay_errors", "unrestored_artifacts"])
+def test_timed_out_overlay_integrity_error_is_never_salvaged(
+    lab: SimpleNamespace,
+    stub_worker: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    field: str,
+) -> None:
+    name = f"salvage-{field}"
+    tid = _salvage_write_task(lab, name)
+    marker = _attempt_dir(lab, tid) / "TIMEOUT_NOW"
+    _arm_timeout(monkeypatch, marker)
+    stub_worker.scripts[name] = _write_core_script(42, marker)
+
+    def fake_verify(**kwargs: Any) -> VerificationSummary:
+        checks = [
+            VerificationCheckResult(
+                id=ac.id, cmd=ac.check or "", exit_code=0, passed=True, mode="must_pass"
+            )
+            for ac in kwargs["checks"]
+        ]
+        summary = VerificationSummary(checks=checks)
+        setattr(summary, field, [f"{field}-failure"])
+        return summary
+
+    monkeypatch.setattr(runner, "verify_with_frozen_overlay", fake_verify)
+
+    res = runner.execute_task(tid, paths=lab.paths)
+
+    assert res.state == TaskState.FAILED
+    assert res.observed.salvaged_from_timeout is False
+    assert res.observed.failure_kind == FailureKind.TIMEOUT
+    assert getattr(res.observed, field) == [f"{field}-failure"]
+    assert res.observed.failure_detail
+
+
+@pytest.mark.parametrize("field", ["overlay_errors", "unrestored_artifacts"])
+def test_accept_gate_refuses_overlay_integrity_errors(
+    lab: SimpleNamespace, stub_worker: SimpleNamespace, field: str
+) -> None:
+    name = f"accept-{field}"
+    tid = _prepare_task(
+        lab,
+        name,
+        access="write",
+        write_scope=["core.py", "tests/check.py"],
+        acceptance_criteria=[_criterion()],
+        timeout_s=30,
+    )
+    stub_worker.scripts[name] = "Path('core.py').write_text('answer = 42\\n', encoding='utf-8')\n"
+
+    res = runner.execute_task(tid, paths=lab.paths)
+    assert res.state == TaskState.SUCCEEDED
+    assert getattr(res.observed, field) == []
+
+    # Persist an otherwise-green result that carries an overlay integrity error: accept must refuse.
+    corrupt = res.model_copy(
+        update={"observed": res.observed.model_copy(update={field: [f"{field}-failure"]})}
+    )
+    assert lab.db.commit_attempt_result(result=corrupt) is True
+    fresh = lab.db.get_task(tid)
+    assert fresh is not None
+    with pytest.raises(ConflictError, match=field):
+        lab.db.record_decision(
+            run_id=RUN_ID,
+            task_id=tid,
+            expected_revision=int(fresh["revision"]),
+            decision=DecisionKind.ACCEPT,
+        )
+
+
+# ── (g) author-family union persists across a carry_diff attempt ──
 
 
 def _seed_deepseek_agent(db: Ledger) -> AgentRecord:
