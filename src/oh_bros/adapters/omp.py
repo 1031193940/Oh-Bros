@@ -17,6 +17,10 @@ from oh_bros.execution.sandbox_policy import SANDBOX_NATIVE, SANDBOX_WORKTREE_UN
 _OMP_IDENTITY_KEYS = ("PI_CODING_AGENT_DIR", "OMP_DIR", "PI_CONFIG_DIR")
 
 
+def _int_or_none(value: Any) -> int | None:
+    return value if type(value) is int else None
+
+
 def _pop_env_case_insensitive(env: dict[str, str], key: str) -> str | None:
     """Remove every case variant of ``key`` (Windows env names are case-insensitive) and return its value."""
     names = [name for name in env if name.upper() == key.upper()]
@@ -154,7 +158,16 @@ class OmpAdapter(AccessAwareSessionStreamAdapter):
             text = _extract_text_content(msg.get("content"))
             usage = msg.get("usage")
             usage = usage if isinstance(usage, dict) else {}
-            tokens_in, tokens_out, cost = usage.get("input"), usage.get("output"), usage.get("cost")
+            tokens_in = _int_or_none(usage.get("input"))
+            cached_in = _int_or_none(usage.get("cacheRead"))
+            cache_write = _int_or_none(usage.get("cacheWrite"))
+            # omp reports uncached input separately; the unified contract treats input_tokens as the total.
+            total_in = (
+                (tokens_in or 0) + (cached_in or 0) + (cache_write or 0)
+                if tokens_in is not None or cached_in is not None or cache_write is not None
+                else None
+            )
+            tokens_out, cost = _int_or_none(usage.get("output")), usage.get("cost")
             total = cost.get("total") if isinstance(cost, dict) else None
             cost_usd: float | None = None
             if isinstance(total, (int, float)) and not isinstance(total, bool):
@@ -166,8 +179,9 @@ class OmpAdapter(AccessAwareSessionStreamAdapter):
                     cost_usd = amount
             return NormalizedEvent(
                 kind="message" if text else "other", text=text or None, raw=obj,
-                input_tokens=tokens_in if type(tokens_in) is int else None,
-                output_tokens=tokens_out if type(tokens_out) is int else None,
+                input_tokens=total_in,
+                cached_input_tokens=cached_in,
+                output_tokens=tokens_out,
                 cost_usd=cost_usd,
             )
         if kind == "agent_end":

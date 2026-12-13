@@ -648,12 +648,13 @@ class Router:
             pinned_options = candidates(pinned_entries, pinned=True, use_selectors=True)
             if pinned_options:
                 if pinned_agent:
-                    rank_tiers = not brief.model and not policy.is_default()
-                    requested_tier = _TIER_ORDER.index(brief.tier) if brief.tier in _TIER_ORDER else None
+                    pinned_tier = brief.tier if brief.tier in _TIER_ORDER else None
+                    target_tier_idx = _TIER_ORDER.index(pinned_tier or target)
                     pinned_options.sort(key=lambda pair: (
                         not pair.effort_met,
-                        abs(_TIER_ORDER.index(pair.option.tier) - requested_tier) if requested_tier is not None else 0,
-                        -_TIER_ORDER.index(pair.option.tier) if rank_tiers else 0,
+                        abs(_TIER_ORDER.index(pair.option.tier) - target_tier_idx) if pinned_tier else 0,
+                        not brief.model and pair.option.credential not in ("verified", "present"),
+                        abs(_TIER_ORDER.index(pair.option.tier) - target_tier_idx) if not pinned_tier and not brief.model else 0,
                         channel_load[pair.option.provider_channel],
                         role_model_rank(pair)[0],
                         pair.option.provider_channel != pair.agent.provider_channel,

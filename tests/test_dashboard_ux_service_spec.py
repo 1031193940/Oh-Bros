@@ -593,6 +593,7 @@ def test_config_save_preset_removes_stale_globals_and_preserves_the_rest(env):
     assert saved["concurrency"] == {"max_global": 4} and saved["disabled_agents"] == ["codex"]
     policy = svc.validate_preferences(saved)
     assert policy.preset == "no_fast" and policy.min_tier == ModelTier.WORKHORSE
+    assert policy.min_effort is None
     # Unknown preset and conflict are rejected without touching disk.
     prefs.write_text(PREFS_TEXT, encoding="utf-8")
     bad = svc.config_save("preferences", preset="nope", expected_sha256=sha, paths=env.paths)

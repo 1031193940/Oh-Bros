@@ -27,9 +27,11 @@ def build_reroute_handoff(
     task_row: dict,
     feedback: str,
     handoff_mode: str = "clean_base",  # clean_base (safe default) | carry_diff
+    effective_handoff_mode: str | None = None,
     base_commit: str | None = None,
     paths: OhBrosPaths | None = None,
     unique_token: str | None = None,
+    precomputed_carry_patch_path: Path | None = None,
 ) -> RerouteHandoff:
     """Create a compact (<=1.2k token) handoff summary from an interrupted/failed attempt.
 
@@ -40,6 +42,9 @@ def build_reroute_handoff(
     requests never clobber each other before the revision CAS decides the winner.
     """
     paths = paths or resolve_paths()
+    requested_mode = str(handoff_mode or "clean_base").strip().lower()
+    resolved_mode = str(effective_handoff_mode or requested_mode).strip().lower()
+    effective_mode = "carry_diff" if resolved_mode == "carry_diff" else "clean_base"
     task_id = str(task_row["task_id"])
     attempt = int(task_row.get("attempt") or 0)
     run_dir = paths.runs_dir / run_id
@@ -71,8 +76,21 @@ def build_reroute_handoff(
     # Byte-exact (LF/binary preserving), scope-filtered, untracked-inclusive, NON-mutating export.
     wt_str = task_row.get("worktree_path")
     patch_base = task_row.get("base_commit_used") or base_commit
-    carry_note = "No Git base for carry_diff; starting from the snapshot." if handoff_mode == "carry_diff" and not patch_base else ""
-    if handoff_mode == "carry_diff" and wt_str and Path(wt_str).exists() and patch_base:
+    precomputed_attached = False
+    if effective_mode == "carry_diff" and precomputed_carry_patch_path is not None:
+        try:
+            precomputed_attached = precomputed_carry_patch_path.is_file()
+        except OSError:
+            precomputed_attached = False
+        if precomputed_attached:
+            # Host pre-verified bytes are authoritative: never re-export, overwrite, or unlink them.
+            carry_patch_path = str(precomputed_carry_patch_path)
+    carry_note = (
+        "No Git base for carry_diff; starting from the snapshot."
+        if effective_mode == "carry_diff" and not patch_base and not precomputed_attached
+        else ""
+    )
+    if effective_mode == "carry_diff" and not precomputed_attached and wt_str and Path(wt_str).exists() and patch_base:
         from oh_bros.contracts import TaskBrief
         from oh_bros.workspace import integrator
 
@@ -92,15 +110,25 @@ def build_reroute_handoff(
             carry_note = f"carry_diff export skipped: {exc}"[:240]
 
     lines = [
-        f"# Reroute Handoff (`task={task_id}`, `prev_attempt={attempt}`, `mode={handoff_mode}`)",
+        f"# Reroute Handoff (`task={task_id}`, `prev_attempt={attempt}`, `mode={effective_mode}`)",
         "",
         f"- **Previous Interruption / Failure**: `{failure_kind}` — {failure_detail or '(see feedback)'}",
         f"- **Files Touched Previously**: {', '.join(sorted(set(diff_files) | set(untracked_files))) or 'none'}",
     ]
     if carry_patch_path:
-        lines.append("- **Partial Patch Pre-Applied**: Yes (already sanitized by scope_guard; review and finish remaining work).")
+        lines.append(
+            "- **Partial Patch Pre-Applied**: Yes (already sanitized by scope_guard; review and finish remaining work)."
+        )
+    elif effective_mode == "carry_diff":
+        lines.append(
+            "- **Workspace Starting Point**: Carry-diff mode requested, but no carry patch is attached. "
+            "Start from the host-provided workspace snapshot/base; do not assume prior partial edits are present."
+        )
     else:
-        lines.append("- **Workspace Starting Point**: Clean baseline (previous partial edits NOT applied; use notes below as reference only).")
+        lines.append(
+            "- **Workspace Starting Point**: Clean baseline (no carry-over patch; previous partial edits NOT applied; "
+            "use notes below as reference only)."
+        )
     if carry_note:
         lines.append(f"- **Carry Note**: {carry_note}")
 
@@ -116,7 +144,7 @@ def build_reroute_handoff(
     write_text_atomic(doc_path, doc_text)
 
     compact_summary = (
-        f"[Reroute Handoff | mode={handoff_mode} | prev_failure={failure_kind}] "
+        f"[Reroute Handoff | mode={effective_mode} | prev_failure={failure_kind}] "
         f"Previous touched: {', '.join(sorted(set(diff_files) | set(untracked_files))) or 'none'}. "
         + (f"Feedback: {feedback[:300]} " if feedback else "")
         + (f"Full handoff ref: {doc_path}" if doc_path else "")

@@ -93,7 +93,14 @@ from oh_bros.routing.triage import triage_task_brief
 from oh_bros.runner import _file_mutex
 from oh_bros.runtime import load_runtime_checkpoint_readonly
 from oh_bros.setup_cmd import _agent_is_usable
-from oh_bros.storage.artifacts import MCP_MAX_BYTES, cap_mcp_json, read_artifact_slice, write_bytes_atomic, write_text_atomic
+from oh_bros.storage.artifacts import (
+    ARTIFACT_MAX_BYTES,
+    MCP_MAX_BYTES,
+    cap_mcp_json,
+    read_artifact_slice,
+    write_bytes_atomic,
+    write_text_atomic,
+)
 from oh_bros.storage.mission_view import (
     build_human_decisions_projection,
     build_run_task_risk_meta,
@@ -1515,6 +1522,7 @@ def oh_bros_prepare(
     review_paths: list[str] | None = None,
     max_changed_lines: int = 500,
     max_changed_files: int | None = None,
+    max_tool_calls: int | None = None,
     max_inner_heal: int | None = None,
     allow_dependency_changes: bool = False,
     safety_override_reason: str | None = None,
@@ -1622,6 +1630,7 @@ def oh_bros_prepare(
             write_scope=write_scope or [],
             max_changed_lines=max_changed_lines,
             max_changed_files=max_changed_files,
+            max_tool_calls=max_tool_calls,
             max_inner_heal=eff_max_inner_heal,
             allow_dependency_changes=bool(allow_dependency_changes),
             agent=agent or "auto",
@@ -3329,6 +3338,93 @@ def _resolve_auto_handoff(
     return mode, diff_path
 
 
+def _is_handoff_artifact_ref(raw: Any) -> bool:
+    """True when `raw` points at a generated `handoffs/` artifact (not an operator-supplied ref)."""
+    text = str(raw or "").strip().replace("\\", "/")
+    segments = [segment for segment in text.split("/") if segment]
+    return len(segments) >= 2 and any(segment.casefold() == "handoffs" for segment in segments[:-1])
+
+
+def _replace_handoff_background(background: str, summary: str) -> str:
+    """Keep prior context but replace any previous compact `[Handoff ...]` block with the latest one."""
+    blocks = [
+        block.strip()
+        for block in re.split(r"\n\s*\n", background.strip())
+        if block.strip()
+    ]
+    kept = [
+        block
+        for block in blocks
+        if not block.casefold().startswith(("[handoff", "[reroute handoff"))
+    ]
+    latest = summary.strip()
+    if latest:
+        kept.append(latest)
+    return "\n\n".join(kept)
+
+
+def _prepare_reroute_carry_patch(
+    task_row: dict[str, Any],
+    *,
+    run_id: str,
+    base_commit: str | None,
+    paths: OhBrosPaths,
+    token: str,
+    verified_bytes: bytes | None = None,
+) -> Path | None:
+    """Materialize and verify the carry patch BEFORE the handoff text is rendered.
+
+    `auto` supplies the already descriptor-verified bytes from the previous attempt; explicit
+    `carry_diff` re-exports the live task worktree through the same scope-filtered integrator path.
+    A missing/empty/unexportable patch resolves the handoff to `clean_base`, never a contradictory doc.
+    """
+    task_id = str(task_row.get("task_id") or "")
+    try:
+        attempt = int(task_row.get("attempt") or 0)
+    except (TypeError, ValueError):
+        return None
+    if not task_id:
+        return None
+    safe_token = re.sub(r"[^A-Za-z0-9_-]", "", token)[:32] or uuid.uuid4().hex[:8]
+    patch_path = paths.runs_dir / run_id / "handoffs" / f"{task_id}-a{attempt}-{safe_token}-carry.patch"
+    if verified_bytes is not None:
+        if not verified_bytes.strip():
+            return None
+        try:
+            write_bytes_atomic(patch_path, verified_bytes)
+        except OSError:
+            return None
+        return patch_path
+
+    worktree = task_row.get("worktree_path")
+    patch_base = task_row.get("base_commit_used") or base_commit
+    if not isinstance(worktree, str) or not worktree or not patch_base:
+        return None
+    try:
+        wt = Path(worktree)
+        if not wt.exists():
+            return None
+        brief = TaskBrief.model_validate_json(task_row["brief_json"])
+        from oh_bros.workspace import integrator as _integrator
+
+        excluded = _integrator._worker_artifacts(task_row, paths.runs_dir / run_id)
+        if _integrator.export_task_patch_git(
+            wt,
+            str(patch_base),
+            patch_path,
+            write_scope=brief.write_scope,
+            exclude_paths=excluded,
+        ):
+            return patch_path
+    except (OSError, ValueError, RuntimeError, KeyError):
+        pass
+    try:
+        patch_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+    return None
+
+
 @mcp.tool()
 @_serialize_task_mutation
 def oh_bros_decide(
@@ -3510,32 +3606,63 @@ def oh_bros_decide(
                         handoff_task_row["result_json"] = json.dumps(parsed_res)
                 except (TypeError, ValueError, RecursionError):
                     pass
+        final_handoff_mode: Literal["clean_base", "carry_diff"] = safe_handoff_mode
+        prepared_patch: Path | None = None
+        if final_handoff_mode == "carry_diff":
+            # Resolve and materialize the patch first; the handoff doc must describe the state that
+            # the next worker will actually inherit.
+            prepared_patch = _prepare_reroute_carry_patch(
+                task_row,
+                run_id=run_id,
+                base_commit=run_row.get("base_commit") if run_row else None,
+                paths=paths,
+                token=token,
+                verified_bytes=verified_auto_bytes if norm_handoff == "auto" else None,
+            )
+            if prepared_patch is None:
+                final_handoff_mode = "clean_base"
+        precomputed_kwargs: dict[str, Any] = {}
+        if final_handoff_mode == "carry_diff" and prepared_patch is not None:
+            precomputed_kwargs["precomputed_carry_patch_path"] = prepared_patch
         try:
             handoff = build_reroute_handoff(
                 run_id=run_id,
                 task_row=handoff_task_row,
                 feedback=feedback,
-                handoff_mode="clean_base" if norm_handoff == "auto" else safe_handoff_mode,
+                handoff_mode=final_handoff_mode,
+                effective_handoff_mode=final_handoff_mode,
                 base_commit=run_row.get("base_commit") if run_row else None,
                 paths=paths,
                 **handoff_kwargs,
+                **precomputed_kwargs,
             )
         except (OSError, ValueError, RuntimeError) as exc:
             return _err(f"Failed to build reroute handoff: {exc}")
-        if norm_handoff == "auto" and safe_handoff_mode == "carry_diff":
-            if verified_auto_bytes is not None and verified_auto_bytes.strip():
+        if final_handoff_mode == "carry_diff":
+            if prepared_patch is not None and (norm_handoff == "auto" or not handoff.carry_patch_path):
+                # `auto` MUST publish the single-FD verified bytes; never trust the builder's own
+                # worktree re-export (which could observe a post-verification disk swap).
+                handoff.carry_patch_path = str(prepared_patch)
+            elif not handoff.carry_patch_path:
+                # The builder could not attach the preflight patch (e.g. worktree raced away). Rebuild
+                # a truthful clean-base handoff instead of returning carry_diff text with no patch.
+                final_handoff_mode = "clean_base"
                 try:
-                    carry_copy = handoff.handoff_doc_path.with_name(f"{handoff.handoff_doc_path.stem}-carry.patch")
-                    write_bytes_atomic(carry_copy, verified_auto_bytes)
-                    handoff.carry_patch_path = str(carry_copy)
-                except OSError:
-                    safe_handoff_mode = "clean_base"
-                    handoff.carry_patch_path = None
-            else:
-                safe_handoff_mode = "clean_base"
-                handoff.carry_patch_path = None
-        if safe_handoff_mode == "clean_base":
+                    handoff = build_reroute_handoff(
+                        run_id=run_id,
+                        task_row=handoff_task_row,
+                        feedback=feedback,
+                        handoff_mode="clean_base",
+                        effective_handoff_mode="clean_base",
+                        base_commit=run_row.get("base_commit") if run_row else None,
+                        paths=paths,
+                        **handoff_kwargs,
+                    )
+                except (OSError, ValueError, RuntimeError) as exc:
+                    return _err(f"Failed to build reroute handoff: {exc}")
+        if final_handoff_mode == "clean_base":
             handoff.carry_patch_path = None
+        safe_handoff_mode = final_handoff_mode
         handoff_ref = str(handoff.handoff_doc_path)
 
         brief.session_mode = "fresh"
@@ -3584,9 +3711,11 @@ def oh_bros_decide(
             and prev_family not in brief.exclude_families
         ):
             brief.exclude_families.append(prev_family)
-        brief.background = f"{brief.background}\n\n{handoff.handoff_summary}".strip()
-        if handoff_ref not in brief.upstream_refs:
-            brief.upstream_refs.append(handoff_ref)
+        brief.background = _replace_handoff_background(brief.background, handoff.handoff_summary)
+        brief.upstream_refs = [
+            ref for ref in brief.upstream_refs if not _is_handoff_artifact_ref(ref)
+        ]
+        brief.upstream_refs.append(handoff_ref)
 
         effective_reroute_risk = RiskLevel(
             ledger.get_effective_risk(task_id, default_risk=brief.risk.value)
@@ -3913,10 +4042,11 @@ def _is_secret_bearing_artifact(target: Path, runs_root: Path) -> bool:
 def oh_bros_artifact(
     ref: str,
     offset: int = 0,
-    limit: int = 2800,
+    limit: int = 12_000,
 ) -> str:
     """Paginate an artifact file (`report.md`, `diff.patch`, `blind-*.md`, `MISSION.md`, `_roster_full.json`)
-    within 4 KiB. Only files under the Oh-Bros runs directory are readable (ledger DB / overlays are blocked).
+    within the 16 KiB artifact envelope. Only files under the Oh-Bros runs directory are readable
+    (ledger DB / overlays are blocked). The default 12 KB page fits most reports in one host turn.
     """
     paths = resolve_paths()
     denied = "Access denied: artifact path must reside inside the Oh-Bros runs directory."
@@ -3940,7 +4070,7 @@ def oh_bros_artifact(
         safe_limit = int(limit)
     except (TypeError, ValueError):
         return _err("offset and limit must be integers.")
-    slice_kwargs = _supported_kwargs(read_artifact_slice, max_json_bytes=3600)
+    slice_kwargs = _supported_kwargs(read_artifact_slice, max_json_bytes=ARTIFACT_MAX_BYTES)
     try:
         sliced = read_artifact_slice(target, offset=safe_offset, limit=safe_limit, **slice_kwargs)
     except OSError as exc:
@@ -3951,14 +4081,14 @@ def oh_bros_artifact(
     # so re-slice with a proportionally smaller byte window instead of collapsing into a content-less page.
     for _ in range(10):
         size = _json_bytes(payload)
-        if size <= MCP_MAX_BYTES or not sliced.get("exists"):
+        if size <= ARTIFACT_MAX_BYTES or not sliced.get("exists"):
             break
         read_n = int(sliced.get("bytes_read") or 0)
         if read_n <= 64:
             break
         content_bytes = max(1, _json_bytes(sliced.get("content", "")))
         overhead = size - content_bytes
-        budget = MCP_MAX_BYTES - overhead - 24
+        budget = ARTIFACT_MAX_BYTES - overhead - 24
         new_limit = int(read_n * max(budget, 0) / content_bytes)
         if new_limit >= read_n:
             new_limit = read_n - max(1, read_n // 8)
@@ -3968,7 +4098,7 @@ def oh_bros_artifact(
         except OSError as exc:
             return _err(f"Failed to read artifact: {exc}")
         payload = {"ok": True, **sliced}
-    return cap_mcp_json(payload)
+    return cap_mcp_json(payload, max_bytes=ARTIFACT_MAX_BYTES)
 
 
 # ─────────────────────────────────────────────────────────────────────────────

@@ -294,6 +294,7 @@ class TaskBrief(BaseModel):
     write_scope: list[str] = Field(default_factory=list)
     max_changed_lines: int = 500
     max_changed_files: int | None = None
+    max_tool_calls: int | None = None  # Wave 2 guard; 0 disables the guard.
     max_inner_heal: int = 0
     allow_dependency_changes: bool = False
     agent: str = "auto"  # "auto" or explicit agent_id
@@ -328,6 +329,13 @@ class TaskBrief(BaseModel):
     @classmethod
     def _normalize_summary(cls, value: Any) -> str:
         return normalize_task_summary(value)
+
+    @field_validator("max_tool_calls")
+    @classmethod
+    def _validate_max_tool_calls(cls, value: int | None) -> int | None:
+        if value is not None and value < 0:
+            raise ValueError("max_tool_calls must be >= 0")
+        return value
 
 
 class ParsedFinding(BaseModel):
@@ -441,7 +449,9 @@ class ObservedReport(BaseModel):
     # Effective worker sandbox after the hard policy guard: native | worktree_unconfined.
     sandbox_mode_used: str = "native"
     input_tokens: int | None = None
+    cached_input_tokens: int | None = None
     output_tokens: int | None = None
+    reasoning_output_tokens: int | None = None
     cost_usd: float | None = None
     review_independence: str = "independent"
     review_verdict: str = ""

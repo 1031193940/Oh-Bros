@@ -432,7 +432,8 @@ def test_review_skill_clarifies_integration_target_for_release_gate(paths: OhBro
     assert 'review_target="integration"' in review_text
     assert 'review_target="workspace_diff"' in review_text
     assert "oh-bros apply" in review_text and "review_ok" in review_text
-    assert "scoped sub-audit" in review_text.lower()
+    assert "scoped audit" in review_text.lower()
+    assert "full unsharded integration review" in review_text.lower()
 
 
 def test_hook_shim_sets_pythonsafepath_and_blocks_cwd_package_hijack(

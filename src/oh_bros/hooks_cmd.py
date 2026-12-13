@@ -60,6 +60,10 @@ _VALID_STOP_REVIEW_TARGETS = frozenset({"workspace_diff", "integration"})
 _STOP_FAST_PATH_LINE_LIMIT = 50
 _STOP_MAX_PATHSPECS = 64
 _STOP_MAX_BLOCKS = 2
+# Per-session ceiling across fingerprint bumps. A fresh edit still resets the short burst counter,
+# but cannot grant an unbounded number of review/fix cycles in one conversation.
+_STOP_MAX_BLOCKS_TOTAL = 3
+_STOP_BLOCKS_ENV = "OH_BROS_MAX_STOP_BLOCKS"
 _STOP_GIT_TIMEOUT_S = 2.5
 _LINE_COUNT_FIRST_CHUNK = 8192
 _LINE_COUNT_CHUNK = 65536
@@ -179,7 +183,33 @@ def _default_session() -> dict[str, Any]:
         "edit_seq": 0,
         "last_edit_at": None,
         "stop_review_blocks": 0,
+        "stop_review_blocks_total": 0,
     }
+
+
+def _stop_max_blocks_total() -> int:
+    """Session-wide Stop review cap (default 3), configurable via `OH_BROS_MAX_STOP_BLOCKS`."""
+    raw = os.environ.get(_STOP_BLOCKS_ENV, "").strip()
+    if not raw:
+        return _STOP_MAX_BLOCKS_TOTAL
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return _STOP_MAX_BLOCKS_TOTAL
+
+
+def _stop_cap_unblock_message(*, total_blocks: int, total_cap: int) -> str:
+    """Distinguish the short 2-block burst cap from the session-wide ceiling."""
+    if total_blocks >= total_cap:
+        return (
+            f"Oh-Bros Stop hook reached its {total_cap}-block session cap without a fresh passing "
+            "external-family review (oh-bros apply still enforces Release Gate)."
+        )
+    return (
+        f"Oh-Bros Stop hook reached its {_STOP_MAX_BLOCKS}-block burst cap without a fresh passing "
+        f"external-family review; the {total_cap}-block session cap still applies "
+        "(oh-bros apply still enforces Release Gate)."
+    )
 
 
 def _read_session(path: Path) -> dict[str, Any]:
@@ -1773,7 +1803,8 @@ def _is_confirmed_external_offline(db_path: Path, host_family: str) -> bool:
 
 
 def handle_stop(payload: dict[str, Any]) -> dict[str, Any]:
-    """Bounded Stop hook (Decision 5A): pending tasks, out-of-lock diff gate, strict review check, 2-block cap."""
+    """Bounded Stop hook (Decision 5A): pending tasks, out-of-lock diff gate, strict review check,
+    a 2-block burst cap, and a 3-block per-session ceiling across fingerprint bumps."""
     _record_host_model(payload)
     if (
         payload.get("fullyIdle") is False
@@ -1946,8 +1977,11 @@ def handle_stop(payload: dict[str, Any]) -> dict[str, Any]:
                     _write_session(session_path, state)
                 return candidate_allow
             blocks = _int_field(state.get("stop_review_blocks"))
-            if blocks < _STOP_MAX_BLOCKS:
+            total_blocks = _int_field(state.get("stop_review_blocks_total"))
+            total_cap = _stop_max_blocks_total()
+            if blocks < _STOP_MAX_BLOCKS and total_blocks < total_cap:
                 state["stop_review_blocks"] = blocks + 1
+                state["stop_review_blocks_total"] = total_blocks + 1
                 state["reminded_stop_review"] = True
                 _write_session(session_path, state)
                 return {
@@ -1962,9 +1996,8 @@ def handle_stop(payload: dict[str, Any]) -> dict[str, Any]:
                 _write_session(session_path, state)
             return {
                 "decision": "allow",
-                "systemMessage": (
-                    "Oh-Bros Stop hook reached its 2-block cap without a fresh passing external-family review "
-                    "(oh-bros apply still enforces Release Gate)."
+                "systemMessage": _stop_cap_unblock_message(
+                    total_blocks=total_blocks, total_cap=total_cap
                 ),
             }
     return {"decision": "allow"}

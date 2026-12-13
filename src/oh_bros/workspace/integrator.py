@@ -6079,8 +6079,7 @@ def apply_run_to_main(
                                 "spec_digest": gate["spec_digest"],
                                 "message": (
                                     "RiskLevel.HIGH release gate requires current integration proof and "
-                                    "2 distinct independent passing review families "
-                                    "(override may waive only the 2nd family)."
+                                    "1 independent passing review family."
                                 ),
                             }
                     else:

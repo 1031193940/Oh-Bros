@@ -44,7 +44,8 @@ from oh_bros.workspace.scope_lock import path_matches_any, scopes_overlap
 # Legacy default for callers without native host information.
 WORKSPACE_DIFF_IMPLICIT_FAMILY = "google"
 BLIND_REVIEW_MAX_DIFF_CHARS = 64_000
-BLIND_REVIEW_MAX_CONTEXT_CHARS = 64_000
+BLIND_REVIEW_MAX_CONTEXT_CHARS = 24_000
+_MAX_SPEC_CHARS = 12_000
 _MAX_UNTRACKED_FILE_BYTES = BLIND_REVIEW_MAX_DIFF_CHARS
 _MAX_DIFF_CHARS = BLIND_REVIEW_MAX_DIFF_CHARS
 _MAX_CONTEXT_SCAN_FILES = 2000
@@ -649,7 +650,14 @@ def _chunk_diff_pathspecs(
 
 def _workspace_diff_git(project_root: Path, paths: list[str] | None, *refs: str) -> tuple[str, set[str]]:
     args = ["--literal-pathspecs", "-c", "core.quotePath=false", "diff", "--no-ext-diff", "--no-textconv", "--find-renames"]
-    fields = iter(_run_git(project_root, [*args, "--name-status", "-z", *refs]).stdout.split("\0"))
+
+    def read_diff(*options: str) -> str:
+        result = _run_git(project_root, [*args, *options])
+        if len(refs) == 2 and result.returncode:
+            result.check_returncode()  # A failed commit comparison cannot establish an empty delta.
+        return result.stdout or ""
+
+    fields = iter(read_diff("--name-status", "-z", *refs).split("\0"))
     files: set[str] = set()
     pairs: list[tuple[str, str]] = []
     for status in filter(None, fields):
@@ -703,10 +711,10 @@ def _workspace_diff_git(project_root: Path, paths: list[str] | None, *refs: str)
         for batch in _chunk_diff_pathspecs(pairs):
             if _pathspec_batch_len(batch) > _DIFF_BATCH_MAX_CHARS:
                 if not unscoped_loaded:
-                    _parse_diff_into(_run_git(project_root, [*args, "--ignore-cr-at-eol", *refs]).stdout or "")
+                    _parse_diff_into(read_diff("--ignore-cr-at-eol", *refs))
                     unscoped_loaded = True
                 continue
-            batched = _run_git(project_root, [*args, "--ignore-cr-at-eol", *refs, "--", *batch]).stdout or ""
+            batched = read_diff("--ignore-cr-at-eol", *refs, "--", *batch)
             _parse_diff_into(batched)
         for old, new in pairs:
             section = by_target.get(new)
@@ -714,11 +722,11 @@ def _workspace_diff_git(project_root: Path, paths: list[str] | None, *refs: str)
                 pair_specs = list(dict.fromkeys((old, new)))
                 if _pathspec_batch_len(pair_specs) > _DIFF_BATCH_MAX_CHARS:
                     if not unscoped_loaded:
-                        _parse_diff_into(_run_git(project_root, [*args, "--ignore-cr-at-eol", *refs]).stdout or "")
+                        _parse_diff_into(read_diff("--ignore-cr-at-eol", *refs))
                         unscoped_loaded = True
                     section = by_target.get(new)
                 else:
-                    section = _run_git(project_root, [*args, "--ignore-cr-at-eol", *refs, "--", *pair_specs]).stdout or None
+                    section = read_diff("--ignore-cr-at-eol", *refs, "--", *pair_specs) or None
             if section:
                 sections.append(section)
     if len(refs) > 1:
@@ -1374,6 +1382,7 @@ def _build_self_contained_context(
     *,
     git_ref: str | None = None,
     max_chars: int = BLIND_REVIEW_MAX_CONTEXT_CHARS,
+    include_callers_and_tests: bool = False,
 ) -> tuple[str, int, bool]:
     """Build bounded, sanitized self-contained review context: AST hunk bodies, 1-hop callers, related tests.
 
@@ -1396,6 +1405,10 @@ def _build_self_contained_context(
     for rel, patch in ordered_patches:
         if Path(rel).suffix.lower() != ".py":
             continue
+        headers = patch.partition("\n@@")[0].splitlines()
+        added = "--- /dev/null" in headers or any(line.startswith("new file mode ") for line in headers)
+        if added and not include_callers_and_tests:
+            continue
         changed_lines, deleted_lines = _extract_changed_new_lines(patch)
         if not changed_lines and not deleted_lines:
             continue
@@ -1407,14 +1420,15 @@ def _build_self_contained_context(
             continue
         truncated = truncated or file_trimmed
         blocks, symbols = _extract_enclosing_python_blocks(rel, source, changed_lines, deleted_lines)
-        enclosing_blocks.extend(blocks)
+        if not added:
+            enclosing_blocks.extend(blocks)
         modified_symbols.extend(symbols)
 
     has_stems = any(
         not _is_named_test_file(r) and len(Path(r).stem) >= 2 and Path(r).stem.lower() not in _GENERIC_STEMS
         for r in modified_files
     )
-    if modified_symbols or has_stems:
+    if include_callers_and_tests and (modified_symbols or has_stems):
         list_state: dict[str, bool] = {"truncated": False}
         safe_files = (
             _list_context_files_git(context_root, git_ref, state=list_state)
@@ -1484,6 +1498,67 @@ def _build_self_contained_context(
     return rendered, len(rendered), truncated
 
 
+def _render_spec(objective: str, goals: list[str], criteria: list[str], non_goals: list[str]) -> str:
+    sections = {
+        "## Objective & Task Goals": "\n".join([f"- **Run Objective**: {objective or '(see task goals)'}", *goals]),
+        "## Acceptance Criteria": "\n".join(criteria) or "- *(none specified)*",
+        "## Non-Goals": "\n".join(non_goals) or "- *(none)*",
+    }
+    # Keep every heading and share unused space from short sections with the longer ones.
+    remaining = _MAX_SPEC_CHARS - sum(len(title) + 1 for title in sections) - 2 * len(sections)
+    marker = "\n... [truncated]"
+    for index, title in enumerate(sorted(sections, key=lambda title: len(sections[title]))):
+        limit = remaining // (len(sections) - index)
+        if len(sections[title]) > limit:
+            sections[title] = sections[title][:limit - len(marker)] + marker
+        remaining -= len(sections[title])
+    return "\n\n".join(f"{title}\n{body}" for title, body in sections.items())
+
+
+def _integration_evidence(ledger: Ledger, run_id: str, state_id: str | None, spec_digest: str | None) -> str:
+    rows = ledger.list_integration_verifications(run_id)
+    if not rows:
+        return ""
+    latest = max(rows, key=lambda row: (row["created_at"], row["id"]))
+    same_state = latest["integration_state_id"] == state_id
+    current = same_state and (spec_digest is None or latest["spec_digest"] == spec_digest)
+    lines = [
+        f"- Latest integration verification ({'current' if current else 'historical'}): "
+        f"passed={json.dumps(bool(latest['passed']))}, state={latest['integration_state_id']}, "
+        f"spec_digest={latest['spec_digest']}"
+    ]
+    for check in json.loads(latest["checks_json"]):
+        excerpt = _sanitize_text(str(check.get("excerpt", "")))[:240]
+        lines.append(
+            f"  - {_sanitize_text(str(check.get('id', '')))}: "
+            f"cmd={_sanitize_text(str(check.get('cmd', '')))}, exit_code={check.get('exit_code')}, "
+            f"output={excerpt}"
+        )
+    return _sanitize_text("\n".join(lines))
+
+
+def build_git_delta_review_pack(
+    ledger: Ledger, run_id: str, project_root: Path, prior_state_id: str, open_findings: Sequence[str] = (),
+) -> str:
+    """Render only committed changes since the previously reviewed integration SHA."""
+    from oh_bros.quality.review_orchestrator import build_delta_rereview_pack
+
+    run = ledger.get_run(run_id)
+    if run is None:
+        raise KeyError(f"Run '{run_id}' not found.")
+    root = Path(run.get("integration_worktree") or project_root)
+    prior = _resolve_git_state_ref(root, prior_state_id)
+    head = _run_git(root, ["rev-parse", "--verify", "HEAD^{commit}"])
+    if prior is None or head.returncode:
+        raise ValueError("Delta review requires two resolvable Git commits.")
+    tip = head.stdout.strip()
+    delta, _ = _workspace_diff_git(root, None, prior, tip)
+    return build_delta_rereview_pack(
+        prior_findings=open_findings, delta_diff=delta, cumulative_hunks=None,
+        regression_proof=_integration_evidence(ledger, run_id, f"git:{tip}", None),
+    )
+
+
 def build_blind_review_pack(
     run_id: str,
     *,
@@ -1492,6 +1567,7 @@ def build_blind_review_pack(
     paths: OhBrosPaths | None = None,
     review_paths: list[str] | None = None,
     include_context_pack: bool = True,
+    include_callers_and_tests: bool = False,
 ) -> BlindReviewPack:
     """Build a sanitized blind review pack containing ONLY spec, observed diff, and observed checks.
 
@@ -1506,9 +1582,9 @@ def build_blind_review_pack(
     tasks = ledger.list_tasks(run_id)
     run_dir = paths.runs_dir / run_id
     implementer_families: set[str] = set()
-    goals: list[str] = []
-    ac_lines: list[str] = []
-    non_goals: list[str] = []
+    criteria: dict[tuple[str, str], str] = {}
+    non_goals: dict[str, None] = {}
+    task_files: dict[str, set[str]] = {}
     observed_blocks: list[str] = []
     diff_text = ""
     diff_files: set[str] = set()
@@ -1573,15 +1649,19 @@ def build_blind_review_pack(
         brief = TaskBrief.model_validate_json(t["brief_json"])
         selected_briefs.append(brief)
         selected_pairs.append((str(t["task_id"]), brief))
-        goals.append(f"- `{t['task_id']}`: {brief.goal}")
         for ac in brief.acceptance_criteria:
-            ac_lines.append(f"- **{ac.id}**: {ac.text}" + (f" (`{ac.check}`)" if ac.check else ""))
+            key = (ac.id, ac.text)
+            if key not in criteria:
+                criteria[key] = f"- **{_sanitize_text(ac.id)}**: {_sanitize_text(ac.text)}" + (
+                    f" (`{_sanitize_text(ac.check)}`)" if ac.check else ""
+                )
         for ng in brief.non_goals:
-            non_goals.append(f"- {ng}")
+            non_goals[f"- {_sanitize_text(ng)}"] = None
 
         if t.get("result_json"):
             res = json.loads(t["result_json"])
             obs = res.get("observed", {})
+            task_files[t["task_id"]] = set(obs.get("diff_files", [])) | set(obs.get("untracked_files", []))
             if target == t["task_id"]:
                 review_paths = brief.review_paths if review_paths is None else review_paths
                 obs_cwd_raw = obs.get("cwd")
@@ -1603,14 +1683,14 @@ def build_blind_review_pack(
                         diff_text = dp.read_text(encoding="utf-8", errors="replace")
 
             chk_summary = [
-                f"{c['id']}={'PASS' if c['passed'] else 'FAIL'}(rc={c['exit_code']})"
+                f"{_sanitize_text(c['id'])}={'PASS' if c['passed'] else 'FAIL'}(rc={c['exit_code']})"
                 for c in obs.get("checks", [])
             ]
             observed_blocks.append(
                 f"- `{t['task_id']}`: checks=[{', '.join(chk_summary) or 'none'}], "
                 f"reverted_violations={len(obs.get('reverted_violations', []))}, "
                 f"test_tampering={obs.get('test_tampering_detected', False)}, "
-                f"newly_failed={obs.get('newly_failed_cases', [])}"
+                f"newly_failed={[_sanitize_text(case) for case in obs.get('newly_failed_cases', [])[:20]]}"
             )
 
     reported = diff_files
@@ -1624,8 +1704,11 @@ def build_blind_review_pack(
     remaining = _MAX_DIFF_CHARS
     ordered_patches = _ordered_patch_items(patches)
     diff_sha256 = compute_patch_diff_sha256(diff_text, sorted(diff_files), review_paths)
+    shown_patches = []
     for name, patch in ordered_patches:
         section = _sanitize_text(patch)
+        if remaining and section:
+            shown_patches.append((name, patch))
         diff_parts.append(section[:remaining])
         if len(section) > remaining or not patch or patch.rstrip("\n").endswith("\n\\ (truncated)"):
             omitted.append(name)
@@ -1637,9 +1720,12 @@ def build_blind_review_pack(
     spec_digest = compute_spec_digest(selected_briefs)
     # Pack-pinned approved check catalog + contract digest: replay resolves commands ONLY from this
     # snapshot, so a post-pack `.oh-bros.yaml` edit can never swap a check command behind a review.
-    contract_root = Path(str(run_row["project_root"]))
-    contract = load_project_contract(contract_root)
-    contract_sha256 = compute_contract_sha256(contract_root) or "none"
+    proj_raw = run_row.get("project_root")
+    contract_root = Path(str(proj_raw)) if isinstance(proj_raw, str) and proj_raw else None
+    contract = load_project_contract(contract_root) if contract_root is not None else ProjectContract()
+    contract_sha256 = (
+        (compute_contract_sha256(contract_root) or "none") if contract_root is not None else "none"
+    )
     if target in ("integration", "workspace_diff"):
         approved_check_specs = _merged_approved_check_specs(
             selected_pairs, contract, target_diff_files
@@ -1666,15 +1752,40 @@ def build_blind_review_pack(
     approved_check_specs_json = json.dumps(
         approved_check_specs, ensure_ascii=False, separators=(",", ":"), sort_keys=True
     )
+    objective = _sanitize_text(run_row.get("objective") or "").strip()
+    seen_goals = {objective, ""}
+    goals = []
+    shown_files = {name for name, _ in shown_patches}
+    hidden_goals = 0
+    for task, brief in zip(selected_tasks, selected_briefs, strict=True):
+        goal = _sanitize_text(brief.goal).strip()
+        if goal in seen_goals:
+            continue
+        touched = task_files.get(task["task_id"])
+        relevant = bool(shown_files.intersection(touched)) if touched else any(
+            path_matches_any(name, brief.files + brief.write_scope) for name in shown_files
+        )
+        if relevant or (target == task["task_id"] and shown_files):
+            goals.append(f"- `{task['task_id']}`: {goal}")
+            seen_goals.add(goal)
+        else:
+            hidden_goals += 1
+    if hidden_goals:
+        goals.append(f"- {hidden_goals} task goal(s) outside the displayed diff.")
+    if target == "integration":
+        proof = _integration_evidence(ledger, run_id, state_id, spec_digest)
+        if proof:
+            observed_blocks.append(proof)
     context_body = ""
     context_chars = 0
     context_truncated = False
     if include_context_pack and ordered_patches:
         context_body, context_chars, context_truncated = _build_self_contained_context(
             context_root,
-            ordered_patches,
+            shown_patches,
             git_ref=context_git_ref,
             max_chars=BLIND_REVIEW_MAX_CONTEXT_CHARS,
+            include_callers_and_tests=include_callers_and_tests,
         )
     sections = [
         f"# Blind Review Pack (`run={run_id}`, `target={target}`)",
@@ -1683,7 +1794,8 @@ def build_blind_review_pack(
         f"spec_digest: {spec_digest}",
         f"integration_state_id: {state_id or ''}",
         f"truncated: {json.dumps(bool(omitted))}",
-        f"omitted_files: {json.dumps(omitted)}",
+        f"omitted_files: {json.dumps(omitted[:20])}",
+        *([f"omitted_files_total: {len(omitted)}"] if len(omitted) > 20 else []),
         f"target_diff_files: {json.dumps(target_diff_files)}",
         f"p0_p1_omitted_files: {json.dumps(p0_p1_omitted_files)}",
         f"approved_checks: {approved_checks_json}",
@@ -1699,18 +1811,10 @@ def build_blind_review_pack(
         "> Start with the diff in this pack first; limit exploratory repository file reads to at most 10 files so the review stays focused within budget.",
         "> Report at most 10 evidence-backed findings ordered by severity (`blocker > high > medium > low`).",
         "",
-        "## Objective & Task Goals",
-        f"- **Run Objective**: {run_row.get('objective') or '(see task goals)'}",
-        *(goals or ["- *(none)*"]),
-        "",
-        "## Acceptance Criteria",
-        *(ac_lines or ["- *(none specified)*"]),
-        "",
-        "## Non-Goals",
-        *(non_goals or ["- *(none)*"]),
+        _render_spec(objective, goals, list(criteria.values()), list(non_goals)),
         "",
         "## Observed Verification Evidence (Hub-Verified)",
-        *(observed_blocks or ["- *(none)*"]),
+        *(_sanitize_text(block) for block in observed_blocks or ["- *(none)*"]),
         "",
         f"## Observed Diff ({len(diff_files)} file(s))",
         "```diff",

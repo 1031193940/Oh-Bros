@@ -55,7 +55,7 @@ def test_default_priors_and_live_route(db, role, risk):
 
     deliverable = role in {"design", "implement", "verify_review"}
     tier = "flagship" if deliverable or risk in {"high", "critical"} else "workhorse"
-    ladder = (["high", "high", "xhigh", "xhigh"] if deliverable else
+    ladder = (["high", "high", "high", "xhigh"] if deliverable else
               ["default"] * 4 if role == "verify_ui" else ["medium", "medium", "high", "xhigh"])
     effort = ladder[RISKS.index(risk)]
     priors = load_priors()
@@ -65,7 +65,7 @@ def test_default_priors_and_live_route(db, role, risk):
                              [agent("codex", "openai", ("workhorse", "flagship"))])
     assert route.selected_tier == tier, route
     if deliverable or risk == "critical":
-        assert route.selected_effort in ({"xhigh"} if risk == "critical" or effort == "xhigh" else {"high", "xhigh"})
+        assert route.selected_effort == ("xhigh" if risk == "critical" else effort)
 
 
 @pytest.mark.parametrize("tiers,efforts,allowed", [
@@ -312,9 +312,9 @@ def test_persist_appends_without_rewriting_history(db, tmp_path):
 @pytest.mark.parametrize("risk,families,verdicts,verify,override,allowed", [
     ("low", ["red"], ["pass"], True, "", True), ("medium", ["author"], ["pass"], True, "", False),
     ("medium", ["unknown", ""], ["pass"] * 2, True, "urgent", False),
-    ("high", ["red", "red"], ["pass"] * 2, True, "", False),
+    ("high", ["red", "red"], ["pass"] * 2, True, "", True),
     ("low", ["red"], [], True, "", False),
-    ("high", ["red", "author"], ["pass"] * 2, True, "", False),
+    ("high", ["red", "author"], ["pass"] * 2, True, "", True),
     ("high", ["red"], ["pass"], True, "urgent", True), ("high", [], [], True, "urgent", False),
     ("high", ["author", "unknown"], ["pass"] * 2, True, "urgent", False),
     ("critical", ["red"], ["pass"], True, "urgent", False), ("critical", ["red", "blue"], ["pass"] * 2, True, "", True),
@@ -420,7 +420,8 @@ def test_blind_context_contains_hunk_body_caller_and_related_test(db, tmp_path):
     from oh_bros.paths import resolve_paths
     from oh_bros.quality import blind_review as blind
 
-    assert blind.BLIND_REVIEW_MAX_DIFF_CHARS == blind.BLIND_REVIEW_MAX_CONTEXT_CHARS == 64_000
+    assert blind.BLIND_REVIEW_MAX_DIFF_CHARS == 64_000
+    assert blind.BLIND_REVIEW_MAX_CONTEXT_CHARS == 24_000
     root = tmp_path / "repo"
     paths = resolve_paths()
     db.ensure_run(RUN, str(root))
@@ -444,10 +445,10 @@ def test_blind_context_contains_hunk_body_caller_and_related_test(db, tmp_path):
         link.symlink_to(external.parent, target_is_directory=True)
     args = dict(target="workspace_diff", ledger=db, paths=paths)
     heading = "## Self-Contained Review Context"
-    pack = blind.build_blind_review_pack(RUN, **args)
+    pack = blind.build_blind_review_pack(RUN, **args, include_callers_and_tests=True)
     content = pack.pack_path.read_text(encoding="utf-8")
     context = content.split(heading, 1)[1]
-    assert 0 < pack.context_chars <= 64_000 and not pack.context_truncated
+    assert 0 < pack.context_chars <= 24_000 and not pack.context_truncated
     for token in ("def amount(n)", "first = n + 345", "return first + result + n", "amount(721)", "assert invoice_total == 7193"):
         assert token in context
     assert all(token not in context.lower() for token in ("codex", "secret_fixture", "escape_fixture"))
@@ -458,7 +459,7 @@ def test_blind_context_contains_hunk_body_caller_and_related_test(db, tmp_path):
     put(root, SOURCE, huge_body.replace("return n + 1", "return n + 2"))
     bounded = blind.build_blind_review_pack(RUN, **args)
     tail = bounded.pack_path.read_text(encoding="utf-8").split(heading, 1)[1].strip()
-    assert bounded.context_truncated and 0 < bounded.context_chars <= 64_000 and len(tail) <= 64_000
+    assert bounded.context_truncated and 0 < bounded.context_chars == len(tail) <= 24_000
 
 
 @pytest.mark.parametrize("fields,ok", [
@@ -539,7 +540,7 @@ def test_early_stop_counts_completed_distinct_verified_families(risk):
     assert (failed.action, failed.trigger_family) == ("cancel_peers_and_fix", "red")
     vague = a.model_copy(update={"review_text": "- [high][bug] Something looks odd.\nVerdict: fail"})
     assert decide(vague, running).action != "cancel_peers_and_fix"
-    required_two = risk in {"high", "critical"}
+    required_two = risk == "critical"
     assert decide(a).action == ("continue" if required_two else "approve")
     if required_two:
         assert decide(a, b.model_copy(update={"family": "red"})).action == "continue"
@@ -646,10 +647,8 @@ def test_seeded_corpus_exercises_phase2_decisions():
         if risk not in {"high", "critical"}:
             continue
         independent = set(args["delivered_review_families"]) - set(args["primary_author_families"]) - {"", "unknown"}
-        waived = risk == "high" and bool(args.get("safety_override_reason", "").strip())
-        if (len(independent) < (1 if waived else 2) or not args["full_verify_passed"]
-                or any(v != "pass" for v in args["review_verdicts"])):
-            assert not result.allowed, (risk, independent, args["review_verdicts"])
+        if len(independent) == 1 and args["full_verify_passed"] and args["review_verdicts"] == ["pass"]:
+            assert result.allowed == (risk == "high")
             challenged.add(risk)
     assert challenged == {"high", "critical"}
     assert any(r.raw_verdict.lower() in {"pass", "approve"} and r.effective_verdict == "unverified" for _, r in evidence)

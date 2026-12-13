@@ -48,7 +48,7 @@ from oh_bros.discovery.engine import DiscoveryEngine
 from oh_bros.paths import OhBrosPaths, ensure_dirs, resolve_paths
 from oh_bros.routing.circuit_breaker import CircuitBreakerManager
 from oh_bros.routing.router import Router
-from oh_bros.storage.artifacts import MCP_MAX_BYTES
+from oh_bros.storage.artifacts import ARTIFACT_MAX_BYTES, MCP_MAX_BYTES
 from oh_bros.storage.sqlite_ledger import ConflictError, Ledger
 
 IS_WINDOWS = os.name == "nt"
@@ -1105,7 +1105,7 @@ def test_artifact_blocks_sensitive_files_and_keeps_escape_heavy_pages(oh_env: Oh
     seen = 0
     while offset is not None:
         raw = mcp_server.oh_bros_artifact(str(heavy), offset=offset, limit=3200)
-        assert _nbytes(raw) <= MCP_MAX_BYTES
+        assert _nbytes(raw) <= ARTIFACT_MAX_BYTES
         page = json.loads(raw)
         assert page["ok"] is True and page["content"], page
         seen += page["bytes_read"]

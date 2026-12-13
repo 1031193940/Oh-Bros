@@ -140,7 +140,9 @@ def test_p0_blind_review_batches_reverse_caller_git_reads(git_repo, monkeypatch)
     ledger.set_run_integration_info(RUN, worktree=str(root))
 
     calls = _record_git_spawns(monkeypatch)
-    pack = review.build_blind_review_pack(RUN, target="integration", ledger=ledger, paths=paths)
+    pack = review.build_blind_review_pack(
+        RUN, target="integration", ledger=ledger, paths=paths, include_callers_and_tests=True,
+    )
     text = pack.pack_path.read_text(encoding="utf-8")
 
     caller_files = [f"src/callers/c{index:02d}.py" for index in range(TOTAL_CALLERS)]
@@ -199,7 +201,7 @@ def test_build_context_propagates_enumeration_truncation(
     monkeypatch.setattr(review, "_read_context_text_git", lambda *a, **kw: (None, False))
     patch = "@@ -1,2 +1,2 @@\n def f():\n-    return 1\n+    return 2\n"
     assert review._build_self_contained_context(
-        tmp_path, [("core.py", patch)], git_ref="HEAD",
+        tmp_path, [("core.py", patch)], git_ref="HEAD", include_callers_and_tests=True,
     ) == ("", 0, True)
 
 

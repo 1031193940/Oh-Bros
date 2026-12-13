@@ -237,8 +237,8 @@ def _complete_integration_review(
 # ── Finding 1: integrator release gate honors ratcheted risk & delivery gate ──
 
 
-def test_integrator_release_gate_enforces_ratcheted_low_to_high_and_override(env_repo: Path) -> None:
-    """A LOW task ratcheted to HIGH via S1 MUST be strict=True and require 2 independent families."""
+def test_integrator_release_gate_enforces_ratcheted_low_to_high(env_repo: Path) -> None:
+    """A LOW task ratcheted to HIGH via S1 needs one independent passing review."""
     script = (
         "from pathlib import Path\n"
         "Path('pkg/auth.py').write_text(\"TOKEN = 'rotated'\\n\", encoding='utf-8')\n"
@@ -251,26 +251,18 @@ def test_integrator_release_gate_enforces_ratcheted_low_to_high_and_override(env
     gate = integrator._evaluate_release_gate(_db().get_run(RUN), run_dir, _db())
     assert gate["strict"] is True
     assert gate["risk_effective_final"] == "high"
-    assert gate["required_review_families"] == 2
+    assert gate["required_review_families"] == 1
     assert gate["delivery_gate"]["allowed"] is False
 
     # 0 reviews: blocked even with override_reason on HIGH!
     res0 = integrator.apply_run_to_main(RUN, mode="apply", ledger=_db(), override_reason=REASON)
     assert res0["ok"] is False and res0["error"] == "release_gate_blocked"
 
-    # 1 independent passing review: blocked without override, allowed with override (waiving 2nd family only).
-    # The ratcheted LOW->HIGH write only touched `pkg/auth.py`, so both reviewers must cite that target.
+    # One independent passing review citing `pkg/auth.py` unlocks apply without an override.
     _complete_integration_review(
-        env_repo, key="rev-1", agent="native:research",
-        report_body="Inspected pkg/auth.py:1.\nVerdict: pass",
-    )
-    res1_no_ov = integrator.apply_run_to_main(RUN, mode="apply", ledger=_db())
-    assert res1_no_ov["ok"] is False and res1_no_ov["error"] == "release_gate_blocked"
-    assert "insufficient_independent_reviews" in res1_no_ov["reasons"]
-
-    # 2nd independent passing review unlocks apply without override.
-    _complete_integration_review(
-        env_repo, key="rev-2", agent="reader-ds",
+        env_repo,
+        key="rev-1",
+        agent="native:research",
         report_body="Inspected pkg/auth.py:1.\nVerdict: pass",
     )
     gate2 = integrator._evaluate_release_gate(_db().get_run(RUN), run_dir, _db())
@@ -280,13 +272,10 @@ def test_integrator_release_gate_enforces_ratcheted_low_to_high_and_override(env
     assert res2["ok"] is True
 
 
-def test_integrator_high_override_waives_only_second_family(env_repo: Path) -> None:
+def test_integrator_high_apply_records_supplied_override(env_repo: Path) -> None:
     """HIGH with 1 independent passing review + override_reason succeeds and audits the override."""
     _land_write(env_repo, key="high-one", risk="high", write_scope=["pkg/amount.py"])
     _complete_integration_review(env_repo, key="rev-ds", agent="reader-ds")
-    blocked = integrator.apply_run_to_main(RUN, mode="apply", ledger=_db())
-    assert blocked["ok"] is False and blocked["error"] == "release_gate_blocked"
-
     allowed = integrator.apply_run_to_main(RUN, mode="apply", ledger=_db(), override_reason=REASON)
     assert allowed["ok"] is True
     assert _db().get_run(RUN)["apply_override_reason"] == REASON
@@ -480,7 +469,7 @@ def test_evaluate_early_stop_normalizes_family_casing() -> None:
             ReviewerOutcome(agent_id="cli-a", family="OpenAI", review_text=pass_text),
             ReviewerOutcome(agent_id="cli-b", family="openai", review_text=pass_text),
         ],
-        risk_effective=RiskLevel.HIGH,
+        risk_effective=RiskLevel.CRITICAL,
     )
     assert decision.action == "continue"
     assert decision.verified_pass_families == ["openai"]
@@ -723,8 +712,9 @@ def test_runner_persists_round1_t5_even_when_inner_heal_passes_round2(
     assert any(ev["trigger_id"] == "T5" and ev["new_risk"] == "medium" for ev in _db().get_risk_ratchet(tid))
 
 
+@pytest.mark.parametrize("max_files,trigger", [(1, "T2"), (None, "T3")])
 def test_runner_ratchets_reverted_out_of_scope_public_api_edit(
-    env_repo: Path, monkeypatch: pytest.MonkeyPatch
+    env_repo: Path, monkeypatch: pytest.MonkeyPatch, max_files: int | None, trigger: str
 ) -> None:
     """Out-of-scope public API edit auto-reverted by scope guard MUST still trigger A1 -> HIGH & T2/T3."""
     codex_writer = _agent("codex-writer", "openai", adapter="codex")
@@ -785,7 +775,7 @@ def test_runner_ratchets_reverted_out_of_scope_public_api_edit(
             write_scope=["pkg/amount.py"],
             depends_on=[tid_a1],
             acceptance_criteria=[check],
-            max_changed_files=1,
+            max_changed_files=max_files,
             max_changed_lines=2,
             max_inner_heal=0,
         )
@@ -797,8 +787,8 @@ def test_runner_ratchets_reverted_out_of_scope_public_api_edit(
     _query("UPDATE tasks SET depends_on_json='[]' WHERE task_id=?", (tid_t23,))
     res_t23 = runner.execute_task(tid_t23)
     triggers_t23 = {ev["trigger_id"] for ev in _db().get_risk_ratchet(tid_t23)}
-    assert {"T1", "T2", "T3"} <= triggers_t23, triggers_t23
-    assert res_t23.observed.risk_effective == "critical"
+    assert {"T1", trigger} <= triggers_t23, triggers_t23
+    assert res_t23.observed.risk_effective == "high"
 
 
 # ── Finding 6: persisted triage snapshot prevents post-prepare drift ─────────
@@ -897,7 +887,8 @@ def test_r2_blocker1_runner_records_true_routed_family_and_integrator_never_doub
     env_repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Two gateway agents wrapping the same model family C MUST count as 1 family, NEVER 2."""
-    _land_write(env_repo, key="high-gw", risk="high", write_scope=["pkg/amount.py"])
+    tid = _land_write(env_repo, key="gateway-task", risk="high", write_scope=["pkg/amount.py"])
+    _db().append_risk_ratchet(RUN, tid, "T7", "high", "critical", detail="test tampering")
 
     gw1 = _agent("gw-alpha", "gateway-alpha", tiers=("flagship",), option_families=("anthropic",), adapter="codex")
     gw2 = _agent("gw-beta", "gateway-beta", tiers=("flagship",), option_families=("anthropic",), adapter="codex")
@@ -1293,6 +1284,7 @@ def test_r2_high5b_runner_stops_inner_heal_when_ratcheted_to_critical_below_xhig
         ])
 
     def fake_verify(**kwargs):
+        _db().append_risk_ratchet(RUN, tid, "T6", "high", "critical", detail="HEAD moved during verification")
         return verifier.VerificationSummary(
             all_passed=False,
             checks=[
@@ -1307,7 +1299,7 @@ def test_r2_high5b_runner_stops_inner_heal_when_ratcheted_to_critical_below_xhig
     monkeypatch.setattr(runner, "verify_with_frozen_overlay", fake_verify)
 
     res = runner.execute_task(tid)
-    # T5 escalated HIGH -> CRITICAL on round 1 while effort="high" < "xhigh": MUST NOT run round 2!
+    # T6 escalated HIGH -> CRITICAL on round 1 while effort="high" < "xhigh": MUST NOT run round 2!
     assert rounds["n"] == 1
     assert res.state == TaskState.FAILED
     assert res.observed.inner_heal_rounds == 0
@@ -1655,6 +1647,7 @@ def test_r3_4_runner_blocks_critical_inner_heal_when_routed_effort_empty_despite
         ])
 
     def fake_verify(**kwargs):
+        _db().append_risk_ratchet(RUN, tid, "T6", "high", "critical", detail="HEAD moved during verification")
         return verifier.VerificationSummary(
             all_passed=False,
             checks=[
@@ -1669,7 +1662,7 @@ def test_r3_4_runner_blocks_critical_inner_heal_when_routed_effort_empty_despite
     monkeypatch.setattr(runner, "verify_with_frozen_overlay", fake_verify)
 
     res = runner.execute_task(tid)
-    # T5 escalated HIGH -> CRITICAL on round 1 while persisted task_row.effort is NULL -> MUST NOT inner-heal!
+    # T6 escalated HIGH -> CRITICAL on round 1 while persisted task_row.effort is NULL -> MUST NOT inner-heal!
     assert rounds["n"] == 1
     assert res.state == TaskState.FAILED
     assert res.observed.inner_heal_rounds == 0

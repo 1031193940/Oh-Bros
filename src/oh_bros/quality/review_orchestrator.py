@@ -3,7 +3,7 @@
 The orchestrator is deliberately deterministic and provider-agnostic: it plans dispatch across
 independent model *families*, enforces an evidence floor on reviewer verdicts, and decides when a
 running review cohort may be cancelled or approved.  A shallow ``pass`` (no inspected path, or a
-truncated diff with zero tool use) is always downgraded to ``unverified`` and can never approve a
+truncated diff with zero tool use on an event-reporting adapter) is downgraded to ``unverified`` and can never approve a
 task or cancel a peer reviewer.
 """
 
@@ -29,7 +29,7 @@ from oh_bros.contracts import (
     RiskLevel,
 )
 from oh_bros.quality.blind_review import _sanitize_text
-from oh_bros.quality.report_parser import _mask_fenced_blocks, extract_review_verdict
+from oh_bros.quality.report_parser import _mask_fenced_blocks, extract_review_verdict, parse_claimed_report
 from oh_bros.routing.lanes import LanePlan, ProcessLane
 from oh_bros.routing.ratchet import evaluate_diff_ast_ratchet
 
@@ -342,6 +342,15 @@ def _concrete_high_or_blocker(review_text: str) -> bool:
             continue
         if _has_substantive_evidence(line):
             return True
+    for finding in parse_claimed_report(review_text).findings:
+        if finding.severity.casefold() in {"blocker", "high"}:
+            evidence = f"{finding.location} {finding.detail}"
+            # Parsed findings already bind the severity to this bullet's own description.
+            # Accept prose in the reviewer's language, excluding bare paths and field labels.
+            description = _PATH_RE.sub("", finding.detail)
+            description = re.sub(r"\b(?:location|path|evidence)\s*:", "", description, flags=re.I)
+            if _cited_paths(evidence) and re.search(r"[^\W\d_]", description):
+                return True
     return False
 
 
@@ -580,6 +589,7 @@ def evaluate_review_evidence(
     omitted_files: Sequence[str] | None = None,
     read_files: Sequence[str] | None = None,
     expected_root: str | Sequence[str] | None = None,
+    supports_tool_events: bool = True,
 ) -> ReviewEvidenceCheck:
     """Parse a reviewer verdict and enforce inspected-path, coverage and diff-visibility floors."""
     raw_verdict = _parse_raw_verdict(review_text)
@@ -592,7 +602,7 @@ def evaluate_review_evidence(
     trusted_reads = _trusted_read_paths(read_files, expected_root)
 
     if concrete:
-        reasons.append("concrete high/blocker finding cites a path with a line and substantive evidence")
+        reasons.append("concrete high/blocker finding cites a path with substantive evidence")
         effective: Literal["pass", "fail", "unverified"] = "fail"
         evidence_ok = True
     elif raw_verdict in _PASS_RAW:
@@ -618,7 +628,7 @@ def evaluate_review_evidence(
                     coverage_ok = False
                     uncovered_diff_files = sorted(set(uncovered_diff_files) | set(missing_omitted))
                     reasons.append("pass verdict on truncated diff did not read required omitted files")
-            elif tool_use_count == 0 and not trusted_reads:
+            elif supports_tool_events and tool_use_count == 0 and not trusted_reads:
                 # Legacy callers (`omitted_files is None`) and truncated-only-on-P2/P3 packs keep
                 # the original zero-evidence guard: a pass on a clipped diff needs some evidence.
                 # The root-filtered receipts are used so an out-of-root host read can never pose as
@@ -714,7 +724,7 @@ def evaluate_early_stop(
 
     verified = _verified_pass_families(completed)
     unverified = _unverified_families(completed)
-    required = 2 if risk in (RiskLevel.HIGH, RiskLevel.CRITICAL) else 1
+    required = 2 if risk == RiskLevel.CRITICAL else 1
     incomplete_blocking = [outcome for outcome in outcomes if outcome.blocking and not outcome.completed]
     completed_failures = [outcome for outcome, check in completed if check.effective_verdict == "fail"]
 
@@ -977,7 +987,7 @@ def build_delta_rereview_pack(
     *,
     prior_findings: Sequence[str],
     delta_diff: str,
-    cumulative_hunks: str,
+    cumulative_hunks: str | None,
     regression_proof: str,
     max_chars: int = 64_000,
 ) -> str:
@@ -986,7 +996,6 @@ def build_delta_rereview_pack(
     findings_text = _sanitize_text(findings_body)
     proof_text = _sanitize_text(regression_proof.strip()) or "(no regression proof supplied)"
     delta_text = _sanitize_text(delta_diff.strip()) or "(empty delta)"
-    cumulative_text = _sanitize_text(cumulative_hunks.strip()) or "(empty cumulative diff)"
 
     essential = "\n".join([
         "# Delta Re-Review Pack (fresh stateless session)",
@@ -1005,9 +1014,14 @@ def build_delta_rereview_pack(
     ])
     cum_prefix = "## Cumulative Hunks (`base..HEAD`)\n```diff\n"
     cum_suffix = "\n```\n"
-    full = f"{essential}\n{cum_prefix}{cumulative_text}{cum_suffix}"
-
     limit = max(0, int(max_chars))
+    if cumulative_hunks is None:
+        if len(essential) <= limit:
+            return essential
+        marker = "\n" + _TRUNCATED_MARKER
+        return essential[:max(0, limit - len(marker))] + marker[:limit]
+    cumulative_text = _sanitize_text(cumulative_hunks.strip()) or "(empty cumulative diff)"
+    full = f"{essential}\n{cum_prefix}{cumulative_text}{cum_suffix}"
     if len(full) <= limit:
         return full
     if limit == 0:

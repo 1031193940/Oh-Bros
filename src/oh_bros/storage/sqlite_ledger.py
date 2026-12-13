@@ -179,7 +179,9 @@ CREATE TABLE IF NOT EXISTS telemetry (
     tool_degraded INTEGER NOT NULL DEFAULT 0,
     failure_kind TEXT NOT NULL DEFAULT 'none',
     duration_s REAL NOT NULL DEFAULT 0.0,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    cached_input_tokens INTEGER,
+    reasoning_output_tokens INTEGER
 );
 
 CREATE INDEX IF NOT EXISTS idx_telemetry_agent_role ON telemetry(agent_id, role);
@@ -357,6 +359,9 @@ _COLUMN_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ("telemetry", "tool_use_count", "INTEGER NOT NULL DEFAULT 0"),
     ("telemetry", "input_tokens", "INTEGER"),
     ("telemetry", "output_tokens", "INTEGER"),
+    # Wave 1B token accounting detail; deliberately does not bump SCHEMA_VERSION.
+    ("telemetry", "cached_input_tokens", "INTEGER"),
+    ("telemetry", "reasoning_output_tokens", "INTEGER"),
 )
 
 _RISK_RANK: dict[str, int] = {
@@ -2039,8 +2044,9 @@ class Ledger:
                 INSERT INTO telemetry(
                     agent_id, family, role, model, effort, attempt,
                     succeeded, scope_violated, tool_degraded, failure_kind, duration_s, created_at,
-                    task_id, run_id, tool_use_count, input_tokens, output_tokens
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    task_id, run_id, tool_use_count, input_tokens, output_tokens,
+                    cached_input_tokens, reasoning_output_tokens
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     result.observed.agent_id,
@@ -2060,6 +2066,8 @@ class Ledger:
                     int(result.observed.tool_use_count or 0),
                     result.observed.input_tokens,
                     result.observed.output_tokens,
+                    result.observed.cached_input_tokens,
+                    result.observed.reasoning_output_tokens,
                 ),
             )
             if phase_timings:
@@ -2653,6 +2661,64 @@ class Ledger:
             groups = conn.execute(f"SELECT agent_id, family, {stats} FROM telemetry GROUP BY agent_id, family ORDER BY agent_id, family")
             recent = conn.execute("SELECT * FROM telemetry ORDER BY id DESC LIMIT ?", (max(0, limit_recent),))
             return {"by_agent": [dict(row) for row in groups], "recent": [dict(row) for row in recent], "totals": dict(totals)}
+
+    def record_telemetry(
+        self,
+        *,
+        agent_id: str,
+        family: str,
+        role: str,
+        attempt: int = 0,
+        succeeded: bool = False,
+        model: str | None = None,
+        effort: str | None = None,
+        scope_violated: bool = False,
+        tool_degraded: bool = False,
+        failure_kind: str | FailureKind = FailureKind.NONE,
+        duration_s: float = 0.0,
+        created_at: str | None = None,
+        task_id: str = "",
+        run_id: str = "",
+        tool_use_count: int = 0,
+        input_tokens: int | None = None,
+        output_tokens: int | None = None,
+        cached_input_tokens: int | None = None,
+        reasoning_output_tokens: int | None = None,
+    ) -> None:
+        """Append one telemetry row for callers that do not have a full ``TaskExecutionResult``."""
+        kind = failure_kind.value if isinstance(failure_kind, FailureKind) else str(failure_kind)
+        with self._tx(immediate=True) as conn:
+            conn.execute(
+                """
+                INSERT INTO telemetry(
+                    agent_id, family, role, model, effort, attempt,
+                    succeeded, scope_violated, tool_degraded, failure_kind, duration_s, created_at,
+                    task_id, run_id, tool_use_count, input_tokens, output_tokens,
+                    cached_input_tokens, reasoning_output_tokens
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    agent_id,
+                    family,
+                    role,
+                    model,
+                    effort,
+                    attempt,
+                    1 if succeeded else 0,
+                    1 if scope_violated else 0,
+                    1 if tool_degraded else 0,
+                    kind,
+                    float(duration_s),
+                    created_at or utc_now_iso(),
+                    task_id,
+                    run_id,
+                    int(tool_use_count or 0),
+                    input_tokens,
+                    output_tokens,
+                    cached_input_tokens,
+                    reasoning_output_tokens,
+                ),
+            )
 
     def get_scorecard(self, agent_id: str) -> dict[str, Any]:
         conn = self._connect()
@@ -3256,8 +3322,9 @@ class Ledger:
                 INSERT INTO telemetry(
                     agent_id, family, role, model, effort, attempt,
                     succeeded, scope_violated, tool_degraded, failure_kind, duration_s, created_at,
-                    task_id, run_id, tool_use_count, input_tokens, output_tokens
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?)
+                    task_id, run_id, tool_use_count, input_tokens, output_tokens,
+                    cached_input_tokens, reasoning_output_tokens
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     result_fixed.observed.agent_id,
@@ -3276,6 +3343,8 @@ class Ledger:
                     int(result_fixed.observed.tool_use_count or 0),
                     result_fixed.observed.input_tokens,
                     result_fixed.observed.output_tokens,
+                    result_fixed.observed.cached_input_tokens,
+                    result_fixed.observed.reasoning_output_tokens,
                 ),
             )
             if task["role"] == TaskRole.VERIFY_REVIEW.value and result_fixed.state == TaskState.SUCCEEDED:

@@ -941,6 +941,15 @@ def test_f8_benchmark1_live_fixture_runnable_and_validity_gate(
 def test_f9_benchmark1_offline_emits_and_enforces_discovery_call_reduction(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # Wave 2B makes noisy regex callers opt-in, so this benchmark explicitly requests them.
+    benchmark_build = bench.context_pack_mod.build_context_pack
+
+    @wraps(benchmark_build)
+    def _with_callers(**kw: Any) -> ContextPack:
+        kw.setdefault("include_callers", True)
+        return benchmark_build(**kw)
+
+    monkeypatch.setattr(bench.context_pack_mod, "build_context_pack", _with_callers)
     report = bench.run_benchmark1_suite(live=False)
     assert report["ok"] is True
     cp = report["context_pack"]
@@ -1966,6 +1975,7 @@ def test_r4_benchmark1_multi_package_fixture_and_clean_arm_instructions(tmp_path
         brief=brief,
         contract=ProjectContract(),
         all_checks=[check],
+        include_callers=True,
     )
     for expected_inc in (
         "src/pricing.py",

@@ -489,6 +489,7 @@ def test_config_get_preview_and_save(env):
     got = call("oh_bros_ui_config_get")
     assert got["preferences"]["raw_yaml"] == prefs_text and got["preferences"]["parsed"] == {"routing": {"preset": "no_fast"}}
     assert got["preferences"]["routing_policy"]["min_tier"] == "workhorse" and got["preferences"]["error"] is None
+    assert got["presets"]["no_fast"] == {"min_tier": "workhorse", "min_effort": None}
     assert got["machine"]["parsed"] == {"sandbox": {"per_agent": {"codex": "native"}}}
     assert got["machine"]["has_active_unconfined_workers"] is False and got["machine"]["active_unconfined_task_ids"] == []
     assert got["presets"]["flagship"]["min_tier"] == "flagship" and got["machine_path"] == str(machine)

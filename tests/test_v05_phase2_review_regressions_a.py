@@ -151,7 +151,8 @@ def test_delivery_gate_bare_string_is_one_family():
     )
     assert gate.delivered_review_families == 0
     assert not gate.allowed
-    assert any("requires 2 independent review families" in item for item in gate.missing_requirements)
+    assert gate.required_review_families == 1
+    assert "requires 1 independent review family, delivered 0" in gate.missing_requirements
 
     medium = check_delivery_gate(
         risk_effective_final=RiskLevel.MEDIUM,
@@ -264,7 +265,7 @@ def test_a4_bare_except_with_trailing_comment(except_line):
 def test_s1_sensitive_directory_segments_and_bracket_globs(path):
     from oh_bros.routing.triage import triage_task_brief
 
-    result = triage_task_brief(brief(write_scope=[path]))
+    result = triage_task_brief(brief(access="write", write_scope=[path]))
     assert result.risk_static == RiskLevel.HIGH
     assert any(signal.signal_id == "S1" for signal in result.signals)
 
@@ -518,7 +519,7 @@ def test_caller_truncation_is_reported(tmp_path):
     assert found and truncated and len(found) == blind._MAX_CONTEXT_CALLERS_PER_SYMBOL
 
     rendered, _, context_truncated = blind._build_self_contained_context(
-        root, [("pkg/mod.py", patch)],
+        root, [("pkg/mod.py", patch)], include_callers_and_tests=True,
     )
     assert rendered and context_truncated
 
@@ -537,7 +538,9 @@ def test_pack_header_exposes_caller_truncation(paths, tmp_path):
     put(repo, "caller.py", "".join(f"value_{i} = target({i})\n" for i in range(130)))
     ledger = ledger_for(paths)
     ledger.ensure_run("caller-cap", str(repo))
-    pack = blind.build_blind_review_pack("caller-cap", target="workspace_diff", ledger=ledger, paths=paths)
+    pack = blind.build_blind_review_pack(
+        "caller-cap", target="workspace_diff", ledger=ledger, paths=paths, include_callers_and_tests=True
+    )
     assert pack.context_truncated
     assert "context_truncated: true" in pack.pack_path.read_text(encoding="utf-8")
 
@@ -676,7 +679,7 @@ def test_a5_single_file_hunk_uses_changed_files_fallback():
 def test_s1_unwraps_bracket_glob_before_migrations_directory_check():
     from oh_bros.routing.triage import triage_task_brief
 
-    result = triage_task_brief(brief(write_scope=["src/[m]igrations/001.py"]))
+    result = triage_task_brief(brief(access="write", write_scope=["src/[m]igrations/001.py"]))
     assert result.risk_static == RiskLevel.HIGH
     assert any(signal.signal_id == "S1" for signal in result.signals)
 

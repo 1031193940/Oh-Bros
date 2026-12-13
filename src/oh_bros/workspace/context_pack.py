@@ -477,7 +477,7 @@ def _git_dirty_paths(work_dir: Path) -> tuple[list[str], bool]:
 def _compute_pack_id(
     *, project_root: Path, commit_or_fp: str, write_scope: Sequence[str], files: Sequence[str],
     grading_checks: list[dict[str, Any]], baseline_map: Mapping[str, Any], max_chars: int, max_lines_per_file: int,
-    allowed_paths: Sequence[str] | None = None,
+    include_callers: bool = False, allowed_paths: Sequence[str] | None = None,
 ) -> str:
     try:
         repo_norm = str(project_root.resolve())
@@ -493,6 +493,7 @@ def _compute_pack_id(
         "baseline": baseline_map,
         "max_chars": int(max_chars),
         "max_lines_per_file": int(max_lines_per_file),
+        "include_callers": bool(include_callers),
     }
     if allowed_paths:
         payload["allowed_paths"] = sorted({normalize_pattern(p) for p in allowed_paths})
@@ -582,12 +583,32 @@ def _scan_one_hop_callers(
     return sorted(callers, key=lambda c: (c["symbol"], c["file"], c["line"]))
 
 
-def _format_file_body(rel: str, text: str, max_lines: int) -> tuple[str, bool]:
+def _format_file_body(
+    rel: str,
+    text: str,
+    max_lines: int,
+    symbols: Sequence[Mapping[str, Any]] | None = None,
+) -> tuple[str, bool]:
+    """Render small files in full and large files as a compact line-count + symbol outline."""
     lines = text.splitlines()
     limit = max(1, int(max_lines))
-    trimmed = len(lines) > limit
-    body = "\n".join(lines[:limit]) + (f"\n# ... [truncated {len(lines) - limit} more lines]" if trimmed else "")
-    return f"#### `{rel}`\n```{Path(rel).suffix.lstrip('.').lower()}\n{body}\n```", trimmed
+    lang = Path(rel).suffix.lstrip(".").lower()
+    if len(lines) <= limit:
+        body = "\n".join(lines)
+        return f"#### `{rel}`\n```{lang}\n{body}\n```", False
+
+    signatures = [
+        str(sym.get("signature") or "").strip()
+        for sym in (symbols or [])
+        if str(sym.get("file") or "") == rel and str(sym.get("signature") or "").strip()
+    ]
+    outline = [
+        f"#### `{rel}`",
+        f"`{len(lines)} lines` — compact outline (body omitted to keep the prompt small; use Read/Grep for exact ranges).",
+    ]
+    if signatures:
+        outline.extend([f"```{lang}", *signatures, "```"])
+    return "\n".join(outline), True
 
 
 def _render_sections(
@@ -628,7 +649,7 @@ def _render_sections(
         if group:
             blocks = [heading]
             for rel, text in group:
-                block, trimmed = _format_file_body(rel, text, max_lines_per_file)
+                block, trimmed = _format_file_body(rel, text, max_lines_per_file, symbol_definitions)
                 truncated = truncated or trimmed
                 blocks.append(block)
             sections.append("\n\n".join(blocks))
@@ -726,13 +747,14 @@ def _resolve_pack_files(
 def build_context_pack(
     *, work_dir: Path, project_root: Path, base_commit: str | None, brief: TaskBrief, contract: ProjectContract,
     all_checks: Sequence[AcceptanceCriterion] | None = None, baseline_map: Mapping[str, Mapping[str, Any]] | None = None,
-    cache_dir: Path | None = None, max_chars: int = 80_000, max_lines_per_file: int = 400,
-    allowed_paths: Sequence[str] | None = None, assume_clean: bool = False,
+    cache_dir: Path | None = None, max_chars: int = 20_000, max_lines_per_file: int = 120,
+    allowed_paths: Sequence[str] | None = None, assume_clean: bool = False, include_callers: bool = False,
 ) -> ContextPack:
     """Build or fetch a deterministic, content-addressed `ContextPack` for `brief`.
 
     `assume_clean=True` asserts (from a trusted caller) that `base_commit` is checked out clean, skipping the
-    `git status` probe entirely; it is ignored when no base commit is supplied.
+    `git status` probe entirely; it is ignored when no base commit is supplied. One-hop caller extraction is
+    opt-in because the regex scan is both expensive and noisy; explicit callers can pass `include_callers=True`.
     """
     _ = contract
     work_resolved = work_dir.resolve()
@@ -762,13 +784,13 @@ def build_context_pack(
             fingerprint = _content_fingerprint(work_dir, work_resolved, [*dirty_paths, *ws_files, *extra_files])
             commit_or_fp = f"{base_commit}:dirty:{fingerprint}"
         else:
-            callers = caller_files(walk_cache)
+            callers = caller_files(walk_cache) if include_callers else []
             commit_or_fp = _content_fingerprint(work_dir, work_resolved, [*ws_files, *extra_files, *callers])
 
     pack_id = _compute_pack_id(
         project_root=project_root, commit_or_fp=commit_or_fp, write_scope=brief.write_scope, files=brief.files,
         grading_checks=grading_checks, baseline_map=baseline_dict, max_chars=max_chars, max_lines_per_file=max_lines_per_file,
-        allowed_paths=scope,
+        include_callers=include_callers, allowed_paths=scope,
     )
     if cache_dir is not None:
         cache_path = cache_dir / f"{pack_id}.json"
@@ -795,7 +817,9 @@ def build_context_pack(
         [d for rel in included_files if rel in file_texts for d in _extract_symbols(rel, file_texts[rel])],
         key=lambda d: (d["file"], d["line"], d["name"]),
     )
-    if callers is None:
+    if not include_callers:
+        callers = []
+    elif callers is None:
         callers = caller_files(walk_cache) if symbol_definitions else []
     symbol_callers = _scan_one_hop_callers(work_dir, work_resolved, symbol_definitions, callers)
     rendered, truncated = _render_sections(

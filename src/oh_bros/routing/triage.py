@@ -42,7 +42,7 @@ _SENSITIVE_GLOBS = (
 )
 
 _CONTRACT_CHANGE_RE = re.compile(
-    r"\b(?:public\s+api|api\s+schema|schema|migrations?|proto(?:col)?|contracts?)\b",
+    r"\b(?:public\s+api|api\s+schema|schema|migrations?|proto(?:col)?)\b",
     re.IGNORECASE,
 )
 _CONCURRENCY_EN_RE = re.compile(
@@ -193,32 +193,34 @@ def triage_task_brief(
         ))
         risk_static = _max_risk(risk_static, risk)
 
-    sensitive = sorted({_normalize(path) for path in scope if _is_sensitive_path(_normalize(path))})
-    if sensitive:
-        add("S1", RiskLevel.HIGH, "Sensitive path is inside the write scope.", evidence=", ".join(sensitive[:5]))
+    if brief.access == AccessMode.WRITE:
+        sensitive = sorted({_normalize(path) for path in scope if _is_sensitive_path(_normalize(path))})
+        if sensitive:
+            add("S1", RiskLevel.HIGH, "Sensitive path is inside the write scope.", evidence=", ".join(sensitive[:5]))
 
-    if brief.allow_dependency_changes or _CONTRACT_CHANGE_RE.search(text):
-        add("S2", RiskLevel.HIGH, "Contract, schema or dependency change requested.", evidence=brief.goal[:120])
+        contract_change = brief.allow_dependency_changes or bool(_CONTRACT_CHANGE_RE.search(text))
+        if contract_change:
+            add("S2", RiskLevel.HIGH, "Contract, schema or dependency change requested.", evidence=brief.goal[:120])
 
-    concurrent = bool(_CONCURRENCY_EN_RE.search(f"{text}\n{brief.extra_instructions}")) or any(
-        token in f"{text}\n{brief.extra_instructions}" for token in _CONCURRENCY_ZH
-    )
-    if concurrent:
-        elevated = bool(sensitive) or brief.allow_dependency_changes or bool(_CONTRACT_CHANGE_RE.search(text))
-        add(
-            "S3",
-            RiskLevel.HIGH if elevated else RiskLevel.MEDIUM,
-            "Concurrency/transaction keywords detected." + (" Combined with S1/S2." if elevated else ""),
+        concurrent = bool(_CONCURRENCY_EN_RE.search(f"{text}\n{brief.extra_instructions}")) or any(
+            token in f"{text}\n{brief.extra_instructions}" for token in _CONCURRENCY_ZH
         )
+        if concurrent:
+            elevated = bool(sensitive) or contract_change
+            add(
+                "S3",
+                RiskLevel.HIGH if elevated else RiskLevel.MEDIUM,
+                "Concurrency/transaction keywords detected." + (" Combined with S1/S2." if elevated else ""),
+            )
 
-    blast_risk, blast_evidence = _blast_radius(scope)
-    if blast_risk is not None:
-        add("S4", blast_risk, "Write scope blast radius exceeds the lane budget.", evidence=blast_evidence)
+        blast_risk, blast_evidence = _blast_radius(scope)
+        if blast_risk is not None:
+            add("S4", blast_risk, "Write scope blast radius exceeds the lane budget.", evidence=blast_evidence)
 
-    if brief.access == AccessMode.WRITE and not _has_effective_checks(brief, contract):
-        add("S5", RiskLevel.MEDIUM, "Write task has no effective acceptance checks.")
+        if not _has_effective_checks(brief, contract):
+            add("S5", RiskLevel.MEDIUM, "Write task has no effective acceptance checks.")
 
-    if project_root is not None:
+    if brief.access == AccessMode.WRITE and project_root is not None:
         missing_target = False
         test_covered = any(_is_test_path(path) for path in [*brief.write_scope, *brief.frozen_paths])
         for raw_path in brief.write_scope:

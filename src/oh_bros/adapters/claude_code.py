@@ -25,8 +25,35 @@ def _tool_result_text(content: Any) -> str | None:
     return None
 
 
+def _int_or_none(value: Any) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _claude_usage(raw: Any) -> tuple[int | None, int | None, int | None, int | None]:
+    """Return ``(input_total, cached_input, output_total, reasoning_output)`` from Claude usage."""
+    if not isinstance(raw, dict):
+        return None, None, None, None
+    uncached = _int_or_none(raw.get("input_tokens"))
+    cache_read = _int_or_none(raw.get("cache_read_input_tokens"))
+    cache_write = _int_or_none(raw.get("cache_creation_input_tokens"))
+    output = _int_or_none(raw.get("output_tokens"))
+    reasoning = _int_or_none(raw.get("reasoning_output_tokens"))
+    # Claude reports uncached input separately from cache reads/writes; the contract wants the total.
+    total_in = (
+        (uncached or 0) + (cache_read or 0) + (cache_write or 0)
+        if uncached is not None or cache_read is not None or cache_write is not None
+        else None
+    )
+    return total_in, cache_read, output, reasoning
+
+
 class ClaudeCodeAdapter:
     agent_id = "claude-code"
+
+    def __init__(self) -> None:
+        # Stateless by design: `runner._extract_round_usage` deduplicates per round, so no
+        # cross-round/instance state can leak between resumed sessions.
+        pass
 
     def build_invocation(
         self,
@@ -101,7 +128,7 @@ class ClaudeCodeAdapter:
             notes=notes,
         )
 
-    def parse_event_line(self, line: str) -> NormalizedEvent | None:
+    def parse_event_line(self, line: str) -> NormalizedEvent | list[NormalizedEvent] | None:
         s = line.strip()
         if not s or not s.startswith("{"):
             return None
@@ -121,26 +148,51 @@ class ClaudeCodeAdapter:
         if ev_type == "result":
             res_text = obj.get("result")
             is_err = bool(obj.get("is_error"))
+            usage_raw = obj.get("usage")
+            if not isinstance(usage_raw, dict):
+                msg = obj.get("message")
+                usage_raw = msg.get("usage") if isinstance(msg, dict) else None
+            # Emit normalized usage unconditionally; the runner deduplicates it against assistant
+            # usage within the same round, so no state is needed here.
+            total_in, cached_in, total_out, reasoning_out = _claude_usage(usage_raw)
             return NormalizedEvent(
                 kind="error" if is_err else "final",
                 session_id=str(sid) if sid else None,
                 text=str(res_text) if isinstance(res_text, str) else None,
                 raw=obj,
+                input_tokens=total_in,
+                cached_input_tokens=cached_in,
+                output_tokens=total_out,
+                reasoning_output_tokens=reasoning_out,
             )
 
         if ev_type == "assistant":
             msg = obj.get("message", {})
             content = msg.get("content", []) if isinstance(msg, dict) else []
+            usage_raw = msg.get("usage") if isinstance(msg, dict) else None
+            total_in, cached_in, total_out, reasoning_out = _claude_usage(usage_raw)
             if isinstance(content, list):
-                for block in content:
-                    if isinstance(block, dict) and block.get("type") == "tool_use":
-                        return NormalizedEvent(
+                tool_blocks = [
+                    block for block in content
+                    if isinstance(block, dict) and block.get("type") == "tool_use"
+                ]
+                if tool_blocks:
+                    events = [
+                        NormalizedEvent(
                             kind="tool_start",
                             session_id=str(sid) if sid else None,
                             tool_name=str(block.get("name", "")),
                             raw=obj,
                             call_id=str(block.get("id") or "") or None,
+                            # Attach usage once per assistant message, never once per tool block.
+                            input_tokens=total_in if index == 0 else None,
+                            cached_input_tokens=cached_in if index == 0 else None,
+                            output_tokens=total_out if index == 0 else None,
+                            reasoning_output_tokens=reasoning_out if index == 0 else None,
                         )
+                        for index, block in enumerate(tool_blocks)
+                    ]
+                    return events[0] if len(events) == 1 else events
                 texts = [
                     str(b.get("text", ""))
                     for b in content
@@ -152,7 +204,21 @@ class ClaudeCodeAdapter:
                         session_id=str(sid) if sid else None,
                         text="\n".join(texts),
                         raw=obj,
+                        input_tokens=total_in,
+                        cached_input_tokens=cached_in,
+                        output_tokens=total_out,
+                        reasoning_output_tokens=reasoning_out,
                     )
+            # Thinking-only / empty assistant frame: still report its usage.
+            return NormalizedEvent(
+                kind="other",
+                session_id=str(sid) if sid else None,
+                raw=obj,
+                input_tokens=total_in,
+                cached_input_tokens=cached_in,
+                output_tokens=total_out,
+                reasoning_output_tokens=reasoning_out,
+            )
 
         if ev_type == "user":
             msg = obj.get("message", {})

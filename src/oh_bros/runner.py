@@ -72,6 +72,7 @@ from oh_bros.execution.process_tree import IS_WINDOWS, spawn_managed_process
 from oh_bros.execution.sandbox_policy import (
     SANDBOX_NATIVE,
     SANDBOX_WORKTREE_UNCONFINED,
+    detect_sandbox_error_signature,
     diff_critical_host_metadata,
     resolve_sandbox_mode,
     snapshot_critical_host_metadata,
@@ -87,6 +88,7 @@ from oh_bros.quality.baseline import (
 from oh_bros.quality.blind_review import (
     BLIND_REVIEW_MAX_DIFF_CHARS,
     build_blind_review_pack,
+    compute_spec_digest,
     parse_blind_review_pack_metadata,
     sanitize_blind_review_text,
 )
@@ -442,9 +444,44 @@ class _RoundIOState:
     stdout_chunks: list[str] = field(default_factory=list)
     stderr_chunks: list[str] = field(default_factory=list)
     tool_use_count: int = 0
+    successful_tool_calls: int = 0
+    consecutive_sandbox_failures: int = 0
+    last_sandbox_signature: str = ""
+    sandbox_abort: bool = False
     first_event_ts: float | None = None
     first_protocol_ts: float | None = None
     first_content_ts: float | None = None
+
+
+def _normalize_parsed_events(parsed: Any) -> list[NormalizedEvent]:
+    """Normalize a single event, a list of events, or `None` from `adapter.parse_event_line`."""
+    if isinstance(parsed, list):
+        return [item for item in parsed if isinstance(item, NormalizedEvent)]
+    if isinstance(parsed, NormalizedEvent):
+        return [parsed]
+    return []
+
+
+def _observe_tool_health(io_state: _RoundIOState, ev: NormalizedEvent) -> bool:
+    """Track sandbox-failure strikes; return True when the event is a known sandbox failure.
+
+    A 3-strike run with zero successful tool calls means the sandbox cannot execute anything at all:
+    continuing only burns tokens until the wall timeout, so the main poll loop terminates it early.
+    """
+    if ev.kind != "tool_end":
+        return False
+    tag = detect_sandbox_error_signature(ev.text or "")
+    if tag:
+        if io_state.successful_tool_calls == 0:
+            io_state.consecutive_sandbox_failures += 1
+            io_state.last_sandbox_signature = tag
+            if io_state.consecutive_sandbox_failures >= 3:
+                io_state.sandbox_abort = True
+        return True
+    if ev.exit_code in (None, 0):
+        io_state.successful_tool_calls += 1
+        io_state.consecutive_sandbox_failures = 0
+    return False
 
 
 def _run_stdout_reader(io_state: _RoundIOState) -> None:
@@ -466,12 +503,7 @@ def _run_stdout_reader(io_state: _RoundIOState) -> None:
                 parsed: Any = io_state.adapter.parse_event_line(text_line)
             except Exception:  # hostile/malformed lines never kill the reader
                 parsed = None
-            if isinstance(parsed, list):
-                ev_list = [item for item in parsed if isinstance(item, NormalizedEvent)]
-            elif isinstance(parsed, NormalizedEvent):
-                ev_list = [parsed]
-            else:
-                ev_list = []
+            ev_list = _normalize_parsed_events(parsed)
 
             with io_state.delivery_lock:
                 if io_state.stop_delivery.is_set():
@@ -507,7 +539,11 @@ def _run_stdout_reader(io_state: _RoundIOState) -> None:
                                 io_state.tool_outputs.append(ev.text)
                         if ev.kind == "error" and ev.text:
                             io_state.event_errors.append(str(ev.text)[:2000])
-                        io_state.watchdog.mark_event(event_type=ev.kind, call_id=ev.call_id)
+                        sandbox_failure = _observe_tool_health(io_state, ev)
+                        # Repeating a known-broken sandbox failure must not keep refreshing liveness:
+                        # the strike counter (not the idle watchdog) owns early termination.
+                        if not sandbox_failure:
+                            io_state.watchdog.mark_event(event_type=ev.kind, call_id=ev.call_id)
                         io_state.tracker.record_event(
                             ev, tool_name_fallback=io_state.tool_calls.get(ev.call_id or "")
                         )
@@ -2365,18 +2401,39 @@ def _extract_round_usage(
     events: list[NormalizedEvent],
     *,
     adapter_kind: str,
-) -> tuple[int | None, int | None, float | None]:
+) -> tuple[int | None, int | None, int | None, int | None, float | None]:
+    """Return `(input, cached_input, output, reasoning_output, cost)` for one round.
+
+    DSH step usage can be incomplete (an interrupted or partial step stream). When a final aggregate
+    exists too, use `max(step_sum, final_value)` per metric so absent steps never undercount total tokens.
+    """
     in_tok: int | None = None
+    cached_tok: int | None = None
     out_tok: int | None = None
+    reasoning_tok: int | None = None
     cost_usd: float | None = None
+
+    def _usage_int(usage: Any, key: str) -> int | None:
+        value = usage.get(key) if isinstance(usage, dict) else None
+        return value if isinstance(value, int) and not isinstance(value, bool) else None
 
     if adapter_kind == "codex":
         for ev in events:
-            if ev.input_tokens is not None or ev.output_tokens is not None or ev.cost_usd is not None:
+            if (
+                ev.input_tokens is not None
+                or ev.cached_input_tokens is not None
+                or ev.output_tokens is not None
+                or ev.reasoning_output_tokens is not None
+                or ev.cost_usd is not None
+            ):
                 if ev.input_tokens is not None:
                     in_tok = ev.input_tokens
+                if ev.cached_input_tokens is not None:
+                    cached_tok = ev.cached_input_tokens
                 if ev.output_tokens is not None:
                     out_tok = ev.output_tokens
+                if ev.reasoning_output_tokens is not None:
+                    reasoning_tok = ev.reasoning_output_tokens
                 if ev.cost_usd is not None:
                     cost_usd = ev.cost_usd
                 continue
@@ -2385,60 +2442,163 @@ def _extract_round_usage(
                 continue
             usage = raw.get("usage")
             if isinstance(usage, dict):
-                ri = usage.get("input_tokens")
-                ro = usage.get("output_tokens")
+                value = _usage_int(usage, "input_tokens")
+                if value is not None:
+                    in_tok = value
+                value = _usage_int(usage, "cached_input_tokens")
+                if value is not None:
+                    cached_tok = value
+                value = _usage_int(usage, "output_tokens")
+                if value is not None:
+                    out_tok = value
+                value = _usage_int(usage, "reasoning_output_tokens")
+                if value is not None:
+                    reasoning_tok = value
                 rc = raw.get("total_cost_usd", usage.get("cost_usd"))
-                if isinstance(ri, int) and not isinstance(ri, bool):
-                    in_tok = ri
-                if isinstance(ro, int) and not isinstance(ro, bool):
-                    out_tok = ro
                 if isinstance(rc, (int, float)) and not isinstance(rc, bool):
                     cost_usd = float(rc)
-        return in_tok, out_tok, cost_usd
+        return in_tok, cached_tok, out_tok, reasoning_tok, cost_usd
+
+    if adapter_kind == "claude-code":
+        # The adapter is stateless and always emits `result` usage, so round-level dedup lives here:
+        # if ANY non-final assistant frame reported usage, `result` is an aggregate duplicate.
+        def _has_normalized(ev: NormalizedEvent) -> bool:
+            return any(
+                value is not None
+                for value in (
+                    ev.input_tokens,
+                    ev.cached_input_tokens,
+                    ev.output_tokens,
+                    ev.reasoning_output_tokens,
+                )
+            )
+
+        assistant_usage_seen = any(
+            ev.kind not in ("final", "error")
+            and (ev.raw or {}).get("type") != "result"
+            and _has_normalized(ev)
+            for ev in events
+        )
+        for ev in events:
+            raw = ev.raw or {}
+            is_result = raw.get("type") == "result" or ev.kind in ("final", "error")
+            if is_result and assistant_usage_seen:
+                continue
+            if _has_normalized(ev):
+                if ev.input_tokens is not None:
+                    in_tok = (in_tok or 0) + ev.input_tokens
+                if ev.cached_input_tokens is not None:
+                    cached_tok = (cached_tok or 0) + ev.cached_input_tokens
+                if ev.output_tokens is not None:
+                    out_tok = (out_tok or 0) + ev.output_tokens
+                if ev.reasoning_output_tokens is not None:
+                    reasoning_tok = (reasoning_tok or 0) + ev.reasoning_output_tokens
+                if ev.cost_usd is not None:
+                    cost_usd = (cost_usd or 0.0) + ev.cost_usd
+                continue
+            if not is_result:
+                continue
+            usage = raw.get("usage")
+            if isinstance(usage, dict):
+                ri = _usage_int(usage, "input_tokens")
+                rcached = _usage_int(usage, "cached_input_tokens")
+                ro = _usage_int(usage, "output_tokens")
+                rreason = _usage_int(usage, "reasoning_output_tokens")
+                if ri is not None:
+                    in_tok = (in_tok or 0) + ri
+                if rcached is not None:
+                    cached_tok = (cached_tok or 0) + rcached
+                if ro is not None:
+                    out_tok = (out_tok or 0) + ro
+                if rreason is not None:
+                    reasoning_tok = (reasoning_tok or 0) + rreason
+                rc = raw.get("total_cost_usd", usage.get("cost_usd"))
+                if isinstance(rc, (int, float)) and not isinstance(rc, bool):
+                    cost_usd = (cost_usd or 0.0) + float(rc)
+        return in_tok, cached_tok, out_tok, reasoning_tok, cost_usd
 
     if adapter_kind == "deepseek-harness":
         step_in: list[int] = []
+        step_cached: list[int] = []
         step_out: list[int] = []
+        step_reasoning: list[int] = []
         step_cost: list[float] = []
         final_in: int | None = None
+        final_cached: int | None = None
         final_out: int | None = None
+        final_reasoning: int | None = None
         final_cost: float | None = None
         for ev in events:
             raw = ev.raw or {}
             raw_type = str(raw.get("type") or raw.get("event") or "").lower()
             raw_phase = str(raw.get("phase") or "").lower()
-            if raw_type == "status" and raw_phase == "step_end":
-                if ev.input_tokens is not None:
-                    step_in.append(ev.input_tokens)
-                if ev.output_tokens is not None:
-                    step_out.append(ev.output_tokens)
-                if ev.cost_usd is not None:
-                    step_cost.append(ev.cost_usd)
-            elif ev.kind == "final" or raw_type == "final":
+            if ev.kind == "final" or raw_type == "final":
                 if ev.input_tokens is not None:
                     final_in = ev.input_tokens
+                if ev.cached_input_tokens is not None:
+                    final_cached = ev.cached_input_tokens
                 if ev.output_tokens is not None:
                     final_out = ev.output_tokens
+                if ev.reasoning_output_tokens is not None:
+                    final_reasoning = ev.reasoning_output_tokens
                 if ev.cost_usd is not None:
                     final_cost = ev.cost_usd
+            elif raw_type == "status" and raw_phase == "step_end":
+                if ev.input_tokens is not None:
+                    step_in.append(ev.input_tokens)
+                if ev.cached_input_tokens is not None:
+                    step_cached.append(ev.cached_input_tokens)
+                if ev.output_tokens is not None:
+                    step_out.append(ev.output_tokens)
+                if ev.reasoning_output_tokens is not None:
+                    step_reasoning.append(ev.reasoning_output_tokens)
+                if ev.cost_usd is not None:
+                    step_cost.append(ev.cost_usd)
             else:
                 if ev.input_tokens is not None:
                     step_in.append(ev.input_tokens)
+                if ev.cached_input_tokens is not None:
+                    step_cached.append(ev.cached_input_tokens)
                 if ev.output_tokens is not None:
                     step_out.append(ev.output_tokens)
+                if ev.reasoning_output_tokens is not None:
+                    step_reasoning.append(ev.reasoning_output_tokens)
                 if ev.cost_usd is not None:
                     step_cost.append(ev.cost_usd)
-        in_tok = sum(step_in) if step_in else final_in
-        out_tok = sum(step_out) if step_out else final_out
-        cost_usd = sum(step_cost) if step_cost else final_cost
-        return in_tok, out_tok, cost_usd
+
+        def _step_or_final(step_values: list[int], final_value: int | None) -> int | None:
+            step_sum = sum(step_values) if step_values else None
+            if step_sum is None:
+                return final_value
+            return max(step_sum, final_value) if final_value is not None else step_sum
+
+        in_tok = _step_or_final(step_in, final_in)
+        cached_tok = _step_or_final(step_cached, final_cached)
+        out_tok = _step_or_final(step_out, final_out)
+        reasoning_tok = _step_or_final(step_reasoning, final_reasoning)
+        cost_step_sum = sum(step_cost) if step_cost else None
+        if cost_step_sum is None:
+            cost_usd = final_cost
+        else:
+            cost_usd = max(cost_step_sum, final_cost) if final_cost is not None else cost_step_sum
+        return in_tok, cached_tok, out_tok, reasoning_tok, cost_usd
 
     for ev in events:
-        if ev.input_tokens is not None or ev.output_tokens is not None or ev.cost_usd is not None:
+        if (
+            ev.input_tokens is not None
+            or ev.cached_input_tokens is not None
+            or ev.output_tokens is not None
+            or ev.reasoning_output_tokens is not None
+            or ev.cost_usd is not None
+        ):
             if ev.input_tokens is not None:
                 in_tok = (in_tok or 0) + ev.input_tokens
+            if ev.cached_input_tokens is not None:
+                cached_tok = (cached_tok or 0) + ev.cached_input_tokens
             if ev.output_tokens is not None:
                 out_tok = (out_tok or 0) + ev.output_tokens
+            if ev.reasoning_output_tokens is not None:
+                reasoning_tok = (reasoning_tok or 0) + ev.reasoning_output_tokens
             if ev.cost_usd is not None:
                 cost_usd = (cost_usd or 0.0) + ev.cost_usd
             continue
@@ -2447,16 +2607,264 @@ def _extract_round_usage(
             continue
         usage = raw.get("usage")
         if isinstance(usage, dict):
-            ri = usage.get("input_tokens")
-            ro = usage.get("output_tokens")
+            ri = _usage_int(usage, "input_tokens")
+            rcached = _usage_int(usage, "cached_input_tokens")
+            ro = _usage_int(usage, "output_tokens")
+            rreason = _usage_int(usage, "reasoning_output_tokens")
             rc = raw.get("total_cost_usd", usage.get("cost_usd"))
-            if isinstance(ri, int) and not isinstance(ri, bool):
+            if ri is not None:
                 in_tok = (in_tok or 0) + ri
-            if isinstance(ro, int) and not isinstance(ro, bool):
+            if rcached is not None:
+                cached_tok = (cached_tok or 0) + rcached
+            if ro is not None:
                 out_tok = (out_tok or 0) + ro
+            if rreason is not None:
+                reasoning_tok = (reasoning_tok or 0) + rreason
             if isinstance(rc, (int, float)) and not isinstance(rc, bool):
                 cost_usd = (cost_usd or 0.0) + float(rc)
-    return in_tok, out_tok, cost_usd
+    return in_tok, cached_tok, out_tok, reasoning_tok, cost_usd
+
+
+_ROLE_TOOL_CALL_DEFAULTS: dict[str, int] = {
+    TaskRole.VERIFY_REVIEW.value: 35,
+    TaskRole.VERIFY_UI.value: 35,
+    TaskRole.EXPLORE.value: 45,
+    TaskRole.DESIGN.value: 45,
+    TaskRole.IMPLEMENT.value: 75,
+}
+
+
+def _effective_max_tool_calls(
+    brief: TaskBrief,
+    *,
+    environ: Mapping[str, str] | None = None,
+) -> int:
+    """Resolve the tool-call budget: explicit brief -> env -> role default. `0` disables the guard."""
+    if brief.max_tool_calls is not None:
+        return max(0, int(brief.max_tool_calls))
+    env = os.environ if environ is None else environ
+    raw_env = str(env.get("OH_BROS_MAX_TOOL_CALLS", "")).strip()
+    if raw_env:
+        try:
+            parsed = int(raw_env)
+        except ValueError:
+            parsed = -1
+        if parsed >= 0:
+            return parsed
+    role = str(getattr(brief.role, "value", brief.role)).strip().lower()
+    return _ROLE_TOOL_CALL_DEFAULTS.get(role, 75)
+
+
+def _post_exit_tool_budget_abort(
+    *,
+    live_guard_aborted: bool,
+    exit_code: int,
+    completed_turn: bool,
+    tool_use_count: int,
+    max_tool_calls: int,
+) -> bool:
+    """Reconcile a budget abort after the child exits: only a LIVE guard kill counts.
+
+    A worker that exits cleanly with a completed turn has finished its work; reaching
+    `max_tool_calls` in that case must never rewrite a healthy attempt into a budget failure.
+    Post-exit counts (and unrelated non-zero exits) are never proof of a budget kill.
+    """
+    if live_guard_aborted:
+        return True
+    return False
+
+
+def _latest_feedback_block(extra_instructions: str) -> str:
+    """Return the text of the LAST `\\n\\n[Feedback]\\n...` block, if any."""
+    text = extra_instructions or ""
+    marker = "\n\n[Feedback]\n"
+    index = text.rfind(marker)
+    if index >= 0:
+        return text[index + len(marker):].strip()
+    stripped = text.strip()
+    prefix = "[Feedback]\n"
+    if stripped.startswith(prefix):
+        return stripped[len(prefix):].strip()
+    return ""
+
+
+def _resolve_resume_feedback(
+    *,
+    feedback: str,
+    brief: TaskBrief,
+    ledger: Ledger,
+    run_id: str,
+    task_id: str,
+) -> str:
+    """Resolve the feedback a resumed turn must deliver: kwarg -> brief block -> latest continue decision."""
+    resolved = (feedback or "").strip()
+    if resolved:
+        return resolved
+    resolved = _latest_feedback_block(brief.extra_instructions)
+    if resolved:
+        return resolved
+    try:
+        decisions = ledger.list_decisions(run_id, task_id=task_id, limit=50)
+    except Exception:
+        return ""
+    for decision in decisions:
+        if str(decision.get("decision") or "").strip().lower() != "continue":
+            continue
+        candidate = str(decision.get("feedback") or "").strip()
+        if candidate:
+            return candidate
+    return ""
+
+
+def _adapter_supports_resume(adapter: Any, agent: AgentRecord, resume_sid: str | None) -> bool:
+    """True when this adapter can genuinely continue `resume_sid` inside the same session transcript."""
+    if not isinstance(resume_sid, str) or not resume_sid.strip():
+        return False
+    if isinstance(adapter, GenericCLIAdapter):
+        return False
+    adapter_kind = str(getattr(agent, "adapter", "") or getattr(adapter, "agent_id", "")).strip().lower()
+    if adapter_kind == "omp":
+        return False
+    # These adapters encode the session id as a real resume argument even when discovery did not
+    # populate a `resume` capability on an older ledger row.
+    if adapter_kind in {"codex", "claude-code", "kimi-code", "cursor-agent", "deepseek-harness"}:
+        return True
+    return "resume" in {str(cap).strip().lower() for cap in agent.capabilities}
+
+
+def _render_resume_delta_prompt(
+    brief: TaskBrief,
+    *,
+    feedback: str,
+    task_id: str,
+    attempt: int,
+) -> str:
+    """Render the <=4 KB outer-`continue` delta instead of re-sending the whole original brief/pack."""
+    scope = ", ".join(brief.write_scope) if brief.write_scope else "(read-only / no write scope)"
+    lines = [
+        f"## Resume Delta (`task={task_id}`, `attempt={attempt}`)",
+        "",
+        f"- **Task**: {brief.goal}",
+        f"- **Task ID**: `{task_id}`",
+        f"- **Access**: `{str(getattr(brief.access, 'value', brief.access))}`",
+        f"- **Write scope**: {scope}",
+        "",
+        "The full brief/pack is already in the resumed session transcript; do not re-read or restate it.",
+        "",
+        "## Latest Orchestrator Feedback",
+        feedback.strip() or "(No new feedback; continue the remaining work from the prior turn.)",
+        "",
+        "Continue from the existing session state. Do not repeat completed investigation, and report only the new work.",
+    ]
+    return "\n".join(lines)[:4096]
+
+
+def _live_review_target_state(
+    *,
+    run_id: str,
+    target: str,
+    ledger: Ledger,
+    paths: OhBrosPaths,
+) -> tuple[str, str]:
+    """Best-effort live `(integration_state_id, spec_digest)` for validating a cached blind pack."""
+    run_row = ledger.get_run(run_id) or {}
+    tasks = ledger.list_tasks(run_id)
+    selected: list[dict[str, Any]] = []
+    state_id = ""
+    if target in ("integration", "workspace_diff"):
+        for task in tasks:
+            try:
+                task_brief = TaskBrief.model_validate_json(task["brief_json"])
+            except (KeyError, ValueError):
+                continue
+            if bool(task.get("integrated")) and task_brief.access == AccessMode.WRITE:
+                selected.append(task)
+        if target == "integration":
+            raw_int_wt = str(run_row.get("integration_worktree") or "").strip()
+            if raw_int_wt and Path(raw_int_wt).is_dir():
+                from oh_bros.workspace.integrator import _integration_state_id
+
+                try:
+                    state_id = _integration_state_id(
+                        paths.runs_dir / run_id,
+                        Path(raw_int_wt),
+                        git=bool(run_row.get("base_commit")),
+                    )
+                except (OSError, ValueError, RuntimeError):
+                    state_id = ""
+    else:
+        selected = [task for task in tasks if str(task.get("task_id")) == target]
+    briefs: list[TaskBrief] = []
+    for task in selected:
+        try:
+            briefs.append(TaskBrief.model_validate_json(task["brief_json"]))
+        except (KeyError, ValueError):
+            continue
+    return state_id, compute_spec_digest(briefs)
+
+
+def _live_review_target_diff_sha256(*, run_id: str, target: str, ledger: Ledger) -> str:
+    """Current observed `diff_sha256` of a specific review-target task."""
+    try:
+        tasks = ledger.list_tasks(run_id)
+    except Exception:
+        return ""
+    for task in tasks:
+        if str(task.get("task_id")) != target:
+            continue
+        raw = task.get("result_json")
+        if not isinstance(raw, str) or not raw.strip():
+            return ""
+        try:
+            parsed = json.loads(raw)
+        except (TypeError, ValueError):
+            return ""
+        observed = parsed.get("observed") if isinstance(parsed, dict) else None
+        value = observed.get("diff_sha256") if isinstance(observed, dict) else None
+        return value if isinstance(value, str) else ""
+    return ""
+
+
+def _select_blind_review_pack(
+    refs: Sequence[Path],
+    *,
+    run_id: str,
+    run_dir: Path,
+    brief: TaskBrief,
+    ledger: Ledger,
+    paths: OhBrosPaths,
+) -> tuple[Path | None, dict[str, str]]:
+    """Pick the newest upstream blind pack whose state/spec still matches the live target."""
+    if brief.role != TaskRole.VERIFY_REVIEW or not brief.review_target:
+        return None, {}
+    target = str(brief.review_target)
+    expected_state, expected_spec = _live_review_target_state(
+        run_id=run_id, target=target, ledger=ledger, paths=paths
+    )
+    is_task_target = target not in ("integration", "workspace_diff")
+    expected_diff = (
+        _live_review_target_diff_sha256(run_id=run_id, target=target, ledger=ledger)
+        if is_task_target
+        else ""
+    )
+    for ref in reversed(list(refs)):
+        if ref.parent != run_dir / "reviews" or not ref.name.startswith("blind-") or not ref.is_file():
+            continue
+        try:
+            meta = parse_blind_review_pack_metadata(ref)
+        except OSError:
+            continue
+        if not meta or meta.get("review_target") != target:
+            continue
+        if (meta.get("integration_state_id") or "") != (expected_state or ""):
+            continue
+        pack_spec = (meta.get("spec_digest") or "").strip()
+        if pack_spec and expected_spec and pack_spec != expected_spec:
+            continue
+        if is_task_target and expected_diff and (meta.get("diff_sha256") or "") != expected_diff:
+            continue
+        return ref, meta
+    return None, {}
 
 
 def _finish(
@@ -3617,6 +4025,17 @@ def _run_claimed_attempt(
                     )
                     return finish_attempt(state=TaskState.FAILED, obs=obs)
 
+        adapter = get_adapter(agent.agent_id, paths=paths, **_supported_kwargs(get_adapter, adapter_kind=agent.adapter))
+        resume_sid = (
+            brief.resume_session_id or task_row.get("session_id")
+            if brief.session_mode == "resume"
+            else None
+        )
+        use_resume_delta = bool(
+            brief.session_mode == "resume"
+            and _adapter_supports_resume(adapter, agent, resume_sid)
+        )
+
         # Render worker prompt (injecting blind review pack content if `review_target` set)
         extra_inst = brief.extra_instructions
         if disable_shell_tools:
@@ -3628,15 +4047,25 @@ def _run_claimed_attempt(
         review_meta: dict[str, str] = {}
         pack_ref = None
         if brief.role == TaskRole.VERIFY_REVIEW and brief.review_target:
-            pack_ref = next((p for p in refs if p.parent == run_dir / "reviews" and p.name.startswith("blind-")), None)
-            if pack_ref is None or not pack_ref.is_file() or not parse_blind_review_pack_metadata(pack_ref):
-                pack_ref = build_blind_review_pack(task_row["run_id"], target=brief.review_target, ledger=ledger,
-                                                   paths=paths, review_paths=brief.review_paths or None).pack_path
-            review_meta = parse_blind_review_pack_metadata(pack_ref)
+            pack_ref, review_meta = _select_blind_review_pack(
+                refs,
+                run_id=task_row["run_id"],
+                run_dir=run_dir,
+                brief=brief,
+                ledger=ledger,
+                paths=paths,
+            )
+            if pack_ref is None:
+                pack_ref = build_blind_review_pack(
+                    task_row["run_id"], target=brief.review_target, ledger=ledger,
+                    paths=paths, review_paths=brief.review_paths or None,
+                ).pack_path
+                review_meta = parse_blind_review_pack_metadata(pack_ref)
             if review_meta.get("review_target") != brief.review_target:
                 raise ValueError("Blind review pack target mismatch.")
-            refs = [pack_ref, *(p for p in refs if p.parent != run_dir / "reviews")]
-        if refs:
+            # Review isolation: inline ONLY the selected blind pack, never extra 64K upstream refs.
+            refs = [pack_ref]
+        if refs and not use_resume_delta:
             ref_texts: list[str] = []
             for rp in refs[:3]:
                 if rp.is_file():
@@ -3676,7 +4105,7 @@ def _run_claimed_attempt(
             # hit may keep the worktree pristine-by-construction.
             and not getattr(hydration, "editable_probe_ran", False)
         )
-        if pack_brief is not None and not skip_context_pack:
+        if not use_resume_delta and pack_brief is not None and not skip_context_pack:
             pack_cache_dir = paths.cache_dir / "context_packs"
             ctx_pack = build_context_pack(
                 work_dir=ws.work_dir,
@@ -3697,22 +4126,30 @@ def _run_claimed_attempt(
                 common_obs["context_pack_ref"] = str(pack_cache_dir / f"{ctx_pack.pack_id}.json")
                 common_obs["context_pack_cache_hit"] = bool(ctx_pack.cache_hit)
 
-        prompt_text = render_worker_prompt(
-            effective_brief,
-            task_id=task_id,
-            attempt=attempt,
-            workspace_dir=str(ws.work_dir),
-            feedback=feedback,
-            **_supported_kwargs(render_worker_prompt, context_pack_markdown=context_pack_markdown),
-        )
+        if use_resume_delta:
+            prompt_text = _render_resume_delta_prompt(
+                brief,
+                feedback=_resolve_resume_feedback(
+                    feedback=feedback,
+                    brief=brief,
+                    ledger=ledger,
+                    run_id=task_row["run_id"],
+                    task_id=task_id,
+                ),
+                task_id=task_id,
+                attempt=attempt,
+            )
+        else:
+            prompt_text = render_worker_prompt(
+                effective_brief,
+                task_id=task_id,
+                attempt=attempt,
+                workspace_dir=str(ws.work_dir),
+                feedback=feedback,
+                **_supported_kwargs(render_worker_prompt, context_pack_markdown=context_pack_markdown),
+            )
         write_text_atomic(prompt_file, prompt_text)
 
-        adapter = get_adapter(agent.agent_id, paths=paths, **_supported_kwargs(get_adapter, adapter_kind=agent.adapter))
-        resume_sid = (
-            brief.resume_session_id or task_row.get("session_id")
-            if brief.session_mode == "resume"
-            else None
-        )
         process_warm_hit = False
         session_resume_hit = False
         phase_state["process_warm_hit"] = process_warm_hit
@@ -3760,6 +4197,7 @@ def _run_claimed_attempt(
     adapter_kind = agent.adapter or agent.agent_id
     output_buffered = adapter_kind == "generic_cli"
     phase_state["output_buffered"] = output_buffered
+    max_tool_calls = _effective_max_tool_calls(brief)
     resume_access = brief.access
     session_label = {"kimi-code": "A Kimi", "omp": "An omp", "cursor-agent": "A cursor-agent"}.get(adapter_kind)
     if session_label and resume_sid and is_read_only:
@@ -3874,6 +4312,10 @@ def _run_claimed_attempt(
     gate_erosion_signals: list[dict[str, Any]] = []
 
     for _spawn_round in range(max(3, brief.max_inner_heal + 2)):
+        tool_budget_aborted = False
+        tool_budget_detail = ""
+        sandbox_aborted = False
+        sandbox_signature = ""
         blocked = kimi_project_config_preflight(ws.work_dir, paths=paths, agent_id=adapter_kind)
         if blocked:
             return reject_invocation(*blocked)
@@ -4302,6 +4744,22 @@ def _run_claimed_attempt(
                                 mp.terminate_tree()
                                 terminated_tree = True
                                 break
+                            if io_state.sandbox_abort:
+                                sandbox_aborted = True
+                                sandbox_signature = io_state.last_sandbox_signature
+                                mp.terminate_tree()
+                                terminated_tree = True
+                                break
+                            current_tool_calls = tool_use_count + io_state.tool_use_count
+                            if max_tool_calls > 0 and current_tool_calls >= max_tool_calls:
+                                tool_budget_aborted = True
+                                tool_budget_detail = (
+                                    f"tool_call_budget_exceeded: {current_tool_calls}/{max_tool_calls} tool calls "
+                                    f"(role={getattr(brief.role, 'value', brief.role)}); subprocess terminated early."
+                                )
+                                mp.terminate_tree()
+                                terminated_tree = True
+                                break
                             if selfcheck_portal is not None:
                                 _poll_selfcheck()
                             now = time.monotonic()
@@ -4501,6 +4959,26 @@ def _run_claimed_attempt(
                 if not has_conflicting_sid and (clean_zero_exit or resumed_event_ok):
                     session_resume_hit = True
                     phase_state["session_resume_hit"] = True
+        if io_state is not None and io_state.sandbox_abort:
+            sandbox_aborted = True
+            sandbox_signature = io_state.last_sandbox_signature
+        if (
+            max_tool_calls > 0
+            and _post_exit_tool_budget_abort(
+                live_guard_aborted=tool_budget_aborted,
+                exit_code=exit_code,
+                completed_turn=any(
+                    ev.kind in ("final", "message") and bool(ev.text) for ev in events
+                ),
+                tool_use_count=tool_use_count,
+                max_tool_calls=max_tool_calls,
+            )
+        ):
+            tool_budget_aborted = True
+            tool_budget_detail = (
+                f"tool_call_budget_exceeded: {tool_use_count}/{max_tool_calls} tool calls "
+                f"(role={getattr(brief.role, 'value', brief.role)}); subprocess terminated early."
+            )
 
         common_obs["inner_heal_rounds"] = inner_heal_rounds
         if (acp_result is not None and acp_attempted) or (acp_attempted and not cli_process_spawned):
@@ -4523,20 +5001,25 @@ def _run_claimed_attempt(
         phase_state["agent_transport"] = agent_transport
         phase_state["pool_miss_reason"] = pool_miss_reason
         if acp_result is not None:
-            if acp_result.input_tokens is not None:
-                common_obs["input_tokens"] = common_obs.get("input_tokens", 0) + acp_result.input_tokens
-            if acp_result.output_tokens is not None:
-                common_obs["output_tokens"] = common_obs.get("output_tokens", 0) + acp_result.output_tokens
-            if acp_result.cost_usd is not None:
-                common_obs["cost_usd"] = common_obs.get("cost_usd", 0.0) + acp_result.cost_usd
+            round_usage = (
+                acp_result.input_tokens,
+                getattr(acp_result, "cached_input_tokens", None),
+                acp_result.output_tokens,
+                getattr(acp_result, "reasoning_output_tokens", None),
+                acp_result.cost_usd,
+            )
         else:
-            round_in, round_out, round_cost = _extract_round_usage(events, adapter_kind=adapter_kind)
-            if round_in is not None:
-                common_obs["input_tokens"] = common_obs.get("input_tokens", 0) + round_in
-            if round_out is not None:
-                common_obs["output_tokens"] = common_obs.get("output_tokens", 0) + round_out
-            if round_cost is not None:
-                common_obs["cost_usd"] = common_obs.get("cost_usd", 0.0) + round_cost
+            round_usage = _extract_round_usage(events, adapter_kind=adapter_kind)
+        for key, value in zip(
+            ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens", "cost_usd"),
+            round_usage,
+        ):
+            if value is not None:
+                common_obs[key] = common_obs.get(key, 0) + value
+        # A crash after this point must still persist the tokens already observed for this attempt.
+        for token_key in ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens", "cost_usd"):
+            if common_obs.get(token_key) is not None:
+                crash_context[token_key] = common_obs[token_key]
 
         if pre_host_meta is not None:
             post_host_meta = snapshot_critical_host_metadata(project_root=host_root, paths=paths)
@@ -4679,6 +5162,18 @@ def _run_claimed_attempt(
                     timed_out_reason="",
                     tool_degraded=False,
                 )
+        if not timed_out_reason and sandbox_aborted:
+            tool_degraded = False
+            failure_kind = FailureKind.SANDBOX_BROKEN
+            signature = sandbox_signature or "unknown"
+            failure_detail = (
+                f"windows_sandbox:{signature}: 3 consecutive sandbox tool failures with zero successful "
+                "tool calls; terminated early."
+            )[:400]
+        elif not timed_out_reason and tool_budget_aborted:
+            tool_degraded = False
+            failure_kind = FailureKind.TIMEOUT
+            failure_detail = tool_budget_detail[:400]
 
         selfcheck_still_running = False
         if not lease_lost.is_set() and not timed_out_reason:
@@ -4992,6 +5487,10 @@ def _run_claimed_attempt(
 
         if failure_kind in (FailureKind.NONE, FailureKind.LEASE_TIMEOUT):
             pass
+        elif tool_budget_aborted:
+            # A caller-configured tool budget is not an agent defect; it must never open the
+            # permanent (no-cooldown) mode breaker and brick a healthy agent across runs.
+            pass
         elif failure_kind in (FailureKind.TOOL_DEGRADED, FailureKind.SANDBOX_BROKEN):
             breakers.record_failure(
                 key=mkey,
@@ -5271,15 +5770,17 @@ def _run_claimed_attempt(
             else:
                 # Legacy verification task without a review target: the reviewer's own tree.
                 expected_roots = [str(ws.work_dir)]
-            review_ev = evaluate_review_evidence(
-                final_text,
-                diff_truncated=diff_truncated,
-                tool_use_count=tool_use_count,
-                target_diff_files=target_diff_files,
-                omitted_files=p0_p1_omitted,
-                read_files=cli_reads if (p0_p1_omitted is not None or cli_reads) else None,
-                expected_root=expected_roots,
-            )
+            review_kwargs: dict[str, Any] = {
+                "diff_truncated": diff_truncated,
+                "tool_use_count": tool_use_count,
+                "target_diff_files": target_diff_files,
+                "omitted_files": p0_p1_omitted,
+                "read_files": cli_reads if (p0_p1_omitted is not None or cli_reads) else None,
+                "expected_root": expected_roots,
+            }
+            if "supports_tool_events" in inspect.signature(evaluate_review_evidence).parameters:
+                review_kwargs["supports_tool_events"] = not isinstance(adapter, GenericCLIAdapter)
+            review_ev = evaluate_review_evidence(final_text, **review_kwargs)
             review_verdict = review_ev.effective_verdict
             review_coverage_ok = review_ev.coverage_ok
             uncovered_diff_files = list(review_ev.uncovered_diff_files)
