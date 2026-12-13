@@ -698,20 +698,28 @@ _CACHE_ONLY_BASELINE_MODES = frozenset({"must_pass", "expect_red"})
 def filter_prespawn_baseline_checks(
     checks: Sequence[AcceptanceCriterion],
 ) -> tuple[list[AcceptanceCriterion], list[AcceptanceCriterion]]:
-    """Split checks into `(prespawn, cache_only)`.
+    """Split checks into `(prespawn, cache_only)` using each criterion's effective check mode.
 
-    `red_to_green` / `no_regression` (and a missing mode, conservatively) need a real pre-spawn run so a
-    preexisting failure is not blamed on the worker. `must_pass` / `expect_red` never consult the baseline
-    verdict, so their cache entries can be read lazily without spawning any command.
+    `red_to_green` / `no_regression` need a real pre-spawn run so a preexisting failure is not blamed on
+    the worker. `must_pass` / `expect_red` never consult the baseline verdict, so their cache entries can
+    be read lazily without spawning any command. When `mode` is omitted (or names a known baseline mode)
+    the verifier's `resolve_check_mode` decides from the id prefix, so implicit `spec*` checks are
+    cache-only while other implicit ids stay prespawn. Unknown explicit modes stay conservatively
+    prespawn. `verifier` imports this module, so the resolver is imported lazily to avoid a cycle.
     """
+    from oh_bros.quality.verifier import resolve_check_mode
+
     prespawn: list[AcceptanceCriterion] = []
     cache_only: list[AcceptanceCriterion] = []
+    known_modes = _PRESPAWN_BASELINE_MODES | _CACHE_ONLY_BASELINE_MODES
     for ac in checks:
-        if ac.mode in _PRESPAWN_BASELINE_MODES or ac.mode is None:
-            prespawn.append(ac)
-        elif ac.mode in _CACHE_ONLY_BASELINE_MODES:
+        if ac.mode is None or ac.mode in known_modes:
+            effective_mode = resolve_check_mode(ac.id, ac.mode)
+        else:  # unknown/future explicit mode: conservatively require a real pre-spawn baseline
+            effective_mode = ac.mode
+        if effective_mode in _CACHE_ONLY_BASELINE_MODES:
             cache_only.append(ac)
-        else:  # unknown/future mode: conservatively require a real pre-spawn baseline
+        else:
             prespawn.append(ac)
     return prespawn, cache_only
 

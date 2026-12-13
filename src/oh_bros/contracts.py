@@ -324,6 +324,9 @@ class TaskBrief(BaseModel):
     requires_shell: bool | None = None
     competing_group: str | None = None
     review_paths: list[str] = Field(default_factory=list)
+    # M2 Wave 1: timeout salvage and cross-attempt author-family attribution.
+    salvage_on_timeout: bool = True
+    carried_author_families: list[str] = Field(default_factory=list)
 
     @field_validator("summary", mode="before")
     @classmethod
@@ -470,6 +473,9 @@ class ObservedReport(BaseModel):
     uncovered_diff_files: list[str] = Field(default_factory=list)
     review_read_files: list[str] = Field(default_factory=list)
     replay_receipts: list[ReviewReplayReceipt] = Field(default_factory=list)
+    # M2 Wave 1: host-salvaged timeout result plus the author families that produced the diff.
+    salvaged_from_timeout: bool = False
+    author_families: list[str] = Field(default_factory=list)
 
 
 class TaskExecutionResult(BaseModel):
