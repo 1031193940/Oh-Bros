@@ -36,6 +36,7 @@ from oh_bros.paths import ensure_dirs, resolve_paths
 from oh_bros.quality.selfcheck_portal import SELFCHECK_REQUEST_NAME
 from oh_bros.quality.verifier import VerificationSummary
 from oh_bros.storage.sqlite_ledger import ConflictError, Ledger
+from oh_bros.workspace import integrator
 
 RUN_ID = "m2s2"
 
@@ -602,3 +603,102 @@ def test_carry_diff_author_families_are_unioned_and_persisted(
     fresh = lab.db.get_task(tid)
     assert fresh is not None
     assert json.loads(str(fresh["author_families_json"])) == ["deepseek", "openai"]
+
+
+# ── (h) queued integration review must re-prove an advanced state before rebuilding ──
+
+
+def _pin_integration_pack(lab: SimpleNamespace, state_id: str) -> Path:
+    return _put(
+        lab.paths.runs_dir / RUN_ID / "reviews", f"blind-{state_id.replace(':', '-')}.md",
+        f"# Blind Review\nreview_target: integration\nintegration_state_id: {state_id}\n\n(empty diff)\n",
+    )
+
+
+def test_queued_integration_review_rechecks_advanced_state(
+    lab: SimpleNamespace, stub_worker: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pinned, h2_pack = _pin_integration_pack(lab, "git:h1"), _pin_integration_pack(lab, "git:h2")
+
+    def review(name: str) -> str:
+        return _prepare_task(
+            lab, name, role="verify_review", review_target="integration",
+            upstream_refs=[str(pinned)], files=["core.py"],
+        )
+
+    monkeypatch.setattr(runner, "_live_review_target_state", lambda **_: ("git:h2", ""))
+    gate: dict[str, Any] = {
+        "active_failures": ["incremental-only proof"], "verification_deferred": False,
+        "proof_ok": False, "state_id": "git:h2",
+    }
+    monkeypatch.setattr(integrator, "_evaluate_release_gate", lambda *_: gate)
+    failed = runner.execute_task(review("queued-review-fail"), paths=lab.paths)
+    assert failed.state == TaskState.FAILED
+    assert failed.observed.failure_kind == FailureKind.CANCELLED
+    assert "lacks full verification proof" in failed.observed.failure_detail
+    assert stub_worker.turns == []
+
+    gate.update(active_failures=[], proof_ok=True)
+    captured: dict[str, Any] = {}
+
+    def fake_build(_run_id: str, **kwargs: Any) -> Any:
+        captured.update(kwargs)
+        return SimpleNamespace(pack_path=h2_pack)
+
+    monkeypatch.setattr(runner, "build_blind_review_pack", fake_build)
+    rebuilt = runner.execute_task(review("queued-review-rebuild"), paths=lab.paths)
+    assert rebuilt.state == TaskState.SUCCEEDED, rebuilt.observed.failure_detail
+    assert captured.get("expected_state_id") == "git:h2"
+    assert captured.get("target") == "integration"
+    assert len(stub_worker.turns) == 1
+
+
+# ── (i) clean_base reroute must not resurrect authors from stale result_json ──
+
+
+def _seed_beta_agent(db: Ledger) -> AgentRecord:
+    rec = bench._seed_agent(db, "beta").model_copy(update={
+        "adapter": "codex", "family": "beta",
+        "model_options": [ModelOption(
+            slug="flagship-model", provider="beta", provider_channel="beta:default",
+            family="beta", tier=ModelTier.FLAGSHIP, efforts=["high", "xhigh"],
+        )],
+    })
+    db.save_agent_record(rec)
+    return rec
+
+
+@pytest.mark.parametrize(
+    ("handoff_mode", "expected"),
+    [("clean_base", ["beta"]), ("carry_diff", ["beta", "codex"])],
+)
+def test_reroute_author_families_ignores_stale_result_json(
+    lab: SimpleNamespace, stub_worker: SimpleNamespace, handoff_mode: str, expected: list[str]
+) -> None:
+    _seed_beta_agent(lab.db)
+    name = f"reroute-authors-{handoff_mode}"
+    fields: dict[str, Any] = {
+        "access": "write", "write_scope": ["core.py", "tests/check.py"],
+        "acceptance_criteria": [_criterion()], "timeout_s": 30,
+    }
+    tid = _prepare_task(lab, name, agent="codex", **fields)
+    stub_worker.scripts[name] = "Path('core.py').write_text('answer = 42\\n', encoding='utf-8')\n"
+    first = runner.execute_task(tid, paths=lab.paths)
+    assert first.state == TaskState.SUCCEEDED, first.observed.failure_detail
+    assert first.observed.author_families == ["codex"]
+
+    fresh = lab.db.get_task(tid)
+    assert fresh is not None
+    lab.db.record_decision(
+        run_id=RUN_ID, task_id=tid, expected_revision=int(fresh["revision"]),
+        decision=DecisionKind.REROUTE,
+        new_brief=TaskBrief(goal=name, handoff_mode=handoff_mode, **fields),
+        new_agent_id="beta", new_family="beta",
+    )
+    # The prior result_json still names `codex`; only carry_diff may reuse it.
+    stub_worker.scripts[name] = (
+        "Path('core.py').write_text('answer = 42\\n# rerouted\\n', encoding='utf-8')\n"
+    )
+    second = runner.execute_task(tid, paths=lab.paths)
+    assert second.state == TaskState.SUCCEEDED, second.observed.failure_detail
+    assert second.observed.author_families == expected

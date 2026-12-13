@@ -4507,6 +4507,9 @@ def _canonicalize_check_command(cmd: str) -> tuple[str, ...]:
     raw = cmd.strip()
     if not raw:
         return ("",)
+    # `hydrate.py` executes multiline commands line-by-line; `shlex.split` folds `\n` like a space.
+    if "\n" in raw or "\r" in raw:
+        return (raw,)
     try:
         tokens = shlex.split(raw, posix=True)
     except ValueError:
@@ -4543,6 +4546,9 @@ def _normalize_test_file(token: str) -> str | None:
 
 def _parse_pytest_file_union(cmd: str) -> _PytestUnion | None:
     """Parse a clean whole-file pytest invocation; `None` for filters, node ids or unknown flags."""
+    # Multiline commands run as sequential shell commands, never as one pytest invocation.
+    if "\n" in cmd or "\r" in cmd:
+        return None
     try:
         tokens = shlex.split(cmd.strip(), posix=True)
     except ValueError:
@@ -4586,16 +4592,39 @@ def _parse_pytest_file_union(cmd: str) -> _PytestUnion | None:
     return _PytestUnion(prefix=prefix, flags=tuple(flags), files=tuple(files))
 
 
+def _dunder_test_disabled(statements: list[ast.stmt], *, attributes: bool) -> bool:
+    """True when a `__test__` assignment disables collection (anything but a literal `True`)."""
+    for stmt in statements:
+        targets: list[ast.expr]
+        value: ast.expr | None
+        if isinstance(stmt, ast.Assign):
+            targets, value = stmt.targets, stmt.value
+        elif isinstance(stmt, ast.AnnAssign):
+            targets, value = [stmt.target], stmt.value
+        else:
+            continue
+        for target in targets:
+            if isinstance(target, ast.Name) and target.id == "__test__":
+                if not (isinstance(value, ast.Constant) and value.value is True):
+                    return True
+            elif attributes and isinstance(target, ast.Attribute) and target.attr == "__test__":
+                # `test_fn.__test__ = False` / `TestFoo.__test__ = False`: reject conservatively.
+                return True
+    return False
+
+
 def _file_has_static_pytest_item(path: Path) -> bool:
     """True only when a test file statically declares an unconditional pytest item.
 
-    Missing/unreadable/non-Python files, helper-only modules, conditionally guarded tests and
-    `Test*` classes with an `__init__` are rejected so they are never absorbed into a multi-file
-    pytest bucket that could mask a standalone zero-test exit code (5).
+    Missing/unreadable/non-Python files, helper-only modules, conditionally guarded tests,
+    `__test__`-disabled modules/classes and `Test*` classes with an `__init__` are rejected so they
+    are never absorbed into a multi-file pytest bucket that could mask a standalone zero-test exit code (5).
     """
     try:
         tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
     except (OSError, SyntaxError, ValueError):
+        return False
+    if _dunder_test_disabled(tree.body, attributes=True):
         return False
     testcase_names = {"TestCase"}
     for node in tree.body:
@@ -4609,6 +4638,8 @@ def _file_has_static_pytest_item(path: Path) -> bool:
                 return True
             continue
         if not isinstance(node, ast.ClassDef):
+            continue
+        if _dunder_test_disabled(node.body, attributes=False):
             continue
         unittest_case = any(
             (isinstance(base, ast.Attribute) and base.attr == "TestCase")

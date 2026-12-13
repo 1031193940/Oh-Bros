@@ -96,6 +96,17 @@ def test_canonical_command_falls_back_on_unbalanced_quotes() -> None:
     assert integrator._canonicalize_check_command('pytest "unterminated') == ('pytest "unterminated',)
 
 
+def test_multiline_commands_are_never_collapsed_or_unioned() -> None:
+    multiline = 'python -c "assert 1"\npython -c "assert 0"'
+    collapsed = 'python -c "assert 1" python -c "assert 0"'
+    assert integrator._canonicalize_check_command(multiline) == (multiline,)
+    assert integrator._canonicalize_check_command(multiline) != integrator._canonicalize_check_command(
+        collapsed
+    )
+    assert integrator._parse_pytest_file_union("pytest -q tests/test_a.py\npytest -q tests/test_b.py") is None
+    assert integrator._parse_pytest_file_union("pytest -q tests/test_a.py\rpytest -q tests/test_b.py") is None
+
+
 def test_dedup_expands_every_alias_even_for_uv_prefix_variants(monkeypatch, tmp_path) -> None:
     calls: list[list[str]] = []
     _install_runner(monkeypatch, calls)
@@ -283,6 +294,44 @@ def test_empty_test_file_is_never_merged_into_a_passing_bucket(monkeypatch, tmp_
     assert (by_id["spec-empty"].passed, by_id["spec-empty"].exit_code) == (False, 5)
     assert by_id["spec-real"].passed is True
     assert not summary.all_passed
+
+
+def test_dunder_test_false_is_never_a_static_pytest_item(tmp_path) -> None:
+    for index, body in enumerate([
+        "__test__ = False\ndef test_ok():\n    assert True\n",
+        "class TestThing:\n    __test__ = False\n    def test_ok(self):\n        assert True\n",
+        "__test__ = bool(1)\ndef test_ok():\n    assert True\n",
+        "def test_ok():\n    assert True\ntest_ok.__test__ = False\n",
+    ]):
+        assert integrator._file_has_static_pytest_item(
+            _write_test_file(tmp_path, f"tests/test_off_{index}.py", body)
+        ) is False
+
+
+def test_dunder_disabled_files_are_never_bucketed(monkeypatch, tmp_path) -> None:
+    _write_test_file(tmp_path, "tests/test_module.py", "__test__ = False\ndef test_ok():\n    assert True\n")
+    _write_test_file(
+        tmp_path, "tests/test_class.py",
+        "class TestThing:\n    __test__ = False\n    def test_ok(self):\n        assert True\n",
+    )
+    _write_test_file(tmp_path, "tests/test_real.py")
+    calls: list[list[str]] = []
+    _install_runner(monkeypatch, calls)
+    checks = [
+        _check("real", "pytest -q tests/test_real.py"),
+        _check("module", "pytest -q tests/test_module.py"),
+        _check("class", "pytest -q tests/test_class.py"),
+    ]
+    integrator._run_checks_with_speedup(
+        checks, work_dir=tmp_path, project_root=tmp_path, contract=ProjectContract(),
+        freeze_dir=None, baseline_map={}, extra_env=None, max_parallel_checks=2,
+    )
+    # Only the real file forms a union bucket; each disabled file runs standalone verbatim.
+    assert calls == [[
+        "pytest -q tests/test_real.py",
+        "pytest -q tests/test_module.py",
+        "pytest -q tests/test_class.py",
+    ]]
 
 
 # ── Layer 3: incremental pruning keeps gates / filters / no_regression ──────

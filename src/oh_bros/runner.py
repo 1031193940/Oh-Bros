@@ -126,7 +126,7 @@ from oh_bros.storage.artifacts import write_bytes_atomic, write_text_atomic
 from oh_bros.storage.mission_view import build_run_task_risk_meta, update_mission_file
 from oh_bros.storage.sqlite_ledger import ConflictError, Ledger, extract_task_author_families
 from oh_bros.ui.live_state import LiveActivityTracker
-from oh_bros.workspace.context_pack import build_context_pack
+from oh_bros.workspace.context_pack import _extract_check_referenced_files, build_context_pack
 from oh_bros.workspace.hydrate import HydrationResult, hydrate_workspace, resolve_inside
 from oh_bros.workspace.isolation import (
     DEFAULT_MAX_SNAPSHOT_BYTES,
@@ -1001,6 +1001,7 @@ def _review_pack_has_diff(review_meta: Mapping[str, str]) -> bool:
 
 def _prepare_context_pack_brief(
     brief: TaskBrief, *, review_meta: Mapping[str, str], all_checks: Sequence[AcceptanceCriterion],
+    work_dir: Path,
 ) -> TaskBrief | None:
     if brief.role != TaskRole.VERIFY_REVIEW:
         return brief
@@ -1010,7 +1011,14 @@ def _prepare_context_pack_brief(
         return brief
     if brief.review_paths:
         return brief.model_copy(update={"files": list(brief.review_paths)})
-    return brief if any((c.check or "").strip() for c in all_checks) else None
+    if not any((c.check or "").strip() for c in all_checks):
+        return None
+    # Only checks that actually reference a repo file can supply pack content; a prose-only review
+    # check (e.g. `python -c ...`) has nothing to pack.
+    resolved = work_dir.resolve()
+    return brief if _extract_check_referenced_files(
+        work_dir, resolved, all_checks, exclude=set(), allowed_paths=[]
+    ) else None
 
 
 def _budget_violations(brief: TaskBrief, stats: tuple[int, int, int]) -> list[str]:
@@ -3022,6 +3030,26 @@ def _task_target_has_unexecuted_row(*, run_id: str, target: str, ledger: Ledger)
     return False
 
 
+def _prior_integration_pack_state_mismatched(
+    refs: Sequence[Path], *, run_dir: Path, expected_state: str
+) -> bool:
+    """True when a caller-pinned integration pack proves an older state than the live target."""
+    reviews_dir = run_dir / "reviews"
+    for ref in refs:
+        if ref.parent != reviews_dir or not ref.name.startswith("blind-"):
+            continue
+        try:
+            meta = parse_blind_review_pack_metadata(ref)
+        except OSError:
+            continue
+        if (meta.get("review_target") or "").strip() != "integration":
+            continue
+        prior_state = (meta.get("integration_state_id") or "").strip()
+        if prior_state and prior_state != (expected_state or "").strip():
+            return True
+    return False
+
+
 def _select_blind_review_pack(
     refs: Sequence[Path],
     *,
@@ -3062,9 +3090,12 @@ def _select_blind_review_pack(
         pack_spec = (meta.get("spec_digest") or "").strip()
         if pack_spec and expected_spec and pack_spec != expected_spec:
             continue
-        if _is_review_pack_truncated(meta) and not (
-            _has_valid_string_list_header(meta, "p0_p1_omitted_files")
-            and _has_valid_string_list_header(meta, "target_diff_files")
+        if _is_review_pack_truncated(meta) and (
+            (meta.get("diff_sha256") or "").strip() != _EMPTY_DIFF_SHA256
+            and not (
+                _has_valid_string_list_header(meta, "p0_p1_omitted_files")
+                and _has_valid_string_list_header(meta, "target_diff_files")
+            )
         ):
             continue
         return ref, meta
@@ -4263,9 +4294,50 @@ def _run_claimed_attempt(
                 paths=paths,
             )
             if pack_ref is None:
+                expected_state_id = ""
+                if (
+                    brief.review_target == "integration"
+                    and not (brief.safety_override_reason or "").strip()
+                ):
+                    try:
+                        expected_state, _ = _live_review_target_state(
+                            run_id=task_row["run_id"], target="integration", ledger=ledger, paths=paths
+                        )
+                    except Exception:
+                        expected_state = ""
+                    if _prior_integration_pack_state_mismatched(
+                        refs, run_dir=run_dir, expected_state=expected_state
+                    ):
+                        # `oh_bros_prepare` verified Gate 4b on H1; queued integration work may have
+                        # advanced the tree to H2. Never rebuild a blind pack on unverified state.
+                        from oh_bros.workspace.integrator import _evaluate_release_gate
+
+                        gate = _evaluate_release_gate(run_row, run_dir, ledger)
+                        if (
+                            gate.get("active_failures")
+                            or gate.get("verification_deferred")
+                            or not gate.get("proof_ok")
+                        ):
+                            obs = _observed(
+                                agent_id=agent.agent_id,
+                                family=agent.family,
+                                cwd=str(ws.work_dir),
+                                exit_code=1,
+                                duration_s=round(time.monotonic() - start_ts, 2),
+                                failure_kind=FailureKind.CANCELLED,
+                                failure_detail=(
+                                    "Integration state advanced while review was queued and new state "
+                                    "lacks full verification proof."
+                                ),
+                                **common_obs,
+                            )
+                            return finish_attempt(state=TaskState.FAILED, obs=obs)
+                        expected_state_id = str(gate.get("state_id") or "")
+                pack_kwargs = {"expected_state_id": expected_state_id} if expected_state_id else {}
                 pack_ref = build_blind_review_pack(
                     task_row["run_id"], target=brief.review_target, ledger=ledger,
                     paths=paths, review_paths=brief.review_paths or None,
+                    **_supported_kwargs(build_blind_review_pack, **pack_kwargs),
                 ).pack_path
                 review_meta = parse_blind_review_pack_metadata(pack_ref)
             if review_meta.get("review_target") != brief.review_target:
@@ -4285,7 +4357,9 @@ def _run_claimed_attempt(
         effective_brief = brief.model_copy(update={"extra_instructions": extra_inst})
 
         context_pack_markdown = ""
-        pack_brief = _prepare_context_pack_brief(brief, review_meta=review_meta, all_checks=all_checks)
+        pack_brief = _prepare_context_pack_brief(
+            brief, review_meta=review_meta, all_checks=all_checks, work_dir=ws.work_dir
+        )
         # A bare read-only inspection has nothing to pack; building it only pays stat/walk costs.
         # Judge the ACTUAL pack brief: VERIFY_REVIEW `review_paths` populate `pack_brief.files`, so
         # a raw `brief` without files must never skip its ContextPack.
@@ -5612,11 +5686,19 @@ def _run_claimed_attempt(
             portal_tampered_files_now = set(portal_tampered_files)
 
         routed_family = str(task_row.get("family") or agent.family)
-        author_family_sources: list[str] = (
-            list(extract_task_author_families(task_row))
-            if (brief.handoff_mode == "carry_diff" or not is_read_only)
-            else []
-        )
+        author_family_sources: list[str] = []
+        if brief.handoff_mode == "carry_diff":
+            author_family_sources.extend(extract_task_author_families(task_row))
+        else:
+            # `clean_base` ignores stale `result_json`; `record_decision` reset the persisted list.
+            persisted = task_row.get("author_families_json")
+            if isinstance(persisted, str):
+                try:
+                    persisted = json.loads(persisted)
+                except (TypeError, ValueError, RecursionError):
+                    persisted = []
+            if isinstance(persisted, list):
+                author_family_sources.extend(str(f) for f in persisted if isinstance(f, str))
         author_family_sources.extend(str(f) for f in brief.carried_author_families)
         author_family_sources.extend((routed_family, agent.family))
         observed_author_families = sorted(
