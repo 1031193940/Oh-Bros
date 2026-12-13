@@ -124,9 +124,9 @@ from oh_bros.routing.ratchet import (
 from oh_bros.routing.router import _native_dsh_file_only
 from oh_bros.storage.artifacts import write_bytes_atomic, write_text_atomic
 from oh_bros.storage.mission_view import build_run_task_risk_meta, update_mission_file
-from oh_bros.storage.sqlite_ledger import ConflictError, Ledger
+from oh_bros.storage.sqlite_ledger import ConflictError, Ledger, extract_task_author_families
 from oh_bros.ui.live_state import LiveActivityTracker
-from oh_bros.workspace.context_pack import build_context_pack
+from oh_bros.workspace.context_pack import _extract_check_referenced_files, build_context_pack
 from oh_bros.workspace.hydrate import HydrationResult, hydrate_workspace, resolve_inside
 from oh_bros.workspace.isolation import (
     DEFAULT_MAX_SNAPSHOT_BYTES,
@@ -1001,6 +1001,7 @@ def _review_pack_has_diff(review_meta: Mapping[str, str]) -> bool:
 
 def _prepare_context_pack_brief(
     brief: TaskBrief, *, review_meta: Mapping[str, str], all_checks: Sequence[AcceptanceCriterion],
+    work_dir: Path,
 ) -> TaskBrief | None:
     if brief.role != TaskRole.VERIFY_REVIEW:
         return brief
@@ -1010,7 +1011,14 @@ def _prepare_context_pack_brief(
         return brief
     if brief.review_paths:
         return brief.model_copy(update={"files": list(brief.review_paths)})
-    return brief if any((c.check or "").strip() for c in all_checks) else None
+    if not any((c.check or "").strip() for c in all_checks):
+        return None
+    # Only checks that actually reference a repo file can supply pack content; a prose-only review
+    # check (e.g. `python -c ...`) has nothing to pack.
+    resolved = work_dir.resolve()
+    return brief if _extract_check_referenced_files(
+        work_dir, resolved, all_checks, exclude=set(), allowed_paths=[]
+    ) else None
 
 
 def _budget_violations(brief: TaskBrief, stats: tuple[int, int, int]) -> list[str]:
@@ -2488,6 +2496,44 @@ def _selfcheck_join_timeout_s(brief_timeout_s: float, elapsed_s: float) -> float
     return max(0.0, float(brief_timeout_s) - max(0.0, float(elapsed_s)))
 
 
+def _timeout_salvage_eligible(
+    *,
+    is_read_only: bool,
+    salvage_on_timeout: bool,
+    failure_kind: FailureKind,
+    tool_budget_aborted: bool,
+    sandbox_fast_fail: bool,
+    sandbox_aborted: bool,
+    touched: Sequence[str],
+    portal_tampered: bool,
+    observed_scope_violations: Sequence[str],
+    revert_failures: Sequence[str],
+    budget_violations: Sequence[str],
+    reparse_violations: Sequence[str],
+    head_moved: bool,
+) -> bool:
+    """Fail-closed gate for host-salvaging a timed-out write attempt.
+
+    Only a clean, in-scope, non-empty diff may be salvaged. Any tampering, scope/revert/reparse
+    failure, budget abort or sandbox fail-fast keeps the attempt interrupted/failed.
+    """
+    return bool(
+        not is_read_only
+        and salvage_on_timeout
+        and failure_kind in (FailureKind.TIMEOUT, FailureKind.IDLE_TIMEOUT)
+        and not tool_budget_aborted
+        and not sandbox_fast_fail
+        and not sandbox_aborted
+        and bool(touched)
+        and not portal_tampered
+        and not observed_scope_violations
+        and not revert_failures
+        and not budget_violations
+        and not reparse_violations
+        and not head_moved
+    )
+
+
 def _build_phase_timings(
     *,
     start_ts: float,
@@ -2984,6 +3030,26 @@ def _task_target_has_unexecuted_row(*, run_id: str, target: str, ledger: Ledger)
     return False
 
 
+def _prior_integration_pack_state_mismatched(
+    refs: Sequence[Path], *, run_dir: Path, expected_state: str
+) -> bool:
+    """True when a caller-pinned integration pack proves an older state than the live target."""
+    reviews_dir = run_dir / "reviews"
+    for ref in refs:
+        if ref.parent != reviews_dir or not ref.name.startswith("blind-"):
+            continue
+        try:
+            meta = parse_blind_review_pack_metadata(ref)
+        except OSError:
+            continue
+        if (meta.get("review_target") or "").strip() != "integration":
+            continue
+        prior_state = (meta.get("integration_state_id") or "").strip()
+        if prior_state and prior_state != (expected_state or "").strip():
+            return True
+    return False
+
+
 def _select_blind_review_pack(
     refs: Sequence[Path],
     *,
@@ -3024,9 +3090,12 @@ def _select_blind_review_pack(
         pack_spec = (meta.get("spec_digest") or "").strip()
         if pack_spec and expected_spec and pack_spec != expected_spec:
             continue
-        if _is_review_pack_truncated(meta) and not (
-            _has_valid_string_list_header(meta, "p0_p1_omitted_files")
-            and _has_valid_string_list_header(meta, "target_diff_files")
+        if _is_review_pack_truncated(meta) and (
+            (meta.get("diff_sha256") or "").strip() != _EMPTY_DIFF_SHA256
+            and not (
+                _has_valid_string_list_header(meta, "p0_p1_omitted_files")
+                and _has_valid_string_list_header(meta, "target_diff_files")
+            )
         ):
             continue
         return ref, meta
@@ -4225,9 +4294,50 @@ def _run_claimed_attempt(
                 paths=paths,
             )
             if pack_ref is None:
+                expected_state_id = ""
+                if (
+                    brief.review_target == "integration"
+                    and not (brief.safety_override_reason or "").strip()
+                ):
+                    try:
+                        expected_state, _ = _live_review_target_state(
+                            run_id=task_row["run_id"], target="integration", ledger=ledger, paths=paths
+                        )
+                    except Exception:
+                        expected_state = ""
+                    if _prior_integration_pack_state_mismatched(
+                        refs, run_dir=run_dir, expected_state=expected_state
+                    ):
+                        # `oh_bros_prepare` verified Gate 4b on H1; queued integration work may have
+                        # advanced the tree to H2. Never rebuild a blind pack on unverified state.
+                        from oh_bros.workspace.integrator import _evaluate_release_gate
+
+                        gate = _evaluate_release_gate(run_row, run_dir, ledger)
+                        if (
+                            gate.get("active_failures")
+                            or gate.get("verification_deferred")
+                            or not gate.get("proof_ok")
+                        ):
+                            obs = _observed(
+                                agent_id=agent.agent_id,
+                                family=agent.family,
+                                cwd=str(ws.work_dir),
+                                exit_code=1,
+                                duration_s=round(time.monotonic() - start_ts, 2),
+                                failure_kind=FailureKind.CANCELLED,
+                                failure_detail=(
+                                    "Integration state advanced while review was queued and new state "
+                                    "lacks full verification proof."
+                                ),
+                                **common_obs,
+                            )
+                            return finish_attempt(state=TaskState.FAILED, obs=obs)
+                        expected_state_id = str(gate.get("state_id") or "")
+                pack_kwargs = {"expected_state_id": expected_state_id} if expected_state_id else {}
                 pack_ref = build_blind_review_pack(
                     task_row["run_id"], target=brief.review_target, ledger=ledger,
                     paths=paths, review_paths=brief.review_paths or None,
+                    **_supported_kwargs(build_blind_review_pack, **pack_kwargs),
                 ).pack_path
                 review_meta = parse_blind_review_pack_metadata(pack_ref)
             if review_meta.get("review_target") != brief.review_target:
@@ -4247,7 +4357,9 @@ def _run_claimed_attempt(
         effective_brief = brief.model_copy(update={"extra_instructions": extra_inst})
 
         context_pack_markdown = ""
-        pack_brief = _prepare_context_pack_brief(brief, review_meta=review_meta, all_checks=all_checks)
+        pack_brief = _prepare_context_pack_brief(
+            brief, review_meta=review_meta, all_checks=all_checks, work_dir=ws.work_dir
+        )
         # A bare read-only inspection has nothing to pack; building it only pays stat/walk costs.
         # Judge the ACTUAL pack brief: VERIFY_REVIEW `review_paths` populate `pack_brief.files`, so
         # a raw `brief` without files must never skip its ContextPack.
@@ -5549,8 +5661,49 @@ def _run_claimed_attempt(
                     **common_obs,
                 )
                 return finish_attempt(state=TaskState.INTERRUPTED, obs=obs)
-        elif _selfcheck_is_alive():
-            selfcheck_still_running = True
+        elif timed_out_reason:
+            if (
+                not lease_lost.is_set()
+                and not is_read_only
+                and bool(brief.salvage_on_timeout)
+                and _selfcheck_is_alive()
+            ):
+                salvage_join_s = min(
+                    15.0,
+                    max(5.0, float(brief.timeout_s) * 0.1),
+                    # Preserve the fast-abort invariant: a timed-out attempt must still return
+                    # promptly even when the portal is stuck (Phase-1 f5 regression).
+                    max(0.0, 4.0 - (time.monotonic() - start_ts)),
+                )
+                if not _join_in_flight_selfcheck(salvage_join_s) or lease_lost.is_set():
+                    selfcheck_still_running = True
+            elif _selfcheck_is_alive():
+                selfcheck_still_running = True
+
+        # Sticky portal verdict: capture it after any join so a tampered overlay can never be salvaged.
+        with selfcheck_lock:
+            portal_tampered_now = portal_tampering_detected
+            portal_tampered_files_now = set(portal_tampered_files)
+
+        routed_family = str(task_row.get("family") or agent.family)
+        author_family_sources: list[str] = []
+        if brief.handoff_mode == "carry_diff":
+            author_family_sources.extend(extract_task_author_families(task_row))
+        else:
+            # `clean_base` ignores stale `result_json`; `record_decision` reset the persisted list.
+            persisted = task_row.get("author_families_json")
+            if isinstance(persisted, str):
+                try:
+                    persisted = json.loads(persisted)
+                except (TypeError, ValueError, RecursionError):
+                    persisted = []
+            if isinstance(persisted, list):
+                author_family_sources.extend(str(f) for f in persisted if isinstance(f, str))
+        author_family_sources.extend(str(f) for f in brief.carried_author_families)
+        author_family_sources.extend((routed_family, agent.family))
+        observed_author_families = sorted(
+            {f.strip().casefold() for f in author_family_sources if f and f.strip()}
+        )
 
         if selfcheck_still_running:
             # Fail closed: never touch `ws.work_dir` (observe/revert/final verify) concurrently while
@@ -5631,6 +5784,7 @@ def _run_claimed_attempt(
                 ratchet_events=sc_ratchet_events,
                 matched_ratchet_triggers=sorted(ratchet_matched_triggers),
                 gate_erosion_signals=list(gate_erosion_signals),
+                author_families=observed_author_families,
                 **common_obs,
             )
             result = finish_attempt(state=final_state, obs=observed, claimed=claimed)
@@ -5735,9 +5889,29 @@ def _run_claimed_attempt(
         elif ws_obs.diff_text:
             write_text_atomic(diff_file, ws_obs.diff_text)
 
+        with selfcheck_lock:
+            portal_tampered_now = portal_tampering_detected
+            portal_tampered_files_now = set(portal_tampered_files)
+        observed_scope_violations = sorted(set(pre_obs.scope_violations) | set(revert_res.protected_violations))
+        timeout_salvage_eligible = _timeout_salvage_eligible(
+            is_read_only=is_read_only,
+            salvage_on_timeout=bool(brief.salvage_on_timeout),
+            failure_kind=failure_kind,
+            tool_budget_aborted=tool_budget_aborted,
+            sandbox_fast_fail=sandbox_fast_fail,
+            sandbox_aborted=sandbox_aborted,
+            touched=touched,
+            portal_tampered=portal_tampered_now,
+            observed_scope_violations=observed_scope_violations,
+            revert_failures=revert_failures,
+            budget_violations=budget_violations,
+            reparse_violations=ws_obs.reparse_violations,
+            head_moved=bool(ws_obs.head_moved),
+        )
+
         # Step 9: Frozen-overlay verification (anti-test-tampering + differential baseline + allowlisted .env)
         ver_summary = None
-        if failure_kind == FailureKind.NONE and all_checks and not revert_failures:
+        if (failure_kind == FailureKind.NONE or timeout_salvage_eligible) and all_checks and not revert_failures:
             checks_start = time.monotonic()
             try:
                 ver_summary = verify_with_frozen_overlay(
@@ -5764,12 +5938,49 @@ def _run_claimed_attempt(
         effective_tampered_files = sorted(
             set(ver_summary.tampered_files if ver_summary else []) | portal_tampered_files_now
         )
+        has_overlay_integrity_error = bool(
+            ver_summary is not None
+            and (ver_summary.overlay_errors or ver_summary.unrestored_artifacts)
+        )
+        salvaged_from_timeout = bool(
+            timeout_salvage_eligible and not effective_tampering and not has_overlay_integrity_error
+        )
 
         claimed = parse_claimed_report(final_text)
         breaker_reason = failure_detail
         if budget_violations:
             final_state = TaskState.FAILED
             failure_detail = "diff_budget_exceeded: " + ", ".join(budget_violations)
+        elif effective_tampering:
+            # Sticky anti-tampering verdict outranks timeout/interrupt classification: a tampered
+            # timeout must never stay INTERRUPTED or become a salvageable NEEDS_DECISION.
+            final_state = TaskState.FAILED
+            if not failure_detail:
+                detail_files = ", ".join(effective_tampered_files[:5])
+                failure_detail = (
+                    f"Frozen test tampering detected during attempt: {detail_files}"
+                    if detail_files
+                    else "Frozen test tampering detected during attempt."
+                )[:400]
+        elif has_overlay_integrity_error:
+            # A frozen-overlay failure means the checks did not run against the intended tree:
+            # never salvage, never stay INTERRUPTED, never let the attempt look green.
+            final_state = TaskState.FAILED
+            if not failure_detail:
+                detail_parts = [
+                    *[f"overlay_error={item}" for item in (ver_summary.overlay_errors if ver_summary else [])],
+                    *[
+                        f"unrestored_artifact={item}"
+                        for item in (ver_summary.unrestored_artifacts if ver_summary else [])
+                    ],
+                ]
+                failure_detail = (
+                    "Frozen test overlay integrity failure: " + ", ".join(detail_parts[:5])
+                )[:400]
+        elif salvaged_from_timeout:
+            # The host verified the timed-out diff and its checks are green: hold it for an
+            # explicit accept/continue decision while preserving the TIMEOUT failure kind.
+            final_state = TaskState.NEEDS_DECISION
         elif failure_kind in _INTERRUPT_KINDS:
             final_state = TaskState.INTERRUPTED
         elif failure_kind != FailureKind.NONE:
@@ -5779,15 +5990,6 @@ def _run_claimed_attempt(
             failure_detail = (
                 f"Out-of-scope edits could not be reverted: {', '.join(revert_failures[:5])}"
             )[:400]
-        elif effective_tampering:
-            final_state = TaskState.FAILED
-            if not failure_detail:
-                detail_files = ", ".join(effective_tampered_files[:5])
-                failure_detail = (
-                    f"Frozen test tampering detected during attempt: {detail_files}"
-                    if detail_files
-                    else "Frozen test tampering detected during attempt."
-                )[:400]
         elif ver_summary is not None and not ver_summary.all_passed:
             final_state = TaskState.FAILED
         elif ws_obs.reparse_violations or ws_obs.head_moved:
@@ -5901,7 +6103,6 @@ def _run_claimed_attempt(
                 cred_fingerprint=post_fp,
             )
 
-        observed_scope_violations = sorted(set(pre_obs.scope_violations) | set(revert_res.protected_violations))
         failure_signature = compute_failure_signature(
             failure_kind=failure_kind,
             checks=list(ver_summary.checks) if ver_summary else [],
@@ -5912,7 +6113,6 @@ def _run_claimed_attempt(
             reparse_violations=list(ws_obs.reparse_violations or []),
             head_moved=bool(ws_obs.head_moved),
         )
-        routed_family = str(task_row.get("family") or agent.family)
         round_same_cause = bool(failure_signature and failure_signature == prev_round_failure_sig)
         current_risk = RiskLevel(ledger.get_effective_risk(task_id, default_risk=brief.risk.value))
         if not is_read_only:
@@ -6046,6 +6246,8 @@ def _run_claimed_attempt(
 
         failed_checks = [c for c in ver_summary.checks if not c.passed] if ver_summary else []
         if (inner_heal_rounds < brief.max_inner_heal and not is_read_only and session_id
+                and failure_kind not in (FailureKind.TIMEOUT, FailureKind.IDLE_TIMEOUT)
+                and not salvaged_from_timeout
                 and "resume" in agent.capabilities and not lease_lost.is_set() and time.monotonic() - budget_origin < brief.timeout_s
                 and final_state == TaskState.FAILED and failure_kind == FailureKind.NONE and failed_checks
                 and all(not is_launch_failure(c.exit_code, c.excerpt) and (is_clean_red_exit(c.exit_code, c.excerpt)
@@ -6206,6 +6408,8 @@ def _run_claimed_attempt(
             ratchet_events=persisted_ratchet_events,
             matched_ratchet_triggers=sorted(ratchet_matched_triggers),
             gate_erosion_signals=list(gate_erosion_signals),
+            author_families=observed_author_families,
+            salvaged_from_timeout=salvaged_from_timeout,
             **common_obs,
         )
         result = finish_attempt(state=final_state, obs=observed, claimed=claimed)

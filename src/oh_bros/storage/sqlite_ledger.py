@@ -26,7 +26,7 @@ from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterator, Mapping
 
 from oh_bros.contracts import (
     AccessMode,
@@ -103,7 +103,8 @@ CREATE TABLE IF NOT EXISTS runs (
     base_commit TEXT,
     status TEXT NOT NULL DEFAULT 'active',
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    integration_verify_gen INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS tasks (
@@ -126,6 +127,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     digest TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
+    author_families_json TEXT NOT NULL DEFAULT '[]',
     UNIQUE(run_id, request_id),
     FOREIGN KEY(run_id) REFERENCES runs(run_id) ON DELETE CASCADE
 );
@@ -200,10 +202,10 @@ CREATE INDEX IF NOT EXISTS idx_scope_leases_run ON scope_leases(run_id, task_id)
 CREATE TABLE IF NOT EXISTS integration_verifications (
     id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL, integration_state_id TEXT NOT NULL,
     spec_digest TEXT NOT NULL DEFAULT '', passed INTEGER NOT NULL, checks_json TEXT NOT NULL DEFAULT '[]',
-    detail TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, UNIQUE(run_id, integration_state_id, spec_digest)
+    detail TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL,
+    verification_level TEXT NOT NULL DEFAULT 'full',
+    UNIQUE(run_id, integration_state_id, spec_digest, verification_level)
 );
-CREATE INDEX IF NOT EXISTS idx_int_verif_run_state
-    ON integration_verifications(run_id, integration_state_id, spec_digest);
 
 CREATE TABLE IF NOT EXISTS finding_patterns (
     id INTEGER PRIMARY KEY AUTOINCREMENT, norm_project_root TEXT NOT NULL, pattern_key TEXT NOT NULL,
@@ -362,6 +364,9 @@ _COLUMN_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     # Wave 1B token accounting detail; deliberately does not bump SCHEMA_VERSION.
     ("telemetry", "cached_input_tokens", "INTEGER"),
     ("telemetry", "reasoning_output_tokens", "INTEGER"),
+    # M2 Wave 1: integration verification CAS generation + task author-family attribution.
+    ("runs", "integration_verify_gen", "INTEGER NOT NULL DEFAULT 0"),
+    ("tasks", "author_families_json", "TEXT NOT NULL DEFAULT '[]'"),
 )
 
 _RISK_RANK: dict[str, int] = {
@@ -530,6 +535,79 @@ def _write_patterns(brief: TaskBrief) -> list[str]:
         if norm not in out:
             out.append(norm)
     return out
+
+
+def _json_list(value: Any) -> list[Any]:
+    """Best-effort decode of a JSON-encoded list; malformed/legacy values yield an empty list."""
+    if isinstance(value, list):
+        return value
+    if not isinstance(value, str) or not value.strip():
+        return []
+    try:
+        parsed = json.loads(value)
+    except (TypeError, ValueError, RecursionError):
+        return []
+    return parsed if isinstance(parsed, list) else []
+
+
+def _collect_author_families(value: Any, out: set[str]) -> None:
+    """Add normalized non-empty family names from a string or iterable into `out`."""
+    values: Any = [value] if isinstance(value, str) else value
+    if not isinstance(values, (list, tuple, set, frozenset)):
+        return
+    for item in values:
+        if isinstance(item, str):
+            normalized = item.strip().casefold()
+            if normalized:
+                out.add(normalized)
+
+
+def _merge_author_families(existing_json: Any, *values: Any) -> list[str]:
+    """Union the persisted JSON list with extra family sources, returning sorted unique values."""
+    families: set[str] = set()
+    _collect_author_families(_json_list(existing_json), families)
+    for value in values:
+        _collect_author_families(value, families)
+    return sorted(families)
+
+
+def _task_is_write(task_row: Mapping[str, Any]) -> bool:
+    access = str(task_row.get("access") or "").strip().casefold()
+    if access:
+        return access == AccessMode.WRITE.value
+    brief = _brief_from_json(task_row.get("brief_json") if isinstance(task_row.get("brief_json"), str) else None)
+    return brief is not None and brief.access == AccessMode.WRITE
+
+
+def extract_task_author_families(task_row: Mapping[str, Any]) -> list[str]:
+    """Union every known author-family source for a task row into sorted, normalized names.
+
+    Sources: persisted `tasks.author_families_json`, `brief.carried_author_families`, and the
+    observed `author_families` / `family` from `result_json`, plus the row's `family` column.
+    """
+    families: set[str] = set()
+    _collect_author_families(_json_list(task_row.get("author_families_json")), families)
+
+    raw_brief = task_row.get("brief_json")
+    brief = _brief_from_json(raw_brief) if isinstance(raw_brief, str) else None
+    if brief is not None:
+        _collect_author_families(brief.carried_author_families, families)
+
+    raw_result = task_row.get("result_json")
+    if isinstance(raw_result, str) and raw_result.strip():
+        try:
+            parsed = json.loads(raw_result)
+        except (TypeError, ValueError, RecursionError):
+            parsed = None
+        if isinstance(parsed, dict):
+            observed = parsed.get("observed")
+            if isinstance(observed, dict):
+                _collect_author_families(observed.get("author_families"), families)
+                _collect_author_families(observed.get("family"), families)
+
+    _collect_author_families(task_row.get("family"), families)
+    return sorted(families)
+
 
 
 # Review findings with these (sanitized) kinds are style nits and never become recurring patterns.
@@ -810,6 +888,11 @@ class Ledger:
                     prior_version = None
                 for table, column, col_def in _COLUMN_MIGRATIONS:
                     self._ensure_column(conn, table, column, col_def)
+                self._migrate_integration_verifications_level(conn)
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_int_verif_run_state "
+                    "ON integration_verifications(run_id, integration_state_id, spec_digest, verification_level)"
+                )
                 self._backfill_norm_project_roots(conn)
                 if prior_version is not None and prior_version < 5:
                     self._backfill_v5_tasks(conn)
@@ -838,6 +921,72 @@ class Ledger:
         except sqlite3.OperationalError as exc:
             if "duplicate column name" not in str(exc).lower():
                 raise
+
+    @staticmethod
+    def _migrate_integration_verifications_level(conn: sqlite3.Connection) -> None:
+        """Rebuild legacy `integration_verifications` tables onto the 4-column unique key.
+
+        A plain `ALTER TABLE ADD COLUMN` cannot widen a SQLite UNIQUE constraint, so a table created
+        before M2 Wave 1 must be rebuilt. Existing rows are preserved with `verification_level='full'`.
+        The whole rebuild runs inside `_init_db()`'s `BEGIN IMMEDIATE` transaction and is idempotent.
+        """
+        table = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'integration_verifications'"
+        ).fetchone()
+        if table is None:
+            return
+        cols = {str(row["name"]) for row in conn.execute("PRAGMA table_info(integration_verifications)").fetchall()}
+        has_level = "verification_level" in cols
+        create_sql = re.sub(r"\s+", " ", str(table["sql"] or "")).casefold()
+        has_four_part_unique = (
+            "unique(run_id, integration_state_id, spec_digest, verification_level)" in create_sql
+        )
+        if not has_four_part_unique:
+            for index in conn.execute("PRAGMA index_list(integration_verifications)").fetchall():
+                if not int(index["unique"]):
+                    continue
+                index_cols = [
+                    str(row["name"])
+                    for row in conn.execute(f"PRAGMA index_info({index['name']})").fetchall()
+                ]
+                if index_cols == ["run_id", "integration_state_id", "spec_digest", "verification_level"]:
+                    has_four_part_unique = True
+                    break
+        if has_level and has_four_part_unique:
+            return
+
+        conn.execute("DROP TABLE IF EXISTS integration_verifications_new")
+        conn.execute(
+            """
+            CREATE TABLE integration_verifications_new (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL,
+                integration_state_id TEXT NOT NULL, spec_digest TEXT NOT NULL DEFAULT '',
+                passed INTEGER NOT NULL, checks_json TEXT NOT NULL DEFAULT '[]',
+                detail TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL,
+                verification_level TEXT NOT NULL DEFAULT 'full',
+                UNIQUE(run_id, integration_state_id, spec_digest, verification_level)
+            )
+            """
+        )
+        level_expr = "COALESCE(NULLIF(verification_level, ''), 'full')" if has_level else "'full'"
+        conn.execute(
+            f"""
+            INSERT INTO integration_verifications_new(
+                id, run_id, integration_state_id, spec_digest, passed, checks_json, detail, created_at,
+                verification_level
+            )
+            SELECT id, run_id, integration_state_id, spec_digest, passed, checks_json, detail, created_at,
+                   {level_expr}
+            FROM integration_verifications
+            """
+        )
+        conn.execute("DROP TABLE integration_verifications")
+        conn.execute("ALTER TABLE integration_verifications_new RENAME TO integration_verifications")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_int_verif_run_state "
+            "ON integration_verifications(run_id, integration_state_id, spec_digest, verification_level)"
+        )
+
 
     @staticmethod
     def _backfill_norm_project_roots(conn: sqlite3.Connection) -> None:
@@ -1168,13 +1317,19 @@ class Ledger:
                 )
 
             task_id = f"t-{uuid.uuid4().hex[:10]}"
+            author_families = _merge_author_families(
+                [],
+                brief.carried_author_families,
+                [family] if brief.access == AccessMode.WRITE else [],
+            )
             conn.execute(
                 """
                 INSERT INTO tasks(
                     task_id, run_id, request_id, role, agent_id, family, model, effort,
                     state, revision, attempt, brief_json, depends_on_json, created_at, updated_at,
-                    provider, provider_channel, account_fingerprint, tier, competing_group, access
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    provider, provider_channel, account_fingerprint, tier, competing_group, access,
+                    author_families_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     task_id,
@@ -1196,6 +1351,7 @@ class Ledger:
                     tier,
                     competing_group,
                     brief.access.value,
+                    json.dumps(author_families),
                 ),
             )
             if _native_tasks_dir is not None:
@@ -1960,8 +2116,8 @@ class Ledger:
         with self._tx(immediate=True) as conn:
             task = conn.execute(
                 """
-                SELECT task_id, run_id, attempt, state, role, brief_json,
-                       last_failure_sig, failure_streak, last_counted_attempt
+                SELECT task_id, run_id, attempt, state, role, brief_json, family, access,
+                       author_families_json, last_failure_sig, failure_streak, last_counted_attempt
                 FROM tasks WHERE task_id = ?
                 """,
                 (result.task_id,),
@@ -2004,6 +2160,15 @@ class Ledger:
                     streak = streak + 1 if sig == last_sig else 1
                     last_sig, counted = sig, result.attempt
 
+            stored_brief = _brief_from_json(task["brief_json"])
+            author_families = _merge_author_families(
+                task["author_families_json"],
+                stored_brief.carried_author_families if stored_brief is not None else [],
+                result.observed.author_families,
+                result.observed.family,
+                task["family"],
+            )
+
             conn.execute(
                 """
                 UPDATE tasks
@@ -2015,6 +2180,7 @@ class Ledger:
                     last_failure_sig = ?,
                     failure_streak = ?,
                     last_counted_attempt = ?,
+                    author_families_json = ?,
                     updated_at = ?
                 WHERE task_id = ? AND attempt = ?
                 """,
@@ -2026,6 +2192,7 @@ class Ledger:
                     last_sig,
                     streak,
                     counted,
+                    json.dumps(author_families),
                     now,
                     result.task_id,
                     result.attempt,
@@ -2193,6 +2360,31 @@ class Ledger:
 
             updated_brief_json = new_brief.model_dump_json() if new_brief else task["brief_json"]
 
+            author_families_json_update: str | None = None
+            if decision == DecisionKind.REROUTE:
+                stored_brief = _brief_from_json(task["brief_json"])
+                if new_brief is not None and new_brief.handoff_mode == "carry_diff":
+                    families = _merge_author_families(
+                        task["author_families_json"],
+                        task["family"],
+                        new_brief.carried_author_families,
+                        [new_family] if new_family else [],
+                    )
+                else:
+                    source_brief = new_brief if new_brief is not None else stored_brief
+                    if source_brief is not None:
+                        is_write = source_brief.access == AccessMode.WRITE
+                        carried = source_brief.carried_author_families
+                    else:
+                        is_write = str(task["access"] or "").casefold() == AccessMode.WRITE.value
+                        carried = []
+                    families = _merge_author_families(
+                        [],
+                        carried,
+                        [new_family] if (is_write and new_family) else [],
+                    )
+                author_families_json_update = json.dumps(families)
+
             if new_brief is not None and decision in (DecisionKind.CONTINUE, DecisionKind.REROUTE):
                 self._refresh_scope_leases(conn, run_id=run_id, task_id=task_id, brief=new_brief, now=now)
 
@@ -2213,6 +2405,7 @@ class Ledger:
                     provider_channel = COALESCE(?, provider_channel),
                     account_fingerprint = COALESCE(?, account_fingerprint),
                     tier = COALESCE(?, tier),
+                    author_families_json = COALESCE(?, author_families_json),
                     session_id = CASE WHEN ? THEN NULL ELSE session_id END,
                     integrated = CASE WHEN ? THEN 0 ELSE integrated END,
                     integration_commit = CASE WHEN ? THEN NULL ELSE integration_commit END,
@@ -2236,6 +2429,7 @@ class Ledger:
                     new_provider_channel,
                     new_account_fingerprint,
                     new_tier,
+                    author_families_json_update,
                     1 if clear_session else 0,
                     1 if reset_integration else 0,
                     1 if reset_integration else 0,
@@ -2300,6 +2494,26 @@ class Ledger:
         return False
 
     @staticmethod
+    def _is_salvaged_timeout(task: sqlite3.Row) -> bool:
+        """True when `result_json` is a host-salvaged timeout result allowed to bypass `needs_decision`."""
+        raw = task["result_json"]
+        if not isinstance(raw, str) or not raw.strip():
+            return False
+        try:
+            parsed = json.loads(raw)
+        except (TypeError, ValueError, RecursionError):
+            return False
+        if not isinstance(parsed, dict):
+            return False
+        observed = parsed.get("observed")
+        if not isinstance(observed, dict) or observed.get("salvaged_from_timeout") is not True:
+            return False
+        return str(observed.get("failure_kind") or "") in (
+            FailureKind.TIMEOUT.value,
+            FailureKind.IDLE_TIMEOUT.value,
+        )
+
+    @staticmethod
     def _assert_accept_evidence(
         conn: sqlite3.Connection, task: sqlite3.Row, *, task_id: str, feedback: str,
         regression_test_paths: list[str] | None, expected_check_ids: list[str] | None,
@@ -2309,11 +2523,15 @@ class Ledger:
         if state in (
             TaskState.FAILED.value,
             TaskState.INTERRUPTED.value,
-            TaskState.NEEDS_DECISION.value,
             TaskState.RUNNING.value,
             TaskState.QUEUED.value,
             TaskState.CANCELLED.value,
         ):
+            raise ConflictError(
+                f"accept_blocked: task '{task_id}' is in state '{state}'; resolve via continue/reroute/cancel "
+                "or provide an explicit override_reason."
+            )
+        if state == TaskState.NEEDS_DECISION.value and not Ledger._is_salvaged_timeout(task):
             raise ConflictError(
                 f"accept_blocked: task '{task_id}' is in state '{state}'; resolve via continue/reroute/cancel "
                 "or provide an explicit override_reason."
@@ -2376,6 +2594,10 @@ class Ledger:
                 reasons.append("head_moved")
             if obs.get("budget_violations"):
                 reasons.append("diff_budget_exceeded")
+            if obs.get("overlay_errors"):
+                reasons.append("overlay_errors")
+            if obs.get("unrestored_artifacts"):
+                reasons.append("unrestored_artifacts")
             # The verifier imports this ledger via baseline, so resolve modes/kinds lazily.
             from oh_bros.quality.verifier import (
                 classify_check_kind,
@@ -2985,27 +3207,87 @@ class Ledger:
         finally:
             conn.close()
 
+    def bump_integration_verify_gen(self, run_id: str) -> int:
+        """Atomically increment and return the run's integration-verification generation."""
+        with self._tx(immediate=True) as conn:
+            cur = conn.execute(
+                """
+                UPDATE runs
+                SET integration_verify_gen = COALESCE(integration_verify_gen, 0) + 1, updated_at = ?
+                WHERE run_id = ?
+                """,
+                (utc_now_iso(), run_id),
+            )
+            if cur.rowcount == 0:
+                raise KeyError(f"Run '{run_id}' not found")
+            row = conn.execute(
+                "SELECT integration_verify_gen FROM runs WHERE run_id = ?", (run_id,)
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"Run '{run_id}' not found")
+            return int(row["integration_verify_gen"] or 0)
+
+    def get_integration_verify_gen(self, run_id: str) -> int:
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT integration_verify_gen FROM runs WHERE run_id = ?", (run_id,)
+            ).fetchone()
+        finally:
+            conn.close()
+        if row is None:
+            raise KeyError(f"Run '{run_id}' not found")
+        return int(row["integration_verify_gen"] or 0)
+
+    @staticmethod
+    def _validate_verification_level(verification_level: str) -> str:
+        if verification_level not in ("full", "incremental"):
+            raise ValueError(
+                f"Invalid verification_level {verification_level!r}; expected 'full' or 'incremental'."
+            )
+        return verification_level
+
     def record_integration_verification(
         self, run_id: str, *, integration_state_id: str, spec_digest: str, passed: bool,
-        checks: list[dict[str, Any]], detail: str = "",
-    ) -> None:
+        checks: list[dict[str, Any]], detail: str = "", verification_level: str = "full",
+        expected_gen: int | None = None,
+    ) -> bool:
+        """Upsert one verification proof.
+
+        With `expected_gen`, the write is a compare-and-swap against `runs.integration_verify_gen`:
+        a stale generation returns `False` without touching the proof row.
+        """
+        level = self._validate_verification_level(verification_level)
         with self._tx(immediate=True) as conn:
+            if expected_gen is not None:
+                run_row = conn.execute(
+                    "SELECT integration_verify_gen FROM runs WHERE run_id = ?", (run_id,)
+                ).fetchone()
+                if run_row is None or int(run_row["integration_verify_gen"] or 0) != int(expected_gen):
+                    return False
             conn.execute(
                 """INSERT INTO integration_verifications
-                       (run_id, integration_state_id, spec_digest, passed, checks_json, detail, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(run_id, integration_state_id, spec_digest)
+                       (run_id, integration_state_id, spec_digest, passed, checks_json, detail, created_at,
+                        verification_level)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(run_id, integration_state_id, spec_digest, verification_level)
                    DO UPDATE SET passed=excluded.passed, checks_json=excluded.checks_json,
                                  detail=excluded.detail, created_at=excluded.created_at""",
-                (run_id, integration_state_id, spec_digest, passed, json.dumps(checks), detail, utc_now_iso()),
+                (run_id, integration_state_id, spec_digest, passed, json.dumps(checks), detail,
+                 utc_now_iso(), level),
             )
+            return True
 
     def get_integration_verification(
         self, run_id: str, *, integration_state_id: str, spec_digest: str,
+        verification_level: str = "full",
     ) -> dict[str, Any] | None:
+        level = self._validate_verification_level(verification_level)
         with self._tx() as conn:
             row = conn.execute(
-                "SELECT * FROM integration_verifications WHERE run_id = ? AND integration_state_id = ? AND spec_digest = ?",
-                (run_id, integration_state_id, spec_digest),
+                "SELECT * FROM integration_verifications WHERE run_id = ? AND integration_state_id = ? "
+                "AND spec_digest = ? AND verification_level = ?",
+                (run_id, integration_state_id, spec_digest, level),
             ).fetchone()
             return dict(row) if row else None
 
@@ -3291,6 +3573,14 @@ class Ledger:
             if result.digest:
                 update["digest"] = re.sub(r"attempt=\d+", f"attempt={next_attempt}", result.digest, count=1)
             result_fixed = result.model_copy(update=update)
+            stored_brief = _brief_from_json(task["brief_json"])
+            author_families = _merge_author_families(
+                task["author_families_json"],
+                stored_brief.carried_author_families if stored_brief is not None else [],
+                result_fixed.observed.author_families,
+                result_fixed.observed.family,
+                task["family"],
+            )
             cur = conn.execute(
                 """
                 UPDATE tasks
@@ -3299,6 +3589,7 @@ class Ledger:
                     revision = revision + 1,
                     result_json = ?,
                     digest = ?,
+                    author_families_json = ?,
                     updated_at = ?
                 WHERE task_id = ? AND state = ? AND attempt = ?
                 """,
@@ -3307,6 +3598,7 @@ class Ledger:
                     next_attempt,
                     result_fixed.model_dump_json(),
                     result_fixed.digest,
+                    json.dumps(author_families),
                     now,
                     result.task_id,
                     task["state"],

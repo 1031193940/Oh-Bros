@@ -118,6 +118,7 @@ from oh_bros.storage.sqlite_ledger import (
     ConflictError,
     Ledger,
     ScopeConflictError,
+    extract_task_author_families,
     normalize_project_root,
 )
 from oh_bros.workspace.context_pack import _win32_final_path_for_fd
@@ -269,6 +270,113 @@ def _has_reparse_component_upto(path: Path, stop: Path) -> bool:
         current = current.parent
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# Short read-only TTL caches for `oh_bros_prepare`
+# ─────────────────────────────────────────────────────────────────────────────
+# Back-to-back prepares only need a cheap stat-stamp to prove HEAD/contract did not change. Every
+# cache key also binds `id(<source function>)` so a pytest monkeypatch (or any runtime shim) can
+# never be shadowed by an entry produced by the original function.
+_GIT_REPO_CACHE_TTL_S = 3.0
+_GIT_REPO_CACHE_MAX_ENTRIES = 64
+_git_repo_cache_lock = threading.Lock()
+_git_repo_cache: dict[
+    tuple[int, str, str | None], tuple[float, tuple[bool, Path | None, str | None]]
+] = {}
+
+_CONTRACT_CACHE_TTL_S = 3.0
+_CONTRACT_CACHE_MAX_ENTRIES = 64
+_contract_cache_lock = threading.Lock()
+_contract_cache: dict[tuple[int, str, str], tuple[float, ProjectContract]] = {}
+
+
+def _git_head_stamp(project_root: Path) -> str | None:
+    """Cheap HEAD identity: `.git/HEAD` stat plus its `ref: ...` file stat for normal repos.
+
+    A commit/checkout rewrites either HEAD itself (branch switch / detached checkout) or the ref
+    file, so the stamp changes without running `git`. A `.git` file (linked worktree) or a missing
+    repository cannot be stamped cheaply: return `None` and let the 3s TTL bound staleness.
+    """
+    git_dir = project_root / ".git"
+    if not git_dir.is_dir():
+        return None
+    head_path = git_dir / "HEAD"
+    try:
+        head_stat = os.stat(head_path)
+    except OSError:
+        return None
+    stamp = f"{head_stat.st_mtime_ns}:{head_stat.st_size}"
+    try:
+        raw = head_path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return stamp
+    if not raw.startswith("ref:"):
+        return stamp
+    ref = raw.split(":", 1)[1].strip()
+    parts = [part for part in ref.split("/") if part]
+    if not parts or any(part in (".", "..") for part in parts):
+        return f"{stamp}|invalid-ref"
+    try:
+        ref_stat = os.stat(git_dir.joinpath(*parts))
+    except OSError:
+        return f"{stamp}|ref-absent"
+    return f"{stamp}|{ref_stat.st_mtime_ns}:{ref_stat.st_size}"
+
+
+def _contract_file_stamp(contract_root: Path) -> str:
+    """Stat stamp for both accepted contract filenames; an edit changes mtime and/or size."""
+    parts: list[str] = []
+    for name in (".oh-bros.yaml", ".oh-bros.yml"):
+        try:
+            st = os.stat(contract_root / name)
+        except OSError:
+            parts.append(f"{name}=absent")
+        else:
+            parts.append(f"{name}={st.st_mtime_ns}:{st.st_size}")
+    return "|".join(parts)
+
+
+def _detect_git_repo_cached(project_root: Path) -> tuple[bool, Path | None, str | None]:
+    """3s TTL wrapper around `detect_git_repo`, invalidated immediately by any HEAD move."""
+    norm_root = str(_unresolved_abs(project_root))
+    key = (id(detect_git_repo), norm_root, _git_head_stamp(project_root))
+    now = time.monotonic()
+    with _git_repo_cache_lock:
+        hit = _git_repo_cache.get(key)
+        if hit is not None and 0 <= now - hit[0] < _GIT_REPO_CACHE_TTL_S:
+            return hit[1]
+    value = detect_git_repo(project_root)
+    with _git_repo_cache_lock:
+        if len(_git_repo_cache) >= _GIT_REPO_CACHE_MAX_ENTRIES:
+            _git_repo_cache.clear()
+        _git_repo_cache[key] = (now, value)
+    return value
+
+
+def _load_project_contract_cached(contract_root: Path) -> ProjectContract:
+    """3s TTL wrapper around `load_project_contract`; callers always receive a deep copy."""
+    norm_root = str(_unresolved_abs(contract_root))
+    key = (id(load_project_contract), norm_root, _contract_file_stamp(contract_root))
+    now = time.monotonic()
+    with _contract_cache_lock:
+        hit = _contract_cache.get(key)
+        if hit is not None and 0 <= now - hit[0] < _CONTRACT_CACHE_TTL_S:
+            return hit[1].model_copy(deep=True)
+    value = load_project_contract(contract_root)
+    with _contract_cache_lock:
+        if len(_contract_cache) >= _CONTRACT_CACHE_MAX_ENTRIES:
+            _contract_cache.clear()
+        _contract_cache[key] = (now, value)
+    return value.model_copy(deep=True)
+
+
+def _clear_prepare_caches() -> None:
+    """Drop the short-lived prepare caches (tests and explicit invalidation hooks)."""
+    with _git_repo_cache_lock:
+        _git_repo_cache.clear()
+    with _contract_cache_lock:
+        _contract_cache.clear()
+
+
 
 def _quick_discovery_cache_key(paths: OhBrosPaths) -> str:
     try:
@@ -298,6 +406,7 @@ def _quick_discovery_cached(ledger: Ledger, paths: OhBrosPaths) -> list[AgentRec
 
 def _invalidate_quick_discovery_cache() -> None:
     global _DISCOVERY_CACHE_GEN
+    _clear_prepare_caches()
     with _quick_discovery_lock:
         _DISCOVERY_CACHE_GEN += 1
         _quick_discovery_cache.clear()
@@ -1115,7 +1224,7 @@ def _run_has_integrated_write(ledger: Ledger, run_id: str) -> bool:
     return False
 
 
-def _check_review_target_verified(
+def _check_review_target_verified_with_state(
     run_id: str,
     review_target: str,
     proj: Path,
@@ -1123,36 +1232,47 @@ def _check_review_target_verified(
     paths: OhBrosPaths,
     *,
     allow_deferred_integration: bool = False,
-) -> str | None:
+) -> tuple[str | None, str | None]:
+    """Return `(error, verified_state_id)` for a review target.
+
+    Integration reviews return the exact Gate 4b `state_id` so callers can pin the blind pack to
+    the verified tree and close the H1 -> H2 window.
+    """
     if review_target == "workspace_diff":
-        return None
+        return None, None
     if review_target == "integration":
         run_row = ledger.get_run(run_id)
         if run_row is None:
-            return None
+            return None, None
         gate = _evaluate_release_gate(run_row, paths.runs_dir / run_id, ledger)
         # A deferred batch verification is an explicit pending marker, never a silent bypass: preparation
         # may continue ONLY with zero active failures AND explicit opt-in. Default stays fail-closed even
         # when `effective_checks == []` (e.g. every check was deferred or an integrated writer is unproven).
         if gate["active_failures"]:
-            return "Integration verification is missing or failed for current state and spec."
+            return "Integration verification is missing or failed for current state and spec.", None
         if gate["verification_deferred"]:
             if allow_deferred_integration:
-                return None
-            return "Integration verification is deferred and has not completed for current state and spec."
-        if not gate["proof_ok"] and (
-            gate["effective_checks"] or _run_has_integrated_write(ledger, run_id)
-        ):
-            return "Integration verification is missing or failed for current state and spec."
-        return None
+                return None, None
+            return (
+                "Integration verification is deferred and has not completed for current state and spec.",
+                None,
+            )
+        if not gate["proof_ok"]:
+            # Covers incremental-only proofs and any ledger row that no longer matches the full spec.
+            return (
+                "Full integration verification is missing or failed for current state and spec; "
+                "incremental-only or stale evidence cannot authorize an integration blind review.",
+                None,
+            )
+        return None, gate.get("state_id")
     target_row = ledger.get_task(review_target)
     if target_row is None or target_row["run_id"] != run_id:
-        return None
+        return None, None
     if (shift_err := _check_task_shift_left_gate(run_id, review_target, ledger)) is not None:
-        return shift_err
+        return shift_err, None
     tstate = str(target_row["state"])
     if tstate in (TaskState.FAILED.value, TaskState.INTERRUPTED.value, TaskState.CANCELLED.value):
-        return f"Target task '{review_target}' is in state '{tstate}'."
+        return f"Target task '{review_target}' is in state '{tstate}'.", None
     try:
         target_brief = TaskBrief.model_validate_json(target_row["brief_json"])
         merged, _ = merge_effective_checks(
@@ -1160,26 +1280,28 @@ def _check_review_target_verified(
             scope_paths=target_brief.write_scope, include_project_checks=(target_brief.access == AccessMode.WRITE),
         )
     except (ValidationError, ValueError) as exc:
-        return f"Target task '{review_target}' check validation failed: {exc}"
+        return f"Target task '{review_target}' check validation failed: {exc}", None
     required_checks = {ac.id: (ac.check or "").strip() for ac in merged if (ac.check or "").strip()}
     raw_res = target_row.get("result_json")
     if not raw_res:
-        return f"Target task '{review_target}' has not completed verification checks." if required_checks else None
+        if required_checks:
+            return f"Target task '{review_target}' has not completed verification checks.", None
+        return None, None
     try:
         obs = json.loads(raw_res).get("observed")
     except (TypeError, ValueError, AttributeError, RecursionError):
-        return f"Target task '{review_target}' has unreadable verification evidence."
+        return f"Target task '{review_target}' has unreadable verification evidence.", None
     if not isinstance(obs, dict):
-        return f"Target task '{review_target}' has invalid observed evidence."
+        return f"Target task '{review_target}' has invalid observed evidence.", None
     if any(obs.get(k) for k in ("test_tampering_detected", "budget_violations", "reparse_violations", "revert_failures")):
-        return f"Target task '{review_target}' has active verification violations."
+        return f"Target task '{review_target}' has active verification violations.", None
     raw_checks = obs.get("checks")
     checks: list[Any] = raw_checks if isinstance(raw_checks, list) else []
     if any(isinstance(c, dict) and c.get("passed") is not True for c in checks):
-        return f"Target task '{review_target}' has failing verification check(s)."
+        return f"Target task '{review_target}' has failing verification check(s).", None
     if required_checks:
         if tstate not in _COMPLETED_STATES:
-            return f"Target task '{review_target}' is missing passing evidence for required check(s)."
+            return f"Target task '{review_target}' is missing passing evidence for required check(s).", None
         passed_pairs: set[tuple[str, str]] = set()
         for c in checks:
             if isinstance(c, dict) and c.get("passed") is True:
@@ -1189,8 +1311,29 @@ def _check_review_target_verified(
                     passed_pairs.add((cid, raw_cmd.strip()))
         for req_id, req_cmd in required_checks.items():
             if (req_id, req_cmd) not in passed_pairs:
-                return f"Target task '{review_target}' is missing passing evidence for required check(s)."
-    return None
+                return f"Target task '{review_target}' is missing passing evidence for required check(s).", None
+    return None, None
+
+
+def _check_review_target_verified(
+    run_id: str,
+    review_target: str,
+    proj: Path,
+    ledger: Ledger,
+    paths: OhBrosPaths,
+    *,
+    allow_deferred_integration: bool = False,
+) -> str | None:
+    """Backward-compatible wrapper for callers that only need the error message."""
+    error, _ = _check_review_target_verified_with_state(
+        run_id,
+        review_target,
+        proj,
+        ledger,
+        paths,
+        allow_deferred_integration=allow_deferred_integration,
+    )
+    return error
 
 
 def _cleanup_aborted_prepared_task(
@@ -1441,7 +1584,7 @@ def _ensure_replay_triage_snapshot(
         else project_root
     )
     triage_root = contract_root if contract_root.is_dir() else None
-    contract = load_project_contract(contract_root)
+    contract = _load_project_contract_cached(contract_root)
     triage = triage_task_brief(stored_brief, project_root=triage_root, contract=contract)
     risk_static = triage.risk_static
     for ev in ledger.get_risk_ratchet(task_id):
@@ -1571,7 +1714,7 @@ def oh_bros_prepare(
         proj = Path(project_root).expanduser().resolve()
     except (OSError, RuntimeError, ValueError) as exc:
         return _err(f"Invalid project_root: {exc}")
-    is_git, git_toplevel, base_commit = (False, None, None) if existing else detect_git_repo(proj)
+    is_git, git_toplevel, base_commit = (False, None, None) if existing else _detect_git_repo_cached(proj)
 
     excl = [str(f) for f in (exclude_families or [])]
     upstream_refs: list[str] = []
@@ -1735,7 +1878,7 @@ def oh_bros_prepare(
         if existing_run is not None and existing_run.get("project_root")
         else proj
     )
-    contract = load_project_contract(contract_root)
+    contract = _load_project_contract_cached(contract_root)
 
     # Gate 3: global No-Check-No-Write policy (contract require_checks: medium_high | all | none)
     if brief.access == AccessMode.WRITE and not safety_override:
@@ -1759,17 +1902,17 @@ def oh_bros_prepare(
             return _err("review_blocked_unverified", detail=shift_block)
 
     # Gate 4b: Verification-Before-Review Lock (blocks unverified or failed review targets)
+    verified_state_id: str | None = None
     if role_enum == TaskRole.VERIFY_REVIEW and review_target and not safety_override:
-        if (
-            review_block := _check_review_target_verified(
-                run_id,
-                review_target,
-                contract_root,
-                ledger,
-                paths,
-                allow_deferred_integration=bool(allow_deferred_integration),
-            )
-        ) is not None:
+        review_block, verified_state_id = _check_review_target_verified_with_state(
+            run_id,
+            review_target,
+            contract_root,
+            ledger,
+            paths,
+            allow_deferred_integration=bool(allow_deferred_integration),
+        )
+        if review_block is not None:
             return _err("review_blocked_unverified", detail=review_block)
 
     # Auto-build sanitized blind review pack & auto-exclude implementer families
@@ -1780,8 +1923,19 @@ def oh_bros_prepare(
                 families = _native_write_families(ledger.list_tasks(run_id))
                 families.add(resolve_host_native_family(paths)[0].strip().casefold())
                 excl.extend(sorted(families.difference(excl)))
+            state_pin_kwargs = (
+                _supported_kwargs(build_blind_review_pack, expected_state_id=verified_state_id)
+                if verified_state_id is not None
+                else {}
+            )
             pack = build_blind_review_pack(
-                run_id, target=review_target, ledger=ledger, paths=paths, review_paths=brief.review_paths or None)
+                run_id,
+                target=review_target,
+                ledger=ledger,
+                paths=paths,
+                review_paths=brief.review_paths or None,
+                **state_pin_kwargs,
+            )
         except (KeyError, ValueError, RuntimeError, OSError) as exc:
             return _err(str(exc.args[0]) if isinstance(exc, KeyError) and exc.args else str(exc))
         blind_pack_ref = str(pack.pack_path)
@@ -1846,14 +2000,14 @@ def oh_bros_prepare(
             )
 
     if existing_run is not None:
-        snap_is_git, _, snap_head = detect_git_repo(contract_root)
+        snap_is_git, _, snap_head = _detect_git_repo_cached(contract_root)
         stored_base = existing_run.get("base_commit")
         snap_base: str | None = str(stored_base) if stored_base else snap_head
     else:
         snap_is_git, snap_base = is_git, base_commit
 
     if not (snap_is_git and snap_base) and access_enum == AccessMode.WRITE:
-        snap_contract = load_project_contract(contract_root)
+        snap_contract = _load_project_contract_cached(contract_root)
         has_baseline = (paths.runs_dir / run_id / "baseline_snapshot").is_dir()
         wt_copies = 1 if chosen.agent_id == "native:self" else 2
         try:
@@ -2500,6 +2654,7 @@ def _native_write_families(tasks: list[dict[str, Any]]) -> set[str]:
             try:
                 if TaskBrief.model_validate_json(raw_brief).access == AccessMode.WRITE:
                     families.add(family)
+                    families.update(extract_task_author_families(task))
             except (ValidationError, TypeError, ValueError):
                 continue
     return families
@@ -3441,6 +3596,7 @@ def oh_bros_decide(
     override_reason: str = "",
     defer_integration_verify: bool = False,
     failure_attribution: str | None = None,
+    verify_scope: str = "auto",
 ) -> str:
     """Record an orchestrator decision (`accept` | `continue` | `reroute` | `cancel`) with revision CAS.
     - `accept`: releases write-scope lease and automatically drains topological integration merges!
@@ -3468,6 +3624,11 @@ def oh_bros_decide(
     dec_kind, dec_err = _parse_enum(DecisionKind, decision, "decision")
     if dec_err:
         return _err(dec_err)
+    norm_verify_scope = str(verify_scope or "auto").strip().lower()
+    if norm_verify_scope not in ("auto", "full", "incremental"):
+        return _err(
+            f"Invalid verify_scope '{verify_scope}'. Allowed: auto, full, incremental."
+        )
     try:
         expected_revision = int(revision)
     except (TypeError, ValueError):
@@ -3673,6 +3834,11 @@ def oh_bros_decide(
         brief.resume_session_id = None
         brief.handoff_mode = safe_handoff_mode
         brief.carry_patch_path = handoff.carry_patch_path
+        # Carry-diff inherits historical bytes, so every prior author family stays excluded from a
+        # later blind review. Clean-base starts from the verified base and drops that history.
+        brief.carried_author_families = (
+            extract_task_author_families(task_row) if safe_handoff_mode == "carry_diff" else []
+        )
         brief.agent = reroute_agent or "auto"
         if brief.agent != str(task_row["agent_id"]):
             # Model/provider pins belong to the previous agent; let the router pick anew.
@@ -3926,7 +4092,11 @@ def oh_bros_decide(
     if dec_kind == DecisionKind.ACCEPT:
         try:
             int_res = integrate_accepted_tasks(
-                run_id, ledger=ledger, paths=paths, defer_verification=defer_integration_verify
+                run_id,
+                ledger=ledger,
+                paths=paths,
+                defer_verification=defer_integration_verify,
+                **_supported_kwargs(integrate_accepted_tasks, verify_scope=norm_verify_scope),
             )
         except Exception as exc:  # decision already committed; never trigger CAS retries
             return cap_mcp_json(
@@ -3949,6 +4119,7 @@ def oh_bros_decide(
             "verification_detail": int_res.verification_detail,
             "verification_runs_count": int_res.verification_runs_count,
             "verification_deferred": int_res.verification_deferred,
+            "verification_level": str(getattr(int_res, "verification_level", "full")),
         }
         # A read-only accept after an earlier `defer_integration_verify=True` write accept performs no
         # verification itself, so `IntegrationOutcome.verification_passed` defaults to True. Never report
