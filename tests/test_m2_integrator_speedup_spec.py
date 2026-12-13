@@ -526,6 +526,162 @@ def test_stale_verify_generation_supersedes_and_rolls_back_proof(monkeypatch, tm
     assert not any(row["passed"] for row in ledger.rows)
 
 
+# ── Stale-verifier CAS: never clobber a newer generation's proof/markers ──
+
+
+@pytest.mark.parametrize("late_failure", [False, True], ids=["pass", "exception"])
+def test_stale_verifier_never_clobbers_newer_generation(
+    monkeypatch, tmp_path, late_failure
+) -> None:
+    run, run_dir, int_wt, ledger = _install_verify_env(
+        monkeypatch, tmp_path, git=False, checks=[_check("spec-a", "pytest -q tests/test_a.py")]
+    )
+    scratch = tmp_path / "verify"
+    scratch.mkdir()
+    lock = FakeLock()
+    integration = run_dir / "integration"
+    proof_path = integration / "proof.json"
+    failure_path = integration / "verification-failure.txt"
+    deferred_path = integration / ".oh-bros-verify-deferred.json"
+    spec_digest = compute_spec_digest([])
+    newer_gen = 0
+
+    @contextmanager
+    def fake_isolated(**kwargs):
+        yield scratch
+
+    def fake_verify(**kwargs):
+        nonlocal newer_gen
+        assert lock.released is True
+        # Verifier B wins the race and publishes a complete newer-generation proof.
+        newer_gen = ledger.bump_integration_verify_gen(RUN)
+        assert ledger.record_integration_verification(
+            RUN, integration_state_id="state-1", spec_digest=spec_digest,
+            passed=True, checks=[], detail="newer verifier B", verification_level="full",
+            expected_gen=newer_gen,
+        )
+        proof_path.write_text(
+            json.dumps({"verify_gen": newer_gen, "passed": True, "sentinel": "newer"}),
+            encoding="utf-8",
+        )
+        failure_path.unlink(missing_ok=True)
+        deferred_path.unlink(missing_ok=True)
+        if late_failure:
+            raise RuntimeError("verifier A failed late")
+        return _ok_summary(kwargs["checks"])
+
+    monkeypatch.setattr(integrator, "_isolated_verify_worktree", fake_isolated)
+    monkeypatch.setattr(integrator, "verify_with_frozen_overlay", fake_verify)
+    outcome = _outcome(int_wt)
+    if late_failure:
+        with pytest.raises(RuntimeError, match="verifier A failed late"):
+            integrator._verify_integration(
+                run, ledger, outcome, run_dir,
+                release_lock_during_verify=True, lock_handle=lock,
+            )
+    else:
+        integrator._verify_integration(
+            run, ledger, outcome, run_dir,
+            release_lock_during_verify=True, lock_handle=lock,
+        )
+    assert (lock.events, lock.released) == (["release", "reacquire"], False)
+    assert outcome.verification_passed is False
+    if not late_failure:
+        assert outcome.verification_detail == "stale_verification_gen_superseded"
+    assert json.loads(proof_path.read_text(encoding="utf-8")) == {
+        "verify_gen": newer_gen, "passed": True, "sentinel": "newer"
+    }
+    row = ledger.get_integration_verification(
+        RUN, integration_state_id="state-1", spec_digest=spec_digest,
+        verification_level="full",
+    )
+    assert row is not None and row["passed"] == 1 and row["detail"] == "newer verifier B"
+    assert not failure_path.exists() and not deferred_path.exists()
+
+
+class _ExplodingJoinThread:
+    def __init__(self, *_: Any, **__: Any) -> None: ...
+
+    def start(self) -> None: ...
+
+    def join(self, timeout: float | None = None) -> None:
+        raise RuntimeError("join boom")
+
+    def is_alive(self) -> bool:
+        return False
+
+
+def test_reacquire_precedes_fail_closed_writes_when_join_raises(monkeypatch, tmp_path) -> None:
+    run, run_dir, int_wt, ledger = _install_verify_env(
+        monkeypatch, tmp_path, git=False, checks=[_check("spec-a", "pytest -q tests/test_a.py")]
+    )
+    scratch = tmp_path / "verify"
+    scratch.mkdir()
+    lock = FakeLock()
+    recorded_lock_states: list[bool] = []
+    original_record = ledger.record_integration_verification
+
+    def record_spy(*args, **kwargs):
+        recorded_lock_states.append(lock.released)
+        return original_record(*args, **kwargs)
+
+    monkeypatch.setattr(ledger, "record_integration_verification", record_spy)
+
+    @contextmanager
+    def fake_isolated(**kwargs):
+        yield scratch
+
+    monkeypatch.setattr(integrator, "_isolated_verify_worktree", fake_isolated)
+    monkeypatch.setattr(
+        integrator, "verify_with_frozen_overlay", lambda **kwargs: _ok_summary(kwargs["checks"])
+    )
+    monkeypatch.setattr(integrator, "Thread", _ExplodingJoinThread)
+    outcome = _outcome(int_wt)
+    with pytest.raises(RuntimeError, match="join boom"):
+        integrator._verify_integration(
+            run, ledger, outcome, run_dir,
+            parallel_hook=lambda *args: None,
+            release_lock_during_verify=True, lock_handle=lock,
+        )
+    assert lock.events == ["release", "reacquire"]
+    assert lock.released is False
+    assert recorded_lock_states and not any(recorded_lock_states)
+    failure = run_dir / "integration" / "verification-failure.txt"
+    assert "join boom" in failure.read_text(encoding="utf-8")
+
+
+def test_drain_retry_queries_full_verification_level(monkeypatch, tmp_path) -> None:
+    run_dir = tmp_path / "runs" / RUN
+    int_wt = run_dir / "integration" / "snapshot"
+    int_wt.mkdir(parents=True)
+    run = {
+        "run_id": RUN,
+        "project_root": str(tmp_path / "project"),
+        "base_commit": None,
+        "integration_worktree": str(int_wt),
+    }
+    ledger = FakeLedger()
+    requested_levels: list[str] = []
+    original_get = ledger.get_integration_verification
+
+    def get_spy(run_id, *, integration_state_id, spec_digest, verification_level="full"):
+        requested_levels.append(verification_level)
+        return original_get(
+            run_id,
+            integration_state_id=integration_state_id,
+            spec_digest=spec_digest,
+            verification_level=verification_level,
+        )
+
+    monkeypatch.setattr(ledger, "get_integration_verification", get_spy)
+    monkeypatch.setattr(integrator, "_integration_state_id", lambda *a, **k: "state-1")
+    monkeypatch.setattr(integrator, "_integrated_write_tasks", lambda *a, **k: [])
+    monkeypatch.setattr(integrator, "_scoped_write_tasks", lambda *a, **k: [])
+    paths = SimpleNamespace(runs_dir=tmp_path / "runs")
+    integrator._drain(run, ledger, paths)
+    assert requested_levels == ["full"]
+
+
 # ── Release gate: dual-key full proof + carry_diff author families ──────────
 
 

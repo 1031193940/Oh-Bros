@@ -3502,7 +3502,10 @@ def _drain(
                 else:
                     spec_digest = compute_spec_digest([b for _, b in writers_now])
                     proof_row = ledger.get_integration_verification(
-                        run_id, integration_state_id=current_state, spec_digest=spec_digest
+                        run_id,
+                        integration_state_id=current_state,
+                        spec_digest=spec_digest,
+                        verification_level="full",
                     )
                     if proof_row is not None and not bool(proof_row["passed"]):
                         outcome.verification_passed = False
@@ -3526,6 +3529,21 @@ def _remove_proof_file(proof_path: Path) -> None:
         proof_path.unlink(missing_ok=True)
     except OSError:
         pass
+
+
+def _remove_own_proof_file(proof_path: Path, verify_gen: int) -> None:
+    """Unlink `proof_path` only when it was written by this verifier generation.
+
+    A verifier that lost the lock race must never delete a newer verifier's valid proof.
+    """
+    try:
+        if is_reparse_or_symlink(proof_path) or not proof_path.is_file():
+            return
+        doc = json.loads(proof_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if isinstance(doc, dict) and doc.get("verify_gen") == verify_gen:
+        _remove_proof_file(proof_path)
 
 
 def _hydration_manifest_allowed_reparse_targets(run_dir: Path) -> dict[str, str]:
@@ -5418,16 +5436,36 @@ def _verify_integration(
                             verify_allowed_identities=verify_allowed_reparse_identities,
                         )
                 finally:
-                    if hook_thread is not None:
-                        hook_thread.join(timeout=timeout)
-                        if hook_thread.is_alive() and hook_error is None:
-                            hook_error = TimeoutError(f"parallel_hook did not finish within {timeout:.1f}s")
-                    if released_lock and lock_handle is not None:
-                        lock_handle.reacquire()
+                    try:
+                        if hook_thread is not None:
+                            hook_thread.join(timeout=timeout)
+                            if hook_thread.is_alive() and hook_error is None:
+                                hook_error = TimeoutError(
+                                    f"parallel_hook did not finish within {timeout:.1f}s"
+                                )
+                    finally:
+                        # Unconditionally reacquire BEFORE the outer `except BaseException` can write
+                        # a fail-closed ledger row/marker, even when `join()` itself raises.
+                        if released_lock and lock_handle is not None:
+                            lock_handle.reacquire()
+                            released_lock = False
         except BaseException as exc:  # verification must still persist a fail-closed marker, then re-raise
             verification_error = exc
             outcome.verification_passed = False
             outcome.verification_detail = f"Integration verification raised: {exc}"
+
+    # Generation/state CAS: only commit when the workspace lock was reacquired over the SAME state and
+    # no newer verifier bumped `integration_verify_gen` while our checks ran.  A stale verifier must not
+    # resurrect a green proof (file or ledger row) for a superseded integration state.
+    stale = False
+    if release_lock_during_verify and lock_handle is not None:
+        try:
+            current_state = _integration_state_id(run_dir, int_wt_path, git=bool(base))
+            current_gen = ledger.get_integration_verify_gen(run_id)
+        except (OSError, RuntimeError, ValueError, KeyError, sqlite3.Error, subprocess.TimeoutExpired):
+            stale = True
+        else:
+            stale = current_state != state_id or current_gen != verify_gen
 
     if verification_error is not None or hook_error is not None:
         detail = outcome.verification_detail or "Integration verification failed"
@@ -5437,24 +5475,34 @@ def _verify_integration(
             detail = f"Integration parallel hook failed: {hook_error}"
         outcome.verification_passed = False
         outcome.verification_detail = detail
-        try:
-            ledger.record_integration_verification(
-                run_id, integration_state_id=state_id, spec_digest=spec_digest,
-                passed=False, checks=checks_dicts, detail=detail,
-                verification_level=actual_level, expected_gen=verify_gen,
-            )
-        except (sqlite3.Error, KeyError, OSError, ValueError):
-            pass
-        if _integration_dir_reparse_error(run_dir) is None:
+        committed = False
+        if not stale:
+            try:
+                committed = ledger.record_integration_verification(
+                    run_id, integration_state_id=state_id, spec_digest=spec_digest,
+                    passed=False, checks=checks_dicts, detail=detail,
+                    verification_level=actual_level, expected_gen=verify_gen,
+                )
+            except (sqlite3.Error, KeyError, OSError, ValueError):
+                committed = False
+        # A stale verifier must leave the newer generation's proof and failure marker untouched.
+        if not stale and committed and _integration_dir_reparse_error(run_dir) is None:
             try:
                 write_text_atomic(verification_failure, f"{detail}\nintegration_state: {state_id}\n")
             except OSError:
                 pass
-            _remove_proof_file(proof_path)
+            if actual_level == "full":
+                _remove_own_proof_file(proof_path, verify_gen)
         if verification_error is not None:
             raise verification_error
         assert hook_error is not None
         raise hook_error
+
+    if stale:
+        # Nothing below may write `proof.json` or any marker: a newer verifier owns this generation.
+        outcome.verification_passed = False
+        outcome.verification_detail = "stale_verification_gen_superseded"
+        return
 
     # The parallel hook ran concurrently with checks: re-validate the EXACT tree after it joins and
     # BEFORE signing the proof, so a hook that dirtied the worktree or moved HEAD cannot be vouched for.
@@ -5539,19 +5587,6 @@ def _verify_integration(
                         f"checks ({state_id} -> {final_state_id}); refusing to sign the proof."
                     )
 
-    # Generation/state CAS: only commit when the workspace lock was reacquired over the SAME state and
-    # no newer verifier bumped `integration_verify_gen` while our checks ran.  A stale verifier must not
-    # resurrect a green proof (file or ledger row) for a superseded integration state.
-    stale = False
-    if release_lock_during_verify and lock_handle is not None:
-        try:
-            current_state = _integration_state_id(run_dir, int_wt_path, git=bool(base))
-            current_gen = ledger.get_integration_verify_gen(run_id)
-        except (OSError, RuntimeError, ValueError, KeyError, sqlite3.Error, subprocess.TimeoutExpired):
-            stale = True
-        else:
-            stale = current_state != state_id or current_gen != verify_gen
-
     if outcome.verification_passed:
         # Write `proof.json` first, then the ledger row; roll the proof back if the ledger write fails
         # so neither artifact can exist without the other.  The effective spec digest binds the proof
@@ -5565,6 +5600,7 @@ def _verify_integration(
                 "effective_spec_digest": effective_spec_digest,
                 "frozen_paths": list(proof_frozen_paths), "verification_level": "full",
                 "passed": True, "checks": checks_dicts, "detail": outcome.verification_detail,
+                "verify_gen": verify_gen,
             })
         try:
             committed = ledger.record_integration_verification(
@@ -5574,28 +5610,34 @@ def _verify_integration(
             )
         except BaseException:
             if actual_level == "full":
-                _remove_proof_file(proof_path)
+                _remove_own_proof_file(proof_path, verify_gen)
             raise
-        if stale or not committed:
+        if not committed:
+            # Only remove OUR proof bytes: a newer verifier may already have replaced them.
             if actual_level == "full":
-                _remove_proof_file(proof_path)
+                _remove_own_proof_file(proof_path, verify_gen)
             outcome.verification_passed = False
             outcome.verification_detail = "stale_verification_gen_superseded"
             return
         outcome.verification_level = actual_level
+        if actual_level == "incremental" and not outcome.verification_detail:
+            outcome.verification_detail = (
+                "Incremental verification passed (affected tests + path_gates); full verification "
+                "required before review_target='integration' or apply."
+            )
         if actual_level == "full":
             verification_failure.unlink(missing_ok=True)
             _clear_verification_deferred(run_dir)
     else:
-        ledger.record_integration_verification(
+        committed = ledger.record_integration_verification(
             run_id, integration_state_id=state_id, spec_digest=spec_digest,
             passed=False, checks=checks_dicts, detail=outcome.verification_detail,
             verification_level=actual_level, expected_gen=verify_gen,
         )
-        if not stale and _integration_dir_reparse_error(run_dir) is None:
+        if committed and _integration_dir_reparse_error(run_dir) is None:
             write_text_atomic(verification_failure, f"{outcome.verification_detail}\nintegration_state: {state_id}\n")
             if actual_level == "full":
-                _remove_proof_file(proof_path)
+                _remove_own_proof_file(proof_path, verify_gen)
 
 
 
