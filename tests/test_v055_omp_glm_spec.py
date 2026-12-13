@@ -794,3 +794,82 @@ def test_omp_login_env_sanitizes_absolute_config_and_keeps_tty(
         assert child_env.get("PI_NO_PTY") != "1"
     else:
         assert result["mode"] == "manual_guide"
+
+
+def test_inspect_omp_models_parses_v19_thinking_effort_dict(tmp_path: Path) -> None:
+    agent_dir = tmp_path / "omp_v19"
+    agent_dir.mkdir(parents=True)
+    with closing(sqlite3.connect(agent_dir / "agent.db")) as db, db:
+        db.execute("CREATE TABLE auth_credentials (provider TEXT, data TEXT, salt TEXT, disabled_cause TEXT)")
+        db.execute("INSERT INTO auth_credentials VALUES ('zhipu-coding-plan', ?, ?, NULL)", (OMP_SECRET, OMP_SALT))
+    with closing(sqlite3.connect(agent_dir / "models.db")) as db, db:
+        db.execute("CREATE TABLE model_cache (provider_id TEXT, models TEXT)")
+        db.execute(
+            "INSERT INTO model_cache VALUES ('zhipu-coding-plan', ?)",
+            (json.dumps([
+                {
+                    "id": "glm-5.4",
+                    "thinking": {"mode": "effort", "efforts": ["low", "high", "max"], "defaultLevel": "max"},
+                },
+                {
+                    "id": "glm-5.2",
+                    "thinking": {"mode": "effort", "efforts": ["high", "max"]},
+                },
+                {
+                    "id": "glm-bad-thinking",
+                    "thinking": {"mode": "effort", "efforts": ["", 123]},
+                },
+            ]),),
+        )
+    fallback = ["low", "medium", "high", "xhigh", "max"]
+    options, provider, source, _default = _inspect_omp_models(agent_dir, fallback, {})
+    assert (provider, source) == ("zhipu-coding-plan", "models.db")
+    by_slug = {opt.slug: opt.efforts for opt in options}
+    assert by_slug["zhipu-coding-plan/glm-5.4"] == ["low", "high", "max"]
+    assert by_slug["zhipu-coding-plan/glm-5.2"] == ["high", "max"]
+    assert by_slug["zhipu-coding-plan/glm-bad-thinking"] == fallback
+
+
+def test_omp_probe_timeout_and_serialization_across_aliases(
+    oh_env: object, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    from oh_bros.contracts import ModeProbeResult
+
+    assert engine_module._PROBE_TIMEOUTS["omp"] >= 90.0
+
+    paths = resolve_paths()
+    engine = DiscoveryEngine(Ledger(paths.db_path), paths=paths)
+    active = 0
+    max_concurrent = 0
+    guard = threading.Lock()
+
+    def fake_probe_mode(
+        adapter: object, rec: AgentRecord, mode: AccessMode, *args: object, **kwargs: object,
+    ) -> ModeProbeResult:
+        nonlocal active, max_concurrent
+        with guard:
+            active += 1
+            max_concurrent = max(max_concurrent, active)
+        try:
+            time.sleep(0.05)
+            return ModeProbeResult(mode=mode.value, passed=True, reason="ok", llm_passed=True, shell_passed=True)
+        finally:
+            with guard:
+                active -= 1
+
+    monkeypatch.setattr(engine, "_probe_mode", fake_probe_mode)
+    omp_builtin = _omp_agent()
+    omp_custom = _omp_agent().model_copy(update={"agent_id": "omp-glm", "adapter": "omp"})
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(engine._run_l3_probes, omp_builtin, cwd=tmp_path)
+        f2 = pool.submit(engine._run_l3_probes, omp_custom, cwd=tmp_path)
+        f1.result()
+        f2.result()
+
+    assert max_concurrent == 1
+    assert omp_builtin.mode_probes["read_only"].passed and omp_builtin.mode_probes["write"].passed
+    assert omp_custom.mode_probes["read_only"].passed and omp_custom.mode_probes["write"].passed

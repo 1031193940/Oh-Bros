@@ -107,10 +107,11 @@ _SEMVER_RE = re.compile(r"(\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.\-]+)?)")
 _CREATE_NO_WINDOW = 0x08000000 if IS_WINDOWS else 0
 _TOOL_DEGRADED_RE = re.compile(r"<\s*(?:invoke|function_calls|antml:invoke)\b", re.IGNORECASE)
 _DSH_PROBE_LOCK = threading.Lock()
+_OMP_PROBE_LOCK = threading.Lock()
 _PROBE_NONCE_FILE = ".oh_bros_probe_nonce.txt"
 _SHELL_TOOLS = frozenset({"command_execution", "pwsh", "bash", "shell"})
 _PROBE_TIMEOUTS = {"codex": 45.0, "deepseek-harness": 15.0, "claude-code": 25.0, "kimi-code": 60.0,
-                   "omp": 45.0, "cursor-agent": 45.0}
+                   "omp": 90.0, "cursor-agent": 45.0}
 _CHANNEL_PROBE_FAILURES = frozenset({
     FailureKind.AUTH_EXPIRED, FailureKind.QUOTA_EXHAUSTED, FailureKind.RATE_LIMITED,
 })
@@ -590,9 +591,13 @@ def _inspect_omp_models(
                         if not isinstance(item, dict) or not isinstance(model_id := item.get("id"), str) or not model_id:
                             continue
                         selector = f"{provider}/{model_id}"
-                        levels = item.get("thinking")
-                        if not isinstance(levels, list) or not levels or not all(isinstance(v, str) for v in levels):
-                            levels = efforts
+                        thinking = item.get("thinking")
+                        raw_levels = thinking.get("efforts") if isinstance(thinking, dict) else thinking
+                        levels = (
+                            list(raw_levels)
+                            if isinstance(raw_levels, list) and raw_levels and all(isinstance(v, str) and v for v in raw_levels)
+                            else efforts
+                        )
                         options[selector] = ModelOption(
                             slug=selector, provider=provider, efforts=levels, credential=CredentialStatus.PRESENT,
                             family=infer_model_family(selector, fallback=infer_model_family(provider)),
@@ -1324,7 +1329,11 @@ class DiscoveryEngine:
                 nonce = f"OH_BROS_NONCE_{uuid.uuid4().hex[:10]}"
                 (probe_dir / _PROBE_NONCE_FILE).write_text(nonce, encoding="utf-8")
                 sandbox_mode = write_sandbox if mode == AccessMode.WRITE else SANDBOX_NATIVE
-                lock = _DSH_PROBE_LOCK if adapter_id == "deepseek-harness" else nullcontext()
+                lock = (
+                    _DSH_PROBE_LOCK if adapter_id == "deepseek-harness"
+                    else _OMP_PROBE_LOCK if adapter_id == "omp"
+                    else nullcontext()
+                )
                 with lock:
                     result = self._probe_mode(
                         adapter, rec, mode, probe_dir, cwd, active, env_overrides, sandbox_mode, nonce,
