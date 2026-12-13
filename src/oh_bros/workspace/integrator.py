@@ -4475,7 +4475,7 @@ def _remap_env_for_verify_worktree(
 
 _UV_RUN_FILLER = frozenset({"--frozen", "--extra", "dev"})
 # Rebuilding a union command is only safe when every token survives a plain space join unchanged.
-_SHELL_SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_@%+=:,./-]+$")
+_SHELL_SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_@%+=:,./\\-]+$")
 _SAFE_PYTEST_FLAG_RE = re.compile(
     r"^(?:-q|--quiet|-v|--verbose|--no-header|--tb=[A-Za-z0-9_]+|-r[A-Za-z0-9]+|--color=(?:yes|no|auto))$"
 )
@@ -4511,7 +4511,7 @@ def _canonicalize_check_command(cmd: str) -> tuple[str, ...]:
     if "\n" in raw or "\r" in raw:
         return (raw,)
     try:
-        tokens = shlex.split(raw, posix=True)
+        tokens = shlex.split(raw, posix=(sys.platform != "win32"))
     except ValueError:
         return (raw,)
     if not tokens:
@@ -4550,7 +4550,7 @@ def _parse_pytest_file_union(cmd: str) -> _PytestUnion | None:
     if "\n" in cmd or "\r" in cmd:
         return None
     try:
-        tokens = shlex.split(cmd.strip(), posix=True)
+        tokens = shlex.split(cmd.strip(), posix=(sys.platform != "win32"))
     except ValueError:
         return None
     if not tokens or any(_SHELL_SAFE_TOKEN_RE.match(token) is None for token in tokens):
@@ -4639,7 +4639,7 @@ def _file_has_static_pytest_item(path: Path) -> bool:
             continue
         if not isinstance(node, ast.ClassDef):
             continue
-        if _dunder_test_disabled(node.body, attributes=False):
+        if _dunder_test_disabled(node.body, attributes=True):
             continue
         unittest_case = any(
             (isinstance(base, ast.Attribute) and base.attr == "TestCase")

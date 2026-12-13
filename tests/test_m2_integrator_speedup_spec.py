@@ -8,6 +8,7 @@ carry_diff author-family unions, and the isolated-snapshot + `integration_verify
 from __future__ import annotations
 
 import json
+import sys
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -73,8 +74,13 @@ def test_canonical_command_preserves_quoted_whitespace() -> None:
     first = integrator._canonicalize_check_command('python -c "assert a b"')
     second = integrator._canonicalize_check_command('python   -c   "assert a  b"')
     assert first != second
-    assert first == ("python", "-c", "assert a b")
-    assert second == ("python", "-c", "assert a  b")
+    if sys.platform == "win32":
+        # Windows `cmd.exe` keeps double quotes literal in non-POSIX `shlex` tokens.
+        assert first == ("python", "-c", '"assert a b"')
+        assert second == ("python", "-c", '"assert a  b"')
+    else:
+        assert first == ("python", "-c", "assert a b")
+        assert second == ("python", "-c", "assert a  b")
 
 
 def test_canonical_command_normalizes_only_uv_filler_before_pytest() -> None:
@@ -94,6 +100,18 @@ def test_canonical_command_normalizes_only_uv_filler_before_pytest() -> None:
 
 def test_canonical_command_falls_back_on_unbalanced_quotes() -> None:
     assert integrator._canonicalize_check_command('pytest "unterminated') == ('pytest "unterminated',)
+
+
+def test_windows_canonical_command_keeps_single_quotes_and_backslashes(monkeypatch) -> None:
+    monkeypatch.setattr(sys, "platform", "win32")
+    plain = integrator._canonicalize_check_command("pytest src/oh_bros/runner.py")
+    quoted = integrator._canonicalize_check_command("pytest 'src/oh_bros/runner.py'")
+    assert plain == ("pytest", "src/oh_bros/runner.py")
+    assert quoted == ("pytest", "'src/oh_bros/runner.py'")
+    assert plain != quoted
+    assert integrator._canonicalize_check_command(
+        "uv run --frozen --extra dev pytest tests\\test_api.py"
+    ) == ("uv", "run", "pytest", "tests\\test_api.py")
 
 
 def test_multiline_commands_are_never_collapsed_or_unioned() -> None:
@@ -144,6 +162,16 @@ def test_pytest_union_parser_rejects_filters_and_node_ids() -> None:
     assert integrator._parse_pytest_file_union("pytest -q tests/test_a.py -x") is None
     assert integrator._parse_pytest_file_union("pytest -q tests/test_a.py --maxfail=1") is None
     assert integrator._parse_pytest_file_union("pytest -q") is None
+
+
+def test_windows_pytest_union_accepts_backslash_paths_and_prunes(monkeypatch) -> None:
+    monkeypatch.setattr(sys, "platform", "win32")
+    union = integrator._parse_pytest_file_union(r"pytest tests\test_api.py")
+    assert union is not None
+    assert union.files == ("tests/test_api.py",)
+    checks = [_check("spec-a", r"pytest tests\test_api.py")]
+    plan = AffectedTestsPlan(mode="affected", selected_tests=["tests/test_api.py"])
+    assert integrator._incremental_prune(checks, plan) == (checks, False)
 
 
 def test_must_pass_pytest_files_are_bucketed_once(monkeypatch, tmp_path) -> None:
@@ -302,6 +330,7 @@ def test_dunder_test_false_is_never_a_static_pytest_item(tmp_path) -> None:
         "class TestThing:\n    __test__ = False\n    def test_ok(self):\n        assert True\n",
         "__test__ = bool(1)\ndef test_ok():\n    assert True\n",
         "def test_ok():\n    assert True\ntest_ok.__test__ = False\n",
+        "class TestA:\n    def test_a(self):\n        pass\n    test_a.__test__ = False\n",
     ]):
         assert integrator._file_has_static_pytest_item(
             _write_test_file(tmp_path, f"tests/test_off_{index}.py", body)
