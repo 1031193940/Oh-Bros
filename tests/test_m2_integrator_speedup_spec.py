@@ -1,0 +1,632 @@
+"""M2 Slice 3: integration verification speedup, incremental Option A, and lock/CAS safety.
+
+Covers quote-aware command dedup, `must_pass` pytest file-union bucketing, affected-test pruning
+with `full`/`incremental` dual-key separation, release-gate refusal of incremental-only proofs,
+carry_diff author-family unions, and the isolated-snapshot + `integration_verify_gen` CAS path.
+"""
+
+from __future__ import annotations
+
+import json
+from contextlib import contextmanager
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from oh_bros.contracts import (
+    AccessMode,
+    AcceptanceCriterion,
+    TaskBrief,
+    TaskState,
+    VerificationCheckResult,
+)
+from oh_bros.quality.blind_review import compute_spec_digest
+from oh_bros.quality.verifier import AffectedTestsPlan, VerificationSummary
+from oh_bros.workspace import integrator
+from oh_bros.workspace.project_contract import ProjectContract
+
+RUN = "r-speedup"
+HEAD = "a" * 40
+
+
+def _check(check_id: str, check: str, mode: str = "must_pass") -> AcceptanceCriterion:
+    return AcceptanceCriterion(id=check_id, text="", check=check, mode=mode)
+
+
+def _ok_summary(checks: list[AcceptanceCriterion]) -> VerificationSummary:
+    return VerificationSummary(
+        checks=[
+            VerificationCheckResult(
+                id=ac.id, cmd=ac.check or "", exit_code=0, passed=True, mode=ac.mode or ""
+            )
+            for ac in checks
+        ]
+    )
+
+
+def _install_runner(monkeypatch, calls: list[list[str]], *, on_call=None):
+    def fake_verify(**kwargs):
+        requested = kwargs["checks"]
+        calls.append([ac.check or "" for ac in requested])
+        if on_call is not None:
+            on_call()
+        return _ok_summary(requested)
+
+    monkeypatch.setattr(integrator, "verify_with_frozen_overlay", fake_verify)
+
+
+# ── Layer 1: quote-aware dedup ───────────────────────────────────────────────
+
+
+def test_canonical_command_preserves_quoted_whitespace() -> None:
+    first = integrator._canonicalize_check_command('python -c "assert a b"')
+    second = integrator._canonicalize_check_command('python   -c   "assert a  b"')
+    assert first != second
+    assert first == ("python", "-c", "assert a b")
+    assert second == ("python", "-c", "assert a  b")
+
+
+def test_canonical_command_normalizes_only_uv_filler_before_pytest() -> None:
+    plain = integrator._canonicalize_check_command("uv run pytest -q tests/test_a.py")
+    frozen = integrator._canonicalize_check_command(
+        "uv run --frozen --extra dev pytest -q tests/test_a.py"
+    )
+    reordered = integrator._canonicalize_check_command(
+        "uv run --extra dev --frozen pytest -q tests/test_a.py"
+    )
+    assert plain == frozen == reordered == ("uv", "run", "pytest", "-q", "tests/test_a.py")
+    # Non-pytest uv invocations keep every token: they must never be conflated.
+    assert integrator._canonicalize_check_command("uv run --frozen tool") != (
+        integrator._canonicalize_check_command("uv run tool")
+    )
+
+
+def test_canonical_command_falls_back_on_unbalanced_quotes() -> None:
+    assert integrator._canonicalize_check_command('pytest "unterminated') == ('pytest "unterminated',)
+
+
+def test_dedup_expands_every_alias_even_for_uv_prefix_variants(monkeypatch) -> None:
+    calls: list[list[str]] = []
+    _install_runner(monkeypatch, calls)
+    checks = [
+        _check("spec-a", "uv run --frozen pytest -q tests/test_a.py"),
+        _check("spec-b", "uv run --extra dev pytest -q tests/test_a.py"),
+    ]
+    summary = integrator._run_checks_with_speedup(
+        checks,
+        work_dir=Path("."),
+        project_root=Path("."),
+        contract=ProjectContract(),
+        freeze_dir=None,
+        baseline_map={},
+        extra_env=None,
+        max_parallel_checks=4,
+    )
+    assert len(calls) == 1 and len(calls[0]) == 1  # one deduped execution, plus alias expansion
+    assert {(c.id, c.cmd) for c in summary.checks} == {
+        ("spec-a", "uv run --frozen pytest -q tests/test_a.py"),
+        ("spec-b", "uv run --extra dev pytest -q tests/test_a.py"),
+    }
+    assert summary.all_passed
+
+
+# ── Layer 2: pytest file-union bucketing ────────────────────────────────────
+
+
+def test_pytest_union_parser_rejects_filters_and_node_ids() -> None:
+    assert integrator._parse_pytest_file_union("pytest -q tests/test_a.py") is not None
+    assert integrator._parse_pytest_file_union("pytest -q tests/test_a.py -k smoke") is None
+    assert integrator._parse_pytest_file_union("pytest -q tests/test_a.py -m slow") is None
+    assert integrator._parse_pytest_file_union("pytest -q tests/test_a.py::test_x") is None
+    assert integrator._parse_pytest_file_union("pytest -q tests/test_a.py -x") is None
+    assert integrator._parse_pytest_file_union("pytest -q tests/test_a.py --maxfail=1") is None
+    assert integrator._parse_pytest_file_union("pytest -q") is None
+
+
+def test_must_pass_pytest_files_are_bucketed_once(monkeypatch) -> None:
+    calls: list[list[AcceptanceCriterion]] = []
+
+    def fake_verify(**kwargs):
+        requested = kwargs["checks"]
+        calls.append(list(requested))
+        return _ok_summary(requested)
+
+    monkeypatch.setattr(integrator, "verify_with_frozen_overlay", fake_verify)
+    checks = [
+        _check("spec-a", "pytest -q tests/test_a.py"),
+        _check("spec-b", "pytest -q tests/test_b.py tests/test_c.py"),
+        _check("gate", "pytest -q tests/test_a.py -k smoke"),  # filtered: never absorbed
+        _check("regression", "pytest -q tests/test_d.py", mode="no_regression"),
+    ]
+    summary = integrator._run_checks_with_speedup(
+        checks,
+        work_dir=Path("."),
+        project_root=Path("."),
+        contract=ProjectContract(),
+        freeze_dir=None,
+        baseline_map={},
+        extra_env=None,
+        max_parallel_checks=2,
+    )
+    assert len(calls) == 1
+    executed = {ac.id: ac.check or "" for ac in calls[0]}
+    bucket_commands = [
+        cmd for check_id, cmd in executed.items()
+        if check_id.startswith(integrator._BUCKET_CHECK_PREFIX)
+    ]
+    assert len(bucket_commands) == 2  # 3 union files split into <= max_parallel_checks buckets
+    union_text = " ".join(bucket_commands)
+    for rel in ("tests/test_a.py", "tests/test_b.py", "tests/test_c.py"):
+        assert union_text.count(rel) == 1  # every file executes at most once when green
+    # Filtered and no_regression checks run verbatim, never absorbed into a union.
+    assert executed["gate"] == "pytest -q tests/test_a.py -k smoke"
+    assert executed["regression"] == "pytest -q tests/test_d.py"
+    assert summary.all_passed
+    assert {c.id for c in summary.checks} == {"spec-a", "spec-b", "gate", "regression"}
+
+
+def test_failed_bucket_reruns_only_its_individual_checks(monkeypatch) -> None:
+    calls: list[list[str]] = []
+
+    def fake_verify(**kwargs):
+        requested = kwargs["checks"]
+        calls.append([ac.id for ac in requested])
+        results = []
+        for ac in requested:
+            if ac.id.startswith(integrator._BUCKET_CHECK_PREFIX):
+                results.append(
+                    VerificationCheckResult(
+                        id=ac.id, cmd=ac.check or "", exit_code=1, passed=False, mode="must_pass"
+                    )
+                )
+            elif ac.id == "spec-b":
+                results.append(
+                    VerificationCheckResult(
+                        id="spec-b", cmd=ac.check or "", exit_code=7, passed=False, mode="must_pass"
+                    )
+                )
+            else:
+                results.append(
+                    VerificationCheckResult(
+                        id=ac.id, cmd=ac.check or "", exit_code=0, passed=True, mode="must_pass"
+                    )
+                )
+        return VerificationSummary(checks=results)
+
+    monkeypatch.setattr(integrator, "verify_with_frozen_overlay", fake_verify)
+    checks = [
+        _check("spec-a", "pytest -q tests/test_a.py"),
+        _check("spec-b", "pytest -q tests/test_b.py"),
+    ]
+    summary = integrator._run_checks_with_speedup(
+        checks,
+        work_dir=Path("."),
+        project_root=Path("."),
+        contract=ProjectContract(),
+        freeze_dir=None,
+        baseline_map={},
+        extra_env=None,
+        max_parallel_checks=1,
+    )
+    assert len(calls) == 2  # one green attempt (bucket failed) + individual rerun
+    assert calls[0][0].startswith(integrator._BUCKET_CHECK_PREFIX)
+    assert calls[1] == ["spec-a", "spec-b"]
+    by_id = {c.id: c for c in summary.checks}
+    assert by_id["spec-a"].passed is True
+    assert (by_id["spec-b"].passed, by_id["spec-b"].exit_code) == (False, 7)
+    assert not summary.all_passed
+
+
+# ── Layer 3: incremental pruning keeps gates / filters / no_regression ──────
+
+
+def test_incremental_prune_keeps_non_candidates_and_reports_omission() -> None:
+    plan = AffectedTestsPlan(mode="affected", selected_tests=["tests/test_a.py"])
+    checks = [
+        _check("spec-a", "pytest -q tests/test_a.py tests/test_b.py"),
+        _check("spec-c", "pytest -q tests/test_c.py"),
+        _check("filtered", "pytest -q tests/test_a.py -k smoke"),
+        _check("regression", "pytest -q tests/test_a.py tests/test_b.py", mode="no_regression"),
+    ]
+    pruned, omitted = integrator._incremental_prune(checks, plan)
+    assert omitted is True
+    by_id = {ac.id: ac for ac in pruned}
+    assert by_id["spec-a"].check == "pytest -q tests/test_a.py"
+    assert "spec-c" not in by_id
+    assert by_id["filtered"].check == "pytest -q tests/test_a.py -k smoke"
+    assert by_id["regression"].check == "pytest -q tests/test_a.py tests/test_b.py"
+    # A full-suite plan is never pruned.
+    assert integrator._incremental_prune(checks, AffectedTestsPlan(mode="full")) == (checks, False)
+
+
+# ── Shared fake ledger/lock harness for `_verify_integration` ───────────────
+
+
+class FakeLedger:
+    def __init__(self) -> None:
+        self.gen = 0
+        self.rows: list[dict[str, Any]] = []
+        self.tasks: list[dict[str, Any]] = []
+        self.integrations: list[dict[str, Any]] = []
+
+    def bump_integration_verify_gen(self, run_id: str) -> int:
+        self.gen += 1
+        return self.gen
+
+    def get_integration_verify_gen(self, run_id: str) -> int:
+        return self.gen
+
+    def record_integration_verification(self, run_id: str, *, integration_state_id: str,
+                                        spec_digest: str, passed: bool, checks: list[dict[str, Any]],
+                                        detail: str = "", verification_level: str = "full",
+                                        expected_gen: int | None = None) -> bool:
+        if expected_gen is not None and int(expected_gen) != self.gen:
+            return False
+        self.rows = [
+            row for row in self.rows
+            if not (row["integration_state_id"] == integration_state_id
+                    and row["spec_digest"] == spec_digest
+                    and row["verification_level"] == verification_level)
+        ]
+        self.rows.append({
+            "run_id": run_id, "integration_state_id": integration_state_id,
+            "spec_digest": spec_digest, "verification_level": verification_level,
+            "passed": passed, "checks": checks, "detail": detail,
+        })
+        return True
+
+    def get_integration_verification(self, run_id: str, *, integration_state_id: str,
+                                     spec_digest: str, verification_level: str = "full",
+                                     ) -> dict[str, Any] | None:
+        for row in reversed(self.rows):
+            if (row["integration_state_id"] == integration_state_id
+                    and row["spec_digest"] == spec_digest
+                    and row["verification_level"] == verification_level):
+                return {**row, "checks_json": json.dumps(row["checks"]),
+                        "passed": 1 if row["passed"] else 0}
+        return None
+
+    def list_tasks(self, run_id: str) -> list[dict[str, Any]]:
+        return list(self.tasks)
+
+    def list_integrations(self, run_id: str) -> list[dict[str, Any]]:
+        return list(self.integrations)
+
+
+class FakeLock:
+    def __init__(self) -> None:
+        self.released = False
+        self.events: list[str] = []
+
+    def release(self) -> None:
+        assert not self.released
+        self.released = True
+        self.events.append("release")
+
+    def reacquire(self) -> None:
+        assert self.released
+        self.released = False
+        self.events.append("reacquire")
+
+
+def _install_verify_env(
+    monkeypatch,
+    tmp_path: Path,
+    *,
+    git: bool,
+    checks: list[AcceptanceCriterion],
+    plan: AffectedTestsPlan | None = None,
+) -> tuple[dict[str, Any], Path, Path, FakeLedger]:
+    project = tmp_path / "project"
+    project.mkdir()
+    run_dir = tmp_path / "runs" / RUN
+    int_wt = run_dir / "integration" / "snapshot"
+    (int_wt / "tests").mkdir(parents=True)
+    (int_wt / "tests" / "test_a.py").write_text("", encoding="utf-8")
+    (int_wt / "tests" / "test_b.py").write_text("", encoding="utf-8")
+    (run_dir / "integration").mkdir(exist_ok=True)
+    state_id = f"git:{HEAD}" if git else "state-1"
+    ledger = FakeLedger()
+
+    for name, value in {
+        "load_project_contract": lambda root: ProjectContract.model_validate(
+            {"verification": {"baseline_required": False}}),
+        "_integration_dir_reparse_error": lambda *a, **k: None,
+        "_non_git_worktree_error": lambda *a, **k: None,
+        "_integration_state_id": lambda *a, **k: state_id,
+        "_integrated_changed_files": lambda *a, **k: ["tests/test_b.py"],
+        "_collect_integration_checks": lambda writers, contract, *, changed_files: (list(checks), []),
+        "_resolve_integration_freeze_dir": lambda *a, **k: None,
+        "_non_git_unlisted_drift": lambda *a, **k: [],
+        "_non_git_manifest_postimage_drift": lambda *a, **k: [],
+        "_non_git_snapshot_symlinks": lambda *a, **k: [],
+        "tree_fingerprint": lambda *a, **k: "fp",
+        "_git_revision": lambda *a, **k: HEAD,
+        "_unexpected_git_status": lambda *a, **k: [],
+        "_git": lambda *a, **k: b"",
+        "hydrate_workspace": lambda **kwargs: SimpleNamespace(
+            ok=True, error="", copied_env_files=[], extra_env={},
+            allowed_reparse_targets={}, allowed_reparse_target_identities={}),
+    }.items():
+        monkeypatch.setattr(integrator, name, value)
+    if plan is not None:
+        monkeypatch.setattr(integrator, "select_affected_tests", lambda **kwargs: plan)
+    run = {
+        "run_id": RUN,
+        "project_root": str(project),
+        "base_commit": HEAD if git else None,
+    }
+    return run, run_dir, int_wt, ledger
+
+
+def _outcome(int_wt: Path) -> integrator.IntegrationOutcome:
+    return integrator.IntegrationOutcome(integration_worktree=str(int_wt))
+
+
+def test_locked_verify_never_forces_isolated_worktree(monkeypatch, tmp_path) -> None:
+    run, run_dir, int_wt, ledger = _install_verify_env(
+        monkeypatch, tmp_path, git=False, checks=[_check("spec-a", "pytest -q tests/test_a.py")]
+    )
+    observed: list[Path] = []
+
+    def fake_verify(**kwargs):
+        observed.append(kwargs["work_dir"])
+        return _ok_summary(kwargs["checks"])
+
+    monkeypatch.setattr(integrator, "verify_with_frozen_overlay", fake_verify)
+    monkeypatch.setattr(
+        integrator,
+        "_isolated_verify_worktree",
+        lambda **kwargs: pytest.fail("locked verify must run in place"),
+    )
+    outcome = _outcome(int_wt)
+    integrator._verify_integration(run, ledger, outcome, run_dir)
+    assert outcome.verification_passed is True
+    assert observed == [int_wt]
+    assert (run_dir / "integration" / "proof.json").is_file()
+
+
+@pytest.mark.parametrize("git", [False, True], ids=["snapshot", "git"])
+def test_release_lock_verify_uses_isolated_snapshot_and_reacquires(monkeypatch, tmp_path, git) -> None:
+    run, run_dir, int_wt, ledger = _install_verify_env(
+        monkeypatch, tmp_path, git=git, checks=[_check("spec-a", "pytest -q tests/test_a.py")]
+    )
+    scratch = tmp_path / "verify"
+    scratch.mkdir()
+    isolated_calls: list[dict[str, Any]] = []
+    lock = FakeLock()
+    observed: list[tuple[Path, bool]] = []
+
+    @contextmanager
+    def fake_isolated(**kwargs):
+        isolated_calls.append(kwargs)
+        yield scratch
+
+    def fake_verify(**kwargs):
+        observed.append((kwargs["work_dir"], lock.released))
+        return _ok_summary(kwargs["checks"])
+
+    monkeypatch.setattr(integrator, "_isolated_verify_worktree", fake_isolated)
+    monkeypatch.setattr(integrator, "verify_with_frozen_overlay", fake_verify)
+    outcome = _outcome(int_wt)
+    integrator._verify_integration(
+        run,
+        ledger,
+        outcome,
+        run_dir,
+        release_lock_during_verify=True,
+        lock_handle=lock,
+    )
+    assert isolated_calls and isolated_calls[0]["base_commit"] == run["base_commit"]
+    assert observed == [(scratch, True)]  # lock dropped only while the isolated copy ran checks
+    assert lock.events == ["release", "reacquire"]
+    assert lock.released is False
+    assert outcome.verification_passed is True
+    assert outcome.verification_level == "full"
+    proof = json.loads((run_dir / "integration" / "proof.json").read_text(encoding="utf-8"))
+    assert proof["verification_level"] == "full"
+    assert [row["verification_level"] for row in ledger.rows if row["passed"]] == ["full"]
+
+
+def test_incremental_scope_prunes_checks_and_keeps_full_dual_key(monkeypatch, tmp_path) -> None:
+    plan = AffectedTestsPlan(mode="affected", selected_tests=["tests/test_a.py"])
+    checks = [
+        _check("spec-a", "pytest -q tests/test_a.py"),
+        _check("spec-b", "pytest -q tests/test_b.py"),
+    ]
+    run, run_dir, int_wt, ledger = _install_verify_env(
+        monkeypatch, tmp_path, git=False, checks=checks, plan=plan
+    )
+    proof_path = run_dir / "integration" / "proof.json"
+    proof_path.write_text('{"sentinel": "full"}', encoding="utf-8")
+    ledger.rows.append(
+        {
+            "run_id": RUN,
+            "integration_state_id": "state-1",
+            "spec_digest": compute_spec_digest([]),
+            "verification_level": "full",
+            "passed": True,
+            "checks": [],
+            "detail": "",
+        }
+    )
+    calls: list[list[str]] = []
+    _install_runner(monkeypatch, calls)
+    outcome = _outcome(int_wt)
+    integrator._verify_integration(run, ledger, outcome, run_dir, verify_scope="auto")
+
+    assert outcome.verification_passed is True
+    assert outcome.verification_level == "incremental"
+    assert calls == [["pytest -q tests/test_a.py"]]  # affected-only; unrelated file omitted
+    levels = [row["verification_level"] for row in ledger.rows if row["passed"]]
+    assert "incremental" in levels and "full" in levels
+    # The pre-existing full proof document/row is untouched by an incremental run.
+    assert json.loads(proof_path.read_text(encoding="utf-8")) == {"sentinel": "full"}
+    assert not (run_dir / "integration" / ".oh-bros-verify-deferred.json").exists()
+
+
+def test_full_scope_writes_full_proof_and_skips_incremental_plan(monkeypatch, tmp_path) -> None:
+    run, run_dir, int_wt, ledger = _install_verify_env(
+        monkeypatch,
+        tmp_path,
+        git=False,
+        checks=[_check("spec-a", "pytest -q tests/test_a.py tests/test_b.py")],
+        plan=AffectedTestsPlan(mode="affected", selected_tests=["tests/test_a.py"]),
+    )
+    planned: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        integrator, "select_affected_tests", lambda **kwargs: planned.append(kwargs) or None
+    )
+    calls: list[list[str]] = []
+    _install_runner(monkeypatch, calls)
+    outcome = _outcome(int_wt)
+    integrator._verify_integration(run, ledger, outcome, run_dir, verify_scope="full")
+    assert planned == []  # full scope never consults the affected-test selector
+    assert outcome.verification_level == "full"
+    proof = json.loads((run_dir / "integration" / "proof.json").read_text(encoding="utf-8"))
+    assert proof["verification_level"] == "full"
+    executed = " ".join(command for call in calls for command in call)
+    assert "tests/test_a.py" in executed and "tests/test_b.py" in executed
+
+
+def test_stale_verify_generation_supersedes_and_rolls_back_proof(monkeypatch, tmp_path) -> None:
+    run, run_dir, int_wt, ledger = _install_verify_env(
+        monkeypatch, tmp_path, git=False, checks=[_check("spec-a", "pytest -q tests/test_a.py")]
+    )
+    scratch = tmp_path / "verify"
+    scratch.mkdir()
+    lock = FakeLock()
+
+    @contextmanager
+    def fake_isolated(**kwargs):
+        yield scratch
+
+    def fake_verify(**kwargs):
+        assert lock.released is True
+        ledger.gen += 1  # a newer verifier won the race while checks were running
+        return _ok_summary(kwargs["checks"])
+
+    monkeypatch.setattr(integrator, "_isolated_verify_worktree", fake_isolated)
+    monkeypatch.setattr(integrator, "verify_with_frozen_overlay", fake_verify)
+    outcome = _outcome(int_wt)
+    integrator._verify_integration(
+        run,
+        ledger,
+        outcome,
+        run_dir,
+        release_lock_during_verify=True,
+        lock_handle=lock,
+    )
+    assert lock.events == ["release", "reacquire"]
+    assert outcome.verification_passed is False
+    assert outcome.verification_detail == "stale_verification_gen_superseded"
+    assert not (run_dir / "integration" / "proof.json").exists()
+    assert not any(row["passed"] for row in ledger.rows)
+
+
+# ── Release gate: dual-key full proof + carry_diff author families ──────────
+
+
+def _gate_task() -> dict[str, Any]:
+    brief = TaskBrief(goal="g", access=AccessMode.WRITE, write_scope=["x.py"])
+    return {
+        "task_id": "t1",
+        "state": TaskState.ACCEPTED.value,
+        "integrated": 1,
+        "brief_json": brief.model_dump_json(),
+        "result_json": "{}",
+        "family": "openai",
+        "author_families_json": "[]",
+        "role": "implement",
+        "agent_id": "worker",
+    }
+
+
+def _install_gate_env(monkeypatch, tmp_path: Path, checks: list[AcceptanceCriterion]):
+    project = tmp_path / "gate-project"
+    project.mkdir()
+    run_dir = tmp_path / "gate-run"
+    int_wt = run_dir / "integration" / "snapshot"
+    int_wt.mkdir(parents=True)
+    ledger = FakeLedger()
+    ledger.tasks = [_gate_task()]
+    ledger.integrations = [{"task_id": "t1", "status": "merged"}]
+    monkeypatch.setattr(integrator, "load_project_contract", lambda root: ProjectContract())
+    monkeypatch.setattr(integrator, "_integration_state_id", lambda *a, **k: f"git:{HEAD}")
+    monkeypatch.setattr(integrator, "_integrated_changed_files", lambda *a, **k: [])
+    monkeypatch.setattr(
+        integrator,
+        "_collect_integration_checks",
+        lambda writers, contract, *, changed_files: (list(checks), []),
+    )
+    run = {"run_id": RUN, "project_root": str(project), "base_commit": HEAD,
+           "integration_worktree": str(int_wt)}
+    return run, run_dir, ledger
+
+
+def _write_gate_proof(run_dir: Path, checks: list[AcceptanceCriterion], *, level: str,
+                      spec_digest: str) -> None:
+    effective = integrator.compute_effective_spec_digest(checks, [])
+    (run_dir / "integration" / "proof.json").write_text(
+        json.dumps(
+            {
+                "run_id": RUN,
+                "integration_state_id": f"git:{HEAD}",
+                "spec_digest": spec_digest,
+                "effective_spec_digest": effective,
+                "verification_level": level,
+                "passed": True,
+                "checks": [c.model_dump(mode="json") for c in checks],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+def test_release_gate_refuses_incremental_only_proof(monkeypatch, tmp_path) -> None:
+    checks = [_check("spec-a", "pytest -q tests/test_a.py")]
+    run, run_dir, ledger = _install_gate_env(monkeypatch, tmp_path, checks)
+    spec_digest = compute_spec_digest([TaskBrief.model_validate_json(_gate_task()["brief_json"])])
+    proof_checks = [{"id": "spec-a", "cmd": "pytest -q tests/test_a.py", "passed": True, "exit_code": 0}]
+    ledger.rows.append(
+        {
+            "run_id": RUN,
+            "integration_state_id": f"git:{HEAD}",
+            "spec_digest": spec_digest,
+            "verification_level": "incremental",
+            "passed": True,
+            "checks": proof_checks,
+            "detail": "",
+        }
+    )
+    _write_gate_proof(run_dir, checks, level="incremental", spec_digest=spec_digest)
+    gate = integrator._evaluate_release_gate(run, run_dir, ledger)
+    assert gate["proof_ok"] is False
+
+    # The same bytes at the `full` dual key satisfy the gate.
+    ledger.rows.append(
+        {
+            "run_id": RUN,
+            "integration_state_id": f"git:{HEAD}",
+            "spec_digest": spec_digest,
+            "verification_level": "full",
+            "passed": True,
+            "checks": proof_checks,
+            "detail": "",
+        }
+    )
+    _write_gate_proof(run_dir, checks, level="full", spec_digest=spec_digest)
+    gate = integrator._evaluate_release_gate(run, run_dir, ledger)
+    assert gate["proof_ok"] is True
+
+
+def test_release_gate_unions_carry_diff_author_families(monkeypatch, tmp_path) -> None:
+    checks = [_check("spec-a", "pytest -q tests/test_a.py")]
+    run, run_dir, ledger = _install_gate_env(monkeypatch, tmp_path, checks)
+    task = _gate_task()
+    task["author_families_json"] = json.dumps(["Anthropic", "  MISTRAL "])
+    ledger.tasks = [task]
+    gate = integrator._evaluate_release_gate(run, run_dir, ledger)
+    assert {"openai", "anthropic", "mistral"} <= set(gate["author_families"])

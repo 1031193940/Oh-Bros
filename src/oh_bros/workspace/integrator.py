@@ -6,20 +6,31 @@ import hashlib
 import json
 import math
 import os
+import re
+import shlex
 import shutil
 import sqlite3
 import stat
 import subprocess
 import sys
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from threading import TIMEOUT_MAX, Thread
-from typing import Any
+from typing import Any, Literal
 
-from oh_bros.contracts import AccessMode, AcceptanceCriterion, RiskLevel, TaskBrief, TaskRole, TaskState
+from oh_bros.contracts import (
+    AccessMode,
+    AcceptanceCriterion,
+    CheckMode,
+    RiskLevel,
+    TaskBrief,
+    TaskRole,
+    TaskState,
+    VerificationCheckResult,
+)
 from oh_bros.paths import OhBrosPaths, resolve_paths, resolve_worktree_root
 from oh_bros.quality.baseline import (
     baseline_cache_key,
@@ -30,15 +41,18 @@ from oh_bros.quality.baseline import (
 )
 from oh_bros.quality.blind_review import compute_spec_digest
 from oh_bros.quality.verifier import (
+    AffectedTestsPlan,
+    VerificationSummary,
     freeze_test_paths,
     merge_effective_checks,
     resolve_check_mode,
     resolve_freeze_dir,
+    select_affected_tests,
     verify_with_frozen_overlay,
 )
 from oh_bros.routing.ratchet import check_delivery_gate
 from oh_bros.storage.artifacts import write_text_atomic
-from oh_bros.storage.sqlite_ledger import Ledger
+from oh_bros.storage.sqlite_ledger import Ledger, extract_task_author_families
 from oh_bros.workspace.hydrate import hydrate_workspace
 from oh_bros.workspace.isolation import (
     _matches_scope,
@@ -69,6 +83,7 @@ class IntegrationOutcome:
     verification_detail: str = ""
     verification_deferred: bool = False
     verification_runs_count: int = 0
+    verification_level: str = "full"
     batch_mode: bool = False
 
 
@@ -86,9 +101,44 @@ def _lock_root(run: dict[str, Any]) -> Path:
     return project
 
 
+class _RunLockHandle:
+    """Releasable cross-process workspace lock that can be dropped while checks run.
+
+    The underlying SQLite connection is the OS lock: `release()` commits and closes it (unblocking a
+    concurrent integrator), and `reacquire()` opens the exact same lock DB again with
+    `BEGIN IMMEDIATE`.  Holding the path (not just the connection) is what makes reacquisition safe.
+    """
+
+    def __init__(self, lock_path: Path) -> None:
+        self._path = lock_path
+        self._conn: sqlite3.Connection | None = None
+
+    def acquire(self) -> None:
+        if self._conn is not None:
+            return
+        conn = sqlite3.connect(self._path, timeout=300)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+        except BaseException:
+            conn.close()
+            raise
+        self._conn = conn
+
+    def release(self) -> None:
+        conn, self._conn = self._conn, None
+        if conn is not None:
+            conn.commit()
+            conn.close()
+
+    def reacquire(self) -> None:
+        self.acquire()
+
+
 @contextmanager
-def _locked_run(run_id: str, ledger: Ledger, paths: OhBrosPaths) -> Iterator[dict[str, Any]]:
-    """Serialize workspace mutations across CLI/MCP processes without locking ledger readers."""
+def _locked_run_handle(
+    run_id: str, ledger: Ledger, paths: OhBrosPaths
+) -> Iterator[tuple[dict[str, Any], _RunLockHandle]]:
+    """Like `_locked_run`, but also yields the release/reacquire handle for lock-free verification."""
     run = ledger.get_run(run_id)
     if run is None:
         raise KeyError(f"Run '{run_id}' not found.")
@@ -98,9 +148,19 @@ def _locked_run(run_id: str, ledger: Ledger, paths: OhBrosPaths) -> Iterator[dic
     lock_name = hashlib.sha256(os.fsencode(project)).hexdigest()
     lock_dir = paths.data_dir / "workspace_locks"
     lock_dir.mkdir(parents=True, exist_ok=True)
-    with closing(sqlite3.connect(lock_dir / f"{lock_name}.sqlite", timeout=300)) as lock:
-        lock.execute("BEGIN IMMEDIATE")
-        yield ledger.get_run(run_id) or run
+    handle = _RunLockHandle(lock_dir / f"{lock_name}.sqlite")
+    handle.acquire()
+    try:
+        yield ledger.get_run(run_id) or run, handle
+    finally:
+        handle.release()
+
+
+@contextmanager
+def _locked_run(run_id: str, ledger: Ledger, paths: OhBrosPaths) -> Iterator[dict[str, Any]]:
+    """Serialize workspace mutations across CLI/MCP processes without locking ledger readers."""
+    with _locked_run_handle(run_id, ledger, paths) as (run, _handle):
+        yield run
 
 
 def _git(
@@ -3188,17 +3248,29 @@ def integrate_accepted_tasks(
     paths: OhBrosPaths | None = None,
     defer_verification: bool = False,
     max_parallel_checks: int = 4,
+    verify_scope: Literal["auto", "full", "incremental"] = "full",
+    release_lock_during_verify: bool = False,
 ) -> IntegrationOutcome:
     """Drain every newly ready accepted write task, including dependants unlocked in this call.
 
     `defer_verification=True` merges the whole ready frontier without running checks so a
     `integrate_batch(...)` pass can verify the final tree exactly once (fail-closed: no passing
     `integration_verifications` row is written until that authoritative verification runs).
+    `verify_scope` selects the affected-test (incremental) verification level; `full` is the default
+    and the only mode the release gate accepts.  `release_lock_during_verify` runs checks against an
+    isolated snapshot AFTER dropping the workspace lock, then reacquires it for the CAS proof write.
     """
     paths = paths or resolve_paths()
-    with _locked_run(run_id, ledger, paths) as run:
+    with _locked_run_handle(run_id, ledger, paths) as (run, lock_handle):
         return _drain(
-            run, ledger, paths, defer_verification=defer_verification, max_parallel_checks=max_parallel_checks
+            run,
+            ledger,
+            paths,
+            defer_verification=defer_verification,
+            max_parallel_checks=max_parallel_checks,
+            verify_scope=verify_scope,
+            release_lock_during_verify=release_lock_during_verify,
+            lock_handle=lock_handle,
         )
 
 
@@ -3209,15 +3281,17 @@ def integrate_batch(
     paths: OhBrosPaths | None = None,
     max_parallel_checks: int = 4,
     parallel_hook: Callable[[Path, str, str], Any] | None = None,
+    release_lock_during_verify: bool = False,
 ) -> IntegrationOutcome:
     """Merge the ready frontier in one pass, then verify the final tree exactly once.
 
     When `parallel_hook` is given (e.g. cross-family blind review), it runs concurrently with the
     full integration verification and is joined before returning. Hook exceptions propagate only
     after the authoritative `integration_verifications` row and read-only `proof.json` are durable.
+    Batch verification always uses the full-suite level (never affected-only).
     """
     paths = paths or resolve_paths()
-    with _locked_run(run_id, ledger, paths) as run:
+    with _locked_run_handle(run_id, ledger, paths) as (run, lock_handle):
         outcome = _drain(
             run,
             ledger,
@@ -3226,6 +3300,9 @@ def integrate_batch(
             verify_without_new_merges=True,
             parallel_hook=parallel_hook,
             batch_mode=True,
+            verify_scope="full",
+            release_lock_during_verify=release_lock_during_verify,
+            lock_handle=lock_handle,
         )
         outcome.batch_mode = True
         outcome.verification_deferred = False
@@ -3242,6 +3319,9 @@ def _drain(
     verify_without_new_merges: bool = False,
     parallel_hook: Callable[[Path, str, str], Any] | None = None,
     batch_mode: bool = False,
+    verify_scope: Literal["auto", "full", "incremental"] = "full",
+    release_lock_during_verify: bool = False,
+    lock_handle: _RunLockHandle | None = None,
 ) -> IntegrationOutcome:
     run_id = run["run_id"]
     project_root = Path(run["project_root"])
@@ -3388,6 +3468,9 @@ def _drain(
             max_parallel_checks=max_parallel_checks,
             parallel_hook=parallel_hook,
             batch_mode=batch_mode,
+            verify_scope=verify_scope,
+            release_lock_during_verify=release_lock_during_verify,
+            lock_handle=lock_handle,
         )
     elif outcome.integration_worktree:
         dir_error = _integration_dir_reparse_error(run_dir)
@@ -4369,6 +4452,367 @@ def _remap_env_for_verify_worktree(
     return out
 
 
+# ── Verification speedup: quote-aware dedup, pytest file-union buckets, incremental pruning ─────
+
+_UV_RUN_FILLER = frozenset({"--frozen", "--extra", "dev"})
+# Rebuilding a union command is only safe when every token survives a plain space join unchanged.
+_SHELL_SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_@%+=:,./-]+$")
+_SAFE_PYTEST_FLAG_RE = re.compile(
+    r"^(?:-q|--quiet|-v|--verbose|--no-header|--tb=[A-Za-z0-9_]+|-r[A-Za-z0-9]+|--color=(?:yes|no|auto))$"
+)
+_PYTHON_LAUNCHER_RE = re.compile(r"^(?:python[0-9.]*|py)$")
+_BUCKET_CHECK_PREFIX = "__integration_union_"
+
+
+@dataclass(frozen=True)
+class _PytestUnion:
+    prefix: tuple[str, ...]
+    flags: tuple[str, ...]
+    files: tuple[str, ...]
+
+
+@dataclass
+class _CheckAliasGroup:
+    key: tuple[Any, ...]
+    rep: AcceptanceCriterion
+    mode: CheckMode
+    aliases: list[tuple[str, str]]
+
+
+def _canonicalize_check_command(cmd: str) -> tuple[str, ...]:
+    """Quote-aware command identity: whitespace INSIDE quotes stays significant (`'a b'` != `'a  b'`).
+
+    `uv run [--frozen] [--extra dev] pytest ...` is normalized to `uv run pytest ...` only when every
+    token between `uv run` and `pytest` is filler; anything else keeps its literal tokens.
+    """
+    raw = cmd.strip()
+    if not raw:
+        return ("",)
+    try:
+        tokens = shlex.split(raw, posix=True)
+    except ValueError:
+        return (raw,)
+    if not tokens:
+        return ("",)
+    if len(tokens) >= 3 and tokens[0] == "uv" and tokens[1] == "run":
+        index = 2
+        while index < len(tokens) and tokens[index] in _UV_RUN_FILLER:
+            index += 1
+        if index < len(tokens) and tokens[index] == "pytest":
+            tokens = [*tokens[:2], *tokens[index:]]
+    return tuple(tokens)
+
+
+def _normalize_test_file(token: str) -> str | None:
+    """Conservative repo-relative `*.py` test file token (no filters, globs, traversals or absolutes)."""
+    clean = token.replace("\\", "/")
+    while clean.startswith("./"):
+        clean = clean[2:]
+    if (
+        not clean
+        or clean.startswith("/")
+        or ":" in clean
+        or "::" in clean
+        or re.search(r"[*?\[\]]", clean)
+        or not clean.lower().endswith(".py")
+    ):
+        return None
+    if any(part in ("", ".", "..") for part in clean.split("/")):
+        return None
+    return clean
+
+
+def _parse_pytest_file_union(cmd: str) -> _PytestUnion | None:
+    """Parse a clean whole-file pytest invocation; `None` for filters, node ids or unknown flags."""
+    try:
+        tokens = shlex.split(cmd.strip(), posix=True)
+    except ValueError:
+        return None
+    if not tokens or any(_SHELL_SAFE_TOKEN_RE.match(token) is None for token in tokens):
+        return None
+    if tokens[0] == "pytest":
+        index = 1
+    elif len(tokens) >= 3 and tokens[0] == "uv" and tokens[1] == "run":
+        index = 2
+        while index < len(tokens) and tokens[index] in _UV_RUN_FILLER:
+            index += 1
+        if index >= len(tokens) or tokens[index] != "pytest":
+            return None
+        index += 1
+    elif (
+        len(tokens) >= 3
+        and _PYTHON_LAUNCHER_RE.match(tokens[0]) is not None
+        and tokens[1] == "-m"
+        and tokens[2] == "pytest"
+    ):
+        index = 3
+    else:
+        return None
+    prefix = tuple(tokens[:index])
+    flags: list[str] = []
+    files: list[str] = []
+    for token in tokens[index:]:
+        if token.startswith("-"):
+            if _SAFE_PYTEST_FLAG_RE.match(token) is None:
+                return None
+            flags.append(token)
+            continue
+        clean = _normalize_test_file(token)
+        if clean is None:
+            return None
+        if clean not in files:
+            files.append(clean)
+    if not files:
+        return None
+    return _PytestUnion(prefix=prefix, flags=tuple(flags), files=tuple(files))
+
+
+def _dedupe_checks(checks: list[AcceptanceCriterion]) -> list[_CheckAliasGroup]:
+    """Group identical `(canonical tokens, effective mode, kind)` checks while retaining every alias."""
+    groups: dict[tuple[Any, ...], _CheckAliasGroup] = {}
+    for index, ac in enumerate(checks):
+        cmd = (ac.check or "").strip()
+        mode = resolve_check_mode(ac.id, ac.mode)
+        key: tuple[Any, ...] = (
+            ("", index, ac.id) if not cmd else (_canonicalize_check_command(cmd), mode, ac.kind or "")
+        )
+        group = groups.get(key)
+        if group is None:
+            groups[key] = _CheckAliasGroup(key=key, rep=ac, mode=mode, aliases=[(ac.id, cmd)])
+        elif (ac.id, cmd) not in group.aliases:
+            group.aliases.append((ac.id, cmd))
+    return list(groups.values())
+
+
+def _incremental_prune(
+    checks: list[AcceptanceCriterion], plan: AffectedTestsPlan | None
+) -> tuple[list[AcceptanceCriterion], bool]:
+    """Prune eligible `must_pass` whole-file pytest checks to the affected-test subset."""
+    if plan is None or plan.mode != "affected" or not plan.selected_tests:
+        return list(checks), False
+    selected = {
+        clean for item in plan.selected_tests if (clean := _normalize_test_file(str(item))) is not None
+    }
+    if not selected:
+        return list(checks), False
+    pruned: list[AcceptanceCriterion] = []
+    omitted = False
+    for ac in checks:
+        if resolve_check_mode(ac.id, ac.mode) != "must_pass":
+            pruned.append(ac)
+            continue
+        union = _parse_pytest_file_union(ac.check or "")
+        if union is None:
+            pruned.append(ac)
+            continue
+        kept = [rel for rel in union.files if rel in selected]
+        if not kept:
+            omitted = True
+            continue
+        if len(kept) != len(union.files):
+            omitted = True
+            pruned.append(ac.model_copy(update={"check": " ".join([*union.prefix, *union.flags, *kept])}))
+        else:
+            pruned.append(ac)
+    return pruned, omitted
+
+
+def _select_incremental_plan(
+    *,
+    verify_scope: Literal["auto", "full", "incremental"],
+    batch_mode: bool,
+    base: str | None,
+    int_wt_path: Path,
+    changed_files: list[str],
+) -> AffectedTestsPlan | None:
+    """Best-effort affected-test plan; any failure degrades to `None` (full suite, fail-high)."""
+    if batch_mode or verify_scope == "full":
+        return None
+    diff_text = ""
+    if base:
+        try:
+            diff_text = _git(int_wt_path, "diff", base, "HEAD", "--")[:256 * 1024].decode(
+                "utf-8", errors="replace"
+            )
+        except (OSError, RuntimeError, subprocess.TimeoutExpired):
+            return None
+    try:
+        return select_affected_tests(
+            project_root=int_wt_path, changed_files=changed_files, diff_text=diff_text
+        )
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _merge_verification_summaries(
+    summaries: list[VerificationSummary], checks: list[VerificationCheckResult]
+) -> VerificationSummary:
+    """Combine per-invocation summaries, recomputing `all_passed` exactly like the verifier does."""
+    merged = VerificationSummary(checks=checks)
+    for summary in summaries:
+        for name in (
+            "preexisting_failures",
+            "newly_failed_cases",
+            "tampered_files",
+            "hidden_added_files",
+            "cleaned_artifacts",
+            "unrestored_artifacts",
+            "overlay_errors",
+            "diagnostics",
+        ):
+            target = getattr(merged, name)
+            for item in getattr(summary, name):
+                if item not in target:
+                    target.append(item)
+        merged.test_tampering_detected = (
+            merged.test_tampering_detected or summary.test_tampering_detected
+        )
+        merged.parallel_workers = max(merged.parallel_workers, summary.parallel_workers)
+        merged.wall_clock_s += summary.wall_clock_s
+        merged.sum_check_s += summary.sum_check_s
+    merged.all_passed = (
+        not merged.test_tampering_detected
+        and not merged.overlay_errors
+        and not merged.unrestored_artifacts
+        and all(check.passed for check in checks)
+    )
+    return merged
+
+
+def _run_checks_with_speedup(
+    checks: list[AcceptanceCriterion],
+    *,
+    work_dir: Path,
+    project_root: Path,
+    contract: ProjectContract,
+    freeze_dir: Path | None,
+    baseline_map: dict[str, dict[str, object]],
+    extra_env: dict[str, str] | None,
+    max_parallel_checks: int,
+) -> VerificationSummary:
+    """Dedupe identical commands, bucket clean `must_pass` pytest files, then fan results back out."""
+
+    def _execute(
+        subset: list[AcceptanceCriterion], *, parallel: int
+    ) -> VerificationSummary:
+        return verify_with_frozen_overlay(
+            work_dir=work_dir,
+            project_root=project_root,
+            checks=subset,
+            contract=contract,
+            freeze_dir=freeze_dir,
+            baseline_map=baseline_map,
+            extra_env=extra_env,
+            max_parallel_checks=parallel,
+        )
+
+    groups = _dedupe_checks(checks)
+    bucketable: dict[int, _PytestUnion] = {}
+    grouped_files: dict[tuple[tuple[str, ...], tuple[str, ...]], list[str]] = {}
+    for index, group in enumerate(groups):
+        if group.mode != "must_pass":
+            continue
+        union = _parse_pytest_file_union(group.rep.check or "")
+        if union is None:
+            continue
+        bucketable[index] = union
+        files = grouped_files.setdefault((union.prefix, union.flags), [])
+        for rel in union.files:
+            if rel not in files:
+                files.append(rel)
+
+    limit = max(1, int(max_parallel_checks))
+    chunk_files: dict[str, list[str]] = {}
+    chunk_key: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {}
+    for bucket_key, files in grouped_files.items():
+        count = min(limit, len(files))
+        base_size, extra = divmod(len(files), count)
+        start = 0
+        for position in range(count):
+            size = base_size + (1 if position < extra else 0)
+            chunk = files[start:start + size]
+            start += size
+            if not chunk:
+                continue
+            check_id = f"{_BUCKET_CHECK_PREFIX}{len(chunk_files)}"
+            chunk_files[check_id] = chunk
+            chunk_key[check_id] = bucket_key
+
+    group_buckets: dict[int, list[str]] = {index: [] for index in bucketable}
+    for index, union in bucketable.items():
+        owned = set(union.files)
+        for check_id, files in chunk_files.items():
+            if owned.intersection(files):
+                group_buckets[index].append(check_id)
+
+    bucket_checks = [
+        AcceptanceCriterion(
+            id=check_id,
+            text="",
+            check=" ".join([*chunk_key[check_id][0], *chunk_key[check_id][1], *files]),
+            mode="must_pass",
+            kind="behavioral",
+        )
+        for check_id, files in chunk_files.items()
+    ]
+    plain_checks = [group.rep for index, group in enumerate(groups) if index not in bucketable]
+    execution_checks = [*bucket_checks, *plain_checks]
+    summaries = [_execute(execution_checks, parallel=max_parallel_checks)]
+    by_id = {check.id: check for check in summaries[0].checks}
+
+    failed_buckets = {
+        check_id
+        for check_id in chunk_files
+        if (result := by_id.get(check_id)) is None
+        or result.passed is not True
+        or result.exit_code != 0
+    }
+    rerun_groups = sorted(
+        index
+        for index, check_ids in group_buckets.items()
+        if any(check_id in failed_buckets for check_id in check_ids)
+    )
+    rerun_results: dict[str, VerificationCheckResult] = {}
+    if rerun_groups:
+        rerun_checks = [groups[index].rep for index in rerun_groups]
+        summaries.append(_execute(rerun_checks, parallel=max_parallel_checks))
+        rerun_results = {check.id: check for check in summaries[-1].checks}
+
+    expanded: list[VerificationCheckResult] = []
+    for index, group in enumerate(groups):
+        if index in bucketable and index not in rerun_groups:
+            for alias_id, alias_cmd in group.aliases:
+                expanded.append(
+                    VerificationCheckResult(
+                        id=alias_id,
+                        cmd=alias_cmd,
+                        exit_code=0,
+                        passed=True,
+                        mode=group.mode,
+                        kind=group.rep.kind or "",
+                    )
+                )
+            continue
+        result = (
+            rerun_results.get(group.rep.id)
+            if index in bucketable
+            else by_id.get(group.rep.id)
+        )
+        if result is None:
+            result = VerificationCheckResult(
+                id=group.rep.id,
+                cmd=(group.rep.check or "").strip(),
+                exit_code=1,
+                passed=False,
+                mode=group.mode,
+                kind=group.rep.kind or "",
+                excerpt="check result missing from verification summary",
+            )
+        for alias_id, alias_cmd in group.aliases:
+            expanded.append(result.model_copy(update={"id": alias_id, "cmd": alias_cmd}))
+    return _merge_verification_summaries(summaries, expanded)
+
+
 def _verify_integration(
     run: dict[str, Any],
     ledger: Ledger,
@@ -4378,6 +4822,9 @@ def _verify_integration(
     max_parallel_checks: int = 4,
     parallel_hook: Callable[[Path, str, str], Any] | None = None,
     batch_mode: bool = False,
+    verify_scope: Literal["auto", "full", "incremental"] = "full",
+    release_lock_during_verify: bool = False,
+    lock_handle: _RunLockHandle | None = None,
 ) -> None:
     """Run ONE authoritative integration verification pass (optionally overlapped with a review hook).
 
@@ -4388,6 +4835,9 @@ def _verify_integration(
     run_id = run["run_id"]
     project_root = Path(run["project_root"])
     base = run.get("base_commit")
+    # Monotonic CAS fence: every proof write below must carry this generation, so a stale verifier
+    # that lost the lock race can never overwrite a newer state's verification.
+    verify_gen = ledger.bump_integration_verify_gen(run_id)
     assert outcome.integration_worktree is not None
     int_wt_path = Path(outcome.integration_worktree)
     contract = load_project_contract(project_root)
@@ -4423,9 +4873,13 @@ def _verify_integration(
     if isolation_error is not None:
         outcome.verification_passed = False
         outcome.verification_detail = isolation_error
+        outcome.verification_level = (
+            "incremental" if verify_scope == "incremental" and not batch_mode else "full"
+        )
         ledger.record_integration_verification(
             run_id, integration_state_id=state_id, spec_digest=spec_digest,
             passed=False, checks=[], detail=isolation_error,
+            verification_level=outcome.verification_level, expected_gen=verify_gen,
         )
         return
 
@@ -4442,19 +4896,48 @@ def _verify_integration(
         if str(exc):
             changed_files_error = f"{changed_files_error}: {exc}"
 
+    # Option A (incremental): only clean whole-file pytest `must_pass` checks may be pruned to the
+    # affected subset.  Any other check (path gate, no_regression, -k/-m, non-pytest) is always kept.
+    affected_plan = _select_incremental_plan(
+        verify_scope=verify_scope,
+        batch_mode=batch_mode,
+        base=base,
+        int_wt_path=int_wt_path,
+        changed_files=changed_files,
+    )
+    incremental_possible = False
+    if affected_plan is not None and affected_plan.mode == "affected":
+        try:
+            early_checks, _ = _collect_integration_checks(
+                integrated_writers, contract, changed_files=changed_files
+            )
+        except ValueError:
+            incremental_possible = False
+        else:
+            _, incremental_possible = _incremental_prune(early_checks, affected_plan)
+    incremental_active = not batch_mode and (
+        verify_scope == "incremental" or (verify_scope == "auto" and incremental_possible)
+    )
+    actual_level = "incremental" if incremental_active else "full"
+    outcome.verification_level = actual_level
+
     # Fail-closed prologue: a crash during checks or inside `parallel_hook` must never leave the
     # previous green proof (file or ledger row) usable for this integration state.  A failure to
     # persist EITHER invalidation marker is fatal: continuing would let a stale green proof survive.
+    # Incremental verification never invalidates the `full` dual-key proof, so the release gate keeps
+    # requiring a real full-suite row for this exact state.
     invalidation_errors: list[str] = []
-    try:
-        _mark_verification_deferred(run_dir, run_id, state_id)
-    except OSError as exc:
-        invalidation_errors.append(f"deferred marker: {exc}")
-    _remove_proof_file(proof_path)
+    if actual_level == "full":
+        try:
+            _mark_verification_deferred(run_dir, run_id, state_id)
+        except OSError as exc:
+            invalidation_errors.append(f"deferred marker: {exc}")
+        _remove_proof_file(proof_path)
     try:
         ledger.record_integration_verification(
             run_id, integration_state_id=state_id, spec_digest=spec_digest,
             passed=False, checks=[], detail="Integration verification in progress.",
+            verification_level=actual_level, expected_gen=verify_gen,
         )
     except (sqlite3.Error, KeyError, OSError, ValueError) as exc:
         invalidation_errors.append(f"ledger proof invalidation: {exc}")
@@ -4665,7 +5148,9 @@ def _verify_integration(
                     else:
                         try:
                             # Keep the deferred marker keyed to the exact post-hydration state too.
-                            _mark_verification_deferred(run_dir, run_id, state_id)
+                            # Incremental verification must never invalidate the full-suite proof.
+                            if actual_level == "full":
+                                _mark_verification_deferred(run_dir, run_id, state_id)
                         except OSError as exc:
                             _remove_proof_file(proof_path)
                             preflight_error = f"Unable to persist the deferred verification marker: {exc}"
@@ -4692,6 +5177,8 @@ def _verify_integration(
         except ValueError as exc:
             outcome.verification_passed, outcome.verification_detail = False, f"Integration check conflict: {exc}"
             return checks_dicts
+        if incremental_active:
+            effective_checks, _ = _incremental_prune(effective_checks, affected_plan)
         proof_effective_checks = list(effective_checks)
         proof_frozen_paths = list(merged_frozen)
         if not effective_checks:
@@ -4738,10 +5225,15 @@ def _verify_integration(
                 if cached is not None:
                     baseline_map[check.id] = cached
         outcome.verification_runs_count = 1
-        ver = verify_with_frozen_overlay(
-            work_dir=verify_wt, project_root=project_root, checks=effective_checks,
-            contract=contract, freeze_dir=freeze_dir, baseline_map=baseline_map,
-            extra_env=extra_env, max_parallel_checks=max_parallel_checks,
+        ver = _run_checks_with_speedup(
+            effective_checks,
+            work_dir=verify_wt,
+            project_root=project_root,
+            contract=contract,
+            freeze_dir=freeze_dir,
+            baseline_map=baseline_map,
+            extra_env=extra_env,
+            max_parallel_checks=max_parallel_checks,
         )
         checks_dicts = [c.model_dump(mode="json") for c in ver.checks]
         outcome.verification_passed = ver.all_passed
@@ -4858,7 +5350,7 @@ def _verify_integration(
                 verify_allowed_reparse_targets=verify_allowed_reparse_targets,
                 verify_allowed_reparse_identities=verify_allowed_reparse_identities,
             )
-            if parallel_hook is not None
+            if parallel_hook is not None or release_lock_during_verify
             else nullcontext(int_wt_path)
         )
         try:
@@ -4903,11 +5395,21 @@ def _verify_integration(
 
                     hook_thread = Thread(target=_run_hook, name="oh-bros-integration-hook", daemon=True)
                     hook_thread.start()
+                released_lock = False
                 try:
                     if verify_wt_init_error is not None:
                         outcome.verification_passed = False
                         outcome.verification_detail = verify_wt_init_error
                     else:
+                        if (
+                            release_lock_during_verify
+                            and lock_handle is not None
+                            and verify_wt != int_wt_path
+                        ):
+                            # Drop the workspace lock only while checks run against the ISOLATED copy;
+                            # `finally` reacquires it BEFORE any proof/ledger write.
+                            lock_handle.release()
+                            released_lock = True
                         checks_dicts = _attempt_verification(
                             verify_extra_env,
                             verify_wt=verify_wt,
@@ -4920,6 +5422,8 @@ def _verify_integration(
                         hook_thread.join(timeout=timeout)
                         if hook_thread.is_alive() and hook_error is None:
                             hook_error = TimeoutError(f"parallel_hook did not finish within {timeout:.1f}s")
+                    if released_lock and lock_handle is not None:
+                        lock_handle.reacquire()
         except BaseException as exc:  # verification must still persist a fail-closed marker, then re-raise
             verification_error = exc
             outcome.verification_passed = False
@@ -4937,6 +5441,7 @@ def _verify_integration(
             ledger.record_integration_verification(
                 run_id, integration_state_id=state_id, spec_digest=spec_digest,
                 passed=False, checks=checks_dicts, detail=detail,
+                verification_level=actual_level, expected_gen=verify_gen,
             )
         except (sqlite3.Error, KeyError, OSError, ValueError):
             pass
@@ -5034,6 +5539,19 @@ def _verify_integration(
                         f"checks ({state_id} -> {final_state_id}); refusing to sign the proof."
                     )
 
+    # Generation/state CAS: only commit when the workspace lock was reacquired over the SAME state and
+    # no newer verifier bumped `integration_verify_gen` while our checks ran.  A stale verifier must not
+    # resurrect a green proof (file or ledger row) for a superseded integration state.
+    stale = False
+    if release_lock_during_verify and lock_handle is not None:
+        try:
+            current_state = _integration_state_id(run_dir, int_wt_path, git=bool(base))
+            current_gen = ledger.get_integration_verify_gen(run_id)
+        except (OSError, RuntimeError, ValueError, KeyError, sqlite3.Error, subprocess.TimeoutExpired):
+            stale = True
+        else:
+            stale = current_state != state_id or current_gen != verify_gen
+
     if outcome.verification_passed:
         # Write `proof.json` first, then the ledger row; roll the proof back if the ledger write fails
         # so neither artifact can exist without the other.  The effective spec digest binds the proof
@@ -5041,30 +5559,43 @@ def _verify_integration(
         effective_spec_digest = compute_effective_spec_digest(
             proof_effective_checks, proof_frozen_paths
         )
-        _write_readonly_proof(proof_path, {
-            "run_id": run_id, "integration_state_id": state_id, "spec_digest": spec_digest,
-            "effective_spec_digest": effective_spec_digest,
-            "frozen_paths": list(proof_frozen_paths),
-            "passed": True, "checks": checks_dicts, "detail": outcome.verification_detail,
-        })
+        if actual_level == "full":
+            _write_readonly_proof(proof_path, {
+                "run_id": run_id, "integration_state_id": state_id, "spec_digest": spec_digest,
+                "effective_spec_digest": effective_spec_digest,
+                "frozen_paths": list(proof_frozen_paths), "verification_level": "full",
+                "passed": True, "checks": checks_dicts, "detail": outcome.verification_detail,
+            })
         try:
-            ledger.record_integration_verification(
+            committed = ledger.record_integration_verification(
                 run_id, integration_state_id=state_id, spec_digest=spec_digest,
                 passed=True, checks=checks_dicts, detail=outcome.verification_detail,
+                verification_level=actual_level, expected_gen=verify_gen,
             )
         except BaseException:
-            _remove_proof_file(proof_path)
+            if actual_level == "full":
+                _remove_proof_file(proof_path)
             raise
-        verification_failure.unlink(missing_ok=True)
-        _clear_verification_deferred(run_dir)
+        if stale or not committed:
+            if actual_level == "full":
+                _remove_proof_file(proof_path)
+            outcome.verification_passed = False
+            outcome.verification_detail = "stale_verification_gen_superseded"
+            return
+        outcome.verification_level = actual_level
+        if actual_level == "full":
+            verification_failure.unlink(missing_ok=True)
+            _clear_verification_deferred(run_dir)
     else:
         ledger.record_integration_verification(
             run_id, integration_state_id=state_id, spec_digest=spec_digest,
             passed=False, checks=checks_dicts, detail=outcome.verification_detail,
+            verification_level=actual_level, expected_gen=verify_gen,
         )
-        if _integration_dir_reparse_error(run_dir) is None:
+        if not stale and _integration_dir_reparse_error(run_dir) is None:
             write_text_atomic(verification_failure, f"{outcome.verification_detail}\nintegration_state: {state_id}\n")
-            _remove_proof_file(proof_path)
+            if actual_level == "full":
+                _remove_proof_file(proof_path)
 
 
 
@@ -5524,8 +6055,16 @@ def _evaluate_release_gate(run: dict[str, Any], run_dir: Path, ledger: Ledger) -
     if marker_info is not None and (marker_info[1] is None or state_id is None or marker_info[1] == state_id):
         active_failures.append(f"verification_failure_marker:{marker_info[0][:200]}")
     deferred_pending = _verification_deferred(run_dir)
-    proof_row = (ledger.get_integration_verification(run_id, integration_state_id=state_id, spec_digest=spec_digest)
-                 if state_id is not None else None)
+    proof_row = (
+        ledger.get_integration_verification(
+            run_id,
+            integration_state_id=state_id,
+            spec_digest=spec_digest,
+            verification_level="full",
+        )
+        if state_id is not None
+        else None
+    )
     if proof_row is not None and not bool(proof_row["passed"]):
         active_failures.append("integration_verification_failed")
     _risk_order = (RiskLevel.LOW, RiskLevel.MEDIUM, RiskLevel.HIGH, RiskLevel.CRITICAL)
@@ -5616,6 +6155,9 @@ def _evaluate_release_gate(run: dict[str, Any], run_dir: Path, ledger: Ledger) -
                     and proof_doc.get("spec_digest") == spec_digest
                 ):
                     proof_doc_matched = True
+                    if proof_doc.get("verification_level", "full") != "full":
+                        # An incremental proof document can never satisfy the full-suite release gate.
+                        proof_ok = False
                     stored_effective = proof_doc.get("effective_spec_digest")
                     if proof_doc.get("passed") is not True:
                         proof_ok = False
@@ -5630,11 +6172,16 @@ def _evaluate_release_gate(run: dict[str, Any], run_dir: Path, ledger: Ledger) -
             # cannot prove that every pattern in `effective_frozen` was frozen and verified at proof
             # time (e.g. non-Git `frozen_tests/manifest.json` is mutably extended by later tasks).
             proof_ok = False
-    author_families = sorted({
+    # `carry_diff` reroutes preserve the historical authors: every known family source must count as a
+    # primary author so an inherited-family reviewer can never satisfy independence.
+    author_family_set = {
         str(t.get("family") or "").strip().casefold()
         for t, _ in scoped_writers
         if str(t.get("family") or "").strip()
-    })
+    }
+    for task_row, _ in scoped_writers:
+        author_family_set.update(extract_task_author_families(task_row))
+    author_families = sorted(author_family_set)
     writer_families = set(author_families) | {"", "unknown"}
     latest_by_family: dict[str, tuple[str, str]] = {}
 
