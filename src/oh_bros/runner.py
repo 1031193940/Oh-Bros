@@ -28,6 +28,7 @@ import logging
 import math
 import os
 import random
+import re
 import shutil
 import sqlite3
 import stat
@@ -36,6 +37,7 @@ import sys
 import tempfile
 import threading
 import time
+import tomllib
 import uuid
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
@@ -45,6 +47,7 @@ from pathlib import Path
 from typing import Any
 
 from oh_bros.adapters.base import NormalizedEvent, apply_safe_env_overrides
+from oh_bros.adapters.codex import _codex_home
 from oh_bros.adapters.generic_cli import GenericCLIAdapter
 from oh_bros.adapters.registry import get_adapter
 from oh_bros.contracts import (
@@ -235,6 +238,9 @@ _AUTO_RESUME_PROMPT = (
     "do not run interactive commands, continue the task."
 )
 _MODE_LIVENESS_VERDICTS = frozenset({"dead_tool_hang", "tool_spin"})
+_WINDOWS_SANDBOX_SPAWN_RE = re.compile(
+    r"CreateProcessAsUserW\s+failed|windows\s+sandbox\s+failed", re.IGNORECASE
+)
 
 
 def _synthesize_reverted_untracked_diffs(
@@ -448,6 +454,11 @@ class _RoundIOState:
     consecutive_sandbox_failures: int = 0
     last_sandbox_signature: str = ""
     sandbox_abort: bool = False
+    unrecovered_sandbox_streak: int = 0
+    successful_shell_count: int = 0
+    stderr_sandbox_hits: int = 0
+    sandbox_error_tag: str | None = None
+    sandbox_spawn_error_seen: bool = False
     first_event_ts: float | None = None
     first_protocol_ts: float | None = None
     first_content_ts: float | None = None
@@ -530,20 +541,45 @@ def _run_stdout_reader(io_state: _RoundIOState) -> None:
                             io_state.tool_use_count += 1
                             if ev.call_id and ev.tool_name:
                                 io_state.tool_calls[ev.call_id] = ev.tool_name
-                        if io_state.sandbox_mode == SANDBOX_NATIVE and ev.kind == "tool_end" and ev.text:
+                        sandbox_record_pending = False
+                        if io_state.sandbox_mode == SANDBOX_NATIVE and ev.kind == "tool_end":
                             name = (ev.tool_name or io_state.tool_calls.get(ev.call_id or "", "")).lower()
+                            if name in _SHELL_TOOLS:
+                                if ev.exit_code == 0:
+                                    # A successful shell self-heals the round even when it printed nothing.
+                                    io_state.successful_shell_count += 1
+                                    io_state.unrecovered_sandbox_streak = 0
+                                elif ev.text:
+                                    tag = detect_sandbox_error_signature(ev.text)
+                                    if tag:
+                                        is_spawn = tag == "windows_sandbox_spawn_error" or bool(
+                                            _WINDOWS_SANDBOX_SPAWN_RE.search(ev.text)
+                                        )
+                                        if is_spawn:
+                                            io_state.sandbox_spawn_error_seen = True
+                                            io_state.sandbox_error_tag = "windows_sandbox_spawn_error"
+                                        elif io_state.sandbox_error_tag != "windows_sandbox_spawn_error":
+                                            io_state.sandbox_error_tag = tag
+                                        io_state.unrecovered_sandbox_streak += 1
+                                        sandbox_record_pending = True
                             # A shell that fails to start may have no exit code.
-                            if (name in _SHELL_TOOLS and ev.exit_code != 0) or (
-                                name not in _FILE_INSPECTION_TOOLS and ev.exit_code not in (None, 0)
+                            if ev.text and (
+                                (name in _SHELL_TOOLS and ev.exit_code != 0)
+                                or (name not in _FILE_INSPECTION_TOOLS and ev.exit_code not in (None, 0))
                             ):
                                 io_state.tool_outputs.append(ev.text)
                         if ev.kind == "error" and ev.text:
                             io_state.event_errors.append(str(ev.text)[:2000])
                         sandbox_failure = _observe_tool_health(io_state, ev)
-                        # Repeating a known-broken sandbox failure must not keep refreshing liveness:
-                        # the strike counter (not the idle watchdog) owns early termination.
-                        if not sandbox_failure:
+                        # A shell sandbox failure keeps its progress event so the cutoff anchors after it;
+                        # a non-shell strike must not refresh liveness without arming `record_sandbox_error()`.
+                        if not (sandbox_failure and not sandbox_record_pending):
                             io_state.watchdog.mark_event(event_type=ev.kind, call_id=ev.call_id)
+                        if sandbox_record_pending or sandbox_failure:
+                            # Arm after the event so mirrored stderr+stdout and stdout-only errors anchor the cutoff.
+                            record_error = getattr(io_state.watchdog, "record_sandbox_error", None)
+                            if callable(record_error):
+                                record_error()
                         io_state.tracker.record_event(
                             ev, tool_name_fallback=io_state.tool_calls.get(ev.call_id or "")
                         )
@@ -585,6 +621,23 @@ def _run_stderr_reader(io_state: _RoundIOState) -> None:
                 except OSError:
                     pass
                 io_state.stderr_chunks.append(text_line)
+                sandbox_tag = detect_sandbox_error_signature(text_line)
+                if io_state.sandbox_mode == SANDBOX_NATIVE and sandbox_tag:
+                    # Sandbox spawn errors are the runaway signal: they must never refresh T2 liveness.
+                    is_spawn = sandbox_tag == "windows_sandbox_spawn_error" or bool(
+                        _WINDOWS_SANDBOX_SPAWN_RE.search(text_line)
+                    )
+                    if is_spawn:
+                        io_state.sandbox_spawn_error_seen = True
+                        io_state.sandbox_error_tag = "windows_sandbox_spawn_error"
+                    elif io_state.sandbox_error_tag != "windows_sandbox_spawn_error":
+                        io_state.sandbox_error_tag = sandbox_tag
+                    if io_state.successful_shell_count == 0:
+                        io_state.stderr_sandbox_hits += 1
+                        record_error = getattr(io_state.watchdog, "record_sandbox_error", None)
+                        if callable(record_error):
+                            record_error()
+                    return
                 if callable(mark_err):
                     mark_err(text_line)
 
@@ -642,6 +695,69 @@ def _unrecovered_native_tool_outputs(
         else:
             remaining.append(text)
     return remaining
+
+
+def _round_is_fresh_unmodified(
+    *,
+    lease_lost: bool,
+    inner_heal_rounds: int,
+    auto_resume_count: int,
+    codex_unelevated_fallback_used: bool,
+) -> bool:
+    return (
+        not lease_lost
+        and inner_heal_rounds == 0
+        and auto_resume_count == 0
+        and not codex_unelevated_fallback_used
+    )
+
+
+def _round_append_logs(
+    *,
+    inner_heal_rounds: int,
+    auto_resume_count: int,
+    fresh_fallback_round: bool,
+) -> bool:
+    """A session-less fallback opens a NEW events file even after auto-resume/inner-heal rounds."""
+    return bool((inner_heal_rounds or auto_resume_count) and not fresh_fallback_round)
+
+
+def _codex_spawn_fallback_breaker_skipped(
+    *,
+    agent_id: str,
+    sandbox_mode: str,
+    failure_kind: FailureKind,
+    failure_detail: str,
+    spawn_error_seen: bool,
+    fallback_used: bool,
+    fallback_active: bool,
+    workspace_refused: bool,
+) -> bool:
+    """True when a spawn-error fallback was skipped only for budget/lease/selfcheck, not workspace safety."""
+    return (
+        IS_WINDOWS
+        and agent_id == "codex"
+        and sandbox_mode == SANDBOX_NATIVE
+        and failure_kind == FailureKind.SANDBOX_BROKEN
+        and (failure_detail.startswith("windows_sandbox:windows_sandbox_spawn_error") or spawn_error_seen)
+        and not fallback_used
+        and not fallback_active
+        and not workspace_refused
+    )
+
+
+def _codex_unelevated_configured(env: Mapping[str, str]) -> bool:
+    codex_home = _codex_home(env)
+    try:
+        with (codex_home / "config.toml").open("rb") as stream:
+            config = tomllib.load(stream)
+    except (OSError, ValueError):
+        return False
+    windows = config.get("windows")
+    if not isinstance(windows, dict):
+        return False
+    setting = windows.get("sandbox")
+    return isinstance(setting, str) and setting.strip().casefold() == "unelevated"
 
 
 def compute_failure_signature(
@@ -3839,6 +3955,8 @@ def _run_claimed_attempt(
             # Disposable/poisoned non-Git attempts must not leak hydrated snapshot copies under runs_dir.
             shutil.rmtree(hydrated_baseline_dir, ignore_errors=True)
 
+    # Keep the original task prompt: the sandbox fallback must never resume on an auto-resume/inner-heal shim.
+    initial_prompt_text = ""
     with ExitStack() as preparation:
         preparation.callback(release_workspace)
         sandbox_mode, sandbox_reason = resolve_sandbox_mode(
@@ -4149,6 +4267,9 @@ def _run_claimed_attempt(
                 **_supported_kwargs(render_worker_prompt, context_pack_markdown=context_pack_markdown),
             )
         write_text_atomic(prompt_file, prompt_text)
+        if not initial_prompt_text:
+            # Capture the first rendered prompt before auto-resume/inner-heal can replace it with a shim.
+            initial_prompt_text = prompt_text
 
         process_warm_hit = False
         session_resume_hit = False
@@ -4194,6 +4315,9 @@ def _run_claimed_attempt(
     acp_attempted = False
     cli_attempted = False
     acp_fallback_reason = ""
+    codex_force_unelevated = False
+    codex_unelevated_fallback_used = False
+    codex_unelevated_active = False
     adapter_kind = agent.adapter or agent.agent_id
     output_buffered = adapter_kind == "generic_cli"
     phase_state["output_buffered"] = output_buffered
@@ -4306,6 +4430,26 @@ def _run_claimed_attempt(
     def _remaining_exec_budget_s() -> float | None:
         return None if exec_budget_start is None else float(brief.timeout_s) - (time.monotonic() - exec_budget_start)
 
+    def _observe_step8() -> WorkspaceObservation:
+        if ws.mode == "dir_snapshot" and resumed_non_git_excludes is not None:
+            return _observe_bounded_non_git_workspace(
+                ws,
+                read_only=is_read_only,
+                write_scope=brief.write_scope,
+                exclude_patterns=resumed_non_git_excludes,
+                max_files=contract.max_snapshot_files,
+                max_bytes=contract.max_snapshot_bytes,
+                preflight_dest_parent=resolve_worktree_root(project_root, paths=paths),
+            )
+        return observe_workspace_changes(
+            ws,
+            read_only=is_read_only,
+            write_scope=brief.write_scope,
+        )
+
+    # Fallback-round state shared across spawn rounds.
+    fresh_fallback_round = False
+    codex_fallback_workspace_refused = False
     # Every match is accumulated across rounds regardless of the current risk level: a trigger that
     # fired while the task was already HIGH/CRITICAL must still be persisted on the ObservedReport.
     ratchet_matched_triggers: set[str] = set()
@@ -4354,7 +4498,12 @@ def _run_claimed_attempt(
             elif lease_lost.is_set() or chan_slot is None:
                 if chan_slot:
                     ledger.release_lease(chan_slot)
-                fresh_unmodified = not lease_lost.is_set() and inner_heal_rounds == 0 and auto_resume_count == 0
+                fresh_unmodified = _round_is_fresh_unmodified(
+                    lease_lost=lease_lost.is_set(),
+                    inner_heal_rounds=inner_heal_rounds,
+                    auto_resume_count=auto_resume_count,
+                    codex_unelevated_fallback_used=codex_unelevated_fallback_used,
+                )
                 poisoned_workspace = not fresh_unmodified
                 if (
                     not released
@@ -4401,7 +4550,12 @@ def _run_claimed_attempt(
                     release_channel_slot()
                 elif chan_slot is not None:
                     ledger.release_lease(chan_slot)
-                fresh_unmodified = inner_heal_rounds == 0 and auto_resume_count == 0
+                fresh_unmodified = _round_is_fresh_unmodified(
+                    lease_lost=False,
+                    inner_heal_rounds=inner_heal_rounds,
+                    auto_resume_count=auto_resume_count,
+                    codex_unelevated_fallback_used=codex_unelevated_fallback_used,
+                )
                 poisoned_workspace = not fresh_unmodified
                 if not released and fresh_unmodified and not is_read_only and not reuse_dir:
                     if ws.mode == "git_worktree" and ws.base_commit:
@@ -4503,9 +4657,16 @@ def _run_claimed_attempt(
             rem_after_wait = _remaining_exec_budget_s()
             if rem_after_wait is not None and rem_after_wait <= 0.0:
                 budget_exhausted_before_spawn = True
-        append_logs = bool(inner_heal_rounds or auto_resume_count)
+        append_logs = _round_append_logs(
+            inner_heal_rounds=inner_heal_rounds,
+            auto_resume_count=auto_resume_count,
+            fresh_fallback_round=fresh_fallback_round,
+        )
+        fresh_fallback_round = False
         timed_out_reason = "timeout" if budget_exhausted_before_spawn else ""
         exit_code = -1
+        sandbox_fast_fail = False
+        rc0_sandbox_degraded = False
         last_message_file: Path | None = None
         pre_host_meta = (
             snapshot_critical_host_metadata(project_root=host_root, paths=paths)
@@ -4680,12 +4841,18 @@ def _run_claimed_attempt(
                         adapter.build_invocation, provider=task_row.get("provider"), env_overrides=env_overrides,
                         sandbox_mode=sandbox_mode, disable_shell_tools=disable_shell_tools,
                         resume_access=resume_access if resume_sid else None,
+                        force_unelevated=codex_force_unelevated,
                     ),
                 )
             except ValueError as exc:
                 return reject_invocation(FailureKind.PERMISSION_BLOCKED, str(exc))
             spec.env.update(hydration.extra_env)
             last_message_file = spec.last_message_file
+            if agent_id == "codex":
+                argv_tokens = spec.argv if isinstance(spec.argv, list) else [spec.argv]
+                codex_unelevated_active = any(
+                    'windows.sandbox="unelevated"' in str(token) for token in argv_tokens
+                ) or (IS_WINDOWS and _codex_unelevated_configured(spec.env))
             cli_resume_args_emitted = bool(resume_sid) and _cli_spec_emits_resume_args(adapter, spec, resume_sid)
             budget_now = time.monotonic()
             if exec_budget_start is None:
@@ -4744,9 +4911,24 @@ def _run_claimed_attempt(
                                 mp.terminate_tree()
                                 terminated_tree = True
                                 break
-                            if io_state.sandbox_abort:
+                            if io_state.sandbox_abort or (
+                                io_state.sandbox_mode == SANDBOX_NATIVE
+                                and (
+                                    io_state.unrecovered_sandbox_streak >= 3
+                                    or (
+                                        io_state.stderr_sandbox_hits >= 3
+                                        and io_state.successful_shell_count == 0
+                                        and io_state.tool_use_count >= 2
+                                    )
+                                )
+                            ):
                                 sandbox_aborted = True
-                                sandbox_signature = io_state.last_sandbox_signature
+                                sandbox_fast_fail = True
+                                sandbox_signature = (
+                                    io_state.sandbox_error_tag
+                                    or io_state.last_sandbox_signature
+                                    or "unknown"
+                                )
                                 mp.terminate_tree()
                                 terminated_tree = True
                                 break
@@ -4961,7 +5143,9 @@ def _run_claimed_attempt(
                     phase_state["session_resume_hit"] = True
         if io_state is not None and io_state.sandbox_abort:
             sandbox_aborted = True
-            sandbox_signature = io_state.last_sandbox_signature
+            sandbox_signature = (
+                io_state.sandbox_error_tag or io_state.last_sandbox_signature or "unknown"
+            )
         if (
             max_tool_calls > 0
             and _post_exit_tool_budget_abort(
@@ -5122,7 +5306,25 @@ def _run_claimed_attempt(
         if not final_text and adapter_kind != "kimi-code":
             final_text = stdout_text.strip()
         write_text_atomic(report_file, final_text)
-        if timed_out_reason in ("timeout", "idle_timeout"):
+        if sandbox_fast_fail or (not timed_out_reason and sandbox_aborted):
+            # Streaming sandbox fail-fast: the managed process tree was terminated for a runaway
+            # sandbox spawn error before it could burn further tool calls / tokens.
+            tool_degraded = False
+            failure_kind = FailureKind.SANDBOX_BROKEN
+            # Keep the canonical `windows_sandbox:<tag>` prefix so the Codex `unelevated` in-attempt fallback
+            # is reachable after a streaming fast-fail (not only after a post-exit classifier verdict).
+            sandbox_tag = (
+                sandbox_signature
+                or (io_state.sandbox_error_tag if io_state is not None else None)
+                or "windows_sandbox_spawn_error"
+            )
+            failure_detail = (
+                f"windows_sandbox:{sandbox_tag}: sandbox_fast_fail: 3 consecutive sandbox tool failures "
+                "with zero successful tool calls; Windows sandbox streaming fail-fast: >=3 unrecovered "
+                "sandbox spawn errors (or >=3 sandbox-signature stderr lines before any successful shell); "
+                "terminated run."
+            )[:400]
+        elif timed_out_reason in ("timeout", "idle_timeout"):
             # Real watchdog timeout always takes precedence over earlier `tool_degraded` text.
             tool_degraded = False
             failure_kind = FailureKind.TIMEOUT if timed_out_reason == "timeout" else FailureKind.IDLE_TIMEOUT
@@ -5162,18 +5364,96 @@ def _run_claimed_attempt(
                     timed_out_reason="",
                     tool_degraded=False,
                 )
-        if not timed_out_reason and sandbox_aborted:
-            tool_degraded = False
-            failure_kind = FailureKind.SANDBOX_BROKEN
-            signature = sandbox_signature or "unknown"
-            failure_detail = (
-                f"windows_sandbox:{signature}: 3 consecutive sandbox tool failures with zero successful "
-                "tool calls; terminated early."
-            )[:400]
-        elif not timed_out_reason and tool_budget_aborted:
+        if not timed_out_reason and not sandbox_fast_fail and not sandbox_aborted and tool_budget_aborted:
             tool_degraded = False
             failure_kind = FailureKind.TIMEOUT
             failure_detail = tool_budget_detail[:400]
+
+        # rc=0 self-heal guard: a degraded zero-exit must not clear an open SANDBOX_BROKEN mode breaker.
+        # A single recovered failure (successful shell afterwards) keeps `unrecovered_sandbox_streak == 0`
+        # and `successful_shell_count >= 1`, so it still classifies as a clean NONE/SUCCEEDED/CLOSED run.
+        rc0_sandbox_degraded = (
+            exit_code == 0
+            and failure_kind == FailureKind.NONE
+            and io_state is not None
+            and io_state.sandbox_mode == SANDBOX_NATIVE
+            and (
+                io_state.unrecovered_sandbox_streak > 0
+                or (
+                    io_state.successful_shell_count == 0
+                    and detect_sandbox_error_signature(stderr_text) is not None
+                )
+            )
+        )
+        if rc0_sandbox_degraded:
+            tool_degraded = True
+
+        # Codex Windows native sandbox: run ONE bounded in-attempt `unelevated` fallback round before the
+        # mode-level SANDBOX_BROKEN breaker opens permanently (the breaker would otherwise block the fallback).
+        remaining_fallback_s = _remaining_exec_budget_s()
+        spawn_error_seen = io_state is not None and io_state.sandbox_spawn_error_seen
+        if (
+            IS_WINDOWS
+            and agent_id == "codex"
+            and sandbox_mode == SANDBOX_NATIVE
+            and (
+                failure_kind == FailureKind.SANDBOX_BROKEN
+                or (failure_kind == FailureKind.IDLE_TIMEOUT and wd_verdict == "sandbox_hang")
+            )
+            and (failure_detail.startswith("windows_sandbox:windows_sandbox_spawn_error") or spawn_error_seen)
+            and not codex_unelevated_fallback_used
+            and not codex_unelevated_active
+            and (remaining_fallback_s is None or remaining_fallback_s > 0.0)
+        ):
+            if _selfcheck_is_alive() and not lease_lost.is_set():
+                _join_in_flight_selfcheck(min(15.0, remaining_fallback_s or 15.0))
+            with selfcheck_lock:
+                fallback_portal_tampered = portal_tampering_detected
+            rem_after_join = _remaining_exec_budget_s()
+            fallback_blocked = (
+                lease_lost.is_set()
+                or _selfcheck_is_alive()
+                or fallback_portal_tampered
+                or (rem_after_join is not None and rem_after_join <= 0.0)
+            )
+            if not fallback_blocked:
+                # Read-only clean-workspace gate: the fallback must never start on a dirty worktree.
+                # Never revert here; the untouched Step 8/9 path remains the single fail-closed source
+                # of truth for frozen tampering, reparse/head moves and revert evidence.
+                try:
+                    fallback_obs = _observe_step8()
+                except (WorkspaceSnapshotError, OSError, ValueError):
+                    fallback_blocked = True
+                else:
+                    copied_set = set(hydration.copied_env_files)
+                    fallback_untracked = [f for f in fallback_obs.untracked_files if f not in copied_set]
+                    fallback_scope = [f for f in fallback_obs.scope_violations if f not in copied_set]
+                    workspace_dirty = bool(
+                        fallback_obs.diff_files
+                        or fallback_untracked
+                        or fallback_scope
+                        or fallback_obs.reparse_violations
+                        or fallback_obs.head_moved
+                    )
+                    if workspace_dirty:
+                        fallback_blocked = True
+                if fallback_blocked:
+                    codex_fallback_workspace_refused = True
+            if not fallback_blocked:
+                codex_unelevated_fallback_used = True
+                codex_force_unelevated = True
+                fresh_fallback_round = True
+                # A clean session-less fallback starts with a fresh tool budget and the ORIGINAL task prompt,
+                # never the broken round's counters or an auto-resume/inner-heal shim.
+                tool_use_count = 0
+                prompt_text = initial_prompt_text
+                resume_sid = None
+                if last_message_file:
+                    last_message_file.unlink(missing_ok=True)
+                if liveness_diag:
+                    liveness_diag["codex_unelevated_fallback"] = True
+                    tracker.update_liveness(liveness_diag, force_flush=True)
+                continue
 
         selfcheck_still_running = False
         if not lease_lost.is_set() and not timed_out_reason:
@@ -5304,23 +5584,6 @@ def _run_claimed_attempt(
             return result
 
         # Step 8: Observe -> archive & auto-revert out-of-scope edits -> re-observe clean state!
-        def _observe_step8() -> WorkspaceObservation:
-            if ws.mode == "dir_snapshot" and resumed_non_git_excludes is not None:
-                return _observe_bounded_non_git_workspace(
-                    ws,
-                    read_only=is_read_only,
-                    write_scope=brief.write_scope,
-                    exclude_patterns=resumed_non_git_excludes,
-                    max_files=contract.max_snapshot_files,
-                    max_bytes=contract.max_snapshot_bytes,
-                    preflight_dest_parent=resolve_worktree_root(project_root, paths=paths),
-                )
-            return observe_workspace_changes(
-                ws,
-                read_only=is_read_only,
-                write_scope=brief.write_scope,
-            )
-
         try:
             pre_obs = _observe_step8()
         except WorkspaceSnapshotError as exc:
@@ -5492,11 +5755,25 @@ def _run_claimed_attempt(
             # permanent (no-cooldown) mode breaker and brick a healthy agent across runs.
             pass
         elif failure_kind in (FailureKind.TOOL_DEGRADED, FailureKind.SANDBOX_BROKEN):
-            breakers.record_failure(
-                key=mkey,
+            # Do not permanently trip the mode breaker when the Codex unelevated fallback was skipped
+            # solely because the run budget ran out or lease/selfcheck blocked it: the transient sandbox
+            # spawn failure must not poison every later Codex attempt.
+            spawn_fallback_skipped = _codex_spawn_fallback_breaker_skipped(
+                agent_id=agent_id,
+                sandbox_mode=sandbox_mode,
                 failure_kind=failure_kind,
-                reason=breaker_reason,
+                failure_detail=failure_detail,
+                spawn_error_seen=spawn_error_seen,
+                fallback_used=codex_unelevated_fallback_used,
+                fallback_active=codex_unelevated_active,
+                workspace_refused=codex_fallback_workspace_refused,
             )
+            if not spawn_fallback_skipped:
+                breakers.record_failure(
+                    key=mkey,
+                    failure_kind=failure_kind,
+                    reason=breaker_reason,
+                )
         elif failure_kind in (FailureKind.IDLE_TIMEOUT, FailureKind.TIMEOUT):
             if wd_verdict in _MODE_LIVENESS_VERDICTS or (
                 wd_verdict is None
@@ -5718,7 +5995,7 @@ def _run_claimed_attempt(
             continue
         if failure_kind == FailureKind.NONE:
             breakers.record_success(ckey)
-            if not disable_shell_tools:
+            if not disable_shell_tools and not rc0_sandbox_degraded:
                 breakers.record_success(mkey)
             if ledger.get_breaker(lkey) is not None:
                 breakers.record_success(lkey)
