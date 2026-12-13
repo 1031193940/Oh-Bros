@@ -100,34 +100,48 @@ agents:
 # circuit-broken, or excluded-family agents and falls back gracefully.
 fallback_chains:
   explore:
-    - native:research
     - claude-code
     - codex
     - cursor-agent
+    - deepseek-harness@github-copilot
+    - native:research
+    - omp@deepseek
+    - deepseek-harness@deepseek-official
+    - omp@zhipu-coding-plan
+    - deepseek-harness@deepseek-account
     - omp
     - deepseek-harness
     - kimi-code
   design:
     - claude-code
     - codex
-    - native:self
     - cursor-agent
+    - native:self
+    - omp@deepseek
+    - deepseek-harness@deepseek-official
+    - omp@zhipu-coding-plan
     - omp
     - deepseek-harness
     - kimi-code
   implement:
     - claude-code
     - codex
-    - native:self
     - cursor-agent
+    - deepseek-harness@deepseek-official
+    - omp@deepseek
+    - omp@zhipu-coding-plan
     - omp
     - deepseek-harness
     - kimi-code
+    - native:self
   verify_review:
     - claude-code
     - codex
-    - native:self
     - cursor-agent
+    - native:self
+    - omp@deepseek
+    - deepseek-harness@deepseek-official
+    - omp@zhipu-coding-plan
     - omp
     - deepseek-harness
     - native:research

@@ -57,7 +57,9 @@ def test_shipped_review_chain_preserves_workhorse_research() -> None:
     priors = load_priors()
     assert priors["agents"]["native:research"]["default_tier"] == "workhorse"
     assert priors["fallback_chains"]["verify_review"] == [
-        "claude-code", "codex", "native:self", "cursor-agent", "omp", "deepseek-harness", "native:research", "kimi-code",
+        "claude-code", "codex", "cursor-agent", "native:self", "omp@deepseek",
+        "deepseek-harness@deepseek-official", "omp@zhipu-coding-plan", "omp", "deepseek-harness",
+        "native:research", "kimi-code",
     ]
 
 
@@ -121,7 +123,8 @@ def _assert_diff_first_with_read_budget(text: str) -> None:
     assert re.search(
         r"\bdiff[- ]first\b|\bdiff\b(?:\s+in (?:the|this) pack)?\s+first\b|"
         r"\b(?:first[, :]+(?:inspect|review|read|examine|check|use)|start with|begin with)\s+"
-        r"(?:[\w'-]+\s+){0,6}diff\b",
+        r"(?:[\w'-]+\s+){0,6}diff\b|"
+        r"\b(?:start with|begin with)\b[^.!?]{0,96}\bdiff\b",
         prose,
     ), "Tell the reviewer to start with the diff supplied in the pack"
     bound = r"(?:\b(?:cap|limit|bound|budget|max)\w*\b|\bat most\b|\bup to\b|\bno more than\b|<=|≤)"

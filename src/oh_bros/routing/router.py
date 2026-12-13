@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -215,6 +215,29 @@ def _native_dsh_file_only(agent: AgentRecord, access: AccessMode, sandbox_mode: 
         and probe.llm_passed is True and probe.shell_passed is False
         and not _is_timeout_probe(probe)
     )
+
+
+def _expand_fallback_chain(raw_chain: Sequence[str], by_id: Mapping[str, AgentRecord]) -> list[tuple[str, ...]]:
+    """Expand a fallback chain so custom agents inherit their adapter's default slots."""
+    base_entries = [tuple(entry.split("@", 1)) for entry in raw_chain]
+    explicit_ids = {entry[0] for entry in base_entries}
+    adapter_followers: dict[str, list[str]] = {}
+    trailing: list[str] = []
+    for agent_id, agent in by_id.items():
+        if agent_id in explicit_ids:
+            continue
+        if agent.adapter and agent.adapter in explicit_ids:
+            adapter_followers.setdefault(agent.adapter, []).append(agent_id)
+        else:
+            trailing.append(agent_id)
+    expanded: list[tuple[str, ...]] = []
+    for entry_agent, *providers in base_entries:
+        expanded.append((entry_agent, *providers))
+        for follower_id in adapter_followers.get(entry_agent, ()):
+            expanded.append((follower_id, *providers))
+    for agent_id in trailing:
+        expanded.append((agent_id,))
+    return expanded
 
 
 class Router:
@@ -437,9 +460,7 @@ class Router:
         disabled_ids = preferences.get("disabled_agents")
         disabled = {str(agent_id) for agent_id in disabled_ids} if isinstance(disabled_ids, list) else set()
         by_id = {agent.agent_id: agent for agent in agents}
-        chain = [tuple(entry.split("@", 1)) for entry in self._fallback_chain(brief.role, preferences)]
-        ordered_ids = {entry[0] for entry in chain}
-        chain.extend((agent_id,) for agent_id in by_id if agent_id not in ordered_ids)
+        chain = _expand_fallback_chain(self._fallback_chain(brief.role, preferences), by_id)
         options_by_id = {agent_id: self._options(agent, preferences) for agent_id, agent in by_id.items()}
         filtered: dict[str, str] = {}
 

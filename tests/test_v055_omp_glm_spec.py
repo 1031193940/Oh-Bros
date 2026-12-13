@@ -650,11 +650,23 @@ def test_priors_ship_omp_and_capability_ordered_chains() -> None:
     assert priors["agents"]["native:research"]["default_tier"] == "workhorse"
 
     assert priors["fallback_chains"] == {
-        "explore": ["native:research", "claude-code", "codex", "cursor-agent", "omp", "deepseek-harness", "kimi-code"],
-        "design": ["claude-code", "codex", "native:self", "cursor-agent", "omp", "deepseek-harness", "kimi-code"],
-        "implement": ["claude-code", "codex", "native:self", "cursor-agent", "omp", "deepseek-harness", "kimi-code"],
+        "explore": [
+            "claude-code", "codex", "cursor-agent", "deepseek-harness@github-copilot", "native:research",
+            "omp@deepseek", "deepseek-harness@deepseek-official", "omp@zhipu-coding-plan",
+            "deepseek-harness@deepseek-account", "omp", "deepseek-harness", "kimi-code",
+        ],
+        "design": [
+            "claude-code", "codex", "cursor-agent", "native:self", "omp@deepseek",
+            "deepseek-harness@deepseek-official", "omp@zhipu-coding-plan", "omp", "deepseek-harness", "kimi-code",
+        ],
+        "implement": [
+            "claude-code", "codex", "cursor-agent", "deepseek-harness@deepseek-official", "omp@deepseek",
+            "omp@zhipu-coding-plan", "omp", "deepseek-harness", "kimi-code", "native:self",
+        ],
         "verify_review": [
-            "claude-code", "codex", "native:self", "cursor-agent", "omp", "deepseek-harness", "native:research", "kimi-code",
+            "claude-code", "codex", "cursor-agent", "native:self", "omp@deepseek",
+            "deepseek-harness@deepseek-official", "omp@zhipu-coding-plan", "omp", "deepseek-harness",
+            "native:research", "kimi-code",
         ],
         "verify_ui": ["native:browser"],
     }
