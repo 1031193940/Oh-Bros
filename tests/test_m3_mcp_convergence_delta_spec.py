@@ -1,0 +1,356 @@
+"""M3 Wave 2C: MCP convergence breaker, finding adjudications, Delta re-review, shards, native policy."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import subprocess
+import sys
+from contextlib import closing
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from oh_bros import mcp_server as mcp
+from oh_bros.contracts import AccessMode, AgentRecord, ModelOption, RiskLevel, TaskBrief, TaskRole
+from oh_bros.paths import ensure_dirs, resolve_paths
+from oh_bros.quality import blind_review as blind
+from oh_bros.storage.sqlite_ledger import Ledger
+from oh_bros.workspace.project_contract import compute_review_policy_digest, load_project_contract
+
+
+def _git(cwd: Path, *args: str) -> str:
+    result = subprocess.run(
+        ["git", "-c", "user.name=M3 Spec", "-c", "user.email=spec@example.test", *args],
+        cwd=cwd, check=True, capture_output=True, text=True, encoding="utf-8",
+    )
+    return result.stdout.strip()
+
+
+def _init_repo(repo: Path) -> str:
+    repo.mkdir(exist_ok=True)
+    _git(repo, "init")
+    _git(repo, "config", "core.autocrlf", "false")
+    (repo / "value.py").write_text("x = 1\n", encoding="utf-8")
+    (repo / ".oh-bros.yaml").write_text(
+        json.dumps({"hydration": {"mode": "none"},
+                    "verification": {"baseline_required": False, "require_checks": "none"}}),
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "base")
+    return _git(repo, "rev-parse", "HEAD")
+
+
+def _commit(repo: Path, files: dict[str, str]) -> str:
+    for name, content in files.items():
+        (repo / name).write_text(content, encoding="utf-8")
+        _git(repo, "add", name)
+    _git(repo, "commit", "-m", "change")
+    return _git(repo, "rev-parse", "HEAD")
+
+
+def _db() -> Ledger:
+    return Ledger(resolve_paths().db_path)
+
+
+def _sql(db_path: Path, statement: str, params: tuple[Any, ...] = ()) -> None:
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.execute(statement, params)
+
+
+def _agent(aid: str, family: str) -> AgentRecord:
+    return AgentRecord(
+        agent_id=aid, display_name=aid, vendor=family, family=family, executor="cli",
+        selected_binary=sys.executable, health="L3", capabilities=["code_read", "code_write"],
+        model_options=[ModelOption(slug=family, family=family, tier="flagship",
+                                   credential="verified", efforts=["high", "xhigh"])],
+    )
+
+
+@pytest.fixture(autouse=True)
+def _clean_caches():
+    mcp._clear_prepare_caches()
+    mcp._invalidate_quick_discovery_cache()
+    yield
+    mcp._clear_prepare_caches()
+    mcp._invalidate_quick_discovery_cache()
+
+
+@pytest.fixture
+def paths():
+    resolved = resolve_paths()
+    ensure_dirs(resolved)
+    return resolved
+
+
+@pytest.fixture
+def project(tmp_path, paths, monkeypatch):
+    del paths
+    repo = tmp_path / "project"
+    _init_repo(repo)
+    agents = [_agent("writer-a", "openai"), _agent("reviewer-b", "deepseek"), _agent("reviewer-c", "google")]
+    ledger = _db()
+    for agent in agents:
+        ledger.save_agent_record(agent)
+    monkeypatch.setattr(mcp, "_quick_discovery_cached", lambda ledger, paths: agents)
+    monkeypatch.setattr(mcp.DiscoveryEngine, "discover", lambda self, **kwargs: agents)
+    return repo
+
+
+def _prepare_row(ledger: Ledger, run_id: str, root: Path, request_id: str, brief: TaskBrief, *,
+                 agent_id: str = "writer-a", family: str = "openai",
+                 base_commit: str | None = None) -> dict[str, Any]:
+    row, _ = ledger.prepare_task(run_id=run_id, request_id=request_id, project_root=str(root),
+                                 brief=brief, agent_id=agent_id, family=family, model=None,
+                                 effort=None, base_commit=base_commit)
+    return row
+
+
+def _seed_integration(ledger: Ledger, repo: Path, run_id: str, *, risk: str = "medium") -> tuple[str, str]:
+    head = _git(repo, "rev-parse", "HEAD")
+    ledger.ensure_run(run_id, str(repo), base_commit=head)
+    ledger.set_run_integration_info(run_id, worktree=str(repo))
+    brief = TaskBrief(goal="edit source", access=AccessMode.WRITE, write_scope=["value.py"],
+                      risk=RiskLevel(risk))
+    row = _prepare_row(ledger, run_id, repo, "impl", brief, base_commit=head)
+    result = {"claimed": {"status": "done", "findings": []},
+              "observed": {"diff_files": ["value.py"], "added_lines": 3, "file_additions": {"value.py": 3}}}
+    _sql(ledger.db_path, "UPDATE tasks SET integrated=1, state='accepted', result_json=? WHERE task_id=?",
+         (json.dumps(result), str(row["task_id"])))
+    return head, str(row["task_id"])
+
+
+def _seed_review(ledger: Ledger, repo: Path, run_id: str, request_id: str, *, state_id: str | None = None,
+                 findings: list[dict[str, Any]] | None = None, pack: Path | None = None,
+                 base_commit: str | None = None) -> str:
+    brief = TaskBrief(goal="review integration", role=TaskRole.VERIFY_REVIEW, access=AccessMode.READ_ONLY,
+                      review_target="integration", upstream_refs=[str(pack)] if pack is not None else [])
+    row = _prepare_row(ledger, run_id, repo, request_id, brief, agent_id="reviewer-c",
+                       family="google", base_commit=base_commit)
+    observed: dict[str, Any] = {"review_target": "integration"}
+    if state_id:
+        observed["integration_state_id"] = state_id
+    result = {"claimed": {"status": "done", "findings": findings or []}, "observed": observed}
+    _sql(ledger.db_path, "UPDATE tasks SET state='succeeded', result_json=? WHERE task_id=?",
+         (json.dumps(result), str(row["task_id"])))
+    return str(row["task_id"])
+
+
+def _gate(state_id: str) -> dict[str, Any]:
+    return {"active_failures": [], "verification_deferred": False, "proof_ok": True,
+            "state_id": state_id, "effective_checks": []}
+
+
+def _prepare(project: Path, run_id: str, request_id: str, **kwargs: Any) -> dict[str, Any]:
+    options = {"role": "verify_review", "access": "read_only", "review_target": "integration"}
+    options.update(kwargs)
+    return json.loads(mcp.oh_bros_prepare(run_id, request_id, str(project), "review integration", **options))
+
+
+def _fake_pack(tmp_path: Path, *, truncated: bool = False) -> SimpleNamespace:
+    pack_path = tmp_path / "blind-pack.md"
+    pack_path.write_text("# Blind Review Pack\nreview_target: integration\n", encoding="utf-8")
+    return SimpleNamespace(pack_path=pack_path, implementer_families=["openai"], truncated=truncated,
+                           target_diff_files=["src/a.py", "src/b.py", "src/omitted.py"],
+                           omitted_files=["src/omitted.py"], p0_p1_omitted_files=["src/omitted.py"])
+
+
+def _write_pack(path: Path, fields: dict[str, str]) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lines = ["# Blind Review Pack", *(f"{key}: {value}" for key, value in fields.items()), "", "# Body"]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
+@pytest.mark.parametrize(("risk", "rounds", "limit", "trigger"),
+                         [("medium", 2, 2, "round_cap_low_medium"),
+                          ("high", 3, 3, "round_cap_high_critical")])
+def test_convergence_round_cap_blocks_prepare(project, monkeypatch, risk, rounds, limit, trigger):
+    ledger = _db()
+    run_id = f"m3s2c-conv-{risk}"
+    _seed_integration(ledger, project, run_id, risk=risk)
+    for index in range(rounds):
+        _seed_review(ledger, project, run_id, f"review-{index}")
+    head = _git(project, "rev-parse", "HEAD")
+    monkeypatch.setattr(mcp, "_evaluate_release_gate", lambda *args, **kwargs: _gate(f"git:{head}"))
+    reply = _prepare(project, run_id, "blocked-review")
+    assert reply["ok"] is False, reply
+    assert reply["error"] == "review_convergence_needs_decision"
+    assert reply["convergence"]["trigger"] == trigger
+    assert reply["convergence"]["round_count"] == rounds
+    assert reply["convergence"]["round_limit"] == limit
+
+
+def test_convergence_override_and_status_projection(project, monkeypatch, tmp_path):
+    ledger = _db()
+    run_id = "m3s2c-conv-override"
+    head, _ = _seed_integration(ledger, project, run_id)
+    for index in range(2):
+        _seed_review(ledger, project, run_id, f"review-{index}")
+    monkeypatch.setattr(mcp, "_evaluate_release_gate", lambda *args, **kwargs: _gate(f"git:{head}"))
+    monkeypatch.setattr(mcp, "build_blind_review_pack", lambda run_id, **kwargs: _fake_pack(tmp_path))
+    reply = _prepare(project, run_id, "override-review", override_reason="explicit extra round")
+    assert reply["ok"] is True, reply
+    assert reply["review_pack_mode"] == "full"
+    status = json.loads(mcp.oh_bros_status(run_id))
+    assert status["review_convergence"] == {"should_halt": True, "trigger": "round_cap_low_medium",
+                                            "round_count": 2, "round_limit": 2, "oscillating_files": []}
+
+
+def test_invalid_review_mode_is_rejected(project):
+    reply = _prepare(project, "m3s2c-bad-mode", "review", review_mode="sideways")
+    assert reply["ok"] is False
+    assert "review_mode" in reply["error"]
+
+
+def test_decide_persists_adjudications_and_rejects_malformed(project):
+    ledger = _db()
+    run_id = "m3s2c-adjudications"
+    ledger.ensure_run(run_id, str(project))
+    first = _prepare_row(ledger, run_id, project, "cancel-a", TaskBrief(goal="cancel", access=AccessMode.READ_ONLY))
+    items = [{"finding_key": "review.finding.alpha", "disposition": "accepted_risk",
+              "rationale": "documented local-only deployment", "severity": "high", "decided_by": "maintainer"},
+             {"finding_key": "review.finding.beta", "disposition": "deferred",
+              "rationale": "moved to the next milestone"}]
+    reply = json.loads(mcp.oh_bros_decide(run_id, str(first["task_id"]), int(first["revision"]), "cancel",
+                                          override_reason="adjudication spec", adjudicate_findings=items))
+    assert reply["ok"] is True, reply
+    assert reply["adjudications_recorded"] == 2
+    rows = ledger.list_finding_adjudications(run_id)
+    assert [row["finding_key"] for row in rows] == ["review.finding.alpha", "review.finding.beta"]
+    assert rows[0]["decided_by"] == "maintainer" and rows[1]["severity"] == "medium"
+
+    second = _prepare_row(ledger, run_id, project, "cancel-b", TaskBrief(goal="cancel", access=AccessMode.READ_ONLY))
+    for malformed in (
+        [{"finding_key": "x", "disposition": "ignored", "rationale": "why"}],
+        [{"finding_key": "x", "disposition": "deferred", "rationale": "  "}],
+    ):
+        bad = json.loads(mcp.oh_bros_decide(run_id, str(second["task_id"]), int(second["revision"]),
+                                            "cancel", adjudicate_findings=malformed))
+        assert bad["ok"] is False and bad["error"] == "invalid_finding_adjudication"
+    assert ledger.get_task(str(second["task_id"]))["state"] == "prepared"  # type: ignore[index]
+    assert len(ledger.list_finding_adjudications(run_id)) == 2
+
+
+def _prior_pack(paths, run_id: str, repo: Path, state_id: str, brief: TaskBrief, file: str) -> Path:
+    spec = blind.compute_spec_digest([brief])
+    contract = load_project_contract(repo)
+    contract_sha = blind.compute_contract_sha256(repo) or "none"
+    policy = compute_review_policy_digest(contract, [])
+    fields = {
+        "review_target": "integration", "diff_sha256": "prior-diff-sha", "spec_digest": spec,
+        "contract_spec_digest": blind._contract_spec_digest(spec, contract_sha, policy),
+        "integration_state_id": state_id, "truncated": "false", "omitted_files": "[]",
+        "target_diff_files": json.dumps([file]), "p0_p1_omitted_files": "[]",
+        "contract_sha256": contract_sha, "review_policy_digest": policy,
+    }
+    return _write_pack(paths.runs_dir / run_id / "reviews" / "blind-prior.md", fields)
+
+
+def _delta_run(project: Path, paths, run_id: str):
+    ledger = _db()
+    head, _task_id = _seed_integration(ledger, project, run_id)
+    row = next(task for task in ledger.list_tasks(run_id) if task.get("integrated"))
+    pack = _prior_pack(paths, run_id, project, f"git:{head}",
+                       TaskBrief.model_validate_json(row["brief_json"]), "value.py")
+    _seed_review(ledger, project, run_id, "prior-review", state_id=f"git:{head}", pack=pack,
+                 base_commit=head)
+    return ledger, head
+
+
+def test_prepare_uses_delta_pack_when_eligible(project, paths, monkeypatch):
+    run_id = "m3s2c-delta-eligible"
+    ledger, _head = _delta_run(project, paths, run_id)
+    assert ledger
+    new_head = _commit(project, {"value.py": "x = 1\ny = 2\n"})
+    monkeypatch.setattr(mcp, "_evaluate_release_gate", lambda *args, **kwargs: _gate(f"git:{new_head}"))
+    reply = _prepare(project, run_id, "delta-review", review_mode="auto")
+    assert reply["ok"] is True, reply
+    assert reply["review_pack_mode"] == "delta" and "blind-delta-" in reply["blind_review_pack"]
+    header = Path(reply["blind_review_pack"]).read_text(encoding="utf-8")
+    for key in ("contract_spec_digest:", "review_policy_digest:", "contract_sha256:"):
+        assert key in header
+
+
+def test_explicit_delta_errors_when_delta_loc_exceeds_limit(project, paths, monkeypatch):
+    run_id = "m3s2c-delta-loc"
+    _delta_run(project, paths, run_id)
+    new_head = _commit(project, {"value.py": "x = 1\n" + "".join(f"v{i} = {i}\n" for i in range(70))})
+    monkeypatch.setattr(mcp, "_evaluate_release_gate", lambda *args, **kwargs: _gate(f"git:{new_head}"))
+    explicit = _prepare(project, run_id, "delta-explicit", review_mode="delta")
+    assert explicit["ok"] is False and explicit["error"] == "delta_rereview_ineligible"
+    assert "delta_loc" in explicit["detail"]
+    auto = _prepare(project, run_id, "delta-auto", review_mode="auto")
+    assert auto["ok"] is True, auto
+    assert auto["review_pack_mode"] == "full" and "delta_loc" in auto["delta_escalation_reason"]
+
+
+def test_delta_escalates_on_high_ast_trigger(project, paths, monkeypatch):
+    run_id = "m3s2c-delta-ast"
+    _delta_run(project, paths, run_id)
+    new_head = _commit(project, {"value.py": "x = 1\nimport re\npat = re.compile('x')\n"})
+    monkeypatch.setattr(mcp, "_evaluate_release_gate", lambda *args, **kwargs: _gate(f"git:{new_head}"))
+    reply = _prepare(project, run_id, "delta-ast", review_mode="auto")
+    assert reply["ok"] is True, reply
+    assert reply["review_pack_mode"] == "full" and "A2" in reply["delta_escalation_reason"]
+
+
+def test_delta_escalates_on_contract_spec_digest_drift(project, paths, monkeypatch):
+    run_id = "m3s2c-delta-contract"
+    _delta_run(project, paths, run_id)
+    new_head = _commit(project, {"value.py": "x = 1\ny = 2\n"})
+    (project / ".oh-bros.yaml").write_text(
+        json.dumps({"hydration": {"mode": "none"},
+                    "verification": {"baseline_required": False, "require_checks": "none"},
+                    "review": {"threat_model": "shared_host"}}),
+        encoding="utf-8",
+    )
+    mcp._clear_prepare_caches()
+    monkeypatch.setattr(mcp, "_evaluate_release_gate", lambda *args, **kwargs: _gate(f"git:{new_head}"))
+    reply = _prepare(project, run_id, "delta-contract", review_mode="auto")
+    assert reply["ok"] is True, reply
+    assert reply["review_pack_mode"] == "full" and "spec digest changed" in reply["delta_escalation_reason"]
+
+
+# (d) truncated review shard guidance.
+
+
+def test_truncated_review_receipt_surfaces_suggested_shards(project, monkeypatch, tmp_path):
+    ledger = _db()
+    run_id = "m3s2c-shards"
+    head, _ = _seed_integration(ledger, project, run_id)
+    monkeypatch.setattr(mcp, "_evaluate_release_gate", lambda *args, **kwargs: _gate(f"git:{head}"))
+    monkeypatch.setattr(mcp, "build_blind_review_pack",
+                        lambda run_id, **kwargs: _fake_pack(tmp_path, truncated=True))
+    reply = _prepare(project, run_id, "shard-review", review_mode="full")
+    assert reply["ok"] is True, reply
+    assert reply["suggested_shards"] and all(isinstance(shard, list) for shard in reply["suggested_shards"])
+
+
+# (e) native review policy persistence.
+
+
+def test_report_submit_persists_contract_and_policy_digest(project, paths):
+    ledger = _db()
+    run_id = "m3s2c-native-policy"
+    head = _git(project, "rev-parse", "HEAD")
+    ledger.ensure_run(run_id, str(project), base_commit=head)
+    pack = _write_pack(paths.runs_dir / run_id / "reviews" / "blind-native.md", {
+        "review_target": "integration", "diff_sha256": "diff-sha", "spec_digest": "spec-sha",
+        "integration_state_id": "git:" + head, "truncated": "false", "omitted_files": "[]",
+        "target_diff_files": "[]", "p0_p1_omitted_files": "[]",
+        "contract_sha256": "contract-sha", "review_policy_digest": "policy-sha",
+    })
+    brief = TaskBrief(goal="native review", role=TaskRole.VERIFY_REVIEW, access=AccessMode.READ_ONLY,
+                      review_target="integration", upstream_refs=[str(pack)])
+    row = _prepare_row(ledger, run_id, project, "native-review", brief,
+                       agent_id="native:research", family="google", base_commit=head)
+    reply = json.loads(mcp.oh_bros_report_submit(
+        run_id, str(row["task_id"]), "## Summary\npass\n\nVerdict: pass\n", succeeded=True))
+    assert reply["ok"] is True, reply
+    submitted = json.loads(ledger.get_task(str(row["task_id"]))["result_json"])  # type: ignore[index]
+    assert submitted["observed"]["contract_sha256"] == "contract-sha"
+    assert submitted["observed"]["review_policy_digest"] == "policy-sha"

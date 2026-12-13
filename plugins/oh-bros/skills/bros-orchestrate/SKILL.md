@@ -11,6 +11,10 @@ description: >-
 # Oh-Bros orchestration
 
 > **Explicit invocation required**: Do NOT use this skill unless the user explicitly invokes `/bros-orchestrate` (or explicitly asks to use Oh-Bros). Never auto-trigger or load it on your own; for an ordinary Antigravity conversation, handle the request directly with the conversation's currently selected model.
+> **M3.** `review.threat_model` default: `local_trusted_host`.
+> Decision 3 halts at 2/3 rounds or 2.5x non-test growth (`review_convergence_needs_decision`).
+> Use `override_reason` or `adjudicate_findings`.
+> `review_mode="auto"` Delta only when eligible; `"delta"` errors.
 
 ## Triage and routing
 

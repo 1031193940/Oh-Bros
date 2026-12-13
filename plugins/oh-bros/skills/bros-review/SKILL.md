@@ -12,6 +12,10 @@ description: >-
 # Oh-Bros blind review
 
 > **Explicit invocation only**: Use `bros-review` (including `workspace_diff` review) only when explicitly invoked via `/bros-review` or inside an explicitly invoked Oh-Bros workflow.
+> **M3.** `review.threat_model` default: `local_trusted_host`.
+> Decision 3 halts at 2/3 rounds or 2.5x non-test growth (`review_convergence_needs_decision`).
+> Use `override_reason` or `adjudicate_findings`.
+> `review_mode="auto"` Delta only when eligible; `"delta"` errors.
 
 1. **Select the target.** Resolve failing deterministic checks and scope or tampering violations. Discover the roster with `oh_bros_discover`, then call `oh_bros_prepare` with `role="verify_review"` and `access="read_only"`. 在 `summary` 中用 10–30 字的中文短句说明审查内容。 Use a task ID for a candidate, `review_target="workspace_diff"` for direct host edits, or `review_target="integration"` for the accepted batch. A `review_paths` shard is a scoped audit. The release gate requires a full unsharded integration review for `review_ok`.
 
