@@ -112,6 +112,35 @@ def _format_tier_summary(models_by_tier: object, min_tier: str = "fast") -> str:
     return " ".join(parts)
 
 
+_NO_OS_SANDBOX_SIGNALS = (
+    "no sandbox enforcement for this platform",
+    "no os sandbox",
+    "sandbox enforcement is not available",
+)
+# Vendor CLIs whose Windows builds have no OS sandbox enforcement even though their probe passes.
+_WINDOWS_NO_OS_SANDBOX_AGENTS = frozenset({"grok-build", "cursor-agent"})
+
+
+def _probe_no_os_sandbox(probe: dict[str, Any], *, agent_id: str = "") -> bool:
+    """True when a probe's free text (or a known Windows vendor build) reports no OS sandbox enforcement.
+
+    `grok-build` / `cursor-agent` Windows builds genuinely ship without an OS sandbox; a passing probe must
+    say so honestly instead of a bare `OK` (which would imply an enforced sandbox).
+    """
+    haystack = " ".join(
+        str(probe.get(key) or "") for key in ("reason", "detail", "stderr", "remediation")
+    ).casefold()
+    if any(signal in haystack for signal in _NO_OS_SANDBOX_SIGNALS):
+        return True
+    from oh_bros.execution.sandbox_policy import SANDBOX_NATIVE
+
+    return (
+        sys.platform == "win32"
+        and agent_id in _WINDOWS_NO_OS_SANDBOX_AGENTS
+        and probe.get("sandbox_mode", SANDBOX_NATIVE) == SANDBOX_NATIVE
+    )
+
+
 def _print_doctor_table(report: dict) -> None:
     from oh_bros.adapters.cursor_agent import CURSOR_WRITE_OPT_IN_REQUIRED
     from oh_bros.execution.sandbox_policy import SANDBOX_NATIVE, SANDBOX_WORKTREE_UNCONFINED
@@ -140,7 +169,12 @@ def _print_doctor_table(report: dict) -> None:
             unconfined = sandbox_mode == SANDBOX_WORKTREE_UNCONFINED
             unconfined_active |= unconfined
             if probe["passed"]:
-                status = "OK(unconfined)" if unconfined else "OK"
+                if unconfined:
+                    status = "OK(unconfined)"
+                elif _probe_no_os_sandbox(probe, agent_id=str(a.get("agent_id") or "")):
+                    status = "OK(no_os_sandbox)"
+                else:
+                    status = "OK"
             elif mode == "write" and (probe.get("reason") or "").startswith(CURSOR_WRITE_OPT_IN_REQUIRED):
                 status = "requires machine.yaml opt-in (no OS sandbox on Windows)"
             elif (

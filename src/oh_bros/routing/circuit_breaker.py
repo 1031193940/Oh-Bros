@@ -28,23 +28,38 @@ from oh_bros.storage.sqlite_ledger import Ledger
 
 _AUTH_PHRASES = re.compile(
     r"(unauthorized|invalid[_\s-]?api[_\s-]?key|authentication\s+failed|"
-    r"not\s+logged\s+in|please\s+run\s+.*login|session\s+expired|token\s+expired|"
+    r"not\s+logged\s+in|please\s+run\s+.*login|session\s+expired|token\s+expired|expired\s+token|"
     r"expiredtoken|unrecognizedclientexception|accessdeniedexception|"
     r"missing[_\s-]?credential|missing\s+api\s+key|no\s+api\s+key)",
     re.IGNORECASE,
 )
 
-_AUTH_PATTERNS = re.compile(r"(?:401|403)\b|" + _AUTH_PHRASES.pattern, re.IGNORECASE)
+# The leading `\b` keeps `403`/`401` from matching inside request ids such as `req-1403` / `req-1401`.
+_AUTH_PATTERNS = re.compile(r"\b(?:401|403)\b|" + _AUTH_PHRASES.pattern, re.IGNORECASE)
 
+_QUOTA_PHRASES = re.compile(
+    r"(insufficient[_\s-]?quota|insufficient[_\s-]*balance\b|"
+    r"account[_\s-]+balance(?:\s+(?:is|remains?|too|was))?\s*(?:[:=]\s*)?(?:too\s+)?"
+    r"\b(?:low|insufficient|zero|exhausted|depleted)\b|"
+    r"\b(?:low|insufficient|zero|exhausted|depleted)\s+account[_\s-]+balance\b|"
+    r"credit\s+balance\s+is\s+too\s+low|usage\s+limit\s+reached|weekly\s+limit|daily\s+limit|monthly\s+limit|"
+    r"billing\s+hard\s+limit|billing[_\s-]*cycle.{0,32}limit|quota[_\s-]+exceeded|out\s+of\s+credits|plan\s+limit|"
+    r"resource[_\s-]exhausted.{0,64}\b(?:balance|quota|credit|billing)\b|"
+    r"\b(?:balance|quota|credit|billing)\b.{0,64}resource[_\s-]exhausted)",
+    re.IGNORECASE,
+)
+
+# `\b402\b` must never match a request id such as `req-1402`.
+_QUOTA_402_PATTERN = re.compile(r"\b402\b", re.IGNORECASE)
+
+# Kept for external callers; `classify_failure()` uses the split patterns so explicit phrases beat numeric auth codes.
 _QUOTA_PATTERNS = re.compile(
-    r"(402\b|insufficient[_\s-]?quota|credit\s+balance\s+is\s+too\s+low|"
-    r"usage\s+limit\s+reached|weekly\s+limit|daily\s+limit|monthly\s+limit|"
-    r"billing\s+hard\s+limit|quota\s+exceeded|out\s+of\s+credits|plan\s+limit)",
+    rf"(?:{_QUOTA_PHRASES.pattern})|(?:{_QUOTA_402_PATTERN.pattern})",
     re.IGNORECASE,
 )
 
 _RATE_LIMIT_PATTERNS = re.compile(
-    r"(429\b|rate[_\s-]?limit|too\s+many\s+requests|throttl|overloaded|capacity\s+exceeded)",
+    r"(429\b|rate[_\s-]?limit|too\s+many\s+requests|throttl|overloaded|capacity\s+exceeded|\bresource[_\s-]exhausted\b)",
     re.IGNORECASE,
 )
 
@@ -150,8 +165,9 @@ def classify_failure(
             return FailureKind.SANDBOX_BROKEN, f"windows_sandbox:{tag}: {_excerpt(source)}"[:400]
 
     patterns = (
+        (_QUOTA_PHRASES, FailureKind.QUOTA_EXHAUSTED),
         (_AUTH_PATTERNS, FailureKind.AUTH_EXPIRED),
-        (_QUOTA_PATTERNS, FailureKind.QUOTA_EXHAUSTED),
+        (_QUOTA_402_PATTERN, FailureKind.QUOTA_EXHAUSTED),
         (_RATE_LIMIT_PATTERNS, FailureKind.RATE_LIMITED),
         (_PERMISSION_PATTERNS, FailureKind.PERMISSION_BLOCKED),
         (_TRANSIENT_PATTERNS, FailureKind.TRANSIENT_ERROR),

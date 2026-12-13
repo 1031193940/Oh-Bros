@@ -125,6 +125,7 @@ class CodexAdapter:
         env_overrides: dict[str, str] | None = None,
         sandbox_mode: str = "native",
         disable_shell_tools: bool = False,
+        force_unelevated: bool = False,
     ) -> InvocationSpec:
         assert agent.selected_binary, "codex binary missing"
         last_msg = attempt_dir / "last_message.md"
@@ -152,17 +153,25 @@ class CodexAdapter:
         # Codex's elevated Windows sandbox runs a firewall setup step that can hang a headless process when the
         # persisted proxy ports drift. Fall back to the unelevated sandbox without changing the task sandbox.
         windows_override: list[str] = []
+        force_unelevated = bool(force_unelevated) or os.environ.get("OH_BROS_CODEX_FORCE_UNELEVATED") == "1"
         if sys.platform == "win32" and sandbox != "danger-full-access":
-            codex_home = _codex_home(env)
-            desired_ports = _loopback_proxy_ports(env)
-            if _windows_sandbox_is_elevated(codex_home):
-                drift_reason = _windows_sandbox_drift_reason(codex_home, desired_ports)
-                if drift_reason:
-                    windows_override = ["-c", 'windows.sandbox="unelevated"']
-                    notes.append(
-                        "Windows headless Codex sandbox: forcing windows.sandbox=\"unelevated\" "
-                        f"({drift_reason}); task sandbox remains {sandbox}."
-                    )
+            if force_unelevated:
+                windows_override = ["-c", 'windows.sandbox="unelevated"']
+                notes.append(
+                    'Windows headless Codex sandbox: forcing windows.sandbox="unelevated" '
+                    f"(explicit opt-in); task sandbox remains {sandbox}."
+                )
+            else:
+                codex_home = _codex_home(env)
+                desired_ports = _loopback_proxy_ports(env)
+                if _windows_sandbox_is_elevated(codex_home):
+                    drift_reason = _windows_sandbox_drift_reason(codex_home, desired_ports)
+                    if drift_reason:
+                        windows_override = ["-c", 'windows.sandbox="unelevated"']
+                        notes.append(
+                            "Windows headless Codex sandbox: forcing windows.sandbox=\"unelevated\" "
+                            f"({drift_reason}); task sandbox remains {sandbox}."
+                        )
 
         if resume_session_id:
             argv: list[str] = [agent.selected_binary, "exec", "resume"]
