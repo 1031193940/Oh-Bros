@@ -751,6 +751,18 @@ def test_round_logs_and_spawn_breaker_skip_helpers(monkeypatch: pytest.MonkeyPat
     assert runner._codex_spawn_fallback_breaker_skipped(**{**kwargs, "workspace_refused": True}) is False
 
 
+def test_spawn_breaker_skip_is_false_for_resume_delta(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(runner, "IS_WINDOWS", True)
+    kwargs = dict(
+        agent_id="codex", sandbox_mode=SANDBOX_NATIVE,
+        failure_kind=FailureKind.SANDBOX_BROKEN,
+        failure_detail="windows_sandbox:windows_sandbox_spawn_error: x",
+        spawn_error_seen=True, fallback_used=False, fallback_active=False, workspace_refused=False,
+    )
+    assert runner._codex_spawn_fallback_breaker_skipped(**kwargs) is True
+    assert runner._codex_spawn_fallback_breaker_skipped(**kwargs, use_resume_delta=True) is False
+
+
 @pytest.mark.parametrize(("channel", "tags"), [
     ("stdout", ["windows_sandbox_spawn_error", "win32_acl_write_dac"]),
     ("stdout", ["win32_acl_write_dac", "windows_sandbox_spawn_error"]),
@@ -791,6 +803,18 @@ def test_combined_acl_and_spawn_signature_in_one_string_sets_spawn_tag(
     assert wd.sandbox_errors >= 1
 
 
+def test_combined_acl_and_spawn_turn_failed_sets_spawn_tag(tmp_path: Path) -> None:
+    combined = f"SetNamedSecurityInfoW failed: 5\n{_SPAWN_FAILURE}"
+    events = json.dumps({"type": "turn.failed", "message": combined}).encode() + b"\n"
+    state, _wd = _io_state(tmp_path, stdout=events)
+
+    runner._run_stdout_reader(state)
+
+    assert state.event_errors == [combined]
+    assert state.sandbox_spawn_error_seen is True
+    assert state.sandbox_error_tag == "windows_sandbox_spawn_error"
+
+
 def test_delayed_mirrored_stderr_after_success_does_not_rearm_sandbox_hang(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -814,8 +838,12 @@ def test_delayed_mirrored_stderr_after_success_does_not_rearm_sandbox_hang(
     assert wd.check() == (False, "")
 
 
-def test_codex_fallback_runs_on_sandbox_hang_after_spawn_error(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(("hang_verdict", "attribution"), [
+    ("sandbox_hang", "agent_environment"),
+    ("dead_tool_hang", "agent_tool"),
+])
+def test_codex_fallback_runs_on_hang_after_spawn_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hang_verdict: str, attribution: str,
 ) -> None:
     monkeypatch.setattr(runner, "IS_WINDOWS", True)
     monkeypatch.setattr(sys, "platform", "win32")
@@ -850,7 +878,7 @@ def test_codex_fallback_runs_on_sandbox_hang_after_spawn_error(
         def check(self) -> tuple[bool, str]:
             if self._force_hang:
                 assert self.tool_seen.wait(2)
-                self.verdict, self.attribution = "sandbox_hang", "agent_environment"
+                self.verdict, self.attribution = hang_verdict, attribution
                 return True, "idle_timeout"
             return super().check()
 
@@ -1107,6 +1135,10 @@ def test_resume_delta_round_refuses_session_less_fallback(
     assert len(spawns) == 1, "a Resume Delta round must never fall back to a brand-new session"
     assert spawns[0][:2] == [sys.executable, "exec"] and "resume" in spawns[0]
     assert result.observed.failure_kind == FailureKind.SANDBOX_BROKEN
+    key = mode_breaker_key(agent.agent_id, agent.version or "", AccessMode.READ_ONLY.value, SANDBOX_NATIVE)
+    assert CircuitBreakerManager(_ledger).evaluate(key).state == BreakerState.OPEN, (
+        "a Resume Delta refusal is not a budget/lease skip: the mode breaker must still open"
+    )
 
 
 def test_tool_budget_abort_is_not_hijacked_by_post_exit_sandbox_frames(

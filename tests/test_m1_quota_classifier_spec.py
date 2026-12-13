@@ -403,6 +403,18 @@ def test_kimi_error_frame_regressions(payload: dict, kind: str, text: str | None
         )[0] == FailureKind.RATE_LIMITED
 
 
+def test_kimi_tool_error_result_still_emits_tool_end() -> None:
+    """A tool result carrying `error` must close its call id instead of being an error event."""
+    from oh_bros.adapters.kimi_code import KimiCodeAdapter
+
+    event = KimiCodeAdapter().parse_event_line(json.dumps({
+        "role": "tool", "tool_call_id": "A", "error": "file not found",
+    }))
+    assert isinstance(event, NormalizedEvent)
+    assert event.kind == "tool_end"
+    assert event.call_id == "A"
+
+
 def test_deepseek_error_code_inside_request_id_is_not_dropped() -> None:
     from oh_bros.adapters.deepseek_harness import DeepSeekHarnessAdapter
 

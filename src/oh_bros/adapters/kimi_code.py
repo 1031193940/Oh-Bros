@@ -185,7 +185,9 @@ class KimiCodeAdapter(AccessAwareSessionStreamAdapter):
             if retrying_text is not None and _TERMINAL_QUOTA_RE.search(retrying_text):
                 return NormalizedEvent(kind="error", text=retrying_text, raw=obj)
             return NormalizedEvent(kind="warning", raw=obj)
-        if (isinstance(ev_type, str) and ev_type in _ERROR_TYPES) or bool(obj.get("error")):
+        if (isinstance(ev_type, str) and ev_type in _ERROR_TYPES) or (
+            bool(obj.get("error")) and role != "tool"
+        ):
             # An assistant frame carrying an `error` object is a failure, not a normal message.
             error_text = _error_event_text(obj)
             fallback = ev_type if isinstance(ev_type, str) else "error"

@@ -580,6 +580,12 @@ def _run_stdout_reader(io_state: _RoundIOState) -> None:
                                 io_state.tool_outputs.append(ev.text)
                         if ev.kind == "error" and ev.text:
                             io_state.event_errors.append(str(ev.text)[:2000])
+                            if (
+                                io_state.sandbox_mode == SANDBOX_NATIVE
+                                and _WINDOWS_SANDBOX_SPAWN_RE.search(str(ev.text))
+                            ):
+                                io_state.sandbox_spawn_error_seen = True
+                                io_state.sandbox_error_tag = "windows_sandbox_spawn_error"
                         sandbox_failure = _observe_tool_health(io_state, ev)
                         # ALWAYS close the watchdog's active call id, even for a non-shell sandbox
                         # failure: leaking it would keep `in_tool_call` stuck forever.
@@ -754,6 +760,7 @@ def _codex_spawn_fallback_breaker_skipped(
     fallback_used: bool,
     fallback_active: bool,
     workspace_refused: bool,
+    use_resume_delta: bool = False,
 ) -> bool:
     """True when a spawn-error fallback was skipped only for budget/lease/selfcheck, not workspace safety."""
     return (
@@ -765,6 +772,7 @@ def _codex_spawn_fallback_breaker_skipped(
         and not fallback_used
         and not fallback_active
         and not workspace_refused
+        and not use_resume_delta
     )
 
 
@@ -5427,7 +5435,10 @@ def _run_claimed_attempt(
             and sandbox_mode == SANDBOX_NATIVE
             and (
                 failure_kind == FailureKind.SANDBOX_BROKEN
-                or (failure_kind == FailureKind.IDLE_TIMEOUT and wd_verdict == "sandbox_hang")
+                or (
+                    failure_kind == FailureKind.IDLE_TIMEOUT
+                    and wd_verdict in ("sandbox_hang", "dead_tool_hang")
+                )
             )
             and (failure_detail.startswith("windows_sandbox:windows_sandbox_spawn_error") or spawn_error_seen)
             and not codex_unelevated_fallback_used
@@ -5801,6 +5812,7 @@ def _run_claimed_attempt(
                 fallback_used=codex_unelevated_fallback_used,
                 fallback_active=codex_unelevated_active,
                 workspace_refused=codex_fallback_workspace_refused,
+                use_resume_delta=use_resume_delta,
             )
             if not spawn_fallback_skipped:
                 breakers.record_failure(
