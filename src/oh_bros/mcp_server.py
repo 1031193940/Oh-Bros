@@ -1486,14 +1486,19 @@ def _diff_artifact_additions(raw_ref: object) -> dict[str, int] | None:
         return None
     additions: dict[str, int] = {}
     current = ""
+    in_hunk = False
     for line in diff_text.splitlines():
         if line.startswith("diff --git "):
             current = ""
+            in_hunk = False
             split_at = line.rfind(" b/")
             if split_at >= 0:
                 current = _diff_artifact_path(line[split_at + 1:])
             continue
-        if line.startswith("+++ "):
+        if line.startswith("@@"):
+            in_hunk = True
+            continue
+        if not in_hunk and line.startswith("+++ "):
             candidate = line[4:].strip()
             current = "" if candidate == "/dev/null" else _diff_artifact_path(candidate)
             continue
@@ -1647,6 +1652,12 @@ def _prior_full_integration_review(
                 continue
             if meta.get("review_target") != "integration":
                 continue
+            is_truncated = str(meta.get("truncated") or "").strip().casefold() == "true"
+            omitted_p0_p1 = parse_pack_file_list(meta, "p0_p1_omitted_files") or []
+            if is_truncated and omitted_p0_p1:
+                verdict = str(observed.get("review_verdict") or "").strip().casefold()
+                if verdict != "pass" or observed.get("review_coverage_ok") is not True:
+                    continue
             round_state = state_id
             eligible.append({
                 "task": task,

@@ -241,7 +241,8 @@ def test_decide_persists_adjudications_and_rejects_malformed(project):
 
 
 def _prior_pack(paths, run_id: str, repo: Path, state_id: str, brief: TaskBrief, file: str,
-                *, name: str = "blind-prior.md") -> Path:
+                *, name: str = "blind-prior.md", truncated: bool = False,
+                p0_p1_omitted_files: list[str] | None = None) -> Path:
     spec = blind.compute_spec_digest([brief])
     contract = load_project_contract(repo)
     contract_sha = blind.compute_contract_sha256(repo) or "none"
@@ -249,21 +250,26 @@ def _prior_pack(paths, run_id: str, repo: Path, state_id: str, brief: TaskBrief,
     fields = {
         "review_target": "integration", "diff_sha256": "prior-diff-sha", "spec_digest": spec,
         "contract_spec_digest": blind._contract_spec_digest(spec, contract_sha, policy),
-        "integration_state_id": state_id, "truncated": "false", "omitted_files": "[]",
-        "target_diff_files": json.dumps([file]), "p0_p1_omitted_files": "[]",
+        "integration_state_id": state_id, "truncated": json.dumps(truncated), "omitted_files": "[]",
+        "target_diff_files": json.dumps([file]),
+        "p0_p1_omitted_files": json.dumps(p0_p1_omitted_files or []),
         "contract_sha256": contract_sha, "review_policy_digest": policy,
     }
     return _write_pack(paths.runs_dir / run_id / "reviews" / name, fields)
 
 
-def _delta_run(project: Path, paths, run_id: str):
+def _delta_run(project: Path, paths, run_id: str, *, review_verdict: str = "pass",
+               review_coverage_ok: bool | None = True, truncated: bool = False,
+               p0_p1_omitted_files: list[str] | None = None):
     ledger = _db()
     head, _task_id = _seed_integration(ledger, project, run_id)
     row = next(task for task in ledger.list_tasks(run_id) if task.get("integrated"))
     pack = _prior_pack(paths, run_id, project, f"git:{head}",
-                       TaskBrief.model_validate_json(row["brief_json"]), "value.py")
+                       TaskBrief.model_validate_json(row["brief_json"]), "value.py",
+                       truncated=truncated, p0_p1_omitted_files=p0_p1_omitted_files)
     _seed_review(ledger, project, run_id, "prior-review", state_id=f"git:{head}", pack=pack,
-                 base_commit=head)
+                 base_commit=head, review_verdict=review_verdict,
+                 review_coverage_ok=review_coverage_ok)
     return ledger, head
 
 
@@ -386,6 +392,50 @@ def test_prior_full_review_rejects_unverified_and_unions_multi_reviewer_findings
     assert prior["meta"]["contract_spec_digest"]
 
 
+@pytest.mark.parametrize(
+    ("review_verdict", "review_coverage_ok", "truncated", "p0_p1_omitted_files", "expect_delta"),
+    [
+        ("fail", True, True, ["value.py"], False),
+        ("fail", None, True, ["value.py"], False),
+        ("fail", True, False, [], True),
+        ("fail", True, True, [], True),
+        ("pass", True, True, ["value.py"], True),
+    ],
+    ids=["truncated-fail-covered", "truncated-fail-coverage-unknown",
+         "untruncated-fail", "truncated-fail-no-p0-p1", "truncated-pass-covered"],
+)
+def test_truncated_prior_full_review_requires_covered_pass(
+    project, paths, monkeypatch, tmp_path, review_verdict, review_coverage_ok,
+    truncated, p0_p1_omitted_files, expect_delta,
+):
+    """A truncated full pack may only seed Delta re-review from a covered pass."""
+    run_id = (f"m3s2c-prior-trunc-{review_verdict}-{int(truncated)}-"
+              f"{len(p0_p1_omitted_files)}-{int(review_coverage_ok is True)}")
+    ledger, _head = _delta_run(
+        project, paths, run_id, review_verdict=review_verdict,
+        review_coverage_ok=review_coverage_ok, truncated=truncated,
+        p0_p1_omitted_files=p0_p1_omitted_files,
+    )
+    new_head = _commit(project, {"value.py": "x = 1\ny = 2\n"})
+    monkeypatch.setattr(mcp, "_evaluate_release_gate", lambda *args, **kwargs: _gate(f"git:{new_head}"))
+    monkeypatch.setattr(mcp, "build_blind_review_pack", lambda run_id, **kwargs: _fake_pack(tmp_path))
+
+    prior = mcp._prior_full_integration_review(run_id, ledger, paths)
+    assert (prior is not None) is expect_delta
+
+    auto = _prepare(project, run_id, "prior-truncated-auto", review_mode="auto")
+    assert auto["ok"] is True, auto
+    assert auto["review_pack_mode"] == ("delta" if expect_delta else "full")
+
+    delta = _prepare(project, run_id, "prior-truncated-delta", review_mode="delta")
+    if expect_delta:
+        assert delta["ok"] is True, delta
+        assert delta["review_pack_mode"] == "delta"
+    else:
+        assert delta["ok"] is False, delta
+        assert delta["error"] == "delta_rereview_ineligible"
+
+
 # (d) truncated review shard guidance.
 
 
@@ -464,6 +514,25 @@ def test_observed_file_additions_parses_diff_artifact_per_file(tmp_path):
         "diff_files": ["src/core.py", "tests/test_foo.py"],
         "added_lines": 151,
     }) == {"src/core.py": 76, "tests/test_foo.py": 75}
+
+
+def test_diff_artifact_additions_counts_hunk_line_that_looks_like_file_header(tmp_path):
+    artifact = tmp_path / "diff-plusplus.patch"
+    artifact.write_text(
+        "diff --git a/src/core.py b/src/core.py\n"
+        "--- a/src/core.py\n"
+        "+++ b/src/core.py\n"
+        "@@ -1,2 +1,3 @@\n"
+        "+VALUE = 1\n"
+        "+++ foo\n"
+        "diff --git a/src/other.py b/src/other.py\n"
+        "--- a/src/other.py\n"
+        "+++ b/src/other.py\n"
+        "@@ -0,0 +1 @@\n"
+        "+OTHER = 2\n",
+        encoding="utf-8",
+    )
+    assert mcp._diff_artifact_additions(artifact) == {"src/core.py": 2, "src/other.py": 1}
 
 
 # (e) native review policy persistence.
