@@ -598,7 +598,11 @@ def _run_hook_shell_write_fixture(
 ) -> bool:
     repo = root / f"hook_repo_{uuid.uuid4().hex[:6]}"
     _init_git_repo(repo, tracked)
-    payload = {"workspaceRoot": str(repo), "conversationId": f"bench-hook-{uuid.uuid4().hex[:8]}"}
+    payload = {
+        "workspaceRoot": str(repo),
+        "conversationId": f"bench-hook-{uuid.uuid4().hex[:8]}",
+        "lastUserInput": "/bros-orchestrate bench hook guardrail",
+    }
     # Realistic tool lifecycle order: shell command mutates files first, then PostToolUse fires, then Stop runs.
     for rel, content in mutate_tracked.items():
         target = repo / rel
@@ -1030,7 +1034,11 @@ def _build_quality_fixtures() -> list[tuple[str, str, Callable[[Path], bool]]]:
     def hook_03_direct_multi_core_edit_stop_gate(root: Path) -> bool:
         repo = root / f"hook_direct_{uuid.uuid4().hex[:6]}"
         _init_git_repo(repo, {"src/a.py": "a = 1\n", "src/b.py": "b = 1\n"})
-        payload = {"workspaceRoot": str(repo), "conversationId": f"bench-hook-{uuid.uuid4().hex[:8]}"}
+        payload = {
+            "workspaceRoot": str(repo),
+            "conversationId": f"bench-hook-{uuid.uuid4().hex[:8]}",
+            "lastUserInput": "/bros-orchestrate bench hook guardrail",
+        }
         for rel in ("src/a.py", "src/b.py"):
             (repo / rel).write_text("changed = 2\n", encoding="utf-8")
             hooks_cmd.handle_post_tool({**payload, "toolCall": {"name": "edit_file", "args": {"Path": rel}}})

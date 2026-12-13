@@ -262,7 +262,11 @@ def test_stop_hook_total_block_cap_survives_new_edits(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.delenv("OH_BROS_MAX_STOP_BLOCKS", raising=False)
-    payload = {"conversationId": "conv-wave3-total", "cwd": str(tmp_path)}
+    payload = {
+        "conversationId": "conv-wave3-total",
+        "cwd": str(tmp_path),
+        "lastUserInput": "/bros-orchestrate wave3 stop cap",
+    }
 
     def edit(name: str) -> None:
         hooks_cmd.handle_post_tool(
@@ -284,7 +288,10 @@ def test_stop_hook_total_block_cap_survives_new_edits(
     assert state["stop_review_blocks"] == 2
     assert state["stop_review_blocks_total"] == 2
 
-    edit("src/third.py")  # A fresh edit resets the burst counter, not the session ceiling.
+    # Next explicit turn starts cleanly (resetting the short burst counter, not the session ceiling).
+    assert hooks_cmd.handle_pre_invocation(payload) == {}
+    edit("src/third.py")
+    edit("src/third_b.py")
     state = json.loads(state_path.read_text(encoding="utf-8"))
     assert state["stop_review_blocks"] == 0
     assert state["stop_review_blocks_total"] == 2
@@ -296,7 +303,9 @@ def test_stop_hook_total_block_cap_survives_new_edits(
     assert result["decision"] == "allow"
     assert "3-block session cap" in result["systemMessage"]
 
+    assert hooks_cmd.handle_pre_invocation(payload) == {}
     edit("src/fourth.py")
+    edit("src/fourth_b.py")
     result = hooks_cmd.handle_stop(payload)
     assert result["decision"] == "allow"
     assert "3-block session cap" in result["systemMessage"]

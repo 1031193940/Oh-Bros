@@ -1,15 +1,21 @@
 ---
 name: bros-interrogate
 description: >-
-  Adversarial multi-agent interrogation of a design, RFC, plan, architecture, or code
-  change via Oh-Bros. Multiple independent cross-family flagship adversaries try to
-  break it and find counterexamples; the orchestrator independently verifies EVERY
-  finding against real code/execution, drops everything unproven, and reports ONLY
-  verified findings without applying fixes. Don't use for release-gate blind diff
-  review (use `bros-review`) or for implementing fixes (use `bros-orchestrate`).
+  ONLY activate when the user explicitly invokes `/bros-interrogate` (or explicitly
+  requests adversarial interrogation via Oh-Bros). Do NOT auto-trigger or load this
+  skill on your own; without an explicit Oh-Bros command, handle the request directly
+  using the conversation's selected Antigravity model. Once invoked, run adversarial
+  multi-agent interrogation of a design, RFC, plan, architecture, or code change via
+  Oh-Bros. Multiple independent cross-family flagship adversaries try to break it and
+  find counterexamples; the orchestrator independently verifies EVERY finding against
+  real code/execution, drops everything unproven, and reports ONLY verified findings
+  without applying fixes. Don't use for release-gate blind diff review (use
+  `bros-review`) or for implementing fixes (use `bros-orchestrate`).
 ---
 
 # bros-interrogate — Adversarial Falsification, Report-Only (v0.5)
+
+> **Explicit invocation required**: Do NOT use this skill unless the user explicitly invokes `/bros-interrogate` (or explicitly asks to use Oh-Bros). Never auto-trigger or load it on your own; for an ordinary Antigravity conversation, handle the request directly with the conversation's currently selected model.
 
 > **Contrast with `bros-review`**: `bros-review` is release-gate blind code review of
 > diffs (`review_target`, Shift-Left pre-gate, early-stop + fix loop, `review_ok`

@@ -1,11 +1,16 @@
 ---
 name: bros-orchestrate
 description: >-
-  Coordinate isolated Oh-Bros workers for multi-file changes or medium, high or
-  critical risk. Use bros-review for a standalone diff review.
+  ONLY activate when the user explicitly invokes `/bros-orchestrate` (or explicitly
+  requests Oh-Bros orchestration). Do NOT auto-trigger; without an explicit command,
+  handle the request directly with the selected Antigravity model. Once invoked,
+  coordinate isolated Oh-Bros workers for multi-file changes or medium, high or
+  critical risk. Use `bros-review` for a standalone diff review.
 ---
 
 # Oh-Bros orchestration
+
+> **Explicit invocation required**: Do NOT use this skill unless the user explicitly invokes `/bros-orchestrate` (or explicitly asks to use Oh-Bros). Never auto-trigger or load it on your own; for an ordinary Antigravity conversation, handle the request directly with the conversation's currently selected model.
 
 ## Triage and routing
 
@@ -39,4 +44,4 @@ The `max_tool_calls` guard defaults to 35 for review/UI, 45 for explore/design a
 
 ## Review and delivery
 
-Follow `bros-review` for a full unsharded `review_target="integration"` or use `review_target="workspace_diff"` for direct host edits. Low/medium/high require one independent cross-family flagship review. Critical risk cannot be downgraded and requires two blocking reviews from distinct eligible families at xhigh effort. Verify frozen checks and review coverage against the final effective risk. Present observed changes, check results, open questions and apply status. Obtain explicit user confirmation before running `oh-bros apply`.
+Follow `bros-review` for a full unsharded `review_target="integration"` or (only inside an explicitly invoked Oh-Bros workflow) `review_target="workspace_diff"` for direct host edits. Low/medium/high require one independent cross-family flagship review. Critical risk cannot be downgraded and requires two blocking reviews from distinct eligible families at xhigh effort. Verify frozen checks and review coverage against the final effective risk. Present observed changes, check results, open questions and apply status. Obtain explicit user confirmation before running `oh-bros apply`.

@@ -128,7 +128,7 @@ def test_f01_mixed_tool_and_shell_edit_blocks_stop(tmp_path: Path, monkeypatch: 
     # Subcase A: 1-line tool edit followed by 1-line shell write to a second core file.
     repo_a = tmp_path / "repo_a"
     _init_repo(repo_a, {"a.py": "a = 1\n", "b.py": "b = 1\n"})
-    payload_a = {"workspaceRoot": str(repo_a), "conversationId": "mixed-a"}
+    payload_a = {"workspaceRoot": str(repo_a), "conversationId": "mixed-a", "lastUserInput": "/bros-orchestrate guardrail test"}
     (repo_a / "a.py").write_text("a = 2\n", encoding="utf-8")
     hooks_cmd.handle_post_tool({**payload_a, "toolCall": {"name": "edit_file", "args": {"Path": "a.py"}}})
     (repo_a / "b.py").write_text("b = 2\n", encoding="utf-8")
@@ -137,7 +137,7 @@ def test_f01_mixed_tool_and_shell_edit_blocks_stop(tmp_path: Path, monkeypatch: 
     # Subcase B: SessionStart on clean repo -> shell untracked core file -> 1-line tool edit.
     repo_b = tmp_path / "repo_b"
     _init_repo(repo_b, {"a.py": "a = 1\n"})
-    payload_b = {"workspaceRoot": str(repo_b), "conversationId": "mixed-b"}
+    payload_b = {"workspaceRoot": str(repo_b), "conversationId": "mixed-b", "lastUserInput": "/bros-orchestrate guardrail test"}
     hooks_cmd.handle_session_start(payload_b)
     (repo_b / "config.yaml").write_text("strict: true\n", encoding="utf-8")
     (repo_b / "a.py").write_text("a = 2\n", encoding="utf-8")
@@ -148,7 +148,7 @@ def test_f01_mixed_tool_and_shell_edit_blocks_stop(tmp_path: Path, monkeypatch: 
 def test_f02_post_review_shell_write_and_delete_invalidate_stale_pass(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     _init_repo(repo, {"a.py": "a = 1\n", "b.py": "b = 1\n"})
-    payload = {"workspaceRoot": str(repo), "conversationId": "freshness"}
+    payload = {"workspaceRoot": str(repo), "conversationId": "freshness", "lastUserInput": "/bros-orchestrate guardrail test"}
 
     t1 = datetime.now(timezone.utc) - timedelta(seconds=120)
     t2 = t1 + timedelta(seconds=60)
@@ -207,7 +207,7 @@ def test_f02_post_review_shell_write_and_delete_invalidate_stale_pass(tmp_path: 
 def test_f03_git_scan_failure_and_timeout_fail_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     repo = tmp_path / "repo"
     _init_repo(repo, {"a.py": "a = 1\n"})
-    payload = {"workspaceRoot": str(repo), "conversationId": "git-fail-closed"}
+    payload = {"workspaceRoot": str(repo), "conversationId": "git-fail-closed", "lastUserInput": "/bros-orchestrate guardrail test"}
     hooks_cmd.handle_post_tool({**payload, "toolCall": {"name": "run_command", "args": {"command": "echo hi"}}})
 
     real_run = hooks_cmd._run_git_stop
@@ -234,7 +234,7 @@ def test_f03_git_scan_failure_and_timeout_fail_closed(tmp_path: Path, monkeypatc
     plain = tmp_path / "plain"
     plain.mkdir()
     assert hooks_cmd._discover_dirty_core_files(str(plain)) == ([], True)
-    plain_payload = {"workspaceRoot": str(plain), "conversationId": "non-git"}
+    plain_payload = {"workspaceRoot": str(plain), "conversationId": "non-git", "lastUserInput": "/bros-orchestrate guardrail test"}
     assert hooks_cmd.handle_stop(plain_payload)["decision"] == "allow"
 
 
@@ -749,7 +749,7 @@ def test_r2_f02_shell_first_without_session_start_caught_by_stop(tmp_path: Path)
     # Subcase A: shell writes two files then PostToolUse(run_command) fires without SessionStart.
     repo_a = tmp_path / "shell_first_a"
     _init_repo(repo_a, {"a.py": "a = 1\n", "b.py": "b = 1\n"})
-    payload_a = {"workspaceRoot": str(repo_a), "conversationId": "shell-first-a"}
+    payload_a = {"workspaceRoot": str(repo_a), "conversationId": "shell-first-a", "lastUserInput": "/bros-orchestrate guardrail test"}
     (repo_a / "a.py").write_text("a = 2\n", encoding="utf-8")
     (repo_a / "b.py").write_text("b = 2\n", encoding="utf-8")
     hooks_cmd.handle_post_tool({**payload_a, "toolCall": {"name": "run_command", "args": {"command": "sed -i ..."}}})
@@ -760,7 +760,7 @@ def test_r2_f02_shell_first_without_session_start_caught_by_stop(tmp_path: Path)
     # Subcase B: shell writes b.py silently, then 1-line edit_file on a.py without SessionStart.
     repo_b = tmp_path / "shell_first_b"
     _init_repo(repo_b, {"a.py": "a = 1\n", "b.py": "b = 1\n"})
-    payload_b = {"workspaceRoot": str(repo_b), "conversationId": "shell-first-b"}
+    payload_b = {"workspaceRoot": str(repo_b), "conversationId": "shell-first-b", "lastUserInput": "/bros-orchestrate guardrail test"}
     (repo_b / "b.py").write_text("b = 2\n", encoding="utf-8")
     (repo_b / "a.py").write_text("a = 2\n", encoding="utf-8")
     hooks_cmd.handle_post_tool({**payload_b, "toolCall": {"name": "edit_file", "args": {"Path": "a.py"}}})
@@ -1141,7 +1141,7 @@ def test_r2_f11_blind_review_oversized_single_rename_pair_avoids_argv_overflow(
 def test_r3_f01_reverting_one_of_reviewed_files_invalidates_review(tmp_path: Path) -> None:
     repo = tmp_path / "repo_revert"
     _init_repo(repo, {"a.py": "a = 1\n", "b.py": "b = 1\n", "c.py": "c = 1\n"})
-    payload = {"workspaceRoot": str(repo), "conversationId": "r3-revert-check"}
+    payload = {"workspaceRoot": str(repo), "conversationId": "r3-revert-check", "lastUserInput": "/bros-orchestrate guardrail test"}
     hooks_cmd.handle_session_start(payload)
     t1 = datetime.now(timezone.utc) - timedelta(seconds=120)
     t2 = t1 + timedelta(seconds=60)

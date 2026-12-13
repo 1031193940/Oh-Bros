@@ -1,15 +1,20 @@
 ---
 name: bros-how
 description: >-
-  Explain how a system, subsystem, or feature works at runtime — code walkthroughs
-  before editing, and placement/ownership/layering questions ("where should this
-  live?", "which module owns this?") — via Oh-Bros read-only exploration. Use to
-  build a senior-engineer mental model of existing code. Don't use for historical
-  motivation (use `bros-why`), code changes (use `bros-orchestrate`), or release
-  review (use `bros-review`).
+  ONLY activate when the user explicitly invokes `/bros-how` (or explicitly requests
+  a runtime architecture walkthrough via Oh-Bros). Do NOT auto-trigger or load this
+  skill on your own; without an explicit Oh-Bros command, handle the request directly
+  using the conversation's selected Antigravity model. Once invoked, explain how a
+  system, subsystem, or feature works at runtime — code walkthroughs before editing,
+  and placement/ownership/layering questions ("where should this live?", "which module
+  owns this?") — via Oh-Bros read-only exploration. Use to build a senior-engineer
+  mental model of existing code. Don't use for historical motivation (use `bros-why`),
+  code changes (use `bros-orchestrate`), or release review (use `bros-review`).
 ---
 
 # bros-how — Runtime Architecture Walkthrough (v0.5)
+
+> **Explicit invocation required**: Do NOT use this skill unless the user explicitly invokes `/bros-how` (or explicitly asks to use Oh-Bros). Never auto-trigger or load it on your own; for an ordinary Antigravity conversation, handle the request directly with the conversation's currently selected model.
 
 ## When NOT to Use
 - "Why was it built this way?" (origins & rationale) → `bros-why`.

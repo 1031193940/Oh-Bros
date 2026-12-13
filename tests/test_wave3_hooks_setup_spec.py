@@ -24,7 +24,7 @@ from oh_bros.contracts import AgentRecord, TaskBrief
 from oh_bros.discovery.engine import DiscoveryEngine
 from oh_bros.storage.sqlite_ledger import Ledger
 
-SESSION = {"conversationId": "wave3"}
+SESSION = {"conversationId": "wave3", "lastUserInput": "/bros-orchestrate guardrail test"}
 SESSION_FILE = Path("hook_sessions/wave3.json")
 TOKEN = "[oh-bros task=t-0123456789]"
 START, EDIT, LATER = (f"2020-01-0{i}T00:00:00+00:00" for i in (1, 2, 3))

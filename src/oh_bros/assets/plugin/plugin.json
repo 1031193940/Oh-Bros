@@ -2,10 +2,10 @@
   "name": "oh-bros",
   "displayName": "Oh-Bros",
   "version": "0.6.0",
-  "description": "Dynamic multi-agent orchestration workflow letting Antigravity discover, route, supervise, and cross-review work across Claude Code, Codex, DeepSeek Harness, and extensible coding agents.",
+  "description": "Explicitly invoked multi-agent orchestration workflow for Antigravity. Run /bros-orchestrate, /bros-arena, /bros-review, /bros-how, /bros-why, or /bros-interrogate to discover, route, supervise, and cross-review work across Claude Code, Codex, DeepSeek Harness, and extensible coding agents. Never auto-triggered without an explicit Oh-Bros command.",
   "suggestedPrompts": [
-    "Discover all available coding agents and check their readiness",
-    "Plan and implement this feature using Oh-Bros with cross-family code review",
-    "Review my current branch changes using an independent model family via Oh-Bros"
+    "/bros-orchestrate Plan and implement this feature using Oh-Bros with cross-family code review",
+    "/bros-review Review my current branch changes using an independent model family via Oh-Bros",
+    "/bros-arena Compare independent flagship implementations and graft the strongest ideas"
   ]
 }

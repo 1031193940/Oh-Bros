@@ -1243,6 +1243,7 @@ def test_stop_hook_ignores_reviews_from_previous_sessions(oh_env: OhBrosPaths, t
         return {
             "conversationId": "conv-stop",
             "cwd": str(tmp_path),
+            "lastUserInput": "/bros-orchestrate guardrail test",
             "toolCall": {"name": "write_file", "args": {"Path": target}},
         }
 

@@ -7,6 +7,7 @@ refactors cannot silently re-introduce README/CLI/SKILL drift.
 
 from __future__ import annotations
 
+import json
 import re
 import subprocess
 import sys
@@ -277,3 +278,57 @@ def test_bros_interrogate_documents_report_only_verified_findings() -> None:
     # Adversaries must be explicitly EXECUTED for both executor kinds before waiting.
     assert "oh-bros exec <task_id>" in text
     assert "oh_bros_native_ack" in text and "oh_bros_report_submit" in text
+
+
+@pytest.mark.parametrize("base", (PLUGIN_DIR, PACKAGED_PLUGIN_DIR))
+def test_rules_agents_md_requires_explicit_invocation_only(base: Path) -> None:
+    """Oh-Bros is opt-in: rules must forbid autonomous use and default to the selected host model."""
+    rules = (base / "rules/AGENTS.md").read_text(encoding="utf-8").lower()
+    assert "explicit-invocation-only mandate" in rules
+    assert "never autonomously decide to use oh-bros" in rules
+    assert "explicitly invokes an oh-bros command" in rules
+    assert "selected in the antigravity conversation" in rules
+    assert "no automatic delegation" in rules
+    assert "no automatic external blind review" in rules
+    assert "apply **only** after the user has explicitly invoked oh-bros" in rules
+    assert "never proactively invoke oh-bros without an explicit user command" in rules
+
+
+def _skill_description(skill: str, base: Path) -> str:
+    text = (base / "skills" / skill / "SKILL.md").read_text(encoding="utf-8")
+    frontmatter = re.search(r"\A---\n(?P<body>.*?)\n---\n", text, re.DOTALL)
+    assert frontmatter is not None, f"{skill}: missing YAML frontmatter"
+    block = re.search(
+        r"^description:\s*>-\s*\n(?P<lines>(?:^[ \t]+[^\n]*\n)+)",
+        frontmatter.group("body"),
+        re.MULTILINE,
+    )
+    assert block is not None, f"{skill}: missing folded `description:` block"
+    return " ".join(line.strip() for line in block.group("lines").splitlines())
+
+
+@pytest.mark.parametrize("skill", PLUGIN_SKILL_NAMES)
+def test_skill_descriptions_gate_activation_on_explicit_invocation(skill: str) -> None:
+    """Every bros-* description must lead with the opt-in gate and forbid auto-triggering."""
+    for base in (PLUGIN_DIR, PACKAGED_PLUGIN_DIR):
+        description = _skill_description(skill, base)
+        lowered = description.lower()
+        assert lowered.startswith("only activate when the user explicitly invokes"), (
+            f"{skill} under {base}: description does not lead with the activation gate"
+        )
+        assert f"`/{skill}`" in description, f"{skill}: description missing its explicit slash command"
+        assert "do not auto-trigger" in lowered, f"{skill}: description does not forbid auto-triggering"
+        assert "handle the request directly" in lowered, f"{skill}: description missing non-invoked fallback"
+        assert "selected antigravity model" in lowered, f"{skill}: description missing selected host model"
+
+
+def test_plugin_manifest_is_explicitly_invoked_and_versioned() -> None:
+    manifest = json.loads((PACKAGED_PLUGIN_DIR / "plugin.json").read_text(encoding="utf-8"))
+    assert manifest["version"] == "0.6.0"
+    description = manifest["description"].lower()
+    assert "explicitly invoked" in description
+    assert "never auto-triggered" in description
+    prompts = manifest["suggestedPrompts"]
+    assert prompts, "plugin.json must advertise suggested prompts"
+    assert all(prompt.startswith("/bros-") for prompt in prompts), prompts
+    assert {prompt.split()[0] for prompt in prompts} >= {"/bros-orchestrate", "/bros-review", "/bros-arena"}

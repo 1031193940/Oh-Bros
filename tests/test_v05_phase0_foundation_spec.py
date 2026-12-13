@@ -369,7 +369,11 @@ def test_p05_direct_edits_of_each_core_format_require_review(tmp_path):
     from oh_bros import hooks_cmd as hooks
 
     for i, name in enumerate(CORE):
-        payload = {"workspaceRoot": str(tmp_path), "conversationId": f"format{i}"}
+        payload = {
+            "workspaceRoot": str(tmp_path),
+            "conversationId": f"format{i}",
+            "lastUserInput": "/bros-orchestrate guardrail test",
+        }
         for rel in ("app.py", name):
             hooks.handle_post_tool({**payload, "toolCall": {"name": "edit_file", "args": {"Path": rel}}})
         assert hooks.handle_stop(payload)["decision"] == "continue", name
@@ -380,7 +384,11 @@ def test_p05_stop_discovers_tracked_and_untracked_shell_writes(tmp_path, monkeyp
 
     repo = tmp_path / "repo"
     init_repo(repo, ["tracked.sql"])
-    payload = {"workspaceRoot": str(repo), "conversationId": "shellwrites"}
+    payload = {
+        "workspaceRoot": str(repo),
+        "conversationId": "shellwrites",
+        "lastUserInput": "/bros-orchestrate guardrail test",
+    }
     hooks.handle_post_tool({**payload, "toolCall": {"name": "run_command", "args": {"command": "fixture"}}})
     state = resolve_paths().data_dir / "hook_sessions" / "shellwrites.json"
     assert json.loads(state.read_text(encoding="utf-8"))["core_files"] == []

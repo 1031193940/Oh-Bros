@@ -39,6 +39,7 @@ def paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> OhBrosPaths:
 def _edit(target: str, key: str = "Path", conversation_id: str = "conversation-a", **context: str) -> dict:
     return {
         "conversationId": conversation_id,
+        "lastUserInput": "/bros-orchestrate guardrail test",
         "toolCall": {"name": "write_file", "args": {key: target}},
         **context,
     }
@@ -159,7 +160,7 @@ def test_pre_invocation_ignores_native_and_pre_session_tasks(paths: OhBrosPaths)
 
 
 def test_pre_invocation_skips_when_session_has_external_task(paths: OhBrosPaths) -> None:
-    payload = {"conversationId": "conversation-a"}
+    payload = {"conversationId": "conversation-a", "lastUserInput": "/bros-orchestrate guardrail test"}
     handle_session_start(payload)
     _record_task(paths, state="prepared")
     for target in ("src/engine.py", "src/scene.ts", "src/adapter.go"):
@@ -172,6 +173,10 @@ def test_stop_requests_workspace_diff_review_and_bypasses_on_continuation(paths:
     payload = {"conversationId": "conversation-a"}
     handle_post_tool(_edit("src/first.py"))
     assert handle_stop(payload) == {"decision": "allow"}
+    # Stop marked the turn complete, so the host's next user turn starts a fresh turn boundary.
+    assert handle_pre_invocation({"conversationId": "conversation-a",
+                                  "lastUserInput": "/bros-orchestrate guardrail test"}) == {}
+    handle_post_tool(_edit("src/first.py"))
     handle_post_tool(_edit("src/second.py"))
     result = handle_stop(payload)
     assert result["decision"] == "continue"
@@ -225,24 +230,32 @@ def test_prepared_native_tasks_allow_stop(paths: OhBrosPaths, agent_id: str, exe
 
 def test_stop_isolates_prepared_tasks_by_workspace_and_session_start(paths: OhBrosPaths, tmp_path: Path) -> None:
     repo_a, repo_b = tmp_path / "repo_a", tmp_path / "repo_b"
-    payload_a = {"conversationId": "conversation-a"}
-    payload_b = {"conversationId": "conversation-b"}
+    payload_a = {"conversationId": "conversation-a", "lastUserInput": "/bros-orchestrate guardrail test"}
+    payload_b = {"conversationId": "conversation-b", "lastUserInput": "/bros-orchestrate guardrail test"}
     handle_session_start({**payload_a, "workspaceRoot": str(repo_a)})
     handle_post_tool(_edit("core.py", conversation_id="conversation-b", cwd=str(repo_b)))
-    # Exactly on B's time boundary, so only the workspace can exclude the task there.
-    started_at = _session(paths, "conversation-b")["started_at"]
+    # Exactly on B's turn boundary, so only the workspace can exclude the task there.
+    started_at = _session(paths, "conversation-b")["turn_started_at"]
     task_id = _record_task(paths, state="prepared", project_root=repo_a, created_at=started_at)
     assert task_id in handle_stop(payload_a)["reason"]
     assert handle_stop(payload_b) == {"decision": "allow"}
     assert handle_stop({"conversationId": "new-without-workspace"}) == {"decision": "allow"}
     assert handle_stop({"conversationId": "new-on-b", "cwd": str(repo_b)}) == {"decision": "allow"}
-    handle_session_start({"conversationId": "later-on-a", "cwd": str(repo_a)})
+    handle_session_start(
+        {"conversationId": "later-on-a", "cwd": str(repo_a), "lastUserInput": "/bros-orchestrate guardrail test"}
+    )
     assert handle_stop({"conversationId": "later-on-a"}) == {"decision": "allow"}
     # A first Stop can still identify the workspace before SessionStart is delivered.
-    matching_stop = {"conversationId": "new-on-a", "workspaceRoot": str(repo_b / ".." / repo_a.name)}
+    matching_stop = {
+        "conversationId": "new-on-a",
+        "workspaceRoot": str(repo_b / ".." / repo_a.name),
+        "lastUserInput": "/bros-orchestrate guardrail test",
+    }
     assert task_id in handle_stop(matching_stop)["reason"]
     assert _session(paths, "new-on-a")["workspace_root"] == os.path.normcase(str(repo_a.resolve()))
-    assert task_id in handle_stop({})["reason"]
+    # Session-less Stops only query prepared tasks for an explicit turn; normal mode always allows.
+    assert task_id in handle_stop({"lastUserInput": "/bros-orchestrate guardrail test"})["reason"]
+    assert handle_stop({}) == {"decision": "allow"}
 
 
 def test_hooks_retain_workspace_without_resetting_session(paths: OhBrosPaths, tmp_path: Path) -> None:
@@ -262,7 +275,9 @@ def test_hooks_retain_workspace_without_resetting_session(paths: OhBrosPaths, tm
 def test_prepared_task_at_session_start_matches_legacy_run_root(paths: OhBrosPaths, tmp_path: Path) -> None:
     workspace = tmp_path / "repo_a"
     handle_post_tool(_edit("core.py", cwd=str(workspace)))
-    task_id = _record_task(paths, project_root=workspace, state="prepared", created_at=_session(paths)["started_at"])
+    task_id = _record_task(
+        paths, project_root=workspace, state="prepared", created_at=_session(paths)["turn_started_at"]
+    )
     with closing(sqlite3.connect(paths.db_path)) as conn, conn:
         conn.execute("ALTER TABLE runs DROP COLUMN norm_project_root")
         conn.execute("UPDATE runs SET project_root = ?", (str(tmp_path / "repo_b" / ".." / "repo_a"),))
@@ -270,7 +285,7 @@ def test_prepared_task_at_session_start_matches_legacy_run_root(paths: OhBrosPat
 
 
 def test_stop_reminds_once_per_new_pending_task(paths: OhBrosPaths) -> None:
-    payload = {"conversationId": "conversation-a"}
+    payload = {"conversationId": "conversation-a", "lastUserInput": "/bros-orchestrate guardrail test"}
     handle_post_tool(_edit("src/first.py"))
     first_task = _record_task(paths, state="prepared")
     with ThreadPoolExecutor(max_workers=4) as pool:

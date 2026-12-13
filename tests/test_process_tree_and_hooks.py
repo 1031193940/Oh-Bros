@@ -109,7 +109,7 @@ def test_session_start_and_stop_hooks(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("OH_BROS_CONFIG_DIR", str(tmp_path / "config"))
     monkeypatch.setenv("OH_BROS_CACHE_DIR", str(tmp_path / "cache"))
 
-    ss = handle_session_start({})
+    ss = handle_session_start({"lastUserInput": "/bros-orchestrate hook smoke test"})
     assert "injectSteps" in ss
     msg = ss["injectSteps"][0]["systemMessage"]["systemMessage"]
     assert "[Oh-Bros Roster]" in msg

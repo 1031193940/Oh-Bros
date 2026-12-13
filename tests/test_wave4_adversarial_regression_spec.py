@@ -211,7 +211,11 @@ def test_ac4_3_multiroot_stop_requires_review_of_edited_workspace(tmp_path, monk
     a, b = tmp_path / "A", tmp_path / "B"
     a.mkdir()
     b.mkdir()
-    payload = {"conversationId": "multiroot", "workspacePaths": [str(a), str(b)]}
+    payload = {
+        "conversationId": "multiroot",
+        "workspacePaths": [str(a), str(b)],
+        "lastUserInput": "/bros-orchestrate guardrail test",
+    }
     monkeypatch.setattr(hooks_cmd, "_utc_now_iso", lambda: "2025-01-01T00:00:00+00:00")
     for name in ("one.py", "two.py"):
         edited = b / name

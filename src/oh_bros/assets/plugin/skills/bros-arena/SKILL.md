@@ -1,16 +1,21 @@
 ---
 name: bros-arena
 description: >-
-  Run a best-of-N design/implementation arena via Oh-Bros: N parallel cross-family
-  flagship candidates solve the same locked brief, an independent cross-judge scores
-  them against a hidden rubric, the orchestrator picks the strongest base and grafts
-  the best losing ideas coherently into it, then verifies. Use for non-trivial,
-  high-uncertainty problems where comparing independent solutions justifies the extra
-  cost. Don't use for routine single-path tasks (use `bros-orchestrate`) or pure diff
-  review (use `bros-review`).
+  ONLY activate when the user explicitly invokes `/bros-arena` (or explicitly requests
+  a best-of-N arena via Oh-Bros). Do NOT auto-trigger or load this skill on your own;
+  without an explicit Oh-Bros command, handle the request directly using the
+  conversation's selected Antigravity model. Once invoked, run a best-of-N
+  design/implementation arena via Oh-Bros: N parallel cross-family flagship candidates
+  solve the same locked brief, an independent cross-judge scores them against a hidden
+  rubric, the orchestrator picks the strongest base and grafts the best losing ideas
+  coherently into it, then verifies. Use for non-trivial, high-uncertainty problems
+  where comparing independent solutions justifies the extra cost. Don't use for routine
+  single-path tasks (use `bros-orchestrate`) or pure diff review (use `bros-review`).
 ---
 
 # bros-arena — Competing Best-of-N Synthesis (v0.5)
+
+> **Explicit invocation required**: Do NOT use this skill unless the user explicitly invokes `/bros-arena` (or explicitly asks to use Oh-Bros). Never auto-trigger or load it on your own; for an ordinary Antigravity conversation, handle the request directly with the conversation's currently selected model.
 
 Checklist: `Frame` → `Fan out` → `Cross-judge` → `Pick` → `Graft` → `Verify`.
 

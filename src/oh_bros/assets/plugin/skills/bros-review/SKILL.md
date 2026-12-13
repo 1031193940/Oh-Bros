@@ -1,11 +1,17 @@
 ---
 name: bros-review
 description: >-
-  Review a candidate, integrated branch or workspace diff independently across model
-  families. Use bros-orchestrate for implementation and bros-interrogate for design challenges.
+  ONLY activate when the user explicitly invokes `/bros-review` (or explicitly
+  requests an Oh-Bros review). Do NOT auto-trigger; without an explicit command,
+  handle the request directly with the selected Antigravity model. Review a
+  candidate, integrated branch or workspace diff independently across model
+  families. Use `bros-orchestrate` for implementation and `bros-interrogate`
+  for design challenges.
 ---
 
 # Oh-Bros blind review
+
+> **Explicit invocation only**: Use `bros-review` (including `workspace_diff` review) only when explicitly invoked via `/bros-review` or inside an explicitly invoked Oh-Bros workflow.
 
 1. **Select the target.** Resolve failing deterministic checks and scope or tampering violations. Discover the roster with `oh_bros_discover`, then call `oh_bros_prepare` with `role="verify_review"` and `access="read_only"`. 在 `summary` 中用 10–30 字的中文短句说明审查内容。 Use a task ID for a candidate, `review_target="workspace_diff"` for direct host edits, or `review_target="integration"` for the accepted batch. A `review_paths` shard is a scoped audit. The release gate requires a full unsharded integration review for `review_ok`.
 

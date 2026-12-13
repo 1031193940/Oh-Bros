@@ -1,15 +1,20 @@
 ---
 name: bros-why
 description: >-
-  Investigate why a piece of code, design decision, threshold, bug, or regression
-  works the way it does by answering from the historical record (commits, PRs,
-  docs/ADRs) via Oh-Bros, not by guessing from current code alone. Use when the
-  question is about origins and rationale. Don't use for runtime architecture
-  walkthroughs (use `bros-how`), code review (use `bros-review`), or any change
-  to code (use `bros-orchestrate`).
+  ONLY activate when the user explicitly invokes `/bros-why` (or explicitly requests
+  historical-record investigation via Oh-Bros). Do NOT auto-trigger or load this
+  skill on your own; without an explicit Oh-Bros command, handle the request directly
+  using the conversation's selected Antigravity model. Once invoked, investigate why a
+  piece of code, design decision, threshold, bug, or regression works the way it does
+  by answering from the historical record (commits, PRs, docs/ADRs) via Oh-Bros, not by
+  guessing from current code alone. Use when the question is about origins and
+  rationale. Don't use for runtime architecture walkthroughs (use `bros-how`), code
+  review (use `bros-review`), or any change to code (use `bros-orchestrate`).
 ---
 
 # bros-why — Historical Record Investigation (v0.5)
+
+> **Explicit invocation required**: Do NOT use this skill unless the user explicitly invokes `/bros-why` (or explicitly asks to use Oh-Bros). Never auto-trigger or load it on your own; for an ordinary Antigravity conversation, handle the request directly with the conversation's currently selected model.
 
 ## When NOT to Use
 - "How does this work at runtime?" walkthroughs → `bros-how`.

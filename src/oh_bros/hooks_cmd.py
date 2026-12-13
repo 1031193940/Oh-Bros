@@ -24,22 +24,64 @@ from typing import Any, Iterator
 from oh_bros.host_family import resolve_host_native_family
 from oh_bros.paths import ensure_dirs, resolve_paths
 
-# Strict allowlist: ONLY `oh-bros exec t-<10 hex chars>` (with optional quoted absolute executable path)
+# Strict allowlist: ONLY `oh-bros exec t-<10 hex chars>` (with optional quoted absolute executable path).
+# The task id is CAPTURED from the `exec` argument: scanning the whole command could falsely match a
+# task id embedded in an installation directory path.
 _ALLOWED_EXEC_RE = re.compile(
-    r'^\s*(?:&\s*)?(?:"[^"\r\n]*oh-bros(?:\.exe)?"|oh-bros(?:\.exe)?)\s+exec\s+t-[a-f0-9]{10}\s*$',
-    re.IGNORECASE,
+    r'^[ \t]*(?:&[ \t]*)?(?:"(?:[^"\r\n]*[/\\])?oh-bros(?:\.exe)?"|oh-bros(?:\.exe)?)[ \t]+exec[ \t]+(t-[a-f0-9]{10})[ \t]*$',
+    re.IGNORECASE | re.ASCII,
 )
 
-_TASK_TOKEN_RE = re.compile(r"\[oh-bros\s+task=(t-[a-f0-9]{10})\]", re.IGNORECASE)
-_TASK_ID_RE = re.compile(r"t-[a-f0-9]{10}", re.IGNORECASE)
+_TASK_TOKEN_RE = re.compile(r"\[oh-bros\s+task=(t-[a-f0-9]{10})\]", re.IGNORECASE | re.ASCII)
+_TASK_ID_RE = re.compile(r"t-[a-f0-9]{10}", re.IGNORECASE | re.ASCII)
 _SAFE_RUN_ID_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,127}")
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
-_SHORT_C_FLAG_RE = re.compile(r"^-[a-z]*c$", re.IGNORECASE)
+_SHORT_C_FLAG_RE = re.compile(r"^-[a-z]*c$", re.IGNORECASE | re.ASCII)
 _ABS_OR_REL_PATH_PREFIX_RE = re.compile(r"^(?:[A-Za-z]:[/\\]|\\\\|/|\.\.?[/\\])")
+
+# Path-safe / CJK-safe explicit Oh-Bros invocation detector. The lookarounds exclude path
+# separators, drive/URI separators, home-relative markers, identifier characters, and quote
+# wrappers so `skills/bros-arena/SKILL.md`, `C:/bros-arena`, `D:\bros-arena`, `~/bros-review`,
+# `bros-how.md`, `my-bros-arena`, and `"/bros-review"` never look like user intent.
+_EXPLICIT_COMMAND_RE = re.compile(
+    r"(?<![A-Za-z0-9_/\\.:~#?&=`\"'“”‘’「」『』-])"
+    r"(?:/?bros-(?:orchestrate|review|why|how|arena|interrogate)|/oh-bros)"
+    r"(?![A-Za-z0-9_/\\:~`\"'“”‘’「」『』-]|\.[A-Za-z0-9])",
+    # re.ASCII: `re.IGNORECASE` alone would let U+017F (`ſ`) fold onto ASCII `s`, so
+    # `/broſ-review` would falsely opt in. CJK prefixes/quotes are unaffected.
+    re.IGNORECASE | re.ASCII,
+)
+# CommonMark fences: 3+ backticks OR 3+ tildes, optionally prefixed by blockquote and/or
+# list-item containers, closed by a fence of the SAME character and AT LEAST the opening
+# length. The line-by-line scanner below stays O(N), normalizes CRLF, and tracks blockquote
+# depth plus list-item content indentation; a fence may only be closed from the same blockquote
+# depth that opened it. These patterns are matched at an explicit cursor `pos`, so they must not
+# use `^` (which matches only the true start of the string, never `pos`).
+_FENCE_OPEN_RE = re.compile(r"[ ]{0,3}(`{3,}|~{3,})([^\n]*)$")
+_FENCE_CLOSE_RE = re.compile(r"[ ]{0,3}(`{3,}|~{3,})[ \t]*$")
+_BLOCKQUOTE_PREFIX_RE = re.compile(r"[ ]{0,3}>[ ]?")
+# Capturing groups expose the marker and the whitespace after it so list content columns can be
+# measured without regex backtracking (`_strip_fenced_code_blocks` never uses a prefix regex
+# capable of exponential repetition).
+_LIST_ITEM_PREFIX_RE = re.compile(r"[ ]{0,3}([-*+]|\d{1,9}[.)])([ \t]+|$)")
+# Inline code, Markdown links, and quoted citations are prose; strict O(len(text)) scanners keep
+# adversarial delimiters linear (never a backtracking regex).
+_ASCII_LETTERS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")
+_ASCII_ALNUM = _ASCII_LETTERS | frozenset("0123456789")
+_QUOTE_DELIMITERS: dict[str, str] = {
+    "“": "”",
+    "‘": "’",
+    "「": "」",
+    "『": "』",
+    '"': '"',
+    "'": "'",
+}
 
 HOST_READ_FILES_NAME = "host_read_files.jsonl"
 _READ_TOOL_NAMES = frozenset({"read_file", "Read", "view_file", "view_file_outline", "view_code_item"})
 _READ_PATH_ARG_KEYS = ("Path", "path", "file_path", "AbsolutePath", "target_file")
+# ONLY these host tools execute a shell command; any other tool's `command`-shaped args are inert.
+_SHELL_EXEC_TOOL_NAMES = frozenset({"run_command", "bash", "shell", "exec_command"})
 
 _BLOCKED_CLIS = frozenset({"claude", "codex", "dsh", "deepseek-harness", "kimi", "kimi-code", "omp", "cursor-agent"})
 _UV_RUN_VALUE_FLAGS = frozenset({
@@ -169,8 +211,9 @@ def _session_lock(path: Path) -> Iterator[None]:
 
 
 def _default_session() -> dict[str, Any]:
+    started_at = _utc_now_iso()
     return {
-        "started_at": _utc_now_iso(),
+        "started_at": started_at,
         "core_files": [],
         "edit_workspaces": [],
         "preexisting_dirty": {},
@@ -184,6 +227,29 @@ def _default_session() -> dict[str, Any]:
         "last_edit_at": None,
         "stop_review_blocks": 0,
         "stop_review_blocks_total": 0,
+        "explicit_oh_bros": False,
+        "explicit_turn_hash": None,
+        "dispatch_activated": False,
+        "turn_started_at": started_at,
+        "explicit_ever": False,
+        "turn_seq": 0,
+        "turn_completed": False,
+        "completed_seq": 0,
+        "completed_max_step": -1,
+        "completed_max_inv": -1,
+        "prev_turn_hash": None,
+        "recent_turn_hashes": [],
+        "max_step_idx": -1,
+        "max_step_turn_seq": -1,
+        "max_invocation_num": -1,
+        "max_invocation_turn_seq": -1,
+        "bound_max_step": -1,
+        "bound_max_inv": -1,
+        "dispatch_prev_max_step": -1,
+        "dispatch_prev_max_inv": -1,
+        "turn_prev_max_step": -1,
+        "turn_prev_max_inv": -1,
+        "dirty_snapshotted": False,
     }
 
 
@@ -212,6 +278,22 @@ def _stop_cap_unblock_message(*, total_blocks: int, total_cap: int) -> str:
     )
 
 
+def _legacy_dispatch_floor(
+    state: dict[str, Any], max_key: str, turn_key: str, completed_key: str
+) -> int:
+    """Legacy unbound-dispatch prior-turn floor: one below a same-turn counter is the safe bound."""
+    if state.get("dispatch_activated") is not True:
+        return -1
+    max_value = _int_field(state.get(max_key), -1)
+    completed_floor = (
+        _int_field(state.get(completed_key), -1) if _int_field(state.get("completed_seq")) > 0 else -1
+    )
+    if _int_field(state.get(turn_key), -1) != _int_field(state.get("turn_seq")):
+        return max(max_value, completed_floor)
+    bound = max_value - 1 if max_value >= 0 else -1
+    return max(bound, completed_floor)
+
+
 def _read_session(path: Path) -> dict[str, Any]:
     with suppress(FileNotFoundError, ValueError):
         state = json.loads(path.read_text(encoding="utf-8"))
@@ -221,6 +303,132 @@ def _read_session(path: Path) -> dict[str, Any]:
             and isinstance(state.get("core_files"), list)
             and all(isinstance(file, str) for file in state["core_files"])
         ):
+            # Backwards compatibility: v0.5.9 sessions predate explicit-invocation gating.
+            state.setdefault("explicit_oh_bros", False)
+            state.setdefault("explicit_turn_hash", None)
+            state.setdefault("dispatch_activated", False)
+            state.setdefault("turn_started_at", state["started_at"])
+            state.setdefault("explicit_ever", False)
+            state.setdefault("turn_seq", 0)
+            state.setdefault("turn_completed", False)
+            state.setdefault("completed_seq", 0)
+            state.setdefault("prev_turn_hash", None)
+            state.setdefault("max_step_idx", -1)
+            state.setdefault("max_invocation_num", -1)
+            # A finished turn's FINAL sequence floors (snapshot semantics in `_mark_turn_completed`);
+            # legacy completed sessions backfill from their live counters. A pre-`completed_max_*`
+            # session that already completed a turn and does not bind its live counter to an owner
+            # must fail closed: the live counter may be the finished turn's final sequence, so a
+            # replay at that number must never be able to re-open the open turn.
+            for floor_key, max_key, turn_key in (
+                ("completed_max_step", "max_step_idx", "max_step_turn_seq"),
+                ("completed_max_inv", "max_invocation_num", "max_invocation_turn_seq"),
+            ):
+                raw_floor = state.get(floor_key)
+                if not (isinstance(raw_floor, int) and not isinstance(raw_floor, bool)):
+                    raw_owner = state.get(turn_key)
+                    has_owner = isinstance(raw_owner, int) and not isinstance(raw_owner, bool)
+                    if state.get("turn_completed") is True or (
+                        _int_field(state.get("completed_seq")) > 0 and not has_owner
+                    ):
+                        state[floor_key] = _int_field(state.get(max_key), -1)
+                    else:
+                        state[floor_key] = -1
+            # Prompt-bound sequence high-water marks. Only prompt-carrying events (plus a completed
+            # turn's snapshot) may raise these floors, so a text-less sibling that races ahead of
+            # the next prompt can never hide a newer distinct prompt. Legacy sessions fail closed:
+            # assume every live counter was already published by a prompt.
+            for bound_key, max_key in (
+                ("bound_max_step", "max_step_idx"),
+                ("bound_max_inv", "max_invocation_num"),
+            ):
+                raw_bound = state.get(bound_key)
+                if not (isinstance(raw_bound, int) and not isinstance(raw_bound, bool)):
+                    state[bound_key] = _int_field(state.get(max_key), -1)
+            # Monotonic sequence counters are only meaningful when bound to the turn that owns
+            # them. Legacy sessions predate that binding: backfill it from the persisted turn so
+            # an old counter can never re-open/steal a later turn, or stay unbound forever.
+            cur_turn = _int_field(state.get("turn_seq"))
+            for turn_key, max_key, completed_key in (
+                ("max_step_turn_seq", "max_step_idx", "completed_max_step"),
+                ("max_invocation_turn_seq", "max_invocation_num", "completed_max_inv"),
+            ):
+                raw_turn = state.get(turn_key)
+                if isinstance(raw_turn, int) and not isinstance(raw_turn, bool):
+                    continue
+                max_value = _int_field(state.get(max_key), -1)
+                if (
+                    state.get("turn_completed") is not True
+                    and _int_field(state.get("completed_seq")) > 0
+                    and cur_turn > 0
+                    and max_value >= 0
+                    and max_value <= _int_field(state.get(completed_key), -1)
+                ):
+                    # An open legacy turn whose counter never exceeded the last completed turn's
+                    # final sequence cannot own it: bind it to that PRIOR completed turn so a
+                    # mixed replay can never masquerade as a fresh same-turn sibling.
+                    state[turn_key] = cur_turn - 1
+                else:
+                    state[turn_key] = cur_turn if max_value >= 0 else -1
+            # Prior-turn sequence floors for an unbound dispatch turn. A prompt-carrying event may
+            # only bind the dispatch when it is strictly newer than every sequence number a
+            # PREVIOUS turn published: same-turn siblings may legitimately advance the live
+            # counters past the prompt's own numbers, so the live counters are not the floor.
+            raw_dispatch_step = state.get("dispatch_prev_max_step")
+            if not (isinstance(raw_dispatch_step, int) and not isinstance(raw_dispatch_step, bool)):
+                state["dispatch_prev_max_step"] = _legacy_dispatch_floor(
+                    state, "max_step_idx", "max_step_turn_seq", "completed_max_step"
+                )
+            raw_dispatch_inv = state.get("dispatch_prev_max_inv")
+            if not (isinstance(raw_dispatch_inv, int) and not isinstance(raw_dispatch_inv, bool)):
+                state["dispatch_prev_max_inv"] = _legacy_dispatch_floor(
+                    state, "max_invocation_num", "max_invocation_turn_seq", "completed_max_inv"
+                )
+            # Prior-turn floors for a BOUND open turn: a same-turn sibling may advance the live
+            # counters past a validated live dispatch, so the prior turn's final sequences are
+            # the floor that decides whether an event belongs to THIS turn or a replay.
+            for floor_key, max_key, turn_key, dispatch_key, completed_key in (
+                ("turn_prev_max_step", "max_step_idx", "max_step_turn_seq",
+                 "dispatch_prev_max_step", "completed_max_step"),
+                ("turn_prev_max_inv", "max_invocation_num", "max_invocation_turn_seq",
+                 "dispatch_prev_max_inv", "completed_max_inv"),
+            ):
+                raw_prev = state.get(floor_key)
+                if not (isinstance(raw_prev, int) and not isinstance(raw_prev, bool)):
+                    completed_floor = (
+                        _int_field(state.get(completed_key), -1)
+                        if _int_field(state.get("completed_seq")) > 0
+                        else -1
+                    )
+                    if (
+                        _int_field(state.get("turn_seq")) == 0
+                        and _int_field(state.get("completed_seq")) == 0
+                    ):
+                        state[floor_key] = -1
+                    elif state.get("dispatch_activated") is True:
+                        state[floor_key] = max(
+                            _int_field(state.get(dispatch_key), -1), completed_floor
+                        )
+                    elif _int_field(state.get(turn_key), -1) != _int_field(state.get("turn_seq")):
+                        state[floor_key] = max(_int_field(state.get(max_key), -1), completed_floor)
+                    else:
+                        max_value = _int_field(state.get(max_key), -1)
+                        bound = max_value - 1 if max_value >= 0 else -1
+                        state[floor_key] = max(bound, completed_floor)
+            state.setdefault("dirty_snapshotted", bool(state.get("preexisting_dirty")))
+            raw_recent = state.get("recent_turn_hashes")
+            recent_hashes = [h for h in raw_recent if isinstance(h, str)] if isinstance(raw_recent, list) else []
+            current_hash = state.get("explicit_turn_hash")
+            legacy_prev = state.get("prev_turn_hash")
+            if (
+                isinstance(legacy_prev, str)
+                and legacy_prev != current_hash
+                and legacy_prev not in recent_hashes
+            ):
+                # Migrate the single-hash era into the bounded superseded-turn history. The
+                # currently bound hash must never be resurrected as a superseded turn.
+                recent_hashes.append(legacy_prev)
+            state["recent_turn_hashes"] = recent_hashes[-16:]
             return state
     return _default_session()
 
@@ -229,6 +437,1290 @@ def _write_session(path: Path, state: dict[str, Any]) -> None:
     temporary_path = path.with_suffix(".tmp")
     temporary_path.write_text(json.dumps(state, ensure_ascii=True), encoding="utf-8")
     temporary_path.replace(path)
+
+
+def _extract_user_input(payload: dict[str, Any]) -> str | None:
+    """Return the first non-empty user-utterance field, or `None`.
+
+    Only line-ending whitespace is stripped so leading horizontal indentation is preserved
+    (4-space indented code must not look like a command). Turn hashing uses this preserved
+    text too, so `"    /bros-review"` is a distinct turn from `"/bros-review"`.
+    """
+    for key in ("lastUserInput", "userPrompt", "prompt", "initialPrompt", "message"):
+        raw = payload.get(key)
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip("\r\n")
+    return None
+
+
+def _leading_indent_and_pos(rest: str) -> tuple[int, int]:
+    """Return the visual width of leading spaces/tabs and the first non-blank index.
+
+    Tabs advance to the next 4-column stop, matching CommonMark's indentation rules.
+    """
+    indent = 0
+    pos = 0
+    while pos < len(rest):
+        char = rest[pos]
+        if char == " ":
+            indent += 1
+        elif char == "\t":
+            indent += 4 - indent % 4
+        else:
+            break
+        pos += 1
+    return indent, pos
+
+
+def _strip_blockquote_prefix(line: str) -> tuple[int, str]:
+    """Peel repeated CommonMark blockquote markers in strict O(len(line)).
+
+    Each marker is matched at an advancing integer cursor; no intermediate slices are taken
+    inside the loop, so `d` nested `>` markers cost O(len(line)) rather than O(d^2).
+    """
+    depth = 0
+    pos = 0
+    while (prefix := _BLOCKQUOTE_PREFIX_RE.match(line, pos)) is not None:
+        depth += 1
+        pos = prefix.end()
+    return depth, line[pos:]
+
+
+def _consume_columns(line: str, pos: int, start_col: int, needed_cols: int) -> tuple[bool, int, int]:
+    """Consume `needed_cols` visual columns of leading spaces/tabs at `pos` without slicing.
+
+    Tabs advance to the next 4-column stop, matching CommonMark indentation. Returns
+    `(ok, new_pos, new_col)`; `ok` is False when a non-blank character is reached first.
+    """
+    col = start_col
+    target = start_col + needed_cols
+    while pos < len(line) and col < target:
+        char = line[pos]
+        if char == " ":
+            col += 1
+        elif char == "\t":
+            col += 4 - col % 4
+        else:
+            break
+        pos += 1
+    return col >= target, pos, col
+
+
+def _measure_indent(line: str, pos: int, start_col: int) -> tuple[int, int, int]:
+    """Return the visual leading width at `pos`, plus the first non-blank index and column."""
+    col = start_col
+    while pos < len(line):
+        char = line[pos]
+        if char == " ":
+            col += 1
+        elif char == "\t":
+            col += 4 - col % 4
+        else:
+            break
+        pos += 1
+    return col - start_col, pos, col
+
+
+def _advance_columns(line: str, pos: int, end: int, col: int) -> int:
+    """Advance the visual column from `pos` to `end`, expanding tabs at 4-column stops."""
+    while pos < end:
+        if line[pos] == "\t":
+            col += 4 - col % 4
+        else:
+            col += 1
+        pos += 1
+    return col
+
+
+def _strip_fenced_code_blocks(text: str) -> str:
+    """Remove CommonMark fenced and indented code in one O(N) container-stack pass.
+
+    Each line is matched against an ordered outer-to-inner stack of open blockquote and list
+    containers using integer cursors (`_consume_columns`), so nested `>` prefixes cost linear
+    time and no regex ever backtracks over them. A fence remembers how many containers were open
+    when it started; leaving any of them closes it without consuming that line. Outside a fence,
+    a line indented at least four columns past the innermost container is an indented code line
+    and is dropped. Unterminated fences run through end of input, per CommonMark.
+    """
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    kept: list[str] = []
+    containers: list[tuple[str, int]] = []
+    # Strictly increasing indices of the open ("quote", _) containers. A blank line/remainder
+    # can jump to the next quote in O(1) instead of walking every nested list container.
+    quote_indices: list[int] = []
+    fence_char: str | None = None
+    fence_len = 0
+    fence_stack_len = 0
+    for line in text.split("\n"):
+        last_content = len(line) - 1
+        while last_content >= 0 and line[last_content] in " \t":
+            last_content -= 1
+        # 1. Match the containers already open from previous lines, outer-to-inner.
+        pos = 0
+        col = 0
+        matched = 0
+        q_ptr = 0
+        while matched < len(containers):
+            if pos > last_content:
+                # Blank remainder: every open list item stays open, but a blockquote cannot
+                # match, so jump straight to the next open quote (or past the end) in O(1).
+                matched = quote_indices[q_ptr] if q_ptr < len(quote_indices) else len(containers)
+                break
+            kind, req_col = containers[matched]
+            if kind == "quote":
+                prefix = _BLOCKQUOTE_PREFIX_RE.match(line, pos)
+                if prefix is None:
+                    break
+                col = _advance_columns(line, pos, prefix.end(), col)
+                pos = prefix.end()
+                matched += 1
+                q_ptr += 1
+                continue
+            consumable, next_pos, next_col = _consume_columns(line, pos, col, req_col)
+            if not consumable:
+                break
+            pos, col = next_pos, next_col
+            matched += 1
+        del containers[matched:]
+        while quote_indices and quote_indices[-1] >= matched:
+            quote_indices.pop()
+        # 2. Fenced body/closing line handling.
+        if fence_char is not None:
+            if matched < fence_stack_len:
+                # An enclosing blockquote or list item ended; process this line normally.
+                fence_char = None
+            else:
+                rel_indent, content_pos, _ = _measure_indent(line, pos, col)
+                if rel_indent <= 3:
+                    closing = _FENCE_CLOSE_RE.match(line, content_pos)
+                    if (
+                        closing is not None
+                        and closing.group(1)[0] == fence_char
+                        and len(closing.group(1)) >= fence_len
+                    ):
+                        fence_char = None
+                        continue
+                # Any other line (blank and indented lines included) is fenced code.
+                continue
+        # 3. Open the blockquote/list containers introduced by this line, outer-to-inner.
+        while True:
+            rel_indent, content_pos, content_col = _measure_indent(line, pos, col)
+            if content_pos >= len(line) or rel_indent >= 4:
+                break
+            quote = _BLOCKQUOTE_PREFIX_RE.match(line, content_pos)
+            if quote is not None:
+                quote_indices.append(len(containers))
+                containers.append(("quote", 0))
+                col = _advance_columns(line, content_pos, quote.end(), content_col)
+                pos = quote.end()
+                continue
+            item = _LIST_ITEM_PREFIX_RE.match(line, content_pos)
+            if item is not None:
+                marker = item.group(1)
+                marker_width = len(marker)
+                marker_end = item.end(1)
+                # CommonMark §5.2: content indent is marker + the 1..4 spaces after it. Five or
+                # more spaces (or a blank remainder) means content indent marker + 1 and the
+                # leftover spaces open an indented code block inside the list item.
+                after_cols, after_pos, after_col = _measure_indent(
+                    line, marker_end, content_col + marker_width
+                )
+                if after_pos >= len(line) or after_cols >= 5:
+                    containers.append(("list", rel_indent + marker_width + 1))
+                    _, end, col = _consume_columns(
+                        line, marker_end, content_col + marker_width, 1
+                    )
+                else:
+                    containers.append(("list", rel_indent + marker_width + after_cols))
+                    end, col = after_pos, after_col
+                pos = end
+                continue
+            break
+        # 4. Drop indented code, consume a fence opener, or keep the line's remaining content.
+        rel_indent, content_pos, _ = _measure_indent(line, pos, col)
+        if content_pos >= len(line):
+            kept.append("")
+            continue
+        if rel_indent >= 4:
+            continue
+        opening = _FENCE_OPEN_RE.match(line, content_pos)
+        if opening is not None:
+            marker = opening.group(1)
+            # CommonMark forbids backticks in a backtick fence's info string, so an inline
+            # span such as ```/bros-review``` is prose, not an opening fence.
+            if marker[0] == "~" or "`" not in opening.group(2):
+                fence_char = marker[0]
+                fence_len = len(marker)
+                fence_stack_len = len(containers)
+                continue
+        kept.append(line[pos:])
+    return "\n".join(kept)
+
+
+def _strip_inline_code_spans(text: str) -> str:
+    """Blank CommonMark inline code spans in strict O(len(text)) via per-length run pairing."""
+    runs: list[tuple[int, int]] = []
+    pos = 0
+    length = len(text)
+    while pos < length:
+        if text[pos] != "`":
+            pos += 1
+            continue
+        start = pos
+        while pos < length and text[pos] == "`":
+            pos += 1
+        runs.append((start, pos - start))
+    if len(runs) < 2:
+        return text
+
+    positions_by_length: dict[int, list[int]] = {}
+    for run_index, (_, run_length) in enumerate(runs):
+        positions_by_length.setdefault(run_length, []).append(run_index)
+    pointers = {run_length: 0 for run_length in positions_by_length}
+    pieces: list[str] = []
+    last = 0
+    run_index = 0
+    while run_index < len(runs):
+        start, run_length = runs[run_index]
+        candidates = positions_by_length[run_length]
+        pointer = pointers[run_length]
+        while pointer < len(candidates) and candidates[pointer] <= run_index:
+            pointer += 1
+        pointers[run_length] = pointer
+        if pointer >= len(candidates):
+            run_index += 1
+            continue
+        closing_index = candidates[pointer]
+        pieces.append(text[last:start])
+        pieces.append(" ")
+        closing_start, closing_length = runs[closing_index]
+        last = closing_start + closing_length
+        run_index = closing_index + 1
+    if not pieces:
+        return text
+    pieces.append(text[last:])
+    return "".join(pieces)
+
+
+def _next_char_positions(line: str, char: str) -> list[int]:
+    """`table[i]` is the first index >= i holding `char`, or `len(line)` when absent."""
+    length = len(line)
+    table = [length] * (length + 1)
+    for index in range(length - 1, -1, -1):
+        table[index] = index if line[index] == char else table[index + 1]
+    return table
+
+
+def _strip_markdown_links_in_line(line: str) -> str:
+    """Blank `[label](url)` / `[label][ref]` spans in one strict O(len(line)) pass."""
+    length = len(line)
+    if "[" not in line:
+        return line
+    match_close = [-1] * length
+    stack: list[int] = []
+    for index, char in enumerate(line):
+        if char == "[":
+            stack.append(index)
+        elif char == "]" and stack:
+            match_close[stack.pop()] = index
+    next_rparen = _next_char_positions(line, ")")
+    next_rbracket = _next_char_positions(line, "]")
+    pieces: list[str] = []
+    last = 0
+    cursor = 0
+    while cursor < length:
+        if line[cursor] != "[":
+            cursor += 1
+            continue
+        closing = match_close[cursor]
+        if closing < 0 or closing + 1 >= length:
+            cursor += 1
+            continue
+        following = line[closing + 1]
+        end = -1
+        if following == "(":
+            paren = next_rparen[closing + 2]
+            if paren < length:
+                end = paren + 1
+        elif following == "[":
+            reference = next_rbracket[closing + 2]
+            if reference < length:
+                end = reference + 1
+        if end < 0:
+            cursor += 1
+            continue
+        pieces.append(line[last:cursor])
+        pieces.append(" ")
+        last = end
+        cursor = end
+    if not pieces:
+        return line
+    pieces.append(line[last:])
+    return "".join(pieces)
+
+
+def _strip_markdown_links(text: str) -> str:
+    """Blank Markdown link labels/targets line by line in strict O(len(text))."""
+    return "\n".join(_strip_markdown_links_in_line(line) for line in text.split("\n"))
+
+
+def _next_quote_closer_positions(line: str, closer: str) -> list[int]:
+    """`table[i]` is the next closing delimiter >= i; contractions stay interior content."""
+    length = len(line)
+    table = [length] * (length + 1)
+    if closer == "'":
+        for index in range(length - 1, -1, -1):
+            if line[index] != "'":
+                table[index] = table[index + 1]
+            elif index + 1 >= length or line[index + 1] not in _ASCII_ALNUM:
+                table[index] = index
+            elif index > 0 and line[index - 1] in _ASCII_ALNUM and line[index + 1] in _ASCII_ALNUM:
+                table[index] = table[index + 1]
+            else:
+                table[index] = length
+        return table
+    for index in range(length - 1, -1, -1):
+        eligible = line[index] == closer
+        if eligible and closer == "’":
+            eligible = not (index > 0 and index + 1 < length and line[index - 1] in _ASCII_ALNUM and line[index + 1] in _ASCII_ALNUM)
+        table[index] = index if eligible else table[index + 1]
+    return table
+
+
+def _strip_quoted_spans_in_line(line: str) -> str:
+    """Blank single-line quoted citations in one strict O(len(line)) left-to-right pass."""
+    if not any(opener in line for opener in _QUOTE_DELIMITERS):
+        return line
+    closers = {_QUOTE_DELIMITERS[opener] for opener in _QUOTE_DELIMITERS if opener in line}
+    next_closer = {closer: _next_quote_closer_positions(line, closer) for closer in closers}
+    length = len(line)
+    pieces: list[str] = []
+    dead: set[str] = set()
+    last = 0
+    cursor = 0
+    while cursor < length:
+        opener = line[cursor]
+        closer = _QUOTE_DELIMITERS.get(opener)
+        if closer is None or opener in dead:
+            cursor += 1
+            continue
+        if opener == "'" and cursor > 0 and line[cursor - 1] in _ASCII_ALNUM:
+            cursor += 1
+            continue
+        closing = next_closer[closer][cursor + 1]
+        if closing >= length:
+            dead.update({opener} - {"'"})  # A barrier only stops this opener; a later 'ok' may close.
+            cursor += 1
+            continue
+        pieces.append(line[last:cursor])
+        pieces.append(" ")
+        last = closing + 1
+        cursor = closing + 1
+    if not pieces:
+        return line
+    pieces.append(line[last:])
+    return "".join(pieces)
+
+
+def _strip_quoted_spans(text: str) -> str:
+    """Blank `“…”`, `‘…’`, `「…」`, `『…』`, `"…"`, and `'…'` citations in strict O(len(text))."""
+    return "\n".join(_strip_quoted_spans_in_line(line) for line in text.split("\n"))
+
+
+def _strip_code_spans(text: str) -> str:
+    """Blank fenced/indented code, inline code spans, Markdown links, and quoted citations."""
+    text = _strip_fenced_code_blocks(text)
+    text = _strip_inline_code_spans(text)
+    text = _strip_markdown_links(text)
+    return _strip_quoted_spans(text)
+
+
+def _has_explicit_oh_bros_command(text: str) -> bool:
+    """True only for a genuine Oh-Bros command token, never paths, prose mentions, quotes, or code spans."""
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    return bool(_EXPLICIT_COMMAND_RE.search(_strip_code_spans(normalized)))
+
+
+def _turn_hash(raw_input: str) -> str:
+    """Hash the turn text ignoring harmless trailing whitespace but preserving leading indentation.
+
+    Leading indentation must stay significant so `"    /bros-review"` (a 4-space code block) never
+    aliases `"/bros-review"`, while a trailing space typed after the command is still the same turn.
+    """
+    return sha256(raw_input.rstrip().encode("utf-8", errors="surrogatepass")).hexdigest()
+
+
+def _step_idx(payload: dict[str, Any]) -> int | None:
+    raw = payload.get("stepIdx")
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return raw
+    return None
+
+
+def _invocation_num(payload: dict[str, Any]) -> int | None:
+    raw = payload.get("invocationNum")
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return raw
+    return None
+
+
+def _record_max_step(state: dict[str, Any], step_idx: int | None, *, bind_equal: bool = False) -> bool:
+    """Advance `max_step_idx`, binding it to the owning `turn_seq` when it changes.
+
+    `bind_equal=True` lets a legitimately opened turn claim an equal sequence value that was
+    published by a previous turn (e.g. the initial `SessionStart(stepIdx=0)` ->
+    `PreInvocation(stepIdx=0)` transition).
+    """
+    if step_idx is None:
+        return False
+    max_step = _int_field(state.get("max_step_idx"), -1)
+    cur_turn = _int_field(state.get("turn_seq"))
+    if step_idx > max_step or (
+        bind_equal
+        and step_idx == max_step
+        and _int_field(state.get("max_step_turn_seq"), -1) != cur_turn
+    ):
+        state["max_step_idx"] = step_idx
+        state["max_step_turn_seq"] = cur_turn
+        return True
+    return False
+
+
+def _record_max_invocation(state: dict[str, Any], inv_num: int | None, *, bind_equal: bool = False) -> bool:
+    """Advance `max_invocation_num`, binding it to the owning `turn_seq` when it changes."""
+    if inv_num is None:
+        return False
+    max_inv = _int_field(state.get("max_invocation_num"), -1)
+    cur_turn = _int_field(state.get("turn_seq"))
+    if inv_num > max_inv or (
+        bind_equal
+        and inv_num == max_inv
+        and _int_field(state.get("max_invocation_turn_seq"), -1) != cur_turn
+    ):
+        state["max_invocation_num"] = inv_num
+        state["max_invocation_turn_seq"] = cur_turn
+        return True
+    return False
+
+
+def _record_bound_seqs(state: dict[str, Any], inv_num: int | None, step_idx: int | None) -> bool:
+    """Advance the prompt-bound sequence high-water marks (monotonic max, never lowered).
+
+    Only prompt-carrying events call this, so a text-less sibling that advances the live
+    monotonic counters can never masquerade as a bound turn's own sequence floor.
+    """
+    advanced = False
+    if step_idx is not None and step_idx > _int_field(state.get("bound_max_step"), -1):
+        state["bound_max_step"] = step_idx
+        advanced = True
+    if inv_num is not None and inv_num > _int_field(state.get("bound_max_inv"), -1):
+        state["bound_max_inv"] = inv_num
+        advanced = True
+    return advanced
+
+
+def _is_stale_seq(
+    state: dict[str, Any],
+    inv_num: int | None,
+    step_idx: int | None,
+    *,
+    allow_completed_retry: bool = False,
+) -> bool:
+    """Staleness for sequence numbers bound to the turn that first published them.
+
+    An equal sequence number is a replay of the turn that owns it: it may only re-enter that
+    still-open same turn. A different turn bound the counter means the event belongs to a
+    previous turn and must never reactivate / switch the current one.
+    """
+    cur_turn = _int_field(state.get("turn_seq"))
+    if state.get("turn_completed") is not True and not _exceeds_turn_floors(state, inv_num, step_idx):
+        # Every provided sequence number is at or below a PRIOR turn's floor: the event belongs to
+        # that earlier turn, even when a legacy session never bound the live counter to its owner.
+        return True
+    completed_block = state.get("turn_completed") is True and not allow_completed_retry
+    if inv_num is not None:
+        max_inv = _int_field(state.get("max_invocation_num"), -1)
+        if inv_num < max_inv or (
+            inv_num == max_inv
+            and (
+                completed_block
+                or _int_field(state.get("max_invocation_turn_seq"), -1) != cur_turn
+            )
+        ):
+            return True
+    if step_idx is not None:
+        max_step = _int_field(state.get("max_step_idx"), -1)
+        if step_idx < max_step or (
+            step_idx == max_step
+            and (
+                completed_block
+                or _int_field(state.get("max_step_turn_seq"), -1) != cur_turn
+            )
+        ):
+            return True
+    return False
+
+
+def _exceeds_completed_floors(
+    state: dict[str, Any],
+    inv_num: int | None,
+    step_idx: int | None,
+) -> bool:
+    """True when an event's sequences are newer than the finished turn's snapshotted floors."""
+    inv_floor = _int_field(state.get("completed_max_inv"), -1)
+    step_floor = _int_field(state.get("completed_max_step"), -1)
+    if state.get("turn_completed") is True:
+        # While the turn is still completed, its own `bound_max_*` belongs to the finished turn
+        # too (text-less siblings of the next turn never mutate `bound_max_*`): a same-hash Stop
+        # retry may have published a newer prompt-bound sequence before `completed_max_*` caught
+        # up, and that retired sequence must never reopen the finished turn.
+        # IMPORTANT: only fold while `turn_completed is True`, so open-turn callers such as
+        # `completed_to_next_turn_bind` still compare against the finished prior turn's floors,
+        # never the newly opened next turn's `bound_max_*`.
+        inv_floor = max(inv_floor, _int_field(state.get("bound_max_inv"), -1))
+        step_floor = max(step_floor, _int_field(state.get("bound_max_step"), -1))
+    if inv_num is not None and inv_num <= inv_floor:
+        return False
+    if step_idx is not None and step_idx <= step_floor:
+        return False
+    return True
+
+
+def _exceeds_bound_floors(
+    state: dict[str, Any],
+    inv_num: int | None,
+    step_idx: int | None,
+) -> bool:
+    """True when every provided sequence number strictly exceeds the prompt-bound floors."""
+    if inv_num is not None and inv_num <= _int_field(state.get("bound_max_inv"), -1):
+        return False
+    if step_idx is not None and step_idx <= _int_field(state.get("bound_max_step"), -1):
+        return False
+    return True
+
+
+def _exceeds_turn_floors(
+    state: dict[str, Any],
+    inv_num: int | None,
+    step_idx: int | None,
+) -> bool:
+    """True when every provided sequence number strictly exceeds the PRIOR turn's floors."""
+    if inv_num is not None and inv_num <= _int_field(state.get("turn_prev_max_inv"), -1):
+        return False
+    if step_idx is not None and step_idx <= _int_field(state.get("turn_prev_max_step"), -1):
+        return False
+    return True
+
+
+def _is_open_turn_advancing_seq(
+    state: dict[str, Any],
+    inv_num: int | None,
+    step_idx: int | None,
+) -> bool:
+    """True when a stale-by-live-counter text-less event still advances the OPEN turn.
+
+    A text-less sibling may race ahead in one dimension (`read_file(None, 8)`) and make that
+    turn's own later sequenced sibling (`read_file(6, 7)`) look stale in the other. Above every
+    PRIOR turn's floor and strictly advancing at least ONE live counter, it still belongs to the
+    open turn: its advancing counter must be published instead of dropped. A completed turn is
+    never recovered here (its `completed_max_*` floors fence it), so a stale out-of-order Stop
+    behind a peer's newer step can never prematurely mark the turn completed.
+    """
+    if state.get("turn_completed") is True:
+        return False
+    if inv_num is None and step_idx is None:
+        return False
+    if not _exceeds_turn_floors(state, inv_num, step_idx):
+        return False
+    return (
+        inv_num is not None and inv_num > _int_field(state.get("max_invocation_num"), -1)
+    ) or (
+        step_idx is not None and step_idx > _int_field(state.get("max_step_idx"), -1)
+    )
+
+
+def _is_open_turn_advancing_bound_seq(
+    state: dict[str, Any],
+    inv_num: int | None,
+    step_idx: int | None,
+) -> bool:
+    """True when an out-of-order same-hash event still advances the still-open turn.
+
+    The event must be above every PRIOR turn's floor and strictly advance at least ONE live or
+    PROMPT-BOUND sequence dimension. A completed turn is never recovered here: a delayed same-hash
+    Stop/replay behind a same-turn sibling's newer counter must stay stale (`ignored_stale=True`)
+    instead of prematurely consuming the still-open turn.
+    """
+    if state.get("turn_completed") is True:
+        return False
+    if inv_num is None and step_idx is None:
+        return False
+    if not _exceeds_turn_floors(state, inv_num, step_idx):
+        return False
+    return (
+        (inv_num is not None and inv_num > _int_field(state.get("bound_max_inv"), -1))
+        or (step_idx is not None and step_idx > _int_field(state.get("bound_max_step"), -1))
+        or (inv_num is not None and inv_num > _int_field(state.get("max_invocation_num"), -1))
+        or (step_idx is not None and step_idx > _int_field(state.get("max_step_idx"), -1))
+    )
+
+
+def _transfer_post_completion_counters(
+    state: dict[str, Any], from_turn_seq: int, to_turn_seq: int
+) -> None:
+    """Re-tag sibling counters bumped after `from_turn_seq` completed so `to_turn_seq` owns them."""
+    if (
+        _int_field(state.get("max_step_idx"), -1) > _int_field(state.get("completed_max_step"), -1)
+        and _int_field(state.get("max_step_turn_seq"), -1) == from_turn_seq
+    ):
+        state["max_step_turn_seq"] = to_turn_seq
+    if (
+        _int_field(state.get("max_invocation_num"), -1) > _int_field(state.get("completed_max_inv"), -1)
+        and _int_field(state.get("max_invocation_turn_seq"), -1) == from_turn_seq
+    ):
+        state["max_invocation_turn_seq"] = to_turn_seq
+
+
+def _advance_completed_turn_seq(
+    state: dict[str, Any],
+    inv_num: int | None,
+    step_idx: int | None,
+) -> bool:
+    """Record a completed turn's newer sequence metadata atomically (both-or-neither).
+
+    BOTH sequence numbers are validated before EITHER monotonic counter is mutated, so a mixed
+    stale event (newer `stepIdx` but replayed `invocationNum`) can never half-advance state.
+    A post-completion out-of-order sibling (`(6, 7)` behind a `step=8` sibling) may still advance
+    the dimension it strictly exceeds, but only above this finished turn's snapshotted
+    `completed_max_*` floors (never the racing live counters): any `<= completed_max_*` replay or
+    non-advancing duplicate stays a no-op.
+    """
+    if state.get("turn_completed") is True and (inv_num is not None or step_idx is not None):
+        if not _exceeds_completed_floors(state, inv_num, step_idx):
+            return False
+        inv_advances = inv_num is not None and inv_num > _int_field(
+            state.get("max_invocation_num"), -1
+        )
+        step_advances = step_idx is not None and step_idx > _int_field(
+            state.get("max_step_idx"), -1
+        )
+        if not (inv_advances or step_advances):
+            return False
+        advanced = _record_max_step(state, step_idx)
+        return _record_max_invocation(state, inv_num) or advanced
+    if _is_stale_seq(state, inv_num, step_idx):
+        return False
+    advanced = _record_max_step(state, step_idx)
+    return _record_max_invocation(state, inv_num) or advanced
+
+
+def _sync_existing_session_passthrough(payload: dict[str, Any]) -> None:
+    """Sync turn/step state on an existing session without creating files or running git."""
+    conversation_id = payload.get("conversationId")
+    if not isinstance(conversation_id, str) or not conversation_id.strip():
+        return
+    step_idx = _step_idx(payload)
+    inv_num = _invocation_num(payload)
+    raw_input = _extract_user_input(payload)
+    if step_idx is None and inv_num is None and raw_input is None:
+        return
+    with suppress(OSError, ValueError):
+        session_path = _session_path(payload, resolve_paths().data_dir)
+        if session_path is None or not session_path.exists():
+            return
+        with _session_lock(session_path):
+            state = _read_session(session_path)
+            if raw_input is None and state.get("turn_completed") is True:
+                if _advance_completed_turn_seq(state, inv_num, step_idx):
+                    _write_session(session_path, state)
+                return
+            synced, _, ignored_stale = _sync_explicit_turn_state(
+                state,
+                payload,
+                allow_late_event=True,
+                allow_turn_switch=False,
+                consume_completed=False,
+            )
+            if not ignored_stale and synced:
+                _write_session(session_path, state)
+
+
+def _turn_needs_baseline_snapshot(state: dict[str, Any], payload: dict[str, Any]) -> bool:
+    """True when a *new* explicit turn follows an earlier turn and needs a fresh dirty baseline."""
+    raw_input = _extract_user_input(payload)
+    if raw_input is None or not _has_explicit_oh_bros_command(raw_input):
+        return False
+    turn_hash = _turn_hash(raw_input)
+    is_new_turn = turn_hash != state.get("explicit_turn_hash") or state.get("turn_completed") is True
+    has_prior_turn = (
+        state.get("explicit_turn_hash") is not None
+        or state.get("turn_completed") is True
+        or _int_field(state.get("completed_seq")) > 0
+    )
+    return bool(is_new_turn and has_prior_turn)
+
+
+def _mark_turn_completed(state: dict[str, Any]) -> bool:
+    """Mark a cleanly finished turn so a consecutive identical prompt starts a fresh turn.
+
+    `completed_seq` is a monotonic completion generation: every completed `allow` bumps it,
+    even when the turn was already marked complete, so an overlapping Stop can detect that a
+    peer finished the turn after this Stop snapshotted it.
+    """
+    state["completed_seq"] = _int_field(state.get("completed_seq")) + 1
+    state["dispatch_activated"] = False
+    if state.get("turn_completed") is True:
+        return False
+    # Snapshot only on `False -> True`: duplicate Stops/sibling events never overwrite these floors.
+    state["completed_max_step"] = _int_field(state.get("max_step_idx"), -1)
+    state["completed_max_inv"] = _int_field(state.get("max_invocation_num"), -1)
+    # A finished turn's final sequences are also its prompt-bound high-water marks: a later prompt
+    # must be strictly newer than everything this turn published, not just its last prompt.
+    state["bound_max_step"] = max(
+        _int_field(state.get("bound_max_step"), -1), state["completed_max_step"]
+    )
+    state["bound_max_inv"] = max(
+        _int_field(state.get("bound_max_inv"), -1), state["completed_max_inv"]
+    )
+    state["turn_completed"] = True
+    return True
+
+
+def _is_current_dispatch_prompt(
+    state: dict[str, Any],
+    inv_num: int | None,
+    step_idx: int | None,
+    pending_input: str | None,
+) -> bool:
+    """True when a prompt-carrying event is newer than every PRIOR turn of an unbound dispatch.
+
+    Same-turn siblings may advance the live monotonic counters past the prompt's own sequence
+    number, so the dispatch turn records the counters published by the *previous* turns as floors.
+    Text-less events and cross-turn replays (`<= dispatch_prev_max_*`) are never the prompt.
+    """
+    if (
+        pending_input is None
+        or state.get("dispatch_activated") is not True
+        or state.get("turn_completed") is True
+        or (inv_num is None and step_idx is None)
+    ):
+        return False
+    if inv_num is not None and inv_num <= _int_field(state.get("dispatch_prev_max_inv"), -1):
+        return False
+    if step_idx is not None and step_idx <= _int_field(state.get("dispatch_prev_max_step"), -1):
+        return False
+    return True
+
+
+def _is_virgin_session(state: dict[str, Any]) -> bool:
+    """True before ANY turn has bound or completed.
+
+    The initial text-less `SessionStart` may be followed by out-of-order text-less sibling
+    events that advance the live counters before Turn 1's first prompt. Only a genuinely
+    virgin session may ignore those counters: once a turn binds (or a Stop completes one), the
+    same counters become strict replay floors.
+    """
+    return (
+        _int_field(state.get("turn_seq")) == 0
+        and _int_field(state.get("completed_seq")) == 0
+        and state.get("turn_completed") is not True
+        and state.get("explicit_turn_hash") is None
+        and state.get("prev_turn_hash") is None
+        and not state.get("recent_turn_hashes")
+    )
+
+
+def _is_stale_invocation(
+    state: dict[str, Any],
+    inv_num: int | None,
+    pending_input: str | None,
+    step_idx: int | None = None,
+) -> bool:
+    if _is_current_dispatch_prompt(state, inv_num, step_idx, pending_input):
+        # A prompt-carrying event that is strictly newer than every PRIOR turn binds its own
+        # unbound dispatch turn even when a same-turn sibling already advanced the live counters.
+        return False
+    if pending_input is not None and _is_virgin_session(state):
+        # Virgin session (no turn has ever bound or completed): an out-of-order text-less
+        # sibling tool event arriving before Turn 1's first PreInvocation must never lock out
+        # Turn 1's prompt delivery. Live monotonic counters stay preserved when Turn 1 binds.
+        return False
+    if (
+        state.get("turn_completed") is True
+        and pending_input is not None
+        and (inv_num is not None or step_idx is not None)
+    ):
+        # Only the finished turn's FINAL floors fence a completed turn: a text-less sibling of
+        # the next turn arriving before PreInvocation must not lock out the next turn's prompt.
+        return not _exceeds_completed_floors(state, inv_num, step_idx)
+    if state.get("turn_completed") is not True and not _exceeds_turn_floors(state, inv_num, step_idx):
+        # Same prior-turn floor rule as `_is_stale_seq`: a mixed replay may never look fresh.
+        return True
+    if pending_input is None and _is_open_turn_advancing_seq(state, inv_num, step_idx):
+        # Still-open current turn's own text-less PreInvocation arriving out of order behind a
+        # same-turn sibling: above prior-turn floors and strictly advances a live counter.
+        return False
+    if (
+        pending_input is not None
+        and state.get("explicit_turn_hash") is not None
+        and _turn_hash(pending_input) == state.get("explicit_turn_hash")
+        and _is_open_turn_advancing_bound_seq(state, inv_num, step_idx)
+    ):
+        # Still-open current turn's own PreInvocation arriving out of order behind a same-turn
+        # sibling (e.g. `read_file(None, 8)` before `PreInvocation(B, 6, 7)`): above prior-turn
+        # floors and advances live/bound sequence evidence, so record it identically to passthrough.
+        return False
+    if (
+        state.get("turn_completed") is not True
+        and pending_input is not None
+        and (inv_num is not None or step_idx is not None)
+        and state.get("explicit_turn_hash") is not None
+        and _turn_hash(pending_input) != state.get("explicit_turn_hash")
+        and (
+            _has_explicit_oh_bros_command(pending_input)
+            or (
+                (
+                    (inv_num is not None and _int_field(state.get("bound_max_inv"), -1) >= 0)
+                    or (step_idx is not None and _int_field(state.get("bound_max_step"), -1) >= 0)
+                    or (
+                        inv_num is not None
+                        and _int_field(state.get("max_invocation_num"), -1) >= 0
+                        and inv_num > _int_field(state.get("max_invocation_num"), -1)
+                    )
+                    or (
+                        step_idx is not None
+                        and _int_field(state.get("max_step_idx"), -1) >= 0
+                        and step_idx > _int_field(state.get("max_step_idx"), -1)
+                    )
+                )
+                and (
+                    inv_num >= _int_field(state.get("max_invocation_num"), -1)
+                    if inv_num is not None
+                    else (
+                        step_idx is not None
+                        and step_idx >= _int_field(state.get("max_step_idx"), -1)
+                    )
+                )
+            )
+        )
+        and _exceeds_bound_floors(state, inv_num, step_idx)
+    ):
+        # A genuinely newer distinct prompt outranks the LIVE counters: they may have been
+        # advanced by an out-of-order text-less sibling of the cancelled turn (which the new turn
+        # now owns). `_exceeds_bound_floors` already proves every provided sequence is STRICTLY
+        # newer than the prompt-bound floors, so a normal prompt carrying a sequence number that
+        # strictly advances an already-recorded live counter also qualifies even when Turn 1 never
+        # published a bound floor; a prompt merely at/above the live counter still needs a
+        # prompt-bound floor in a provided dimension. The bound-floor test is deliberately
+        # symmetric and bound by the PROVIDED
+        # dimensions: an omitted dimension can never lend its bound floor to the other. A delayed
+        # normal turn at/below those floors stays rejected and can never exploit a
+        # sibling-advanced live counter. A normal prompt whose provided counter is BELOW the live
+        # counter is a replay even when it exceeds the bound floors: only the turn owner may
+        # publish that counter, so it cannot open a new turn.
+        return False
+    if step_idx is not None:
+        max_step = _int_field(state.get("max_step_idx"), -1)
+        if step_idx < max_step:
+            return True
+        if step_idx == max_step and (
+            state.get("turn_completed") is True
+            or (state.get("dispatch_activated") is True and pending_input is None)
+            or _int_field(state.get("max_step_turn_seq"), -1) != _int_field(state.get("turn_seq"))
+            or (
+                pending_input is not None
+                and state.get("explicit_turn_hash") is not None
+                and _turn_hash(pending_input) != state.get("explicit_turn_hash")
+            )
+        ):
+            return True
+    if inv_num is None:
+        return False
+    max_inv = _int_field(state.get("max_invocation_num"), -1)
+    if inv_num < max_inv:
+        return True
+    if inv_num == max_inv:
+        # Equal invocationNum is a duplicate/replay of an already-recorded invocation.
+        # It may only re-enter the same still-open bound turn; it must never consume a
+        # completed turn, switch away from another bound turn, or steal an unbound dispatch.
+        # A same-turn `PreInvocation` carrying its prompt IS that dispatch turn's first prompt
+        # delivery (the counters are already bound to this turn), so only a text-less replay
+        # may be rejected here.
+        if state.get("turn_completed") is True or (
+            state.get("dispatch_activated") is True and pending_input is None
+        ):
+            return True
+        if _int_field(state.get("max_invocation_turn_seq"), -1) != _int_field(state.get("turn_seq")):
+            # The counter is owned by a previous turn: this is a cross-turn replay, not a
+            # still-open same-turn duplicate.
+            return True
+        current_hash = state.get("explicit_turn_hash")
+        if (
+            pending_input is not None
+            and current_hash is not None
+            and _turn_hash(pending_input) != current_hash
+        ):
+            return True
+    return False
+
+
+def _sync_explicit_turn_state(
+    state: dict[str, Any],
+    payload: dict[str, Any],
+    *,
+    allow_late_event: bool = False,
+    consume_completed: bool = False,
+    allow_turn_switch: bool = True,
+    allow_completed_retry: bool = False,
+    allow_rebind_archived: bool = False,
+    check_seq: bool = True,
+) -> tuple[bool, bool, bool]:
+    """Bind persisted state to the payload's current user turn.
+
+    Returns `(changed, needs_baseline_snapshot, ignored_stale)`. Turn-local edit counters are reset
+    on every new explicit turn (and on explicit <-> non-explicit transitions) so edits from one turn
+    can never leak into the next. `needs_baseline_snapshot` is True whenever a new explicit turn
+    follows an earlier turn and therefore needs a fresh out-of-lock `preexisting_dirty` snapshot.
+
+    `allow_late_event` is used by PostToolUse/Stop: an event carrying an older step index or a
+    superseded turn hash is stale and must never resurrect that turn. `consume_completed` is True
+    only for SessionStart/PreInvocation, where an identical prompt after a clean Stop is a genuinely
+    new turn; a completed turn's delayed PostToolUse/duplicate Stop must not consume that state.
+    `allow_turn_switch=False` (Stop only) forbids an event from replacing an already-tracked turn:
+    Stop never starts a brand-new user turn, even after the prior hash fell out of the bounded
+    superseded-turn history. `allow_completed_retry=True` (Stop only) lets a same-hash Stop
+    re-enter an already-completed turn so Phase 2 can re-check post-review dirty fingerprints;
+    PostToolUse keeps the default and still treats such events as stale without touching state.
+    `allow_rebind_archived=True` (strictly newer invocations only) lets a genuinely newer event
+    rebind a prompt still in the superseded-turn history; otherwise a replay must never steal the
+    live text-less dispatch binding. `check_seq=False` (the Phase 3 activation commit only) skips
+    ONLY the sequence staleness early returns: a sibling event in this same still-open turn may
+    legitimately advance the monotonic counters while the out-of-lock baseline scan runs. Every
+    hash/archived/turn-switch/completed check still applies.
+
+    Independently of those flags, ANY prompt-carrying event satisfying `_is_current_dispatch_prompt`
+    is that still-open unbound dispatch turn's own prompt delivery: it auto-binds the dispatch even
+    across `_sync_existing_session_passthrough`, `_current_turn_is_explicit`, `handle_session_start`,
+    `handle_post_tool`, and `handle_stop`, even when a same-turn sibling advanced the live counters
+    past its own sequence numbers or its hash was archived in a prior finished turn. Replays with
+    old (`<= dispatch_prev_max_*`) or missing sequence numbers remain strictly rejected.
+    """
+    raw_input = _extract_user_input(payload)
+    step_idx = _step_idx(payload)
+    inv_num = _invocation_num(payload)
+    if raw_input is None:
+        # Text-less events still carry sequence ordering. A late PostToolUse/Stop with an older
+        # (or cross-turn equal) stepIdx/invocationNum is stale even without user text; a strictly
+        # newer sequence number advances the monotonic counters bound to this turn.
+        if allow_late_event and check_seq and _is_stale_seq(
+            state, inv_num, step_idx, allow_completed_retry=allow_completed_retry
+        ):
+            if not allow_completed_retry and _is_open_turn_advancing_seq(state, inv_num, step_idx):
+                # A text-less sibling may race one dimension ahead and make this turn's own later
+                # sequenced sibling look stale in the other. It is still above every PRIOR turn's
+                # floor and strictly advances a LIVE counter, so publish that counter (NEVER the
+                # prompt-bound floors: no prompt carried it) instead of dropping it.
+                changed = _record_max_step(state, step_idx)
+                changed = _record_max_invocation(state, inv_num) or changed
+                return changed, False, False
+            return False, False, True
+        changed = _record_max_step(state, step_idx)
+        changed = _record_max_invocation(state, inv_num) or changed
+        return changed, False, False
+    is_dispatch_prompt = _is_current_dispatch_prompt(state, inv_num, step_idx, raw_input)
+    is_virgin_prompt = _is_virgin_session(state)
+    # A late Stop that binds the first prompt of an unbound dispatch/virgin turn must NOT also
+    # complete that still-open turn when the prompt's own sequences trail newer text-less live
+    # counters: binding and completion are separate decisions. Computed before any mutation.
+    stale_stop_behind_live = bool(
+        allow_late_event
+        and allow_completed_retry
+        and check_seq
+        and (is_dispatch_prompt or is_virgin_prompt)
+        and (
+            (inv_num is not None and inv_num < _int_field(state.get("max_invocation_num"), -1))
+            or (step_idx is not None and step_idx < _int_field(state.get("max_step_idx"), -1))
+        )
+    )
+    effective_rebind_archived = allow_rebind_archived or is_dispatch_prompt
+    effective_check_seq = check_seq and not is_dispatch_prompt and not is_virgin_prompt
+    turn_hash = _turn_hash(raw_input)
+    current_hash = state.get("explicit_turn_hash")
+    raw_recent = state.get("recent_turn_hashes")
+    recent_hashes = [h for h in raw_recent if isinstance(h, str)] if isinstance(raw_recent, list) else []
+    legacy_prev = state.get("prev_turn_hash")
+    if (
+        isinstance(legacy_prev, str)
+        and legacy_prev != current_hash
+        and legacy_prev not in recent_hashes
+    ):
+        # Migrate the single-hash era into the bounded superseded-turn history. The currently
+        # bound hash must never be resurrected as a superseded turn.
+        recent_hashes.append(legacy_prev)
+    if allow_late_event:
+        if effective_check_seq and _is_stale_seq(
+            state,
+            inv_num,
+            step_idx,
+            allow_completed_retry=bool(allow_completed_retry and turn_hash == current_hash),
+        ):
+            # An older step/invocation, an equal sequence number owned by another turn, or a
+            # replay of an already-completed turn must never reopen the current turn.
+            if (
+                not allow_completed_retry
+                and turn_hash == current_hash
+                and _is_open_turn_advancing_bound_seq(state, inv_num, step_idx)
+            ):
+                # The still-open current turn's own prompt event is merely out of order in one
+                # dimension (a text-less sibling raced ahead in the other). It is not a replay:
+                # its sequences are above every PRIOR turn's floors and strictly advance a LIVE or
+                # PROMPT-BOUND counter, so publish them as prompt-bound high-water marks. A stale
+                # same-hash Stop retry (`allow_completed_retry`) or a non-advancing replay must
+                # never reach here: completing the turn is the Stop handler's decision, not this
+                # recovery's.
+                changed = _record_max_step(state, step_idx)
+                changed = _record_max_invocation(state, inv_num) or changed
+                changed = _record_bound_seqs(state, inv_num, step_idx) or changed
+                return changed, False, False
+            return False, False, True
+        if (
+            turn_hash != current_hash
+            and turn_hash in recent_hashes
+            and not (
+                effective_rebind_archived
+                and current_hash is None
+                and state.get("explicit_oh_bros") is True
+                and state.get("turn_completed") is not True
+                and state.get("dispatch_activated") is True
+            )
+        ):
+            # A delayed event from an archived finished turn must never reopen that turn or
+            # hijack a turn that a text-less live dispatch (`oh-bros exec`/managed invoke)
+            # just activated, even after that dispatch turn completes (`current_hash is None`).
+            # A strictly newer prompt for that still-open unbound dispatch (`allow_rebind_archived`)
+            # is exactly that dispatch's own prompt delivery, so it may reclaim the archived hash.
+            return False, False, True
+        if (
+            not consume_completed
+            and not allow_completed_retry
+            and state.get("turn_completed") is True
+            and turn_hash == current_hash
+        ):
+            # A delayed PostToolUse from a just-completed turn must never consume
+            # `turn_completed` or start a fresh turn of its own. Stop (allow_completed_retry)
+            # deliberately falls through so Phase 2 can detect post-review shell writes/reverts.
+            return False, False, True
+    if not allow_turn_switch and (
+        (current_hash is not None and turn_hash != current_hash)
+        or (state.get("turn_completed") is True and (not allow_completed_retry or current_hash is None))
+    ):
+        # Stop never legitimately opens a brand-new user turn over the already-tracked current
+        # one. Without this, a delayed Stop whose old hash fell out of the bounded 16-entry
+        # history could resurrect that turn after an arbitrary number of later turns. A late
+        # non-switching event (PostToolUse/SessionStart) can never reopen a completed turn
+        # either, even when `current_hash is None` or the hash has aged out of history.
+        return False, False, True
+
+    if turn_hash == current_hash and (
+        state.get("turn_completed") is not True or allow_completed_retry
+    ):
+        # The same turn stays bound. A Stop retry may re-enter a completed turn without
+        # consuming `turn_completed` or resetting any of its counters.
+        step_advanced = _record_max_step(state, step_idx)
+        inv_advanced = _record_max_invocation(state, inv_num)
+        changed = step_advanced or inv_advanced
+        if state.get("turn_completed") is True:
+            # A finished turn may only promote a sequence to its prompt-bound floors when this
+            # retry itself ADVANCED the live counter. A number already present there may have been
+            # published by a text-less sibling of the next turn (e.g. a paused `oh-bros exec` whose
+            # dispatch is waiting out of lock): retiring it here would fence that sibling out of its
+            # own dispatch. R45's exact scenario (live (4, 4), retry (4, 5)/(5, 4)) does advance.
+            changed = _record_bound_seqs(
+                state,
+                inv_num if inv_advanced else None,
+                step_idx if step_advanced else None,
+            ) or changed
+            # A completed turn's prompt-bound high-water marks are ALSO its finished-turn floors:
+            # `_mark_turn_completed` only snapshots on the first `False -> True`, so a same-hash
+            # Stop retry that advances `bound_max_*` must raise `completed_max_*` monotonically.
+            # Otherwise a delayed replay at the retired sequence (e.g. a step-only PreInvocation)
+            # would exceed the stale floor and reopen the finished turn, and the next turn would
+            # inherit too-low `turn_prev_max_*` floors. Text-less siblings of the next turn never
+            # reach this branch (they never mutate `bound_max_*`).
+            bound_step = _int_field(state.get("bound_max_step"), -1)
+            if bound_step > _int_field(state.get("completed_max_step"), -1):
+                state["completed_max_step"] = bound_step
+                changed = True
+            bound_inv = _int_field(state.get("bound_max_inv"), -1)
+            if bound_inv > _int_field(state.get("completed_max_inv"), -1):
+                state["completed_max_inv"] = bound_inv
+                changed = True
+        else:
+            changed = _record_bound_seqs(state, inv_num, step_idx) or changed
+        return changed, False, False
+
+    is_explicit = _has_explicit_oh_bros_command(raw_input)
+    if (
+        current_hash is None
+        and state.get("explicit_oh_bros") is True
+        and state.get("turn_completed") is not True
+        and state.get("dispatch_activated") is True
+    ):
+        if (
+            allow_late_event
+            and inv_num is None
+            and step_idx is None
+            and (
+                _int_field(state.get("dispatch_prev_max_step"), -1) >= 0
+                or _int_field(state.get("dispatch_prev_max_inv"), -1) >= 0
+                or _int_field(state.get("completed_seq")) > 0
+                or _int_field(state.get("turn_seq")) > 0
+            )
+        ):
+            # A late non-switching event with NO sequence numbers after an earlier turn can never
+            # prove it belongs to this unbound dispatch (even after its hash ages out of the bounded
+            # 16-entry history): only a sequenced same-turn event or PreInvocation may bind it.
+            return False, False, True
+        if turn_hash in recent_hashes and not effective_rebind_archived:
+            # A replayed event for an archived finished turn must never steal the live
+            # text-less dispatch binding (only a strictly newer invocation may rebind it).
+            return False, False, True
+        # A live text-less dispatch activated this turn before the host delivered its prompt.
+        # Bind that prompt to the dispatch and keep the turn explicit, preserving every tracked
+        # edit counter/baseline: the natural-language text is the dispatch turn, not a new turn.
+        state["explicit_turn_hash"] = turn_hash
+        state["dispatch_activated"] = False
+        if turn_hash in recent_hashes:
+            recent_hashes = [h for h in recent_hashes if h != turn_hash]
+            if state.get("prev_turn_hash") == turn_hash:
+                # The rebinding made `turn_hash` current again: a stale `prev_turn_hash` would
+                # re-inject it into the superseded history on the next `_read_session`.
+                state["prev_turn_hash"] = recent_hashes[-1] if recent_hashes else None
+        state["recent_turn_hashes"] = recent_hashes[-16:]
+        _record_max_step(state, step_idx)
+        _record_max_invocation(state, inv_num)
+        _record_bound_seqs(state, inv_num, step_idx)
+        return True, False, stale_stop_behind_live
+    had_prior_turn = (
+        current_hash is not None
+        or state.get("turn_completed") is True
+        or _int_field(state.get("completed_seq")) > 0
+    )
+    was_explicit = state.get("explicit_oh_bros") is True
+    if turn_hash != current_hash:
+        if isinstance(current_hash, str) and (not recent_hashes or recent_hashes[-1] != current_hash):
+            recent_hashes.append(current_hash)
+        state["prev_turn_hash"] = current_hash
+    if turn_hash in recent_hashes:
+        # A genuine re-invocation of an older prompt makes it active again, never stale.
+        recent_hashes = [h for h in recent_hashes if h != turn_hash]
+        if state.get("prev_turn_hash") == turn_hash:
+            # A stale `prev_turn_hash` would re-inject the now-current hash into the
+            # superseded history on the next `_read_session`.
+            state["prev_turn_hash"] = recent_hashes[-1] if recent_hashes else None
+    state["recent_turn_hashes"] = recent_hashes[-16:]
+    prev_turn_seq = _int_field(state.get("turn_seq"))
+    next_turn_seq = prev_turn_seq + 1
+    was_completed = state.get("turn_completed") is True
+    if not had_prior_turn and prev_turn_seq == 0:
+        # The virgin, unbound session published its initial sequence metadata before any turn
+        # existed (`turn_seq=0`, e.g. `SessionStart(stepIdx=0)`). The FIRST turn to bind (even a
+        # text-less-binding `PreToolUse`) inherits that ownership so its equal sequence numbers
+        # are still treated as owned by the live turn instead of a replay from `turn_seq=0`.
+        # Never transfer once a prior turn exists: a real later turn must not absorb old counters.
+        if _int_field(state.get("max_step_turn_seq"), -1) == 0:
+            state["max_step_turn_seq"] = next_turn_seq
+        if _int_field(state.get("max_invocation_turn_seq"), -1) == 0:
+            state["max_invocation_turn_seq"] = next_turn_seq
+    state["turn_seq"] = next_turn_seq
+    if was_completed:
+        _transfer_post_completion_counters(state, prev_turn_seq, next_turn_seq)
+    # Snapshot the PRIOR turn's floor for this newly opened turn: a same-turn sibling may later
+    # advance the live counters past this turn's own validated dispatch, and only these floors
+    # distinguish that live dispatch from a replay of the previous turn.
+    prior_live_step = _int_field(state.get("max_step_idx"), -1)
+    prior_live_inv = _int_field(state.get("max_invocation_num"), -1)
+    prior_bound_step = _int_field(state.get("bound_max_step"), -1)
+    prior_bound_inv = _int_field(state.get("bound_max_inv"), -1)
+    # Prior-turn floors are strictly monotonic. A later turn switch may LOWER the naive floor
+    # (e.g. the invocation dimension transfers a sibling while the step dimension is omitted, and
+    # `prior_bound_step` is older than the floor this same turn already published). Never regress:
+    # an event at a previously fenced step must stay rejected after any number of turn switches.
+    prev_floor_step = _int_field(state.get("turn_prev_max_step"), -1)
+    prev_floor_inv = _int_field(state.get("turn_prev_max_inv"), -1)
+    if not had_prior_turn and prev_turn_seq == 0:
+        state["turn_prev_max_step"] = -1
+        state["turn_prev_max_inv"] = -1
+    elif was_completed:
+        state["turn_prev_max_step"] = max(
+            prev_floor_step, _int_field(state.get("completed_max_step"), -1)
+        )
+        state["turn_prev_max_inv"] = max(
+            prev_floor_inv, _int_field(state.get("completed_max_inv"), -1)
+        )
+    else:
+        # The previous turn was cancelled without a Stop: its live counters are the floor. A new
+        # turn that publishes explicit sequence numbers also proves every LOWER number belongs to
+        # a previous turn, even when no event ever recorded it (a dispatch delayed in transport).
+        # An out-of-order text-less sibling of the cancelled turn may have raced ahead (`bound <
+        # seq < live`): that sibling belongs to the NEW turn, so the prompt's own predecessor -
+        # not the sibling's number - is the prior floor, and the new turn owns the sibling counter.
+        # The prompt may omit one sequence dimension entirely while that sibling advanced BOTH:
+        # the transferred dimension proves the omitted one also belongs to this NEW turn.
+        step_transferred = step_idx is not None and prior_bound_step < step_idx <= prior_live_step
+        inv_transferred = inv_num is not None and prior_bound_inv < inv_num <= prior_live_inv
+        if step_transferred and step_idx is not None:
+            state["turn_prev_max_step"] = max(prev_floor_step, prior_bound_step, step_idx - 1)
+            if _int_field(state.get("max_step_turn_seq"), -1) == prev_turn_seq:
+                state["max_step_turn_seq"] = next_turn_seq
+        elif inv_transferred and step_idx is None and prior_live_step > prior_bound_step:
+            # The prompt omits the step dimension, but the sibling advanced it past the bound
+            # floor; the sibling's transferred invocation proves that step belongs to the NEW turn.
+            state["turn_prev_max_step"] = max(prev_floor_step, prior_bound_step)
+            if _int_field(state.get("max_step_turn_seq"), -1) == prev_turn_seq:
+                state["max_step_turn_seq"] = next_turn_seq
+        else:
+            state["turn_prev_max_step"] = (
+                max(prev_floor_step, prior_live_step, step_idx - 1)
+                if step_idx is not None
+                else max(prev_floor_step, prior_live_step)
+            )
+        if inv_transferred and inv_num is not None:
+            state["turn_prev_max_inv"] = max(prev_floor_inv, prior_bound_inv, inv_num - 1)
+            if _int_field(state.get("max_invocation_turn_seq"), -1) == prev_turn_seq:
+                state["max_invocation_turn_seq"] = next_turn_seq
+        elif step_transferred and inv_num is None and prior_live_inv > prior_bound_inv:
+            # Symmetric omitted dimension: the transferred step proves the sibling's invocation
+            # also belongs to the NEW turn, so it is not the cancelled turn's prior floor.
+            state["turn_prev_max_inv"] = max(prev_floor_inv, prior_bound_inv)
+            if _int_field(state.get("max_invocation_turn_seq"), -1) == prev_turn_seq:
+                state["max_invocation_turn_seq"] = next_turn_seq
+        else:
+            state["turn_prev_max_inv"] = (
+                max(prev_floor_inv, prior_live_inv, inv_num - 1)
+                if inv_num is not None
+                else max(prev_floor_inv, prior_live_inv)
+            )
+    # A genuinely new turn now owns any equal sequence number a previous turn published (e.g.
+    # `SessionStart(stepIdx=0)` -> the first `PreInvocation(stepIdx=0)` opens `turn_seq=1`).
+    _record_max_step(state, step_idx, bind_equal=True)
+    _record_max_invocation(state, inv_num, bind_equal=True)
+    _record_bound_seqs(state, inv_num, step_idx)
+    state["turn_completed"] = False
+    state["explicit_turn_hash"] = turn_hash
+    state["explicit_oh_bros"] = is_explicit
+    state["turn_started_at"] = _utc_now_iso()
+    if is_explicit:
+        state["explicit_ever"] = True
+    if had_prior_turn and (is_explicit != was_explicit or is_explicit):
+        state["core_files"] = []
+        state["edit_workspaces"] = []
+        state["seen_dirty_fingerprints"] = {}
+        state["reminded_delegate"] = False
+        state["stop_review_blocks"] = 0
+        state["reminded_stop_review"] = False
+        state["last_edit_at"] = None
+    return True, bool(had_prior_turn and is_explicit), stale_stop_behind_live
 
 
 def _normalize_root(path: str) -> str:
@@ -284,6 +1776,437 @@ def _load_session(path: Path, workspace_root: str | None) -> dict[str, Any]:
     elif not path.exists():
         _write_session(path, state)
     return state
+
+
+def _activate_explicit_session(
+    payload: dict[str, Any], *, expected_task_workspace: str | None = None
+) -> None:
+    """Best-effort: a real managed Oh-Bros execution (exec/invoke) opts this conversation in."""
+    conversation_id = payload.get("conversationId")
+    if not isinstance(conversation_id, str) or not conversation_id.strip():
+        return
+    inv_num = _invocation_num(payload)
+    step_idx = _step_idx(payload)
+    with suppress(OSError, ValueError):
+        paths = resolve_paths()
+        session_path = _session_path(payload, paths.data_dir)
+        if session_path is None:
+            return
+
+        ws_root: str | None = None
+        pre_turn_seq = 0
+        pre_edit_seq = 0
+        initial_edit_seq = 0
+        pre_completed_seq = 0
+        pre_turn_completed = False
+        pre_completed_max_step = -1
+        pre_completed_max_inv = -1
+        with _session_lock(session_path):
+            state = _load_session(session_path, _workspace_root(payload))
+            session_ws = state.get("workspace_root")
+            if (
+                expected_task_workspace is not None
+                and isinstance(session_ws, str)
+                and session_ws
+                and _normalize_root(session_ws) != expected_task_workspace
+            ):
+                # The session is bound to another workspace: never activate a cross-repo task.
+                return
+            raw_input = _extract_user_input(payload)
+            binding_unbound_peer = _is_current_dispatch_prompt(state, inv_num, step_idx, raw_input)
+            same_open_turn_dispatch = False
+            if state.get("turn_completed") is True:
+                # Symmetric with Phase 3: only the finished turn's FINAL floors fence a completed
+                # turn, so a same-turn sibling may bump the live counters past this dispatch's.
+                if not _exceeds_completed_floors(state, inv_num, step_idx):
+                    return
+            else:
+                # A validated dispatch for this still-open turn stays live even when a same-turn
+                # sibling advanced the live counters past it; only prior-turn floors fence it.
+                same_open_turn_dispatch = (
+                    (inv_num is not None or step_idx is not None)
+                    and _exceeds_turn_floors(state, inv_num, step_idx)
+                )
+                if (
+                    not binding_unbound_peer
+                    and not same_open_turn_dispatch
+                    and _is_stale_seq(state, inv_num, step_idx)
+                ):
+                    # A dispatch replayed from an older still-open turn must never reopen this one.
+                    # The live unbound dispatch's own prompt stays valid even after a same-turn
+                    # sibling advanced the live counters past the prompt's own sequence numbers.
+                    return
+            opening_new_text_turn = (
+                state.get("turn_completed") is True
+                and raw_input is not None
+                and (inv_num is not None or step_idx is not None)
+                and _exceeds_completed_floors(state, inv_num, step_idx)
+            )
+            _, _, ignored_stale = _sync_explicit_turn_state(
+                deepcopy(state),
+                payload,
+                allow_late_event=not opening_new_text_turn,
+                allow_turn_switch=opening_new_text_turn,
+                consume_completed=opening_new_text_turn,
+                allow_rebind_archived=binding_unbound_peer,
+                check_seq=not (
+                    binding_unbound_peer
+                    or same_open_turn_dispatch
+                    or (state.get("turn_completed") is True and not opening_new_text_turn)
+                ),
+            )
+            if ignored_stale:
+                return
+            needs_activation = state.get("explicit_oh_bros") is not True or state.get("turn_completed") is True
+            if not needs_activation:
+                synced, _, ignored_stale = _sync_explicit_turn_state(
+                    state,
+                    payload,
+                    allow_late_event=True,
+                    allow_turn_switch=False,
+                    consume_completed=False,
+                    allow_rebind_archived=binding_unbound_peer,
+                    check_seq=not (binding_unbound_peer or same_open_turn_dispatch),
+                )
+                if _record_max_invocation(state, inv_num):
+                    synced = True
+                if not ignored_stale and synced:
+                    _write_session(session_path, state)
+                return
+            pre_turn_seq = _int_field(state.get("turn_seq"))
+            pre_edit_seq = _int_field(state.get("edit_seq"))
+            initial_edit_seq = pre_edit_seq
+            pre_completed_seq = _int_field(state.get("completed_seq"))
+            pre_turn_completed = state.get("turn_completed") is True
+            pre_completed_max_step = _int_field(state.get("completed_max_step"), -1)
+            pre_completed_max_inv = _int_field(state.get("completed_max_inv"), -1)
+            pre_had_hash = state.get("explicit_turn_hash") is not None
+            raw_ws_root = state.get("workspace_root")
+            ws_root = raw_ws_root if isinstance(raw_ws_root, str) and raw_ws_root else None
+            # A dispatch that pauses in Phase 2 must still publish its validated sequence numbers,
+            # including on a brand-new `turn_seq == 0` session: a later `PreInvocation` inherits
+            # them, its `_mark_turn_completed` snapshots them into `completed_max_*`, and the
+            # following dispatch turn snapshots those floors, so a duplicate/delayed re-delivery can
+            # never hijack a newer turn. Turn 1 may complete while still at `turn_seq == 0` (a
+            # text-less live exec binds its prompt without bumping `turn_seq`), so publication must
+            # never be gated on prior-turn state.
+            advanced = _record_max_step(state, step_idx)
+            advanced = _record_max_invocation(state, inv_num) or advanced
+            if advanced:
+                _write_session(session_path, state)
+
+        snapshot: dict[str, str] | None = None
+        scan_ok = True
+        if ws_root and _is_git_workspace(Path(ws_root)):
+            dirty_now, scan_ok = _discover_dirty_core_files(ws_root)
+            snapshot = {_normalize_root(fp): _content_fingerprint(fp) for fp in dirty_now} if scan_ok else {}
+
+        for attempt in range(2):
+            retry = False
+            with _session_lock(session_path):
+                state = _read_session(session_path)
+                session_ws = state.get("workspace_root")
+                if (
+                    expected_task_workspace is not None
+                    and isinstance(session_ws, str)
+                    and session_ws
+                    and _normalize_root(session_ws) != expected_task_workspace
+                ):
+                    # A concurrent workspace binding moved this session: never activate cross-repo.
+                    return
+                raw_input = _extract_user_input(payload)
+                initial_unbound_bind = (
+                    not pre_had_hash
+                    and pre_turn_seq == 0
+                    and _int_field(state.get("turn_seq")) == 1
+                    and state.get("turn_completed") is not True
+                    and state.get("prev_turn_hash") is None
+                    and not state.get("recent_turn_hashes")
+                    and not (state.get("explicit_ever") is True and state.get("explicit_oh_bros") is not True)
+                    and (raw_input is None or _turn_hash(raw_input) == state.get("explicit_turn_hash"))
+                )
+                duplicate_completed_stop = (
+                    pre_turn_completed
+                    and _int_field(state.get("edit_seq")) == initial_edit_seq
+                    and _int_field(state.get("completed_max_step"), -1) == pre_completed_max_step
+                    and _int_field(state.get("completed_max_inv"), -1) == pre_completed_max_inv
+                )
+                still_completed_prior_turn = (
+                    duplicate_completed_stop
+                    and state.get("turn_completed") is True
+                    and _int_field(state.get("turn_seq")) == pre_turn_seq
+                )
+                completed_to_next_turn_bind = (
+                    pre_turn_completed
+                    and _int_field(state.get("turn_seq")) == pre_turn_seq + 1
+                    and (
+                        _int_field(state.get("completed_seq")) == pre_completed_seq
+                        # A pure duplicate clean Stop on the already-completed Turn A may bump the
+                        # completion generation without publishing new floors or edits.
+                        or duplicate_completed_stop
+                    )
+                    and state.get("turn_completed") is not True
+                    and _exceeds_completed_floors(state, inv_num, step_idx)
+                    and (
+                        raw_input is None
+                        or _turn_hash(raw_input) == state.get("explicit_turn_hash")
+                        or (
+                            state.get("dispatch_activated") is True
+                            and state.get("explicit_turn_hash") is None
+                        )
+                    )
+                )
+                if (
+                    _int_field(state.get("turn_seq")) != pre_turn_seq
+                    and not initial_unbound_bind
+                    and not completed_to_next_turn_bind
+                ):
+                    # Another turn committed while the out-of-lock dirty scan ran. Only the original
+                    # unbound initial turn or the just-opened next turn may ever cross `turn_seq`.
+                    return
+                if (
+                    _int_field(state.get("completed_seq")) != pre_completed_seq
+                    and not still_completed_prior_turn
+                    and not completed_to_next_turn_bind
+                ):
+                    # A peer dispatch activated and Stop already completed the turn this paused
+                    # dispatch was racing: never archive it or reopen an unbound explicit turn.
+                    return
+                still_completed = state.get("turn_completed") is True
+                if still_completed and not _exceeds_completed_floors(state, inv_num, step_idx):
+                    # Only the FINAL floors fence a completed turn: a same-turn sibling may bump
+                    # the live counters past the dispatch's numbers while the scan runs.
+                    return
+                same_edit_seq = _int_field(state.get("edit_seq")) == pre_edit_seq
+                if attempt == 0 and not same_edit_seq:
+                    pre_edit_seq = _int_field(state.get("edit_seq"))
+                    retry = True
+                else:
+                    if state.get("explicit_oh_bros") is True and state.get("turn_completed") is not True:
+                        # A peer already activated this exact turn while our scan ran: never reset its
+                        # edits or baseline, but still persist monotonic metadata (e.g., a newer `stepIdx`).
+                        binding_unbound_peer = (
+                            state.get("dispatch_activated") is True
+                            and raw_input is not None
+                            and _is_current_dispatch_prompt(state, inv_num, step_idx, raw_input)
+                        )
+                        # A sibling may legitimately advance the live counters past a valid
+                        # same-turn dispatch, so only prior-turn floors may fence it.
+                        same_open_turn_peer = (
+                            (inv_num is not None or step_idx is not None)
+                            and _exceeds_turn_floors(state, inv_num, step_idx)
+                        )
+                        synced, _, ignored_stale = _sync_explicit_turn_state(
+                            state,
+                            payload,
+                            allow_late_event=True,
+                            allow_turn_switch=False,
+                            consume_completed=False,
+                            allow_rebind_archived=binding_unbound_peer,
+                            check_seq=not (binding_unbound_peer or same_open_turn_peer),
+                        )
+                        if _record_max_invocation(state, inv_num):
+                            synced = True
+                        if not ignored_stale and synced:
+                            _write_session(session_path, state)
+                        return
+                    # Phase 1 already validated this payload's completed floors; a completed floor
+                    # cannot change while `turn_completed` stays True (completed_seq CAS gates it).
+                    opening_new_text_turn_p3 = opening_new_text_turn and still_completed
+                    prev_max_step = _int_field(state.get("max_step_idx"), -1)
+                    prev_max_inv = _int_field(state.get("max_invocation_num"), -1)
+                    if opening_new_text_turn_p3:
+                        # A validated, strictly newer text-bearing live dispatch opens the next turn.
+                        _sync_explicit_turn_state(
+                            state,
+                            payload,
+                            allow_late_event=False,
+                            allow_turn_switch=True,
+                            consume_completed=True,
+                        )
+                    else:
+                        # Phase 1 + Phase 3 validated staleness/floors/CAS: same-turn sibling
+                        # counter advances must not drop a legitimate activation.
+                        _, _, ignored_stale = _sync_explicit_turn_state(
+                            state,
+                            payload,
+                            allow_late_event=True,
+                            allow_turn_switch=False,
+                            consume_completed=False,
+                            check_seq=False,
+                        )
+                        if ignored_stale:
+                            return
+                    opening_new_dispatch_turn = state.get("turn_completed") is True and raw_input is None
+                    if opening_new_dispatch_turn:
+                        current_hash = state.get("explicit_turn_hash")
+                        if isinstance(current_hash, str):
+                            raw_recent = state.get("recent_turn_hashes")
+                            recent_hashes = [h for h in raw_recent if isinstance(h, str)] if isinstance(raw_recent, list) else []
+                            if current_hash not in recent_hashes:
+                                recent_hashes.append(current_hash)
+                            state["recent_turn_hashes"] = recent_hashes[-16:]
+                            state["prev_turn_hash"] = current_hash
+                        state["explicit_turn_hash"] = None
+                        state["turn_seq"] = _int_field(state.get("turn_seq")) + 1
+                        state["turn_prev_max_step"] = _int_field(state.get("completed_max_step"), -1)
+                        state["turn_prev_max_inv"] = _int_field(state.get("completed_max_inv"), -1)
+                    if opening_new_dispatch_turn or opening_new_text_turn_p3 or completed_to_next_turn_bind:
+                        # A sibling-bumped live counter published during the scan belongs to the NEW
+                        # turn, never to the completed turn it was sampled from.
+                        _transfer_post_completion_counters(
+                            state, pre_turn_seq, _int_field(state.get("turn_seq"))
+                        )
+                    # Tag both counters with the FINAL turn sequence of this activation.
+                    _record_max_step(state, step_idx, bind_equal=True)
+                    _record_max_invocation(state, inv_num, bind_equal=True)
+                    state["explicit_oh_bros"] = True
+                    state["explicit_ever"] = True
+                    state["turn_completed"] = False
+                    state["turn_started_at"] = _utc_now_iso()
+                    dispatch_unbound = state.get("explicit_turn_hash") is None
+                    state["dispatch_activated"] = dispatch_unbound
+                    if dispatch_unbound:
+                        # Remember the counters published by PRIOR turns: a prompt-carrying
+                        # PreInvocation must be strictly newer than these to bind this dispatch,
+                        # even if same-turn siblings advance the live counters past its own seq.
+                        if opening_new_dispatch_turn:
+                            # Live counters may include a COMPLETED-turn sibling advance: only its
+                            # snapshotted final floors are a trustworthy prior-turn boundary.
+                            state["dispatch_prev_max_step"] = _int_field(state.get("completed_max_step"), -1)
+                            state["dispatch_prev_max_inv"] = _int_field(state.get("completed_max_inv"), -1)
+                        else:
+                            has_prior = (
+                                _int_field(state.get("completed_seq")) > 0
+                                or _int_field(state.get("turn_seq")) > 0
+                            )
+                            state["dispatch_prev_max_step"] = prev_max_step if has_prior else -1
+                            state["dispatch_prev_max_inv"] = prev_max_inv if has_prior else -1
+                    state["core_files"] = []
+                    state["edit_workspaces"] = []
+                    state["seen_dirty_fingerprints"] = {}
+                    state["reminded_delegate"] = False
+                    state["stop_review_blocks"] = 0
+                    state["reminded_stop_review"] = False
+                    state["last_edit_at"] = None
+                    if snapshot is not None and _int_field(state.get("edit_seq")) == pre_edit_seq:
+                        state["preexisting_dirty"] = snapshot
+                        state["dirty_snapshotted"] = scan_ok
+                    _write_session(session_path, state)
+            if not retry:
+                break
+            if ws_root and _is_git_workspace(Path(ws_root)):
+                dirty_now, scan_ok = _discover_dirty_core_files(ws_root)
+                snapshot = {_normalize_root(fp): _content_fingerprint(fp) for fp in dirty_now} if scan_ok else {}
+
+
+def _current_turn_is_explicit(payload: dict[str, Any]) -> bool:
+    """Best-effort current-turn opt-in check (never runs discovery, git, or Ledger work)."""
+    raw_input = _extract_user_input(payload)
+    conversation_id = payload.get("conversationId")
+    if not isinstance(conversation_id, str) or not conversation_id.strip():
+        return raw_input is not None and _has_explicit_oh_bros_command(raw_input)
+    with suppress(OSError, ValueError):
+        paths = resolve_paths()
+        session_path = _session_path(payload, paths.data_dir)
+        if session_path is None:
+            return raw_input is not None and _has_explicit_oh_bros_command(raw_input)
+        if raw_input is None:
+            # No new turn to publish: only a previously persisted, still-open opt-in can apply.
+            # A finished explicit turn (Stop -> allow) must never keep denying tool calls in the
+            # follow-up PreToolUse that carries no user text. Sequence numbers are monotonic
+            # metadata: enforce and persist them (never create a session file that does not exist),
+            # but a sequence number owned by a previous turn must never keep this turn explicit.
+            step_idx = _step_idx(payload)
+            inv_num = _invocation_num(payload)
+            if not session_path.exists():
+                return False
+            if step_idx is None and inv_num is None:
+                persisted = _read_session(session_path)
+                if persisted.get("turn_completed") is True:
+                    return False
+                return persisted.get("explicit_oh_bros") is True
+            try:
+                with _session_lock(session_path):
+                    state = _read_session(session_path)
+                    if state.get("turn_completed") is True:
+                        # A text-less sibling of a finished turn never re-opens it, but a
+                        # post-completion out-of-order sibling above the completed floors may still
+                        # publish the live counter it advances. Matching every other text-less
+                        # handler, the completed turn itself stays non-explicit.
+                        if _advance_completed_turn_seq(state, inv_num, step_idx):
+                            with suppress(OSError, ValueError):
+                                _write_session(session_path, state)
+                        return False
+                    if _is_stale_seq(state, inv_num, step_idx) and not _is_open_turn_advancing_seq(
+                        state, inv_num, step_idx
+                    ):
+                        # Out-of-order/stale sequence metadata must never mutate or advance this
+                        # session (nor write it), but a still-open explicit turn keeps denying: only a
+                        # normal/completed turn may fall back to `ask`.
+                        return state.get("explicit_oh_bros") is True
+                    advanced = _record_max_step(state, step_idx)
+                    advanced = _record_max_invocation(state, inv_num) or advanced
+                    if advanced:
+                        # Advisory bookkeeping: persistence failure must not discard the decision.
+                        with suppress(OSError, ValueError):
+                            _write_session(session_path, state)
+                    return state.get("explicit_oh_bros") is True
+            except (OSError, ValueError):
+                # A transient lock-file error must not hide an already-persisted open explicit
+                # turn: read it back without the lock so `deny` never degrades to `ask`.
+                persisted = _read_session(session_path)
+                return (
+                    persisted.get("explicit_oh_bros") is True
+                    and persisted.get("turn_completed") is not True
+                )
+        if not session_path.exists():
+            # A PreToolUse arriving before SessionStart/PreInvocation must not create an
+            # un-snapshotted session file (a late SessionStart would then skip `preexisting_dirty`).
+            return _has_explicit_oh_bros_command(raw_input)
+        try:
+            with _session_lock(session_path):
+                state = _load_session(session_path, _workspace_root(payload))
+                synced, _, ignored_stale = _sync_explicit_turn_state(
+                    state,
+                    payload,
+                    allow_late_event=True,
+                    allow_turn_switch=False,
+                    consume_completed=False,
+                )
+                if ignored_stale:
+                    # A delayed PreToolUse carrying an older turn's explicit text must never mutate
+                    # the current turn (and must not persist any mutation), but it must not flip a
+                    # still-open explicit turn to `ask` either.
+                    return (
+                        state.get("explicit_oh_bros") is True
+                        and state.get("turn_completed") is not True
+                    )
+                if synced:
+                    # Turn persistence is best-effort: never discard the evaluated decision.
+                    with suppress(OSError, ValueError):
+                        _write_session(session_path, state)
+                return (
+                    state.get("explicit_oh_bros") is True
+                    and state.get("turn_completed") is not True
+                )
+        except (OSError, ValueError):
+            # Lock failed: evaluate the persisted turn in memory so `deny` never becomes `ask`.
+            if not session_path.exists():
+                return raw_input is not None and _has_explicit_oh_bros_command(raw_input)
+            persisted = _read_session(session_path)
+            _sync_explicit_turn_state(
+                persisted,
+                payload,
+                allow_late_event=True,
+                allow_turn_switch=False,
+                consume_completed=False,
+            )
+            return (
+                persisted.get("explicit_oh_bros") is True
+                and persisted.get("turn_completed") is not True
+            )
+    return raw_input is not None and _has_explicit_oh_bros_command(raw_input)
 
 
 def _declared_workspace_roots(payload: dict[str, Any]) -> list[str]:
@@ -405,7 +2328,10 @@ def _format_roster_message(ready: list[str], alerts: list[str]) -> str:
     msg = f"[Oh-Bros Roster] Ready: {', '.join(ready) or 'none'}."
     if alerts:
         msg += f" Alerts: {', '.join(alerts)}."
-    msg += " Use `oh_bros_discover` / `oh_bros_prepare` + background `oh-bros exec <task_id>` to collaborate."
+    msg += (
+        " Explicit Oh-Bros command active: use `oh_bros_discover` / `oh_bros_prepare` + "
+        "background `oh-bros exec <task_id>` to collaborate."
+    )
     return msg
 
 
@@ -448,7 +2374,7 @@ def _read_cached_roster(db_path: Path) -> str | None:
 
 
 def handle_session_start(payload: dict[str, Any]) -> dict[str, Any]:
-    """Run <200ms incremental L0 discovery and inject compact roster summary (suppressed for subagents)."""
+    """Initialize session state; inject the roster ONLY when Oh-Bros was explicitly invoked."""
     _record_host_model(payload)
     paths = resolve_paths()
     ensure_dirs(paths)
@@ -456,29 +2382,73 @@ def handle_session_start(payload: dict[str, Any]) -> dict[str, Any]:
     has_token = _has_oh_bros_task_token(payload)
     session_path = _session_path(payload, paths.data_dir)
     ws_root = _workspace_root(payload)
+    raw_input = _extract_user_input(payload)
     already_subagent = False
+    explicit_active = False
+    snapshot_turn_seq = 0
     preexisting_dirty: dict[str, str] | None = None
-    if session_path is not None and not session_path.exists() and ws_root and _is_git_workspace(Path(ws_root)):
-        dirty_now, scan_ok = _discover_dirty_core_files(ws_root)
-        if scan_ok:
-            preexisting_dirty = {_normalize_root(fp): _content_fingerprint(fp) for fp in dirty_now}
+    if session_path is not None and ws_root and _is_git_workspace(Path(ws_root)):
+        # ONLY a genuinely brand-new session may snapshot. A late-arriving SessionStart after an
+        # explicit PreInvocation (or shell writes) must never whitelist post-start edits as
+        # preexisting dirty. PreInvocation never creates a session file on empty sessions, so a
+        # normal before-SessionStart flow still reaches us with no file on disk.
+        needs_dirty_snapshot = not session_path.exists()
+        if needs_dirty_snapshot:
+            dirty_now, scan_ok = _discover_dirty_core_files(ws_root)
+            if scan_ok:
+                preexisting_dirty = {_normalize_root(fp): _content_fingerprint(fp) for fp in dirty_now}
 
     if session_path is not None:
         with suppress(OSError, ValueError), _session_lock(session_path):
             existed = session_path.exists()
             state = _load_session(session_path, ws_root)
             changed = False
-            if not existed and preexisting_dirty is not None:
+            if (
+                preexisting_dirty is not None
+                and state.get("dirty_snapshotted") is not True
+                and not existed
+            ):
                 state["preexisting_dirty"] = preexisting_dirty
+                state["dirty_snapshotted"] = True
                 changed = True
             if trusted_subagent and state.get("is_subagent") is not True:
                 state["is_subagent"] = True
                 changed = True
+            if raw_input is None and state.get("turn_completed") is True:
+                # A text-less SessionStart after a finished turn belongs to that turn: never
+                # revive it long enough to inject a roster again. It may still publish an
+                # out-of-order counter it advances above the finished turn's `completed_max_*`
+                # floors, matching every other text-less hook; the staleness check would drop it.
+                if _advance_completed_turn_seq(state, _invocation_num(payload), _step_idx(payload)):
+                    changed = True
+                if changed:
+                    _write_session(session_path, state)
+                return {}
+            synced, _, ignored_stale = _sync_explicit_turn_state(
+                state,
+                payload,
+                allow_late_event=True,
+                allow_turn_switch=False,
+                consume_completed=False,
+            )
+            if ignored_stale:
+                # A late SessionStart carrying an older superseded turn's text must never switch
+                # the already-tracked (possibly normal) turn back, nor persist any mutation.
+                return {}
+            changed = changed or synced
             if changed:
                 _write_session(session_path, state)
             already_subagent = state.get("is_subagent") is True
+            explicit_active = state.get("explicit_oh_bros") is True
+            snapshot_turn_seq = _int_field(state.get("turn_seq"))
+    else:
+        explicit_active = raw_input is not None and _has_explicit_oh_bros_command(raw_input)
 
     if trusted_subagent or already_subagent or has_token:
+        return {}
+
+    if not explicit_active:
+        # Normal Antigravity conversations are never disturbed by unsolicited Oh-Bros context.
         return {}
 
     from oh_bros.discovery.engine import DiscoveryEngine
@@ -501,11 +2471,25 @@ def handle_session_start(payload: dict[str, Any]) -> dict[str, Any]:
     msg = _format_roster_message(ready, alerts)
 
     if session_path is not None:
+        should_announce = False
         with suppress(OSError, ValueError), _session_lock(session_path):
-            state = _load_session(session_path, _workspace_root(payload))
-            if state.get("roster_announced") is not True:
-                state["roster_announced"] = True
-                _write_session(session_path, state)
+            state = _read_session(session_path)
+            # Never announce a roster into a session that flipped to normal/subagent, completed,
+            # already announced, or moved to a newer turn while discovery ran out of lock.
+            if (
+                state.get("is_subagent") is True
+                or state.get("explicit_oh_bros") is not True
+                or _int_field(state.get("turn_seq")) != snapshot_turn_seq
+                or state.get("turn_completed") is True
+                or state.get("roster_announced") is True
+            ):
+                return {}
+            state["roster_announced"] = True
+            _write_session(session_path, state)
+            should_announce = True
+        if not should_announce:
+            # Fail closed: a lock or write failure must never fall through to roster injection.
+            return {}
 
     return {
         "injectSteps": [
@@ -964,6 +2948,65 @@ def _handle_invoke_subagent(payload: dict[str, Any], args: dict[str, Any]) -> di
     return {"decision": "allow"}
 
 
+def _invoke_subagent_requests_managed_task(args: dict[str, Any]) -> bool:
+    """True when `invoke_subagent` args carry `[oh-bros task=t-...]` (managed dispatch)."""
+    subagents = args.get("Subagents")
+    if isinstance(subagents, list):
+        return any(
+            isinstance(item, dict)
+            and isinstance(item.get("Prompt"), str)
+            and bool(_TASK_TOKEN_RE.search(item["Prompt"]))
+            for item in subagents
+        )
+    prompt = args.get("Prompt")
+    return isinstance(prompt, str) and bool(_TASK_TOKEN_RE.search(prompt))
+
+
+def _live_ledger_task_workspace(
+    db_path: Path, task_id: str, workspace_root: str | None
+) -> tuple[bool, str | None]:
+    """Read-only fail-closed check that `task_id` is live, plus its normalized task workspace."""
+    if _TASK_ID_RE.fullmatch(task_id) is None or not db_path.is_file():
+        return False, None
+    try:
+        with closing(_connect_readonly(db_path)) as conn:
+            task_cols = {str(row[1]) for row in conn.execute("PRAGMA table_info(tasks)")}
+            run_cols = {str(row[1]) for row in conn.execute("PRAGMA table_info(runs)")}
+            if "task_id" not in task_cols or "state" not in task_cols:
+                return False, None
+            joined = "run_id" in task_cols and "run_id" in run_cols and "project_root" in run_cols
+            if joined:
+                conn.create_function("normalize_root", 1, _normalize_root)
+                root_expr = "normalize_root(runs.project_root)"
+                if "norm_project_root" in run_cols:
+                    root_expr = f"COALESCE(runs.norm_project_root, {root_expr})"
+                query = (
+                    f"SELECT tasks.state, {root_expr} AS task_ws FROM tasks "
+                    "JOIN runs ON runs.run_id = tasks.run_id WHERE tasks.task_id = ?"
+                )
+                params: tuple[str, ...] = (task_id,)
+                if workspace_root is not None:
+                    query += f" AND {root_expr} = ?"
+                    params = (task_id, workspace_root)
+                row = conn.execute(query, params).fetchone()
+            elif workspace_root is None:
+                # Legacy schema without `runs.project_root`: existence/liveness only.
+                row = conn.execute("SELECT state FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+            else:
+                return False, None
+    except (OSError, ValueError, sqlite3.Error):
+        return False, None
+    if row is None or str(row[0] or "").strip().casefold() not in {"prepared", "queued", "running"}:
+        return False, None
+    task_ws = row[1] if len(row) > 1 and isinstance(row[1], str) and row[1] else None
+    return True, task_ws
+
+
+def _is_live_ledger_task(db_path: Path, task_id: str, workspace_root: str | None) -> bool:
+    """Read-only fail-closed check that `task_id` exists, is live, and belongs to this workspace."""
+    return _live_ledger_task_workspace(db_path, task_id, workspace_root)[0]
+
+
 def handle_pre_tool(payload: dict[str, Any]) -> dict[str, Any]:
     """Validate `run_command` (allow `oh-bros exec`, block direct CLIs) and `invoke_subagent`."""
     _record_host_model(payload)
@@ -973,26 +3016,98 @@ def handle_pre_tool(payload: dict[str, Any]) -> dict[str, Any]:
     args = raw_args if isinstance(raw_args, dict) else {}
 
     if tool_name == "invoke_subagent":
-        return _handle_invoke_subagent(payload, args)
+        result = _handle_invoke_subagent(payload, args)
+        if result.get("decision") == "allow" and _invoke_subagent_requests_managed_task(args):
+            _activate_explicit_session(payload)
+        else:
+            _sync_existing_session_passthrough(payload)
+        return result
+
+    # Unicode casefold lookalikes (e.g. `ſhell`) must never fold onto a shell tool name and
+    # thereby reach the exec allowlist/CLI denylist or activate explicit mode. ASCII names
+    # (`run_command`, `Run_Command`, `SHELL`, `Bash`, `exec_command`) keep matching via lower().
+    if not tool_name.isascii() or tool_name.lower() not in _SHELL_EXEC_TOOL_NAMES:
+        # A non-shell tool carrying a `command`-shaped argument must never match the exec
+        # allowlist, the CLI denylist, or activate explicit mode.
+        _sync_existing_session_passthrough(payload)
+        return {"decision": "ask"}
 
     cmd = str(args.get("CommandLine") or args.get("command") or "")
 
     # Never allow shell chaining characters to smuggle commands alongside `oh-bros exec`
-    if _ALLOWED_EXEC_RE.match(cmd) and not any(tok in cmd for tok in (";", "&&", "||", "|", "`", "$(", "\n", "\r")):
+    exec_match = _ALLOWED_EXEC_RE.match(cmd)
+    if exec_match is not None and not any(tok in cmd for tok in (";", "&&", "||", "|", "`", "$(", "\n", "\r")):
+        # Extract the task id from the `exec` argument only: a task id embedded in the install
+        # path must NEVER opt the conversation in.
+        task_id = exec_match.group(1).lower()
+        # Only a real live task in this workspace may opt the conversation into Oh-Bros. When the
+        # host omits `workspaceRoot`, bind the ledger lookup to the persisted session workspace so
+        # a live task id from another repo can never activate this session. A failed session read
+        # must fail closed instead of degrading to a workspace-less (cross-repo) lookup.
+        effective_ws = _workspace_root(payload)
+        ws_lookup_failed = False
+        if effective_ws is None:
+            conversation_id = payload.get("conversationId")
+            if isinstance(conversation_id, str) and conversation_id.strip():
+                try:
+                    session_path = _session_path(payload, resolve_paths().data_dir)
+                except (OSError, ValueError):
+                    session_path = None
+                    ws_lookup_failed = True
+                if session_path is not None and session_path.exists():
+                    try:
+                        persisted = json.loads(session_path.read_text(encoding="utf-8-sig"))
+                    except (OSError, ValueError):
+                        ws_lookup_failed = True
+                    else:
+                        if not isinstance(persisted, dict):
+                            ws_lookup_failed = True
+                        else:
+                            raw_persisted_ws = persisted.get("workspace_root")
+                            if isinstance(raw_persisted_ws, str) and raw_persisted_ws:
+                                effective_ws = raw_persisted_ws
+        if not ws_lookup_failed:
+            live, task_ws = _live_ledger_task_workspace(
+                resolve_paths().db_path, task_id, effective_ws
+            )
+            if live:
+                _activate_explicit_session(payload, expected_task_workspace=task_ws)
+            else:
+                _sync_existing_session_passthrough(payload)
+        else:
+            _sync_existing_session_passthrough(payload)
         return {
             "decision": "allow",
             "reason": "Oh-Bros approved worker execution command.",
         }
 
     if _command_invokes_direct_cli(cmd):
+        conversation_id = payload.get("conversationId")
+        managed_subagent = _is_trusted_subagent(payload) or _has_oh_bros_task_token(payload)
+        if not managed_subagent and isinstance(conversation_id, str) and conversation_id.strip():
+            with suppress(OSError, ValueError):
+                session_path = _session_path(payload, resolve_paths().data_dir)
+                if session_path is not None and _read_session(session_path).get("is_subagent") is True:
+                    managed_subagent = True
+        if not managed_subagent:
+            has_turn_context = (
+                isinstance(conversation_id, str) and bool(conversation_id.strip())
+            ) or _extract_user_input(payload) is not None
+            if has_turn_context and not _current_turn_is_explicit(payload):
+                # Normal Antigravity conversations must never be interrupted by Oh-Bros CLI policy.
+                return {"decision": "ask"}
+        else:
+            _sync_existing_session_passthrough(payload)
         return {
             "decision": "deny",
             "reason": (
                 "Direct invocation of external coding agent CLIs is blocked by Oh-Bros. "
-                "Call `oh_bros_prepare` and run the returned `oh-bros exec <task_id>` instead."
+                "Only delegate via `oh_bros_prepare` and run the returned `oh-bros exec <task_id>` "
+                "when the user explicitly invokes an Oh-Bros command."
             ),
         }
 
+    _sync_existing_session_passthrough(payload)
     return {"decision": "ask"}
 
 
@@ -1219,7 +3334,7 @@ def _record_native_review_read(payload: dict[str, Any]) -> None:
 
 
 def handle_post_tool(payload: dict[str, Any]) -> dict[str, Any]:
-    """Record direct core-source edits, advancing edit_seq/last_edit_at and resetting Stop block cap."""
+    """Track direct core-source edits only while an explicit Oh-Bros turn is active."""
     _record_host_model(payload)
     with suppress(OSError, ValueError, sqlite3.Error):
         _record_native_review_read(payload)
@@ -1228,44 +3343,70 @@ def handle_post_tool(payload: dict[str, Any]) -> dict[str, Any]:
         if workspace_root is not None or source_path is not None:
             session_path = _session_path(payload, resolve_paths().data_dir)
             if session_path is not None:
-                # Never populate `preexisting_dirty` inside `handle_post_tool`: only `SessionStart`
-                # snapshots pre-session dirty files (otherwise shell-first edits would be whitelisted).
                 source_fp = _content_fingerprint(source_path) if source_path is not None else None
                 with _session_lock(session_path):
                     state = _load_session(session_path, workspace_root)
-                    if source_path is not None:
-                        core_files = set(state["core_files"])
-                        if source_path not in core_files:
-                            state["core_files"] = sorted(core_files | {source_path})
+                    if _extract_user_input(payload) is None and state.get("turn_completed") is True:
+                        # A text-less PostToolUse belongs to the finished turn: it must never
+                        # mutate edit counters, fingerprints, or core_files.
+                        step_idx = _step_idx(payload)
+                        inv_num = _invocation_num(payload)
+                        if _advance_completed_turn_seq(state, inv_num, step_idx):
+                            _write_session(session_path, state)
+                        return {}
+                    synced, _, ignored_stale = _sync_explicit_turn_state(
+                        state, payload, allow_late_event=True, allow_turn_switch=False
+                    )
+                    if ignored_stale:
+                        # A stale/late event must never touch counters, baselines, or leaks edits.
+                        return {}
+                    changed = synced
+                    if state.get("explicit_oh_bros") is True:
+                        if source_path is not None:
+                            core_files = set(state["core_files"])
+                            if source_path not in core_files:
+                                state["core_files"] = sorted(core_files | {source_path})
+                            raw_pre = state.get("preexisting_dirty")
+                            if isinstance(raw_pre, dict):
+                                raw_pre.pop(_normalize_root(source_path), None)
+                            edit_ws = workspace_root or state.get("workspace_root")
+                            if isinstance(edit_ws, str) and edit_ws:
+                                raw_ews = state.get("edit_workspaces")
+                                ews = [w for w in raw_ews if isinstance(w, str)] if isinstance(raw_ews, list) else []
+                                if edit_ws not in ews:
+                                    ews.append(edit_ws)
+                                state["edit_workspaces"] = ews
+                            if source_fp is not None:
+                                raw_seen = state.get("seen_dirty_fingerprints")
+                                seen_fps = dict(raw_seen) if isinstance(raw_seen, dict) else {}
+                                key_root = state.get("workspace_root") or workspace_root
+                                fp_key = _fingerprint_key(
+                                    source_path, key_root if isinstance(key_root, str) and key_root else None
+                                )
+                                seen_fps[fp_key] = source_fp
+                                state["seen_dirty_fingerprints"] = seen_fps
+                            state["last_edit_at"] = _utc_now_iso()
+                            state["edit_seq"] = _int_field(state.get("edit_seq")) + 1
+                            state["stop_review_blocks"] = 0
+                            state["reminded_stop_review"] = False
+                            changed = True
+                    elif source_path is not None and source_fp is not None:
+                        # A normal (non-Oh-Bros) turn's edits become the baseline so a later
+                        # explicit `/bros-how` style turn is not falsely blocked by them.
                         raw_pre = state.get("preexisting_dirty")
-                        if isinstance(raw_pre, dict):
-                            raw_pre.pop(_normalize_root(source_path), None)
-                        edit_ws = workspace_root or state.get("workspace_root")
-                        if isinstance(edit_ws, str) and edit_ws:
-                            raw_ews = state.get("edit_workspaces")
-                            ews = [w for w in raw_ews if isinstance(w, str)] if isinstance(raw_ews, list) else []
-                            if edit_ws not in ews:
-                                ews.append(edit_ws)
-                            state["edit_workspaces"] = ews
-                        if source_fp is not None:
-                            raw_seen = state.get("seen_dirty_fingerprints")
-                            seen_fps = dict(raw_seen) if isinstance(raw_seen, dict) else {}
-                            key_root = state.get("workspace_root") or workspace_root
-                            fp_key = _fingerprint_key(
-                                source_path, key_root if isinstance(key_root, str) and key_root else None
-                            )
-                            seen_fps[fp_key] = source_fp
-                            state["seen_dirty_fingerprints"] = seen_fps
-                        state["last_edit_at"] = _utc_now_iso()
-                        state["edit_seq"] = _int_field(state.get("edit_seq")) + 1
-                        state["stop_review_blocks"] = 0
-                        state["reminded_stop_review"] = False
+                        preexisting = dict(raw_pre) if isinstance(raw_pre, dict) else {}
+                        preexisting[_normalize_root(source_path)] = source_fp
+                        state["preexisting_dirty"] = preexisting
+                        changed = True
+                    if changed:
                         _write_session(session_path, state)
+        else:
+            _sync_existing_session_passthrough(payload)
     return {}
 
 
 def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
-    """Inject read-only cached roster once (when not subagent) and Player-Coach delegation reminder."""
+    """Sync the current turn; inject roster/delegation hints ONLY in explicit Oh-Bros turns."""
     _record_host_model(payload)
     with suppress(OSError, ValueError, sqlite3.Error):
         paths = resolve_paths()
@@ -1275,21 +3416,234 @@ def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
 
         trusted_subagent = _is_trusted_subagent(payload)
         has_token = _has_oh_bros_task_token(payload)
-        if not session_path.exists() and not trusted_subagent:
-            if has_token or not paths.db_path.is_file():
-                return {}
+        pending_input = _extract_user_input(payload)
+        pending_explicit = pending_input is not None and _has_explicit_oh_bros_command(pending_input)
+        inv_num = _invocation_num(payload)
+        step_idx = _step_idx(payload)
 
-        steps: list[dict[str, Any]] = []
+        if not session_path.exists() and not trusted_subagent and not pending_explicit:
+            # Ordinary conversation before SessionStart: never create a session file (or .lock)
+            # just because PreInvocation fired.
+            return {}
+
+        is_subagent = False
+        explicit_now = False
+        ws_root: str | None = None
+        needs_baseline = False
+        pre_turn_seq = 0
+        pre_edit_seq = 0
+        pre_completed_seq = 0
+        expected_turn_seq = 0
         with _session_lock(session_path):
+            existed = session_path.exists()
             state = _load_session(session_path, _workspace_root(payload))
+            if pending_input is None and state.get("turn_completed") is True:
+                # A text-less PreInvocation after a finished turn is not a new turn: never inject
+                # roster/Player-Coach context into it. It may still publish an out-of-order counter
+                # it advances above the finished turn's snapshotted floors (`completed_max_*`),
+                # matching `_sync_existing_session_passthrough`, `_current_turn_is_explicit`,
+                # `handle_post_tool`, and `handle_stop`; the staleness check below would drop it.
+                if _advance_completed_turn_seq(state, inv_num, step_idx):
+                    _write_session(session_path, state)
+                return {}
+            if _is_stale_invocation(state, inv_num, pending_input, step_idx=step_idx):
+                # An older or replayed invocation already lost the race: never let it clobber
+                # the newer turn or steal its binding/counters.
+                return {}
             changed = False
             if trusted_subagent and state.get("is_subagent") is not True:
                 state["is_subagent"] = True
                 changed = True
-
+            raw_ws_root = state.get("workspace_root")
+            ws_root = raw_ws_root if isinstance(raw_ws_root, str) and raw_ws_root else None
+            # A new explicit turn must re-baseline the workspace OUT OF LOCK. This includes a
+            # brand-new session whose explicit PreInvocation arrives before SessionStart.
+            baseline_candidate = _turn_needs_baseline_snapshot(state, payload) or (
+                not existed and pending_explicit
+            )
+            needs_baseline = bool(
+                baseline_candidate and ws_root and _is_git_workspace(Path(ws_root))
+            )
+            if needs_baseline:
+                pre_turn_seq = _int_field(state.get("turn_seq"))
+                pre_edit_seq = _int_field(state.get("edit_seq"))
+                pre_completed_seq = _int_field(state.get("completed_seq"))
+                if changed:
+                    _write_session(session_path, state)
+            else:
+                strictly_newer_inv = (
+                    (inv_num is not None and inv_num > _int_field(state.get("max_invocation_num"), -1))
+                    or (
+                        inv_num is None
+                        and step_idx is not None
+                        and step_idx > _int_field(state.get("max_step_idx"), -1)
+                    )
+                )
+                before_turn_seq = _int_field(state.get("turn_seq"))
+                synced, _, ignored_stale = _sync_explicit_turn_state(
+                    state,
+                    payload,
+                    consume_completed=True,
+                    allow_rebind_archived=strictly_newer_inv
+                    or _is_current_dispatch_prompt(state, inv_num, step_idx, pending_input),
+                )
+                if ignored_stale:
+                    return {}
+                new_turn_opened = _int_field(state.get("turn_seq")) != before_turn_seq
+                changed = changed or synced
+                if _record_max_invocation(state, inv_num, bind_equal=new_turn_opened):
+                    changed = True
+                if changed:
+                    _write_session(session_path, state)
             is_subagent = state.get("is_subagent") is True
+            explicit_now = state.get("explicit_oh_bros") is True
+            expected_turn_seq = _int_field(state.get("turn_seq"))
 
-            if not is_subagent and not has_token and not state.get("roster_announced"):
+        if needs_baseline and ws_root:
+            dirty_now, scan_ok = _discover_dirty_core_files(ws_root)
+            snapshot = (
+                {_normalize_root(fp): _content_fingerprint(fp) for fp in dirty_now} if scan_ok else {}
+            )
+            raced_turn = False
+            for attempt in range(2):
+                retry = False
+                with _session_lock(session_path):
+                    state = _read_session(session_path)
+                    if _int_field(state.get("completed_seq")) != pre_completed_seq:
+                        # Only bail if THIS prompt (or an unbound initial turn) completed mid-scan.
+                        # When an older Turn A completed right as a distinct new Turn B started
+                        # scanning, Turn B must still proceed and open cleanly.
+                        same_completed_turn = state.get("turn_completed") is True and (
+                            state.get("explicit_turn_hash") is None
+                            or (
+                                pending_input is not None
+                                and _turn_hash(pending_input) == state.get("explicit_turn_hash")
+                            )
+                        )
+                        if same_completed_turn:
+                            return {}
+                    if _int_field(state.get("turn_seq")) != pre_turn_seq:
+                        # Another turn committed while the out-of-lock dirty scan ran.
+                        raced_turn = True
+                        break
+                    if _is_stale_invocation(state, inv_num, pending_input, step_idx=step_idx):
+                        return {}
+                    same_edit_seq = _int_field(state.get("edit_seq")) == pre_edit_seq
+                    if attempt == 0 and not same_edit_seq:
+                        # A text-less PostToolUse raced during the scan. Do not publish a partial
+                        # baseline and do not sync yet: retry the scan ONCE with a fresh fence.
+                        pre_edit_seq = _int_field(state.get("edit_seq"))
+                        retry = True
+                    else:
+                        strictly_newer_inv = (
+                            (inv_num is not None and inv_num > _int_field(state.get("max_invocation_num"), -1))
+                            or (
+                                inv_num is None
+                                and step_idx is not None
+                                and step_idx > _int_field(state.get("max_step_idx"), -1)
+                            )
+                        )
+                        before_turn_seq = _int_field(state.get("turn_seq"))
+                        synced, _, ignored_stale = _sync_explicit_turn_state(
+                            state,
+                            payload,
+                            consume_completed=True,
+                            allow_rebind_archived=strictly_newer_inv
+                            or _is_current_dispatch_prompt(state, inv_num, step_idx, pending_input),
+                        )
+                        if ignored_stale:
+                            return {}
+                        new_turn_opened = _int_field(state.get("turn_seq")) != before_turn_seq
+                        changed = synced
+                        if _record_max_invocation(state, inv_num, bind_equal=new_turn_opened):
+                            changed = True
+                        if same_edit_seq and scan_ok and new_turn_opened:
+                            # ONLY a newly opened turn may publish this scan. A paused explicit
+                            # PreInvocation that a text-less dispatch activated mid-scan binds the
+                            # dispatch turn without bumping `turn_seq`; shell edits made after that
+                            # activation are turn edits, never `preexisting_dirty`.
+                            # REPLACE (never merge) so fingerprints of files cleaned since the last
+                            # turn can never mask fresh edits to the same content.
+                            state["preexisting_dirty"] = snapshot
+                            state["dirty_snapshotted"] = True
+                            changed = True
+                        if changed:
+                            _write_session(session_path, state)
+                        is_subagent = state.get("is_subagent") is True
+                        explicit_now = state.get("explicit_oh_bros") is True
+                        expected_turn_seq = _int_field(state.get("turn_seq"))
+                if not retry:
+                    break
+                dirty_now, scan_ok = _discover_dirty_core_files(ws_root)
+                snapshot = (
+                    {_normalize_root(fp): _content_fingerprint(fp) for fp in dirty_now} if scan_ok else {}
+                )
+            if raced_turn:
+                with _session_lock(session_path):
+                    state = _read_session(session_path)
+                    if _is_stale_invocation(state, inv_num, pending_input, step_idx=step_idx):
+                        return {}
+                    strictly_newer = (
+                        (inv_num is not None and inv_num > _int_field(state.get("max_invocation_num"), -1))
+                        or (
+                            inv_num is None
+                            and step_idx is not None
+                            and step_idx > _int_field(state.get("max_step_idx"), -1)
+                        )
+                    )
+                    if strictly_newer or _is_current_dispatch_prompt(state, inv_num, step_idx, pending_input):
+                        # Only a strictly newer invocation may reopen the turn after a race, or the
+                        # same turn's own prompt delivery may bind the dispatch it opened; publish
+                        # this turn's baseline too so the newer turn starts from a clean baseline.
+                        before_turn_seq = _int_field(state.get("turn_seq"))
+                        synced, _, ignored_stale = _sync_explicit_turn_state(
+                            state, payload, consume_completed=True, allow_rebind_archived=True
+                        )
+                        if ignored_stale:
+                            return {}
+                        changed = synced
+                        new_turn_opened = _int_field(state.get("turn_seq")) != before_turn_seq
+                        if scan_ok and new_turn_opened:
+                            # ONLY a newly opened turn gets this baseline. An overlapping invocation
+                            # for the SAME already-open turn must never absorb post-activation shell
+                            # edits into `preexisting_dirty`.
+                            state["preexisting_dirty"] = snapshot
+                            state["dirty_snapshotted"] = True
+                            changed = True
+                        if _record_max_invocation(state, inv_num, bind_equal=new_turn_opened):
+                            changed = True
+                        if changed:
+                            _write_session(session_path, state)
+                    elif (
+                        pending_input is None
+                        or _turn_hash(pending_input) != state.get("explicit_turn_hash")
+                        or state.get("explicit_oh_bros") is not True
+                        or state.get("turn_completed") is True
+                    ):
+                        # Another PreInvocation already published a different turn. Never clobber
+                        # its turn hash, counters, baseline, or edit counters with this stale race.
+                        return {}
+                    is_subagent = state.get("is_subagent") is True
+                    explicit_now = state.get("explicit_oh_bros") is True
+                    expected_turn_seq = _int_field(state.get("turn_seq"))
+
+        if is_subagent or not explicit_now:
+            return {}
+
+        steps: list[dict[str, Any]] = []
+        with _session_lock(session_path):
+            state = _read_session(session_path)
+            # Never trust pre-lock booleans: a racing hook may have ended/flipped this turn.
+            if (
+                state.get("is_subagent") is True
+                or state.get("explicit_oh_bros") is not True
+                or _int_field(state.get("turn_seq")) != expected_turn_seq
+                or state.get("turn_completed") is True
+            ):
+                return {}
+            changed = False
+
+            if not has_token and not state.get("roster_announced"):
                 roster_msg: str | None = None
                 with suppress(OSError, sqlite3.Error, ValueError):
                     roster_msg = _read_cached_roster(paths.db_path)
@@ -1298,13 +3652,17 @@ def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
                     changed = True
                     steps.append({"systemMessage": {"systemMessage": roster_msg}})
 
-            if not is_subagent and len(state["core_files"]) >= 3 and not state.get("reminded_delegate"):
+            turn_started_at = state.get("turn_started_at")
+            if not isinstance(turn_started_at, str) or not turn_started_at:
+                turn_started_at = state["started_at"]
+
+            if len(state["core_files"]) >= 3 and not state.get("reminded_delegate"):
                 has_ext: bool | None
                 try:
                     has_ext = _has_external_task(
                         paths.db_path,
                         "tasks.created_at >= ?",
-                        (state["started_at"],),
+                        (turn_started_at,),
                         state.get("workspace_root"),
                     )
                 except (OSError, sqlite3.Error, ValueError):
@@ -1823,22 +4181,66 @@ def handle_stop(payload: dict[str, Any]) -> dict[str, Any]:
             if session_path is not None and (session_path.exists() or workspace_root is not None):
                 with _session_lock(session_path):
                     _load_session(session_path, workspace_root)
+            _sync_existing_session_passthrough(payload)
             return {"decision": "allow"}
 
         if session_path is None:
-            return _pending_reminder(_safe_prepared_task_ids(paths.db_path, workspace_root))
+            # Session-less: a pending-task reminder only applies to an explicit Oh-Bros turn.
+            raw_input = _extract_user_input(payload)
+            if raw_input is not None and _has_explicit_oh_bros_command(raw_input):
+                return _pending_reminder(_safe_prepared_task_ids(paths.db_path, workspace_root))
+            return {"decision": "allow"}
 
-        # Phase 1: Under lock — pending task reminders + snapshot edit state
+        # Phase 1: Under lock — sync the explicit turn, then gate pending-task/edit review work.
         with _session_lock(session_path):
             existing_session = session_path.exists()
             if not existing_session and workspace_root is None:
                 return {"decision": "allow"}
             state = _load_session(session_path, workspace_root)
-            if state.get("is_subagent") is True:
+            if _extract_user_input(payload) is None and state.get("turn_completed") is True:
+                # A text-less Stop cannot open a new turn. If the tracked turn already completed,
+                # this belongs to that finished turn: allow without consulting prepared tasks or
+                # running git (another tab's task must never hijack it).
+                step_idx = _step_idx(payload)
+                inv_num = _invocation_num(payload)
+                if _advance_completed_turn_seq(state, inv_num, step_idx):
+                    _write_session(session_path, state)
                 return {"decision": "allow"}
+            synced, _, ignored_stale = _sync_explicit_turn_state(
+                state,
+                payload,
+                allow_late_event=True,
+                consume_completed=False,
+                allow_turn_switch=False,
+                allow_completed_retry=True,
+            )
+            if synced:
+                _write_session(session_path, state)
+            if ignored_stale:
+                # A late Stop for a superseded/completed turn — or a stale Stop that only bound an
+                # unbound dispatch/virgin prompt behind newer live counters — must never prematurely
+                # complete or re-block the current turn. Persist the binding first; with
+                # `synced=False` this path still never writes.
+                return {"decision": "allow"}
+            if state.get("is_subagent") is True:
+                _mark_turn_completed(state)
+                _write_session(session_path, state)
+                return {"decision": "allow"}
+
+            explicit_now = state.get("explicit_oh_bros") is True
             effective_root = state.get("workspace_root")
-            started_at = state["started_at"] if existing_session else None
-            pending = _safe_prepared_task_ids(paths.db_path, effective_root, started_at)
+            if not explicit_now:
+                # Normal conversations never query tasks, run git, or block Stop — even when
+                # another tab in the same workspace has a prepared task.
+                _mark_turn_completed(state)
+                _write_session(session_path, state)
+                return {"decision": "allow"}
+
+            turn_started_at = state.get("turn_started_at")
+            if not isinstance(turn_started_at, str) or not turn_started_at:
+                turn_started_at = state["started_at"]
+            pending_started_at = turn_started_at if existing_session else None
+            pending = _safe_prepared_task_ids(paths.db_path, effective_root, pending_started_at)
             if pending:
                 raw_reminded = state.get("reminded_stop_pending")
                 reminded = set(raw_reminded) if isinstance(raw_reminded, list) else set()
@@ -1860,8 +4262,14 @@ def handle_stop(payload: dict[str, Any]) -> dict[str, Any]:
             else:
                 review_workspaces = [effective_root] if isinstance(effective_root, str) and effective_root else []
             snapshot_edit_seq = _int_field(state.get("edit_seq"))
+            snapshot_turn_seq = _int_field(state.get("turn_seq"))
+            snapshot_completed_seq = _int_field(state.get("completed_seq"))
             raw_last_edit = state.get("last_edit_at")
-            last_edit_at = raw_last_edit if isinstance(raw_last_edit, str) and raw_last_edit else state["started_at"]
+            last_edit_at = (
+                raw_last_edit
+                if isinstance(raw_last_edit, str) and raw_last_edit
+                else turn_started_at
+            )
 
         # Phase 2: Out of lock — ALWAYS union session core_files with git-truth dirty/untracked core files
         # (mixed tool+shell edits & post-review shell writes), track content fingerprints, then count lines + verify review.
@@ -1951,10 +4359,27 @@ def handle_stop(payload: dict[str, Any]) -> dict[str, Any]:
                     "systemMessage": "review_independence: degraded (no healthy external-family agent available).",
                 }
 
-        # Phase 3: Re-acquire lock — ALWAYS verify edit_seq before returning allow OR consuming a block
+        # Phase 3: Re-acquire lock — evaluate every CAS check read-only before any state mutation,
+        # so a stale Stop may never block or pollute a newer turn.
         with _session_lock(session_path):
             state = _read_session(session_path)
+            if (
+                state.get("is_subagent") is True
+                or state.get("explicit_oh_bros") is not True
+                or _int_field(state.get("turn_seq")) != snapshot_turn_seq
+            ):
+                return {"decision": "allow"}
             if _int_field(state.get("edit_seq")) != snapshot_edit_seq:
+                # A peer Stop published new dirt after our snapshot. Allow only when BOTH that
+                # peer and this Stop independently saw an allow-worthy tree; otherwise this Stop
+                # may be looking at un-reviewed dirt, so never allow.
+                if state.get("turn_completed") is True and candidate_allow is not None:
+                    return {"decision": "allow"}
+                if candidate_allow is None and state.get("turn_completed") is True:
+                    # Clear ONLY the completion marker: a later text-less Stop must not
+                    # short-circuit to allow before re-auditing the still-dirty tree.
+                    state["turn_completed"] = False
+                    _write_session(session_path, state)
                 return {
                     "decision": "continue",
                     "reason": (
@@ -1963,18 +4388,28 @@ def handle_stop(payload: dict[str, Any]) -> dict[str, Any]:
                         '`review_target="workspace_diff"` before stopping.'
                     ),
                 }
-            state_dirty = False
+            if (
+                bumped_edit_at is None
+                and _int_field(state.get("completed_seq")) != snapshot_completed_seq
+                and state.get("turn_completed") is True
+            ):
+                # A peer Stop completed this turn after our snapshot: allow without writing.
+                return {"decision": "allow"}
+            # All CAS checks passed: only now may this Stop persist fingerprints / reopen the turn.
             if updated_seen_fps is not None:
                 state["seen_dirty_fingerprints"] = updated_seen_fps
-                state_dirty = True
             if bumped_edit_at is not None:
                 state["last_edit_at"] = bumped_edit_at
                 state["stop_review_blocks"] = 0
                 state["reminded_stop_review"] = False
-                state_dirty = True
+                # A post-review shell write / revert means the completed turn is dirty again:
+                # reopen it so a later text-less Stop cannot short-circuit past this check.
+                state["turn_completed"] = False
+                # Also fence overlapping Stops that scanned a clean tree before this dirt landed.
+                state["edit_seq"] = _int_field(state.get("edit_seq")) + 1
             if candidate_allow is not None:
-                if state_dirty:
-                    _write_session(session_path, state)
+                _mark_turn_completed(state)
+                _write_session(session_path, state)
                 return candidate_allow
             blocks = _int_field(state.get("stop_review_blocks"))
             total_blocks = _int_field(state.get("stop_review_blocks_total"))
@@ -1992,8 +4427,8 @@ def handle_stop(payload: dict[str, Any]) -> dict[str, Any]:
                         '`review_target="workspace_diff"`, or confirm a low-risk exemption before stopping.'
                     ),
                 }
-            if state_dirty:
-                _write_session(session_path, state)
+            _mark_turn_completed(state)
+            _write_session(session_path, state)
             return {
                 "decision": "allow",
                 "systemMessage": _stop_cap_unblock_message(
