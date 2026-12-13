@@ -27,7 +27,7 @@ from oh_bros.contracts import (
 from oh_bros.discovery.engine import resolve_host_native_family
 from oh_bros.paths import OhBrosPaths, resolve_paths
 from oh_bros.storage.artifacts import write_text_atomic
-from oh_bros.storage.sqlite_ledger import Ledger, validate_run_id
+from oh_bros.storage.sqlite_ledger import Ledger, extract_task_author_families, validate_run_id
 from oh_bros.workspace.context_pack import _open_file_fd_safe
 from oh_bros.quality.verifier import merge_effective_checks, resolve_check_mode
 from oh_bros.workspace.isolation import (
@@ -1568,10 +1568,15 @@ def build_blind_review_pack(
     review_paths: list[str] | None = None,
     include_context_pack: bool = True,
     include_callers_and_tests: bool = False,
+    expected_state_id: str | None = None,
 ) -> BlindReviewPack:
     """Build a sanitized blind review pack containing ONLY spec, observed diff, and observed checks.
 
     STRICTLY EXCLUDES: implementer `agent_id`, `model`, `family`, `claimed.summary`, and reasoning trace.
+
+    `expected_state_id` pins an integration review to the exact state Gate 4b verified. The H1 -> H2
+    window is closed on BOTH sides of diff generation: a moved HEAD before or during the diff raises
+    `ValueError` instead of silently reviewing bytes the host never verified.
     """
     paths = paths or resolve_paths()
     validate_run_id(run_id)
@@ -1608,6 +1613,11 @@ def build_blind_review_pack(
             int_wt = Path(int_wt_str)
             context_root = int_wt
             state_id = _integration_state_id(run_dir, int_wt, git=bool(base_commit))
+            if expected_state_id is not None and state_id != expected_state_id:
+                raise ValueError(
+                    "Integration state changed before blind review pack generation: "
+                    f"expected {expected_state_id}, got {state_id}."
+                )
             if base_commit:
                 # Bind BOTH diff and context to the exact state SHA (never a moving `HEAD`).
                 context_git_ref = _resolve_git_state_ref(int_wt, state_id)
@@ -1618,8 +1628,19 @@ def build_blind_review_pack(
                 diff_text, diff_files = _workspace_diff_snapshot(
                     int_wt, run_dir / "baseline_snapshot", review_paths,
                 )
-            if state_id != _integration_state_id(run_dir, int_wt, git=bool(base_commit)):
+            post_state_id = _integration_state_id(run_dir, int_wt, git=bool(base_commit))
+            if state_id != post_state_id:
+                if expected_state_id is not None:
+                    raise ValueError(
+                        "Integration state changed before blind review pack generation: "
+                        f"expected {expected_state_id}, got {post_state_id}."
+                    )
                 raise ValueError("Integration changed during blind review pack generation.")
+        elif expected_state_id is not None:
+            raise ValueError(
+                "Integration state changed before blind review pack generation: "
+                f"expected {expected_state_id}, got None."
+            )
     elif target == "workspace_diff":
         # Player-Coach Module A: review the LIVE workspace (direct native edits + integrated changes).
         project_root = Path(run_row["project_root"])
@@ -1646,6 +1667,9 @@ def build_blind_review_pack(
     selected_pairs: list[tuple[str, TaskBrief]] = []
     for t in selected_tasks:
         implementer_families.add(str(t["family"]))
+        # Carry-diff / salvaged attempts retain every historical author family, so the blind review
+        # must exclude all of them (not just the row's current `family`).
+        implementer_families.update(extract_task_author_families(t))
         brief = TaskBrief.model_validate_json(t["brief_json"])
         selected_briefs.append(brief)
         selected_pairs.append((str(t["task_id"]), brief))
