@@ -14,7 +14,7 @@ description: >-
 
 ## Triage and routing
 
-Call `oh_bros_discover` first. Use its `fam` index to select healthy routes by actual model family. Omit `agent`, `model` and `tier` to use policy defaults. Do not use orchestration for a trivial low-risk single-file edit of ≤50 lines or a lookup the host can answer directly.
+Call `oh_bros_discover` first. Use its `fam` index to select healthy routes by actual model family. Omit `agent`, `model` and `tier` to use policy defaults across `FAST`, `STANDARD` and `DEEP` lanes. Do not use orchestration for a trivial low-risk single-file edit of ≤50 lines or a lookup the host can answer directly.
 
 | Role × risk | Low / medium | High | Critical |
 | --- | --- | --- | --- |
