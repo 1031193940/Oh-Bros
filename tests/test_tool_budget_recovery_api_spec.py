@@ -610,6 +610,146 @@ def test_readonly_wrapup_skips_spawn_when_channel_lease_is_unavailable(
     assert result.observed.tool_budget.wrapup_completed is False
 
 
+def test_readonly_wrapup_skips_spawn_when_lease_lost_after_build_invocation(
+    lab: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_wait = runner._wait_for_channel_lease
+    lease_events: list[threading.Event] = []
+
+    def spy_wait(*args: Any, **kwargs: Any) -> tuple[str | None, float]:
+        lease_events.append(kwargs["lease_lost"])
+        return real_wait(*args, **kwargs)
+
+    monkeypatch.setattr(runner, "_wait_for_channel_lease", spy_wait)
+    real_spawn = runner.spawn_managed_process
+    spawned: list[Any] = []
+
+    def spy_spawn(*args: Any, **kwargs: Any) -> Any:
+        spawned.append(args)
+        return real_spawn(*args, **kwargs)
+
+    monkeypatch.setattr(runner, "spawn_managed_process", spy_spawn)
+
+    def handler(*, prompt_text: str, **_: Any) -> str:
+        if "TOOL BUDGET EXHAUSTED" in prompt_text:
+            assert len(lease_events) == 2
+            lease_events[-1].set()
+            return (
+                _print_json({"type": "thread.started", "thread_id": "sid-wrapup-lost"})
+                + _print_json(
+                    {"type": "item.completed", "item": {"type": "agent_message", "text": _report()}}
+                )
+            )
+        return (
+            _print_json({"type": "thread.started", "thread_id": "sid-wrapup-lost"})
+            + _print_json(
+                {"type": "item.completed", "item": {"type": "agent_message", "text": "raw notes"}}
+            )
+            + _print_json(
+                {"type": "item.started", "item": {"type": "command_execution", "id": "call-0"}}
+            )
+            + "time.sleep(20)\n"
+        )
+
+    calls = _install_scripted_invocation(lab, monkeypatch, handler)
+    tid = phase1.task(
+        lab,
+        "wrapup-lease-lost-before-spawn",
+        role="explore",
+        files=["core.py"],
+        max_tool_calls=1,
+        timeout_s=300,
+    )
+    result = lab.runner.execute_task(tid, paths=lab.paths)
+    assert len(calls) == 2
+    assert len(spawned) == 1
+    assert result.state == TaskState.INTERRUPTED
+    assert result.observed.failure_kind == FailureKind.CANCELLED
+    assert result.observed.tool_budget is not None
+    assert result.observed.tool_budget.wrapup_attempted is True
+    assert result.observed.tool_budget.wrapup_completed is False
+
+
+def test_readonly_wrapup_recomputes_budget_after_channel_lease_wait(
+    lab: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_time = runner.time
+    clock_offset = [0.0]
+
+    class _FakeTime:
+        def __getattr__(self, name: str) -> Any:
+            return getattr(real_time, name)
+
+        def monotonic(self) -> float:
+            return real_time.monotonic() + clock_offset[0]
+
+    monkeypatch.setattr(runner, "time", _FakeTime())
+    timeout_s = 300
+    origin: list[float] = []
+    watchdogs: list[Any] = []
+    real_watchdog = runner.ActivityWatchdog
+
+    class _SpyWatchdog(real_watchdog):
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+            self.created_at = runner.time.monotonic()
+            watchdogs.append(self)
+
+    monkeypatch.setattr(runner, "ActivityWatchdog", _SpyWatchdog)
+    real_wait = runner._wait_for_channel_lease
+    wait_count = 0
+
+    def spy_wait(*args: Any, **kwargs: Any) -> tuple[str | None, float]:
+        nonlocal wait_count
+        wait_count += 1
+        if wait_count == 2:
+            now = runner.time.monotonic()
+            remaining = float(timeout_s) - (now - origin[0])
+            clock_offset[0] += max(0.0, remaining - 60.0) + 30.0
+        return real_wait(*args, **kwargs)
+
+    monkeypatch.setattr(runner, "_wait_for_channel_lease", spy_wait)
+
+    def handler(*, prompt_text: str, **_: Any) -> str:
+        if not origin:
+            origin.append(runner.time.monotonic())
+        if "TOOL BUDGET EXHAUSTED" in prompt_text:
+            return (
+                _print_json({"type": "thread.started", "thread_id": "sid-wrapup-budget"})
+                + _print_json(
+                    {"type": "item.completed", "item": {"type": "agent_message", "text": _report()}}
+                )
+            )
+        return (
+            _print_json({"type": "thread.started", "thread_id": "sid-wrapup-budget"})
+            + _print_json(
+                {"type": "item.completed", "item": {"type": "agent_message", "text": "raw notes"}}
+            )
+            + _print_json(
+                {"type": "item.started", "item": {"type": "command_execution", "id": "call-0"}}
+            )
+            + "time.sleep(20)\n"
+        )
+
+    _install_scripted_invocation(lab, monkeypatch, handler)
+    tid = phase1.task(
+        lab,
+        "wrapup-lease-deadline-recompute",
+        role="explore",
+        files=["core.py"],
+        max_tool_calls=1,
+        timeout_s=timeout_s,
+    )
+    result = lab.runner.execute_task(tid, paths=lab.paths)
+    assert result.state == TaskState.NEEDS_DECISION
+    assert wait_count == 2
+    assert len(watchdogs) >= 2
+    wrapup_watchdog = watchdogs[-1]
+    assert 0.0 < float(wrapup_watchdog.total_timeout_s) <= 30.0
+    elapsed_at_wrapup = float(wrapup_watchdog.created_at) - origin[0]
+    assert elapsed_at_wrapup + float(wrapup_watchdog.total_timeout_s) <= timeout_s + 1.0
+
+
 def test_kimi_readonly_acp_wrapup_stays_acp_and_accumulates_usage(
     lab: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:

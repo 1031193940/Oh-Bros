@@ -274,6 +274,10 @@ _WINDOWS_SANDBOX_SPAWN_RE = re.compile(
 )
 
 
+class _WrapupSkipped(Exception):
+    """Internal flow break: the wrap-up lease/time budget vanished before spawn."""
+
+
 def _synthesize_reverted_untracked_diffs(
     attempt_dir: Path,
     reverted_files: Sequence[str],
@@ -5926,25 +5930,6 @@ def _run_claimed_attempt(
             budget_tracker.wrapup_attempted = True
             wrapup_prompt = _BUDGET_WRAPUP_PROMPT
             wrapup_timeout_s = min(45.0, max(1.0, remaining_wall_s))
-            wrapup_fence = ToolBudgetTracker(
-                ToolBudgetPlan(
-                    mode="strict",
-                    source="wrapup_fence",
-                    enabled=True,
-                    base_limit=1,
-                    step_limit=1,
-                    work_limit_quarters=0,
-                    raw_limit=1,
-                    effective_raw_limit=1,
-                    strict_limit=1,
-                    replay_limit_quarter_bytes=0,
-                    drain_window_s=0.0,
-                    timeout_s=wrapup_timeout_s,
-                    is_read_only=True,
-                ),
-                role=role_label,
-                deny_all_tools=True,
-            )
             wrapup_dir = attempt_dir / "wrapup"
             try:
                 wrapup_dir.mkdir(parents=True, exist_ok=True)
@@ -5976,11 +5961,35 @@ def _run_claimed_attempt(
                 if wrap_chan_slot is None or lease_lost.is_set():
                     if wrap_chan_slot is not None:
                         ledger.release_lease(wrap_chan_slot)
+                        wrap_chan_slot = None
                     wrapup_allowed = False
                 elif set_channel_slot is not None:
                     set_channel_slot(wrap_chan_slot)
             wrapup_start_ts = time.monotonic()
-            wrapup_deadline = wrapup_start_ts + wrapup_timeout_s
+            remaining_after_lease_s = float(brief.timeout_s) - (wrapup_start_ts - budget_origin)
+            wrapup_timeout_s = min(45.0, remaining_after_lease_s)
+            if lease_lost.is_set() or wrapup_timeout_s <= 0.0:
+                wrapup_allowed = False
+            wrapup_deadline = wrapup_start_ts + max(0.0, wrapup_timeout_s)
+            wrapup_fence = ToolBudgetTracker(
+                ToolBudgetPlan(
+                    mode="strict",
+                    source="wrapup_fence",
+                    enabled=True,
+                    base_limit=1,
+                    step_limit=1,
+                    work_limit_quarters=0,
+                    raw_limit=1,
+                    effective_raw_limit=1,
+                    strict_limit=1,
+                    replay_limit_quarter_bytes=0,
+                    drain_window_s=0.0,
+                    timeout_s=max(0.0, wrapup_timeout_s),
+                    is_read_only=True,
+                ),
+                role=role_label,
+                deny_all_tools=True,
+            )
             wrapup_events: list[NormalizedEvent] = []
             wrapup_stdout_chunks: list[str] = []
             wrapup_final_text = ""
@@ -6026,6 +6035,9 @@ def _run_claimed_attempt(
                         budget_tracker=wrapup_fence,
                         on_poll_tick=_poll_selfcheck if selfcheck_portal is not None else None,
                     )
+                    if lease_lost.is_set() or wrapup_timeout_s <= 0.0:
+                        wrapup_allowed = False
+                        raise _WrapupSkipped
                     wrap_res = run_acp_turn(
                         binary=agent.selected_binary,
                         work_dir=ws.work_dir,
@@ -6096,6 +6108,9 @@ def _run_claimed_attempt(
                         reasoning_timeout_s=float(brief.reasoning_timeout_s),
                         **wrap_wd_extra,
                     )
+                    if lease_lost.is_set() or wrapup_timeout_s <= 0.0:
+                        wrapup_allowed = False
+                        raise _WrapupSkipped
                     wrap_mp = spawn_managed_process(
                         wrap_spec.argv,
                         cwd=wrap_spec.cwd,
@@ -6186,16 +6201,18 @@ def _run_claimed_attempt(
                     )
                     if wrapup_fence.abort_event.is_set():
                         wrapup_fence_aborted = True
+            except _WrapupSkipped:
+                pass
             except Exception:
                 logger.debug("Read-only tool-budget wrap-up failed", exc_info=True)
                 wrapup_fence_aborted = (
                     wrapup_fence_aborted or wrapup_fence.abort_event.is_set()
                 )
             finally:
-                if use_decoupled_leases and wrapup_allowed:
+                if use_decoupled_leases and wrap_chan_slot is not None:
                     if release_channel_slot is not None:
                         release_channel_slot()
-                    elif wrap_chan_slot is not None:
+                    else:
                         ledger.release_lease(wrap_chan_slot)
             wrapup_seen_ids: set[str] = set()
             wrapup_tool_starts = 0

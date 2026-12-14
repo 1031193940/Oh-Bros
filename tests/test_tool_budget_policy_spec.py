@@ -172,8 +172,12 @@ def test_is_valid_structured_report(report, expected):
     (json.dumps({"summary": "x"}), False),
     (json.dumps({"status": "done", "summary": None}), False),
     (json.dumps({"status": "done", "findings": [{}]}), False),
+    (json.dumps({"status": "done", "findings": [{"location": None}]}), False),
+    (json.dumps({"status": "done", "findings": [{"detail": True}]}), False),
     (json.dumps({"status": "done", "summary": "real summary"}), True),
     (json.dumps({"status": "partial", "findings": [{"detail": "real finding"}]}), True),
+    (json.dumps({"status": "done", "findings": [{"detail": "real bug"}]}), True),
+    (json.dumps({"status": "done", "findings": ["real text"]}), True),
 ])
 def test_is_valid_structured_report_requires_explicit_status_and_real_content(report, expected):
     assert is_valid_structured_report(report) is expected

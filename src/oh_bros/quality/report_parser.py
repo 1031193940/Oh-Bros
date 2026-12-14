@@ -471,10 +471,18 @@ def is_valid_structured_report(raw_text: str) -> bool:
         summary = obj.get("summary")
         if isinstance(summary, str) and summary.strip():
             return True
-        return any(
-            (finding.detail or "").strip() or (finding.location or "").strip()
-            for finding in parsed.findings
-        )
+        raw_findings = obj.get("findings")
+        if not isinstance(raw_findings, list):
+            return False
+        for item in raw_findings:
+            if isinstance(item, str) and item.strip():
+                return True
+            if isinstance(item, dict):
+                for key in ("detail", "evidence", "desc", "location"):
+                    value = item.get(key)
+                    if isinstance(value, str) and value.strip():
+                        return True
+        return False
     if parsed.parse_mode == "markdown":
         sections = {
             heading: body for heading, body, _masked_body in _extract_sections(raw)

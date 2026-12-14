@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
+import posixpath
+import re
 import subprocess
 import threading
 import time
@@ -73,6 +76,44 @@ def probe_repo_scale_cached(
 def _normalize_budget_path(value: object) -> str:
     text = str(value).strip().replace("\\", "/").lstrip("/")
     return "/".join(part for part in text.split("/") if part not in ("", "."))
+
+
+_KIMI_PATH_KEYS = frozenset({"file_path", "filepath", "path", "target", "target_file", "target_path"})
+_WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:/")
+
+
+def _normalize_kimi_prompt_path(value: str) -> str:
+    text = posixpath.normpath(value.strip().replace("\\", "/"))
+    if text == ".":
+        return ""
+    if _WINDOWS_DRIVE_RE.match(text):
+        return text.casefold()
+    return text
+
+
+def _extract_kimi_prompt_paths(raw: object) -> list[str]:
+    paths: list[str] = []
+
+    def walk(value: object) -> None:
+        if isinstance(value, dict):
+            for key, item in value.items():
+                key_text = str(key).strip().lower()
+                if key_text in _KIMI_PATH_KEYS and isinstance(item, str):
+                    paths.append(item)
+                elif key_text in ("arguments", "input") and isinstance(item, str):
+                    try:
+                        parsed = json.loads(item)
+                    except (json.JSONDecodeError, ValueError, RecursionError):
+                        continue
+                    walk(parsed)
+                else:
+                    walk(item)
+        elif isinstance(value, list):
+            for item in value:
+                walk(item)
+
+    walk(raw)
+    return paths
 
 
 def build_budget_target_paths(
@@ -398,15 +439,23 @@ class ToolBudgetTracker:
     def _is_kimi_prompt_read_locked(self, event: NormalizedEvent, tool_name: str) -> bool:
         if not self._kimi_prompt_armed or self.kimi_prompt_read_exempted or tool_name != "read":
             return False
-        haystack = f"{event.text or ''} {event.raw or ''}".replace("\\", "/")
-        # Match only the synthetic prompt file itself.  A bare `task_prompt.md` match would
-        # exempt an unrelated repository file such as `docs/task_prompt.md` from the budget.
-        candidate = (
-            self._kimi_prompt_file.replace("\\", "/")
+        target = (
+            _normalize_kimi_prompt_path(self._kimi_prompt_file)
             if self._kimi_prompt_file
-            else "prompt_in/task_prompt.md"
+            else ""
         )
-        return bool(candidate) and candidate in haystack
+        for candidate in _extract_kimi_prompt_paths(event.raw):
+            normalized = _normalize_kimi_prompt_path(candidate)
+            if not normalized:
+                continue
+            if target:
+                if normalized == target:
+                    return True
+            elif normalized == "prompt_in/task_prompt.md" or normalized.endswith(
+                "/prompt_in/task_prompt.md"
+            ):
+                return True
+        return False
 
     def _abort_locked(self, reason: str) -> None:
         if not self.plan.enabled or self.phase == "abort":

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 from oh_bros.adapters.base import NormalizedEvent
 from oh_bros.execution.tool_budget import ToolBudgetPlan, ToolBudgetTracker
 
@@ -128,6 +130,42 @@ def test_kimi_prompt_read_exemption_is_scoped_to_the_exact_synthetic_path():
         },
     )
     tracker.observe_frame(exact, adapter_kind="kimi-code")
+    assert (tracker.raw_calls, tracker.kimi_prompt_read_exempted) == (1, True)
+
+
+def test_kimi_prompt_read_exemption_requires_exact_normalized_path():
+    tracker = ToolBudgetTracker(_plan())
+    tracker.seed_initial_prompt(
+        "x" * 13_000,
+        adapter_kind="kimi-code",
+        kimi_prompt_file="D:\\tmp\\attempt\\prompt_in\\task_prompt.md",
+    )
+    backup = _read(
+        "backup",
+        raw={
+            "function": {
+                "name": "read",
+                "arguments": json.dumps(
+                    {"path": "D:\\tmp\\attempt\\prompt_in\\task_prompt.md.bak"}
+                ),
+            }
+        },
+    )
+    tracker.observe_frame(backup, adapter_kind="kimi-code")
+    assert (tracker.raw_calls, tracker.kimi_prompt_read_exempted) == (1, False)
+    tracker.begin_round()
+    escaped = _read(
+        "escaped",
+        raw={
+            "function": {
+                "name": "read",
+                "arguments": json.dumps(
+                    {"path": "D:\\tmp\\attempt\\prompt_in\\task_prompt.md"}
+                ),
+            }
+        },
+    )
+    tracker.observe_frame(escaped, adapter_kind="kimi-code")
     assert (tracker.raw_calls, tracker.kimi_prompt_read_exempted) == (1, True)
 
 
