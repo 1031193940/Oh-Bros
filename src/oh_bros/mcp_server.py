@@ -1148,13 +1148,27 @@ def _unsafe_write_scope_entry(entry: object, contract: ProjectContract | None) -
         protected = [str(pattern) for pattern in contract.protected_paths]
         if path_matches_any(normalized, protected, basename_fallback=True):
             return f"protected write_scope path {entry!r} is not allowed"
-        protected_patterns = [
-            f"**/{norm_p}" if "/" not in norm_p else norm_p
-            for norm_p in (normalize_pattern(pattern) for pattern in protected)
-            if norm_p
+        norm_protected = [
+            norm_p for pattern in protected if (norm_p := normalize_pattern(pattern))
         ]
-        if protected_patterns and scopes_overlap([normalized], protected_patterns):
+        # Never prefix slash-less protected files with `**/`: that makes them overlap EVERY
+        # directory scope (`src/`, `tests/`, ...). Directory scopes remain allowed because the
+        # runtime scope_guard still protects lockfiles inside them.
+        if norm_protected and scopes_overlap([normalized], norm_protected):
             return f"protected write_scope path {entry!r} is not allowed"
+        # Catch nested file-like leaf patterns (`packages/*.lock`, `sub/uv.*`) against slash-less
+        # protected files without re-introducing the directory-scope false positive above.
+        slashless_protected = [p for p in norm_protected if "/" not in p]
+        if slashless_protected and not normalized.endswith("/"):
+            leaf = normalized.rsplit("/", 1)[-1]
+            stem, dot, ext = leaf.rpartition(".")
+            file_like_leaf = (
+                "." in leaf
+                and leaf not in ("*", "**")
+                and (not leaf.startswith(".") or bool(stem and ext))
+            )
+            if file_like_leaf and scopes_overlap([leaf], slashless_protected):
+                return f"protected write_scope path {entry!r} is not allowed"
     return None
 
 
@@ -2455,9 +2469,6 @@ def oh_bros_prepare(
     # Never mutate runs.objective before project-root ownership and every prepare gate has passed:
     # a rejected prepare must leave the run row byte-for-byte untouched. The blank-objective
     # backfill happens only after `ledger.prepare_task` succeeds.
-    run_objective_was_empty = existing_run is not None and not str(
-        existing_run.get("objective") or ""
-    ).strip()
     contract_root = (
         Path(existing_run["project_root"]).expanduser().resolve()
         if existing_run is not None and existing_run.get("project_root")
@@ -2532,9 +2543,10 @@ def oh_bros_prepare(
     if role_enum == TaskRole.VERIFY_REVIEW and review_target:
         try:
             if review_target == "workspace_diff":
-                ledger.ensure_run(
-                    run_id, str(proj), objective=desired_run_objective, base_commit=base_commit
-                )
+                # Create/check the run row WITHOUT binding the objective yet: every later
+                # CRITICAL/routing/pack/prepare_task gate must pass before `runs.objective`
+                # can be mutated. The post-prepare backfill below fills a still-blank objective.
+                ledger.ensure_run(run_id, str(proj), objective="", base_commit=base_commit)
                 families = _native_write_families(ledger.list_tasks(run_id))
                 families.add(resolve_host_native_family(paths)[0].strip().casefold())
                 excl.extend(sorted(families.difference(excl)))
@@ -2758,9 +2770,11 @@ def oh_bros_prepare(
     except (ConflictError, ValueError, KeyError) as exc:
         return _err(str(exc))
 
-    if run_objective_was_empty and desired_run_objective:
-        # Post-gate/post-commit best-effort backfill: the run row already exists with a blank
-        # objective (prepare_task only seeds a brand-new run), and the task is now durable.
+    if desired_run_objective:
+        # Post-gate/post-commit best-effort backfill: an existing run row -- or a `workspace_diff`
+        # run row created by the pre-gate above -- can still carry a blank objective because
+        # `prepare_task` only seeds a brand-new run. `set_run_objective` preserves a non-empty
+        # objective, so this can never overwrite a run-level goal.
         try:
             ledger.set_run_objective(run_id, desired_run_objective)
         except (KeyError, TypeError, ValueError, sqlite3.Error):

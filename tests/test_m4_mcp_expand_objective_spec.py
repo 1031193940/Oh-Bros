@@ -27,6 +27,7 @@ from oh_bros.contracts import (
 )
 from oh_bros.paths import ensure_dirs, resolve_paths
 from oh_bros.routing.triage import TriageResult, TriageSignal
+from oh_bros.storage import mission_view
 from oh_bros.storage.sqlite_ledger import Ledger
 from oh_bros.workspace.project_contract import ProjectContract
 
@@ -249,6 +250,28 @@ def test_expand_write_scope_accepts_disjoint_scope_and_ratchets_s1_risk(repo: Pa
     assert [(event["trigger_id"], event["old_risk"], event["new_risk"]) for event in ratchet] == [
         ("S1", RiskLevel.LOW.value, RiskLevel.HIGH.value)
     ]
+
+
+@pytest.mark.parametrize("entry", ["tests/", "src/", "docs/"])
+def test_expand_write_scope_accepts_directory_under_default_protected_paths(
+    repo: Path, entry: str
+) -> None:
+    ledger = _ledger()
+    run_id = f"m4r2-expand-directory-{entry.strip('/')}"
+    task = _prepare(ledger, repo, run_id, "impl", _write_brief(["src/a.py"]))
+    task_id = str(task["task_id"])
+
+    reply = _decide(
+        run_id,
+        task_id,
+        int(task["revision"]),
+        "continue",
+        expand_write_scope=[entry],
+    )
+
+    assert reply["ok"] is True, reply
+    assert reply["added_write_scope"] == [entry.rstrip("/")]
+    assert entry.rstrip("/") in _task_brief(ledger, task_id).write_scope
 
 
 def test_expand_write_scope_critical_requires_flagship_and_does_not_mutate(
@@ -480,6 +503,16 @@ def test_findings_logged_review_clears_pending_review() -> None:
 
 
 @pytest.mark.parametrize(
+    "state", [TaskState.SUPERSEDED.value, TaskState.FINDINGS_LOGGED.value]
+)
+def test_merge_conflict_resolved_for_finalized_review_states(state: str) -> None:
+    interrupt = {"task_id": "t-conflict"}
+    tasks = {"t-conflict": {"task_id": "t-conflict", "state": state}}
+
+    assert mission_view._merge_conflict_resolved(interrupt, tasks) is True
+
+
+@pytest.mark.parametrize(
     ("protected", "entry"),
     [
         ("uv.lock", "packages/api/uv.lock"),
@@ -494,6 +527,30 @@ def test_expand_write_scope_rejects_protected_path_variants(protected: str, entr
     contract = ProjectContract(protected_paths=[protected])
     assert mcp._unsafe_write_scope_entry(entry, contract) is not None
     assert mcp._unsafe_write_scope_entry("src/app.py", contract) is None
+
+
+@pytest.mark.parametrize("entry", ["tests/", "src/", "docs/", "src/sub/", "src/app.py", "src/auth"])
+def test_expand_write_scope_allows_directory_scopes_under_default_protected_paths(
+    entry: str,
+) -> None:
+    assert mcp._unsafe_write_scope_entry(entry, ProjectContract()) is None
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        "uv.lock",
+        "packages/api/uv.lock",
+        "sub/package-lock.json",
+        "packages/*.lock",
+        "*.lock",
+        ".github/",
+        ".github/workflows",
+        ".github/workflows/ci.yml",
+    ],
+)
+def test_expand_write_scope_rejects_default_protected_paths(entry: str) -> None:
+    assert mcp._unsafe_write_scope_entry(entry, ProjectContract()) is not None
 
 
 def test_prepare_dag_forwards_run_objective_to_every_slice(
@@ -550,6 +607,76 @@ def test_prepare_rejection_does_not_mutate_run_objective(
 
     assert reply["ok"] is False, reply
     assert reply["error"] == "missing_verification_checks"
+    run = ledger.get_run(run_id)
+    assert run is not None
+    assert run["objective"] == ""
+
+
+def _review_agent() -> AgentRecord:
+    """A workspace_diff reviewer whose family differs from the host default and the implementer."""
+    agent = _agent()
+    agent.family = "reviewtest"
+    agent.model_options[0].family = "reviewtest"
+    return agent
+
+
+def test_workspace_diff_prepare_binds_objective_after_success(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ledger = _ledger()
+    run_id = "m4r2-workspace-diff-objective"
+    agents = [_review_agent()]
+    monkeypatch.setattr(mcp, "_quick_discovery_cached", lambda ledger, paths: agents)
+    monkeypatch.setattr(mcp.DiscoveryEngine, "discover", lambda self, **kwargs: agents)
+    assert ledger.get_run(run_id) is None
+
+    reply = json.loads(
+        mcp.oh_bros_prepare(
+            run_id,
+            "review-1",
+            str(repo),
+            "Review workspace diff",
+            role="verify_review",
+            review_target="workspace_diff",
+            agent="writer-a",
+            model="model-a",
+            run_objective="Workspace Diff Goal",
+        )
+    )
+
+    assert reply["ok"] is True, reply
+    run = ledger.get_run(run_id)
+    assert run is not None
+    assert run["objective"] == "Workspace Diff Goal"
+
+
+def test_rejected_workspace_diff_prepare_does_not_mutate_blank_run_objective(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ledger = _ledger()
+    run_id = "m4r2-workspace-diff-no-mutate"
+    ledger.ensure_run(run_id, str(repo))
+    agents = [_review_agent()]
+    monkeypatch.setattr(mcp, "_quick_discovery_cached", lambda ledger, paths: agents)
+    monkeypatch.setattr(mcp.DiscoveryEngine, "discover", lambda self, **kwargs: agents)
+
+    reply = json.loads(
+        mcp.oh_bros_prepare(
+            run_id,
+            "review-1",
+            str(repo),
+            "Review workspace diff",
+            role="verify_review",
+            risk="critical",
+            tier="fast",
+            review_target="workspace_diff",
+            agent="writer-a",
+            model="model-a",
+            run_objective="Must Not Bind",
+        )
+    )
+
+    assert reply["ok"] is False, reply
     run = ledger.get_run(run_id)
     assert run is not None
     assert run["objective"] == ""
