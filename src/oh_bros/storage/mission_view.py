@@ -8,11 +8,12 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from oh_bros import ports
 from oh_bros.contracts import AccessMode, RiskLevel, TaskBrief
 from oh_bros.quality.verifier import merge_effective_checks
 from oh_bros.routing.lanes import ProcessLane, select_lane
 from oh_bros.routing.triage import triage_task_brief
-from oh_bros.runtime import load_runtime_checkpoint_readonly
+from oh_bros.storage.checkpoint import load_runtime_checkpoint_readonly
 from oh_bros.storage.artifacts import write_text_atomic
 from oh_bros.workspace.project_contract import ProjectContract, load_project_contract
 
@@ -1096,3 +1097,31 @@ def update_mission_file(
         runtime_checkpoint=checkpoint if isinstance(checkpoint, dict) else None,
     )
     return write_text_atomic(run_dir / "MISSION.md", content)
+
+def _refresh_mission_view(
+    run_dir: Path, *, run: dict[str, Any], tasks: list[dict[str, Any]],
+    breakers: list[dict[str, Any]], ledger: Any, project_root: Path | None,
+    contract: ProjectContract, min_lane: str | None,
+) -> None:
+    meta = build_run_task_risk_meta(
+        tasks, ledger=ledger, project_root=project_root, contract=contract,
+        min_lane=min_lane, run_dir=run_dir,
+    )
+    update_mission_file(run_dir, run=run, tasks=tasks, breakers=breakers, task_risk_meta=meta)
+
+
+ports.refresh_mission_view = _refresh_mission_view
+
+
+if __name__ == "__main__":
+    # A standalone runner has no composition root. Render its original snapshot in a helper.
+    import sys
+    from oh_bros.storage.sqlite_ledger import Ledger
+
+    snapshot = json.load(sys.stdin.buffer)
+    _refresh_mission_view(
+        Path(snapshot["run_dir"]), run=snapshot["run"], tasks=snapshot["tasks"],
+        breakers=snapshot["breakers"], ledger=Ledger(Path(snapshot["db_path"])),
+        project_root=Path(snapshot["project_root"]) if snapshot["project_root"] else None,
+        contract=ProjectContract.model_validate(snapshot["contract"]), min_lane=snapshot["min_lane"],
+    )

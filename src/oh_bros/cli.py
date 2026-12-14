@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from oh_bros import __version__
+from oh_bros import __version__, ports
 from oh_bros.paths import ensure_dirs, resolve_paths
 from oh_bros.recursion_guard import check_recursion_guard
 
@@ -20,6 +20,7 @@ _TIER_ORDER = ("flagship", "workhorse", "fast")
 
 def execute_task(*args: Any, **kwargs: Any) -> Any:
     """Lazy proxy for `oh_bros.runner.execute_task` (kept patchable as `cli.execute_task`)."""
+    from oh_bros.storage import mission_view  # noqa: F401 - register runner projection
     from oh_bros.runner import execute_task as _execute_task
 
     return _execute_task(*args, **kwargs)
@@ -688,7 +689,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "bench":
         from oh_bros.bench import run_bench
 
-        rc, report = run_bench(suite=args.suite, output=args.output, live=args.live, agent=args.agent)
+        token = ports.bench_entries.set(_bench_entry_ports())
+        try:
+            rc, report = run_bench(suite=args.suite, output=args.output, live=args.live, agent=args.agent)
+        finally:
+            ports.bench_entries.reset(token)
         if args.as_json:
             print(json.dumps(report, indent=2, ensure_ascii=False))
         else:
@@ -714,6 +719,72 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     return 1
+
+
+def _bench_entry_ports() -> ports.BenchEntryPorts:
+    from oh_bros import hooks_cmd, mcp_server
+
+    return ports.BenchEntryPorts(
+        hooks_cmd.handle_pre_tool, hooks_cmd.handle_post_tool, hooks_cmd.handle_stop,
+        mcp_server._compute_ready_tasks, mcp_server.oh_bros_prepare, mcp_server.oh_bros_prepare_dag,
+    )
+
+
+def _serve_bench_request() -> None:
+    """One JSON request from a direct benchmark caller, limited to its fixture operations."""
+    operation, payload = json.load(sys.stdin.buffer)
+    if operation in {"pre_tool", "post_tool", "stop"}:
+        from oh_bros import hooks_cmd
+
+        handlers = {"pre_tool": hooks_cmd.handle_pre_tool, "post_tool": hooks_cmd.handle_post_tool,
+                    "stop": hooks_cmd.handle_stop}
+        result: Any = handlers[operation](payload)
+    else:
+        from oh_bros.contracts import AgentRecord
+
+        entries = _bench_entry_ports()
+        if operation == "ready":
+            result = entries.ready(payload)
+        elif operation == "measure_prepares":
+            from oh_bros.bench import _measure_prepares
+
+            token = ports.bench_entries.set(entries)
+            try:
+                result = _measure_prepares(Path(payload[0]), AgentRecord.model_validate(payload[1]))
+            finally:
+                ports.bench_entries.reset(token)
+        elif operation == "prepare_dag":
+            from unittest.mock import patch
+            from oh_bros.discovery.engine import DiscoveryEngine
+
+            with patch.object(DiscoveryEngine, "discover", return_value=[AgentRecord.model_validate(payload[0])]):
+                result = entries.prepare_dag(*payload[1])
+        else:
+            raise ValueError(f"Unknown benchmark operation: {operation}")
+    sys.stdout.buffer.write(json.dumps(result).encode("utf-8"))
+
+
+_REAL_CLI_MAIN = main
+
+
+def _invoke_replaced_main(argv: list[str]) -> tuple[int, dict[str, Any]] | None:
+    if main is _REAL_CLI_MAIN:
+        return None
+    from contextlib import redirect_stderr, redirect_stdout
+    from io import StringIO
+
+    output = StringIO()
+    with redirect_stdout(output), redirect_stderr(StringIO()):
+        raw_rc = main(argv)
+    rc = raw_rc if isinstance(raw_rc, int) and not isinstance(raw_rc, bool) else 1
+    try:
+        payload = json.loads(output.getvalue())
+    except ValueError:
+        payload = {}
+    return rc, payload if isinstance(payload, dict) else {}
+
+
+ports.cli_invoke_override = _invoke_replaced_main
 
 
 if __name__ == "__main__":

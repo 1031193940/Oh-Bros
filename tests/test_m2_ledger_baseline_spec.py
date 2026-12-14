@@ -540,9 +540,9 @@ def test_submit_native_result_merges_persisted_carried_and_observed_families(tmp
         attempt=1,
         state=TaskState.SUCCEEDED,
         claimed=ClaimedReport(status="done"),
-        observed=_observed(family="DeepSeek", author_families=["Mistral"]),
+        observed=_observed(family="DeepSeek", author_families=["Mistral"]).model_copy(update={"agent_id": "native:self"}),
     )
-    stored = ledger.submit_native_result(result)
+    stored = ledger.submit_native_result(result, lease_token=row["lease_token"])
     assert _author_families(ledger, str(stored["task_id"])) == [
         "anthropic",
         "deepseek",

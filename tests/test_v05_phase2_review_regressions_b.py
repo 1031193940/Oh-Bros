@@ -217,7 +217,7 @@ def _complete_integration_review(
     assert prep["ok"], prep
     tid = prep["task_id"]
     if agent.startswith("native:"):
-        sub = json.loads(mcp.oh_bros_report_submit(RUN, tid, f"## Status\ndone\n## Summary\n{body}"))
+        sub = json.loads(mcp.oh_bros_report_submit(RUN, tid, f"## Status\ndone\n## Summary\n{body}", lease_token=prep["lease_token"]))
         assert sub["ok"], sub
     else:
         if report_body is not None:
@@ -412,7 +412,8 @@ def test_mcp_report_submit_enforces_review_evidence_floor(env_repo: Path) -> Non
     )
     sub_trunc = json.loads(
         mcp.oh_bros_report_submit(
-            RUN, prep_trunc["task_id"], "## Status\ndone\n## Summary\nInspected pkg/amount.py:1.\nVerdict: pass"
+            RUN, prep_trunc["task_id"], "## Status\ndone\n## Summary\nInspected pkg/amount.py:1.\nVerdict: pass",
+            lease_token=prep_trunc["lease_token"],
         )
     )
     assert sub_trunc["ok"], sub_trunc
@@ -1075,7 +1076,8 @@ def test_r2_blocker3_critical_blocks_when_proof_row_is_none_even_with_no_checks(
         if aid.startswith("native:"):
             sub = json.loads(
                 mcp.oh_bros_report_submit(
-                    RUN, rp["task_id"], "## Status\ndone\n## Summary\nInspected pkg/amount.py:1.\nVerdict: pass"
+                    RUN, rp["task_id"], "## Status\ndone\n## Summary\nInspected pkg/amount.py:1.\nVerdict: pass",
+                    lease_token=rp["lease_token"],
                 )
             )
             assert sub["ok"], sub

@@ -259,18 +259,17 @@ def test_terminal_native_decision_fences_late_submit_and_releases_lease(tmp_path
     ledger = Ledger(db)
     repo = tmp_path / "repo"
     repo.mkdir()
-    task_id = str(
-        _prep(
-            ledger,
-            repo,
-            "native-ack",
-            access=AccessMode.READ_ONLY,
-            role=TaskRole.EXPLORE,
-            agent_id="native:research",
-            family="google",
-        )["task_id"]
+    prep = _prep(
+        ledger,
+        repo,
+        "native-ack",
+        access=AccessMode.READ_ONLY,
+        role=TaskRole.EXPLORE,
+        agent_id="native:research",
+        family="google",
     )
-    assert ledger.ack_native_task(RUN, task_id)["state"] == TaskState.RUNNING.value
+    task_id = str(prep["task_id"])
+    assert ledger.ack_native_task(RUN, task_id, lease_token=prep["lease_token"])["state"] == TaskState.RUNNING.value
     assert len(_sql_rows(db, "SELECT * FROM leases WHERE task_id = ?", (task_id,))) == 1
 
     decided = _decide(ledger, task_id, DecisionKind.SUPERSEDE)
@@ -362,10 +361,9 @@ def test_submit_native_result_persists_phase_timings_and_agent_id(tmp_path: Path
     repo = tmp_path / "repo"
     repo.mkdir()
 
-    explicit_id = str(
-        _prep(ledger, repo, "native-explicit", access=AccessMode.READ_ONLY,
-              role=TaskRole.EXPLORE, agent_id="native:research", family="google")["task_id"]
-    )
+    explicit = _prep(ledger, repo, "native-explicit", access=AccessMode.READ_ONLY,
+          role=TaskRole.EXPLORE, agent_id="native:research", family="google")
+    explicit_id = str(explicit["task_id"])
     ledger.submit_native_result(
         TaskExecutionResult(
             run_id=RUN,
@@ -376,6 +374,7 @@ def test_submit_native_result_persists_phase_timings_and_agent_id(tmp_path: Path
             observed=_observed("native:research", duration_s=0.9),
         ),
         phase_timings={"ttft_s": 0.3, "agent_exec_s": 2.0, "total_s": 2.4},
+        lease_token=explicit["lease_token"],
     )
     rows = ledger.get_attempt_phases(explicit_id, 1)
     assert len(rows) == 1
@@ -383,10 +382,9 @@ def test_submit_native_result_persists_phase_timings_and_agent_id(tmp_path: Path
     assert rows[0]["ttft_s"] == pytest.approx(0.3)
     assert rows[0]["total_s"] == pytest.approx(2.4)
 
-    observed_id = str(
-        _prep(ledger, repo, "native-observed", access=AccessMode.READ_ONLY,
-              role=TaskRole.EXPLORE, agent_id="native:research", family="google")["task_id"]
-    )
+    observed = _prep(ledger, repo, "native-observed", access=AccessMode.READ_ONLY,
+          role=TaskRole.EXPLORE, agent_id="native:research", family="google")
+    observed_id = str(observed["task_id"])
     ledger.submit_native_result(
         TaskExecutionResult(
             run_id=RUN,
@@ -395,17 +393,17 @@ def test_submit_native_result_persists_phase_timings_and_agent_id(tmp_path: Path
             state=TaskState.SUCCEEDED,
             claimed=ClaimedReport(status="done", summary="observed"),
             observed=_observed("native:research", phase_timings={"hydrate_s": 1.5, "total_s": 3.0}),
-        )
+        ),
+        lease_token=observed["lease_token"],
     )
     rows = ledger.get_attempt_phases(observed_id, 1)
     assert len(rows) == 1
     assert rows[0]["agent_id"] == "native:research"
     assert rows[0]["hydrate_s"] == pytest.approx(1.5)
 
-    fallback_id = str(
-        _prep(ledger, repo, "native-fallback", access=AccessMode.READ_ONLY,
-              role=TaskRole.EXPLORE, agent_id="native:browser", family="google")["task_id"]
-    )
+    fallback = _prep(ledger, repo, "native-fallback", access=AccessMode.READ_ONLY,
+          role=TaskRole.EXPLORE, agent_id="native:browser", family="google")
+    fallback_id = str(fallback["task_id"])
     ledger.submit_native_result(
         TaskExecutionResult(
             run_id=RUN,
@@ -414,7 +412,8 @@ def test_submit_native_result_persists_phase_timings_and_agent_id(tmp_path: Path
             state=TaskState.SUCCEEDED,
             claimed=ClaimedReport(status="done", summary="fallback"),
             observed=_observed("native:browser", duration_s=1.75),
-        )
+        ),
+        lease_token=fallback["lease_token"],
     )
     rows = ledger.get_attempt_phases(fallback_id, 1)
     assert len(rows) == 1

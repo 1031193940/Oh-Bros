@@ -212,7 +212,7 @@ def _native_review_task(
     *,
     request_id: str = "review",
     review_target: str = "workspace_diff",
-) -> str:
+) -> tuple[str, str]:
     brief = TaskBrief(
         goal="Review the workspace diff",
         role="verify_review",
@@ -230,14 +230,14 @@ def _native_review_task(
         model=None,
         effort=None,
     )
-    return str(row["task_id"])
+    return str(row["task_id"]), row["lease_token"]
 
 
-def _submit(task_id: str, report: str, *, files_touched: list[str] | None = None) -> dict:
+def _submit(task_id: str, lease_token: str, report: str, *, files_touched: list[str] | None = None) -> dict:
     from oh_bros.mcp_server import oh_bros_report_submit
 
     payload = json.loads(
-        oh_bros_report_submit(RUN, task_id, report, files_touched=files_touched or [], duration_s=1.0)
+        oh_bros_report_submit(RUN, task_id, report, files_touched=files_touched or [], duration_s=1.0, lease_token=lease_token)
     )
     assert payload["ok"], payload
     return payload
@@ -1277,9 +1277,9 @@ def test_report_submit_read_only_clears_diff_files(db, tmp_path):
     paths = resolve_paths()
     root = _plain_project(tmp_path)
     pack = _write_pack(paths, RUN, target="workspace_diff", target_files=["src/app.py"], omitted=[], diff_sha=_live_workspace_sha(root))
-    task_id = _native_review_task(db, root, pack)
+    task_id, lease_token = _native_review_task(db, root, pack)
 
-    _submit(task_id, "Verdict: pass\nInspected src/app.py:1.", files_touched=["src/app.py"])
+    _submit(task_id, lease_token, "Verdict: pass\nInspected src/app.py:1.", files_touched=["src/app.py"])
 
     observed = _stored_observed(db, task_id)
     assert observed["diff_files"] == []
@@ -1296,14 +1296,14 @@ def test_report_submit_truncated_pack_with_host_reads_passes(db, tmp_path):
         paths, RUN, target="workspace_diff", target_files=TARGET_FILES, omitted=[OMITTED],
         diff_sha=_live_workspace_sha(root),
     )
-    task_id = _native_review_task(db, root, pack)
+    task_id, lease_token = _native_review_task(db, root, pack)
     attempt_dir = paths.runs_dir / RUN / "tasks" / task_id / "a1"
     attempt_dir.mkdir(parents=True)
     (attempt_dir / HOST_READ_FILES_NAME).write_text(
         json.dumps({"path": str(root / OMITTED)}) + "\n", encoding="utf-8"
     )
 
-    _submit(task_id, "Verdict: pass\nInspected src/app.py:1 and src/hooks_cmd.py:2.")
+    _submit(task_id, lease_token, "Verdict: pass\nInspected src/app.py:1 and src/hooks_cmd.py:2.")
 
     observed = _stored_observed(db, task_id)
     assert observed["review_verdict"] == "pass"
@@ -1321,9 +1321,9 @@ def test_report_submit_truncated_pack_missing_host_read_is_unverified(db, tmp_pa
         paths, RUN, target="workspace_diff", target_files=TARGET_FILES, omitted=[OMITTED],
         diff_sha=_live_workspace_sha(root),
     )
-    task_id = _native_review_task(db, root, pack)
+    task_id, lease_token = _native_review_task(db, root, pack)
 
-    _submit(task_id, "Verdict: pass\nInspected src/app.py:1 and src/hooks_cmd.py:2.")
+    _submit(task_id, lease_token, "Verdict: pass\nInspected src/app.py:1 and src/hooks_cmd.py:2.")
 
     observed = _stored_observed(db, task_id)
     assert observed["review_verdict"] == "unverified"
@@ -1342,14 +1342,14 @@ def test_report_submit_pass_citing_never_changed_file_is_unverified(db, tmp_path
         paths, RUN, target="workspace_diff", target_files=TARGET_FILES, omitted=[OMITTED],
         diff_sha=_live_workspace_sha(root),
     )
-    task_id = _native_review_task(db, root, pack)
+    task_id, lease_token = _native_review_task(db, root, pack)
     attempt_dir = paths.runs_dir / RUN / "tasks" / task_id / "a1"
     attempt_dir.mkdir(parents=True)
     (attempt_dir / HOST_READ_FILES_NAME).write_text(
         json.dumps({"path": OMITTED}) + "\n", encoding="utf-8"
     )
 
-    _submit(task_id, "Verdict: pass\nInspected never_changed.py:12 and README.md:3.")
+    _submit(task_id, lease_token, "Verdict: pass\nInspected never_changed.py:12 and README.md:3.")
 
     observed = _stored_observed(db, task_id)
     assert observed["review_verdict"] == "unverified"
@@ -1366,9 +1366,9 @@ def test_report_submit_workspace_diff_replay_contradiction_downgrades(db, tmp_pa
         tmp_path, _frozen_contract([{"id": "replay-gate", "cmd": _marker_cmd(marker, 1)}])
     )
     pack = _write_pack(paths, RUN, target="workspace_diff", target_files=[SOURCE], omitted=[], diff_sha=_live_workspace_sha(root))
-    task_id = _native_review_task(db, root, pack)
+    task_id, lease_token = _native_review_task(db, root, pack)
 
-    _submit(task_id, "Verdict: pass\nInspected pkg/amount.py:1; no regression found.")
+    _submit(task_id, lease_token, "Verdict: pass\nInspected pkg/amount.py:1; no regression found.")
 
     observed = _stored_observed(db, task_id)
     assert observed["review_verdict"] == "fail"
@@ -1400,9 +1400,9 @@ def test_report_submit_workspace_diff_replay_inconclusive_downgrades(db, tmp_pat
     )
     # Post-pack mutation: the live workspace no longer matches the reviewed state.
     (root / SOURCE).write_text("amount = 3\n", encoding="utf-8")
-    task_id = _native_review_task(db, root, pack.pack_path)
+    task_id, lease_token = _native_review_task(db, root, pack.pack_path)
 
-    _submit(task_id, "Verdict: pass\nInspected pkg/amount.py:1; no regression found.")
+    _submit(task_id, lease_token, "Verdict: pass\nInspected pkg/amount.py:1; no regression found.")
 
     observed = _stored_observed(db, task_id)
     assert observed["review_verdict"] == "unverified"
@@ -1424,9 +1424,9 @@ def test_report_submit_target_mismatch_resets_pack_metadata(db, tmp_path):
         target_files=TARGET_FILES,
         omitted=[OMITTED],
     )
-    task_id = _native_review_task(db, root, pack)
+    task_id, lease_token = _native_review_task(db, root, pack)
 
-    _submit(task_id, "Verdict: pass\nInspected src/app.py:1 and src/hooks_cmd.py:2.")
+    _submit(task_id, lease_token, "Verdict: pass\nInspected src/app.py:1 and src/hooks_cmd.py:2.")
 
     observed = _stored_observed(db, task_id)
     # Mismatched pack `truncated`/`target_diff_files`/`p0_p1_omitted_files` never leak into evidence.
@@ -1886,9 +1886,9 @@ def test_report_submit_empty_frozen_checks_stale_pass_downgrades(db, tmp_path):
         RUN, target="workspace_diff", ledger=db, paths=paths, include_context_pack=False
     )
     (root / SOURCE).write_text("amount = 3\n", encoding="utf-8")
-    task_id = _native_review_task(db, root, pack.pack_path)
+    task_id, lease_token = _native_review_task(db, root, pack.pack_path)
 
-    _submit(task_id, "Verdict: pass\nInspected pkg/amount.py:1.")
+    _submit(task_id, lease_token, "Verdict: pass\nInspected pkg/amount.py:1.")
 
     observed = _stored_observed(db, task_id)
     assert observed["review_verdict"] == "unverified"
@@ -2182,7 +2182,7 @@ def test_report_submit_integration_host_read_outside_worktree_is_rejected(db, tm
     pack = _write_pack(
         paths, RUN, target="integration", target_files=[SOURCE, OMITTED], omitted=[OMITTED]
     )
-    task_id = _native_review_task(
+    task_id, lease_token = _native_review_task(
         db, root, pack, request_id="integration-host-read", review_target="integration"
     )
     db.set_run_integration_info(RUN, worktree=str(integration_worktree))
@@ -2192,7 +2192,7 @@ def test_report_submit_integration_host_read_outside_worktree_is_rejected(db, tm
         json.dumps({"path": str(root / OMITTED)}) + "\n", encoding="utf-8"
     )
 
-    _submit(task_id, f"Verdict: pass\nInspected {SOURCE}:1 and {OMITTED}:2.")
+    _submit(task_id, lease_token, f"Verdict: pass\nInspected {SOURCE}:1 and {OMITTED}:2.")
 
     observed = _stored_observed(db, task_id)
     assert observed["review_verdict"] == "unverified"

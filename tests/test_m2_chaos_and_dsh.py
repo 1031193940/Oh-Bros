@@ -97,7 +97,7 @@ def _brief(
     )
 
 
-def _prep(
+def _prep_row(
     ledger: Ledger,
     run_id: str,
     request_id: str,
@@ -106,7 +106,7 @@ def _prep(
     family: str = "openai",
     project_root: str = "D:/chaos/project",
     **brief_kw: Any,
-) -> str:
+) -> dict[str, Any]:
     row, created = ledger.prepare_task(
         run_id=run_id,
         request_id=request_id,
@@ -118,11 +118,19 @@ def _prep(
         effort=None,
     )
     assert created is True
-    return str(row["task_id"])
+    return row
+
+
+def _prep(ledger: Ledger, run_id: str, request_id: str, **kwargs: Any) -> str:
+    return str(_prep_row(ledger, run_id, request_id, **kwargs)["task_id"])
+
+
+def _native_receipt(ledger: Ledger, run_id: str, request_id: str, role: TaskRole = TaskRole.EXPLORE) -> dict:
+    return _prep_row(ledger, run_id, request_id, agent_id="native:research", family="google", role=role)
 
 
 def _native(ledger: Ledger, run_id: str, request_id: str, role: TaskRole = TaskRole.EXPLORE) -> str:
-    return _prep(ledger, run_id, request_id, agent_id="native:research", family="google", role=role)
+    return _native_receipt(ledger, run_id, request_id, role)["task_id"]
 
 
 def _result(
@@ -1054,7 +1062,7 @@ def test_status_truncation_keeps_newest_task_visible(oh_env: OhBrosPaths) -> Non
 def test_mcp_payloads_stay_within_4kib_under_bulk_ledger(oh_env: OhBrosPaths) -> None:
     ledger = Ledger(oh_env.db_path)
     run = "r-bulk"
-    ids = [_native(ledger, run, f"q{i}") for i in range(30)]
+    receipts = [_native_receipt(ledger, run, f"q{i}") for i in range(30)]
     long_report = (
         "## Status\ndone\n\n## Summary\n"
         + "超长摘要" * 400
@@ -1062,8 +1070,9 @@ def test_mcp_payloads_stay_within_4kib_under_bulk_ledger(oh_env: OhBrosPaths) ->
         + "\n".join(f"- [low][note] src/m{i}.py:{i} — 发现{i}" for i in range(200))
         + "\n"
     )
-    for tid in ids[:5]:
-        raw = mcp_server.oh_bros_report_submit(run_id=run, task_id=tid, raw_report=long_report, duration_s=1.5)
+    for receipt in receipts[:5]:
+        tid = receipt["task_id"]
+        raw = mcp_server.oh_bros_report_submit(run_id=run, task_id=tid, raw_report=long_report, duration_s=1.5, lease_token=receipt["lease_token"])
         assert _nbytes(raw) <= MCP_MAX_BYTES
         assert json.loads(raw)["findings_count"] == 200
 
@@ -1072,7 +1081,7 @@ def test_mcp_payloads_stay_within_4kib_under_bulk_ledger(oh_env: OhBrosPaths) ->
     status = json.loads(status_raw)
     assert status["ok"] is True and status.get("_truncated") is True
 
-    dec_raw = mcp_server.oh_bros_decide(run_id=run, task_id=ids[-1], revision=1, decision="cancel")
+    dec_raw = mcp_server.oh_bros_decide(run_id=run, task_id=receipts[-1]["task_id"], revision=1, decision="cancel")
     assert _nbytes(dec_raw) <= MCP_MAX_BYTES and json.loads(dec_raw)["state"] == "cancelled"
 
 
@@ -1133,25 +1142,28 @@ NATIVE_REPORT = (
 def test_report_submit_feeds_native_scorecard(oh_env: OhBrosPaths) -> None:
     ledger = Ledger(oh_env.db_path)
     run = "r-native"
-    t1 = _native(ledger, run, "n1")
-    t2 = _native(ledger, run, "n2")
-    t3 = _native(ledger, run, "n3", role=TaskRole.DESIGN)
+    t1_receipt = _native_receipt(ledger, run, "n1")
+    t1 = t1_receipt["task_id"]
+    t2_receipt = _native_receipt(ledger, run, "n2")
+    t2 = t2_receipt["task_id"]
+    t3_receipt = _native_receipt(ledger, run, "n3", role=TaskRole.DESIGN)
+    t3 = t3_receipt["task_id"]
 
     out1 = json.loads(
         mcp_server.oh_bros_report_submit(
-            run_id=run, task_id=t1, raw_report=NATIVE_REPORT, files_touched=["docs/a.md"], duration_s=10.0
+            run_id=run, task_id=t1, lease_token=t1_receipt["lease_token"], raw_report=NATIVE_REPORT, files_touched=["docs/a.md"], duration_s=10.0
         )
     )
     assert out1["ok"] is True and out1["state"] == "succeeded"
     assert out1["attempt"] == 1 and out1["revision"] == 2 and out1["findings_count"] == 2
     out2 = json.loads(
         mcp_server.oh_bros_report_submit(
-            run_id=run, task_id=t2, raw_report="## Status\nfailed\n## Summary\n超时", duration_s=5.0, succeeded=False
+            run_id=run, task_id=t2, lease_token=t2_receipt["lease_token"], raw_report="## Status\nfailed\n## Summary\n超时", duration_s=5.0, succeeded=False
         )
     )
     assert out2["ok"] is True and out2["state"] == "failed"
     out3 = json.loads(
-        mcp_server.oh_bros_report_submit(run_id=run, task_id=t3, raw_report=NATIVE_REPORT, duration_s=3.0)
+        mcp_server.oh_bros_report_submit(run_id=run, task_id=t3, lease_token=t3_receipt["lease_token"], raw_report=NATIVE_REPORT, duration_s=3.0)
     )
     assert out3["ok"] is True
 
@@ -1168,7 +1180,7 @@ def test_report_submit_feeds_native_scorecard(oh_env: OhBrosPaths) -> None:
     assert t1 in mission and t2 in mission and t3 in mission
 
     # Wrong run binding is rejected without touching the ledger
-    wrong = json.loads(mcp_server.oh_bros_report_submit(run_id="r-other", task_id=t1, raw_report="x"))
+    wrong = json.loads(mcp_server.oh_bros_report_submit(run_id="r-other", task_id=t1, lease_token=t1_receipt["lease_token"], raw_report="x"))
     assert wrong["ok"] is False
     row = ledger.get_task(t1)
     assert row is not None and row["attempt"] == 1

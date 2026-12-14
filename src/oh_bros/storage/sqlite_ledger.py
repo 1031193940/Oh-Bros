@@ -19,6 +19,7 @@ import json
 import os
 import posixpath
 import re
+import secrets
 import sqlite3
 import sys
 import uuid
@@ -45,8 +46,11 @@ from oh_bros.contracts import (
     normalize_task_profile,
     utc_now_iso,
 )
-from oh_bros.workspace.project_contract import VerificationConfig
-from oh_bros.workspace.scope_lock import normalize_pattern, path_matches_any, scopes_overlap
+from oh_bros.contracts import VerificationConfig
+from oh_bros.check_rules import (
+    classify_check_kind, evaluate_refactor_behavioral_pin, normalize_pattern,
+    path_matches_any, resolve_check_mode, scopes_overlap,
+)
 
 SCHEMA_VERSION = 6
 
@@ -150,6 +154,24 @@ CREATE TABLE IF NOT EXISTS tasks (
 );
 
 CREATE INDEX IF NOT EXISTS idx_tasks_run_state ON tasks(run_id, state);
+
+CREATE TABLE IF NOT EXISTS native_dispatch_grants (
+    token_sha256 TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    task_id TEXT NOT NULL REFERENCES tasks(task_id) ON DELETE CASCADE,
+    agent_id TEXT NOT NULL,
+    purpose TEXT NOT NULL CHECK (purpose IN ('prepare', 'running')),
+    target_attempt INTEGER NOT NULL,
+    expected_revision INTEGER NOT NULL,
+    issued_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    consumed_at TEXT,
+    consumed_payload_sha256 TEXT,
+    consumed_response_json TEXT,
+    invalidated_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_native_dispatch_active ON native_dispatch_grants(task_id)
+    WHERE consumed_at IS NULL AND invalidated_at IS NULL;
 
 CREATE TABLE IF NOT EXISTS leases (
     slot_id TEXT PRIMARY KEY,
@@ -1421,7 +1443,10 @@ class Ledger:
             conn.execute("UPDATE runs SET updated_at = ? WHERE run_id = ?", (now, run_id))
             row = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
             _record_created_task(task_id)
-            return dict(row), True
+            receipt = dict(row)
+            if agent_id.startswith("native:"):
+                receipt.update(self._issue_native_grant(conn, row, "prepare", max(brief.timeout_s * 2, 3600)))
+            return receipt, True
 
     def find_cross_run_scope_overlaps(
         self,
@@ -1623,7 +1648,7 @@ class Ledger:
 
     @contextmanager
     def _claim_tx(
-        self, task_id: str, *, native_ack: bool = False,
+        self, task_id: str,
     ) -> Iterator[tuple[sqlite3.Connection, datetime, sqlite3.Row]]:
         """Fence abandoned attempts even when the subsequent claim is refused."""
         refusal: ConflictError | LeaseUnavailableError | None = None
@@ -1635,13 +1660,13 @@ class Ledger:
             if task is None:
                 raise KeyError(f"Task '{task_id}' not found")
             was_running = task["state"] == TaskState.RUNNING.value
-            if not native_ack and not was_running:
+            if not was_running:
                 self._assert_claimable(conn, task, task_id)
             now = _now()
             self._reap_stale_leases_and_zombies(conn, _iso(now))
             conn.execute("SAVEPOINT claim")
             try:
-                if was_running and not native_ack:
+                if was_running:
                     raise ConflictError(f"Task '{task_id}' was running at claim time and cannot start a new attempt.")
                 yield conn, now, task
             except (ConflictError, LeaseUnavailableError) as exc:
@@ -2534,7 +2559,16 @@ class Ledger:
             )
             conn.execute("UPDATE runs SET updated_at = ? WHERE run_id = ?", (now, run_id))
             row = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
-            return dict(row)
+            conn.execute(
+                """UPDATE native_dispatch_grants SET invalidated_at = ?
+                   WHERE task_id = ? AND consumed_at IS NULL AND invalidated_at IS NULL""",
+                (now, task_id),
+            )
+            receipt = dict(row)
+            if next_state == TaskState.PREPARED.value and row["agent_id"].startswith("native:"):
+                brief = new_brief or TaskBrief.model_validate_json(row["brief_json"])
+                receipt.update(self._issue_native_grant(conn, row, "prepare", max(brief.timeout_s * 2, 3600)))
+            return receipt
 
     @staticmethod
     def _has_regression_file(
@@ -2672,12 +2706,6 @@ class Ledger:
                 reasons.append("overlay_errors")
             if obs.get("unrestored_artifacts"):
                 reasons.append("unrestored_artifacts")
-            # The verifier imports this ledger via baseline, so resolve modes/kinds lazily.
-            from oh_bros.quality.verifier import (
-                classify_check_kind,
-                evaluate_refactor_behavioral_pin,
-                resolve_check_mode,
-            )
 
             modes = {ac.id: ac.mode for ac in brief.acceptance_criteria} if brief else {}
             explicit_kinds = {ac.id: ac.kind for ac in brief.acceptance_criteria} if brief else {}
@@ -3556,15 +3584,88 @@ class Ledger:
                 (next_at, item_id),
             )
 
+    @staticmethod
+    def _issue_native_grant(
+        conn: sqlite3.Connection, task: sqlite3.Row, purpose: str, ttl_s: int,
+    ) -> dict[str, Any]:
+        token = secrets.token_urlsafe(32)
+        attempt = task["attempt"] + (purpose == "prepare")
+        now = _now()
+        conn.execute(
+            """INSERT INTO native_dispatch_grants(token_sha256, run_id, task_id, agent_id, purpose,
+                   target_attempt, expected_revision, issued_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (hashlib.sha256(token.encode()).hexdigest(), task["run_id"], task["task_id"], task["agent_id"],
+             purpose, attempt, task["revision"], _iso(now), _iso(now + timedelta(seconds=ttl_s))),
+        )
+        return {"lease_token": token, "expected_attempt": attempt, "expected_revision": task["revision"]}
+
+    @staticmethod
+    def _native_grant(
+        conn: sqlite3.Connection, task: sqlite3.Row, lease_token: str | None,
+        expected_attempt: int | None, expected_revision: int | None, payload_sha256: str | None,
+    ) -> sqlite3.Row:
+        if not lease_token:
+            if task["state"] not in (TaskState.PREPARED.value, TaskState.RUNNING.value):
+                raise ConflictError(f"Cannot submit or ack native task in terminal state '{task['state']}'")
+            raise ConflictError(
+                "missing_native_dispatch_grant: pass the lease_token (and expected_attempt/expected_revision) "
+                "from oh_bros_prepare / oh_bros_decide / oh_bros_native_ack, or re-dispatch the task."
+            )
+        grant = conn.execute(
+            "SELECT * FROM native_dispatch_grants WHERE token_sha256 = ? AND run_id = ? AND task_id = ?",
+            (hashlib.sha256(lease_token.encode("utf-8", "surrogatepass")).hexdigest(), task["run_id"], task["task_id"]),
+        ).fetchone()
+        if (grant is None or grant["invalidated_at"]
+                or (expected_attempt is not None and expected_attempt != grant["target_attempt"])
+                or (expected_revision is not None and expected_revision != grant["expected_revision"])):
+            raise ConflictError("stale_native_dispatch_grant: dispatch identity does not match")
+        if grant["consumed_at"]:
+            if payload_sha256 is not None and grant["consumed_response_json"] is not None:
+                if payload_sha256 != grant["consumed_payload_sha256"]:
+                    raise ConflictError("native_grant_payload_mismatch: dispatch already completed with another payload")
+                return grant
+            raise ConflictError("stale_native_dispatch_grant: dispatch already consumed")
+        prepared = task["state"] == TaskState.PREPARED.value
+        expires = _parse_iso(grant["expires_at"])
+        if (expires is None or expires <= _now() or grant["agent_id"] != task["agent_id"]
+                or not (prepared or task["state"] == TaskState.RUNNING.value)
+                or grant["purpose"] != ("prepare" if prepared else "running")
+                or grant["target_attempt"] != task["attempt"] + prepared
+                or grant["expected_revision"] != task["revision"]):
+            raise ConflictError("stale_native_dispatch_grant: dispatch expired or task changed")
+        return grant
+
+    def check_native_dispatch(
+        self, run_id: str, task_id: str, *, lease_token: str | None, expected_attempt: int | None,
+        expected_revision: int | None, payload_sha256: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Preflight before filesystem work. The mutating transaction repeats the same check."""
+        with self._tx() as conn:
+            task = conn.execute("SELECT * FROM tasks WHERE run_id = ? AND task_id = ?", (run_id, task_id)).fetchone()
+            if task is None:
+                raise KeyError(f"Task '{task_id}' not found in run '{run_id}'")
+            grant = self._native_grant(conn, task, lease_token, expected_attempt, expected_revision, payload_sha256)
+            if grant["consumed_at"]:
+                return dict(json.loads(grant["consumed_response_json"]), idempotent_replay=True)
+            return None
+
     def ack_native_task(
         self, run_id: str, task_id: str, *, pid: int | None = None, lease_ttl_s: int = 300,
         max_parallel_writers: int | None = None,
+        expected_attempt: int | None = None, expected_revision: int | None = None, lease_token: str | None = None,
     ) -> dict[str, Any]:
-        with self._claim_tx(task_id, native_ack=True) as (conn, now, task):
-            if task["run_id"] != run_id:
+        with self._tx(immediate=True) as conn:
+            now = _now()
+            task = conn.execute(
+                """SELECT t.*, r.status AS run_status FROM tasks t JOIN runs r ON r.run_id = t.run_id
+                   WHERE t.task_id = ? AND t.run_id = ?""", (task_id, run_id),
+            ).fetchone()
+            if task is None:
                 raise KeyError(f"Task '{task_id}' not found in run '{run_id}'")
             if not task["agent_id"].startswith("native:") or task["run_status"] == "cancelled":
                 raise ConflictError("ack requires a native task in an active run")
+            grant = self._native_grant(conn, task, lease_token, expected_attempt, expected_revision, None)
+            self._reap_stale_leases_and_zombies(conn, _iso(now))
             if task["state"] == TaskState.RUNNING.value:
                 refreshed = conn.execute(
                     "UPDATE leases SET heartbeat_at = ?, expires_at = ? WHERE slot_id = ?",
@@ -3572,6 +3673,10 @@ class Ledger:
                 )
                 if not refreshed.rowcount:
                     raise ConflictError("native lease is no longer active for this attempt")
+                conn.execute("UPDATE native_dispatch_grants SET expires_at = ? WHERE token_sha256 = ?",
+                             (_iso(now + timedelta(seconds=lease_ttl_s)), grant["token_sha256"]))
+                credentials = {"lease_token": lease_token, "expected_attempt": task["attempt"],
+                               "expected_revision": task["revision"]}
             elif task["state"] == TaskState.PREPARED.value:
                 unmet = self._unmet_dependencies_in_tx(conn, task_id)
                 if unmet:
@@ -3584,10 +3689,48 @@ class Ledger:
                     conn, task, account_key=task["agent_id"], pid=os.getpid() if pid is None else pid,
                     now_dt=now, lease_ttl_s=lease_ttl_s, slot_prefix="native",
                 )
+                conn.execute("UPDATE native_dispatch_grants SET consumed_at = ? WHERE token_sha256 = ?",
+                             (_iso(now), grant["token_sha256"]))
             else:
                 raise ConflictError(f"Cannot ack native task in state '{task['state']}'")
             row = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
-            return dict(row)
+            if task["state"] == TaskState.PREPARED.value:
+                credentials = self._issue_native_grant(conn, row, "running", lease_ttl_s)
+            return {**dict(row), **credentials}
+
+    def release_native_ack_claim(self, run_id: str, task_id: str, claimed: dict[str, Any]) -> dict[str, Any]:
+        """Undo a failed post-ack refresh only while the exact claim still owns the task."""
+        now = utc_now_iso()
+        with self._tx(immediate=True) as conn:
+            token_hash = hashlib.sha256(claimed["lease_token"].encode()).hexdigest()
+            cur = conn.execute(
+                """UPDATE tasks SET state = 'prepared', revision = revision + 1, updated_at = ?
+                   WHERE run_id = ? AND task_id = ? AND state = 'running' AND revision = ? AND attempt = ?
+                     AND EXISTS (SELECT 1 FROM native_dispatch_grants g WHERE g.token_sha256 = ?
+                                 AND g.task_id = tasks.task_id AND g.expected_revision = tasks.revision
+                                 AND g.purpose = 'running' AND g.consumed_at IS NULL AND g.invalidated_at IS NULL)""",
+                (now, run_id, task_id, claimed["revision"], claimed["attempt"], token_hash),
+            )
+            if not cur.rowcount:
+                return {}
+            conn.execute("DELETE FROM leases WHERE task_id = ? AND attempt = ?", (task_id, claimed["attempt"]))
+            conn.execute(
+                """UPDATE native_dispatch_grants SET invalidated_at = ?
+                   WHERE task_id = ? AND consumed_at IS NULL AND invalidated_at IS NULL""", (now, task_id),
+            )
+            row = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+            brief = TaskBrief.model_validate_json(row["brief_json"])
+            return self._issue_native_grant(conn, row, "prepare", max(brief.timeout_s * 2, 3600))
+
+    def record_native_report_write_error(self, task_id: str, lease_token: str, error: str) -> None:
+        """Keep the publication diagnostic in the original completion receipt for retries."""
+        with self._tx(immediate=True) as conn:
+            conn.execute(
+                """UPDATE native_dispatch_grants SET consumed_response_json =
+                       json_set(consumed_response_json, '$.report_receipt.report_write_error', ?)
+                   WHERE task_id = ? AND token_sha256 = ? AND consumed_response_json IS NOT NULL""",
+                (error, task_id, hashlib.sha256(lease_token.encode()).hexdigest()),
+            )
 
     def submit_native_result(
         self,
@@ -3596,6 +3739,8 @@ class Ledger:
         expected_upstream_commit: str | None = None,
         expected_integration_seq: int | None = None,
         phase_timings: dict[str, Any] | AttemptPhaseTimings | None = None,
+        expected_attempt: int | None = None, expected_revision: int | None = None, lease_token: str | None = None,
+        _request_sha256: str | None = None, _report_receipt: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Record a native subagent (`native:research|browser|self`) execution into the unified ledger.
 
@@ -3608,6 +3753,21 @@ class Ledger:
                 raise KeyError(f"Task '{result.task_id}' not found")
             if str(task["run_id"]) != result.run_id:
                 raise KeyError(f"Task '{result.task_id}' not found in run '{result.run_id}'")
+            if not lease_token and not str(task["agent_id"]).startswith("native:"):
+                raise ConflictError("Only native subagent tasks can use report_submit")
+            payload_sha256 = _request_sha256 or hashlib.sha256(json.dumps(
+                [result.model_dump(mode="json", exclude={"completed_at"}),
+                 phase_timings.model_dump(mode="json") if isinstance(phase_timings, AttemptPhaseTimings)
+                 else phase_timings], sort_keys=True, separators=(",", ":"),
+            ).encode()).hexdigest()
+            grant = self._native_grant(conn, task, lease_token, expected_attempt, expected_revision, payload_sha256)
+            if grant["consumed_at"]:
+                return dict(json.loads(grant["consumed_response_json"]), idempotent_replay=True)
+            next_attempt = grant["target_attempt"]
+            if result.attempt != next_attempt:
+                raise ConflictError("native attempt fencing mismatch")
+            if result.observed.agent_id != grant["agent_id"]:
+                raise ConflictError("stale_native_dispatch_grant: result agent does not match dispatch")
             if not str(task["agent_id"]).startswith("native:"):
                 raise ConflictError("Only native subagent tasks can use report_submit")
             if task["state"] in TERMINAL_TASK_STATES:
@@ -3713,11 +3873,6 @@ class Ledger:
                         f"stale_upstream_integration: run integration_log advanced from seq "
                         f"{expected_integration_seq} to {current_seq} before result commit"
                     )
-            next_attempt = int(task["attempt"])
-            if task["state"] == TaskState.PREPARED.value:
-                next_attempt += 1
-            elif result.attempt != next_attempt:
-                raise ConflictError("native attempt fencing mismatch")
             update: dict[str, Any] = {"attempt": next_attempt}
             if result.digest:
                 update["digest"] = re.sub(r"attempt=\d+", f"attempt={next_attempt}", result.digest, count=1)
@@ -3809,7 +3964,15 @@ class Ledger:
                 _record_review_finding_patterns_in_tx(conn, task_row=task, result=result_fixed, now=now)
             conn.execute("UPDATE runs SET updated_at = ? WHERE run_id = ?", (now, result.run_id))
             row = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (result.task_id,)).fetchone()
-            return dict(row)
+            receipt = dict(row)
+            if _report_receipt is not None:
+                receipt["report_receipt"] = _report_receipt
+            conn.execute(
+                """UPDATE native_dispatch_grants SET consumed_at = ?, consumed_payload_sha256 = ?,
+                   consumed_response_json = ? WHERE token_sha256 = ?""",
+                (now, payload_sha256, json.dumps(receipt), grant["token_sha256"]),
+            )
+            return receipt
 
     # ── v6: Phase timings, per-check runs & upward-only risk ratchet ────────
 

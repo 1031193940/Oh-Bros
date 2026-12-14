@@ -97,7 +97,7 @@ def _prepare_native_self(repo: Path, request_id: str, *, write_scope: list[str] 
 
 def _prepare_legacy_task(ledger: Ledger, repo: Path, tmp_path: Path, head: str, request_id: str,
                          *, checks: list[AcceptanceCriterion] | None = None,
-                         write_scope: list[str] | None = None) -> tuple[str, Path]:
+                         write_scope: list[str] | None = None) -> tuple[str, Path, str]:
     """Simulate a pre-T1A-1 ``ready_task``: PREPARED, worktree path only, no prompt_path."""
     brief = TaskBrief(goal=request_id, access=AccessMode.WRITE,
                       write_scope=write_scope or ["src/math_mod.py"],
@@ -110,13 +110,13 @@ def _prepare_legacy_task(ledger: Ledger, repo: Path, tmp_path: Path, head: str, 
     _git(repo, "worktree", "add", "--detach", str(worktree), head)
     ledger.set_task_paths(task_id, worktree_path=str(worktree))
     ledger.set_task_base_commit_used(task_id, head)
-    return task_id, worktree
+    return task_id, worktree, row["lease_token"]
 
 
-def _submit(task_id: str, *, files: list[str], succeeded: bool = True) -> dict:
+def _submit(task_id: str, lease_token: str, *, files: list[str], succeeded: bool = True) -> dict:
     return json.loads(mcp_server.oh_bros_report_submit(
         run_id=RUN, task_id=task_id, raw_report="## Status\ndone\n## Summary\nImplemented the change",
-        files_touched=files, duration_s=0.1, succeeded=succeeded))
+        files_touched=files, duration_s=0.1, succeeded=succeeded, lease_token=lease_token))
 
 
 def _accept(task_id: str) -> dict:
@@ -195,7 +195,7 @@ def test_ac1_2_out_of_scope_revert_diff_patch_checks_and_clean_integration(tmp_p
     (worktree / "src" / "math_mod.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
     (worktree / "src" / "other.py").write_text("VAL = 2\n", encoding="utf-8")
 
-    sub = _submit(task_id, files=["src/math_mod.py", "src/other.py"])
+    sub = _submit(task_id, prep["lease_token"], files=["src/math_mod.py", "src/other.py"])
     assert sub["ok"] is True and sub["state"] == TaskState.SUCCEEDED.value, sub
     obs = json.loads(_ledger().get_task(task_id)["result_json"])["observed"]
     assert "src/other.py" in obs["reverted_violations"]
@@ -231,7 +231,7 @@ def test_ac1_3_frozen_tampering_and_failing_spec_check_block_accept(tmp_path, mo
     tree = Path(tamper["worktree_path"])
     (tree / "src" / "math_mod.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
     (tree / "tests" / "test_math.py").write_text("def test_add():\n    assert True\n", encoding="utf-8")
-    sub = _submit(wid, files=["src/math_mod.py", "tests/test_math.py"])
+    sub = _submit(wid, tamper["lease_token"], files=["src/math_mod.py", "tests/test_math.py"])
     assert sub["ok"] is True and sub["state"] == TaskState.FAILED.value, sub
     obs = json.loads(_ledger().get_task(wid)["result_json"])["observed"]
     assert obs["test_tampering_detected"] is True and "tests/test_math.py" in obs["tampered_files"]
@@ -246,7 +246,7 @@ def test_ac1_3_frozen_tampering_and_failing_spec_check_block_accept(tmp_path, mo
     sid = redox["task_id"]
     assert redox.get("worktree_path"), redox
     (Path(redox["worktree_path"]) / "src" / "other.py").write_text("VAL = 2\n", encoding="utf-8")
-    sub = _submit(sid, files=["src/other.py"])
+    sub = _submit(sid, redox["lease_token"], files=["src/other.py"])
     assert sub["ok"] is True and sub["state"] == TaskState.FAILED.value, sub
     obs = json.loads(_ledger().get_task(sid)["result_json"])["observed"]
     spec = [c for c in obs["checks"] if c["id"] == "spec-one"]
@@ -358,13 +358,13 @@ def test_ac1_6_running_accept_blocked_and_prepared_exemption_needs_no_checks(tmp
     assert override["ok"] is True and override["state"] == TaskState.ACCEPTED.value, override
 
     # PREPARED exemption: executable checks block; no checks preserves legacy M2 ``ready_task`` accept.
-    with_checks, _ = _prepare_legacy_task(
+    with_checks, _, _ = _prepare_legacy_task(
         ledger, repo, tmp_path, head, "prep-checks",
         checks=[AcceptanceCriterion(id="unit", text="must run", check=_check("check_ok.py"))])
     decision = json.loads(mcp_server.oh_bros_decide(
         RUN, with_checks, int(ledger.get_task(with_checks)["revision"]), "accept"))
     assert decision["ok"] is False and "accept_blocked" in decision["error"], decision
-    no_checks, _ = _prepare_legacy_task(
+    no_checks, _, _ = _prepare_legacy_task(
         ledger, repo, tmp_path, head, "prep-no-checks", checks=[], write_scope=["src/other.py"])
     accepted = json.loads(mcp_server.oh_bros_decide(
         RUN, no_checks, int(ledger.get_task(no_checks)["revision"]), "accept"))
@@ -394,7 +394,7 @@ def test_ac1_7_host_and_native_self_family_exclusion_and_review_pending(tmp_path
         claimed=ClaimedReport(status="done", summary="edited"),
         observed=ObservedReport(agent_id="native:self", family="openai", cwd=str(repo), exit_code=0,
                                 duration_s=0.1),
-        completed_at="2025-01-01T00:00:00Z"))
+        completed_at="2025-01-01T00:00:00Z"), lease_token=row["lease_token"])
 
     # Host family comes from T1A-2's resolver when present; inject a stub so T1A-1 stays independently testable.
     cfg = tmp_path / "config"
@@ -453,7 +453,7 @@ def test_contract_missing_native_workspace_json_fails_closed(tmp_path, monkeypat
     Path(row["prompt_path"]).unlink(missing_ok=True)
     (_run_dir() / "tasks" / task_id / "native_workspace.json").unlink(missing_ok=True)
 
-    sub = _submit(task_id, files=["src/math_mod.py"])
+    sub = _submit(task_id, prep["lease_token"], files=["src/math_mod.py"])
     assert sub["ok"] is True and sub["state"] == TaskState.FAILED.value, sub
     persisted = _ledger().get_task(task_id)
     assert persisted["state"] == TaskState.FAILED.value
@@ -467,13 +467,13 @@ def test_contract_case_b_is_forbidden_when_executable_checks_exist(tmp_path, mon
     repo = tmp_path / "repo"
     head = _init_git_repo(repo)
     ledger = _ledger()
-    task_id, worktree = _prepare_legacy_task(
+    task_id, worktree, lease_token = _prepare_legacy_task(
         ledger, repo, tmp_path, head, "case-b",
         checks=[AcceptanceCriterion(id="unit", text="must run", check=_check("check_ok.py"))])
     assert _git(worktree, "status", "--porcelain=v1", "-uall") == ""  # Case B shape: 0 worktree changes
     (repo / "src" / "other.py").write_text("VAL = 2\n", encoding="utf-8")  # dirty in main project root
 
-    sub = _submit(task_id, files=["src/other.py"])
+    sub = _submit(task_id, lease_token, files=["src/other.py"])
     row = ledger.get_task(task_id)
     if sub["ok"] is False:
         assert row["state"] != TaskState.SUCCEEDED.value, sub

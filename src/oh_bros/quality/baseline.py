@@ -38,7 +38,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO
 
-from oh_bros.contracts import AcceptanceCriterion
+from oh_bros.check_rules import resolve_check_mode
+from oh_bros.contracts import AcceptanceCriterion, ProjectContract
 from oh_bros.execution.process_tree import IS_WINDOWS, ManagedProcess, spawn_managed_process
 from oh_bros.paths import resolve_paths
 from oh_bros.storage.sqlite_ledger import Ledger
@@ -55,7 +56,6 @@ from oh_bros.workspace.hydrate import (
     resolve_inside,
 )
 from oh_bros.workspace.isolation import _run_git, is_reparse_or_symlink
-from oh_bros.workspace.project_contract import ProjectContract
 
 TIMEOUT_EXIT_CODE = 124
 TIMEOUT_CASE = "<timeout>"
@@ -707,7 +707,6 @@ def filter_prespawn_baseline_checks(
     cache-only while other implicit ids stay prespawn. Unknown explicit modes stay conservatively
     prespawn. `verifier` imports this module, so the resolver is imported lazily to avoid a cycle.
     """
-    from oh_bros.quality.verifier import resolve_check_mode
 
     prespawn: list[AcceptanceCriterion] = []
     cache_only: list[AcceptanceCriterion] = []

@@ -46,6 +46,9 @@ def workspace(tmp_path, monkeypatch):
     return tmp_path / "repo", Ledger(resolve_paths().db_path)
 
 
+_DISPATCH_GRANTS = {}
+
+
 def ready_task(repo, ledger, worktree, name, scope, *, deps=(), run="r-integration", base=None):
     """Provide completed worker output independently of the runner's dispatch-time dependency gate."""
     row, _ = ledger.prepare_task(
@@ -61,10 +64,13 @@ def ready_task(repo, ledger, worktree, name, scope, *, deps=(), run="r-integrati
             shutil.copytree(repo, baseline)
         shutil.copytree(baseline, worktree)
     ledger.set_task_paths(row["task_id"], worktree_path=str(worktree))
+    _DISPATCH_GRANTS[row["task_id"]] = row["lease_token"]
     return row["task_id"]
 
 
-def accept(ledger, task_id):
+def accept(ledger, task_id, lease_token=None):
+    if lease_token is None:
+        lease_token = _DISPATCH_GRANTS.get(task_id)
     row = ledger.get_task(task_id)
     if row["state"] == "prepared":
         if ledger.get_unmet_dependencies(task_id):
@@ -90,7 +96,7 @@ def accept(ledger, task_id):
                     (TaskState.SUCCEEDED.value, res.attempt, res.model_dump_json(), task_id),
                 )
         else:
-            report = json.loads(mcp_server.oh_bros_report_submit(row["run_id"], task_id, "## Status\ndone"))
+            report = json.loads(mcp_server.oh_bros_report_submit(row["run_id"], task_id, "## Status\ndone", lease_token=lease_token))
             assert report["ok"], report
         row = ledger.get_task(task_id)
     decision = json.loads(mcp_server.oh_bros_decide(row["run_id"], task_id, row["revision"], "accept"))

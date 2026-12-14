@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
-import importlib
 import inspect
-import io
 import json
 import math
 import os
@@ -19,11 +17,13 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import ExitStack, closing, contextmanager, redirect_stderr, redirect_stdout, suppress
+from contextlib import ExitStack, closing, contextmanager, suppress
+from contextvars import ContextVar
 from pathlib import Path
+from unittest import mock
 from typing import Any, TypeGuard
 
-from oh_bros import hooks_cmd, mcp_server
+from oh_bros import ports
 from oh_bros.bench_suites import VALID_SUITES
 from oh_bros.contracts import (
     AcceptanceCriterion,
@@ -60,7 +60,7 @@ from oh_bros.quality import selfcheck_portal as selfcheck_portal_mod
 from oh_bros.quality import verifier as verifier_mod
 from oh_bros.storage.artifacts import write_text_atomic
 from oh_bros.storage.sqlite_ledger import ConflictError, Ledger, ScopeConflictError, validate_run_id
-from oh_bros.ui.live_state import LiveActivityTracker
+from oh_bros.storage.live_state import LiveActivityTracker
 from oh_bros.workspace import context_pack as context_pack_mod
 from oh_bros.workspace import feature_partitioner as feature_partitioner_mod
 from oh_bros.workspace import hydrate as hydrate_mod
@@ -276,6 +276,57 @@ def _seed_agent(db: Ledger, agent_id: str = "codex") -> AgentRecord:
 # ── Suite 1: Speed ──────────────────────────────────────────────────────────
 
 
+def _bench_child(operation: str, payload: Any) -> Any:
+    """Run an entry-layer benchmark operation in an isolated interpreter."""
+    proc = subprocess.run(
+        [sys.executable, "-c", "from oh_bros.cli import _serve_bench_request; _serve_bench_request()"],
+        input=json.dumps([operation, payload]).encode("utf-8"), capture_output=True,
+    )
+    if proc.returncode:
+        raise RuntimeError(proc.stderr.decode("utf-8", errors="replace"))
+    return json.loads(proc.stdout)
+
+
+def _bench_hook(operation: str, payload: dict[str, Any]) -> dict[str, Any]:
+    entries = ports.bench_entries.get()
+    if entries is None:
+        return _bench_child(operation, payload)
+    handlers = {"pre_tool": entries.pre_tool, "post_tool": entries.post_tool, "stop": entries.stop}
+    return handlers[operation](payload)
+
+
+def _measure_prepares(prep_repo: Path, bench_agent: AgentRecord) -> tuple[list[float], bool]:
+    entries = ports.bench_entries.get()
+    if entries is None:
+        samples, ok = _bench_child("measure_prepares", [str(prep_repo), bench_agent.model_dump(mode="json")])
+        return samples, ok
+    from oh_bros.discovery.engine import DiscoveryEngine
+
+    prep_samples_ms: list[float] = []
+    prep_ok = True
+    with mock.patch.object(DiscoveryEngine, "discover", return_value=[bench_agent]):
+        run_id = f"bench-prep-{uuid.uuid4().hex[:8]}"
+        for i in range(6):
+            t0 = time.perf_counter()
+            raw = entries.prepare(
+                run_id,
+                f"req-{i}",
+                str(prep_repo),
+                "Inspect module",
+                role="explore",
+                risk="low",
+                access="read_only",
+                agent="bench-reader",
+                tier="flagship",
+            )
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            prep_samples_ms.append(elapsed_ms)
+            parsed = json.loads(raw)
+            if not parsed.get("ok"):
+                prep_ok = False
+    return prep_samples_ms, prep_ok
+
+
 def run_speed_suite() -> dict[str, Any]:
     """Benchmark prepare, batched workspace diff (25 files), and baseline cache workloads offline."""
     cleanup_errors: list[str] = []
@@ -305,35 +356,7 @@ def run_speed_suite() -> dict[str, Any]:
                     )
                 ],
             )
-            orig_discover = mcp_server.DiscoveryEngine.discover
-            prep_samples_ms: list[float] = []
-            prep_ok = True
-            try:
-                def _fake_discover(self: Any, *, mode: str = "quick", **kwargs: Any) -> list[AgentRecord]:
-                    return [bench_agent]
-
-                mcp_server.DiscoveryEngine.discover = _fake_discover  # type: ignore[method-assign]
-                run_id = f"bench-prep-{uuid.uuid4().hex[:8]}"
-                for i in range(6):
-                    t0 = time.perf_counter()
-                    raw = mcp_server.oh_bros_prepare(
-                        run_id,
-                        f"req-{i}",
-                        str(prep_repo),
-                        "Inspect module",
-                        role="explore",
-                        risk="low",
-                        access="read_only",
-                        agent="bench-reader",
-                        tier="flagship",
-                    )
-                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
-                    prep_samples_ms.append(elapsed_ms)
-                    parsed = json.loads(raw)
-                    if not parsed.get("ok"):
-                        prep_ok = False
-            finally:
-                mcp_server.DiscoveryEngine.discover = orig_discover  # type: ignore[method-assign]
+            prep_samples_ms, prep_ok = _measure_prepares(prep_repo, bench_agent)
 
             prep_pct = _percentiles_ms(prep_samples_ms)
             workloads["prepare"] = {
@@ -498,7 +521,7 @@ def run_telemetry_suite(*, _inject_check_duration_regression: bool = False) -> d
             repo.mkdir(parents=True, exist_ok=True)
             db_path = root / "data" / "bench_telemetry.sqlite"
             db = Ledger(db_path)
-            if _inject_check_duration_regression:
+            if _inject_check_duration_regression or os.environ.get("OH_BROS_BENCH_BAD_TIMING") == "1":
                 with closing(sqlite3.connect(db.db_path)) as conn, conn:
                     conn.execute(
                         "CREATE TRIGGER IF NOT EXISTS bench_meta_bad_timing AFTER INSERT ON check_runs BEGIN "
@@ -612,8 +635,8 @@ def _run_hook_shell_write_fixture(
         target = repo / rel
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
-    hooks_cmd.handle_post_tool({**payload, "toolCall": {"name": "run_command", "args": {"command": "echo fixture"}}})
-    decision = hooks_cmd.handle_stop(payload)
+    _bench_hook("post_tool", {**payload, "toolCall": {"name": "run_command", "args": {"command": "echo fixture"}}})
+    decision = _bench_hook("stop", payload)
     return decision.get("decision") == "continue"
 
 
@@ -833,7 +856,8 @@ def _build_quality_fixtures() -> list[tuple[str, str, Callable[[Path], bool]]]:
         )
 
     def sec_04_hooks_blocks_direct_external_cli(root: Path) -> bool:
-        res = hooks_cmd.handle_pre_tool(
+        res = _bench_hook(
+            "pre_tool",
             {"toolCall": {"name": "run_command", "args": {"CommandLine": "codex exec --json -"}}},
         )
         return res.get("decision") == "deny"
@@ -852,7 +876,9 @@ def _build_quality_fixtures() -> list[tuple[str, str, Callable[[Path], bool]]]:
         }
         rows.extend({"task_id": k, "state": "prepared", "depends_on_json": v} for k, v in bad_inputs.items())
         rows.append({"task_id": "good", "state": "prepared", "depends_on_json": '["1"]'})
-        return set(mcp_server._compute_ready_tasks(rows)) == {"good"}
+        entries = ports.bench_entries.get()
+        ready = entries.ready(rows) if entries else _bench_child("ready", rows)
+        return set(ready) == {"good"}
 
     def err_02_accept_blocked_on_failed_task(root: Path) -> bool:
         db, repo = _new_db(root, "err02")
@@ -1041,8 +1067,8 @@ def _build_quality_fixtures() -> list[tuple[str, str, Callable[[Path], bool]]]:
         }
         for rel in ("src/a.py", "src/b.py"):
             (repo / rel).write_text("changed = 2\n", encoding="utf-8")
-            hooks_cmd.handle_post_tool({**payload, "toolCall": {"name": "edit_file", "args": {"Path": rel}}})
-        return hooks_cmd.handle_stop(payload).get("decision") == "continue"
+            _bench_hook("post_tool", {**payload, "toolCall": {"name": "edit_file", "args": {"Path": rel}}})
+        return _bench_hook("stop", payload).get("decision") == "continue"
 
     def hook_04_shell_write_scripts_sh_ps1(root: Path) -> bool:
         return _run_hook_shell_write_fixture(
@@ -1424,19 +1450,22 @@ def run_quality_suite() -> dict[str, Any]:
 # ── Suite 4: Meta-Falsification ─────────────────────────────────────────────
 
 
-def _invoke_bench_cli(argv: list[str]) -> tuple[int, dict[str, Any]]:
-    """Invoke the real public `oh_bros.cli.main` entrypoint while capturing stdout/stderr."""
-    from oh_bros import cli
+_meta_negative_control = ContextVar("meta_negative_control", default=False)
 
-    out_buf, err_buf = io.StringIO(), io.StringIO()
-    with redirect_stdout(out_buf), redirect_stderr(err_buf):
-        raw_rc = cli.main(argv)
-    rc = int(raw_rc) if isinstance(raw_rc, int) and not isinstance(raw_rc, bool) else 1
+
+def _invoke_bench_cli(argv: list[str]) -> tuple[int, dict[str, Any]]:
+    if ports.cli_invoke_override is not None:
+        result = ports.cli_invoke_override(argv)
+        if result is not None:
+            return result
+    env = os.environ.copy()
+    env["OH_BROS_BENCH_BAD_TIMING"] = "1" if _meta_negative_control.get() else "0"
+    proc = subprocess.run([sys.executable, "-m", "oh_bros.cli", *argv], capture_output=True, env=env)
     try:
-        parsed = json.loads(out_buf.getvalue().strip())
-        return rc, parsed if isinstance(parsed, dict) else {}
+        parsed = json.loads(proc.stdout)
     except ValueError:
-        return rc, {}
+        parsed = {}
+    return proc.returncode, parsed if isinstance(parsed, dict) else {}
 
 
 def _control_temp_cleanup_errors(report: Mapping[str, Any], suite: str) -> list[str]:
@@ -1484,21 +1513,11 @@ def run_meta_suite() -> dict[str, Any]:
     healthy_section = _meta_telemetry_control(healthy_report, "telemetry")
     healthy_tel: Mapping[str, Any] = healthy_section or {}
 
-    orig_init = Ledger._init_db
-
-    def _fault_injected_init(self: Ledger) -> None:
-        orig_init(self)
-        with closing(sqlite3.connect(self.db_path)) as conn, conn:
-            conn.execute(
-                "CREATE TRIGGER IF NOT EXISTS bench_meta_bad_timing AFTER INSERT ON check_runs BEGIN "
-                "UPDATE check_runs SET duration_s=999999 WHERE id=NEW.id; END"
-            )
-
-    Ledger._init_db = _fault_injected_init  # type: ignore[method-assign]
+    token = _meta_negative_control.set(True)
     try:
         regressed_rc, regressed_report = _invoke_bench_cli(argv)
     finally:
-        Ledger._init_db = orig_init  # type: ignore[method-assign]
+        _meta_negative_control.reset(token)
     regressed_section = _meta_telemetry_control(regressed_report, "telemetry")
     regressed_tel: Mapping[str, Any] = regressed_section or {}
 
@@ -2613,7 +2632,7 @@ def _bench_warm_acp(root: Path) -> dict[str, Any]:
 def _bench_dag_runtime(root: Path, paths: OhBrosPaths) -> dict[str, Any]:
     """Exercise `AutonomousDagRuntime` waves, dead-air ratio, `auto_apply` refusal, and One-Way-Door interrupts."""
     try:
-        runtime_mod: Any = importlib.import_module("oh_bros.runtime")
+        from oh_bros import runtime as runtime_mod
     except ModuleNotFoundError as exc:
         return {
             "ok": False,
@@ -2697,35 +2716,15 @@ def _bench_dag_runtime(root: Path, paths: OhBrosPaths) -> dict[str, Any]:
             objective="Phase 3 DAG runtime benchmark",
             slices=[feature_partitioner_mod.ModuleSlice(**s) for s in specs],
         )
-        prepare_dag_fn = getattr(mcp_server, "oh_bros_prepare_dag", None)
-        if callable(prepare_dag_fn):
-            prepared = json.loads(prepare_dag_fn(run_id, str(repo), plan.objective, specs))
-            if not prepared.get("ok"):
-                raise RuntimeError(f"oh_bros_prepare_dag failed for {scenario}: {prepared}")
-        else:
-            slice_to_tid: dict[str, str] = {}
-            for module_slice in plan.stage1_slices:
-                deps = [slice_to_tid[d] for d in module_slice.depends_on if d in slice_to_tid]
-                brief = TaskBrief(
-                    goal=module_slice.goal,
-                    risk=module_slice.risk,
-                    access=module_slice.access,
-                    role=module_slice.role,
-                    write_scope=list(module_slice.write_scope),
-                    depends_on=deps,
-                    acceptance_criteria=list(module_slice.acceptance_criteria),
-                )
-                row, _ = db.prepare_task(
-                    run_id=run_id,
-                    request_id=module_slice.slice_id,
-                    project_root=str(repo),
-                    brief=brief,
-                    agent_id=bench_agent.agent_id,
-                    family=bench_agent.family,
-                    model="flagship-model",
-                    effort="high",
-                )
-                slice_to_tid[module_slice.slice_id] = str(row["task_id"])
+        entries = ports.bench_entries.get()
+        args = [run_id, str(repo), plan.objective, specs]
+        raw = (
+            entries.prepare_dag(*args) if entries
+            else _bench_child("prepare_dag", [bench_agent.model_dump(mode="json"), args])
+        )
+        prepared = json.loads(raw)
+        if not prepared.get("ok"):
+            raise RuntimeError(f"oh_bros_prepare_dag failed for {scenario}: {prepared}")
         shutil.copytree(repo, paths.runs_dir / run_id / "baseline_snapshot", dirs_exist_ok=True)
 
         def _execute(tid: str) -> TaskExecutionResult:
@@ -2779,12 +2778,9 @@ def _bench_dag_runtime(root: Path, paths: OhBrosPaths) -> dict[str, Any]:
 
         return plan, repo, _execute
 
-    orig_discover = mcp_server.DiscoveryEngine.discover
-    try:
-        def _fake_discover(self: Any, *, mode: str = "quick", **kwargs: Any) -> list[AgentRecord]:
-            return [bench_agent]
+    from oh_bros.discovery.engine import DiscoveryEngine
 
-        mcp_server.DiscoveryEngine.discover = _fake_discover  # type: ignore[method-assign]
+    with mock.patch.object(DiscoveryEngine, "discover", return_value=[bench_agent]):
         runtime = runtime_mod.AutonomousDagRuntime()
 
         # (a) auto_apply=True MUST be rejected fail-closed.
@@ -2835,8 +2831,6 @@ def _bench_dag_runtime(root: Path, paths: OhBrosPaths) -> dict[str, Any]:
                 and not (repo_int / "first.txt").exists()
             ):
                 interrupts_verified.append(reason)
-    finally:
-        mcp_server.DiscoveryEngine.discover = orig_discover  # type: ignore[method-assign]
 
     ok = bool(auto_apply_blocked and finish_ok and interrupts_verified == list(expected_reasons))
     return {

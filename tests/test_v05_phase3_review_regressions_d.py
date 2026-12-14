@@ -1520,7 +1520,7 @@ def test_native_ack_and_submit_block_on_reopened_transitive_ancestor(repo):
 
     def native_task(
         request_id: str, deps: list[str], path: str, access: AccessMode = AccessMode.WRITE
-    ) -> str:
+    ) -> tuple[str, str]:
         row, _ = ledger.prepare_task(
             run_id=run_id,
             request_id=request_id,
@@ -1538,11 +1538,11 @@ def test_native_ack_and_submit_block_on_reopened_transitive_ancestor(repo):
             model="gpt",
             effort="high",
         )
-        return str(row["task_id"])
+        return str(row["task_id"]), row["lease_token"]
 
-    a = native_task("a", [], "a.txt")
-    b = native_task("b", [a], "", access=AccessMode.READ_ONLY)
-    c = native_task("c", [b], "c.txt")
+    a, _ = native_task("a", [], "a.txt")
+    b, _ = native_task("b", [a], "", access=AccessMode.READ_ONLY)
+    c, lease_token = native_task("c", [b], "c.txt")
     for task_id in (a, b, c):
         ledger.set_task_paths(task_id, worktree_path=str(repo.parent / f"wt-{task_id}"))
     for task_id in (a, b):
@@ -1560,12 +1560,12 @@ def test_native_ack_and_submit_block_on_reopened_transitive_ancestor(repo):
     )
     assert ledger.get_unmet_dependencies(c) == [a]
     with pytest.raises(ConflictError, match="unmet dependencies"):
-        ledger.ack_native_task(run_id, c, max_parallel_writers=None)
+        ledger.ack_native_task(run_id, c, max_parallel_writers=None, lease_token=lease_token)
 
     result = TaskExecutionResult(
         run_id=run_id,
         task_id=c,
-        attempt=0,
+        attempt=1,
         state=TaskState.SUCCEEDED,
         claimed=ClaimedReport(status="done", summary="done"),
         observed=ObservedReport(
@@ -1577,7 +1577,7 @@ def test_native_ack_and_submit_block_on_reopened_transitive_ancestor(repo):
         ),
     )
     with pytest.raises(ConflictError, match="unmet dependencies"):
-        ledger.submit_native_result(result)
+        ledger.submit_native_result(result, lease_token=lease_token)
 
 
 def test_native_ack_refreshes_non_git_write_worktree_when_helper_available(repo, monkeypatch):
@@ -1614,7 +1614,7 @@ def test_native_ack_refreshes_non_git_write_worktree_when_helper_available(repo,
         refresh,
         raising=False,
     )
-    reply = json.loads(mcp_server.oh_bros_native_ack(run_id, task_id))
+    reply = json.loads(mcp_server.oh_bros_native_ack(run_id, task_id, lease_token=row["lease_token"]))
     assert reply["ok"], reply
     assert len(calls) == 1
     assert calls[0]["task_id"] == task_id
@@ -2046,7 +2046,7 @@ def _native_task(
     *,
     depends_on: list[str] | None = None,
     worktree: Path | None = None,
-) -> str:
+) -> tuple[str, str]:
     row, _ = ledger.prepare_task(
         run_id=run_id,
         request_id=request_id,
@@ -2068,7 +2068,7 @@ def _native_task(
     if worktree is not None:
         worktree.mkdir(parents=True, exist_ok=True)
         ledger.set_task_paths(task_id, worktree_path=str(worktree))
-    return task_id
+    return task_id, row["lease_token"]
 
 
 def test_native_ack_dirty_refresh_fails_closed_without_running(repo, monkeypatch):
@@ -2076,7 +2076,7 @@ def test_native_ack_dirty_refresh_fails_closed_without_running(repo, monkeypatch
     ledger = Ledger(paths.db_path)
     run_id = "r-r4-native-ack-dirty"
     worktree = repo.parent / "r4-native-ack-dirty-wt"
-    task_id = _native_task(ledger, repo, run_id, "ack-dirty", worktree=worktree)
+    task_id, lease_token = _native_task(ledger, repo, run_id, "ack-dirty", worktree=worktree)
 
     monkeypatch.setattr(
         mcp_server.native_verify,
@@ -2084,7 +2084,7 @@ def test_native_ack_dirty_refresh_fails_closed_without_running(repo, monkeypatch
         lambda **kwargs: "dirty_conflict",
         raising=False,
     )
-    reply = json.loads(mcp_server.oh_bros_native_ack(run_id, task_id))
+    reply = json.loads(mcp_server.oh_bros_native_ack(run_id, task_id, lease_token=lease_token))
     assert reply["ok"] is False
     assert "dirty_conflict" in reply["error"]
     row = ledger.get_task(task_id)
@@ -2099,7 +2099,7 @@ def test_report_submit_direct_from_prepared_refreshes_integrated_upstream(repo, 
     upstream = _prep_task(ledger, repo, run_id, "upstream", path="upstream.txt")
     _accept(ledger, run_id, upstream)
     ledger.mark_task_integrated(run_id=run_id, task_id=upstream, status="merged", commit_sha="a" * 40)
-    downstream = _native_task(
+    downstream, lease_token = _native_task(
         ledger, repo, run_id, "downstream", depends_on=[upstream],
         worktree=repo.parent / "r4-submit-refresh-wt",
     )
@@ -2112,7 +2112,7 @@ def test_report_submit_direct_from_prepared_refreshes_integrated_upstream(repo, 
     monkeypatch.setattr(
         mcp_server.native_verify, "refresh_native_worktree_from_integration", dirty, raising=False
     )
-    reply = json.loads(mcp_server.oh_bros_report_submit(run_id, downstream, "## Status\ndone"))
+    reply = json.loads(mcp_server.oh_bros_report_submit(run_id, downstream, "## Status\ndone", lease_token=lease_token))
     assert reply["ok"] is False
     assert "dirty_conflict" in reply["error"]
     assert calls and calls[0]["task_id"] == downstream
@@ -2125,7 +2125,7 @@ def test_legacy_boolean_refresh_false_with_dirty_worktree_fails_closed(repo, mon
     ledger = Ledger(paths.db_path)
     run_id = "r-r4-legacy-dirty"
     worktree = repo.parent / "r4-legacy-dirty-wt"
-    task_id = _native_task(ledger, repo, run_id, "legacy-dirty", worktree=worktree)
+    task_id, lease_token = _native_task(ledger, repo, run_id, "legacy-dirty", worktree=worktree)
     (worktree / "legacy.txt").write_text("worker edit", encoding="utf-8")
     snapshot = paths.runs_dir / run_id / "tasks" / task_id / "snapshots" / worktree.name
     snapshot.mkdir(parents=True)
@@ -2563,7 +2563,7 @@ def test_native_ack_rejects_unmet_dependency_before_calling_refresh(repo, monkey
     run_id = "r-r6-ack-unmet-race"
     upstream = _prep_task(ledger, repo, run_id, "upstream-a", path="a.txt")
     _accept(ledger, run_id, upstream)  # Accepted, NOT yet integrated.
-    downstream = _native_task(
+    downstream, lease_token = _native_task(
         ledger,
         repo,
         run_id,
@@ -2588,7 +2588,7 @@ def test_native_ack_rejects_unmet_dependency_before_calling_refresh(repo, monkey
         racing_refresh,
         raising=False,
     )
-    reply = json.loads(mcp_server.oh_bros_native_ack(run_id, downstream))
+    reply = json.loads(mcp_server.oh_bros_native_ack(run_id, downstream, lease_token=lease_token))
     assert reply["ok"] is False
     assert "unmet dependencies" in reply["error"]
     assert upstream in reply["error"]
@@ -2617,7 +2617,7 @@ def test_native_ack_post_ack_refresh_handles_concurrent_integration_and_fails_cl
     ledger.mark_task_integrated(
         run_id=run_id, task_id=upstream, status="merged", commit_sha="a" * 40
     )
-    downstream = _native_task(
+    downstream, lease_token = _native_task(
         ledger,
         repo,
         run_id,
@@ -2658,7 +2658,7 @@ def test_native_ack_post_ack_refresh_handles_concurrent_integration_and_fails_cl
     )
     monkeypatch.setattr(Ledger, "ack_native_task", ack_with_concurrent_merge)
 
-    reply = json.loads(mcp_server.oh_bros_native_ack(run_id, downstream))
+    reply = json.loads(mcp_server.oh_bros_native_ack(run_id, downstream, lease_token=lease_token))
     assert seen_seqs == [1, 2], f"expected pre-ack seq=1 and post-ack seq=2, got {seen_seqs}"
     row = ledger.get_task(downstream)
     assert row is not None
@@ -2763,7 +2763,7 @@ def test_native_ack_reverts_when_upstream_reopened_right_after_ack(repo, monkeyp
     )
     upstream = str(up_prep["task_id"])
     (Path(up_prep["worktree_path"]) / "a.txt").write_text("a-v2\n", encoding="utf-8")
-    harness.ok(json.loads(mcp_server.oh_bros_report_submit(run_id, upstream, "## Status\ndone\n## Summary\na")))
+    harness.ok(json.loads(mcp_server.oh_bros_report_submit(run_id, upstream, "## Status\ndone\n## Summary\na", lease_token=up_prep["lease_token"])))
     up_rev = int(ledger.get_task(upstream)["revision"])  # type: ignore[index]
     dec = harness.ok(json.loads(mcp_server.oh_bros_decide(run_id, upstream, up_rev, "accept")))
     assert dec["integration"]["merged"] == [upstream], dec
@@ -2814,7 +2814,7 @@ def test_native_ack_reverts_when_upstream_reopened_right_after_ack(repo, monkeyp
 
     monkeypatch.setattr(Ledger, "ack_native_task", ack_then_reopen_upstream)
 
-    reply = json.loads(mcp_server.oh_bros_native_ack(run_id, downstream))
+    reply = json.loads(mcp_server.oh_bros_native_ack(run_id, downstream, lease_token=down_prep["lease_token"]))
     assert reopened["done"] is True
     assert reply["ok"] is False
     assert "unmet dependencies" in reply["error"]
@@ -2845,7 +2845,7 @@ def test_native_ack_handles_upstream_reopen_during_pre_and_post_ack_refresh(repo
     up_pre = _prep_task(ledger, repo, run_pre, "upstream-a", path="a.txt")
     _accept(ledger, run_pre, up_pre)
     ledger.mark_task_integrated(run_id=run_pre, task_id=up_pre, status="merged", commit_sha="a" * 40)
-    down_pre = _native_task(
+    down_pre, lease_token = _native_task(
         ledger,
         repo,
         run_pre,
@@ -2880,7 +2880,7 @@ def test_native_ack_handles_upstream_reopen_during_pre_and_post_ack_refresh(repo
         reopen_in_pre_refresh,
         raising=False,
     )
-    pre_reply = json.loads(mcp_server.oh_bros_native_ack(run_pre, down_pre))
+    pre_reply = json.loads(mcp_server.oh_bros_native_ack(run_pre, down_pre, lease_token=lease_token))
     assert pre_reply["ok"] is False
     assert "unmet dependencies" in pre_reply["error"]
     assert up_pre in pre_reply["error"]
@@ -2894,7 +2894,7 @@ def test_native_ack_handles_upstream_reopen_during_pre_and_post_ack_refresh(repo
     up_loop = _prep_task(ledger, repo, run_loop, "upstream-a", path="a.txt")
     _accept(ledger, run_loop, up_loop)
     ledger.mark_task_integrated(run_id=run_loop, task_id=up_loop, status="merged", commit_sha="1" * 40)
-    down_loop = _native_task(
+    down_loop, lease_token = _native_task(
         ledger,
         repo,
         run_loop,
@@ -2939,7 +2939,7 @@ def test_native_ack_handles_upstream_reopen_during_pre_and_post_ack_refresh(repo
         refresh_reopening_on_second_call,
         raising=False,
     )
-    loop_reply = json.loads(mcp_server.oh_bros_native_ack(run_loop, down_loop))
+    loop_reply = json.loads(mcp_server.oh_bros_native_ack(run_loop, down_loop, lease_token=lease_token))
     assert refresh_n["count"] == 2
     assert loop_reply["ok"] is False
     assert "unmet dependencies" in loop_reply["error"]
@@ -3009,7 +3009,7 @@ def test_report_submit_direct_from_prepared_reloads_refreshed_git_base_commit(re
 
     # Now upstream A writes H2 to `other.py`, submits, and integrates into the run branch.
     (Path(up_prep["worktree_path"]) / "other.py").write_text("OTHER = 'H2'\n", encoding="utf-8")
-    harness.ok(json.loads(mcp_server.oh_bros_report_submit(run_id, upstream, "## Status\ndone\n## Summary\nh2")))
+    harness.ok(json.loads(mcp_server.oh_bros_report_submit(run_id, upstream, "## Status\ndone\n## Summary\nh2", lease_token=up_prep["lease_token"])))
     up_rev = int(ledger.get_task(upstream)["revision"])  # type: ignore[index]
     dec = harness.ok(json.loads(mcp_server.oh_bros_decide(run_id, upstream, up_rev, "accept")))
     assert dec["integration"]["merged"] == [upstream], dec
@@ -3019,7 +3019,8 @@ def test_report_submit_direct_from_prepared_reloads_refreshed_git_base_commit(re
     # Clean `prepared` task B calls `oh_bros_report_submit` directly without prior ack.
     reply = json.loads(
         mcp_server.oh_bros_report_submit(
-            run_id, task_b, "## Status\ndone\n## Summary\ndirect submit from prepared"
+            run_id, task_b, "## Status\ndone\n## Summary\ndirect submit from prepared",
+            lease_token=b_prep["lease_token"],
         )
     )
     assert reply["ok"] is True, reply
@@ -3139,7 +3140,7 @@ def test_report_submit_running_native_git_task_rejects_stale_upstream_reintegrat
     up_wt = Path(str(up_prep["worktree_path"]))
     (up_wt / "other.py").write_text("OTHER = 'H1'\n", encoding="utf-8")
     harness.ok(
-        json.loads(mcp_server.oh_bros_report_submit(run_stale, upstream, "## Status\ndone\n## Summary\nh1"))
+        json.loads(mcp_server.oh_bros_report_submit(run_stale, upstream, "## Status\ndone\n## Summary\nh1", lease_token=up_prep["lease_token"]))
     )
     up_rev1 = int(ledger.get_task(upstream)["revision"])  # type: ignore[index]
     dec1 = harness.ok(json.loads(mcp_server.oh_bros_decide(run_stale, upstream, up_rev1, "accept")))
@@ -3166,21 +3167,21 @@ def test_report_submit_running_native_git_task_rejects_stale_upstream_reintegrat
     )
     task_b = str(b_prep["task_id"])
     b_wt = Path(str(b_prep["worktree_path"]))
-    ack_b = harness.ok(json.loads(mcp_server.oh_bros_native_ack(run_stale, task_b)))
+    ack_b = harness.ok(json.loads(mcp_server.oh_bros_native_ack(run_stale, task_b, lease_token=b_prep["lease_token"])))
     assert ack_b["state"] == TaskState.RUNNING.value
     b_running = ledger.get_task(task_b)
     assert b_running is not None and b_running["base_commit_used"] == h1
 
     # Continue upstream A and re-integrate H2 != H1 while B is RUNNING.
     up_rev2 = int(ledger.get_task(upstream)["revision"])  # type: ignore[index]
-    harness.ok(
+    continued = harness.ok(
         json.loads(
             mcp_server.oh_bros_decide(run_stale, upstream, up_rev2, "continue", feedback="add extra.py")
         )
     )
     (up_wt / "extra.py").write_text("EXTRA = 'H2'\n", encoding="utf-8")
     harness.ok(
-        json.loads(mcp_server.oh_bros_report_submit(run_stale, upstream, "## Status\ndone\n## Summary\nh2"))
+        json.loads(mcp_server.oh_bros_report_submit(run_stale, upstream, "## Status\ndone\n## Summary\nh2", lease_token=continued["lease_token"]))
     )
     up_rev3 = int(ledger.get_task(upstream)["revision"])  # type: ignore[index]
     dec2 = harness.ok(json.loads(mcp_server.oh_bros_decide(run_stale, upstream, up_rev3, "accept")))
@@ -3192,7 +3193,8 @@ def test_report_submit_running_native_git_task_rejects_stale_upstream_reintegrat
     (b_wt / "app.py").write_text("APP = 'b-on-h1'\n", encoding="utf-8")
     stale_reply = json.loads(
         mcp_server.oh_bros_report_submit(
-            run_stale, task_b, "## Status\ndone\n## Summary\nstale git submit", files_touched=["app.py"]
+            run_stale, task_b, "## Status\ndone\n## Summary\nstale git submit", files_touched=["app.py"],
+            lease_token=ack_b["lease_token"],
         )
     )
     assert stale_reply["ok"] is False
@@ -3222,7 +3224,7 @@ def test_report_submit_running_native_git_task_rejects_stale_upstream_reintegrat
     up_mid = str(up_mid_prep["task_id"])
     up_mid_wt = Path(str(up_mid_prep["worktree_path"]))
     (up_mid_wt / "other.py").write_text("OTHER = 'H1'\n", encoding="utf-8")
-    harness.ok(json.loads(mcp_server.oh_bros_report_submit(run_mid, up_mid, "## Status\ndone\n## Summary\nh1")))
+    harness.ok(json.loads(mcp_server.oh_bros_report_submit(run_mid, up_mid, "## Status\ndone\n## Summary\nh1", lease_token=up_mid_prep["lease_token"])))
     up_mid_rev1 = int(ledger.get_task(up_mid)["revision"])  # type: ignore[index]
     harness.ok(json.loads(mcp_server.oh_bros_decide(run_mid, up_mid, up_mid_rev1, "accept")))
 
@@ -3245,7 +3247,7 @@ def test_report_submit_running_native_git_task_rejects_stale_upstream_reintegrat
     )
     b_mid = str(b_mid_prep["task_id"])
     b_mid_wt = Path(str(b_mid_prep["worktree_path"]))
-    harness.ok(json.loads(mcp_server.oh_bros_native_ack(run_mid, b_mid)))
+    ack_mid = harness.ok(json.loads(mcp_server.oh_bros_native_ack(run_mid, b_mid, lease_token=b_mid_prep["lease_token"])))
     (b_mid_wt / "app.py").write_text("APP = 'mid-race'\n", encoding="utf-8")
 
     real_verify = mcp_server.verify_native_write_submission
@@ -3257,12 +3259,12 @@ def test_report_submit_running_native_git_task_rejects_stale_upstream_reintegrat
         if isinstance(task_arg, dict) and task_arg.get("task_id") == b_mid and not reintegrated_mid["done"]:
             reintegrated_mid["done"] = True
             rev = int(ledger.get_task(up_mid)["revision"])  # type: ignore[index]
-            harness.ok(
+            continued = harness.ok(
                 json.loads(mcp_server.oh_bros_decide(run_mid, up_mid, rev, "continue", feedback="mid race"))
             )
             (up_mid_wt / "extra.py").write_text("EXTRA = 'H2-mid'\n", encoding="utf-8")
             harness.ok(
-                json.loads(mcp_server.oh_bros_report_submit(run_mid, up_mid, "## Status\ndone\n## Summary\nh2"))
+                json.loads(mcp_server.oh_bros_report_submit(run_mid, up_mid, "## Status\ndone\n## Summary\nh2", lease_token=continued["lease_token"]))
             )
             rev2 = int(ledger.get_task(up_mid)["revision"])  # type: ignore[index]
             dec_mid = harness.ok(json.loads(mcp_server.oh_bros_decide(run_mid, up_mid, rev2, "accept")))
@@ -3273,7 +3275,8 @@ def test_report_submit_running_native_git_task_rejects_stale_upstream_reintegrat
         mp.setattr(mcp_server, "verify_native_write_submission", verify_with_mid_reintegration)
         mid_reply = json.loads(
             mcp_server.oh_bros_report_submit(
-                run_mid, b_mid, "## Status\ndone\n## Summary\nmid verify race", files_touched=["app.py"]
+                run_mid, b_mid, "## Status\ndone\n## Summary\nmid verify race", files_touched=["app.py"],
+                lease_token=ack_mid["lease_token"],
             )
         )
     assert reintegrated_mid["done"] is True
@@ -3302,7 +3305,7 @@ def test_report_submit_running_native_git_task_rejects_stale_upstream_reintegrat
     )
     up_ok = str(up_ok_prep["task_id"])
     (Path(str(up_ok_prep["worktree_path"])) / "other.py").write_text("OTHER = 'H1'\n", encoding="utf-8")
-    harness.ok(json.loads(mcp_server.oh_bros_report_submit(run_fresh, up_ok, "## Status\ndone\n## Summary\nh1")))
+    harness.ok(json.loads(mcp_server.oh_bros_report_submit(run_fresh, up_ok, "## Status\ndone\n## Summary\nh1", lease_token=up_ok_prep["lease_token"])))
     up_ok_rev = int(ledger.get_task(up_ok)["revision"])  # type: ignore[index]
     harness.ok(json.loads(mcp_server.oh_bros_decide(run_fresh, up_ok, up_ok_rev, "accept")))
 
@@ -3325,11 +3328,12 @@ def test_report_submit_running_native_git_task_rejects_stale_upstream_reintegrat
     )
     b_ok = str(b_ok_prep["task_id"])
     b_ok_wt = Path(str(b_ok_prep["worktree_path"]))
-    harness.ok(json.loads(mcp_server.oh_bros_native_ack(run_fresh, b_ok)))
+    ack_ok = harness.ok(json.loads(mcp_server.oh_bros_native_ack(run_fresh, b_ok, lease_token=b_ok_prep["lease_token"])))
     (b_ok_wt / "app.py").write_text("APP = 'fresh-h1'\n", encoding="utf-8")
     fresh_reply = json.loads(
         mcp_server.oh_bros_report_submit(
-            run_fresh, b_ok, "## Status\ndone\n## Summary\nfresh git submit", files_touched=["app.py"]
+            run_fresh, b_ok, "## Status\ndone\n## Summary\nfresh git submit", files_touched=["app.py"],
+            lease_token=ack_ok["lease_token"],
         )
     )
     assert fresh_reply["ok"] is True, fresh_reply
@@ -3384,7 +3388,7 @@ def test_report_submit_running_native_non_git_task_rejects_stale_upstream_snapsh
     up_wt = Path(str(up_prep["worktree_path"]))
     (up_wt / "other.py").write_text("OTHER = 'S1'\n", encoding="utf-8")
     harness.ok(
-        json.loads(mcp_server.oh_bros_report_submit(run_stale, upstream, "## Status\ndone\n## Summary\ns1"))
+        json.loads(mcp_server.oh_bros_report_submit(run_stale, upstream, "## Status\ndone\n## Summary\ns1", lease_token=up_prep["lease_token"]))
     )
     up_rev1 = int(ledger.get_task(upstream)["revision"])  # type: ignore[index]
     dec1 = harness.ok(json.loads(mcp_server.oh_bros_decide(run_stale, upstream, up_rev1, "accept")))
@@ -3409,7 +3413,7 @@ def test_report_submit_running_native_non_git_task_rejects_stale_upstream_snapsh
     )
     task_b = str(b_prep["task_id"])
     b_wt = Path(str(b_prep["worktree_path"]))
-    ack_b = harness.ok(json.loads(mcp_server.oh_bros_native_ack(run_stale, task_b)))
+    ack_b = harness.ok(json.loads(mcp_server.oh_bros_native_ack(run_stale, task_b, lease_token=b_prep["lease_token"])))
     assert ack_b["state"] == TaskState.RUNNING.value
 
     meta_b = paths.runs_dir / run_stale / "tasks" / task_b / "native_workspace.json"
@@ -3418,14 +3422,14 @@ def test_report_submit_running_native_non_git_task_rejects_stale_upstream_snapsh
 
     # Continue A and re-integrate S2 != S1 while B is RUNNING.
     up_rev2 = int(ledger.get_task(upstream)["revision"])  # type: ignore[index]
-    harness.ok(
+    continued = harness.ok(
         json.loads(
             mcp_server.oh_bros_decide(run_stale, upstream, up_rev2, "continue", feedback="add extra.py")
         )
     )
     (up_wt / "extra.py").write_text("EXTRA = 'S2'\n", encoding="utf-8")
     harness.ok(
-        json.loads(mcp_server.oh_bros_report_submit(run_stale, upstream, "## Status\ndone\n## Summary\ns2"))
+        json.loads(mcp_server.oh_bros_report_submit(run_stale, upstream, "## Status\ndone\n## Summary\ns2", lease_token=continued["lease_token"]))
     )
     up_rev3 = int(ledger.get_task(upstream)["revision"])  # type: ignore[index]
     dec2 = harness.ok(json.loads(mcp_server.oh_bros_decide(run_stale, upstream, up_rev3, "accept")))
@@ -3435,7 +3439,8 @@ def test_report_submit_running_native_non_git_task_rejects_stale_upstream_snapsh
     (b_wt / "app.py").write_text("APP = 'b-on-s1'\n", encoding="utf-8")
     stale_reply = json.loads(
         mcp_server.oh_bros_report_submit(
-            run_stale, task_b, "## Status\ndone\n## Summary\nstale non-git submit", files_touched=["app.py"]
+            run_stale, task_b, "## Status\ndone\n## Summary\nstale non-git submit", files_touched=["app.py"],
+            lease_token=ack_b["lease_token"],
         )
     )
     assert stale_reply["ok"] is False
@@ -3449,7 +3454,8 @@ def test_report_submit_running_native_non_git_task_rejects_stale_upstream_snapsh
     meta_b.write_text(json.dumps(hints_legacy), encoding="utf-8")
     legacy_reply = json.loads(
         mcp_server.oh_bros_report_submit(
-            run_stale, task_b, "## Status\ndone\n## Summary\nlegacy stale non-git", files_touched=["app.py"]
+            run_stale, task_b, "## Status\ndone\n## Summary\nlegacy stale non-git", files_touched=["app.py"],
+            lease_token=ack_b["lease_token"],
         )
     )
     assert legacy_reply["ok"] is False
@@ -3477,7 +3483,7 @@ def test_report_submit_running_native_non_git_task_rejects_stale_upstream_snapsh
     )
     up_ok = str(up_ok_prep["task_id"])
     (Path(str(up_ok_prep["worktree_path"])) / "other.py").write_text("OTHER = 'S1'\n", encoding="utf-8")
-    harness.ok(json.loads(mcp_server.oh_bros_report_submit(run_fresh, up_ok, "## Status\ndone\n## Summary\ns1")))
+    harness.ok(json.loads(mcp_server.oh_bros_report_submit(run_fresh, up_ok, "## Status\ndone\n## Summary\ns1", lease_token=up_ok_prep["lease_token"])))
     up_ok_rev = int(ledger.get_task(up_ok)["revision"])  # type: ignore[index]
     harness.ok(json.loads(mcp_server.oh_bros_decide(run_fresh, up_ok, up_ok_rev, "accept")))
 
@@ -3500,11 +3506,12 @@ def test_report_submit_running_native_non_git_task_rejects_stale_upstream_snapsh
     )
     b_ok = str(b_ok_prep["task_id"])
     b_ok_wt = Path(str(b_ok_prep["worktree_path"]))
-    harness.ok(json.loads(mcp_server.oh_bros_native_ack(run_fresh, b_ok)))
+    ack_ok = harness.ok(json.loads(mcp_server.oh_bros_native_ack(run_fresh, b_ok, lease_token=b_ok_prep["lease_token"])))
     (b_ok_wt / "app.py").write_text("APP = 'fresh-s1'\n", encoding="utf-8")
     fresh_reply = json.loads(
         mcp_server.oh_bros_report_submit(
-            run_fresh, b_ok, "## Status\ndone\n## Summary\nfresh non-git submit", files_touched=["app.py"]
+            run_fresh, b_ok, "## Status\ndone\n## Summary\nfresh non-git submit", files_touched=["app.py"],
+            lease_token=ack_ok["lease_token"],
         )
     )
     assert fresh_reply["ok"] is True, fresh_reply
@@ -3553,7 +3560,8 @@ def test_submit_native_result_atomically_rejects_concurrent_upstream_reintegrati
             observed=ObservedReport(
                 agent_id="native:self", family="google", cwd=str(repo), exit_code=0, duration_s=0.1
             ),
-        )
+        ),
+        lease_token=a_row["lease_token"],
     )
     a_rev = int(ledger.get_task(task_a)["revision"])  # type: ignore[index]
     ledger.record_decision(
@@ -3584,7 +3592,7 @@ def test_submit_native_result_atomically_rejects_concurrent_upstream_reintegrati
     )
     task_b = str(b_row["task_id"])
     ledger.set_task_base_commit_used(task_b, h1)
-    acked_b = ledger.ack_native_task(run_direct, task_b)
+    acked_b = ledger.ack_native_task(run_direct, task_b, lease_token=b_row["lease_token"])
     assert acked_b["state"] == TaskState.RUNNING.value
 
     # Upstream A re-integrates at H2 (seq advances 1 -> 2) before B commits its H1 result.
@@ -3602,13 +3610,13 @@ def test_submit_native_result_atomically_rejects_concurrent_upstream_reintegrati
     )
     # 1a. Unconditional `base_commit_used` check (no kwargs needed!).
     with pytest.raises(ConflictError, match="stale_upstream_integration"):
-        ledger.submit_native_result(res_b)
+        ledger.submit_native_result(res_b, lease_token=acked_b["lease_token"])
     b_check1 = ledger.get_task(task_b)
     assert b_check1 is not None and b_check1["state"] == TaskState.RUNNING.value
 
     # 1b. Explicit `expected_integration_seq` check (protects non-Git runs where commit_sha is None too!).
     with pytest.raises(ConflictError, match="stale_upstream_integration"):
-        ledger.submit_native_result(res_b, expected_upstream_commit=h2, expected_integration_seq=1)
+        ledger.submit_native_result(res_b, expected_upstream_commit=h2, expected_integration_seq=1, lease_token=acked_b["lease_token"])
     b_check2 = ledger.get_task(task_b)
     assert b_check2 is not None and b_check2["state"] == TaskState.RUNNING.value
 
@@ -3651,7 +3659,7 @@ def test_submit_native_result_atomically_rejects_concurrent_upstream_reintegrati
     )
     task_c = str(c_row["task_id"])
     ledger.set_task_base_commit_used(task_c, h3)
-    acked_c = ledger.ack_native_task(run_direct, task_c)
+    acked_c = ledger.ack_native_task(run_direct, task_c, lease_token=c_row["lease_token"])
     res_c = TaskExecutionResult(
         run_id=run_direct,
         task_id=task_c,
@@ -3664,13 +3672,14 @@ def test_submit_native_result_atomically_rejects_concurrent_upstream_reintegrati
     )
     # Matching base commit (`h3 == h3`) with stale `expected_integration_seq` still fails on seq guard.
     with pytest.raises(ConflictError, match="integration_log advanced from seq 2 to 3"):
-        ledger.submit_native_result(res_c, expected_upstream_commit=h3, expected_integration_seq=2)
+        ledger.submit_native_result(res_c, expected_upstream_commit=h3, expected_integration_seq=2, lease_token=acked_c["lease_token"])
     c_check = ledger.get_task(task_c)
     assert c_check is not None and c_check["state"] == TaskState.RUNNING.value
     sub_c = ledger.submit_native_result(
         res_c,
         expected_upstream_commit=h3,
         expected_integration_seq=3,
+        lease_token=acked_c["lease_token"],
     )
     assert sub_c["state"] == TaskState.SUCCEEDED.value
 
@@ -3701,7 +3710,7 @@ def test_submit_native_result_atomically_rejects_concurrent_upstream_reintegrati
     up_id = str(up_prep["task_id"])
     up_wt = Path(str(up_prep["worktree_path"]))
     (up_wt / "other.py").write_text("OTHER = 'H1'\n", encoding="utf-8")
-    harness.ok(json.loads(mcp_server.oh_bros_report_submit(run_e2e, up_id, "## Status\ndone\n## Summary\nh1")))
+    harness.ok(json.loads(mcp_server.oh_bros_report_submit(run_e2e, up_id, "## Status\ndone\n## Summary\nh1", lease_token=up_prep["lease_token"])))
     up_rev1 = int(ledger.get_task(up_id)["revision"])  # type: ignore[index]
     dec1 = harness.ok(json.loads(mcp_server.oh_bros_decide(run_e2e, up_id, up_rev1, "accept")))
     assert dec1["integration"]["merged"] == [up_id], dec1
@@ -3726,7 +3735,7 @@ def test_submit_native_result_atomically_rejects_concurrent_upstream_reintegrati
     )
     down_id = str(down_prep["task_id"])
     down_wt = Path(str(down_prep["worktree_path"]))
-    ack_down = harness.ok(json.loads(mcp_server.oh_bros_native_ack(run_e2e, down_id)))
+    ack_down = harness.ok(json.loads(mcp_server.oh_bros_native_ack(run_e2e, down_id, lease_token=down_prep["lease_token"])))
     assert ack_down["state"] == TaskState.RUNNING.value
     down_rev_before = int(ack_down["revision"])
     (down_wt / "app.py").write_text("APP = 'b-on-h1'\n", encoding="utf-8")
@@ -3742,16 +3751,17 @@ def test_submit_native_result_atomically_rejects_concurrent_upstream_reintegrati
         *,
         expected_upstream_commit: str | None = None,
         expected_integration_seq: int | None = None,
+        **kwargs,
     ) -> dict[str, object]:
         if result.task_id == down_id and not race_state["injected"]:
             race_state["injected"] = True
             rev = int(self.get_task(up_id)["revision"])  # type: ignore[index]
-            harness.ok(
+            continued = harness.ok(
                 json.loads(mcp_server.oh_bros_decide(run_e2e, up_id, rev, "continue", feedback="late race"))
             )
             (up_wt / "extra.py").write_text("EXTRA = 'H2-late'\n", encoding="utf-8")
             harness.ok(
-                json.loads(mcp_server.oh_bros_report_submit(run_e2e, up_id, "## Status\ndone\n## Summary\nh2"))
+                json.loads(mcp_server.oh_bros_report_submit(run_e2e, up_id, "## Status\ndone\n## Summary\nh2", lease_token=continued["lease_token"]))
             )
             rev2 = int(self.get_task(up_id)["revision"])  # type: ignore[index]
             dec2 = harness.ok(json.loads(mcp_server.oh_bros_decide(run_e2e, up_id, rev2, "accept")))
@@ -3763,13 +3773,15 @@ def test_submit_native_result_atomically_rejects_concurrent_upstream_reintegrati
             result,
             expected_upstream_commit=expected_upstream_commit,
             expected_integration_seq=expected_integration_seq,
+            **kwargs,
         )
 
     with monkeypatch.context() as mp:
         mp.setattr(Ledger, "submit_native_result", submit_with_late_reintegration)
         race_reply = json.loads(
             mcp_server.oh_bros_report_submit(
-                run_e2e, down_id, "## Status\ndone\n## Summary\nlate race submit", files_touched=["app.py"]
+                run_e2e, down_id, "## Status\ndone\n## Summary\nlate race submit", files_touched=["app.py"],
+                lease_token=ack_down["lease_token"],
             )
         )
     assert race_state["injected"] is True
@@ -3812,7 +3824,7 @@ def test_submit_native_result_atomically_rejects_concurrent_upstream_reintegrati
     ng_up = str(ng_up_prep["task_id"])
     ng_up_wt = Path(str(ng_up_prep["worktree_path"]))
     (ng_up_wt / "other.py").write_text("OTHER = 'S1'\n", encoding="utf-8")
-    harness.ok(json.loads(mcp_server.oh_bros_report_submit(run_ng, ng_up, "## Status\ndone\n## Summary\ns1")))
+    harness.ok(json.loads(mcp_server.oh_bros_report_submit(run_ng, ng_up, "## Status\ndone\n## Summary\ns1", lease_token=ng_up_prep["lease_token"])))
     ng_rev1 = int(ledger.get_task(ng_up)["revision"])  # type: ignore[index]
     harness.ok(json.loads(mcp_server.oh_bros_decide(run_ng, ng_up, ng_rev1, "accept")))
 
@@ -3835,7 +3847,7 @@ def test_submit_native_result_atomically_rejects_concurrent_upstream_reintegrati
     )
     ng_down = str(ng_down_prep["task_id"])
     ng_down_wt = Path(str(ng_down_prep["worktree_path"]))
-    ng_ack = harness.ok(json.loads(mcp_server.oh_bros_native_ack(run_ng, ng_down)))
+    ng_ack = harness.ok(json.loads(mcp_server.oh_bros_native_ack(run_ng, ng_down, lease_token=ng_down_prep["lease_token"])))
     (ng_down_wt / "app.py").write_text("APP = 'ng-on-s1'\n", encoding="utf-8")
 
     ng_race = {"injected": False}
@@ -3846,16 +3858,17 @@ def test_submit_native_result_atomically_rejects_concurrent_upstream_reintegrati
         *,
         expected_upstream_commit: str | None = None,
         expected_integration_seq: int | None = None,
+        **kwargs,
     ) -> dict[str, object]:
         if result.task_id == ng_down and not ng_race["injected"]:
             ng_race["injected"] = True
             rev = int(self.get_task(ng_up)["revision"])  # type: ignore[index]
-            harness.ok(
+            continued = harness.ok(
                 json.loads(mcp_server.oh_bros_decide(run_ng, ng_up, rev, "continue", feedback="ng late race"))
             )
             (ng_up_wt / "extra.py").write_text("EXTRA = 'S2-late'\n", encoding="utf-8")
             harness.ok(
-                json.loads(mcp_server.oh_bros_report_submit(run_ng, ng_up, "## Status\ndone\n## Summary\ns2"))
+                json.loads(mcp_server.oh_bros_report_submit(run_ng, ng_up, "## Status\ndone\n## Summary\ns2", lease_token=continued["lease_token"]))
             )
             rev2 = int(self.get_task(ng_up)["revision"])  # type: ignore[index]
             dec2 = harness.ok(json.loads(mcp_server.oh_bros_decide(run_ng, ng_up, rev2, "accept")))
@@ -3865,13 +3878,15 @@ def test_submit_native_result_atomically_rejects_concurrent_upstream_reintegrati
             result,
             expected_upstream_commit=expected_upstream_commit,
             expected_integration_seq=expected_integration_seq,
+            **kwargs,
         )
 
     with monkeypatch.context() as mp:
         mp.setattr(Ledger, "submit_native_result", submit_with_late_nongit_reintegration)
         ng_reply = json.loads(
             mcp_server.oh_bros_report_submit(
-                run_ng, ng_down, "## Status\ndone\n## Summary\nng late race", files_touched=["app.py"]
+                run_ng, ng_down, "## Status\ndone\n## Summary\nng late race", files_touched=["app.py"],
+                lease_token=ng_ack["lease_token"],
             )
         )
     assert ng_race["injected"] is True
@@ -3920,7 +3935,7 @@ def test_report_submit_running_non_git_scandir_permission_error_returns_structur
     )
     upstream = str(up_prep["task_id"])
     (Path(str(up_prep["worktree_path"])) / "other.py").write_text("OTHER = 'S1'\n", encoding="utf-8")
-    harness.ok(json.loads(mcp_server.oh_bros_report_submit(run_id, upstream, "## Status\ndone\n## Summary\ns1")))
+    harness.ok(json.loads(mcp_server.oh_bros_report_submit(run_id, upstream, "## Status\ndone\n## Summary\ns1", lease_token=up_prep["lease_token"])))
     up_rev = int(ledger.get_task(upstream)["revision"])  # type: ignore[index]
     harness.ok(json.loads(mcp_server.oh_bros_decide(run_id, upstream, up_rev, "accept")))
 
@@ -3943,7 +3958,7 @@ def test_report_submit_running_non_git_scandir_permission_error_returns_structur
     )
     task_b = str(b_prep["task_id"])
     b_wt = Path(str(b_prep["worktree_path"]))
-    ack_b = harness.ok(json.loads(mcp_server.oh_bros_native_ack(run_id, task_b)))
+    ack_b = harness.ok(json.loads(mcp_server.oh_bros_native_ack(run_id, task_b, lease_token=b_prep["lease_token"])))
     assert ack_b["state"] == TaskState.RUNNING.value
     rev_before = int(ack_b["revision"])
     (b_wt / "app.py").write_text("APP = 'edited'\n", encoding="utf-8")
@@ -3956,7 +3971,8 @@ def test_report_submit_running_non_git_scandir_permission_error_returns_structur
         mp.setattr(mcp_server.native_verify, "_non_git_snapshot_digest", deny_scandir)
         reply_modern = json.loads(
             mcp_server.oh_bros_report_submit(
-                run_id, task_b, "## Status\ndone\n## Summary\nperm modern", files_touched=["app.py"]
+                run_id, task_b, "## Status\ndone\n## Summary\nperm modern", files_touched=["app.py"],
+                lease_token=ack_b["lease_token"],
             )
         )
     assert reply_modern["ok"] is False
@@ -3978,7 +3994,8 @@ def test_report_submit_running_non_git_scandir_permission_error_returns_structur
         mp.setattr(mcp_server.runner, "_bounded_filtered_snapshot_hashes", deny_scandir)
         reply_legacy = json.loads(
             mcp_server.oh_bros_report_submit(
-                run_id, task_b, "## Status\ndone\n## Summary\nperm legacy", files_touched=["app.py"]
+                run_id, task_b, "## Status\ndone\n## Summary\nperm legacy", files_touched=["app.py"],
+                lease_token=ack_b["lease_token"],
             )
         )
     assert reply_legacy["ok"] is False
@@ -4028,7 +4045,8 @@ def test_r10_submit_native_result_rejects_mismatched_expected_upstream_commit_ev
             observed=ObservedReport(
                 agent_id="native:self", family="google", cwd=str(repo), exit_code=0, duration_s=0.1
             ),
-        )
+        ),
+        lease_token=a_row["lease_token"],
     )
     a_rev = int(ledger.get_task(task_a)["revision"])  # type: ignore[index]
     ledger.record_decision(
@@ -4059,7 +4077,7 @@ def test_r10_submit_native_result_rejects_mismatched_expected_upstream_commit_ev
     )
     task_b = str(b_row["task_id"])
     ledger.set_task_base_commit_used(task_b, h1)
-    acked_b = ledger.ack_native_task(run_id, task_b)
+    acked_b = ledger.ack_native_task(run_id, task_b, lease_token=b_row["lease_token"])
     assert acked_b["state"] == TaskState.RUNNING.value
 
     # Upstream A re-integrates to H2, advancing integration_log seq 1 -> 2.
@@ -4088,6 +4106,7 @@ def test_r10_submit_native_result_rejects_mismatched_expected_upstream_commit_ev
             res_b,
             expected_upstream_commit=h2,
             expected_integration_seq=current_seq,
+            lease_token=acked_b["lease_token"],
         )
     b_after = ledger.get_task(task_b)
     assert b_after is not None and b_after["state"] == TaskState.RUNNING.value
@@ -4113,7 +4132,7 @@ def test_r10_submit_native_result_rejects_mismatched_expected_upstream_commit_ev
     )
     task_fresh = str(fresh_row["task_id"])
     ledger.set_task_base_commit_used(task_fresh, h2)
-    acked_fresh = ledger.ack_native_task(run_id, task_fresh)
+    acked_fresh = ledger.ack_native_task(run_id, task_fresh, lease_token=fresh_row["lease_token"])
     sub_fresh = ledger.submit_native_result(
         TaskExecutionResult(
             run_id=run_id,
@@ -4127,6 +4146,7 @@ def test_r10_submit_native_result_rejects_mismatched_expected_upstream_commit_ev
         ),
         expected_upstream_commit=h2,
         expected_integration_seq=current_seq,
+        lease_token=acked_fresh["lease_token"],
     )
     assert sub_fresh["state"] == TaskState.SUCCEEDED.value
 
@@ -4150,7 +4170,7 @@ def test_r10_submit_native_result_rejects_mismatched_expected_upstream_commit_ev
         effort="high",
     )
     task_empty = str(empty_row["task_id"])
-    acked_empty = ledger.ack_native_task(run_id, task_empty)
+    acked_empty = ledger.ack_native_task(run_id, task_empty, lease_token=empty_row["lease_token"])
     res_empty = TaskExecutionResult(
         run_id=run_id,
         task_id=task_empty,
@@ -4169,6 +4189,7 @@ def test_r10_submit_native_result_rejects_mismatched_expected_upstream_commit_ev
             res_empty,
             expected_upstream_commit=h1,
             expected_integration_seq=current_seq,
+            lease_token=acked_empty["lease_token"],
         )
     empty_mid = ledger.get_task(task_empty)
     assert empty_mid is not None and empty_mid["state"] == TaskState.RUNNING.value
@@ -4181,6 +4202,7 @@ def test_r10_submit_native_result_rejects_mismatched_expected_upstream_commit_ev
             res_empty,
             expected_upstream_commit=h2,
             expected_integration_seq=current_seq,
+            lease_token=acked_empty["lease_token"],
         )
     empty_after = ledger.get_task(task_empty)
     assert empty_after is not None and empty_after["state"] == TaskState.RUNNING.value
@@ -4224,7 +4246,8 @@ def test_r11_submit_native_result_rejects_missing_base_commit_when_git_upstream_
             observed=ObservedReport(
                 agent_id="native:self", family="google", cwd=str(repo), exit_code=0, duration_s=0.1
             ),
-        )
+        ),
+        lease_token=a_row["lease_token"],
     )
     a_rev = int(ledger.get_task(task_a)["revision"])  # type: ignore[index]
     ledger.record_decision(
@@ -4256,7 +4279,7 @@ def test_r11_submit_native_result_rejects_missing_base_commit_when_git_upstream_
     )
     task_b = str(b_row["task_id"])
     ledger.set_task_base_commit_used(task_b, "")
-    acked_b = ledger.ack_native_task(run_git, task_b)
+    acked_b = ledger.ack_native_task(run_git, task_b, lease_token=b_row["lease_token"])
     assert acked_b["state"] == TaskState.RUNNING.value
 
     res_b = TaskExecutionResult(
@@ -4277,6 +4300,7 @@ def test_r11_submit_native_result_rejects_missing_base_commit_when_git_upstream_
             res_b,
             expected_upstream_commit=None,
             expected_integration_seq=1,
+            lease_token=acked_b["lease_token"],
         )
     b_after = ledger.get_task(task_b)
     assert b_after is not None and b_after["state"] == TaskState.RUNNING.value
@@ -4289,6 +4313,7 @@ def test_r11_submit_native_result_rejects_missing_base_commit_when_git_upstream_
             res_b,
             expected_upstream_commit=None,
             expected_integration_seq=None,
+            lease_token=acked_b["lease_token"],
         )
     b_after_noseq = ledger.get_task(task_b)
     assert b_after_noseq is not None and b_after_noseq["state"] == TaskState.RUNNING.value
@@ -4301,6 +4326,7 @@ def test_r11_submit_native_result_rejects_missing_base_commit_when_git_upstream_
             res_b,
             expected_upstream_commit="   ",
             expected_integration_seq=1,
+            lease_token=acked_b["lease_token"],
         )
     b_after_ws = ledger.get_task(task_b)
     assert b_after_ws is not None and b_after_ws["state"] == TaskState.RUNNING.value
@@ -4335,7 +4361,8 @@ def test_r11_submit_native_result_rejects_missing_base_commit_when_git_upstream_
             observed=ObservedReport(
                 agent_id="native:self", family="google", cwd=str(repo), exit_code=0, duration_s=0.1
             ),
-        )
+        ),
+        lease_token=ng_a_row["lease_token"],
     )
     ng_a_rev = int(ledger.get_task(ng_task_a)["revision"])  # type: ignore[index]
     ledger.record_decision(
@@ -4367,7 +4394,7 @@ def test_r11_submit_native_result_rejects_missing_base_commit_when_git_upstream_
     )
     ng_task_b = str(ng_b_row["task_id"])
     ledger.set_task_base_commit_used(ng_task_b, "")
-    acked_ng_b = ledger.ack_native_task(run_ng, ng_task_b)
+    acked_ng_b = ledger.ack_native_task(run_ng, ng_task_b, lease_token=ng_b_row["lease_token"])
     res_ng_b = TaskExecutionResult(
         run_id=run_ng,
         task_id=ng_task_b,
@@ -4383,11 +4410,13 @@ def test_r11_submit_native_result_rejects_missing_base_commit_when_git_upstream_
             res_ng_b,
             expected_upstream_commit=None,
             expected_integration_seq=0,
+            lease_token=acked_ng_b["lease_token"],
         )
     sub_ng_b = ledger.submit_native_result(
         res_ng_b,
         expected_upstream_commit=None,
         expected_integration_seq=1,
+        lease_token=acked_ng_b["lease_token"],
     )
     assert sub_ng_b["state"] == TaskState.SUCCEEDED.value
 
@@ -4439,7 +4468,7 @@ def test_r11_mcp_legacy_non_git_stale_check_preflights_and_excludes_baseline(
     )
     upstream = str(up_prep["task_id"])
     (Path(str(up_prep["worktree_path"])) / "other.py").write_text("OTHER = 'S1'\n", encoding="utf-8")
-    harness.ok(json.loads(mcp_server.oh_bros_report_submit(run_id, upstream, "## Status\ndone\n## Summary\ns1")))
+    harness.ok(json.loads(mcp_server.oh_bros_report_submit(run_id, upstream, "## Status\ndone\n## Summary\ns1", lease_token=up_prep["lease_token"])))
     up_rev = int(ledger.get_task(upstream)["revision"])  # type: ignore[index]
     harness.ok(json.loads(mcp_server.oh_bros_decide(run_id, upstream, up_rev, "accept")))
 
@@ -4462,7 +4491,7 @@ def test_r11_mcp_legacy_non_git_stale_check_preflights_and_excludes_baseline(
     )
     task_b = str(b_prep["task_id"])
     b_wt = Path(str(b_prep["worktree_path"]))
-    ack_b = harness.ok(json.loads(mcp_server.oh_bros_native_ack(run_id, task_b)))
+    ack_b = harness.ok(json.loads(mcp_server.oh_bros_native_ack(run_id, task_b, lease_token=b_prep["lease_token"])))
     assert ack_b["state"] == TaskState.RUNNING.value
     rev_before = int(ack_b["revision"])
     (b_wt / "app.py").write_text("APP = 'edited'\n", encoding="utf-8")
@@ -4491,7 +4520,8 @@ def test_r11_mcp_legacy_non_git_stale_check_preflights_and_excludes_baseline(
             mp.setattr(mcp_server.runner, "_bounded_filtered_snapshot_hashes", hash_spy)
             reply_bytes = json.loads(
                 mcp_server.oh_bros_report_submit(
-                    run_id, task_b, "## Status\ndone\n## Summary\nbytes overflow", files_touched=["app.py"]
+                    run_id, task_b, "## Status\ndone\n## Summary\nbytes overflow", files_touched=["app.py"],
+                    lease_token=ack_b["lease_token"],
                 )
             )
         assert reply_bytes["ok"] is False
@@ -4507,7 +4537,8 @@ def test_r11_mcp_legacy_non_git_stale_check_preflights_and_excludes_baseline(
             mp.setattr(mcp_server, "preflight_snapshot_budget", lambda *args, **kwargs: (0, 0))
             reply_toctou = json.loads(
                 mcp_server.oh_bros_report_submit(
-                    run_id, task_b, "## Status\ndone\n## Summary\ntoctou overflow", files_touched=["app.py"]
+                    run_id, task_b, "## Status\ndone\n## Summary\ntoctou overflow", files_touched=["app.py"],
+                    lease_token=ack_b["lease_token"],
                 )
             )
         assert reply_toctou["ok"] is False
@@ -4527,7 +4558,8 @@ def test_r11_mcp_legacy_non_git_stale_check_preflights_and_excludes_baseline(
             mp.setattr(mcp_server.runner, "_bounded_filtered_snapshot_hashes", hash_spy_files)
             reply_files = json.loads(
                 mcp_server.oh_bros_report_submit(
-                    run_id, task_b, "## Status\ndone\n## Summary\nfiles overflow", files_touched=["app.py"]
+                    run_id, task_b, "## Status\ndone\n## Summary\nfiles overflow", files_touched=["app.py"],
+                    lease_token=ack_b["lease_token"],
                 )
             )
         assert reply_files["ok"] is False
@@ -4565,7 +4597,8 @@ def test_r11_mcp_legacy_non_git_stale_check_preflights_and_excludes_baseline(
 
     ok_reply = json.loads(
         mcp_server.oh_bros_report_submit(
-            run_id, task_b, "## Status\ndone\n## Summary\nexcluded cache ok", files_touched=["app.py"]
+            run_id, task_b, "## Status\ndone\n## Summary\nexcluded cache ok", files_touched=["app.py"],
+            lease_token=ack_b["lease_token"],
         )
     )
     assert ok_reply["ok"] is True, ok_reply
@@ -4609,7 +4642,8 @@ def test_r12_submit_native_result_requires_persisted_base_commit_even_when_calle
             observed=ObservedReport(
                 agent_id="native:self", family="google", cwd=str(repo), exit_code=0, duration_s=0.1
             ),
-        )
+        ),
+        lease_token=a_row["lease_token"],
     )
     a_rev = int(ledger.get_task(task_a)["revision"])  # type: ignore[index]
     ledger.record_decision(
@@ -4645,7 +4679,7 @@ def test_r12_submit_native_result_requires_persisted_base_commit_even_when_calle
     )
     task_b = str(b_row["task_id"])
     ledger.set_task_base_commit_used(task_b, "")
-    acked_b = ledger.ack_native_task(run_id, task_b)
+    acked_b = ledger.ack_native_task(run_id, task_b, lease_token=b_row["lease_token"])
     res_b = TaskExecutionResult(
         run_id=run_id,
         task_id=task_b,
@@ -4664,6 +4698,7 @@ def test_r12_submit_native_result_requires_persisted_base_commit_even_when_calle
             res_b,
             expected_upstream_commit=h2,
             expected_integration_seq=cur_seq,
+            lease_token=acked_b["lease_token"],
         )
     b_after = ledger.get_task(task_b)
     assert b_after is not None and b_after["state"] == TaskState.RUNNING.value
@@ -4676,6 +4711,7 @@ def test_r12_submit_native_result_requires_persisted_base_commit_even_when_calle
             res_b,
             expected_upstream_commit=h2,
             expected_integration_seq=None,
+            lease_token=acked_b["lease_token"],
         )
     b_after_noseq = ledger.get_task(task_b)
     assert b_after_noseq is not None and b_after_noseq["state"] == TaskState.RUNNING.value
@@ -4700,7 +4736,7 @@ def test_r12_submit_native_result_requires_persisted_base_commit_even_when_calle
     )
     task_c = str(c_row["task_id"])
     ledger.set_task_base_commit_used(task_c, "")
-    acked_c = ledger.ack_native_task(run_id, task_c)
+    acked_c = ledger.ack_native_task(run_id, task_c, lease_token=c_row["lease_token"])
     res_c = TaskExecutionResult(
         run_id=run_id,
         task_id=task_c,
@@ -4719,6 +4755,7 @@ def test_r12_submit_native_result_requires_persisted_base_commit_even_when_calle
             res_c,
             expected_upstream_commit=h2,
             expected_integration_seq=cur_seq,
+            lease_token=acked_c["lease_token"],
         )
     c_after = ledger.get_task(task_c)
     assert c_after is not None and c_after["state"] == TaskState.RUNNING.value
@@ -4733,6 +4770,7 @@ def test_r12_submit_native_result_requires_persisted_base_commit_even_when_calle
             res_c,
             expected_upstream_commit=h2,
             expected_integration_seq=None,
+            lease_token=acked_c["lease_token"],
         )
 
     # 3. Once persisted `base_commit_used` is set to H2, mismatched `expected_upstream_commit=H1`
@@ -4746,11 +4784,13 @@ def test_r12_submit_native_result_requires_persisted_base_commit_even_when_calle
             res_b,
             expected_upstream_commit=h1,
             expected_integration_seq=cur_seq,
+            lease_token=acked_b["lease_token"],
         )
     sub_b = ledger.submit_native_result(
         res_b,
         expected_upstream_commit=h2,
         expected_integration_seq=cur_seq,
+        lease_token=acked_b["lease_token"],
     )
     assert sub_b["state"] == TaskState.SUCCEEDED.value
 
@@ -4801,7 +4841,7 @@ def test_r12_mcp_modern_non_git_stale_check_forwards_contract_snapshot_limits(
     )
     upstream = str(up_prep["task_id"])
     (Path(str(up_prep["worktree_path"])) / "other.py").write_text("OTHER = 'S1'\n", encoding="utf-8")
-    harness.ok(json.loads(mcp_server.oh_bros_report_submit(run_id, upstream, "## Status\ndone\n## Summary\ns1")))
+    harness.ok(json.loads(mcp_server.oh_bros_report_submit(run_id, upstream, "## Status\ndone\n## Summary\ns1", lease_token=up_prep["lease_token"])))
     up_rev = int(ledger.get_task(upstream)["revision"])  # type: ignore[index]
     harness.ok(json.loads(mcp_server.oh_bros_decide(run_id, upstream, up_rev, "accept")))
 
@@ -4824,7 +4864,7 @@ def test_r12_mcp_modern_non_git_stale_check_forwards_contract_snapshot_limits(
     )
     task_b = str(b_prep["task_id"])
     b_wt = Path(str(b_prep["worktree_path"]))
-    ack_b = harness.ok(json.loads(mcp_server.oh_bros_native_ack(run_id, task_b)))
+    ack_b = harness.ok(json.loads(mcp_server.oh_bros_native_ack(run_id, task_b, lease_token=b_prep["lease_token"])))
     assert ack_b["state"] == TaskState.RUNNING.value
     (b_wt / "app.py").write_text("APP = 'edited'\n", encoding="utf-8")
 
@@ -4892,7 +4932,8 @@ def test_r12_mcp_modern_non_git_stale_check_forwards_contract_snapshot_limits(
     # 3. Normal end-to-end submission still succeeds with the forwarded contract snapshot limits.
     ok_reply = json.loads(
         mcp_server.oh_bros_report_submit(
-            run_id, task_b, "## Status\ndone\n## Summary\nmodern budget ok", files_touched=["app.py"]
+            run_id, task_b, "## Status\ndone\n## Summary\nmodern budget ok", files_touched=["app.py"],
+            lease_token=ack_b["lease_token"],
         )
     )
     assert ok_reply["ok"] is True, ok_reply

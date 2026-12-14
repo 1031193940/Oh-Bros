@@ -612,7 +612,7 @@ def test_report_submit_persists_contract_and_policy_digest(project, paths):
     row = _prepare_row(ledger, run_id, project, "native-review", brief,
                        agent_id="native:research", family="google", base_commit=head)
     reply = json.loads(mcp.oh_bros_report_submit(
-        run_id, str(row["task_id"]), "## Summary\npass\n\nVerdict: pass\n", succeeded=True))
+        run_id, str(row["task_id"]), "## Summary\npass\n\nVerdict: pass\n", succeeded=True, lease_token=row["lease_token"]))
     assert reply["ok"] is True, reply
     submitted = json.loads(ledger.get_task(str(row["task_id"]))["result_json"])  # type: ignore[index]
     assert submitted["observed"]["contract_sha256"] == "contract-sha"

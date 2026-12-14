@@ -1049,7 +1049,7 @@ def test_r2_f09_consistent_frozen_digest_across_writer_native_and_integrator(
         run_id=RUN, task_id=str(row["task_id"]), attempt=1, state=TaskState.SUCCEEDED,
         claimed=ClaimedReport(status="done"), observed=_obs,
     )
-    db.submit_native_result(res)
+    db.submit_native_result(res, lease_token=row["lease_token"])
     t_acc = db.get_task(str(row["task_id"]))
     assert t_acc is not None
     from oh_bros.contracts import DecisionKind

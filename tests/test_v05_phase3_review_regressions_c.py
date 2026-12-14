@@ -1578,7 +1578,7 @@ def test_r3_non_git_native_stage1_refresh_and_prepare_from_integration_snapshot(
     # Stage 0 writes contracts.py, submits, gets accepted, and integrates into integration/snapshot.
     work0 = Path(prepped0["worktree_path"])
     (work0 / "contracts.py").write_text('API_VERSION = "v1"\n', encoding="utf-8")
-    ledger.ack_native_task(run_id, tid0)
+    ledger.ack_native_task(run_id, tid0, lease_token=row0["lease_token"])
     t0_running = ledger.get_task(tid0)
     assert t0_running is not None
     state0, obs0 = native_verify.verify_native_write_submission(
@@ -1623,7 +1623,7 @@ def test_r3_non_git_native_stage1_refresh_and_prepare_from_integration_snapshot(
     (int_snap / ".oh-bros-verify-deferred.json").write_text("{}", encoding="utf-8")
 
     # Stage 1 transitions prepared -> running and calls refresh_non_git_native_worktree_from_integration.
-    ledger.ack_native_task(run_id, tid1)
+    ledger.ack_native_task(run_id, tid1, lease_token=row1["lease_token"])
     assert native_verify.refresh_non_git_native_worktree_from_integration(run_id, tid1, ledger, paths) is True
     # Worktree AND its per-task baseline snapshot MUST now contain contracts.py and plugin/manifest.json, NOT markers.
     assert (work1 / "contracts.py").read_text(encoding="utf-8").strip() == 'API_VERSION = "v1"'
@@ -2311,7 +2311,7 @@ def test_r4_non_git_read_only_dependant_reads_integration_snapshot(
     assert run_row0 is not None
     prepped0 = native_verify.prepare_native_write_workspace(row0, run_row0, brief0, ledger=ledger, paths=paths)
     (Path(prepped0["worktree_path"]) / "contracts.py").write_text('CONTRACT = "stage0"\n', encoding="utf-8")
-    ledger.ack_native_task(run_id, tid0)
+    ledger.ack_native_task(run_id, tid0, lease_token=row0["lease_token"])
     t0_run = ledger.get_task(tid0)
     assert t0_run is not None
     st0, obs0 = native_verify.verify_native_write_submission(
@@ -2483,7 +2483,7 @@ def test_r4_native_verify_baselines_hydration_at_final_path_cache_and_git_refres
 
     # Stage 0 changes shared.py 0 -> 1 and integrates.
     (Path(prep_a["worktree_path"]) / "shared.py").write_text("VAL = 1\n", encoding="utf-8")
-    ledger.ack_native_task(run_ng, tid_a)
+    ledger.ack_native_task(run_ng, tid_a, lease_token=row_a["lease_token"])
     t_a_run = ledger.get_task(tid_a)
     assert t_a_run is not None
     st_a, obs_a = native_verify.verify_native_write_submission(
@@ -2531,7 +2531,7 @@ def test_r4_native_verify_baselines_hydration_at_final_path_cache_and_git_refres
         return real_hydrate(**kw)
 
     monkeypatch.setattr(native_verify, "hydrate_workspace", _spy_hydrate)
-    ledger.ack_native_task(run_ng, tid_b)
+    ledger.ack_native_task(run_ng, tid_b, lease_token=row_b["lease_token"])
     status_b, detail_b = native_verify.refresh_native_worktree_from_integration(run_ng, tid_b, ledger, paths)
     assert status_b == "refreshed", detail_b
     assert hydrate_cwds == [work_b]
@@ -2656,7 +2656,7 @@ def test_r4_native_verify_baselines_hydration_at_final_path_cache_and_git_refres
 
     # Stage 0 integrates onto integration branch, advancing tip past `base_sha`.
     (Path(g_prep0["worktree_path"]) / "contracts.py").write_text('GIT_CONTRACT = "v1"\n', encoding="utf-8")
-    ledger.ack_native_task(run_git, g_tid0)
+    ledger.ack_native_task(run_git, g_tid0, lease_token=g_row0["lease_token"])
     g_t0_run = ledger.get_task(g_tid0)
     assert g_t0_run is not None
     g_st0, g_obs0 = native_verify.verify_native_write_submission(
@@ -2706,7 +2706,7 @@ def test_r4_native_verify_baselines_hydration_at_final_path_cache_and_git_refres
     assert int_tip != base_sha
 
     # Refresh Git Stage 1 clean worktree -> fast-forwards to `int_tip` & updates `base_commit_used`!
-    ledger.ack_native_task(run_git, g_tid1)
+    ledger.ack_native_task(run_git, g_tid1, lease_token=g_row1["lease_token"])
     g_status, g_detail = native_verify.refresh_native_worktree_from_integration(run_git, g_tid1, ledger, paths)
     assert g_status == "refreshed", g_detail
     assert (g_work1 / "contracts.py").read_text(encoding="utf-8").strip() == 'GIT_CONTRACT = "v1"'
@@ -2837,6 +2837,7 @@ def _complete_and_integrate_native_writer(
     *,
     run_id: str,
     task_id: str,
+    lease_token: str,
     brief: TaskBrief,
     work_dir: Path,
     rel_file: str,
@@ -2849,7 +2850,7 @@ def _complete_and_integrate_native_writer(
     target = work_dir / rel_file
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(content, encoding="utf-8")
-    ledger.ack_native_task(run_id, task_id)
+    ledger.ack_native_task(run_id, task_id, lease_token=lease_token)
     t_run = ledger.get_task(task_id)
     run_row = ledger.get_run(run_id)
     assert t_run is not None and run_row is not None
@@ -2930,6 +2931,7 @@ def test_r5_native_already_synced_edits_submit_vs_stale_dirty_conflict(
         work_dir=Path(prep_a1["worktree_path"]),
         rel_file="contracts.py",
         content='VERSION = "v1"\n',
+        lease_token=row_a1["lease_token"],
     )
     assert tid_a1 in out_a1.merged_tasks
 
@@ -2968,6 +2970,7 @@ def test_r5_native_already_synced_edits_submit_vs_stale_dirty_conflict(
             task_id=tid_b1,
             raw_report="## Status\ndone\n\n## Summary\nimplemented app.py",
             files_touched=["app.py"],
+            lease_token=row_b1["lease_token"],
         )
     )
     assert submit_g1["ok"] is True, submit_g1
@@ -3025,6 +3028,7 @@ def test_r5_native_already_synced_edits_submit_vs_stale_dirty_conflict(
         work_dir=Path(prep_a2["worktree_path"]),
         rel_file="contracts.py",
         content='VERSION = "v2"\n',
+        lease_token=row_a2["lease_token"],
     )
     assert tid_a2 in out_a2.merged_tasks
 
@@ -3037,6 +3041,7 @@ def test_r5_native_already_synced_edits_submit_vs_stale_dirty_conflict(
             task_id=tid_b2,
             raw_report="## Status\ndone\n\n## Summary\nstale edit",
             files_touched=["app.py"],
+            lease_token=row_b2["lease_token"],
         )
     )
     assert submit_g2["ok"] is False
@@ -3075,6 +3080,7 @@ def test_r5_native_already_synced_edits_submit_vs_stale_dirty_conflict(
         work_dir=Path(prep_na1["worktree_path"]),
         rel_file="contracts.py",
         content='NG_VER = "v1"\n',
+        lease_token=row_na1["lease_token"],
     )
     assert tid_na1 in out_na1.merged_tasks
 
@@ -3110,6 +3116,7 @@ def test_r5_native_already_synced_edits_submit_vs_stale_dirty_conflict(
             task_id=tid_nb1,
             raw_report="## Status\ndone\n\n## Summary\nnon-git app.py",
             files_touched=["app.py"],
+            lease_token=row_nb1["lease_token"],
         )
     )
     assert submit_ng1["ok"] is True, submit_ng1
@@ -3169,6 +3176,7 @@ def test_r5_native_already_synced_edits_submit_vs_stale_dirty_conflict(
         work_dir=Path(prep_na2["worktree_path"]),
         rel_file="contracts.py",
         content='NG_VER = "v2"\n',
+        lease_token=row_na2["lease_token"],
     )
     assert tid_na2 in out_na2.merged_tasks
 
@@ -3181,6 +3189,7 @@ def test_r5_native_already_synced_edits_submit_vs_stale_dirty_conflict(
             task_id=tid_nb2,
             raw_report="## Status\ndone\n\n## Summary\nstale non-git edit",
             files_touched=["app.py"],
+            lease_token=row_nb2["lease_token"],
         )
     )
     assert submit_ng2["ok"] is False
@@ -3228,6 +3237,7 @@ def test_r5_integrated_upstream_tip_expands_transitive_ancestors_across_read_onl
         work_dir=Path(prep_a["worktree_path"]),
         rel_file="contracts.py",
         content='STAGE_A = "ok"\n',
+        lease_token=row_a["lease_token"],
     )
     assert tid_a in out_a.merged_tasks
     run_row1 = ledger.get_run(run_id)
@@ -3269,7 +3279,8 @@ def test_r5_integrated_upstream_tip_expands_transitive_ancestors_across_read_onl
                 duration_s=0.1,
             ),
             claimed=ClaimedReport(status="done", summary="reviewed A"),
-        )
+        ),
+        lease_token=row_b["lease_token"],
     )
     b_done = ledger.get_task(tid_b)
     assert b_done is not None
@@ -3352,6 +3363,7 @@ def test_r5_channel_wait_aborts_on_upstream_reintegration_git_and_non_git(
         work_dir=Path(prep_a["worktree_path"]),
         rel_file="contracts.py",
         content='REV = "H1"\n',
+        lease_token=row_a["lease_token"],
     )
     assert tid_a in out_a.merged_tasks
     r_git1 = ledger.get_run(run_git)
@@ -3448,6 +3460,7 @@ def test_r5_channel_wait_aborts_on_upstream_reintegration_git_and_non_git(
         work_dir=Path(prep_na["worktree_path"]),
         rel_file="contracts.py",
         content='NG_REV = "S1"\n',
+        lease_token=row_na["lease_token"],
     )
     assert tid_na in out_na.merged_tasks
     int_snap = Path(str(out_na.integration_worktree))
@@ -3690,6 +3703,7 @@ def test_r6_resumed_write_task_aborts_on_pre_resume_upstream_drift_git_and_non_g
         work_dir=Path(prep_na["worktree_path"]),
         rel_file="contracts.py",
         content='NG_REV = "S1"\n',
+        lease_token=row_na["lease_token"],
     )
     assert tid_na in out_na.merged_tasks
     int_snap = Path(str(out_na.integration_worktree))
@@ -3796,6 +3810,7 @@ def test_r6_resumed_write_task_aborts_on_pre_resume_upstream_drift_git_and_non_g
         work_dir=Path(prep_ga["worktree_path"]),
         rel_file="contracts.py",
         content='REV = "H1"\n',
+        lease_token=row_ga["lease_token"],
     )
     assert tid_ga in out_ga.merged_tasks
     r_git1 = ledger.get_run(run_git)
@@ -3917,6 +3932,7 @@ def test_r6_native_custom_hydration_already_synced_vs_real_upstream_drift(
         work_dir=Path(prep_a["worktree_path"]),
         rel_file="contracts.py",
         content='HYD_VER = "v1"\n',
+        lease_token=row_a["lease_token"],
     )
     assert tid_a in out_a.merged_tasks
     int_snap = Path(str(out_a.integration_worktree))
@@ -3960,6 +3976,7 @@ def test_r6_native_custom_hydration_already_synced_vs_real_upstream_drift(
             task_id=tid_b,
             raw_report="## Status\ndone\n\n## Summary\nimplemented app.py with custom hydration",
             files_touched=["app.py"],
+            lease_token=row_b["lease_token"],
         )
     )
     assert submit_b["ok"] is True, submit_b
@@ -3999,6 +4016,7 @@ def test_r6_native_custom_hydration_already_synced_vs_real_upstream_drift(
             task_id=tid_b2,
             raw_report="## Status\ndone\n\n## Summary\nstale edit",
             files_touched=["app2.py"],
+            lease_token=row_b2["lease_token"],
         )
     )
     assert submit_b2["ok"] is False
@@ -4130,6 +4148,7 @@ def test_r7_pre_upgrade_non_git_resume_tolerates_hydrated_files_and_catches_drif
         work_dir=Path(prep_a["worktree_path"]),
         rel_file="contracts.py",
         content='NG_REV = "S1"\n',
+        lease_token=row_a["lease_token"],
     )
     assert tid_a in out_a.merged_tasks
     int_snap = Path(str(out_a.integration_worktree))
@@ -4373,6 +4392,7 @@ def test_r7_native_prepare_checks_snapshot_budget_before_hashing_and_skips_exclu
         work_dir=Path(prep_a["worktree_path"]),
         rel_file="contracts.py",
         content='VER = "v1"\n',
+        lease_token=row_a["lease_token"],
     )
     assert tid_a in out_a.merged_tasks
     int_snap = Path(str(out_a.integration_worktree))
@@ -4853,11 +4873,12 @@ def test_r8_git_native_refresh_allows_untouched_hydrated_files_and_rejects_edits
         work_dir=Path(prep_a["worktree_path"]),
         rel_file="contracts.py",
         content='VER = "H2"\n',
+        lease_token=row_a["lease_token"],
     )
     assert tid_a in out_a.merged_tasks
 
     # 1. Clean B_clean (untouched `generated.txt`) MUST refresh cleanly to H2 (NOT `dirty_conflict`!).
-    ledger.ack_native_task(run_id, tid_b)
+    ledger.ack_native_task(run_id, tid_b, lease_token=row_b["lease_token"])
     status_b, detail_b = native_verify.refresh_native_worktree_from_integration(run_id, tid_b, ledger, paths)
     assert status_b == "refreshed", detail_b
     assert (work_b / "contracts.py").read_text(encoding="utf-8").strip() == 'VER = "H2"'
@@ -4893,6 +4914,7 @@ def test_r8_git_native_refresh_allows_untouched_hydrated_files_and_rejects_edits
         work_dir=Path(prep_a2["worktree_path"]),
         rel_file="contracts.py",
         content='VER = "H3"\n',
+        lease_token=row_a2["lease_token"],
     )
     assert tid_a2 in out_a2.merged_tasks
     status_b_h3, detail_b_h3 = native_verify.refresh_native_worktree_from_integration(run_id, tid_b, ledger, paths)
@@ -4902,7 +4924,7 @@ def test_r8_git_native_refresh_allows_untouched_hydrated_files_and_rejects_edits
 
     # 3. Edited B_edited (worker modified `generated.txt`) MUST STILL reject with `dirty_conflict`!
     (work_b2 / "generated.txt").write_text("worker-edited\n", encoding="utf-8")
-    ledger.ack_native_task(run_id, tid_b2)
+    ledger.ack_native_task(run_id, tid_b2, lease_token=row_b2["lease_token"])
     status_b2, detail_b2 = native_verify.refresh_native_worktree_from_integration(run_id, tid_b2, ledger, paths)
     assert status_b2 == "dirty_conflict", detail_b2
 
@@ -4962,6 +4984,7 @@ def test_r8_non_git_cli_dependants_check_snapshot_budget_before_hashing(
         work_dir=Path(prep_a["worktree_path"]),
         rel_file="contracts.py",
         content='VER = "v1"\n',
+        lease_token=row_a["lease_token"],
     )
     assert tid_a in out_a.merged_tasks
     int_snap = Path(str(out_a.integration_worktree))
@@ -5099,7 +5122,7 @@ def test_r9_git_native_submit_ignores_untouched_hydrated_file_and_keeps_it_for_c
 
     # 1. Worker edits ONLY in-scope `b.py` and submits: untouched `generated.txt` MUST NOT be flagged or deleted.
     (work_b / "b.py").write_text("B = 1\n", encoding="utf-8")
-    ledger.ack_native_task(run_id, tid_b)
+    ledger.ack_native_task(run_id, tid_b, lease_token=row_b["lease_token"])
     row_b_run = ledger.get_task(tid_b)
     assert row_b_run is not None
     state_b, obs_b = native_verify.verify_native_write_submission(
@@ -5179,7 +5202,7 @@ def test_r9_git_native_submit_ignores_untouched_hydrated_file_and_keeps_it_for_c
     prep_open = native_verify.prepare_native_write_workspace(row_open, r_open, brief_open, ledger=ledger, paths=paths)
     work_open = Path(prep_open["worktree_path"])
     (work_open / "c.py").write_text("C = 1\n", encoding="utf-8")
-    ledger.ack_native_task(run_id, tid_open)
+    ledger.ack_native_task(run_id, tid_open, lease_token=row_open["lease_token"])
     row_open_run = ledger.get_task(tid_open)
     assert row_open_run is not None
     state_open, obs_open = native_verify.verify_native_write_submission(
@@ -5259,7 +5282,7 @@ def test_r9_git_native_submit_ignores_untouched_hydrated_file_and_keeps_it_for_c
     work_tamper = Path(prep_tamper["worktree_path"])
     (work_tamper / "b2.py").write_text("B2 = 1\n", encoding="utf-8")
     (work_tamper / "generated.txt").write_text("worker-tampered\n", encoding="utf-8")
-    ledger.ack_native_task(run_id, tid_tamper)
+    ledger.ack_native_task(run_id, tid_tamper, lease_token=row_tamper["lease_token"])
     row_tamper_run = ledger.get_task(tid_tamper)
     assert row_tamper_run is not None
     state_tamper, obs_tamper = native_verify.verify_native_write_submission(
@@ -5380,6 +5403,7 @@ def test_r9_git_native_refresh_rollback_overwrites_h2_hydrated_file_with_h1_back
         work_dir=Path(prep_a["worktree_path"]),
         rel_file="version.txt",
         content="v2\n",
+        lease_token=row_a["lease_token"],
     )
     assert tid_a in out_a.merged_tasks
 
@@ -5396,7 +5420,7 @@ def test_r9_git_native_refresh_rollback_overwrites_h2_hydrated_file_with_h1_back
         raise RuntimeError("baseline failed on H2")
 
     monkeypatch.setattr(native_verify, "ensure_baseline", _fail_ensure_baseline)
-    ledger.ack_native_task(run_id, tid_b)
+    ledger.ack_native_task(run_id, tid_b, lease_token=row_b["lease_token"])
     status, detail = native_verify.refresh_native_worktree_from_integration(run_id, tid_b, ledger, paths)
     assert status == "error"
     assert "baseline failed on H2" in detail
@@ -5462,6 +5486,7 @@ def test_r9_runner_checks_snapshot_budget_before_hashing_on_resume_and_post_chan
         work_dir=Path(prep_a["worktree_path"]),
         rel_file="contracts.py",
         content='VER = "v1"\n',
+        lease_token=row_a["lease_token"],
     )
     assert tid_a in out_a.merged_tasks
     int_snap = Path(str(out_a.integration_worktree))
@@ -5637,7 +5662,7 @@ def test_r10_deleting_out_of_scope_hydrated_file_triggers_scope_violation(
 
     (work_del / "b.py").write_text("B = 1\n", encoding="utf-8")
     (work_del / "generated.txt").unlink()
-    ledger.ack_native_task(run_id, tid_del)
+    ledger.ack_native_task(run_id, tid_del, lease_token=row_del["lease_token"])
     row_del_run = ledger.get_task(tid_del)
     assert row_del_run is not None
     state_del, obs_del = native_verify.verify_native_write_submission(
@@ -5675,7 +5700,7 @@ def test_r10_deleting_out_of_scope_hydrated_file_triggers_scope_violation(
     (work_dir / "b2.py").write_text("B2 = 1\n", encoding="utf-8")
     (work_dir / "generated.txt").unlink()
     (work_dir / "generated.txt").mkdir()
-    ledger.ack_native_task(run_id, tid_dir)
+    ledger.ack_native_task(run_id, tid_dir, lease_token=row_dir["lease_token"])
     row_dir_run = ledger.get_task(tid_dir)
     assert row_dir_run is not None
     state_dir, obs_dir = native_verify.verify_native_write_submission(
@@ -5711,7 +5736,7 @@ def test_r10_deleting_out_of_scope_hydrated_file_triggers_scope_violation(
     prep_lnk = native_verify.prepare_native_write_workspace(row_lnk, r0, brief_lnk, ledger=ledger, paths=paths)
     work_lnk = Path(prep_lnk["worktree_path"])
     (work_lnk / "b3.py").write_text("B3 = 1\n", encoding="utf-8")
-    ledger.ack_native_task(run_id, tid_lnk)
+    ledger.ack_native_task(run_id, tid_lnk, lease_token=row_lnk["lease_token"])
     row_lnk_run = ledger.get_task(tid_lnk)
     assert row_lnk_run is not None
     orig_is_reparse = native_verify.is_reparse_or_symlink
@@ -5883,6 +5908,7 @@ def test_r10_git_refresh_rollback_preserves_similar_name_without_stripping(
         work_dir=Path(prep_a["worktree_path"]),
         rel_file="version.txt",
         content="v2\n",
+        lease_token=row_a["lease_token"],
     )
     assert tid_a in out_a.merged_tasks
 
@@ -5911,7 +5937,7 @@ def test_r10_git_refresh_rollback_preserves_similar_name_without_stripping(
         lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("baseline fail")),
     )
 
-    ledger.ack_native_task(run_id, tid_b)
+    ledger.ack_native_task(run_id, tid_b, lease_token=row_b["lease_token"])
     status, detail = native_verify.refresh_native_worktree_from_integration(run_id, tid_b, ledger, paths)
     assert status == "error"
     assert "baseline fail" in detail
@@ -6024,6 +6050,7 @@ def test_r10_git_refresh_rollback_cleans_newly_created_gitignored_file_and_keeps
         work_dir=Path(prep_a["worktree_path"]),
         rel_file="version.txt",
         content="v2\n",
+        lease_token=row_a["lease_token"],
     )
     assert tid_a in out_a.merged_tasks
 
@@ -6037,7 +6064,7 @@ def test_r10_git_refresh_rollback_cleans_newly_created_gitignored_file_and_keeps
         raise RuntimeError("H2 baseline boom")
 
     monkeypatch.setattr(native_verify, "ensure_baseline", _fail_after_seeing_h2_ignored)
-    ledger.ack_native_task(run_id, tid_b)
+    ledger.ack_native_task(run_id, tid_b, lease_token=row_b["lease_token"])
     status, detail = native_verify.refresh_native_worktree_from_integration(run_id, tid_b, ledger, paths)
     assert status == "error"
     assert "H2 baseline boom" in detail
@@ -6153,6 +6180,7 @@ def test_r10_git_refresh_rollback_handles_tracked_modification_and_verifies_head
         work_dir=Path(prep_a["worktree_path"]),
         rel_file="version.txt",
         content="v2\n",
+        lease_token=row_a["lease_token"],
     )
     assert tid_a in out_a.merged_tasks
     assert out_a.integration_branch is not None
@@ -6173,7 +6201,7 @@ def test_r10_git_refresh_rollback_handles_tracked_modification_and_verifies_head
 
     with monkeypatch.context() as mp:
         mp.setattr(native_verify, "ensure_baseline", _fail_after_tracked_mod)
-        ledger.ack_native_task(run_id, tid_b)
+        ledger.ack_native_task(run_id, tid_b, lease_token=row_b["lease_token"])
         status_a, detail_a = native_verify.refresh_native_worktree_from_integration(run_id, tid_b, ledger, paths)
     assert status_a == "error"
     assert "baseline failed after tracked mod" in detail_a
@@ -6291,7 +6319,7 @@ def test_r10_native_verify_added_lines_excludes_untouched_hydrated_files(
 
     # Worker adds ONLY 1 line in `b.py`, leaving 100-line `generated.txt` untouched.
     (work_b / "b.py").write_text("B = 1\n", encoding="utf-8")
-    ledger.ack_native_task(run_id, tid_b)
+    ledger.ack_native_task(run_id, tid_b, lease_token=row_b["lease_token"])
     row_b_run = ledger.get_task(tid_b)
     assert row_b_run is not None
     state_b, obs_b = native_verify.verify_native_write_submission(
@@ -6368,6 +6396,7 @@ def test_r10_runner_non_git_snapshot_digest_respects_excludes_and_preflights_res
         work_dir=Path(prep_a["worktree_path"]),
         rel_file="contracts.py",
         content='VER = "v1"\n',
+        lease_token=row_a["lease_token"],
     )
     assert tid_a in out_a.merged_tasks
     int_snap = Path(str(out_a.integration_worktree))
@@ -6610,7 +6639,7 @@ def test_r11_revert_out_of_scope_deleted_hydrated_file_records_revert_failure(
     work_mod = Path(prep_mod["worktree_path"])
     (work_mod / "a.py").write_text("A = 1\n", encoding="utf-8")
     (work_mod / "generated.txt").write_text("mutated-by-worker\n", encoding="utf-8")
-    ledger.ack_native_task(run_id, tid_mod)
+    ledger.ack_native_task(run_id, tid_mod, lease_token=row_mod["lease_token"])
     row_mod_run = ledger.get_task(tid_mod)
     assert row_mod_run is not None
 
@@ -6649,7 +6678,7 @@ def test_r11_revert_out_of_scope_deleted_hydrated_file_records_revert_failure(
     prep_race = native_verify.prepare_native_write_workspace(row_race, r0, brief_race, ledger=ledger, paths=paths)
     work_race = Path(prep_race["worktree_path"])
     (work_race / "b.py").write_text("B = 1\n", encoding="utf-8")
-    ledger.ack_native_task(run_id, tid_race)
+    ledger.ack_native_task(run_id, tid_race, lease_token=row_race["lease_token"])
     row_race_run = ledger.get_task(tid_race)
     assert row_race_run is not None
 
@@ -6781,6 +6810,7 @@ def test_r11_git_refresh_rollback_restores_overwritten_preexisting_ignored_file(
         work_dir=Path(prep_a["worktree_path"]),
         rel_file="version.txt",
         content="v2\n",
+        lease_token=row_a["lease_token"],
     )
     assert tid_a in out_a.merged_tasks
 
@@ -6794,7 +6824,7 @@ def test_r11_git_refresh_rollback_restores_overwritten_preexisting_ignored_file(
         raise RuntimeError("H2 baseline boom")
 
     monkeypatch.setattr(native_verify, "ensure_baseline", _fail_after_h2_overwrite)
-    ledger.ack_native_task(run_id, tid_b)
+    ledger.ack_native_task(run_id, tid_b, lease_token=row_b["lease_token"])
     status, detail = native_verify.refresh_native_worktree_from_integration(run_id, tid_b, ledger, paths)
     assert status == "error"
     assert "H2 baseline boom" in detail
@@ -6886,6 +6916,7 @@ def test_r11_git_refresh_rejects_staged_index_diff_even_when_worktree_matches_he
         work_dir=Path(prep_a["worktree_path"]),
         rel_file="version.txt",
         content="v2\n",
+        lease_token=row_a["lease_token"],
     )
     assert tid_a in out_a.merged_tasks
 
@@ -6899,7 +6930,7 @@ def test_r11_git_refresh_rejects_staged_index_diff_even_when_worktree_matches_he
     ).stdout
     assert numstat == ""
 
-    ledger.ack_native_task(run_id, tid_b)
+    ledger.ack_native_task(run_id, tid_b, lease_token=row_b["lease_token"])
     status, detail = native_verify.refresh_native_worktree_from_integration(run_id, tid_b, ledger, paths)
     assert status == "dirty_conflict", detail
     # Staged index content and HEAD MUST be preserved untouched!
@@ -7047,6 +7078,7 @@ def test_r11_raw_cleanup_and_restore_reject_swapped_parent_symlink_and_handle_tr
         work_dir=Path(prep_a["worktree_path"]),
         rel_file="version.txt",
         content="v2\n",
+        lease_token=row_a["lease_token"],
     )
     assert tid_a in out_a.merged_tasks
 
@@ -7069,7 +7101,7 @@ def test_r11_raw_cleanup_and_restore_reject_swapped_parent_symlink_and_handle_tr
             "ensure_baseline",
             lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("baseline fail")),
         )
-        ledger.ack_native_task(run_id, tid_b)
+        ledger.ack_native_task(run_id, tid_b, lease_token=row_b["lease_token"])
         status, detail = native_verify.refresh_native_worktree_from_integration(run_id, tid_b, ledger, paths)
     assert status == "error"
     assert "rollback failed" in detail
@@ -7153,7 +7185,7 @@ def test_r11_custom_hydration_gitignored_file_recorded_in_baseline_and_deletion_
     work_ok = Path(prep_ok["worktree_path"])
     (work_ok / "b.py").write_text("B = 1\n", encoding="utf-8")
     (work_ok / "hydrated.cfg").unlink()
-    ledger.ack_native_task(run_id, tid_ok)
+    ledger.ack_native_task(run_id, tid_ok, lease_token=row_ok["lease_token"])
     row_ok_run = ledger.get_task(tid_ok)
     assert row_ok_run is not None
     state_del, obs_del = native_verify.verify_native_write_submission(
@@ -7213,10 +7245,11 @@ def test_r11_custom_hydration_gitignored_file_recorded_in_baseline_and_deletion_
         work_dir=Path(prep_a["worktree_path"]),
         rel_file="version.txt",
         content="v2\n",
+        lease_token=row_a["lease_token"],
     )
     assert tid_a in out_a.merged_tasks
 
-    ledger.ack_native_task(run_id, tid_b)
+    ledger.ack_native_task(run_id, tid_b, lease_token=row_b["lease_token"])
     status_ref, detail_ref = native_verify.refresh_native_worktree_from_integration(run_id, tid_b, ledger, paths)
     assert status_ref == "refreshed", detail_ref
     meta_b_after = json.loads(Path(prep_b["prompt_path"]).read_text(encoding="utf-8"))
@@ -7312,7 +7345,7 @@ def test_r11_posix_backslash_hydrated_filename_does_not_exclude_slash_path(
         hints["hydrated_file_hashes"] = {bs_name: hashlib.sha256(b"hydrated-bs\n").hexdigest()}
         meta_path.write_text(json.dumps(hints), encoding="utf-8")
 
-        ledger.ack_native_task(run_id, tid)
+        ledger.ack_native_task(run_id, tid, lease_token=row["lease_token"])
         row_run = ledger.get_task(tid)
         assert row_run is not None
         state, obs = native_verify.verify_native_write_submission(
@@ -7361,7 +7394,7 @@ def test_r11_posix_backslash_hydrated_filename_does_not_exclude_slash_path(
             patch_path.write_bytes(b"diff --git a/pkg/data b/pkg/data\n")
             return True
 
-        ledger.ack_native_task(run_id, tid)
+        ledger.ack_native_task(run_id, tid, lease_token=row["lease_token"])
         row_run = ledger.get_task(tid)
         assert row_run is not None
         with monkeypatch.context() as mp:
@@ -7496,6 +7529,7 @@ def test_r11_git_refresh_rollback_restores_h1_files_even_if_one_h2_cleanup_fails
         work_dir=Path(prep_a["worktree_path"]),
         rel_file="version.txt",
         content="v2\n",
+        lease_token=row_a["lease_token"],
     )
     assert tid_a in out_a.merged_tasks
     assert out_a.integration_branch is not None
@@ -7525,7 +7559,7 @@ def test_r11_git_refresh_rollback_restores_h1_files_even_if_one_h2_cleanup_fails
             "set_task_base_commit_used",
             lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("ledger update boom")),
         )
-        ledger.ack_native_task(run_id, tid_b)
+        ledger.ack_native_task(run_id, tid_b, lease_token=row_b["lease_token"])
         status, detail = native_verify.refresh_native_worktree_from_integration(run_id, tid_b, ledger, paths)
 
     assert status == "error"
@@ -7598,6 +7632,7 @@ def test_r11_runner_resume_uses_bounded_filtered_hashes_and_caps_manifest_size(
         work_dir=Path(prep_a["worktree_path"]),
         rel_file="contracts.py",
         content='VER = "v1"\n',
+        lease_token=row_a["lease_token"],
     )
     assert tid_a in out_a.merged_tasks
     int_snap = Path(str(out_a.integration_worktree))
@@ -7842,7 +7877,7 @@ def _setup_r12_git_h1_h2(
     gitignore: str,
     hydrate_cmd: str,
     baseline_required: bool = True,
-) -> tuple[Any, Ledger, Path, str, str, str, Path, Path]:
+) -> tuple[Any, Ledger, Path, str, str, str, Path, Path, str]:
     """Create a Git repo at H1, prepare downstream task B at H1, and advance integration branch to H2."""
     import subprocess
 
@@ -7930,13 +7965,14 @@ def _setup_r12_git_h1_h2(
         work_dir=Path(prep_a["worktree_path"]),
         rel_file="version.txt",
         content="v2\n",
+        lease_token=row_a["lease_token"],
     )
     assert tid_a in out_a.merged_tasks
     assert out_a.integration_branch is not None
     h2_sha = subprocess.run(
         ["git", "rev-parse", out_a.integration_branch], cwd=git_repo, check=True, capture_output=True, text=True
     ).stdout.strip()
-    return paths, ledger, git_repo, h1_sha, h2_sha, tid_b, work_b, meta_b
+    return paths, ledger, git_repo, h1_sha, h2_sha, tid_b, work_b, meta_b, row_b["lease_token"]
 
 
 def test_r12_backup_failure_aborts_git_refresh_before_checkout(
@@ -7952,7 +7988,7 @@ def test_r12_backup_failure_aborts_git_refresh_before_checkout(
         "v = Path('version.txt').read_text(encoding='utf-8').strip(); "
         "Path('generated.txt').write_text('gen-' + v + '\\n', encoding='utf-8')\""
     )
-    paths, ledger, _repo, h1_sha, _h2_sha, tid_b, work_b, meta_b = _setup_r12_git_h1_h2(
+    paths, ledger, _repo, h1_sha, _h2_sha, tid_b, work_b, meta_b, lease_token = _setup_r12_git_h1_h2(
         tmp_path,
         monkeypatch,
         name="git_r12_backup_fail",
@@ -7998,7 +8034,7 @@ def test_r12_backup_failure_aborts_git_refresh_before_checkout(
 
             mp.setattr(native_verify, "_win32_open_verified_file_fd", _fail_win_open)
 
-        ledger.ack_native_task("r-r12-bak-fail", tid_b)
+        ledger.ack_native_task("r-r12-bak-fail", tid_b, lease_token=lease_token)
         status, detail = native_verify.refresh_native_worktree_from_integration("r-r12-bak-fail", tid_b, ledger, paths)
 
     assert status == "error", detail
@@ -8145,7 +8181,7 @@ def test_r12_existing_ignored_dir_with_venv_not_recursively_deleted_on_rollback(
         "p = Path('cache/old.txt'); "
         "(p.unlink() if (v == 'v2' and p.exists()) else None)\""
     )
-    paths, ledger, _repo, _h1_sha, _h2_sha, tid_b, work_b, _meta_b = _setup_r12_git_h1_h2(
+    paths, ledger, _repo, _h1_sha, _h2_sha, tid_b, work_b, _meta_b, lease_token = _setup_r12_git_h1_h2(
         tmp_path,
         monkeypatch,
         name="git_r12_cache_venv",
@@ -8179,7 +8215,7 @@ def test_r12_existing_ignored_dir_with_venv_not_recursively_deleted_on_rollback(
             "ensure_baseline",
             lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("baseline fail")),
         )
-        ledger.ack_native_task("r-r12-cache-venv", tid_b)
+        ledger.ack_native_task("r-r12-cache-venv", tid_b, lease_token=lease_token)
         status, detail = native_verify.refresh_native_worktree_from_integration("r-r12-cache-venv", tid_b, ledger, paths)
 
     assert status == "error"
@@ -8203,7 +8239,7 @@ def test_r12_hydrated_file_hash_oserror_aborts_baseline_publish(
         "Path('hydrated.cfg').write_text('cfg-' + v + '\\n', encoding='utf-8'); "
         "(Path('h2_only.cfg').write_text('h2-only\\n', encoding='utf-8') if v == 'v2' else None)\""
     )
-    paths, ledger, git_repo, h1_sha, _h2_sha, tid_b, work_b, meta_b = _setup_r12_git_h1_h2(
+    paths, ledger, git_repo, h1_sha, _h2_sha, tid_b, work_b, meta_b, lease_token = _setup_r12_git_h1_h2(
         tmp_path,
         monkeypatch,
         name="git_r12_hash_oserr",
@@ -8250,7 +8286,7 @@ def test_r12_hydrated_file_hash_oserror_aborts_baseline_publish(
 
     with monkeypatch.context() as mp:
         mp.setattr(native_verify, "_sha256_regular_file_nofollow", _fail_h2_only)
-        ledger.ack_native_task("r-r12-hash-oserr", tid_b)
+        ledger.ack_native_task("r-r12-hash-oserr", tid_b, lease_token=lease_token)
         status, detail = native_verify.refresh_native_worktree_from_integration("r-r12-hash-oserr", tid_b, ledger, paths)
 
     assert status == "error"
@@ -8278,7 +8314,7 @@ def test_r12_git_refresh_rechecks_staged_index_right_before_checkout_and_retains
         "Path('generated.txt').write_text('gen-' + v + '\\n', encoding='utf-8'); "
         "(Path('pre.log').write_text('pre-h2\\n', encoding='utf-8') if v == 'v2' else None)\""
     )
-    paths, ledger, _repo, h1_sha, _h2_sha, tid_b, work_b, meta_b = _setup_r12_git_h1_h2(
+    paths, ledger, _repo, h1_sha, _h2_sha, tid_b, work_b, meta_b, lease_token = _setup_r12_git_h1_h2(
         tmp_path,
         monkeypatch,
         name="git_r12_recheck_and_retain",
@@ -8326,7 +8362,7 @@ def test_r12_git_refresh_rechecks_staged_index_right_before_checkout_and_retains
     with monkeypatch.context() as mp:
         mp.setattr(native_verify, "_check_git_clean_head_and_index", _inject_concurrent_stage)
         mp.setattr(native_verify, "_git", _spy_git)
-        ledger.ack_native_task("r-r12-recheck-ret", tid_b)
+        ledger.ack_native_task("r-r12-recheck-ret", tid_b, lease_token=lease_token)
         status_a, detail_a = native_verify.refresh_native_worktree_from_integration("r-r12-recheck-ret", tid_b, ledger, paths)
 
     assert status_a == "dirty_conflict", detail_a
@@ -8448,6 +8484,7 @@ def test_r12_nongit_refresh_rollback_swap_failure_does_not_restore_h1_metadata(
         work_dir=Path(prep_a["worktree_path"]),
         rel_file="app.txt",
         content="v2\n",
+        lease_token=row_a["lease_token"],
     )
     assert tid_a in out_a.merged_tasks
 
@@ -8475,7 +8512,7 @@ def test_r12_nongit_refresh_rollback_swap_failure_does_not_restore_h1_metadata(
             "ensure_baseline",
             lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("ng baseline fail")),
         )
-        ledger.ack_native_task(run_id, tid_b)
+        ledger.ack_native_task(run_id, tid_b, lease_token=row_b["lease_token"])
         status, detail = native_verify.refresh_native_worktree_from_integration(run_id, tid_b, ledger, paths)
 
     assert status == "error"
@@ -8577,6 +8614,7 @@ def test_r12_legacy_nongit_refresh_reuses_bounded_hashes_and_runner_resume_rejec
         work_dir=Path(prep_a["worktree_path"]),
         rel_file="base.txt",
         content="v2\n",
+        lease_token=row_a["lease_token"],
     )
     assert tid_a in out_a.merged_tasks
 
@@ -8593,7 +8631,7 @@ def test_r12_legacy_nongit_refresh_reuses_bounded_hashes_and_runner_resume_rejec
         mp.setattr(native_verify, "snapshot_directory_hashes", unbounded_spy)
         mp.setattr(native_verify, "observe_workspace_changes", unbounded_obs_spy)
         mp.setattr(runner, "_bounded_filtered_snapshot_hashes", _spy_bounded)
-        ledger.ack_native_task(run_id, tid_b)
+        ledger.ack_native_task(run_id, tid_b, lease_token=row_b["lease_token"])
         status_b, detail_b = native_verify.refresh_native_worktree_from_integration(run_id, tid_b, ledger, paths)
 
     assert status_b == "refreshed", detail_b
@@ -8833,7 +8871,7 @@ def test_r13_backup_mkdtemp_survives_gc_when_durable_copy_fails(
         "Path('generated.txt').write_text('gen-' + v + '\\n', encoding='utf-8'); "
         "(Path('pre.log').write_text('pre-h2\\n', encoding='utf-8') if v == 'v2' else None)\""
     )
-    paths, ledger, _repo, _h1_sha, _h2_sha, tid_b, work_b, _meta_b = _setup_r12_git_h1_h2(
+    paths, ledger, _repo, _h1_sha, _h2_sha, tid_b, work_b, _meta_b, lease_token = _setup_r12_git_h1_h2(
         tmp_path,
         monkeypatch,
         name="git_r13_mkdtemp_gc",
@@ -8863,7 +8901,7 @@ def test_r13_backup_mkdtemp_survives_gc_when_durable_copy_fails(
             "ensure_baseline",
             lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("baseline boom")),
         )
-        ledger.ack_native_task("r-r13-mkdtemp-gc", tid_b)
+        ledger.ack_native_task("r-r13-mkdtemp-gc", tid_b, lease_token=lease_token)
         status, detail = native_verify.refresh_native_worktree_from_integration(
             "r-r13-mkdtemp-gc", tid_b, ledger, paths
         )
@@ -8899,7 +8937,7 @@ def test_r13_git_refresh_checkout_uses_no_overwrite_ignore(
         "v = Path('version.txt').read_text(encoding='utf-8').strip(); "
         "Path('generated.txt').write_text('gen-' + v + '\\n', encoding='utf-8')\""
     )
-    paths, ledger, git_repo, h1_sha, h2_sha, tid_b, work_b, meta_b = _setup_r12_git_h1_h2(
+    paths, ledger, git_repo, h1_sha, h2_sha, tid_b, work_b, meta_b, lease_token = _setup_r12_git_h1_h2(
         tmp_path,
         monkeypatch,
         name="git_r13_no_overwrite_ignore",
@@ -8958,7 +8996,7 @@ def test_r13_git_refresh_checkout_uses_no_overwrite_ignore(
 
     with monkeypatch.context() as mp:
         mp.setattr(native_verify, "_git", _spy_git)
-        ledger.ack_native_task("r-r13-no-ow-ignore", tid_b)
+        ledger.ack_native_task("r-r13-no-ow-ignore", tid_b, lease_token=lease_token)
         status, detail = native_verify.refresh_native_worktree_from_integration(
             "r-r13-no-ow-ignore", tid_b, ledger, paths
         )
@@ -8991,7 +9029,7 @@ def test_r13_pre_checkout_dirty_conflict_does_not_overwrite_appended_ignored_log
         "v = Path('version.txt').read_text(encoding='utf-8').strip(); "
         "Path('generated.txt').write_text('gen-' + v + '\\n', encoding='utf-8')\""
     )
-    paths, ledger, _repo, _h1_sha, _h2_sha, tid_b, work_b, _meta_b = _setup_r12_git_h1_h2(
+    paths, ledger, _repo, _h1_sha, _h2_sha, tid_b, work_b, _meta_b, lease_token = _setup_r12_git_h1_h2(
         tmp_path,
         monkeypatch,
         name="git_r13_live_log",
@@ -9040,7 +9078,7 @@ def test_r13_pre_checkout_dirty_conflict_does_not_overwrite_appended_ignored_log
     with monkeypatch.context() as mp:
         mp.setattr(native_verify, "_check_git_clean_head_and_index", _append_log_and_stage)
         mp.setattr(native_verify, "_git", _spy_git)
-        ledger.ack_native_task("r-r13-live-log", tid_b)
+        ledger.ack_native_task("r-r13-live-log", tid_b, lease_token=lease_token)
         status, detail = native_verify.refresh_native_worktree_from_integration(
             "r-r13-live-log", tid_b, ledger, paths
         )
@@ -9071,7 +9109,7 @@ def test_r13_keyboard_interrupt_during_h2_hydration_rolls_back_to_h1(
         "v = Path('version.txt').read_text(encoding='utf-8').strip(); "
         "Path('generated.txt').write_text('gen-' + v + '\\n', encoding='utf-8')\""
     )
-    paths, ledger, _repo, h1_sha, _h2_sha, tid_b, work_b, meta_b = _setup_r12_git_h1_h2(
+    paths, ledger, _repo, h1_sha, _h2_sha, tid_b, work_b, meta_b, lease_token = _setup_r12_git_h1_h2(
         tmp_path,
         monkeypatch,
         name="git_r13_kb_interrupt",
@@ -9091,7 +9129,7 @@ def test_r13_keyboard_interrupt_during_h2_hydration_rolls_back_to_h1(
 
     with monkeypatch.context() as mp:
         mp.setattr(native_verify, "hydrate_workspace", _interrupt_hydration)
-        ledger.ack_native_task("r-r13-kb-int", tid_b)
+        ledger.ack_native_task("r-r13-kb-int", tid_b, lease_token=lease_token)
         with pytest.raises(KeyboardInterrupt, match="interrupted during H2 hydration"):
             native_verify.refresh_native_worktree_from_integration("r-r13-kb-int", tid_b, ledger, paths)
 
@@ -9154,7 +9192,7 @@ def test_r13_unreadable_ignored_dir_scandir_permission_error_aborts_refresh(
         "v = Path('version.txt').read_text(encoding='utf-8').strip(); "
         "Path('generated.txt').write_text('gen-' + v + '\\n', encoding='utf-8')\""
     )
-    paths, ledger, _repo, h1_sha, _h2_sha, tid_b, work_b, _meta_b = _setup_r12_git_h1_h2(
+    paths, ledger, _repo, h1_sha, _h2_sha, tid_b, work_b, _meta_b, lease_token = _setup_r12_git_h1_h2(
         tmp_path,
         monkeypatch,
         name="git_r13_scandir_perm",
@@ -9191,7 +9229,7 @@ def test_r13_unreadable_ignored_dir_scandir_permission_error_aborts_refresh(
     with monkeypatch.context() as mp:
         mp.setattr(os, "scandir", _deny_secret_dir)
         mp.setattr(native_verify, "_git", _spy_git)
-        ledger.ack_native_task("r-r13-scandir-perm", tid_b)
+        ledger.ack_native_task("r-r13-scandir-perm", tid_b, lease_token=lease_token)
         status, detail = native_verify.refresh_native_worktree_from_integration(
             "r-r13-scandir-perm", tid_b, ledger, paths
         )
@@ -9289,7 +9327,7 @@ def test_r14_checkout_no_overwrite_ignore_rejection_preserves_appended_build_log
         "v = Path('version.txt').read_text(encoding='utf-8').strip(); "
         "Path('generated.txt').write_text('gen-' + v + '\\n', encoding='utf-8')\""
     )
-    paths, ledger, git_repo, h1_sha, h2_sha, tid_b, work_b, meta_b = _setup_r12_git_h1_h2(
+    paths, ledger, git_repo, h1_sha, h2_sha, tid_b, work_b, meta_b, lease_token = _setup_r12_git_h1_h2(
         tmp_path,
         monkeypatch,
         name="git_r14_no_ow_live_log",
@@ -9353,7 +9391,7 @@ def test_r14_checkout_no_overwrite_ignore_rejection_preserves_appended_build_log
 
     with monkeypatch.context() as mp:
         mp.setattr(native_verify, "_git", _spy_git_append_before_checkout)
-        ledger.ack_native_task("r-r14-no-ow-log", tid_b)
+        ledger.ack_native_task("r-r14-no-ow-log", tid_b, lease_token=lease_token)
         status, detail = native_verify.refresh_native_worktree_from_integration(
             "r-r14-no-ow-log", tid_b, ledger, paths
         )
@@ -9391,7 +9429,7 @@ def test_r14_checkout_rejection_with_third_commit_h3_preserves_worktree_and_back
         "v = Path('version.txt').read_text(encoding='utf-8').strip(); "
         "Path('generated.txt').write_text('gen-' + v + '\\n', encoding='utf-8')\""
     )
-    paths, ledger, git_repo, h1_sha, h2_sha, tid_b, work_b, meta_b = _setup_r12_git_h1_h2(
+    paths, ledger, git_repo, h1_sha, h2_sha, tid_b, work_b, meta_b, lease_token = _setup_r12_git_h1_h2(
         tmp_path,
         monkeypatch,
         name="git_r14_third_commit_h3",
@@ -9440,7 +9478,7 @@ def test_r14_checkout_rejection_with_third_commit_h3_preserves_worktree_and_back
 
     with monkeypatch.context() as mp:
         mp.setattr(native_verify, "_git", _spy_git_concurrent_h3)
-        ledger.ack_native_task("r-r14-third-h3", tid_b)
+        ledger.ack_native_task("r-r14-third-h3", tid_b, lease_token=lease_token)
         status, detail = native_verify.refresh_native_worktree_from_integration(
             "r-r14-third-h3", tid_b, ledger, paths
         )

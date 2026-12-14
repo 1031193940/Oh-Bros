@@ -1,0 +1,1187 @@
+"""Pure write-scope matching and acceptance-check evidence rules."""
+
+from __future__ import annotations
+
+import ast
+import fnmatch
+import os
+import re
+from collections import deque
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass
+from functools import lru_cache
+from itertools import product
+from typing import Any
+
+from oh_bros.contracts import CheckKind, CheckMode, ObservedCheckKind, VerificationCheckResult
+
+_WHOLE_REPO = ("*", "**", "**/*")
+_CASE_INSENSITIVE = os.name == "nt"
+
+
+def normalize_pattern(pattern: str) -> str:
+    p = pattern.strip().replace("\\", "/")
+    while p.startswith("./"):
+        p = p[2:]
+    stripped = p.rstrip("/")
+    if p.endswith("/") and _looks_like_file(stripped):
+        return stripped + "/"
+    return stripped or "*"
+
+
+def _normalize_path(rel_path: str) -> str:
+    p = rel_path.strip().replace("\\", "/")
+    while p.startswith("./"):
+        p = p[2:]
+    return p.rstrip("/")
+
+
+def _is_glob(p: str) -> bool:
+    return any(ch in p for ch in ("*", "?", "["))
+
+
+def _looks_like_file(concrete: str) -> bool:
+    """A final segment with a stem and extension is file-like unless explicitly marked as a directory."""
+    last = concrete.rsplit("/", 1)[-1]
+    stem, dot, ext = last.rpartition(".")
+    return bool(dot and stem and ext)
+
+
+def _pattern_base(pat: str) -> tuple[str, bool]:
+    return pat.rstrip("/"), pat.endswith("/") or not _looks_like_file(pat)
+
+
+def _fold(s: str) -> str:
+    return s.lower() if _CASE_INSENSITIVE else s
+
+
+def _globstar_variants(pattern: str) -> Iterator[str]:
+    """Yield fnmatch spellings lazily so every `**/` may independently match zero levels."""
+    parts = pattern.split("**/")
+    if len(parts) == 1:
+        yield pattern
+        return
+    for separators in product(("", "**/"), repeat=len(parts) - 1):
+        yield parts[0] + "".join(sep + tail for sep, tail in zip(separators, parts[1:]))
+
+
+def _ancestors(path: str) -> list[str]:
+    parts = path.split("/")
+    return ["/".join(parts[:i]) for i in range(1, len(parts))]
+
+
+def path_matches_pattern(rel_path: str, pattern: str) -> bool:
+    """Match a repo-relative path. Only directory-capable patterns also authorize descendants."""
+    return _matches_normalized(_fold(_normalize_path(rel_path)), _fold(normalize_pattern(pattern)))
+
+
+def _matches_normalized(path: str, pattern: str) -> bool:
+    base, directory = _pattern_base(pattern)
+    if base in _WHOLE_REPO:
+        return True
+    if not path:
+        return False
+    if not _is_glob(base):
+        return path == base or (directory and path.startswith(base + "/"))
+    candidates = [path, *_ancestors(path)] if directory else [path]
+    if base.count("**/") <= 1:
+        return any(
+            fnmatch.fnmatchcase(candidate, variant)
+            for variant in _globstar_variants(base)
+            for candidate in candidates
+        )
+    # The compact NFA matches all independent zero-directory choices in one pass.
+    return any(
+        _glob_reaches(tokens, candidate, prefix=False)
+        for tokens in _glob_tokens(base)
+        for candidate in candidates
+    )
+
+
+def path_matches_any(rel_path: str, patterns: list[str], *, basename_fallback: bool = False) -> bool:
+    """Optionally match slash-less entries against the final path component at any depth."""
+    basename = _normalize_path(rel_path).rsplit("/", 1)[-1] if basename_fallback else None
+    for pattern in patterns:
+        if path_matches_pattern(rel_path, pattern):
+            return True
+        if basename is not None and "/" not in normalize_pattern(pattern):
+            if path_matches_pattern(basename, pattern):
+                return True
+    return False
+
+
+# ── Prefix-extensibility of fnmatch globs (for zero-false-negative overlap) ─────
+
+
+def _tokenize(pat: str) -> list[tuple[str, str]]:
+    """Tokenize an fnmatch pattern into (`lit`|`any`|`star`|`cls`, payload) tokens."""
+    tokens: list[tuple[str, str]] = []
+    i, n = 0, len(pat)
+    while i < n:
+        ch = pat[i]
+        if ch == "*":
+            if not tokens or tokens[-1][0] != "star":
+                tokens.append(("star", ""))
+            i += 1
+        elif ch == "?":
+            tokens.append(("any", ""))
+            i += 1
+        elif ch == "[":
+            j = i + 1
+            if j < n and pat[j] == "!":
+                j += 1
+            if j < n and pat[j] == "]":
+                j += 1
+            while j < n and pat[j] != "]":
+                j += 1
+            if j >= n:
+                tokens.append(("lit", ch))  # unclosed `[` is a literal (fnmatch semantics)
+                i += 1
+            else:
+                tokens.append(("cls", pat[i : j + 1]))
+                i = j + 1
+        else:
+            tokens.append(("lit", ch))
+            i += 1
+    return tokens
+
+
+def _glob_tokens(pattern: str) -> Iterator[list[tuple[str, str]]]:
+    """Compile the union of globstar variants without enumerating independent directory choices."""
+    parts = pattern.split("**/")
+    if len(parts) == 1:
+        yield _tokenize(pattern)
+        return
+    if "[" in pattern and any(kind == "cls" and "**/" in text for kind, text in _tokenize(pattern)):
+        # Removing **/ inside a character class can change its syntax. Tokenize each spelling.
+        for variant in _globstar_variants(pattern):
+            yield _tokenize(variant)
+        return
+
+    tokens = _tokenize(parts[0])
+    for tail in parts[1:]:
+        # Either skip both tokens or enter the ordinary star + slash branch.
+        # The skip is available only before the star has consumed anything.
+        tokens.extend((("optional", ""), ("star", ""), ("lit", "/")))
+        tokens.extend(_tokenize(tail))
+    yield tokens
+
+
+def _epsilon_steps(tokens: list[tuple[str, str]], pos: int) -> Iterator[int]:
+    if pos < len(tokens):
+        kind = tokens[pos][0]
+        if kind in ("star", "optional"):
+            yield pos + 1
+        if kind == "optional":
+            yield pos + 3
+
+
+def _token_accepts(token: tuple[str, str], ch: str) -> bool:
+    kind, payload = token
+    if kind in ("any", "star"):
+        return True
+    if kind == "lit":
+        return payload == ch
+    if kind == "cls":
+        return fnmatch.fnmatchcase(ch, payload)
+    return False
+
+
+@lru_cache(maxsize=512)
+def _tokens_intersect(a: tuple[str, str], b: tuple[str, str]) -> bool:
+    """Can both consuming transitions accept the same Unicode character?"""
+    if "optional" in (a[0], b[0]):
+        return False
+    if a[0] == "lit":
+        return _token_accepts(b, a[1])
+    if b[0] == "lit":
+        return _token_accepts(a, b[1])
+    if "cls" not in (a[0], b[0]):
+        return True
+    # Class membership can change only at a literal/range endpoint or immediately after it.
+    # Probe these boundaries with fnmatch itself, including for negated and empty ranges.
+    boundaries = {0}
+    for ch in a[1] + b[1]:
+        code = ord(ch)
+        boundaries.add(code)
+        if code < 0x10FFFF:
+            boundaries.add(code + 1)
+    return any(_token_accepts(a, chr(code)) and _token_accepts(b, chr(code)) for code in boundaries)
+
+
+def _glob_reaches(tokens: list[tuple[str, str]], text: str, *, prefix: bool) -> bool:
+    """Can this NFA accept the text, or an extension of it when checking a directory prefix?"""
+    if any(tok[0] == "cls" and not _tokens_intersect(tok, ("any", "")) for tok in tokens):
+        return False
+    n = len(tokens)
+
+    def closure(states: set[int]) -> set[int]:
+        out = set(states)
+        stack = list(states)
+        while stack:
+            s = stack.pop()
+            for dest in _epsilon_steps(tokens, s):
+                if dest not in out:
+                    out.add(dest)
+                    stack.append(dest)
+        return out
+
+    states = closure({0})
+    for ch in text:
+        nxt: set[int] = set()
+        for s in states:
+            if s >= n:
+                continue
+            tok = tokens[s]
+            if tok[0] == "star":
+                nxt.add(s)
+            elif _token_accepts(tok, ch):
+                nxt.add(s + 1)
+        states = closure(nxt)
+        if not states:
+            return False
+    # Any surviving state can be completed by some suffix (literals / `?` / non-empty classes).
+    return prefix or n in states
+
+
+def _glob_can_extend(pattern: str, prefix: str) -> bool:
+    return any(_glob_reaches(tokens, prefix, prefix=True) for tokens in _glob_tokens(pattern))
+
+
+def _concrete_vs_glob(concrete: str, glob_pat: str) -> bool:
+    base, directory = _pattern_base(concrete)
+    if _matches_normalized(base, glob_pat):
+        return True
+    if not directory:
+        return False
+    glob_base, _ = _pattern_base(glob_pat)
+    return _glob_can_extend(glob_base, base + "/")
+
+
+def _glob_forms(pat: str) -> Iterator[list[tuple[str, str]]]:
+    base, directory = _pattern_base(pat)
+    for tokens in _glob_tokens(base):
+        yield tokens
+        if directory:
+            yield tokens + [("lit", "/"), ("star", "")]
+
+
+def _product_steps(
+    left: list[tuple[str, str]], right: list[tuple[str, str]], i: int, j: int
+) -> Iterator[tuple[int, int]]:
+    a = left[i] if i < len(left) else None
+    b = right[j] if j < len(right) else None
+    left_star = a is not None and a[0] == "star"
+    right_star = b is not None and b[0] == "star"
+    # A star can advance without input, or consume a character and stay in place.
+    for dest in _epsilon_steps(left, i):
+        yield dest, j
+    for dest in _epsilon_steps(right, j):
+        yield i, dest
+    if a is not None and b is not None and _tokens_intersect(a, b):
+        yield i if left_star else i + 1, j if right_star else j + 1
+
+
+def _globs_overlap(a: str, b: str) -> bool:
+    # The budget is shared by all spelling pairs. Unresolved intersections retain the lock.
+    remaining = 4096
+    for left in _glob_forms(a):
+        for right in _glob_forms(b):
+            seen = {(0, 0)}
+            queue = deque(seen)
+            while queue:
+                if len(seen) > remaining:
+                    return True
+                i, j = queue.popleft()
+                if i == len(left) and j == len(right):
+                    return True
+                for state in _product_steps(left, right, i, j):
+                    if state not in seen:
+                        seen.add(state)
+                        queue.append(state)
+            remaining -= len(seen)
+    return False
+
+
+def patterns_overlap(raw_a: str, raw_b: str) -> bool:
+    """Return True if both patterns could authorize a common path or exceed the NFA budget."""
+    a, b = _fold(normalize_pattern(raw_a)), _fold(normalize_pattern(raw_b))
+    base_a, dir_a = _pattern_base(a)
+    base_b, dir_b = _pattern_base(b)
+    a_glob, b_glob = _is_glob(base_a), _is_glob(base_b)
+    if not a_glob and not b_glob:
+        return (
+            base_a == base_b
+            or (dir_a and base_b.startswith(base_a + "/"))
+            or (dir_b and base_a.startswith(base_b + "/"))
+        )
+    if not a_glob:
+        return _concrete_vs_glob(a, b)
+    if not b_glob:
+        return _concrete_vs_glob(b, a)
+    return _globs_overlap(a, b)
+
+
+def scopes_overlap(scope_a: list[str], scope_b: list[str]) -> list[str]:
+    """Return list of overlapping `(pattern_a <-> pattern_b)` descriptions (empty if disjoint)."""
+    eff_a = scope_a or ["*"]
+    eff_b = scope_b or ["*"]
+    hits: list[str] = []
+    for pa in eff_a:
+        for pb in eff_b:
+            if patterns_overlap(pa, pb):
+                hits.append(f"{normalize_pattern(pa)} <-> {normalize_pattern(pb)}")
+    return hits
+
+
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9:;<=>?]*[ -/]*[@-~]")
+_STATIC_COMMANDS = frozenset(
+    {
+        "ruff", "mypy", "dmypy", "pyright", "basedpyright", "flake8", "pylint", "eslint", "biome",
+        "tsc", "golangci-lint", "shellcheck", "hadolint",
+    }
+)
+_BEHAVIORAL_COMMANDS = frozenset(
+    {
+        "pytest", "unittest", "nose", "tox", "nox", "jest", "vitest", "mocha", "ava", "playwright",
+        "cypress", "ctest",
+    }
+)
+_CARGO_STATIC_SUBCOMMANDS = frozenset({"check", "clippy", "fmt"})
+_PACKAGE_TEST_COMMANDS = frozenset({"npm", "pnpm", "yarn", "bun"})
+_SHELL_WRAPPERS = frozenset(
+    {"sh", "bash", "dash", "zsh", "ksh", "cmd", "pwsh", "powershell", "powershell_ise"}
+)
+_RUNNER_VALUE_OPTIONS = frozenset(
+    {"--extra", "--with", "--python", "--project", "--directory", "--package", "--index", "-p", "--env-file"}
+)
+_TRIVIAL_HEAD_COMMANDS = frozenset({"true", ":", "echo", "printf", "write-output"})
+# Flags that make a test runner show help/version/collection only: zero tests execute, so the exit
+# code can never carry behavioral evidence about the candidate.
+_ZERO_TEST_FLAGS = frozenset(
+    {
+        "--help",
+        "-h",
+        "--version",
+        "-V",
+        "--collect-only",
+        "--co",
+        "--no-run",
+        "--list-tests",
+        "--listTests",
+    }
+)
+# `go test -c` only compiles the test binary and `-list` only enumerates test names: zero tests run.
+_GO_ZERO_TEST_FLAGS = frozenset({"-c", "-list", "--list"})
+# Only POSITIVE, non-zero counts prove that tests actually executed. `Ran 0 tests`, `0 passed`,
+# `collected 0 items` and `test result: ok. 0 passed` are green runs with zero behavioral evidence.
+_TEST_COUNT_RE = re.compile(
+    r"(?:\b[1-9]\d*\s+passed\b|\b[1-9]\d*\s+failed\b|\bRan\s+[1-9]\d*\s+tests?\b|"
+    r"\bTests:\s*[1-9]\d*\b|\btest result:\s*ok\.\s*[1-9]\d*\s+passed\b|"
+    r"^\s*---\s+(?:PASS|FAIL):)",
+    re.IGNORECASE | re.MULTILINE,
+)
+# Explicit "nothing ran" summaries. A run reporting one of these (without any positive count) must
+# never be read as behavioral evidence, even when its exit code is 0.
+_ZERO_TEST_OUTPUT_RE = re.compile(
+    r"(?:\bRan\s+0\s+tests?\b|\bno\s+tests?\s+ran\b|\bcollected\s+0\s+items?\b|"
+    r"\b0\s+passed\b|\b0\s+tests?\b)",
+    re.IGNORECASE,
+)
+# A `python -c` payload only EXECUTES tests when it actually invokes a runner.  A bare module
+# mention (`import pytest`) runs zero tests and must never classify as behavioral.  The AST
+# analyzer renders each subprocess/os.system call and matches its argv text against this pattern.
+_PYTHON_PAYLOAD_TEST_RUNNER_RE = re.compile(
+    r"\b(?:pytest|py\.test|unittest|nosetests?|tox|nox|jest|vitest|mocha|ava|ctest)\b"
+    r"|\b(?:npm|pnpm|yarn|bun|cargo|go|dotnet|mvn|gradle)\b[^\n]*\btest\b",
+    re.IGNORECASE,
+)
+
+
+def resolve_check_mode(check_id: str, explicit_mode: CheckMode | None) -> CheckMode:
+    """Resolve effective check evaluation mode (explicit mode always wins over prefix)."""
+    if explicit_mode is not None:
+        return explicit_mode
+    return "must_pass" if check_id.startswith("spec") else "no_regression"
+
+
+def _strip_ansi(text: str) -> str:
+    return _ANSI_ESCAPE_RE.sub("", text or "")
+
+
+def _command_basename(command: str) -> str:
+    name = command.strip().strip('"').strip("'").replace("\\", "/").rsplit("/", 1)[-1].lower()
+    for suffix in (".exe", ".cmd", ".bat", ".ps1"):
+        if name.endswith(suffix):
+            return name[: -len(suffix)]
+    return name
+
+
+def _is_python_command(name: str) -> bool:
+    return name == "py" or re.fullmatch(r"python(?:\d+(?:\.\d+)*)?", name) is not None
+
+
+def _tokenize_command_spans(cmd: str) -> list[tuple[str, int, int]]:
+    """Tokenize a shell command quote-aware, returning `(token, start, end)` for each token."""
+    spans: list[tuple[str, int, int]] = []
+    buffer: list[str] = []
+    start = -1
+    quote: str | None = None
+    index = 0
+    length = len(cmd)
+    while index < length:
+        char = cmd[index]
+        if quote is not None:
+            if char == quote:
+                quote = None
+                index += 1
+                continue
+            # Inside double quotes ONLY a `\"` escape is honoured. Consuming arbitrary backslashes
+            # would mangle Windows paths (`"C:\Program Files\Python\python.exe"`), which then lose
+            # their interpreter/static-tool basename and dodge vacuous/static classification.
+            if quote == '"' and char == "\\" and index + 1 < length and cmd[index + 1] == '"':
+                buffer.append('"')
+                index += 2
+                continue
+            buffer.append(char)
+            index += 1
+            continue
+        if char in "'\"":
+            if start < 0:
+                start = index
+            quote = char
+            index += 1
+            continue
+        if char.isspace():
+            if start >= 0:
+                spans.append(("".join(buffer), start, index))
+                buffer = []
+                start = -1
+            index += 1
+            continue
+        if start < 0:
+            start = index
+        buffer.append(char)
+        index += 1
+    if start >= 0:
+        spans.append(("".join(buffer), start, length))
+    return spans
+
+
+def _top_level_segments(cmd: str) -> list[tuple[str, str]]:
+    """Split `cmd` on unquoted `;`, `|`, `|&`, `||`, `&&`, standalone `&` and newlines.
+
+    Shell redirections are NOT separators: the `&` in `2>&1`, `0<&3`, `&>file` is part of an
+    operator, not a background separator, so it never produces a standalone `&` segment.  Bash's
+    two-character stderr+stdout pipe `|&` stays ONE operator (never a `|` plus a stray `&`).
+
+    Unquoted `(...)` and `{ ... }` grouping is tracked so separators INSIDE a grouped block do not
+    shatter the outer segment before `_strip_outer_grouping` can unwrap it: `pytest || { :; }` is
+    two segments (`pytest` and `{ :; }`), never three.
+    """
+    segments: list[tuple[str, str]] = []
+    separator = ""
+    buffer: list[str] = []
+    quote: str | None = None
+    paren_depth = 0
+    brace_depth = 0
+    index = 0
+    length = len(cmd)
+    while index < length:
+        char = cmd[index]
+        if quote is not None:
+            buffer.append(char)
+            if char == quote:
+                quote = None
+            elif char == "\\" and quote == '"' and index + 1 < length:
+                buffer.append(cmd[index + 1])
+                index += 2
+                continue
+            index += 1
+            continue
+        if char in "'\"":
+            quote = char
+            buffer.append(char)
+            index += 1
+            continue
+        if char == "(":
+            paren_depth += 1
+            buffer.append(char)
+            index += 1
+            continue
+        if char == ")":
+            paren_depth = max(0, paren_depth - 1)
+            buffer.append(char)
+            index += 1
+            continue
+        if char == "{":
+            brace_depth += 1
+            buffer.append(char)
+            index += 1
+            continue
+        if char == "}":
+            brace_depth = max(0, brace_depth - 1)
+            buffer.append(char)
+            index += 1
+            continue
+        if paren_depth or brace_depth:
+            # A separator inside `(...)` / `{ ... }` belongs to the grouped payload.
+            buffer.append(char)
+            index += 1
+            continue
+        if cmd.startswith("|&", index):
+            segments.append((separator, "".join(buffer)))
+            separator = "|&"
+            buffer = []
+            index += 2
+            continue
+        if cmd.startswith("||", index) or cmd.startswith("&&", index):
+            segments.append((separator, "".join(buffer)))
+            separator = cmd[index : index + 2]
+            buffer = []
+            index += 2
+            continue
+        if char == "&":
+            previous = cmd[index - 1] if index > 0 else ""
+            following = cmd[index + 1] if index + 1 < length else ""
+            if previous in "<>" or following == ">":
+                buffer.append(char)  # `>&`, `<&` / `&>` redirection operators
+                index += 1
+                continue
+            segments.append((separator, "".join(buffer)))
+            separator = "&"
+            buffer = []
+            index += 1
+            continue
+        if char in ";|\n":
+            segments.append((separator, "".join(buffer)))
+            separator = char
+            buffer = []
+            index += 1
+            continue
+        buffer.append(char)
+        index += 1
+    segments.append((separator, "".join(buffer)))
+    return segments
+
+
+def _tokens_without_comment(segment: str) -> list[str]:
+    tokens = [token for token, _start, _end in _tokenize_command_spans(segment)]
+    for index, token in enumerate(tokens):
+        if token.startswith("#"):
+            return tokens[:index]
+    return tokens
+
+
+def _has_exit_masking(cmd: str) -> bool:
+    """True when a top-level `||` / `;` / newline / pipe / `|&` / `&` fallback swallows the exit code.
+
+    The following segment is inspected AFTER shell-wrapper / runner unwrapping, so
+    `pytest || sh -c "true"`, `pytest || python -c "pass"`, `pytest ; echo pass`,
+    `pytest\\ntrue`, `pytest | echo 1 passed`, `pytest |& true`, `pytest & exit 0` and
+    `pytest & echo ok` are all masked.  A trivial no-op on the LEFT of a `||`
+    (`echo "1 passed" || pytest tests/`, `true || pytest`) short-circuits the right-hand
+    command, which therefore never executes: that is exit masking too.
+    """
+    segments = _top_level_segments(cmd)
+    for index, (separator, segment) in enumerate(segments):
+        if separator not in ("||", ";", "\n", "|", "|&", "&"):
+            continue
+        if _is_trivial_noop_segment(segment):
+            return True
+        # `pytest tests/ &` backgrounds the real check: the shell reports success immediately.
+        if separator == "&" and not segment.strip():
+            return True
+        if separator == "||" and index > 0 and _is_trivial_noop_segment(segments[index - 1][1]):
+            return True
+    return False
+
+
+def _strip_outer_quotes(text: str) -> str:
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in "'\"":
+        return text[1:-1]
+    return text
+
+
+def _unwrap_shell_command(cmd: str) -> str | None:
+    """Return the payload of a `sh -c` / `bash -c` / `cmd /c` / `pwsh -c` wrapper, if any."""
+    spans = _tokenize_command_spans(cmd)
+    if not spans or _command_basename(spans[0][0]) not in _SHELL_WRAPPERS:
+        return None
+    for token, _start, end in spans[1:]:
+        if token.lower() in {"-c", "/c", "-command", "-lc"}:
+            remainder = cmd[end:].strip()
+            return _strip_outer_quotes(remainder) if remainder else None
+    return None
+
+
+def _unwrap_shell_chain(cmd: str) -> str:
+    text = cmd.strip()
+    for _ in range(4):
+        inner = _unwrap_shell_command(text)
+        if inner is None or not inner.strip() or inner.strip() == text:
+            break
+        text = inner.strip()
+    return text
+
+
+def _is_trivial_exit_call(call: ast.Call) -> bool:
+    if call.keywords or len(call.args) > 1:
+        return False
+    if not call.args:
+        return True
+    argument = call.args[0]
+    return isinstance(argument, ast.Constant) and (argument.value is None or argument.value == 0)
+
+
+def _is_trivial_python_payload(payload: str) -> bool:
+    """True when a `python -c` payload can only yield a no-op exit status.
+
+    Import-only payloads (`python -c "import pytest"`) execute ZERO tests, so they are vacuous
+    evidence even though they mention a test runner.  The AST body may contain only imports,
+    `pass`, bare constants, `print(...)` and `exit(0)`/`quit(0)`/`sys.exit(0)`; assertions, raises,
+    control flow, assignments and every other call make the payload non-trivial (fail closed).
+    """
+    text = payload.strip()
+    if not text:
+        return True
+    try:
+        tree = ast.parse(text, mode="exec")
+    except (SyntaxError, ValueError):
+        return re.fullmatch(r"(?:pass|exit\s*\(\s*0?\s*\)|print\s*\(.*\))", text, re.DOTALL) is not None
+    for statement in tree.body:
+        if isinstance(statement, (ast.Pass, ast.Import, ast.ImportFrom)):
+            continue
+        if not isinstance(statement, ast.Expr):
+            return False
+        value = statement.value
+        if isinstance(value, ast.Constant):
+            continue
+        if not isinstance(value, ast.Call):
+            return False
+        func = value.func
+        if isinstance(func, ast.Name):
+            name = func.id
+        elif isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
+            name = f"{func.value.id}.{func.attr}"
+        else:
+            return False
+        if name == "print":
+            continue
+        if name in {"exit", "quit", "sys.exit"}:
+            if not _is_trivial_exit_call(value):
+                return False
+            continue
+        return False
+    return True
+
+
+def _is_trivial_noop_tokens(tokens: list[str]) -> bool:
+    if not tokens:
+        return False
+    head = _command_basename(tokens[0])
+    arguments = tokens[1:]
+    if head in {"true", ":"}:
+        return True
+    if head == "exit":
+        return not arguments or arguments == ["0"]
+    if head in _TRIVIAL_HEAD_COMMANDS:
+        return True
+    if _is_python_command(head) and "-c" in arguments:
+        index = arguments.index("-c")
+        return index + 1 < len(arguments) and _is_trivial_python_payload(arguments[index + 1])
+    return False
+
+
+def _is_trivial_noop(segment: str) -> bool:
+    return _is_trivial_noop_tokens(_tokens_without_comment(segment))
+
+
+def _is_zero_test_invocation(tokens: list[str]) -> bool:
+    """True when these effective tokens invoke a test runner with help/version/list/dry-run flags.
+
+    Such an invocation exits 0 without ever executing a test, so it is vacuous evidence no matter
+    how the excerpt looks (`pytest --collect-only`, `python -m unittest --help`,
+    `cargo test --no-run`, `go test -c`).
+    """
+    if not tokens:
+        return False
+    head = _command_basename(tokens[0])
+    rest = tokens[1:]
+    if head == "cargo":
+        return "test" in rest and any(token in _ZERO_TEST_FLAGS for token in rest)
+    if head == "go":
+        # `go help test` prints the help text and `go test -h` / `go test --help` print usage:
+        # none of them compiles or runs a test, so they are vacuous, NEVER behavioral.
+        if rest[:1] == ["help"] and "test" in rest:
+            return True
+        return "test" in rest and any(
+            token in _GO_ZERO_TEST_FLAGS
+            or token in _ZERO_TEST_FLAGS
+            or token.startswith("-list=")
+            for token in rest
+        )
+    if head in _PACKAGE_TEST_COMMANDS:
+        return "test" in rest and any(token in _ZERO_TEST_FLAGS for token in rest)
+    if head in {"dotnet", "mvn", "gradle", "gradlew"}:
+        return "test" in rest and any(token in _ZERO_TEST_FLAGS for token in rest)
+    if head in _BEHAVIORAL_COMMANDS:
+        return any(token in _ZERO_TEST_FLAGS for token in rest)
+    return False
+
+
+def _strip_outer_grouping(segment: str) -> str:
+    """Strip matching outer `(...)` / `{ ...; }` wrappers from one command segment.
+
+    Shell grouping does not change the exit status its payload produces, so `(true)`, `(exit 0)`
+    and `{ :; }` must be recognised exactly like their bare forms.
+    """
+    text = segment.strip()
+    for _ in range(4):
+        if len(text) >= 2 and text[0] == "(" and text[-1] == ")":
+            depth = 0
+            balanced = False
+            for index, char in enumerate(text):
+                if char == "(":
+                    depth += 1
+                elif char == ")":
+                    depth -= 1
+                    if depth == 0:
+                        balanced = index == len(text) - 1
+                        break
+                    if depth < 0:
+                        break
+            if balanced:
+                text = text[1:-1].strip()
+                continue
+        if len(text) >= 2 and text[0] == "{" and text[-1] == "}":
+            inner = text[1:-1].strip()
+            if inner.endswith(";"):
+                inner = inner[:-1].strip()
+            text = inner
+            continue
+        break
+    return text
+
+
+def _is_trivial_noop_segment(segment: str) -> bool:
+    """True when one top-level segment can only yield a masked/no-op exit status.
+
+    Unwraps shell wrappers and package/interpreter runners (`sh -c "true"`, `uv run python -c "pass"`)
+    and strips matching outer `(...)` / `{ ...; }` grouping (`pytest || (true)`) so a fallback can
+    never launder a failing check through indirection.
+    """
+    text = segment.strip()
+    if not text:
+        return False
+    grouped = _strip_outer_grouping(text)
+    if grouped != text:
+        inner_segments = [part.strip() for _separator, part in _top_level_segments(grouped)]
+        inner_segments = [part for part in inner_segments if part]
+        if not inner_segments:
+            return False
+        if len(inner_segments) > 1:
+            return _is_vacuous_command(grouped, depth=1)
+        text = inner_segments[0]
+    if _is_trivial_noop(text):
+        return True
+    # A `python -c` payload that runs tests but throws away their exit status always exits 0,
+    # so it is a no-op fallback exactly like `true` (e.g. `pytest || python -c "...main([])"`).
+    if _segment_discards_runner_exit(text):
+        return True
+    tokens = _effective_command_tokens(text)
+    return _is_trivial_noop_tokens(tokens) or _is_zero_test_invocation(tokens)
+
+
+def _is_vacuous_command(cmd: str, *, depth: int = 0) -> bool:
+    text = _strip_ansi(cmd).strip()
+    if not text:
+        return False
+    if _has_exit_masking(text):
+        return True
+    # Split BEFORE unwrapping a shell wrapper: `sh -c "pytest tests/" || sh -c "true"` must be split
+    # on the unquoted `||`. Unwrapping the raw text first would swallow the `||` payload and corrupt
+    # the inner quotes, hiding the vacuous fallback.
+    segments = [segment.strip() for _separator, segment in _top_level_segments(text)]
+    segments = [segment for segment in segments if segment]
+    # Exit-masking runners (`pytest.main()` discarded, `unittest.main(exit=False)`, unchecked
+    # `subprocess.run(...)`) always exit 0, even after a failing run: reject them BEFORE any
+    # excerpt test-count evidence is consulted.
+    if any(_segment_discards_runner_exit(segment) for segment in segments):
+        return True
+    if segments and all(_is_trivial_noop_segment(segment) for segment in segments):
+        return True
+    # A shell wrapper can hide a fully masked/vacuous inner command anywhere in a chain, e.g.
+    # `echo ok && sh -c "pytest tests/ || true"`.  Every segment is unwrapped, not just a
+    # single-command string; recursion is bounded by the depth guard.
+    if depth < 4:
+        for segment in segments:
+            unwrapped = _unwrap_shell_command(segment)
+            if unwrapped is None:
+                continue
+            inner = unwrapped.strip()
+            if inner and inner != segment and _is_vacuous_command(inner, depth=depth + 1):
+                return True
+    if len(segments) != 1:
+        # A real command chained behind a no-op (`echo ok | pytest`) is not itself a no-op.
+        return False
+    segment = segments[0]
+    # A trivial payload hidden behind package/interpreter runners (`uv run python -c "pass"`).
+    tokens = _effective_command_tokens(segment)
+    return _is_trivial_noop_tokens(tokens) or _is_zero_test_invocation(tokens)
+
+
+def _skip_runner_options(tokens: list[str]) -> list[str]:
+    index = 0
+    while index < len(tokens) and tokens[index].startswith("-"):
+        option = tokens[index]
+        index += 1
+        if option in _RUNNER_VALUE_OPTIONS and index < len(tokens):
+            index += 1
+    return tokens[index:]
+
+
+def _effective_command_tokens(cmd: str) -> list[str]:
+    """Command tokens after stripping shell wrappers and package/interpreter runners."""
+    text = _unwrap_shell_chain(_strip_ansi(cmd))
+    tokens = [token for token, _start, _end in _tokenize_command_spans(text)]
+    while tokens and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tokens[0]):
+        tokens = tokens[1:]
+    for _ in range(8):
+        if not tokens:
+            break
+        head = _command_basename(tokens[0])
+        if head in {"uv", "poetry", "pipenv"} and len(tokens) > 1 and tokens[1] == "run":
+            tokens = _skip_runner_options(tokens[2:])
+            continue
+        if head in {"npx", "pnpx", "bunx"}:
+            tokens = _skip_runner_options(tokens[1:])
+            continue
+        if head in {"pnpm", "yarn", "npm"} and len(tokens) > 2 and tokens[1] == "exec":
+            tokens = _skip_runner_options(tokens[2:])
+            continue
+        if _is_python_command(head) and len(tokens) > 2 and tokens[1] == "-m":
+            tokens = tokens[2:]
+            continue
+        break
+    return tokens
+
+
+def _command_is_static(tokens: list[str]) -> bool:
+    if not tokens:
+        return False
+    head = _command_basename(tokens[0])
+    rest = [token.lower() for token in tokens[1:]]
+    if head in _STATIC_COMMANDS:
+        return True
+    if head == "black":
+        return "--check" in rest
+    if head == "isort":
+        return "--check" in rest or "--check-only" in rest
+    if head == "prettier":
+        return "--check" in rest
+    if head == "cargo":
+        return bool(rest) and rest[0] in _CARGO_STATIC_SUBCOMMANDS
+    return head == "go" and bool(rest) and rest[0] == "vet"
+
+
+def _python_dash_c_payload(tokens: list[str]) -> str:
+    """Return the `<payload>` of a `python -c <payload>` invocation (empty when absent)."""
+    if not tokens or not _is_python_command(_command_basename(tokens[0])):
+        return ""
+    for index, token in enumerate(tokens[1:], start=1):
+        if token == "-c" and index + 1 < len(tokens):
+            return tokens[index + 1]
+    return ""
+
+
+def _dotted_name(node: ast.expr) -> str:
+    """Return the dotted name of a `Name`/`Attribute` chain (empty for any other expression)."""
+    parts: list[str] = []
+    current: ast.expr = node
+    while isinstance(current, ast.Attribute):
+        parts.append(current.attr)
+        current = current.value
+    if isinstance(current, ast.Name):
+        parts.append(current.id)
+        return ".".join(reversed(parts))
+    return ""
+
+
+def _is_falsy_constant(node: ast.expr) -> bool:
+    """True for `False`, `0`, `None`, `''` and any other literal with a falsy value."""
+    return isinstance(node, ast.Constant) and not node.value
+
+
+def _has_truthy_check(call: ast.Call) -> bool:
+    """True only for a literal truthy `check=` keyword (`subprocess.run(..., check=True)`)."""
+    return any(
+        keyword.arg == "check" and isinstance(keyword.value, ast.Constant) and bool(keyword.value.value)
+        for keyword in call.keywords
+    )
+
+
+def _call_names_test_runner(call: ast.Call) -> bool:
+    """True when a subprocess/os.system call's rendered argv text names a test runner."""
+    return _PYTHON_PAYLOAD_TEST_RUNNER_RE.search(ast.unparse(call)) is not None
+
+
+def _runner_call_kind(call: ast.Call) -> str | None:
+    """Classify one AST call as a runner invocation that does or does not carry exit status.
+
+    `pytest.main(...)` returns its status and `unittest.main(exit=<falsy>)` returns instead of
+    exiting, so both DISCARD the outcome unless it is propagated explicitly.  `unittest.main()`
+    (default) and `check_call` / `check_output` raise on failure, as does `subprocess.run(check=True)`.
+    """
+    name = _dotted_name(call.func)
+    if name == "pytest.main":
+        return "pytest_main"
+    if name == "unittest.main":
+        falsy_exit = any(
+            keyword.arg == "exit" and _is_falsy_constant(keyword.value) for keyword in call.keywords
+        )
+        return "unittest_main_no_exit" if falsy_exit else "unittest_main"
+    if name == "subprocess.run":
+        return "subprocess_checked" if _has_truthy_check(call) else "subprocess_run"
+    if name in {"subprocess.check_call", "subprocess.check_output"}:
+        return "subprocess_checked"
+    if name in {"subprocess.call", "subprocess.Popen", "os.system", "os.popen"}:
+        return "subprocess_status"
+    return None
+
+
+def _assigned_status_names(tree: ast.Module, call: ast.Call) -> set[str]:
+    """Names bound to the runner call's return value (`rc = pytest.main(...)`)."""
+    names: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            if any(inner is call for inner in ast.walk(node.value)):
+                names.update(target.id for target in node.targets if isinstance(target, ast.Name))
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            if isinstance(node.target, ast.Name) and any(inner is call for inner in ast.walk(node.value)):
+                names.add(node.target.id)
+    return names
+
+
+def _expression_mentions(node: ast.expr, call: ast.Call, names: set[str]) -> bool:
+    """True when `node` contains the runner call itself or a variable bound to its result."""
+    return any(
+        inner is call or (isinstance(inner, ast.Name) and inner.id in names) for inner in ast.walk(node)
+    )
+
+
+def _statements_exit_nonzero(statements: Sequence[ast.stmt]) -> bool:
+    """True when a branch raises or calls an exit helper (making a failed status observable)."""
+    return any(
+        isinstance(inner, ast.Raise)
+        or (
+            isinstance(inner, ast.Call)
+            and _dotted_name(inner.func) in {"sys.exit", "exit", "quit"}
+        )
+        for statement in statements
+        for inner in ast.walk(statement)
+    )
+
+
+def _status_is_propagated(tree: ast.Module, call: ast.Call) -> bool:
+    """True when a runner result is passed to an exit, raised, asserted or checked in a failing branch."""
+    names = _assigned_status_names(tree, call)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            if _dotted_name(node.func) in {"sys.exit", "exit", "quit"} and any(
+                _expression_mentions(argument, call, names) for argument in node.args
+            ):
+                return True
+        elif isinstance(node, ast.Raise):
+            exception = node.exc
+            if (
+                isinstance(exception, ast.Call)
+                and _dotted_name(exception.func).rsplit(".", 1)[-1] == "SystemExit"
+                and any(_expression_mentions(argument, call, names) for argument in exception.args)
+            ):
+                return True
+        elif isinstance(node, ast.Assert):
+            if _expression_mentions(node.test, call, names):
+                return True
+        elif isinstance(node, ast.If):
+            if _expression_mentions(node.test, call, names) and (
+                _statements_exit_nonzero(node.body) or _statements_exit_nonzero(node.orelse)
+            ):
+                return True
+    return False
+
+
+@dataclass(frozen=True)
+class _PythonPayloadAnalysis:
+    """AST verdict for one `python -c` payload."""
+
+    invokes_runner: bool
+    discards_exit: bool
+
+
+def _analyze_python_payload(payload: str) -> _PythonPayloadAnalysis:
+    """Inspect a `python -c` payload with a real AST (never raw regex over source text).
+
+    String literals that merely spell `pytest.main()` / `subprocess.run(...)` are data, not calls,
+    so they can never be upgraded to behavioral evidence.
+    """
+    text = payload.strip()
+    if not text:
+        return _PythonPayloadAnalysis(invokes_runner=False, discards_exit=False)
+    try:
+        tree = ast.parse(text, mode="exec")
+    except (SyntaxError, ValueError):
+        return _PythonPayloadAnalysis(invokes_runner=False, discards_exit=False)
+    invokes_runner = False
+    discards_exit = False
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        kind = _runner_call_kind(node)
+        if kind is None:
+            continue
+        if kind.startswith("subprocess_") and not _call_names_test_runner(node):
+            continue
+        invokes_runner = True
+        if kind in {"unittest_main", "subprocess_checked"}:
+            continue
+        if not _status_is_propagated(tree, node):
+            discards_exit = True
+    return _PythonPayloadAnalysis(invokes_runner=invokes_runner, discards_exit=discards_exit)
+
+
+def _python_payload_discards_runner_exit(payload: str) -> bool:
+    """True when a `python -c` payload executes tests but throws away their exit status.
+
+    Such a command exits 0 even when the tests fail, so it is exit-masking evidence: it must be
+    classified vacuous BEFORE any captured test-count excerpt can be trusted.
+    """
+    analysis = _analyze_python_payload(payload)
+    return analysis.invokes_runner and analysis.discards_exit
+
+
+def _segment_discards_runner_exit(segment: str) -> bool:
+    """True when one command segment is a `python -c` invocation that discards a runner's status."""
+    tokens = _effective_command_tokens(segment)
+    return _python_payload_discards_runner_exit(_python_dash_c_payload(tokens))
+
+
+def _embedded_test_runner(cmd: str, tokens: list[str]) -> bool:
+    if _is_zero_test_invocation(tokens):
+        # Help/version/collect-only/list invocations execute ZERO tests: they are vacuous
+        # evidence and must never be upgraded to behavioral (`go help test`, `go test -h`).
+        return False
+    head = _command_basename(tokens[0]) if tokens else ""
+    rest = [token.lower() for token in tokens[1:]]
+    if head in _BEHAVIORAL_COMMANDS:
+        return True
+    if head in {"cargo", "go", "dotnet", "mvn", "gradle", "gradlew"}:
+        return "test" in rest
+    if head in _PACKAGE_TEST_COMMANDS:
+        return "test" in rest
+    if _is_python_command(head) and "-c" in rest:
+        # Only an AST-proven runner invocation whose exit status is actually propagated counts.
+        # A bare `import pytest` (or a string literal mentioning one) executes zero tests.
+        analysis = _analyze_python_payload(_python_dash_c_payload(tokens))
+        return analysis.invokes_runner and not analysis.discards_exit
+    return False
+
+
+def _excerpt_shows_test_execution(excerpt: str) -> bool:
+    return _TEST_COUNT_RE.search(_strip_ansi(excerpt)) is not None
+
+
+def _excerpt_is_zero_test_only(excerpt: str) -> bool:
+    """True for an explicit zero-test run summary that has no positive test count.
+
+    `Ran 0 tests`, `no tests ran`, `collected 0 items`, `0 passed` and `test result: ok. 0 passed`
+    prove that NO test ran; such an excerpt is vacuous evidence even on exit code 0.  An excerpt
+    that also reports a positive count (`1 passed; 0 failed`) is not zero-test-only.
+    """
+    text = _strip_ansi(excerpt or "")
+    return _ZERO_TEST_OUTPUT_RE.search(text) is not None and _TEST_COUNT_RE.search(text) is None
+
+
+def classify_check_kind(
+    cmd: str, *, explicit_kind: CheckKind | None = None, excerpt: str = ""
+) -> ObservedCheckKind:
+    """Classify an acceptance check as behavioral, static, vacuous or unclassified.
+
+    Step 1 is deliberately absolute: a vacuous no-op command (or an exit-masking suffix such as
+    `pytest || true`) ALWAYS wins, even when an explicit `kind` says behavioral/static, because its
+    exit code cannot carry evidence about the candidate. Zero-test invocations (`pytest --help`,
+    `--collect-only`, `--version`, `cargo test --no-run`, ...) are vacuous for the same reason, as is
+    an excerpt that reports zero executed tests (`Ran 0 tests`, `0 passed`, `collected 0 items`).
+    """
+    command = cmd or ""
+    if _is_vacuous_command(command):
+        return "vacuous"
+    if _excerpt_is_zero_test_only(excerpt):
+        return "vacuous"
+    if explicit_kind in ("behavioral", "static"):
+        return explicit_kind
+    tokens = _effective_command_tokens(command)
+    if _command_is_static(tokens):
+        return "static"
+    if _embedded_test_runner(command, tokens) or _excerpt_shows_test_execution(excerpt):
+        return "behavioral"
+    return "unclassified"
+
+
+def _check_field(check: VerificationCheckResult | Mapping[str, Any], key: str) -> Any:
+    if isinstance(check, Mapping):
+        return check.get(key)
+    return getattr(check, key, None)
+
+
+def evaluate_refactor_behavioral_pin(
+    checks: Sequence[VerificationCheckResult | Mapping[str, Any]],
+    *,
+    a5_triggered: bool = False,
+    explicit_kinds: Mapping[str, CheckKind | None] | None = None,
+) -> tuple[bool, str]:
+    """C9: a refactor needs at least one GREEN behavioral (test-executing) check.
+
+    A5 (test weakening / assertion removal) can never be compensated by any other green check.
+    `explicit_kinds` lets callers supply the brief's declared `AcceptanceCriterion.kind` by check id
+    for observations whose stored `kind` is empty/unclassified; the vacuous-first classifier still
+    cannot be talked into accepting a no-op or exit-masked command. Defaults to `None` so existing
+    two-argument callers keep working unchanged.
+    """
+    if a5_triggered:
+        return False, "refactor_test_weakening_a5"
+    declared = explicit_kinds or {}
+    for check in checks:
+        passed = _check_field(check, "passed")
+        exit_code = _check_field(check, "exit_code")
+        if passed is not True or not isinstance(exit_code, int) or isinstance(exit_code, bool) or exit_code != 0:
+            continue
+        cmd_text = str(_check_field(check, "cmd") or "")
+        # Vacuous-first invariant: a stored/declared "behavioral" kind can never rescue a no-op,
+        # zero-test (`pytest --help`) or exit-masked (`pytest || true`) command.
+        if _is_vacuous_command(cmd_text):
+            continue
+        stored_kind = _check_field(check, "kind")
+        excerpt = str(_check_field(check, "excerpt") or "")
+        if stored_kind == "behavioral":
+            # `_execute_check` classified this against the FULL stdout; the excerpt is only its
+            # 300-char tail, so a trailing zero-test summary (Rust `Doc-tests`) must never
+            # downgrade an already verified behavioral run.
+            effective_kind: ObservedCheckKind = classify_check_kind(cmd_text, explicit_kind="behavioral")
+        elif stored_kind == "static":
+            effective_kind = classify_check_kind(cmd_text, explicit_kind="static")
+        elif stored_kind == "vacuous":
+            effective_kind = "vacuous"
+        else:
+            # Legacy/missing stored kind: the truncated excerpt is the only evidence available, so
+            # a green zero-test run (`Ran 0 tests`, `0 passed`) stays vacuous.
+            if _excerpt_is_zero_test_only(excerpt):
+                continue
+            effective_kind = classify_check_kind(
+                cmd_text,
+                explicit_kind=declared.get(str(_check_field(check, "id") or "")),
+                excerpt=excerpt,
+            )
+        if effective_kind == "behavioral":
+            return True, ""
+    return False, "refactor_missing_behavioral_pin"

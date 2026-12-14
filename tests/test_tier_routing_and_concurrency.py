@@ -225,7 +225,7 @@ def _mock_cli(family: str, *, models: list[str] | None = None, vendor: str = "mo
     return cfg
 
 
-def _prep(
+def _prep_row(
     ledger: Ledger,
     run_id: str,
     request_id: str,
@@ -234,7 +234,7 @@ def _prep(
     family: str = "google",
     project_root: str | None = None,
     **brief_kw: Any,
-) -> str:
+) -> dict[str, Any]:
     brief_kw.setdefault("role", TaskRole.EXPLORE)
     row, _ = ledger.prepare_task(
         run_id=run_id,
@@ -246,7 +246,11 @@ def _prep(
         model=None,
         effort=None,
     )
-    return str(row["task_id"])
+    return row
+
+
+def _prep(ledger: Ledger, run_id: str, request_id: str, **kwargs: Any) -> str:
+    return str(_prep_row(ledger, run_id, request_id, **kwargs)["task_id"])
 
 
 def _git(cwd: Path, *args: str) -> str:
@@ -1115,7 +1119,8 @@ def test_artifact_blocks_sensitive_files_and_keeps_escape_heavy_pages(oh_env: Oh
 
 def test_report_submit_validation_happens_before_any_write(oh_env: OhBrosPaths) -> None:
     ledger = Ledger(oh_env.db_path)
-    tid = _prep(ledger, "r-rs", "n1")
+    receipt = _prep_row(ledger, "r-rs", "n1")
+    tid = receipt["task_id"]
     report = oh_env.runs_dir / "r-rs" / "tasks" / tid / "a1" / "report.md"
     for bad in (float("nan"), float("inf"), -1.0):
         data = json.loads(mcp_server.oh_bros_report_submit(run_id="r-rs", task_id=tid, raw_report="x", duration_s=bad))
@@ -1134,9 +1139,9 @@ def test_report_submit_validation_happens_before_any_write(oh_env: OhBrosPaths) 
     data = json.loads(mcp_server.oh_bros_report_submit(run_id="r-rs", task_id=cli_task, raw_report="fake"))
     assert data["ok"] is False and (ledger.get_task(cli_task) or {})["attempt"] == 0
 
-    ok = json.loads(mcp_server.oh_bros_report_submit(run_id="r-rs", task_id=tid, raw_report="## Status\ndone", duration_s=2))
+    ok = json.loads(mcp_server.oh_bros_report_submit(run_id="r-rs", task_id=tid, raw_report="## Status\ndone", duration_s=2, lease_token=receipt["lease_token"]))
     assert ok["ok"] is True and ok["attempt"] == 1 and Path(ok["report_ref"]).is_file()
-    again = json.loads(mcp_server.oh_bros_report_submit(run_id="r-rs", task_id=tid, raw_report="dup"))
+    again = json.loads(mcp_server.oh_bros_report_submit(run_id="r-rs", task_id=tid, raw_report="dup", lease_token=receipt["lease_token"]))
     assert again["ok"] is False
     assert Path(ok["report_ref"]).read_text(encoding="utf-8") == "## Status\ndone"
 
@@ -1145,7 +1150,8 @@ def test_decide_reroute_cas_loss_cleans_handoff_and_accept_integration_error_is_
     oh_env: OhBrosPaths, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     ledger = Ledger(oh_env.db_path)
-    tid = _prep(ledger, "r-cas", "e1")
+    receipt = _prep_row(ledger, "r-cas", "e1")
+    tid = receipt["task_id"]
     original_record_decision = Ledger.record_decision
 
     def _lose_cas(self: Ledger, **_kw: Any) -> dict[str, Any]:
@@ -1163,7 +1169,7 @@ def test_decide_reroute_cas_loss_cleans_handoff_and_accept_integration_error_is_
     row = ledger.get_task(tid)
     assert row is not None and row["state"] == "prepared" and row["revision"] == 1
 
-    submitted = json.loads(mcp_server.oh_bros_report_submit(run_id="r-cas", task_id=tid, raw_report="## Status\ndone"))
+    submitted = json.loads(mcp_server.oh_bros_report_submit(run_id="r-cas", task_id=tid, raw_report="## Status\ndone", lease_token=receipt["lease_token"]))
     assert submitted["ok"] is True
 
     def _boom(*_a: Any, **_k: Any) -> Any:

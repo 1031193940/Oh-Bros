@@ -89,15 +89,19 @@ def call(name: str, **kwargs) -> dict:
     return result.structured_content
 
 
-def _prepare(env, request: str, *, agent: str = "codex", family: str = "openai", access: str = "read_only",
-             scope: list[str] | None = None, run_id: str = "run-a") -> str:
+def _prepare_row(env, request: str, *, agent: str = "codex", family: str = "openai", access: str = "read_only",
+             scope: list[str] | None = None, run_id: str = "run-a") -> dict:
     row, _ = env.ledger.prepare_task(
         run_id=run_id, request_id=request, project_root=str(env.project),
         brief=TaskBrief(goal=f"goal {request}", access=AccessMode(access), write_scope=scope or []),
         agent_id=agent, family=family, model="gpt-pro", effort="high", provider_channel="openai:default",
         tier="flagship",
     )
-    return row["task_id"]
+    return row
+
+
+def _prepare(env, request: str, **kwargs) -> str:
+    return _prepare_row(env, request, **kwargs)["task_id"]
 
 
 def _set_result(env, task_id: str, state: str, result: dict) -> None:
@@ -314,8 +318,9 @@ def test_task_detail_incremental_pagination_and_sensitive_refs(env):
 
 
 def test_task_decide_cas_accept_and_cancel(env):
-    tid = _prepare(env, "n", agent="native:research", family="google")
-    submitted = json.loads(mcp_server.oh_bros_report_submit(run_id="run-a", task_id=tid,
+    prepared = _prepare_row(env, "n", agent="native:research", family="google")
+    tid = prepared["task_id"]
+    submitted = json.loads(mcp_server.oh_bros_report_submit(run_id="run-a", task_id=tid, lease_token=prepared["lease_token"],
                                                             raw_report="## Status\ndone\n## Summary\nok"))
     assert submitted["ok"] and submitted["state"] == "succeeded"
     stale = call("oh_bros_ui_task_decide", run_id="run-a", task_id=tid, revision=submitted["revision"] - 1,

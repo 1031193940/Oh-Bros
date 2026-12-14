@@ -771,7 +771,7 @@ def test_ac2_1_3_ack_native_task_lifecycle_writer_cap_and_submit_cleanup(tmp_pat
     rev1_init = int(nat1["revision"])
 
     # Ack transitions PREPARED -> RUNNING with a live lease (using default pid=None -> live current PID).
-    acked = ledger.ack_native_task(RUN, tid1, lease_ttl_s=60, max_parallel_writers=1)
+    acked = ledger.ack_native_task(RUN, tid1, lease_ttl_s=60, max_parallel_writers=1, lease_token=nat1["lease_token"])
     assert acked["state"] == TaskState.RUNNING.value
     assert int(acked["revision"]) == rev1_init + 1
     leases1 = _sql_rows(db, "SELECT * FROM leases WHERE task_id = ?", (tid1,))
@@ -789,7 +789,7 @@ def test_ac2_1_3_ack_native_task_lifecycle_writer_cap_and_submit_cleanup(tmp_pat
     _sql_exec(db, "UPDATE leases SET heartbeat_at = ? WHERE task_id = ?", (old_hb, tid1))
 
     # Repeat ack on RUNNING refreshes heartbeat/expires_at idempotently without duplicating leases.
-    acked_again = ledger.ack_native_task(RUN, tid1, lease_ttl_s=600, max_parallel_writers=1)
+    acked_again = ledger.ack_native_task(RUN, tid1, lease_ttl_s=600, max_parallel_writers=1, lease_token=acked["lease_token"])
     assert acked_again["state"] == TaskState.RUNNING.value
     leases1_refreshed = _sql_rows(db, "SELECT * FROM leases WHERE task_id = ?", (tid1,))
     assert len(leases1_refreshed) == 1
@@ -798,12 +798,12 @@ def test_ac2_1_3_ack_native_task_lifecycle_writer_cap_and_submit_cleanup(tmp_pat
 
     # Second concurrent native writer on the same repo hits max_parallel_writers=1.
     with pytest.raises(ConflictError, match="writer_cap_reached"):
-        ledger.ack_native_task(RUN, tid2, lease_ttl_s=300, max_parallel_writers=1)
+        ledger.ack_native_task(RUN, tid2, lease_ttl_s=300, max_parallel_writers=1, lease_token=nat2["lease_token"])
     assert _require_task(ledger, tid2)["state"] == TaskState.PREPARED.value
     assert _sql_rows(db, "SELECT * FROM leases WHERE task_id = ?", (tid2,)) == []
 
     # Read-only native task on the same repo is NOT blocked by max_parallel_writers=1.
-    acked_ro = ledger.ack_native_task(RUN, tid_ro, lease_ttl_s=300, max_parallel_writers=1)
+    acked_ro = ledger.ack_native_task(RUN, tid_ro, lease_ttl_s=300, max_parallel_writers=1, lease_token=nat_ro["lease_token"])
     assert acked_ro["state"] == TaskState.RUNNING.value
 
     # submit_native_result succeeds cleanly from RUNNING and deletes the lease row.
@@ -815,14 +815,15 @@ def test_ac2_1_3_ack_native_task_lifecycle_writer_cap_and_submit_cleanup(tmp_pat
             state=TaskState.SUCCEEDED,
             claimed=ClaimedReport(status="done", summary="native work done"),
             observed=_make_observed(agent_id="native:self", family="google", diff_files=["src/n1.py"]),
-        )
+        ),
+        lease_token=acked["lease_token"],
     )
     assert sub1["state"] == TaskState.SUCCEEDED.value
     assert int(sub1["attempt"]) >= 1
     assert _sql_rows(db, "SELECT * FROM leases WHERE task_id = ?", (tid1,)) == []
 
     # Once nat1 released its writer lease, nat2 can be acked under max_parallel_writers=1.
-    acked2 = ledger.ack_native_task(RUN, tid2, lease_ttl_s=300, max_parallel_writers=1)
+    acked2 = ledger.ack_native_task(RUN, tid2, lease_ttl_s=300, max_parallel_writers=1, lease_token=nat2["lease_token"])
     assert acked2["state"] == TaskState.RUNNING.value
 
     # Terminal states reject ack_native_task with ConflictError.
@@ -854,7 +855,8 @@ def test_ac2_1_3_ack_native_task_lifecycle_writer_cap_and_submit_cleanup(tmp_pat
             state=TaskState.SUCCEEDED,
             claimed=ClaimedReport(status="done", summary="direct submit"),
             observed=_make_observed(agent_id="native:research", family="google"),
-        )
+        ),
+        lease_token=nat_direct["lease_token"],
     )
     assert sub_direct["state"] == TaskState.SUCCEEDED.value
 
@@ -1128,7 +1130,8 @@ def test_ac2_1_4_cli_and_native_missing_checks_and_diff_budget_gate(tmp_path: Pa
             state=TaskState.SUCCEEDED,
             claimed=ClaimedReport(status="done", summary="native"),
             observed=_make_observed(agent_id="native:self", family="google", diff_files=["src/m3.py"], checks=[]),
-        )
+        ),
+        lease_token=nat_miss["lease_token"],
     )
     with pytest.raises(ConflictError, match="missing_checks"):
         _decide(ledger, tid_nat, DecisionKind.ACCEPT)

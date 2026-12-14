@@ -106,10 +106,17 @@ def init_git(repo):
         git(repo, *args)
 
 
+_DISPATCH_GRANTS = {}
+_CREDENTIAL_FIELDS = ("lease_token", "expected_attempt", "expected_revision")
+
+
 def prepare(repo, key, **kwargs):
     args = dict(access="write", agent="writer", write_scope=["value.txt"], risk="medium")
     args.update(kwargs)
-    return json.loads(mcp.oh_bros_prepare(RUN, key, str(repo), key, **args))
+    reply = json.loads(mcp.oh_bros_prepare(RUN, key, str(repo), key, **args))
+    if reply.get("lease_token"):
+        _DISPATCH_GRANTS[reply["task_id"]] = {k: reply[k] for k in _CREDENTIAL_FIELDS}
+    return reply
 
 
 def ok(reply):
@@ -121,8 +128,14 @@ def denied(reply, error):
     assert (reply["ok"], reply.get("error")) == (False, error), reply
 
 
-def submit(tid, summary="done"):
-    return ok(json.loads(mcp.oh_bros_report_submit(RUN, tid, REPORT + summary)))
+def submit(receipt_or_tid, summary="done"):
+    if isinstance(receipt_or_tid, str):
+        tid = receipt_or_tid
+        grant = _DISPATCH_GRANTS[tid]
+    else:
+        tid = receipt_or_tid["task_id"]
+        grant = {k: receipt_or_tid[k] for k in _CREDENTIAL_FIELDS if k in receipt_or_tid}
+    return ok(json.loads(mcp.oh_bros_report_submit(RUN, tid, REPORT + summary, **grant)))
 
 
 def accept(tid):
@@ -206,7 +219,7 @@ def test_review_task_needs_positive_evidence_for_every_check(repo, state):
     tid = task["task_id"]
     if state != "pending":
         (Path(task["worktree_path"]) / "value.txt").write_bytes(b"red\n" if state == "failed" else b"green\n")
-        assert submit(tid)["state"] == ("failed" if state == "failed" else "succeeded")
+        assert submit(task)["state"] == ("failed" if state == "failed" else "succeeded")
     if state == "partial":
         result = json.loads(db().get_task(tid)["result_json"])
         result["observed"]["checks"].pop()
@@ -281,7 +294,7 @@ def test_red_then_green_drains_hydrates_and_persists_current_evidence(repo, tmp_
     spec = ok(prepare(repo, "spec", agent="native:self", write_scope=["regression.py"], acceptance_criteria=[red]))
     (Path(spec["worktree_path"]) / "regression.py").write_text("from probe import value\nassert value() == b'green'\n", encoding="utf-8")
     sid = spec["task_id"]
-    assert submit(sid)["state"] == "succeeded"
+    assert submit(spec)["state"] == "succeeded"
     check = next(c for c in observed(sid)["checks"] if c["id"] == "spec-red")
     assert (check["mode"], check["exit_code"], check["passed"]) == ("expect_red", 1, True)
     fault.touch()  # The worker succeeded, but the integration check now actually fails.
@@ -298,7 +311,7 @@ def test_red_then_green_drains_hydrates_and_persists_current_evidence(repo, tmp_
                       acceptance_criteria=[dict(CHECK, mode="red_to_green")]))
     (Path(impl["worktree_path"]) / "value.txt").write_bytes(b"green\n")
     iid = impl["task_id"]
-    assert submit(iid)["state"] == "succeeded"
+    assert submit(impl)["state"] == "succeeded"
     check = next(c for c in observed(iid)["checks"] if c["id"] == CHECK["id"])
     assert (check["mode"], check["baseline_exit_code"], check["exit_code"], check["passed"]) == (
         "red_to_green", 1, 0, True)
@@ -341,7 +354,7 @@ def complete_review(project, agent, key="review", verdict="pass"):
     task = ok(review(project, "integration", key, agent))
     tid = task["task_id"]
     if agent.startswith("native:"):
-        assert submit(tid, f"Inspected value.txt:1.\nVerdict: {verdict}")["state"] == "succeeded"
+        assert submit(task, f"Inspected value.txt:1.\nVerdict: {verdict}")["state"] == "succeeded"
     else:
         assert execute_task(tid).state.value == "succeeded"
     obs = observed(tid)
@@ -461,16 +474,17 @@ def test_override_never_waives_active_failure_and_exports_remain_available(proje
 
 def test_ready_tasks_reflect_dependencies_and_native_running_lease(repo):
     args = dict(agent="native:research", access="read_only", write_scope=[], role="explore")
-    parent, other = (ok(prepare(repo, key, **args))["task_id"] for key in ("parent", "other"))
+    prepared = ok(prepare(repo, "parent", **args))
+    parent, other = prepared["task_id"], ok(prepare(repo, "other", **args))["task_id"]
     child = ok(prepare(repo, "child", depends_on=[parent], **args))["task_id"]
     ok(prepare(repo, "both", depends_on=[parent, other], **args))
     assert set(ok(json.loads(mcp.oh_bros_status(RUN)))["ready_tasks"]) == {parent, other}
     assert db().get_task(parent)["state"] == "prepared"
-    ok(json.loads(getattr(mcp, "oh_bros_native_ack")(RUN, parent, note="starting")))
+    acked = ok(json.loads(mcp.oh_bros_native_ack(RUN, parent, note="starting", lease_token=prepared["lease_token"])))
     assert db().get_task(parent)["state"] == "running"
     assert [lease["task_id"] for lease in db().list_active_leases()] == [parent]
     assert set(ok(json.loads(mcp.oh_bros_status(RUN)))["ready_tasks"]) == {other}
-    assert submit(parent)["state"] == "succeeded" and not db().list_active_leases()
+    assert submit(acked)["state"] == "succeeded" and not db().list_active_leases()
     assert set(accept(parent)["ready_tasks"]) == {other, child}
     assert set(ok(json.loads(mcp.oh_bros_status(RUN)))["ready_tasks"]) == {other, child}
 
@@ -485,7 +499,7 @@ def test_native_digest_counts_untracked_and_fits_utf8(repo):
     tid, work = task["task_id"], Path(task["worktree_path"])
     (work / "value.txt").write_bytes(b"green\n")
     (work / "new.txt").touch()
-    assert submit(tid, "验证通过" * 180)["state"] == "succeeded"
+    assert submit(task, "验证通过" * 180)["state"] == "succeeded"
     obs = observed(tid)
     assert obs["diff_files"] == ["value.txt"] and obs["untracked_files"] == ["new.txt"]
     digest = db().get_task(tid)["digest"]
@@ -496,8 +510,8 @@ def test_native_digest_counts_untracked_and_fits_utf8(repo):
 def test_native_failure_receipt_has_bounded_actionable_check_excerpts(repo):
     acs = [dict(CHECK, id=f"spec-fail-{i}", check=f"{PY} probe.py fail-{i}") for i in range(7)]
     acs.append(dict(CHECK, id="spec-ok", check=f"{PY} probe.py ok"))
-    tid = ok(prepare(repo, "fail", agent="native:self", acceptance_criteria=acs))["task_id"]
-    raw = mcp.oh_bros_report_submit(RUN, tid, REPORT + "done")
+    task = ok(prepare(repo, "fail", agent="native:self", acceptance_criteria=acs))
+    raw = mcp.oh_bros_report_submit(RUN, task["task_id"], REPORT + "done", lease_token=task["lease_token"])
     reply = ok(json.loads(raw))
     assert reply["state"] == "failed" and len(raw.encode("utf-8")) <= 4096
     checks = reply["failed_checks"]
@@ -515,7 +529,7 @@ def test_low_risk_release_policy_and_custom_regression_paths(project, policy, na
     if native:
         task = ok(prepare(project, "core", agent="native:self", **args))
         (Path(task["worktree_path"]) / "value.txt").write_bytes(b"green\n")
-        assert submit(task["task_id"])["state"] == "succeeded"
+        assert submit(task)["state"] == "succeeded"
         assert accept(task["task_id"])["integration"]["merged"] == [task["task_id"]]
     else:
         land(project, **args)

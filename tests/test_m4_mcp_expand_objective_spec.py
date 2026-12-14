@@ -699,6 +699,7 @@ def test_report_submit_persists_attempt_phases_with_agent(repo: Path) -> None:
             "done: researched the topic",
             duration_s=12.5,
             succeeded=True,
+            lease_token=task["lease_token"],
         )
     )
 

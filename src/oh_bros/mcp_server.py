@@ -105,7 +105,7 @@ from oh_bros.routing.policy import EFFORT_RANK, RoutingPolicy, load_routing_poli
 from oh_bros.routing.router import Router
 from oh_bros.routing.triage import triage_task_brief
 from oh_bros.runner import _file_mutex
-from oh_bros.runtime import load_runtime_checkpoint_readonly
+from oh_bros.storage.checkpoint import load_runtime_checkpoint_readonly
 from oh_bros.setup_cmd import _agent_is_usable
 from oh_bros.storage.artifacts import (
     ARTIFACT_MAX_BYTES,
@@ -662,6 +662,25 @@ def _serialize_task_mutation_preguarded(fn: Callable[..., str]) -> Callable[...,
     return _serialize_task_mutation_impl(fn, check_guard=False)
 
 
+_NATIVE_CREDENTIAL_FIELDS = ("lease_token", "expected_attempt", "expected_revision")
+
+
+def _native_credentials(row: dict[str, Any]) -> dict[str, Any]:
+    return {key: row[key] for key in _NATIVE_CREDENTIAL_FIELDS if key in row}
+
+
+def _cap_dispatch_receipt(response: dict[str, Any]) -> str:
+    serialized = cap_mcp_json(response)
+    if "lease_token" in response and "lease_token" not in json.loads(serialized):
+        # A large risk/route projection must never truncate the only copy of the dispatch grant.
+        return cap_mcp_json({k: v for k, v in response.items() if k in (
+            "ok", "run_id", "task_id", "created", "decision", "state", "revision", "agent", "executor",
+            "exec_command", "worktree_path", "native_invocation_hint", "lease_token", "expected_attempt",
+            "expected_revision",
+        )})
+    return serialized
+
+
 def _dispatch_fields(row: dict[str, Any]) -> dict[str, Any]:
     tid = row["task_id"]
     if not row["agent_id"].startswith("native:"):
@@ -693,8 +712,8 @@ def _prepare_receipt(row: dict[str, Any], *, created: bool) -> dict[str, Any]:
         "revision": row["revision"], "agent": row["agent_id"], "family": row["family"],
         "executor": "native" if native else "cli", "model": row["model"], "effort": row["effort"],
         "tier": row["tier"], "provider_channel": row["provider_channel"], **dispatch,
-        "next_step": (f"Invoke `{row['agent_id']}` in the allocated workspace when present, then call "
-                      "`oh_bros_report_submit`." if native else
+        "next_step": (f"Invoke `{row['agent_id']}` in the allocated workspace when present. Pass the dispatch "
+                      "credentials to `oh_bros_report_submit`, or ack first and submit with the ack credentials." if native else
                       f"Run `{dispatch['exec_command']}` via background run_command."),
     }
 
@@ -2888,6 +2907,7 @@ def oh_bros_prepare(
         )
         return _err(f"Failed to persist task triage snapshot: {exc}")
 
+    credentials = _native_credentials(task_row)
     if task_row["agent_id"] == "native:self" and brief.access == AccessMode.WRITE:
         try:
             run_row = ledger.get_run(run_id)
@@ -2936,6 +2956,7 @@ def oh_bros_prepare(
             pass
 
     response = _prepare_receipt(task_row, created=True)
+    response.update(credentials)
     response.update(
         alternatives=decision.alternatives,
         degraded=decision.degraded_reason,
@@ -2956,7 +2977,7 @@ def oh_bros_prepare(
         response["cross_run_warning"] = _shorten(cross_run_warnings[:3], 160)
     if dirty_workspace_warning:
         response["dirty_workspace_warning"] = dirty_workspace_warning
-    return cap_mcp_json(response)
+    return _cap_dispatch_receipt(response)
 
 
 def _oh_bros_prepare_impl(*, created_out: list[str], **kwargs: Any) -> str:
@@ -3059,8 +3080,9 @@ def _fit_prepare_dag_payload(payload: dict[str, Any]) -> dict[str, Any]:
     if _json_bytes(trimmed) <= MCP_MAX_BYTES:
         return trimmed
     # Keep identity/ordering metadata; maps and plan_ref are the authoritative references.
+    identity_fields = ("slice_id", "task_id", *_NATIVE_CREDENTIAL_FIELDS)
     trimmed["tasks"] = [
-        {key: value for key, value in task.items() if key in ("slice_id", "task_id", "stage", "depends_on")}
+        {key: value for key, value in task.items() if key in (*identity_fields, "stage", "depends_on")}
         for task in trimmed.get("tasks", [])
         if isinstance(task, dict)
     ]
@@ -3072,13 +3094,19 @@ def _fit_prepare_dag_payload(payload: dict[str, Any]) -> dict[str, Any]:
     trimmed["_truncated"] = True
     trimmed["plan_ref"] = payload["plan_ref"]
     trimmed["tasks"] = [
-        {key: value for key, value in task.items() if key in ("slice_id", "task_id")}
+        {key: value for key, value in task.items() if key in identity_fields}
         for task in trimmed.get("tasks", [])
         if isinstance(task, dict)
     ]
     if _json_bytes(trimmed) <= MCP_MAX_BYTES:
         return trimmed
-    trimmed.pop("tasks", None)
+    grants = {task["task_id"]: _native_credentials(task) for task in trimmed.pop("tasks") if "lease_token" in task}
+    if grants:
+        trimmed["native_credentials"] = grants
+        if _json_bytes(trimmed) > MCP_MAX_BYTES:
+            trimmed.pop("objective", None)
+        if _json_bytes(trimmed) > MCP_MAX_BYTES:
+            raise ValueError("Native dispatch credentials exceed the MCP receipt budget. Prepare a smaller batch.")
     return trimmed
 
 
@@ -3239,7 +3267,8 @@ def oh_bros_prepare_dag(
             task_id = str(receipt["task_id"])
             slice_task_map[stage_id] = task_id
             tasks.append(
-                {"slice_id": stage_id, "task_id": task_id, "goal": stage.goal, "stage": 0, "depends_on": []}
+                {"slice_id": stage_id, "task_id": task_id, "goal": stage.goal, "stage": 0, "depends_on": [],
+                 **_native_credentials(receipt)}
             )
 
         for module in _topological_module_slices(plan.stage1_slices):
@@ -3269,11 +3298,22 @@ def oh_bros_prepare_dag(
                     "goal": module.goal,
                     "stage": 1,
                     "depends_on": depends_on,
+                    **_native_credentials(receipt),
                 }
             )
 
         waves = _plan_waves(plan)
-        plan_ref = paths.runs_dir / run_id / "dag_plan.json"
+        response = _fit_prepare_dag_payload({
+            "ok": True,
+            "run_id": run_id,
+            "plan_ref": str(plan_ref),
+            "objective": objective,
+            "wave_count": plan.wave_count,
+            "max_parallelism": plan.max_parallelism,
+            "waves": waves,
+            "tasks": tasks,
+            "slice_task_map": slice_task_map,
+        })
         write_text_atomic(
             plan_ref,
             json.dumps(
@@ -3302,18 +3342,7 @@ def oh_bros_prepare_dag(
             return _err(f"prepare_dag_failed: {exc}", rollback_incomplete=problems[:10])
         return _err(f"prepare_dag_failed: {exc}")
 
-    response = {
-        "ok": True,
-        "run_id": run_id,
-        "plan_ref": str(plan_ref),
-        "objective": objective,
-        "wave_count": plan.wave_count,
-        "max_parallelism": plan.max_parallelism,
-        "waves": waves,
-        "tasks": tasks,
-        "slice_task_map": slice_task_map,
-    }
-    return cap_mcp_json(_fit_prepare_dag_payload(response))
+    return cap_mcp_json(response)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -5029,6 +5058,7 @@ def oh_bros_decide(
     if adjudications_recorded:
         response["adjudications_recorded"] = adjudications_recorded
     if dec_kind in (DecisionKind.CONTINUE, DecisionKind.REROUTE) and updated["agent_id"].startswith("native:"):
+        response.update(_native_credentials(updated))
         if updated["agent_id"] == "native:self" and brief.access == AccessMode.WRITE:
             meta = paths.runs_dir / run_id / "tasks" / task_id / "native_workspace.json"
             if (dec_kind == DecisionKind.REROUTE or updated.get("prompt_path") != str(meta)
@@ -5063,7 +5093,7 @@ def oh_bros_decide(
             response["added_write_scope"] = list(expand_added)
         if expand_risk is not None:
             response["risk_effective"] = expand_risk.value
-    return cap_mcp_json(response)
+    return _cap_dispatch_receipt(response)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -5191,6 +5221,14 @@ def _verify_self_edits(project_root: Path, files_touched: list[str]) -> dict[str
     return info
 
 
+def _native_replay_receipt(row: dict[str, Any]) -> str:
+    receipt = row.get("report_receipt") or {
+        "ok": True, "task_id": row["task_id"], "state": row["state"],
+        "revision": row["revision"], "attempt": row["attempt"],
+    }
+    return cap_mcp_json({**receipt, "idempotent_replay": True})
+
+
 @mcp.tool()
 @_serialize_task_mutation
 def oh_bros_report_submit(
@@ -5200,6 +5238,9 @@ def oh_bros_report_submit(
     files_touched: list[str] | None = None,
     duration_s: float = 0.0,
     succeeded: bool = True,
+    expected_attempt: int | None = None,
+    expected_revision: int | None = None,
+    lease_token: str | None = None,
 ) -> str:
     """Submit results from a native Antigravity subagent (`native:research|browser|self`) into the
     unified SQLite ledger, telemetry scorecards, and MISSION.md view. Accepts PREPARED or RUNNING native tasks.
@@ -5226,15 +5267,24 @@ def oh_bros_report_submit(
     task_row = ledger.get_task(task_id)
     if task_row is None or task_row["run_id"] != run_id:
         return _err(f"Task '{task_id}' not found in run '{run_id}'.")
-    if not str(task_row["agent_id"]).startswith("native:"):
+    if not lease_token and not str(task_row["agent_id"]).startswith("native:"):
         return _err(
             f"Task '{task_id}' is routed to CLI agent '{task_row['agent_id']}'; only native subagent tasks accept "
             "oh_bros_report_submit (CLI results are observed by `oh-bros exec`)."
         )
-    if task_row["state"] not in (TaskState.PREPARED.value, TaskState.RUNNING.value):
-        return _err(
-            f"Task '{task_id}' is in state '{task_row['state']}'; only prepared or running native tasks accept reports."
+    touched = [str(f) for f in (files_touched or [])]
+    request_sha256 = hashlib.sha256(json.dumps(
+        [run_id, task_id, raw_report, touched, duration, succeeded], separators=(",", ":"),
+    ).encode()).hexdigest()
+    try:
+        replay = ledger.check_native_dispatch(
+            run_id, task_id, lease_token=lease_token, expected_attempt=expected_attempt,
+            expected_revision=expected_revision, payload_sha256=request_sha256,
         )
+    except ConflictError as exc:
+        return _err(str(exc), task_id=task_id, state=task_row["state"], revision=task_row["revision"])
+    if replay is not None:
+        return _native_replay_receipt(replay)
     run_row = ledger.get_run(run_id)
     if run_row is None:
         return _err(f"Run '{run_id}' not found.")
@@ -5248,7 +5298,6 @@ def oh_bros_report_submit(
         else int(task_row["attempt"]) + 1
     )
     report_file = run_dir / "tasks" / task_id / f"a{attempt_num}" / "report.md"
-    touched = [str(f) for f in (files_touched or [])]
 
     self_edit: dict[str, Any] | None = None
     try:
@@ -5458,6 +5507,36 @@ def oh_bros_report_submit(
         observed=observed,
         digest=digest,
     )
+    response: dict[str, Any] = {
+        "ok": True,
+        "task_id": task_id,
+        "state": state.value,
+        "revision": int(task_row["revision"]) + 1,
+        "attempt": attempt_num,
+        "findings_count": len(claimed.findings),
+        "report_ref": str(report_file),
+    }
+    if self_edit is not None:
+        response["self_edit"] = self_edit
+
+    failed_checks_payload: list[dict[str, Any]] = []
+    seen_failed: set[str] = set()
+    for chk in observed.checks:
+        if chk.passed or chk.id in seen_failed:
+            continue
+        seen_failed.add(chk.id)
+        failed_checks_payload.append({"id": chk.id, "rc": chk.exit_code,
+                                      "excerpt": _truncate_utf8(" ".join((chk.excerpt or "").split()), 240)})
+        if len(failed_checks_payload) >= 5:
+            break
+    if failed_checks_payload:
+        response["failed_checks"] = failed_checks_payload
+        for cap in (180, 120, 80, 48):
+            if _json_bytes(response) <= MCP_MAX_BYTES:
+                break
+            for item in failed_checks_payload:
+                item["excerpt"] = _truncate_utf8(str(item["excerpt"]), cap)
+
     # Commit FIRST (state + attempt validated atomically in the ledger TX), then publish report.md,
     # so a rejected/late submission never leaves an orphan artifact behind.
     submit_kwargs = _supported_kwargs(
@@ -5474,7 +5553,12 @@ def oh_bros_report_submit(
         )
     phase_timings_persisted = "phase_timings" in submit_kwargs
     try:
-        updated = ledger.submit_native_result(result, **submit_kwargs)
+        updated = ledger.submit_native_result(
+            result, lease_token=lease_token, expected_attempt=expected_attempt, expected_revision=expected_revision,
+            _request_sha256=request_sha256, _report_receipt=response, **submit_kwargs,
+        )
+        if updated.get("idempotent_replay"):
+            return _native_replay_receipt(updated)
     except ConflictError as exc:
         current = ledger.get_task(task_id) or task_row
         return _err(
@@ -5526,37 +5610,9 @@ def oh_bros_report_submit(
     except OSError:
         pass
 
-    response: dict[str, Any] = {
-        "ok": True,
-        "task_id": task_id,
-        "state": updated["state"],
-        "revision": updated["revision"],
-        "attempt": updated["attempt"],
-        "findings_count": len(claimed.findings),
-        "report_ref": str(report_file),
-    }
-    if report_error:
+    if report_error and lease_token:
         response["report_write_error"] = report_error
-    if self_edit is not None:
-        response["self_edit"] = self_edit
-
-    failed_checks_payload: list[dict[str, Any]] = []
-    seen_failed: set[str] = set()
-    for chk in observed.checks:
-        if chk.passed or chk.id in seen_failed:
-            continue
-        seen_failed.add(chk.id)
-        failed_checks_payload.append({"id": chk.id, "rc": chk.exit_code,
-                                      "excerpt": _truncate_utf8(" ".join((chk.excerpt or "").split()), 240)})
-        if len(failed_checks_payload) >= 5:
-            break
-    if failed_checks_payload:
-        response["failed_checks"] = failed_checks_payload
-        for cap in (180, 120, 80, 48):
-            if _json_bytes(response) <= MCP_MAX_BYTES:
-                break
-            for item in failed_checks_payload:
-                item["excerpt"] = _truncate_utf8(str(item["excerpt"]), cap)
+        ledger.record_native_report_write_error(task_id, lease_token, report_error)
     return cap_mcp_json(response)
 
 
@@ -6042,54 +6098,12 @@ def _integration_watermark(ledger: Ledger, run_id: str) -> tuple[int, str, str, 
     return (max_seq, latest_sha, int_wt, int_branch, int_cnt, int_att_sum)
 
 
-def _release_native_ack_claim(
-    ledger: Ledger, *, run_id: str, task_id: str, claimed_row: dict[str, Any]
-) -> None:
-    """Release a just-acquired native ack lease so a failed post-ack refresh never leaves RUNNING."""
-    expected_rev = int(claimed_row["revision"])
-    claimed_attempt = int(claimed_row["attempt"])
-    slot_id = f"native-{task_id}-{claimed_attempt}"
-    now = utc_now_iso()
-    with ledger._tx(immediate=True) as conn:
-        cur = conn.execute(
-            """
-            UPDATE tasks
-            SET state = ?, revision = revision + 1, updated_at = ?
-            WHERE task_id = ? AND run_id = ? AND state = ? AND revision = ? AND attempt = ?
-            """,
-            (
-                TaskState.PREPARED.value,
-                now,
-                task_id,
-                run_id,
-                TaskState.RUNNING.value,
-                expected_rev,
-                claimed_attempt,
-            ),
-        )
-        if cur.rowcount:
-            conn.execute(
-                "DELETE FROM leases WHERE task_id = ? AND (slot_id = ? OR attempt = ?)",
-                (task_id, slot_id, claimed_attempt),
-            )
-            return
-    current = ledger.get_task(task_id)
-    if current is not None and str(current["state"]) == TaskState.RUNNING.value:
-        try:
-            ledger.record_decision(
-                run_id=run_id,
-                task_id=task_id,
-                expected_revision=int(current["revision"]),
-                decision=DecisionKind.CANCEL,
-                feedback="Cancelled after post-ack native workspace refresh failed",
-            )
-        except (ConflictError, KeyError, ValueError):
-            pass
-
-
 @mcp.tool()
 @_serialize_task_mutation
-def oh_bros_native_ack(run_id: str, task_id: str, note: str = "") -> str:
+def oh_bros_native_ack(
+    run_id: str, task_id: str, note: str = "", expected_attempt: int | None = None,
+    expected_revision: int | None = None, lease_token: str | None = None,
+) -> str:
     """Acknowledge a prepared native subagent task (`PREPARED -> RUNNING`) and acquire/refresh its live lease."""
     if guard_err := _check_recursion_guard():
         return _err(guard_err)
@@ -6108,6 +6122,11 @@ def oh_bros_native_ack(run_id: str, task_id: str, note: str = "") -> str:
         run_row is not None and run_row.get("status") == "cancelled"
     ):
         return _err("ack requires a native task in an active run")
+    try:
+        ledger.check_native_dispatch(run_id, task_id, lease_token=lease_token, expected_attempt=expected_attempt,
+                                     expected_revision=expected_revision)
+    except ConflictError as exc:
+        return _err(str(exc), task_id=task_id, state=task_row["state"], revision=task_row["revision"])
     contract = load_project_contract(Path(run_row["project_root"])) if run_row is not None else ProjectContract()
     was_prepared = str(task_row["state"]) == TaskState.PREPARED.value
     brief = _task_brief_or_none(task_row.get("brief_json"))
@@ -6188,7 +6207,10 @@ def oh_bros_native_ack(run_id: str, task_id: str, note: str = "") -> str:
             needs_write_refresh = False
     initial_attempt = int(task_row["attempt"])
     try:
-        updated = ledger.ack_native_task(run_id, task_id, max_parallel_writers=contract.verification.max_parallel_writers)
+        updated = ledger.ack_native_task(
+            run_id, task_id, max_parallel_writers=contract.verification.max_parallel_writers,
+            lease_token=lease_token, expected_attempt=expected_attempt, expected_revision=expected_revision,
+        )
     except (ConflictError, KeyError, ValueError) as exc:
         return _err(str(exc.args[0]) if isinstance(exc, KeyError) and exc.args else str(exc))
     newly_claimed = was_prepared and int(updated["attempt"]) > initial_attempt
@@ -6196,22 +6218,24 @@ def oh_bros_native_ack(run_id: str, task_id: str, note: str = "") -> str:
         try:
             post_unmet = ledger.get_unmet_dependencies(task_id)
         except sqlite3.Error as exc:
-            _release_native_ack_claim(ledger, run_id=run_id, task_id=task_id, claimed_row=updated)
+            retry_grant = ledger.release_native_ack_claim(run_id, task_id, updated)
             current = ledger.get_task(task_id) or updated
             return _err(
                 f"Failed to verify dependencies after concurrent update: {exc}",
                 task_id=task_id,
                 state=current["state"],
                 revision=current["revision"],
+                **retry_grant,
             )
         if post_unmet:
-            _release_native_ack_claim(ledger, run_id=run_id, task_id=task_id, claimed_row=updated)
+            retry_grant = ledger.release_native_ack_claim(run_id, task_id, updated)
             current = ledger.get_task(task_id) or updated
             return _err(
                 f"Task '{task_id}' has unmet dependencies after concurrent update: {post_unmet}",
                 task_id=task_id,
                 state=current["state"],
                 revision=current["revision"],
+                **retry_grant,
             )
     if needs_write_refresh and pre_wm is not None and newly_claimed:
         # Close the post-refresh-to-ack window while still holding `@_serialize_task_mutation`
@@ -6249,27 +6273,30 @@ def oh_bros_native_ack(run_id: str, task_id: str, note: str = "") -> str:
         except sqlite3.Error as exc:
             post_err = f"failed to verify integration watermark: {exc}"
         if post_unmet_loop:
-            _release_native_ack_claim(ledger, run_id=run_id, task_id=task_id, claimed_row=updated)
+            retry_grant = ledger.release_native_ack_claim(run_id, task_id, updated)
             current = ledger.get_task(task_id) or updated
             return _err(
                 f"Task '{task_id}' has unmet dependencies after concurrent update: {post_unmet_loop}",
                 task_id=task_id,
                 state=current["state"],
                 revision=current["revision"],
+                **retry_grant,
             )
         if post_err is not None:
-            _release_native_ack_claim(ledger, run_id=run_id, task_id=task_id, claimed_row=updated)
+            retry_grant = ledger.release_native_ack_claim(run_id, task_id, updated)
             current = ledger.get_task(task_id) or updated
             return _err(
                 f"Native workspace refresh failed after concurrent upstream integration: {post_err}",
                 task_id=task_id,
                 state=current["state"],
                 revision=current["revision"],
+                **retry_grant,
             )
     payload: dict[str, Any] = {
         "ok": True, "run_id": run_id, "task_id": task_id,
         "state": updated["state"], "revision": updated["revision"], "attempt": updated["attempt"],
     }
+    payload.update(_native_credentials(updated))
     if note:
         payload["note"] = str(note)[:160]
     return cap_mcp_json(payload)

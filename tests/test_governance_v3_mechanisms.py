@@ -316,6 +316,7 @@ def test_native_report_submit_needs_decision_maps_to_needs_decision_state(tmp_pa
         mcp_server.oh_bros_report_submit(
             run_id=RUN, task_id=tid,
             raw_report="## Status\nneeds_decision\n## Summary\nTwo viable designs\n## Open Questions\n- A or B?",
+            lease_token=prep["lease_token"],
         )
     )
     assert sub["ok"] is True and sub["state"] == "needs_decision", sub
@@ -568,6 +569,7 @@ def test_review_pending_after_native_self_write_until_independent_workspace_revi
         mcp_server.oh_bros_report_submit(
             run_id=RUN, task_id=selfp["task_id"], raw_report="## Status\ndone\n## Summary\nBumped VAL",
             files_touched=["src/other.py"],
+            lease_token=selfp["lease_token"],
         )
     )
     assert sub["ok"] is True and sub["state"] == "succeeded", sub

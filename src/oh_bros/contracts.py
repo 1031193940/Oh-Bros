@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import StrEnum
 from typing import Any, Literal
@@ -499,3 +500,111 @@ class TaskExecutionResult(BaseModel):
     observed: ObservedReport
     digest: str = ""
     completed_at: str = Field(default_factory=utc_now_iso)
+
+
+@dataclass
+class NormalizedEvent:
+    kind: str  # session_started | tool_start | tool_end | message | error | final | other
+    session_id: str | None = None
+    text: str | None = None
+    tool_name: str | None = None
+    raw: dict[str, Any] | None = None
+    # Tool-call correlation (L3 shell/read probes): vendor call id and, for shell commands, the exit code.
+    call_id: str | None = None
+    exit_code: int | None = None
+    input_tokens: int | None = None
+    cached_input_tokens: int | None = None
+    output_tokens: int | None = None
+    reasoning_output_tokens: int | None = None
+    cost_usd: float | None = None
+
+
+ThreatModel = Literal["local_trusted_host", "shared_host", "multi_tenant_untrusted"]
+
+DEFAULT_PROTECTED_PATHS = [
+    "uv.lock",
+    "pnpm-lock.yaml",
+    "package-lock.json",
+    "yarn.lock",
+    "Cargo.lock",
+    "poetry.lock",
+    ".github/workflows/**",
+]
+
+
+class PythonHydrationConfig(BaseModel):
+    strategy: Literal["auto", "uv_sync", "none"] = "auto"
+    extra_args: list[str] = Field(default_factory=lambda: ["--frozen"])
+    verify_editable_root: bool = True
+    package_import_name: str | None = None
+
+
+class NodeHydrationConfig(BaseModel):
+    strategy: Literal["auto", "pnpm_offline", "npm_ci", "none"] = "auto"
+    readonly_junction: bool = True
+
+
+class RustHydrationConfig(BaseModel):
+    isolated_target_dir: bool = True
+
+
+class HydrationConfig(BaseModel):
+    mode: Literal["auto", "custom", "none"] = "auto"
+    python: PythonHydrationConfig = Field(default_factory=PythonHydrationConfig)
+    node: NodeHydrationConfig = Field(default_factory=NodeHydrationConfig)
+    rust: RustHydrationConfig = Field(default_factory=RustHydrationConfig)
+    custom_commands: list[str] = Field(default_factory=list)
+
+
+class FrozenCheckSpec(BaseModel):
+    id: str
+    cmd: str
+    frozen_paths: list[str] = Field(default_factory=list)
+    mode: CheckMode | None = None
+    kind: CheckKind | None = None
+
+
+class PathGateSpec(BaseModel):
+    id: str
+    paths: list[str] = Field(default_factory=list)
+    cmd: str
+    frozen_paths: list[str] = Field(default_factory=list)
+    mode: CheckMode | None = None
+    kind: CheckKind | None = None
+
+
+class VerificationConfig(BaseModel):
+    baseline_required: bool = True
+    frozen_checks: list[FrozenCheckSpec] = Field(default_factory=list)
+    path_gates: list[PathGateSpec] = Field(default_factory=list)
+    env_allowlist: list[str] = Field(default_factory=list)
+    require_checks: Literal["medium_high", "all", "none"] = "medium_high"
+    regression_test_paths: list[str] = Field(
+        default_factory=lambda: [
+            "tests/**",
+            "test/**",
+            "**/*_test.py",
+            "**/test_*.py",
+            "**/*.test.*",
+            "**/*.spec.*",
+        ]
+    )
+    max_parallel_writers: int | None = None
+
+
+class ReviewContractConfig(BaseModel):
+    threat_model: ThreatModel = "local_trusted_host"
+    out_of_scope_assumptions: list[str] = Field(default_factory=list)
+
+
+class ProjectContract(BaseModel):
+    version: int = 1
+    hydration: HydrationConfig = Field(default_factory=HydrationConfig)
+    verification: VerificationConfig = Field(default_factory=VerificationConfig)
+    review: ReviewContractConfig = Field(default_factory=ReviewContractConfig)
+    env_files_copy_allowlist: list[str] = Field(default_factory=list)
+    protected_paths: list[str] = Field(default_factory=lambda: list(DEFAULT_PROTECTED_PATHS))
+    snapshot_exclude: list[str] = Field(default_factory=list)
+    max_snapshot_bytes: int | None = None
+    max_snapshot_files: int | None = None
+    source_path: str | None = None

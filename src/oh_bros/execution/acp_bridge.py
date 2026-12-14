@@ -40,7 +40,7 @@ from oh_bros.execution.liveness import sample_process_tree
 from oh_bros.execution.process_tree import ManagedProcess, spawn_managed_process
 from oh_bros.execution.sandbox_policy import SANDBOX_NATIVE, SANDBOX_WORKTREE_UNCONFINED
 from oh_bros.quality.selfcheck_portal import SELFCHECK_REQUEST_NAME, SELFCHECK_RESULT_NAME
-from oh_bros.ui.live_state import LiveActivityTracker
+from oh_bros.storage.live_state import LiveActivityTracker
 from oh_bros.workspace.isolation import is_reparse_or_symlink
 
 logger = logging.getLogger(__name__)

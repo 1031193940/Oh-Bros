@@ -380,6 +380,7 @@ def test_topological_merge_blind_review_apply_rollback_and_native_submit(tmp_pat
             run_id=run_id,
             task_id=rev_nat["task_id"],
             raw_report="## Status\ndone\n## Summary\nInspected src/math_mod.py:1 and src/other.py:1.\nVerdict: pass",
+            lease_token=rev_nat["lease_token"],
         )
     )
     assert rev_sub["ok"] is True
@@ -401,6 +402,7 @@ def test_topological_merge_blind_review_apply_rollback_and_native_submit(tmp_pat
             run_id=run_id,
             task_id=p_nat["task_id"],
             raw_report="## Status\ndone\n## Summary\nNative research found 2 modules.\n## Findings\n- [low][note] src/other.py:1 — clean",
+            lease_token=p_nat["lease_token"],
         )
     )
     assert sub["ok"] is True
@@ -458,6 +460,7 @@ def test_non_git_sha256_preflight_abort_and_rollback(tmp_path: Path, monkeypatch
         mcp_server.oh_bros_report_submit(
             run_id=run_id, task_id=rev_ng["task_id"],
             raw_report="## Status\ndone\n## Summary\nInspected app.txt:1 and new.txt:1.\nVerdict: pass",
+            lease_token=rev_ng["lease_token"],
         )
     )["ok"] is True
 

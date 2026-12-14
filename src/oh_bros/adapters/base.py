@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, NotRequired, Protocol, TypedDict, Unpack
 
-from oh_bros.contracts import AccessMode, AgentRecord, TaskBrief
+from oh_bros.contracts import AccessMode, AgentRecord, NormalizedEvent as NormalizedEvent, TaskBrief
 
 PROTECTED_ENV_PREFIXES = ("OH_BROS_", "DYLD_", "LD_")
 PROTECTED_ENV_KEYS = {
@@ -118,23 +118,6 @@ class InvocationSpec:
     stdin_bytes: bytes
     last_message_file: Path | None = None
     notes: list[str] = field(default_factory=list)
-
-
-@dataclass
-class NormalizedEvent:
-    kind: str  # session_started | tool_start | tool_end | message | error | final | other
-    session_id: str | None = None
-    text: str | None = None
-    tool_name: str | None = None
-    raw: dict[str, Any] | None = None
-    # Tool-call correlation (L3 shell/read probes): vendor call id and, for shell commands, the exit code.
-    call_id: str | None = None
-    exit_code: int | None = None
-    input_tokens: int | None = None
-    cached_input_tokens: int | None = None
-    output_tokens: int | None = None
-    reasoning_output_tokens: int | None = None
-    cost_usd: float | None = None
 
 
 class _InvocationArgs(TypedDict):

@@ -428,7 +428,8 @@ def test_native_submit_review_records_findings_and_ignores_non_review_roles(tmp_
             ]),
             observed=ObservedReport(agent_id="native:research", family="google", cwd=".", exit_code=0,
                                     duration_s=0.1),
-        )
+        ),
+        lease_token=review["lease_token"],
     )
     patterns = _patterns(ledger, repo)
     assert {str(p["pattern_key"]) for p in patterns} == {
@@ -444,7 +445,8 @@ def test_native_submit_review_records_findings_and_ignores_non_review_roles(tmp_
             claimed=ClaimedReport(status="done", findings=[_HIGH]),
             observed=ObservedReport(agent_id="native:research", family="google", cwd=".", exit_code=0,
                                     duration_s=0.1),
-        )
+        ),
+        lease_token=explore["lease_token"],
     )
     assert len(_patterns(ledger, repo)) == 2
 

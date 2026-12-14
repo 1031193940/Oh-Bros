@@ -131,9 +131,9 @@ from oh_bros.routing.ratchet import (
 )
 from oh_bros.routing.router import _native_dsh_file_only
 from oh_bros.storage.artifacts import write_bytes_atomic, write_text_atomic
-from oh_bros.storage.mission_view import build_run_task_risk_meta, update_mission_file
+from oh_bros import ports
 from oh_bros.storage.sqlite_ledger import ConflictError, Ledger, extract_task_author_families
-from oh_bros.ui.live_state import LiveActivityTracker
+from oh_bros.storage.live_state import LiveActivityTracker
 from oh_bros.workspace.context_pack import _extract_check_referenced_files, build_context_pack
 from oh_bros.workspace.hydrate import HydrationResult, hydrate_workspace, resolve_inside
 from oh_bros.workspace.isolation import (
@@ -3338,6 +3338,31 @@ def _finish(
 # ── Main entry point ──────────────────────────────────────────────────────────
 
 
+def _refresh_run_mission(
+    ledger: Ledger, paths: OhBrosPaths, run_dir: Path, run: dict[str, Any],
+    project_root: Path, contract: ProjectContract,
+) -> None:
+    tasks = ledger.list_tasks(run["run_id"])
+    breakers = [b.model_dump() for b in ledger.list_breakers()]
+    policy, _, _ = load_routing_policy_safe(paths)
+    root = project_root if project_root.is_dir() else None
+    if ports.refresh_mission_view is not None:
+        ports.refresh_mission_view(
+            run_dir, run=run, tasks=tasks, breakers=breakers, ledger=ledger,
+            project_root=root, contract=contract, min_lane=policy.min_lane,
+        )
+        return
+    snapshot = dict(
+        run_dir=str(run_dir), run=run, tasks=tasks, breakers=breakers, db_path=str(ledger.db_path),
+        project_root=str(root) if root else None, contract=contract.model_dump(mode="json"),
+        min_lane=policy.min_lane,
+    )
+    subprocess.run(
+        [sys.executable, "-m", "oh_bros.storage.mission_view"],
+        input=json.dumps(snapshot).encode("utf-8"), check=True,
+    )
+
+
 def execute_task(
     task_id: str,
     *,
@@ -6013,24 +6038,7 @@ def _run_claimed_attempt(
                 **common_obs,
             )
             result = finish_attempt(state=final_state, obs=observed, claimed=claimed)
-            all_tasks = ledger.list_tasks(task_row["run_id"])
-            all_breakers = [b.model_dump() for b in ledger.list_breakers()]
-            mission_policy, _, _ = load_routing_policy_safe(paths)
-            risk_meta_map = build_run_task_risk_meta(
-                all_tasks,
-                ledger=ledger,
-                project_root=project_root if project_root.is_dir() else None,
-                contract=contract,
-                min_lane=mission_policy.min_lane,
-                run_dir=run_dir,
-            )
-            update_mission_file(
-                run_dir,
-                run=run_row,
-                tasks=all_tasks,
-                breakers=all_breakers,
-                task_risk_meta=risk_meta_map,
-            )
+            _refresh_run_mission(ledger, paths, run_dir, run_row, project_root, contract)
             return result
 
         # Step 8: Observe -> archive & auto-revert out-of-scope edits -> re-observe clean state!
@@ -6669,24 +6677,7 @@ def _run_claimed_attempt(
             ),
         )
 
-        all_tasks = ledger.list_tasks(task_row["run_id"])
-        all_breakers = [b.model_dump() for b in ledger.list_breakers()]
-        mission_policy, _, _ = load_routing_policy_safe(paths)
-        risk_meta_map = build_run_task_risk_meta(
-            all_tasks,
-            ledger=ledger,
-            project_root=project_root if project_root.is_dir() else None,
-            contract=contract,
-            min_lane=mission_policy.min_lane,
-            run_dir=run_dir,
-        )
-        update_mission_file(
-            run_dir,
-            run=run_row,
-            tasks=all_tasks,
-            breakers=all_breakers,
-            task_risk_meta=risk_meta_map,
-        )
+        _refresh_run_mission(ledger, paths, run_dir, run_row, project_root, contract)
 
         poisoned_workspace = bool(
             ws_obs.reparse_violations
