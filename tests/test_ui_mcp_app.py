@@ -122,6 +122,9 @@ async def test_mcp_wire_contract(env, monkeypatch):
     tools = {tool.name: tool for tool in await mcp_server.mcp.list_tools()}
     app_only = {name for name, tool in tools.items() if (tool.meta or {}).get("ui", {}).get("visibility") == ["app"]}
     assert app_only == set(app_tools.UI_TOOL_NAMES)
+    action_schema = tools["oh_bros_ui_run_action"].input_schema
+    for key in ("expected_state_id", "expected_spec_digest"):
+        assert key in action_schema["properties"] and key not in action_schema["required"]
     assert set(tools) - app_only == CORE_TOOLS | {"oh_bros_dashboard"}  # model-visible surface
     assert all(tools[name].meta == {"ui": {"visibility": ["app"]}} for name in app_only)
     dashboard = tools["oh_bros_dashboard"]
@@ -374,8 +377,10 @@ def test_run_action_preview_confirm_and_execute(env, monkeypatch):
     git("add", ".")
     git("commit", "-qm", "integration")
     git("checkout", "-q", "main")
+    worktree = env.tmp / "integration"
+    git("worktree", "add", str(worktree), "oh-bros/run-a")
     env.ledger.ensure_run("run-a", str(repo), base_commit=base)
-    env.ledger.set_run_integration_info("run-a", branch="oh-bros/run-a")
+    env.ledger.set_run_integration_info("run-a", branch="oh-bros/run-a", worktree=str(worktree))
 
     preview = call("oh_bros_ui_run_action", action="apply_preview", run_id="run-a")
     assert preview["ok"] and preview["workspace_clean"] is True and preview["apply_lock_holder"] is None
@@ -396,12 +401,16 @@ def test_run_action_preview_confirm_and_execute(env, monkeypatch):
                                   confirm=True)["error"]
     recorded = []
     monkeypatch.setattr(svc, "apply_run_to_main",
-                        lambda rid, *, mode, ledger, paths: recorded.append(("apply", rid, mode)) or {"ok": True})
+                        lambda rid, *, mode, ledger, paths, **binding:
+                        recorded.append(("apply", rid, mode, binding)) or {"ok": True})
     monkeypatch.setattr(svc, "rollback_run",
                         lambda rid, *, ledger, paths: recorded.append(("rollback", rid)) or {"ok": True})
-    assert call("oh_bros_ui_run_action", action="apply", run_id="run-a", mode="branch", confirm=True)["ok"]
+    apply = dict(action="apply", run_id="run-a", mode="branch", confirm=True)
+    assert call("oh_bros_ui_run_action", **apply)["error"] == "preview_binding_required"
+    keys = dict(expected_state_id=preview["state_id"], expected_spec_digest=preview["spec_digest"])
+    assert call("oh_bros_ui_run_action", **apply, **keys)["ok"]
     assert call("oh_bros_ui_run_action", action="rollback", run_id="run-a", confirm=True)["ok"]
-    assert recorded == [("apply", "run-a", "branch"), ("rollback", "run-a")]
+    assert recorded == [("apply", "run-a", "branch", {**keys, "require_preview_binding": True}), ("rollback", "run-a")]
 
     leftover = env.paths.default_worktree_root / "oh-bros--t-old-a1"
     leftover.mkdir(parents=True)

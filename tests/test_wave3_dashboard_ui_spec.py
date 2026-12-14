@@ -130,7 +130,8 @@ def test_worktree_poll_cache_and_invalidation(paths, tmp_path, monkeypatch, acti
     walked = [c.args[0] for walk in walks for c in walk.call_args_list if c.args]
     assert not any(Path(p).is_relative_to(root) for p in walked if isinstance(p, (str, Path)))
     probe.assert_not_called()
-    assert service.run_action(action, run_id="cache-run", confirm=True, paths=paths)["ok"]
+    binding = dict(expected_state_id="test-state", expected_spec_digest="test-spec") if action == "apply" else {}
+    assert service.run_action(action, run_id="cache-run", confirm=True, paths=paths, **binding)["ok"]
     probe.reset_mock()
     assert root.is_dir() and count() == (0 if action == "clean_worktrees" else 2)
     assert probe.called
@@ -286,10 +287,12 @@ def test_override_crosses_both_tool_boundaries_only_when_nonblank(paths, tmp_pat
     apply = Mock(return_value={"ok": True})
     monkeypatch.setattr(service, "apply_run_to_main", apply)
     extra = {} if reason is None else {"override_reason": reason}
-    reply = app_tools.oh_bros_ui_run_action("apply", run_id="run-a", confirm=True, **extra)
+    keys = {"expected_state_id": "test-state", "expected_spec_digest": "test-spec"}
+    reply = app_tools.oh_bros_ui_run_action("apply", run_id="run-a", confirm=True, **keys, **extra)
     assert reply.structured_content["ok"]
     apply.assert_called_once()
     kwargs = apply.call_args.kwargs
+    assert {key: kwargs[key] for key in keys} == keys and kwargs["require_preview_binding"] is True
     if reason and reason.strip():
         assert kwargs["override_reason"] == reason
     else:

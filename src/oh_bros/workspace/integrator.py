@@ -6278,6 +6278,12 @@ def _mark_run_applied(
             "ancestor_verified": False, "override_reason": override_reason}
 
 
+def _missing_preview_binding(run_id: str, mode: str) -> dict[str, Any]:
+    return {"ok": False, "error": "preview_binding_required", "retryable": True,
+            "run_id": run_id, "mode": mode, "required": ["expected_state_id", "expected_spec_digest"],
+            "message": "Refresh the apply preview and confirm with expected_state_id and expected_spec_digest."}
+
+
 def apply_run_to_main(
     run_id: str,
     *,
@@ -6286,15 +6292,24 @@ def apply_run_to_main(
     paths: OhBrosPaths | None = None,
     override_reason: str = "",
     mark_applied: bool = False,
+    expected_state_id: str | None = None,
+    expected_spec_digest: str | None = None,
+    require_preview_binding: bool = False,
 ) -> dict[str, Any]:
     """Deliver a branch or patch, or explicitly write integrated changes into the main workspace."""
-    paths = paths or resolve_paths()
     if mode not in ("branch", "patch", "apply"):
-        return {"ok": False, "error": f"Unknown apply mode: {mode}"}
+        return {"ok": False, "error": f"Unknown apply mode: {mode}", "mode": mode}
+    exp_state = expected_state_id.strip() if isinstance(expected_state_id, str) else ""
+    exp_spec = expected_spec_digest.strip() if isinstance(expected_spec_digest, str) else ""
+    binding_active = ((require_preview_binding and not mark_applied)
+                      or expected_state_id is not None or expected_spec_digest is not None)
+    if binding_active and not (exp_state and exp_spec):
+        return _missing_preview_binding(run_id, mode)
+    paths = paths or resolve_paths()
     override = str(override_reason or "").strip()
     with _apply_lock(run_id, ledger) as busy:
         if busy is not None:
-            return busy
+            return {**busy, "mode": mode}
         started = time.monotonic()
         waits = (_latest_predecessor_spans(ledger, run_id, ("integrate",), before_s=started, per_task=False)
                  or _latest_predecessor_spans(ledger, run_id, _TASK_PHASES, before_s=started))
@@ -6332,19 +6347,31 @@ def apply_run_to_main(
                     decision = gate.get("release_gate") or evaluate_release_gate_policy(
                         gate, mode=mode, override_reason=override,
                     )
+                if binding_active:
+                    live_state = gate.get("state_id") if gate is not None else None
+                    live_spec = str(gate.get("spec_digest") or "") if gate is not None else None
+                    stale_fields = [key for key, same in (("state_id", live_state == exp_state),
+                                                          ("spec_digest", live_spec == exp_spec)) if not same]
+                    if stale_fields:
+                        return {"ok": False, "error": "preview_stale", "retryable": True, "run_id": run_id,
+                                "mode": mode, "expected_state_id": exp_state, "expected_spec_digest": exp_spec,
+                                "current_state_id": live_state, "current_spec_digest": live_spec,
+                                "stale_fields": stale_fields, "reasons": ["preview_stale"], "release_gate": decision,
+                                **({"detail": gate_error or ""} if gate is None else {})}
                 if not decision["allowed"]:
                     failures = (gate or {}).get("active_failures") or []
                     reasons = decision["blocking_reasons"]
                     delivery = decision["delivery_gate"]
                     if gate and "base_moved" in reasons:
                         return {**_moved_reply("base_moved", gate["base"], gate["current"],
-                                              str(gate["state_id"]).removeprefix("git:")), "release_gate": decision}
+                                              str(gate["state_id"]).removeprefix("git:")), "mode": mode,
+                                "release_gate": decision}
                     message = (
                         "RiskLevel.HIGH release gate requires current integration proof and "
                         "1 independent passing review family."
                         if delivery["risk_effective_final"] == "high" else "Release gate requirements are unmet."
                     )
-                    return {**decision, "ok": False, "release_gate": decision,
+                    return {**decision, "ok": False, "mode": mode, "release_gate": decision,
                             "error": "integration_verification_failed" if failures or gate_error else "release_gate_blocked",
                             "detail": gate_error or "; ".join(failures)[:600], "active_failures": failures,
                             "reasons": reasons, **delivery, "allowed": False,
@@ -6354,17 +6381,17 @@ def apply_run_to_main(
                     try:
                         ledger.record_apply_override(run_id, reason=override, detail="")
                     except (sqlite3.Error, KeyError, OSError, ValueError) as exc:
-                        return {"ok": False, "error": f"Failed to audit apply override: {exc}"}
+                        return {"ok": False, "mode": mode, "error": f"Failed to audit apply override: {exc}"}
                 try:
                     if run.get("base_commit"):
                         expected_tip: str | None = None
                         if (
-                            mode == "apply"
+                            (mode == "apply" or binding_active)
                             and gate is not None
                             and str(gate.get("state_id") or "").startswith("git:")
                         ):
                             expected_tip = str(gate["state_id"]).removeprefix("git:").strip()
-                        if mode == "apply" and expected_tip is None:
+                        if (mode == "apply" or binding_active) and expected_tip is None:
                             raise ValueError("Missing gate-approved Git integration tip.")
                         result = _apply_git(run, run_dir, mode, ledger, expected_tip=expected_tip)
                     else:
@@ -6390,9 +6417,9 @@ def apply_run_to_main(
                             approved_manifest_files=approved_manifest_files,
                         )
                 except _FileConflict as exc:
-                    return _conflict_reply(run_dir, "apply", exc)
+                    return {**_conflict_reply(run_dir, "apply", exc), "mode": mode}
                 except (KeyError, OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
-                    return {"ok": False, "error": str(exc)}
+                    return {"ok": False, "mode": mode, "error": str(exc)}
                 if mode in ("branch", "patch") and result.get("ok"):
                     if gate is not None:
                         result["verification"] = {"passed": gate["proof_passed"], "proof_ok": gate["proof_ok"],
@@ -6405,7 +6432,7 @@ def apply_run_to_main(
                         result["review"] = {"error": gate_error}
                 if result.get("ok") is True:
                     span["outcome"] = "ok"
-                return {**result, "release_gate": decision}
+                return {**result, "mode": mode, "release_gate": decision}
 
 
 @contextmanager

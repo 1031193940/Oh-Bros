@@ -1101,10 +1101,15 @@ def build_release_gate_view(run_id: str, ledger: Ledger, paths: OhBrosPaths) -> 
             raw = integrator._evaluate_release_gate(run, paths.runs_dir / run_id, ledger)
     except Exception as exc:
         raw = {"strict": True, "active_failures": [f"release_gate_error:{exc}"[:300]]}
+    return _release_gate_view(run, raw)
+
+
+def _release_gate_view(run: dict[str, Any] | None, raw: dict[str, Any]) -> dict[str, Any]:
     decision = raw.get("release_gate") or integrator.evaluate_release_gate_policy(raw)
     return {**decision, "strict": bool(raw.get("strict")), "proof_ok": bool(raw.get("proof_ok")),
             "active_failures": list(raw.get("active_failures") or []), "state_id": raw.get("state_id"),
             "spec_digest": str(raw.get("spec_digest") or ""),
+            "effective_spec_digest": raw.get("effective_spec_digest"),
             "apply_override_reason": str((run or {}).get("apply_override_reason") or "")}
 
 
@@ -1867,23 +1872,41 @@ def apply_preview(run_id: str | None, *, paths: OhBrosPaths) -> dict[str, Any]:
     except (ValueError, TypeError) as exc:
         return {"ok": False, "error": str(exc)}
     ledger = Ledger(paths.db_path)
-    run = ledger.get_run(rid)
-    if run is None:
+    if ledger.get_run(rid) is None:
         return {"ok": False, "error": f"Run '{rid}' not found."}
+    run_dir = paths.runs_dir / rid
+    with integrator._locked_run(rid, ledger, paths) as run:
+        int_wt = Path(run["integration_worktree"]) if run.get("integration_worktree") else None
+        for _ in range(2):
+            try:
+                evidence = integrator.collect_release_gate_evidence(run, run_dir, ledger)
+                gate = _release_gate_view(run, evidence)
+            except Exception as exc:
+                return {"ok": False, "run_id": rid, "error": f"release_gate_error:{exc}"[:300], "release_gate": None}
+            payload = _apply_preview_payload(run, ledger, evidence, gate)
+            post_state = (integrator._integration_state_id(run_dir, int_wt, git=bool(run.get("base_commit")))
+                          if int_wt is not None and int_wt.is_dir() else None)
+            if post_state == gate["state_id"] and "manifest_error:changed_during_gate" not in gate["active_failures"]:
+                return payload
+        return {"ok": False, "error": "preview_conflict", "retryable": True, "run_id": rid,
+                "state_id": post_state, "spec_digest": gate["spec_digest"],
+                "detail": "Integration state changed while building the preview; refresh preview.", "release_gate": None}
+
+
+def _apply_preview_payload(run: dict[str, Any], ledger: Ledger, evidence: dict[str, Any],
+                           gate: dict[str, Any]) -> dict[str, Any]:
     project = Path(run["project_root"])
     branch, base = run.get("integration_branch"), run.get("base_commit")
     holder = ledger.get_apply_lock(project)
     payload: dict[str, Any] = {
-        "ok": True, "run_id": rid, "project_root": str(project), "integration_branch": branch, "base_commit": base,
+        "ok": True, "run_id": run["run_id"], "project_root": str(project), "integration_branch": branch, "base_commit": base,
         "applied_state": run.get("applied_state", "unapplied"), "workspace_clean": None,
         "apply_lock_holder": {"run_id": holder.get("run_id"), "pid": holder.get("pid")} if holder else None,
         "diff_stat": "", "changed_files": [],
-        "release_gate": build_release_gate_view(rid, ledger, paths),
+        "release_gate": gate, "state_id": gate["state_id"], "spec_digest": gate["spec_digest"],
     }
     if not base:
-        manifest = _loads(_read_small(paths.runs_dir / rid / "integration" / "manifest.json"))
-        raw_files = manifest.get("files")
-        files = raw_files if isinstance(raw_files, dict) else {}
+        files = evidence.get("approved_manifest_files") or {}
         payload["changed_files"] = [{"path": rel, "status": str((info or {}).get("op") or "M"),
                                      "file_uri": _file_uri(project, rel)} for rel, info in list(files.items())[:2000]]
         payload["diff_stat"] = f"{len(files)} file(s) in the integrated non-Git snapshot"
@@ -1891,8 +1914,11 @@ def apply_preview(run_id: str | None, *, paths: OhBrosPaths) -> dict[str, Any]:
     try:
         payload["workspace_clean"] = not _git_out(project, ["status", "--porcelain"]).strip()
         if branch:
-            payload["diff_stat"] = _git_out(project, ["diff", "--stat", base, branch])[-20000:]
-            for line in _git_out(project, ["diff", "--name-status", base, branch]).splitlines()[:2000]:
+            # Older runs can have a branch but no worktree. Pin their informational diff too.
+            tip = (str(gate["state_id"]).removeprefix("git:") if gate["state_id"] is not None else
+                   _git_out(project, ["rev-parse", "--verify", f"refs/heads/{branch}^{{commit}}"]).strip())
+            payload["diff_stat"] = _git_out(project, ["diff", "--stat", base, tip, "--"])[-20000:]
+            for line in _git_out(project, ["diff", "--name-status", base, tip, "--"]).splitlines()[:2000]:
                 parts = line.split("\t")
                 if len(parts) >= 2:
                     payload["changed_files"].append(
@@ -1902,13 +1928,6 @@ def apply_preview(run_id: str | None, *, paths: OhBrosPaths) -> dict[str, Any]:
     except Exception as exc:  # e.g. git timeout
         return {**payload, "ok": False, "error": f"{type(exc).__name__}: {exc}"[:400]}
     return payload
-
-
-def _read_small(path: Path) -> str:
-    with suppress(OSError):
-        if path.is_file() and path.stat().st_size <= 16 * _MAX_CONFIG_BYTES:
-            return path.read_text(encoding="utf-8-sig")
-    return ""
 
 
 def clean_worktrees(ledger: Ledger, paths: OhBrosPaths, project_root: str | None = None) -> dict[str, Any]:
@@ -1929,30 +1948,42 @@ def clean_worktrees(ledger: Ledger, paths: OhBrosPaths, project_root: str | None
 
 
 def run_action(action: str, run_id: str | None = None, mode: str = "apply", project_root: str | None = None,
-               confirm: bool = False, override_reason: str = "", *, paths: OhBrosPaths | None = None) -> dict[str, Any]:
-    paths = _paths(paths)
+               confirm: bool = False, override_reason: str = "", expected_state_id: str | None = None,
+               expected_spec_digest: str | None = None, *, require_preview_binding: bool = True,
+               paths: OhBrosPaths | None = None) -> dict[str, Any]:
     if action == "apply_preview":
-        return apply_preview(run_id, paths=paths)
+        return apply_preview(run_id, paths=_paths(paths))
     if action not in ("apply", "rollback", "clean_worktrees"):
         return {"ok": False, "error": f"Unknown action '{action}'. Allowed: apply_preview, apply, rollback, clean_worktrees."}
     if confirm is not True:
         return {"ok": False, "error": "confirm=True required"}
-    ledger = Ledger(paths.db_path)
+    paths = paths or resolve_paths()
     if action == "clean_worktrees":
-        return clean_worktrees(ledger, paths, project_root)
+        ensure_dirs(paths)
+        return clean_worktrees(Ledger(paths.db_path), paths, project_root)
     try:
         rid = _core()._validated_run_id(run_id, paths)
     except (ValueError, TypeError) as exc:
         return {"ok": False, "error": str(exc)}
+    if action == "apply":
+        if mode not in ("apply", "branch", "patch"):
+            return {"ok": False, "mode": mode, "error": f"Invalid mode '{mode}'. Allowed: apply, branch, patch."}
+        if require_preview_binding and not (isinstance(expected_state_id, str) and expected_state_id.strip()
+                                            and isinstance(expected_spec_digest, str) and expected_spec_digest.strip()):
+            return {**integrator._missing_preview_binding(rid, mode), "action": action}
+    ensure_dirs(paths)
+    ledger = Ledger(paths.db_path)
     if ledger.get_run(rid) is None:
         return {"ok": False, "error": f"Run '{rid}' not found."}
     if action == "apply":
-        if mode not in ("apply", "branch", "patch"):
-            return {"ok": False, "error": f"Invalid mode '{mode}'. Allowed: apply, branch, patch."}
         try:
+            extra: dict[str, Any] = {}
             if isinstance(override_reason, str) and override_reason.strip():
-                return apply_run_to_main(rid, mode=mode, ledger=ledger, paths=paths, override_reason=override_reason)
-            return apply_run_to_main(rid, mode=mode, ledger=ledger, paths=paths)
+                extra["override_reason"] = override_reason
+            return apply_run_to_main(
+                rid, mode=mode, ledger=ledger, paths=paths, expected_state_id=expected_state_id,
+                expected_spec_digest=expected_spec_digest, require_preview_binding=require_preview_binding, **extra,
+            )
         finally:
             clear_worktree_summary_cache()
     try:

@@ -170,10 +170,16 @@ def oh_bros_ui_run_action(
     project_root: str | None = None,
     confirm: bool = False,
     override_reason: str = "",
+    expected_state_id: str | None = None,
+    expected_spec_digest: str | None = None,
 ) -> CallToolResult:
-    """[app-only] apply_preview | apply | rollback | clean_worktrees (mutations require confirm=True)."""
+    """[app-only] apply_preview | apply | rollback | clean_worktrees. Mutations require confirm=True.
+    For apply, pass expected_state_id and expected_spec_digest from the preview's state_id and spec_digest.
+    """
     return _run(lambda: svc.run_action(
         action, run_id=run_id, mode=mode, project_root=project_root, confirm=confirm, override_reason=override_reason,
+        expected_state_id=expected_state_id, expected_spec_digest=expected_spec_digest,
+        require_preview_binding=(action == "apply"),
     ), guarded=action in _MUTATING_RUN_ACTIONS)
 
 
