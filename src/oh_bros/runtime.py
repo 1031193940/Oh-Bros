@@ -32,6 +32,8 @@ from typing import Any, Literal, overload
 
 from pydantic import BaseModel, Field, ValidationError
 
+from oh_bros.check_rules import dep_is_write, parse_task_dependency_ids, unmet_transitive_dependencies
+from oh_bros.ports import strip_inline_comment as _strip_inline_comment
 from oh_bros.contracts import (
     AcceptanceCriterion,
     AccessMode,
@@ -384,10 +386,8 @@ def load_runtime_checkpoint_readonly(run_dir: Path) -> dict[str, Any] | None:
 @contextmanager
 def _override_paths_env(
     paths: OhBrosPaths | None,
-    *,
-    mcp_module: Any | None = None,
 ) -> Iterator[None]:
-    """Bind `mcp_server.resolve_paths` and `OH_BROS_*` env vars to exact injected `paths`."""
+    """Bind path lookups in nested preparation services to the injected runtime paths."""
     if paths is None:
         yield
         return
@@ -407,18 +407,13 @@ def _override_paths_env(
     with _PATHS_OVERRIDE_LOCK:
         saved = {key: os.environ.get(key) for key in overrides}
         orig_paths_resolve = paths_mod.resolve_paths
-        orig_mcp_resolve = getattr(mcp_module, "resolve_paths", None) if mcp_module is not None else None
         try:
             for key, value in overrides.items():
                 os.environ[key] = value
             paths_mod.resolve_paths = _bound_resolve_paths
-            if mcp_module is not None and orig_mcp_resolve is not None:
-                mcp_module.resolve_paths = _bound_resolve_paths
             yield
         finally:
             paths_mod.resolve_paths = orig_paths_resolve
-            if mcp_module is not None and orig_mcp_resolve is not None:
-                mcp_module.resolve_paths = orig_mcp_resolve
             for key, old in saved.items():
                 if old is None:
                     os.environ.pop(key, None)
@@ -1216,24 +1211,6 @@ def _observed_paths(observed: ObservedReport) -> list[str]:
         if norm and norm not in paths:
             paths.append(norm)
     return paths
-
-
-def _strip_inline_comment(line: str) -> str:
-    quote: str | None = None
-    escaped = False
-    for index, char in enumerate(line):
-        if quote is not None:
-            if escaped:
-                escaped = False
-            elif char == "\\":
-                escaped = True
-            elif char == quote:
-                quote = None
-        elif char in ("'", '"'):
-            quote = char
-        elif char == "#":
-            return line[:index]
-    return line
 
 
 def _is_build_or_dependency_path(rel: str) -> bool:
@@ -3324,20 +3301,11 @@ class AutonomousDagRuntime:
     def _prepare_plan(
         self, plan: PartitionPlan, *, paths: OhBrosPaths | None = None
     ) -> dict[str, Any]:
-        # Imported lazily so `runtime` stays importable without the MCP server stack.
-        from oh_bros import mcp_server
+        from oh_bros import task_ops
 
-        slices = [module.model_dump(mode="json") for module in plan.stage1_slices]
-        contract_stage = (
-            plan.stage0_contract.model_dump(mode="json") if plan.stage0_contract is not None else None
-        )
-        with _override_paths_env(paths, mcp_module=mcp_server):
-            raw = mcp_server.oh_bros_prepare_dag(
-                plan.run_id,
-                plan.project_root,
-                plan.objective,
-                slices,
-                contract_stage,
+        with _override_paths_env(paths):
+            raw = task_ops.prepare_dag_operation(
+                plan.model_dump(mode="json"), [sid for sid, _ in self._ordered_slices(plan)], paths=paths,
             )
         result = json.loads(raw)
         if not isinstance(result, dict) or not result.get("ok"):
@@ -4268,14 +4236,7 @@ class AutonomousDagRuntime:
     def _requires_integration(row: Mapping[str, Any] | None) -> bool:
         if row is None:
             return False
-        raw_brief = row.get("brief_json")
-        if isinstance(raw_brief, str) and raw_brief.strip():
-            try:
-                return TaskBrief.model_validate_json(raw_brief).access == AccessMode.WRITE
-            except ValueError:
-                pass
-        raw_access = str(row.get("access") or "").strip().lower()
-        return raw_access != AccessMode.READ_ONLY.value
+        return dep_is_write(row) is not False
 
     @classmethod
     def _is_done(cls, row: Mapping[str, Any] | None) -> bool:
@@ -4292,15 +4253,18 @@ class AutonomousDagRuntime:
         rows: Mapping[str, Mapping[str, Any]],
         task_map: Mapping[str, str],
     ) -> bool:
-        row = rows.get(task_map[slice_id])
-        if self._is_accepted(row):
+        task_id = task_map.get(slice_id)
+        if task_id is None or (row := rows.get(task_id)) is None or self._is_accepted(row):
             return False
-        for dependency in dependencies.get(slice_id, []):
-            if dependency not in task_map:
-                return False
-            if not self._is_done(rows.get(task_map[dependency])):
-                return False
-        return True
+        parents, _ = parse_task_dependency_ids(row)
+        if parents is None:
+            return False
+        # The ledger graph is authoritative and may include non-plan ancestors.
+        # A missing plan edge signals a stale slice binding.
+        parent_ids = set(parents)
+        if any(task_map.get(dep) not in parent_ids for dep in dependencies.get(slice_id, ())):
+            return False
+        return not unmet_transitive_dependencies(rows, task_id)
 
     @staticmethod
     def _accept_task(

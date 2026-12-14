@@ -1,0 +1,1342 @@
+"""Run-scoped task preparation and compensation for MCP and the DAG runtime."""
+from __future__ import annotations
+
+import hashlib
+import inspect
+import json
+import os
+import shutil
+import sqlite3
+import threading
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager
+from dataclasses import dataclass
+from functools import wraps
+from pathlib import Path
+from subprocess import SubprocessError
+from typing import Any
+
+from pydantic import ValidationError
+
+from oh_bros.contracts import (
+    AccessMode, AgentRecord, DecisionKind, ModelOption, ModelTier, RiskLevel,
+    TaskBrief, TaskRole, TaskState,
+)
+from oh_bros.discovery.engine import DiscoveryEngine
+from oh_bros.native_verify import prepare_native_write_workspace
+from oh_bros.paths import OhBrosPaths, ensure_dirs, resolve_paths, resolve_worktree_root
+from oh_bros.quality.verifier import merge_effective_checks
+from oh_bros.recursion_guard import _check_recursion_guard
+from oh_bros.routing.lanes import select_lane
+from oh_bros.routing.policy import EFFORT_RANK, RoutingPolicy, load_routing_policy_safe
+from oh_bros.routing.router import Router
+from oh_bros.routing.triage import triage_task_brief
+from oh_bros.runner import _file_mutex
+from oh_bros.storage.artifacts import MCP_MAX_BYTES, cap_mcp_json, write_text_atomic
+from oh_bros.storage.mission_view import (
+    build_run_task_risk_meta, compact_ratchet_events, compute_task_risk_meta,
+    read_task_triage_snapshot, update_mission_file, write_task_triage_snapshot,
+)
+from oh_bros.storage.sqlite_ledger import (
+    ACTIVE_SCOPE_STATES, _CREATED_TASK_SINK, ConflictError, Ledger, ScopeConflictError,
+    normalize_project_root, validate_run_id,
+)
+from oh_bros.workspace.isolation import (
+    WorkspaceSnapshotError, _run_git, detect_git_repo, is_reparse_or_symlink, preflight_snapshot_budget,
+)
+from oh_bros.workspace.project_contract import ProjectContract, load_project_contract
+from oh_bros.workspace.scope_lock import normalize_pattern, scopes_overlap
+
+_TIER_ORDER: tuple[str, ...] = (ModelTier.FLAGSHIP.value, ModelTier.WORKHORSE.value, ModelTier.FAST.value)
+_RISK_RANK: dict[RiskLevel, int] = {
+    RiskLevel.LOW: 0,
+    RiskLevel.MEDIUM: 1,
+    RiskLevel.HIGH: 2,
+    RiskLevel.CRITICAL: 3,
+}
+_NATIVE_CREDENTIAL_FIELDS = ("lease_token", "expected_attempt", "expected_revision")
+
+
+_WHOLE_REPO_SCOPES = frozenset({"", ".", "*", "**", "**/*"})
+
+
+def _unresolved_abs(path: Path | str) -> Path:
+    """Absolute path WITHOUT following symlinks/reparse points (lexical normalization only)."""
+    return Path(os.path.abspath(os.path.expanduser(str(path))))
+
+
+def _has_reparse_component_upto(path: Path, stop: Path) -> bool:
+    """True when `path`, or any parent up to and including `stop`, is a symlink/reparse point."""
+    stop_abs = _unresolved_abs(stop)
+    current = _unresolved_abs(path)
+    while True:
+        if is_reparse_or_symlink(current):
+            return True
+        if current == stop_abs or current.parent == current:
+            return False
+        current = current.parent
+
+
+def _json_bytes(obj: Any) -> int:
+    return len(
+        json.dumps(obj, ensure_ascii=False, separators=(",", ":"), default=str).encode("utf-8", errors="replace")
+    )
+
+
+def _err(message: str, **extra: Any) -> str:
+    return cap_mcp_json({"ok": False, "error": message, **extra})
+
+
+def _supported_kwargs(fn: Callable[..., Any], **kwargs: Any) -> dict[str, Any]:
+    """Keep only keyword arguments that `fn` accepts (staged cross-track rollouts stay compatible)."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return {}
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return dict(kwargs)
+    return {k: v for k, v in kwargs.items() if k in params}
+
+
+def _shorten(value: Any, limit: int = 120) -> Any:
+    """Bound arbitrary JSON-ish values (used for warnings/filter reasons that are not cap-trimmable)."""
+    if isinstance(value, str):
+        return value[:limit]
+    if isinstance(value, list):
+        return [_shorten(v, limit) for v in value[:3]]
+    if isinstance(value, dict):
+        return {str(k)[:40]: _shorten(v, limit) for k, v in list(value.items())[:8]}
+    return value
+
+
+def _same_volume(a: Path, b: Path) -> bool:
+    """True when both paths (or their nearest existing ancestors) live on the same volume."""
+    try:
+        pa, pb = Path(a), Path(b)
+        while not pa.exists() and pa.parent != pa:
+            pa = pa.parent
+        while not pb.exists() and pb.parent != pb:
+            pb = pb.parent
+        return os.stat(pa).st_dev == os.stat(pb).st_dev
+    except OSError:
+        if os.name == "nt":
+            drive_a = os.path.splitdrive(os.path.abspath(a))[0].lower()
+            drive_b = os.path.splitdrive(os.path.abspath(b))[0].lower()
+            return drive_a == drive_b
+        return False
+
+
+def _resolve_exec_command(task_id: str) -> str:
+    return f"oh-bros exec {task_id}"
+
+
+def _native_credentials(row: dict[str, Any]) -> dict[str, Any]:
+    return {key: row[key] for key in _NATIVE_CREDENTIAL_FIELDS if key in row}
+
+
+def _dispatch_fields(row: dict[str, Any]) -> dict[str, Any]:
+    tid = row["task_id"]
+    if not row["agent_id"].startswith("native:"):
+        return {"exec_command": _resolve_exec_command(tid)}
+    fields = {"exec_command": None, "native_invocation_hint": f"[oh-bros task={tid}]"}
+    if row.get("worktree_path"):
+        fields["worktree_path"] = row["worktree_path"]
+    return fields
+
+
+def _prepare_receipt(row: dict[str, Any], *, created: bool) -> dict[str, Any]:
+    dispatch = _dispatch_fields(row)
+    native = dispatch["exec_command"] is None
+    return {
+        "ok": True, "created": created, "run_id": row["run_id"], "task_id": row["task_id"],
+        "revision": row["revision"], "agent": row["agent_id"], "family": row["family"],
+        "executor": "native" if native else "cli", "model": row["model"], "effort": row["effort"],
+        "tier": row["tier"], "provider_channel": row["provider_channel"], **dispatch,
+        "next_step": (f"Invoke `{row['agent_id']}` in the allocated workspace when present. Pass the dispatch "
+                      "credentials to `oh_bros_report_submit`, or ack first and submit with the ack credentials." if native else
+                      f"Run `{dispatch['exec_command']}` via background run_command."),
+    }
+
+
+def _normalize_tier(tier: Any) -> str | None:
+    if tier is None:
+        return None
+    value = str(getattr(tier, "value", tier)).strip().lower()
+    return value if value in _TIER_ORDER else None
+
+
+def _selected_option(agent: AgentRecord, model: str | None, channel: str | None) -> ModelOption | None:
+    options = list(agent.model_options or [])
+    if not options:
+        return None
+    for opt in options:
+        if opt.slug == model and (channel is None or opt.provider_channel == channel):
+            return opt
+    for opt in options:
+        if opt.slug == model:
+            return opt
+    if channel is not None:
+        for opt in options:
+            if opt.provider_channel == channel:
+                return opt
+    return None
+
+
+def _route_meta(decision: Any) -> dict[str, Any]:
+    """Extract provider/channel/account/tier/family from a RouteDecision (tolerates older shapes)."""
+    agent: AgentRecord = decision.selected_agent
+    channel = getattr(decision, "selected_provider_channel", None)
+    opt = _selected_option(agent, decision.selected_model, channel)
+    provider = getattr(decision, "selected_provider", None) or (opt.provider if opt and opt.provider else None)
+    account = getattr(decision, "selected_account_fingerprint", None) or (
+        opt.account_fingerprint if opt else agent.account_fingerprint
+    )
+    if channel is None and opt is not None:
+        channel = opt.provider_channel
+    family = getattr(decision, "selected_family", None) or (opt.family if opt else None) or agent.family
+    tier = _normalize_tier(getattr(decision, "selected_tier", None)) or (opt.tier.value if opt else None)
+    return {"provider": provider, "channel": channel, "account": account, "family": family, "tier": tier}
+
+
+def _has_invalid_write_scope(write_scope: list[str]) -> bool:
+    if not write_scope:
+        return True
+    for entry in write_scope:
+        if not isinstance(entry, str) or not entry.strip():
+            return True
+        norm = normalize_pattern(entry)
+        if norm in _WHOLE_REPO_SCOPES or norm.lstrip("/") in _WHOLE_REPO_SCOPES or not norm.strip("/*"):
+            return True
+    return False
+
+
+def _transitive_dependency_ancestors(tasks: list[dict[str, Any]], depends_on: list[str]) -> set[str]:
+    """All transitive `depends_on` ancestors within a run (cycle-safe)."""
+    parents: dict[str, list[str]] = {}
+    for task in tasks:
+        raw = task.get("depends_on_json")
+        try:
+            parsed = json.loads(raw) if isinstance(raw, (str, bytes, bytearray)) else []
+        except (TypeError, ValueError, RecursionError):
+            parsed = []
+        parents[str(task.get("task_id"))] = [str(dep) for dep in parsed] if isinstance(parsed, list) else []
+    ancestors: set[str] = set()
+    stack = [str(dep) for dep in depends_on]
+    while stack:  # `ancestors` doubles as the visited set, so cycles terminate.
+        dep = stack.pop()
+        if dep in ancestors:
+            continue
+        ancestors.add(dep)
+        stack.extend(parents.get(dep, []))
+    return ancestors
+
+
+def _same_run_scope_conflicts(
+    ledger: Ledger, run_id: str, brief: TaskBrief, *, exclude_task_id: str | None = None
+) -> list[dict[str, Any]]:
+    tasks = ledger.list_tasks(run_id)
+    active = {
+        str(t["task_id"]): t
+        for t in tasks
+        if str(t.get("state")) in ACTIVE_SCOPE_STATES
+        and (exclude_task_id is None or str(t["task_id"]) != exclude_task_id)
+    }
+    if not active:
+        return []
+    leases: dict[str, list[str]] = {}
+    for row in ledger.list_scope_leases(run_id):
+        if str(row["task_id"]) in active:
+            leases.setdefault(str(row["task_id"]), []).append(str(row["pattern"]))
+    dep_set = _transitive_dependency_ancestors(tasks, brief.depends_on)
+    group = (brief.competing_group or "").strip()
+    conflicts: list[dict[str, Any]] = []
+    for hid, pats in leases.items():
+        if hid in dep_set or (group and group == str(active[hid].get("competing_group") or "").strip()):
+            continue
+        if overlaps := scopes_overlap(brief.write_scope, pats):
+            conflicts.append({"task_id": hid, "overlaps": overlaps})
+    return conflicts
+
+
+def _spec_view(brief: TaskBrief) -> dict[str, Any]:
+    """The contract a worker is judged against (handoff/session/routing bookkeeping deliberately excluded)."""
+    view = brief.model_dump(
+        mode="json",
+        include={
+            "goal", "acceptance_criteria", "non_goals", "access", "write_scope", "frozen_paths",
+            "files", "max_changed_lines", "max_changed_files", "max_inner_heal",
+            "allow_dependency_changes", "depends_on", "role", "review_target",
+            "task_profile", "requires_shell", "competing_group", "review_paths",
+            "safety_override_reason",
+        },
+    )
+    # `kind` is optional P0 metadata: a caller that omits it must keep the pre-P0 idempotency view, so
+    # an absent (`None`) kind is stripped instead of serialized. Explicit non-None kinds stay visible
+    # and therefore still participate in reroute spec-change detection.
+    view["acceptance_criteria"] = [
+        {key: value for key, value in criterion.items() if not (key == "kind" and value is None)}
+        for criterion in view.get("acceptance_criteria") or []
+    ]
+    return view
+
+
+def _cleanup_aborted_prepared_task(
+    ledger: Ledger,
+    task_id: str,
+    run_dir: Path,
+    *,
+    runs_root: Path | None = None,
+    errors: list[str] | None = None,
+) -> bool:
+    """Delete an unclaimed PREPARED task row (plus leases/ratchet) and its task artifact directory.
+
+    Returns True only when the SQLite transaction succeeded AND actually deleted exactly one task row.
+    The artifact directory is removed only in that case, so a failed rollback can never destroy task
+    data for a row that still exists. Symlinked `run_dir` / `tasks` / task directories are never
+    followed/deleted (checked on the UNRESOLVED paths before any `resolve()`). `rmtree` failures are
+    appended to `errors` (when supplied) instead of being silently swallowed.
+    """
+    deleted = False
+    try:
+        with ledger._tx(immediate=True) as conn:
+            cur = conn.execute(
+                "DELETE FROM tasks WHERE task_id = ? AND state = ? AND revision = 1 AND attempt = 0",
+                (task_id, TaskState.PREPARED.value),
+            )
+            if cur.rowcount != 1:
+                return False
+            conn.execute("DELETE FROM risk_ratchet WHERE task_id = ?", (task_id,))
+            conn.execute("DELETE FROM scope_leases WHERE task_id = ?", (task_id,))
+            deleted = True
+    except sqlite3.Error:
+        return False
+    if not deleted:
+        return False
+    if runs_root is None:
+        try:
+            runs_root = resolve_paths().runs_dir
+        except (OSError, RuntimeError, ValueError):
+            runs_root = None
+    run_dir_raw = Path(run_dir)
+    tasks_dir = run_dir_raw / "tasks"
+    task_dir = tasks_dir / task_id
+    try:
+        # `triage.json` / native workspace metadata make the directory non-empty: `rmdir()` would leak it.
+        if (
+            not is_reparse_or_symlink(run_dir_raw)
+            and not is_reparse_or_symlink(tasks_dir)
+            and not is_reparse_or_symlink(task_dir)
+            and task_dir.name == task_id
+            and _unresolved_abs(task_dir).parent == _unresolved_abs(tasks_dir)
+            and task_dir.is_dir()
+        ):
+            contained = True
+            if runs_root is not None:
+                contained = _unresolved_abs(run_dir_raw).is_relative_to(_unresolved_abs(runs_root))
+            if contained:
+                try:
+                    shutil.rmtree(task_dir)
+                except OSError as exc:
+                    if errors is not None:
+                        errors.append(f"{task_dir}: task directory removal failed: {exc}")
+    except OSError as exc:
+        if errors is not None:
+            errors.append(f"{task_dir}: task directory cleanup failed: {exc}")
+    return True
+
+
+def _remove_created_native_worktree(
+    worktree_path: object,
+    project_root: Path,
+    paths: OhBrosPaths,
+    *,
+    task_id: str | None = None,
+    worktree_root_for: Callable[..., Path] = resolve_worktree_root,
+    detect_git: Callable[..., Any] = detect_git_repo,
+    git: Callable[..., Any] = _run_git,
+) -> list[str]:
+    """Remove a native worktree allocated by this prepare_dag batch, strictly inside the worktree root.
+
+    Path safety is checked on UNRESOLVED components (symlink/reparse points anywhere from the worktree
+    up to the worktree root are refused). Git-registered worktrees are deregistered via
+    `git worktree remove --force` first; any worktree still present afterwards is reported back to
+    rollback diagnostics instead of being silently ignored.
+    """
+    problems: list[str] = []
+    raw = str(worktree_path or "").strip()
+    if not raw:
+        return problems
+    try:
+        project = _unresolved_abs(Path(project_root).expanduser())
+        worktree_root = _unresolved_abs(worktree_root_for(project, paths=paths).expanduser())
+        worktree = _unresolved_abs(Path(raw).expanduser())
+    except (OSError, RuntimeError, ValueError):
+        return problems
+    if worktree == worktree_root or worktree == project:
+        return problems
+    if not worktree.is_relative_to(worktree_root) or worktree.is_relative_to(project):
+        return problems
+    if task_id is not None and task_id not in worktree.name:
+        return problems
+    if _has_reparse_component_upto(worktree, worktree_root):
+        problems.append(f"{worktree}: refused symlink/reparse-point worktree cleanup")
+        return problems
+
+    if worktree.is_dir():
+        git_failure: str | None = None
+        try:
+            is_git, _, _ = detect_git(project)
+        except (OSError, RuntimeError, ValueError):
+            is_git = False
+        git_removed = False
+        if is_git and (worktree / ".git").exists():
+            try:
+                result = git(project, ["worktree", "remove", "--force", str(worktree)])
+            except (OSError, SubprocessError) as exc:
+                git_failure = f"{worktree}: git worktree remove failed: {exc}"
+            else:
+                if result.returncode == 0 and not worktree.exists():
+                    git_removed = True
+                else:
+                    detail = (result.stderr or result.stdout or "").strip()
+                    git_failure = (
+                        f"{worktree}: git worktree remove failed "
+                        f"(rc={result.returncode}): {detail[:300]}"
+                    )
+        if not git_removed:
+            if worktree.exists():
+                try:
+                    shutil.rmtree(worktree)
+                except OSError as exc:
+                    if git_failure:
+                        problems.append(git_failure)
+                    problems.append(f"{worktree}: fallback removal failed: {exc}")
+                else:
+                    # Git deregistration failed even though the fallback deleted the files: the main repo's
+                    # `.git/worktrees/...` metadata is now stale, so this MUST be surfaced to the caller.
+                    if git_failure:
+                        problems.append(git_failure)
+                    if worktree.exists():
+                        problems.append(f"{worktree}: worktree still present after cleanup")
+            elif git_failure:
+                # `git worktree remove` reported failure but the directory is already gone; the repo may
+                # still hold stale worktree metadata, so preserve the failure diagnostic.
+                problems.append(git_failure)
+
+    # Non-Git native workspaces with hydration or integration snapshots also write a sibling
+    # `<work>.baseline` directory next to `worktree`; clean it up under the same safety checks.
+    sibling_baseline = _unresolved_abs(worktree.parent / f"{worktree.name}.baseline")
+    if (
+        sibling_baseline != worktree_root
+        and sibling_baseline != project
+        and sibling_baseline.is_relative_to(worktree_root)
+        and not sibling_baseline.is_relative_to(project)
+        and (task_id is None or task_id in sibling_baseline.name)
+    ):
+        if _has_reparse_component_upto(sibling_baseline, worktree_root):
+            problems.append(f"{sibling_baseline}: refused symlink/reparse-point baseline cleanup")
+        elif sibling_baseline.is_dir():
+            try:
+                shutil.rmtree(sibling_baseline)
+            except OSError as exc:
+                problems.append(f"{sibling_baseline}: baseline removal failed: {exc}")
+            else:
+                if sibling_baseline.exists():
+                    problems.append(f"{sibling_baseline}: baseline still present after cleanup")
+    return problems
+
+
+def _rollback_created_tasks(
+    ledger: Ledger,
+    created_ids: list[str],
+    *,
+    run_id: str,
+    project_root: Path,
+    paths: OhBrosPaths,
+    cleanup: Callable[..., bool] = _cleanup_aborted_prepared_task,
+    remove_worktree: Callable[..., list[str]] = _remove_created_native_worktree,
+) -> list[str]:
+    """Roll back ONLY tasks created by this call; return `rollback_incomplete` diagnostics.
+
+    The SQLite row is deleted or explicitly cancelled FIRST (so a concurrent claim can never observe a
+    live task with a vanished worktree); only then is its worktree cleaned up. After the conditional
+    delete, live state is always re-read instead of trusting a stale pre-delete snapshot.
+    """
+    problems: list[str] = []
+    seen: set[str] = set()
+    for task_id in reversed(list(created_ids)):
+        if task_id in seen:
+            continue
+        seen.add(task_id)
+        row = ledger.get_task(task_id)
+        if row is None:
+            continue
+        deleted = cleanup(
+            ledger, task_id, paths.runs_dir / run_id, runs_root=paths.runs_dir, errors=problems
+        )
+        remaining = ledger.get_task(task_id)
+        if remaining is not None and str(remaining.get("state")) != TaskState.CANCELLED.value:
+            try:
+                ledger.record_decision(
+                    run_id=run_id,
+                    task_id=task_id,
+                    expected_revision=int(remaining["revision"]),
+                    decision=DecisionKind.CANCEL,
+                    override_reason="prepare_dag_rollback",
+                )
+            except (ConflictError, KeyError, TypeError, ValueError) as exc:
+                problems.append(f"rollback_incomplete: {task_id}: cancel failed: {exc}")
+            remaining = ledger.get_task(task_id)
+            if remaining is not None and str(remaining.get("state")) != TaskState.CANCELLED.value:
+                problems.append(
+                    f"rollback_incomplete: {task_id}: task still active "
+                    f"(state={remaining.get('state')})"
+                )
+        # NEVER delete the worktree of a task that is still active: a concurrent claim may have
+        # advanced it to RUNNING and a revision-conflicted cancel must not destroy its files.
+        still_active = (
+            not deleted
+            and remaining is not None
+            and str(remaining.get("state")) != TaskState.CANCELLED.value
+        )
+        if still_active:
+            continue
+        current = remaining if remaining is not None else row
+        problems.extend(
+            remove_worktree(
+                current.get("worktree_path"),
+                project_root,
+                paths,
+                task_id=task_id,
+            )
+        )
+    return problems
+
+
+def _ensure_replay_triage_snapshot(
+    task_row: dict[str, Any],
+    stored_brief: TaskBrief,
+    *,
+    ledger: Ledger,
+    project_root: Path,
+    policy: RoutingPolicy,
+    run_dir: Path,
+) -> None:
+    """Verify `triage.json` exists on idempotent replay; write it fail-closed if missing."""
+    task_id = str(task_row["task_id"])
+    if read_task_triage_snapshot(run_dir, task_id) is not None:
+        return
+    existing_run = ledger.get_run(str(task_row["run_id"]))
+    contract_root = (
+        Path(existing_run["project_root"]).expanduser().resolve()
+        if existing_run is not None and existing_run.get("project_root")
+        else project_root
+    )
+    triage_root = contract_root if contract_root.is_dir() else None
+    contract = load_project_contract(contract_root)
+    triage = triage_task_brief(stored_brief, project_root=triage_root, contract=contract)
+    risk_static = triage.risk_static
+    for ev in ledger.get_risk_ratchet(task_id):
+        trig = str(ev.get("trigger_id") or "")
+        if trig.startswith(("S", "U")):
+            try:
+                ev_risk = RiskLevel(str(ev.get("new_risk") or "").strip().lower())
+                if _RISK_RANK[ev_risk] > _RISK_RANK[risk_static]:
+                    risk_static = ev_risk
+            except ValueError:
+                pass
+    try:
+        lane_checks, _ = merge_effective_checks(
+            stored_brief.acceptance_criteria,
+            contract,
+            scope_paths=stored_brief.write_scope,
+            include_project_checks=(stored_brief.access == AccessMode.WRITE),
+        )
+        has_checks = any((ac.check or "").strip() for ac in lane_checks)
+    except ValueError:
+        has_checks = any((ac.check or "").strip() for ac in stored_brief.acceptance_criteria) or bool(
+            contract.verification.frozen_checks
+        )
+    lane_plan = select_lane(
+        risk_effective=risk_static,
+        brief=stored_brief.model_copy(update={"risk": risk_static}),
+        has_checks=has_checks,
+        min_lane=policy.min_lane,
+    )
+    write_task_triage_snapshot(
+        run_dir,
+        task_id,
+        {
+            "risk_static": risk_static.value,
+            "lane": lane_plan.lane.value,
+            "has_checks": bool(has_checks),
+            "min_lane": policy.min_lane,
+            "friction_removed": [f.model_dump(mode="json") for f in lane_plan.friction_removed],
+        },
+    )
+
+
+def _fit_prepare_dag_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """Shrink verbose plan prose before `cap_mcp_json` so the authoritative `plan_ref` always survives.
+
+    The full plan (including `slice_task_map` and `waves`) is always written to `<run_dir>/dag_plan.json`.
+    If even the compact receipt exceeds 4 KiB (e.g. a 120-slice DAG), the large maps are dropped and
+    `_truncated` is set, but `plan_ref` is NEVER removed.
+    """
+    if _json_bytes(payload) <= MCP_MAX_BYTES:
+        return payload
+    trimmed = dict(payload)
+    objective = str(trimmed.get("objective") or "")
+    if len(objective) > 240:
+        trimmed["objective"] = objective[:237] + "..."
+    tasks = trimmed.get("tasks")
+    if isinstance(tasks, list):
+        compact: list[dict[str, Any]] = []
+        for task in tasks:
+            if not isinstance(task, dict):
+                continue
+            item = dict(task)
+            goal = str(item.get("goal") or "")
+            if len(goal) > 160:
+                item["goal"] = goal[:157] + "..."
+            compact.append(item)
+        trimmed["tasks"] = compact
+    if _json_bytes(trimmed) <= MCP_MAX_BYTES:
+        return trimmed
+    # Keep identity/ordering metadata; maps and plan_ref are the authoritative references.
+    identity_fields = ("slice_id", "task_id", *_NATIVE_CREDENTIAL_FIELDS)
+    trimmed["tasks"] = [
+        {key: value for key, value in task.items() if key in (*identity_fields, "stage", "depends_on")}
+        for task in trimmed.get("tasks", [])
+        if isinstance(task, dict)
+    ]
+    if _json_bytes(trimmed) <= MCP_MAX_BYTES:
+        return trimmed
+    # 4 KiB cap reached: drop the large maps first, always keep the on-disk plan reference.
+    trimmed.pop("waves", None)
+    trimmed.pop("slice_task_map", None)
+    trimmed["_truncated"] = True
+    trimmed["plan_ref"] = payload["plan_ref"]
+    trimmed["tasks"] = [
+        {key: value for key, value in task.items() if key in identity_fields}
+        for task in trimmed.get("tasks", [])
+        if isinstance(task, dict)
+    ]
+    if _json_bytes(trimmed) <= MCP_MAX_BYTES:
+        return trimmed
+    grants = {task["task_id"]: _native_credentials(task) for task in trimmed.pop("tasks") if "lease_token" in task}
+    if grants:
+        trimmed["native_credentials"] = grants
+        if _json_bytes(trimmed) > MCP_MAX_BYTES:
+            trimmed.pop("objective", None)
+        if _json_bytes(trimmed) > MCP_MAX_BYTES:
+            raise ValueError("Native dispatch credentials exceed the MCP receipt budget. Prepare a smaller batch.")
+    return trimmed
+
+
+def _validated_run_id(run_id: Any, paths: OhBrosPaths) -> str:
+    """Validate `run_id` and prove `runs_dir / run_id` stays strictly inside `runs_dir`."""
+    if not isinstance(run_id, str):
+        raise ValueError("Invalid run_id: must be a string.")
+    rid = validate_run_id(run_id)
+    if not isinstance(rid, str) or not rid:
+        rid = run_id
+    runs_root = paths.runs_dir.resolve()
+    raw_run_dir = paths.runs_dir / rid
+    # A symlink/junction such as `runs/A -> runs/B` resolves to a *different* directory whose
+    # parent is still `runs_root`; fail closed on BOTH the unresolved reparse point and the
+    # resolved basename so the run_id can never alias another run's artifacts.
+    if is_reparse_or_symlink(raw_run_dir):
+        raise ValueError(
+            f"Invalid run_id {run_id!r}: run directory is a symlink/reparse point."
+        )
+    target = raw_run_dir.resolve()
+    if target.parent != runs_root or target.name != rid:
+        raise ValueError(f"Invalid run_id {run_id!r}: resolves outside the Oh-Bros runs directory.")
+    return rid
+
+
+_RUN_PREPARE_LOCKS_GUARD = threading.Lock()
+_RUN_PREPARE_RLOCKS: dict[str, tuple[threading.RLock, int]] = {}
+_RUN_PREPARE_LOCK_DEPTH = threading.local()
+
+
+@contextmanager
+def _run_prepare_lock(run_id: str, paths: OhBrosPaths, *,
+                      mutex: Callable[[Path], AbstractContextManager[Any]] = _file_mutex) -> Iterator[None]:
+    """Shared reentrant per-run lock serializing `oh_bros_prepare` and `oh_bros_prepare_dag`.
+
+    Combines a process-local per-run `threading.RLock` with a cross-process SQLite `_file_mutex`
+    keyed by `prepare-run-<sha256(run_id)>` and tracks per-thread reentrancy depth so nested calls
+    on the same thread (including `oh_bros_prepare_dag -> _oh_bros_prepare_impl -> oh_bros_prepare`
+    even when `oh_bros_prepare` is monkeypatched) never deadlock, while concurrent threads and
+    processes cannot observe or replay a task created by an in-flight/rolling-back DAG batch.
+    """
+    digest = hashlib.sha256(run_id.encode("utf-8")).hexdigest()
+    lock_file = paths.data_dir / "workspace_locks" / f"prepare-run-{digest}.sqlite"
+    lock_key = os.path.normcase(str(lock_file.resolve()))
+    with _RUN_PREPARE_LOCKS_GUARD:
+        entry = _RUN_PREPARE_RLOCKS.get(lock_key)
+        if entry is None:
+            rlock = threading.RLock()
+            _RUN_PREPARE_RLOCKS[lock_key] = (rlock, 1)
+        else:
+            rlock, waiters = entry
+            _RUN_PREPARE_RLOCKS[lock_key] = (rlock, waiters + 1)
+    try:
+        depths: dict[str, int] | None = getattr(_RUN_PREPARE_LOCK_DEPTH, "counts", None)
+        if depths is None:
+            depths = {}
+            _RUN_PREPARE_LOCK_DEPTH.counts = depths
+        with rlock:
+            depth = depths.get(lock_key, 0)
+            if depth > 0:
+                depths[lock_key] = depth + 1
+                try:
+                    yield
+                finally:
+                    depths[lock_key] = depth
+                return
+            with mutex(lock_file):
+                depths[lock_key] = 1
+                try:
+                    yield
+                finally:
+                    depths.pop(lock_key, None)
+    finally:
+        with _RUN_PREPARE_LOCKS_GUARD:
+            current = _RUN_PREPARE_RLOCKS.get(lock_key)
+            if current is not None:
+                cur_lock, waiters = current
+                if waiters <= 1:
+                    _RUN_PREPARE_RLOCKS.pop(lock_key, None)
+                else:
+                    _RUN_PREPARE_RLOCKS[lock_key] = (cur_lock, waiters - 1)
+
+
+def _serialize_run_prepare(fn: Callable[..., str]) -> Callable[..., str]:
+    """Serialize all task/DAG preparations and rollbacks for a given `run_id`."""
+    signature = inspect.signature(fn)
+
+    @wraps(fn)
+    def serialized(*args: Any, **kwargs: Any) -> str:
+        if guard := kwargs.get("_guard", _check_recursion_guard)():
+            return _err(guard)
+        params = signature.bind(*args, **kwargs).arguments
+        paths = params.get("paths") or resolve_paths()
+        try:
+            raw_id = params["run_id"] if "run_id" in params else params["plan"]["run_id"]
+            run_id = _validated_run_id(raw_id, paths)
+        except (ValueError, TypeError) as exc:
+            return _err(str(exc))
+        kwargs["paths"] = paths
+        mutex = kwargs.get("_mutex", _file_mutex)
+        with _run_prepare_lock(run_id, paths, mutex=mutex):
+            if "request_id" in params:
+                key = hashlib.sha256(f"{run_id}\0{params['request_id']}".encode()).hexdigest()
+                with mutex(paths.data_dir / "workspace_locks" / f"request-{key}.sqlite"):
+                    return fn(*args, **kwargs)
+            return fn(*args, **kwargs)
+
+    return serialized
+
+
+
+def _cap_dispatch_receipt(response: dict[str, Any]) -> str:
+    serialized = cap_mcp_json(response)
+    if "lease_token" in response and "lease_token" not in json.loads(serialized):
+        # A large risk/route projection must never truncate the only copy of the dispatch grant.
+        return cap_mcp_json({k: v for k, v in response.items() if k in (
+            "ok", "run_id", "task_id", "created", "decision", "state", "revision", "agent", "executor",
+            "exec_command", "worktree_path", "native_invocation_hint", "lease_token", "expected_attempt",
+            "expected_revision",
+        )})
+    return serialized
+
+
+def _discover(ledger: Ledger, paths: OhBrosPaths) -> list[AgentRecord]:
+    return DiscoveryEngine(ledger, paths=paths).discover(mode="quick")
+
+
+@dataclass(frozen=True)
+class PrepareServices:
+    """Entry-specific caches, targeted review packaging and dispatch receipt formatting."""
+    detect_git: Callable[[Path], tuple[bool, Path | None, str | None]] = detect_git_repo
+    contract: Callable[[Path], ProjectContract] = load_project_contract
+    discover: Callable[[Ledger, OhBrosPaths], list[AgentRecord]] = _discover
+    review: Callable[..., str | tuple[TaskBrief, dict[str, Any]]] | None = None
+    triage: Callable[..., Any] = triage_task_brief
+    write_triage: Callable[..., Path | None] = write_task_triage_snapshot
+    native_workspace: Callable[..., Any] = prepare_native_write_workspace
+    cleanup: Callable[..., bool] = _cleanup_aborted_prepared_task
+    same_volume: Callable[[Path, Path], bool] = _same_volume
+    cap_receipt: Callable[[dict[str, Any]], str] = _cap_dispatch_receipt
+
+
+@_serialize_run_prepare
+def prepare_task_operation(
+    run_id: str, request_id: str, project_root: str, brief: TaskBrief, *, run_objective: str = "",
+    review_mode: str = "auto", allow_deferred_integration: bool = False,
+    paths: OhBrosPaths | None = None, services: PrepareServices = PrepareServices(),
+    _guard: Callable[[], str | None] = _check_recursion_guard,
+    _mutex: Callable[[Path], AbstractContextManager[Any]] = _file_mutex,
+) -> str:
+    """Prepare a validated brief, including idempotent replay and native dispatch grants."""
+    assert paths is not None
+    role_enum, access_enum = brief.role, brief.access
+    review_target, tier_value = brief.review_target, brief.tier
+    ensure_dirs(paths)
+    ledger = Ledger(paths.db_path)
+    existing = ledger.find_task_by_request(run_id, request_id)
+    policy, _, policy_err = load_routing_policy_safe(paths)
+    if existing is None and policy_err:
+        return _err(policy_err)
+
+    try:
+        proj = Path(project_root).expanduser().resolve()
+    except (OSError, RuntimeError, ValueError) as exc:
+        return _err(f"Invalid project_root: {exc}")
+    is_git, git_toplevel, base_commit = (False, None, None) if existing else services.detect_git(proj)
+
+    blind_pack_ref: str | None = None
+
+    try:
+        stored = TaskBrief.model_validate_json(existing["brief_json"]) if existing else None
+    except ValidationError as exc:
+        return _err(f"Invalid stored brief: {exc}")
+    if stored and role_enum == TaskRole.VERIFY_REVIEW and review_target:
+        brief = brief.model_copy(update={
+            "upstream_refs": list(stored.upstream_refs),
+            "exclude_families": list(dict.fromkeys([*stored.exclude_families, *brief.exclude_families])),
+        })
+
+    if existing and stored:
+        if (
+            existing["revision"] == 1
+            and stored.model_dump(mode="json", exclude={"summary"}) != brief.model_dump(mode="json", exclude={"summary"})
+        ) or _spec_view(stored) != _spec_view(brief):
+            return _err(f"Idempotency conflict: request_id '{request_id}' already exists with a different brief.")
+        # A replay is only valid when the caller is in the SAME project the run is bound to.
+        # Project B replaying Project A's `(run_id, request_id)` must never receive A's task ID
+        # or worktree (which would let B's worker edit A's isolated workspace).
+        bound_run = ledger.get_run(run_id)
+        if bound_run is not None:
+            try:
+                bound_root = normalize_project_root(str(bound_run["project_root"]))
+                requested_root = normalize_project_root(str(proj))
+            except (OSError, RuntimeError, TypeError, ValueError) as exc:
+                return _err(f"project_root_mismatch: {exc}")
+            if bound_root != requested_root:
+                return _err(
+                    f"project_root_mismatch: run '{run_id}' is bound to "
+                    f"{bound_run['project_root']!r}, not {project_root!r}."
+                )
+        if (existing["agent_id"] == "native:self" and stored.access == AccessMode.WRITE
+                and existing["prompt_path"] and not existing["worktree_path"]):
+            return _err("Native workspace preparation is incomplete; use continue to retry.",
+                        task_id=existing["task_id"], revision=existing["revision"])
+        try:
+            _ensure_replay_triage_snapshot(
+                existing,
+                stored,
+                ledger=ledger,
+                project_root=proj,
+                policy=policy,
+                run_dir=paths.runs_dir / run_id,
+            )
+        except OSError as exc:
+            return _err(
+                f"Failed to persist task triage snapshot: {exc}",
+                task_id=existing["task_id"],
+                revision=existing["revision"],
+            )
+        existing_receipt = _prepare_receipt(existing, created=False)
+        if stored.role == TaskRole.VERIFY_REVIEW and stored.review_target:
+            existing_receipt["review_pack_mode"] = (
+                "delta"
+                if any("blind-delta-" in str(ref) for ref in stored.upstream_refs)
+                else "full"
+            )
+        existing_receipt.update(
+            compute_task_risk_meta(
+                existing,
+                ledger=ledger,
+                project_root=proj if proj.is_dir() else None,
+                min_lane=policy.min_lane,
+                run_dir=paths.runs_dir / run_id,
+            )
+        )
+        return cap_mcp_json(existing_receipt)
+
+    safety_override = (brief.safety_override_reason or "").strip()
+
+    # Gate 1 (after idempotency): same-run write_scope overlap check (preserves write_scope_conflict precedence)
+    if brief.access == AccessMode.WRITE:
+        if pre_conflicts := _same_run_scope_conflicts(ledger, run_id, brief):
+            return cap_mcp_json({
+                "ok": False, "error": "write_scope_conflict",
+                "message": f"write_scope overlaps active write task(s) without `depends_on`: {pre_conflicts}"[:600],
+                "conflicts": _shorten(pre_conflicts, 160),
+            })
+
+    # Gate 2: normalized whole-repo write_scope ban (safety_override_reason only; routing override_reason never bypasses)
+    if brief.access == AccessMode.WRITE and not safety_override and _has_invalid_write_scope(brief.write_scope):
+        return _err("invalid_write_scope", detail="Write tasks require a scoped non-empty write_scope.")
+
+    existing_run = ledger.get_run(run_id)
+    desired_run_objective = str(run_objective or "").strip() or brief.goal
+    # Never mutate runs.objective before project-root ownership and every prepare gate has passed:
+    # a rejected prepare must leave the run row byte-for-byte untouched. The blank-objective
+    # backfill happens only after `ledger.prepare_task` succeeds.
+    contract_root = (
+        Path(existing_run["project_root"]).expanduser().resolve()
+        if existing_run is not None and existing_run.get("project_root")
+        else proj
+    )
+    contract = services.contract(contract_root)
+
+    # Gate 3: global No-Check-No-Write policy (contract require_checks: medium_high | all | none)
+    if brief.access == AccessMode.WRITE and not safety_override:
+        req_policy = contract.verification.require_checks
+        if req_policy == "all" or (
+            req_policy == "medium_high"
+            and brief.risk in (RiskLevel.MEDIUM, RiskLevel.HIGH, RiskLevel.CRITICAL)
+        ):
+            try:
+                merged_checks, _ = merge_effective_checks(
+                    brief.acceptance_criteria, contract, scope_paths=brief.write_scope, include_project_checks=True)
+            except ValueError as exc:
+                return _err(str(exc))
+            if not any((ac.check or "").strip() for ac in merged_checks):
+                return _err("missing_verification_checks",
+                            detail="Write tasks require at least one executable verification check.")
+
+    review_info: dict[str, Any] = {}
+    if role_enum == TaskRole.VERIFY_REVIEW and review_target:
+        if services.review is None:
+            return _err("Targeted review preparation requires a review pack provider.")
+        reviewed = services.review(run_id, review_target, brief, contract_root, contract, ledger, paths,
+                                   existing_run, base_commit, proj, review_mode, allow_deferred_integration)
+        if isinstance(reviewed, str):
+            return reviewed
+        brief, review_info = reviewed
+        blind_pack_ref = review_info["blind_review_pack"]
+
+    # Phase 2 static pre-triage (S1-S7) & decoupled process-lane selection
+    triage_root = contract_root if contract_root.is_dir() else None
+    triage = services.triage(brief, project_root=triage_root, contract=contract)
+    risk_effective = triage.risk_static
+    if brief.risk == RiskLevel.CRITICAL or risk_effective == RiskLevel.CRITICAL:
+        if tier_value is not None and tier_value not in ("auto", ModelTier.FLAGSHIP.value):
+            return _err(
+                f"RiskLevel.CRITICAL cannot be downgraded to tier '{tier_value}'; "
+                "flagship tier with xhigh effort is strictly required."
+            )
+        if (
+            brief.effort is not None
+            and brief.effort.strip().lower() not in ("", "default")
+            and EFFORT_RANK.get(brief.effort.strip().lower(), -1) < EFFORT_RANK["xhigh"]
+        ):
+            return _err(
+                f"RiskLevel.CRITICAL cannot be downgraded to effort '{brief.effort}'; "
+                "flagship tier with xhigh effort is strictly required."
+            )
+
+    try:
+        lane_checks, _ = merge_effective_checks(
+            brief.acceptance_criteria,
+            contract,
+            scope_paths=brief.write_scope,
+            include_project_checks=(brief.access == AccessMode.WRITE),
+        )
+    except ValueError as exc:
+        return _err(str(exc))
+    has_effective_checks = any((ac.check or "").strip() for ac in lane_checks)
+    routed_brief = brief.model_copy(update={"risk": risk_effective})
+    lane_plan = select_lane(
+        risk_effective=risk_effective,
+        brief=routed_brief,
+        has_checks=has_effective_checks,
+        min_lane=policy.min_lane,
+    )
+
+    agents = services.discover(ledger, paths)
+    decision = Router(ledger, paths=paths).route(routed_brief, agents)
+    if decision.selected_agent is None:
+        return _err(
+            decision.degraded_reason or "No eligible agent available.",
+            filtered_out=_shorten(dict(list((decision.filtered_out or {}).items())[:8]), 100),
+        )
+
+    chosen = decision.selected_agent
+    meta = _route_meta(decision)
+    if brief.risk == RiskLevel.CRITICAL or risk_effective == RiskLevel.CRITICAL:
+        sel_tier = _normalize_tier(meta.get("tier"))
+        sel_effort = str(decision.selected_effort or "").strip().lower()
+        if sel_tier != ModelTier.FLAGSHIP.value or EFFORT_RANK.get(sel_effort, -1) < EFFORT_RANK["xhigh"]:
+            return _err(
+                f"RiskLevel.CRITICAL requires flagship + >=xhigh (routed tier={sel_tier!r}, effort={sel_effort!r})."
+            )
+
+    if existing_run is not None:
+        snap_is_git, _, snap_head = services.detect_git(contract_root)
+        stored_base = existing_run.get("base_commit")
+        snap_base: str | None = str(stored_base) if stored_base else snap_head
+    else:
+        snap_is_git, snap_base = is_git, base_commit
+
+    if not (snap_is_git and snap_base) and access_enum == AccessMode.WRITE:
+        snap_contract = services.contract(contract_root)
+        has_baseline = (paths.runs_dir / run_id / "baseline_snapshot").is_dir()
+        wt_copies = 1 if chosen.agent_id == "native:self" else 2
+        try:
+            wt_root = resolve_worktree_root(contract_root, paths=paths)
+            if services.same_volume(paths.runs_dir, wt_root):
+                preflight_snapshot_budget(
+                    contract_root,
+                    wt_root,
+                    extra_excludes=snap_contract.snapshot_exclude,
+                    max_bytes=snap_contract.max_snapshot_bytes,
+                    max_files=snap_contract.max_snapshot_files,
+                    copies=(0 if has_baseline else 1) + wt_copies,
+                )
+            else:
+                if not has_baseline:
+                    preflight_snapshot_budget(
+                        contract_root,
+                        paths.runs_dir,
+                        extra_excludes=snap_contract.snapshot_exclude,
+                        max_bytes=snap_contract.max_snapshot_bytes,
+                        max_files=snap_contract.max_snapshot_files,
+                        copies=1,
+                    )
+                preflight_snapshot_budget(
+                    contract_root,
+                    wt_root,
+                    extra_excludes=snap_contract.snapshot_exclude,
+                    max_bytes=snap_contract.max_snapshot_bytes,
+                    max_files=snap_contract.max_snapshot_files,
+                    copies=wt_copies,
+                )
+        except WorkspaceSnapshotError as exc:
+            return _err(str(exc))
+
+    cross_run_warnings: list[Any] = []
+    if access_enum == AccessMode.WRITE and hasattr(ledger, "find_cross_run_scope_overlaps"):
+        try:
+            cross_run_warnings = list(
+                ledger.find_cross_run_scope_overlaps(
+                    run_id=run_id, project_root=proj, write_scope=brief.write_scope
+                )
+            )
+        except Exception:  # warnings must never block isolated preparation
+            cross_run_warnings = []
+
+    dirty_workspace_warning: str | None = None
+    if is_git and git_toplevel is not None and review_target != "workspace_diff":
+        try:
+            st = _run_git(git_toplevel, ["status", "--porcelain=v1", "--untracked-files=normal"])
+            dirty_lines = [line for line in (st.stdout or "").splitlines() if line.strip()]
+            if dirty_lines:
+                dirty_workspace_warning = (
+                    f"Main Git workspace has {len(dirty_lines)} uncommitted change(s); "
+                    "isolated worktrees branch from HEAD and will not include uncommitted edits."
+                )
+        except Exception:
+            dirty_workspace_warning = None
+
+    try:
+        task_row, created_new = ledger.prepare_task(
+            run_id=run_id,
+            request_id=request_id,
+            project_root=str(proj),
+            brief=brief,
+            agent_id=chosen.agent_id,
+            family=meta["family"] or chosen.family,
+            model=decision.selected_model,
+            effort=decision.selected_effort,
+            base_commit=base_commit,
+            **_supported_kwargs(
+                ledger.prepare_task,
+                objective=desired_run_objective,
+                provider=meta["provider"],
+                provider_channel=meta["channel"],
+                account_fingerprint=meta["account"],
+                tier=meta["tier"],
+                _native_tasks_dir=(paths.runs_dir / run_id / "tasks"
+                                   if chosen.agent_id == "native:self" and access_enum == AccessMode.WRITE else None),
+            ),
+        )
+    except ScopeConflictError as exc:
+        return cap_mcp_json(
+            {
+                "ok": False,
+                "error": "write_scope_conflict",
+                "message": str(exc)[:600],
+                "conflicts": _shorten(exc.conflicts, 160),
+            }
+        )
+    except (ConflictError, ValueError, KeyError) as exc:
+        return _err(str(exc))
+
+    if desired_run_objective:
+        # Post-gate/post-commit best-effort backfill: an existing run row -- or a `workspace_diff`
+        # run row created by the pre-gate above -- can still carry a blank objective because
+        # `prepare_task` only seeds a brand-new run. `set_run_objective` preserves a non-empty
+        # objective, so this can never overwrite a run-level goal.
+        try:
+            ledger.set_run_objective(run_id, desired_run_objective)
+        except (KeyError, TypeError, ValueError, sqlite3.Error):
+            pass
+
+    if not created_new:
+        try:
+            _ensure_replay_triage_snapshot(
+                task_row,
+                brief,
+                ledger=ledger,
+                project_root=proj,
+                policy=policy,
+                run_dir=paths.runs_dir / run_id,
+            )
+        except OSError as exc:
+            return _err(
+                f"Failed to persist task triage snapshot: {exc}",
+                task_id=task_row["task_id"],
+                revision=task_row["revision"],
+            )
+        replay_receipt = _prepare_receipt(task_row, created=False)
+        replay_receipt.update(
+            compute_task_risk_meta(
+                task_row,
+                ledger=ledger,
+                project_root=triage_root,
+                contract=contract,
+                min_lane=policy.min_lane,
+                run_dir=paths.runs_dir / run_id,
+            )
+        )
+        return cap_mcp_json(replay_receipt)
+
+    try:
+        running_risk = triage.caller_risk
+        for sig in sorted(
+            (s for s in triage.signals if _RISK_RANK[s.risk] > _RISK_RANK[triage.caller_risk]),
+            key=lambda s: _RISK_RANK[s.risk],
+        ):
+            ledger.append_risk_ratchet(
+                run_id,
+                task_row["task_id"],
+                sig.signal_id,
+                running_risk.value,
+                sig.risk.value,
+                sig.evidence,
+                sig.reason,
+            )
+            if _RISK_RANK[sig.risk] > _RISK_RANK[running_risk]:
+                running_risk = sig.risk
+    except Exception as exc:  # post-commit writes must not strand a PREPARED row/scope lease
+        task_id = str(task_row["task_id"])
+        cleanup_errors: list[str] = []
+        deleted = services.cleanup(
+            ledger,
+            task_id,
+            paths.runs_dir / run_id,
+            runs_root=paths.runs_dir,
+            errors=cleanup_errors,
+        )
+        if not deleted:
+            # The row was claimed between commit and rollback (CLI `exec` won the race):
+            # `_cleanup_aborted_prepared_task` correctly refuses to delete it. Cancel it explicitly
+            # so a ratchet failure can never leave a RUNNING/PREPARED task holding the scope lease.
+            remaining = ledger.get_task(task_id)
+            if remaining is not None and str(remaining.get("state")) != TaskState.CANCELLED.value:
+                try:
+                    ledger.record_decision(
+                        run_id=run_id,
+                        task_id=task_id,
+                        expected_revision=int(remaining["revision"]),
+                        decision=DecisionKind.CANCEL,
+                        override_reason="prepare_ratchet_rollback",
+                    )
+                except (ConflictError, KeyError, TypeError, ValueError) as cancel_exc:
+                    return _err(
+                        f"Failed to persist risk ratchet: {exc}; rollback_incomplete: "
+                        f"{task_id}: cancel failed: {cancel_exc}"
+                    )
+                remaining = ledger.get_task(task_id)
+                if remaining is not None and str(remaining.get("state")) != TaskState.CANCELLED.value:
+                    return _err(
+                        f"Failed to persist risk ratchet: {exc}; rollback_incomplete: "
+                        f"{task_id}: task still active (state={remaining.get('state')})"
+                    )
+        detail = f" ({'; '.join(cleanup_errors)})" if cleanup_errors else ""
+        return _err(f"Failed to persist risk ratchet: {exc}{detail}")
+
+    friction_removed_dump = [f.model_dump(mode="json") for f in lane_plan.friction_removed]
+    try:
+        services.write_triage(
+            paths.runs_dir / run_id,
+            str(task_row["task_id"]),
+            {
+                "risk_static": triage.risk_static.value,
+                "lane": lane_plan.lane.value,
+                "has_checks": bool(has_effective_checks),
+                "min_lane": policy.min_lane,
+                "friction_removed": friction_removed_dump,
+            },
+        )
+    except OSError as exc:
+        services.cleanup(
+            ledger, str(task_row["task_id"]), paths.runs_dir / run_id, runs_root=paths.runs_dir
+        )
+        return _err(f"Failed to persist task triage snapshot: {exc}")
+
+    credentials = _native_credentials(task_row)
+    if task_row["agent_id"] == "native:self" and brief.access == AccessMode.WRITE:
+        try:
+            run_row = ledger.get_run(run_id)
+            if run_row is None:
+                raise RuntimeError(f"Run '{run_id}' not found")
+            task_row = services.native_workspace(task_row, run_row, brief, ledger=ledger, paths=paths)
+        except (sqlite3.Error, ValueError, OSError, RuntimeError, SubprocessError) as exc:
+            # A failed native workspace setup must not strand a PREPARED row or its write-scope leases.
+            services.cleanup(
+                ledger, str(task_row["task_id"]), paths.runs_dir / run_id, runs_root=paths.runs_dir
+            )
+            return _err(f"Native workspace preparation failed: {exc}")
+
+    persisted_ratchet = ledger.get_risk_ratchet(task_row["task_id"])
+    effective_risk_str = ledger.get_effective_risk(task_row["task_id"], default_risk=triage.risk_static.value)
+    whitebox_meta: dict[str, Any] = {
+        "lane": lane_plan.lane.value,
+        "risk_static": triage.risk_static.value,
+        "risk_effective": effective_risk_str,
+        "ratchet_events": compact_ratchet_events(persisted_ratchet),
+        "friction_removed": friction_removed_dump,
+    }
+
+    run_row_now = ledger.get_run(run_id)
+    if run_row_now is not None:
+        try:
+            all_tasks = ledger.list_tasks(run_id)
+            risk_meta_map = build_run_task_risk_meta(
+                all_tasks,
+                ledger=ledger,
+                project_root=triage_root,
+                contract=contract,
+                min_lane=policy.min_lane,
+                run_dir=paths.runs_dir / run_id,
+            )
+            risk_meta_map[str(task_row["task_id"])] = whitebox_meta
+            active_breakers = [b.model_dump() for b in ledger.list_breakers() if b.state.value != "closed"]
+            update_mission_file(
+                paths.runs_dir / run_id,
+                run=run_row_now,
+                tasks=all_tasks,
+                breakers=active_breakers,
+                task_risk_meta=risk_meta_map,
+            )
+        except OSError:
+            pass
+
+    response = _prepare_receipt(task_row, created=True)
+    response.update(credentials)
+    response.update(
+        alternatives=decision.alternatives,
+        degraded=decision.degraded_reason,
+        blind_review_pack=blind_pack_ref,
+        **whitebox_meta,
+    )
+    if decision.policy_override:
+        response["policy_override"] = True
+    response.update(review_info)
+    if cross_run_warnings:
+        response["cross_run_warning"] = _shorten(cross_run_warnings[:3], 160)
+    if dirty_workspace_warning:
+        response["dirty_workspace_warning"] = dirty_workspace_warning
+    return services.cap_receipt(response)
+
+
+@_serialize_run_prepare
+def prepare_dag_operation(
+    plan: dict[str, Any], slice_order: list[str], *, paths: OhBrosPaths | None = None,
+    prepare: Callable[..., str] | None = None,
+    rollback: Callable[..., list[str]] = _rollback_created_tasks,
+    _guard: Callable[[], str | None] = _check_recursion_guard,
+    _mutex: Callable[[Path], AbstractContextManager[Any]] = _file_mutex,
+) -> str:
+    """Materialize a validated partition under one lock, including publication and rollback."""
+    assert paths is not None
+    run_id, project_root, objective = plan["run_id"], plan["project_root"], plan["objective"]
+    ledger = Ledger(paths.db_path)
+    existing_run = ledger.get_run(run_id)
+    try:
+        root = Path(project_root).expanduser().resolve()
+        if existing_run and normalize_project_root(existing_run["project_root"]) != normalize_project_root(project_root):
+            return _err(f"project_root_mismatch: run '{run_id}' is bound to {existing_run['project_root']!r}.")
+    except (TypeError, ValueError, OSError, RuntimeError) as exc:
+        return _err(f"invalid_project_root: {exc}")
+
+    stage = plan.get("stage0_contract")
+    modules = {module["slice_id"]: module for module in plan["stage1_slices"]}
+    for sid, module in modules.items():
+        if module["access"] == AccessMode.WRITE and _has_invalid_write_scope(module["write_scope"]):
+            return _err(f"prepare_dag_failed: invalid_write_scope: {sid}")
+    specs = ({stage["slice_id"]: stage} if stage else {}) | modules
+    created: list[str] = []
+    task_map: dict[str, str] = {}
+    tasks = []
+    levels: dict[str, int] = {}
+    plan_ref = paths.runs_dir / run_id / "dag_plan.json"
+    token = _CREATED_TASK_SINK.set(created)
+    try:
+        for sid in slice_order:
+            spec = specs[sid]
+            parents = spec.get("depends_on", [])
+            depends_on = [task_map[parent] for parent in parents]
+            levels[sid] = max((levels[parent] + 1 for parent in parents), default=0)
+            kwargs = dict(run_id=run_id, project_root=project_root, run_objective=objective, request_id=sid,
+                          goal=spec["goal"], summary=spec["summary"], risk=spec["risk"], depends_on=depends_on,
+                          acceptance_criteria=spec["acceptance_criteria"])
+            if stage is not None and spec is stage:
+                kwargs.update(role=TaskRole.IMPLEMENT.value, access=AccessMode.WRITE.value,
+                              write_scope=spec["contract_paths"])
+            else:
+                kwargs.update({key: spec[key] for key in ("role", "access", "write_scope", "frozen_paths")})
+            if prepare is None:
+                brief = TaskBrief.model_validate({**kwargs, "max_inner_heal": 2 if kwargs["access"] == "write" else 0})
+                raw = prepare_task_operation(run_id, sid, project_root, brief, paths=paths, run_objective=objective)
+            else:
+                raw = prepare(created_out=created, **kwargs)
+            try:
+                receipt = json.loads(raw)
+            except (TypeError, ValueError, RecursionError) as exc:
+                raise ValueError(f"invalid prepare receipt: {exc}") from exc
+            if not isinstance(receipt, dict):
+                raise ValueError("invalid prepare receipt: not a JSON object")
+            if not receipt.get("ok"):
+                raise ValueError(receipt.get("error"))
+            tid = str(receipt["task_id"])
+            row = ledger.get_task(tid)
+            if row is not None:
+                if row["state"] == TaskState.CANCELLED:
+                    raise ValueError(f"slice_cancelled: task {tid} for slice {sid!r} is cancelled and cannot be reused")
+                spec["summary"] = json.loads(row["brief_json"]).get("summary", "")
+            task_map[sid] = tid
+            tasks.append(dict(slice_id=sid, task_id=tid, goal=spec["goal"], stage=int(spec is not stage),
+                              depends_on=depends_on, **_native_credentials(receipt)))
+        waves: list[list[str]] = [[] for _ in range(max(levels.values(), default=-1) + 1)]
+        for sid in specs:
+            waves[levels[sid]].append(sid)
+        common = dict(run_id=run_id, objective=objective, wave_count=plan["wave_count"],
+                      max_parallelism=plan["max_parallelism"], waves=waves, slice_task_map=task_map)
+        receipt_json = cap_mcp_json(_fit_prepare_dag_payload(dict(ok=True, plan_ref=str(plan_ref), tasks=tasks, **common)))
+        write_text_atomic(plan_ref, json.dumps(dict(project_root=project_root, plan=plan, **common), ensure_ascii=False))
+        return receipt_json
+    except Exception as exc:
+        problems = rollback(ledger, created, run_id=run_id, project_root=root, paths=paths)
+        detail = {"rollback_incomplete": problems[:10]} if problems else {}
+        return _err(f"prepare_dag_failed: {exc}", **detail)
+    finally:
+        _CREATED_TASK_SINK.reset(token)

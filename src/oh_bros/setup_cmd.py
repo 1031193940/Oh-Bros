@@ -18,6 +18,7 @@ from importlib import resources
 from pathlib import Path
 from typing import Any, NoReturn
 
+from oh_bros.ports import parse_utc_iso as _parse_utc_iso
 from oh_bros.contracts import (
     AccessMode, AgentRecord, AuthState, BreakerState, CredentialStatus, ExecutorKind,
     HealthLevel, ModelTier, RiskLevel, TaskBrief, TaskRole,
@@ -1050,18 +1051,6 @@ def _path_equals_or_contains(parent: str, child: str) -> bool:
         return os.path.commonpath([parent, child]) == parent
     except ValueError:
         return False
-
-
-def _parse_utc_iso(raw: Any) -> datetime | None:
-    if not isinstance(raw, str) or not raw.strip():
-        return None
-    try:
-        dt = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    if dt.tzinfo is None:
-        return dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
 
 
 def _add_path_forms(target: set[str], raw: Path | str) -> None:

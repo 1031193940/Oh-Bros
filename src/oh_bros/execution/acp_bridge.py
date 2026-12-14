@@ -34,6 +34,7 @@ from enum import Enum
 from pathlib import Path
 from typing import IO, Any, BinaryIO, NamedTuple, TextIO, cast
 
+from oh_bros.ports import read_chunk as _read_chunk
 from oh_bros.adapters.base import NormalizedEvent
 from oh_bros.contracts import AccessMode
 from oh_bros.execution.liveness import sample_process_tree
@@ -211,22 +212,6 @@ def _wait_stream_ready(
     except (OSError, ValueError):
         return True, False
     return (bool(readable), True)
-
-
-def _read_chunk(stream: Any, size: int = 8192) -> bytes:
-    read1 = getattr(stream, "read1", None)
-    if callable(read1):
-        chunk = read1(size)
-        if isinstance(chunk, (bytes, bytearray)):
-            return bytes(chunk)
-    fileno = getattr(stream, "fileno", None)
-    if callable(fileno):
-        try:
-            return os.read(fileno(), size)
-        except (OSError, ValueError, io.UnsupportedOperation):
-            pass
-    chunk = stream.read(size)
-    return bytes(chunk) if isinstance(chunk, (bytes, bytearray)) else b""
 
 
 def _drain_stream_lines(

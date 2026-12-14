@@ -48,6 +48,7 @@ from oh_bros.contracts import (
 )
 from oh_bros.contracts import VerificationConfig
 from oh_bros.check_rules import (
+    parse_task_dependency_ids, unmet_transitive_dependencies,
     classify_check_kind, evaluate_refactor_behavioral_pin, normalize_pattern,
     path_matches_any, resolve_check_mode, scopes_overlap,
 )
@@ -3078,14 +3079,7 @@ class Ledger:
 
     @staticmethod
     def _parse_dependency_ids(raw: object) -> list[str] | None:
-        """Parse `depends_on_json`; `None` means corrupted metadata (fail closed)."""
-        try:
-            parsed = json.loads(raw) if isinstance(raw, (str, bytes, bytearray)) else None
-        except (TypeError, ValueError):
-            return None
-        if not isinstance(parsed, list) or not all(isinstance(dep, str) for dep in parsed):
-            return None
-        return [str(dep) for dep in parsed]
+        return parse_task_dependency_ids({"depends_on_json": raw})[0]
 
     @staticmethod
     def _row_is_write(row: sqlite3.Row) -> bool:
@@ -3099,52 +3093,21 @@ class Ledger:
 
     @staticmethod
     def _unmet_dependencies_in_tx(conn: sqlite3.Connection, task_id: str) -> list[str]:
-        """Transitive unmet-dependency walk over an already-open connection/tx.
-
-        Mirrors `mcp_server._compute_ready_tasks` exactly:
-        - ANY accepted WRITE ancestor with `integrated=0` is unmet, unconditionally (even before an
-          `integration_log` row or `integration_branch` exists);
-        - corrupted/unparseable `depends_on_json` (non-list or non-string entries) fails CLOSED with
-          the sentinel `<corrupt_depends_on>` instead of silently behaving like `[]`.
-        """
-        row = conn.execute(
-            "SELECT run_id, depends_on_json FROM tasks WHERE task_id = ?", (task_id,)
-        ).fetchone()
-        if not row:
-            return []
-        direct = Ledger._parse_dependency_ids(row["depends_on_json"])
-        if direct is None:
-            return ["<corrupt_depends_on>"]
-
-        run_id = str(row["run_id"])
-        all_rows = conn.execute("SELECT * FROM tasks WHERE run_id = ?", (run_id,)).fetchall()
-        by_id = {str(r["task_id"]): r for r in all_rows}
-        parents: dict[str, list[str] | None] = {
-            str(r["task_id"]): Ledger._parse_dependency_ids(r["depends_on_json"]) for r in all_rows
-        }
-
-        pending: list[str] = list(direct)
-        ancestors: list[str] = []
-        seen: set[str] = set()
-        for dep_id in pending:  # list grows while iterating -> breadth-first transitive closure
-            if dep_id in seen:
-                continue
-            seen.add(dep_id)
-            ancestors.append(dep_id)
-            grandparents = parents.get(dep_id)
-            if dep_id in by_id and grandparents is None:
-                return ["<corrupt_depends_on>"]
-            pending.extend(grandparents or [])
-
-        unmet: list[str] = []
-        for dep_id in ancestors:
-            dep = by_id.get(dep_id)
-            if dep is None or dep["state"] != TaskState.ACCEPTED.value:
-                unmet.append(dep_id)
-                continue
-            if Ledger._row_is_write(dep) and not bool(dep["integrated"]):
-                unmet.append(dep_id)
-        return unmet
+        rows = conn.execute(
+            """SELECT task_id, run_id, access, brief_json, integrated, state, depends_on_json FROM tasks
+               WHERE run_id = (SELECT run_id FROM tasks WHERE task_id = ?)""", (task_id,),
+        )
+        by_id = {row["task_id"]: dict(row) for row in rows}
+        unmet = unmet_transitive_dependencies(by_id, task_id)
+        # For an unresolved parent distinguish a foreign task from a missing one
+        # using the primary key, without loading other runs' task graphs.
+        foreign_parents = {}
+        for parent in unmet:
+            if parent not in by_id and not parent.startswith("<"):
+                foreign = conn.execute("SELECT run_id FROM tasks WHERE task_id = ?", (parent,)).fetchone()
+                if foreign is not None:
+                    foreign_parents[parent] = dict(foreign)
+        return unmet_transitive_dependencies(by_id | foreign_parents, task_id) if foreign_parents else unmet
 
     def get_unmet_dependencies(self, task_id: str) -> list[str]:
         """Return prerequisite task_ids that are missing, not accepted, or (write tasks) not yet integrated.
@@ -3153,11 +3116,8 @@ class Ledger:
         reopening `A` in `A -> B -> C` via `continue` keeps `C` blocked until `A` is accepted and
         integrated again, even though the intermediate `B` is still accepted.
         """
-        conn = self._connect()
-        try:
+        with self._tx() as conn:
             return self._unmet_dependencies_in_tx(conn, task_id)
-        finally:
-            conn.close()
 
     @staticmethod
     def _expand_dependency_ids_in_tx(

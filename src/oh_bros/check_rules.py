@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import json
 import fnmatch
 import os
 import re
@@ -13,7 +14,7 @@ from functools import lru_cache
 from itertools import product
 from typing import Any
 
-from oh_bros.contracts import CheckKind, CheckMode, ObservedCheckKind, VerificationCheckResult
+from oh_bros.contracts import AccessMode, TaskState, CheckKind, CheckMode, ObservedCheckKind, VerificationCheckResult
 
 _WHOLE_REPO = ("*", "**", "**/*")
 _CASE_INSENSITIVE = os.name == "nt"
@@ -1185,3 +1186,93 @@ def evaluate_refactor_behavioral_pin(
         if effective_kind == "behavioral":
             return True, ""
     return False, "refactor_missing_behavioral_pin"
+
+def dep_is_write(dep: Mapping[str, Any]) -> bool | None:
+    """Recover an ancestor's access mode from its projection or persisted brief."""
+    access: Any = str(dep.get("access") or "").strip().lower()
+    if access not in (AccessMode.WRITE, AccessMode.READ_ONLY):
+        try:
+            raw = dep.get("brief_json")
+            brief = json.loads(raw) if isinstance(raw, (str, bytes, bytearray)) else None
+        except (TypeError, ValueError, RecursionError):
+            return None
+        access = brief.get("access") if isinstance(brief, dict) else None
+    if access in (AccessMode.WRITE, AccessMode.READ_ONLY):
+        return access == AccessMode.WRITE
+    return None
+
+
+def parse_task_dependency_ids(
+    task: Mapping[str, Any], *, allow_legacy_accepted_projection: bool = False,
+) -> tuple[list[str] | None, str | None]:
+    if (allow_legacy_accepted_projection and "depends_on_json" not in task
+            and task.get("state") == TaskState.ACCEPTED):
+        return [], None
+    raw = task.get("depends_on_json")
+    try:
+        ids = json.loads(raw) if isinstance(raw, (str, bytes, bytearray)) else None
+    except (ValueError, RecursionError):
+        ids = None
+    if not isinstance(ids, list) or not all(isinstance(dep, str) for dep in ids):
+        return None, "<corrupt_depends_on>"
+    return ids, None
+
+
+def unmet_transitive_dependencies(
+    tasks_by_id: Mapping[str, Mapping[str, Any]], task_id: str, *,
+    allow_legacy_accepted_projection: bool = False, run_id: str | None = None,
+) -> list[str]:
+    """Inspect one snapshot, independent of the candidate's own dispatch state.
+
+    Keep the ledger's existing ID and corruption diagnostics. Exit markers
+    distinguish a back edge from a shared ancestor without Python recursion.
+    """
+    if task_id not in tasks_by_id:
+        return [f"<missing_task:{task_id}>"]
+    if run_id is None:
+        run_id = tasks_by_id[task_id].get("run_id")
+    unmet: dict[str, None] = {}
+    visiting: set[str] = set()
+    visited: set[str] = set()
+    pending = [(task_id, False)]
+    while pending:
+        current, leaving = pending.pop()
+        if leaving:
+            visiting.remove(current)
+            visited.add(current)
+            continue
+        if current in visited:
+            continue
+        if current in visiting:
+            unmet[f"<cycle:{current}>"] = None
+            continue
+        row = tasks_by_id.get(current)
+        if row is None:
+            unmet[current] = None
+            continue
+        if run_id is not None and row.get("run_id") != run_id:
+            unmet[f"<cross_run:{current}>"] = None
+            continue
+        parents, error = parse_task_dependency_ids(row, allow_legacy_accepted_projection=allow_legacy_accepted_projection)
+        if parents is None:
+            return [error or "<corrupt_depends_on>"]
+        if current != task_id:
+            write = dep_is_write(row)
+            if write is None:
+                unmet[f"<unknown_access:{current}>"] = None
+            elif row.get("state") != TaskState.ACCEPTED or (write and row.get("integrated") != 1):
+                unmet[current] = None
+        visiting.add(current)
+        pending.append((current, True))
+        pending.extend((parent, False) for parent in reversed(parents))
+    return list(unmet)
+
+
+def compute_ready_task_ids(
+    tasks: Sequence[Mapping[str, Any]], *, allow_legacy_accepted_projection: bool = True,
+) -> list[str]:
+    by_id = {str(row["task_id"]): row for row in tasks}
+    return [
+        tid for tid, row in by_id.items() if row.get("state") == TaskState.PREPARED
+        and not unmet_transitive_dependencies(by_id, tid, allow_legacy_accepted_projection=allow_legacy_accepted_projection)
+    ]

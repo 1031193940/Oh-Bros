@@ -15,6 +15,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from oh_bros.ports import strip_inline_comment as _strip_inline_comment
 from oh_bros.contracts import ObservedReport, RiskLevel, TaskBrief
 from oh_bros.storage.sqlite_ledger import Ledger
 
@@ -103,29 +104,6 @@ _SUBPROCESS_CALL_NAMES = frozenset({"run", "Popen", "check_output", "check_call"
 _DANGEROUS_NAME_CALLS = frozenset({"eval", "exec"})
 _DANGEROUS_OS_CALLS = frozenset({"remove", "unlink"})
 _DANGEROUS_SHUTIL_CALLS = frozenset({"rmtree"})
-
-
-def _strip_inline_comment(line: str) -> str:
-    """Return ``line`` truncated at the first ``#`` that is outside a quoted literal.
-
-    Both single- and double-quoted strings are tracked, with backslash escapes honoured, so
-    ``input=b"#", cwd=new_dir,`` keeps its ``cwd=`` kwarg while ``x = 1  # cwd=new_dir`` does not.
-    """
-    quote: str | None = None
-    escaped = False
-    for index, char in enumerate(line):
-        if quote is not None:
-            if escaped:
-                escaped = False
-            elif char == "\\":
-                escaped = True
-            elif char == quote:
-                quote = None
-        elif char in ("'", '"'):
-            quote = char
-        elif char == "#":
-            return line[:index]
-    return line
 
 
 class RatchetEvent(BaseModel):

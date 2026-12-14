@@ -20,7 +20,7 @@ LAYERS = {
     "E": "mcp_server cli hooks_cmd setup_cmd ui assets.plugin.hook_shim",
     "B": "bench",
     "G": "runtime workspace.feature_partitioner",
-    "T": "storage.mission_view audit",
+    "T": "storage.mission_view audit task_ops",
     "X": "runner execution",
     "V": "native_verify",
     "I": "workspace.integrator",
@@ -108,10 +108,9 @@ def _upward_edges() -> set[tuple[str, str]]:
     }
 
 # Remaining reverse imports, recorded as physical module pairs, never whole-layer exceptions.
-# P2 removes the DAG -> MCP edge. P3 removes the adapter/discovery/snapshot edges.
+# P3 removes the adapter/discovery/snapshot edges.
 # P4 removes the review -> lanes edge. The independent UI/MCP cycle is due in P6.
 REMAINING_UPWARD = {
-    "runtime": {"mcp_server"},
     "adapters.codex": {"execution.sandbox_policy"},
     "adapters.cursor_agent": {"discovery.locators", "execution.sandbox_policy", "workspace.hydrate"},
     "adapters.deepseek_harness": {
@@ -167,6 +166,7 @@ def test_physical_cycles_only_shrink() -> None:
 
 
 @pytest.mark.parametrize(("module", "forbidden"), [
+    ("task_ops", ("runtime", "mcp_server", "cli", "ui.service", "hooks_cmd", "setup_cmd")),
     ("storage.sqlite_ledger", ("quality.verifier", "ui.service", "ui.live_state", "mcp_server", "cli")),
     ("bench", ("cli", "hooks_cmd", "mcp_server", "ui.live_state")),
     ("runner", ("ui.live_state", "ui.service", "mcp_server", "storage.mission_view")),

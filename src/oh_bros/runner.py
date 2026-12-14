@@ -22,7 +22,6 @@ from __future__ import annotations
 import errno
 import hashlib
 import inspect
-import io
 import json
 import logging
 import math
@@ -46,6 +45,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from oh_bros.ports import read_chunk as _read_chunk
 from oh_bros.adapters.base import NormalizedEvent, apply_safe_env_overrides
 from oh_bros.adapters.codex import _codex_home
 from oh_bros.adapters.generic_cli import GenericCLIAdapter
@@ -346,23 +346,6 @@ def _synthesize_reverted_untracked_diffs(
         else:
             sections.append(header)
     return "\n".join(sections), truncated
-
-
-def _read_chunk(stream: Any, size: int = 8192) -> bytes:
-    """Read an available chunk from a pipe/stream without waiting for a newline."""
-    read1 = getattr(stream, "read1", None)
-    if callable(read1):
-        chunk = read1(size)
-        if isinstance(chunk, (bytes, bytearray)):
-            return bytes(chunk)
-    fileno = getattr(stream, "fileno", None)
-    if callable(fileno):
-        try:
-            return os.read(fileno(), size)
-        except (OSError, ValueError, io.UnsupportedOperation):
-            pass
-    chunk = stream.read(size)
-    return bytes(chunk) if isinstance(chunk, (bytes, bytearray)) else b""
 
 
 def _drain_stream_chunks(

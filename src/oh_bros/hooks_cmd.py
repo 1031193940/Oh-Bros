@@ -21,6 +21,7 @@ from hashlib import sha256
 from pathlib import Path, PureWindowsPath
 from typing import Any, Iterator
 
+from oh_bros.ports import parse_utc_iso as _parse_utc_dt
 from oh_bros.host_family import resolve_host_native_family
 from oh_bros.paths import ensure_dirs, resolve_paths
 
@@ -115,18 +116,6 @@ _RO_SQLITE_TIMEOUT_S = 0.25
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
-
-
-def _parse_utc_dt(raw: Any) -> datetime | None:
-    if not isinstance(raw, str) or not raw.strip():
-        return None
-    try:
-        dt = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    if dt.tzinfo is None:
-        return dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
 
 
 def _int_field(raw: Any, default: int = 0) -> int:
