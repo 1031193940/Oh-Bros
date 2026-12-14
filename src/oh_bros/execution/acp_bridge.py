@@ -1439,8 +1439,8 @@ class ACPClientSession:
                 self._send_packet({"jsonrpc": "2.0", "id": req_id, "result": result})
             return
 
-        tracker = self._budget_tracker
-        budget_deny = self._tool_budget_aborted or (
+        tracker = getattr(self, "_budget_tracker", None)
+        budget_deny = getattr(self, "_tool_budget_aborted", False) or (
             tracker is not None and tracker.should_deny_new_permission()
         )
         if budget_deny:

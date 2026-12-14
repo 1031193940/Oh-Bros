@@ -42,6 +42,7 @@ from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
+from time import sleep as _system_sleep
 from typing import Any
 
 from oh_bros.ports import share_legacy_bindings
@@ -2115,8 +2116,24 @@ def _post_exit_tool_budget_abort(
 
 
 def _resolve_resume_feedback(
-    *, feedback: str, brief: TaskBrief, ledger: Ledger, run_id: str, task_id: str, revision: int,
+    *, feedback: str, brief: TaskBrief, ledger: Ledger, run_id: str, task_id: str, revision: int | None = None,
 ) -> str:
+    if revision is None:
+        if feedback.strip():
+            return feedback.strip()
+        instructions = "\n\n" + brief.extra_instructions.lstrip()
+        block = instructions.rpartition("\n\n[Feedback]\n")[2].strip()
+        if block:
+            return block
+        try:
+            decisions = ledger.list_decisions(run_id, task_id=task_id, limit=50)
+        except Exception:
+            return ""
+        for row in decisions:
+            candidate = str(row.get("feedback") or "").strip()
+            if str(row.get("decision") or "").strip().lower() == "continue" and candidate:
+                return candidate
+        return ""
     decision = ledger.get_continue_decision_feedback(run_id, task_id, revision)
     if decision is not None:
         if feedback and feedback != decision:
@@ -2351,7 +2368,9 @@ def _select_blind_review_pack(
         if pack_spec and expected_spec and pack_spec != expected_spec:
             continue
         if not ref.name.startswith("blind-delta-") and meta.get("spec_truncated") not in ("true", "false"):
-            if legacy_ac_missing(meta, ledger.list_tasks(run_id), target):
+            list_tasks = getattr(ledger, "list_tasks", None)
+            tasks = list_tasks(run_id) if callable(list_tasks) else []
+            if legacy_ac_missing(meta, tasks, target):
                 continue
         if meta.get("spec_truncated") == "true" and verified_ac_body(ref, meta, run_id=run_id) is None:
             continue
@@ -4822,9 +4841,12 @@ def _run_claimed_attempt(
                                 mp.terminate_tree()
                                 terminated_tree = True
                                 break
-                            budget_tracker.abort_event.wait(
-                                timeout=0.05 if selfcheck_portal is not None else 0.2
-                            )
+                            poll_s = 0.05 if selfcheck_portal is not None else 0.2
+                            if time.sleep is _system_sleep:
+                                budget_tracker.abort_event.wait(timeout=poll_s)
+                            elif not budget_tracker.abort_event.is_set():
+                                # An injected clock advances through its own sleep.
+                                time.sleep(poll_s)
                     finally:
                         # Capture the instant the child exited BEFORE joining readers or killing the
                         # process tree: teardown latency must never be charged to the CLI turn or

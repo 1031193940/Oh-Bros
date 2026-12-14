@@ -5900,7 +5900,7 @@ def collect_release_gate_evidence(run: dict[str, Any], run_dir: Path, ledger: Le
         None,
     )
     review_pending = _has_pending_native_review(tasks)
-    current = _git_revision(project_root) if base and int_wt is not None else None
+    current = _git_revision(project_root) if base and int_wt is not None and detect_git_repo(project_root)[0] else None
     return {
         "state_id": state_id,
         "spec_digest": spec_digest,

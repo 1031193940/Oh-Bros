@@ -1,5 +1,7 @@
 """Compatibility exports for the on-disk activity tracker and readers."""
 
+from oh_bros.ports import share_legacy_bindings
+from oh_bros.storage import live_state as _storage_live_state
 from oh_bros.storage.live_state import (
     LIVENESS_SAMPLES_FILENAME as LIVENESS_SAMPLES_FILENAME,
     LIVE_EVENTS_FILENAME as LIVE_EVENTS_FILENAME,
@@ -17,8 +19,11 @@ from oh_bros.storage.live_state import (
     _excerpt as _excerpt,
     _redact_liveness_value as _redact_liveness_value,
     _tool_fields as _tool_fields,
+    monotonic as monotonic,
     read_live_events as read_live_events,
     read_live_state as read_live_state,
     read_liveness_samples as read_liveness_samples,
     redact_sensitive_text as redact_sensitive_text,
 )
+
+share_legacy_bindings(__name__, _storage_live_state, ("monotonic",))
