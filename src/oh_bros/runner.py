@@ -160,6 +160,7 @@ from oh_bros.workspace.isolation import (
     prepare_isolated_workspace,
     scan_reparse_points,
     snapshot_directory_hashes,
+    READONLY_INTEGRATION_EXCLUDES, allocate_readonly_integration_view, verify_readonly_integration_view,
 )
 from oh_bros.workspace.integrator import export_task_patch_git
 from oh_bros.workspace.project_contract import (
@@ -205,12 +206,7 @@ _FILE_INSPECTION_TOOLS = frozenset({"read", "grep", "glob"})
 _PROTOCOL_EVENT_KINDS = frozenset({"session_started", "other"})
 _CONTENT_EVENT_KINDS = frozenset({"message", "tool_start", "tool_end", "thinking_delta", "final"})
 _NON_GIT_BASELINE_SKIP_DIRS = frozenset({".git", ".venv", "node_modules", ".oh-bros-cargo-target", "__pycache__"})
-_NON_GIT_INTEGRATION_EXCLUDES: tuple[str, ...] = (
-    ".oh-bros-verify-deferred.json",
-    ".oh-bros-proof.json",
-    ".oh-bros-failed.json",
-    ".oh-bros-hydrate.stamp",
-)
+_NON_GIT_INTEGRATION_EXCLUDES = READONLY_INTEGRATION_EXCLUDES
 
 CONCURRENCY_DEFAULTS: dict[str, Any] = {
     "max_global": 6,
@@ -2864,45 +2860,18 @@ def _post_exit_tool_budget_abort(
     return False
 
 
-def _latest_feedback_block(extra_instructions: str) -> str:
-    """Return the text of the LAST `\\n\\n[Feedback]\\n...` block, if any."""
-    text = extra_instructions or ""
-    marker = "\n\n[Feedback]\n"
-    index = text.rfind(marker)
-    if index >= 0:
-        return text[index + len(marker):].strip()
-    stripped = text.strip()
-    prefix = "[Feedback]\n"
-    if stripped.startswith(prefix):
-        return stripped[len(prefix):].strip()
-    return ""
-
-
 def _resolve_resume_feedback(
-    *,
-    feedback: str,
-    brief: TaskBrief,
-    ledger: Ledger,
-    run_id: str,
-    task_id: str,
+    *, feedback: str, brief: TaskBrief, ledger: Ledger, run_id: str, task_id: str, revision: int,
 ) -> str:
-    """Resolve the feedback a resumed turn must deliver: kwarg -> brief block -> latest continue decision."""
-    resolved = (feedback or "").strip()
-    if resolved:
-        return resolved
-    resolved = _latest_feedback_block(brief.extra_instructions)
-    if resolved:
-        return resolved
-    try:
-        decisions = ledger.list_decisions(run_id, task_id=task_id, limit=50)
-    except Exception:
-        return ""
-    for decision in decisions:
-        if str(decision.get("decision") or "").strip().lower() != "continue":
-            continue
-        candidate = str(decision.get("feedback") or "").strip()
-        if candidate:
-            return candidate
+    decision = ledger.get_continue_decision_feedback(run_id, task_id, revision)
+    if decision is not None:
+        if feedback and feedback != decision:
+            raise ConflictError(f"Explicit feedback differs from continue decision at revision {revision}")
+        return decision
+    if feedback:
+        return feedback
+    if brief.extra_instructions:
+        return "[Legacy task instructions, verbatim]\n" + brief.extra_instructions
     return ""
 
 
@@ -2938,11 +2907,11 @@ def _render_resume_delta_prompt(
         "The full brief/pack is already in the resumed session transcript; do not re-read or restate it.",
         "",
         "## Latest Orchestrator Feedback",
-        feedback.strip() or "(No new feedback; continue the remaining work from the prior turn.)",
+        feedback or "(No new feedback; continue the remaining work from the prior turn.)",
         "",
         "Continue from the existing session state. Do not repeat completed investigation, and report only the new work.",
     ]
-    return "\n".join(lines)[:4096]
+    return "\n".join(lines)
 
 
 def _live_review_target_state(
@@ -4107,76 +4076,58 @@ def _run_claimed_attempt(
         )
     else:
         try:
-            ro_dep_int_snapshot: Path | None = None
-            if not is_git and is_read_only and brief.depends_on:
-                ro_dep_int_snapshot = _resolve_non_git_integration_snapshot(run_row, run_dir, paths=paths)
-            if (
-                not is_git
-                and is_read_only
-                and ro_dep_int_snapshot is None
-                and project_root.is_dir()
-                and _adapter_supports_direct_read_only(agent, paths)[0]
-            ):
+            read_seq = (
+                ledger.integrated_read_generation(task_row["run_id"], brief.depends_on)
+                if not is_git and is_read_only and brief.depends_on else None
+            )
+            if read_seq is not None:
+                source = _resolve_non_git_integration_snapshot(run_row, run_dir, paths=paths)
+                if source is None:
+                    raise WorkspaceSnapshotError("Missing read-only dependency integration_worktree")
+                ws = allocate_readonly_integration_view(
+                    run_dir=run_dir, task_id=task_id, attempt=attempt, project_root=project_root,
+                    source=source, integration_seq=read_seq, max_bytes=contract.max_snapshot_bytes,
+                    max_files=contract.max_snapshot_files,
+                )
+            elif not is_git and is_read_only and project_root.is_dir() and _adapter_supports_direct_read_only(agent, paths)[0]:
                 # Non-Git read-only task without integrated upstream state on a read-only-capable adapter:
                 # run directly against `project_root` (zero copy).
                 ws = prepare_direct_workspace(project_root)
             else:
-                if ro_dep_int_snapshot is not None:
-                    # Non-Git read-only dependant: run against an isolated copy of `integration/snapshot`
-                    # excluding only internal integration markers, never pre-apply `project_root` or stale baseline.
-                    snapshot_source = ro_dep_int_snapshot
-                    snapshot_excludes: list[str] = list(_NON_GIT_INTEGRATION_EXCLUDES)
-                    work_parent = resolve_worktree_root(project_root, paths=paths)
-                    preflight_snapshot_budget(
-                        ro_dep_int_snapshot,
-                        work_parent,
-                        extra_excludes=snapshot_excludes,
-                        max_bytes=contract.max_snapshot_bytes,
-                        max_files=contract.max_snapshot_files,
-                        copies=1,
-                    )
-                    prep_non_git_int_digest = _non_git_integration_snapshot_digest(
-                        run_dir,
-                        ro_dep_int_snapshot,
-                        exclude_patterns=snapshot_excludes,
-                        max_files=contract.max_snapshot_files,
-                        max_bytes=contract.max_snapshot_bytes,
-                    )
-                else:
-                    baseline_copy = _ensure_run_baseline_snapshot(
-                        run_dir,
-                        project_root,
-                        paths=paths,
-                        extra_excludes=contract.snapshot_exclude,
-                        max_bytes=contract.max_snapshot_bytes,
-                        max_files=contract.max_snapshot_files,
-                    )
-                    snapshot_source = baseline_copy
-                    snapshot_excludes = list(contract.snapshot_exclude)
-                    if not is_read_only:
-                        int_snapshot = _resolve_non_git_integration_snapshot(run_row, run_dir, paths=paths)
-                        if int_snapshot is not None:
-                            snapshot_source = int_snapshot
-                            for marker in _NON_GIT_INTEGRATION_EXCLUDES:
-                                if marker not in snapshot_excludes:
-                                    snapshot_excludes.append(marker)
-                            if brief.depends_on:
-                                work_parent = resolve_worktree_root(project_root, paths=paths)
-                                preflight_snapshot_budget(
-                                    int_snapshot,
-                                    work_parent,
-                                    extra_excludes=snapshot_excludes,
-                                    max_bytes=contract.max_snapshot_bytes,
-                                    max_files=contract.max_snapshot_files,
-                                    copies=1,
-                                )
-                                prep_non_git_int_digest = _non_git_integration_snapshot_digest(
-                                    run_dir,
-                                    int_snapshot,
-                                    exclude_patterns=snapshot_excludes,
-                                    max_files=contract.max_snapshot_files,
-                                    max_bytes=contract.max_snapshot_bytes,
-                                )
+                baseline_copy = _ensure_run_baseline_snapshot(
+                    run_dir,
+                    project_root,
+                    paths=paths,
+                    extra_excludes=contract.snapshot_exclude,
+                    max_bytes=contract.max_snapshot_bytes,
+                    max_files=contract.max_snapshot_files,
+                )
+                snapshot_source = baseline_copy
+                snapshot_excludes = list(contract.snapshot_exclude)
+                if not is_read_only:
+                    int_snapshot = _resolve_non_git_integration_snapshot(run_row, run_dir, paths=paths)
+                    if int_snapshot is not None:
+                        snapshot_source = int_snapshot
+                        for marker in _NON_GIT_INTEGRATION_EXCLUDES:
+                            if marker not in snapshot_excludes:
+                                snapshot_excludes.append(marker)
+                        if brief.depends_on:
+                            work_parent = resolve_worktree_root(project_root, paths=paths)
+                            preflight_snapshot_budget(
+                                int_snapshot,
+                                work_parent,
+                                extra_excludes=snapshot_excludes,
+                                max_bytes=contract.max_snapshot_bytes,
+                                max_files=contract.max_snapshot_files,
+                                copies=1,
+                            )
+                            prep_non_git_int_digest = _non_git_integration_snapshot_digest(
+                                run_dir,
+                                int_snapshot,
+                                exclude_patterns=snapshot_excludes,
+                                max_files=contract.max_snapshot_files,
+                                max_bytes=contract.max_snapshot_bytes,
+                            )
                 ws = prepare_isolated_workspace(
                     project_root=project_root,
                     run_id=task_row["run_id"],
@@ -4294,7 +4245,7 @@ def _run_claimed_attempt(
         # Step 4: Project Dependency Hydration (with Python false-green guard, reparse whitelist & Git RO zero-hydration)
         all_checks, frozen_paths = _collect_all_checks_and_frozen(brief, contract)
         tracker.set_phase("hydrating", "Hydrating workspace", sandbox_mode=sandbox_mode, worktree_path=str(ws.work_dir))
-        if ws.mode == "direct":
+        if ws.mode == "direct" or ws.readonly_manifest is not None:
             tracker.set_phase("direct", "Using direct read-only workspace", sandbox_mode=sandbox_mode, worktree_path=str(ws.work_dir))
             hydration = HydrationResult(ok=True)
             hydrate_s = 0.0
@@ -4607,6 +4558,8 @@ def _run_claimed_attempt(
             _resolve_resume_feedback(
                 feedback=feedback,
                 brief=brief,
+                # The claim increments revision exactly once after the prepared decision.
+                revision=int(task_row["revision"]) - 1,
                 ledger=ledger,
                 run_id=task_row["run_id"],
                 task_id=task_id,
@@ -4614,20 +4567,24 @@ def _run_claimed_attempt(
             if brief.session_mode == "resume"
             else feedback
         )
-        if use_resume_delta:
-            prompt_text = _render_resume_delta_prompt(
-                brief,
-                feedback=effective_feedback,
-                task_id=task_id,
-                attempt=attempt,
-            )
+        delta_text = _render_resume_delta_prompt(
+            brief, feedback=effective_feedback, task_id=task_id, attempt=attempt,
+        ) if use_resume_delta else ""
+        if delta_text and len(delta_text.encode("utf-8")) <= 4096:
+            prompt_text = delta_text
         else:
+            # Keep leading/trailing whitespace inside the full renderer's upstream block.
+            # Its outer strip applies only to the envelope, never to the decision text.
+            full_feedback = effective_feedback
+            if brief.session_mode == "resume" and effective_feedback:
+                size = len(effective_feedback.encode("utf-8"))
+                full_feedback = f"<!-- oh-bros-feedback v1 bytes={size} -->\\n{effective_feedback}\\n<!-- end feedback -->"
             prompt_text = render_worker_prompt(
                 effective_brief,
                 task_id=task_id,
                 attempt=attempt,
                 workspace_dir=str(ws.work_dir),
-                feedback=effective_feedback,
+                feedback=full_feedback,
                 **_supported_kwargs(render_worker_prompt, context_pack_markdown=context_pack_markdown),
             )
         write_text_atomic(prompt_file, prompt_text)
@@ -4799,6 +4756,14 @@ def _run_claimed_attempt(
         return None if exec_budget_start is None else float(brief.timeout_s) - (time.monotonic() - exec_budget_start)
 
     def _observe_step8() -> WorkspaceObservation:
+        if ws.readonly_manifest is not None:
+            fresh = ledger.get_run(task_row["run_id"]) or {}
+            seq = ledger.integrated_read_generation(task_row["run_id"], brief.depends_on)
+            verify_readonly_integration_view(
+                run_dir=run_dir, task_id=task_id, attempt=attempt, project_root=project_root,
+                source=Path(str(fresh.get("integration_worktree") or "")),
+                view=ws.work_dir, integration_seq=seq if seq is not None else -1,
+            )
         if ws.mode == "dir_snapshot" and resumed_non_git_excludes is not None:
             return _observe_bounded_non_git_workspace(
                 ws,
@@ -4985,7 +4950,17 @@ def _run_claimed_attempt(
                             f"Task '{task_id}' aborted after channel lease wait; upstream integration "
                             f"advanced from {old_short} to {latest_tip[:12]} while waiting for channel lease."
                         )
-                elif not is_git:
+                elif ws.readonly_manifest is not None:
+                    try:
+                        seq = ledger.integrated_read_generation(task_row["run_id"], brief.depends_on)
+                        verify_readonly_integration_view(
+                            run_dir=run_dir, task_id=task_id, attempt=attempt, project_root=project_root,
+                            source=Path(str(fresh_run_row.get("integration_worktree") or "")),
+                            view=ws.work_dir, integration_seq=seq if seq is not None else -1,
+                        )
+                    except (WorkspaceSnapshotError, OSError, KeyError, ValueError, TypeError) as exc:
+                        return _abort_after_channel_wait(f"Stale read-only integration view: {exc}")
+                elif not is_git and not is_read_only:
                     try:
                         fresh_int_snap = _resolve_non_git_integration_snapshot(fresh_run_row, run_dir, paths=paths)
                         post_wait_excludes = _non_git_integration_budget_excludes(
@@ -6078,6 +6053,18 @@ def _run_claimed_attempt(
         )
         revert_failures = list(getattr(revert_res, "revert_failures", []) or [])
 
+        if capture_error := getattr(revert_res, "evidence_capture_error", None):
+            # Preserve the isolated worker tree for recovery even for a disposable read attempt.
+            ws.disposable = False
+            ledger.set_task_paths(task_id, prompt_path=str(prompt_file), worktree_path=str(ws.work_dir))
+            obs = _observed(
+                agent_id=agent.agent_id, family=agent.family, cwd=str(ws.work_dir), exit_code=exit_code,
+                duration_s=round(time.monotonic() - start_ts, 2), failure_kind=FailureKind.CRASH,
+                failure_detail=f"Scope evidence capture failed: {capture_error}",
+                revert_failures=revert_failures, reverted_patch_ref=revert_res.reverted_patch_ref, **common_obs,
+            )
+            return finish_attempt(state=TaskState.FAILED, obs=obs)
+
         try:
             ws_obs = _observe_step8() if revert_res.reverted_files or revert_failures else pre_obs
         except WorkspaceSnapshotError as exc:
@@ -6321,7 +6308,7 @@ def _run_claimed_attempt(
                     agent.agent_id,
                     **_supported_kwargs(
                         capture_credential_fingerprint,
-                        adapter_kind=agent.adapter,
+                        adapter_kind=agent.adapter, paths=paths, channel=agent.provider_channel,
                         credential_paths=cred_paths or (agent.credential_fingerprint.paths if agent.account_fingerprint != "default" else None),
                         env_overrides=env_overrides,
                     ),

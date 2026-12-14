@@ -1,15 +1,13 @@
-"""Metadata-only credential fingerprinting for automatic AUTH_EXPIRED recovery.
-
-SECURITY INVARIANT: This module NEVER reads or hashes secret token contents.
-It inspects only filesystem metadata (path, mtime_ns, size) to detect when a user
-has re-authenticated or refreshed local login files.
-"""
+"""Versioned, host-keyed fingerprints for credential change detection."""
 
 from __future__ import annotations
 
 import hashlib
+import hmac
 import os
+import stat
 import sys
+import tempfile
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
@@ -22,6 +20,7 @@ from oh_bros.adapters.base import (
     is_identity_env_key,
 )
 from oh_bros.contracts import AgentRecord, CredentialFingerprint, utc_now_iso
+from oh_bros.paths import OhBrosPaths, resolve_paths
 
 EMPTY_CREDENTIAL_DIGEST = hashlib.sha256(b"").hexdigest()[:24]
 
@@ -186,15 +185,63 @@ def _candidate_auth_files(agent_id: str) -> list[Path]:
     return []
 
 
+def _host_key(data_dir: Path) -> bytes:
+    key_path = data_dir / ".credential_hmac_key"
+
+    def load() -> bytes:
+        try:
+            with key_path.open("rb") as stream:
+                return stream.read(33)
+        except FileNotFoundError:
+            return b""
+
+    key = load()
+    if len(key) == 32:
+        return key
+    data_dir.mkdir(parents=True, exist_ok=True)
+    # Serialize first use and repair across processes. Closing releases the lock after a crash.
+    with (data_dir / ".credential_hmac_key.lock").open("a+b") as lock:
+        lock.seek(0)
+        if sys.platform == "win32":
+            import msvcrt
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        key = load()
+        if len(key) != 32:
+            key = os.urandom(32)
+            fd, name = tempfile.mkstemp(dir=data_dir, prefix=".hmac-")
+            try:
+                with os.fdopen(fd, "wb") as stream:
+                    stream.write(key)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(name, key_path)
+            finally:
+                Path(name).unlink(missing_ok=True)
+        return key
+
+
 def capture_credential_fingerprint(
     agent_id: str,
     *,
     adapter_kind: str | None = None,
+    channel: str = "default",
+    paths: OhBrosPaths | None = None,
     credential_paths: list[str] | None = None,
     env_overrides: dict[str, Any] | None = None,
 ) -> CredentialFingerprint:
     """Fingerprint bound metadata, or use the adapter's default credential locations."""
-    hasher = hashlib.sha256()
+    secret = _host_key((paths or resolve_paths()).data_dir)
+    hasher = hmac.new(secret, digestmod="sha256")
+
+    def field(value: bytes) -> None:
+        hasher.update(len(value).to_bytes(8, "big"))
+        hasher.update(value)
+
+    for label in ("oh-bros-credential-v2", agent_id, channel, adapter_kind or agent_id):
+        field(label.encode())
     existing_paths: list[str] = []
     kind = adapter_kind or agent_id
     overrides = {key.upper(): value for key, value in (env_overrides or {}).items()}
@@ -218,35 +265,49 @@ def capture_credential_fingerprint(
         value = identity_env.get(key, "")
         if value and key in _IDENTITY_DIRECTORIES:
             value = _real_path(_identity_directory(key, value))
-        identity_digest = hashlib.sha256(value.encode("utf-8")).hexdigest()
-        hasher.update(f"identity:{key}={identity_digest}\n".encode("utf-8"))
+        field(b"identity")
+        field(key.encode())
+        field(os.fsencode(value))
 
     for path in sorted({_real_path(path) for path in candidates}):
+        field(b"file")
+        field(os.fsencode(path))
         try:
-            st = Path(path).stat()
-            existing_paths.append(path)
-            hasher.update(f"{path}|{st.st_mtime_ns}|{st.st_size}\n".encode("utf-8"))
+            if not stat.S_ISREG(os.stat(path).st_mode):
+                field(b"non-regular")
+                continue
+            with open(path, "rb") as stream:
+                content = hmac.new(secret, b"auth-file-v2", digestmod="sha256")
+                while chunk := stream.read(1024 * 1024):
+                    content.update(chunk)
+                field(content.digest())
+                existing_paths.append(path)
+        except (FileNotFoundError, IsADirectoryError):
+            field(b"absent")
         except OSError:
-            continue
+            # An unreadable credential cannot establish equality with an earlier probe.
+            field(os.urandom(32))
 
     env_keys = {key for key in overrides if is_auth_env_key(key) or key.endswith("_PASSWORD")}
-    default_auth_keys = set() if bound else set(ADAPTER_AUTH_ENV_KEYS.get(kind, ()))
-    for key in sorted((env_keys | default_auth_keys) - set(identity_keys)):
-        present = env_override_has_value(key, overrides[key]) if key in overrides else bool(os.environ.get(key))
-        # Keep existing default digests when optional credentials are absent.
-        if not present and (key not in default_auth_keys or key in ("AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN")):
-            continue
-        hasher.update(f"env:{key}={int(present)}\n".encode("utf-8"))
+    if not bound:
+        env_keys.update(ADAPTER_AUTH_ENV_KEYS.get(kind, ()))
+    effective = apply_safe_env_overrides(
+        {key: os.environ[key] for key in env_keys if not bound and key in os.environ}, overrides,
+    )
+    for key in sorted(env_keys):
+        field(b"environment")
+        field(key.encode())
+        field(os.fsencode(effective.get(key, "")))
 
     return CredentialFingerprint(
         paths=existing_paths,
-        digest=hasher.hexdigest()[:24],
+        digest="v2:" + hasher.hexdigest(),
         captured_at=utc_now_iso(),
     )
 
 
 def capture_default_channel_fingerprint(
-    channel: str, records: Iterable[AgentRecord | None],
+    channel: str, records: Iterable[AgentRecord | None], *, paths: OhBrosPaths | None = None,
 ) -> CredentialFingerprint | None:
     if not channel.endswith(":default"):
         return None
@@ -255,5 +316,5 @@ def capture_default_channel_fingerprint(
             record.provider_channel == channel
             or any(option.provider_channel == channel for option in record.model_options)
         ):
-            return capture_credential_fingerprint(record.agent_id)
+            return capture_credential_fingerprint(record.agent_id, channel=channel, paths=paths)
     return None

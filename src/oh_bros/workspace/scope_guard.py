@@ -24,12 +24,16 @@ Windows too), preceded by a `#` preamble listing backed-up untracked files / lin
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import shutil
 import subprocess
+import tempfile
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from oh_bros.workspace.hydrate import prune_empty_parents, remove_entry, resolve_inside
 from oh_bros.workspace.isolation import (
@@ -55,6 +59,7 @@ class ScopeRevertResult:
     reverted_patch_ref: str | None = None
     protected_violations: list[str] = field(default_factory=list)
     revert_failures: list[str] = field(default_factory=list)
+    evidence_capture_error: str | None = None
 
 
 # ── Path normalization ──────────────────────────────────────────────────────
@@ -167,33 +172,156 @@ _EVIDENCE_DIFF = [
 ]
 
 
-def _git_diff_bytes(work_dir: Path, base: str, paths: list[str]) -> bytes:
-    """Raw `git diff` bytes (`_run_git` decodes with universal newlines + U+FFFD: lossy for evidence)."""
-    kwargs: dict[str, object] = {"cwd": str(work_dir), "capture_output": True, "timeout": 120}
-    if _IS_WINDOWS:
-        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+def _git_diff_bytes(work_dir: Path, base: str, paths: list[str], *, cached: bool = False) -> bytes:
+    args = ["git", *_EVIDENCE_DIFF, *(["--cached"] if cached else []), *([base] if base else []), "--", *paths]
+    result = subprocess.run(
+        args, cwd=work_dir, capture_output=True, timeout=120, check=True,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if _IS_WINDOWS else 0,
+    )
+    result.check_returncode()
+    if not result.stdout:
+        quiet = _run_git(work_dir, [*args[1:args.index("--")], "--quiet", "--", *paths])
+        if quiet.returncode:
+            raise ValueError(f"Unexpected empty Git diff for {paths!r} (status {quiet.returncode})")
+    return result.stdout
+
+
+def _sync_directory(directory: Path) -> None:
+    if os.name != "nt":
+        fd = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def _atomic_evidence(path: Path, data: bytes) -> dict[str, Any]:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(dir=path.parent)
     try:
-        res = subprocess.run(["git", *_EVIDENCE_DIFF, base, "--", *paths], **kwargs)  # type: ignore[call-overload]
-    except (OSError, subprocess.SubprocessError):
-        return b""
-    return res.stdout or b""
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(name, path)
+        _sync_directory(path.parent)
+    finally:
+        Path(name).unlink(missing_ok=True)
+    ref = {"artifact": path.name, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+    _verified_bytes(path.parent, ref)
+    return ref
 
 
-def _write_patch(attempt_dir: Path, diffs: list[bytes], notes: list[str], res: ScopeRevertResult) -> None:
-    """Write the evidence as BYTES (text mode would rewrite every `\\n` as CRLF on Windows and make the patch
-    unappliable). Notes go first as a `#` preamble, which `git apply` skips before the first diff header."""
-    if not diffs and not notes:
-        return
-    payload = b"".join(n.encode("utf-8") for n in notes)
-    if notes and diffs:
-        payload += b"\n"
-    payload += b"".join(d if d.endswith(b"\n") else d + b"\n" for d in diffs)
-    attempt_dir.mkdir(parents=True, exist_ok=True)
-    patch_file = attempt_dir / "reverted_out_of_scope.patch"
-    tmp = patch_file.with_name(patch_file.name + ".tmp")
-    tmp.write_bytes(payload)
-    os.replace(tmp, patch_file)
+def _verified_bytes(root: Path, ref: dict[str, Any]) -> bytes:
+    name = ref["artifact"]
+    if Path(name).name != name or is_reparse_or_symlink(root / name):
+        raise ValueError("Invalid scope evidence artifact path")
+    data = (root / name).read_bytes()
+    if len(data) != ref["size"] or hashlib.sha256(data).hexdigest() != ref["sha256"]:
+        raise ValueError(f"Scope evidence integrity check failed for {name}")
+    return data
+
+
+def _entry_state(work: Path, rel: str) -> tuple[str, bytes]:
+    entry = resolve_inside(work, rel)
+    if entry is None or entry != work / rel or Path(rel).is_absolute() or ".." in Path(rel).parts:
+        raise ValueError(f"Unsafe scope path {rel!r}")
+    if is_reparse_or_symlink(entry):
+        return "link", os.fsencode(os.readlink(entry))
+    if not os.path.lexists(entry):
+        return "missing", b""
+    if not entry.is_file():
+        raise ValueError(f"Cannot capture non-file {rel!r}")
+    return f"file:{entry.stat().st_mode:o}", entry.read_bytes()
+
+
+def _signature(work: Path, rel: str, *, git: bool) -> tuple[dict[str, str], bytes]:
+    kind, data = _entry_state(work, rel)
+    state = {"kind": kind, "sha256": hashlib.sha256(data).hexdigest()}
+    if git:
+        index = _run_git(work, ["--literal-pathspecs", "ls-files", "--stage", "-z", "--", rel])
+        index.check_returncode()
+        state["index"] = index.stdout
+    return state, data
+
+
+def _capture_round(
+    work: Path, attempt: Path, paths: list[str], tracked: set[str], base: str | None, restore: set[str],
+    res: ScopeRevertResult,
+) -> dict[str, dict[str, str]]:
+    """Publish all artifacts before returning any authority to revert a path."""
+    if _same_or_contains_root(work, attempt) or is_reparse_or_symlink(attempt):
+        raise ValueError("Scope evidence must be outside the worker directory")
+    rounds = attempt / "reverted_rounds"
+    if is_reparse_or_symlink(rounds):
+        raise ValueError("Unsafe scope evidence directory")
+    rounds.mkdir(parents=True, exist_ok=True)
+    attested: dict[str, dict[str, str]] = {}
+    notes: list[bytes] = []
+    patches: list[bytes] = []
+    # A retry must respect the state attested before the crash, even if the worker changed it subsequently.
+    for manifest in sorted(rounds.glob("*/manifest.json")):
+        if is_reparse_or_symlink(manifest.parent) or is_reparse_or_symlink(manifest):
+            raise ValueError("Unsafe scope manifest")
+        history = json.loads(manifest.read_bytes())
+        if history["base"] != base or history["work_dir"] != str(work):
+            raise ValueError("Scope evidence belongs to a different workspace")
+        for entry in history["entries"]:
+            attested[entry["path"]] = entry["state"]
+            for key, ref in entry["artifacts"].items():
+                data = _verified_bytes(manifest.parent, ref)
+                if key == "patch":
+                    patches.append(data)
+            notes.append(entry["note"].encode())
+    new = [rel for rel in paths if rel not in attested]
+    if new:
+        round_dir = Path(tempfile.mkdtemp(prefix=f"round-{time.time_ns()}-", dir=rounds))
+        entries = []
+        for number, rel in enumerate(new):
+            state, content = _signature(work, rel, git=base is not None)
+            artifacts = {}
+            note = ""
+            indexed = rel in tracked or bool(state.get("index")) or rel in restore
+            if base and indexed:
+                staged = _git_diff_bytes(work, base, [rel], cached=True)
+                unstaged = _git_diff_bytes(work, "", [rel])
+                if not staged and not unstaged:
+                    raise ValueError(f"Unexpected empty Git diff for {rel!r}")
+                for label, patch in (("staged", staged), ("unstaged", unstaged),
+                                     ("patch", _git_diff_bytes(work, base, [rel]))):
+                    artifacts[label] = _atomic_evidence(round_dir / f"{number}.{label}.patch", patch)
+                    if label == "patch":
+                        patches.append(patch)
+            # Git filters and a staged deletion followed by an untracked recreation can
+            # hide literal worktree bytes from both diffs. Keep a byte-exact recovery copy.
+            if state["kind"] != "missing":
+                artifacts["backup"] = _atomic_evidence(round_dir / f"{number}.backup", content)
+            if rel not in restore or base is None:
+                category = "reverted_snapshot" if rel in restore else "reverted_untracked"
+                shown = _note_path(rel)
+                if state["kind"] != "missing":
+                    dest = resolve_inside(attempt, f"{category}/{rel}")
+                    if dest is None or is_reparse_or_symlink(dest):
+                        raise ValueError(f"Unsafe scope backup path for {rel!r}")
+                    _atomic_evidence(dest, content)
+                    label = "SNAPSHOT FILE" if rel in restore else "UNTRACKED FILE"
+                    note = f"# REVERTED {label}: {shown} (backed up to {category}/{shown})\n"
+                else:
+                    note = f"# REVERTED DELETION: {shown}\n"
+            notes.append(note.encode())
+            attested[rel] = state
+            entries.append({"path": rel, "status": "tracked" if indexed else "untracked", "state": state,
+                            "artifacts": artifacts, "note": note})
+        manifest_data = json.dumps({"base": base, "work_dir": str(work), "entries": entries}).encode()
+        _atomic_evidence(round_dir / "manifest.json", manifest_data)
+        _sync_directory(rounds)
+    patch_file = attempt / "reverted_out_of_scope.patch"
+    _atomic_evidence(patch_file, b"".join(notes) + b"\n" + b"".join(patches))
     res.reverted_patch_ref = str(patch_file)
+    for rel in paths:
+        if _signature(work, rel, git=base is not None)[0] != attested[rel]:
+            raise ValueError(f"Scope path changed since evidence capture: {rel!r}")
+    return attested
 
 
 def _note_path(rel: str) -> str:
@@ -201,32 +329,14 @@ def _note_path(rel: str) -> str:
     return rel if rel.isprintable() else repr(rel)
 
 
-def _backup_entry(work_dir: Path, rel: str, backup_dir: Path, *, label: str = "UNTRACKED FILE") -> str | None:
-    src = resolve_inside(work_dir, rel)
-    if src is None or not os.path.lexists(src):
-        return None
-    shown = _note_path(rel)
-    if is_reparse_or_symlink(src):
-        return f"# REVERTED LINK: {shown} -> {_note_path(os.path.realpath(src))}\n"
-    if src.is_file():
-        dst = resolve_inside(backup_dir, rel)
-        if dst is not None:
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src, dst)
-            return f"# REVERTED {label}: {shown} (backed up to {backup_dir.name}/{shown})\n"
-    return None
-
-
-# ── Git worktree enforcement ────────────────────────────────────────────────
-
-
 def _git_view(work_dir: Path, base: str) -> tuple[set[str], set[str]] | None:
     """`(changed-vs-base paths incl. staged-new, untracked paths)` — NUL-safe, no renames, EOL-insensitive."""
     diff = _run_git(work_dir, ["diff", "--name-only", "--no-renames", "--ignore-cr-at-eol", "-z", base, "--"])
     status = _run_git(work_dir, ["status", "--porcelain=v1", "-z", "-uall", "--no-renames"])
-    if diff.returncode != 0 or status.returncode != 0:
+    staged = _run_git(work_dir, ["diff", "--cached", "--name-only", "--no-renames", "-z", base, "--"])
+    if diff.returncode or staged.returncode or status.returncode:
         return None
-    tracked = {p for p in (diff.stdout or "").split("\0") if p}
+    tracked = {p for output in (diff.stdout, staged.stdout) for p in (output or "").split("\0") if p}
     untracked = {item[3:] for item in (status.stdout or "").split("\0") if item.startswith("?? ")}
     return tracked, untracked
 
@@ -235,6 +345,7 @@ def _exists_in_base(work_dir: Path, base: str, paths: list[str]) -> set[str]:
     found: set[str] = set()
     for chunk in _chunks(sorted(paths)):
         res = _run_git(work_dir, ["--literal-pathspecs", "ls-tree", "-r", "-z", "--name-only", base, "--", *chunk])
+        res.check_returncode()
         found.update(p for p in (res.stdout or "").split("\0") if p)
     return found & set(paths)
 
@@ -261,6 +372,9 @@ def _enforce_git(ws: PreparedWorkspace, obs: WorkspaceObservation, *, attempt_di
 
     # Pass 1 judges the caller's observation (which may deliberately exclude e.g. copied env files);
     # later passes judge only paths that the revert itself made visible.
+    if view is not None:
+        obs_tracked = view[0]
+        obs_untracked &= view[1]
     candidates = judge_all(obs_tracked | obs_untracked, obs_tracked)
     if not candidates:
         # Nothing will be reverted, so no revert can reveal a new path: the second/final `_git_view` would
@@ -269,46 +383,33 @@ def _enforce_git(ws: PreparedWorkspace, obs: WorkspaceObservation, *, attempt_di
         return res
     attempted: set[str] = set()
     failures: set[str] = set()
-    diffs: list[bytes] = []
-    notes: list[str] = []
-    backup_dir = attempt_dir / "reverted_untracked"
-
     for _ in range(_MAX_PASSES):
         todo = [p for p in candidates if p not in attempted]
         if not todo:
             break
         attempted.update(todo)
-        safe = [p for p in todo if resolve_inside(work_dir, p) is not None]
-        failures.update(p for p in todo if p not in safe)  # reachable only through a link: never touch
-        in_base = _exists_in_base(work_dir, base, safe)
-        restore = sorted(p for p in safe if p in in_base)
-        drop = sorted(p for p in safe if p not in in_base)
-
-        # 1. Archive evidence BEFORE reverting anything (staged-new paths are part of `git diff <base>`)
-        for chunk in _chunks(restore + [p for p in drop if p in obs_tracked]):
-            diff_out = _git_diff_bytes(work_dir, base, chunk)
-            if diff_out:
-                diffs.append(diff_out)
-        for rel in drop:
-            note = _backup_entry(work_dir, rel, backup_dir)
-            if note:
-                notes.append(note)
-
-        # 2. Revert: restore base content, or drop paths that do not exist in base (index + work tree)
-        for chunk in _chunks(restore):
-            if _run_git(work_dir, ["--literal-pathspecs", "checkout", base, "--", *chunk]).returncode != 0:
-                for rel in chunk:  # salvage the rest of the batch
-                    _run_git(work_dir, ["--literal-pathspecs", "checkout", base, "--", rel])
-        for chunk in _chunks(drop):
-            _run_git(work_dir, ["--literal-pathspecs", "rm", "--cached", "-q", "--ignore-unmatch", "--", *chunk])
-        for rel in drop:
-            target = resolve_inside(work_dir, rel)
-            if target is not None and os.path.lexists(target):
-                try:
-                    remove_entry(target)
-                    prune_empty_parents(target, work_dir)
-                except OSError:
-                    failures.add(rel)
+        try:
+            if view is None:
+                raise ValueError("Cannot inspect Git working tree")
+            restore = _exists_in_base(work_dir, base, todo)
+            states = _capture_round(work_dir, attempt_dir, todo, view[0], base, restore, res)
+            for rel in todo:
+                if _signature(work_dir, rel, git=True)[0] != states[rel]:
+                    raise ValueError(f"Scope path changed before revert: {rel!r}")
+                if rel in restore:
+                    _run_git(work_dir, ["--literal-pathspecs", "checkout", base, "--", rel]).check_returncode()
+                else:
+                    _run_git(work_dir, ["--literal-pathspecs", "rm", "--cached", "-f", "-q", "--ignore-unmatch", "--", rel]).check_returncode()
+                    target = resolve_inside(work_dir, rel)
+                    if target is not None and os.path.lexists(target):
+                        if _signature(work_dir, rel, git=False)[0]["sha256"] != states[rel]["sha256"]:
+                            raise ValueError(f"Scope path changed before removal: {rel!r}")
+                        remove_entry(target)
+                        prune_empty_parents(target, work_dir)
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+            res.evidence_capture_error = str(exc)
+            failures.update(todo)
+            break
 
         # 3. Re-read the tree: anything newly visible (e.g. a `.gitignore` revert un-hid a file) is re-judged
         view = _git_view(work_dir, base)
@@ -325,7 +426,6 @@ def _enforce_git(ws: PreparedWorkspace, obs: WorkspaceObservation, *, attempt_di
     res.revert_failures = sorted(failures)
     res.reverted_files = sorted(attempted - failures)
     res.protected_violations = sorted(protected)
-    _write_patch(attempt_dir, diffs, notes, res)
     return res
 
 
@@ -370,10 +470,13 @@ def _enforce_snapshot(
     restore_root = (
         baseline_snapshot_dir if (baseline_snapshot_dir and baseline_snapshot_dir.exists()) else ws.project_root
     )
-    notes: list[str] = []
-    backup_dir = attempt_dir / "reverted_untracked"
-    snapshot_backup_dir = attempt_dir / "reverted_snapshot"
     failures: set[str] = set()
+    try:
+        states = _capture_round(ws.work_dir, attempt_dir, candidates, tracked, None, tracked, res)
+    except (OSError, ValueError, KeyError) as exc:
+        res.evidence_capture_error = str(exc)
+        res.revert_failures = candidates
+        return res
 
     for rel in candidates:
         dst = resolve_inside(ws.work_dir, rel)
@@ -381,10 +484,9 @@ def _enforce_snapshot(
             failures.add(rel)
             continue
         try:
+            if _signature(ws.work_dir, rel, git=False)[0] != states[rel]:
+                raise OSError(f"Scope path changed before revert: {rel!r}")
             if rel in tracked:
-                # Byte-exact copy of the worker's version (a decoded inline body was lossy for binary / CRLF)
-                note = _backup_entry(ws.work_dir, rel, snapshot_backup_dir, label="SNAPSHOT FILE")
-                notes.append(note or f"# REVERTED SNAPSHOT FILE: {_note_path(rel)} (deleted by worker)\n")
                 orig = resolve_inside(restore_root, rel)
                 if orig is not None and orig.is_file() and not is_reparse_or_symlink(orig):
                     if os.path.lexists(dst) and (dst.is_dir() or is_reparse_or_symlink(dst)):
@@ -395,9 +497,6 @@ def _enforce_snapshot(
                     remove_entry(dst)
                     prune_empty_parents(dst, ws.work_dir)
             else:
-                note = _backup_entry(ws.work_dir, rel, backup_dir)
-                if note:
-                    notes.append(note)
                 if os.path.lexists(dst):
                     remove_entry(dst)
                     prune_empty_parents(dst, ws.work_dir)
@@ -416,7 +515,6 @@ def _enforce_snapshot(
 
     res.revert_failures = sorted(failures)
     res.reverted_files = sorted(set(candidates) - failures)
-    _write_patch(attempt_dir, [], notes, res)
     return res
 
 

@@ -23,7 +23,7 @@ from oh_bros.contracts import (
     TaskBrief, TaskRole, TaskState,
 )
 from oh_bros.discovery.engine import DiscoveryEngine
-from oh_bros.native_verify import prepare_native_write_workspace
+from oh_bros.native_verify import prepare_native_read_workspace, prepare_native_write_workspace, verify_native_read_workspace
 from oh_bros.paths import OhBrosPaths, ensure_dirs, resolve_paths, resolve_worktree_root
 from oh_bros.quality.verifier import merge_effective_checks
 from oh_bros.recursion_guard import _check_recursion_guard
@@ -138,9 +138,10 @@ def _dispatch_fields(row: dict[str, Any]) -> dict[str, Any]:
     tid = row["task_id"]
     if not row["agent_id"].startswith("native:"):
         return {"exec_command": _resolve_exec_command(tid)}
-    fields = {"exec_command": None, "native_invocation_hint": f"[oh-bros task={tid}]"}
+    fields: dict[str, Any] = {"exec_command": None, "native_invocation_hint": f"[oh-bros task={tid}]"}
     if row.get("worktree_path"):
         fields["worktree_path"] = row["worktree_path"]
+    fields.update({key: row[key] for key in ("integration_seq", "state_digest") if key in row})
     return fields
 
 
@@ -748,7 +749,7 @@ def _cap_dispatch_receipt(response: dict[str, Any]) -> str:
         # A large risk/route projection must never truncate the only copy of the dispatch grant.
         return cap_mcp_json({k: v for k, v in response.items() if k in (
             "ok", "run_id", "task_id", "created", "decision", "state", "revision", "agent", "executor",
-            "exec_command", "worktree_path", "native_invocation_hint", "lease_token", "expected_attempt",
+            "exec_command", "worktree_path", "integration_seq", "state_digest", "native_invocation_hint", "lease_token", "expected_attempt",
             "expected_revision",
         )})
     return serialized
@@ -850,6 +851,12 @@ def prepare_task_operation(
                 task_id=existing["task_id"],
                 revision=existing["revision"],
             )
+        if (existing["agent_id"].startswith("native:") and existing["state"] in ("prepared", "running")
+                and bound_run and stored.access == AccessMode.READ_ONLY):
+            try:
+                existing.update(verify_native_read_workspace(existing, bound_run, stored, ledger=ledger, paths=paths))
+            except (OSError, RuntimeError, ValueError, TypeError, KeyError) as exc:
+                return _err(f"stale_readonly_view: {exc}; re-prepare via continue", task_id=existing["task_id"])
         existing_receipt = _prepare_receipt(existing, created=False)
         if stored.role == TaskRole.VERIFY_REVIEW and stored.review_target:
             existing_receipt["review_pack_mode"] = (
@@ -1193,12 +1200,16 @@ def prepare_task_operation(
         return _err(f"Failed to persist task triage snapshot: {exc}")
 
     credentials = _native_credentials(task_row)
-    if task_row["agent_id"] == "native:self" and brief.access == AccessMode.WRITE:
+    if task_row["agent_id"].startswith("native:") and (
+        (task_row["agent_id"] == "native:self" and brief.access == AccessMode.WRITE)
+        or (brief.access == AccessMode.READ_ONLY and brief.depends_on)
+    ):
         try:
             run_row = ledger.get_run(run_id)
             if run_row is None:
                 raise RuntimeError(f"Run '{run_id}' not found")
-            task_row = services.native_workspace(task_row, run_row, brief, ledger=ledger, paths=paths)
+            prepare_workspace = prepare_native_read_workspace if brief.access == AccessMode.READ_ONLY else services.native_workspace
+            task_row = prepare_workspace(task_row, run_row, brief, ledger=ledger, paths=paths)
         except (sqlite3.Error, ValueError, OSError, RuntimeError, SubprocessError) as exc:
             # A failed native workspace setup must not strand a PREPARED row or its write-scope leases.
             services.cleanup(

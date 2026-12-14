@@ -2540,7 +2540,7 @@ class Ledger:
                     task_id,
                 ),
             )
-            audit_feedback = feedback if (feedback.strip() or not override) else f"[override_reason] {override}"
+            audit_feedback = feedback if (decision == DecisionKind.CONTINUE or feedback.strip() or not override) else f"[override_reason] {override}"
             conn.execute(
                 """
                 INSERT INTO decisions(run_id, task_id, revision, decision, feedback, created_at,
@@ -2971,6 +2971,16 @@ class Ledger:
             rows = conn.execute("SELECT * FROM scope_leases WHERE (? IS NULL OR run_id = ?) ORDER BY id", (run_id, run_id))
             return [dict(row) for row in rows]
 
+    def get_continue_decision_feedback(self, run_id: str, task_id: str, revision: int) -> str | None:
+        """Return even empty feedback verbatim. A missing revision has no decision."""
+        with self._tx() as conn:
+            row = conn.execute(
+                """SELECT feedback FROM decisions
+                   WHERE run_id = ? AND task_id = ? AND revision = ? AND decision = 'continue'""",
+                (run_id, task_id, revision),
+            ).fetchone()
+            return str(row["feedback"]) if row is not None else None
+
     def list_decisions(self, run_id: str, task_id: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
         with self._tx() as conn:
             rows = conn.execute(
@@ -3258,6 +3268,24 @@ class Ledger:
                     """,
                     (commit_sha, now, task_id),
                 )
+
+    def integrated_read_generation(self, run_id: str, deps: list[str]) -> int | None:
+        """Return the current merged generation only for readers of a transitive integrated write."""
+        if not deps:
+            return None
+        with self._tx() as conn:
+            ancestors = self._transitive_dependency_ancestors(conn, run_id, deps)
+            for tid in ancestors:
+                row = conn.execute("SELECT * FROM tasks WHERE task_id = ? AND run_id = ?", (tid, run_id)).fetchone()
+                if row and row["integrated"] and self._row_is_write(row):
+                    return self._merged_seq(conn, run_id)
+            return None
+
+    @staticmethod
+    def _merged_seq(conn: sqlite3.Connection, run_id: str) -> int:
+        return int(conn.execute(
+            "SELECT COALESCE(MAX(seq), 0) FROM integration_log WHERE run_id = ? AND status = 'merged'", (run_id,),
+        ).fetchone()[0])
 
     def list_integrations(self, run_id: str) -> list[dict[str, Any]]:
         conn = self._connect()
@@ -3611,7 +3639,7 @@ class Ledger:
 
     def ack_native_task(
         self, run_id: str, task_id: str, *, pid: int | None = None, lease_ttl_s: int = 300,
-        max_parallel_writers: int | None = None,
+        max_parallel_writers: int | None = None, expected_integration_seq: int | None = None,
         expected_attempt: int | None = None, expected_revision: int | None = None, lease_token: str | None = None,
     ) -> dict[str, Any]:
         with self._tx(immediate=True) as conn:
@@ -3625,6 +3653,8 @@ class Ledger:
             if not task["agent_id"].startswith("native:") or task["run_status"] == "cancelled":
                 raise ConflictError("ack requires a native task in an active run")
             grant = self._native_grant(conn, task, lease_token, expected_attempt, expected_revision, None)
+            if expected_integration_seq is not None and expected_integration_seq != self._merged_seq(conn, run_id):
+                raise ConflictError("stale_readonly_view: integration advanced during ack; re-prepare the task")
             self._reap_stale_leases_and_zombies(conn, _iso(now))
             if task["state"] == TaskState.RUNNING.value:
                 refreshed = conn.execute(
@@ -3819,15 +3849,7 @@ class Ledger:
                         f"'{recorded_base[:12]}' to '{latest_commit[:12]}' before result commit"
                     )
             if expected_integration_seq is not None:
-                seq_row = conn.execute(
-                    """
-                    SELECT COALESCE(MAX(seq), 0) AS max_seq
-                    FROM integration_log
-                    WHERE run_id = ? AND status = 'merged'
-                    """,
-                    (task["run_id"],),
-                ).fetchone()
-                current_seq = int(seq_row["max_seq"]) if seq_row is not None else 0
+                current_seq = self._merged_seq(conn, run_id_str)
                 if current_seq != int(expected_integration_seq):
                     raise ConflictError(
                         f"stale_upstream_integration: run integration_log advanced from seq "

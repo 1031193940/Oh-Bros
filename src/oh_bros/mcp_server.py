@@ -88,7 +88,7 @@ from oh_bros.contracts import (
     TaskState,
     utc_now_iso,
 )
-from oh_bros.discovery.engine import DiscoveryEngine
+from oh_bros.discovery.engine import DiscoveryEngine, quick_credential_cache_digest
 from oh_bros.execution.sandbox_policy import SANDBOX_WORKTREE_UNCONFINED
 from oh_bros.hooks_cmd import load_host_read_files
 from oh_bros.native_verify import prepare_native_write_workspace, verify_native_write_submission
@@ -395,7 +395,7 @@ def _quick_discovery_cache_key(paths: OhBrosPaths) -> str:
         stamp = f"{st.st_mtime_ns}:{st.st_size}"
     except OSError:
         stamp = "absent"
-    return f"{paths.db_path}|{stamp}"
+    return f"{paths.db_path}|{stamp}|{quick_credential_cache_digest(paths)}"
 
 
 def _quick_discovery_cached(ledger: Ledger, paths: OhBrosPaths) -> list[AgentRecord]:
@@ -528,7 +528,7 @@ def _cap_dispatch_receipt(response: dict[str, Any]) -> str:
         # A large risk/route projection must never truncate the only copy of the dispatch grant.
         return cap_mcp_json({k: v for k, v in response.items() if k in (
             "ok", "run_id", "task_id", "created", "decision", "state", "revision", "agent", "executor",
-            "exec_command", "worktree_path", "native_invocation_hint", "lease_token", "expected_attempt",
+            "exec_command", "worktree_path", "integration_seq", "state_digest", "native_invocation_hint", "lease_token", "expected_attempt",
             "expected_revision",
         )})
     return serialized
@@ -3159,8 +3159,6 @@ def oh_bros_decide(
             brief.effort = new_effort
         brief.session_mode = "resume"
         brief.resume_session_id = task_row.get("session_id")
-        if feedback:
-            brief.extra_instructions = f"{brief.extra_instructions}\n\n[Feedback]\n{feedback}".strip()
         if expand_added:
             brief.write_scope = expanded_scope
             if expand_risk is not None:
@@ -3699,7 +3697,19 @@ def oh_bros_decide(
                     updated = prepare_native_write_workspace(updated, run_row, brief, ledger=ledger, paths=paths)
                 except (sqlite3.Error, ValueError, OSError, RuntimeError, SubprocessError) as exc:
                     return _err(f"Native workspace preparation failed: {exc}", task_id=task_id, revision=updated["revision"])
+        elif brief.access == AccessMode.READ_ONLY and run_row is not None:
+            try:
+                updated = native_verify.prepare_native_read_workspace(updated, run_row, brief, ledger=ledger, paths=paths)
+            except (sqlite3.Error, ValueError, OSError, RuntimeError) as exc:
+                return _err(f"Native read workspace preparation failed: {exc}", task_id=task_id, revision=updated["revision"])
         response.update(_dispatch_fields(updated))
+    if run_row and task_row.get("worktree_path") and dec_kind in (
+        DecisionKind.CONTINUE, DecisionKind.REROUTE, DecisionKind.CANCEL,
+    ):
+        try:
+            native_verify.cleanup_native_read_workspace(task_row, run_row, paths)
+        except OSError as exc:
+            ledger.enqueue_cleanup(task_row["worktree_path"], "dir_snapshot", str(exc))
     if dec_kind == DecisionKind.CONTINUE and new_effort is not None:
         response["effort"] = updated.get("effort")
         if updated.get("tier") is not None:
@@ -3945,6 +3955,14 @@ def oh_bros_report_submit(
         )
 
     pre_submit_seq: int | None = None
+    try:
+        read_binding = native_verify.verify_native_read_workspace(task_row, run_row, brief, ledger=ledger, paths=paths)
+    except (ValueError, OSError, RuntimeError, KeyError, TypeError) as exc:
+        return _err(f"stale_readonly_view: {exc}; re-prepare via continue", task_id=task_id, reprepare_required=True)
+    if read_binding:
+        pre_submit_seq = read_binding["integration_seq"]
+        if touched:
+            return _err("Read-only snapshot tasks cannot report file edits", task_id=task_id)
     fresh_base = ""
     # A direct `prepared -> succeeded` submit on a write task whose upstream write dependency has
     # already been integrated must refresh first: otherwise the diff/checks are computed against a
@@ -3989,7 +4007,7 @@ def oh_bros_report_submit(
         family=str(task_row["family"]),
         model=task_row.get("model"),
         effort=task_row.get("effort"),
-        cwd=str(run_row["project_root"]),
+        cwd=str(read_binding.get("worktree_path") or run_row["project_root"]),
         exit_code=0 if succeeded else 1,
         duration_s=round(duration, 2),
         failure_kind=FailureKind.NONE if succeeded else FailureKind.CRASH,
@@ -4181,6 +4199,8 @@ def oh_bros_report_submit(
                 expected_integration_seq=pre_submit_seq,
             )
         )
+    if read_binding:
+        submit_kwargs["expected_integration_seq"] = pre_submit_seq
     phase_timings_persisted = "phase_timings" in submit_kwargs
     try:
         updated = ledger.submit_native_result(
@@ -4214,6 +4234,11 @@ def oh_bros_report_submit(
             except (KeyError, TypeError, ValueError, sqlite3.Error):
                 pass
 
+    if read_binding:
+        try:
+            native_verify.cleanup_native_read_workspace(task_row, run_row, paths)
+        except OSError as exc:
+            ledger.enqueue_cleanup(read_binding["worktree_path"], "dir_snapshot", str(exc))
     report_error: str | None = None
     try:
         write_text_atomic(report_file, raw_report)
@@ -4760,6 +4785,12 @@ def oh_bros_native_ack(
     contract = load_project_contract(Path(run_row["project_root"])) if run_row is not None else ProjectContract()
     was_prepared = str(task_row["state"]) == TaskState.PREPARED.value
     brief = _task_brief_or_none(task_row.get("brief_json"))
+    read_binding = {}
+    if brief is not None and run_row is not None:
+        try:
+            read_binding = native_verify.verify_native_read_workspace(task_row, run_row, brief, ledger=ledger, paths=paths)
+        except (ValueError, OSError, RuntimeError, KeyError, TypeError) as exc:
+            return _err(f"stale_readonly_view: {exc}; re-prepare via continue", task_id=task_id, reprepare_required=True)
     needs_write_refresh = was_prepared and (brief is None or brief.access == AccessMode.WRITE)
     pre_wm: tuple[int, str, str, str, int, int] | None = None
     # Gate unmet dependencies and refresh BEFORE committing `running`: a task with unmet
@@ -4840,6 +4871,7 @@ def oh_bros_native_ack(
         updated = ledger.ack_native_task(
             run_id, task_id, max_parallel_writers=contract.verification.max_parallel_writers,
             lease_token=lease_token, expected_attempt=expected_attempt, expected_revision=expected_revision,
+            **({"expected_integration_seq": read_binding["integration_seq"]} if read_binding else {}),
         )
     except (ConflictError, KeyError, ValueError) as exc:
         return _err(str(exc.args[0]) if isinstance(exc, KeyError) and exc.args else str(exc))
@@ -4926,6 +4958,7 @@ def oh_bros_native_ack(
         "ok": True, "run_id": run_id, "task_id": task_id,
         "state": updated["state"], "revision": updated["revision"], "attempt": updated["attempt"],
     }
+    payload.update(read_binding)
     payload.update(_native_credentials(updated))
     if note:
         payload["note"] = str(note)[:160]

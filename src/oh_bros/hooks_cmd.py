@@ -2804,6 +2804,43 @@ def _prompt_mentions_worktree(prompt: str, worktree_path: str) -> bool:
     return False
 
 
+def _check_readonly_dispatch(
+    row: dict[str, Any], *, args: dict[str, Any], target: dict[str, Any], prompt: str, runs_dir: Path,
+) -> str | None:
+    from oh_bros.workspace.isolation import verify_readonly_integration_view
+
+    if target.get("TypeName") not in ("research", "browser"):
+        return "Managed read-only integration views require TypeName research or browser."
+    work = str(row.get("worktree_path") or "")
+    if not work:
+        return "Missing read-only workspace; re-prepare the task."
+    normalized = os.path.normcase(prompt.replace("\\", "/")).replace("\\", "/")
+    view = os.path.normcase(work.replace("\\", "/")).replace("\\", "/")
+    if not re.search(r"""(?:^|[\s'"\x60=(])""" + re.escape(view) + r"""(?=$|[\s'"\x60),;])""", normalized):
+        return "Prompt must bind the exact read-only view path."
+    for forbidden in (row["project_root"], row.get("integration_worktree")):
+        if forbidden and _prompt_mentions_worktree(prompt, str(forbidden)):
+            return "Read-only dispatch points to a shared source directory."
+    for payload in (args, target):
+        for key, value in payload.items():
+            if key.lower().replace("_", "") in ("cwd", "worktreepath", "workspaceroot", "workingdirectory"):
+                if not isinstance(value, str) or ".." in Path(value).parts or Path(value) != Path(work):
+                    return f"Read-only dispatch {key} differs from the bound view."
+    try:
+        binding = verify_readonly_integration_view(
+            run_dir=runs_dir / row["run_id"], task_id=row["task_id"],
+            attempt=int(row["attempt"]) + int(row["state"] == "prepared"), project_root=Path(row["project_root"]),
+            source=Path(row["integration_worktree"] or ""), integration_seq=int(row["integration_seq"]), view=Path(work),
+        )
+        meta = runs_dir / row["run_id"] / "tasks" / row["task_id"] / "native_workspace.json"
+        attempt = int(row["attempt"]) + int(row["state"] == "prepared")
+        if _is_symlink_or_reparse(meta) or json.loads(meta.read_bytes()) != dict(binding, attempt=attempt, readonly=True):
+            return "Native read-only workspace metadata changed; re-prepare the task."
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
+        return f"Stale or unavailable read-only integration view; re-prepare the task: {exc}"
+    return None
+
+
 def _handle_invoke_subagent(payload: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
     targets: list[tuple[int | None, str, list[str]]] = []
     subagents = args.get("Subagents")
@@ -2853,12 +2890,33 @@ def _handle_invoke_subagent(payload: dict[str, Any], args: dict[str, Any]) -> di
             query = (
                 "SELECT tasks.task_id, tasks.agent_id, tasks.state, tasks.worktree_path, tasks.brief_json, "
                 + ("tasks.access AS task_access, " if has_access else "'' AS task_access, ")
+                + "tasks.run_id, "
+                + ("tasks.attempt, " if "attempt" in task_cols else "")
+                + ("runs.integration_worktree, " if "integration_worktree" in run_cols else "")
                 + "runs.project_root, "
                 + ("runs.norm_project_root AS norm_project_root " if has_norm_root else "NULL AS norm_project_root ")
                 + f"FROM tasks JOIN runs ON runs.run_id = tasks.run_id WHERE tasks.task_id IN ({placeholders})"
             )
             for row in conn.execute(query, all_tids):
-                task_rows[str(row["task_id"]).lower()] = dict(row)
+                info = dict(row)
+                if info.get("integration_worktree") and (info.get("task_access") == "read_only" or not has_access):
+                    info["integration_seq"] = conn.execute(
+                        "SELECT COALESCE(MAX(seq), 0) FROM integration_log WHERE run_id = ? AND status = 'merged'",
+                        (info["run_id"],),
+                    ).fetchone()[0]
+                    if not info.get("worktree_path") and "base_commit" in run_cols:
+                        # A reader prepared before its ancestor merged must be prepared again.
+                        info["needs_read_view"] = conn.execute(
+                            """WITH RECURSIVE ancestors(id) AS (
+                                   SELECT value FROM tasks, json_each(tasks.depends_on_json) WHERE tasks.task_id = ?
+                                   UNION SELECT j.value FROM ancestors a JOIN tasks t ON t.task_id = a.id,
+                                                json_each(t.depends_on_json) j WHERE t.run_id = ?
+                               ) SELECT 1 FROM ancestors JOIN tasks ON task_id = ancestors.id
+                               JOIN runs USING (run_id) WHERE run_id = ? AND COALESCE(base_commit, '') = ''
+                               AND integrated = 1 AND tasks.access = 'write' LIMIT 1""",
+                            (info["task_id"], info["run_id"], info["run_id"]),
+                        ).fetchone() is not None
+                task_rows[str(row["task_id"]).lower()] = info
     except (sqlite3.Error, OSError) as exc:
         return {
             "decision": "ask",
@@ -2906,6 +2964,11 @@ def _handle_invoke_subagent(payload: dict[str, Any], args: dict[str, Any]) -> di
                         access = str(brief.get("access") or "").strip().lower()
                 except (TypeError, ValueError):
                     access = ""
+            if access == "read_only" and (row.get("worktree_path") or row.get("needs_read_view")):
+                target = args if target_idx is None else args["Subagents"][target_idx]
+                error = _check_readonly_dispatch(row, args=args, target=target, prompt=prompt, runs_dir=paths.runs_dir)
+                if error:
+                    return {"decision": "deny", "reason": error}
             if access == "write":
                 wt = str(row.get("worktree_path") or "").strip()
                 if not wt:

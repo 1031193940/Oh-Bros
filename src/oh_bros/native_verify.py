@@ -8,6 +8,7 @@ import fnmatch
 import hashlib
 import json
 import os
+import re
 import shutil
 import sqlite3
 import stat
@@ -41,6 +42,7 @@ from oh_bros.workspace.isolation import (
     _sha256_regular_file_nofollow, _strip_extended_fs_prefix, cleanup_workspace, copy_tree_without_links, detect_git_repo,
     compute_diff_budget_stats, compute_workspace_diff_sha256, is_reparse_or_symlink, is_secret_filename,
     observe_workspace_changes, preflight_snapshot_budget, snapshot_directory_hashes,
+    allocate_readonly_integration_view, verify_readonly_integration_view,
 )
 from oh_bros.workspace.project_contract import ProjectContract, load_project_contract
 from oh_bros.workspace.scope_guard import _explicitly_allowed, _matches_protected, enforce_and_revert_out_of_scope
@@ -1734,6 +1736,77 @@ def _invalidate_baseline_cache(
                     "DELETE FROM baselines WHERE repo_hash = ? AND base_commit = ? AND check_id = ?",
                     (repo_hash, base_key, check_key),
                 )
+
+
+def _native_read_seq(task: dict, run: dict, brief: TaskBrief, ledger: Ledger) -> int | None:
+    if not brief.depends_on or run.get("base_commit") or brief.access != AccessMode.READ_ONLY:
+        return None
+    return ledger.integrated_read_generation(task["run_id"], brief.depends_on)
+
+
+def prepare_native_read_workspace(task: dict, run: dict, brief: TaskBrief, *, ledger: Ledger, paths: OhBrosPaths) -> dict:
+    seq = _native_read_seq(task, run, brief, ledger)
+    if seq is None:
+        return task
+    run_dir = paths.runs_dir / task["run_id"]
+    source = _resolve_non_git_integration_snapshot(run, run_dir, paths=paths)
+    if source is None:
+        raise WorkspaceSnapshotError("Missing non-Git integration_worktree for read-only dependency")
+    project = Path(run["project_root"])
+    contract = load_project_contract(project)
+    attempt = int(task["attempt"]) + 1
+    ws = allocate_readonly_integration_view(
+        run_dir=run_dir, task_id=task["task_id"], attempt=attempt, project_root=project, source=source,
+        integration_seq=seq, max_files=contract.max_snapshot_files, max_bytes=contract.max_snapshot_bytes,
+    )
+    try:
+        binding = verify_readonly_integration_view(
+            run_dir=run_dir, task_id=task["task_id"], attempt=attempt, project_root=project,
+            source=source, view=ws.work_dir, integration_seq=seq,
+        )
+        if _native_read_seq(task, run, brief, ledger) != seq:
+            raise WorkspaceSnapshotError("Integration advanced during read-only workspace preparation")
+        meta = run_dir / "tasks" / task["task_id"] / "native_workspace.json"
+        write_text_atomic(meta, json.dumps(dict(binding, attempt=attempt, readonly=True)))
+        ledger.set_task_paths(task["task_id"], worktree_path=str(ws.work_dir), prompt_path=str(meta))
+        return dict(task, prompt_path=str(meta), **binding)
+    except BaseException:
+        cleanup_workspace(ws)
+        raise
+
+
+def verify_native_read_workspace(task: dict, run: dict, brief: TaskBrief, *, ledger: Ledger, paths: OhBrosPaths) -> dict:
+    if brief.access != AccessMode.READ_ONLY:
+        return {}
+    seq = _native_read_seq(task, run, brief, ledger)
+    if seq is None and not task.get("worktree_path"):
+        return {}
+    run_dir = paths.runs_dir / task["run_id"]
+    attempt = int(task["attempt"]) + int(task["state"] == "prepared")
+    source = _resolve_non_git_integration_snapshot(run, run_dir, paths=paths)
+    if seq is None or source is None:
+        raise WorkspaceSnapshotError("Read-only integration binding no longer exists")
+    binding = verify_readonly_integration_view(
+        run_dir=run_dir, task_id=task["task_id"], attempt=attempt, project_root=Path(run["project_root"]),
+        source=source, view=Path(task.get("worktree_path") or ""), integration_seq=seq,
+    )
+    meta = run_dir / "tasks" / task["task_id"] / "native_workspace.json"
+    if (str(meta) != task.get("prompt_path") or is_reparse_or_symlink(meta)
+            or json.loads(meta.read_bytes()) != dict(binding, attempt=attempt, readonly=True)):
+        raise WorkspaceSnapshotError("Native read-only workspace metadata mismatch")
+    return binding
+
+
+def cleanup_native_read_workspace(task: dict, run: dict, paths: OhBrosPaths) -> None:
+    """Remove the private copy only after its grant has been consumed or superseded."""
+    work = Path(task.get("worktree_path") or "")
+    task_dir = paths.runs_dir / run["run_id"] / "tasks" / task["task_id"]
+    if (work.parent.parent != task_dir or not re.fullmatch(r"a[1-9][0-9]*", work.parent.name)
+            or not work.name.startswith("readonly-")):
+        return
+    cleanup_workspace(PreparedWorkspace(
+        "dir_snapshot", work, Path(run["project_root"]), disposable=True, readonly_manifest=work.parent / "readonly_view.json",
+    ))
 
 
 def prepare_native_write_workspace(task_row: dict, run_row: dict, brief: TaskBrief, *,

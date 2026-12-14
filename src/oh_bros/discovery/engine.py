@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -861,6 +862,23 @@ def _quick_windows_codex_candidates(machine: dict, cached: AgentRecord | None) -
     return _dedupe_candidates(candidates)
 
 
+def quick_credential_cache_digest(paths: OhBrosPaths) -> str:
+    """Include effective builtin and configured alias credentials in the TTL cache key."""
+    digest = hashlib.sha256()
+    custom = load_yaml_file(paths.config_dir / "custom_agents.yaml").get("agents")
+    configs: dict[str, dict[str, Any]] = dict.fromkeys(ADAPTER_AUTH_ENV_KEYS, {})
+    if isinstance(custom, dict):
+        configs.update({name: cfg for name, cfg in custom.items() if isinstance(cfg, dict) and name not in configs})
+    for name, cfg in sorted(configs.items()):
+        fp = capture_credential_fingerprint(
+            name, paths=paths, adapter_kind=str(cfg.get("adapter") or name),
+            channel=str(cfg.get("provider_channel") or "default"),
+            credential_paths=_credential_paths(cfg), env_overrides=_configured_env(cfg),
+        )
+        digest.update(fp.digest.encode())
+    return digest.hexdigest()
+
+
 class _CursorModelRejection(ModeProbeResult):
     """Local policy refused the model before any probe could test the channel or sandbox."""
 
@@ -1056,7 +1074,18 @@ class DiscoveryEngine:
             if not binary:
                 notes.append("Not installed or inaccessible on this machine.")
 
-            modes = dict(cached_same.mode_probes) if cached_same is not None and not version_changed else {}
+            fp = None
+            if not builtin and not bound and not env:
+                fp = capture_default_channel_fingerprint(channel, records, paths=self.paths)
+            fp = fp or capture_credential_fingerprint(
+                agent_id, channel=channel, paths=self.paths, adapter_kind=adapter,
+                credential_paths=credential_paths, env_overrides=env,
+            )
+            credentials_changed = cached_same is not None and cached_same.credential_fingerprint.digest != fp.digest
+            reprobe = credentials_changed and cached_same is not None and any(
+                opt.credential == CredentialStatus.VERIFIED for opt in cached_same.model_options
+            )
+            modes = dict(cached_same.mode_probes) if cached_same and not version_changed and not credentials_changed else {}
             health = HealthLevel.ABSENT
             if binary:
                 health = HealthLevel.L2 if version or not builtin else HealthLevel.L0
@@ -1065,7 +1094,6 @@ class DiscoveryEngine:
             default_option = next(
                 (option for option in options if option.provider_channel == channel and option.slug == default_model), None
             )
-            shared_fingerprint = capture_default_channel_fingerprint(channel, records) if not builtin and not bound else None
             rec = AgentRecord(
                 agent_id=agent_id,
                 adapter=adapter if builtin or config.get("adapter") else None,
@@ -1087,9 +1115,7 @@ class DiscoveryEngine:
                 model_options=options,
                 efforts=efforts,
                 mode_probes=modes,
-                credential_fingerprint=shared_fingerprint or capture_credential_fingerprint(
-                    agent_id, adapter_kind=adapter, credential_paths=credential_paths, env_overrides=env,
-                ),
+                credential_fingerprint=fp,
                 scorecard=self.ledger.get_scorecard(agent_id),
                 notes=notes,
             )
@@ -1143,7 +1169,7 @@ class DiscoveryEngine:
             if adapter in ("kimi-code", "omp", "cursor-agent") and rec.auth_state == AuthState.REQUIRED:
                 rec.notes.append(metadata["remediation_auth"])
             if (
-                mode == "probe" and binary and not missing_binding and not empty_cursor
+                (mode == "probe" or reprobe) and binary and not missing_binding and not empty_cursor
                 and (probe_agents is None or agent_id in probe_agents)
             ):
                 pending_probes.append(rec)
@@ -1663,12 +1689,12 @@ class DiscoveryEngine:
             config = custom.get(rec.agent_id) if isinstance(custom, dict) else None
             config = config if isinstance(config, dict) else {}
             shared_fingerprint = None
-            if rec.account_fingerprint == "default" and rec.agent_id not in ADAPTER_AUTH_ENV_KEYS:
+            if rec.account_fingerprint == "default" and rec.agent_id not in ADAPTER_AUTH_ENV_KEYS and not _configured_env(config):
                 shared_fingerprint = capture_default_channel_fingerprint(
-                    channel, (self.ledger.get_agent_record(adapter) for adapter in ADAPTER_AUTH_ENV_KEYS),
+                    channel, (self.ledger.get_agent_record(adapter) for adapter in ADAPTER_AUTH_ENV_KEYS), paths=self.paths,
                 )
             rec.credential_fingerprint = shared_fingerprint or capture_credential_fingerprint(
-                rec.agent_id, adapter_kind=rec.adapter, credential_paths=_credential_paths(config),
+                rec.agent_id, channel=rec.provider_channel, paths=self.paths, adapter_kind=rec.adapter, credential_paths=_credential_paths(config),
                 env_overrides=_configured_env(config),
             )
 

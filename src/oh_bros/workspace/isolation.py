@@ -6,6 +6,7 @@ import difflib
 import errno
 import fnmatch
 import hashlib
+import json
 import os
 import shutil
 import stat
@@ -20,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from oh_bros.paths import OhBrosPaths, resolve_worktree_root
+from oh_bros.storage.artifacts import write_bytes_atomic
 from oh_bros.workspace.scope_lock import path_matches_any, path_matches_pattern
 
 IS_WINDOWS = sys.platform == "win32"
@@ -616,6 +618,7 @@ class PreparedWorkspace:
     allowed_reparse_target_identities: dict[str, dict[str, Any]] = field(default_factory=dict)
     baseline_dir: Path | None = None
     owns_baseline_dir: bool = False
+    readonly_manifest: Path | None = None
 
 
 @dataclass
@@ -1560,9 +1563,131 @@ def observe_workspace_changes(
     return obs
 
 
+READONLY_INTEGRATION_EXCLUDES = (
+    ".oh-bros-verify-deferred.json", ".oh-bros-proof.json", ".oh-bros-failed.json", ".oh-bros-hydrate.stamp",
+)
+
+
+def _readonly_locations(
+    run_dir: Path, project_root: Path, task_id: str, attempt: int, source: Path,
+) -> Path:
+    if not task_id or Path(task_id).name != task_id or task_id in (".", "..") or attempt < 1:
+        raise WorkspaceSnapshotError("Invalid read-only attempt identity")
+    target = run_dir / "tasks" / task_id / f"a{attempt}"
+    if (source != run_dir / "integration" / "snapshot" or not source.is_dir()
+            or _same_or_contains_root(run_dir, project_root)
+            or any(is_reparse_or_symlink(p) for p in (run_dir, source.parent, source, target.parent.parent, target.parent, target))):
+        raise WorkspaceSnapshotError("Unsafe or missing non-Git integration_worktree or attempt directory")
+    return target
+
+
+def _readonly_hashes(root: Path, *, source: bool, max_files: int, max_bytes: int) -> dict[str, str]:
+    hashes: dict[str, str] = {}
+    total = 0
+    pending = [root]
+    while pending:
+        parent = pending.pop()
+        if is_reparse_or_symlink(parent) or not parent.is_dir():
+            raise WorkspaceSnapshotError("Read-only snapshot directory is missing or linked")
+        for path in parent.iterdir():
+            rel = path.relative_to(root).as_posix()
+            if source and _is_excluded(path.name, rel, READONLY_INTEGRATION_EXCLUDES, is_top=parent == root):
+                continue
+            if is_reparse_or_symlink(path):
+                raise WorkspaceSnapshotError(f"Unexpected link in read-only snapshot: {rel}")
+            st = path.stat()
+            if not source and st.st_mode & 0o222 and (os.name != "nt" or path.is_file()):
+                raise WorkspaceSnapshotError(f"Writable entry in read-only view: {rel}")
+            if stat.S_ISDIR(st.st_mode):
+                pending.append(path)
+            elif stat.S_ISREG(st.st_mode):
+                total += st.st_size
+                if len(hashes) >= max_files or total > max_bytes:
+                    raise WorkspaceSnapshotError("Read-only snapshot exceeds budget")
+                hashes[rel] = _sha256_regular_file_nofollow(path, root)
+            else:
+                raise WorkspaceSnapshotError(f"Unexpected entry in read-only snapshot: {rel}")
+    return hashes
+
+
+def _remove_readonly_copy(view: Path) -> None:
+    if not view.is_dir() or is_reparse_or_symlink(view):
+        return
+    for parent, dirs, files in os.walk(view):
+        directory = Path(parent)
+        dirs[:] = [name for name in dirs if not is_reparse_or_symlink(directory / name)]
+        directory.chmod(directory.stat().st_mode | stat.S_IWUSR)
+        if os.name == "nt":
+            for name in files:
+                path = directory / name
+                if not is_reparse_or_symlink(path) and path.stat().st_nlink == 1:
+                    path.chmod(stat.S_IWRITE)
+    shutil.rmtree(view)
+
+
+def allocate_readonly_integration_view(
+    *, run_dir: Path, task_id: str, attempt: int, project_root: Path, source: Path, integration_seq: int,
+    max_files: int | None = None, max_bytes: int | None = None,
+) -> PreparedWorkspace:
+    target = _readonly_locations(run_dir, project_root, task_id, attempt, source)
+    max_files = max_files or DEFAULT_MAX_SNAPSHOT_FILES
+    max_bytes = max_bytes or DEFAULT_MAX_SNAPSHOT_BYTES
+    preflight_snapshot_budget(source, target.parent, extra_excludes=READONLY_INTEGRATION_EXCLUDES,
+                              max_files=max_files, max_bytes=max_bytes, copies=1)
+    target.mkdir(parents=True, exist_ok=True)
+    manifest = target / "readonly_view.json"
+    view = Path(tempfile.mkdtemp(dir=target, prefix="readonly-"))
+    try:
+        copy_tree_without_links(source, view, extra_excludes=READONLY_INTEGRATION_EXCLUDES, max_files=max_files, max_bytes=max_bytes)
+        for parent, _, files in os.walk(view, topdown=False):
+            for name in files:
+                entry = Path(parent) / name
+                entry.chmod(entry.stat().st_mode & ~0o222)
+            Path(parent).chmod(Path(parent).stat().st_mode & ~0o222)
+        hashes = _readonly_hashes(view, source=False, max_files=max_files, max_bytes=max_bytes)
+        if hashes != _readonly_hashes(source, source=True, max_files=max_files, max_bytes=max_bytes):
+            raise WorkspaceSnapshotError("Integration state changed while copying the read-only view")
+        digest = hashlib.sha256(json.dumps(hashes, sort_keys=True).encode()).hexdigest()
+        write_bytes_atomic(manifest, json.dumps({
+            "run_id": run_dir.name, "task_id": task_id, "attempt": attempt, "view_path": str(view),
+            "integration_seq": integration_seq, "state_digest": digest, "file_hashes": hashes,
+            "max_files": max_files, "max_bytes": max_bytes,
+        }).encode())
+        return PreparedWorkspace("dir_snapshot", view, project_root, disposable=True, baseline_hashes=hashes, readonly_manifest=manifest)
+    except BaseException:
+        _remove_readonly_copy(view)
+        raise
+
+
+def verify_readonly_integration_view(
+    *, run_dir: Path, task_id: str, attempt: int, project_root: Path, source: Path, integration_seq: int, view: Path,
+) -> dict[str, Any]:
+    target = _readonly_locations(run_dir, project_root, task_id, attempt, source)
+    manifest = target / "readonly_view.json"
+    if (view.parent != target or not view.name.startswith("readonly-") or not view.is_dir()
+            or is_reparse_or_symlink(view) or is_reparse_or_symlink(manifest)):
+        raise WorkspaceSnapshotError("Read-only view is missing or outside the bound attempt")
+    record = json.loads(manifest.read_bytes())
+    if (record["run_id"], record["task_id"], record["attempt"], record["view_path"], record["integration_seq"]) != (
+        run_dir.name, task_id, attempt, str(view), integration_seq,
+    ):
+        raise WorkspaceSnapshotError("Stale read-only view generation; re-prepare the task")
+    hashes = _readonly_hashes(view, source=False, max_files=record["max_files"], max_bytes=record["max_bytes"])
+    live = _readonly_hashes(source, source=True, max_files=record["max_files"], max_bytes=record["max_bytes"])
+    digest = hashlib.sha256(json.dumps(hashes, sort_keys=True).encode()).hexdigest()
+    if hashes != live or hashes != record["file_hashes"] or digest != record["state_digest"]:
+        raise WorkspaceSnapshotError("Read-only snapshot or live integration content changed; re-prepare the task")
+    return {"worktree_path": str(view), "integration_seq": integration_seq, "state_digest": digest}
+
+
 def cleanup_workspace(ws: PreparedWorkspace) -> None:
     """Safely remove disposable worktrees or snapshots (never deletes a `direct` or live project root)."""
     if ws.mode == "direct" or _same_or_contains_root(ws.work_dir, ws.project_root):
+        return
+    if ws.readonly_manifest is not None:
+        if (ws.work_dir.parent == ws.readonly_manifest.parent and ws.work_dir.name.startswith("readonly-")
+                and not any(is_reparse_or_symlink(p) for p in ws.work_dir.parents)):
+            _remove_readonly_copy(ws.work_dir)
         return
     if ws.work_dir.exists():
         if ws.mode == "git_worktree":
