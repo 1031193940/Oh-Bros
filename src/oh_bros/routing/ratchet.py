@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import ast
+import hashlib
+import json
 import io
 import re
 import tokenize
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from time import perf_counter
@@ -2652,3 +2654,46 @@ def check_delivery_gate(
         delivered_review_families=len(independent),
         missing_requirements=missing,
     )
+
+def evaluate_release_gate_policy(
+    evidence: Mapping[str, Any], *, mode: str = "apply", override_reason: str = "",
+) -> dict[str, Any]:
+    """Decide delivery from one host snapshot. Override reasons are audit annotations."""
+    risk = RiskLevel(evidence.get("risk_effective_final", "low"))
+    families = evidence.get("delivered_review_families", [])
+    verdicts = evidence.get("review_verdicts", [])
+    proof_ok = evidence.get("proof_ok") is True and not evidence.get("verification_deferred")
+    delivery = check_delivery_gate(
+        risk_effective_final=risk, delivered_review_families=families,
+        primary_author_families=evidence.get("author_families", []),
+        review_verdicts=verdicts, full_verify_passed=proof_ok,
+    )
+    reasons = list(evidence.get("active_failures") or [])
+    strict = bool(evidence.get("strict")) or risk == RiskLevel.CRITICAL
+    if not proof_ok:
+        reasons.append("missing_integration_verification")
+    if strict and delivery.delivered_review_families < delivery.required_review_families:
+        reasons.append("insufficient_independent_reviews" if delivery.delivered_review_families
+                       else "missing_independent_review")
+    if strict and not evidence.get("review_task_id") and "missing_independent_review" not in reasons:
+        reasons.append("missing_independent_review")
+    if len(families) != len(verdicts) or any(str(v).strip().casefold() != "pass" for v in verdicts):
+        reasons.append("non_passing_review_verdict")
+    if evidence.get("review_pending") is not None:
+        reasons.append("review_pending")
+    if evidence.get("base_moved"):
+        reasons.append("base_moved")
+    modes = {"apply": {"allowed": not reasons, "needs_override": False},
+             "branch": {"allowed": True}, "patch": {"allowed": True}}
+    allowed_modes = [name for name, value in modes.items() if value["allowed"]]
+    canonical = json.dumps(dict(evidence), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return {
+        "allowed": mode in allowed_modes, "blocking_reasons": reasons if mode == "apply" else [],
+        "overridable_reasons": [], "overridable": False, "allowed_modes": allowed_modes,
+        "modes": modes, "input_digest": hashlib.sha256(canonical.encode()).hexdigest(),
+        "delivery_gate": delivery.model_dump(mode="json"),
+        "review_ok": delivery.delivered_review_families >= delivery.required_review_families
+        and bool(evidence.get("review_task_id")) and bool(verdicts)
+        and len(families) == len(verdicts) and all(v == "pass" for v in verdicts)
+        and evidence.get("review_pending") is None,
+    }

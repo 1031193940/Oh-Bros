@@ -6,7 +6,6 @@ paths of the CLI and the core MCP tools. MCP wiring and the recursion guard live
 
 from __future__ import annotations
 
-import copy
 import dataclasses
 import hashlib
 import json
@@ -131,17 +130,13 @@ _LOGIN_WRAPPER_PY = (
 _WORKTREE_CACHE_LOCK = threading.Lock()
 _WORKTREE_ROOTS_CACHE: dict[Any, tuple[float, list[Path]]] = {}
 _WORKTREE_SUMMARY_CACHE: dict[Any, tuple[float, dict[str, Any]]] = {}
-_RELEASE_GATE_CACHE_LOCK = threading.Lock()
-_RELEASE_GATE_CACHE: dict[Any, dict[str, Any]] = {}
 
 
 def clear_worktree_summary_cache() -> None:
-    """Clear cached worktree root resolutions, disk summaries, and release-gate views."""
+    """Clear cached worktree root resolutions and disk summaries."""
     with _WORKTREE_CACHE_LOCK:
         _WORKTREE_ROOTS_CACHE.clear()
         _WORKTREE_SUMMARY_CACHE.clear()
-    with _RELEASE_GATE_CACHE_LOCK:
-        _RELEASE_GATE_CACHE.clear()
 
 
 def _core() -> Any:
@@ -1096,166 +1091,21 @@ def _file_sig(path: Path, *, hash_small: bool = False) -> Any:
     return (st.st_mtime_ns, st.st_size, digest)
 
 
-def _cheap_git_head_sig(int_wt: Path) -> Any:
-    """Read an integration worktree's HEAD ref directly from git metadata without spawning a subprocess."""
-    with suppress(OSError, ValueError):
-        dot_git = int_wt / ".git"
-        if dot_git.is_file():
-            raw = dot_git.read_text(encoding="utf-8", errors="replace").strip()
-            if not raw.lower().startswith("gitdir:"):
-                return None
-            git_dir = Path(raw.split(":", 1)[1].strip())
-            if not git_dir.is_absolute():
-                git_dir = (int_wt / git_dir).resolve()
-        elif dot_git.is_dir():
-            git_dir = dot_git
-        else:
-            return None
-        head_raw = (git_dir / "HEAD").read_text(encoding="utf-8", errors="replace").strip()
-        if not head_raw.startswith("ref:"):
-            return ("detached", head_raw)
-        ref_name = head_raw.split(":", 1)[1].strip()
-        common_file = git_dir / "commondir"
-        if common_file.is_file():
-            common_rel = common_file.read_text(encoding="utf-8", errors="replace").strip()
-            common_dir = Path(common_rel)
-            if not common_dir.is_absolute():
-                common_dir = (git_dir / common_dir).resolve()
-        else:
-            common_dir = git_dir
-        ref_path = common_dir / ref_name
-        if ref_path.is_file():
-            return ("ref", ref_name, ref_path.read_text(encoding="utf-8", errors="replace").strip())
-        packed = common_dir / "packed-refs"
-        if packed.is_file():
-            st = packed.stat()
-            return ("packed", ref_name, st.st_mtime_ns, st.st_size)
-        return ("ref-missing", ref_name)
-    return None
-
-
 def build_release_gate_view(run_id: str, ledger: Ledger, paths: OhBrosPaths) -> dict[str, Any]:
     """Compute the UI release-gate projection matching live `integrator.apply_run_to_main` semantics."""
     run = ledger.get_run(run_id)
-    if run is None:
-        return {
-            "strict": False, "proof_ok": False, "review_ok": False,
-            "active_failures": [f"run_not_found:{run_id}"], "overridable": False,
-            "blocking_reasons": [f"run_not_found:{run_id}"], "state_id": None, "spec_digest": "",
-            "apply_override_reason": "",
-            "modes": {
-                "apply": {"allowed": False, "needs_override": False},
-                "branch": {"allowed": True},
-                "patch": {"allowed": True},
-            },
-        }
-    override_reason = str(run.get("apply_override_reason") or "")
     try:
-        raw = integrator._evaluate_release_gate(run, paths.runs_dir / run_id, ledger)
+        if run is None:
+            raw: dict[str, Any] = {"active_failures": [f"run_not_found:{run_id}"]}
+        else:
+            raw = integrator._evaluate_release_gate(run, paths.runs_dir / run_id, ledger)
     except Exception as exc:
-        err = f"release_gate_error:{exc}"[:300]
-        return {
-            "strict": True, "proof_ok": False, "review_ok": False,
-            "active_failures": [err], "overridable": False,
-            "blocking_reasons": [err], "state_id": None, "spec_digest": "",
-            "apply_override_reason": override_reason,
-            "modes": {
-                "apply": {"allowed": False, "needs_override": False},
-                "branch": {"allowed": True},
-                "patch": {"allowed": True},
-            },
-        }
-    active_failures = [str(item) for item in (raw.get("active_failures") or [])]
-    strict = bool(raw.get("strict"))
-    proof_ok = bool(raw.get("proof_ok"))
-    review_ok = bool(raw.get("review_ok"))
-    waived: list[str] = []
-    if strict:
-        if not proof_ok:
-            waived.append("missing_integration_verification")
-        if raw.get("review_task_id") is None:
-            waived.append("missing_independent_review")
-        if raw.get("review_pending") is not None:
-            waived.append("review_pending")
-    overridable = not bool(active_failures)
-    blocking_reasons = [*active_failures, *(r for r in waived if r not in active_failures)]
-    return {
-        "strict": strict,
-        "proof_ok": proof_ok,
-        "review_ok": review_ok,
-        "active_failures": active_failures,
-        "overridable": overridable,
-        "blocking_reasons": blocking_reasons,
-        "state_id": raw.get("state_id"),
-        "spec_digest": str(raw.get("spec_digest") or ""),
-        "apply_override_reason": override_reason,
-        "modes": {
-            "apply": {
-                "allowed": overridable and not waived,
-                "needs_override": overridable and bool(waived),
-            },
-            "branch": {"allowed": True},
-            "patch": {"allowed": True},
-        },
-    }
-
-
-def _cached_release_gate_view(
-    run: dict[str, Any], rows: list[dict[str, Any]], integrations: list[dict[str, Any]],
-    ledger: Ledger, paths: OhBrosPaths,
-) -> dict[str, Any]:
-    run_id = str(run["run_id"])
-    run_dir = paths.runs_dir / run_id
-    verif_rows = _rows(
-        ledger,
-        "SELECT id, integration_state_id, spec_digest, passed, created_at "
-        "FROM integration_verifications WHERE run_id = ? ORDER BY id DESC LIMIT 1",
-        (run_id,),
-    )
-    verif_sig = tuple(verif_rows[0].values()) if verif_rows else None
-    int_wt_str = str(run.get("integration_worktree") or "")
-    int_wt_path = Path(int_wt_str) if int_wt_str else None
-    if int_wt_path is not None:
-        try:
-            int_wt_exists = (os.path.lexists(int_wt_path), int_wt_path.is_dir())
-        except OSError:
-            int_wt_exists = (False, False)
-    else:
-        int_wt_exists = (False, False)
-    git_sig = _cheap_git_head_sig(int_wt_path) if run.get("base_commit") and int_wt_path is not None else None
-    key = (
-        str(paths.db_path),
-        run_id,
-        run.get("updated_at"),
-        run.get("applied_state"),
-        run.get("base_commit"),
-        run.get("integration_branch"),
-        int_wt_str,
-        int_wt_exists,
-        run.get("apply_override_reason"),
-        tuple(
-            (str(r["task_id"]), r.get("state"), int(r.get("integrated") or 0),
-             int(r.get("revision") or 0), int(r.get("attempt") or 0), r.get("updated_at"))
-            for r in rows
-        ),
-        (len(integrations), integrations[-1]["seq"] if integrations else 0),
-        verif_sig,
-        _file_sig(run_dir / "integration" / "manifest.json", hash_small=True),
-        _file_sig(run_dir / "integration" / "verification-failure.txt"),
-        _file_sig(Path(str(run["project_root"])) / ".oh-bros.yaml", hash_small=True),
-        _file_sig(Path(str(run["project_root"])) / ".oh-bros.yml", hash_small=True),
-        git_sig,
-    )
-    with _RELEASE_GATE_CACHE_LOCK:
-        cached = _RELEASE_GATE_CACHE.get(key)
-        if cached is not None:
-            return copy.deepcopy(cached)
-    gate = build_release_gate_view(run_id, ledger, paths)
-    with _RELEASE_GATE_CACHE_LOCK:
-        if len(_RELEASE_GATE_CACHE) >= 64:
-            _RELEASE_GATE_CACHE.clear()
-        _RELEASE_GATE_CACHE[key] = copy.deepcopy(gate)
-    return gate
+        raw = {"strict": True, "active_failures": [f"release_gate_error:{exc}"[:300]]}
+    decision = raw.get("release_gate") or integrator.evaluate_release_gate_policy(raw)
+    return {**decision, "strict": bool(raw.get("strict")), "proof_ok": bool(raw.get("proof_ok")),
+            "active_failures": list(raw.get("active_failures") or []), "state_id": raw.get("state_id"),
+            "spec_digest": str(raw.get("spec_digest") or ""),
+            "apply_override_reason": str((run or {}).get("apply_override_reason") or "")}
 
 
 def selected_run_view(view: _View, run: dict[str, Any], counts: dict[str, int]) -> dict[str, Any]:
@@ -1265,14 +1115,15 @@ def selected_run_view(view: _View, run: dict[str, Any], counts: dict[str, int]) 
     scope_map = _scope_map(view.ledger, run_id)
     non_git_ready = not run.get("base_commit") and any(bool(t.get("integrated")) for t in rows)
     applied = run.get("applied_state") == "applied"
+    gate = build_release_gate_view(run_id, view.ledger, view.paths)
     return {
         "run": _run_view(view.paths, run, counts),
         "tasks": [task_view(view, row, scope_map) for row in rows[:300]],
         "integrations": integrations[-100:],
         "decisions": view.ledger.list_decisions(run_id, limit=50),
-        "can_apply": bool((run.get("integration_branch") or non_git_ready) and not applied),
+        "can_apply": bool((run.get("integration_branch") or non_git_ready) and not applied and gate["allowed"]),
         "can_rollback": bool(applied and run.get("rollback_ref")),
-        "release_gate": _cached_release_gate_view(run, rows, integrations, view.ledger, view.paths),
+        "release_gate": gate,
     }
 
 

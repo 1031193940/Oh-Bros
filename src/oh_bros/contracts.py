@@ -172,6 +172,31 @@ class TaskState(StrEnum):
     SUPERSEDED = "superseded"
 
 
+class ProcessLane(StrEnum):
+    FAST = "fast"
+    STANDARD = "standard"
+    DEEP = "deep"
+
+
+class FrictionRemoval(BaseModel):
+    activity: str
+    subsumed_by: str
+    proof: str
+
+
+class LanePlan(BaseModel):
+    lane: ProcessLane
+    risk_effective: RiskLevel
+    min_review_families: int
+    blocking_review_families: int
+    hedged_second_family: bool
+    allow_explore_fanout: int
+    require_full_verify_before_apply: bool = True
+    require_cross_family_review: bool = True
+    friction_removed: list[FrictionRemoval] = Field(default_factory=list)
+    iq_floor: dict[str, str]
+
+
 class DecisionKind(StrEnum):
     ACCEPT = "accept"
     CONTINUE = "continue"
@@ -480,6 +505,7 @@ class ObservedReport(BaseModel):
     ratchet_events: list[dict[str, Any]] = Field(default_factory=list)
     matched_ratchet_triggers: list[str] = Field(default_factory=list)
     gate_erosion_signals: list[dict[str, Any]] = Field(default_factory=list)
+    ac_delivery_digest: str = ""  # Host-confirmed full AC delivery for a clipped summary.
     review_coverage_ok: bool | None = None
     uncovered_diff_files: list[str] = Field(default_factory=list)
     review_read_files: list[str] = Field(default_factory=list)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
 import fnmatch
 import os
@@ -14,7 +15,7 @@ from functools import lru_cache
 from itertools import product
 from typing import Any
 
-from oh_bros.contracts import AccessMode, TaskState, CheckKind, CheckMode, ObservedCheckKind, VerificationCheckResult
+from oh_bros.contracts import AccessMode, TaskBrief, TaskState, CheckKind, CheckMode, ObservedCheckKind, VerificationCheckResult
 
 _WHOLE_REPO = ("*", "**", "**/*")
 _CASE_INSENSITIVE = os.name == "nt"
@@ -1276,3 +1277,30 @@ def compute_ready_task_ids(
         tid for tid, row in by_id.items() if row.get("state") == TaskState.PREPARED
         and not unmet_transitive_dependencies(by_id, tid, allow_legacy_accepted_projection=allow_legacy_accepted_projection)
     ]
+
+
+def compute_spec_digest(briefs: list[TaskBrief]) -> str:
+    """Deterministic 12-char sha1 over the selected tasks' acceptance criteria, non-goals and frozen paths.
+
+    Binds a review verdict to the exact specification it judged (lightweight release binding): any AC change
+    yields a different digest, so a stale review cannot silently vouch for a revised spec.
+    """
+    payload = []
+    for b in briefs:
+        criteria: list[dict[str, Any]] = []
+        for ac in b.acceptance_criteria:
+            entry: dict[str, Any] = {"id": ac.id, "text": ac.text, "check": ac.check or "", "mode": ac.mode}
+            # Backward compatible: omitted `kind` keeps the historical digest byte-identical, while an
+            # explicit `static`/`behavioral` kind binds the verdict to the check semantics it judged.
+            if ac.kind is not None:
+                entry["kind"] = ac.kind
+            criteria.append(entry)
+        payload.append(
+            {
+                "acceptance_criteria": criteria,
+                "non_goals": list(b.non_goals),
+                "frozen_paths": sorted(b.frozen_paths),
+            }
+        )
+    canonical = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    return hashlib.sha1(canonical.encode("utf-8")).hexdigest()[:12]

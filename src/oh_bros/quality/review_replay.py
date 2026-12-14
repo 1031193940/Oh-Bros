@@ -416,6 +416,21 @@ def _collect_read_paths(
         if normalized and normalized not in paths:
             paths.append(normalized)
 
+    cursor_call = node.get("tool_call")
+    if node.get("type") == "tool_call" and isinstance(cursor_call, Mapping) and "readToolCall" in cursor_call:
+        read = cursor_call["readToolCall"]
+        if node.get("subtype") == "completed" and not failed and isinstance(read, Mapping):
+            args, result = read.get("args"), read.get("result")
+            if (isinstance(args, Mapping) and isinstance(result, Mapping)
+                    and not _has_failure_indicator(read) and not _has_failure_indicator(result)
+                    and status not in _PENDING_STATUSES
+                    and (isinstance(result.get("success"), Mapping) or result.get("success") is True)):
+                path = args.get("path")
+                if isinstance(path, str) and (normalized := _normalize_read_path(path)) and normalized not in seen:
+                    seen.add(normalized)
+                    out.append(normalized)
+        return  # The returned file contents are data, never nested tool receipts.
+
     # Read receipts are extracted ONLY from confirmed read tools. Execute/edit/write/delete tools
     # never leak their `locations`/`rawInput` paths into review coverage evidence.
     if is_read_tool:

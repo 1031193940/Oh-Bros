@@ -128,6 +128,10 @@ from oh_bros.quality.report_parser import (
     parse_claimed_report,
     render_worker_prompt,
 )
+from oh_bros.quality.review_pack_meta import (
+    AC_INLINE_BYTES, ac_read_confirmed, legacy_ac_missing, pack_diff_truncated, remove_staged_ac,
+    stage_ac_sidecar, verified_ac_body,
+)
 from oh_bros.quality.review_orchestrator import evaluate_review_evidence, resolve_expected_read_roots
 from oh_bros.quality.review_replay import extract_cli_read_files, parse_pack_file_list, replay_cited_frozen_checks
 from oh_bros.quality.selfcheck_portal import SELFCHECK_REQUEST_NAME, SelfCheckPortal
@@ -2162,6 +2166,11 @@ def _select_blind_review_pack(
         pack_spec = (meta.get("spec_digest") or "").strip()
         if pack_spec and expected_spec and pack_spec != expected_spec:
             continue
+        if not ref.name.startswith("blind-delta-") and meta.get("spec_truncated") not in ("true", "false"):
+            if legacy_ac_missing(meta, ledger.list_tasks(run_id), target):
+                continue
+        if meta.get("spec_truncated") == "true" and verified_ac_body(ref, meta, run_id=run_id) is None:
+            continue
         if _is_review_pack_truncated(meta) and (
             (meta.get("diff_sha256") or "").strip() != _EMPTY_DIFF_SHA256
             and not (
@@ -3500,6 +3509,8 @@ def _run_claimed_attempt(
         refs = [Path(ref) for ref in brief.upstream_refs]
         review_meta: dict[str, str] = {}
         pack_ref = None
+        staged_ac: Path | None = None
+        ac_body: str | None = None
         if brief.role == TaskRole.VERIFY_REVIEW and brief.review_target:
             pack_ref, review_meta = _select_blind_review_pack(
                 refs,
@@ -3566,7 +3577,14 @@ def _run_claimed_attempt(
                 if rp.is_file():
                     if rp == pack_ref:
                         # Prompt view only: the on-disk pack + manifest stay byte-identical for replay.
-                        content = render_blind_pack_for_prompt(rp)
+                        if review_meta.get("spec_truncated") == "true":
+                            ac_body = verified_ac_body(rp, review_meta, run_id=str(task_row["run_id"]))
+                            if (ac_body is not None and ws.disposable and "code_read" in agent.capabilities
+                                    and not isinstance(adapter, GenericCLIAdapter)):
+                                staged_ac = stage_ac_sidecar(ws.work_dir, ac_body)
+                                preparation.callback(remove_staged_ac, staged_ac)
+                        content = render_blind_pack_for_prompt(rp, ac_read_path=staged_ac,
+                                                              run_id=str(task_row["run_id"]))
                     else:
                         with rp.open(encoding="utf-8", errors="replace") as stream:
                             # A host-built pack contains a capped diff plus the full specification and metadata.
@@ -4889,7 +4907,7 @@ def _run_claimed_attempt(
                 except (WorkspaceSnapshotError, OSError, ValueError):
                     fallback_blocked = True
                 else:
-                    copied_set = set(hydration.copied_env_files)
+                    copied_set = set(hydration.copied_env_files) | ({staged_ac.name} if staged_ac else set())
                     fallback_untracked = [f for f in fallback_obs.untracked_files if f not in copied_set]
                     fallback_scope = [f for f in fallback_obs.scope_violations if f not in copied_set]
                     workspace_dirty = bool(
@@ -5095,7 +5113,7 @@ def _run_claimed_attempt(
             )
             return finish_attempt(state=TaskState.FAILED, obs=obs)
         # Filter out explicitly copied non-secret hydration env files from diff/violations
-        copied_set = set(hydration.copied_env_files)
+        copied_set = set(hydration.copied_env_files) | ({staged_ac.name} if staged_ac else set())
         pre_obs.untracked_files = [f for f in pre_obs.untracked_files if f not in copied_set]
         pre_obs.scope_violations = [f for f in pre_obs.scope_violations if f not in copied_set]
 
@@ -5584,12 +5602,13 @@ def _run_claimed_attempt(
             session_resume_hit=session_resume_hit,
         )
         review_verdict = ""
+        ac_delivery_digest = ""
         review_coverage_ok: bool | None = None
         uncovered_diff_files: list[str] = []
         review_read_files: list[str] = []
         replay_receipts: list[ReviewReplayReceipt] = []
         if brief.role == TaskRole.VERIFY_REVIEW:
-            diff_truncated = _is_review_pack_truncated(review_meta)
+            diff_truncated = pack_diff_truncated(review_meta)
             target_diff_files = parse_pack_file_list(review_meta, "target_diff_files")
             p0_p1_omitted = parse_pack_file_list(review_meta, "p0_p1_omitted_files")
             # Resolve relative CLI receipts against the reviewer's own worktree FIRST: an absolute
@@ -5607,6 +5626,9 @@ def _run_claimed_attempt(
                     run_row=run_row,
                     project_root=project_root,
                     target_row=reviewed_row,
+                    reviewer_worktree=ws.work_dir if ws.mode == "git_worktree" else None,
+                    reviewer_base_commit=ws.base_commit,
+                    integration_state_id=review_meta.get("integration_state_id"),
                 )
             else:
                 # Legacy verification task without a review target: the reviewer's own tree.
@@ -5619,6 +5641,21 @@ def _run_claimed_attempt(
                 "read_files": cli_reads if (p0_p1_omitted is not None or cli_reads) else None,
                 "expected_root": expected_roots,
             }
+            if review_meta.get("spec_truncated") == "true":
+                intact = (pack_ref is not None and ac_body is not None
+                          and ac_body == verified_ac_body(pack_ref, review_meta, run_id=str(task_row["run_id"])))
+                received = False
+                if intact and ac_body is not None:
+                    if staged_ac is None:
+                        received = (len(ac_body.encode()) <= AC_INLINE_BYTES
+                                    and _escape_upstream_close("## Full Acceptance Criteria\n" + ac_body)
+                                    in initial_prompt_text)
+                    else:
+                        received = ac_read_confirmed(staged_ac, cli_reads, ac_body, staged=True)
+                review_kwargs.update(spec_truncated=True, ac_delivery_verified=received,
+                                     ac_catalog=json.loads(review_meta["ac_catalog"]) if received else [])
+                if received:
+                    ac_delivery_digest = review_meta["ac_delivery_digest"]
             if "supports_tool_events" in inspect.signature(evaluate_review_evidence).parameters:
                 review_kwargs["supports_tool_events"] = not isinstance(adapter, GenericCLIAdapter)
             review_ev = evaluate_review_evidence(final_text, **review_kwargs)
@@ -5666,6 +5703,7 @@ def _run_claimed_attempt(
             review_policy_digest=str(review_meta.get("review_policy_digest") or ""),
             review_verdict=review_verdict,
             review_coverage_ok=review_coverage_ok,
+            ac_delivery_digest=ac_delivery_digest,
             uncovered_diff_files=uncovered_diff_files,
             review_read_files=review_read_files,
             replay_receipts=replay_receipts,

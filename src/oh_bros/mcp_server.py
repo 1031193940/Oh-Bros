@@ -106,6 +106,9 @@ from oh_bros.quality.blind_review import (
 )
 from oh_bros.quality.handoff import build_reroute_handoff
 from oh_bros.quality.report_parser import parse_claimed_report
+from oh_bros.quality.review_pack_meta import (
+    ac_read_confirmed, ac_sidecar_path, legacy_ac_missing, pack_diff_truncated, verified_ac_body,
+)
 from oh_bros.quality.review_orchestrator import (
     ConvergenceDecision,
     check_delta_rereview_eligibility,
@@ -1468,7 +1471,9 @@ def _prior_full_integration_review(
     paths: OhBrosPaths,
 ) -> dict[str, Any] | None:
     """Latest completed full unsharded integration review with a Git-anchored blind pack."""
-    reviews = _completed_integration_reviews(ledger.list_tasks(run_id))
+    tasks = ledger.list_tasks(run_id)
+    has_criteria = any(brief.acceptance_criteria for _, brief in _integrated_write_tasks(tasks))
+    reviews = _completed_integration_reviews(tasks)
     rounds = _group_review_rounds(reviews)
     reviews_dir = (paths.runs_dir / run_id / "reviews").resolve()
     for round_rows in reversed(rounds):
@@ -1479,10 +1484,6 @@ def _prior_full_integration_review(
                 continue
             state_id = str(observed.get("integration_state_id") or "").strip()
             if _GIT_STATE_SHA_RE.fullmatch(state_id) is None:
-                continue
-            if str(observed.get("review_verdict") or "").strip().casefold() not in ("pass", "fail"):
-                continue
-            if observed.get("review_coverage_ok") is False:
                 continue
             if round_state and state_id != round_state:
                 continue
@@ -1508,6 +1509,19 @@ def _prior_full_integration_review(
             except OSError:
                 continue
             if meta.get("review_target") != "integration":
+                continue
+            if has_criteria and ("spec_truncated" not in meta
+                                 or verified_ac_body(pack_ref, meta, run_id=run_id) is None):
+                return None
+            if meta.get("spec_truncated") == "true" and (
+                    not meta.get("ac_delivery_digest")
+                    or observed.get("ac_delivery_digest") != meta["ac_delivery_digest"]
+                    or observed.get("review_coverage_ok") is not True
+                    or verified_ac_body(pack_ref, meta, run_id=run_id) is None):
+                return None
+            if str(observed.get("review_verdict") or "").strip().casefold() not in ("pass", "fail"):
+                continue
+            if observed.get("review_coverage_ok") is False:
                 continue
             is_truncated = str(meta.get("truncated") or "").strip().casefold() == "true"
             omitted_p0_p1 = parse_pack_file_list(meta, "p0_p1_omitted_files") or []
@@ -4043,11 +4057,11 @@ def oh_bros_report_submit(
 
     if brief.role == TaskRole.VERIFY_REVIEW:
         review_meta: dict[str, str] = {}
+        pack_ref: Path | None = None
         if brief.exclude_families and str(task_row["family"]).casefold() in {"", "unknown", *(s.casefold() for s in brief.exclude_families)}:
             observed.review_independence = "degraded"
         if brief.review_target:
             reviews_dir = (run_dir / "reviews").resolve()
-            pack_ref: Path | None = None
             for ref in brief.upstream_refs:
                 try:
                     candidate = Path(ref)
@@ -4078,9 +4092,7 @@ def oh_bros_report_submit(
                 observed.diff_sha256 = ""
                 observed.contract_sha256 = ""
                 observed.review_policy_digest = ""
-        diff_truncated = (
-            str(review_meta.get("diff_truncated") or review_meta.get("truncated") or "").strip().lower() == "true"
-        )
+        diff_truncated = pack_diff_truncated(review_meta)
         target_diff_files = parse_pack_file_list(review_meta, "target_diff_files")
         p0_p1_omitted = parse_pack_file_list(review_meta, "p0_p1_omitted_files")
         reviewed_row = (
@@ -4095,8 +4107,20 @@ def oh_bros_report_submit(
             target_row=reviewed_row,
         )
         host_reads = load_host_read_files(report_file.parent, runs_root=paths.runs_dir)
+        ac_body = None
+        received = False
+        if pack_ref is not None and review_meta.get("spec_truncated") == "true":
+            ac_body = verified_ac_body(pack_ref, review_meta, run_id=run_id)
+            received = ac_body is not None and ac_read_confirmed(ac_sidecar_path(pack_ref), host_reads, ac_body)
+            if received:
+                observed.ac_delivery_digest = review_meta["ac_delivery_digest"]
         review_ev = evaluate_review_evidence(
             raw_report,
+            spec_truncated=(review_meta.get("spec_truncated") == "true"
+                            or bool(brief.review_target and review_meta.get("spec_truncated") not in ("true", "false")
+                                    and legacy_ac_missing(review_meta, ledger.list_tasks(run_id), brief.review_target))),
+            ac_delivery_verified=received,
+            ac_catalog=json.loads(review_meta["ac_catalog"]) if received else [],
             diff_truncated=diff_truncated,
             tool_use_count=int(observed.tool_use_count or 0),
             target_diff_files=target_diff_files,

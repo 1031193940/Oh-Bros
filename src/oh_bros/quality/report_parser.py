@@ -361,7 +361,7 @@ def render_worker_prompt(
         )
 
     has_blind_pack = brief.role == TaskRole.VERIFY_REVIEW and re.search(
-        r"(?m)^# Blind Review Pack\b", brief.extra_instructions
+        r"(?m)^# (?:Blind Review Pack|Delta Re-Review Pack)\b", brief.extra_instructions
     ) is not None
     if not has_blind_pack and brief.background.strip():
         background = _escape_upstream_close(brief.background.strip())

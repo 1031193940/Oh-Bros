@@ -522,6 +522,7 @@ def _ensure_replay_triage_snapshot(
     project_root: Path,
     policy: RoutingPolicy,
     run_dir: Path,
+    write_triage: Callable[..., Path | None] = write_task_triage_snapshot,
 ) -> None:
     """Verify `triage.json` exists on idempotent replay; write it fail-closed if missing."""
     task_id = str(task_row["task_id"])
@@ -564,7 +565,7 @@ def _ensure_replay_triage_snapshot(
         has_checks=has_checks,
         min_lane=policy.min_lane,
     )
-    write_task_triage_snapshot(
+    write_triage(
         run_dir,
         task_id,
         {
@@ -844,6 +845,7 @@ def prepare_task_operation(
                 project_root=proj,
                 policy=policy,
                 run_dir=paths.runs_dir / run_id,
+                write_triage=services.write_triage,
             )
         except OSError as exc:
             return _err(
@@ -1105,6 +1107,7 @@ def prepare_task_operation(
                 project_root=proj,
                 policy=policy,
                 run_dir=paths.runs_dir / run_id,
+                write_triage=services.write_triage,
             )
         except OSError as exc:
             return _err(

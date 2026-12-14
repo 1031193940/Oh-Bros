@@ -23,15 +23,17 @@ from pydantic import BaseModel, Field
 from oh_bros.contracts import (
     AgentRecord,
     CredentialStatus,
+    LanePlan,
+    ProcessLane,
     ModelOption,
     ModelTier,
     ObservedReport,
     RiskLevel,
 )
-from oh_bros.quality.blind_review import _sanitize_text
+from oh_bros.quality.review_pack_meta import build_delta_rereview_pack as build_delta_rereview_pack
 from oh_bros.quality.report_parser import _mask_fenced_blocks, extract_review_verdict, parse_claimed_report
-from oh_bros.routing.lanes import LanePlan, ProcessLane
 from oh_bros.routing.ratchet import evaluate_diff_ast_ratchet
+from oh_bros.workspace.isolation import _run_git
 from oh_bros.workspace.scope_lock import path_matches_any
 
 _SLOW_API_LATENCY_S = 180.0
@@ -590,6 +592,9 @@ def resolve_expected_read_roots(
     run_row: Mapping[str, Any] | None,
     project_root: Path | str,
     target_row: Mapping[str, Any] | None = None,
+    reviewer_worktree: Path | None = None,
+    reviewer_base_commit: str | None = None,
+    integration_state_id: str | None = None,
 ) -> list[str]:
     """Expected tree roots that host-observed read receipts must resolve inside.
 
@@ -597,13 +602,24 @@ def resolve_expected_read_roots(
     (or the live project root) from spoofing a read of the integration/target worktree:
 
     - ``workspace_diff`` (and legacy empty targets) -> the live ``project_root`` only;
-    - ``integration`` -> ``integration_worktree`` only;
+    - ``integration`` -> integration worktree and a verified checkout of the same commit;
     - a task id -> that task's ``worktree_path``, else its host-observed ``cwd``, only.
     """
     target = str(review_target or "").strip()
     if target == "integration":
         integration_worktree = str((run_row or {}).get("integration_worktree") or "").strip()
-        return [integration_worktree] if integration_worktree else []
+        project = Path(project_root).resolve()
+        roots = [integration_worktree] if integration_worktree and Path(integration_worktree).resolve() != project else []
+        if (reviewer_worktree is not None and reviewer_base_commit
+                and integration_state_id == f"git:{reviewer_base_commit}"
+                and re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", reviewer_base_commit)
+                and reviewer_worktree.resolve() != project):
+            head = _run_git(reviewer_worktree, ["rev-parse", "--show-toplevel", "HEAD"])
+            if head.returncode == 0:
+                top, _, sha = head.stdout.strip().partition("\n")
+                if Path(top).resolve() == reviewer_worktree.resolve() and sha.strip() == reviewer_base_commit:
+                    roots.append(str(reviewer_worktree))
+        return list(dict.fromkeys(roots))
     if target and target != "workspace_diff":
         if target_row is None:
             return []
@@ -625,6 +641,9 @@ def evaluate_review_evidence(
     read_files: Sequence[str] | None = None,
     expected_root: str | Sequence[str] | None = None,
     supports_tool_events: bool = True,
+    spec_truncated: bool = False,
+    ac_delivery_verified: bool = False,
+    ac_catalog: Sequence[Mapping[str, Any]] = (),
 ) -> ReviewEvidenceCheck:
     """Parse a reviewer verdict and enforce inspected-path, coverage and diff-visibility floors."""
     raw_verdict = _parse_raw_verdict(review_text)
@@ -636,6 +655,15 @@ def evaluate_review_evidence(
     norm_targets = _normalized_unique(target_diff_files)
     trusted_reads = _trusted_read_paths(read_files, expected_root)
 
+    if spec_truncated:
+        cited_criteria = {
+            criterion for line in _mask_fenced_blocks(review_text).splitlines() if _cited_paths(line)
+            for criterion in extract_cited_criterion_ids(line)
+        }
+        required = {str(entry.get("id") or "") for entry in ac_catalog}
+        if not ac_delivery_verified or not required <= cited_criteria:
+            coverage_ok = False
+            reasons.append("full acceptance criteria delivery or per-criterion path evidence is missing")
     if concrete:
         reasons.append("concrete high/blocker finding cites a path with substantive evidence")
         effective: Literal["pass", "fail", "unverified"] = "fail"
@@ -935,7 +963,6 @@ def evaluate_review_convergence(
     )
 
 
-_TRUNCATED_MARKER = "... [truncated]"
 
 
 def _normalize_repo_path(raw: str) -> str:
@@ -1159,150 +1186,6 @@ def check_delta_rereview_eligibility(
         require_different_family=bool(round_index >= 2 or new_high_or_blocker_in_delta),
         triggered_ast_signals=triggered,
     )
-
-
-def _compact_json(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
-
-
-def build_delta_rereview_pack(
-    *,
-    prior_findings: Sequence[str],
-    delta_diff: str,
-    cumulative_hunks: str | None,
-    regression_proof: str,
-    max_chars: int = 64_000,
-    run_id: str = "",
-    review_target: str = "",
-    diff_sha256: str = "",
-    spec_digest: str = "",
-    contract_spec_digest: str = "",
-    integration_state_id: str = "",
-    truncated: bool = False,
-    target_diff_files: Sequence[str] = (),
-    omitted_files: Sequence[str] = (),
-    p0_p1_omitted_files: Sequence[str] = (),
-    approved_checks: Mapping[str, str] | None = None,
-    approved_check_specs: Mapping[str, Mapping[str, str]] | None = None,
-    contract_sha256: str = "",
-    threat_model: str = "",
-    out_of_scope_assumptions: Sequence[str] = (),
-    accepted_risks: Sequence[str] = (),
-) -> str:
-    """Build a self-contained, author-sanitized stateless delta re-review pack."""
-    findings_body = "\n".join(f"- {finding}" for finding in prior_findings) or "- *(none)*"
-    findings_text = _sanitize_text(findings_body)
-    proof_text = _sanitize_text(regression_proof.strip()) or "(no regression proof supplied)"
-    delta_text = _sanitize_text(delta_diff.strip()) or "(empty delta)"
-
-    has_metadata = bool(
-        review_target
-        or diff_sha256
-        or spec_digest
-        or contract_spec_digest
-        or integration_state_id
-        or contract_sha256
-        or approved_checks is not None
-        or approved_check_specs is not None
-        or truncated
-        or target_diff_files
-        or omitted_files
-        or p0_p1_omitted_files
-    )
-    metadata_lines: list[str] = []
-    if has_metadata:
-        metadata_lines = [
-            f"review_target: {review_target}",
-            f"diff_sha256: {diff_sha256}",
-            f"spec_digest: {spec_digest}",
-            f"contract_spec_digest: {contract_spec_digest}",
-            f"integration_state_id: {integration_state_id}",
-            f"truncated: {_compact_json(bool(truncated))}",
-            f"omitted_files: {_compact_json(list(omitted_files))}",
-            f"target_diff_files: {_compact_json(list(target_diff_files))}",
-            f"p0_p1_omitted_files: {_compact_json(list(p0_p1_omitted_files))}",
-            f"approved_checks: {_compact_json(dict(approved_checks or {}))}",
-            f"approved_check_specs: {_compact_json(dict(approved_check_specs or {}))}",
-            f"contract_sha256: {contract_sha256}",
-        ]
-
-    threat_lines: list[str] = []
-    if threat_model.strip():
-        threat_lines.append(_sanitize_text(threat_model.strip()))
-    if out_of_scope_assumptions:
-        threat_lines.append("Out-of-scope assumptions:")
-        threat_lines.extend(
-            f"- {_sanitize_text(str(item).strip())}" for item in out_of_scope_assumptions
-        )
-    if accepted_risks:
-        threat_lines.append("Accepted risks:")
-        threat_lines.extend(f"- {_sanitize_text(str(item).strip())}" for item in accepted_risks)
-    threat_section: list[str] = []
-    if threat_lines:
-        threat_section = [
-            "## Threat Model & Accepted Risk Scope",
-            "",
-            "Scope notes below never exempt a real high/blocker finding in the delta.",
-            "",
-            *threat_lines,
-            "",
-        ]
-
-    essential = "\n".join([
-        "# Delta Re-Review Pack (fresh stateless session)",
-        *metadata_lines,
-        "",
-        "## Prior Findings",
-        findings_text,
-        "",
-        "## Red-to-Green Regression Proof",
-        proof_text,
-        "",
-        *threat_section,
-        "## Delta Diff",
-        "```diff",
-        delta_text,
-        "```",
-        "",
-    ])
-    cum_prefix = "## Cumulative Hunks (`base..HEAD`)\n```diff\n"
-    cum_suffix = "\n```\n"
-    limit = max(0, int(max_chars))
-    if cumulative_hunks is None:
-        if len(essential) <= limit:
-            return essential
-        marker = "\n" + _TRUNCATED_MARKER
-        return essential[:max(0, limit - len(marker))] + marker[:limit]
-    cumulative_text = _sanitize_text(cumulative_hunks.strip()) or "(empty cumulative diff)"
-    full = f"{essential}\n{cum_prefix}{cumulative_text}{cum_suffix}"
-    if len(full) <= limit:
-        return full
-    if limit == 0:
-        return ""
-
-    header_plus_essential = f"{essential}\n{cum_prefix}"
-    avail_cum = limit - len(header_plus_essential) - len(cum_suffix)
-    if avail_cum >= len(_TRUNCATED_MARKER):
-        if avail_cum > len(_TRUNCATED_MARKER) + 1:
-            keep = avail_cum - len(_TRUNCATED_MARKER) - 1
-            clipped = cumulative_text[:keep].rstrip("\n")
-            body = f"{clipped}\n{_TRUNCATED_MARKER}" if clipped else _TRUNCATED_MARKER
-        else:
-            body = _TRUNCATED_MARKER
-        return f"{header_plus_essential}{body}{cum_suffix}"
-
-    compact_cum = f"\n## Cumulative Hunks (`base..HEAD`)\n{_TRUNCATED_MARKER}"
-    if len(essential) + len(compact_cum) <= limit:
-        return essential + compact_cum
-    if len(essential) + 1 + len(_TRUNCATED_MARKER) <= limit:
-        return f"{essential}\n{_TRUNCATED_MARKER}"
-
-    if limit > len(_TRUNCATED_MARKER) + 1:
-        keep = limit - len(_TRUNCATED_MARKER) - 1
-        return essential[:keep].rstrip("\n") + "\n" + _TRUNCATED_MARKER
-    if limit >= len(_TRUNCATED_MARKER):
-        return _TRUNCATED_MARKER[:limit]
-    return essential[:limit]
 
 
 __all__ = [

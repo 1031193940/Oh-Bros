@@ -62,7 +62,7 @@ from oh_bros.quality.verifier import (
     select_affected_tests,
     verify_with_frozen_overlay,
 )
-from oh_bros.routing.ratchet import check_delivery_gate
+from oh_bros.routing.ratchet import evaluate_release_gate_policy
 from oh_bros.storage.artifacts import write_text_atomic
 from oh_bros.storage.sqlite_ledger import Ledger, extract_task_author_families
 from oh_bros.workspace.hydrate import hydrate_workspace
@@ -5458,6 +5458,9 @@ def _has_pending_native_review(tasks: list[dict[str, Any]]) -> str | None:
             brief = TaskBrief.model_validate_json(t["brief_json"])
         except Exception:
             continue
+        if (brief.role == TaskRole.VERIFY_REVIEW and brief.review_target in ("integration", "workspace_diff")
+                and t.get("state") in ("prepared", "queued", "running", "needs_decision")):
+            return brief.review_target
         fam = str(t.get("family") or "").strip().casefold()
         try:
             done_at = str(json.loads(t.get("result_json") or "{}").get("completed_at") or t.get("updated_at") or "")
@@ -5538,7 +5541,7 @@ def _read_non_git_manifest_pinned(
     return digest, pinned_files, None
 
 
-def _evaluate_release_gate(run: dict[str, Any], run_dir: Path, ledger: Ledger) -> dict[str, Any]:
+def collect_release_gate_evidence(run: dict[str, Any], run_dir: Path, ledger: Ledger) -> dict[str, Any]:
     """Compute current verification proof, active failures, and independent review status for a run."""
     run_id, project_root = run["run_id"], Path(run["project_root"])
     contract = load_project_contract(project_root)
@@ -5693,10 +5696,8 @@ def _evaluate_release_gate(run: dict[str, Any], run_dir: Path, ledger: Ledger) -
             ):
                 proof_ok = False
                 break
-    elif scoped_writers:
-        proof_ok = proof_passed is True
     else:
-        proof_ok = proof_passed is not False
+        proof_ok = proof_passed is True
     if deferred_pending:
         proof_ok = False
     if changed_files_error is not None or corrupt_brief_error is not None or manifest_pin_error is not None:
@@ -5801,6 +5802,8 @@ def _evaluate_release_gate(run: dict[str, Any], run_dir: Path, ledger: Ledger) -
             if eff_fam in latest_by_family:
                 continue
             verdict = str(obs.get("review_verdict") or "").strip().casefold() or "unknown"
+            if verdict == "pass" and obs.get("review_coverage_ok") is False:
+                verdict = "unverified"
             latest_by_family[eff_fam] = (str(t["task_id"]), verdict)
     delivered_families = list(latest_by_family.keys())
     review_verdicts = [verdict for _, verdict in latest_by_family.values()]
@@ -5812,20 +5815,8 @@ def _evaluate_release_gate(run: dict[str, Any], run_dir: Path, ledger: Ledger) -
         ),
         None,
     )
-    delivery_gate = check_delivery_gate(
-        risk_effective_final=risk_effective_final,
-        delivered_review_families=delivered_families,
-        primary_author_families=author_families,
-        review_verdicts=review_verdicts,
-        full_verify_passed=proof_ok,
-        safety_override_reason="",
-    )
     review_pending = _has_pending_native_review(tasks)
-    review_sufficient = (
-        delivery_gate.delivered_review_families >= delivery_gate.required_review_families
-        and bool(review_verdicts)
-        and all(v == "pass" for v in review_verdicts)
-    )
+    current = _git_revision(project_root) if base and int_wt is not None else None
     return {
         "state_id": state_id,
         "spec_digest": spec_digest,
@@ -5841,14 +5832,25 @@ def _evaluate_release_gate(run: dict[str, Any], run_dir: Path, ledger: Ledger) -
         "delivered_review_families": delivered_families,
         "author_families": author_families,
         "review_verdicts": review_verdicts,
-        "required_review_families": delivery_gate.required_review_families,
-        "delivery_gate": delivery_gate.model_dump(mode="json"),
-        "review_ok": passing_review_id is not None and review_sufficient and review_pending is None,
+        "base": base,
+        "current": current,
+        "base_moved": bool(current and current != base and run.get("applied_state") not in ("applying", "applied")),
+        "effective_spec_digest": effective_spec_digest,
         "review_task_id": passing_review_id,
         "review_pending": review_pending,
         "approved_manifest_sha256": approved_manifest_sha256,
         "approved_manifest_files": approved_manifest_files,
     }
+
+
+def _evaluate_release_gate(
+    run: dict[str, Any], run_dir: Path, ledger: Ledger, *, mode: str = "apply", override_reason: str = "",
+) -> dict[str, Any]:
+    evidence = collect_release_gate_evidence(run, run_dir, ledger)
+    decision = evaluate_release_gate_policy(evidence, mode=mode, override_reason=override_reason)
+    return {**evidence, "release_gate": decision, "delivery_gate": decision["delivery_gate"],
+            "review_ok": decision["review_ok"],
+            "required_review_families": decision["delivery_gate"]["required_review_families"]}
 
 
 def _check_git_overlap(project: Path, before: str, after: str) -> None:
@@ -5867,6 +5869,11 @@ def _checkout_pre_apply(project: Path, branch_ref: str, base: str) -> None:
         _git(project, "checkout", "--no-overwrite-ignore", "--detach", base)
     else:
         _git(project, "checkout", "--no-overwrite-ignore", "-B", branch_ref.removeprefix("refs/heads/"), base)
+
+
+def _moved_reply(error: str, base: str, current: str, approved_tip: str) -> dict[str, Any]:
+    return {"ok": False, "error": error, "retryable": True, "base": base,
+            "current": current, "approved_tip": approved_tip}
 
 
 def _apply_git(
@@ -5919,10 +5926,7 @@ def _apply_git(
         if not _is_valid_git_hex_sha(expected_tip):
             raise ValueError(f"Invalid gate-approved integration commit SHA: {expected_tip!r}")
         if tip.lower() != expected_tip.lower():
-            raise ValueError(
-                f"Integration branch {branch} moved after release gate evaluation "
-                f"({expected_tip[:12]} -> {tip[:12]}); refusing to apply unverified commit."
-            )
+            return _moved_reply("candidate_moved", base, tip, expected_tip)
     approved_tip = expected_tip or tip
     _git(worktree, "merge-base", "--is-ancestor", base, approved_tip)
     _write_git_diff(worktree, patch, base, approved_tip)
@@ -5954,48 +5958,58 @@ def _apply_git(
 
     target = approved_tip
     if current != base:
-        # HEAD moved since dispatch: prove a clean 3-way result and no dirty/untracked collisions BEFORE any write.
-        _check_git_overlap(project, base, approved_tip)
-        tree, conflicts = _merge_tree(project, base, current, approved_tip)
-        if conflicts:
-            raise _FileConflict(conflicts)
-        target = _git(project, "-c", "user.name=Oh-Bros Hub", "-c", "user.email=oh-bros@local",
-                      "commit-tree", tree, "-p", current, "-p", approved_tip,
-                      "-m", f"oh-bros: apply run {run['run_id']} ({branch})").decode("ascii").strip()
+        return _moved_reply("base_moved", base, current, approved_tip)
     _check_git_overlap(project, current, target)
-    if _git_revision(worktree).lower() != approved_tip.lower():
-        raise ValueError(
-            f"Integration branch {branch} moved before apply merge "
-            f"(expected {approved_tip[:12]}); refusing to merge unverified commit."
-        )
-    pre_merge_ref = _branch_ref(project)
-    pre_merge_head = _git_revision(project)
-    if pre_merge_ref != branch_ref or pre_merge_head != current:
-        raise ValueError(
-            f"Main repository branch or HEAD changed before apply merge "
-            f"({branch_ref}@{current[:12]} -> {pre_merge_ref}@{pre_merge_head[:12]}); refusing to merge."
-        )
-    write_text_atomic(receipt, json.dumps({"branch_ref": branch_ref, "applied_commit": target,
-                                           "pre_apply_head": current, "tip": approved_tip}))
-    ledger.set_run_applied(run["run_id"], applied_state="applying", rollback_ref=current)
-    try:
-        if _branch_ref(project) != branch_ref or _git_revision(project) != current:
-            raise ValueError(
-                f"Main repository branch or HEAD switched immediately before git merge "
-                f"(expected {branch_ref}@{current[:12]}); refusing to merge."
-            )
-        _git(project, "merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", target)
-    except (RuntimeError, ValueError, subprocess.TimeoutExpired):
+    tip = _git_revision(worktree)
+    if tip.lower() != approved_tip.lower():
+        return _moved_reply("candidate_moved", base, tip, approved_tip)
+    before = _git_revision(project)
+    if _branch_ref(project) != branch_ref or before != current:
+        return _moved_reply("base_moved", base, before, approved_tip)
+    # Reserve both refs at their expected values before touching the index or worktree.
+    # Git holds these locks until commit (or abort on EOF). Two-tree read-tree preserves
+    # unrelated index/worktree edits and rejects untracked collisions.
+    environment = os.environ.copy()
+    for variable in ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
+        environment.pop(variable, None)
+    with subprocess.Popen(
+        ["git", "update-ref", "--stdin"], cwd=project, env=environment,
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        creationflags=_CREATE_NO_WINDOW,
+    ) as tx:
+        assert tx.stdin is not None and tx.stdout is not None and tx.stderr is not None
         try:
-            if _branch_ref(project) == branch_ref and _git_revision(project) == current:
-                ledger.set_run_applied(
-                    run["run_id"],
-                    applied_state=run["applied_state"],
-                    rollback_ref=run.get("rollback_ref"),
-                )
-        except (OSError, RuntimeError, subprocess.TimeoutExpired):
-            pass
-        raise
+            tx.stdin.write(f"start\nupdate HEAD {target} {base}\nverify refs/heads/{branch} {target}\nprepare\n".encode())
+            tx.stdin.flush()
+            if tx.stdout.readline().strip() != b"start: ok" or tx.stdout.readline().strip() != b"prepare: ok":
+                main_now, candidate_now = _git_revision(project), _git_revision(worktree)
+                if main_now != base:
+                    return _moved_reply("base_moved", base, main_now, approved_tip)
+                if candidate_now != target:
+                    return _moved_reply("candidate_moved", base, candidate_now, approved_tip)
+                raise ValueError(tx.stderr.read().decode(errors="replace")[:600])
+            if _branch_ref(project) != branch_ref:
+                return _moved_reply("base_moved", base, _git_revision(project), approved_tip)
+            write_text_atomic(receipt, json.dumps({"branch_ref": branch_ref, "applied_commit": target,
+                                                   "pre_apply_head": current, "tip": approved_tip}))
+            ledger.set_run_applied(run["run_id"], applied_state="applying", rollback_ref=current)
+            updated_tree = False
+            try:
+                _git(project, "read-tree", "-u", "-m", current, target)
+                updated_tree = True
+                tx.stdin.write(b"commit\n")
+                tx.stdin.flush()
+                if tx.stdout.readline().strip() != b"commit: ok":
+                    raise ValueError("Git could not commit the prepared release ref transaction.")
+            except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired):
+                if _branch_ref(project) == branch_ref and _git_revision(project) == current:
+                    if updated_tree:
+                        _git(project, "read-tree", "-u", "-m", target, current)
+                    ledger.set_run_applied(run["run_id"], applied_state=run["applied_state"],
+                                           rollback_ref=run.get("rollback_ref"))
+                raise
+        finally:
+            tx.stdin.close()
     post_ref = _branch_ref(project)
     post_head = _git_revision(project)
     target_ref_commit = (
@@ -6010,36 +6024,7 @@ def _apply_git(
             f"{branch_ref}@{target_ref_commit[:12]}); refusing to mark applied."
         )
     ledger.set_run_applied(run["run_id"], applied_state="applied", rollback_ref=current)
-    return {**reply, "rollback_ref": current, **({"merged_onto": current} if current != base else {})}
-
-
-def _merge_tree(project: Path, base: str, ours: str, theirs: str) -> tuple[str, list[str]]:
-    """Zero-write 3-way merge preview (`git merge-tree --write-tree`). Returns `(tree, conflicted_paths)`."""
-    environment = os.environ.copy()
-    for variable in ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
-        environment.pop(variable, None)
-    result = subprocess.run(
-        ["git", "-c", "core.longpaths=true", "merge-tree", "--write-tree", "-z", "--name-only",
-         f"--merge-base={base}", ours, theirs],
-        cwd=project, capture_output=True, timeout=120, env=environment,
-        creationflags=_CREATE_NO_WINDOW,
-    )
-    fields = result.stdout.split(b"\0")
-    tree = fields[0].decode("ascii", errors="replace").strip() if fields else ""
-    if result.returncode == 0 and tree:
-        return tree, []
-    if result.returncode == 1 and tree:
-        names: list[str] = []
-        for raw in fields[1:]:
-            if not raw:
-                break  # an empty field separates conflicted paths from informational messages
-            name = os.fsdecode(raw)
-            if name not in names:
-                names.append(name)
-        return tree, names or ["(3-way merge conflict)"]
-    detail = (result.stderr or result.stdout).decode("utf-8", errors="replace").strip()
-    raise ValueError(f"Main repo HEAD moved ({ours[:8]} != base {base[:8]}) and no 3-way preview is "
-                     f"available ({detail[:160]}). Merge the integration branch manually.")
+    return {**reply, "rollback_ref": current}
 
 
 def _apply_snapshot(
@@ -6252,111 +6237,38 @@ def apply_run_to_main(
                     return {"ok": False, "error": f"Failed to mark run applied: {exc}"}
             gate: dict[str, Any] | None = None
             gate_error: str | None = None
-            waived: list[str] = []
-            if mode == "apply":
-                try:
-                    gate = _evaluate_release_gate(run, run_dir, ledger)
-                except Exception as exc:
-                    return {"ok": False, "error": "integration_verification_failed", "detail": str(exc)[:600]}
-                if gate["active_failures"]:
-                    return {"ok": False, "error": "integration_verification_failed",
-                            "active_failures": gate["active_failures"], "detail": "; ".join(gate["active_failures"])[:600],
-                            "message": "Active integration failure or tampering/scope/reparse violation cannot be overridden."}
-                if gate["strict"]:
-                    risk_final = RiskLevel(gate["risk_effective_final"])
-                    gate_with_override = check_delivery_gate(
-                        risk_effective_final=risk_final,
-                        delivered_review_families=gate["delivered_review_families"],
-                        primary_author_families=gate["author_families"],
-                        review_verdicts=gate["review_verdicts"],
-                        full_verify_passed=bool(gate["proof_ok"]),
-                        safety_override_reason=override,
-                    )
-                    if not gate["proof_ok"]:
-                        waived.append("missing_integration_verification")
-                    if gate["review_task_id"] is None:
-                        waived.append("missing_independent_review")
-                    elif gate_with_override.delivered_review_families < gate_with_override.required_review_families:
-                        waived.append("insufficient_independent_reviews")
-                    if any(v != "pass" for v in gate["review_verdicts"]):
-                        waived.append("non_passing_review_verdict")
-                    if gate["review_pending"] is not None:
-                        waived.append("review_pending")
-
-                    if risk_final == RiskLevel.CRITICAL:
-                        if not gate_with_override.allowed or gate["review_pending"] is not None:
-                            return {
-                                "ok": False,
-                                "error": "release_gate_blocked",
-                                "reasons": waived or ["critical_delivery_gate_unmet"],
-                                "risk_effective_final": risk_final.value,
-                                "required_review_families": gate_with_override.required_review_families,
-                                "delivered_review_families": gate_with_override.delivered_review_families,
-                                "missing_requirements": list(gate_with_override.missing_requirements),
-                                "integration_state_id": gate["state_id"],
-                                "spec_digest": gate["spec_digest"],
-                                "message": (
-                                    "RiskLevel.CRITICAL delivery gate cannot be overridden; "
-                                    "full verification and 2 distinct independent passing review families are required."
-                                ),
-                            }
-                    elif risk_final == RiskLevel.HIGH:
-                        if not gate_with_override.allowed or gate["review_pending"] is not None:
-                            return {
-                                "ok": False,
-                                "error": "release_gate_blocked",
-                                "reasons": waived or ["high_delivery_gate_unmet"],
-                                "risk_effective_final": risk_final.value,
-                                "required_review_families": gate_with_override.required_review_families,
-                                "delivered_review_families": gate_with_override.delivered_review_families,
-                                "missing_requirements": list(gate_with_override.missing_requirements),
-                                "integration_state_id": gate["state_id"],
-                                "spec_digest": gate["spec_digest"],
-                                "message": (
-                                    "RiskLevel.HIGH release gate requires current integration proof and "
-                                    "1 independent passing review family."
-                                ),
-                            }
-                    else:
-                        if not gate_with_override.allowed or gate["review_pending"] is not None:
-                            return {
-                                "ok": False,
-                                "error": "release_gate_blocked",
-                                "reasons": waived or ["delivery_gate_unmet"],
-                                "risk_effective_final": risk_final.value,
-                                "required_review_families": gate_with_override.required_review_families,
-                                "delivered_review_families": gate_with_override.delivered_review_families,
-                                "missing_requirements": list(gate_with_override.missing_requirements),
-                                "integration_state_id": gate["state_id"],
-                                "spec_digest": gate["spec_digest"],
-                                "message": (
-                                    "Release gate requires current integration proof and at least 1 "
-                                    "independent passing review; missing verification proof cannot be overridden."
-                                ),
-                            }
-                elif not gate["proof_ok"]:
-                    return {
-                        "ok": False,
-                        "error": "release_gate_blocked",
-                        "reasons": ["missing_integration_verification"],
-                        "risk_effective_final": gate["risk_effective_final"],
-                        "required_review_families": gate["required_review_families"],
-                        "delivered_review_families": gate["delivered_review_families"],
-                        "missing_requirements": ["full verification did not pass"],
-                        "integration_state_id": gate["state_id"],
-                        "spec_digest": gate["spec_digest"],
-                        "message": "Release gate requires current integration verification proof; missing verification proof cannot be overridden.",
-                    }
-                if override:
-                    try:
-                        ledger.record_apply_override(run_id, reason=override, detail="; ".join(waived))
-                    except (sqlite3.Error, KeyError, OSError, ValueError) as exc:
-                        return {"ok": False, "error": f"Failed to audit apply override: {exc}"}
+            try:
+                gate = (_evaluate_release_gate(run, run_dir, ledger) if mode == "apply"
+                        else _evaluate_release_gate(run, run_dir, ledger, mode=mode))
+            except Exception as exc:
+                gate_error = str(exc)[:300]
+            if gate is None:
+                decision = evaluate_release_gate_policy({"active_failures": [f"release_gate_error:{gate_error}"]}, mode=mode)
             else:
+                decision = gate.get("release_gate") or evaluate_release_gate_policy(gate, mode=mode, override_reason=override)
+            if not decision["allowed"]:
+                failures = (gate or {}).get("active_failures") or []
+                reasons = decision["blocking_reasons"]
+                delivery = decision["delivery_gate"]
+                if gate and "base_moved" in reasons:
+                    return {**_moved_reply("base_moved", gate["base"], gate["current"],
+                                          str(gate["state_id"]).removeprefix("git:")), "release_gate": decision}
+                message = (
+                    "RiskLevel.HIGH release gate requires current integration proof and "
+                    "1 independent passing review family."
+                    if delivery["risk_effective_final"] == "high" else "Release gate requirements are unmet."
+                )
+                return {**decision, "ok": False, "release_gate": decision,
+                        "error": "integration_verification_failed" if failures or gate_error else "release_gate_blocked",
+                        "detail": gate_error or "; ".join(failures)[:600], "active_failures": failures,
+                        "reasons": reasons, **delivery, "allowed": False,
+                        "integration_state_id": (gate or {}).get("state_id"),
+                        "spec_digest": (gate or {}).get("spec_digest", ""), "message": message}
+            if mode == "apply" and override:
                 try:
-                    gate = _evaluate_release_gate(run, run_dir, ledger)
-                except Exception as exc:
-                    gate_error = str(exc)[:300]
+                    ledger.record_apply_override(run_id, reason=override, detail="")
+                except (sqlite3.Error, KeyError, OSError, ValueError) as exc:
+                    return {"ok": False, "error": f"Failed to audit apply override: {exc}"}
             try:
                 if run.get("base_commit"):
                     expected_tip: str | None = None
@@ -6366,6 +6278,8 @@ def apply_run_to_main(
                         and str(gate.get("state_id") or "").startswith("git:")
                     ):
                         expected_tip = str(gate["state_id"]).removeprefix("git:").strip()
+                    if mode == "apply" and expected_tip is None:
+                        raise ValueError("Missing gate-approved Git integration tip.")
                     result = _apply_git(run, run_dir, mode, ledger, expected_tip=expected_tip)
                 else:
                     approved_manifest_sha256: str | None = None
@@ -6403,7 +6317,7 @@ def apply_run_to_main(
                 else:
                     result["verification"] = {"error": gate_error}
                     result["review"] = {"error": gate_error}
-            return result
+            return {**result, "release_gate": decision}
 
 
 @contextmanager

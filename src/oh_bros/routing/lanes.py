@@ -7,17 +7,10 @@ the IQ floor decides *which model tier* executes it.  Keeping the two axes separ
 
 from __future__ import annotations
 
-from enum import StrEnum
-
-from pydantic import BaseModel, Field
-
-from oh_bros.contracts import RiskLevel, TaskBrief
-
-
-class ProcessLane(StrEnum):
-    FAST = "fast"
-    STANDARD = "standard"
-    DEEP = "deep"
+from oh_bros.contracts import (
+    FrictionRemoval as FrictionRemoval, LanePlan as LanePlan, ProcessLane as ProcessLane,
+    RiskLevel, TaskBrief,
+)
 
 
 _LANE_RANK: dict[ProcessLane, int] = {
@@ -25,25 +18,6 @@ _LANE_RANK: dict[ProcessLane, int] = {
     ProcessLane.STANDARD: 1,
     ProcessLane.DEEP: 2,
 }
-
-
-class FrictionRemoval(BaseModel):
-    activity: str
-    subsumed_by: str
-    proof: str
-
-
-class LanePlan(BaseModel):
-    lane: ProcessLane
-    risk_effective: RiskLevel
-    min_review_families: int
-    blocking_review_families: int
-    hedged_second_family: bool
-    allow_explore_fanout: int
-    require_full_verify_before_apply: bool = True
-    require_cross_family_review: bool = True
-    friction_removed: list[FrictionRemoval] = Field(default_factory=list)
-    iq_floor: dict[str, str]
 
 
 _LANE_RESOURCES: dict[ProcessLane, tuple[int, int, bool, int]] = {

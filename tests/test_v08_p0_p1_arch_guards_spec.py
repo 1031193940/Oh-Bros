@@ -1,4 +1,4 @@
-"""Freeze the P0 public surface and ratchet the physical import graph through F5 phase P3."""
+"""Freeze the P0 public surface and ratchet the physical import graph through F5 phase P4."""
 
 from __future__ import annotations
 
@@ -109,11 +109,10 @@ def _upward_edges() -> set[tuple[str, str]]:
 
 # Remaining reverse imports, recorded as physical module pairs, never whole-layer exceptions.
 # P4 removes the review -> lanes edge. The independent UI/MCP cycle is due in P6.
-REMAINING_UPWARD = {"quality.review_orchestrator": {"routing.lanes"}}
+REMAINING_UPWARD: dict[str, set[str]] = {}
 
 REMAINING_COMPONENTS = (
     {"mcp_server", "ui.app_tools", "ui.service"},
-    {"quality.blind_review", "quality.review_orchestrator"},
 )
 
 

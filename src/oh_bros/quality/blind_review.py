@@ -24,6 +24,12 @@ from oh_bros.contracts import (
     CheckMode,
     TaskBrief,
 )
+from oh_bros.check_rules import compute_spec_digest as compute_spec_digest
+from oh_bros.quality.review_pack_meta import (
+    AC_INLINE_BYTES, _sanitize_spec_text, _sanitize_text, ac_metadata,
+    blinded_criteria, build_delta_rereview_pack, verified_ac_body, write_ac_sidecar,
+    sanitize_blind_review_text as sanitize_blind_review_text,
+)
 from oh_bros.host_family import resolve_host_native_family
 from oh_bros.paths import OhBrosPaths, resolve_paths
 from oh_bros.storage.artifacts import write_text_atomic
@@ -288,68 +294,16 @@ def suggest_review_shards(
         max_shard_bytes=max_shard_bytes,
     ).shards
 
-# Sanitize any accidental author/model fingerprints in commit headers or diff headers
-_REDACT_PATTERNS = [
-    re.compile(r"(?i)\b(?:cursor[-_ ]?agent[\w.-]*|grok[-_ ]?build[\w.-]*|grok[- ]?(?:\d|code)[\w.-]*|composer-\d[\w.-]*|xai)\b"),
-    re.compile(r"(?i)\b(?:kimi[- ]?code(?:/[\w.-]+)?|kimi[- ]?(?:for-coding|k[23])[\w.-]*|k3\.1[- ]?pro(?:-highspeed)?|moonshot)\b"),
-    re.compile(r"(?i)\b(claude[- ]?code|claude[- ]?opus[^\s]*|claude[- ]?sonnet[^\s]*|codex|gpt-6[^\s]*|deepseek[- ]?harness|antigravity)\b"),
-    re.compile(r"(?i)\b(?:oh[- ]?my[- ]?pi|omp[- ]?glm|zhipu(?:ai)?(?:[- ]?coding[- ]?plan)?|z\.ai|glm[- ]?[45](?:\.\d+)?(?:[- ]?(?:flashx?|turbo|air|highspeed|v))?)\b"),
-    re.compile(r"(?im)^Author:.*$"),
-    re.compile(r"(?im)^Co-Authored-By:.*$"),
-    re.compile(r"(?im)^(?:Agent|Model|Family|Implementer|Generated[- ]By|Claimed[- ]Summary)\s*:.*$"),
-]
-
-_SECRET_REDACTIONS: list[tuple[re.Pattern[str], str]] = [
-    (
-        re.compile(
-            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
-            re.DOTALL,
-        ),
-        "[REDACTED_SECRET]",
-    ),
-    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[REDACTED_SECRET]"),
-    (re.compile(r"\bgh[pousr]_[A-Za-z0-9_]{20,}\b"), "[REDACTED_SECRET]"),
-    (re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b"), "[REDACTED_SECRET]"),
-    (re.compile(r"\bBearer\s+[A-Za-z0-9._-]{16,}\b"), "Bearer [REDACTED_SECRET]"),
-]
-_SECRET_ASSIGNMENT_RE = re.compile(
-    r"(?i)\b((?:[a-z0-9]+_)*(?:password|secret|api[_-]?key|private[_-]?key|token))\b"
-    r"(\s*(?::\s*[A-Za-z_][\w\[\], |.]*\s*)?[:=]\s*)"
-    r"(?P<value>"
-    r"\"(?:[^\"\\\n]|\\.){4,}\""
-    r"|'(?:[^'\\\n]|\\.){4,}'"
-    r")"
-)
-# Dict/JSON literals: `{"password": "fixture-value-1234"}`, `{'api_key': '...'}`, etc.
-# Double- and single-quoted values are matched separately: a `'` inside `"..."` (and vice versa)
-# is a perfectly valid value character and must never break redaction.
-_SECRET_QUOTED_KEY_RE = re.compile(
-    r"(?i)(?P<key>(?P<key_quote>['\"])(?:[a-z0-9]+_)*"
-    r"(?:password|secret|api[_-]?key|private[_-]?key|token)(?P=key_quote))"
-    r"(?P<sep>\s*[:=]\s*)"
-    r"(?P<value>"
-    r"\"(?:[^\"\\\n]|\\.)*\""
-    r"|'(?:[^'\\\n]|\\.)*'"
-    r")"
-)
-
-
-def _redact_secret_assignment(match: re.Match[str]) -> str:
-    quote = match.group("value")[:1]
-    return f"{match.group(1)}{match.group(2)}{quote}[REDACTED_SECRET]{quote}"
-
-
-def _redact_quoted_secret(match: re.Match[str]) -> str:
-    quote = match.group("value")[:1]
-    return f"{match.group('key')}{match.group('sep')}{quote}[REDACTED_SECRET]{quote}"
-
-
 @dataclass
 class BlindReviewPack:
     pack_path: Path
     implementer_families: list[str] = field(default_factory=list)
     diff_files_count: int = 0
     truncated: bool = False
+    spec_truncated: bool = False
+    ac_catalog: list[dict[str, Any]] = field(default_factory=list)
+    ac_delivery_digest: str = ""
+    _ac_rows: list[str] = field(default_factory=list, repr=False)
     omitted_files: list[str] = field(default_factory=list)
     target_diff_files: list[str] = field(default_factory=list)
     p0_p1_omitted_files: list[str] = field(default_factory=list)
@@ -376,6 +330,7 @@ def pack_manifest_path(pack_path: Path) -> Path:
 
 # Machine-only header keys that may be hydrated from the sidecar manifest when a pack omits them.
 _MANIFEST_HYDRATED_KEYS = (
+    "spec_truncated", "ac_catalog", "ac_delivery_digest", "diff_truncated",
     "approved_checks",
     "approved_check_specs",
     "target_diff_files",
@@ -388,6 +343,7 @@ _MANIFEST_HYDRATED_KEYS = (
 # Prompt-only stripping: these bulky machine JSON header lines never need to reach the LLM.
 _PROMPT_STRIPPED_HEADER_KEYS = frozenset(
     {
+        "ac_catalog",
         "approved_checks",
         "approved_check_specs",
         "target_diff_files",
@@ -446,7 +402,10 @@ def parse_blind_review_pack_metadata(pack_path: Path) -> dict[str, str]:
     return fields
 
 
-def render_blind_pack_for_prompt(pack_path: Path) -> str:
+def render_blind_pack_for_prompt(
+    pack_path: Path, *, ac_read_path: Path | None = None, inline_budget: int = AC_INLINE_BYTES,
+    run_id: str | None = None,
+) -> str:
     """Render a pack for LLM prompt injection with bulky machine-only header lines stripped.
 
     The on-disk `.md` and sibling `.manifest.json` stay byte-identical for C9 replay; only the
@@ -502,6 +461,17 @@ def render_blind_pack_for_prompt(pack_path: Path) -> str:
         rendered.append(line)
     if not emitted_ids and header:
         rendered.append(f"approved_check_ids: {json.dumps(approved_ids, ensure_ascii=False)}\n")
+    if metadata.get("spec_truncated") == "true":
+        full_ac = verified_ac_body(pack_path, metadata, run_id=run_id or pack_path.parent.parent.name)
+        if full_ac is None:
+            instruction = "Full acceptance criteria unavailable. Full coverage cannot pass."
+        elif ac_read_path is not None:
+            instruction = f"Read the complete acceptance criteria file `{ac_read_path.name}`."
+        elif len(full_ac.encode()) <= inline_budget:
+            instruction = "## Full Acceptance Criteria\n" + full_ac
+        else:
+            instruction = "Full acceptance criteria exceed inline transport budget. Full coverage cannot pass."
+        rendered.append("\n" + instruction + "\nCite criterion: AC-NNNN with inspected path evidence for every item.\n")
     return "".join([*rendered, *body])
 
 
@@ -524,33 +494,6 @@ def _resolve_git_state_ref(repo_root: Path, state_id: str | None) -> str | None:
         return None
     resolved = result.stdout.strip().splitlines()[0] if result.stdout.strip() else ""
     return resolved or None
-
-
-def compute_spec_digest(briefs: list[TaskBrief]) -> str:
-    """Deterministic 12-char sha1 over the selected tasks' acceptance criteria, non-goals and frozen paths.
-
-    Binds a review verdict to the exact specification it judged (lightweight release binding): any AC change
-    yields a different digest, so a stale review cannot silently vouch for a revised spec.
-    """
-    payload = []
-    for b in briefs:
-        criteria: list[dict[str, Any]] = []
-        for ac in b.acceptance_criteria:
-            entry: dict[str, Any] = {"id": ac.id, "text": ac.text, "check": ac.check or "", "mode": ac.mode}
-            # Backward compatible: omitted `kind` keeps the historical digest byte-identical, while an
-            # explicit `static`/`behavioral` kind binds the verdict to the check semantics it judged.
-            if ac.kind is not None:
-                entry["kind"] = ac.kind
-            criteria.append(entry)
-        payload.append(
-            {
-                "acceptance_criteria": criteria,
-                "non_goals": list(b.non_goals),
-                "frozen_paths": sorted(b.frozen_paths),
-            }
-        )
-    canonical = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
-    return hashlib.sha1(canonical.encode("utf-8")).hexdigest()[:12]
 
 
 _CONTRACT_FILENAMES = (".oh-bros.yaml", ".oh-bros.yml")
@@ -714,34 +657,6 @@ def _merged_approved_checks(
         ).items()
         if spec.get("mode") != "expect_red"
     }
-
-
-def _sanitize_text(text: str) -> str:
-    out = text
-    for pat in _REDACT_PATTERNS:
-        out = pat.sub("[REDACTED_AUTHOR]", out)
-    for pat, replacement in _SECRET_REDACTIONS:
-        out = pat.sub(replacement, out)
-    out = _SECRET_ASSIGNMENT_RE.sub(_redact_secret_assignment, out)
-    return _SECRET_QUOTED_KEY_RE.sub(_redact_quoted_secret, out)
-
-
-def sanitize_blind_review_text(text: str) -> str:
-    return _sanitize_text(text)
-
-
-# Spec-only redaction: task ids / review-round traces are internal identity and must never reach a
-# blind reviewer. Deliberately NOT applied to code diffs (identifiers/comments stay byte-exact).
-_SPEC_TASK_ID_RE = re.compile(r"\bt-[0-9a-f]{10}\b")
-_SPEC_ROUND_RE = re.compile(
-    r"(?i)\b(?:round\s*\d+|r[1-9]\d*\s*(?:review|fix|re-?review|blind|audit)|第\s*\d+\s*轮)\b"
-)
-
-
-def _sanitize_spec_text(text: str) -> str:
-    """Author/secret sanitization plus task-id and review-round scrubbing for spec prose."""
-    out = _SPEC_TASK_ID_RE.sub("[REDACTED_TASK]", _sanitize_text(text))
-    return _SPEC_ROUND_RE.sub("[REDACTED_ROUND]", out)
 
 
 def _is_probably_binary(data: bytes) -> bool:
@@ -1885,9 +1800,11 @@ def _write_pack_manifest(
     p0_p1_omitted_files: Sequence[str],
     approved_checks: Mapping[str, str],
     approved_check_specs: Mapping[str, Mapping[str, str]],
+    ac_fields: Mapping[str, Any] | None = None,
 ) -> Path:
     """Atomically write the sibling machine manifest consumed by replay/coverage tooling."""
     manifest = {
+        **(ac_fields or {}),
         "review_target": review_target,
         "diff_sha256": diff_sha256,
         "spec_digest": spec_digest,
@@ -1961,8 +1878,6 @@ def _git_delta_pack_payload(
     max_chars: int,
 ) -> tuple[str, BlindReviewPack, dict[str, str], dict[str, dict[str, str]]]:
     """Render a delta re-review pack with the FULL standard blind-pack metadata header."""
-    from oh_bros.quality.review_orchestrator import build_delta_rereview_pack
-
     validate_run_id(run_id)
     run = ledger.get_run(run_id)
     if run is None:
@@ -2028,7 +1943,19 @@ def _git_delta_pack_payload(
         accepted_risks.append(f"[{disposition}] {finding_key}: {rationale}")
     state_id = f"git:{tip}"
     regression_proof = _integration_evidence(ledger, run_id, state_id, spec_digest)
-    policy_line = f"review_policy_digest: {review_policy_digest}\n"
+    criteria, catalog = blinded_criteria([brief for _, brief in integrated])
+    full = "\n".join(criteria)
+    spec_truncated = len(full) > _MAX_SPEC_CHARS
+    summary = full if not spec_truncated else full[:_MAX_SPEC_CHARS - 16] + "\n... [truncated]"
+    ac_binding = ac_metadata(run_id, state_id, spec_digest, criteria, catalog, spec_truncated)
+    ac_headers = (
+        f"spec_truncated: {json.dumps(spec_truncated)}\n"
+        f"ac_catalog: {json.dumps(catalog, separators=(',', ':'))}\n"
+        f"ac_delivery_digest: {ac_binding['ac_delivery_digest']}\n"
+        "full_ac_sidecar: sibling .ac.md\n"
+    )
+    policy_line = f"review_policy_digest: {review_policy_digest}\n" + ac_headers
+    ac_section = "\n## Acceptance Criteria\n" + summary + "\n" if summary else ""
 
     def _render_delta(
         delta_diff: str,
@@ -2050,7 +1977,7 @@ def _git_delta_pack_payload(
             spec_digest=spec_digest,
             contract_spec_digest=contract_spec_digest,
             integration_state_id=state_id,
-            truncated=truncated,
+            truncated=truncated or spec_truncated,
             target_diff_files=target_diff_files,
             omitted_files=omitted_sorted,
             p0_p1_omitted_files=[
@@ -2073,7 +2000,7 @@ def _git_delta_pack_payload(
         truncated=bool(worst_case_omitted),
         max_chars_override=1_000_000_000,
     )
-    overhead = len(probe) - len("(empty delta)") + len(policy_line)
+    overhead = len(probe) - len("(empty delta)") + len(policy_line) + len(ac_section) + len("diff_truncated: false\n")
     remaining = max(0, max_chars - overhead)
     omitted_set: set[str] = set(target_diff_files).difference(patches)
     delta_parts: list[str] = []
@@ -2105,9 +2032,10 @@ def _git_delta_pack_payload(
         content_lines = content.splitlines(keepends=True)
         for index, line in enumerate(content_lines):
             if line.startswith("contract_spec_digest: "):
-                content_lines.insert(index + 1, policy_line)
+                content_lines.insert(index + 1, policy_line + f"diff_truncated: {json.dumps(bool(omitted))}\n")
                 break
         content = "".join(content_lines)
+    content += ac_section
     identity = hashlib.sha256(content.encode("utf-8")).hexdigest()[:16]
     pack_path = paths.runs_dir / run_id / "reviews" / f"blind-delta-{identity}.md"
     p0_p1_omitted_files = sorted(name for name in omitted if _diff_risk_priority(name) <= 1)
@@ -2115,7 +2043,8 @@ def _git_delta_pack_payload(
         pack_path=pack_path,
         implementer_families=sorted(implementer_families),
         diff_files_count=len(target_diff_files),
-        truncated=bool(omitted),
+        truncated=bool(omitted) or spec_truncated, spec_truncated=spec_truncated, ac_catalog=catalog,
+        ac_delivery_digest=ac_binding["ac_delivery_digest"], _ac_rows=criteria,
         omitted_files=omitted,
         target_diff_files=target_diff_files,
         p0_p1_omitted_files=p0_p1_omitted_files,
@@ -2137,6 +2066,9 @@ def _persist_delta_pack(
     approved_checks: Mapping[str, str],
     approved_check_specs: Mapping[str, Mapping[str, str]],
 ) -> BlindReviewPack:
+    binding = ac_metadata(pack.pack_path.parent.parent.name, pack.integration_state_id, pack.spec_digest,
+                          pack._ac_rows, pack.ac_catalog, pack.spec_truncated)
+    write_ac_sidecar(pack.pack_path, binding, pack._ac_rows)
     write_text_atomic(pack.pack_path, content)
     pack.manifest_path = _write_pack_manifest(
         pack.pack_path,
@@ -2152,6 +2084,7 @@ def _persist_delta_pack(
         p0_p1_omitted_files=pack.p0_p1_omitted_files,
         approved_checks=approved_checks,
         approved_check_specs=approved_check_specs,
+        ac_fields={key: binding[key] for key in ("ac_catalog", "spec_truncated", "ac_delivery_digest")},
     )
     return pack
 
@@ -2240,7 +2173,6 @@ def build_blind_review_pack(
     tasks = ledger.list_tasks(run_id)
     run_dir = paths.runs_dir / run_id
     implementer_families: set[str] = set()
-    criteria: dict[tuple[str, str], str] = {}
     non_goals: dict[str, None] = {}
     task_files: dict[str, set[str]] = {}
     observed_blocks: list[str] = []
@@ -2326,13 +2258,6 @@ def build_blind_review_pack(
         brief = TaskBrief.model_validate_json(t["brief_json"])
         selected_briefs.append(brief)
         selected_pairs.append((str(t["task_id"]), brief))
-        for ac in brief.acceptance_criteria:
-            key = (ac.id, ac.text)
-            if key not in criteria:
-                criteria[key] = (
-                    f"- **{_sanitize_spec_text(ac.id)}**: {_sanitize_spec_text(ac.text)}"
-                    + (f" (`{_sanitize_spec_text(ac.check)}`)" if ac.check else "")
-                )
         for ng in brief.non_goals:
             non_goals[f"- {_sanitize_spec_text(ng)}"] = None
 
@@ -2479,13 +2404,23 @@ def build_blind_review_pack(
             max_chars=BLIND_REVIEW_MAX_CONTEXT_CHARS,
             include_callers_and_tests=include_callers_and_tests,
         )
+    criteria, catalog = blinded_criteria(selected_briefs)
+    summary = _render_spec(objective, goals, criteria, list(non_goals))
+    spec_truncated = "\n... [truncated]" in summary
+    ac_binding = ac_metadata(run_id, state_id, spec_digest, criteria, catalog, spec_truncated)
+    ac_fields = {key: ac_binding[key] for key in ("ac_catalog", "spec_truncated", "ac_delivery_digest")}
     sections = [
         f"# Blind Review Pack (`run={run_id}`, `target={target}`)",
         f"review_target: {target}",
         f"diff_sha256: {diff_sha256}",
         f"spec_digest: {spec_digest}",
         f"integration_state_id: {state_id or ''}",
-        f"truncated: {json.dumps(bool(omitted))}",
+        f"truncated: {json.dumps(bool(omitted) or spec_truncated)}",
+        f"diff_truncated: {json.dumps(bool(omitted))}",
+        f"spec_truncated: {json.dumps(spec_truncated)}",
+        f"ac_delivery_digest: {ac_binding['ac_delivery_digest']}",
+        f"ac_catalog: {json.dumps(catalog, separators=(',', ':'))}",
+        "full_ac_sidecar: sibling .ac.md",
         f"omitted_files: {json.dumps(omitted[:20])}",
         *([f"omitted_files_total: {len(omitted)}"] if len(omitted) > 20 else []),
         f"target_diff_files: {json.dumps(target_diff_files)}",
@@ -2505,7 +2440,7 @@ def build_blind_review_pack(
         "> Start with the diff in this pack first; limit exploratory repository file reads to at most 10 files so the review stays focused within budget.",
         "> Report at most 10 evidence-backed findings ordered by severity (`blocker > high > medium > low`).",
         "",
-        _render_spec(objective, goals, list(criteria.values()), list(non_goals)),
+        summary,
         "",
         *_threat_model_section(contract, adjudications),
         "## Observed Verification Evidence (Hub-Verified)",
@@ -2527,6 +2462,7 @@ def build_blind_review_pack(
     content = "\n".join(sections)
     identity = hashlib.sha256(content.encode()).hexdigest()[:16]
     pack_path = run_dir / "reviews" / f"blind-{_TARGET_SAFE_RE.sub('_', target)[:80]}-{identity}.md"
+    write_ac_sidecar(pack_path, ac_binding, criteria)
     write_text_atomic(pack_path, content)
     manifest_path = _write_pack_manifest(
         pack_path,
@@ -2542,11 +2478,13 @@ def build_blind_review_pack(
         p0_p1_omitted_files=p0_p1_omitted_files,
         approved_checks=approved_checks,
         approved_check_specs=approved_check_specs,
+        ac_fields=ac_fields if catalog else None,
     )
     return BlindReviewPack(
         pack_path=pack_path,
         implementer_families=sorted(implementer_families),
-        diff_files_count=len(diff_files), truncated=bool(omitted), omitted_files=omitted,
+        diff_files_count=len(diff_files), truncated=bool(omitted) or spec_truncated, omitted_files=omitted,
+        spec_truncated=spec_truncated, ac_catalog=catalog, ac_delivery_digest=ac_binding["ac_delivery_digest"],
         target_diff_files=target_diff_files, p0_p1_omitted_files=p0_p1_omitted_files,
         integration_state_id=state_id, diff_sha256=diff_sha256, spec_digest=spec_digest,
         context_chars=context_chars, context_truncated=context_truncated,
