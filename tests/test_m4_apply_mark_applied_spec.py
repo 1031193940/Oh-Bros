@@ -203,3 +203,29 @@ def test_cli_apply_mark_applied_parser_and_main(
     assert (output["head_commit"], output["integration_tip"]) == (head, tip)
     run = env.ledger.get_run(RUN)
     assert run is not None and run["applied_state"] == "applied"
+
+
+@pytest.mark.parametrize(
+    ("state", "rollback_ref"),
+    [
+        ("applying", "refs/oh-bros/rollback/live-apply"),
+        ("rolling_back", "refs/oh-bros/rollback/live-rollback"),
+    ],
+)
+def test_mark_applied_refuses_in_flight_apply_or_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: str, rollback_ref: str
+) -> None:
+    env = _init_env(tmp_path, monkeypatch)
+    env.ledger.set_run_applied(RUN, applied_state=state, rollback_ref=rollback_ref)
+    before = _main_state(env)
+
+    result = _mark(env, override_reason="must not bypass an in-flight apply/rollback")
+
+    assert result["ok"] is False
+    assert result["error"] == "apply_or_rollback_in_progress"
+    assert result["applied_state"] == state
+    run = env.ledger.get_run(RUN)
+    assert run is not None
+    assert run["applied_state"] == state
+    assert run["rollback_ref"] == rollback_ref
+    assert _main_state(env) == before

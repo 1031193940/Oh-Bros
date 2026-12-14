@@ -21,13 +21,15 @@ from oh_bros.contracts import (
     ClaimedReport,
     DecisionKind,
     ObservedReport,
+    RiskLevel,
     TaskBrief,
     TaskExecutionResult,
     TaskRole,
     TaskState,
 )
-from oh_bros.storage import sqlite_ledger
+from oh_bros.storage import mission_view, sqlite_ledger
 from oh_bros.storage.sqlite_ledger import ConflictError, Ledger
+from oh_bros.workspace import integrator, worktree_pool
 
 RUN = "r-m4-wave1a"
 
@@ -174,6 +176,10 @@ def test_contracts_expose_m4_terminal_states_and_optional_non_test_lines() -> No
     assert TaskState.SUPERSEDED.value not in sqlite_ledger.CLAIMABLE_STATES
     assert TaskState.FINDINGS_LOGGED.value in sqlite_ledger.TERMINAL_TASK_STATES
     assert TaskState.SUPERSEDED.value in sqlite_ledger.TERMINAL_TASK_STATES
+    assert TaskState.ACCEPTED.value not in sqlite_ledger.DECISION_IMMUTABLE_STATES
+    assert TaskState.CANCELLED.value in sqlite_ledger.DECISION_IMMUTABLE_STATES
+    assert TaskState.FINDINGS_LOGGED.value in sqlite_ledger.DECISION_IMMUTABLE_STATES
+    assert TaskState.SUPERSEDED.value in sqlite_ledger.DECISION_IMMUTABLE_STATES
 
     observed = _observed()
     assert observed.non_test_changed_lines is None
@@ -530,3 +536,257 @@ def test_audit_excludes_superseded_from_denominators_and_signature_alerts(tmp_pa
         "budget_exceeded_rate": None,
         "repeated_finding_count": 0,
     }
+
+
+# ── M4 R1 regressions: accepted reopen + terminal queue guard ────────────────
+
+
+def test_accepted_task_can_be_reopened_with_continue(tmp_path: Path) -> None:
+    db = tmp_path / "reopen-accepted.db"
+    ledger = Ledger(db)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    task_id = str(_prep(ledger, repo, "reopen-accepted")["task_id"])
+    _commit(ledger, task_id)
+    accepted = ledger.record_decision(
+        run_id=RUN,
+        task_id=task_id,
+        expected_revision=int(_task(ledger, task_id)["revision"]),
+        decision=DecisionKind.ACCEPT,
+        override_reason="deterministic test evidence",
+    )
+    assert accepted["state"] == TaskState.ACCEPTED.value
+
+    reopened = ledger.record_decision(
+        run_id=RUN,
+        task_id=task_id,
+        expected_revision=int(accepted["revision"]),
+        decision=DecisionKind.CONTINUE,
+        feedback="reopen the accepted task after a merge conflict",
+    )
+
+    assert reopened["state"] == TaskState.PREPARED.value
+    assert int(reopened["integrated"]) == 0
+    assert int(reopened["continue_count"]) == 1
+
+
+@pytest.mark.parametrize(
+    ("decision", "state"),
+    [
+        (DecisionKind.ACKNOWLEDGE_FINDINGS, TaskState.FINDINGS_LOGGED.value),
+        (DecisionKind.SUPERSEDE, TaskState.SUPERSEDED.value),
+    ],
+)
+def test_enqueue_task_wait_rejects_findings_logged_and_superseded(
+    tmp_path: Path, decision: DecisionKind, state: str
+) -> None:
+    db = tmp_path / f"queue-{state}.db"
+    ledger = Ledger(db)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    task_id = str(_prep(ledger, repo, f"queue-{state}")["task_id"])
+    _commit(ledger, task_id)
+    decided = _decide(ledger, task_id, decision)
+    assert decided["state"] == state
+
+    with pytest.raises(ConflictError, match=f"state '{state}'"):
+        ledger.enqueue_task_wait(task_id=task_id, bucket_key="acct-m4", pid=os.getpid())
+
+    assert _sql_rows(db, "SELECT * FROM lease_queue WHERE task_id = ?", (task_id,)) == []
+
+
+# ── M4 R1 regressions: stale interrupts + pooled worktree leases ─────────────
+
+
+def _projection_task(task_id: str, state: str) -> dict[str, Any]:
+    return {
+        "task_id": task_id,
+        "run_id": RUN,
+        "request_id": f"req-{task_id}",
+        "role": TaskRole.IMPLEMENT.value,
+        "agent_id": "codex",
+        "family": "openai",
+        "state": state,
+        "revision": 3,
+        "attempt": 1,
+        "brief_json": _brief(task_id).model_dump_json(),
+        "result_json": json.dumps({"claimed": {"status": "done"}, "observed": {}}),
+        "created_at": "2026-01-01T00:00:00+00:00",
+        "updated_at": "2026-01-01T00:00:00+00:00",
+    }
+
+
+def _projection_interrupt(task_id: str, *, reason: str = "needs_decision", **payload: Any) -> dict[str, Any]:
+    return {
+        "run_id": RUN,
+        "state": {
+            "status": "interrupted_one_way_door",
+            "interrupt": {
+                "reason": reason,
+                "task_id": task_id,
+                "detail": "Resolve before continuing.",
+                "escalation_payload": payload,
+            },
+        },
+    }
+
+
+@pytest.mark.parametrize("state", [TaskState.FINDINGS_LOGGED.value, TaskState.SUPERSEDED.value])
+def test_mission_view_treats_findings_logged_and_superseded_interrupts_as_resolved(state: str) -> None:
+    task_id = "t-finalized"
+    projection = mission_view.build_human_decisions_projection(
+        run={"run_id": RUN},
+        tasks=[_projection_task(task_id, state)],
+        runtime_checkpoint=_projection_interrupt(task_id),
+    )
+    assert projection["pending_human_decisions"] == []
+
+
+def test_mission_view_treats_superseded_merge_conflict_as_resolved() -> None:
+    task_id = "t-superseded-conflict"
+    projection = mission_view.build_human_decisions_projection(
+        run={"run_id": RUN},
+        tasks=[_projection_task(task_id, TaskState.SUPERSEDED.value)],
+        runtime_checkpoint=_projection_interrupt(
+            task_id, reason="merge_conflict", conflicts=[{"task_id": task_id}]
+        ),
+    )
+    assert projection["pending_human_decisions"] == []
+
+
+@pytest.mark.parametrize(
+    "state",
+    [TaskState.CANCELLED.value, TaskState.FINDINGS_LOGGED.value, TaskState.SUPERSEDED.value],
+)
+def test_worktree_pool_releases_task_lease_for_finalized_states(tmp_path: Path, state: str) -> None:
+    db = tmp_path / f"lease-{state}.db"
+    ledger = Ledger(db)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    task_id = str(_prep(ledger, repo, f"lease-{state}")["task_id"])
+    _sql_exec(db, "UPDATE tasks SET state = ? WHERE task_id = ?", (state, task_id))
+    lock = tmp_path / "slot.lock"
+    lock.write_text(
+        json.dumps({"pid": 555, "task_id": task_id, "lease_mode": "task"}), encoding="utf-8"
+    )
+
+    assert worktree_pool.WorktreePool(ledger)._lock_is_live(lock) is False
+
+
+# ── M4 R1 regressions: findings_logged reviews count toward the release gate ─
+
+
+def _prepare_gate_review(ledger: Ledger, project: Path, run_id: str, key: str) -> str:
+    brief = TaskBrief(
+        role=TaskRole.VERIFY_REVIEW,
+        risk=RiskLevel.LOW,
+        goal=f"review {key}",
+        access=AccessMode.READ_ONLY,
+        review_target="integration",
+    )
+    row, _ = ledger.prepare_task(
+        run_id=run_id,
+        request_id=key,
+        project_root=str(project),
+        brief=brief,
+        agent_id="native:research",
+        family="reviewer",
+        model=None,
+        effort=None,
+    )
+    return str(row["task_id"])
+
+
+@pytest.mark.parametrize(("verdict", "expected_ok"), [("pass", True), ("fail", False)])
+def test_release_gate_counts_findings_logged_reviews(
+    tmp_path: Path, verdict: str, expected_ok: bool
+) -> None:
+    db = tmp_path / f"gate-{verdict}.db"
+    ledger = Ledger(db)
+    project = tmp_path / f"project-{verdict}"
+    project.mkdir()
+    run_id = f"r-gate-{verdict}"
+    ledger.ensure_run(run_id, str(project))
+    int_wt = tmp_path / f"int-{verdict}"
+    int_wt.mkdir()
+    run_dir = tmp_path / f"run-{verdict}"
+    (run_dir / "integration").mkdir(parents=True)
+    (run_dir / "integration" / "manifest.json").write_text(
+        json.dumps({"files": {}}), encoding="utf-8"
+    )
+    ledger.set_run_integration_info(run_id, worktree=str(int_wt))
+
+    contract = integrator.load_project_contract(project)
+    state_id = integrator._integration_state_id(run_dir, int_wt, git=False)
+    task_id = _prepare_gate_review(ledger, project, run_id, f"rev-{verdict}")
+    result = {
+        "run_id": run_id,
+        "task_id": task_id,
+        "attempt": 1,
+        "state": TaskState.FINDINGS_LOGGED.value,
+        "claimed": {"status": "done", "summary": "reviewed"},
+        "observed": {
+            "agent_id": "native:research",
+            "family": "reviewer",
+            "cwd": ".",
+            "exit_code": 0,
+            "duration_s": 0.1,
+            "review_target": "integration",
+            "integration_state_id": state_id,
+            "spec_digest": integrator.compute_spec_digest([]),
+            "review_policy_digest": integrator.compute_review_policy_digest(contract, []),
+            "contract_sha256": integrator.compute_contract_sha256(project) or "none",
+            "review_verdict": verdict,
+        },
+    }
+    _sql_exec(
+        db,
+        "UPDATE tasks SET state = 'findings_logged', attempt = 1, result_json = ? WHERE task_id = ?",
+        (json.dumps(result), task_id),
+    )
+
+    run = ledger.get_run(run_id)
+    assert run is not None
+    gate = integrator._evaluate_release_gate(run, run_dir, ledger)
+
+    assert gate["review_verdicts"] == [verdict]
+    assert gate["review_ok"] is expected_ok
+    assert gate["review_pending"] is None
+
+
+def test_has_pending_native_review_treats_findings_logged_review_as_completed() -> None:
+    write_brief = TaskBrief(role=TaskRole.IMPLEMENT, access=AccessMode.WRITE, goal="native write")
+    review_brief = TaskBrief(
+        role=TaskRole.VERIFY_REVIEW,
+        access=AccessMode.READ_ONLY,
+        goal="native review",
+        review_target="workspace_diff",
+    )
+    tasks = [
+        {
+            "task_id": "t-write",
+            "agent_id": "native:self",
+            "family": "google",
+            "role": TaskRole.IMPLEMENT.value,
+            "state": TaskState.SUCCEEDED.value,
+            "brief_json": write_brief.model_dump_json(),
+            "result_json": json.dumps({"completed_at": "2026-01-01T00:00:01+00:00"}),
+            "updated_at": "2026-01-01T00:00:01+00:00",
+        },
+        {
+            "task_id": "t-review",
+            "agent_id": "native:research",
+            "family": "anthropic",
+            "role": TaskRole.VERIFY_REVIEW.value,
+            "state": TaskState.FINDINGS_LOGGED.value,
+            "brief_json": review_brief.model_dump_json(),
+            "result_json": json.dumps({"completed_at": "2026-01-01T00:00:02+00:00"}),
+            "updated_at": "2026-01-01T00:00:02+00:00",
+        },
+    ]
+
+    assert integrator._has_pending_native_review(tasks) is None
+    tasks[1]["state"] = TaskState.SUCCEEDED.value
+    assert integrator._has_pending_native_review(tasks) is None
+    tasks[1]["state"] = TaskState.RUNNING.value
+    assert integrator._has_pending_native_review(tasks) == "workspace_diff"

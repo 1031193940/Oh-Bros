@@ -597,8 +597,8 @@ class WorktreePool:
             return True
         if info.get("lease_mode") == "task":
             # Task-scoped persistent write lease: never reclaimed by dead-PID checks. It is LIVE unless the
-            # owning task is finalized (`cancelled`, or `accepted` with `integrated`). Missing ledger / task
-            # fails closed (live).
+            # owning task is finalized (`cancelled`/`findings_logged`/`superseded`, or `accepted` with
+            # `integrated`). Missing ledger / task fails closed (live).
             if self.ledger is None:
                 return True
             task_id = info.get("task_id")
@@ -608,7 +608,7 @@ class WorktreePool:
             if row is None:
                 return True
             state = row.get("state")
-            if state == "cancelled":
+            if state in ("cancelled", "findings_logged", "superseded"):
                 return False
             if state == "accepted" and bool(row.get("integrated")):
                 return False

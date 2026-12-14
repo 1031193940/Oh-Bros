@@ -6030,6 +6030,7 @@ def _integration_state_id(run_dir: Path, integration_worktree: Path, *, git: boo
 
 def _has_pending_native_review(tasks: list[dict[str, Any]]) -> str | None:
     completed = (TaskState.SUCCEEDED.value, TaskState.ACCEPTED.value)
+    review_completed = (*completed, TaskState.FINDINGS_LOGGED.value)
     native_families: set[str] = set()
     latest_self_write, reviews_done = "", []
     for t in tasks:
@@ -6047,7 +6048,7 @@ def _has_pending_native_review(tasks: list[dict[str, Any]]) -> str | None:
                 native_families.add(fam)
             if str(t.get("state")) in completed:
                 latest_self_write = max(latest_self_write, done_at)
-        elif (str(t.get("state")) in completed and str(t.get("role")) == TaskRole.VERIFY_REVIEW.value
+        elif (str(t.get("state")) in review_completed and str(t.get("role")) == TaskRole.VERIFY_REVIEW.value
               and brief.review_target in ("workspace_diff", "integration")):
             reviews_done.append((fam, done_at))
     if not latest_self_write:
@@ -6341,7 +6342,11 @@ def _evaluate_release_gate(run: dict[str, Any], run_dir: Path, ledger: Ledger) -
     if state_id is not None:
         ordered_tasks = sorted(tasks, key=_review_order_key, reverse=True)
         for t in ordered_tasks:
-            if str(t.get("state")) not in (TaskState.SUCCEEDED.value, TaskState.ACCEPTED.value):
+            if str(t.get("state")) not in (
+                TaskState.SUCCEEDED.value,
+                TaskState.ACCEPTED.value,
+                TaskState.FINDINGS_LOGGED.value,
+            ):
                 continue
             if str(t.get("role")) != TaskRole.VERIFY_REVIEW.value or not t.get("result_json"):
                 continue
@@ -6712,7 +6717,19 @@ def _mark_run_applied(
 ) -> dict[str, Any]:
     """Reconcile an already manually merged run without touching the main working tree."""
     run_id = str(run["run_id"])
-    if run.get("applied_state") == "applied":
+    applied_state = str(run.get("applied_state") or "")
+    if applied_state in ("applying", "rolling_back"):
+        # Never clobber the live `rollback_ref` of an in-flight/interrupted apply or rollback.
+        return {
+            "ok": False,
+            "error": "apply_or_rollback_in_progress",
+            "applied_state": applied_state,
+            "message": (
+                f"Run is in '{applied_state}'; finish or recover the in-flight apply/rollback "
+                "before marking it applied."
+            ),
+        }
+    if applied_state == "applied":
         return {"ok": True, "mode": "mark_applied", "run_id": run_id,
                 "applied_state": "applied", "already_applied": True}
 

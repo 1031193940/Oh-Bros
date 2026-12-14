@@ -93,6 +93,14 @@ TERMINAL_TASK_STATES: tuple[str, ...] = (
     TaskState.FINDINGS_LOGGED.value,
     TaskState.SUPERSEDED.value,
 )
+# Terminal decisions that must never be overwritten by a late decision. `accepted` is intentionally
+# excluded: an accepted (merged) task may still be reopened via continue/reroute/cancel for
+# merge-conflict recovery, while worker commits and queueing remain guarded by TERMINAL_TASK_STATES.
+DECISION_IMMUTABLE_STATES: tuple[str, ...] = (
+    TaskState.CANCELLED.value,
+    TaskState.FINDINGS_LOGGED.value,
+    TaskState.SUPERSEDED.value,
+)
 
 # Canonical run-id contract shared with the MCP server and CLI. Leading `_` is allowed (`_run`);
 # a leading `.`, trailing `.`/whitespace, path separators, `:` and `..` are all rejected.
@@ -1903,9 +1911,9 @@ class Ledger:
                 raise KeyError(f"Task '{task_id}' not found")
             run = conn.execute("SELECT status FROM runs WHERE run_id = ?", (task["run_id"],)).fetchone()
             state = str(task["state"])
-            if state in (
-                TaskState.CANCELLED.value, TaskState.ACCEPTED.value, TaskState.SUCCEEDED.value
-            ) or (run is not None and run["status"] == "cancelled"):
+            if state in (*TERMINAL_TASK_STATES, TaskState.SUCCEEDED.value) or (
+                run is not None and run["status"] == "cancelled"
+            ):
                 conn.execute("DELETE FROM lease_queue WHERE task_id = ?", (task_id,))
                 raise ConflictError(f"Task '{task_id}' is in state '{state}' and cannot be queued.")
             if state == TaskState.NEEDS_DECISION.value:
@@ -2346,7 +2354,7 @@ class Ledger:
             state = str(task["state"])
             group = (new_brief.competing_group or "").strip() if new_brief is not None else task["competing_group"]
             depends_on_json = json.dumps(new_brief.depends_on) if new_brief is not None else task["depends_on_json"]
-            if state in TERMINAL_TASK_STATES:
+            if state in DECISION_IMMUTABLE_STATES:
                 raise ConflictError(
                     f"Task '{task_id}' is in terminal state '{state}'; no further decisions are allowed."
                 )
