@@ -594,6 +594,25 @@ def _row_requires_budget_decision(row: Mapping[str, Any] | sqlite3.Row) -> bool:
         return False
     if not isinstance(parsed, Mapping):
         return False
+    try:
+        row_attempt_raw = row["attempt"]
+    except (KeyError, IndexError):
+        row_attempt_raw = None
+    row_attempt = (
+        row_attempt_raw
+        if isinstance(row_attempt_raw, int) and not isinstance(row_attempt_raw, bool) and row_attempt_raw > 0
+        else None
+    )
+    res_attempt_raw = parsed.get("attempt")
+    res_attempt = (
+        res_attempt_raw
+        if isinstance(res_attempt_raw, int) and not isinstance(res_attempt_raw, bool) and res_attempt_raw > 0
+        else None
+    )
+    if row_attempt is not None and res_attempt is not None and res_attempt < row_attempt:
+        # A later attempt was claimed and then interrupted without overwriting `result_json`:
+        # the stored observation belongs to an earlier attempt, so it cannot gate this one.
+        return False
     observed = parsed.get("observed")
     if not isinstance(observed, Mapping):
         return False

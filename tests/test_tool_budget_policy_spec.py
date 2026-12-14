@@ -168,6 +168,17 @@ def test_is_valid_structured_report(report, expected):
     assert is_valid_structured_report(report) is expected
 
 
+@pytest.mark.parametrize("report, expected", [
+    (json.dumps({"summary": "x"}), False),
+    (json.dumps({"status": "done", "summary": None}), False),
+    (json.dumps({"status": "done", "findings": [{}]}), False),
+    (json.dumps({"status": "done", "summary": "real summary"}), True),
+    (json.dumps({"status": "partial", "findings": [{"detail": "real finding"}]}), True),
+])
+def test_is_valid_structured_report_requires_explicit_status_and_real_content(report, expected):
+    assert is_valid_structured_report(report) is expected
+
+
 def test_render_worker_prompt_injects_budget_after_assignment_before_goal():
     brief = _brief(background="prior", acceptance_criteria=[{"id": "A", "text": "check"}])
     prompt = render_worker_prompt(

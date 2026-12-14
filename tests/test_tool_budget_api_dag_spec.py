@@ -9,13 +9,18 @@ from contextlib import closing
 from pathlib import Path
 
 import pytest
+from mcp.server.mcpserver.utilities.func_metadata import func_metadata
 from pydantic import ValidationError
 
 import test_wave2b_integrator_mcp_spec as harness
 from oh_bros import mcp_server, runtime
 from oh_bros.contracts import TaskBrief, TaskState
 from oh_bros.paths import resolve_paths
-from oh_bros.storage.sqlite_ledger import ConflictError, Ledger
+from oh_bros.storage.sqlite_ledger import (
+    ConflictError,
+    Ledger,
+    _row_requires_budget_decision,
+)
 from oh_bros.workspace.feature_partitioner import ContractStageSpec, ModuleSlice
 
 
@@ -31,24 +36,27 @@ def _ledger() -> Ledger:
 
 def _force_row(
     task_id: str, *, state: str | None = None, result_json: str | None = None,
-    failure_streak: int | None = None,
+    failure_streak: int | None = None, attempt: int | None = None,
 ) -> None:
     with closing(sqlite3.connect(resolve_paths().db_path)) as conn, conn:
         for column, value in (("state", state), ("result_json", result_json),
-                              ("failure_streak", failure_streak)):
+                              ("failure_streak", failure_streak), ("attempt", attempt)):
             if value is not None:
                 conn.execute(f"UPDATE tasks SET {column} = ? WHERE task_id = ?", (value, task_id))
 
 
 def _budget_result(*, requires_budget_decision: bool, live_aborted: bool = True,
-                   failure_kind: str = "timeout") -> str:
-    return json.dumps({"task_id": "seeded", "state": "interrupted", "observed": {
+                   failure_kind: str = "timeout", attempt: int | None = None) -> str:
+    payload = {"task_id": "seeded", "state": "interrupted", "observed": {
         "failure_kind": failure_kind,
         "failure_detail": "tool_call_budget_exceeded: role=implement mode=live 65/60 raw calls",
         "tool_budget": {"mode": "live", "raw_calls": 65, "raw_limit": 60, "step_limit": 40,
                         "work_quarters": 260, "live_aborted": live_aborted,
                         "requires_budget_decision": requires_budget_decision,
-                        "abort_reason": "raw_calls>=raw_limit"}}})
+                        "abort_reason": "raw_calls>=raw_limit"}}}
+    if attempt is not None:
+        payload["attempt"] = attempt
+    return json.dumps(payload)
 
 
 def _seed_task(repo: Path, *, run_id: str, request_id: str = "seed") -> tuple[str, dict]:
@@ -72,6 +80,36 @@ def _slice(name: str, *, depends_on: tuple[str, ...] = (), **extra: object) -> d
                                   "write_scope": [], "depends_on": list(depends_on)}
     payload.update(extra)
     return payload
+
+
+# ── 0. FastMCP transport validation (M1) ────────────────────────────────────
+
+
+@pytest.mark.parametrize(("tool_name", "required", "budget_fields"), [
+    ("oh_bros_prepare",
+     {"run_id": "r", "request_id": "q", "project_root": ".", "goal": "g"},
+     ("max_tool_calls", "tool_idle_timeout_s", "reasoning_timeout_s")),
+    ("oh_bros_prepare_dag",
+     {"run_id": "r", "project_root": ".", "objective": "o", "slices": [_slice("one")]},
+     ("max_tool_calls", "timeout_s", "tool_idle_timeout_s", "reasoning_timeout_s")),
+    ("oh_bros_decide",
+     {"run_id": "r", "task_id": "t", "revision": 1, "decision": "continue"},
+     ("max_tool_calls", "timeout_s", "tool_idle_timeout_s", "reasoning_timeout_s")),
+])
+def test_fastmcp_transport_rejects_bool_budget_args(
+    tool_name: str, required: dict[str, object], budget_fields: tuple[str, ...],
+) -> None:
+    metadata = func_metadata(getattr(mcp_server, tool_name))
+    properties = metadata.arg_model.model_json_schema()["properties"]
+    for field_name in budget_fields:
+        # Transport keeps the exact `integer | null` contract: strictness must not reshape the schema.
+        assert properties[field_name]["anyOf"] == [{"type": "integer"}, {"type": "null"}]
+        for bad_bool in (False, True):
+            with pytest.raises(ValidationError):
+                metadata.validate_arguments({**required, field_name: bad_bool})
+        for good_value in (None, 0, 7):
+            validated = metadata.validate_arguments({**required, field_name: good_value})
+            assert validated[field_name] == good_value
 
 
 # ── 1. ModuleSlice / ContractStageSpec optional budget fields ────────────────
@@ -186,6 +224,35 @@ def test_prepare_dag_applies_batch_defaults_with_slice_overrides(repo: Path) -> 
     assert plan_slices["inherit"]["task_profile"] == "lean"
     assert plan_doc["plan"]["stage0_contract"]["max_tool_calls"] == 40
     assert plan_doc["plan"]["stage0_contract"]["salvage_on_timeout"] is False
+
+
+def test_prepare_dag_replay_syncs_decided_budget_into_dag_plan(repo: Path) -> None:
+    run_id = "r-p5-dag-replay-budget"
+    slices = [_slice("one")]
+    first = json.loads(mcp_server.oh_bros_prepare_dag(
+        run_id, str(repo), "replay budget", slices, max_tool_calls=40))
+    assert first["ok"] is True, first
+    task_id = first["slice_task_map"]["one"]
+    assert _brief_of(task_id).max_tool_calls == 40
+
+    row = _ledger().get_task(task_id)
+    assert row is not None
+    decided = json.loads(mcp_server.oh_bros_decide(
+        run_id, task_id, int(row["revision"]), "continue", max_tool_calls=120))
+    assert decided["ok"] is True, decided
+    assert _brief_of(task_id).max_tool_calls == 120
+
+    # Same request payload as the first call: replay must not resurrect the stale 40.
+    replay = json.loads(mcp_server.oh_bros_prepare_dag(
+        run_id, str(repo), "replay budget", slices, max_tool_calls=40))
+    assert replay["ok"] is True, replay
+    assert replay["slice_task_map"]["one"] == task_id
+    assert _brief_of(task_id).max_tool_calls == 120
+
+    plan_doc = json.loads((resolve_paths().runs_dir / run_id / "dag_plan.json")
+                          .read_text(encoding="utf-8"))
+    plan_slices = {item["slice_id"]: item for item in plan_doc["plan"]["stage1_slices"]}
+    assert plan_slices["one"]["max_tool_calls"] == 120
 
 
 @pytest.mark.parametrize("kwargs", [
@@ -410,3 +477,34 @@ def test_runtime_inspect_row_interrupts_on_budget_abort(repo: Path) -> None:
     prepared_row = dict(interrupted_row, state=TaskState.PREPARED.value)
     assert runtime.AutonomousDagRuntime._inspect_row_for_interrupt(
         task_id=task_id, row=prepared_row, observed=None, contract_paths=()) is None
+
+
+def test_stale_result_json_from_earlier_attempt_does_not_gate_reclaim(repo: Path) -> None:
+    run_id = "r-p5-stale-result-attempt"
+    task_id, row = _seed_task(repo, run_id=run_id)
+    ledger = _ledger()
+
+    # Interrupted attempt 1: its own budget observation must gate the task.
+    _force_row(task_id, state=TaskState.INTERRUPTED.value, attempt=1,
+               result_json=_budget_result(requires_budget_decision=True, attempt=1))
+    assert _row_requires_budget_decision(ledger.get_task(task_id)) is True
+
+    # Decide(continue) moves to PREPARED without clearing result_json.
+    decided = json.loads(mcp_server.oh_bros_decide(
+        run_id, task_id, int(row["revision"]), "continue", max_tool_calls=150))
+    assert decided["ok"] is True, decided
+    prepared = ledger.get_task(task_id)
+    assert prepared is not None and prepared["state"] == TaskState.PREPARED.value
+    assert _row_requires_budget_decision(prepared) is False
+
+    # Attempt 2 is claimed, then crashes/reclaims without writing its own result_json.
+    attempt, _slot_id = ledger.claim_task_attempt(
+        task_id=task_id, account_key="bucket", pid=os.getpid())
+    assert attempt == 2
+    assert _row_requires_budget_decision(ledger.get_task(task_id)) is False
+
+    _force_row(task_id, state=TaskState.INTERRUPTED.value,
+               result_json=_budget_result(requires_budget_decision=True, attempt=1))
+    stale = ledger.get_task(task_id)
+    assert stale is not None and int(stale["attempt"]) == 2
+    assert _row_requires_budget_decision(stale) is False

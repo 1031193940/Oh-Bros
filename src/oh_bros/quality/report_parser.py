@@ -454,7 +454,27 @@ def is_valid_structured_report(raw_text: str) -> bool:
     if parsed.status not in {"done", "partial", "blocked", "needs_decision", "failed"}:
         return False
     if parsed.parse_mode == "json":
-        return bool((parsed.summary or "").strip() or parsed.findings)
+        # `parse_claimed_report` is deliberately lenient (missing status defaults to "done");
+        # validity for ledger ingestion is stricter: the JSON must declare its own status and
+        # carry real content, so `{}` / `{"summary": null}` / `{"findings": [{}]}` never pass.
+        try:
+            obj = json.loads(raw.strip())
+        except (json.JSONDecodeError, ValueError, RecursionError):
+            return False
+        if not isinstance(obj, dict):
+            return False
+        raw_status = obj.get("status")
+        if not isinstance(raw_status, str) or _normalize_status(raw_status) not in {
+            "done", "partial", "blocked", "needs_decision", "failed",
+        }:
+            return False
+        summary = obj.get("summary")
+        if isinstance(summary, str) and summary.strip():
+            return True
+        return any(
+            (finding.detail or "").strip() or (finding.location or "").strip()
+            for finding in parsed.findings
+        )
     if parsed.parse_mode == "markdown":
         sections = {
             heading: body for heading, body, _masked_body in _extract_sections(raw)

@@ -43,7 +43,7 @@ from pathlib import Path
 from subprocess import SubprocessError
 from typing import Any, Callable, Literal
 
-from pydantic import ValidationError
+from pydantic import StrictInt, ValidationError
 
 from oh_bros import native_verify, runner
 from oh_bros.contracts import (
@@ -2289,8 +2289,8 @@ def oh_bros_prepare(
     review_target: str | None = None,
     override_reason: str | None = None,
     timeout_s: int = 900,
-    tool_idle_timeout_s: int | None = None,
-    reasoning_timeout_s: int | None = None,
+    tool_idle_timeout_s: StrictInt | None = None,
+    reasoning_timeout_s: StrictInt | None = None,
     extra_instructions: str = "",
     tier: str | None = None,
     pin_mode: str = "strict",
@@ -2304,7 +2304,7 @@ def oh_bros_prepare(
     review_mode: str = "auto",
     max_changed_lines: int = 500,
     max_changed_files: int | None = None,
-    max_tool_calls: int | None = None,
+    max_tool_calls: StrictInt | None = None,
     max_inner_heal: int | None = None,
     allow_dependency_changes: bool = False,
     safety_override_reason: str | None = None,
@@ -3207,10 +3207,10 @@ def oh_bros_prepare_dag(
     objective: str,
     slices: list[dict[str, Any]],
     contract_stage: dict[str, Any] | None = None,
-    max_tool_calls: int | None = None,
-    timeout_s: int | None = None,
-    tool_idle_timeout_s: int | None = None,
-    reasoning_timeout_s: int | None = None,
+    max_tool_calls: StrictInt | None = None,
+    timeout_s: StrictInt | None = None,
+    tool_idle_timeout_s: StrictInt | None = None,
+    reasoning_timeout_s: StrictInt | None = None,
     task_profile: str | None = None,
     salvage_on_timeout: bool | None = None,
 ) -> str:
@@ -3350,7 +3350,16 @@ def oh_bros_prepare_dag(
             )
         if existing_row is not None:
             # A replay may supply a new label. Publish the summary the ledger kept.
-            plan_slices[request_id].summary = json.loads(existing_row["brief_json"]).get("summary", "")
+            stored_brief = json.loads(existing_row["brief_json"])
+            plan_slice = plan_slices.get(request_id)
+            if plan_slice is not None:
+                plan_slice.summary = stored_brief.get("summary", "")
+                # Mirror the persisted brief (including inherited TaskBrief defaults) so
+                # `dag_plan.json` is replay-stable: a budget override applied via `decide`
+                # must survive a replay that still carries the original request values.
+                for field_name in TOOL_BUDGET_FIELDS:
+                    if field_name in stored_brief:
+                        setattr(plan_slice, field_name, stored_brief[field_name])
         return receipt
 
     try:
@@ -4492,11 +4501,11 @@ def oh_bros_decide(
     verify_scope: str = "auto",
     adjudicate_findings: list[dict[str, Any]] | None = None,
     expand_write_scope: list[str] | None = None,
-    max_tool_calls: int | None = None,
+    max_tool_calls: StrictInt | None = None,
     reset_max_tool_calls: bool = False,
-    timeout_s: int | None = None,
-    tool_idle_timeout_s: int | None = None,
-    reasoning_timeout_s: int | None = None,
+    timeout_s: StrictInt | None = None,
+    tool_idle_timeout_s: StrictInt | None = None,
+    reasoning_timeout_s: StrictInt | None = None,
 ) -> str:
     """Record an orchestrator decision (`accept` | `continue` | `reroute` | `cancel` |
     `acknowledge_findings` | `supersede`) with revision CAS.
