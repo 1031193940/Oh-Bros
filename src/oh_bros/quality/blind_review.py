@@ -31,6 +31,7 @@ from oh_bros.storage.sqlite_ledger import Ledger, extract_task_author_families, 
 from oh_bros.workspace.context_pack import _open_file_fd_safe
 from oh_bros.quality.verifier import merge_effective_checks, resolve_check_mode
 from oh_bros.workspace.isolation import (
+    _dir_could_match_paths,
     _run_git,
     detect_git_repo,
     detect_p4_workspace,
@@ -1123,12 +1124,10 @@ def _p4_concrete_paths(paths: list[str] | None) -> list[str]:
     out: list[str] = []
     seen: set[str] = set()
     for raw in paths:
-        if _p4_is_glob_path(raw):
+        if _p4_is_glob_path(raw) or str(raw).replace("\\", "/").endswith("/"):
             continue
         rel = _normalize_target_path(raw)
-        leaf = rel.rsplit("/", 1)[-1]
-        stem, dot, ext = leaf.rpartition(".")
-        if not rel or rel in seen or not (dot and stem and ext):
+        if not rel or rel in seen or ".." in rel.split("/"):
             continue
         seen.add(rel)
         out.append(rel)
@@ -1261,7 +1260,9 @@ def _workspace_diff_p4(
         project_resolved = project_root.resolve()
     except OSError:
         return "", set()
-    opened, _ok = list_p4_opened(project_root)
+    opened, opened_ok = list_p4_opened(project_root)
+    if not opened_ok:
+        raise subprocess.SubprocessError("p4 opened failed")
     insensitive = bool(info.case_insensitive) if info is not None else sys.platform == "win32"
 
     def fold(text: str) -> str:
@@ -1348,9 +1349,18 @@ def _workspace_diff_p4(
         elif action in {"move/add", "move/delete"}:
             items.append(("add" if action == "move/add" else "delete", rel, entry, rel if action == "move/delete" else None, rel if action == "move/add" else None))
 
-    extra = [rel for rel in _p4_concrete_paths(paths) if fold(rel) not in opened_rels and _p4_rel_ok(rel, paths)]
+    extra: list[str] = []
+    for rel in _p4_concrete_paths(paths):
+        if fold(rel) in opened_rels or not _p4_rel_ok(rel, paths):
+            continue
+        try:
+            if stat.S_ISDIR(os.lstat(project_root.joinpath(*rel.split("/"))).st_mode):
+                continue
+        except OSError:
+            pass
+        extra.append(rel)
     inspected = inspect_p4_concrete_paths(project_root, extra) if extra else {}
-    extra_diffs = diff_p4_files(project_root, extra, force_unopened=True) if extra else {}
+    extra_diffs = diff_p4_files(project_root, extra, force_unopened=True, raise_on_error=True) if extra else {}
     for rel in extra:
         rec = inspected.get(rel) or {}
         blob, is_binary = extra_diffs.get(rel, ("", False))
@@ -1371,7 +1381,7 @@ def _workspace_diff_p4(
 
     items.sort(key=lambda item: (_diff_risk_priority(item[1]), item[1]))
     edit_rels = [item[1] for item in items if item[0] in {"edit", "integrate", "rename"}]
-    diffs = diff_p4_files(project_root, edit_rels) if edit_rels else {}
+    diffs = diff_p4_files(project_root, edit_rels, raise_on_error=True) if edit_rels else {}
     sections: list[str] = []
     files: set[str] = set()
     budget = _MAX_DIFF_CHARS
@@ -1446,9 +1456,11 @@ def _list_visible_snapshot_files(
             if time.monotonic() > deadline or len(found) >= max_files:
                 return
             dp = Path(dirpath)
+            rel_dir = "" if dp == root else dp.relative_to(root).as_posix()
             dirnames[:] = [
                 d for d in sorted(dirnames)
                 if d not in _SKIP_DIRS and d.lower() not in _SKIP_DIRS_LOWER and not _is_link_fail_closed(dp / d)
+                and (paths is None or _dir_could_match_paths(d if not rel_dir else f"{rel_dir}/{d}", paths))
             ]
             for fname in sorted(filenames):
                 if not consider((dp / fname).relative_to(root).as_posix(), dp / fname):

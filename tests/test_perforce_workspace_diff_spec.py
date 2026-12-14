@@ -18,8 +18,9 @@ from oh_bros.contracts import AccessMode, ParsedFinding, TaskBrief
 from oh_bros.paths import ensure_dirs, resolve_paths
 from oh_bros.quality import blind_review, review_replay
 from oh_bros.quality.blind_review import (
-    _build_self_contained_context, _context_search_roots, _p4_delete_section, _p4_edit_section,
-    _safe_walk_context_files, _workspace_diff_p4, _workspace_diff_snapshot, build_blind_review_pack,
+    _build_self_contained_context, _context_search_roots, _list_visible_snapshot_files,
+    _p4_concrete_paths, _p4_delete_section, _p4_edit_section, _safe_walk_context_files,
+    _workspace_diff_p4, _workspace_diff_snapshot, build_blind_review_pack,
     compute_live_workspace_diff_sha256, compute_patch_diff_sha256,
 )
 from oh_bros.storage.sqlite_ledger import Ledger
@@ -626,3 +627,108 @@ def test_p4_edit_and_delete_section_preserve_hunk_fidelity():
     assert with_nl != no_nl and "\\ No newline at end of file" in no_nl
     assert "\\ No newline at end of file" not in with_nl
     assert none_ok != none_trunc and "+++ /dev/null" in none_trunc and "\\ (truncated)" in none_trunc
+
+
+def test_p4_concrete_extensionless_dotfiles_skip_dirs(tmp_path, monkeypatch, p4_env):
+    assert _p4_concrete_paths(
+        ["Makefile", ".gitignore", "Dockerfile", "BUILD", "src", "src/", "src\\", "..", "a/../b", "src/*.py", "Makefile"]
+    ) == ["Makefile", ".gitignore", "Dockerfile", "BUILD", "src"]
+    root = _proj(tmp_path)
+    _write(root, "Makefile", "all:\n")
+    _write(root, ".gitignore", "*.pyc\n")
+    fake = FakeP4(root)
+    for rel in ("Makefile", ".gitignore", "src/app.py"):
+        fake.bind(rel)
+    fake.fstat["./Makefile"] = {"depotFile": "//depot/Makefile", "haveRev": "2", "path": str(root / "Makefile")}
+    fake.fstat["./.gitignore"] = {"depotFile": "//depot/.gitignore", "haveRev": "1", "path": str(root / ".gitignore")}
+    fake.diff_text = _diff(root / "Makefile", "old", "all:") + _diff(root / ".gitignore", "*.pyc", "*.pyo")
+    _install(monkeypatch, fake)
+    seen: list[str] = []
+    real = blind_review.inspect_p4_concrete_paths
+
+    def spy(project_root, rels, **kwargs):
+        seen.extend(list(rels))
+        return real(project_root, rels, **kwargs)
+
+    monkeypatch.setattr(blind_review, "inspect_p4_concrete_paths", spy)
+    info = P4WorkspaceInfo(True, root, "cli")
+    text, names = _workspace_diff_p4(root, ["Makefile", ".gitignore", "src"], info=info)
+    assert {"Makefile", ".gitignore"} <= names and "src" not in seen
+    (root / "Makefile").unlink()
+    text_del, names_del = _workspace_diff_p4(root, ["Makefile"], info=info)
+    assert "Makefile" in names_del and "deleted file mode" in text_del
+
+
+def test_live_workspace_diff_sha256_fails_closed_on_p4_errors(tmp_path, monkeypatch, p4_env):
+    root = _proj(tmp_path)
+    fake = FakeP4(root)
+    fake.bind("src/app.py")
+    fake.opened = _opened("src/app.py", "edit")
+    fake.diff_text = _diff(root / "src" / "app.py", "VALUE = 1", "VALUE = 2")
+    _install(monkeypatch, fake)
+    monkeypatch.setattr(blind_review, "detect_git_repo", lambda *_: (False, None, None))
+    fake.opened_rc = 1
+    assert compute_live_workspace_diff_sha256(root) is None
+    fake.opened_rc = 0
+
+    def boom(cwd, args, *, stdin_text=None, timeout=10.0):
+        if "diff" in args:
+            raise subprocess.TimeoutExpired(cmd=["p4", *args], timeout=timeout)
+        return fake(cwd, args, stdin_text=stdin_text, timeout=timeout)
+
+    monkeypatch.setattr(perforce, "_run_p4", boom)
+    assert compute_live_workspace_diff_sha256(root) is None
+    with pytest.raises(subprocess.SubprocessError):
+        perforce.diff_p4_files(root, ["src/app.py"], raise_on_error=True)
+
+
+def test_list_visible_snapshot_files_glob_prunes_unrelated_trees(tmp_path, monkeypatch):
+    root = tmp_path / "tree"
+    for rel in ("src/app.py", "src/pkg/mod.py", "Assets/hero.py", "Content/x.py"):
+        _write(root, rel, "x\n")
+    seen = _spy(monkeypatch)
+    found = _list_visible_snapshot_files(root, ["src/**/*.py"])
+    assert "src/app.py" in found and "src/pkg/mod.py" in found
+    assert "Assets/hero.py" not in found and "Content/x.py" not in found
+    assert not _hit(seen, root, "Assets") and not _hit(seen, root, "Content")
+
+
+def test_materialize_preflight_skips_nested_cache_dirs(tmp_path):
+    root = tmp_path / "proj"
+    _write(root, ".oh-bros.yaml", "version: 1\nhydration:\n  mode: none\nmax_snapshot_files: 8\n")
+    _write(root, "src/app.py", "VALUE = 1\n")
+    for i in range(20):
+        _write(root, f"frontend/node_modules/pkg/f{i}.js", "x\n")
+        _write(root, f".pytest_cache/v/cache/{i}", "c\n")
+    copied = review_replay._materialize_isolated_workspace(root)
+    try:
+        assert (copied / "src" / "app.py").read_text(encoding="utf-8") == "VALUE = 1\n"
+        assert not (copied / "frontend" / "node_modules").exists()
+        assert not (copied / ".pytest_cache").exists()
+    finally:
+        shutil.rmtree(copied, ignore_errors=True)
+
+
+def test_unified_diff_hunk_counts_and_confirmed_p4_fail_closed(tmp_path, monkeypatch, p4_env):
+    blob = (
+        "--- a/notes.txt\n+++ b/notes.txt\n@@ -1,51 +1,2 @@\n"
+        + "".join("--- comment\n" for _ in range(51))
+        + "+++ expr\n+keep\n\\ No newline at end of file\n"
+    )
+    assert hooks_cmd._count_unified_diff_lines(blob) > 50
+    root = _proj(tmp_path)
+    _write(root, "src/app.py", "VALUE = 2\n")
+    monkeypatch.setattr(hooks_cmd, "_is_git_workspace", lambda *_: False)
+    calls = {"n": 0}
+
+    def detect(_root):
+        calls["n"] += 1
+        return (True, root) if calls["n"] == 1 else (False, None)
+
+    monkeypatch.setattr(hooks_cmd, "_detect_p4_for_hooks", detect)
+    assert hooks_cmd._count_git_changed_lines([str(root / "src" / "app.py")], str(root)) == 51
+    monkeypatch.setattr(hooks_cmd, "_detect_p4_for_hooks", lambda *_: (False, None))
+    assert hooks_cmd._count_p4_changed_lines([str(root / "src" / "app.py")], root, confirmed_p4=True) == 51
+    assert hooks_cmd._discover_p4_dirty_core_files(root, confirmed_p4=True) == ([], False)
+    assert hooks_cmd._discover_dirty_core_files(str(root), confirmed_p4=True) == ([], False)
+    assert hooks_cmd._discover_p4_dirty_core_files(root) == ([], True)

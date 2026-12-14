@@ -404,7 +404,7 @@ def _split_p4_diff(text: str, rels: Sequence[str], project_root: Path) -> dict[s
     return result
 
 
-def diff_p4_files(project_root: Path, files: Sequence[str], *, force_unopened: bool = False, max_bytes: int | None = None, timeout: float = 10.0) -> dict[str, tuple[str, bool]]:
+def diff_p4_files(project_root: Path, files: Sequence[str], *, force_unopened: bool = False, max_bytes: int | None = None, timeout: float = 10.0, raise_on_error: bool = False) -> dict[str, tuple[str, bool]]:
     safe_files, lines = [], []
     for rel in files:
         safe = _safe_rel(rel)
@@ -417,8 +417,12 @@ def diff_p4_files(project_root: Path, files: Sequence[str], *, force_unopened: b
     args = ["-d", str(project_root), "-x", "-", "diff", *(["-f"] if force_unopened else []), "-du"]
     try:
         res = _run_p4(project_root, args, stdin_text="\n".join(lines) + "\n", timeout=timeout)
-    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as exc:
+        if raise_on_error:
+            raise subprocess.SubprocessError("p4 diff failed") from exc
         return {}
+    if raise_on_error and res.returncode != 0:
+        raise subprocess.SubprocessError("p4 diff failed")
     text = (res.stdout or "").replace("\r\n", "\n")
     if max_bytes is not None and len(text.encode("utf-8")) > max_bytes:
         text = text.encode("utf-8")[:max_bytes].decode("utf-8", errors="replace")

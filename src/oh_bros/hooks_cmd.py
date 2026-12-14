@@ -1898,7 +1898,7 @@ def _activate_explicit_session(
         snapshot: dict[str, str] | None = None
         scan_ok = True
         if ws_root and _root_supports_dirty_scan(Path(ws_root), allow_p4=True):
-            dirty_now, scan_ok = _discover_dirty_core_files(ws_root)
+            dirty_now, scan_ok = _discover_dirty_core_files_compat(ws_root, confirmed_p4=True)
             snapshot = {_normalize_root(fp): _content_fingerprint(fp) for fp in dirty_now} if scan_ok else {}
 
         for attempt in range(2):
@@ -2096,7 +2096,7 @@ def _activate_explicit_session(
             if not retry:
                 break
             if ws_root and _root_supports_dirty_scan(Path(ws_root), allow_p4=True):
-                dirty_now, scan_ok = _discover_dirty_core_files(ws_root)
+                dirty_now, scan_ok = _discover_dirty_core_files_compat(ws_root, confirmed_p4=True)
                 snapshot = {_normalize_root(fp): _content_fingerprint(fp) for fp in dirty_now} if scan_ok else {}
 
 
@@ -2401,7 +2401,7 @@ def handle_session_start(payload: dict[str, Any]) -> dict[str, Any]:
         if needs_dirty_snapshot and (
             git_ws or (explicit_start and _root_supports_dirty_scan(root_path, allow_p4=True))
         ):
-            dirty_now, scan_ok = _discover_dirty_core_files(ws_root)
+            dirty_now, scan_ok = _discover_dirty_core_files_compat(ws_root, confirmed_p4=True)
             if scan_ok:
                 preexisting_dirty = {_normalize_root(fp): _content_fingerprint(fp) for fp in dirty_now}
 
@@ -3509,7 +3509,7 @@ def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
             expected_turn_seq = _int_field(state.get("turn_seq"))
 
         if needs_baseline and ws_root:
-            dirty_now, scan_ok = _discover_dirty_core_files(ws_root)
+            dirty_now, scan_ok = _discover_dirty_core_files_compat(ws_root, confirmed_p4=True)
             snapshot = (
                 {_normalize_root(fp): _content_fingerprint(fp) for fp in dirty_now} if scan_ok else {}
             )
@@ -3583,7 +3583,7 @@ def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
                         expected_turn_seq = _int_field(state.get("turn_seq"))
                 if not retry:
                     break
-                dirty_now, scan_ok = _discover_dirty_core_files(ws_root)
+                dirty_now, scan_ok = _discover_dirty_core_files_compat(ws_root, confirmed_p4=True)
                 snapshot = (
                     {_normalize_root(fp): _content_fingerprint(fp) for fp in dirty_now} if scan_ok else {}
                 )
@@ -3820,7 +3820,9 @@ def _count_git_changed_lines(
         if probe_dir is None:
             return 0
         if not _is_git_workspace(probe_dir):
-            return _count_p4_changed_lines(core_files, probe_dir)
+            return _count_p4_changed_lines(
+                core_files, probe_dir, confirmed_p4=_root_supports_dirty_scan(probe_dir, allow_p4=True),
+            )
 
         try:
             top_res = _run_git_stop(probe_dir, ["rev-parse", "--show-toplevel"])
@@ -4010,10 +4012,38 @@ def _core_file_rel(raw_file: str, root: Path) -> str | None:
         return None
 
 
+_UNIFIED_HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+
 def _count_unified_diff_lines(blob: str) -> int:
     total = 0
+    in_hunk = False
+    old_left = new_left = 0
     for line in blob.splitlines():
-        if line.startswith(("+++", "---", "@@", "diff ", "==== ", "Binary ")):
+        if in_hunk and (old_left > 0 or new_left > 0):
+            if line.startswith("\\"):
+                continue
+            if line.startswith("+") or line.startswith("-"):
+                total += 1
+            if line.startswith("-"):
+                old_left = max(0, old_left - 1)
+            elif line.startswith("+"):
+                new_left = max(0, new_left - 1)
+            else:
+                old_left = max(0, old_left - 1)
+                new_left = max(0, new_left - 1)
+            if old_left == 0 and new_left == 0:
+                in_hunk = False
+            continue
+        if line.startswith("@@"):
+            match = _UNIFIED_HUNK_RE.match(line)
+            in_hunk = True
+            old_left = int(match.group(2)) if match and match.group(2) is not None else (1 if match else 0)
+            new_left = int(match.group(4)) if match and match.group(4) is not None else (1 if match else 0)
+            if old_left == 0 and new_left == 0:
+                in_hunk = False
+            continue
+        if line.startswith(("+++", "---", "diff ", "==== ", "Binary ")):
             continue
         if line.startswith("+") or line.startswith("-"):
             total += 1
@@ -4024,12 +4054,12 @@ _P4_ADD_ACTIONS = frozenset({"add", "branch", "move/add"})
 _P4_TRACKED_ACTIONS = frozenset({"edit", "integrate", "delete", "move/delete"})
 
 
-def _count_p4_changed_lines(core_files: list[str], root: Path) -> int:
+def _count_p4_changed_lines(core_files: list[str], root: Path, *, confirmed_p4: bool = False) -> int:
     """Count P4 changed lines for Stop; fail closed to the review floor on confirmed-P4 errors."""
     stop_floor = _STOP_FAST_PATH_LINE_LIMIT + 1
     is_p4, client_root = _detect_p4_for_hooks(root)
     if not is_p4:
-        return 0
+        return stop_floor if confirmed_p4 else 0
     scan_root = client_root if isinstance(client_root, Path) else root
     rels: list[str] = []
     seen: set[str] = set()
@@ -4135,12 +4165,12 @@ def _count_p4_changed_lines(core_files: list[str], root: Path) -> int:
 
 
 def _discover_p4_dirty_core_files(
-    root: Path, repo_top_out: list[Path] | None = None,
+    root: Path, repo_top_out: list[Path] | None = None, *, confirmed_p4: bool = False,
 ) -> tuple[list[str], bool]:
     is_p4, client_root = _detect_p4_for_hooks(root)
     if not is_p4:
-        # Unreachable/offline P4 is not a Git scan failure.
-        return [], True
+        # Confirmed-P4 transient detect failure must fail closed; otherwise offline P4 is not a Git scan failure.
+        return ([], False) if confirmed_p4 else ([], True)
     if repo_top_out is not None:
         repo_top_out.append(client_root if isinstance(client_root, Path) else root)
     try:
@@ -4202,8 +4232,25 @@ def _content_fingerprint(raw_path: str) -> str:
         return "<unreadable>"
 
 
+def _discover_dirty_core_files_compat(
+    workspace_root: str | None,
+    repo_top_out: list[Path] | None = None,
+    *,
+    confirmed_p4: bool = False,
+) -> tuple[list[str], bool]:
+    """Forward `confirmed_p4` when the current discover callable accepts it (test doubles may not)."""
+    fn = _discover_dirty_core_files
+    defaults = getattr(fn, "__kwdefaults__", None)
+    code = getattr(fn, "__code__", None)
+    if (isinstance(defaults, dict) and "confirmed_p4" in defaults) or (
+        code is not None and bool(code.co_flags & 0x08)
+    ):
+        return fn(workspace_root, repo_top_out, confirmed_p4=confirmed_p4)
+    return fn(workspace_root, repo_top_out)
+
+
 def _discover_dirty_core_files(
-    workspace_root: str | None, repo_top_out: list[Path] | None = None,
+    workspace_root: str | None, repo_top_out: list[Path] | None = None, *, confirmed_p4: bool = False,
 ) -> tuple[list[str], bool]:
     """Git-truth dirty/untracked core files (bounded by `_STOP_GIT_TIMEOUT_S`).
 
@@ -4217,7 +4264,7 @@ def _discover_dirty_core_files(
     if not root.is_dir():
         return [], True
     if not _is_git_workspace(root):
-        return _discover_p4_dirty_core_files(root, repo_top_out)
+        return _discover_p4_dirty_core_files(root, repo_top_out, confirmed_p4=confirmed_p4)
     try:
         top_res = _run_git_stop(root, ["rev-parse", "--show-toplevel"])
     except (OSError, subprocess.SubprocessError):
@@ -4507,7 +4554,9 @@ def handle_stop(payload: dict[str, Any]) -> dict[str, Any]:
         )
         scan_ws = is_git_ws or is_p4_ws
         if isinstance(effective_root, str) and effective_root and scan_ws:
-            discovered, git_scan_ok = _discover_dirty_core_files(effective_root, repo_tops)
+            discovered, git_scan_ok = _discover_dirty_core_files_compat(
+                effective_root, repo_tops, confirmed_p4=is_p4_ws,
+            )
             for fp in discovered:
                 fp_norm = _normalize_root(fp)
                 cur_fp = _content_fingerprint(fp)

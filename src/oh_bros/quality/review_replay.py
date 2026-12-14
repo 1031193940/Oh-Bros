@@ -1112,7 +1112,7 @@ def _materialize_isolated_workspace(project_root: Path) -> Path:
         preflight_snapshot_budget(
             root,
             destination.parent,
-            extra_excludes=contract.snapshot_exclude,
+            extra_excludes=[*contract.snapshot_exclude, *sorted(_ISOLATED_REPLAY_SKIP_DIRS_CASEFOLD)],
             max_bytes=contract.max_snapshot_bytes,
             max_files=contract.max_snapshot_files,
             copies=1,
