@@ -420,6 +420,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_audit = sub.add_parser("audit", help="Show task metrics and recurring findings from the ledger.")
     p_audit.add_argument("--repo", type=Path, metavar="PATH", help="Limit the report to this repository.")
+    p_audit.add_argument("--run", dest="run_id", default=None, help="Include critical path and token KPIs for this run.")
     p_audit.add_argument("--min-occurrences", type=int, default=2, metavar="N", help="Minimum occurrences per alert.")
     p_audit.add_argument("--json", action="store_true", dest="as_json")
 
@@ -608,7 +609,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "audit":
         from oh_bros.audit import compute_audit_report
 
-        report = compute_audit_report(resolve_paths().db_path, repo=args.repo, min_occurrences=args.min_occurrences)
+        report = compute_audit_report(resolve_paths().db_path, repo=args.repo, min_occurrences=args.min_occurrences,
+                                      run_id=args.run_id)
         if args.as_json:
             print(json.dumps(report, indent=2, ensure_ascii=False))
         elif not report["ok"]:
@@ -621,6 +623,23 @@ def main(argv: list[str] | None = None) -> int:
                 label = name.replace("_", " ").capitalize()
                 display = f"{value:.2%}" if isinstance(value, float) else ("-" if value is None else str(value))
                 print(f"  {label:<24} {display}")
+            if args.run_id is not None:
+                path = report["critical_path"]
+                tokens = report["token_kpis"]
+                wall = path["wall_clock_s"]
+                print(f"\nCritical path for {args.run_id}")
+                print(f"  Wall clock                {f'{wall:.3f} s' if wall is not None else 'unknown'}")
+                for label, key in (("Orchestration", "orchestration_ratio"), ("Queue", "queue_ratio"),
+                                   ("Orchestration + queue", "orchestration_plus_queue_ratio")):
+                    ratio = path[key]
+                    print(f"  {label:<24} {f'{ratio:.2%}' if ratio is not None else 'unknown'}")
+                print("Token KPIs")
+                print(f"  Verified code deliveries  {tokens['unique_successful_deliveries']}")
+                print(f"  Accepted reports          {tokens['read_only_accepted_reports']}")
+                print(f"  Known token lower bound   {tokens['known_lower_bound_tokens']}")
+                for label, key in (("Agent-only per delivery", "agent_only_kpi"), ("End-to-end per delivery", "end_to_end_kpi")):
+                    value = tokens[key]
+                    print(f"  {label:<24} {f'{value:.2f}' if value is not None else 'unknown'}")
             if report["promotion_alerts"]:
                 print("\nPromotion alerts (advisory only)")
                 print("COUNT  PATTERN  REPOSITORY  SUMMARY")

@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import sqlite3
-from contextlib import closing
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from oh_bros.check_rules import compute_critical_path_breakdown
 from oh_bros.quality.report_parser import _verdict_from_summary
-from oh_bros.storage.sqlite_ledger import normalize_project_root
+from oh_bros.storage.sqlite_ledger import Ledger, normalize_project_root
 
 _SUCCESS = {"succeeded", "accepted", "findings_logged"}
 _REVIEW_STATES = _SUCCESS | {"failed"}
@@ -116,13 +117,18 @@ def _promotion_alerts(
     return alerts
 
 
+def _task_access_sql(conn: sqlite3.Connection | None) -> str:
+    if conn is not None and conn.execute("SELECT 1 FROM pragma_table_info('tasks') WHERE name='access'").fetchone():
+        return "t.access"
+    return "CASE WHEN json_valid(t.brief_json) THEN json_extract(t.brief_json, '$.access') END"
+
+
 def _read_snapshot(
     conn: sqlite3.Connection, repo: str | None, minimum: int,
 ) -> tuple[_Counts, list[dict[str, Any]]]:
     conn.row_factory = sqlite3.Row
     conn.create_function("normalize_root", 1, normalize_project_root)
     run_columns = {row["name"] for row in conn.execute("PRAGMA table_info(runs)")}
-    task_columns = {row["name"] for row in conn.execute("PRAGMA table_info(tasks)")}
     root = "normalize_root(project_root)"
     if "norm_project_root" in run_columns:
         root = f"coalesce(nullif(norm_project_root, ''), {root})"
@@ -132,11 +138,7 @@ def _read_snapshot(
     params = (repo,) if repo is not None else ()
     counts = _Counts(runs=conn.execute(f"SELECT count(*) FROM ({runs})", params).fetchone()[0])
 
-    access = (
-        "t.access"
-        if "access" in task_columns
-        else "CASE WHEN json_valid(t.brief_json) THEN json_extract(t.brief_json, '$.access') END"
-    )
+    access = _task_access_sql(conn)
     # IN tests decision membership without multiplying task rows on repeated decisions.
     tasks = conn.execute(f"""
         WITH scoped_runs AS ({runs})
@@ -172,7 +174,7 @@ def _read_snapshot(
 
 
 def compute_audit_report(
-    db_path: Path, *, repo: Path | str | None = None, min_occurrences: int = 2,
+    db_path: Path, *, repo: Path | str | None = None, min_occurrences: int = 2, run_id: str | None = None,
 ) -> dict[str, Any]:
     """Summarize a single ledger snapshot without initializing or migrating it."""
     report: dict[str, Any] = {
@@ -184,11 +186,13 @@ def compute_audit_report(
         norm_repo = normalize_project_root(repo) if repo is not None else None
         report["repo"] = norm_repo
         db_path = Path(db_path).resolve()
-        if not db_path.is_file():
-            return report
-        db_exists = True
-        with closing(sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True, timeout=2.0)) as conn:
-            conn.execute("BEGIN")
+        db_exists = db_path.is_file()
+        with _audit_connection(db_path) as conn:
+            if run_id is not None:
+                report.update(run_id=run_id, critical_path=compute_run_critical_path(conn, run_id),
+                              token_kpis=compute_run_token_kpis(conn, run_id))
+            if conn is None:
+                return report
             counts, alerts = _read_snapshot(conn, norm_repo, min_occurrences)
         report.update(db_exists=True, metrics=counts.metrics(len(alerts)), promotion_alerts=alerts)
     except (sqlite3.Error, OSError, ValueError) as exc:
@@ -206,62 +210,89 @@ def _row_io_tokens(row: dict[str, Any]) -> int:
 
 def _host_row_complete(row: dict[str, Any]) -> bool:
     return all(
-        isinstance(row.get(field), int) and not isinstance(row.get(field), bool)
+        isinstance(row.get(field), int) and not isinstance(row.get(field), bool) and row[field] >= 0
         for field in ("input_tokens", "output_tokens")
     )
 
 
-def _telemetry_rows(ledger: Any, run_id: str) -> list[dict[str, Any]]:
-    tx = getattr(ledger, "_tx", None)
-    if callable(tx):
-        with tx() as conn:
-            return [dict(row) for row in conn.execute("SELECT * FROM telemetry WHERE run_id = ?", (run_id,))]
-    db_path = getattr(ledger, "db_path", None)
-    if db_path is None:
+_AuditSource = Ledger | Path | str | sqlite3.Connection | None
+
+
+@contextmanager
+def _audit_connection(source: _AuditSource) -> Iterator[sqlite3.Connection | None]:
+    if source is None or isinstance(source, sqlite3.Connection):
+        yield source
+        return
+    path = Path(source.db_path if isinstance(source, Ledger) else source).resolve()
+    if not path.is_file():
+        yield None
+        return
+    with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=2.0)) as conn:
+        conn.execute("BEGIN")
+        yield conn
+
+
+def _run_rows(conn: sqlite3.Connection | None, query: str, run_id: str) -> list[dict[str, Any]]:
+    if conn is None:
         return []
-    with closing(sqlite3.connect(str(db_path), timeout=2.0)) as conn:
-        conn.row_factory = sqlite3.Row
-        return [dict(row) for row in conn.execute("SELECT * FROM telemetry WHERE run_id = ?", (run_id,))]
+    with closing(conn.cursor()) as cursor:
+        cursor.row_factory = sqlite3.Row
+        try:
+            return [dict(row) for row in cursor.execute(query, (run_id,))]
+        except sqlite3.OperationalError as exc:
+            if str(exc).startswith(("no such table:", "no such column:")):
+                return []
+            raise
 
 
-def compute_run_critical_path(ledger: Any, run_id: str) -> dict[str, Any]:
+def _telemetry_rows(ledger: _AuditSource, run_id: str) -> list[dict[str, Any]]:
+    with _audit_connection(ledger) as conn:
+        return _run_rows(conn, "SELECT * FROM telemetry WHERE run_id = ?", run_id)
+
+
+def compute_run_critical_path(ledger: _AuditSource, run_id: str) -> dict[str, Any]:
     """Project F14 spans for one run onto the critical-path breakdown."""
-    list_spans = getattr(ledger, "list_spans", None)
-    spans = list_spans(run_id) if callable(list_spans) else []
+    with _audit_connection(ledger) as conn:
+        spans = _run_rows(conn, "SELECT * FROM execution_spans WHERE run_id = ?", run_id)
     return compute_critical_path_breakdown(spans)
 
 
 def compute_run_token_kpis(
-    ledger: Any, run_id: str, *, unique_successful_deliveries: int | None = None,
+    ledger: _AuditSource, run_id: str, *, unique_successful_deliveries: int | None = None,
 ) -> dict[str, Any]:
     """Agent-only and end-to-end token KPIs sharing one successful-delivery denominator."""
-    try:
-        worker_rows = _telemetry_rows(ledger, run_id)
-    except sqlite3.Error:
-        worker_rows = []
-    list_host = getattr(ledger, "list_host_usage", None)
-    try:
-        host_rows = list(list_host(run_id)) if callable(list_host) else []
-    except (sqlite3.Error, OSError, TypeError, ValueError):
-        host_rows = []
-
-    if unique_successful_deliveries is None:
-        list_tasks = getattr(ledger, "list_tasks", None)
-        tasks = list_tasks(run_id) if callable(list_tasks) else []
-        unique_successful_deliveries = len({
-            str(task.get("task_id")) for task in tasks if task.get("state") in _SUCCESS
-        })
-    deliveries = max(0, int(unique_successful_deliveries))
+    with _audit_connection(ledger) as conn:
+        worker_rows = _telemetry_rows(conn, run_id)
+        host_rows = _run_rows(conn, "SELECT input_tokens, output_tokens FROM host_usage WHERE run_id = ?", run_id)
+        access = _task_access_sql(conn)
+        reports = _run_rows(conn, f"""
+            SELECT count(DISTINCT task_id) AS n FROM tasks t WHERE run_id = ?
+              AND {access} != 'write' AND role != 'verify_review' AND state IN ('accepted', 'findings_logged')
+        """, run_id)
+        deliveries = unique_successful_deliveries
+        if deliveries is None:
+            counts = _run_rows(conn, f"""
+                SELECT count(DISTINCT t.task_id) AS n FROM tasks t JOIN runs r ON r.run_id = t.run_id
+                WHERE t.run_id = ? AND {access} = 'write' AND t.role != 'verify_review'
+                  AND t.state = 'accepted' AND t.integrated = 1 AND r.applied_state = 'applied'
+                  AND coalesce(r.rollback_ref, '') NOT LIKE 'manual:%'
+                  AND coalesce(r.rollback_ref, '') NOT LIKE 'manual-override:%'
+                  AND 1 = (SELECT v.passed FROM integration_verifications v
+                           WHERE v.run_id = r.run_id AND v.verification_level = 'full'
+                           ORDER BY v.created_at DESC, v.id DESC LIMIT 1)
+            """, run_id)
+            deliveries = counts[0]["n"] if counts else 0
 
     agent_only_total = sum(_row_io_tokens(row) for row in worker_rows)
     host_total = sum(_row_io_tokens(row) for row in host_rows)
     host_complete = bool(host_rows) and all(_host_row_complete(row) for row in host_rows)
-    end_to_end_total = agent_only_total + host_total
+    lower_bound = agent_only_total + host_total
+    end_to_end_total = lower_bound if host_complete else None
     rounds_total = sum(_nonneg_int(row.get("rounds_total")) for row in worker_rows)
     rounds_missing = sum(_nonneg_int(row.get("rounds_missing_usage")) for row in worker_rows)
-    agent_only_kpi = None if deliveries == 0 else agent_only_total / deliveries
+    agent_only_kpi = agent_only_total / deliveries if deliveries > 0 else None
     end_to_end_kpi = (
-        None if deliveries == 0 or not host_complete else end_to_end_total / deliveries
+        end_to_end_total / deliveries if deliveries > 0 and end_to_end_total is not None else None
     )
     return {
         "agent_only_total_tokens": agent_only_total,
@@ -272,7 +303,8 @@ def compute_run_token_kpis(
         "end_to_end_determinable": host_complete,
         "end_to_end_kpi": end_to_end_kpi,
         "unique_successful_deliveries": deliveries,
+        "read_only_accepted_reports": reports[0]["n"] if reports else 0,
         "rounds_total": rounds_total,
         "rounds_missing_usage": rounds_missing,
-        "known_lower_bound_tokens": agent_only_total,
+        "known_lower_bound_tokens": lower_bound,
     }

@@ -367,16 +367,22 @@ def test_sqlite_telemetry_migration_is_idempotent_and_version_stays_6(tmp_path: 
 
 def test_record_telemetry_persists_token_breakdown(tmp_path: Path) -> None:
     ledger = Ledger(tmp_path / "ledger.db")
+    task, _ = ledger.prepare_task(
+        run_id="r1", request_id="accounting", project_root=str(tmp_path),
+        brief=TaskBrief(goal="account tokens", access=AccessMode.READ_ONLY),
+        agent_id="codex", family="openai", model="gpt-5", effort="high",
+    )
+    attempt, _ = ledger.claim_task_attempt(task_id=task["task_id"], account_key="codex:default", pid=1234)
     ledger.record_telemetry(
         agent_id="codex",
         family="openai",
         role="implement",
-        attempt=2,
+        attempt=attempt,
         succeeded=True,
         model="gpt-5",
         effort="high",
         duration_s=1.25,
-        task_id="t1",
+        task_id=task["task_id"],
         run_id="r1",
         tool_use_count=3,
         input_tokens=1000,
@@ -387,9 +393,9 @@ def test_record_telemetry_persists_token_breakdown(tmp_path: Path) -> None:
     with sqlite3.connect(ledger.db_path) as conn:
         row = conn.execute(
             "SELECT agent_id, family, role, attempt, succeeded, input_tokens, output_tokens, "
-            "cached_input_tokens, reasoning_output_tokens FROM telemetry WHERE task_id = 't1'"
+            "cached_input_tokens, reasoning_output_tokens FROM telemetry WHERE task_id = ?", (task["task_id"],)
         ).fetchone()
-    assert row == ("codex", "openai", "implement", 2, 1, 1000, 200, 800, 50)
+    assert row == ("codex", "openai", "implement", 1, 1, 1000, 200, 800, 50)
 
     recent = ledger.list_telemetry_summary()["recent"]
     assert (recent[0]["cached_input_tokens"], recent[0]["reasoning_output_tokens"]) == (800, 50)

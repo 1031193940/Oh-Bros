@@ -15,7 +15,7 @@ import stat
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -84,12 +84,37 @@ from oh_bros.workspace.project_contract import (
 from oh_bros.workspace.scope_lock import path_matches_any, path_matches_pattern
 
 
-def _begin_run_span(ledger: Ledger, run_id: str, phase: str) -> str | None:
+_TASK_PHASES = ("verify", "agent_exec", "hydrate", "queue_wait", "mcp_prepare")
+
+
+def _latest_predecessor_spans(
+    ledger: Ledger, run_id: str, phases: Sequence[str], *, before_s: float, per_task: bool = True,
+) -> list[str]:
+    latest: dict[str, tuple[float, float, int, str]] = {}
+    try:
+        for row in ledger.list_spans(run_id):
+            end = row["end_s"]
+            if row["phase"] not in phases or end is None or end > before_s:
+                continue
+            key = row["task_id"] if per_task else run_id
+            if key:
+                # On a coarse host clock, prefer the later start, then the downstream phase.
+                candidate = (end, row["start_s"], -phases.index(row["phase"]), row["span_id"])
+                if key not in latest or candidate > latest[key]:
+                    latest[key] = candidate
+    except Exception:
+        return []
+    return [candidate[-1] for candidate in latest.values()]
+
+
+def _begin_run_span(
+    ledger: Ledger, run_id: str, phase: str, started_s: float | None = None, *, waits_on: Sequence[str] = (),
+) -> str | None:
     record = getattr(ledger, "record_span", None)
     if not callable(record):
         return None
     try:
-        return str(record(run_id, phase, time.monotonic()))
+        return str(record(run_id, phase, time.monotonic() if started_s is None else started_s, waits_on=waits_on))
     except Exception:
         return None
 
@@ -107,16 +132,18 @@ def _finish_run_span(ledger: Ledger, span_id: str | None, *, outcome: str = "ok"
 
 
 @contextmanager
-def _run_phase_span(ledger: Ledger, run_id: str, phase: str) -> Iterator[None]:
-    span_id = _begin_run_span(ledger, run_id, phase)
-    outcome = "ok"
+def _run_phase_span(
+    ledger: Ledger, run_id: str, phase: str, started_s: float | None = None, *, waits_on: Sequence[str] = (),
+) -> Iterator[dict[str, str]]:
+    span_id = _begin_run_span(ledger, run_id, phase, started_s, waits_on=waits_on)
+    ctx = {"outcome": "ok"}
     try:
-        yield
+        yield ctx
     except Exception:
-        outcome = "crash"
+        ctx["outcome"] = "crash"
         raise
     finally:
-        _finish_run_span(ledger, span_id, outcome=outcome)
+        _finish_run_span(ledger, span_id, outcome=ctx["outcome"])
 
 if sys.platform == "win32":
     _CREATE_NO_WINDOW = subprocess.CREATE_NO_WINDOW
@@ -3051,9 +3078,11 @@ def integrate_accepted_tasks(
     isolated snapshot AFTER dropping the workspace lock, then reacquires it for the CAS proof write.
     """
     paths = paths or resolve_paths()
-    with _run_phase_span(ledger, run_id, "integrate"):
+    started = time.monotonic()
+    waits = _latest_predecessor_spans(ledger, run_id, _TASK_PHASES, before_s=started)
+    with _run_phase_span(ledger, run_id, "integrate", started, waits_on=waits) as span:
         with _locked_run_handle(run_id, ledger, paths) as (run, lock_handle):
-            return _drain(
+            outcome = _drain(
                 run,
                 ledger,
                 paths,
@@ -3063,6 +3092,9 @@ def integrate_accepted_tasks(
                 release_lock_during_verify=release_lock_during_verify,
                 lock_handle=lock_handle,
             )
+        if outcome.conflicts or outcome.verification_passed is False:
+            span["outcome"] = "error"
+        return outcome
 
 
 def integrate_batch(
@@ -3082,19 +3114,24 @@ def integrate_batch(
     Batch verification always uses the full-suite level (never affected-only).
     """
     paths = paths or resolve_paths()
-    with _locked_run_handle(run_id, ledger, paths) as (run, lock_handle):
-        outcome = _drain(
-            run,
-            ledger,
-            paths,
-            max_parallel_checks=max_parallel_checks,
-            verify_without_new_merges=True,
-            parallel_hook=parallel_hook,
-            batch_mode=True,
-            verify_scope="full",
-            release_lock_during_verify=release_lock_during_verify,
-            lock_handle=lock_handle,
-        )
+    started = time.monotonic()
+    waits = _latest_predecessor_spans(ledger, run_id, _TASK_PHASES, before_s=started)
+    with _run_phase_span(ledger, run_id, "integrate", started, waits_on=waits) as span:
+        with _locked_run_handle(run_id, ledger, paths) as (run, lock_handle):
+            outcome = _drain(
+                run,
+                ledger,
+                paths,
+                max_parallel_checks=max_parallel_checks,
+                verify_without_new_merges=True,
+                parallel_hook=parallel_hook,
+                batch_mode=True,
+                verify_scope="full",
+                release_lock_during_verify=release_lock_during_verify,
+                lock_handle=lock_handle,
+            )
+        if outcome.conflicts or outcome.verification_passed is False:
+            span["outcome"] = "error"
         outcome.batch_mode = True
         outcome.verification_deferred = False
         return outcome
@@ -6255,15 +6292,22 @@ def apply_run_to_main(
     if mode not in ("branch", "patch", "apply"):
         return {"ok": False, "error": f"Unknown apply mode: {mode}"}
     override = str(override_reason or "").strip()
-    with _run_phase_span(ledger, run_id, "apply"):
-        with _apply_lock(run_id, ledger) as busy:
-            if busy is not None:
-                return busy
+    with _apply_lock(run_id, ledger) as busy:
+        if busy is not None:
+            return busy
+        started = time.monotonic()
+        waits = (_latest_predecessor_spans(ledger, run_id, ("integrate",), before_s=started, per_task=False)
+                 or _latest_predecessor_spans(ledger, run_id, _TASK_PHASES, before_s=started))
+        with _run_phase_span(ledger, run_id, "apply", started, waits_on=waits) as span:
+            span["outcome"] = "error"
             with _locked_run(run_id, ledger, paths) as run:
                 run_dir = paths.runs_dir / run_id
                 if mark_applied:
                     try:
-                        return _mark_run_applied(run, ledger, override_reason=override)
+                        result = _mark_run_applied(run, ledger, override_reason=override)
+                        if result.get("ok") is True:
+                            span["outcome"] = "ok"
+                        return result
                     except (
                         KeyError,
                         OSError,
@@ -6359,6 +6403,8 @@ def apply_run_to_main(
                     else:
                         result["verification"] = {"error": gate_error}
                         result["review"] = {"error": gate_error}
+                if result.get("ok") is True:
+                    span["outcome"] = "ok"
                 return {**result, "release_gate": decision}
 
 

@@ -829,8 +829,19 @@ def _mcp_prepare_span(fn: Callable[..., str]) -> Callable[..., str]:
             span_id = None
             ledger = None
         outcome = "ok"
+        task_id = None
         try:
-            return fn(*args, **kwargs)
+            result = fn(*args, **kwargs)
+            try:
+                receipt = json.loads(result)
+            except (TypeError, ValueError):
+                receipt = None
+            if isinstance(receipt, dict):
+                if receipt.get("ok") is False:
+                    outcome = "error"
+                if isinstance(receipt.get("task_id"), str) and receipt["task_id"].strip():
+                    task_id = receipt["task_id"]
+            return result
         except Exception:
             outcome = "crash"
             raise
@@ -839,7 +850,7 @@ def _mcp_prepare_span(fn: Callable[..., str]) -> Callable[..., str]:
                 try:
                     finish = getattr(ledger, "finish_span", None)
                     if callable(finish):
-                        finish(span_id, time.monotonic(), outcome=outcome)
+                        finish(span_id, time.monotonic(), outcome=outcome, task_id=task_id)
                 except Exception:
                     pass
 

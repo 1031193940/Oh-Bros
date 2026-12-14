@@ -3213,12 +3213,13 @@ class Ledger:
             )
         return key
 
-    def finish_span(self, span_id: str, end_s: float, *, outcome: str = "ok") -> bool:
+    def finish_span(self, span_id: str, end_s: float, *, outcome: str = "ok", task_id: str | None = None) -> bool:
         """Close an open interval once, preserving the first observed end and outcome on replay."""
         with self._tx(immediate=True) as conn:
             return conn.execute(
-                "UPDATE execution_spans SET end_s=?, outcome=? WHERE span_id=? AND end_s IS NULL AND start_s <= ?",
-                (end_s, outcome, span_id, end_s),
+                """UPDATE execution_spans SET end_s=?, outcome=?, task_id=coalesce(task_id, ?)
+                   WHERE span_id=? AND end_s IS NULL AND start_s <= ?""",
+                (end_s, outcome, task_id, span_id, end_s),
             ).rowcount == 1
 
     def list_spans(self, run_id: str) -> list[dict[str, Any]]:

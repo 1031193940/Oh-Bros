@@ -22,11 +22,11 @@ _WHOLE_REPO = ("*", "**", "**/*")
 _CASE_INSENSITIVE = os.name == "nt"
 
 
-_INTAKE = {"intake", "host_intake", "host", "host_prepare", "host/prepare", "prepare"}
-_DELIVERY = {"delivery", "deliver", "host_delivery", "final_delivery"}
+_INTAKE = {"intake", "host_intake", "host", "host_prepare", "host/prepare", "prepare", "mcp_prepare"}
+_DELIVERY = {"delivery", "deliver", "host_delivery", "final_delivery", "apply"}
 _INTEGRATE = {"integrate", "integration"}
 _ORCHESTRATION = _INTAKE | _DELIVERY | _INTEGRATE | {
-    "orchestration", "mcp_prepare", "snapshot", "hydrate", "worktree", "check", "checks", "verify", "review",
+    "orchestration", "snapshot", "hydrate", "worktree", "check", "checks", "verify", "review",
 }
 
 
@@ -147,8 +147,12 @@ def compute_critical_path_breakdown(spans: Sequence[Mapping[str, Any]]) -> dict[
 
     active: Counter[str] = Counter()
     previous = start
+    mixed_interval = False
     for boundary in sorted({start, end, *events}):
         category = next((name for name in categories if active[name] > 0), "unknown")
+        # A measured gap has a known duration. An unsplit agent envelope lacks a breakdown.
+        if boundary > previous and category == "unknown" and active["unknown"] > 0:
+            mixed_interval = True
         totals[category] += boundary - previous
         active.update(events[boundary])
         previous = boundary
@@ -157,7 +161,7 @@ def compute_critical_path_breakdown(spans: Sequence[Mapping[str, Any]]) -> dict[
     complete = linked and not report["incomplete_spans"]
     end_to_end = bool(complete and has_intake and (deliveries or integrations))
     report.update({f"{name}_s": seconds for name, seconds in totals.items()})
-    report.update(wall_clock_s=wall, breakdown_determinable=complete and totals["unknown"] == 0,
+    report.update(wall_clock_s=wall, breakdown_determinable=complete and not mixed_interval,
                   end_to_end_determinable=end_to_end)
     if end_to_end and wall > 0:
         report.update(orchestration_ratio=totals["orchestration"] / wall, queue_ratio=totals["queue_wait"] / wall,
