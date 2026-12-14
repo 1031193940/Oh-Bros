@@ -1,6 +1,8 @@
 """F2 binds each confirmed delivery to the integration state and spec shown by its preview."""
+import hashlib
 import json
 import os
+import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import Mock
@@ -234,6 +236,48 @@ def test_main_advance_preserves_head_worktree_index_and_audit(git_run):
     assert delivery_state(env) == before and local.read_bytes() == b"unstaged"
 
 
+@pytest.mark.parametrize("moved,error", [("main", "base_moved"), ("integration", "candidate_moved")])
+def test_ref_move_after_gate_leaves_no_override_audit(git_run, monkeypatch, moved, error):
+    env = git_run
+    keys = preview_keys(env)
+    target = env.repo if moved == "main" else Path(env.ledger.get_run(RUN)["integration_worktree"])
+    evaluate = integrator._evaluate_release_gate
+    after_move = None
+
+    def move_after_gate(*args, **kwargs):
+        nonlocal after_move
+        gate = evaluate(*args, **kwargs)
+        assert gate["release_gate"]["allowed"]
+        advance(target, "after-gate")
+        after_move = delivery_state(env)
+        return gate
+
+    monkeypatch.setattr(integrator, "_evaluate_release_gate", move_after_gate)
+    result = service.run_action("apply", RUN, confirm=True, override_reason="audit me", paths=env.paths, **keys)
+    assert result["ok"] is False and result["error"] == error and result["retryable"]
+    assert _audits(env, RUN) == [] and env.ledger.get_run(RUN)["apply_override_reason"] == ""
+    assert delivery_state(env) == after_move
+
+
+@pytest.mark.parametrize("audit_fails", [False, True])
+def test_git_apply_requires_override_audit_before_main_write(git_run, monkeypatch, audit_fails):
+    env = git_run
+    keys = preview_keys(env)
+    before = _main_state(env)
+    if audit_fails:
+        monkeypatch.setattr(Ledger, "record_apply_override", Mock(side_effect=sqlite3.OperationalError("audit busy")))
+    result = service.run_action("apply", RUN, confirm=True, override_reason="audited note", paths=env.paths, **keys)
+    run = env.ledger.get_run(RUN)
+    if audit_fails:
+        assert result["ok"] is False and result["error"] == "Failed to audit apply override: audit busy"
+        assert run["applied_state"] == "unapplied" and run["apply_override_reason"] == ""
+        assert not _audits(env, RUN) and _main_state(env) == before
+    else:
+        assert result["ok"] and run["applied_state"] == "applied"
+        assert [row["detail"] for row in _audits(env, RUN)] == [run["apply_override_reason"]] == ["audited note"]
+        assert _git(env.repo, "rev-parse", "HEAD") == keys["expected_state_id"].removeprefix("git:")
+
+
 @pytest.mark.parametrize("entry", ["tool", "direct", "cli"])
 def test_bound_ui_and_unbound_legacy_apply_then_confirm_only_rollback(git_run, entry, capsys):
     env = git_run
@@ -253,7 +297,8 @@ def test_bound_ui_and_unbound_legacy_apply_then_confirm_only_rollback(git_run, e
     assert _git(env.repo, "rev-parse", "HEAD") == env.base and env.ledger.get_run(RUN)["applied_state"] == "rolled_back"
 
 
-def test_snapshot_preview_uses_pinned_files_and_retries_a_manifest_swap(tmp_path, monkeypatch):
+@pytest.fixture
+def snapshot_run(tmp_path, monkeypatch):
     monkeypatch.setenv("OH_BROS_DATA_DIR", str(tmp_path / "data"))
     paths = resolve_paths()
     ledger = Ledger(paths.db_path)
@@ -264,6 +309,12 @@ def test_snapshot_preview_uses_pinned_files_and_retries_a_manifest_swap(tmp_path
     snapshot.mkdir(parents=True)
     ledger.ensure_run(RUN, str(project))
     ledger.set_run_integration_info(RUN, worktree=str(snapshot))
+    return paths, ledger, project, snapshot
+
+
+def test_snapshot_preview_uses_pinned_files_and_retries_a_manifest_swap(snapshot_run, monkeypatch):
+    paths, ledger, project, snapshot = snapshot_run
+    directory = snapshot.parent
     manifest = directory / "manifest.json"
     entry = {"op": "D", "baseline_sha256": "a" * 64, "new_sha256": None}
 
@@ -291,3 +342,87 @@ def test_snapshot_preview_uses_pinned_files_and_retries_a_manifest_swap(tmp_path
                                 expected_state_id=preview["state_id"], expected_spec_digest=preview["spec_digest"])
     assert result["error"] == "preview_stale" and result["stale_fields"] == ["state_id"]
     assert ledger.get_run(RUN)["applied_state"] == "unapplied" and not list(project.iterdir())
+
+
+@pytest.fixture
+def published_snapshot(snapshot_run):
+    paths, ledger, project, snapshot = snapshot_run
+    manifest = snapshot.parent / "manifest.json"
+    candidate = snapshot / "value.txt"
+    candidate.write_bytes(b"approved")
+    entry = {"op": "A", "baseline_sha256": None, "new_sha256": hashlib.sha256(b"approved").hexdigest()}
+    manifest.write_text(json.dumps({"files": {candidate.name: entry}}), encoding="utf-8")
+    preview = service.apply_preview(RUN, paths=paths)
+    assert preview["ok"]
+    keys = {"expected_state_id": preview["state_id"], "expected_spec_digest": preview["spec_digest"]}
+    return manifest, candidate, keys
+
+
+@pytest.mark.parametrize("change", ["manifest", "missing_manifest", "file", "stable"])
+def test_snapshot_patch_checks_gate_pin_at_export(snapshot_run, published_snapshot, monkeypatch, change):
+    paths, ledger, project, snapshot = snapshot_run
+    manifest, candidate, keys = published_snapshot
+    evaluate = integrator._evaluate_release_gate
+
+    def publish_after_gate(*args, **kwargs):
+        gate = evaluate(*args, **kwargs)
+        if change == "manifest":
+            # Same files, different bytes: patch must bind to the digest itself.
+            manifest.write_bytes(manifest.read_bytes() + b"\n")
+        elif change == "missing_manifest":
+            manifest.unlink()
+        elif change == "file":
+            candidate.write_bytes(b"replaced")
+        return gate
+
+    monkeypatch.setattr(integrator, "_evaluate_release_gate", publish_after_gate)
+    result = service.run_action("apply", RUN, mode="patch", confirm=True, paths=paths, **keys)
+    assert result["mode"] == "patch"
+    if change == "stable":
+        assert result["ok"] and Path(result["manifest"]) == manifest and Path(result["snapshot"]) == snapshot
+    else:
+        assert result["ok"] is False and result["retryable"] and result["error"] == "candidate_moved"
+    assert ledger.get_run(RUN)["applied_state"] == "unapplied" and not list(project.iterdir())
+
+
+@pytest.mark.parametrize("case", [
+    "success", "destination_conflict", "audit_failure", "interrupted_success", "interrupted_audit_failure",
+])
+def test_snapshot_apply_audits_only_after_preflight(snapshot_run, published_snapshot, monkeypatch, case):
+    paths, ledger, project, _ = snapshot_run
+    manifest, candidate, keys = published_snapshot
+    run_dir = manifest.parent.parent
+    (run_dir / "baseline_snapshot").mkdir()
+    ledger.record_integration_verification(
+        RUN, integration_state_id=keys["expected_state_id"], spec_digest=keys["expected_spec_digest"],
+        passed=True, checks=[],
+    )
+    dest = project / candidate.name
+    receipt = run_dir / "rollback_manifest.json"
+    if case.startswith("interrupted"):
+        # Simulate a previous apply which installed the addition but did not mark it applied.
+        dest.write_bytes(candidate.read_bytes())
+        info = json.loads(manifest.read_bytes())["files"][candidate.name]
+        receipt.write_text(json.dumps({"ops": [{"rel": candidate.name, **info}]}), encoding="utf-8")
+        ledger.set_run_applied(RUN, applied_state="applying", rollback_ref=str(receipt))
+    elif case == "destination_conflict":
+        dest.write_bytes(b"local edit")
+    if case.endswith("audit_failure"):
+        monkeypatch.setattr(Ledger, "record_apply_override", Mock(side_effect=OSError("audit busy")))
+
+    state = ledger.get_run(RUN)["applied_state"]
+    before = dest.read_bytes() if dest.exists() else None
+    result = service.run_action("apply", RUN, confirm=True, paths=paths, override_reason="audited note", **keys)
+    audits = [row["detail"] for row in ledger.list_integrations(RUN) if row["status"] == "apply_override"]
+    run = ledger.get_run(RUN)
+    if case.endswith("success"):
+        assert result["ok"] and run["applied_state"] == "applied" and dest.read_bytes() == candidate.read_bytes()
+        assert audits == [run["apply_override_reason"]] == ["audited note"]
+    else:
+        assert result["ok"] is False
+        if case.endswith("audit_failure"):
+            assert result["error"] == "Failed to audit apply override: audit busy"
+        else:
+            assert "destination differs" in result["error"]
+        assert (dest.read_bytes() if dest.exists() else None) == before
+        assert audits == [] and run["apply_override_reason"] == "" and run["applied_state"] == state

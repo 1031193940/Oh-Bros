@@ -3473,7 +3473,9 @@ def _non_git_unlisted_drift(run_dir: Path, int_wt: Path) -> list[str]:
     return sorted(drift)
 
 
-def _non_git_apply_unlisted_drift(run_dir: Path, project_root: Path, listed: set[str]) -> list[str]:
+def _non_git_apply_unlisted_drift(
+    run_dir: Path, project_root: Path, listed: set[str], *, restored: Mapping[str, str | None] | None = None,
+) -> list[str]:
     """Unlisted dependency/baseline files that changed in the live project since the baseline.
 
     Applying the manifest would otherwise bless a main workspace whose dependency/baseline files no
@@ -3487,6 +3489,14 @@ def _non_git_apply_unlisted_drift(run_dir: Path, project_root: Path, listed: set
     snapshot_exclude = list(load_project_contract(project_root).snapshot_exclude)
     baseline_hashes = snapshot_directory_hashes(baseline)
     project_hashes = snapshot_directory_hashes(project_root)
+    # An interrupted apply can require recovery before the next write. Check the
+    # workspace that the prepared rollback will restore without modifying it.
+    if restored is not None:
+        for rel, digest in restored.items():
+            if digest is None:
+                project_hashes.pop(rel, None)
+            else:
+                project_hashes[rel] = digest
     drift = [
         rel for rel, digest in baseline_hashes.items()
         if (
@@ -5950,6 +5960,14 @@ def _moved_reply(error: str, base: str, current: str, approved_tip: str) -> dict
             "current": current, "approved_tip": approved_tip}
 
 
+def _audit_apply_override(ledger: Ledger, run_id: str, reason: str) -> None:
+    if reason:
+        try:
+            ledger.record_apply_override(run_id, reason=reason, detail="")
+        except (sqlite3.Error, KeyError, OSError, ValueError) as exc:
+            raise ValueError(f"Failed to audit apply override: {exc}") from exc
+
+
 def _apply_git(
     run: dict[str, Any],
     run_dir: Path,
@@ -5957,6 +5975,7 @@ def _apply_git(
     ledger: Ledger,
     *,
     expected_tip: str | None = None,
+    override_reason: str = "",
 ) -> dict[str, Any]:
     branch = run.get("integration_branch")
     if not branch or not run.get("integration_worktree"):
@@ -6003,8 +6022,8 @@ def _apply_git(
             return _moved_reply("candidate_moved", base, tip, expected_tip)
     approved_tip = expected_tip or tip
     _git(worktree, "merge-base", "--is-ancestor", base, approved_tip)
-    _write_git_diff(worktree, patch, base, approved_tip)
     if mode != "apply":
+        _write_git_diff(worktree, patch, base, approved_tip)
         if run["applied_state"] in ("unapplied", "branch_ready", "patch_exported"):
             ledger.set_run_applied(run["run_id"], applied_state="branch_ready" if mode == "branch" else "patch_exported")
         result = {"ok": True, "mode": mode, "patch": str(patch)}
@@ -6023,6 +6042,7 @@ def _apply_git(
         if same_target and current == previous.get("applied_commit"):
             _check_git_overlap(project, pre_apply, current)
             if run["applied_state"] == "applying":
+                _audit_apply_override(ledger, run["run_id"], override_reason)
                 ledger.set_run_applied(run["run_id"], applied_state="applied", rollback_ref=pre_apply)
             return {**reply, "rollback_ref": pre_apply, "already_applied": True}
         if run["applied_state"] == "applied" or not same_target:
@@ -6064,6 +6084,10 @@ def _apply_git(
                 raise ValueError(tx.stderr.read().decode(errors="replace")[:600])
             if _branch_ref(project) != branch_ref:
                 return _moved_reply("base_moved", base, _git_revision(project), approved_tip)
+            if override_reason:
+                _git(project, "read-tree", "--dry-run", "-u", "-m", current, target)
+            _write_git_diff(worktree, patch, base, approved_tip)
+            _audit_apply_override(ledger, run["run_id"], override_reason)
             write_text_atomic(receipt, json.dumps({"branch_ref": branch_ref, "applied_commit": target,
                                                    "pre_apply_head": current, "tip": approved_tip}))
             ledger.set_run_applied(run["run_id"], applied_state="applying", rollback_ref=current)
@@ -6109,6 +6133,7 @@ def _apply_snapshot(
     *,
     approved_manifest_sha256: str | None = None,
     approved_manifest_files: Mapping[str, Mapping[str, Any]] | None = None,
+    override_reason: str = "",
 ) -> dict[str, Any]:
     directory = run_dir / "integration"
     manifest = directory / "manifest.json"
@@ -6120,28 +6145,15 @@ def _apply_snapshot(
     if is_reparse_or_symlink(manifest):
         raise ValueError(f"Integration manifest {manifest} is a symlink or reparse point; refusing to apply.")
     if not manifest.is_file() or not snapshot.is_dir():
+        if mode == "patch" and approved_manifest_sha256 is not None:
+            return {"ok": False, "mode": mode, "error": "candidate_moved", "retryable": True,
+                    "detail": "The gate-approved manifest or snapshot is no longer available."}
         raise ValueError("No integrated non-Git snapshot exists for this run.")
     if mode == "branch":
         raise ValueError("Branch mode requires a Git repository. Use patch to export the snapshot or apply to write it.")
-    if mode == "patch":
-        return {"ok": True, "mode": mode, "manifest": str(manifest), "snapshot": str(snapshot)}
-
-    if run["applied_state"] in ("applying", "rolling_back"):
-        _rollback_snapshot(run, run_dir, ledger)
-        recovered_run = ledger.get_run(run["run_id"])
-        if recovered_run is None:
-            return {"ok": False, "error": "run_not_found_after_recovery", "run_id": run["run_id"]}
-        run = recovered_run
     if approved_manifest_sha256 is not None or approved_manifest_files is not None:
         if approved_manifest_sha256 is None or approved_manifest_files is None:
             raise ValueError("Incomplete gate-approved manifest pin for non-Git apply.")
-        current_manifest_sha = _sha256(manifest)
-        if current_manifest_sha != approved_manifest_sha256:
-            raise ValueError(
-                f"Integration manifest changed after release gate evaluation "
-                f"({approved_manifest_sha256[:12]} -> {(current_manifest_sha or 'missing')[:12]}); "
-                "refusing to apply."
-            )
         files: dict[str, dict[str, Any]] = {
             rel: dict(info) for rel, info in approved_manifest_files.items()
         }
@@ -6150,20 +6162,49 @@ def _apply_snapshot(
     changes = {rel: (info["baseline_sha256"], info["new_sha256"]) for rel, info in files.items()}
     for rel, (_, expected_after) in changes.items():
         if _sha256(_file_path(snapshot, rel)) != expected_after:
+            if mode == "patch":
+                return {"ok": False, "mode": mode, "error": "candidate_moved", "retryable": True,
+                        "detail": f"{rel} differs from the gate-approved manifest."}
             raise _FileConflict([f"{rel} (source differs from pinned manifest SHA-256)"])
-    # Non-Git apply must also refuse a main workspace whose unlisted dependency/baseline files
-    # drifted after the snapshot was verified, even though only manifest-listed files are written.
-    unlisted_drift = _non_git_apply_unlisted_drift(run_dir, project, set(files))
-    if unlisted_drift:
-        raise ValueError(
-            "Main workspace unlisted dependency drift since baseline: "
-            + ", ".join(unlisted_drift[:10])
-            + (" ..." if len(unlisted_drift) > 10 else "")
-        )
     if approved_manifest_sha256 is not None and _sha256(manifest) != approved_manifest_sha256:
-        raise ValueError(
-            "Integration manifest changed before writing snapshot to main; refusing to apply."
-        )
+        if mode == "patch":
+            return {"ok": False, "mode": mode, "error": "candidate_moved", "retryable": True,
+                    "detail": "Integration manifest changed after release gate evaluation."}
+        raise ValueError("Integration manifest changed after release gate evaluation; refusing to apply.")
+    if mode == "patch":
+        return {"ok": True, "mode": mode, "manifest": str(manifest), "snapshot": str(snapshot)}
+
+    def check_main_drift(restored: Mapping[str, str | None] | None = None) -> None:
+        drift = _non_git_apply_unlisted_drift(run_dir, project, set(files), restored=restored)
+        if drift:
+            raise ValueError(
+                "Main workspace unlisted dependency drift since baseline: "
+                + ", ".join(drift[:10]) + (" ..." if len(drift) > 10 else "")
+            )
+
+    def audit_prepared() -> None:
+        if approved_manifest_sha256 is not None and _sha256(manifest) != approved_manifest_sha256:
+            raise ValueError("Integration manifest changed before writing snapshot to main; refusing to apply.")
+        _audit_apply_override(ledger, run["run_id"], override_reason)
+
+    if run["applied_state"] in ("applying", "rolling_back"):
+        def audit_before_restore(restored: Mapping[str, str | None]) -> None:
+            # Recovery is the first write. Validate the new apply against the
+            # preimages it will restore before auditing or starting the rollback.
+            check_main_drift(restored)
+            for rel, (before, _) in changes.items():
+                actual = restored[rel] if rel in restored else _sha256(_file_path(project, rel))
+                if actual != before:
+                    raise _FileConflict([f"{rel} (destination differs from expected SHA-256)"])
+            audit_prepared()
+
+        _rollback_snapshot(run, run_dir, ledger, before_restore=audit_before_restore if override_reason else None)
+        override_reason = ""
+        recovered_run = ledger.get_run(run["run_id"])
+        if recovered_run is None:
+            return {"ok": False, "error": "run_not_found_after_recovery", "run_id": run["run_id"]}
+        run = recovered_run
+    check_main_drift()
     receipt = run_dir / "rollback_manifest.json"
     if run["applied_state"] == "applied":
         previous = json.loads(receipt.read_text("utf-8"))["ops"]
@@ -6176,6 +6217,7 @@ def _apply_snapshot(
     def record_prepared(created_dirs: set[str]) -> None:
         ops = [{"rel": rel, "op": files[rel]["op"], "had_orig": before is not None,
                 "baseline_sha256": before, "new_sha256": after} for rel, (before, after) in changes.items()]
+        audit_prepared()
         write_text_atomic(receipt, json.dumps({"ops": ops, "created_dirs": sorted(created_dirs)}, ensure_ascii=False))
         ledger.set_run_applied(run["run_id"], applied_state="applying", rollback_ref=str(receipt))
 
@@ -6377,11 +6419,6 @@ def apply_run_to_main(
                             "reasons": reasons, **delivery, "allowed": False,
                             "integration_state_id": (gate or {}).get("state_id"),
                             "spec_digest": (gate or {}).get("spec_digest", ""), "message": message}
-                if mode == "apply" and override:
-                    try:
-                        ledger.record_apply_override(run_id, reason=override, detail="")
-                    except (sqlite3.Error, KeyError, OSError, ValueError) as exc:
-                        return {"ok": False, "mode": mode, "error": f"Failed to audit apply override: {exc}"}
                 try:
                     if run.get("base_commit"):
                         expected_tip: str | None = None
@@ -6393,13 +6430,11 @@ def apply_run_to_main(
                             expected_tip = str(gate["state_id"]).removeprefix("git:").strip()
                         if (mode == "apply" or binding_active) and expected_tip is None:
                             raise ValueError("Missing gate-approved Git integration tip.")
-                        result = _apply_git(run, run_dir, mode, ledger, expected_tip=expected_tip)
+                        result = _apply_git(run, run_dir, mode, ledger, expected_tip=expected_tip, override_reason=override)
                     else:
                         approved_manifest_sha256: str | None = None
                         approved_manifest_files: dict[str, dict[str, Any]] | None = None
-                        if mode == "apply" and gate is not None and (
-                            "approved_manifest_sha256" in gate or "approved_manifest_files" in gate
-                        ):
+                        if mode in ("apply", "patch") and gate is not None:
                             raw_sha = gate.get("approved_manifest_sha256")
                             raw_files = gate.get("approved_manifest_files")
                             if not isinstance(raw_sha, str) or not isinstance(raw_files, dict):
@@ -6415,6 +6450,7 @@ def apply_run_to_main(
                             ledger,
                             approved_manifest_sha256=approved_manifest_sha256,
                             approved_manifest_files=approved_manifest_files,
+                            override_reason=override,
                         )
                 except _FileConflict as exc:
                     return {**_conflict_reply(run_dir, "apply", exc), "mode": mode}
@@ -6497,7 +6533,10 @@ def _rollback_git(run: dict[str, Any], run_dir: Path, ledger: Ledger) -> dict[st
     return {"ok": True, "restored_commit": base}
 
 
-def _rollback_snapshot(run: dict[str, Any], run_dir: Path, ledger: Ledger) -> dict[str, Any]:
+def _rollback_snapshot(
+    run: dict[str, Any], run_dir: Path, ledger: Ledger, *,
+    before_restore: Callable[[Mapping[str, str | None]], None] | None = None,
+) -> dict[str, Any]:
     project = Path(run["project_root"])
     receipt = json.loads(Path(run["rollback_ref"]).read_text("utf-8"))
     changes = {}
@@ -6514,10 +6553,16 @@ def _rollback_snapshot(run: dict[str, Any], run_dir: Path, ledger: Ledger) -> di
         if run["applied_state"] in ("applying", "rolling_back") and _sha256(_file_path(project, rel)) == after:
             continue
         changes[rel] = (before, after)
+
+    def start_rollback(_: set[str]) -> None:
+        if before_restore is not None:
+            before_restore({rel: after for rel, (_, after) in changes.items()})
+        ledger.set_run_applied(run["run_id"], applied_state="rolling_back")
+
     with TemporaryDirectory(dir=run_dir) as scratch:
         with _file_transaction(
             project, run_dir / "rollback_backup", changes, Path(scratch),
-            on_prepared=lambda _: ledger.set_run_applied(run["run_id"], applied_state="rolling_back"),
+            on_prepared=start_rollback,
             on_restored=lambda: ledger.set_run_applied(run["run_id"], applied_state=run["applied_state"]),
         ):
             _remove_empty_dirs(project, set(receipt.get("created_dirs", [])))
