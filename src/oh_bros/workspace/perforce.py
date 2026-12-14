@@ -346,14 +346,23 @@ def _split_p4_diff(text: str, rels: Sequence[str], project_root: Path) -> dict[s
     wanted = [r.replace("\\", "/") for r in rels]
     result: dict[str, tuple[str, bool]] = {}
     current, body, old_left, new_left, in_hunk = None, [], 0, 0, False
+    header_note = ""
 
     def flush() -> None:
-        nonlocal current, body
+        nonlocal current, body, header_note
         if current is None:
             return
         blob = "\n".join(body)
-        result[current] = (blob, "binary" in blob.lower() or "\0" in blob)
-        current, body = None, []
+        is_binary = "binary" in header_note.lower() or "\0" in blob
+        if not is_binary:
+            for line in body:
+                if line.startswith(("+", "-", " ")) and not line.startswith(("---", "+++")):
+                    continue
+                if re.match(r"^Binary files .* differ$", line) or re.match(r"^\*\*\*\* .* \(binary\)$", line):
+                    is_binary = True
+                    break
+        result[current] = (blob, is_binary)
+        current, body, header_note = None, [], ""
 
     for line in text.split("\n"):
         header = None if in_hunk and (old_left > 0 or new_left > 0) else _DIFF_HDR.match(line)
@@ -371,6 +380,7 @@ def _split_p4_diff(text: str, rels: Sequence[str], project_root: Path) -> dict[s
                         best = cand
                 rel = best or mapped
             current = rel
+            header_note = header.group(3) or ""
             body, in_hunk, old_left, new_left = [line], False, 0, 0
             continue
         if current is None:

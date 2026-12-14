@@ -762,7 +762,12 @@ def snapshot_directory_hashes(root: Path, *, paths: Sequence[str] | None = None)
             else:
                 if any(rel_base == w or rel_base.startswith(w + "/") for w in walked):
                     continue
-                if not path_matches_any(rel_base, patterns) or is_reparse_or_symlink(full) or not stat.S_ISREG(os.lstat(full).st_mode):
+                if not path_matches_any(rel_base, patterns) or is_reparse_or_symlink(full):
+                    continue
+                try:
+                    if not stat.S_ISREG(os.lstat(full).st_mode):
+                        continue
+                except OSError:
                     continue
                 try:
                     hashes[rel_base] = _sha256_regular_file_nofollow(full, root_resolved)
