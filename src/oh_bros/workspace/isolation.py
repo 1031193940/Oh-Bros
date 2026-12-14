@@ -13,14 +13,23 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from oh_bros.paths import OhBrosPaths, resolve_worktree_root
-from oh_bros.workspace.scope_lock import path_matches_any, path_matches_pattern
+from oh_bros.workspace.perforce import P4WorkspaceInfo, detect_p4_repo, detect_p4_workspace
+from oh_bros.workspace.scope_lock import (
+    _fold,
+    _glob_can_extend,
+    _is_glob,
+    _pattern_base,
+    normalize_pattern,
+    path_matches_any,
+    path_matches_pattern,
+)
 
 IS_WINDOWS = sys.platform == "win32"
 _CREATE_NO_WINDOW = 0x08000000 if IS_WINDOWS else 0
@@ -442,7 +451,108 @@ def scan_reparse_points(
     return sorted(violations)
 
 
-def _snapshot_directory_hashes_fd(root_fd: int) -> dict[str, str]:
+_WHOLE_REPO_PATHS = frozenset({"*", "**", "**/*"})
+_P4_REEXPORTS = (P4WorkspaceInfo, detect_p4_repo, detect_p4_workspace)
+
+
+def _paths_unbounded(paths: Sequence[str] | None) -> bool:
+    return (not paths) or any(normalize_pattern(p) in _WHOLE_REPO_PATHS for p in paths)
+
+
+def _paths_all_concrete(paths: Sequence[str]) -> bool:
+    return all(not _is_glob(normalize_pattern(p)) for p in paths)
+
+
+def _dir_could_match_paths(rel_dir: str, patterns: Sequence[str]) -> bool:
+    if not rel_dir:
+        return True
+    folded_dir = _fold(rel_dir.replace("\\", "/").strip("/"))
+    for raw in patterns:
+        base, directory = _pattern_base(_fold(normalize_pattern(raw)))
+        if base in _WHOLE_REPO_PATHS:
+            return True
+        if not _is_glob(base):
+            if directory and (folded_dir == base or folded_dir.startswith(base + "/") or base.startswith(folded_dir + "/")):
+                return True
+            if not directory and base.startswith(folded_dir + "/"):
+                return True
+            continue
+        if directory and path_matches_pattern(rel_dir, raw):
+            return True
+        if _glob_can_extend(base, folded_dir + "/"):
+            return True
+    return False
+
+
+def _win_true_name(path: Path) -> str | None:
+    """Return the on-disk leaf name without listing sibling directory entries."""
+    if not IS_WINDOWS:
+        return path.name
+    import ctypes
+    from ctypes import wintypes
+
+    class _FindData(ctypes.Structure):
+        _fields_ = [
+            ("dwFileAttributes", wintypes.DWORD),
+            ("ftCreationTime", wintypes.FILETIME),
+            ("ftLastAccessTime", wintypes.FILETIME),
+            ("ftLastWriteTime", wintypes.FILETIME),
+            ("nFileSizeHigh", wintypes.DWORD),
+            ("nFileSizeLow", wintypes.DWORD),
+            ("dwReserved0", wintypes.DWORD),
+            ("dwReserved1", wintypes.DWORD),
+            ("cFileName", wintypes.WCHAR * 260),
+            ("cAlternateFileName", wintypes.WCHAR * 14),
+        ]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.FindFirstFileW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(_FindData)]
+    kernel32.FindFirstFileW.restype = wintypes.HANDLE
+    kernel32.FindClose.argtypes = [wintypes.HANDLE]
+    data = _FindData()
+    handle = kernel32.FindFirstFileW(str(path), ctypes.byref(data))
+    if handle in (None, 0, wintypes.HANDLE(-1).value):
+        return None
+    try:
+        return data.cFileName or path.name
+    finally:
+        kernel32.FindClose(handle)
+
+
+def _true_child_name(parent: Path, name: str) -> str | None:
+    candidate = parent / name
+    try:
+        os.lstat(candidate)
+    except OSError:
+        return None
+    if not IS_WINDOWS:
+        return name
+    return _win_true_name(candidate) or name
+
+
+def _ondisk_parts(root: Path, rel: str) -> list[str] | None:
+    parts = [p for p in rel.replace("\\", "/").split("/") if p not in ("", ".")]
+    if not parts or any(p == ".." for p in parts):
+        return None
+    cur, actual = root, []
+    for i, part in enumerate(parts):
+        match = _true_child_name(cur, part)
+        if match is None:
+            return None
+        actual.append(match)
+        cur = cur / match
+        if i < len(parts) - 1:
+            if match in _SNAPSHOT_SKIP_TOP or is_reparse_or_symlink(cur):
+                return None
+            try:
+                if not stat.S_ISDIR(os.lstat(cur).st_mode):
+                    return None
+            except OSError:
+                return None
+    return actual
+
+
+def _snapshot_directory_hashes_fd(root_fd: int, *, paths: Sequence[str] | None = None) -> dict[str, str]:
     """Hash every regular file reachable from ``root_fd`` without re-resolving any path.
 
     POSIX-only: every ``listdir``/``lstat``/``open`` is relative to an already-open directory
@@ -478,7 +588,60 @@ def _snapshot_directory_hashes_fd(root_fd: int) -> dict[str, str]:
             current = child
         return current
 
+    unbounded = _paths_unbounded(paths)
+    patterns = [] if unbounded or paths is None else list(paths)
+    concrete = (not unbounded) and _paths_all_concrete(patterns)
+
+    def hash_file(dir_fd: int, name: str, rel: str) -> None:
+        fd: int | None = None
+        try:
+            fd = os.open(name, file_flags, dir_fd=dir_fd)
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                hashes[rel] = "<unreadable>"
+                return
+            digest = hashlib.sha256()
+            while chunk := os.read(fd, 1024 * 1024):
+                digest.update(chunk)
+            hashes[rel] = digest.hexdigest()
+        except OSError as error:
+            if error.errno in (errno.EMFILE, errno.ENFILE):
+                raise
+            hashes[rel] = "<unreadable>"
+        finally:
+            if fd is not None:
+                os.close(fd)
+
     pending: list[tuple[str, ...]] = [()]
+    file_targets: list[tuple[str, ...]] = []
+    if concrete:
+        pending = []
+        seen_dirs: set[tuple[str, ...]] = set()
+        for raw in patterns:
+            base, directory = _pattern_base(normalize_pattern(raw))
+            parts = tuple(p for p in base.split("/") if p)
+            if not parts or any(p in _SNAPSHOT_SKIP_TOP for p in parts[:-1]):
+                continue
+            parent = open_prefix(parts[:-1]) if parts[:-1] else root_fd
+            is_dir = False
+            if parent is not None:
+                try:
+                    is_dir = stat.S_ISDIR(os.lstat(parts[-1], dir_fd=parent).st_mode)
+                except OSError as error:
+                    if error.errno in (errno.EMFILE, errno.ENFILE):
+                        raise
+                finally:
+                    if parent != root_fd:
+                        os.close(parent)
+            if directory and is_dir:
+                if parts[-1] in _SNAPSHOT_SKIP_TOP:
+                    continue
+                if parts not in seen_dirs and not any(parts[: len(d)] == d for d in seen_dirs):
+                    seen_dirs.add(parts)
+                    pending.append(parts)
+            else:
+                file_targets.append(parts)
+        pending = [p for p in pending if not any(p[: len(d)] == d and p != d for d in seen_dirs)]
+        file_targets = [p for p in file_targets if not any(p[: len(d)] == d for d in seen_dirs)]
     while pending:
         prefix = pending.pop()
         dir_fd = open_prefix(prefix) if prefix else root_fd
@@ -504,35 +667,42 @@ def _snapshot_directory_hashes_fd(root_fd: int) -> dict[str, str]:
                 if stat.S_ISDIR(st.st_mode):
                     # Prune skipped directories only after lstat: a *regular file* named `.git`
                     # (for example `pkg/.git`) must still be hashed, exactly like `os.walk`.
-                    if name not in _SNAPSHOT_SKIP_TOP:
-                        subdirs.append((*prefix, name))
+                    child = (*prefix, name)
+                    if name not in _SNAPSHOT_SKIP_TOP and (
+                        unbounded or _dir_could_match_paths("/".join(child), patterns)
+                    ):
+                        subdirs.append(child)
                 elif stat.S_ISREG(st.st_mode):
                     rel = "/".join((*prefix, name))
-                    fd: int | None = None
-                    try:
-                        fd = os.open(name, file_flags, dir_fd=dir_fd)
-                        if not stat.S_ISREG(os.fstat(fd).st_mode):
-                            hashes[rel] = "<unreadable>"
-                            continue
-                        digest = hashlib.sha256()
-                        while chunk := os.read(fd, 1024 * 1024):
-                            digest.update(chunk)
-                        hashes[rel] = digest.hexdigest()
-                    except OSError as error:
-                        if error.errno in (errno.EMFILE, errno.ENFILE):
-                            raise
-                        hashes[rel] = "<unreadable>"
-                    finally:
-                        if fd is not None:
-                            os.close(fd)
+                    if not unbounded and not path_matches_any(rel, patterns):
+                        continue
+                    hash_file(dir_fd, name, rel)
         finally:
             if dir_fd != root_fd:
                 os.close(dir_fd)
             pending.extend(reversed(subdirs))
+    for parts in file_targets:
+        parent = open_prefix(parts[:-1]) if parts[:-1] else root_fd
+        if parent is None:
+            continue
+        try:
+            try:
+                st = os.lstat(parts[-1], dir_fd=parent)
+            except OSError as error:
+                if error.errno in (errno.EMFILE, errno.ENFILE):
+                    raise
+                continue
+            rel = "/".join(parts)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or not path_matches_any(rel, patterns):
+                continue
+            hash_file(parent, parts[-1], rel)
+        finally:
+            if parent != root_fd:
+                os.close(parent)
     return hashes
 
 
-def snapshot_directory_hashes(root: Path) -> dict[str, str]:
+def snapshot_directory_hashes(root: Path, *, paths: Sequence[str] | None = None) -> dict[str, str]:
     """Capture SHA-256 hashes of all regular files in `root` (ignoring env/VCS dirs, not following links)."""
     hashes: dict[str, str] = {}
     if not root.exists():
@@ -541,6 +711,8 @@ def snapshot_directory_hashes(root: Path) -> dict[str, str]:
         root_resolved = root.resolve()
     except OSError:
         root_resolved = root
+    unbounded = _paths_unbounded(paths)
+    patterns = [] if unbounded or paths is None else list(paths)
     if sys.platform != "win32":
         # Bind every read to the directory we actually enumerated; never re-resolve the path.
         root_fd = os.open(
@@ -549,19 +721,70 @@ def snapshot_directory_hashes(root: Path) -> dict[str, str]:
             | getattr(os, "O_CLOEXEC", 0),
         )
         try:
-            return _snapshot_directory_hashes_fd(root_fd)
+            return _snapshot_directory_hashes_fd(root_fd, paths=paths)
         finally:
             os.close(root_fd)
+    if (not unbounded) and _paths_all_concrete(patterns):
+        walked: list[str] = []
+        for raw in patterns:
+            base, directory = _pattern_base(normalize_pattern(raw))
+            actual = _ondisk_parts(root, base)
+            if actual is None:
+                continue
+            rel_base = "/".join(actual)
+            full = root.joinpath(*actual)
+            try:
+                target_is_dir = stat.S_ISDIR(os.lstat(full).st_mode)
+            except OSError:
+                continue
+            if directory and target_is_dir:
+                if any(rel_base == w or rel_base.startswith(w + "/") for w in walked):
+                    continue
+                if actual[-1] in _SNAPSHOT_SKIP_TOP or is_reparse_or_symlink(full):
+                    continue
+                walked.append(rel_base)
+                for dirpath, dirnames, filenames in os.walk(full, followlinks=False):
+                    dp = Path(dirpath)
+                    for d in list(dirnames):
+                        if d in _SNAPSHOT_SKIP_TOP or is_reparse_or_symlink(dp / d):
+                            dirnames.remove(d)
+                    for f in filenames:
+                        item = dp / f
+                        rel = item.relative_to(root).as_posix()
+                        if not path_matches_any(rel, patterns):
+                            continue
+                        if is_reparse_or_symlink(item):
+                            continue
+                        try:
+                            hashes[rel] = _sha256_regular_file_nofollow(item, root_resolved)
+                        except OSError:
+                            hashes[rel] = "<unreadable>"
+            else:
+                if any(rel_base == w or rel_base.startswith(w + "/") for w in walked):
+                    continue
+                if not path_matches_any(rel_base, patterns) or is_reparse_or_symlink(full) or not stat.S_ISREG(os.lstat(full).st_mode):
+                    continue
+                try:
+                    hashes[rel_base] = _sha256_regular_file_nofollow(full, root_resolved)
+                except OSError:
+                    hashes[rel_base] = "<unreadable>"
+        return hashes
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         dp = Path(dirpath)
+        rel_dir = "" if dp == root else dp.relative_to(root).as_posix()
         for d in list(dirnames):
-            if d in _SNAPSHOT_SKIP_TOP or is_reparse_or_symlink(dp / d):
+            child = d if not rel_dir else f"{rel_dir}/{d}"
+            if d in _SNAPSHOT_SKIP_TOP or is_reparse_or_symlink(dp / d) or (
+                (not unbounded) and not _dir_could_match_paths(child, patterns)
+            ):
                 dirnames.remove(d)
         for f in filenames:
             full = dp / f
+            rel = full.relative_to(root).as_posix()
+            if not unbounded and not path_matches_any(rel, patterns):
+                continue
             if is_reparse_or_symlink(full):
                 continue
-            rel = full.relative_to(root).as_posix()
             try:
                 hashes[rel] = _sha256_regular_file_nofollow(full, root_resolved)
             except OSError:
