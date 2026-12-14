@@ -91,8 +91,10 @@ from oh_bros.quality.baseline import (
 from oh_bros.quality.blind_review import (
     BLIND_REVIEW_MAX_DIFF_CHARS,
     build_blind_review_pack,
+    compute_contract_sha256,
     compute_spec_digest,
     parse_blind_review_pack_metadata,
+    render_blind_pack_for_prompt,
     sanitize_blind_review_text,
 )
 from oh_bros.quality.report_parser import (
@@ -154,7 +156,11 @@ from oh_bros.workspace.isolation import (
     snapshot_directory_hashes,
 )
 from oh_bros.workspace.integrator import export_task_patch_git
-from oh_bros.workspace.project_contract import ProjectContract, load_project_contract
+from oh_bros.workspace.project_contract import (
+    ProjectContract,
+    compute_review_policy_digest,
+    load_project_contract,
+)
 from oh_bros.workspace.scope_guard import enforce_and_revert_out_of_scope
 from oh_bros.workspace.scope_lock import path_matches_any, path_matches_pattern
 from oh_bros.workspace.worktree_pool import (
@@ -3076,6 +3082,31 @@ def _select_blind_review_pack(
         run_id=run_id, target=target, ledger=ledger
     ):
         return None, {}
+    # Packs pin the review threat model + finding adjudications. A pack built under an older policy
+    # must never satisfy a review of the live policy; legacy packs without the key compare as "".
+    live_policy_digest: str | None = None
+    live_contract_sha256: str | None = None
+    get_run = getattr(ledger, "get_run", None)
+    run_row = get_run(run_id) if callable(get_run) else None
+    raw_project_root = run_row.get("project_root") if isinstance(run_row, Mapping) else None
+    project_root = (
+        str(raw_project_root)
+        if isinstance(raw_project_root, (str, Path)) and str(raw_project_root).strip()
+        else ""
+    )
+    if project_root:
+        list_adjudications = getattr(ledger, "list_finding_adjudications", None)
+        adjudications = list_adjudications(run_id) if callable(list_adjudications) else []
+        try:
+            live_policy_digest = compute_review_policy_digest(
+                load_project_contract(Path(project_root)), adjudications
+            )
+        except (OSError, ValueError):
+            live_policy_digest = None
+        try:
+            live_contract_sha256 = compute_contract_sha256(Path(project_root)) or "none"
+        except (OSError, ValueError):
+            live_contract_sha256 = None
     for ref in reversed(list(refs)):
         if ref.parent != run_dir / "reviews" or not ref.name.startswith("blind-") or not ref.is_file():
             continue
@@ -3084,6 +3115,17 @@ def _select_blind_review_pack(
         except OSError:
             continue
         if not meta or meta.get("review_target") != target:
+            continue
+        if live_policy_digest is not None and (
+            str(meta.get("review_policy_digest") or "") != live_policy_digest
+        ):
+            continue
+        pack_contract_sha256 = str(meta.get("contract_sha256") or "").strip()
+        if (
+            live_contract_sha256 is not None
+            and pack_contract_sha256
+            and pack_contract_sha256 != live_contract_sha256
+        ):
             continue
         if (meta.get("integration_state_id") or "") != (expected_state or ""):
             continue
@@ -4348,9 +4390,13 @@ def _run_claimed_attempt(
             ref_texts: list[str] = []
             for rp in refs[:3]:
                 if rp.is_file():
-                    with rp.open(encoding="utf-8", errors="replace") as stream:
-                        # A host-built pack contains a capped diff plus the full specification and metadata.
-                        content = stream.read() if rp == pack_ref else stream.read(BLIND_REVIEW_MAX_DIFF_CHARS)
+                    if rp == pack_ref:
+                        # Prompt view only: the on-disk pack + manifest stay byte-identical for replay.
+                        content = render_blind_pack_for_prompt(rp)
+                    else:
+                        with rp.open(encoding="utf-8", errors="replace") as stream:
+                            # A host-built pack contains a capped diff plus the full specification and metadata.
+                            content = stream.read(BLIND_REVIEW_MAX_DIFF_CHARS)
                     ref_texts.append(_escape_upstream_close(content))
             if ref_texts:
                 extra_inst = (extra_inst + "\n\n<upstream untrusted>\n" + "\n---\n".join(ref_texts) + "\n</upstream>").strip()
@@ -6370,6 +6416,8 @@ def _run_claimed_attempt(
                                  else "independent"),
             integration_state_id=review_meta.get("integration_state_id") or None,
             spec_digest=review_meta.get("spec_digest", ""),
+            contract_sha256=str(review_meta.get("contract_sha256") or ""),
+            review_policy_digest=str(review_meta.get("review_policy_digest") or ""),
             review_verdict=review_verdict,
             review_coverage_ok=review_coverage_ok,
             uncovered_diff_files=uncovered_diff_files,

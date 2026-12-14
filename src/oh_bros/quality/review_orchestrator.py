@@ -32,6 +32,7 @@ from oh_bros.quality.blind_review import _sanitize_text
 from oh_bros.quality.report_parser import _mask_fenced_blocks, extract_review_verdict, parse_claimed_report
 from oh_bros.routing.lanes import LanePlan, ProcessLane
 from oh_bros.routing.ratchet import evaluate_diff_ast_ratchet
+from oh_bros.workspace.scope_lock import path_matches_any
 
 _SLOW_API_LATENCY_S = 180.0
 _DEFAULT_UNKNOWN_LATENCY_S = 120.0
@@ -39,6 +40,19 @@ _BAD_HEALTH = frozenset({"", "absent", "broken", "down"})
 _HIGH_AST_TRIGGERS = frozenset({"A1", "A2", "A3", "A5", "A7", "A8"})
 _DELTA_MAX_LOC = 60
 _DELTA_MAX_FINDINGS = 3
+_DEFAULT_TEST_PATH_PATTERNS = (
+    "tests/**",
+    "test/**",
+    "**/*_test.py",
+    "**/test_*.py",
+    "**/*.test.*",
+    "**/*.spec.*",
+)
+_CONVERGENCE_OPTIONS = (
+    "A. Simplify or revert the local optimization inflating the file, then re-run the checks.",
+    "B. Record explicit `finding_adjudications` for the remaining findings and proceed.",
+    "C. Explicitly approve one additional review round with a recorded rationale.",
+)
 
 _CODE_SUFFIXES = frozenset({
     "py", "pyi", "ts", "tsx", "js", "jsx", "go", "rs", "java", "c", "h", "cc", "cpp", "hpp", "cs",
@@ -50,7 +64,8 @@ _PATH_RE = re.compile(
 )
 _VERDICT_RE = re.compile(r"(?im)\bverdict\b\s*[:=]\s*[*_`\"']*\s*([A-Za-z][A-Za-z _-]*)")
 _CRITERION_MARKER_RE = re.compile(
-    r"(?i)(?:criterion_id|criterion)\s*[:=]\s*[`\"']?([A-Za-z0-9._-]+)|\[ac:([A-Za-z0-9._-]+)\]"
+    r"(?i)(?:criterion_id|criterion)\s*[:=]\s*[`\"']?([A-Za-z0-9._-]+(?::[A-Za-z0-9._-]+)*)"
+    r"|\[ac:([A-Za-z0-9._-]+(?::[A-Za-z0-9._-]+)*)\]"
 )
 _SEVERITY_RE = re.compile(r"\[\s*(?:blocker|high)\s*\]", re.IGNORECASE)
 _LIST_PREFIX_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s*")
@@ -107,6 +122,11 @@ class ReviewerOutcome(BaseModel):
     diff_truncated: bool = False
     tool_use_count: int = 0
     evidence: ReviewEvidenceCheck | None = None
+    target_diff_files: list[str] | None = None
+    omitted_files: list[str] | None = None
+    read_files: list[str] | None = None
+    expected_root: str | None = None
+    supports_tool_events: bool = True
 
 
 class EarlyStopDecision(BaseModel):
@@ -115,6 +135,21 @@ class EarlyStopDecision(BaseModel):
     trigger_family: str | None = None
     verified_pass_families: list[str] = Field(default_factory=list)
     unverified_families: list[str] = Field(default_factory=list)
+
+
+class ConvergenceDecision(BaseModel):
+    should_halt: bool = False
+    trigger: Literal[
+        "none",
+        "round_cap_low_medium",
+        "round_cap_high_critical",
+        "file_growth_oscillation",
+    ] = "none"
+    reason: str = ""
+    round_count: int = 0
+    round_limit: int = 3
+    oscillating_files: list[str] = Field(default_factory=list)
+    recommended_options: list[str] = Field(default_factory=list)
 
 
 class DeltaRereviewDecision(BaseModel):
@@ -679,7 +714,9 @@ def extract_cited_criterion_ids(review_text: str, findings: Sequence[Any] = ()) 
         else:
             add(getattr(finding, "criterion_id", None))
     for match in _CRITERION_MARKER_RE.finditer(review_text or ""):
-        add(match.group(1) or match.group(2))
+        marker = match.group(1) or match.group(2)
+        if marker:
+            add(marker.rstrip("."))
     return ids
 
 
@@ -687,10 +724,37 @@ def extract_cited_criterion_ids(review_text: str, findings: Sequence[Any] = ()) 
 def _outcome_evidence(outcome: ReviewerOutcome) -> ReviewEvidenceCheck:
     if outcome.evidence is not None:
         return outcome.evidence
+    if (
+        outcome.diff_truncated
+        and outcome.target_diff_files is None
+        and outcome.omitted_files is None
+    ):
+        # A truncated diff without either precomputed evidence or an explicit coverage context can
+        # never be approved by silently downgrading to the coverage-less evidence path.  Concrete
+        # findings are still surfaced first so peers can be cancelled for a real bug.
+        base = evaluate_review_evidence(
+            outcome.review_text,
+            diff_truncated=True,
+            tool_use_count=outcome.tool_use_count,
+            supports_tool_events=outcome.supports_tool_events,
+        )
+        if base.effective_verdict == "pass":
+            return base.model_copy(update={
+                "effective_verdict": "unverified",
+                "evidence_ok": False,
+                "coverage_ok": False,
+                "reasons": [*base.reasons, "missing_coverage_context_for_truncated_diff"],
+            })
+        return base
     return evaluate_review_evidence(
         outcome.review_text,
         diff_truncated=outcome.diff_truncated,
         tool_use_count=outcome.tool_use_count,
+        target_diff_files=outcome.target_diff_files,
+        omitted_files=outcome.omitted_files,
+        read_files=outcome.read_files,
+        expected_root=outcome.expected_root,
+        supports_tool_events=outcome.supports_tool_events,
     )
 
 
@@ -777,6 +841,98 @@ def _unverified_families(completed: Sequence[CompletedCheck]) -> list[str]:
         if family not in families:
             families.append(family)
     return families
+
+
+def evaluate_review_convergence(
+    *,
+    risk_effective: RiskLevel,
+    round_count: int,
+    wave1_source_additions: Mapping[str, int] | None = None,
+    current_source_additions: Mapping[str, int] | None = None,
+    recent_rounds_high_files: Sequence[Sequence[str]] = (),
+    growth_multiplier: float = 2.5,
+    test_path_patterns: Sequence[str] | None = None,
+) -> ConvergenceDecision:
+    """Halt open-ended review loops: tiered round caps plus non-test file-growth oscillation."""
+    risk = RiskLevel(risk_effective)
+    round_limit = 2 if risk in (RiskLevel.LOW, RiskLevel.MEDIUM) else 3
+    patterns = (
+        list(test_path_patterns)
+        if test_path_patterns is not None
+        else list(_DEFAULT_TEST_PATH_PATTERNS)
+    )
+
+    wave1: dict[str, int] = {}
+    for raw_path, count in (wave1_source_additions or {}).items():
+        path = _normalize_repo_path(str(raw_path))
+        if path:
+            wave1[path] = wave1.get(path, 0) + int(count)
+    current: dict[str, int] = {}
+    for raw_path, count in (current_source_additions or {}).items():
+        path = _normalize_repo_path(str(raw_path))
+        if path:
+            current[path] = current.get(path, 0) + int(count)
+    recent = [
+        {_normalize_repo_path(str(path)) for path in round_files if str(path).strip()}
+        for round_files in recent_rounds_high_files
+    ]
+
+    oscillating_files: list[str] = []
+    if len(recent) >= 2:
+        last_two = recent[-2:]
+        oscillating_files = sorted(
+            path
+            for path, wave1_add in wave1.items()
+            if wave1_add > 0
+            and current.get(path, 0) > wave1_add * growth_multiplier
+            and not path_matches_any(path, patterns)
+            and path in last_two[0]
+            and path in last_two[1]
+        )
+
+    if round_count >= round_limit:
+        low_medium = risk in (RiskLevel.LOW, RiskLevel.MEDIUM)
+        trigger: Literal[
+            "round_cap_low_medium", "round_cap_high_critical"
+        ] = "round_cap_low_medium" if low_medium else "round_cap_high_critical"
+        growth_note = (
+            f"; oscillating non-test files: {', '.join(oscillating_files)}"
+            if oscillating_files
+            else ""
+        )
+        return ConvergenceDecision(
+            should_halt=True,
+            trigger=trigger,
+            reason=(
+                f"review round cap reached ({round_count}/{round_limit}) "
+                f"for {risk.value} risk{growth_note}"
+            ),
+            round_count=round_count,
+            round_limit=round_limit,
+            oscillating_files=oscillating_files,
+            recommended_options=list(_CONVERGENCE_OPTIONS),
+        )
+    if oscillating_files:
+        return ConvergenceDecision(
+            should_halt=True,
+            trigger="file_growth_oscillation",
+            reason=(
+                "non-test source files exceeded "
+                f"{growth_multiplier:g}x their Wave-1 additions across the last two rounds: "
+                f"{', '.join(oscillating_files)}"
+            ),
+            round_count=round_count,
+            round_limit=round_limit,
+            oscillating_files=oscillating_files,
+            recommended_options=list(_CONVERGENCE_OPTIONS),
+        )
+    return ConvergenceDecision(
+        should_halt=False,
+        trigger="none",
+        reason=f"no convergence cap reached ({round_count}/{round_limit})",
+        round_count=round_count,
+        round_limit=round_limit,
+    )
 
 
 _TRUNCATED_MARKER = "... [truncated]"
@@ -937,6 +1093,9 @@ def check_delta_rereview_eligibility(
     delta_diff_text: str,
     prev_risk: RiskLevel,
     new_high_or_blocker_in_delta: bool = False,
+    project_root: Path | None = None,
+    prev_contract_spec_digest: str | None = None,
+    cur_contract_spec_digest: str | None = None,
 ) -> DeltaRereviewDecision:
     """Decide whether a narrow delta re-review is safe, or a full cumulative review is required."""
     normalized_delta_files = [_normalize_repo_path(path) for path in delta_files]
@@ -944,19 +1103,38 @@ def check_delta_rereview_eligibility(
     scan = evaluate_diff_ast_ratchet(
         current_risk=RiskLevel.LOW,
         diff_text=normalized_diff,
+        project_root=project_root,
         changed_files=normalized_delta_files,
     )
-    triggered = sorted({
-        event.trigger_id
-        for event in scan.events
-        if event.trigger_id in _HIGH_AST_TRIGGERS
-        and event.new_risk in (RiskLevel.HIGH.value, RiskLevel.CRITICAL.value)
-    })
+    # `matched_triggers` is authoritative even when the risk floor was already reached: a
+    # MEDIUM-targeted A7 or an A8 masked by an earlier HIGH floor emits no raising event, yet it
+    # must still block a narrow delta re-review.
+    triggered = sorted(
+        (
+            set(scan.matched_triggers)
+            | {event.trigger_id for event in scan.events}
+        )
+        & _HIGH_AST_TRIGGERS
+    )
 
     problems: list[str] = []
     if round_index != 1:
         problems.append(f"round_index={round_index} (only round 1 delta is allowed)")
-    if prev_spec_digest != cur_spec_digest:
+    spec_changed = prev_spec_digest != cur_spec_digest
+    contract_spec_changed = False
+    if prev_contract_spec_digest is not None or cur_contract_spec_digest is not None:
+        eff_prev_spec = (
+            prev_contract_spec_digest
+            if prev_contract_spec_digest is not None
+            else prev_spec_digest
+        )
+        eff_cur_spec = (
+            cur_contract_spec_digest
+            if cur_contract_spec_digest is not None
+            else cur_spec_digest
+        )
+        contract_spec_changed = eff_prev_spec != eff_cur_spec
+    if spec_changed or contract_spec_changed:
         problems.append("spec digest changed since the prior review")
     if not set(delta_files) <= set(prev_files):
         problems.append("delta touches files outside the previously reviewed set")
@@ -983,6 +1161,10 @@ def check_delta_rereview_eligibility(
     )
 
 
+def _compact_json(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+
+
 def build_delta_rereview_pack(
     *,
     prior_findings: Sequence[str],
@@ -990,6 +1172,22 @@ def build_delta_rereview_pack(
     cumulative_hunks: str | None,
     regression_proof: str,
     max_chars: int = 64_000,
+    run_id: str = "",
+    review_target: str = "",
+    diff_sha256: str = "",
+    spec_digest: str = "",
+    contract_spec_digest: str = "",
+    integration_state_id: str = "",
+    truncated: bool = False,
+    target_diff_files: Sequence[str] = (),
+    omitted_files: Sequence[str] = (),
+    p0_p1_omitted_files: Sequence[str] = (),
+    approved_checks: Mapping[str, str] | None = None,
+    approved_check_specs: Mapping[str, Mapping[str, str]] | None = None,
+    contract_sha256: str = "",
+    threat_model: str = "",
+    out_of_scope_assumptions: Sequence[str] = (),
+    accepted_risks: Sequence[str] = (),
 ) -> str:
     """Build a self-contained, author-sanitized stateless delta re-review pack."""
     findings_body = "\n".join(f"- {finding}" for finding in prior_findings) or "- *(none)*"
@@ -997,8 +1195,62 @@ def build_delta_rereview_pack(
     proof_text = _sanitize_text(regression_proof.strip()) or "(no regression proof supplied)"
     delta_text = _sanitize_text(delta_diff.strip()) or "(empty delta)"
 
+    has_metadata = bool(
+        review_target
+        or diff_sha256
+        or spec_digest
+        or contract_spec_digest
+        or integration_state_id
+        or contract_sha256
+        or approved_checks is not None
+        or approved_check_specs is not None
+        or truncated
+        or target_diff_files
+        or omitted_files
+        or p0_p1_omitted_files
+    )
+    metadata_lines: list[str] = []
+    if has_metadata:
+        metadata_lines = [
+            f"review_target: {review_target}",
+            f"diff_sha256: {diff_sha256}",
+            f"spec_digest: {spec_digest}",
+            f"contract_spec_digest: {contract_spec_digest}",
+            f"integration_state_id: {integration_state_id}",
+            f"truncated: {_compact_json(bool(truncated))}",
+            f"omitted_files: {_compact_json(list(omitted_files))}",
+            f"target_diff_files: {_compact_json(list(target_diff_files))}",
+            f"p0_p1_omitted_files: {_compact_json(list(p0_p1_omitted_files))}",
+            f"approved_checks: {_compact_json(dict(approved_checks or {}))}",
+            f"approved_check_specs: {_compact_json(dict(approved_check_specs or {}))}",
+            f"contract_sha256: {contract_sha256}",
+        ]
+
+    threat_lines: list[str] = []
+    if threat_model.strip():
+        threat_lines.append(_sanitize_text(threat_model.strip()))
+    if out_of_scope_assumptions:
+        threat_lines.append("Out-of-scope assumptions:")
+        threat_lines.extend(
+            f"- {_sanitize_text(str(item).strip())}" for item in out_of_scope_assumptions
+        )
+    if accepted_risks:
+        threat_lines.append("Accepted risks:")
+        threat_lines.extend(f"- {_sanitize_text(str(item).strip())}" for item in accepted_risks)
+    threat_section: list[str] = []
+    if threat_lines:
+        threat_section = [
+            "## Threat Model & Accepted Risk Scope",
+            "",
+            "Scope notes below never exempt a real high/blocker finding in the delta.",
+            "",
+            *threat_lines,
+            "",
+        ]
+
     essential = "\n".join([
         "# Delta Re-Review Pack (fresh stateless session)",
+        *metadata_lines,
         "",
         "## Prior Findings",
         findings_text,
@@ -1006,6 +1258,7 @@ def build_delta_rereview_pack(
         "## Red-to-Green Regression Proof",
         proof_text,
         "",
+        *threat_section,
         "## Delta Diff",
         "```diff",
         delta_text,
@@ -1053,6 +1306,7 @@ def build_delta_rereview_pack(
 
 
 __all__ = [
+    "ConvergenceDecision",
     "DeltaRereviewDecision",
     "EarlyStopDecision",
     "ReviewDispatchPlan",
@@ -1062,6 +1316,7 @@ __all__ = [
     "build_delta_rereview_pack",
     "check_delta_rereview_eligibility",
     "evaluate_early_stop",
+    "evaluate_review_convergence",
     "evaluate_review_evidence",
     "extract_cited_criterion_ids",
     "plan_review_dispatch",

@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
 from oh_bros.contracts import CheckKind, CheckMode
 from oh_bros.paths import load_yaml_file
+
+ThreatModel = Literal["local_trusted_host", "shared_host", "multi_tenant_untrusted"]
 
 DEFAULT_PROTECTED_PATHS = [
     "uv.lock",
@@ -81,16 +86,64 @@ class VerificationConfig(BaseModel):
     max_parallel_writers: int | None = None
 
 
+class ReviewContractConfig(BaseModel):
+    threat_model: ThreatModel = "local_trusted_host"
+    out_of_scope_assumptions: list[str] = Field(default_factory=list)
+
+
 class ProjectContract(BaseModel):
     version: int = 1
     hydration: HydrationConfig = Field(default_factory=HydrationConfig)
     verification: VerificationConfig = Field(default_factory=VerificationConfig)
+    review: ReviewContractConfig = Field(default_factory=ReviewContractConfig)
     env_files_copy_allowlist: list[str] = Field(default_factory=list)
     protected_paths: list[str] = Field(default_factory=lambda: list(DEFAULT_PROTECTED_PATHS))
     snapshot_exclude: list[str] = Field(default_factory=list)
     max_snapshot_bytes: int | None = None
     max_snapshot_files: int | None = None
     source_path: str | None = None
+
+
+def compute_review_policy_digest(
+    contract: ProjectContract,
+    adjudications: Sequence[Mapping[str, Any]] = (),
+) -> str:
+    """Return a stable digest binding the review threat model and adjudications.
+
+    An untouched local-trust contract intentionally hashes to the empty string so
+    existing projects keep their legacy ``spec_digest`` values byte-for-byte.
+    """
+    out_of_scope = sorted(
+        {
+            str(assumption).strip()
+            for assumption in contract.review.out_of_scope_assumptions
+            if str(assumption).strip()
+        }
+    )
+    adj_items = sorted(
+        (
+            str(adjudication.get("finding_key") or "").strip(),
+            str(adjudication.get("disposition") or "").strip().casefold(),
+            str(adjudication.get("rationale") or "").strip(),
+        )
+        for adjudication in adjudications
+        if isinstance(adjudication, Mapping)
+        and str(adjudication.get("finding_key") or "").strip()
+    )
+    if contract.review.threat_model == "local_trusted_host" and not out_of_scope and not adj_items:
+        return ""
+    payload = {
+        "threat_model": contract.review.threat_model,
+        "out_of_scope_assumptions": out_of_scope,
+        "adjudications": adj_items,
+    }
+    encoded = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()[:12]
 
 
 def load_project_contract(project_root: Path) -> ProjectContract:

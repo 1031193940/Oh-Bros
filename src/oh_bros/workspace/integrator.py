@@ -40,7 +40,7 @@ from oh_bros.quality.baseline import (
     effective_allowlist_env,
     tree_fingerprint,
 )
-from oh_bros.quality.blind_review import compute_spec_digest
+from oh_bros.quality.blind_review import compute_contract_sha256, compute_spec_digest
 from oh_bros.quality.verifier import (
     AffectedTestsPlan,
     VerificationSummary,
@@ -64,7 +64,11 @@ from oh_bros.workspace.isolation import (
     is_secret_filename,
     snapshot_directory_hashes,
 )
-from oh_bros.workspace.project_contract import ProjectContract, load_project_contract
+from oh_bros.workspace.project_contract import (
+    ProjectContract,
+    compute_review_policy_digest,
+    load_project_contract,
+)
 from oh_bros.workspace.scope_lock import path_matches_any, path_matches_pattern
 
 if sys.platform == "win32":
@@ -6117,6 +6121,10 @@ def _evaluate_release_gate(run: dict[str, Any], run_dir: Path, ledger: Ledger) -
     """Compute current verification proof, active failures, and independent review status for a run."""
     run_id, project_root = run["run_id"], Path(run["project_root"])
     contract = load_project_contract(project_root)
+    list_adjudications = getattr(ledger, "list_finding_adjudications", None)
+    adjudications = list_adjudications(run_id) if callable(list_adjudications) else []
+    current_policy_digest = compute_review_policy_digest(contract, adjudications)
+    current_contract_sha = compute_contract_sha256(project_root) or "none"
     tasks = ledger.list_tasks(run_id)
     merged_log_ids = {str(r["task_id"]) for r in ledger.list_integrations(run_id) if r.get("status") == "merged"}
     active_failures: list[str] = []
@@ -6349,11 +6357,15 @@ def _evaluate_release_gate(run: dict[str, Any], run_dir: Path, ledger: Ledger) -
                 obs = json.loads(t["result_json"]).get("observed")
             except (TypeError, ValueError, AttributeError):
                 continue
+            if not isinstance(obs, dict):
+                continue
+            obs_contract_sha = str(obs.get("contract_sha256") or "")
             if (
-                not isinstance(obs, dict)
-                or obs.get("review_target") != "integration"
+                obs.get("review_target") != "integration"
                 or obs.get("integration_state_id") != state_id
                 or obs.get("spec_digest") != spec_digest
+                or str(obs.get("review_policy_digest") or "") != current_policy_digest
+                or (obs_contract_sha and obs_contract_sha != current_contract_sha)
             ):
                 continue
             task_fam = str(t.get("family") or "").strip().casefold()
@@ -6392,6 +6404,8 @@ def _evaluate_release_gate(run: dict[str, Any], run_dir: Path, ledger: Ledger) -
     return {
         "state_id": state_id,
         "spec_digest": spec_digest,
+        "review_policy_digest": current_policy_digest,
+        "contract_sha256": current_contract_sha,
         "effective_checks": [ac.id for ac in effective_checks],
         "active_failures": active_failures,
         "strict": strict,
