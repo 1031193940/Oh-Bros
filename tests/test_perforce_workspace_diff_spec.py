@@ -755,6 +755,25 @@ def test_unified_diff_hunk_counts_and_confirmed_p4_fail_closed(tmp_path, monkeyp
     assert hooks_cmd._discover_p4_dirty_core_files(root) == ([], True)
 
 
+def test_relative_hint_snapshot_escape_and_unmapped_secret_move(tmp_path, monkeypatch, p4_env):
+    root = _proj(tmp_path, hint=False)
+    sub = root / "src"
+    _write(root, ".p4config", "P4CLIENT=cli\n")
+    monkeypatch.chdir(sub)
+    assert has_p4_workspace_hint(Path("."))
+    _write(tmp_path / "outside", "leak.py", "LEAK = 1\n")
+    seen = _spy(monkeypatch)
+    assert _list_visible_snapshot_files(root, ["../outside"]) == set()
+    assert not _hit(seen, tmp_path, "outside")
+    _write(root, "src/stolen.py", "STOLEN = 1\n")
+    fake = FakeP4(root)
+    fake.bind("src/stolen.py")
+    fake.opened = _opened("src/stolen.py", "move/add", have=None, moved="//depot/.env")
+    _install(monkeypatch, fake)
+    text, names = _workspace_diff_p4(root, None, info=P4WorkspaceInfo(True, root, "cli"))
+    assert "src/stolen.py" not in names and "STOLEN" not in text
+
+
 def test_final_fix_containment_print_hooks_and_section_regressions(tmp_path, monkeypatch, p4_env):
     root = _proj(tmp_path)
     client, outside = tmp_path / "client", tmp_path / "outside"

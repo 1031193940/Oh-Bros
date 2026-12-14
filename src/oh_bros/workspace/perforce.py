@@ -143,6 +143,10 @@ def safe_p4_rel_path(project_root: Path, project_resolved: Path, candidate_local
 
 def _has_ancestor(start: Path, names: Sequence[str]) -> bool:
     try:
+        start = Path(os.path.realpath(start))
+    except OSError:
+        start = Path(os.path.abspath(start))
+    try:
         cur = start if start.is_dir() else start.parent
     except OSError:
         cur = start

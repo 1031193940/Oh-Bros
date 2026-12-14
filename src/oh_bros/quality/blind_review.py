@@ -1328,10 +1328,18 @@ def _workspace_diff_p4(
         if new_entry is not None:
             consumed.add(id(new_entry))
         consumed.add(id(entry))
+        def _spec_secret(spec: str | None) -> bool:
+            if not spec:
+                return False
+            return is_secret_filename(spec.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1])
+
+        secret_unmapped = old_rel is None and (
+            _spec_secret(entry.moved_file) or _spec_secret(partner.moved_file if partner is not None else None)
+        )
         if old_rel and new_rel:
             if _visible(old_rel, None) and _p4_rel_ok(new_rel, paths) and old_rel.split("/", 1)[0] not in _SKIP_DIRS:
                 items.append(("rename", new_rel, new_entry or entry, old_rel, new_rel))
-        elif new_rel and _p4_rel_ok(new_rel, paths):
+        elif new_rel and _p4_rel_ok(new_rel, paths) and not secret_unmapped:
             items.append(("add", new_rel, new_entry or entry, None, new_rel))
         elif old_rel and _p4_rel_ok(old_rel, paths):
             items.append(("delete", old_rel, old_entry or entry, old_rel, None))
@@ -1351,6 +1359,10 @@ def _workspace_diff_p4(
         elif action in {"edit", "integrate"}:
             items.append((action, rel, entry, rel, rel))
         elif action in {"move/add", "move/delete"}:
+            if action == "move/add" and entry.moved_file and is_secret_filename(
+                entry.moved_file.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+            ):
+                continue
             items.append(("add" if action == "move/add" else "delete", rel, entry, rel if action == "move/delete" else None, rel if action == "move/add" else None))
 
     extra: list[str] = []
@@ -1457,11 +1469,18 @@ def _list_visible_snapshot_files(
         return True
 
     def walk_from(start: Path) -> None:
+        try:
+            start.resolve().relative_to(root_resolved)
+        except (OSError, ValueError):
+            return
         for dirpath, dirnames, filenames in os.walk(start, followlinks=False):
             if time.monotonic() > deadline or len(found) >= max_files:
                 return
             dp = Path(dirpath)
-            rel_dir = "" if dp == root else dp.relative_to(root).as_posix()
+            try:
+                rel_dir = "" if dp == root else dp.relative_to(root).as_posix()
+            except ValueError:
+                continue
             dirnames[:] = [
                 d for d in sorted(dirnames)
                 if d not in _SKIP_DIRS and d.lower() not in _SKIP_DIRS_LOWER and not _is_link_fail_closed(dp / d)
@@ -1474,15 +1493,31 @@ def _list_visible_snapshot_files(
     concrete = paths is not None and bool(paths) and all(not _p4_is_glob_path(p) for p in paths)
     if concrete and paths is not None:
         for raw in paths:
-            rel = _normalize_target_path(raw)
-            if not rel:
+            raw_text = str(raw).strip().replace("\\", "/")
+            if raw_text.startswith("/") or (len(raw_text) >= 2 and raw_text[1] == ":"):
                 continue
-            full = root.joinpath(*rel.split("/"))
+            rel = _normalize_target_path(raw)
+            parts = rel.split("/") if rel else []
+            if not rel or any(part in ("", ".", "..") for part in parts):
+                continue
+            full = root.joinpath(*parts)
+            try:
+                full.resolve().relative_to(root_resolved)
+            except (OSError, ValueError):
+                continue
+            cur, blocked = root, False
+            for part in parts:
+                cur = cur / part
+                if _is_link_fail_closed(cur):
+                    blocked = True
+                    break
+            if blocked or _is_link_fail_closed(full):
+                continue
             try:
                 mode = os.lstat(full).st_mode
             except OSError:
                 continue
-            if stat.S_ISDIR(mode) and not _is_link_fail_closed(full):
+            if stat.S_ISDIR(mode):
                 walk_from(full)
             elif stat.S_ISREG(mode):
                 consider(rel, full)
