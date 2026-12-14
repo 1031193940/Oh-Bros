@@ -12,6 +12,7 @@ import shlex
 import stat
 import subprocess
 import sys
+import time
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
@@ -21,7 +22,12 @@ from pydantic import BaseModel, Field
 
 from oh_bros.contracts import AcceptanceCriterion, TaskBrief
 from oh_bros.storage.artifacts import write_text_atomic
-from oh_bros.workspace.isolation import _run_git, is_reparse_or_symlink, is_secret_filename
+from oh_bros.workspace.isolation import (
+    _dir_could_match_paths,
+    _run_git,
+    is_reparse_or_symlink,
+    is_secret_filename,
+)
 from oh_bros.workspace.project_contract import ProjectContract
 from oh_bros.workspace.scope_lock import normalize_pattern, path_matches_any, path_matches_pattern
 
@@ -33,7 +39,10 @@ _CALLER_SUFFIXES = frozenset({
     ".py", ".ts", ".tsx", ".js", ".jsx", ".go", ".rs", ".java", ".c", ".cpp", ".h", ".cs", ".rb", ".php",
 })
 _MAX_SCAN_FILES = 2000
+_MAX_WALK_ENTRIES = 30_000
+_MAX_WALK_TIMEOUT_S = 2.0
 _MAX_FILE_BYTES = 512 * 1024
+_WHOLE_REPO_GLOBS = frozenset({"*", "**", "**/*"})
 _MAX_CALLERS_PER_SYMBOL = 25
 _MAX_TOTAL_CALLERS = 120
 _JS_EXPORT_RE = re.compile(
@@ -112,18 +121,58 @@ def _safe_entry(work_dir: Path, work_resolved: Path, rel: str, *, expect_dir: bo
     return cur
 
 
-def _safe_walk_files(work_dir: Path, work_resolved: Path, *, max_files: int = _MAX_SCAN_FILES) -> list[str]:
+def _safe_walk_files(
+    work_dir: Path,
+    work_resolved: Path,
+    *,
+    max_files: int = _MAX_SCAN_FILES,
+    max_entries: int = _MAX_WALK_ENTRIES,
+    timeout_s: float = _MAX_WALK_TIMEOUT_S,
+    patterns: Sequence[str] | None = None,
+    walk_root: Path | None = None,
+) -> list[str]:
     """Walk `work_dir` safely without following symlinks/junctions, skipping ignored dirs & secrets."""
     found: list[str] = []
-    if not work_dir.is_dir():
+    root = walk_root if walk_root is not None else work_dir
+    if not root.is_dir():
         return found
-    for dirpath, dirnames, filenames in os.walk(work_dir, followlinks=False):
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
+    entry_cap = max(0, int(max_entries))
+    entries_seen = 0
+    prune_patterns = [str(p) for p in (patterns or ()) if str(p).strip()]
+    prune = bool(prune_patterns) and not any(
+        normalize_pattern(p) in _WHOLE_REPO_GLOBS for p in prune_patterns
+    )
+
+    def _budget_exhausted() -> bool:
+        return entries_seen >= entry_cap or time.monotonic() >= deadline
+
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        if _budget_exhausted():
+            return sorted(found)
         dp = Path(dirpath)
-        dirnames[:] = [
-            d for d in sorted(dirnames)
-            if not _is_ignored_or_secret((d,)) and not is_reparse_or_symlink(dp / d)
-        ]
+        try:
+            rel_dir = "" if dp == work_dir else dp.relative_to(work_dir).as_posix()
+        except ValueError:
+            dirnames[:] = []
+            continue
+        kept: list[str] = []
+        for d in sorted(dirnames):
+            entries_seen += 1
+            if _budget_exhausted():
+                dirnames[:] = []
+                return sorted(found)
+            if _is_ignored_or_secret((d,)) or is_reparse_or_symlink(dp / d):
+                continue
+            child = d if not rel_dir else f"{rel_dir}/{d}"
+            if prune and not _dir_could_match_paths(child, prune_patterns):
+                continue
+            kept.append(d)
+        dirnames[:] = kept
         for fname in sorted(filenames):
+            entries_seen += 1
+            if _budget_exhausted():
+                return sorted(found)
             if is_secret_filename(fname):
                 continue
             full = dp / fname
@@ -136,6 +185,8 @@ def _safe_walk_files(work_dir: Path, work_resolved: Path, *, max_files: int = _M
                 rel = full.relative_to(work_dir).as_posix()
             except (OSError, ValueError):
                 continue
+            if prune and not path_matches_any(rel, prune_patterns):
+                continue
             if not _is_ignored_or_secret(rel.split("/")):
                 found.append(rel)
                 if len(found) >= max_files:
@@ -147,25 +198,37 @@ def _resolve_patterns(
     work_dir: Path, work_resolved: Path, patterns: Sequence[str], walk_cache: list[str] | None,
 ) -> tuple[list[str], list[str] | None]:
     matched: set[str] = set()
+    glob_pats: list[str] = []
     for raw in patterns:
         pat = str(raw).replace("\\", "/").strip()
         if not pat:
             continue
         if any(ch in pat for ch in ("*", "?", "[")):
-            if walk_cache is None:
-                walk_cache = _safe_walk_files(work_dir, work_resolved)
-            matched.update(rel for rel in walk_cache if path_matches_pattern(rel, pat))
+            glob_pats.append(pat)
             continue
         norm = _normalize_rel(pat)
         if norm is None:
             continue
         if _safe_entry(work_dir, work_resolved, norm) is not None:
             matched.add(norm)
-        elif _safe_entry(work_dir, work_resolved, norm, expect_dir=True) is not None:
-            if walk_cache is None:
-                walk_cache = _safe_walk_files(work_dir, work_resolved)
-            prefix = norm + "/"
-            matched.update(rel for rel in walk_cache if rel.startswith(prefix))
+            continue
+        dir_entry = _safe_entry(work_dir, work_resolved, norm, expect_dir=True)
+        if dir_entry is not None:
+            matched.update(_safe_walk_files(work_dir, work_resolved, walk_root=dir_entry))
+    if glob_pats:
+        unbounded = any(normalize_pattern(p) in _WHOLE_REPO_GLOBS for p in glob_pats)
+        if walk_cache is None:
+            walked = _safe_walk_files(
+                work_dir,
+                work_resolved,
+                patterns=None if unbounded else glob_pats,
+            )
+            if unbounded:
+                walk_cache = walked
+        else:
+            walked = walk_cache
+        for pat in glob_pats:
+            matched.update(rel for rel in walked if path_matches_pattern(rel, pat))
     return sorted(matched), walk_cache
 
 

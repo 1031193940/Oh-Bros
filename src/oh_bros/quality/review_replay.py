@@ -59,8 +59,10 @@ from oh_bros.quality.verifier import (
 )
 from oh_bros.storage.sqlite_ledger import Ledger
 from oh_bros.workspace.isolation import (
+    WorkspaceSnapshotError,
     _run_git,
     is_reparse_or_symlink,
+    preflight_snapshot_budget,
     snapshot_directory_hashes,
 )
 from oh_bros.workspace.project_contract import (
@@ -765,14 +767,15 @@ def _live_snapshot_task_diff_sha256(
         def _tracked(rel: str) -> bool:
             return rel.split("/", 1)[0] not in _SKIP_DIRS and _visible(rel, effective_paths)
 
+        hash_paths = effective_paths if effective_paths else None
         before = {
             rel: digest
-            for rel, digest in snapshot_directory_hashes(baseline).items()
+            for rel, digest in snapshot_directory_hashes(baseline, paths=hash_paths).items()
             if _tracked(rel)
         }
         after = {
             rel: digest
-            for rel, digest in snapshot_directory_hashes(worktree).items()
+            for rel, digest in snapshot_directory_hashes(worktree, paths=hash_paths).items()
             if _tracked(rel)
         }
         names = sorted(rel for rel in before.keys() | after.keys() if before.get(rel) != after.get(rel))
@@ -1102,6 +1105,15 @@ def _materialize_isolated_workspace(project_root: Path) -> Path:
     root = Path(project_root)
     destination = Path(tempfile.mkdtemp(prefix="ohbros-review-replay-"))
     try:
+        contract = load_project_contract(root)
+        preflight_snapshot_budget(
+            root,
+            destination.parent,
+            extra_excludes=contract.snapshot_exclude,
+            max_bytes=contract.max_snapshot_bytes,
+            max_files=contract.max_snapshot_files,
+            copies=1,
+        )
         for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
             current = Path(dirpath)
             rel_dir = current.relative_to(root)
@@ -1622,8 +1634,16 @@ def replay_cited_frozen_checks(
                 for criterion_id in requested
             ]
         try:
+            preflight_snapshot_budget(
+                project_root,
+                Path(tempfile.gettempdir()),
+                extra_excludes=contract.snapshot_exclude,
+                max_bytes=contract.max_snapshot_bytes,
+                max_files=contract.max_snapshot_files,
+                copies=1,
+            )
             isolated_workspace = _materialize_isolated_workspace(project_root)
-        except (OSError, ValueError) as exc:
+        except (WorkspaceSnapshotError, OSError, ValueError) as exc:
             return [
                 _receipt(
                     criterion_id,
