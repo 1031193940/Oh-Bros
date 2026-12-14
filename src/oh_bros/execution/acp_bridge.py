@@ -1459,7 +1459,12 @@ class ACPClientSession:
             tracker is not None and tracker.should_deny_new_permission()
         )
         if budget_deny:
-            if tracker is not None and tracker.is_draining():
+            if tracker is not None and tracker.deny_all_tools:
+                tracker.mark_live_abort("wrapup_tool_violation")
+                self._tool_budget_aborted = True
+                self._tool_budget_reason = "wrapup_tool_violation"
+                self._tool_budget_detail = tracker.format_abort_detail(tracker.role or "worker")
+            elif tracker is not None and tracker.is_draining():
                 tracker.mark_live_abort("tool_started_while_draining")
                 self._tool_budget_aborted = True
                 self._tool_budget_reason = "tool_started_while_draining"
@@ -1784,10 +1789,6 @@ class ACPClientSession:
                                 self._tracker.update_liveness(diag)
                     else:
                         last_sample_at = None
-                with self._wd_lock:
-                    hit, reason = self._watchdog.check()
-                if hit:
-                    return None, f"watchdog:{reason}"
                 if not self._budget_cancelling:
                     if self._tool_budget_aborted:
                         return None, "tool_budget"
@@ -1810,6 +1811,10 @@ class ACPClientSession:
                                 budget_tracker.role or "worker"
                             )
                             return None, "tool_budget"
+                with self._wd_lock:
+                    hit, reason = self._watchdog.check()
+                if hit:
+                    return None, f"watchdog:{reason}"
             else:
                 if not ignore_lease_lost and self._lease_lost.is_set():
                     return None, "lease_lost"
@@ -2453,7 +2458,7 @@ class ACPClientSession:
                         "method": "session/cancel",
                         "params": {"sessionId": self._session_id},
                     })
-                    self._wait_rpc_response(
+                    cancel_resp, cancel_status = self._wait_rpc_response(
                         prompt_req_id,
                         timeout_s=_CANCEL_GRACE_S,
                         track_turn=True,
@@ -2463,6 +2468,28 @@ class ACPClientSession:
                         ignore_lease_lost=True,
                         abort_on_stdin_backpressure=True,
                     )
+                    # The cancelled turn may still bill tokens in its grace response; preserve
+                    # usage without ever clearing the locked tool-budget abort classification.
+                    if cancel_status == "ok" and isinstance(cancel_resp, dict):
+                        cancel_result = cancel_resp.get("result")
+                        if isinstance(cancel_result, dict):
+                            cancel_usage = cancel_result.get("usage")
+                            if isinstance(cancel_usage, dict):
+                                cancel_in = _extract_int_usage(
+                                    cancel_usage, "inputTokens", "input_tokens"
+                                )
+                                cancel_out = _extract_int_usage(
+                                    cancel_usage, "outputTokens", "output_tokens"
+                                )
+                                cancel_cost = _extract_float_usage(
+                                    cancel_usage, "costUsd", "cost_usd"
+                                )
+                                if cancel_in is not None:
+                                    self._input_tokens = cancel_in
+                                if cancel_out is not None:
+                                    self._output_tokens = cancel_out
+                                if cancel_cost is not None:
+                                    self._cost_usd = cancel_cost
                 if result_sid:
                     mp = self._mp
                     if (

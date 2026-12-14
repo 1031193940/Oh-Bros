@@ -104,6 +104,74 @@ def test_kimi_synthetic_prompt_read_is_exempted_once():
     assert (tracker.raw_calls, tracker.work_quarters) == (1, 4)
 
 
+def test_kimi_prompt_read_exemption_is_scoped_to_the_exact_synthetic_path():
+    tracker = ToolBudgetTracker(_plan())
+    tracker.seed_initial_prompt(
+        "x" * 13_000,
+        adapter_kind="kimi-code",
+        kimi_prompt_file="/tmp/attempt/prompt_in/task_prompt.md",
+    )
+    unrelated = _read(
+        "docs",
+        raw={"function": {"name": "read", "arguments": '{"path":"docs/task_prompt.md"}'}},
+    )
+    tracker.observe_frame(unrelated, adapter_kind="kimi-code")
+    assert (tracker.raw_calls, tracker.kimi_prompt_read_exempted) == (1, False)
+    tracker.begin_round()
+    exact = _read(
+        "exact",
+        raw={
+            "function": {
+                "name": "read",
+                "arguments": '{"path":"/tmp/attempt/prompt_in/task_prompt.md"}',
+            }
+        },
+    )
+    tracker.observe_frame(exact, adapter_kind="kimi-code")
+    assert (tracker.raw_calls, tracker.kimi_prompt_read_exempted) == (1, True)
+
+
+def test_kimi_prompt_file_alone_never_arms_the_exemption():
+    tracker = ToolBudgetTracker(_plan())
+    tracker.seed_initial_prompt(
+        "short prompt",
+        adapter_kind="codex",
+        kimi_prompt_file="/tmp/attempt/prompt_in/task_prompt.md",
+    )
+    tracker.observe_frame(
+        _read(
+            "p",
+            raw={"function": {"name": "read", "arguments": '{"path":"prompt_in/task_prompt.md"}'}},
+        ),
+        adapter_kind="codex",
+    )
+    assert tracker.raw_calls == 1 and not tracker.kimi_prompt_read_exempted
+
+
+def test_wrapup_fence_denies_all_tools_and_aborts_on_any_tool_start():
+    tracker = ToolBudgetTracker(_plan("strict", strict=1), deny_all_tools=True)
+    assert tracker.raw_calls == 0 and tracker.phase == "running"
+    assert tracker.should_deny_new_permission()
+    decision = tracker.observe_frame(_read("synthetic"), now=0)
+    assert (decision.phase, decision.reason) == ("abort", "wrapup_tool_violation")
+    assert tracker.live_aborted and tracker.abort_event.is_set()
+    assert tracker.raw_calls == 0
+
+
+def test_begin_round_clears_dedup_state_without_losing_cumulative_counters():
+    tracker = ToolBudgetTracker(_plan())
+    tracker.seed_initial_prompt("prompt")
+    tracker.observe_frame(_read("same"), now=0)
+    tracker.observe_frame([_event("tool_end", call_id="same", text="done")], now=1)
+    assert (tracker.raw_calls, tracker.work_quarters) == (1, 4)
+    tracker.begin_round()
+    assert not tracker.seen_call_ids and not tracker.active_read_calls
+    assert tracker.active_batch_read_count == 0
+    tracker.observe_frame(_read("same"), now=2)
+    assert (tracker.raw_calls, tracker.work_quarters) == (2, 8)
+    assert tracker.visible_history_bytes >= len("prompt")
+
+
 def test_adaptive_raw_soft_drain_and_tool_start_rejection():
     raw = ToolBudgetTracker(_plan(base=4, step=4, work=16, raw=8))
     decision = raw.observe_frame([_event("tool_start", tool_name="shell", call_id=f"s{i}") for i in range(8)])

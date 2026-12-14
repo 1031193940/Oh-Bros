@@ -344,10 +344,12 @@ class ToolBudgetTracker:
     """Thread-safe live/replay tracker for one worker turn."""
     def __init__(
         self, plan: ToolBudgetPlan, abort_event: threading.Event | None = None, role: str = "",
+        deny_all_tools: bool = False,
     ) -> None:
         self.plan = plan
         self.role = role
         self.abort_event = abort_event if abort_event is not None else threading.Event()
+        self.deny_all_tools = bool(deny_all_tools)
         self._lock = threading.Lock()
         self.raw_calls = self.work_quarters = self.visible_history_bytes = self.extra_replay_quarter_bytes = 0
         self.seen_call_ids: set[str] = set()
@@ -371,9 +373,7 @@ class ToolBudgetTracker:
             self.adapter_kind = adapter_kind
             self.visible_history_bytes = len(prompt_text.encode("utf-8", errors="ignore"))
             self._kimi_prompt_file = kimi_prompt_file
-            self._kimi_prompt_armed = bool(kimi_prompt_file) or (
-                "kimi" in adapter_kind.lower() and len(prompt_text) > 12_000
-            )
+            self._kimi_prompt_armed = "kimi" in adapter_kind.lower() and len(prompt_text) > 12_000
 
     def _add_history_locked(self, text: str | None) -> None:
         if text:
@@ -399,13 +399,14 @@ class ToolBudgetTracker:
         if not self._kimi_prompt_armed or self.kimi_prompt_read_exempted or tool_name != "read":
             return False
         haystack = f"{event.text or ''} {event.raw or ''}".replace("\\", "/")
-        if "task_prompt.md" in haystack:
-            return True
-        if self._kimi_prompt_file:
-            normalized = self._kimi_prompt_file.replace("\\", "/")
-            basename = normalized.rsplit("/", 1)[-1]
-            return normalized in haystack or (bool(basename) and basename in haystack)
-        return False
+        # Match only the synthetic prompt file itself.  A bare `task_prompt.md` match would
+        # exempt an unrelated repository file such as `docs/task_prompt.md` from the budget.
+        candidate = (
+            self._kimi_prompt_file.replace("\\", "/")
+            if self._kimi_prompt_file
+            else "prompt_in/task_prompt.md"
+        )
+        return bool(candidate) and candidate in haystack
 
     def _abort_locked(self, reason: str) -> None:
         if not self.plan.enabled or self.phase == "abort":
@@ -476,6 +477,11 @@ class ToolBudgetTracker:
             for event in events:
                 kind = str(event.kind or "").strip().lower()
                 if kind == "tool_start":
+                    if self.deny_all_tools:
+                        # Wrap-up fence: even a pre-tool-call permission request or an
+                        # uncharged synthetic read must lock a tool-free wrap-up turn.
+                        self._abort_locked("wrapup_tool_violation")
+                        continue
                     name = str(event.tool_name or "").strip().lower()
                     call_id = str(event.call_id).strip() if event.call_id else ""
                     if call_id and call_id in self.seen_call_ids:
@@ -579,7 +585,16 @@ class ToolBudgetTracker:
 
     def should_deny_new_permission(self) -> bool:
         with self._lock:
+            if self.deny_all_tools:
+                return True
             return self.phase in ("draining", "abort")
+
+    def begin_round(self) -> None:
+        """Start a new spawn round while preserving all cumulative budget counters."""
+        with self._lock:
+            self.seen_call_ids.clear()
+            self.active_read_calls.clear()
+            self.active_batch_read_count = 0
 
     def mark_live_abort(self, reason: str) -> None:
         with self._lock:

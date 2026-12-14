@@ -243,6 +243,15 @@ class _TrackerStub:
         pass
 
 
+class _DeadHangWatchdog(runner.ActivityWatchdog):
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.verdict = "dead_tool_hang"
+
+    def check(self) -> tuple[bool, str]:
+        return False, ""
+
+
 class _BatchAdapter:
     def __init__(self, batches: list[list[NormalizedEvent]]) -> None:
         self._batches = iter(batches)
@@ -488,6 +497,119 @@ def test_readonly_cli_wrapup_success_lands_needs_decision(
     assert WRAPUP_MARKER in report_text and WRAPUP_NOTE.strip() in report_text
 
 
+def test_readonly_wrapup_acquires_and_releases_a_channel_lease(
+    lab: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from oh_bros.storage.sqlite_ledger import Ledger
+
+    real_wait = runner._wait_for_channel_lease
+    real_release = Ledger.release_lease
+    wait_calls: list[dict[str, Any]] = []
+    slots: list[str | None] = []
+    released: list[str] = []
+
+    def spy_wait(*args: Any, **kwargs: Any) -> tuple[str | None, float]:
+        wait_calls.append(dict(kwargs))
+        slot, waited = real_wait(*args, **kwargs)
+        slots.append(slot)
+        return slot, waited
+
+    def spy_release(self: Any, slot: str) -> None:
+        released.append(slot)
+        real_release(self, slot)
+
+    monkeypatch.setattr(runner, "_wait_for_channel_lease", spy_wait)
+    monkeypatch.setattr(Ledger, "release_lease", spy_release)
+
+    def handler(*, prompt_text: str, **_: Any) -> str:
+        if "TOOL BUDGET EXHAUSTED" in prompt_text:
+            return (
+                _print_json({"type": "thread.started", "thread_id": "sid-wrapup-lease"})
+                + _print_json(
+                    {"type": "item.completed", "item": {"type": "agent_message", "text": _report()}}
+                )
+            )
+        return (
+            _print_json({"type": "thread.started", "thread_id": "sid-wrapup-lease"})
+            + _print_json(
+                {"type": "item.completed", "item": {"type": "agent_message", "text": "raw notes"}}
+            )
+            + _print_json(
+                {"type": "item.started", "item": {"type": "command_execution", "id": "call-0"}}
+            )
+            + "time.sleep(20)\n"
+        )
+
+    calls = _install_scripted_invocation(lab, monkeypatch, handler)
+    tid = phase1.task(
+        lab,
+        "wrapup-channel-lease",
+        role="explore",
+        files=["core.py"],
+        max_tool_calls=1,
+        timeout_s=300,
+    )
+    result = lab.runner.execute_task(tid, paths=lab.paths)
+    assert len(calls) == 2
+    assert len(wait_calls) == 2
+    assert wait_calls[1]["timeout_s"] <= 45.0
+    assert slots[1] is not None and slots[1] in released
+    assert result.state == TaskState.NEEDS_DECISION
+    assert result.observed.tool_budget is not None
+    assert result.observed.tool_budget.wrapup_completed is True
+
+
+def test_readonly_wrapup_skips_spawn_when_channel_lease_is_unavailable(
+    lab: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_wait = runner._wait_for_channel_lease
+    wait_calls: list[dict[str, Any]] = []
+
+    def spy_wait(*args: Any, **kwargs: Any) -> tuple[str | None, float]:
+        wait_calls.append(dict(kwargs))
+        if len(wait_calls) == 1:
+            return real_wait(*args, **kwargs)
+        return None, 0.4
+
+    monkeypatch.setattr(runner, "_wait_for_channel_lease", spy_wait)
+
+    def handler(*, prompt_text: str, **_: Any) -> str:
+        if "TOOL BUDGET EXHAUSTED" in prompt_text:
+            return _print_json(
+                {"type": "item.completed", "item": {"type": "agent_message", "text": _report()}}
+            )
+        return (
+            _print_json({"type": "thread.started", "thread_id": "sid-wrapup-no-lease"})
+            + _print_json(
+                {"type": "item.completed", "item": {"type": "agent_message", "text": "raw notes"}}
+            )
+            + _print_json(
+                {"type": "item.started", "item": {"type": "command_execution", "id": "call-0"}}
+            )
+            + "time.sleep(20)\n"
+        )
+
+    calls = _install_scripted_invocation(lab, monkeypatch, handler)
+    tid = phase1.task(
+        lab,
+        "wrapup-no-channel-lease",
+        role="explore",
+        files=["core.py"],
+        max_tool_calls=1,
+        timeout_s=300,
+    )
+    result = lab.runner.execute_task(tid, paths=lab.paths)
+    assert len(calls) == 1
+    assert len(wait_calls) == 2
+    assert wait_calls[1]["timeout_s"] <= 45.0
+    assert result.state == TaskState.INTERRUPTED
+    assert result.observed.failure_kind == FailureKind.TIMEOUT
+    assert result.observed.queue_waited_s >= 0.4
+    assert result.observed.tool_budget is not None
+    assert result.observed.tool_budget.wrapup_attempted is True
+    assert result.observed.tool_budget.wrapup_completed is False
+
+
 def test_kimi_readonly_acp_wrapup_stays_acp_and_accumulates_usage(
     lab: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -511,6 +633,7 @@ def test_kimi_readonly_acp_wrapup_stays_acp_and_accumulates_usage(
         fence = kwargs["budget_tracker"]
         assert isinstance(fence, ToolBudgetTracker)
         assert fence.plan.mode == "strict" and fence.plan.strict_limit == 1
+        assert fence.deny_all_tools is True
         report = _report("done", f"{WRAPUP_MARKER} acp")
         result = ACPTurnResult(
             exit_code=0,
@@ -718,6 +841,67 @@ def test_selfcheck_still_running_on_budget_abort_fast_joins_and_stays_interrupte
     assert result.observed.tool_budget.requires_budget_decision is True
 
 
+def test_lease_lost_during_budget_abort_selfcheck_join_returns_cancelled(
+    lab: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _seed_kimi(lab)
+    started = threading.Event()
+    release = threading.Event()
+
+    def fake_poll(self: Any, **_kwargs: Any) -> dict[str, Any] | None:
+        started.set()
+        release.wait(timeout=20.0)
+        return None
+
+    monkeypatch.setattr(runner.SelfCheckPortal, "poll_and_run", fake_poll)
+    monkeypatch.setattr(runner, "spawn_managed_process", lambda *_a, **_kw: pytest.fail("no CLI"))
+    timer: threading.Timer | None = None
+
+    def first(kwargs: dict[str, Any]) -> ACPTurnResult:
+        nonlocal timer
+        attempt_dir = kwargs["attempt_dir"]
+        (attempt_dir / SELFCHECK_REQUEST_NAME).touch()
+        on_poll_tick = kwargs.get("on_poll_tick")
+        assert on_poll_tick is not None
+        on_poll_tick()
+        assert started.wait(timeout=10.0)
+        # Fire the lease loss AFTER returning into the runner's budget-abort selfcheck join,
+        # not before the ordinary post-exec lease check.
+        timer = threading.Timer(2.0, kwargs["lease_lost"].set)
+        timer.start()
+        return _acp_budget_abort(
+            kwargs["budget_tracker"],
+            session_id="sid-lease-selfcheck",
+            final_text="",
+            detail="tool_call_budget_exceeded: selfcheck lease race",
+        )
+
+    calls = _install_fake_acp(monkeypatch, [first])
+    tid = phase1.task(
+        lab,
+        "budget-selfcheck-lease",
+        agent="kimi-code",
+        access="write",
+        write_scope=["core.py"],
+        acceptance_criteria=[phase1.criterion("live")],
+        timeout_s=120,
+    )
+    try:
+        result = lab.runner.execute_task(tid, paths=lab.paths)
+    finally:
+        release.set()
+        if timer is not None:
+            timer.cancel()
+    assert len(calls) == 1
+    assert result.state == TaskState.INTERRUPTED
+    assert result.observed.failure_kind == FailureKind.CANCELLED
+    assert result.observed.failure_detail == (
+        "Concurrency lease lost before post-exec verification; attempt aborted."
+    )
+    assert result.observed.tool_budget is not None
+    assert result.observed.tool_budget.live_aborted is True
+
+
 def test_auto_resume_is_skipped_on_tool_budget_abort(
     lab: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -757,6 +941,136 @@ def test_auto_resume_is_skipped_on_tool_budget_abort(
     assert result.observed.tool_budget is not None
     assert result.observed.tool_budget.live_aborted is True
     assert result.observed.tool_budget.requires_budget_decision is True
+
+
+def test_auto_resume_is_skipped_when_remaining_work_units_below_eight(
+    lab: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(runner, "ActivityWatchdog", _DeadHangWatchdog)
+
+    def handler(*, prompt_text: str, **_: Any) -> str:
+        return (
+            _print_json({"type": "thread.started", "thread_id": "sid-low-auto"})
+            + _print_json(
+                {"type": "item.completed", "item": {"type": "agent_message", "text": _report()}}
+            )
+            + _print_json(
+                {"type": "item.started", "item": {"type": "command_execution", "id": "call-0"}}
+            )
+        )
+
+    calls = _install_scripted_invocation(lab, monkeypatch, handler)
+    tid = phase1.task(
+        lab,
+        "no-auto-resume-low-budget",
+        role="explore",
+        files=["core.py"],
+        max_tool_calls=5,
+        timeout_s=300,
+    )
+    result = lab.runner.execute_task(tid, paths=lab.paths)
+    assert len(calls) == 1
+    assert all("Previous tool call stalled" not in call["prompt"] for call in calls)
+    assert result.observed.tool_budget is not None
+    assert result.observed.tool_budget.mode == "strict"
+    assert result.observed.tool_budget.raw_calls >= 1
+
+
+def test_begin_round_recharges_duplicate_call_ids_across_spawn_rounds(
+    lab: Any, worker: Any
+) -> None:
+    check = phase1.criterion("broken", f'"{sys.executable}" tests/check.py')
+    tid = phase1.task(
+        lab,
+        "round-dedup-heal",
+        access="write",
+        write_scope=["core.py", "tests/check.py"],
+        max_inner_heal=1,
+        frozen_paths=["tests/check.py"],
+        max_changed_lines=1,
+        acceptance_criteria=[check],
+        timeout_s=300,
+    )
+    worker.scripts["round-dedup-heal"] = _print_json(
+        {"type": "item.started", "item": {"type": "command_execution", "id": "dup-call"}}
+    )
+    result = lab.runner.execute_task(tid, paths=lab.paths)
+    assert result.observed.inner_heal_rounds == 1
+    assert result.observed.tool_budget is not None
+    assert result.observed.tool_budget.raw_calls == 2
+
+
+def test_runner_seed_scope_omits_kimi_prompt_file_for_non_kimi(
+    lab: Any, worker: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[tuple[str, int, str | None]] = []
+    real_seed = ToolBudgetTracker.seed_initial_prompt
+
+    def spy_seed(
+        self: ToolBudgetTracker,
+        prompt_text: str,
+        *,
+        adapter_kind: str = "",
+        kimi_prompt_file: str | None = None,
+    ) -> None:
+        seen.append((adapter_kind, len(prompt_text), kimi_prompt_file))
+        real_seed(
+            self,
+            prompt_text,
+            adapter_kind=adapter_kind,
+            kimi_prompt_file=kimi_prompt_file,
+        )
+
+    monkeypatch.setattr(ToolBudgetTracker, "seed_initial_prompt", spy_seed)
+    tid = phase1.task(lab, "seed-scope-codex", role="explore", files=["core.py"])
+    result = lab.runner.execute_task(tid, paths=lab.paths)
+    assert result.state == TaskState.SUCCEEDED, result.observed.failure_detail
+    assert seen and seen[0][0] != "kimi-code" and seen[0][2] is None
+
+
+def test_runner_seed_scope_arms_kimi_prompt_file_only_for_long_kimi_prompt(
+    lab: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _seed_kimi(lab)
+    seen: list[tuple[str, int, str | None]] = []
+    real_seed = ToolBudgetTracker.seed_initial_prompt
+
+    def spy_seed(
+        self: ToolBudgetTracker,
+        prompt_text: str,
+        *,
+        adapter_kind: str = "",
+        kimi_prompt_file: str | None = None,
+    ) -> None:
+        seen.append((adapter_kind, len(prompt_text), kimi_prompt_file))
+        real_seed(
+            self,
+            prompt_text,
+            adapter_kind=adapter_kind,
+            kimi_prompt_file=kimi_prompt_file,
+        )
+
+    monkeypatch.setattr(ToolBudgetTracker, "seed_initial_prompt", spy_seed)
+    monkeypatch.setattr(runner, "render_worker_prompt", lambda *_a, **_kw: "x" * 13_000)
+    monkeypatch.setattr(runner, "spawn_managed_process", lambda *_a, **_kw: pytest.fail("no CLI"))
+
+    def fake_acp(_kwargs: dict[str, Any]) -> ACPTurnResult:
+        return ACPTurnResult(
+            exit_code=0,
+            session_id="sid-long-prompt",
+            final_text=_report(),
+            events=[NormalizedEvent(kind="message", text=_report())],
+        )
+
+    _install_fake_acp(monkeypatch, [fake_acp])
+    tid = phase1.task(
+        lab, "seed-scope-kimi", agent="kimi-code", role="explore", timeout_s=120
+    )
+    result = lab.runner.execute_task(tid, paths=lab.paths)
+    assert result.state == TaskState.SUCCEEDED, result.observed.failure_detail
+    assert seen and seen[0][0] == "kimi-code" and seen[0][1] > 12_000
+    assert seen[0][2] is not None
+    assert str(seen[0][2]).replace("\\", "/").endswith("prompt_in/task_prompt.md")
 
 
 def test_inner_heal_is_skipped_when_remaining_work_units_below_eight(

@@ -4796,7 +4796,11 @@ def _run_claimed_attempt(
         budget_tracker.seed_initial_prompt(
             prompt_text,
             adapter_kind=adapter_kind,
-            kimi_prompt_file=str(attempt_dir / "prompt_in" / "task_prompt.md"),
+            kimi_prompt_file=(
+                str(attempt_dir / "prompt_in" / "task_prompt.md")
+                if "kimi" in adapter_kind.lower() and len(prompt_text) > 12_000
+                else None
+            ),
         )
         if not initial_prompt_text:
             # Capture the first rendered prompt before auto-resume/inner-heal can replace it with a shim.
@@ -5016,6 +5020,7 @@ def _run_claimed_attempt(
     gate_erosion_signals: list[dict[str, Any]] = []
 
     for _spawn_round in range(max(3, brief.max_inner_heal + 2)):
+        budget_tracker.begin_round()
         tool_budget_aborted = False
         tool_budget_reason: str | None = None
         tool_budget_detail = ""
@@ -5872,6 +5877,7 @@ def _run_claimed_attempt(
             and remaining_wall_s >= 120.0
             and auto_resume_count == 0
             and not tool_budget_aborted
+            and budget_tracker.remaining_work_units() >= 8.0
         ):
             auto_resume_count += 1
             resume_sid = session_id
@@ -5937,6 +5943,7 @@ def _run_claimed_attempt(
                     is_read_only=True,
                 ),
                 role=role_label,
+                deny_all_tools=True,
             )
             wrapup_dir = attempt_dir / "wrapup"
             try:
@@ -5945,6 +5952,33 @@ def _run_claimed_attempt(
                 pass
             wrapup_events_file = wrapup_dir / "events.ndjson"
             wrapup_stderr_file = wrapup_dir / "stderr.log"
+            wrap_chan_slot: str | None = None
+            wrapup_allowed = True
+            if use_decoupled_leases:
+                # The main round already released its channel lease before verification; acquire a
+                # fresh one so the read-only wrap-up turn cannot bypass the model-channel quota.
+                wrap_wait_timeout_s = min(
+                    lease_wait_timeout_s, max(0.0, wrapup_timeout_s)
+                )
+                wrap_chan_slot, wrap_waited_s = _wait_for_channel_lease(
+                    ledger,
+                    task_id=task_id,
+                    attempt=attempt,
+                    bucket_key=bucket_key,
+                    max_global=max_global,
+                    max_bucket=chan_limit,
+                    timeout_s=wrap_wait_timeout_s,
+                    lease_lost=lease_lost,
+                    max_parallel_writers=max_parallel_writers,
+                )
+                total_waited_s = round(total_waited_s + wrap_waited_s, 3)
+                common_obs["queue_waited_s"] = total_waited_s
+                if wrap_chan_slot is None or lease_lost.is_set():
+                    if wrap_chan_slot is not None:
+                        ledger.release_lease(wrap_chan_slot)
+                    wrapup_allowed = False
+                elif set_channel_slot is not None:
+                    set_channel_slot(wrap_chan_slot)
             wrapup_start_ts = time.monotonic()
             wrapup_deadline = wrapup_start_ts + wrapup_timeout_s
             wrapup_events: list[NormalizedEvent] = []
@@ -5957,7 +5991,9 @@ def _run_claimed_attempt(
                 int | None, int | None, int | None, int | None, float | None
             ] = (None, None, None, None, None)
             try:
-                if adapter_kind == "kimi-code":
+                if not wrapup_allowed:
+                    pass
+                elif adapter_kind == "kimi-code":
                     build_env_fn = getattr(adapter, "build_env", None)
                     if callable(build_env_fn):
                         wrapup_env = build_env_fn(
@@ -6155,6 +6191,12 @@ def _run_claimed_attempt(
                 wrapup_fence_aborted = (
                     wrapup_fence_aborted or wrapup_fence.abort_event.is_set()
                 )
+            finally:
+                if use_decoupled_leases and wrapup_allowed:
+                    if release_channel_slot is not None:
+                        release_channel_slot()
+                    elif wrap_chan_slot is not None:
+                        ledger.release_lease(wrap_chan_slot)
             wrapup_seen_ids: set[str] = set()
             wrapup_tool_starts = 0
             for wrap_ev in wrapup_events:
@@ -6404,7 +6446,11 @@ def _run_claimed_attempt(
                 budget_tracker.seed_initial_prompt(
                     prompt_text,
                     adapter_kind=adapter_kind,
-                    kimi_prompt_file=str(attempt_dir / "prompt_in" / "task_prompt.md"),
+                    kimi_prompt_file=(
+                        str(attempt_dir / "prompt_in" / "task_prompt.md")
+                        if "kimi" in adapter_kind.lower() and len(prompt_text) > 12_000
+                        else None
+                    ),
                 )
                 resume_sid = None
                 if last_message_file:
@@ -6460,6 +6506,31 @@ def _run_claimed_attempt(
                 fast_join_s = min(max(0.0, remaining_wall_s), 4.0)
                 if not _join_in_flight_selfcheck(fast_join_s) or lease_lost.is_set():
                     selfcheck_still_running = True
+            elif _selfcheck_is_alive():
+                selfcheck_still_running = True
+            if lease_lost.is_set():
+                # A lease lost during the budget-abort selfcheck join must never fall through to
+                # Step 8 workspace observation/revert while the overlay thread may still be active.
+                poisoned_workspace = True
+                if selfcheck_still_running:
+                    _clear_active_selfcheck_worktree_path()
+                obs = _observed(
+                    agent_id=agent.agent_id,
+                    family=agent.family,
+                    binary_path=agent.selected_binary,
+                    binary_version=agent.version,
+                    session_id=session_id,
+                    cwd=str(ws.work_dir),
+                    exit_code=exit_code,
+                    duration_s=round(time.monotonic() - start_ts, 2),
+                    failure_kind=FailureKind.CANCELLED,
+                    failure_detail="Concurrency lease lost before post-exec verification; attempt aborted.",
+                    events_artifact_ref=str(events_file),
+                    stderr_artifact_ref=str(stderr_file),
+                    tool_budget=_current_tool_budget_observation(aborted=tool_budget_aborted),
+                    **common_obs,
+                )
+                return finish_attempt(state=TaskState.INTERRUPTED, obs=obs)
 
         # Sticky portal verdict: capture it after any join so a tampered overlay can never be salvaged.
         with selfcheck_lock:

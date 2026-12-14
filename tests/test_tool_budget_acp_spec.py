@@ -9,6 +9,8 @@ import threading
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from oh_bros.contracts import AccessMode
 from oh_bros.execution.acp_bridge import (
     ACPClientSession,
@@ -68,10 +70,10 @@ while True:
         send(id=prompt_id, result={"stopReason": "end_turn"})
         continue
     elif method == "session/cancel":
-        if cfg.get("late_end"):
-            send(id=prompt_id, result={"stopReason": "end_turn"})
-        else:
-            send(id=prompt_id, result={"stopReason": "cancelled"})
+        result = {"stopReason": "end_turn"} if cfg.get("late_end") else {"stopReason": "cancelled"}
+        if cfg.get("cancel_usage"):
+            result["usage"] = cfg["cancel_usage"]
+        send(id=prompt_id, result=result)
         continue
     elif method == "session/close":
         send(id=req["id"], result={})
@@ -285,6 +287,61 @@ def test_wait_rpc_prefers_locked_budget_abort_over_queued_end_turn(tmp_path: Pat
     assert resp is None and status == "tool_budget"
 
 
+def test_wait_rpc_budget_abort_wins_over_watchdog_hit(tmp_path: Path) -> None:
+    session = _session(tmp_path, ToolBudgetTracker(_plan("strict", strict=1), role="worker"))
+    session._tool_budget_aborted = True
+    session._tool_budget_reason = "strict_raw_limit"
+    watchdog_calls: list[int] = []
+
+    def _hit() -> tuple[bool, str]:
+        watchdog_calls.append(1)
+        return True, "timeout"
+
+    session._watchdog.check = _hit  # type: ignore[method-assign]
+    resp, status = session._wait_rpc_response(7, timeout_s=1.0, track_turn=True, poll_watchdog=True)
+    assert resp is None and status == "tool_budget"
+    assert session._tool_budget_reason == "strict_raw_limit"
+    assert watchdog_calls == []
+
+
+def test_wait_rpc_evaluates_budget_before_watchdog_hit(tmp_path: Path) -> None:
+    tracker = ToolBudgetTracker(_plan("strict", strict=1), role="worker")
+    from oh_bros.adapters.base import NormalizedEvent
+
+    tracker.observe_frame([NormalizedEvent(kind="tool_start", tool_name="shell", call_id="s0")])
+    session = _session(tmp_path, tracker)
+    watchdog_calls: list[int] = []
+
+    def _hit() -> tuple[bool, str]:
+        watchdog_calls.append(1)
+        return True, "timeout"
+
+    session._watchdog.check = _hit  # type: ignore[method-assign]
+    resp, status = session._wait_rpc_response(7, timeout_s=1.0, track_turn=True, poll_watchdog=True)
+    assert resp is None and status == "tool_budget"
+    assert session._tool_budget_aborted is True
+    assert session._tool_budget_reason == "strict_raw_limit"
+    assert watchdog_calls == []
+
+
+def test_wrapup_fence_permission_request_aborts_without_any_prior_tool_call(tmp_path: Path) -> None:
+    tracker = ToolBudgetTracker(
+        _plan("strict", strict=1), role="explore", deny_all_tools=True
+    )
+    session = _session(tmp_path, tracker)
+    session._session_id = "sid-1"
+    session._turn_active = True
+    sent: list[dict[str, Any]] = []
+    session._send_packet = lambda packet: sent.append(packet) or True  # type: ignore[method-assign]
+    session._handle_permission_request(_perm("sid-1"), force_cancel=False)
+    assert tracker.raw_calls == 0
+    assert tracker.abort_reason == "wrapup_tool_violation"
+    assert session._tool_budget_aborted is True
+    assert session._tool_budget_reason == "wrapup_tool_violation"
+    assert session._tool_budget_detail.startswith("tool_call_budget_exceeded:")
+    assert sent[0]["result"]["outcome"]["optionId"] == "no"
+
+
 def test_strict_live_abort_cancel_close_and_pool_eviction(tmp_path: Path) -> None:
     close_default_acp_transport_pool()
     work = _prepare_peer(tmp_path, tools=2, wait_cancel=True, tool_name="Shell")
@@ -316,6 +373,26 @@ def test_adaptive_live_abort_preserves_reason(tmp_path: Path) -> None:
         assert result.timed_out_reason == ""
         assert result.fallback_to_cli is False
         assert pool.size() == 0
+    finally:
+        pool.close_all()
+
+
+def test_cancel_grace_usage_is_preserved_without_clearing_budget_abort(tmp_path: Path) -> None:
+    work = _prepare_peer(
+        tmp_path,
+        tools=2,
+        wait_cancel=True,
+        tool_name="Shell",
+        cancel_usage={"inputTokens": 321, "outputTokens": 12, "costUsd": 0.07},
+    )
+    tracker = ToolBudgetTracker(_plan("strict", strict=1), role="implement")
+    pool = ACPTransportPool()
+    try:
+        result = run_acp_turn(**_turn_kwargs(tmp_path, work, tracker, pool))
+        assert result.tool_budget_aborted is True
+        assert result.tool_budget_reason == "strict_raw_limit"
+        assert (result.input_tokens, result.output_tokens) == (321, 12)
+        assert result.cost_usd == pytest.approx(0.07)
     finally:
         pool.close_all()
 
