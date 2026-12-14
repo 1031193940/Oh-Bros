@@ -282,6 +282,7 @@ def render_worker_prompt(
     workspace_dir: str,
     feedback: str = "",
     context_pack_markdown: str = "",
+    budget_guidance: str = "",
 ) -> str:
     """Render a deterministic, self-contained prompt delivered strictly via UTF-8 stdin."""
     mode_rule = (
@@ -343,6 +344,9 @@ def render_worker_prompt(
     profile_hint = _TASK_PROFILE_HINTS.get(normalize_task_profile(brief.task_profile) or "")
     if profile_hint:
         lines.append(profile_hint)
+
+    if budget_guidance.strip():
+        lines.append(f"\n## Execution Budget\n{budget_guidance.strip()}")
 
     lines.append(f"\n## Goal\n{brief.goal}")
 
@@ -437,6 +441,26 @@ def extract_review_verdict(raw_text: str) -> str:
     if summary_masked is None:
         return "unknown"
     return _verdict_from_summary(summary_masked)
+
+
+def is_valid_structured_report(raw_text: str) -> bool:
+    """Return True only for a parseable report with a canonical status and real content."""
+    raw = raw_text or ""
+    if not raw.strip():
+        return False
+    parsed = parse_claimed_report(raw)
+    if parsed.parse_mode == "raw_fallback":
+        return False
+    if parsed.status not in {"done", "partial", "blocked", "needs_decision", "failed"}:
+        return False
+    if parsed.parse_mode == "json":
+        return bool((parsed.summary or "").strip() or parsed.findings)
+    if parsed.parse_mode == "markdown":
+        sections = {
+            heading: body for heading, body, _masked_body in _extract_sections(raw)
+        }
+        return bool(sections.get("summary", "").strip()) or bool(parsed.findings)
+    return False
 
 
 def parse_claimed_report(raw_text: str) -> ClaimedReport:
