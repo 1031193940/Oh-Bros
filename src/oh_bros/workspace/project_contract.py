@@ -21,6 +21,7 @@ from oh_bros.contracts import (
     ReviewContractConfig as ReviewContractConfig,
     RustHydrationConfig as RustHydrationConfig,
     ThreatModel as ThreatModel,
+    ToolBudgetConfig as ToolBudgetConfig,
     VerificationConfig as VerificationConfig,
 )
 from oh_bros.paths import load_yaml_file

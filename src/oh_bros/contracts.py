@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import StrEnum
@@ -373,6 +374,19 @@ class TaskBrief(BaseModel):
         return value
 
 
+# Per-attempt tool-budget/timeout knobs of `TaskBrief` that a DAG slice may pin. `None` means "inherit
+# the DAG-level default", so `0` / `False` overrides are never swallowed. Shared by the slice specs
+# and the DAG materializer, hence defined at the contract layer.
+TOOL_BUDGET_FIELDS: tuple[str, ...] = (
+    "max_tool_calls",
+    "timeout_s",
+    "tool_idle_timeout_s",
+    "reasoning_timeout_s",
+    "task_profile",
+    "salvage_on_timeout",
+)
+
+
 class ParsedFinding(BaseModel):
     severity: str = "info"
     kind: str = "note"
@@ -435,6 +449,31 @@ class AttemptPhaseTimings(BaseModel):
     pool_miss_reason: str = ""
 
 
+class ToolBudgetObservation(BaseModel):
+    """Backward-compatible tool-budget telemetry attached to an observed report."""
+
+    mode: str = "legacy"
+    source: str = "role"
+    base_limit: int = 0
+    step_limit: int = 0
+    raw_limit: int = 0
+    raw_calls: int = 0
+    work_quarters: int = 0
+    complexity_score: int = 0
+    repo_scale: str = "auto"
+    context_coverage: str = "full"
+    enforcement: str = "live"
+    soft_reached: bool = False
+    live_aborted: bool = False
+    abort_reason: str | None = None
+    shadow_would_abort_at: str | None = None
+    discarded_round_calls: int = 0
+    wrapup_attempted: bool = False
+    wrapup_completed: bool = False
+    wrapup_tool_calls: int = 0
+    requires_budget_decision: bool = False
+
+
 class ObservedReport(BaseModel):
     agent_id: str
     family: str
@@ -453,6 +492,7 @@ class ObservedReport(BaseModel):
     failure_detail: str = ""
     tool_degraded: bool = False
     tool_use_count: int = 0
+    tool_budget: ToolBudgetObservation | None = None
     diff_files: list[str] = Field(default_factory=list)
     untracked_files: list[str] = Field(default_factory=list)
     added_lines: int = 0
@@ -623,11 +663,58 @@ class ReviewContractConfig(BaseModel):
     out_of_scope_assumptions: list[str] = Field(default_factory=list)
 
 
+class ToolBudgetConfig(BaseModel):
+    mode: Literal["adaptive", "shadow", "legacy"] = "adaptive"
+    repo_scale: Literal["auto", "small", "large"] = "auto"
+    max_tool_calls: int | None = None
+    by_role: dict[TaskRole, int] = Field(default_factory=dict)
+
+    @field_validator("max_tool_calls", mode="before")
+    @classmethod
+    def _reject_bool_max_tool_calls(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("max_tool_calls must be an integer, not a boolean")
+        return value
+
+    @field_validator("max_tool_calls")
+    @classmethod
+    def _reject_negative_max_tool_calls(cls, value: int | None) -> int | None:
+        if value is not None and value < 0:
+            raise ValueError("max_tool_calls must be >= 0")
+        return value
+
+    @field_validator("by_role", mode="before")
+    @classmethod
+    def _validate_by_role(cls, value: Any) -> Any:
+        if value is None:
+            return {}
+        if not isinstance(value, Mapping):
+            raise ValueError("by_role must be a mapping of task roles to call limits")
+        validated: dict[TaskRole, int] = {}
+        for raw_key, raw_count in value.items():
+            key_text = str(getattr(raw_key, "value", raw_key)).strip()
+            try:
+                role = TaskRole(key_text)
+            except ValueError as exc:
+                raise ValueError(f"invalid tool_budget.by_role role: {raw_key!r}") from exc
+            if (
+                isinstance(raw_count, bool)
+                or not isinstance(raw_count, int)
+                or raw_count < 0
+            ):
+                raise ValueError(
+                    "tool_budget.by_role counts must be non-negative integers"
+                )
+            validated[role] = raw_count
+        return validated
+
+
 class ProjectContract(BaseModel):
     version: int = 1
     hydration: HydrationConfig = Field(default_factory=HydrationConfig)
     verification: VerificationConfig = Field(default_factory=VerificationConfig)
     review: ReviewContractConfig = Field(default_factory=ReviewContractConfig)
+    tool_budget: ToolBudgetConfig = Field(default_factory=ToolBudgetConfig)
     env_files_copy_allowlist: list[str] = Field(default_factory=list)
     protected_paths: list[str] = Field(default_factory=lambda: list(DEFAULT_PROTECTED_PATHS))
     snapshot_exclude: list[str] = Field(default_factory=list)

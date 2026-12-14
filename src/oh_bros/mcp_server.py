@@ -40,7 +40,7 @@ from pathlib import Path
 from subprocess import SubprocessError
 from typing import Any, Callable, Literal
 
-from pydantic import ValidationError
+from pydantic import StrictInt, ValidationError
 
 from oh_bros.check_rules import compute_ready_task_ids as _compute_ready_tasks, dep_is_write, parse_task_dependency_ids
 from oh_bros import native_verify, runner, task_ops
@@ -55,6 +55,8 @@ from oh_bros.task_ops import (
     _resolve_exec_command as _resolve_exec_command,
     _native_credentials as _native_credentials,
     _dispatch_fields as _dispatch_fields,
+    _optional_int_arg as _optional_int_arg,
+    _validated_tool_budget_args as _validated_tool_budget_args,
     _prepare_receipt as _prepare_receipt,
     _normalize_tier as _normalize_tier,
     _selected_option as _selected_option,
@@ -1724,8 +1726,8 @@ def oh_bros_prepare(
     review_target: str | None = None,
     override_reason: str | None = None,
     timeout_s: int = 900,
-    tool_idle_timeout_s: int | None = None,
-    reasoning_timeout_s: int | None = None,
+    tool_idle_timeout_s: StrictInt | None = None,
+    reasoning_timeout_s: StrictInt | None = None,
     extra_instructions: str = "",
     tier: str | None = None,
     pin_mode: str = "strict",
@@ -1739,13 +1741,14 @@ def oh_bros_prepare(
     review_mode: str = "auto",
     max_changed_lines: int = 500,
     max_changed_files: int | None = None,
-    max_tool_calls: int | None = None,
+    max_tool_calls: StrictInt | None = None,
     max_inner_heal: int | None = None,
     allow_dependency_changes: bool = False,
     safety_override_reason: str | None = None,
     allow_deferred_integration: bool = False,
     summary: str = "",
     run_objective: str = "",
+    salvage_on_timeout: bool = True,
 ) -> str:
     """Idempotently prepare and route a task (`run_id + request_id`).
     Omit `agent`/`model`/`tier` for automatic `role x risk -> tier` routing; pin with `agent`/`model`/`tier`
@@ -1756,6 +1759,8 @@ def oh_bros_prepare(
     `review_mode="auto"` reuses an eligible Delta re-review pack; explicit `"delta"` fails when ineligible.
     `run_objective` binds the run-level objective independently from this task's `goal` (defaults to `goal`);
     an existing non-empty `runs.objective` is never overwritten.
+    `max_tool_calls` sets the per-attempt tool-call budget (`0` disables it; omitted inherits the role
+    default) and `salvage_on_timeout` keeps partial work when the attempt times out.
     """
     role_enum, role_err = _parse_enum(TaskRole, role, "role")
     risk_enum, risk_err = _parse_enum(RiskLevel, risk, "risk")
@@ -1809,6 +1814,11 @@ def oh_bros_prepare(
             return _err(f"Invalid tool_idle_timeout_s '{tool_idle_timeout_s}': must be > 0.")
         if eff_reasoning <= 0:
             return _err(f"Invalid reasoning_timeout_s '{reasoning_timeout_s}': must be > 0.")
+        normalized_budget, budget_err = _optional_int_arg(
+            max_tool_calls, name="max_tool_calls", allow_zero=True
+        )
+        if budget_err is not None:
+            return _err(budget_err)
         brief = TaskBrief(
             role=role_enum,
             risk=risk_enum,
@@ -1823,7 +1833,7 @@ def oh_bros_prepare(
             write_scope=write_scope or [],
             max_changed_lines=max_changed_lines,
             max_changed_files=max_changed_files,
-            max_tool_calls=max_tool_calls,
+            max_tool_calls=normalized_budget,
             max_inner_heal=eff_max_inner_heal,
             allow_dependency_changes=bool(allow_dependency_changes),
             agent=agent or "auto",
@@ -1848,6 +1858,9 @@ def oh_bros_prepare(
             requires_shell=requires_shell,
             competing_group=competing_group,
             review_paths=review_paths or [],
+            salvage_on_timeout=(
+                bool(salvage_on_timeout) if salvage_on_timeout is not None else True
+            ),
         )
     except (ValidationError, TypeError, ValueError) as exc:
         if isinstance(exc, ValidationError) and exc.errors():
@@ -2025,16 +2038,40 @@ def oh_bros_prepare_dag(
     objective: str,
     slices: list[dict[str, Any]],
     contract_stage: dict[str, Any] | None = None,
+    max_tool_calls: StrictInt | None = None,
+    timeout_s: StrictInt | None = None,
+    tool_idle_timeout_s: StrictInt | None = None,
+    reasoning_timeout_s: StrictInt | None = None,
+    task_profile: str | None = None,
+    salvage_on_timeout: bool | None = None,
 ) -> str:
     """Validate and prepare an entire contract-first DAG in a single MCP round-trip.
 
     Validation runs *before* any SQLite mutation, so duplicate / empty / unknown / cyclic /
     overlapping plans never leave partial task rows behind. Stage 0 is prepared first, then
     Stage 1 slices in topological order with their slice dependencies mapped to real task IDs.
+
+    The trailing `max_tool_calls` / timeout / `task_profile` / `salvage_on_timeout` arguments are
+    DAG-level defaults applied to every slice whose own field is `None` (a slice `0` / `False`
+    override wins). They are validated before any task row is created.
     """
     guard_err = _check_recursion_guard()
     if guard_err:
         return _err(guard_err)
+
+    # Validate every batch-level budget knob BEFORE touching SQLite or the filesystem.
+    dag_defaults, budget_err = _validated_tool_budget_args(
+        max_tool_calls=max_tool_calls,
+        timeout_s=timeout_s,
+        tool_idle_timeout_s=tool_idle_timeout_s,
+        reasoning_timeout_s=reasoning_timeout_s,
+    )
+    if budget_err is not None:
+        return _err(budget_err)
+    dag_defaults["task_profile"] = task_profile
+    dag_defaults["salvage_on_timeout"] = (
+        bool(salvage_on_timeout) if salvage_on_timeout is not None else None
+    )
 
     paths = resolve_paths()
     try:
@@ -2074,7 +2111,7 @@ def oh_bros_prepare_dag(
     return task_ops.prepare_dag_operation(
         plan.model_dump(mode="json"), [sid for sid, _ in AutonomousDagRuntime._ordered_slices(plan)],
         paths=paths, prepare=_oh_bros_prepare_impl, rollback=_rollback_created_tasks,
-        _guard=_check_recursion_guard, _mutex=_file_mutex,
+        _guard=_check_recursion_guard, _mutex=_file_mutex, dag_defaults=dag_defaults,
     )
 
 
@@ -2583,6 +2620,54 @@ def _previous_failure_kind(task_row: dict[str, Any]) -> str:
         return FailureKind.NONE.value
 
 
+def _decision_tool_budget_hint(task_row: dict[str, Any]) -> dict[str, Any] | None:
+    """Compact read-only advisory when the stored attempt hit its tool-call budget.
+
+    Never mutates `brief`; `oh_bros_decide` only applies a budget change when the caller
+    explicitly passes `max_tool_calls` / `reset_max_tool_calls` / timeouts.
+    """
+    try:
+        result = json.loads(task_row.get("result_json") or "{}")
+    except (TypeError, ValueError, RecursionError):
+        return None
+    if not isinstance(result, dict):
+        return None
+    observed = result.get("observed")
+    if not isinstance(observed, dict):
+        return None
+    budget = observed.get("tool_budget")
+    budget_dict = budget if isinstance(budget, dict) else {}
+    failure_detail = str(observed.get("failure_detail") or "")
+    if budget_dict.get("live_aborted") is not True and not failure_detail.startswith(
+        "tool_call_budget_exceeded:"
+    ):
+        return None
+
+    def _nonneg_int(key: str) -> int:
+        value = budget_dict.get(key)
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+            return value
+        return 0
+
+    used_raw_calls = _nonneg_int("raw_calls")
+    previous_raw_limit = _nonneg_int("raw_limit")
+    suggested = min(
+        300,
+        max(60, int(max(previous_raw_limit, used_raw_calls, 45) * 1.5)),
+    )
+    return {
+        "previous_mode": str(budget_dict.get("mode") or ""),
+        "used_raw_calls": used_raw_calls,
+        "used_work_units": round(_nonneg_int("work_quarters") / 4, 2),
+        "previous_step_limit": _nonneg_int("step_limit"),
+        "previous_raw_limit": previous_raw_limit,
+        "abort_reason": str(
+            budget_dict.get("abort_reason") or failure_detail or "tool_call_budget_exceeded"
+        )[:200],
+        "suggested_max_tool_calls": suggested,
+    }
+
+
 def _reroute_spec_changed(
     task_row: dict[str, Any],
     new_brief: TaskBrief | None,
@@ -2979,6 +3064,11 @@ def oh_bros_decide(
     verify_scope: str = "auto",
     adjudicate_findings: list[dict[str, Any]] | None = None,
     expand_write_scope: list[str] | None = None,
+    max_tool_calls: StrictInt | None = None,
+    reset_max_tool_calls: bool = False,
+    timeout_s: StrictInt | None = None,
+    tool_idle_timeout_s: StrictInt | None = None,
+    reasoning_timeout_s: StrictInt | None = None,
 ) -> str:
     """Record an orchestrator decision (`accept` | `continue` | `reroute` | `cancel` |
     `acknowledge_findings` | `supersede`) with revision CAS.
@@ -2992,6 +3082,15 @@ def oh_bros_decide(
     - `acknowledge_findings`: terminal `findings_logged` outcome for a completed review/explore task.
     - `supersede`: terminal `superseded` outcome for a replaced task.
     - `cancel`: terminal cancellation; accepts `failure_attribution="hang"` to record a liveness strike.
+    Tool-budget overrides (`continue`/`reroute` only): `max_tool_calls` pins the next attempt's budget
+    (`0` disables the guard), `reset_max_tool_calls=True` clears the explicit pin (back to inherited),
+    and `timeout_s` / `tool_idle_timeout_s` / `reasoning_timeout_s` override the attempt timeouts.
+    Budget-only changes are NOT a spec revision: a pure tool-budget abort is recorded as
+    `FailureKind.TIMEOUT` (`_NON_ROOT_CAUSE_KINDS`, so it never trips `same_root_cause_x2`), while after
+    `same_root_cause_x2` (two identical deterministic failures) a budget-only `reroute` stays blocked
+    until the caller also passes `rework_reason`, escalates the tier, or changes the spec/scope.
+    When the previous attempt hit its tool budget, the response carries a read-only `tool_budget_hint`
+    (`suggested_max_tool_calls`); it never mutates the brief unless `max_tool_calls` was passed explicitly.
     Hard gates (bypassable ONLY with an audited `override_reason`): `accept` requires green observed evidence;
     at most 2 `continue`s per task (`max_continues_reached`); after the same deterministic failure twice
     (`same_root_cause_x2`) `continue` and a verbatim same-tier `reroute` are blocked (use `rework_reason`/tier
@@ -3012,6 +3111,28 @@ def oh_bros_decide(
     dec_kind, dec_err = _parse_enum(DecisionKind, decision, "decision")
     if dec_err:
         return _err(dec_err)
+    budget_requested = (
+        max_tool_calls is not None
+        or timeout_s is not None
+        or tool_idle_timeout_s is not None
+        or reasoning_timeout_s is not None
+        or bool(reset_max_tool_calls)
+    )
+    if budget_requested and dec_kind not in (DecisionKind.CONTINUE, DecisionKind.REROUTE):
+        return _err(
+            "max_tool_calls/reset_max_tool_calls/timeout overrides are only allowed with "
+            f"decision='continue' or 'reroute' (got {dec_kind.value!r})."
+        )
+    if reset_max_tool_calls and max_tool_calls is not None:
+        return _err("reset_max_tool_calls=True cannot be combined with an explicit max_tool_calls.")
+    validated_budget, budget_err = _validated_tool_budget_args(
+        max_tool_calls=max_tool_calls,
+        timeout_s=timeout_s,
+        tool_idle_timeout_s=tool_idle_timeout_s,
+        reasoning_timeout_s=reasoning_timeout_s,
+    )
+    if budget_err is not None:
+        return _err(budget_err)
     if expand_write_scope is not None:
         if dec_kind != DecisionKind.CONTINUE:
             return _err("expand_write_scope is only allowed with decision='continue'.")
@@ -3472,6 +3593,22 @@ def oh_bros_decide(
         new_model = routed.selected_model
         new_effort = routed.selected_effort
 
+    if new_brief is not None and dec_kind in (DecisionKind.CONTINUE, DecisionKind.REROUTE):
+        # Apply the P5 tool-budget overrides to the persisted brief. These fields are deliberately
+        # OUTSIDE `_spec_view()`: a budget-only reroute is not a revised spec attempt.
+        budget_update: dict[str, Any] = {}
+        if reset_max_tool_calls:
+            budget_update["max_tool_calls"] = None
+        elif "max_tool_calls" in validated_budget:
+            budget_update["max_tool_calls"] = validated_budget["max_tool_calls"]
+        for _budget_field in ("timeout_s", "tool_idle_timeout_s", "reasoning_timeout_s"):
+            if _budget_field in validated_budget:
+                budget_update[_budget_field] = validated_budget[_budget_field]
+        if budget_update:
+            new_brief = TaskBrief.model_validate(
+                {**new_brief.model_dump(mode="python"), **budget_update}
+            )
+
     extra_kwargs: dict[str, Any] = {}
     if dec_kind == DecisionKind.REROUTE:
         clear_session = (
@@ -3699,6 +3836,9 @@ def oh_bros_decide(
     }
     if adjudications_recorded:
         response["adjudications_recorded"] = adjudications_recorded
+    tool_budget_hint = _decision_tool_budget_hint(task_row)
+    if tool_budget_hint is not None:
+        response["tool_budget_hint"] = tool_budget_hint
     if dec_kind in (DecisionKind.CONTINUE, DecisionKind.REROUTE) and updated["agent_id"].startswith("native:"):
         response.update(_native_credentials(updated))
         if updated["agent_id"] == "native:self" and brief.access == AccessMode.WRITE:

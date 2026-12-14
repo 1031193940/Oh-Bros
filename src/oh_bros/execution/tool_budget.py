@@ -1,0 +1,698 @@
+"""Pure, transport-agnostic tool-call budget policy, repo probing, and stream tracking."""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import posixpath
+import re
+import subprocess
+import threading
+import time
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Literal
+
+from oh_bros.adapters.base import NormalizedEvent
+from oh_bros.contracts import AccessMode, TaskBrief, TaskRole, ToolBudgetObservation, normalize_task_profile
+from oh_bros.workspace.project_contract import ProjectContract
+
+logger = logging.getLogger(__name__)
+BudgetMode = Literal["disabled", "strict", "legacy", "shadow", "adaptive"]
+BudgetPhase = Literal["running", "soft", "draining", "abort"]
+FILE_INSPECTION_TOOLS = frozenset({"read", "grep", "glob"})
+ROLE_TOOL_CALL_DEFAULTS: dict[str, int] = {
+    "verify_review": 35, "verify_ui": 35, "explore": 45, "design": 45, "implement": 75,
+}
+_FALLBACK_ROLE_LIMIT = 75
+_READ_BATCH_MAX = 5
+_READ_STALE_S = 180.0
+_MAX_INT = (1 << 63) - 1
+_REPO_SCALE_CACHE: dict[tuple[str, str], tuple[str, int | None]] = {}
+_REPO_SCALE_CACHE_LOCK = threading.Lock()
+
+
+def _probe_repo_scale(project_root: Path, *, timeout_s: float, max_bytes: int) -> tuple[str, int | None]:
+    timeout = min(float(timeout_s), 1.0)
+    if timeout <= 0 or max_bytes <= 0:
+        return "unknown", None
+    try:
+        done = subprocess.run(
+            ["git", "-C", str(project_root), "ls-files", "-z", "--cached"],
+            capture_output=True, timeout=timeout, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return "unknown", None
+    output = done.stdout or b""
+    if done.returncode != 0 or len(output) > max_bytes:
+        return "unknown", None
+    count = output.count(b"\0")
+    scale = "small" if count <= 1000 else "medium" if count <= 10000 else "large"
+    return scale, count
+
+
+def probe_repo_scale_cached(
+    project_root: Path, *, base_commit: str | None = None, timeout_s: float = 1.0,
+    max_bytes: int = 16 * 1024 * 1024,
+) -> tuple[str, int | None]:
+    """Return ``(scale, file_count)`` for a git worktree, with a bounded process-wide cache."""
+    try:
+        key = (str(project_root.resolve()), base_commit or "")
+    except OSError:
+        key = (str(project_root), base_commit or "")
+    with _REPO_SCALE_CACHE_LOCK:
+        if key in _REPO_SCALE_CACHE:
+            return _REPO_SCALE_CACHE[key]
+    result = _probe_repo_scale(project_root, timeout_s=timeout_s, max_bytes=max_bytes)
+    with _REPO_SCALE_CACHE_LOCK:
+        if key not in _REPO_SCALE_CACHE and len(_REPO_SCALE_CACHE) >= 128:
+            _REPO_SCALE_CACHE.pop(next(iter(_REPO_SCALE_CACHE)))
+        _REPO_SCALE_CACHE[key] = result
+    return result
+
+
+def _normalize_budget_path(value: object) -> str:
+    text = str(value).strip().replace("\\", "/").lstrip("/")
+    return "/".join(part for part in text.split("/") if part not in ("", "."))
+
+
+_KIMI_PATH_KEYS = frozenset({"file_path", "filepath", "path", "target", "target_file", "target_path"})
+_WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:/")
+
+
+def _normalize_kimi_prompt_path(value: str) -> str:
+    text = posixpath.normpath(value.strip().replace("\\", "/"))
+    if text == ".":
+        return ""
+    if _WINDOWS_DRIVE_RE.match(text):
+        return text.casefold()
+    return text
+
+
+def _extract_kimi_prompt_paths(raw: object) -> list[str]:
+    paths: list[str] = []
+
+    def walk(value: object) -> None:
+        if isinstance(value, dict):
+            for key, item in value.items():
+                key_text = str(key).strip().lower()
+                if key_text in _KIMI_PATH_KEYS and isinstance(item, str):
+                    paths.append(item)
+                elif key_text in ("arguments", "input") and isinstance(item, str):
+                    try:
+                        parsed = json.loads(item)
+                    except (json.JSONDecodeError, ValueError, RecursionError):
+                        continue
+                    walk(parsed)
+                else:
+                    walk(item)
+        elif isinstance(value, list):
+            for item in value:
+                walk(item)
+
+    walk(raw)
+    return paths
+
+
+def build_budget_target_paths(
+    *, files: Iterable[str] | None = (), write_scope: Iterable[str] | None = (),
+    review_paths: Iterable[str] | None = (), included_files: Iterable[str] | None = (),
+    review_diff_files: Iterable[str] | None = None,
+) -> tuple[str, ...]:
+    """Union every host-visible path source into sorted POSIX relative targets."""
+    paths: set[str] = set()
+    for group in (files, write_scope, review_paths, included_files, review_diff_files):
+        if group is None:
+            continue
+        paths.update(normalized for item in group if (normalized := _normalize_budget_path(item)))
+    return tuple(sorted(paths))
+
+
+def compute_context_gap(
+    *, role: str, use_resume_delta: bool, has_context_pack: bool,
+    context_pack_included_count: int, context_pack_truncated: bool, review_pack_truncated: bool,
+) -> int:
+    """Return 1 when a real pre-hydration coverage gap exists, else 0."""
+    if use_resume_delta:
+        return 0
+    normalized_role = str(getattr(role, "value", role)).strip().lower()
+    if normalized_role in ("explore", "design") and (
+        not has_context_pack or context_pack_included_count == 0
+    ):
+        return 1
+    if has_context_pack and context_pack_truncated:
+        return 1
+    return 1 if normalized_role == "verify_review" and review_pack_truncated else 0
+
+
+@dataclass
+class ToolBudgetContext:
+    role: str
+    access: str = AccessMode.READ_ONLY.value
+    risk_effective: str = "medium"
+    task_profile: str | None = None
+    target_paths: tuple[str, ...] = ()
+    has_context_pack: bool = False
+    context_pack_included_count: int | None = None
+    context_pack_truncated: bool = False
+    review_pack_truncated: bool = False
+    use_resume_delta: bool = False
+    is_read_only: bool = True
+    project_root: Path | None = None
+    base_commit: str | None = None
+    timeout_s: float = 900.0
+    adapter_kind: str = ""
+    prompt_char_len: int = 0
+    kimi_prompt_file_path: str | None = None
+
+
+@dataclass(frozen=True)
+class ToolBudgetPlan:
+    mode: BudgetMode
+    source: str
+    enabled: bool
+    base_limit: int
+    step_limit: int
+    work_limit_quarters: int
+    raw_limit: int
+    effective_raw_limit: int
+    strict_limit: int
+    replay_limit_quarter_bytes: int
+    soft_ratio: float = 0.75
+    drain_window_s: float = 0.0
+    complexity_score: int = 0
+    repo_scale: str = "auto"
+    context_coverage: str = "full"
+    is_read_only: bool = True
+    timeout_s: float = 900.0
+
+    def render_prompt_guidance(
+        self, *, used_work_quarters: int = 0, used_raw_calls: int = 0,
+        remaining_wall_s: float | None = None, compact: bool = False,
+    ) -> str:
+        wall = f"{max(0.0, remaining_wall_s):.0f}s wall remaining" if remaining_wall_s is not None else "wall timeout still applies"
+        if self.mode == "disabled":
+            return f"Tool-call limit is disabled for this run; {wall}."
+        if self.mode in ("strict", "legacy", "shadow"):
+            limit, used = self.strict_limit, max(0, used_raw_calls)
+            remaining = max(0, limit - used)
+            if compact:
+                return f"Budget: {remaining}/{limit} calls left; {wall}."
+            return (
+                f"Tool-call budget (hard limit): {limit} calls maximum; {used} used, {remaining} remaining. "
+                f"Wrap up and emit the required final report before hitting the hard limit ({wall})."
+            )
+        total = self.step_limit
+        used_units = max(0, used_work_quarters) / 4.0
+        remaining_units = max(0.0, total - used_units)
+        soft = int(self.soft_ratio * total)
+        raw_remaining = max(0, self.raw_limit - max(0, used_raw_calls))
+        if compact:
+            return f"Budget: {remaining_units:.1f}/{total} work units, {raw_remaining}/{self.raw_limit} calls, {wall}."
+        return (
+            f"Execution budget: {total} work units (S={total}; 75% soft target = {soft} units, floor(0.75*S)); "
+            f"{used_units:.1f} used, {remaining_units:.1f} remaining. Raw ceiling: {self.raw_limit} calls "
+            f"(H={self.raw_limit}; {raw_remaining} remaining; {wall}). Prefer parallel targeted "
+            "`read`/`grep`/`glob` calls over dumping whole files. At the soft target, stop broad divergent "
+            "scanning and shift to focused verification & wrap-up — never skip required checks. If required "
+            "coverage cannot be completed safely, report `status: needs_decision` with concrete gaps."
+        )
+
+
+def _coerce_task_role(role: str) -> TaskRole | None:
+    return TaskRole(role) if role in {item.value for item in TaskRole} else None
+
+
+def _role_key(key: object) -> str:
+    return str(getattr(key, "value", key)).strip().lower()
+
+
+def _context_coverage(role: str, context: ToolBudgetContext | None) -> str:
+    if context is None:
+        return "full"
+    if context.use_resume_delta:
+        return "resume_delta"
+    if context.has_context_pack and context.context_pack_truncated:
+        return "truncated"
+    if role == "verify_review" and context.review_pack_truncated:
+        return "truncated"
+    return "absent" if role in ("explore", "design") and not context.has_context_pack else "full"
+
+
+def _effective_risk(brief: TaskBrief, context: ToolBudgetContext | None) -> str:
+    if context is not None and context.risk_effective.strip():
+        return context.risk_effective.strip().lower()
+    return str(getattr(brief.risk, "value", brief.risk)).strip().lower()
+
+
+def _make_plan(
+    mode: BudgetMode, source: str, base: int, *, step: int = 0, work: int = 0, raw: int = 0,
+    effective: int = 0, strict: int = 0, replay: int = 0, soft_ratio: float = 0.75,
+    drain: float = 0.0, complexity: int = 0, repo: str = "auto", coverage: str = "full",
+    read_only: bool = True, timeout_s: float = 900.0,
+) -> ToolBudgetPlan:
+    return ToolBudgetPlan(
+        mode=mode, source=source, enabled=mode != "disabled", base_limit=base, step_limit=step,
+        work_limit_quarters=work, raw_limit=raw, effective_raw_limit=effective, strict_limit=strict,
+        replay_limit_quarter_bytes=replay, soft_ratio=soft_ratio, drain_window_s=drain,
+        complexity_score=complexity, repo_scale=repo, context_coverage=coverage,
+        is_read_only=read_only, timeout_s=timeout_s,
+    )
+
+
+def _scope_score(contract: ProjectContract, context: ToolBudgetContext | None) -> tuple[int, str]:
+    configured = contract.tool_budget.repo_scale
+    if configured == "small":
+        return 0, "small"
+    if configured == "large":
+        return 2, "large"
+    target_paths = tuple(p for p in (tuple(_normalize_budget_path(p) for p in context.target_paths) if context else ()) if p)
+    top_level = {path.split("/", 1)[0] for path in target_paths if "/" in path}
+    if len(target_paths) >= 16 or len(top_level) >= 4:
+        score = 2
+    elif 8 <= len(target_paths) <= 15:
+        score = 1
+    else:
+        score = 0
+    probe_scale = "auto"
+    if context is not None and context.project_root is not None and score < 2:
+        probe_scale, _count = probe_repo_scale_cached(context.project_root, base_commit=context.base_commit)
+        if probe_scale == "large":
+            score = max(score, 2)
+        elif probe_scale == "medium":
+            score = max(score, 1)
+    return score, probe_scale
+
+
+def resolve_tool_budget(
+    brief: TaskBrief, *, environ: Mapping[str, str] | None = None,
+    contract: ProjectContract | None = None, context: ToolBudgetContext | None = None,
+) -> ToolBudgetPlan:
+    """Resolve the five-tier budget precedence without ever treating zero as unset."""
+    effective_contract = contract if contract is not None else ProjectContract()
+    role = str(getattr(brief.role, "value", brief.role)).strip().lower()
+    base = ROLE_TOOL_CALL_DEFAULTS.get(role, _FALLBACK_ROLE_LIMIT)
+    repo_scale = effective_contract.tool_budget.repo_scale
+    coverage = _context_coverage(role, context)
+    read_only = context.is_read_only if context is not None else brief.access == AccessMode.READ_ONLY
+    timeout_s = float(context.timeout_s) if context is not None else float(brief.timeout_s)
+    common: dict[str, Any] = dict(repo=repo_scale, coverage=coverage, read_only=read_only, timeout_s=timeout_s)
+
+    def disabled(source: str) -> ToolBudgetPlan:
+        return _make_plan("disabled", source, base, **common)
+
+    def strict(source: str, limit: int) -> ToolBudgetPlan:
+        return _make_plan("strict", source, base, step=limit, raw=limit, effective=limit, strict=limit, **common)
+
+    if brief.max_tool_calls is not None:
+        if brief.max_tool_calls == 0:
+            return disabled("brief")
+        if brief.max_tool_calls > 0:
+            return strict("brief", brief.max_tool_calls)
+        logger.warning("Ignoring negative TaskBrief.max_tool_calls=%r", brief.max_tool_calls)
+    env = os.environ if environ is None else environ
+    raw_env = str(env.get("OH_BROS_MAX_TOOL_CALLS", "")).strip()
+    if raw_env:
+        try:
+            env_limit = int(raw_env)
+        except ValueError:
+            env_limit = -1
+        if env_limit < 0:
+            logger.warning("Ignoring invalid OH_BROS_MAX_TOOL_CALLS=%r; expected a non-negative integer", raw_env)
+        elif env_limit == 0:
+            return disabled("env")
+        else:
+            return strict("env", env_limit)
+
+    by_role = effective_contract.tool_budget.by_role
+    role_enum = _coerce_task_role(role)
+    role_limit = by_role.get(role_enum) if role_enum is not None else None
+    if role_limit is None:
+        role_limit = next((value for key, value in by_role.items() if _role_key(key) == role), None)
+    if role_limit is not None:
+        return disabled("contract_by_role") if role_limit == 0 else strict("contract_by_role", role_limit)
+
+    global_limit = effective_contract.tool_budget.max_tool_calls
+    if global_limit is not None:
+        return disabled("contract_global") if global_limit == 0 else strict("contract_global", global_limit)
+
+    mode = effective_contract.tool_budget.mode
+    if mode == "legacy":
+        return _make_plan("legacy", "contract_mode", base, step=base, raw=base, effective=base, strict=base, **common)
+
+    scope_score, resolved_scale = _scope_score(effective_contract, context)
+    profile = normalize_task_profile(brief.task_profile)
+    profile_score = 1 if profile in {"investigation", "refactor", "perf"} else 0
+    risk_score = 1 if _effective_risk(brief, context) in {"high", "critical"} else 0
+    context_gap = 0
+    if context is not None:
+        included = context.context_pack_included_count
+        if included is None:
+            included = 1 if context.has_context_pack else 0
+        context_gap = compute_context_gap(
+            role=role, use_resume_delta=context.use_resume_delta, has_context_pack=context.has_context_pack,
+            context_pack_included_count=included, context_pack_truncated=context.context_pack_truncated,
+            review_pack_truncated=context.review_pack_truncated,
+        )
+    complexity = min(4, scope_score + profile_score + risk_score + context_gap)
+    step = (base * (4 + complexity) + 3) // 4
+    raw = 2 * step
+    shadow = mode == "shadow"
+    return _make_plan(
+        "shadow" if shadow else "adaptive", "role_adaptive", base, step=step, work=4 * step, raw=raw,
+        effective=base if shadow else raw, strict=base if shadow else 0,
+        replay=4 * base * 128 * 1024, drain=0.0 if shadow else (20.0 if read_only else 10.0),
+        complexity=complexity, repo=resolved_scale, coverage=coverage, read_only=read_only, timeout_s=timeout_s,
+    )
+
+
+@dataclass(frozen=True)
+class ToolBudgetDecision:
+    phase: BudgetPhase
+    should_abort: bool
+    reason: str | None = None
+    entered_soft: bool = False
+    entered_draining: bool = False
+
+
+def _add_saturated(current: int, delta: int) -> int:
+    return current if delta <= 0 else min(_MAX_INT, current + delta)
+
+
+class ToolBudgetTracker:
+    """Thread-safe live/replay tracker for one worker turn."""
+    def __init__(
+        self, plan: ToolBudgetPlan, abort_event: threading.Event | None = None, role: str = "",
+        deny_all_tools: bool = False,
+    ) -> None:
+        self.plan = plan
+        self.role = role
+        self.abort_event = abort_event if abort_event is not None else threading.Event()
+        self.deny_all_tools = bool(deny_all_tools)
+        self._lock = threading.Lock()
+        self.raw_calls = self.work_quarters = self.visible_history_bytes = self.extra_replay_quarter_bytes = 0
+        self.seen_call_ids: set[str] = set()
+        self.active_read_calls: dict[str, float] = {}
+        self.active_batch_read_count = 0
+        self.phase: BudgetPhase = "running"
+        self.soft_reached = self.live_aborted = self.kimi_prompt_read_exempted = False
+        self.draining_started_at: float | None = None
+        self.abort_reason: str | None = None
+        self.shadow_would_abort_at: str | None = None
+        self.discarded_round_calls = self.wrapup_tool_calls = self.prompt_char_len = 0
+        self.wrapup_attempted = self.wrapup_completed = self._kimi_prompt_armed = False
+        self.adapter_kind = ""
+        self._kimi_prompt_file: str | None = None
+
+    def seed_initial_prompt(
+        self, prompt_text: str, *, adapter_kind: str = "", kimi_prompt_file: str | None = None,
+    ) -> None:
+        with self._lock:
+            self.prompt_char_len = len(prompt_text)
+            self.adapter_kind = adapter_kind
+            self.visible_history_bytes = len(prompt_text.encode("utf-8", errors="ignore"))
+            self._kimi_prompt_file = kimi_prompt_file
+            self._kimi_prompt_armed = "kimi" in adapter_kind.lower() and len(prompt_text) > 12_000
+
+    def _add_history_locked(self, text: str | None) -> None:
+        if text:
+            self.visible_history_bytes = _add_saturated(
+                self.visible_history_bytes, len(text.encode("utf-8", errors="ignore"))
+            )
+
+    def _evict_stale_reads_locked(self, now: float) -> None:
+        for call_id in [key for key, started in self.active_read_calls.items() if now - started > _READ_STALE_S]:
+            self.active_read_calls.pop(call_id, None)
+        if not self.active_read_calls:
+            self.active_batch_read_count = 0
+
+    def _charge_locked(self, quarters: int) -> None:
+        self.raw_calls = _add_saturated(self.raw_calls, 1)
+        self.work_quarters = _add_saturated(self.work_quarters, quarters)
+        if self.raw_calls > self.plan.base_limit:
+            self.extra_replay_quarter_bytes = _add_saturated(
+                self.extra_replay_quarter_bytes, quarters * self.visible_history_bytes
+            )
+
+    def _is_kimi_prompt_read_locked(self, event: NormalizedEvent, tool_name: str) -> bool:
+        if not self._kimi_prompt_armed or self.kimi_prompt_read_exempted or tool_name != "read":
+            return False
+        target = (
+            _normalize_kimi_prompt_path(self._kimi_prompt_file)
+            if self._kimi_prompt_file
+            else ""
+        )
+        for candidate in _extract_kimi_prompt_paths(event.raw):
+            normalized = _normalize_kimi_prompt_path(candidate)
+            if not normalized:
+                continue
+            if target:
+                if normalized == target:
+                    return True
+            elif normalized == "prompt_in/task_prompt.md" or normalized.endswith(
+                "/prompt_in/task_prompt.md"
+            ):
+                return True
+        return False
+
+    def _abort_locked(self, reason: str) -> None:
+        if not self.plan.enabled or self.phase == "abort":
+            return
+        self.phase = "abort"
+        self.live_aborted = True
+        self.abort_reason = reason
+        self.abort_event.set()
+
+    def _evaluate_locked(
+        self, now: float, *, elapsed_s: float = 0.0, remaining_wall_s: float | None = None,
+    ) -> ToolBudgetDecision:
+        if not self.plan.enabled:
+            return ToolBudgetDecision(phase="running", should_abort=False)
+        if self.phase == "abort":
+            return ToolBudgetDecision(phase="abort", should_abort=True, reason=self.abort_reason)
+        if self.plan.mode in ("strict", "legacy"):
+            if self.raw_calls >= self.plan.strict_limit:
+                self._abort_locked("strict_raw_limit")
+                return ToolBudgetDecision(phase="abort", should_abort=True, reason=self.abort_reason)
+            return ToolBudgetDecision(phase="running", should_abort=False)
+        if self.plan.mode == "shadow":
+            if self.shadow_would_abort_at is None:
+                if self.raw_calls >= self.plan.raw_limit:
+                    self.shadow_would_abort_at = "adaptive_raw_limit"
+                elif self.plan.replay_limit_quarter_bytes > 0 and self.extra_replay_quarter_bytes >= self.plan.replay_limit_quarter_bytes:
+                    self.shadow_would_abort_at = "adaptive_replay_limit"
+                elif self.plan.work_limit_quarters > 0 and self.work_quarters >= self.plan.work_limit_quarters:
+                    self.shadow_would_abort_at = "adaptive_work_limit"
+            if self.raw_calls >= self.plan.strict_limit:
+                self._abort_locked("strict_raw_limit")
+                return ToolBudgetDecision(phase="abort", should_abort=True, reason=self.abort_reason)
+            return ToolBudgetDecision(phase="running", should_abort=False)
+        if self.raw_calls >= self.plan.raw_limit:
+            self._abort_locked("adaptive_raw_limit")
+            return ToolBudgetDecision(phase="abort", should_abort=True, reason=self.abort_reason)
+        if self.plan.replay_limit_quarter_bytes > 0 and self.extra_replay_quarter_bytes >= self.plan.replay_limit_quarter_bytes:
+            self._abort_locked("adaptive_replay_limit")
+            return ToolBudgetDecision(phase="abort", should_abort=True, reason=self.abort_reason)
+        entered_draining = False
+        if self.plan.work_limit_quarters > 0 and self.work_quarters >= self.plan.work_limit_quarters and self.phase != "draining":
+            self.phase, self.draining_started_at, entered_draining = "draining", now, True
+        if self.phase == "draining" and self.draining_started_at is not None:
+            window = self.plan.drain_window_s
+            if remaining_wall_s is not None:
+                window = min(window, max(0.0, remaining_wall_s))
+            if now - self.draining_started_at >= window:
+                self._abort_locked("drain_deadline")
+                return ToolBudgetDecision(phase="abort", should_abort=True, reason=self.abort_reason)
+            return ToolBudgetDecision(phase="draining", should_abort=False, entered_draining=entered_draining)
+        entered_soft = False
+        wall_soft = self.plan.timeout_s > 0 and elapsed_s >= self.plan.soft_ratio * self.plan.timeout_s
+        soft = self.plan.work_limit_quarters > 0 and self.work_quarters >= int(self.plan.soft_ratio * self.plan.work_limit_quarters)
+        if self.phase == "running" and (soft or wall_soft):
+            self.phase, self.soft_reached, entered_soft = "soft", True, True
+        return ToolBudgetDecision(phase=self.phase, should_abort=False, entered_soft=entered_soft)
+
+    def observe_frame(
+        self, events: Sequence[NormalizedEvent], *, adapter_kind: str = "",
+        buffers_tool_start: bool = False, now: float | None = None,
+    ) -> ToolBudgetDecision:
+        with self._lock:
+            moment = time.monotonic() if now is None else now
+            if "kimi" in adapter_kind.lower() and self.prompt_char_len > 12_000:
+                self._kimi_prompt_armed = True
+            was_draining, saw_tool_start = self.phase == "draining", False
+            frame_open, frame_count = False, 0
+            for event in events:
+                kind = str(event.kind or "").strip().lower()
+                if kind == "tool_start":
+                    if self.deny_all_tools:
+                        # Wrap-up fence: even a pre-tool-call permission request or an
+                        # uncharged synthetic read must lock a tool-free wrap-up turn.
+                        self._abort_locked("wrapup_tool_violation")
+                        continue
+                    name = str(event.tool_name or "").strip().lower()
+                    call_id = str(event.call_id).strip() if event.call_id else ""
+                    if call_id and call_id in self.seen_call_ids:
+                        continue
+                    saw_tool_start = True
+                    if self._is_kimi_prompt_read_locked(event, name):
+                        self.kimi_prompt_read_exempted = True
+                        if call_id:
+                            self.seen_call_ids.add(call_id)
+                        continue
+                    if name in FILE_INSPECTION_TOOLS:
+                        if buffers_tool_start:
+                            if not frame_open:
+                                self._charge_locked(4)
+                                frame_open, frame_count = True, 1
+                            elif frame_count < _READ_BATCH_MAX:
+                                self._charge_locked(1)
+                                frame_count += 1
+                            else:
+                                self._charge_locked(4)
+                                frame_count = 1
+                            if call_id:
+                                self.seen_call_ids.add(call_id)
+                            continue
+                        self._evict_stale_reads_locked(moment)
+                        if call_id:
+                            if self.active_read_calls and self.active_batch_read_count < _READ_BATCH_MAX:
+                                self._charge_locked(1)
+                                self.active_batch_read_count += 1
+                            else:
+                                self._charge_locked(4)
+                                self.active_batch_read_count = 1
+                            self.active_read_calls[call_id] = moment
+                            self.seen_call_ids.add(call_id)
+                        else:
+                            if not frame_open:
+                                self._charge_locked(4)
+                                frame_open, frame_count = True, 1
+                            elif frame_count < _READ_BATCH_MAX:
+                                self._charge_locked(1)
+                                frame_count += 1
+                            else:
+                                self._charge_locked(4)
+                                frame_count = 1
+                            self.active_read_calls.clear()
+                            self.active_batch_read_count = 0
+                        continue
+                    if call_id:
+                        self.seen_call_ids.add(call_id)
+                    self._charge_locked(4)
+                    frame_open, frame_count = False, 0
+                    self.active_read_calls.clear()
+                    self.active_batch_read_count = 0
+                elif kind == "tool_end":
+                    frame_open, frame_count = False, 0
+                    self._add_history_locked(event.text)
+                    call_id = str(event.call_id).strip() if event.call_id else ""
+                    if call_id:
+                        self.active_read_calls.pop(call_id, None)
+                        if not self.active_read_calls:
+                            self.active_batch_read_count = 0
+                elif kind in ("message", "thinking_delta", "final", "turn_end"):
+                    frame_open, frame_count = False, 0
+                    if kind in ("message", "final"):
+                        self._add_history_locked(event.text)
+                    self.active_read_calls.clear()
+                    self.active_batch_read_count = 0
+            if was_draining and saw_tool_start:
+                self._abort_locked("tool_started_while_draining")
+            return self._evaluate_locked(moment)
+
+    def evaluate(
+        self, *, now: float | None = None, elapsed_s: float = 0.0, remaining_wall_s: float | None = None,
+    ) -> ToolBudgetDecision:
+        with self._lock:
+            return self._evaluate_locked(
+                time.monotonic() if now is None else now, elapsed_s=elapsed_s, remaining_wall_s=remaining_wall_s
+            )
+
+    def is_draining(self) -> bool:
+        with self._lock:
+            return self.phase == "draining"
+
+    def has_remaining_capacity(self) -> bool:
+        with self._lock:
+            if not self.plan.enabled:
+                return True
+            if self.phase == "abort" or self.live_aborted:
+                return False
+            if self.plan.mode == "adaptive":
+                return self.raw_calls < self.plan.raw_limit and self.work_quarters < self.plan.work_limit_quarters
+            return self.raw_calls < self.plan.strict_limit
+
+    def remaining_work_units(self) -> float:
+        with self._lock:
+            if not self.plan.enabled:
+                return float("inf")
+            if self.plan.mode in ("strict", "legacy", "shadow"):
+                return float(max(0, self.plan.strict_limit - self.raw_calls))
+            return max(0.0, (self.plan.work_limit_quarters - self.work_quarters) / 4.0)
+
+    def should_deny_new_permission(self) -> bool:
+        with self._lock:
+            if self.deny_all_tools:
+                return True
+            return self.phase in ("draining", "abort")
+
+    def begin_round(self) -> None:
+        """Start a new spawn round while preserving all cumulative budget counters."""
+        with self._lock:
+            self.seen_call_ids.clear()
+            self.active_read_calls.clear()
+            self.active_batch_read_count = 0
+
+    def mark_live_abort(self, reason: str) -> None:
+        with self._lock:
+            self._abort_locked(reason)
+
+    def reset_for_clean_fallback(self) -> None:
+        with self._lock:
+            self.discarded_round_calls += self.raw_calls
+            self.__dict__.update({
+                "raw_calls": 0, "work_quarters": 0, "visible_history_bytes": 0, "extra_replay_quarter_bytes": 0,
+                "active_batch_read_count": 0, "phase": "running", "soft_reached": False, "draining_started_at": None,
+                "live_aborted": False, "abort_reason": None, "shadow_would_abort_at": None, "kimi_prompt_read_exempted": False,
+                "wrapup_attempted": False, "wrapup_completed": False, "wrapup_tool_calls": 0,
+                "prompt_char_len": 0, "adapter_kind": "", "_kimi_prompt_armed": False, "_kimi_prompt_file": None,
+            })
+            self.seen_call_ids.clear()
+            self.active_read_calls.clear()
+            self.abort_event.clear()
+
+    def format_abort_detail(self, role: str) -> str:
+        with self._lock:
+            ceiling = self.plan.effective_raw_limit or self.plan.strict_limit or self.plan.raw_limit
+            return (
+                f"tool_call_budget_exceeded: role={role or self.role or 'worker'} mode={self.plan.mode} "
+                f"reason={self.abort_reason or 'unknown'} raw_calls={self.raw_calls}/{ceiling} "
+                f"work_quarters={self.work_quarters}/{self.plan.work_limit_quarters}"
+            )
+
+    def format_digest_tag(self) -> str:
+        with self._lock:
+            if not self.plan.enabled:
+                return ""
+            if self.plan.mode == "adaptive":
+                return (
+                    f"budget=work:{self.work_quarters / 4:.1f}/{self.plan.step_limit} raw:{self.raw_calls}/{self.plan.raw_limit}"
+                )
+            return f"budget=strict:{self.raw_calls}/{self.plan.strict_limit}"
+
+    def to_observation(
+        self, *, enforcement: str = "live", requires_budget_decision: bool = False,
+    ) -> ToolBudgetObservation:
+        with self._lock:
+            return ToolBudgetObservation(
+                mode=self.plan.mode, source=self.plan.source, base_limit=self.plan.base_limit,
+                step_limit=self.plan.step_limit, raw_limit=self.plan.raw_limit, raw_calls=self.raw_calls,
+                work_quarters=self.work_quarters, complexity_score=self.plan.complexity_score,
+                repo_scale=self.plan.repo_scale, context_coverage=self.plan.context_coverage, enforcement=enforcement,
+                soft_reached=self.soft_reached, live_aborted=self.live_aborted, abort_reason=self.abort_reason,
+                shadow_would_abort_at=self.shadow_would_abort_at, discarded_round_calls=self.discarded_round_calls,
+                wrapup_attempted=self.wrapup_attempted, wrapup_completed=self.wrapup_completed,
+                wrapup_tool_calls=self.wrapup_tool_calls, requires_budget_decision=requires_budget_decision,
+            )

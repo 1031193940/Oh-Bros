@@ -19,7 +19,7 @@ from typing import Any
 from pydantic import ValidationError
 
 from oh_bros.contracts import (
-    AccessMode, AgentRecord, DecisionKind, ModelOption, ModelTier, RiskLevel,
+    TOOL_BUDGET_FIELDS, AccessMode, AgentRecord, DecisionKind, ModelOption, ModelTier, RiskLevel,
     TaskBrief, TaskRole, TaskState,
 )
 from oh_bros.discovery.engine import DiscoveryEngine
@@ -153,10 +153,99 @@ def _prepare_receipt(row: dict[str, Any], *, created: bool) -> dict[str, Any]:
         "revision": row["revision"], "agent": row["agent_id"], "family": row["family"],
         "executor": "native" if native else "cli", "model": row["model"], "effort": row["effort"],
         "tier": row["tier"], "provider_channel": row["provider_channel"], **dispatch,
+        "tool_budget_source": _tool_budget_source(row),
         "next_step": (f"Invoke `{row['agent_id']}` in the allocated workspace when present. Pass the dispatch "
                       "credentials to `oh_bros_report_submit`, or ack first and submit with the ack credentials." if native else
                       f"Run `{dispatch['exec_command']}` via background run_command."),
     }
+
+
+def _tool_budget_source(row: dict[str, Any]) -> str:
+    """`brief` when the persisted brief pins `max_tool_calls`, else `inherited` (no workspace scan)."""
+    raw = row.get("brief_json")
+    if not isinstance(raw, str) or not raw.strip():
+        return "inherited"
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError, RecursionError):
+        return "inherited"
+    if isinstance(parsed, dict) and parsed.get("max_tool_calls") is not None:
+        return "brief"
+    return "inherited"
+
+
+def _optional_int_arg(
+    value: Any, *, name: str, allow_zero: bool
+) -> tuple[int | None, str | None]:
+    """Coerce one optional integer knob; bools and out-of-range values fail closed."""
+    if value is None:
+        return None, None
+    bound = ">= 0" if allow_zero else "> 0"
+    if isinstance(value, bool):
+        return None, f"Invalid {name} '{value}': must be an integer {bound}."
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return None, f"Invalid {name} '{value}': must be an integer {bound}."
+    if isinstance(value, float) and not value.is_integer():
+        return None, f"Invalid {name} '{value}': must be an integer {bound}."
+    if allow_zero and parsed < 0:
+        return None, f"Invalid {name} '{value}': must be {bound}."
+    if not allow_zero and parsed <= 0:
+        return None, f"Invalid {name} '{value}': must be {bound}."
+    return parsed, None
+
+
+def _validated_tool_budget_args(
+    *,
+    max_tool_calls: Any,
+    timeout_s: Any,
+    tool_idle_timeout_s: Any,
+    reasoning_timeout_s: Any,
+) -> tuple[dict[str, Any], str | None]:
+    """Validate the four P5 int knobs in one place (no ledger mutation on failure)."""
+    validated: dict[str, Any] = {}
+    for name, raw, allow_zero in (
+        ("max_tool_calls", max_tool_calls, True),
+        ("timeout_s", timeout_s, False),
+        ("tool_idle_timeout_s", tool_idle_timeout_s, False),
+        ("reasoning_timeout_s", reasoning_timeout_s, False),
+    ):
+        parsed, err = _optional_int_arg(raw, name=name, allow_zero=allow_zero)
+        if err is not None:
+            return {}, err
+        if parsed is not None:
+            validated[name] = parsed
+    return validated, None
+
+
+def _merge_slice_tool_budget(spec: dict[str, Any], defaults: dict[str, Any]) -> dict[str, Any]:
+    """Apply DAG-level defaults onto one plan slice (in place).
+
+    A slice value always wins when it is not `None` (never `slice_val or default`, so `0` and
+    `False` overrides survive). The merged values are written back onto the plan slice so
+    `dag_plan.json` records exactly what each prepared task inherited.
+    """
+    merged: dict[str, Any] = {}
+    for field_name in TOOL_BUDGET_FIELDS:
+        merged_value = spec.get(field_name)
+        if merged_value is None:
+            merged_value = defaults.get(field_name)
+        spec[field_name] = merged_value
+        merged[field_name] = merged_value
+    return merged
+
+
+def _tool_budget_prepare_kwargs(merged: dict[str, Any]) -> dict[str, Any]:
+    """Forward only explicitly-merged (non-`None`) values so prepare keeps its own defaults."""
+    kwargs: dict[str, Any] = {}
+    for field_name in TOOL_BUDGET_FIELDS:
+        if merged.get(field_name) is None:
+            continue
+        kwargs[field_name] = (
+            bool(merged[field_name]) if field_name == "salvage_on_timeout" else merged[field_name]
+        )
+    return kwargs
 
 
 def _normalize_tier(tier: Any) -> str | None:
@@ -1279,8 +1368,12 @@ def prepare_dag_operation(
     rollback: Callable[..., list[str]] = _rollback_created_tasks,
     _guard: Callable[[], str | None] = _check_recursion_guard,
     _mutex: Callable[[Path], AbstractContextManager[Any]] = _file_mutex,
+    dag_defaults: dict[str, Any] | None = None,
 ) -> str:
-    """Materialize a validated partition under one lock, including publication and rollback."""
+    """Materialize a validated partition under one lock, including publication and rollback.
+
+    `dag_defaults` are the DAG-level tool-budget knobs; a slice keeps its own value unless it is `None`.
+    """
     assert paths is not None
     run_id, project_root, objective = plan["run_id"], plan["project_root"], plan["objective"]
     ledger = Ledger(paths.db_path)
@@ -1299,6 +1392,7 @@ def prepare_dag_operation(
             return _err(f"prepare_dag_failed: invalid_write_scope: {sid}")
     specs = ({stage["slice_id"]: stage} if stage else {}) | modules
     created: list[str] = []
+    budget_defaults = dag_defaults or {}
     task_map: dict[str, str] = {}
     tasks = []
     levels: dict[str, int] = {}
@@ -1318,6 +1412,7 @@ def prepare_dag_operation(
                               write_scope=spec["contract_paths"])
             else:
                 kwargs.update({key: spec[key] for key in ("role", "access", "write_scope", "frozen_paths")})
+            kwargs.update(_tool_budget_prepare_kwargs(_merge_slice_tool_budget(spec, budget_defaults)))
             if prepare is None:
                 brief = TaskBrief.model_validate({**kwargs, "max_inner_heal": 2 if kwargs["access"] == "write" else 0})
                 raw = prepare_task_operation(run_id, sid, project_root, brief, paths=paths, run_objective=objective)
@@ -1336,7 +1431,15 @@ def prepare_dag_operation(
             if row is not None:
                 if row["state"] == TaskState.CANCELLED:
                     raise ValueError(f"slice_cancelled: task {tid} for slice {sid!r} is cancelled and cannot be reused")
-                spec["summary"] = json.loads(row["brief_json"]).get("summary", "")
+                # A replay may supply a new label. Publish the summary the ledger kept, and mirror the
+                # persisted budget knobs (including inherited TaskBrief defaults) so `dag_plan.json` is
+                # replay-stable: a budget override applied via `decide` must survive a replay that still
+                # carries the original request values.
+                stored_brief = json.loads(row["brief_json"])
+                spec["summary"] = stored_brief.get("summary", "")
+                for field_name in TOOL_BUDGET_FIELDS:
+                    if field_name in stored_brief:
+                        spec[field_name] = stored_brief[field_name]
             task_map[sid] = tid
             tasks.append(dict(slice_id=sid, task_id=tid, goal=spec["goal"], stage=int(spec is not stage),
                               depends_on=depends_on, **_native_credentials(receipt)))
