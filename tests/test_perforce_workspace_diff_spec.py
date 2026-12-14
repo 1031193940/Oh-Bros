@@ -766,12 +766,20 @@ def test_relative_hint_snapshot_escape_and_unmapped_secret_move(tmp_path, monkey
     assert _list_visible_snapshot_files(root, ["../outside"]) == set()
     assert not _hit(seen, tmp_path, "outside")
     _write(root, "src/stolen.py", "STOLEN = 1\n")
+    listed = _list_visible_snapshot_files(root, ["src/"])
+    assert "src/app.py" in listed and "src/stolen.py" in listed
     fake = FakeP4(root)
     fake.bind("src/stolen.py")
     fake.opened = _opened("src/stolen.py", "move/add", have=None, moved="//depot/.env")
     _install(monkeypatch, fake)
     text, names = _workspace_diff_p4(root, None, info=P4WorkspaceInfo(True, root, "cli"))
     assert "src/stolen.py" not in names and "STOLEN" not in text
+    _write(root, "src/values.py", "VALUES = 1\n")
+    fake.bind("src/values.py")
+    fake.opened = _opened("src/values.py", "move/add", have=None, moved="//depot/.env.d/values.py")
+    _install(monkeypatch, fake)
+    text, names = _workspace_diff_p4(root, None, info=P4WorkspaceInfo(True, root, "cli"))
+    assert "src/values.py" not in names and "VALUES" not in text
 
 
 def test_final_fix_containment_print_hooks_and_section_regressions(tmp_path, monkeypatch, p4_env):

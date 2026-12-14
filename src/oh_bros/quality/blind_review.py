@@ -1288,6 +1288,11 @@ def _workspace_diff_p4(
             return _p4_map_spec_rel(project_root, project_resolved, spec, where)
         return None
 
+    def _spec_secret(spec: str | None) -> bool:
+        if not spec:
+            return False
+        return any(is_secret_filename(seg) for seg in spec.replace("\\", "/").split("/") if seg)
+
     consumed: set[int] = set()
     items: list[tuple[str, str, P4OpenedEntry | None, str | None, str | None]] = []
     for entry in opened:
@@ -1328,11 +1333,6 @@ def _workspace_diff_p4(
         if new_entry is not None:
             consumed.add(id(new_entry))
         consumed.add(id(entry))
-        def _spec_secret(spec: str | None) -> bool:
-            if not spec:
-                return False
-            return is_secret_filename(spec.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1])
-
         secret_unmapped = old_rel is None and (
             _spec_secret(entry.moved_file) or _spec_secret(partner.moved_file if partner is not None else None)
         )
@@ -1359,9 +1359,7 @@ def _workspace_diff_p4(
         elif action in {"edit", "integrate"}:
             items.append((action, rel, entry, rel, rel))
         elif action in {"move/add", "move/delete"}:
-            if action == "move/add" and entry.moved_file and is_secret_filename(
-                entry.moved_file.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
-            ):
+            if action == "move/add" and _spec_secret(entry.moved_file):
                 continue
             items.append(("add" if action == "move/add" else "delete", rel, entry, rel if action == "move/delete" else None, rel if action == "move/add" else None))
 
@@ -1496,7 +1494,7 @@ def _list_visible_snapshot_files(
             raw_text = str(raw).strip().replace("\\", "/")
             if raw_text.startswith("/") or (len(raw_text) >= 2 and raw_text[1] == ":"):
                 continue
-            rel = _normalize_target_path(raw)
+            rel = _normalize_target_path(raw).rstrip("/")
             parts = rel.split("/") if rel else []
             if not rel or any(part in ("", ".", "..") for part in parts):
                 continue
