@@ -16,7 +16,9 @@ from pathlib import Path
 _CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
 _UNESC = {"25": "%", "40": "@", "23": "#", "2A": "*", "2a": "*"}
 _HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
-_DIFF_HDR = re.compile(r"^==== (.+) - (.+) ====(?: \((.*)\))?$")
+_DIFF_HDR_P4 = re.compile(r"^==== (//.+?(?:#\S+)?) - (.+?) ====(?: \(([^()]*)\))?$")
+_DIFF_HDR_P4_REV = re.compile(r"^==== (//.+#\S+) - (.+?) ====(?: \(([^()]*)\))?$")
+_DIFF_HDR = re.compile(r"^==== (.+?) - (.+?) ====(?: \((.*)\))?$")
 _HINTS = (".p4config", "p4config.txt", ".p4ignore", ".p4settings")
 
 
@@ -108,9 +110,8 @@ def _canon(path: Path | str) -> str:
 
 
 def _inside(inner: Path | str, outer: Path | str, *, equal: bool) -> bool:
-    def hit(a: str, b: str) -> bool:
-        return (equal and a == b) or (a != b and a.startswith(b.rstrip("\\/") + os.sep))
-    return hit(_canon(inner), _canon(outer)) or hit(os.path.normcase(os.path.abspath(os.fspath(inner))), os.path.normcase(os.path.abspath(os.fspath(outer))))
+    inner_c, outer_c = _canon(inner), _canon(outer)
+    return (equal and inner_c == outer_c) or (inner_c != outer_c and inner_c.startswith(outer_c.rstrip("\\/") + os.sep))
 
 
 def safe_p4_rel_path(project_root: Path, project_resolved: Path, candidate_local: Path) -> str | None:
@@ -218,7 +219,7 @@ def detect_p4_workspace(project_root: Path, *, timeout: float = 3.0) -> P4Worksp
         client_root = resolved
     else:
         client_root = Path(root_raw)
-        if not _inside(resolved, client_root, equal=True) and not _inside(project_root, client_root, equal=True):
+        if not _inside(resolved, client_root, equal=True):
             return P4WorkspaceInfo(False, error="project_root is outside clientRoot")
     return P4WorkspaceInfo(True, client_root, name, info.get("serverAddress") or None, info.get("userName") or None, (info.get("caseHandling") or "").lower() in {"insensitive", "hybrid"})
 
@@ -319,12 +320,13 @@ def inspect_p4_concrete_paths(project_root: Path, rel_paths: Sequence[str], *, t
         matched = None
         local = rec.get("path")
         if local:
-            mapped_rel = safe_p4_rel_path(project_root, resolved, Path(local))
-            if mapped_rel is not None and fold(mapped_rel) in wanted_fold:
-                matched = wanted_fold[fold(mapped_rel)]
-        if matched is None:
+            mapped_rel = safe_p4_rel_path(project_root, resolved, Path(unescape_p4_path(local)))
+            if mapped_rel is None or fold(mapped_rel) not in wanted_fold:
+                continue
+            matched = wanted_fold[fold(mapped_rel)]
+        else:
             best = ""
-            for cand in (rec.get("path"), rec.get("clientFile"), rec.get("depotFile")):
+            for cand in (rec.get("clientFile"), rec.get("depotFile")):
                 if not cand:
                     continue
                 posix = unescape_p4_path(cand.replace("\\", "/"))
@@ -344,6 +346,8 @@ def _split_p4_diff(text: str, rels: Sequence[str], project_root: Path) -> dict[s
     except OSError:
         resolved = Path(os.path.abspath(project_root))
     wanted = [r.replace("\\", "/") for r in rels]
+    fold = (lambda s: s.lower()) if sys.platform == "win32" else (lambda s: s)
+    wanted_fold = {fold(rel): rel for rel in wanted}
     result: dict[str, tuple[str, bool]] = {}
     current, body, old_left, new_left, in_hunk = None, [], 0, 0, False
     header_note = ""
@@ -365,21 +369,20 @@ def _split_p4_diff(text: str, rels: Sequence[str], project_root: Path) -> dict[s
         current, body, header_note = None, [], ""
 
     for line in text.split("\n"):
-        header = None if in_hunk and (old_left > 0 or new_left > 0) else _DIFF_HDR.match(line)
+        header = None if in_hunk and (old_left > 0 or new_left > 0) else (
+            _DIFF_HDR_P4.match(line) or _DIFF_HDR.match(line)
+        )
         if header:
             flush()
-            local, posix, rel = header.group(2), header.group(2).replace("\\", "/"), None
+            local = unescape_p4_path(header.group(2))
             mapped = safe_p4_rel_path(project_root, resolved, Path(local))
-            if mapped in wanted:
-                rel = mapped
-            else:
-                fold = (lambda s: s.lower()) if sys.platform == "win32" else (lambda s: s)
-                best = ""
-                for cand in wanted:
-                    if (fold(posix) == fold(cand) or fold(posix).endswith("/" + fold(cand))) and len(cand) > len(best):
-                        best = cand
-                rel = best or mapped
-            current = rel
+            if mapped is None or fold(mapped) not in wanted_fold:
+                alt = _DIFF_HDR_P4_REV.match(line)
+                if alt is not None:
+                    header = alt
+                    local = unescape_p4_path(header.group(2))
+                    mapped = safe_p4_rel_path(project_root, resolved, Path(local))
+            current = wanted_fold[fold(mapped)] if mapped is not None and fold(mapped) in wanted_fold else None
             header_note = header.group(3) or ""
             body, in_hunk, old_left, new_left = [line], False, 0, 0
             continue
@@ -454,10 +457,17 @@ def print_p4_revision_bytes(project_root: Path, depot_or_client_spec: str, rev: 
             if not chunk:
                 break
             data += chunk
-        if proc.wait(timeout=max(0.1, timeout)) != 0 and not data:
-            return None, False
         truncated = limit is not None and len(data) > limit
-        return (data[:limit] if truncated and limit is not None else data), truncated
+        if truncated:
+            try:
+                if proc.poll() is None:
+                    proc.kill()
+            except OSError:
+                pass
+            return data[:limit], True
+        if proc.wait(timeout=max(0.1, timeout)) != 0:
+            return None, False
+        return data, False
     except (OSError, subprocess.SubprocessError, ValueError):
         return None, False
     finally:

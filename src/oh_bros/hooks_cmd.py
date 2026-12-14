@@ -3466,7 +3466,7 @@ def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
             # A new explicit turn must re-baseline the workspace OUT OF LOCK. This includes a
             # brand-new session whose explicit PreInvocation arrives before SessionStart.
             baseline_candidate = _turn_needs_baseline_snapshot(state, payload) or (
-                not existed and pending_explicit
+                pending_explicit and (not existed or state.get("dirty_snapshotted") is not True)
             )
             needs_baseline = bool(
                 baseline_candidate
@@ -4138,7 +4138,7 @@ def _count_p4_changed_lines(core_files: list[str], root: Path, *, confirmed_p4: 
             return stop_floor
     if tracked:
         try:
-            diffs = diff_p4_files(root, tracked, force_unopened=True, timeout=_p4_hooks_timeout())
+            diffs = diff_p4_files(root, tracked, force_unopened=True, timeout=_p4_hooks_timeout(), raise_on_error=True)
         except (OSError, subprocess.SubprocessError, ValueError, ImportError):
             return stop_floor
         existing_tracked = [rel for rel in tracked if (root / rel).exists() or (scan_root / rel).exists()]

@@ -520,10 +520,12 @@ def _win_true_name(path: Path) -> str | None:
 
 
 def _true_child_name(parent: Path, name: str) -> str | None:
-    candidate = parent / name
+    if "\0" in name:
+        return None
     try:
+        candidate = parent / name
         os.lstat(candidate)
-    except OSError:
+    except (OSError, ValueError):
         return None
     if not IS_WINDOWS:
         return name
@@ -532,7 +534,7 @@ def _true_child_name(parent: Path, name: str) -> str | None:
 
 def _ondisk_parts(root: Path, rel: str) -> list[str] | None:
     parts = [p for p in rel.replace("\\", "/").split("/") if p not in ("", ".")]
-    if not parts or any(p == ".." for p in parts):
+    if not parts or any(p == ".." or "\0" in p for p in parts):
         return None
     cur, actual = root, []
     for i, part in enumerate(parts):
@@ -732,6 +734,8 @@ def snapshot_directory_hashes(root: Path, *, paths: Sequence[str] | None = None)
         walked: list[str] = []
         for raw in patterns:
             base, directory = _pattern_base(normalize_pattern(raw))
+            if "\0" in base:
+                continue
             actual = _ondisk_parts(root, base)
             if actual is None:
                 continue

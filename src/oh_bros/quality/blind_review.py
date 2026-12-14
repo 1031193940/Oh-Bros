@@ -1147,7 +1147,7 @@ def _p4_edit_section(rel: str, blob: str, *, is_binary: bool, digest: str | None
         return f"diff --git a/{rel} b/{rel}\nBinary file {rel} changed (sha256={digest or ''})\n"
     lines = _p4_normalize_text(blob).split("\n")
     out = [f"diff --git a/{rel} b/{rel}"]
-    saw_old = saw_new = False
+    saw_old = saw_new = saw_hunk = False
     in_hunk = False
     old_left = new_left = 0
     for line in lines:
@@ -1164,6 +1164,9 @@ def _p4_edit_section(rel: str, blob: str, *, is_binary: bool, digest: str | None
             if old_left == 0 and new_left == 0:
                 in_hunk = False
             continue
+        if saw_hunk and line.startswith("\\"):
+            out.append(line)
+            continue
         if line.startswith("===="):
             continue
         if line.startswith("--- "):
@@ -1175,7 +1178,7 @@ def _p4_edit_section(rel: str, blob: str, *, is_binary: bool, digest: str | None
             saw_new = True
             continue
         if line.startswith("@@"):
-            in_hunk = True
+            in_hunk = saw_hunk = True
             match = _P4_HUNK_RE.match(line)
             old_left = int(match.group(2)) if match and match.group(2) is not None else (1 if match else 0)
             new_left = int(match.group(4)) if match and match.group(4) is not None else (1 if match else 0)
@@ -1207,7 +1210,8 @@ def _p4_delete_section(rel: str, data: bytes | None, *, truncated: bool = False)
     marker = "\\ (truncated)\n" if truncated else ""
     if _is_probably_binary(data):
         digest = hashlib.sha256(data).hexdigest()
-        return header + f"Binary file {rel} deleted (sha256={digest})\n" + marker
+        label = f"prefix-sha256={digest}, truncated" if truncated else f"sha256={digest}"
+        return header + f"Binary file {rel} deleted ({label})\n" + marker
     text = _p4_normalize_text(data[:_MAX_UNTRACKED_FILE_BYTES].decode("utf-8", errors="replace"))
     lines = text.splitlines()
     body = "".join(f"-{line}\n" for line in lines)
@@ -1430,6 +1434,7 @@ def _list_visible_snapshot_files(
     root: Path, paths: list[str] | None, *, max_files: int = _SNAPSHOT_LIST_MAX_FILES, timeout_s: float = _SNAPSHOT_LIST_TIMEOUT_S,
 ) -> set[str]:
     """Enumerate visible regular files without hashing (used when no baseline snapshot exists)."""
+    paths = paths or None
     found: set[str] = set()
     deadline = time.monotonic() + max(0.0, float(timeout_s))
     try:
@@ -1489,6 +1494,7 @@ def _list_visible_snapshot_files(
 def _workspace_diff_snapshot(project_root: Path, baseline: Path | None, paths: list[str] | None) -> tuple[str, set[str]]:
     import difflib
 
+    paths = paths or None
     if baseline is None or not baseline.is_dir():
         current_names = _list_visible_snapshot_files(project_root, paths)
         listing = "\n".join(f"diff --git a/{rel} b/{rel}\n# workspace file: {rel}" for rel in sorted(current_names))
@@ -1567,7 +1573,7 @@ def _safe_walk_context_files(
         return sorted(found)
 
     starts: list[Path] = []
-    if search_roots:
+    if search_roots is not None:
         for raw in search_roots:
             rel = str(raw).replace("\\", "/").strip("/")
             if not rel or rel == ".":
@@ -2228,8 +2234,7 @@ def _build_self_contained_context(
             search_roots: list[str] | None = None
             try:
                 if detect_p4_workspace(context_root).is_p4:
-                    derived = _context_search_roots(context_root, modified_files)
-                    search_roots = derived or None
+                    search_roots = _context_search_roots(context_root, modified_files)
             except (OSError, subprocess.SubprocessError):
                 search_roots = None
             safe_files = _safe_walk_context_files(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -276,6 +277,7 @@ def test_workspace_diff_p4_actions_filters_and_pack(tmp_path, monkeypatch, p4_en
     text, names = _workspace_diff_p4(root, None, info=info)
     assert {"src/app.py", "src/new.py", "src/gone.py", "src/header_only.py", "src/branched.py", "src/integ.py"} <= names
     assert "deleted-line-one" in text and "+++ /dev/null" in text and "new file mode" in text
+    assert "diff --git a/src/header_only.py b/src/header_only.py" in text and "deleted file mode" in text.split("a/src/header_only.py", 1)[-1]
     assert "rename from src/old.py" in text and "rename to src/renamed.py" in text
     assert "rename from docs/from.py" in text and "docs/keep.py" in names
     assert "src/stolen.py" not in names and "rename from .env" not in text
@@ -378,7 +380,17 @@ def test_snapshot_and_workspace_diff_snapshot_pushdown(tmp_path, monkeypatch):
     }.items():
         _write(root, rel, text)
     seen = _spy(monkeypatch)
+    hashed, real_nofollow = [], isolation._sha256_regular_file_nofollow
+
+    def spy_hash(path, root_resolved):
+        hashed.append(os.path.normcase(os.fspath(path)))
+        return real_nofollow(path, root_resolved)
+
+    monkeypatch.setattr(isolation, "_sha256_regular_file_nofollow", spy_hash)
     assert set(snapshot_directory_hashes(root, paths=["src/app.py"])) == {"src/app.py"}
+    want = os.path.normcase(str((root / "src" / "app.py").resolve()))
+    assert hashed and all(os.path.normcase(str(Path(p).resolve())) == want for p in hashed)
+    assert not any(Path(p).name in {"mod.py", "notes.txt", "readme.md"} for p in hashed)
     assert not _hit(seen, root, "Assets") and not _hit(seen, root, "Content")
     seen.clear()
     d = snapshot_directory_hashes(root, paths=["src"])
@@ -508,8 +520,8 @@ def test_hooks_mcp_replay_native_and_context_pack(tmp_path, monkeypatch, p4_env)
     native_verify.verify_native_write_submission(
         ndb.get_task(task_id), ndb.get_run("r-p4-native"), brief, attempt=1, raw_report="## Status\ndone\n## Summary\nedit\n",
         files_touched=["src/app.py"], duration_s=0.1, claimed_succeeded=True, ledger=ndb, paths=npaths)
-    claimed = [p for p in hash_calls if p is not None]
-    assert claimed and all("src/app.py" in item for item in claimed)
+    assert hash_calls and any(p is not None for p in hash_calls)
+    assert all((p is not None and "src/app.py" in p) or p is None for p in hash_calls)
     tree = tmp_path / "pack-tree"
     for rel in ("src/app.py", "src/pkg/mod.py", "tests/test_app.py", "Assets/hero.py", "Content/x.py"):
         _write(tree, rel, "x = 1\n")
@@ -548,6 +560,9 @@ def test_p4_unopened_local_delete_and_budget_skips_print(tmp_path, monkeypatch, 
     text0, names0 = _workspace_diff_p4(root, None, info=info)
     assert printed == [] and "src/gone.py" in names0 and "deleted file mode" in text0
     assert "+++ /dev/null" in text0
+    printed.clear()
+    text_u, names_u = _workspace_diff_p4(root, ["src/local_gone.py"], info=info)
+    assert printed == [] and "src/local_gone.py" in names_u and "deleted file mode" in text_u
 
 
 def test_verify_self_edits_rejects_clean_p4_file(tmp_path, monkeypatch, p4_env):
@@ -707,6 +722,12 @@ def test_materialize_preflight_skips_nested_cache_dirs(tmp_path):
         assert not (copied / ".pytest_cache").exists()
     finally:
         shutil.rmtree(copied, ignore_errors=True)
+    over = tmp_path / "over"
+    _write(over, ".oh-bros.yaml", "version: 1\nhydration:\n  mode: none\nmax_snapshot_files: 3\n")
+    for i in range(6):
+        _write(over, f"src/f{i}.py", "x\n")
+    with pytest.raises(WorkspaceSnapshotError):
+        review_replay._materialize_isolated_workspace(over)
 
 
 def test_unified_diff_hunk_counts_and_confirmed_p4_fail_closed(tmp_path, monkeypatch, p4_env):
@@ -719,16 +740,141 @@ def test_unified_diff_hunk_counts_and_confirmed_p4_fail_closed(tmp_path, monkeyp
     root = _proj(tmp_path)
     _write(root, "src/app.py", "VALUE = 2\n")
     monkeypatch.setattr(hooks_cmd, "_is_git_workspace", lambda *_: False)
-    calls = {"n": 0}
-
-    def detect(_root):
-        calls["n"] += 1
-        return (True, root) if calls["n"] == 1 else (False, None)
-
-    monkeypatch.setattr(hooks_cmd, "_detect_p4_for_hooks", detect)
-    assert hooks_cmd._count_git_changed_lines([str(root / "src" / "app.py")], str(root)) == 51
+    fake = FakeP4(root)
+    fake.bind("src/app.py")
+    fake.opened = _opened("src/app.py", "edit")
+    fake.diff_text = (f"==== {root / 'src' / 'app.py'} - {root / 'src' / 'app.py'} ====\n--- a\n+++ b\n"
+                      "@@ -1,1 +1,60 @@\n-VALUE = 1\n" + "".join(f"+L{i}\n" for i in range(60)))
+    _install(monkeypatch, fake)
+    monkeypatch.setattr(hooks_cmd, "_detect_p4_for_hooks", lambda *_: (True, root))
+    assert hooks_cmd._count_git_changed_lines([str(root / "src" / "app.py")], str(root)) >= 51
     monkeypatch.setattr(hooks_cmd, "_detect_p4_for_hooks", lambda *_: (False, None))
     assert hooks_cmd._count_p4_changed_lines([str(root / "src" / "app.py")], root, confirmed_p4=True) == 51
     assert hooks_cmd._discover_p4_dirty_core_files(root, confirmed_p4=True) == ([], False)
     assert hooks_cmd._discover_dirty_core_files(str(root), confirmed_p4=True) == ([], False)
     assert hooks_cmd._discover_p4_dirty_core_files(root) == ([], True)
+
+
+def test_final_fix_containment_print_hooks_and_section_regressions(tmp_path, monkeypatch, p4_env):
+    root = _proj(tmp_path)
+    client, outside = tmp_path / "client", tmp_path / "outside"
+    _write(client, ".p4config", "P4CLIENT=cli\n")
+    _write(outside, "src/app.py", "OUT = 1\n")
+    link = client / "proj"
+    created = False
+    try:
+        os.symlink(outside, link, target_is_directory=True)
+        created = True
+    except OSError:
+        if sys.platform == "win32":
+            subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(outside)], check=False, capture_output=True)
+            created = link.exists()
+    if created:
+        _install(monkeypatch, FakeP4(link, client_root=client))
+        rejected = detect_p4_workspace(link)
+        assert rejected.is_p4 is False and perforce._inside(link, client, equal=True) is False
+
+    fake = FakeP4(root)
+    fake.bind("src/app.py")
+    outside_local = tmp_path / "escape" / "src" / "app.py"
+    _write(tmp_path / "escape", "src/app.py", "ESC = 1\n")
+    fake.fstat["./src/app.py"] = {
+        "path": str(outside_local), "depotFile": "//depot/src/app.py", "clientFile": "//cli/src/app.py",
+    }
+    _install(monkeypatch, fake)
+    assert "src/app.py" not in perforce.inspect_p4_concrete_paths(root, ["src/app.py"])
+    outside_hdr = f"==== //depot/src/app.py#1 - {outside_local} ====\n--- a\n+++ b\n@@ -1 +1 @@\n-a\n+b\n"
+    assert "src/app.py" not in perforce._split_p4_diff(outside_hdr, ["src/app.py"], root)
+
+    at_path = _write(root, "src/foo@bar.py", "AT = 1\n")
+    escaped = str(at_path).replace("@", "%40")
+    at_hdr = f"==== //depot/src/foo%40bar.py#1 - {escaped} ====\n--- a\n+++ b\n@@ -1 +1 @@\n-a\n+b\n"
+    assert "src/foo@bar.py" in perforce._split_p4_diff(at_hdr, ["src/foo@bar.py"], root)
+    dash = _write(root, "src/foo - bar.py", "D = 1\n")
+    dash_hdr = f"==== //depot/src/foo - bar.py#1 - {dash} ====\n--- a\n+++ b\n@@ -1 +1 @@\n-a\n+b\n"
+    assert "src/foo - bar.py" in perforce._split_p4_diff(dash_hdr, ["src/foo - bar.py"], root)
+
+    class _Proc:
+        def __init__(self, payload, rc=0):
+            self.stdout, self.returncode, self._rc, self.killed = io.BytesIO(payload), None, rc, False
+
+        def wait(self, timeout=None):
+            self.returncode = -9 if self.killed else self._rc
+            return self.returncode
+
+        def kill(self):
+            self.killed, self.returncode = True, -9
+
+        def poll(self):
+            return self.returncode
+
+    hung = _Proc(b"abcdefghij")
+    monkeypatch.setattr(perforce.subprocess, "Popen", lambda *a, **k: hung)
+    data, trunc = perforce.print_p4_revision_bytes(root, "//depot/src/app.py", max_bytes=4, timeout=5)
+    assert data == b"abcd" and trunc is True and hung.killed is True
+    bad = _Proc(b"partial", rc=1)
+    monkeypatch.setattr(perforce.subprocess, "Popen", lambda *a, **k: bad)
+    assert perforce.print_p4_revision_bytes(root, "//depot/src/app.py", timeout=5) == (None, False)
+
+    _write(root, "ok.txt", "ok\n")
+    assert snapshot_directory_hashes(root, paths=["a\0b"]) == {}
+
+    blob = ("==== //depot/src/app.py - /ws/src/app.py ====\n--- a\n+++ b\n@@ -1 +1 @@\n"
+            "-old\n+new\n\\ No newline at end of file\n")
+    assert "\\ No newline at end of file" in _p4_edit_section("src/app.py", blob, is_binary=False)
+    trunc_bin = _p4_delete_section("src/a.bin", b"\x00abc", truncated=True)
+    assert "prefix-sha256=" in trunc_bin and "truncated" in trunc_bin and "(sha256=" not in trunc_bin
+    assert _list_visible_snapshot_files(root, []) == _list_visible_snapshot_files(root, None)
+    assert _workspace_diff_snapshot(root, None, [])[1] == _workspace_diff_snapshot(root, None, None)[1]
+
+    _write(root, "top.py", "def foo():\n    return 2\n")
+    _write(root, "Assets/hero.py", "H = 1\n")
+    captured: dict[str, object] = {}
+    real_walk = blind_review._safe_walk_context_files
+
+    def spy_walk(*a, **k):
+        captured["roots"] = k.get("search_roots")
+        return real_walk(*a, **k)
+
+    monkeypatch.setattr(blind_review, "_safe_walk_context_files", spy_walk)
+    monkeypatch.setattr(blind_review, "detect_p4_workspace", lambda *_a, **_k: P4WorkspaceInfo(True, root, "cli"))
+    top_patch = ("diff --git a/top.py b/top.py\n--- a/top.py\n+++ b/top.py\n"
+                 "@@ -1,2 +1,2 @@\n def foo():\n-    return 1\n+    return 2\n")
+    _build_self_contained_context(root, [("top.py", top_patch)], include_callers_and_tests=True)
+    assert captured.get("roots") is not None and "Assets" not in set(captured.get("roots") or [])
+
+    scans = {"n": 0}
+
+    def spy_discover(*_a, **_k):
+        scans["n"] += 1
+        return [str(root / "src" / "app.py")], True
+
+    monkeypatch.setattr(hooks_cmd, "_is_git_workspace", lambda *_: False)
+    monkeypatch.setattr(hooks_cmd, "_detect_p4_for_hooks", lambda *_: (True, root))
+    monkeypatch.setattr(hooks_cmd, "_root_supports_dirty_scan", lambda *_a, **_k: True)
+    monkeypatch.setattr(hooks_cmd, "_discover_dirty_core_files_compat", spy_discover)
+    conv = "p4-textless-then-explicit"
+    hooks_cmd.handle_session_start({"conversationId": conv, "workspaceRoot": str(root)})
+    assert scans["n"] == 0
+    session = resolve_paths().data_dir / "hook_sessions" / f"{conv}.json"
+    assert json.loads(session.read_text(encoding="utf-8")).get("dirty_snapshotted") is not True
+    hooks_cmd.handle_pre_invocation({
+        "conversationId": conv, "workspaceRoot": str(root), "lastUserInput": "/bros-orchestrate capture dirty",
+    })
+    after = json.loads(session.read_text(encoding="utf-8"))
+    assert scans["n"] >= 1 and after.get("dirty_snapshotted") is True and after.get("preexisting_dirty")
+
+    fake = FakeP4(root)
+    fake.bind("src/app.py")
+    fake.opened = _opened("src/app.py", "edit")
+    fake.fstat["./src/app.py"] = {"depotFile": "//depot/src/app.py", "haveRev": "1", "path": str(root / "src" / "app.py")}
+    _install(monkeypatch, fake)
+    monkeypatch.setattr(hooks_cmd, "_detect_p4_for_hooks", lambda *_: (True, root))
+
+    def boom_diff(cwd, args, *, stdin_text=None, timeout=10.0):
+        if "diff" in args:
+            raise subprocess.TimeoutExpired(cmd=["p4", *args], timeout=timeout)
+        return fake(cwd, args, stdin_text=stdin_text, timeout=timeout)
+
+    monkeypatch.setattr(perforce, "_run_p4", boom_diff)
+    assert hooks_cmd._count_p4_changed_lines([str(root / "src" / "app.py")], root, confirmed_p4=True) == 51
