@@ -2367,7 +2367,8 @@ def _select_blind_review_pack(
         pack_spec = (meta.get("spec_digest") or "").strip()
         if pack_spec and expected_spec and pack_spec != expected_spec:
             continue
-        if not ref.name.startswith("blind-delta-") and meta.get("spec_truncated") not in ("true", "false"):
+        if (target in ("integration", "workspace_diff") and not ref.name.startswith("blind-delta-")
+                and meta.get("spec_truncated") not in ("true", "false")):
             list_tasks = getattr(ledger, "list_tasks", None)
             tasks = list_tasks(run_id) if callable(list_tasks) else []
             if legacy_ac_missing(meta, tasks, target):
@@ -4018,7 +4019,7 @@ def _run_claimed_attempt(
             full_feedback = effective_feedback
             if brief.session_mode == "resume" and effective_feedback:
                 size = len(effective_feedback.encode("utf-8"))
-                full_feedback = f"<!-- oh-bros-feedback v1 bytes={size} -->\\n{effective_feedback}\\n<!-- end feedback -->"
+                full_feedback = f"<!-- oh-bros-feedback v1 bytes={size} -->\n{effective_feedback}\n<!-- end feedback -->"
             prompt_text = render_worker_prompt(
                 effective_brief,
                 task_id=task_id,

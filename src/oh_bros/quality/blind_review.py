@@ -1949,10 +1949,11 @@ def _git_delta_pack_payload(
     summary = full if not spec_truncated else full[:_MAX_SPEC_CHARS - 16] + "\n... [truncated]"
     ac_binding = ac_metadata(run_id, state_id, spec_digest, criteria, catalog, spec_truncated)
     ac_headers = (
+        f"run_id: {run_id}\n"
         f"spec_truncated: {json.dumps(spec_truncated)}\n"
         f"ac_catalog: {json.dumps(catalog, separators=(',', ':'))}\n"
         f"ac_delivery_digest: {ac_binding['ac_delivery_digest']}\n"
-        "full_ac_sidecar: sibling .ac.md\n"
+        + ("full_ac_sidecar: sibling .ac.md\n" if spec_truncated else "")
     )
     policy_line = f"review_policy_digest: {review_policy_digest}\n" + ac_headers
     ac_section = "\n## Acceptance Criteria\n" + summary + "\n" if summary else ""
@@ -2068,7 +2069,8 @@ def _persist_delta_pack(
 ) -> BlindReviewPack:
     binding = ac_metadata(pack.pack_path.parent.parent.name, pack.integration_state_id, pack.spec_digest,
                           pack._ac_rows, pack.ac_catalog, pack.spec_truncated)
-    write_ac_sidecar(pack.pack_path, binding, pack._ac_rows)
+    if pack.spec_truncated:
+        write_ac_sidecar(pack.pack_path, binding, pack._ac_rows)
     write_text_atomic(pack.pack_path, content)
     pack.manifest_path = _write_pack_manifest(
         pack.pack_path,
@@ -2420,7 +2422,7 @@ def build_blind_review_pack(
         f"spec_truncated: {json.dumps(spec_truncated)}",
         f"ac_delivery_digest: {ac_binding['ac_delivery_digest']}",
         f"ac_catalog: {json.dumps(catalog, separators=(',', ':'))}",
-        "full_ac_sidecar: sibling .ac.md",
+        *(["full_ac_sidecar: sibling .ac.md"] if spec_truncated else []),
         f"omitted_files: {json.dumps(omitted[:20])}",
         *([f"omitted_files_total: {len(omitted)}"] if len(omitted) > 20 else []),
         f"target_diff_files: {json.dumps(target_diff_files)}",
@@ -2462,7 +2464,8 @@ def build_blind_review_pack(
     content = "\n".join(sections)
     identity = hashlib.sha256(content.encode()).hexdigest()[:16]
     pack_path = run_dir / "reviews" / f"blind-{_TARGET_SAFE_RE.sub('_', target)[:80]}-{identity}.md"
-    write_ac_sidecar(pack_path, ac_binding, criteria)
+    if spec_truncated:
+        write_ac_sidecar(pack_path, ac_binding, criteria)
     write_text_atomic(pack_path, content)
     manifest_path = _write_pack_manifest(
         pack_path,

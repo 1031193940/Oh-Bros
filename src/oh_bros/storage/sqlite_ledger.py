@@ -435,7 +435,7 @@ _COLUMN_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ("tasks", "access", "TEXT NOT NULL DEFAULT ''"),
     ("runs", "apply_override_reason", "TEXT NOT NULL DEFAULT ''"),
     # v6
-    ("telemetry", "task_id", "TEXT"),
+    ("telemetry", "task_id", "TEXT NOT NULL DEFAULT ''"),
     ("telemetry", "run_id", "TEXT NOT NULL DEFAULT ''"),
     ("telemetry", "tool_use_count", "INTEGER NOT NULL DEFAULT 0"),
     ("telemetry", "input_tokens", "INTEGER"),
@@ -1032,7 +1032,7 @@ def _update_telemetry(conn: sqlite3.Connection, row_id: int, changes: Mapping[st
 
 def _upsert_telemetry(conn: sqlite3.Connection, values: dict[str, Any], *, authoritative: bool = False) -> None:
     """Caller owns the immediate transaction and has checked issuance and ownership for keyed rows."""
-    row = conn.execute("SELECT * FROM telemetry WHERE task_id = ? AND attempt = ?",
+    row = conn.execute("SELECT * FROM telemetry WHERE task_id = ? AND task_id != '' AND attempt = ?",
                        (values["task_id"], values["attempt"])).fetchone()
     if row is None:
         columns = ", ".join(values)
@@ -1072,18 +1072,17 @@ def _attempt_issued(conn: sqlite3.Connection, run_id: str, task_id: str, attempt
 
 
 def _migrate_telemetry(conn: sqlite3.Connection) -> None:
-    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_telemetry_task_attempt'").fetchone():
+    keyed_attempt = "task_id IS NOT NULL AND task_id != '' AND attempt IS NOT NULL"
+    index_sql = f"CREATE UNIQUE INDEX IF NOT EXISTS idx_telemetry_task_attempt ON telemetry(task_id, attempt) WHERE {keyed_attempt}"
+    existing = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_telemetry_task_attempt'"
+    ).fetchone()
+    if existing:
+        # The earlier index also covered empty IDs. Only its predicate needs upgrading.
+        if not existing["sql"].endswith(keyed_attempt):
+            conn.execute("DROP INDEX idx_telemetry_task_attempt")
+            conn.execute(index_sql)
         return
-    # Earlier v6 used the empty string for anonymous rows. Keep each such observation outside
-    # the partial unique index, including subsequent anonymous writes to the upgraded database.
-    task_id_col = next(c for c in conn.execute("PRAGMA table_info(telemetry)") if c["name"] == "task_id")
-    if task_id_col["notnull"]:
-        conn.execute("ALTER TABLE telemetry ADD COLUMN nullable_task_id TEXT")
-        conn.execute("UPDATE telemetry SET nullable_task_id = NULLIF(task_id, '')")
-        conn.execute("ALTER TABLE telemetry DROP COLUMN task_id")
-        conn.execute("ALTER TABLE telemetry RENAME COLUMN nullable_task_id TO task_id")
-    else:
-        conn.execute("UPDATE telemetry SET task_id = NULL WHERE task_id = ''")
     # Index the lookups below even for a large v6 history. The final unique index replaces this one.
     conn.execute("CREATE INDEX idx_telemetry_migrating ON telemetry(task_id, attempt)")
 
@@ -1106,8 +1105,8 @@ def _migrate_telemetry(conn: sqlite3.Connection) -> None:
                                  (t["task_id"], t["run_id"], stored["attempt"])).fetchone()):
             conn.execute("INSERT OR IGNORE INTO issued_attempts VALUES(?,?)", (t["task_id"], stored["attempt"]))
 
-    duplicates = conn.execute("""SELECT task_id, attempt FROM telemetry WHERE task_id IS NOT NULL AND attempt IS NOT NULL
-                                 GROUP BY task_id, attempt HAVING count(*) > 1""").fetchall()
+    duplicates = conn.execute(f"""SELECT task_id, attempt FROM telemetry WHERE {keyed_attempt}
+                                  GROUP BY task_id, attempt HAVING count(*) > 1""").fetchall()
     for task_id, attempt in duplicates:
         rows = conn.execute("""SELECT * FROM telemetry WHERE task_id=? AND attempt=?
                                ORDER BY CASE WHEN run_id=(SELECT run_id FROM tasks WHERE task_id=?) THEN 0 ELSE 1 END, id""",
@@ -1134,10 +1133,9 @@ def _migrate_telemetry(conn: sqlite3.Connection) -> None:
                       SELECT 1 FROM issued_attempts i JOIN tasks t USING(task_id)
                       WHERE i.task_id=telemetry.task_id AND i.attempt=telemetry.attempt AND t.run_id=telemetry.run_id
                     ) THEN 'known' ELSE 'unknown' END
-                    WHERE task_id IS NOT NULL AND attribution_status IS NULL""")
+                    WHERE task_id IS NOT NULL AND task_id != '' AND attribution_status IS NULL""")
     conn.execute("DROP INDEX idx_telemetry_migrating")
-    conn.execute("""CREATE UNIQUE INDEX IF NOT EXISTS idx_telemetry_task_attempt ON telemetry(task_id, attempt)
-                    WHERE task_id IS NOT NULL AND attempt IS NOT NULL""")
+    conn.execute(index_sql)
 
 
 class Ledger:
@@ -3296,7 +3294,7 @@ class Ledger:
                 agent_id=agent_id, family=family, role=role, attempt=attempt, succeeded=succeeded,
                 model=model, effort=effort, scope_violated=scope_violated, tool_degraded=tool_degraded,
                 failure_kind=str(failure_kind), duration_s=duration_s, created_at=created_at or utc_now_iso(),
-                task_id=task_id or None, run_id=run_id, tool_use_count=tool_use_count, input_tokens=input_tokens,
+                task_id=task_id or "", run_id=run_id, tool_use_count=tool_use_count, input_tokens=input_tokens,
                 output_tokens=output_tokens, cached_input_tokens=cached_input_tokens,
                 reasoning_output_tokens=reasoning_output_tokens, cost_usd=cost_usd, rounds_total=rounds_total,
                 rounds_missing_usage=rounds_missing_usage, attribution_status="known" if task_id else "unknown",

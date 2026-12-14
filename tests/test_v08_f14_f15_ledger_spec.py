@@ -248,15 +248,27 @@ def test_legacy_v6_migration_archives_before_dedup_and_keeps_anonymous(db, nulla
         row, = query(db, "SELECT * FROM telemetry WHERE task_id=?", (tid,))
         assert (row["input_tokens"], row["output_tokens"], row["attribution_status"]) == (10, 5, "unknown")
         assert json.loads(row["usage_conflict_json"]) == {"input_tokens": [10, 11]}
-        assert query(db, "SELECT id,input_tokens FROM telemetry WHERE task_id IS NULL ORDER BY id") == [
-            dict(id=3, input_tokens=4), dict(id=4, input_tokens=4)]
+        assert query(db, "SELECT id,task_id,input_tokens FROM telemetry WHERE task_id IS NULL OR task_id = '' ORDER BY id") == [
+            dict(id=3, task_id=anon, input_tokens=4), dict(id=4, task_id=anon, input_tokens=4)]
         assert query(db, "SELECT attribution_status FROM telemetry WHERE task_id='orphan'") == [{"attribution_status": "unknown"}]
         assert query(db, "SELECT value FROM schema_meta WHERE key='version'") == [{"value": "6"}]
         with db._tx() as conn, pytest.raises(sqlite3.IntegrityError):
             conn.execute("INSERT INTO telemetry(task_id,attempt) VALUES(?,1)", (tid,))
-    for _ in range(2):
-        db.record_telemetry(agent_id="x", family="f", role="explore", attempt=1)
-    assert len(query(db, "SELECT * FROM telemetry WHERE task_id IS NULL")) == 4
+    for task_id in (None, ""):
+        db.record_telemetry(agent_id="x", family="f", role="explore", attempt=1, task_id=task_id)
+    assert len(query(db, "SELECT * FROM telemetry WHERE task_id IS NULL OR task_id = ''")) == 4
+
+
+def test_existing_v6_index_upgrades_without_merging_anonymous_rows(db):
+    db.record_telemetry(agent_id="old", family="f", role="explore", attempt=1)
+    with db._tx(immediate=True) as conn:
+        conn.execute("DROP INDEX idx_telemetry_task_attempt")
+        conn.execute("""CREATE UNIQUE INDEX idx_telemetry_task_attempt ON telemetry(task_id, attempt)
+                        WHERE task_id IS NOT NULL AND attempt IS NOT NULL""")
+    reopened = Ledger(db.db_path)
+    for task_id in (None, ""):
+        reopened.record_telemetry(agent_id="new", family="f", role="explore", attempt=1, task_id=task_id)
+    assert [row["agent_id"] for row in query(reopened, "SELECT agent_id FROM telemetry ORDER BY id")] == ["old", "new", "new"]
 
 
 def test_provable_legacy_replays_stay_attributable(db):

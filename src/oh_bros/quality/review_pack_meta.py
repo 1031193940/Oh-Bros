@@ -299,21 +299,58 @@ def write_ac_sidecar(pack: Path, metadata: dict[str, Any], rows: list[str]) -> N
     path.chmod(stat.S_IREAD | stat.S_IRGRP | stat.S_IROTH)
 
 
+def _inline_ac_bytes(pack: Path, meta: Mapping[str, str], run_id: str, size: int) -> bytes | None:
+    if is_reparse_or_symlink(pack) or not stat.S_ISREG(pack.lstat().st_mode):
+        return None
+    header, sep, content = pack.read_bytes().partition(b"\n\n")
+    fields = header.split(b"\n")
+    if not sep or any(f"{key}: {meta[key]}".encode() not in fields for key in
+                      ("spec_truncated", "spec_digest", "integration_state_id")):
+        return None
+    marker = b"\n## Acceptance Criteria\n"
+    if fields[0] == b"# Delta Re-Review Pack (fresh stateless session)":
+        if f"run_id: {run_id}".encode() not in fields:
+            return None
+        if not size:
+            return b"" if marker not in content else None
+        # The delta renderer appends the AC section after the diff.
+        start = len(content) - size - 1
+        if start < len(marker) or not content.endswith(marker, 0, start) or not content.endswith(b"\n"):
+            return None
+        return content[start:-1]
+    if fields[0] != f"# Blind Review Pack (`run={run_id}`, `target={meta['review_target']}`)".encode():
+        return None
+    _, sep, section = content.partition(marker)
+    if not sep:
+        return None
+    if not size:
+        return b"" if section.startswith(b"- *(none specified)*\n\n## Non-Goals\n") else None
+    return section[:size] if section[size:].startswith(b"\n\n## Non-Goals\n") else None
+
+
 def verified_ac_body(pack: Path, meta: Mapping[str, str], *, run_id: str) -> str | None:
-    """Verify host binding, the entire byte stream, and the last catalog entry."""
+    """Verify the bound AC section and each catalog entry byte-for-byte."""
     path = ac_sidecar_path(pack)
     try:
-        if is_reparse_or_symlink(path) or not stat.S_ISREG(path.lstat().st_mode):
-            return None
-        header, sep, data = path.read_bytes().partition(b"\n\n")
-        binding = json.loads(header)
         catalog = json.loads(meta["ac_catalog"])
-        expected = {"run_id": run_id, "integration_state_id": meta.get("integration_state_id", ""),
-                    "spec_digest": meta["spec_digest"], "ac_catalog": catalog,
-                    "spec_truncated": meta["spec_truncated"] == "true",
-                    "ac_delivery_digest": hashlib.sha256(data).hexdigest()}
-        if (not sep or binding != expected or expected["ac_delivery_digest"] != meta["ac_delivery_digest"]
-                or not isinstance(catalog, list)):
+        if not isinstance(catalog, list) or is_reparse_or_symlink(path):
+            return None
+        if meta["spec_truncated"] == "false" and not path.exists():
+            size = max(0, len(catalog) - 1) + sum(entry["bytes"] for entry in catalog)
+            data = _inline_ac_bytes(pack, meta, run_id, size)
+            if data is None:
+                return None
+        else:
+            if not stat.S_ISREG(path.lstat().st_mode):
+                return None
+            header, sep, data = path.read_bytes().partition(b"\n\n")
+            expected = {"run_id": run_id, "integration_state_id": meta.get("integration_state_id", ""),
+                        "spec_digest": meta["spec_digest"], "ac_catalog": catalog,
+                        "spec_truncated": meta["spec_truncated"] == "true",
+                        "ac_delivery_digest": meta["ac_delivery_digest"]}
+            if not sep or json.loads(header) != expected:
+                return None
+        if hashlib.sha256(data).hexdigest() != meta["ac_delivery_digest"]:
             return None
         pos = 0
         for index, entry in enumerate(catalog):
@@ -321,7 +358,7 @@ def verified_ac_body(pack: Path, meta: Mapping[str, str], *, run_id: str) -> str
             if not isinstance(entry, dict) or entry.get("id") != blind_id or type(entry.get("bytes")) is not int:
                 return None
             end = pos + entry["bytes"]
-            if end > len(data) or not data[pos:end].startswith(f"- **{blind_id}**: ".encode()):
+            if end <= pos or end > len(data) or not data[pos:end].startswith(f"- **{blind_id}**: ".encode()):
                 return None
             if index < len(catalog) - 1 and data[end:end+1] != b"\n":
                 return None
