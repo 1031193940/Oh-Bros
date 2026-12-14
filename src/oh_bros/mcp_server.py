@@ -156,7 +156,7 @@ from oh_bros.workspace.project_contract import (
     compute_review_policy_digest,
     load_project_contract,
 )
-from oh_bros.workspace.scope_lock import normalize_pattern, scopes_overlap
+from oh_bros.workspace.scope_lock import normalize_pattern, path_matches_any, scopes_overlap
 
 _ledger_validate_run_id: Callable[[str], str] | None = None
 try:  # Track 2 frozen interface (fallback keeps the server importable during staged rollouts)
@@ -1120,6 +1120,87 @@ def _has_invalid_write_scope(write_scope: list[str]) -> bool:
     return False
 
 
+def _unsafe_write_scope_entry(entry: object, contract: ProjectContract | None) -> str | None:
+    """Reject scope entries that are unsafe to *add* to an already prepared write task.
+
+    `oh_bros_prepare` keeps the cheap ``_has_invalid_write_scope`` gate for backwards
+    compatibility; expansion happens after a task has already been routed, so it additionally
+    rejects absolute/parent-traversal paths, secret-bearing names, and contract-protected paths.
+    """
+    if not isinstance(entry, str) or not entry.strip():
+        return "write_scope entries must be non-empty strings"
+    raw = entry.strip()
+    normalized = normalize_pattern(raw)
+    if _has_invalid_write_scope([normalized]):
+        return f"unsafe whole-repo or recursive write_scope pattern {entry!r}"
+    candidate = raw.replace("\\", "/")
+    if candidate.startswith(("/", "//")) or re.match(r"^[A-Za-z]:", candidate):
+        return f"absolute write_scope path {entry!r} is not allowed"
+    parts = normalized.replace("\\", "/").split("/")
+    if ".." in parts:
+        return f"parent-traversal write_scope path {entry!r} is not allowed"
+    lowered = [part.casefold() for part in parts if part]
+    if any(part.startswith(".env") for part in lowered) or (
+        lowered and _is_sensitive_artifact(Path(lowered[-1]))
+    ):
+        return f"secret-bearing write_scope path {entry!r} is not allowed"
+    if contract is not None and contract.protected_paths and path_matches_any(
+        normalized, [str(pattern) for pattern in contract.protected_paths]
+    ):
+        return f"protected write_scope path {entry!r} is not allowed"
+    return None
+
+
+def _expand_write_scope(
+    existing: list[str],
+    additions: list[str],
+    contract: ProjectContract | None,
+) -> tuple[list[str], list[str], str | None]:
+    """Return `(expanded_scope, added_normalized_patterns, error)` preserving caller order."""
+    expanded = [str(pattern) for pattern in existing]
+    seen = {normalize_pattern(pattern) for pattern in expanded}
+    added: list[str] = []
+    for entry in additions:
+        error = _unsafe_write_scope_entry(entry, contract)
+        if error is not None:
+            return expanded, added, error
+        normalized = normalize_pattern(str(entry))
+        if normalized in seen:
+            continue
+        seen.add(normalized)
+        expanded.append(normalized)
+        added.append(normalized)
+    return expanded, added, None
+
+
+def _expanded_scope_conflicts(
+    ledger: Ledger,
+    run_id: str,
+    task_id: str,
+    brief: TaskBrief,
+    write_scope: list[str],
+) -> list[dict[str, Any]]:
+    """Fail-closed preflight using the same overlap logic as `_refresh_scope_leases`."""
+    check = getattr(ledger, "_check_same_run_overlaps", None)
+    tx = getattr(ledger, "_tx", None)
+    if callable(check) and callable(tx):
+        try:
+            with tx() as conn:
+                check(
+                    conn,
+                    run_id=run_id,
+                    write_scope=write_scope,
+                    depends_on=brief.depends_on,
+                    competing_group=(brief.competing_group or "").strip(),
+                    self_task_id=task_id,
+                )
+        except ScopeConflictError as exc:
+            return list(exc.conflicts)
+        return []
+    candidate = brief.model_copy(update={"write_scope": write_scope})
+    return _same_run_scope_conflicts(ledger, run_id, candidate, exclude_task_id=task_id)
+
+
 def _transitive_dependency_ancestors(tasks: list[dict[str, Any]], depends_on: list[str]) -> set[str]:
     """All transitive `depends_on` ancestors within a run (cycle-safe)."""
     parents: dict[str, list[str]] = {}
@@ -1141,9 +1222,16 @@ def _transitive_dependency_ancestors(tasks: list[dict[str, Any]], depends_on: li
     return ancestors
 
 
-def _same_run_scope_conflicts(ledger: Ledger, run_id: str, brief: TaskBrief) -> list[dict[str, Any]]:
+def _same_run_scope_conflicts(
+    ledger: Ledger, run_id: str, brief: TaskBrief, *, exclude_task_id: str | None = None
+) -> list[dict[str, Any]]:
     tasks = ledger.list_tasks(run_id)
-    active = {str(t["task_id"]): t for t in tasks if str(t.get("state")) in ACTIVE_SCOPE_STATES}
+    active = {
+        str(t["task_id"]): t
+        for t in tasks
+        if str(t.get("state")) in ACTIVE_SCOPE_STATES
+        and (exclude_task_id is None or str(t["task_id"]) != exclude_task_id)
+    }
     if not active:
         return []
     leases: dict[str, list[str]] = {}
@@ -2140,6 +2228,7 @@ def oh_bros_prepare(
     safety_override_reason: str | None = None,
     allow_deferred_integration: bool = False,
     summary: str = "",
+    run_objective: str = "",
 ) -> str:
     """Idempotently prepare and route a task (`run_id + request_id`).
     Omit `agent`/`model`/`tier` for automatic `role x risk -> tier` routing; pin with `agent`/`model`/`tier`
@@ -2148,6 +2237,8 @@ def oh_bros_prepare(
     For `role="verify_review"` with `review_target` (`"integration"`, `"workspace_diff"` or `task_id`), builds a
     sanitized blind review pack and excludes implementer families (including the host for `workspace_diff`).
     `review_mode="auto"` reuses an eligible Delta re-review pack; explicit `"delta"` fails when ineligible.
+    `run_objective` binds the run-level objective independently from this task's `goal` (defaults to `goal`);
+    an existing non-empty `runs.objective` is never overwritten.
     """
     # The recursion guard runs exactly once in `_serialize_run_prepare`, before any path resolution
     # or per-run lock acquisition, so the inner serializer and this body must not re-check it.
@@ -2353,6 +2444,15 @@ def oh_bros_prepare(
         return _err("invalid_write_scope", detail="Write tasks require a scoped non-empty write_scope.")
 
     existing_run = ledger.get_run(run_id)
+    desired_run_objective = str(run_objective or "").strip() or goal
+    if existing_run is not None and desired_run_objective and not str(
+        existing_run.get("objective") or ""
+    ).strip():
+        try:
+            ledger.set_run_objective(run_id, desired_run_objective)
+        except (KeyError, TypeError, ValueError, sqlite3.Error) as exc:
+            return _err(f"Failed to bind run objective: {exc}")
+        existing_run = ledger.get_run(run_id) or existing_run
     contract_root = (
         Path(existing_run["project_root"]).expanduser().resolve()
         if existing_run is not None and existing_run.get("project_root")
@@ -2427,7 +2527,9 @@ def oh_bros_prepare(
     if role_enum == TaskRole.VERIFY_REVIEW and review_target:
         try:
             if review_target == "workspace_diff":
-                ledger.ensure_run(run_id, str(proj), objective=goal, base_commit=base_commit)
+                ledger.ensure_run(
+                    run_id, str(proj), objective=desired_run_objective, base_commit=base_commit
+                )
                 families = _native_write_families(ledger.list_tasks(run_id))
                 families.add(resolve_host_native_family(paths)[0].strip().casefold())
                 excl.extend(sorted(families.difference(excl)))
@@ -2630,6 +2732,7 @@ def oh_bros_prepare(
             base_commit=base_commit,
             **_supported_kwargs(
                 ledger.prepare_task,
+                objective=desired_run_objective,
                 provider=meta["provider"],
                 provider_channel=meta["channel"],
                 account_fingerprint=meta["account"],
@@ -4166,19 +4269,24 @@ def oh_bros_decide(
     failure_attribution: str | None = None,
     verify_scope: str = "auto",
     adjudicate_findings: list[dict[str, Any]] | None = None,
+    expand_write_scope: list[str] | None = None,
 ) -> str:
-    """Record an orchestrator decision (`accept` | `continue` | `reroute` | `cancel`) with revision CAS.
+    """Record an orchestrator decision (`accept` | `continue` | `reroute` | `cancel` |
+    `acknowledge_findings` | `supersede`) with revision CAS.
     - `accept`: releases write-scope lease and automatically drains topological integration merges!
-    - `continue`: resumes same `(session_id, cwd)` on next `oh-bros exec <task_id>`
+    - `continue`: resumes same `(session_id, cwd)` on next `oh-bros exec <task_id>`; pass
+      `expand_write_scope=[...]` to extend a write task's scope through the same path/glob, parallel
+      lease, and S1-S7 triage gates as `prepare` (upward-only risk ratchet; CRITICAL requires reroute).
     - `reroute`: picks the next eligible agent/channel and generates a compact handoff (`clean_base` default,
       or `carry_diff`). Channel outages (quota/auth/rate) swap to another healthy channel at the SAME tier;
       quality rework (`rework_reason` or `escalate_tier=true`) escalates `fast -> workhorse -> flagship`.
+    - `acknowledge_findings`: terminal `findings_logged` outcome for a completed review/explore task.
+    - `supersede`: terminal `superseded` outcome for a replaced task.
+    - `cancel`: terminal cancellation; accepts `failure_attribution="hang"` to record a liveness strike.
     Hard gates (bypassable ONLY with an audited `override_reason`): `accept` requires green observed evidence;
     at most 2 `continue`s per task (`max_continues_reached`); after the same deterministic failure twice
     (`same_root_cause_x2`) `continue` and a verbatim same-tier `reroute` are blocked (use `rework_reason`/tier
     escalation, change the spec, or cancel).
-    `cancel` accepts `failure_attribution="hang"` to also record a liveness strike against the agent's
-    liveness breaker (distinct-task strikes only; default `None` preserves the existing cancel behavior).
     `adjudicate_findings` records review findings (`finding_key`, `disposition`, `rationale`, optional
     `severity`/`decided_by`) atomically after the decision commits.
     """
@@ -4195,6 +4303,11 @@ def oh_bros_decide(
     dec_kind, dec_err = _parse_enum(DecisionKind, decision, "decision")
     if dec_err:
         return _err(dec_err)
+    if expand_write_scope is not None:
+        if dec_kind != DecisionKind.CONTINUE:
+            return _err("expand_write_scope is only allowed with decision='continue'.")
+        if not isinstance(expand_write_scope, list):
+            return _err("invalid_write_scope", detail="expand_write_scope must be a list of paths.")
     norm_verify_scope = str(verify_scope or "auto").strip().lower()
     if norm_verify_scope not in ("auto", "full", "incremental"):
         return _err(
@@ -4237,11 +4350,66 @@ def oh_bros_decide(
     escalated_from: str | None = None
     diversity_warning: str | None = None
     explicit_override = str(override_reason or "").strip()
+    expanded_scope: list[str] = []
+    expand_added: list[str] = []
+    expand_old_risk: RiskLevel | None = None
+    expand_risk: RiskLevel | None = None
+    expand_signals: list[Any] = []
+
+    if (
+        expand_write_scope is not None
+        and dec_kind == DecisionKind.CONTINUE
+        and brief.access != AccessMode.WRITE
+    ):
+        return _err(
+            "expand_write_scope requires a write task; read-only tasks cannot expand write scope."
+        )
 
     if dec_kind == DecisionKind.CONTINUE:
         eff_risk = RiskLevel(ledger.get_effective_risk(task_id, default_risk=brief.risk.value))
         if brief.risk == RiskLevel.CRITICAL:
             eff_risk = RiskLevel.CRITICAL
+        if expand_write_scope:
+            if run_row is None:
+                return _err(f"Run '{run_id}' not found.")
+            contract_root = _resolve_run_project_root(run_row)
+            if contract_root is None:
+                return _err(f"Run '{run_id}' has no usable project_root for write-scope triage.")
+            contract = _load_project_contract_cached(contract_root)
+            expanded_scope, expand_added, scope_err = _expand_write_scope(
+                brief.write_scope, expand_write_scope, contract
+            )
+            if scope_err is not None:
+                return _err("invalid_write_scope", detail=scope_err)
+            if expand_added:
+                conflicts = _expanded_scope_conflicts(
+                    ledger, run_id, task_id, brief, expanded_scope
+                )
+                if conflicts:
+                    return cap_mcp_json(
+                        {
+                            "ok": False,
+                            "error": "write_scope_conflict",
+                            "message": (
+                                "expanded write_scope overlaps active write task(s) without "
+                                f"`depends_on`: {conflicts}"
+                            )[:600],
+                            "conflicts": _shorten(conflicts, 160),
+                        }
+                    )
+                candidate_brief = brief.model_copy(update={"write_scope": expanded_scope})
+                triage_root = contract_root if contract_root.is_dir() else None
+                triage = triage_task_brief(
+                    candidate_brief, project_root=triage_root, contract=contract
+                )
+                expand_old_risk = eff_risk
+                expanded_risk = triage.risk_static
+                if _RISK_RANK[expanded_risk] > _RISK_RANK[eff_risk]:
+                    eff_risk = expanded_risk
+                expand_risk = eff_risk
+                expand_signals = list(triage.signals)
+            else:
+                expand_risk = eff_risk
         if eff_risk == RiskLevel.CRITICAL:
             cur_agent_id = str(task_row.get("agent_id") or "")
             discovered_agents = DiscoveryEngine(ledger, paths=paths).discover(mode="quick")
@@ -4298,6 +4466,11 @@ def oh_bros_decide(
         brief.resume_session_id = task_row.get("session_id")
         if feedback:
             brief.extra_instructions = f"{brief.extra_instructions}\n\n[Feedback]\n{feedback}".strip()
+        if expand_added:
+            brief.write_scope = expanded_scope
+            if expand_risk is not None:
+                # Upward-only: `expand_risk` is `max(previous_effective, expanded_static)`.
+                brief.risk = expand_risk
         new_brief = brief
     elif dec_kind == DecisionKind.REROUTE:
         policy, _, policy_err = load_routing_policy_safe(paths)
@@ -4618,6 +4791,8 @@ def oh_bros_decide(
                 regression_test_paths=list(contract.verification.regression_test_paths),
             )
         )
+    if dec_kind == DecisionKind.CONTINUE and expand_added:
+        extra_kwargs.update(_supported_kwargs(ledger.record_decision, spec_changed=True))
     if explicit_override:
         extra_kwargs.update(_supported_kwargs(ledger.record_decision, override_reason=explicit_override))
 
@@ -4686,6 +4861,50 @@ def oh_bros_decide(
             failure_kind=FailureKind.IDLE_TIMEOUT,
             reason="Explicit cancel with failure_attribution='hang'.",
         )
+
+    if dec_kind == DecisionKind.CONTINUE and expand_added and expand_signals:
+        running_risk = expand_old_risk or RiskLevel(brief.risk.value)
+        for signal in sorted(
+            expand_signals,
+            key=lambda item: _RISK_RANK[item.risk],
+            reverse=True,
+        ):
+            if _RISK_RANK[signal.risk] <= _RISK_RANK[running_risk]:
+                continue
+            try:
+                ledger.append_risk_ratchet(
+                    run_id,
+                    task_id,
+                    signal.signal_id,
+                    running_risk.value,
+                    signal.risk.value,
+                    signal.evidence,
+                    signal.reason,
+                )
+            except (KeyError, TypeError, ValueError, sqlite3.Error) as exc:
+                return _err(
+                    "risk_ratchet_failed",
+                    detail=str(exc)[:400],
+                    decision_committed=True,
+                    task_id=task_id,
+                    state=updated["state"],
+                    revision=updated["revision"],
+                )
+            if _RISK_RANK[signal.risk] > _RISK_RANK[running_risk]:
+                running_risk = signal.risk
+
+    if dec_kind in (DecisionKind.ACKNOWLEDGE_FINDINGS, DecisionKind.SUPERSEDE):
+        try:
+            run_after = ledger.get_run(run_id) or run_row
+            if run_after is not None:
+                update_mission_file(
+                    paths.runs_dir / run_id,
+                    run=run_after,
+                    tasks=ledger.list_tasks(run_id),
+                    breakers=[b.model_dump() for b in ledger.list_breakers()],
+                )
+        except (OSError, KeyError, TypeError, ValueError):
+            pass
 
     integration_info: dict[str, Any] | None = None
     if dec_kind == DecisionKind.ACCEPT:
@@ -4802,6 +5021,12 @@ def oh_bros_decide(
             response["escalated_from"] = escalated_from
         if diversity_warning:
             response["diversity_warning"] = diversity_warning
+    if expand_write_scope:
+        response["expanded_write_scope"] = list(expanded_scope)
+        if expand_added:
+            response["added_write_scope"] = list(expand_added)
+        if expand_risk is not None:
+            response["risk_effective"] = expand_risk.value
     return cap_mcp_json(response)
 
 
@@ -5182,6 +5407,12 @@ def oh_bros_report_submit(
     )
     digest = _truncate_utf8(raw_digest, 512)
 
+    if not observed.phase_timings:
+        observed.phase_timings = {
+            "agent_exec_s": round(float(observed.duration_s or 0.0), 4),
+            "total_s": round(float(observed.duration_s or 0.0), 4),
+        }
+
     result = TaskExecutionResult(
         run_id=run_id,
         task_id=task_id,
@@ -5193,13 +5424,19 @@ def oh_bros_report_submit(
     )
     # Commit FIRST (state + attempt validated atomically in the ledger TX), then publish report.md,
     # so a rejected/late submission never leaves an orphan artifact behind.
-    submit_kwargs: dict[str, Any] = {}
+    submit_kwargs = _supported_kwargs(
+        ledger.submit_native_result,
+        phase_timings=observed.phase_timings,
+    )
     if task_row["agent_id"] == "native:self" and brief.access == AccessMode.WRITE:
-        submit_kwargs = _supported_kwargs(
-            ledger.submit_native_result,
-            expected_upstream_commit=fresh_base or None,
-            expected_integration_seq=pre_submit_seq,
+        submit_kwargs.update(
+            _supported_kwargs(
+                ledger.submit_native_result,
+                expected_upstream_commit=fresh_base or None,
+                expected_integration_seq=pre_submit_seq,
+            )
         )
+    phase_timings_persisted = "phase_timings" in submit_kwargs
     try:
         updated = ledger.submit_native_result(result, **submit_kwargs)
     except ConflictError as exc:
@@ -5212,6 +5449,20 @@ def oh_bros_report_submit(
         )
     except (KeyError, ValueError) as exc:
         return _err(str(exc.args[0]) if isinstance(exc, KeyError) and exc.args else str(exc))
+
+    if not phase_timings_persisted:
+        record_phases = getattr(ledger, "record_attempt_phases", None)
+        if callable(record_phases):
+            try:
+                record_phases(
+                    run_id=run_id,
+                    task_id=task_id,
+                    attempt=attempt_num,
+                    timings=observed.phase_timings,
+                    **_supported_kwargs(record_phases, agent_id=observed.agent_id),
+                )
+            except (KeyError, TypeError, ValueError, sqlite3.Error):
+                pass
 
     report_error: str | None = None
     try:
