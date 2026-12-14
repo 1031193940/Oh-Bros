@@ -108,12 +108,10 @@ def _upward_edges() -> set[tuple[str, str]]:
     }
 
 # Remaining reverse imports, recorded as physical module pairs, never whole-layer exceptions.
-# P4 removes the review -> lanes edge. The independent UI/MCP cycle is due in P6.
+# P6C: the UI/MCP cycle is gone; the physical graph must stay a DAG with zero upward edges.
 REMAINING_UPWARD: dict[str, set[str]] = {}
 
-REMAINING_COMPONENTS = (
-    {"mcp_server", "ui.app_tools", "ui.service"},
-)
+REMAINING_COMPONENTS: tuple[set[str], ...] = ()
 
 
 def test_upward_edges_only_shrink() -> None:
@@ -138,12 +136,30 @@ def test_physical_cycles_only_shrink() -> None:
             assert any(members <= ceiling for ceiling in REMAINING_COMPONENTS), sorted(members)
 
 
+def test_module_import_graph_admits_topological_sort() -> None:
+    graph = _graph()
+    remaining = {name: {target for target in targets if target in graph} for name, targets in graph.items()}
+    ordered: list[str] = []
+    while remaining:
+        ready = sorted(name for name, deps in remaining.items() if not deps)
+        assert ready, sorted(remaining)
+        for name in ready:
+            ordered.append(name)
+            del remaining[name]
+        for deps in remaining.values():
+            deps.difference_update(ready)
+    assert set(ordered) == set(graph) and len(ordered) == len(graph)
+
+
 @pytest.mark.parametrize(("module", "forbidden"), [
     ("adapters.registry", ("discovery.engine", "execution.sandbox_policy", "routing.policy")),
     ("task_ops", ("runtime", "mcp_server", "cli", "ui.service", "hooks_cmd", "setup_cmd")),
     ("storage.sqlite_ledger", ("quality.verifier", "ui.service", "ui.live_state", "mcp_server", "cli")),
     ("bench", ("cli", "hooks_cmd", "mcp_server", "ui.live_state")),
     ("runner", ("ui.live_state", "ui.service", "mcp_server", "storage.mission_view")),
+    ("ui.service", ("mcp_server", "ui.app_tools")),
+    ("ui.app_tools", ("mcp_server",)),
+    ("ui", ("mcp_server",)),
 ])
 def test_cold_start_isolation(module: str, forbidden: tuple[str, ...]) -> None:
     script = (
