@@ -152,6 +152,12 @@ from oh_bros.workspace.isolation import (
     is_reparse_or_symlink,
     preflight_snapshot_budget,
 )
+from oh_bros.workspace.perforce import (
+    detect_p4_repo,
+    diff_p4_files,
+    inspect_p4_concrete_paths,
+    list_p4_opened,
+)
 from oh_bros.workspace.project_contract import (
     ProjectContract,
     compute_review_policy_digest,
@@ -308,6 +314,14 @@ _CONTRACT_CACHE_MAX_ENTRIES = 64
 _contract_cache_lock = threading.Lock()
 _contract_cache: dict[tuple[int, str, str], tuple[float, ProjectContract]] = {}
 
+_P4_REPO_CACHE_TTL_S = 3.0
+_P4_REPO_CACHE_MAX_ENTRIES = 64
+_p4_repo_cache_lock = threading.Lock()
+_p4_repo_cache: dict[
+    tuple[int, str, str], tuple[float, tuple[bool, Path | None, str | None]]
+] = {}
+_P4_ENV_KEYS = ("P4CLIENT", "P4PORT", "P4CONFIG", "P4USER", "P4CHARSET", "P4IGNORE")
+
 
 def _git_head_stamp(project_root: Path) -> str | None:
     """Cheap HEAD identity: `.git/HEAD` stat plus its `ref: ...` file stat for normal repos.
@@ -355,6 +369,54 @@ def _contract_file_stamp(contract_root: Path) -> str:
     return "|".join(parts)
 
 
+def _p4_config_stamp(project_root: Path) -> str:
+    """Cheap identity for P4 env + nearby `.p4config` files; any change busts the 3s cache."""
+    parts = [f"{key}={os.environ.get(key, '')}" for key in _P4_ENV_KEYS]
+    names = [".p4config", "p4config.txt", ".p4ignore", ".p4settings"]
+    cfg = (os.environ.get("P4CONFIG") or "").strip()
+    if cfg and cfg not in names:
+        names.append(cfg)
+    try:
+        cur = Path(os.path.abspath(str(project_root)))
+    except OSError:
+        cur = project_root
+    seen: set[str] = set()
+    for _ in range(8):
+        key = os.path.normcase(str(cur))
+        if key in seen:
+            break
+        seen.add(key)
+        for name in names:
+            try:
+                st = os.stat(cur / name)
+            except OSError:
+                parts.append(f"{key}/{name}=absent")
+            else:
+                parts.append(f"{key}/{name}={st.st_mtime_ns}:{st.st_size}")
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    return "|".join(parts)
+
+
+def _detect_p4_repo_cached(project_root: Path) -> tuple[bool, Path | None, str | None]:
+    """3s TTL wrapper around `detect_p4_repo`, invalidated by `.p4config` / P4 env changes."""
+    norm_root = str(_unresolved_abs(project_root))
+    key = (id(detect_p4_repo), norm_root, _p4_config_stamp(project_root))
+    now = time.monotonic()
+    with _p4_repo_cache_lock:
+        hit = _p4_repo_cache.get(key)
+        if hit is not None and 0 <= now - hit[0] < _P4_REPO_CACHE_TTL_S:
+            return hit[1]
+    value = detect_p4_repo(project_root)
+    with _p4_repo_cache_lock:
+        if len(_p4_repo_cache) >= _P4_REPO_CACHE_MAX_ENTRIES:
+            _p4_repo_cache.clear()
+        _p4_repo_cache[key] = (now, value)
+    return value
+
+
 def _detect_git_repo_cached(project_root: Path) -> tuple[bool, Path | None, str | None]:
     """3s TTL wrapper around `detect_git_repo`, invalidated immediately by any HEAD move."""
     norm_root = str(_unresolved_abs(project_root))
@@ -393,6 +455,8 @@ def _clear_prepare_caches() -> None:
     """Drop the short-lived prepare caches (tests and explicit invalidation hooks)."""
     with _git_repo_cache_lock:
         _git_repo_cache.clear()
+    with _p4_repo_cache_lock:
+        _p4_repo_cache.clear()
     with _contract_cache_lock:
         _contract_cache.clear()
 
@@ -2365,6 +2429,12 @@ def oh_bros_prepare(
     except (OSError, RuntimeError, ValueError) as exc:
         return _err(f"Invalid project_root: {exc}")
     is_git, git_toplevel, base_commit = (False, None, None) if existing else _detect_git_repo_cached(proj)
+    is_p4 = False
+    if existing is None and not is_git:
+        try:
+            is_p4, _, _ = _detect_p4_repo_cached(proj)
+        except Exception:
+            is_p4 = False
 
     excl = [str(f) for f in (exclude_families or [])]
     upstream_refs: list[str] = []
@@ -2748,7 +2818,14 @@ def oh_bros_prepare(
     else:
         snap_is_git, snap_base = is_git, base_commit
 
-    if not (snap_is_git and snap_base) and access_enum == AccessMode.WRITE:
+    skip_snapshot_preflight = bool(
+        role_enum == TaskRole.VERIFY_REVIEW and review_target == "workspace_diff"
+    ) or bool(is_p4 and review_target == "workspace_diff")
+    if (
+        not skip_snapshot_preflight
+        and not (snap_is_git and snap_base)
+        and access_enum == AccessMode.WRITE
+    ):
         snap_contract = _load_project_contract_cached(contract_root)
         has_baseline = (paths.runs_dir / run_id / "baseline_snapshot").is_dir()
         wt_copies = 1 if chosen.agent_id == "native:self" else 2
@@ -5415,8 +5492,20 @@ def oh_bros_artifact(
 # ─────────────────────────────────────────────────────────────────────────────
 
 
+def _claimed_rel_path(project_root: Path, raw: str) -> str:
+    text = str(raw).strip().replace("\\", "/").removeprefix("./")
+    try:
+        candidate = Path(raw)
+        if candidate.is_absolute():
+            rel = os.path.relpath(os.path.abspath(str(candidate)), os.path.abspath(str(project_root)))
+            text = rel.replace("\\", "/")
+    except (OSError, ValueError):
+        pass
+    return text
+
+
 def _verify_self_edits(project_root: Path, files_touched: list[str]) -> dict[str, Any]:
-    """Best-effort Git verification of files a `native:self` writer claims to have touched."""
+    """Best-effort Git/P4 verification of files a `native:self` writer claims to have touched."""
     info: dict[str, Any] = {
         "note": "Direct native:self edits landed in the main workspace; run review_target=\"workspace_diff\".",
     }
@@ -5424,10 +5513,54 @@ def _verify_self_edits(project_root: Path, files_touched: list[str]) -> dict[str
         is_git, toplevel, _ = detect_git_repo(project_root)
     except Exception:
         is_git, toplevel = False, None
-    if not is_git or toplevel is None:
-        info["git"] = "not a git repository (unverified)"
-        return info
     claimed = [str(f) for f in files_touched[:50] if str(f).strip()]
+    if not is_git or toplevel is None:
+        try:
+            is_p4, _, _ = detect_p4_repo(project_root)
+        except Exception:
+            is_p4 = False
+        if not is_p4:
+            info["git"] = "not a git repository (unverified)"
+            return info
+        info["vcs"] = "p4"
+        claimed_rels = [_claimed_rel_path(project_root, item) for item in claimed]
+        try:
+            opened, opened_ok = list_p4_opened(project_root)
+            inspected = inspect_p4_concrete_paths(project_root, claimed_rels) if claimed_rels else {}
+            diffs = diff_p4_files(project_root, claimed_rels, force_unopened=True) if claimed_rels else {}
+        except Exception:
+            info["p4_verified"] = []
+            info["unverified"] = claimed[:20]
+            return info
+        opened_rels = {
+            os.path.normcase((entry.rel_path or "").replace("\\", "/"))
+            for entry in opened
+            if entry.rel_path
+        }
+        verified: list[str] = []
+        for original, rel in zip(claimed, claimed_rels, strict=False):
+            key = os.path.normcase(rel)
+            rec = inspected.get(rel) or next(
+                (value for name, value in inspected.items() if os.path.normcase(name) == key),
+                {},
+            )
+            diff_item = diffs.get(rel)
+            if diff_item is None:
+                diff_item = next(
+                    (value for name, value in diffs.items() if os.path.normcase(name) == key),
+                    None,
+                )
+            blob, is_binary = diff_item if diff_item is not None else ("", False)
+            if (
+                (opened_ok and key in opened_rels)
+                or bool(rec.get("action") or rec.get("depotFile") or rec.get("haveRev"))
+                or bool(blob.strip())
+                or is_binary
+            ):
+                verified.append(original)
+        info["p4_verified"] = verified[:20]
+        info["unverified"] = [item for item in claimed if item not in verified][:20]
+        return info
     try:
         res = _run_git(toplevel, ["status", "--porcelain=v1", "--untracked-files=all", "--", *claimed])
         changed_lines = (res.stdout or "").splitlines() if res.returncode == 0 else []

@@ -1897,7 +1897,7 @@ def _activate_explicit_session(
 
         snapshot: dict[str, str] | None = None
         scan_ok = True
-        if ws_root and _is_git_workspace(Path(ws_root)):
+        if ws_root and _root_supports_dirty_scan(Path(ws_root), allow_p4=True):
             dirty_now, scan_ok = _discover_dirty_core_files(ws_root)
             snapshot = {_normalize_root(fp): _content_fingerprint(fp) for fp in dirty_now} if scan_ok else {}
 
@@ -2095,7 +2095,7 @@ def _activate_explicit_session(
                     _write_session(session_path, state)
             if not retry:
                 break
-            if ws_root and _is_git_workspace(Path(ws_root)):
+            if ws_root and _root_supports_dirty_scan(Path(ws_root), allow_p4=True):
                 dirty_now, scan_ok = _discover_dirty_core_files(ws_root)
                 snapshot = {_normalize_root(fp): _content_fingerprint(fp) for fp in dirty_now} if scan_ok else {}
 
@@ -2387,13 +2387,20 @@ def handle_session_start(payload: dict[str, Any]) -> dict[str, Any]:
     explicit_active = False
     snapshot_turn_seq = 0
     preexisting_dirty: dict[str, str] | None = None
-    if session_path is not None and ws_root and _is_git_workspace(Path(ws_root)):
+    if session_path is not None and ws_root:
         # ONLY a genuinely brand-new session may snapshot. A late-arriving SessionStart after an
         # explicit PreInvocation (or shell writes) must never whitelist post-start edits as
         # preexisting dirty. PreInvocation never creates a session file on empty sessions, so a
         # normal before-SessionStart flow still reaches us with no file on disk.
+        # Git snapshots stay on the existing cheap path; Perforce is probed only for an explicit
+        # Oh-Bros SessionStart so ordinary conversations never spawn `p4`.
+        root_path = Path(ws_root)
+        git_ws = _is_git_workspace(root_path)
+        explicit_start = raw_input is not None and _has_explicit_oh_bros_command(raw_input)
         needs_dirty_snapshot = not session_path.exists()
-        if needs_dirty_snapshot:
+        if needs_dirty_snapshot and (
+            git_ws or (explicit_start and _root_supports_dirty_scan(root_path, allow_p4=True))
+        ):
             dirty_now, scan_ok = _discover_dirty_core_files(ws_root)
             if scan_ok:
                 preexisting_dirty = {_normalize_root(fp): _content_fingerprint(fp) for fp in dirty_now}
@@ -3462,7 +3469,9 @@ def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
                 not existed and pending_explicit
             )
             needs_baseline = bool(
-                baseline_candidate and ws_root and _is_git_workspace(Path(ws_root))
+                baseline_candidate
+                and ws_root
+                and _root_supports_dirty_scan(Path(ws_root), allow_p4=True)
             )
             if needs_baseline:
                 pre_turn_seq = _int_field(state.get("turn_seq"))
@@ -3810,6 +3819,8 @@ def _count_git_changed_lines(
                 probe_dir = first_parent
         if probe_dir is None:
             return 0
+        if not _is_git_workspace(probe_dir):
+            return _count_p4_changed_lines(core_files, probe_dir)
 
         try:
             top_res = _run_git_stop(probe_dir, ["rev-parse", "--show-toplevel"])
@@ -3951,6 +3962,214 @@ def _is_git_workspace(root: Path) -> bool:
         cur = parent
 
 
+def _p4_hooks_timeout() -> float:
+    return _STOP_GIT_TIMEOUT_S
+
+
+def _detect_p4_for_hooks(root: Path) -> tuple[bool, Path | None]:
+    """Bounded Perforce detect for explicit Oh-Bros flows only."""
+    try:
+        from oh_bros.workspace.perforce import detect_p4_repo
+    except ImportError:
+        return False, None
+    try:
+        if not root.is_dir():
+            return False, None
+    except OSError:
+        return False, None
+    try:
+        is_p4, client_root, _client = detect_p4_repo(root, timeout=_p4_hooks_timeout())
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return False, None
+    return bool(is_p4), client_root
+
+
+def _root_supports_dirty_scan(root: Path, *, allow_p4: bool) -> bool:
+    if _is_git_workspace(root):
+        return True
+    if not allow_p4:
+        return False
+    is_p4, _client_root = _detect_p4_for_hooks(root)
+    return is_p4
+
+
+def _core_file_rel(raw_file: str, root: Path) -> str | None:
+    try:
+        abs_file = os.path.abspath(raw_file)
+        leaf = os.path.join(os.path.realpath(os.path.dirname(abs_file)), os.path.basename(abs_file))
+        root_real = os.path.realpath(str(root))
+        if os.path.commonpath([os.path.normcase(leaf), os.path.normcase(root_real)]) != os.path.normcase(root_real):
+            return None
+        rel = os.path.relpath(leaf, root_real)
+        if os.name == "nt":
+            rel = rel.replace("\\", "/")
+        if not rel or rel in (".", "..") or rel.startswith("../"):
+            return None
+        return rel
+    except (OSError, ValueError):
+        return None
+
+
+def _count_unified_diff_lines(blob: str) -> int:
+    total = 0
+    for line in blob.splitlines():
+        if line.startswith(("+++", "---", "@@", "diff ", "==== ", "Binary ")):
+            continue
+        if line.startswith("+") or line.startswith("-"):
+            total += 1
+    return total
+
+
+_P4_ADD_ACTIONS = frozenset({"add", "branch", "move/add"})
+_P4_TRACKED_ACTIONS = frozenset({"edit", "integrate", "delete", "move/delete"})
+
+
+def _count_p4_changed_lines(core_files: list[str], root: Path) -> int:
+    """Count P4 changed lines for Stop; fail closed to the review floor on confirmed-P4 errors."""
+    stop_floor = _STOP_FAST_PATH_LINE_LIMIT + 1
+    is_p4, client_root = _detect_p4_for_hooks(root)
+    if not is_p4:
+        return 0
+    scan_root = client_root if isinstance(client_root, Path) else root
+    rels: list[str] = []
+    seen: set[str] = set()
+    for raw_file in core_files:
+        if len(rels) >= _STOP_MAX_PATHSPECS:
+            break
+        rel = _core_file_rel(raw_file, root) or _core_file_rel(raw_file, scan_root)
+        if rel is None:
+            continue
+        key = os.path.normcase(rel)
+        if key not in seen:
+            seen.add(key)
+            rels.append(rel)
+    if not rels:
+        return 0
+    try:
+        from oh_bros.workspace.perforce import (
+            diff_p4_files,
+            inspect_p4_concrete_paths,
+            list_p4_opened,
+            print_p4_revision_bytes,
+        )
+
+        opened, opened_ok = list_p4_opened(root, timeout=_p4_hooks_timeout())
+        if not opened_ok:
+            return stop_floor
+        inspected = inspect_p4_concrete_paths(root, rels, timeout=_p4_hooks_timeout())
+    except (OSError, subprocess.SubprocessError, ValueError, ImportError):
+        return stop_floor
+
+    opened_by_rel: dict[str, Any] = {}
+    for entry in opened:
+        if entry.rel_path:
+            opened_by_rel[os.path.normcase(entry.rel_path.replace("\\", "/"))] = entry
+
+    added: list[str] = []
+    tracked: list[str] = []
+    deleted: list[str] = []
+    for rel in rels:
+        opened_entry = opened_by_rel.get(os.path.normcase(rel))
+        action = (opened_entry.action or "").lower() if opened_entry is not None else ""
+        rec = inspected.get(rel) or next(
+            (value for key, value in inspected.items() if os.path.normcase(key) == os.path.normcase(rel)),
+            {},
+        )
+        if action in {"delete", "move/delete"}:
+            deleted.append(rel)
+        elif action in _P4_ADD_ACTIONS or (
+            action not in _P4_TRACKED_ACTIONS and not rec.get("depotFile") and not rec.get("haveRev")
+        ):
+            added.append(rel)
+        else:
+            tracked.append(rel)
+
+    total = 0
+    for rel in deleted:
+        opened_entry = opened_by_rel.get(os.path.normcase(rel))
+        depot = opened_entry.depot_file if opened_entry is not None else ""
+        have_rev = opened_entry.have_rev if opened_entry is not None else None
+        if not depot:
+            return stop_floor
+        try:
+            data, truncated = print_p4_revision_bytes(
+                root, depot, have_rev, max_bytes=131072, timeout=_p4_hooks_timeout()
+            )
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return stop_floor
+        if data is None or truncated or b"\x00" in data:
+            total += stop_floor
+        else:
+            line_count = data.count(b"\n")
+            if data and not data.endswith(b"\n"):
+                line_count += 1
+            total += min(line_count, stop_floor)
+        if total >= stop_floor:
+            return stop_floor
+    if tracked:
+        try:
+            diffs = diff_p4_files(root, tracked, force_unopened=True, timeout=_p4_hooks_timeout())
+        except (OSError, subprocess.SubprocessError, ValueError, ImportError):
+            return stop_floor
+        existing_tracked = [rel for rel in tracked if (root / rel).exists() or (scan_root / rel).exists()]
+        if existing_tracked and not diffs and not inspected:
+            return stop_floor
+        for rel in tracked:
+            item = diffs.get(rel)
+            if item is None:
+                item = next(
+                    (value for key, value in diffs.items() if os.path.normcase(key) == os.path.normcase(rel)),
+                    None,
+                )
+            if item is None:
+                continue
+            blob, is_binary = item
+            total += stop_floor if is_binary else _count_unified_diff_lines(blob)
+            if total >= stop_floor:
+                return total
+    for rel in added:
+        total += _count_text_lines_in_file(root / rel, max_lines=stop_floor)
+        if total >= stop_floor:
+            return stop_floor
+    return total
+
+
+def _discover_p4_dirty_core_files(
+    root: Path, repo_top_out: list[Path] | None = None,
+) -> tuple[list[str], bool]:
+    is_p4, client_root = _detect_p4_for_hooks(root)
+    if not is_p4:
+        # Unreachable/offline P4 is not a Git scan failure.
+        return [], True
+    if repo_top_out is not None:
+        repo_top_out.append(client_root if isinstance(client_root, Path) else root)
+    try:
+        from oh_bros.workspace.perforce import list_p4_opened
+
+        opened, opened_ok = list_p4_opened(root, timeout=_p4_hooks_timeout())
+    except (OSError, subprocess.SubprocessError, ValueError, ImportError):
+        return [], False
+    if not opened_ok:
+        return [], False
+    found: list[str] = []
+    seen: set[str] = set()
+    for entry in opened:
+        rel = entry.rel_path
+        if not rel:
+            continue
+        candidate = Path(rel)
+        if not _is_core_source_file(candidate):
+            continue
+        if any(part.lower() in _IGNORED_DIRS for part in candidate.parts[:-1]):
+            continue
+        mapped = os.path.normcase(str(root / rel))
+        if mapped not in seen:
+            seen.add(mapped)
+            found.append(mapped)
+    found.sort()
+    return found, True
+
+
 def _fingerprint_key(raw_path: str, workspace_root: str | None) -> str:
     """Normalized relative path inside `workspace_root`, or normalized absolute path if outside."""
     norm = _normalize_root(raw_path)
@@ -3995,8 +4214,10 @@ def _discover_dirty_core_files(
     if not workspace_root:
         return [], True
     root = Path(workspace_root)
-    if not root.is_dir() or not _is_git_workspace(root):
+    if not root.is_dir():
         return [], True
+    if not _is_git_workspace(root):
+        return _discover_p4_dirty_core_files(root, repo_top_out)
     try:
         top_res = _run_git_stop(root, ["rev-parse", "--show-toplevel"])
     except (OSError, subprocess.SubprocessError):
@@ -4278,7 +4499,14 @@ def handle_stop(payload: dict[str, Any]) -> dict[str, Any]:
         git_scan_ok = True
         repo_tops: list[Path] = []
         is_git_ws = bool(isinstance(effective_root, str) and effective_root and _is_git_workspace(Path(effective_root)))
-        if isinstance(effective_root, str) and effective_root and is_git_ws:
+        is_p4_ws = bool(
+            isinstance(effective_root, str)
+            and effective_root
+            and not is_git_ws
+            and _root_supports_dirty_scan(Path(effective_root), allow_p4=True)
+        )
+        scan_ws = is_git_ws or is_p4_ws
+        if isinstance(effective_root, str) and effective_root and scan_ws:
             discovered, git_scan_ok = _discover_dirty_core_files(effective_root, repo_tops)
             for fp in discovered:
                 fp_norm = _normalize_root(fp)
@@ -4289,10 +4517,10 @@ def handle_stop(payload: dict[str, Any]) -> dict[str, Any]:
                 current_dirty_fps[_fingerprint_key(fp, effective_root)] = cur_fp
             if (dirty_core_files or not git_scan_ok) and effective_root not in review_workspaces:
                 review_workspaces.append(effective_root)
-        repo_top = repo_tops[0] if repo_tops else None
+        repo_top = repo_tops[0] if repo_tops and is_git_ws else None
 
         updated_seen_fps: dict[str, str] | None = None
-        if is_git_ws and git_scan_ok:
+        if scan_ws and git_scan_ok:
             preserved_external = {k: v for k, v in seen_dirty_fps.items() if os.path.isabs(k)}
             merged_seen_fps = {**preserved_external, **current_dirty_fps}
             fingerprints_changed = merged_seen_fps != seen_dirty_fps
