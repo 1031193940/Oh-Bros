@@ -23,7 +23,7 @@ from typing import Any
 
 import yaml
 
-from oh_bros.adapters.base import InvocationSpec, NormalizedEvent, apply_safe_env_overrides
+from oh_bros.adapters.base import AdapterCapabilities, InvocationSpec, NormalizedEvent, apply_safe_env_overrides
 from oh_bros.contracts import AccessMode, AgentRecord, CredentialStatus, ModelOption, TaskBrief
 from oh_bros.discovery.engine import infer_model_family
 from oh_bros.discovery.locators import IS_WINDOWS, parse_dsh_cmd_direct_launch
@@ -357,7 +357,7 @@ def _tool_name(obj: dict[str, Any]) -> str:
 
 class DeepSeekHarnessAdapter:
     agent_id = "deepseek-harness"
-    supports_direct_read_only = True
+    capabilities = AdapterCapabilities(direct_read_only=True, resume=True)
 
     def build_invocation(
         self,

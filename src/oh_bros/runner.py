@@ -49,7 +49,13 @@ from typing import Any
 from oh_bros.adapters.base import NormalizedEvent, apply_safe_env_overrides
 from oh_bros.adapters.codex import _codex_home
 from oh_bros.adapters.generic_cli import GenericCLIAdapter
-from oh_bros.adapters.registry import adapter_declares_direct_read_only, get_adapter
+from oh_bros.adapters.registry import (
+    adapter_declares_direct_read_only,
+    adapter_declares_resume,
+    adapter_retained_access_label,
+    adapter_uses_text_stdout,
+    get_adapter,
+)
 from oh_bros.contracts import (
     AccessMode,
     AcceptanceCriterion,
@@ -1201,9 +1207,9 @@ def _ensure_run_baseline_snapshot(
 def _adapter_supports_direct_read_only(agent: AgentRecord, paths: OhBrosPaths) -> tuple[bool, str]:
     """True when the resolved CLI adapter enforces read-only mode without an isolated directory copy.
 
-    Capability is declared by the adapter instance (`supports_direct_read_only`), including custom
+    Capability is declared by the adapter instance (`capabilities.direct_read_only`), including custom
     aliases that wrap a built-in adapter. Custom `generic_cli` agents qualify only when
-    `read_only_args` is a non-empty list; unsandboxed custom CLIs stay fail-closed.
+    `read_only_args` is a non-empty list of non-blank strings; unsandboxed custom CLIs stay fail-closed.
     """
     kind = str(agent.adapter or agent.agent_id)
     try:
@@ -1216,7 +1222,7 @@ def _adapter_supports_direct_read_only(agent: AgentRecord, paths: OhBrosPaths) -
         if adapter_declares_direct_read_only(adapter):
             return True, "generic_cli_explicit_read_only_args"
         return False, "generic_cli_without_read_only_args"
-    adapter_id = str(getattr(adapter, "agent_id", "") or "")
+    adapter_id = str(getattr(adapter, "agent_id", "") or "").strip() or kind
     if not adapter_declares_direct_read_only(adapter):
         return False, f"unsupported_adapter:{kind}"
     if kind == adapter_id:
@@ -2199,7 +2205,7 @@ def _integrated_upstream_tip(
 def _cli_spec_emits_resume_args(adapter: Any, spec: Any, resume_sid: str | None) -> bool:
     """True iff the launched CLI invocation actually encodes `resume_sid` as a resume argument."""
     sid = (resume_sid or "").strip() if isinstance(resume_sid, str) else ""
-    if not sid or isinstance(adapter, GenericCLIAdapter):
+    if not sid or isinstance(adapter, GenericCLIAdapter) or adapter_declares_resume(adapter) is False:
         return False
     argv = getattr(spec, "argv", None)
     if isinstance(argv, (list, tuple)):
@@ -2921,15 +2927,11 @@ def _adapter_supports_resume(adapter: Any, agent: AgentRecord, resume_sid: str |
     """True when this adapter can genuinely continue `resume_sid` inside the same session transcript."""
     if not isinstance(resume_sid, str) or not resume_sid.strip():
         return False
+    declared = adapter_declares_resume(adapter)
+    if isinstance(declared, bool):
+        return declared
     if isinstance(adapter, GenericCLIAdapter):
         return False
-    adapter_kind = str(getattr(agent, "adapter", "") or getattr(adapter, "agent_id", "")).strip().lower()
-    if adapter_kind == "omp":
-        return False
-    # These adapters encode the session id as a real resume argument even when discovery did not
-    # populate a `resume` capability on an older ledger row.
-    if adapter_kind in {"codex", "claude-code", "kimi-code", "cursor-agent", "deepseek-harness"}:
-        return True
     return "resume" in {str(cap).strip().lower() for cap in agent.capabilities}
 
 
@@ -4672,12 +4674,16 @@ def _run_claimed_attempt(
     codex_force_unelevated = False
     codex_unelevated_fallback_used = False
     codex_unelevated_active = False
-    adapter_kind = agent.adapter or agent.agent_id
+    adapter_kind = (
+        "generic_cli"
+        if isinstance(adapter, GenericCLIAdapter)
+        else (str(getattr(adapter, "agent_id", "") or "").strip() or str(agent.adapter or agent.agent_id))
+    )
     output_buffered = adapter_kind == "generic_cli"
     phase_state["output_buffered"] = output_buffered
     max_tool_calls = _effective_max_tool_calls(brief)
     resume_access = brief.access
-    session_label = {"kimi-code": "A Kimi", "omp": "An omp", "cursor-agent": "A cursor-agent"}.get(adapter_kind)
+    session_label = adapter_retained_access_label(adapter)
     if session_label and resume_sid and is_read_only:
         # A retained worktree belongs to a write attempt. A caller-supplied
         # session outside this task's ledger binding also lacks read-only provenance.
@@ -4814,25 +4820,20 @@ def _run_claimed_attempt(
         tool_budget_detail = ""
         sandbox_aborted = False
         sandbox_signature = ""
-        preflight_kind = (
-            adapter_kind
-            if isinstance(adapter, GenericCLIAdapter)
-            else str(getattr(adapter, "agent_id", "") or adapter_kind)
-        )
-        blocked = kimi_project_config_preflight(ws.work_dir, paths=paths, agent_id=preflight_kind)
+        blocked = kimi_project_config_preflight(ws.work_dir, paths=paths, agent_id=adapter_kind)
         if blocked:
             return reject_invocation(*blocked)
-        blocked = omp_project_config_preflight(ws.work_dir, paths=paths, agent_id=preflight_kind)
+        blocked = omp_project_config_preflight(ws.work_dir, paths=paths, agent_id=adapter_kind)
         if blocked:
             return reject_invocation(*blocked)
-        blocked = cursor_agent_project_config_preflight(ws.work_dir, paths=paths, agent_id=preflight_kind)
+        blocked = cursor_agent_project_config_preflight(ws.work_dir, paths=paths, agent_id=adapter_kind)
         if blocked:
             return reject_invocation(*blocked)
         if (
             session_label
             and resume_sid
             and is_read_only
-            and _session_has_write_provenance(ledger, task_row, resume_sid)
+            and (resume_access == AccessMode.WRITE or _session_has_write_provenance(ledger, task_row, resume_sid))
         ):
             return reject_invocation(
                 FailureKind.PERMISSION_BLOCKED,
@@ -5638,6 +5639,7 @@ def _run_claimed_attempt(
             and wd_verdict == "dead_tool_hang"
             and bool(session_id)
             and "resume" in agent.capabilities
+            and _adapter_supports_resume(adapter, agent, session_id)
             and tool_use_count >= 1
             and remaining_wall_s >= 120.0
             and auto_resume_count == 0
@@ -5665,7 +5667,7 @@ def _run_claimed_attempt(
             final_text = adapter.extract_final_text(
                 events=events,
                 # Generic CLI reports are plain stdout; withholding it drops the worker markdown.
-                stdout_text=stdout_text if adapter_kind == "kimi-code" or isinstance(adapter, GenericCLIAdapter) else "",
+                stdout_text=stdout_text if (adapter_uses_text_stdout(adapter) or isinstance(adapter, GenericCLIAdapter)) else "",
                 last_message_file=last_message_file,
             )
         assistant_text = final_text
@@ -6489,7 +6491,7 @@ def _run_claimed_attempt(
         if (inner_heal_rounds < brief.max_inner_heal and not is_read_only and session_id
                 and failure_kind not in (FailureKind.TIMEOUT, FailureKind.IDLE_TIMEOUT)
                 and not salvaged_from_timeout
-                and "resume" in agent.capabilities and not lease_lost.is_set() and time.monotonic() - budget_origin < brief.timeout_s
+                and "resume" in agent.capabilities and _adapter_supports_resume(adapter, agent, session_id) and not lease_lost.is_set() and time.monotonic() - budget_origin < brief.timeout_s
                 and final_state == TaskState.FAILED and failure_kind == FailureKind.NONE and failed_checks
                 and all(not is_launch_failure(c.exit_code, c.excerpt) and (is_clean_red_exit(c.exit_code, c.excerpt)
                         or (c.exit_code == 0 and c.mode == "expect_red")) for c in failed_checks)

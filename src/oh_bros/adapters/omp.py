@@ -9,7 +9,13 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from oh_bros.adapters.base import AccessAwareSessionStreamAdapter, InvocationSpec, NormalizedEvent, apply_safe_env_overrides
+from oh_bros.adapters.base import (
+    AccessAwareSessionStreamAdapter,
+    AdapterCapabilities,
+    InvocationSpec,
+    NormalizedEvent,
+    apply_safe_env_overrides,
+)
 from oh_bros.adapters.kimi_code import _extract_text_content
 from oh_bros.contracts import AccessMode, AgentRecord, TaskBrief
 from oh_bros.execution.sandbox_policy import SANDBOX_NATIVE, SANDBOX_WORKTREE_UNCONFINED
@@ -82,7 +88,9 @@ def build_omp_env(
 class OmpAdapter(AccessAwareSessionStreamAdapter):
     agent_id = "omp"
     buffers_tool_start = False
-    supports_direct_read_only = True
+    capabilities = AdapterCapabilities(
+        direct_read_only=True, resume=False, retained_access_label="An omp",
+    )
 
     def build_env(
         self, *, agent: AgentRecord, effort: str | None = None, env_overrides: dict[str, str] | None = None,

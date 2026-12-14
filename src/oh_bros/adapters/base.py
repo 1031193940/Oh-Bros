@@ -101,6 +101,15 @@ def apply_safe_env_overrides(
     return env
 
 
+@dataclass(frozen=True, kw_only=True)
+class AdapterCapabilities:
+    """Execution policy owned by the resolved adapter, independent of discovery and aliases."""
+    direct_read_only: bool
+    resume: bool
+    text_stdout: bool = False
+    retained_access_label: str | None = None
+
+
 @dataclass
 class InvocationSpec:
     argv: list[str] | str
@@ -147,7 +156,7 @@ class _InvocationArgs(TypedDict):
 class SessionStreamAdapter(Protocol):
     agent_id: str
     # Declared by each adapter; runner must query this instead of hardcoding adapter names.
-    supports_direct_read_only: bool
+    capabilities: AdapterCapabilities
 
     def build_invocation(self, **kwargs: Unpack[_InvocationArgs]) -> InvocationSpec: ...
 

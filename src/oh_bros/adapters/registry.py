@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
-from oh_bros.adapters.base import SessionStreamAdapter
+from oh_bros.adapters.base import AdapterCapabilities, SessionStreamAdapter
 from oh_bros.adapters.claude_code import ClaudeCodeAdapter
 from oh_bros.adapters.codex import CodexAdapter
 from oh_bros.adapters.cursor_agent import CursorAgentAdapter
@@ -33,9 +33,33 @@ def _custom_config(agent_id: str, paths: OhBrosPaths | None) -> dict[str, Any] |
     return config if isinstance(config, dict) else None
 
 
-def adapter_declares_direct_read_only(adapter: SessionStreamAdapter) -> bool:
+def adapter_capabilities(adapter: Any) -> AdapterCapabilities | None:
+    """Return declared capabilities only when the adapter exposes a real AdapterCapabilities value."""
+    caps = getattr(adapter, "capabilities", None)
+    return caps if isinstance(caps, AdapterCapabilities) else None
+
+
+def adapter_declares_direct_read_only(adapter: Any) -> bool:
     """Fail closed unless the resolved adapter explicitly declares the capability."""
-    return bool(getattr(adapter, "supports_direct_read_only", False))
+    caps = adapter_capabilities(adapter)
+    return caps is not None and caps.direct_read_only is True
+
+
+def adapter_declares_resume(adapter: Any) -> bool | None:
+    caps = adapter_capabilities(adapter)
+    return caps.resume if caps is not None and isinstance(caps.resume, bool) else None
+
+
+def adapter_uses_text_stdout(adapter: Any) -> bool:
+    caps = adapter_capabilities(adapter)
+    return caps is not None and caps.text_stdout is True
+
+
+def adapter_retained_access_label(adapter: Any) -> str | None:
+    caps = adapter_capabilities(adapter)
+    if caps is None or not isinstance(caps.retained_access_label, str) or not caps.retained_access_label:
+        return None
+    return caps.retained_access_label
 
 
 def get_adapter(

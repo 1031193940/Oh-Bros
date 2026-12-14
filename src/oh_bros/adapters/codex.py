@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from oh_bros.adapters.base import InvocationSpec, NormalizedEvent, apply_safe_env_overrides
+from oh_bros.adapters.base import AdapterCapabilities, InvocationSpec, NormalizedEvent, apply_safe_env_overrides
 from oh_bros.contracts import AccessMode, AgentRecord, TaskBrief
 from oh_bros.execution.sandbox_policy import SANDBOX_WORKTREE_UNCONFINED
 
@@ -108,7 +108,7 @@ def _windows_sandbox_drift_reason(codex_home: Path, desired_ports: set[int]) -> 
 
 class CodexAdapter:
     agent_id = "codex"
-    supports_direct_read_only = True
+    capabilities = AdapterCapabilities(direct_read_only=True, resume=True)
 
     def build_invocation(
         self,

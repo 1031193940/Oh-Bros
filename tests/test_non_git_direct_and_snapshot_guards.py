@@ -1063,3 +1063,85 @@ def test_direct_scope_guard_deduplicates_windows_and_posix_spellings(tmp_path: P
 
     assert res.revert_failures == ["a/b.py"]
     assert not (tmp_path / "attempt").exists()
+
+
+def test_non_git_omp_direct_read_only_zero_copy_under_tiny_snapshot_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OH_BROS_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("OH_BROS_CONFIG_DIR", str(tmp_path / "config"))
+    monkeypatch.setenv("OH_BROS_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv("OH_BROS_WORKTREE_ROOT", str(tmp_path / "wt"))
+    monkeypatch.setenv("OH_BROS_MAX_SNAPSHOT_BYTES", "1")
+    monkeypatch.setenv("OH_BROS_MAX_SNAPSHOT_FILES", "1")
+    monkeypatch.delenv("OH_BROS_DEPTH", raising=False)
+
+    proj = tmp_path / "omp_non_git"
+    proj.mkdir()
+    (proj / "hello.txt").write_text("omp-direct-ok\n", encoding="utf-8")
+    (proj / "extra.bin").write_bytes(b"x" * 2048)
+
+    script = tmp_path / "fake_omp.py"
+    script.write_text(
+        """
+import json, sys
+_ = sys.stdin.buffer.read()
+print(json.dumps({"type": "session", "id": "omp-sess-e2e"}))
+print(json.dumps({
+    "type": "message_end",
+    "message": {
+        "role": "assistant",
+        "content": [{"type": "text", "text": "## Status\\ndone\\n\\n## Summary\\nomp direct zero-copy\\n\\n## Findings\\n- none\\n\\n## Open Questions\\n- none"}],
+    },
+}))
+""",
+        encoding="utf-8",
+    )
+    binary = tmp_path / "omp.bin"
+    binary.write_bytes(b"omp-shim")
+    from oh_bros import runner
+    from oh_bros.contracts import AgentRecord
+    from oh_bros.paths import ensure_dirs
+
+    real_spawn = runner.spawn_managed_process
+
+    def wrapped(argv: object, **kwargs: object) -> object:
+        tokens = [str(tok) for tok in (argv if isinstance(argv, (list, tuple)) else [argv])]
+        if tokens and Path(tokens[0]).resolve() == binary.resolve():
+            tokens = [sys.executable, str(script), *tokens[1:]]
+        return real_spawn(tokens, **kwargs)  # type: ignore[misc]
+
+    monkeypatch.setattr(runner, "spawn_managed_process", wrapped)
+    paths = resolve_paths()
+    ensure_dirs(paths)
+    ledger = Ledger(paths.db_path)
+    ledger.save_agent_record(
+        AgentRecord(
+            agent_id="omp",
+            display_name="omp",
+            vendor="omp",
+            family="omp",
+            adapter="omp",
+            selected_binary=str(binary),
+            health="L2",
+            auth_state="verified",
+            capabilities=["code_read", "code_write", "shell"],
+        )
+    )
+    task_row, _ = ledger.prepare_task(
+        run_id="run-omp-direct",
+        request_id="req-omp-direct",
+        project_root=str(proj),
+        brief=TaskBrief(goal="Inspect hello.txt with omp", access=AccessMode.READ_ONLY, timeout_s=45.0),
+        agent_id="omp",
+        family="omp",
+        model=None,
+        effort=None,
+    )
+    res = execute_task(str(task_row["task_id"]), paths=paths)
+    assert res.state == TaskState.SUCCEEDED
+    assert Path(res.observed.cwd).resolve() == proj.resolve()
+    assert "omp direct zero-copy" in res.claimed.summary
+    assert not (paths.runs_dir / "run-omp-direct" / "baseline_snapshot").exists()
+    assert (proj / "hello.txt").read_text(encoding="utf-8") == "omp-direct-ok\n"
+    assert (proj / "extra.bin").stat().st_size == 2048

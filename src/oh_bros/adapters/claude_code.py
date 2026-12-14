@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-from oh_bros.adapters.base import InvocationSpec, NormalizedEvent, apply_safe_env_overrides
+from oh_bros.adapters.base import AdapterCapabilities, InvocationSpec, NormalizedEvent, apply_safe_env_overrides
 from oh_bros.contracts import AccessMode, AgentRecord, TaskBrief
 
 
@@ -49,7 +49,7 @@ def _claude_usage(raw: Any) -> tuple[int | None, int | None, int | None, int | N
 
 class ClaudeCodeAdapter:
     agent_id = "claude-code"
-    supports_direct_read_only = True
+    capabilities = AdapterCapabilities(direct_read_only=True, resume=True)
 
     def __init__(self) -> None:
         # Stateless by design: `runner._extract_round_usage` deduplicates per round, so no

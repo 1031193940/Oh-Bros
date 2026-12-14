@@ -9,7 +9,13 @@ import re
 from pathlib import Path
 from typing import Any
 
-from oh_bros.adapters.base import AccessAwareSessionStreamAdapter, InvocationSpec, NormalizedEvent, apply_safe_env_overrides
+from oh_bros.adapters.base import (
+    AccessAwareSessionStreamAdapter,
+    AdapterCapabilities,
+    InvocationSpec,
+    NormalizedEvent,
+    apply_safe_env_overrides,
+)
 from oh_bros.contracts import AccessMode, AgentRecord, TaskBrief
 from oh_bros.execution.sandbox_policy import SANDBOX_NATIVE, SANDBOX_WORKTREE_UNCONFINED
 
@@ -278,7 +284,9 @@ def _write_agent_file(attempt_dir: Path, access: AccessMode, *, block_shell: boo
 class KimiCodeAdapter(AccessAwareSessionStreamAdapter):
     agent_id = "kimi-code"
     buffers_tool_start = True
-    supports_direct_read_only = True
+    capabilities = AdapterCapabilities(
+        direct_read_only=True, resume=True, text_stdout=True, retained_access_label="A Kimi",
+    )
 
     def build_env(
         self,

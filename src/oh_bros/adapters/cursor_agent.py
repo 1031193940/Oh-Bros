@@ -11,6 +11,7 @@ from typing import Any, TypeGuard
 
 from oh_bros.adapters.base import (
     AccessAwareSessionStreamAdapter,
+    AdapterCapabilities,
     InvocationSpec,
     NormalizedEvent,
     apply_safe_env_overrides,
@@ -203,7 +204,9 @@ def resolve_grok_model(model: str | None, default_model: str | None) -> str:
 class CursorAgentAdapter(AccessAwareSessionStreamAdapter):
     agent_id = "cursor-agent"
     buffers_tool_start = False
-    supports_direct_read_only = True
+    capabilities = AdapterCapabilities(
+        direct_read_only=True, resume=True, retained_access_label="A cursor-agent",
+    )
 
     def build_invocation(
         self, *, agent: AgentRecord, brief: TaskBrief, prompt_text: str, cwd: Path, attempt_dir: Path,
