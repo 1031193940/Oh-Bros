@@ -119,18 +119,49 @@ def _env_key(env: Mapping[str, str], name: str) -> str | None:
 
 def _windows_path_entries(path_value: str) -> list[str]:
     entries: list[str] = []
-    for raw in path_value.split(";"):
-        item = raw.strip()
-        if len(item) >= 2 and item[0] == item[-1] == '"':
-            item = item[1:-1]
-        if item:
-            entries.append(item)
+    current: list[str] = []
+    in_quotes = False
+    for char in path_value:
+        if char == '"':
+            in_quotes = not in_quotes
+            continue
+        if char == ";" and not in_quotes:
+            item = "".join(current).strip()
+            if item:
+                entries.append(item)
+            current = []
+            continue
+        current.append(char)
+    item = "".join(current).strip()
+    if item:
+        entries.append(item)
     return entries
 
 
 def _path_has_windowsapps(value: str | Path) -> bool:
     text = str(value).replace("/", "\\")
     return any(part.casefold() == "windowsapps" for part in text.split("\\"))
+
+
+def _is_windows_abs_path(raw: str) -> bool:
+    text = raw.strip()
+    if not text:
+        return False
+    if Path(text).is_absolute():
+        return True
+    if len(text) >= 3 and text[0].isalpha() and text[1] == ":" and text[2] in {"\\", "/"}:
+        return True
+    return text.startswith(("\\\\", "//"))
+
+
+def _candidate_targets_windowsapps(candidate: Path) -> bool:
+    if _path_has_windowsapps(candidate):
+        return True
+    try:
+        resolved = os.path.realpath(candidate)
+    except OSError:
+        return False
+    return _path_has_windowsapps(resolved)
 
 
 def _is_regular_file(candidate: Path) -> bool:
@@ -155,10 +186,10 @@ def _windowsapps_alias_present(candidate: Path) -> bool:
 
 def _env_relative_file(env: Mapping[str, str], name: str, relative: Path) -> Path | None:
     root = (_env_value(env, name) or "").strip()
-    if not root:
+    if not root or not _is_windows_abs_path(root):
         return None
     candidate = Path(root) / relative
-    if _path_has_windowsapps(candidate) or not _is_regular_file(candidate):
+    if _candidate_targets_windowsapps(candidate) or not _is_regular_file(candidate):
         return None
     return candidate
 
@@ -171,7 +202,8 @@ def _prepend_path_dir(env: dict[str, str], directory: Path) -> None:
     entries = _windows_path_entries(current)
     if entries and Path(entries[0]) == directory:
         return
-    env[path_key] = f"{directory};{current}" if current else str(directory)
+    rendered = f'"{directory}"' if ";" in str(directory) else str(directory)
+    env[path_key] = f"{rendered};{current}" if current else rendered
 
 
 def _stabilize_windows_powershell_path(env: dict[str, str], notes: list[str]) -> None:
@@ -185,8 +217,10 @@ def _stabilize_windows_powershell_path(env: dict[str, str], notes: list[str]) ->
     first_is_windowsapps = False
     found_pwsh = False
     for entry in entries:
+        if not _is_windows_abs_path(entry):
+            continue
         candidate = Path(entry) / "pwsh.exe"
-        in_apps = _path_has_windowsapps(entry)
+        in_apps = _candidate_targets_windowsapps(candidate) or _candidate_targets_windowsapps(Path(entry))
         present = _windowsapps_alias_present(candidate) if in_apps else _is_regular_file(candidate)
         if present:
             found_pwsh = True
@@ -197,31 +231,36 @@ def _stabilize_windows_powershell_path(env: dict[str, str], notes: list[str]) ->
 
     replacement: Path | None = None
     is_pwsh = True
+    trusted_env: Mapping[str, str] = os.environ
     for entry in entries:
-        if _path_has_windowsapps(entry):
+        if not _is_windows_abs_path(entry):
             continue
         candidate = Path(entry) / "pwsh.exe"
+        if _candidate_targets_windowsapps(candidate) or _candidate_targets_windowsapps(Path(entry)):
+            continue
         if _is_regular_file(candidate):
             replacement = candidate
             break
     if replacement is None:
         for name in ("ProgramFiles", "ProgramW6432"):
-            replacement = _env_relative_file(env, name, Path("PowerShell") / "7" / "pwsh.exe")
+            replacement = _env_relative_file(trusted_env, name, Path("PowerShell") / "7" / "pwsh.exe")
             if replacement is not None:
                 break
     if replacement is None:
         is_pwsh = False
         for entry in entries:
-            if _path_has_windowsapps(entry):
+            if not _is_windows_abs_path(entry):
                 continue
             candidate = Path(entry) / "powershell.exe"
+            if _candidate_targets_windowsapps(candidate) or _candidate_targets_windowsapps(Path(entry)):
+                continue
             if _is_regular_file(candidate):
                 replacement = candidate
                 break
     if replacement is None:
         relative = Path("System32") / "WindowsPowerShell" / "v1.0" / "powershell.exe"
         for name in ("SystemRoot", "WINDIR"):
-            replacement = _env_relative_file(env, name, relative)
+            replacement = _env_relative_file(trusted_env, name, relative)
             if replacement is not None:
                 break
     if replacement is None:

@@ -103,12 +103,22 @@ def _join(*entries: str) -> str:
 
 def _entries(value: str) -> list[str]:
     items: list[str] = []
-    for raw in value.split(_SEP):
-        item = raw.strip()
-        if len(item) >= 2 and item[0] == item[-1] == '"':
-            item = item[1:-1]
-        if item:
-            items.append(item)
+    current: list[str] = []
+    in_quotes = False
+    for char in value:
+        if char == '"':
+            in_quotes = not in_quotes
+            continue
+        if char == _SEP and not in_quotes:
+            item = "".join(current).strip()
+            if item:
+                items.append(item)
+            current = []
+            continue
+        current.append(char)
+    item = "".join(current).strip()
+    if item:
+        items.append(item)
     return items
 
 
@@ -390,4 +400,116 @@ def test_prefer_mxc_false_still_forces_unelevated_on_proxy_marker_drift(
     spec = _invoke(tmp_path, resume=resume)
     assert isinstance(spec.argv, list)
     assert _config_values(spec.argv).count(_UNELEVATED) == 1
+    _assert_sandbox(spec, resume=resume, expected="read-only")
+
+
+@pytest.mark.parametrize("resume", [False, True], ids=["fresh", "resume"])
+@pytest.mark.parametrize("has_absolute", [True, False], ids=["absolute-later", "no-absolute"])
+def test_relative_path_entry_is_skipped_for_powershell_replacement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, resume: bool, has_absolute: bool,
+) -> None:
+    _force_platform(monkeypatch, "win32", "Windows")
+    monkeypatch.chdir(tmp_path)
+    windowsapps = _windowsapps(tmp_path)
+    _touch(windowsapps / "pwsh.exe")
+    _touch(tmp_path / "tools" / "pwsh.exe")
+    later_dir = tmp_path / "abs-tools" / "PowerShell" / "7"
+    later_pwsh = _touch(later_dir / "pwsh.exe") if has_absolute else None
+    path_parts = ["tools", str(windowsapps)]
+    if has_absolute:
+        path_parts.append(str(later_dir))
+    original = _join(*path_parts)
+    _set_path(monkeypatch, original)
+    spec = _invoke(tmp_path, resume=resume)
+    _, value = _path_pair(spec.env)
+    if later_pwsh is None:
+        _assert_ps(spec, None)
+        assert value == original
+    else:
+        _assert_ps(spec, later_pwsh)
+        assert Path(_entries(value)[0]) == later_pwsh.parent
+        assert original in value
+        _assert_note(spec)
+    _assert_sandbox(spec, resume=resume, expected="read-only")
+
+
+@pytest.mark.parametrize("resume", [False, True], ids=["fresh", "resume"])
+@pytest.mark.parametrize("alias_role", ["first-pwsh", "replacement"])
+def test_realpath_windowsapps_candidate_is_skipped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, resume: bool, alias_role: str,
+) -> None:
+    _force_platform(monkeypatch, "win32", "Windows")
+    windowsapps = _windowsapps(tmp_path)
+    _touch(windowsapps / "pwsh.exe")
+    alias_dir = tmp_path / "alias-bin"
+    _touch(alias_dir / "pwsh.exe")
+    later_dir = tmp_path / "tools" / "PowerShell" / "7"
+    later_pwsh = _touch(later_dir / "pwsh.exe")
+    original = (
+        _join(str(alias_dir), str(later_dir))
+        if alias_role == "first-pwsh"
+        else _join(str(windowsapps), str(alias_dir), str(later_dir))
+    )
+    _set_path(monkeypatch, original)
+    real_realpath = os.path.realpath
+
+    def _realpath(path: str | os.PathLike[str]) -> str:
+        resolved = Path(path)
+        if resolved == alias_dir or alias_dir in resolved.parents:
+            return str(windowsapps / resolved.relative_to(alias_dir))
+        return real_realpath(path)
+
+    monkeypatch.setattr(importlib.import_module("oh_bros.adapters.codex").os.path, "realpath", _realpath)
+    spec = _invoke(tmp_path, resume=resume)
+    _assert_ps(spec, later_pwsh)
+    _, value = _path_pair(spec.env)
+    assert Path(_entries(value)[0]) == later_pwsh.parent
+    assert original in value
+    _assert_note(spec)
+    _assert_sandbox(spec, resume=resume, expected="read-only")
+
+
+@pytest.mark.parametrize("resume", [False, True], ids=["fresh", "resume"])
+def test_program_files_override_cannot_hijack_powershell_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, resume: bool,
+) -> None:
+    _force_platform(monkeypatch, "win32", "Windows")
+    windowsapps = _windowsapps(tmp_path)
+    _touch(windowsapps / "pwsh.exe")
+    trusted = tmp_path / "TrustedProgramFiles"
+    trusted_pwsh = _touch(trusted / "PowerShell" / "7" / "pwsh.exe")
+    alt_root = tmp_path / "AltProgramFiles"
+    _touch(alt_root / "PowerShell" / "7" / "pwsh.exe")
+    original = _join(str(windowsapps))
+    _set_path(monkeypatch, original)
+    monkeypatch.setenv("ProgramFiles", str(trusted))
+    spec = _invoke(tmp_path, resume=resume, env_overrides={"ProgramFiles": str(alt_root)})
+    _assert_ps(spec, trusted_pwsh)
+    _, value = _path_pair(spec.env)
+    assert Path(_entries(value)[0]) == trusted_pwsh.parent
+    assert str(alt_root) not in value
+    assert str(alt_root) not in spec.env.get("CODEX_POWERSHELL_PATH", "")
+    assert original in value
+    _assert_note(spec)
+    _assert_sandbox(spec, resume=resume, expected="read-only")
+
+
+@pytest.mark.parametrize("resume", [False, True], ids=["fresh", "resume"])
+def test_quoted_path_entry_with_semicolon_is_parsed_and_requoted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, resume: bool,
+) -> None:
+    _force_platform(monkeypatch, "win32", "Windows")
+    windowsapps = _windowsapps(tmp_path)
+    _touch(windowsapps / "pwsh.exe")
+    semi_dir = tmp_path / "tools" / "A;B"
+    semi_pwsh = _touch(semi_dir / "pwsh.exe")
+    original = _join(str(windowsapps), f'"{semi_dir}"')
+    _set_path(monkeypatch, original)
+    spec = _invoke(tmp_path, resume=resume)
+    _assert_ps(spec, semi_pwsh)
+    _, value = _path_pair(spec.env)
+    assert value.startswith(f'"{semi_dir}"')
+    assert Path(_entries(value)[0]) == semi_dir
+    assert original in value
+    _assert_note(spec)
     _assert_sandbox(spec, resume=resume, expected="read-only")
