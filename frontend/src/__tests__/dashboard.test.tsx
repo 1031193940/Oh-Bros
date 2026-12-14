@@ -38,7 +38,7 @@ function openAdvancedConfig() {
 it("inspects incremental events and files, submits a revision-pinned decision, and previews apply", async () => {
   const { call, open } = mount({
     task_detail: args => ({task, events:args.since_seq ? [] : [{seq:1, summary:"编译完成"}], last_seq:1, files:[{path:"shader.hlsl", file_uri:"file:///shader.hlsl", exists:true}], checks:[], findings:[], open_questions:[], diff:{text:"+float4 color;", offset:args.diff_offset, total_bytes:9000, has_more:!args.diff_offset}}),
-    run_action: () => ({diff_stat:"1 insertion", changed_files:[]}),
+    run_action: () => ({ok:true, run_id:"r1", state_id:"git:abc", spec_digest:"abc", diff_stat:"1 insertion", changed_files:[]}),
   });
   expect(screen.getByText("检查材质")).toBeTruthy();
   expect(within(screen.getByRole("article")).getByText("生成材质着色器")).toBeTruthy();
@@ -55,10 +55,12 @@ it("inspects incremental events and files, submits a revision-pinned decision, a
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   click("预览应用");
   await screen.findByText("1 insertion");
+  await waitFor(() => expect(button("确认应用").matches(":disabled")).toBe(false));
   expect(call).not.toHaveBeenCalledWith("run_action", expect.objectContaining({action:"apply"}));
   fireEvent.change(screen.getByLabelText("交付模式"), {target:{value:"patch"}});
   click("确认应用");
-  await waitFor(() => expect(call).toHaveBeenCalledWith("run_action", {action:"apply", mode:"patch", run_id:"r1", confirm:true}));
+  await waitFor(() => expect(call).toHaveBeenCalledWith("run_action", {action:"apply", mode:"patch", run_id:"r1", confirm:true,
+    expected_state_id:"git:abc", expected_spec_digest:"abc"}));
 });
 
 it("displays filtered/denied model pills and polls a probe through completion", async () => {
@@ -309,7 +311,8 @@ it.each([
   ["patch", {manifest:"C:/runs/manifest.json", snapshot:"C:/runs/snapshot"}], ["rollback", {restored_files:0}],
 ] as const)("keeps the %s receipt after confirmation and snapshot refresh", async (mode, result) => {
   const { call, open } = mount({run_action: args => args.action === "apply_preview"
-    ? {diff_stat:"1 file changed", changed_files:[{path:"missing.hlsl", status:"D", file_uri:null}]}
+    ? {ok:true, run_id:"r1", state_id:"git:abc", spec_digest:"abc", diff_stat:"1 file changed",
+      changed_files:[{path:"missing.hlsl", status:"D", file_uri:null}]}
     : result});
   if (mode === "rollback") {
     click("回滚");
@@ -318,11 +321,15 @@ it.each([
   } else {
     click("预览应用");
     await screen.findByText("1 file changed");
+    await waitFor(() => expect(button("确认应用").matches(":disabled")).toBe(false));
     expect(button("D missing.hlsl").matches(":disabled")).toBe(true);
     click("D missing.hlsl");
     expect(open).not.toHaveBeenCalled();
     fireEvent.change(screen.getByLabelText("交付模式"), {target:{value:mode}});
+    await waitFor(() => expect(button("确认应用").matches(":disabled")).toBe(false));
     click("确认应用");
+    await waitFor(() => expect(call).toHaveBeenCalledWith("run_action", {action:"apply", mode, run_id:"r1", confirm:true,
+      expected_state_id:"git:abc", expected_spec_digest:"abc"}));
   }
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   await waitFor(() => expect(call.mock.calls.filter(([name]) => name === "snapshot").length).toBeGreaterThan(1));

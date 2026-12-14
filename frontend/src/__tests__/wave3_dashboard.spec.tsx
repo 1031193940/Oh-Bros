@@ -83,7 +83,8 @@ function openPreview(overridable:boolean, needsOverride:boolean) {
     modes:{apply:{allowed:overridable && !needsOverride, needs_override:needsOverride},
       branch:{allowed:true}, patch:{allowed:true}}};
   const initial = {...snapshot, selected_run:{...selected, release_gate}};
-  const {call} = mount(initial, {run_action:{ok:true, diff_stat:"preview ready", changed_files:[], release_gate}});
+  const {call} = mount(initial, {run_action:{ok:true, run_id:"r1", state_id:"git:abc", spec_digest:"abc",
+    diff_stat:"preview ready", changed_files:[], release_gate}});
   click("预览应用");
   return {call, reason};
 }
@@ -98,19 +99,21 @@ it.each(["branch", "patch"])("keeps %s deliverable during a non-overridable fail
   const opt = within(select).getByRole("option", {name:new RegExp("^" + mode)});
   expect(opt.matches(":disabled")).toBe(false);
   fireEvent.change(select, {target:{value:mode}});
-  expect(button("确认应用").matches(":disabled")).toBe(false);
+  await waitFor(() => expect(button("确认应用").matches(":disabled")).toBe(false));
   click("确认应用");
-  await waitFor(() => expect(call).toHaveBeenCalledWith("run_action", {action:"apply", run_id:"r1", mode, confirm:true}));
+  await waitFor(() => expect(call).toHaveBeenCalledWith("run_action", {action:"apply", run_id:"r1", mode, confirm:true,
+    expected_state_id:"git:abc", expected_spec_digest:"abc"}));
 });
 
 it.each(["", "manual sign-off"])("forwards only a supplied apply override (%j)", async reason => {
   const {call} = openPreview(true, Boolean(reason));
   await screen.findByText("preview ready", {exact:false});
-  expect(button("确认应用").matches(":disabled")).toBe(false);
+  await waitFor(() => expect(button("确认应用").matches(":disabled")).toBe(false));
   if (reason) fireEvent.change(screen.getByRole("textbox", {name:/override|覆盖|豁免/i}), {target:{value:reason}});
   click("确认应用");
   await waitFor(() => expect(call).toHaveBeenCalledWith("run_action", {action:"apply", run_id:"r1",
-    mode:"apply", confirm:true, ...(reason ? {override_reason:reason} : {})}));
+    mode:"apply", confirm:true, expected_state_id:"git:abc", expected_spec_digest:"abc",
+    ...(reason ? {override_reason:reason} : {})}));
 });
 
 it("shows observed review, budget, diff and usage values in the Inspector", async () => {

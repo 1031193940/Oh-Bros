@@ -74,6 +74,31 @@ export type ReleaseGateView = {
   };
 };
 
+export type RunActionMode = "apply" | "branch" | "patch";
+
+export type ApplyPreview = {
+  ok: boolean;
+  run_id: string;
+  state_id: string | null;
+  spec_digest: string;
+  diff_stat?: string;
+  changed_files?: Array<{ path: string; status: string; file_uri: string | null }>;
+  release_gate?: ReleaseGateView | null;
+  error?: string;
+  retryable?: boolean;
+};
+
+export type RunActionArgs = {
+  action: "apply_preview" | "apply" | "rollback" | "clean_worktrees";
+  run_id?: string | null;
+  mode?: RunActionMode;
+  project_root?: string | null;
+  confirm?: boolean;
+  override_reason?: string;
+  expected_state_id?: string;
+  expected_spec_digest?: string;
+};
+
 export type AuditMetrics = {
   total_runs: number;
   total_executed_tasks: number;

@@ -22,10 +22,29 @@ import type {
   PhaseTimings,
   ReleaseGateView,
   Rows,
+  RunActionMode,
   Task,
   TaskDetail,
   Worker,
 } from "./types";
+
+type PreviewBinding = { run_id: string; mode: RunActionMode; state_id: string; spec_digest: string };
+
+function bindPreview(value: Data | undefined, run: string, mode: RunActionMode): PreviewBinding | null {
+  if (!value || value.ok === false) return null;
+  if (typeof value.state_id !== "string" || value.state_id.length === 0) return null;
+  if (typeof value.spec_digest !== "string" || value.spec_digest.length === 0) return null;
+  if (value.run_id !== run) return null;
+  return { run_id: run, mode, state_id: value.state_id, spec_digest: value.spec_digest };
+}
+
+function previewStaleCode(error: unknown, result?: Data): string {
+  const payload = (result ?? (error as Data | undefined)?.payload) as Data | undefined;
+  const code = String(payload?.error ?? (error instanceof Error ? error.message : error ?? ""));
+  if (payload && payload.ok !== false && result == null) return "";
+  if (code === "preview_stale" || code === "preview_binding_required") return code;
+  return "";
+}
 
 const INSPECTOR_PANELS = [
   { key: "timeline", label: "执行过程" },
@@ -703,6 +722,7 @@ export function Monitor({
 
       {selected && ["apply", "rollback"].includes(action) && (
         <RunModal
+          key={selected.run.run_id + ":" + action}
           run={selected.run.run_id}
           action={action}
           close={() => confirm("")}
@@ -720,42 +740,101 @@ function RunModal({
   onDelivery,
 }: { run: string; action: string; close: () => void } & DeliveryNotice) {
   const { snapshot, transport, perform, busy } = useConsole();
-  const [mode, setMode] = useState("apply");
+  const [mode, setMode] = useState<RunActionMode>("apply");
   const [overrideReason, setOverrideReason] = useState("");
+  const [binding, setBinding] = useState<PreviewBinding | null>(null);
+  const [previewEpoch, setPreviewEpoch] = useState(0);
+  const [staleNotice, setStaleNotice] = useState("");
+  const previewKey = run + ":" + action + ":" + previewEpoch;
   const preview = useRead(
     () => (action === "apply" ? transport.call("run_action", { action: "apply_preview", run_id: run }) : Promise.resolve<Data>({})),
-    run + action,
+    previewKey,
   );
+  useEffect(() => {
+    setBinding(null);
+  }, [run, previewKey]);
+  useEffect(() => {
+    if (action !== "apply") {
+      setBinding(null);
+      return;
+    }
+    if (preview.error || !preview.value) {
+      setBinding(null);
+      return;
+    }
+    const next = bindPreview(preview.value, run, mode);
+    setBinding(next);
+    if (next) setStaleNotice("");
+  }, [action, mode, preview.error, preview.value, run]);
   const gate = (preview.value?.release_gate ?? snapshot.selected_run?.release_gate ?? null) as ReleaseGateView | null;
   const applyBlocked = action === "apply" && mode === "apply" && gate?.overridable === false;
   const needsOverride = Boolean(action === "apply" && mode === "apply" && gate?.overridable !== false && gate?.modes.apply.needs_override);
+  const applyReady = binding !== null && binding.run_id === run && preview.value?.ok !== false && !applyBlocked;
+  const changeMode = (next: string) => {
+    const modeNext = next as RunActionMode;
+    setMode(modeNext);
+    setBinding((prev) => (prev ? { ...prev, mode: modeNext } : prev));
+  };
+  const recoverPreview = (code: string) => {
+    setBinding(null);
+    setStaleNotice(
+      code === "preview_binding_required"
+        ? "确认缺少预览绑定，已丢弃旧密钥。请等待重新预览后再确认，不会自动重试应用。"
+        : "预览已过期（工作树或规格已变化），已丢弃旧绑定。请等待重新预览后再确认，不会自动重试应用。",
+    );
+    setPreviewEpoch((value) => value + 1);
+  };
   const deliver = () =>
     perform(async () => {
       const trimmed = overrideReason.trim();
       if (needsOverride && !trimmed) {
         throw Error("当前门禁要求填写覆盖原因（override_reason）后才可直接应用。");
       }
-      const args: Data = {
-        run_id: run,
-        action,
-        confirm: true,
-        ...(action === "apply" ? { mode } : {}),
-        ...(action === "apply" && mode === "apply" && trimmed ? { override_reason: trimmed } : {}),
-      };
-      const result = await transport.call("run_action", args);
-      const fields = [
-        "branch",
-        "patch",
-        "manifest",
-        "snapshot",
-        "applied_branch",
-        "rollback_ref",
-        "restored_commit",
-        "restored_files",
-      ];
-      const lines = fields.filter((key) => result[key] != null).map((key) => key + " · " + result[key]);
-      onDelivery([run + " · " + (action === "apply" ? mode : action) + " 已完成", ...lines].join("\n"));
-      close();
+      let args: Data;
+      if (action === "apply") {
+        if (!binding || binding.run_id !== run) {
+          throw Error("预览绑定缺失，请重新预览后再确认。");
+        }
+        args = {
+          action: "apply",
+          run_id: binding.run_id,
+          mode: binding.mode,
+          confirm: true,
+          expected_state_id: binding.state_id,
+          expected_spec_digest: binding.spec_digest,
+          ...(binding.mode === "apply" && trimmed ? { override_reason: trimmed } : {}),
+        };
+      } else {
+        args = { action: "rollback", run_id: run, confirm: true };
+      }
+      try {
+        const result = await transport.call("run_action", args);
+        const stale = previewStaleCode(undefined, result);
+        if (stale) {
+          recoverPreview(stale);
+          return;
+        }
+        const fields = [
+          "branch",
+          "patch",
+          "manifest",
+          "snapshot",
+          "applied_branch",
+          "rollback_ref",
+          "restored_commit",
+          "restored_files",
+        ];
+        const lines = fields.filter((key) => result[key] != null).map((key) => key + " · " + result[key]);
+        onDelivery([run + " · " + (action === "apply" ? (args.mode as string) : action) + " 已完成", ...lines].join("\n"));
+        close();
+      } catch (error) {
+        const stale = previewStaleCode(error);
+        if (stale) {
+          recoverPreview(stale);
+          return;
+        }
+        throw error;
+      }
     });
 
   return (
@@ -766,10 +845,11 @@ function RunModal({
           <Select
             label="交付模式"
             value={mode}
-            change={setMode}
+            change={changeMode}
             options={["apply", "branch", "patch"]}
             labels={{ apply: "apply（直接应用到工作区）", branch: "branch（导出为新分支）", patch: "patch（导出补丁文件）" }}
           />
+          {staleNotice && <p role="status">{staleNotice}</p>}
           {gate && (
             <section className="gate">
               <h3>
@@ -835,7 +915,11 @@ function RunModal({
       {action === "rollback" && <p>将撤销此运行已应用的变更。</p>}
       <footer>
         <button onClick={close}>返回</button>
-        <button className="primary" disabled={busy || !preview.value || applyBlocked} onClick={deliver}>
+        <button
+          className="primary"
+          disabled={busy || !preview.value || applyBlocked || (action === "apply" && !applyReady)}
+          onClick={deliver}
+        >
           确认{action === "apply" ? "应用" : "回滚"}
         </button>
       </footer>
