@@ -7,6 +7,8 @@ import argparse
 import hashlib
 import json
 import os
+import shlex
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -60,8 +62,16 @@ def _sha256_file(path: Path) -> str:
 def _read_json(path: Path) -> dict:
     if not path.is_file():
         raise VerifyError(f"missing JSON file: {path}")
+    def unique_keys(pairs: list[tuple[str, object]]) -> dict:
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise VerifyError(f"duplicate key {key!r} in {path}")
+            result[key] = value
+        return result
+
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_keys)
     except (OSError, json.JSONDecodeError) as exc:
         raise VerifyError(f"unreadable JSON file {path}: {exc}") from exc
     if not isinstance(payload, dict):
@@ -196,7 +206,7 @@ def _sdist_dashboard_bytes(sdist: Path) -> bytes:
         raise VerifyError(f"invalid sdist archive {sdist}: {exc}") from exc
 
 
-def cmd_verify_dist(dist_dir: Path, manifest_path: Path, out: Path) -> None:
+def cmd_verify_dist(dist_dir: Path, manifest_path: Path, out: Path, baseline_wheel: Path | None = None) -> None:
     if not dist_dir.is_dir():
         raise VerifyError(f"missing dist dir: {dist_dir}")
     manifest = _read_json(manifest_path)
@@ -224,6 +234,10 @@ def cmd_verify_dist(dist_dir: Path, manifest_path: Path, out: Path) -> None:
         "sdist_sha256": _sha256_file(sdist),
         "dashboard_sha256": expected_sha,
     }
+    if baseline_wheel is not None:
+        _require_file(baseline_wheel, "baseline wheel")
+        payload["baseline_wheel"] = baseline_wheel.name
+        payload["baseline_sha256"] = _sha256_file(baseline_wheel)
     _write_json(out, payload)
 
 
@@ -325,12 +339,54 @@ def _assert_installed_identity(python: Path, venv: Path, expected_sha: str, cwd:
         raise VerifyError(f"installed package missing bundled assets: {payload['missing']}")
 
 
-def _assert_project_plugin(project_dir: Path) -> Path:
+def _assert_project_plugin(project_dir: Path, venv: Path) -> None:
     plugin_dir = project_dir / ".agents" / "plugins" / "oh-bros"
     missing = [rel for rel in PLUGIN_REQUIRED_RELS if not (plugin_dir / rel).is_file()]
     if missing:
         raise VerifyError(f"project plugin missing bundled skills/hooks: {missing}")
-    return plugin_dir
+    python = _venv_python(venv)
+    mcp = python.with_name("oh-bros-mcp.exe" if os.name == "nt" else "oh-bros-mcp")
+    servers = _read_json(plugin_dir / "mcp_config.json").get("mcpServers")
+    if not isinstance(servers, dict) or set(servers) != {"oh-bros"}:
+        raise VerifyError("expected exactly one managed oh-bros MCP server")
+    server = servers["oh-bros"]
+    if not isinstance(server, dict) or server.get("command") != str(mcp) or server.get("args") != [] or not mcp.is_file():
+        raise VerifyError(f"managed MCP command must use {mcp} without arguments")
+
+    events = {
+        "SessionStart": "session-start", "PreToolUse": "pre-tool", "PostToolUse": "post-tool",
+        "PreInvocation": "pre-invocation", "Stop": "stop",
+    }
+    hooks = _read_json(plugin_dir / "hooks.json")
+    group = hooks.get("oh-bros-lifecycle")
+    if set(hooks) != {"oh-bros-lifecycle"} or not isinstance(group, dict) or set(group) != set(events):
+        raise VerifyError("unexpected or missing managed hook groups/events")
+    # The shim may start with a system Python; its third argument must select this venv.
+    launchers = {python}
+    for name in ("python3", "python"):
+        found = shutil.which(name)
+        if found:
+            launchers.add(Path(found))
+    for event, action in events.items():
+        entries = group[event]
+        if event in ("PreToolUse", "PostToolUse"):
+            if not isinstance(entries, list) or len(entries) != 1 or not isinstance(entries[0], dict):
+                raise VerifyError(f"expected one managed hook matcher for {event}")
+            entries = entries[0].get("hooks")
+        if not isinstance(entries, list) or len(entries) != 1 or not isinstance(entries[0], dict):
+            raise VerifyError(f"expected one managed hook command for {event}")
+        entry = entries[0]
+        if entry.get("type") != "command" or not isinstance(entry.get("command"), str):
+            raise VerifyError(f"invalid managed hook for {event}")
+        try:
+            argv = shlex.split(entry["command"], posix=os.name != "nt")
+        except ValueError as exc:
+            raise VerifyError(f"invalid managed hook quoting for {event}") from exc
+        if os.name == "nt":
+            argv = [arg.removeprefix('"').removesuffix('"') for arg in argv]
+        if (len(argv) != 4 or Path(argv[0]) not in launchers or Path(argv[1]) != plugin_dir / "hook_shim.py"
+                or Path(argv[2]) != python or argv[3] != action):
+            raise VerifyError(f"stale or invalid managed hook command for {event}: {argv}")
 
 
 def _cli_help_setup_doctor(cli: Path, project_dir: Path, cwd: Path, env: dict[str, str]) -> None:
@@ -343,7 +399,7 @@ def _cli_help_setup_doctor(cli: Path, project_dir: Path, cwd: Path, env: dict[st
         env=env,
     )
     _run([str(cli), "doctor"], cwd=cwd, env=env)
-    _assert_project_plugin(project_dir)
+    _assert_project_plugin(project_dir, cli.parent.parent)
 
 
 def _seed_v6_history(python: Path, cwd: Path, env: dict[str, str], project_dir: Path) -> dict[str, object]:
@@ -465,25 +521,25 @@ def _history_snapshot(db_path: Path) -> dict[str, object]:
             "SELECT slot_id, task_id FROM leases WHERE slot_id = ?",
             ("lifecycle-lease",),
         ).fetchone()
+        return {
+            "runs": 1 if run else 0,
+            "tasks": 1 if task else 0,
+            "decisions": 1 if decision else 0,
+            "attempt_phases": 1 if phase else 0,
+            "leases": 1 if lease else 0,
+            "run": list(run) if run else None,
+            "task": list(task) if task else None,
+            "decision": list(decision) if decision else None,
+            "phase": list(phase) if phase else None,
+            "lease": list(lease) if lease else None,
+            "run_count": count("runs"),
+            "task_count": count("tasks"),
+            "decision_count": count("decisions"),
+            "phase_count": count("attempt_phases"),
+            "lease_count": count("leases"),
+        }
     finally:
         conn.close()
-    return {
-        "runs": 1 if run else 0,
-        "tasks": 1 if task else 0,
-        "decisions": 1 if decision else 0,
-        "attempt_phases": 1 if phase else 0,
-        "leases": 1 if lease else 0,
-        "run": list(run) if run else None,
-        "task": list(task) if task else None,
-        "decision": list(decision) if decision else None,
-        "phase": list(phase) if phase else None,
-        "lease": list(lease) if lease else None,
-        "run_count": count("runs"),
-        "task_count": count("tasks"),
-        "decision_count": count("decisions"),
-        "phase_count": count("attempt_phases"),
-        "lease_count": count("leases"),
-    }
 
 
 def _assert_history_preserved(before: dict[str, object], after: dict[str, object]) -> None:
@@ -495,7 +551,7 @@ def _assert_history_preserved(before: dict[str, object], after: dict[str, object
             raise VerifyError(f"lost {key}: before={before[key]} after={after[key]}")
 
 
-def cmd_verify_lifecycle(wheel: Path, dist_manifest_path: Path, baseline_wheel: Path | None) -> None:
+def cmd_verify_lifecycle(wheel: Path, dist_manifest_path: Path, baseline_wheel: Path) -> None:
     wheel = _require_file(wheel, "candidate wheel")
     dist_manifest = _read_json(dist_manifest_path)
     expected_wheel_sha = dist_manifest.get("wheel_sha256")
@@ -512,13 +568,16 @@ def cmd_verify_lifecycle(wheel: Path, dist_manifest_path: Path, baseline_wheel: 
         raise VerifyError(
             f"candidate wheel filename mismatch: wheel={wheel.name} manifest={recorded_name}"
         )
-    upgrade_from = baseline_wheel if baseline_wheel is not None else wheel
-    upgrade_from = _require_file(upgrade_from, "baseline wheel")
+    _require_file(baseline_wheel, "baseline wheel")
+    if dist_manifest.get("baseline_wheel") != baseline_wheel.name:
+        raise VerifyError("missing or mismatched baseline wheel filename in dist-manifest")
+    if _sha256_file(baseline_wheel) != dist_manifest.get("baseline_sha256"):
+        raise VerifyError("baseline wheel SHA-256 mismatch or missing baseline_sha256")
 
     repo_root = Path(__file__).resolve().parents[1]
     with tempfile.TemporaryDirectory(prefix="oh-bros-lifecycle-") as raw_tmp:
-        tmp = Path(raw_tmp)
-        if repo_root in tmp.resolve().parents or tmp.resolve() == repo_root:
+        tmp = Path(raw_tmp).resolve()
+        if repo_root in tmp.parents or tmp == repo_root:
             raise VerifyError("lifecycle temp dir must be outside the source tree")
 
         clean_root = tmp / "clean"
@@ -542,7 +601,8 @@ def cmd_verify_lifecycle(wheel: Path, dist_manifest_path: Path, baseline_wheel: 
         upgrade_cache = upgrade_root / "cache"
         for path in (upgrade_project, upgrade_data, upgrade_config, upgrade_cache):
             path.mkdir(parents=True)
-        sentinel = upgrade_project / "USER_SENTINEL.txt"
+        sentinel = upgrade_project / ".agents" / "plugins" / "user-plugin" / "USER_SENTINEL.txt"
+        sentinel.parent.mkdir(parents=True)
         sentinel.write_text("user-sentinel-keep\n", encoding="utf-8")
         user_config = upgrade_config / "preferences.yaml"
         user_config.write_text("disabled_agents: []\nuser_note: keep-me\n", encoding="utf-8")
@@ -551,7 +611,9 @@ def cmd_verify_lifecycle(wheel: Path, dist_manifest_path: Path, baseline_wheel: 
         upgrade_env = _isolated_env(os.environ, upgrade_data, upgrade_config, upgrade_cache)
         upgrade_venv = upgrade_root / "venv"
         upgrade_python = _create_venv(upgrade_venv, upgrade_root, upgrade_env)
-        _install_wheel(upgrade_python, upgrade_from, upgrade_root, upgrade_env)
+        _install_wheel(upgrade_python, baseline_wheel, upgrade_root, upgrade_env)
+        _run([str(_venv_cli(upgrade_venv)), "setup", "--scope", "project", "--project-dir", str(upgrade_project)],
+             cwd=upgrade_root, env=upgrade_env)
         before = _seed_v6_history(upgrade_python, upgrade_root, upgrade_env, upgrade_project)
         db_path = upgrade_data / "oh-bros.sqlite"
         _install_wheel(upgrade_python, wheel, upgrade_root, upgrade_env, upgrade=True)
@@ -581,7 +643,7 @@ def cmd_verify_lifecycle(wheel: Path, dist_manifest_path: Path, baseline_wheel: 
             env=upgrade_env,
         )
         plugin_dir = upgrade_project / ".agents" / "plugins" / "oh-bros"
-        if plugin_dir.exists():
+        if os.path.lexists(plugin_dir):
             raise VerifyError(f"managed project plugin still present after uninstall: {plugin_dir}")
         _run(
             [str(upgrade_python), "-m", "pip", "uninstall", "-y", "oh-bros"],
@@ -606,6 +668,10 @@ def cmd_verify_lifecycle(wheel: Path, dist_manifest_path: Path, baseline_wheel: 
             raise VerifyError("user config sentinel was damaged by uninstall")
 
 
+def _absolute_path(value: str) -> Path:
+    return Path(value).resolve()
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Verify Oh-Bros release bundle hashes and lifecycle.")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -617,20 +683,21 @@ def build_parser() -> argparse.ArgumentParser:
     manifest.add_argument("--out", required=True, type=Path)
 
     verify_input = sub.add_parser("verify-input", help="Verify and atomically replace packaging HTML.")
-    verify_input.add_argument("--artifact-html", required=True, type=Path)
-    verify_input.add_argument("--manifest", required=True, type=Path)
-    verify_input.add_argument("--target", required=True, type=Path)
+    verify_input.add_argument("--artifact-html", required=True, type=_absolute_path)
+    verify_input.add_argument("--manifest", required=True, type=_absolute_path)
+    verify_input.add_argument("--target", required=True, type=_absolute_path)
     verify_input.add_argument("--expected-commit", default=None)
 
     verify_dist = sub.add_parser("verify-dist", help="Verify wheel/sdist dashboard hashes.")
-    verify_dist.add_argument("--dist-dir", required=True, type=Path)
-    verify_dist.add_argument("--manifest", required=True, type=Path)
-    verify_dist.add_argument("--out", required=True, type=Path)
+    verify_dist.add_argument("--dist-dir", required=True, type=_absolute_path)
+    verify_dist.add_argument("--manifest", required=True, type=_absolute_path)
+    verify_dist.add_argument("--out", required=True, type=_absolute_path)
+    verify_dist.add_argument("--baseline-wheel", type=_absolute_path)
 
     lifecycle = sub.add_parser("verify-lifecycle", help="Install, upgrade, and uninstall a candidate wheel.")
-    lifecycle.add_argument("--wheel", required=True, type=Path)
-    lifecycle.add_argument("--dist-manifest", required=True, type=Path)
-    lifecycle.add_argument("--baseline-wheel", default=None, type=Path)
+    lifecycle.add_argument("--wheel", required=True, type=_absolute_path)
+    lifecycle.add_argument("--dist-manifest", required=True, type=_absolute_path)
+    lifecycle.add_argument("--baseline-wheel", required=True, type=_absolute_path)
     return parser
 
 
@@ -643,7 +710,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "verify-input":
             cmd_verify_input(args.artifact_html, args.manifest, args.target, args.expected_commit)
         elif args.command == "verify-dist":
-            cmd_verify_dist(args.dist_dir, args.manifest, args.out)
+            cmd_verify_dist(args.dist_dir, args.manifest, args.out, args.baseline_wheel)
         elif args.command == "verify-lifecycle":
             cmd_verify_lifecycle(args.wheel, args.dist_manifest, args.baseline_wheel)
         else:

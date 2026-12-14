@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import runpy
+import shutil
 import subprocess
 import sys
+import sysconfig
 import tarfile
 import zipfile
 from io import BytesIO
@@ -92,6 +96,9 @@ def test_ci_workflow_linear_three_platform_dag():
     for name in ("frontend", "test", "wheel-lifecycle"):
         assert jobs[name]["strategy"]["matrix"]["os"] == THREE_OS
         assert jobs[name]["strategy"]["fail-fast"] is False
+    for name, job in jobs.items():
+        if name != "package":
+            assert "uv build" not in _job_blob(job)
 
     assert "frontend" in _needs(jobs["package"])
     assert "test" in _needs(jobs["package"])
@@ -99,9 +106,8 @@ def test_ci_workflow_linear_three_platform_dag():
     assert jobs["package"]["runs-on"] == "ubuntu-latest"
 
     test_blob = _job_blob(jobs["test"])
-    assert "uv build" not in test_blob
     assert "uv sync --frozen --all-extras" in test_blob
-    assert "ruff check src tests" in test_blob
+    assert "uv run --frozen --all-extras ruff check src tests scripts" in test_blob
     assert "mypy src/oh_bros" in test_blob
     assert "pytest -q" in test_blob
 
@@ -112,8 +118,12 @@ def test_ci_workflow_linear_three_platform_dag():
         assert "verify_release_bundle.py" in blob
     assert "manifest" in frontend_blob
     assert "dashboard-bundle" in frontend_blob
-    assert "upload-artifact" in frontend_blob
-    assert "ubuntu-latest" in frontend_blob
+    uploads = {step["with"]["name"]: step for step in jobs["frontend"]["steps"]
+               if "upload-artifact" in step.get("uses", "")}
+    per_os = uploads["dashboard-manifest-${{ matrix.os }}"]
+    assert "if" not in per_os
+    assert per_os["with"]["path"] == "dashboard-manifest.json"
+    assert uploads["dashboard-bundle"]["if"] == "matrix.os == 'ubuntu-latest'"
     assert "dashboard-bundle" in package_blob
     assert "download-artifact" in package_blob
     assert "verify-input" in package_blob
@@ -121,9 +131,16 @@ def test_ci_workflow_linear_three_platform_dag():
     assert "verify-dist" in package_blob
     assert "dist-bundle" in package_blob
     assert "github.sha" in package_blob
+    assert "git archive d03e1cda1b62f46d137fcbb2bd2eba22ed22d0e4" in package_blob
+    assert package_blob.count("uv build --wheel") == 1
+    assert "--baseline-wheel baseline/oh_bros-0.7.0-py3-none-any.whl" in package_blob
+    bundle = next(step["with"] for step in jobs["package"]["steps"] if "upload-artifact" in step.get("uses", ""))
+    assert "baseline/*.whl" in bundle["path"].splitlines()
     assert "dist-bundle" in lifecycle_blob
     assert "verify-lifecycle" in lifecycle_blob
     assert "download-artifact" in lifecycle_blob
+    assert "--baseline-wheel dist-bundle/baseline/*.whl" in lifecycle_blob
+    assert "continue-on-error" not in lifecycle_blob
 
 
 def test_manifest_and_verify_input_positive_replace(tmp_path: Path):
@@ -263,12 +280,13 @@ def test_verify_dist_accepts_matching_wheel_and_sdist(tmp_path: Path):
     assert payload["sdist_sha256"] == _sha256((dist_dir / payload["sdist_filename"]).read_bytes())
 
 
-def test_verify_dist_rejects_stale_html_wheel(tmp_path: Path):
+@pytest.mark.parametrize("stale", ["wheel", "sdist"])
+def test_verify_dist_rejects_stale_dashboard(tmp_path: Path, stale: str):
     dist_dir, manifest_path, _html = _canonical_dist(tmp_path)
-    _write_wheel(
-        dist_dir / "oh_bros-0.8.0-py3-none-any.whl",
-        [("oh_bros/assets/ui/dashboard.html", STALE_BYTES)],
-    )
+    if stale == "sdist":
+        _write_sdist(dist_dir / "oh_bros-0.8.0.tar.gz", STALE_BYTES)
+    else:
+        _write_wheel(dist_dir / "oh_bros-0.8.0-py3-none-any.whl", [("oh_bros/assets/ui/dashboard.html", STALE_BYTES)])
     completed = _run_script(
         "verify-dist",
         "--dist-dir",
@@ -279,7 +297,7 @@ def test_verify_dist_rejects_stale_html_wheel(tmp_path: Path):
         str(tmp_path / "dist-manifest.json"),
     )
     assert completed.returncode != 0
-    assert "SHA-256 mismatch" in completed.stderr
+    assert f"{stale} dashboard SHA-256 mismatch" in completed.stderr
     assert not (tmp_path / "dist-manifest.json").exists()
 
 
@@ -338,3 +356,113 @@ def test_verify_dist_fails_closed_when_artifact_missing(tmp_path: Path, missing:
         str(tmp_path / "dist-manifest.json"),
     )
     assert completed.returncode != 0
+
+
+def _offline_wheel(path: Path, version: str, dashboard: bytes) -> None:
+    """Exercise the real CLI offline, reusing the test interpreter's installed dependencies."""
+    info = f"oh_bros-{version}.dist-info"
+    src = ROOT / "src"
+    package = src / "oh_bros"
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        for file in package.rglob("*"):
+            if file.is_file() and "__pycache__" not in file.parts:
+                rel = file.relative_to(src).as_posix()
+                if rel != "oh_bros/assets/ui/dashboard.html":
+                    archive.write(file, rel)
+        archive.writestr("oh_bros/assets/ui/dashboard.html", dashboard)
+        archive.writestr("test_dependencies.pth", sysconfig.get_path("purelib") + "\n")
+        # Setup and doctor should not probe agents installed on the developer's machine.
+        archive.writestr("fixture_cli.py", "from unittest.mock import patch\nfrom oh_bros.cli import main as cli\n"
+                         "def main():\n    with patch('oh_bros.setup_cmd.DiscoveryEngine.discover', return_value=[]):\n"
+                         "        return cli()\n")
+        archive.writestr(f"{info}/METADATA", f"Metadata-Version: 2.1\nName: oh-bros\nVersion: {version}\n")
+        archive.writestr(f"{info}/WHEEL", "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n")
+        archive.writestr(f"{info}/entry_points.txt", "[console_scripts]\noh-bros=fixture_cli:main\n"
+                                                     "oh-bros-mcp=oh_bros.mcp_server:main\n")
+        record = f"{info}/RECORD"
+        archive.writestr(record, "".join(f"{name},,\n" for name in [*archive.namelist(), record]))
+
+
+def test_relative_wheels_install_upgrade_and_uninstall(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    # Stage the verifier like a CI checkout, separate from the venv and both installed packages.
+    script = Path("checkout/scripts/verify_release_bundle.py")
+    script.parent.mkdir(parents=True)
+    shutil.copyfile(SCRIPT, script)
+    dist, manifest, _ = _canonical_dist(tmp_path)
+    candidate = next(dist.glob("*.whl")).relative_to(tmp_path)
+    baseline = Path("baseline/oh_bros-0.7.0-py3-none-any.whl")
+    baseline.parent.mkdir()
+    _offline_wheel(baseline, "0.7.0", STALE_BYTES)
+    _offline_wheel(candidate, "0.8.0", DASHBOARD_BYTES)
+    verified = _run_script("verify-dist", "--dist-dir", "dist", "--manifest", manifest.name,
+                           "--baseline-wheel", str(baseline), "--out", "dist-manifest.json", cwd=tmp_path)
+    assert verified.returncode == 0, verified.stderr
+    payload = json.loads(Path("dist-manifest.json").read_text(encoding="utf-8"))
+    assert payload["baseline_wheel"] == baseline.name
+    assert payload["baseline_sha256"] == _sha256(baseline.read_bytes())
+
+    monkeypatch.setenv("PIP_CONFIG_FILE", os.devnull)
+    monkeypatch.setenv("PIP_NO_INDEX", "1")
+    monkeypatch.setenv("PIP_DISABLE_PIP_VERSION_CHECK", "1")
+    result = subprocess.run(
+        [sys.executable, str(script), "verify-lifecycle", "--wheel", str(candidate),
+         "--dist-manifest", "dist-manifest.json", "--baseline-wheel", str(baseline)],
+        cwd=tmp_path, capture_output=True, text=True, encoding="utf-8", errors="replace",
+    )
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("fault", ["argument", "file", "filename", "missing_hash", "wrong_hash"])
+def test_lifecycle_rejects_unverified_baseline(tmp_path: Path, fault: str):
+    candidate = tmp_path / "candidate.whl"
+    candidate.write_bytes(b"candidate")
+    baseline = tmp_path / "baseline.whl"
+    baseline.write_bytes(b"baseline")
+    payload = {"wheel_sha256": _sha256(candidate.read_bytes()), "dashboard_sha256": _sha256(DASHBOARD_BYTES),
+               "baseline_wheel": baseline.name, "baseline_sha256": _sha256(baseline.read_bytes())}
+    if fault == "file":
+        baseline.unlink()
+    elif fault == "filename":
+        payload["baseline_wheel"] = "other.whl"
+    elif fault == "missing_hash":
+        del payload["baseline_sha256"]
+    elif fault == "wrong_hash":
+        baseline.write_bytes(b"modified after packaging")
+    manifest = tmp_path / "dist-manifest.json"
+    manifest.write_text(json.dumps(payload), encoding="utf-8")
+    args = [] if fault == "argument" else ["--baseline-wheel", baseline.name]
+    result = _run_script("verify-lifecycle", "--wheel", candidate.name, "--dist-manifest", manifest.name,
+                         *args, cwd=tmp_path)
+    assert result.returncode != 0
+    assert "baseline" in result.stderr
+
+
+@pytest.mark.parametrize("fault", ["duplicate_hook", "stale_hook", "stale_mcp"])
+def test_rejects_damaged_managed_config(tmp_path: Path, fault: str):
+    from oh_bros.setup_cmd import _copy_plugin_assets
+
+    verifier = runpy.run_path(str(SCRIPT))
+    venv = tmp_path / "active venv"
+    python = verifier["_venv_python"](venv)
+    python.parent.mkdir(parents=True)
+    python.touch()
+    mcp = python.with_name("oh-bros-mcp" + python.suffix)
+    mcp.touch()
+    plugin = tmp_path / ".agents" / "plugins" / "oh-bros"
+    _copy_plugin_assets(plugin, mcp_cmd=str(mcp), mcp_args=[], cli_path=str(verifier["_venv_cli"](venv)),
+                        py_exe=str(python), anchor_root=tmp_path)
+    validate = verifier["_assert_project_plugin"]
+    validate(tmp_path, venv)
+    path = plugin / ("mcp_config.json" if fault == "stale_mcp" else "hooks.json")
+    config = json.loads(path.read_text(encoding="utf-8"))
+    if fault == "stale_mcp":
+        config["mcpServers"]["oh-bros"]["command"] = str(tmp_path / "old" / mcp.name)
+    else:
+        hooks = config["oh-bros-lifecycle"]["PreToolUse"][0]["hooks"]
+        if fault == "duplicate_hook":
+            hooks.append(hooks[0].copy())
+        else:
+            hooks[0]["command"] = hooks[0]["command"].replace(str(python), str(tmp_path / "old" / python.name))
+    path.write_text(json.dumps(config), encoding="utf-8")
+    with pytest.raises(verifier["VerifyError"], match="managed"):
+        validate(tmp_path, venv)

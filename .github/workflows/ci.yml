@@ -36,6 +36,12 @@ jobs:
       - name: Write dashboard SHA-256 manifest
         working-directory: .
         run: uv run --no-sync python scripts/verify_release_bundle.py manifest --html src/oh_bros/assets/ui/dashboard.html --sha ${{ github.sha }} --job ${{ github.job }}-${{ matrix.os }} --out dashboard-manifest.json
+      - name: Retain this platform's dashboard hash
+        uses: actions/upload-artifact@v4
+        with:
+          name: dashboard-manifest-${{ matrix.os }}
+          path: dashboard-manifest.json
+          if-no-files-found: error
       - name: Upload canonical dashboard bundle
         if: matrix.os == 'ubuntu-latest'
         uses: actions/upload-artifact@v4
@@ -60,7 +66,7 @@ jobs:
       - name: Install dependencies
         run: uv sync --frozen --all-extras
       - name: Lint with ruff
-        run: uv run --frozen --all-extras ruff check src tests
+        run: uv run --frozen --all-extras ruff check src tests scripts
       - name: Type-check with mypy
         run: uv run --frozen --all-extras mypy src/oh_bros
       - name: Run test suite
@@ -71,6 +77,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: astral-sh/setup-uv@v5
         with:
           python-version: "3.12"
@@ -83,8 +91,13 @@ jobs:
         run: uv run --no-sync python scripts/verify_release_bundle.py verify-input --artifact-html dashboard-bundle/src/oh_bros/assets/ui/dashboard.html --manifest dashboard-bundle/dashboard-manifest.json --target src/oh_bros/assets/ui/dashboard.html --expected-commit ${{ github.sha }}
       - name: Build distribution artifacts
         run: uv build
+      - name: Build pinned v0.7.0 baseline wheel
+        run: |
+          baseline_src="$(mktemp -d)"
+          git archive d03e1cda1b62f46d137fcbb2bd2eba22ed22d0e4 | tar -x -C "$baseline_src"
+          uv build --wheel "$baseline_src" --out-dir "$GITHUB_WORKSPACE/baseline"
       - name: Verify wheel and sdist dashboard SHA-256
-        run: uv run --no-sync python scripts/verify_release_bundle.py verify-dist --dist-dir dist --manifest dashboard-bundle/dashboard-manifest.json --out dist-manifest.json
+        run: uv run --no-sync python scripts/verify_release_bundle.py verify-dist --dist-dir dist --manifest dashboard-bundle/dashboard-manifest.json --baseline-wheel baseline/oh_bros-0.7.0-py3-none-any.whl --out dist-manifest.json
       - name: Upload verified dist bundle
         uses: actions/upload-artifact@v4
         with:
@@ -92,6 +105,7 @@ jobs:
           path: |
             dist/*.whl
             dist/*.tar.gz
+            baseline/*.whl
             dist-manifest.json
           if-no-files-found: error
 
@@ -112,18 +126,9 @@ jobs:
         with:
           name: dist-bundle
           path: dist-bundle
-      - name: Fetch optional v0.7.0 baseline wheel
-        id: baseline
-        continue-on-error: true
-        run: uv run --no-sync python -c "import pathlib, subprocess, sys; d = pathlib.Path('baseline'); d.mkdir(exist_ok=True); raise SystemExit(subprocess.run([sys.executable, '-m', 'pip', 'download', 'oh-bros==0.7.0', '--no-deps', '--only-binary=:all:', '-d', str(d)]).returncode)"
       - name: Verify wheel install upgrade uninstall lifecycle
         shell: bash
         run: |
-          wheel="$(uv run --no-sync python -c "from pathlib import Path; wheels = sorted(Path('dist-bundle').rglob('*.whl')); assert len(wheels) == 1, wheels; print(wheels[0])")"
-          manifest="$(uv run --no-sync python -c "from pathlib import Path; found = sorted(Path('dist-bundle').rglob('dist-manifest.json')); assert len(found) == 1, found; print(found[0])")"
-          extra=()
-          baseline_wheel="$(uv run --no-sync python -c "from pathlib import Path; wheels = sorted(Path('baseline').glob('*.whl')) if Path('baseline').is_dir() else []; print(wheels[0] if wheels else '')")"
-          if [ -n "$baseline_wheel" ]; then
-            extra=(--baseline-wheel "$baseline_wheel")
-          fi
-          uv run --no-sync python scripts/verify_release_bundle.py verify-lifecycle --wheel "$wheel" --dist-manifest "$manifest" "${extra[@]}"
+          uv run --no-sync python scripts/verify_release_bundle.py verify-lifecycle \
+            --wheel dist-bundle/dist/*.whl --dist-manifest dist-bundle/dist-manifest.json \
+            --baseline-wheel dist-bundle/baseline/*.whl
