@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from oh_bros.check_rules import compute_critical_path_breakdown
 from oh_bros.quality.report_parser import _verdict_from_summary
 from oh_bros.storage.sqlite_ledger import normalize_project_root
 
@@ -193,3 +194,85 @@ def compute_audit_report(
     except (sqlite3.Error, OSError, ValueError) as exc:
         report.update(ok=False, db_exists=db_exists, error=str(exc))
     return report
+
+
+def _nonneg_int(value: Any) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
+
+
+def _row_io_tokens(row: dict[str, Any]) -> int:
+    return _nonneg_int(row.get("input_tokens")) + _nonneg_int(row.get("output_tokens"))
+
+
+def _host_row_complete(row: dict[str, Any]) -> bool:
+    return all(
+        isinstance(row.get(field), int) and not isinstance(row.get(field), bool)
+        for field in ("input_tokens", "output_tokens")
+    )
+
+
+def _telemetry_rows(ledger: Any, run_id: str) -> list[dict[str, Any]]:
+    tx = getattr(ledger, "_tx", None)
+    if callable(tx):
+        with tx() as conn:
+            return [dict(row) for row in conn.execute("SELECT * FROM telemetry WHERE run_id = ?", (run_id,))]
+    db_path = getattr(ledger, "db_path", None)
+    if db_path is None:
+        return []
+    with closing(sqlite3.connect(str(db_path), timeout=2.0)) as conn:
+        conn.row_factory = sqlite3.Row
+        return [dict(row) for row in conn.execute("SELECT * FROM telemetry WHERE run_id = ?", (run_id,))]
+
+
+def compute_run_critical_path(ledger: Any, run_id: str) -> dict[str, Any]:
+    """Project F14 spans for one run onto the critical-path breakdown."""
+    list_spans = getattr(ledger, "list_spans", None)
+    spans = list_spans(run_id) if callable(list_spans) else []
+    return compute_critical_path_breakdown(spans)
+
+
+def compute_run_token_kpis(
+    ledger: Any, run_id: str, *, unique_successful_deliveries: int | None = None,
+) -> dict[str, Any]:
+    """Agent-only and end-to-end token KPIs sharing one successful-delivery denominator."""
+    try:
+        worker_rows = _telemetry_rows(ledger, run_id)
+    except sqlite3.Error:
+        worker_rows = []
+    list_host = getattr(ledger, "list_host_usage", None)
+    try:
+        host_rows = list(list_host(run_id)) if callable(list_host) else []
+    except (sqlite3.Error, OSError, TypeError, ValueError):
+        host_rows = []
+
+    if unique_successful_deliveries is None:
+        list_tasks = getattr(ledger, "list_tasks", None)
+        tasks = list_tasks(run_id) if callable(list_tasks) else []
+        unique_successful_deliveries = len({
+            str(task.get("task_id")) for task in tasks if task.get("state") in _SUCCESS
+        })
+    deliveries = max(0, int(unique_successful_deliveries))
+
+    agent_only_total = sum(_row_io_tokens(row) for row in worker_rows)
+    host_total = sum(_row_io_tokens(row) for row in host_rows)
+    host_complete = bool(host_rows) and all(_host_row_complete(row) for row in host_rows)
+    end_to_end_total = agent_only_total + host_total
+    rounds_total = sum(_nonneg_int(row.get("rounds_total")) for row in worker_rows)
+    rounds_missing = sum(_nonneg_int(row.get("rounds_missing_usage")) for row in worker_rows)
+    agent_only_kpi = None if deliveries == 0 else agent_only_total / deliveries
+    end_to_end_kpi = (
+        None if deliveries == 0 or not host_complete else end_to_end_total / deliveries
+    )
+    return {
+        "agent_only_total_tokens": agent_only_total,
+        "agent_only_kpi": agent_only_kpi,
+        "host_total_tokens": host_total,
+        "host_usage_count": len(host_rows),
+        "end_to_end_total_tokens": end_to_end_total,
+        "end_to_end_determinable": host_complete,
+        "end_to_end_kpi": end_to_end_kpi,
+        "unique_successful_deliveries": deliveries,
+        "rounds_total": rounds_total,
+        "rounds_missing_usage": rounds_missing,
+        "known_lower_bound_tokens": agent_only_total,
+    }

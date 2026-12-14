@@ -492,6 +492,8 @@ class _RoundIOState:
     first_event_ts: float | None = None
     first_protocol_ts: float | None = None
     first_content_ts: float | None = None
+    tool_open: dict[str, float] = field(default_factory=dict)
+    tool_intervals: list[tuple[float, float]] = field(default_factory=list)
 
 
 def _normalize_parsed_events(parsed: Any) -> list[NormalizedEvent]:
@@ -587,6 +589,15 @@ def _run_stdout_reader(io_state: _RoundIOState) -> None:
                                 io_state.tool_use_count += 1
                             if ev.call_id and ev.tool_name:
                                 io_state.tool_calls[ev.call_id] = ev.tool_name
+                            io_state.tool_open[call_id or f"anon:{event_ts}:{io_state.tool_use_count}"] = event_ts
+                        elif ev.kind == "tool_end":
+                            call_id = str(ev.call_id).strip() if ev.call_id else ""
+                            start = io_state.tool_open.pop(call_id, None) if call_id else None
+                            if start is None and not call_id and io_state.tool_open:
+                                oldest = next(iter(io_state.tool_open))
+                                start = io_state.tool_open.pop(oldest)
+                            if start is not None:
+                                io_state.tool_intervals.append((start, event_ts))
                         sandbox_record_pending = False
                         if io_state.sandbox_mode == SANDBOX_NATIVE and ev.kind == "tool_end":
                             name = (ev.tool_name or io_state.tool_calls.get(ev.call_id or "", "")).lower()
@@ -1556,6 +1567,131 @@ def _non_neg_s(value: float) -> float:
     if not math.isfinite(value) or value <= 0.0:
         return 0.0
     return round(float(value), 4)
+
+
+_ROUND_USAGE_FIELDS = (
+    "input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens", "cost_usd",
+)
+
+
+def _span_start(
+    ledger: Ledger, run_id: str, phase: str, start_s: float, *,
+    task_id: str | None = None, attempt: int | None = None, parent_id: str | None = None,
+    waits_on: Sequence[str] = (),
+) -> str | None:
+    record = getattr(ledger, "record_span", None)
+    if not callable(record):
+        return None
+    try:
+        return str(record(
+            run_id, phase, start_s, task_id=task_id, attempt=attempt, parent_id=parent_id, waits_on=waits_on,
+        ))
+    except Exception:
+        return None
+
+
+def _span_finish(ledger: Ledger, span_id: str | None, end_s: float, *, outcome: str = "ok") -> None:
+    if not span_id:
+        return
+    finish = getattr(ledger, "finish_span", None)
+    if not callable(finish):
+        return
+    try:
+        finish(span_id, end_s, outcome=outcome)
+    except Exception:
+        pass
+
+
+def _latest_closed_span(ledger: Ledger, run_id: str, phases: Sequence[str]) -> str | None:
+    list_spans = getattr(ledger, "list_spans", None)
+    if not callable(list_spans):
+        return None
+    try:
+        rows = list_spans(run_id)
+    except Exception:
+        return None
+    closed = [row for row in rows if row.get("phase") in phases and row.get("end_s") is not None]
+    if not closed:
+        return None
+    return str(max(closed, key=lambda row: (float(row["end_s"]), str(row["span_id"])))["span_id"])
+
+
+def _track_span(phase_state: dict[str, Any], span_id: str | None) -> None:
+    if not span_id:
+        return
+    opens = phase_state.setdefault("open_spans", [])
+    if isinstance(opens, list) and span_id not in opens:
+        opens.append(span_id)
+
+
+def _untrack_span(phase_state: dict[str, Any], span_id: str | None) -> None:
+    opens = phase_state.get("open_spans")
+    if span_id and isinstance(opens, list) and span_id in opens:
+        opens.remove(span_id)
+
+
+def _close_open_spans(ledger: Ledger, phase_state: dict[str, Any], *, outcome: str = "incomplete") -> None:
+    now = time.monotonic()
+    for span_id in list(phase_state.get("open_spans") or []):
+        _span_finish(ledger, str(span_id), now, outcome=outcome)
+    phase_state["open_spans"] = []
+
+
+def _record_tool_spans(
+    ledger: Ledger, *, run_id: str, task_id: str, attempt: int, parent_id: str | None,
+    intervals: Sequence[tuple[float, float]], events: Sequence[NormalizedEvent],
+    agent_start: float, agent_end: float, phase_state: dict[str, Any],
+) -> None:
+    recorded = list(intervals)
+    if not recorded:
+        open_starts: dict[str, float] = {}
+        anon = 0
+        span = max(agent_end - agent_start, 0.0)
+        tools = [ev for ev in events if ev.kind in ("tool_start", "tool_end")]
+        step = span / max(len(tools), 1)
+        cursor = agent_start
+        for ev in tools:
+            key = str(ev.call_id).strip() if ev.call_id else ""
+            if ev.kind == "tool_start":
+                anon += 1
+                open_starts[key or f"anon:{anon}"] = cursor
+                cursor += step
+            else:
+                start = open_starts.pop(key, None) if key else None
+                if start is None and open_starts:
+                    start = open_starts.pop(next(iter(open_starts)))
+                if start is None:
+                    start = cursor
+                end = max(cursor, start)
+                recorded.append((start, end))
+                cursor += step
+        for start in open_starts.values():
+            recorded.append((start, agent_end))
+    for start, end in recorded:
+        span_id = _span_start(
+            ledger, run_id, "tool", start, task_id=task_id, attempt=attempt, parent_id=parent_id,
+        )
+        if span_id:
+            _span_finish(ledger, span_id, max(end, start), outcome="ok")
+
+
+def _accumulate_round_usage(
+    common_obs: dict[str, Any],
+    usage: tuple[int | None, int | None, int | None, int | None, float | None],
+) -> None:
+    common_obs["rounds_total"] = int(common_obs.get("rounds_total") or 0) + 1
+    reported = any(value is not None for value in usage)
+    missing_rounds = int(common_obs.get("rounds_missing_usage") or 0)
+    if not reported:
+        missing_rounds += 1
+    common_obs["rounds_missing_usage"] = missing_rounds
+    missing = set(common_obs.get("missing_fields") or [])
+    for key, value in zip(_ROUND_USAGE_FIELDS, usage, strict=True):
+        if value is None:
+            missing.add(key)
+        else:
+            common_obs[key] = common_obs.get(key, 0) + value
+    common_obs["missing_fields"] = sorted(missing)
 
 
 def _resolve_worktree_guard_key(path: Path) -> Path:
@@ -2530,23 +2666,35 @@ def execute_task(
     chan_limit = effective_channel_limit(cfg, bucket_key, agent.max_concurrency if agent else None)
     max_writers = load_project_contract(project_root).verification.max_parallel_writers
     use_decoupled_leases = hasattr(ledger, "try_claim_attempt_fence") and hasattr(ledger, "try_acquire_channel_lease")
-    if use_decoupled_leases:
-        claim, waited_s = _wait_for_attempt_fence(
-            ledger,
-            task_id=task_id,
-            timeout_s=float(cfg["lease_wait_timeout_s"]),
-            max_parallel_writers=max_writers,
-        )
-    else:
-        claim, waited_s = _wait_for_lease(
-            ledger,
-            task_id=task_id,
-            bucket_key=bucket_key,
-            max_global=int(cfg["max_global"]),
-            max_bucket=chan_limit,
-            timeout_s=float(cfg["lease_wait_timeout_s"]),
-            max_parallel_writers=max_writers,
-        )
+    queue_start = time.monotonic()
+    queue_waits = tuple(filter(None, [_latest_closed_span(ledger, str(task_row["run_id"]), ("mcp_prepare", "prepare"))]))
+    queue_span = _span_start(
+        ledger, str(task_row["run_id"]), "queue_wait", queue_start, task_id=task_id, waits_on=queue_waits,
+    )
+    claim: tuple[int, str] | None = None
+    waited_s = 0.0
+    queue_outcome = "incomplete"
+    try:
+        if use_decoupled_leases:
+            claim, waited_s = _wait_for_attempt_fence(
+                ledger,
+                task_id=task_id,
+                timeout_s=float(cfg["lease_wait_timeout_s"]),
+                max_parallel_writers=max_writers,
+            )
+        else:
+            claim, waited_s = _wait_for_lease(
+                ledger,
+                task_id=task_id,
+                bucket_key=bucket_key,
+                max_global=int(cfg["max_global"]),
+                max_bucket=chan_limit,
+                timeout_s=float(cfg["lease_wait_timeout_s"]),
+                max_parallel_writers=max_writers,
+            )
+        queue_outcome = "ok" if claim is not None else "timeout"
+    finally:
+        _span_finish(ledger, queue_span, time.monotonic(), outcome=queue_outcome)
     if claim is None:
         if not use_decoupled_leases:
             ledger.dequeue_task(
@@ -2690,6 +2838,7 @@ def execute_task(
         )
     except Exception as exc:
         # Crash-safe state machine: never strand the task in RUNNING with no live runner.
+        _close_open_spans(ledger, phase_state, outcome="incomplete")
         try:
             current = ledger.get_task(task_id)
             # Only repair an attempt that is still ours and uncommitted (a decision may have fenced it out).
@@ -2935,6 +3084,9 @@ def _run_claimed_attempt(
             _clear_active_selfcheck_worktree_path()
         if not obs.phase_timings:
             obs = obs.model_copy(update={"phase_timings": _current_phase_timings()})
+        _close_open_spans(
+            ledger, phase_state, outcome="incomplete" if state == TaskState.INTERRUPTED else "ok",
+        )
         return _finish(
             ledger,
             task_row=task_row,
@@ -3410,26 +3562,37 @@ def _run_claimed_attempt(
         # Step 4: Project Dependency Hydration (with Python false-green guard, reparse whitelist & Git RO zero-hydration)
         all_checks, frozen_paths = _collect_all_checks_and_frozen(brief, contract)
         tracker.set_phase("hydrating", "Hydrating workspace", sandbox_mode=sandbox_mode, worktree_path=str(ws.work_dir))
-        if ws.mode == "direct" or ws.readonly_manifest is not None:
-            tracker.set_phase("direct", "Using direct read-only workspace", sandbox_mode=sandbox_mode, worktree_path=str(ws.work_dir))
-            hydration = HydrationResult(ok=True)
-            hydrate_s = 0.0
-        elif is_read_only and ws.mode == "git_worktree" and not all_checks:
-            hydration = HydrationResult(ok=True)
-            hydrate_s = 0.0
-        else:
-            hyd_start = time.monotonic()
-            phase_state["_hyd_start"] = hyd_start
-            hydration = hydrate_workspace(
-                project_root=project_root,
-                work_dir=ws.work_dir,
-                read_only=is_read_only,
-                attempt_dir=attempt_dir,
-                contract=contract,
-                **_supported_kwargs(hydrate_workspace, reused_worktree=(reuse_dir is not None)),
-            )
-            phase_state.pop("_hyd_start", None)
-            hydrate_s = _non_neg_s(time.monotonic() - hyd_start)
+        hyd_span_start = time.monotonic()
+        hyd_waits = tuple(filter(None, [_latest_closed_span(ledger, str(task_row["run_id"]), ("queue_wait", "queue"))]))
+        hyd_span = _span_start(
+            ledger, str(task_row["run_id"]), "hydrate", hyd_span_start,
+            task_id=task_id, attempt=attempt, waits_on=hyd_waits,
+        )
+        _track_span(phase_state, hyd_span)
+        try:
+            if ws.mode == "direct" or ws.readonly_manifest is not None:
+                tracker.set_phase("direct", "Using direct read-only workspace", sandbox_mode=sandbox_mode, worktree_path=str(ws.work_dir))
+                hydration = HydrationResult(ok=True)
+                hydrate_s = 0.0
+            elif is_read_only and ws.mode == "git_worktree" and not all_checks:
+                hydration = HydrationResult(ok=True)
+                hydrate_s = 0.0
+            else:
+                hyd_start = time.monotonic()
+                phase_state["_hyd_start"] = hyd_start
+                hydration = hydrate_workspace(
+                    project_root=project_root,
+                    work_dir=ws.work_dir,
+                    read_only=is_read_only,
+                    attempt_dir=attempt_dir,
+                    contract=contract,
+                    **_supported_kwargs(hydrate_workspace, reused_worktree=(reuse_dir is not None)),
+                )
+                phase_state.pop("_hyd_start", None)
+                hydrate_s = _non_neg_s(time.monotonic() - hyd_start)
+        finally:
+            _span_finish(ledger, hyd_span, time.monotonic(), outcome="ok")
+            _untrack_span(phase_state, hyd_span)
         phase_state["hydrate_s"] = hydrate_s
         ws.allowed_reparse.update(hydration.allowed_reparse)
         ws.allowed_reparse_targets.update(hydration.allowed_reparse_targets)
@@ -4111,11 +4274,19 @@ def _run_claimed_attempt(
         if use_decoupled_leases and not budget_exhausted_before_spawn:
             round_lease_timeout_s = min(lease_wait_timeout_s, max(0.0, rem_before_wait)) if rem_before_wait is not None else lease_wait_timeout_s
             budget_capped_lease_wait = rem_before_wait is not None and rem_before_wait < lease_wait_timeout_s
+            chan_wait_start = time.monotonic()
+            chan_span = _span_start(
+                ledger, str(task_row["run_id"]), "queue_wait", chan_wait_start,
+                task_id=task_id, attempt=attempt,
+            )
+            _track_span(phase_state, chan_span)
             chan_slot, chan_waited_s = _wait_for_channel_lease(
                 ledger, task_id=task_id, attempt=attempt, bucket_key=bucket_key,
                 max_global=max_global, max_bucket=chan_limit, timeout_s=round_lease_timeout_s, lease_lost=lease_lost,
                 max_parallel_writers=max_parallel_writers,
             )
+            _span_finish(ledger, chan_span, time.monotonic(), outcome="ok" if chan_slot else "timeout")
+            _untrack_span(phase_state, chan_span)
             total_waited_s = round(total_waited_s + chan_waited_s, 3)
             common_obs["queue_waited_s"] = total_waited_s
             rem_on_miss = _remaining_exec_budget_s()
@@ -4317,6 +4488,17 @@ def _run_claimed_attempt(
         prestart_lease_lost = False
         cli_exit_ts: float | None = None
         watchdog: Any = None
+        agent_span_start = time.monotonic()
+        agent_span: str | None = None
+        if not budget_exhausted_before_spawn:
+            agent_waits = tuple(filter(None, [_latest_closed_span(
+                ledger, str(task_row["run_id"]), ("hydrate", "queue_wait", "queue"),
+            )]))
+            agent_span = _span_start(
+                ledger, str(task_row["run_id"]), "agent_exec", agent_span_start,
+                task_id=task_id, attempt=attempt, waits_on=agent_waits,
+            )
+            _track_span(phase_state, agent_span)
 
         # Step 7a: Native `kimi acp` bidirectional JSON-RPC streaming bridge (with automatic CLI fallback)
         acp_remaining_s = 0.0
@@ -4854,6 +5036,21 @@ def _run_claimed_attempt(
             pool_miss_reason = "cold_pool"
         phase_state["agent_transport"] = agent_transport
         phase_state["pool_miss_reason"] = pool_miss_reason
+        agent_span_end = time.monotonic()
+        if agent_span is not None:
+            _span_finish(
+                ledger, agent_span, agent_span_end,
+                outcome="crash" if worker_error is not None else "ok",
+            )
+            _untrack_span(phase_state, agent_span)
+            intervals = list(io_state.tool_intervals) if io_state is not None else []
+            if io_state is not None:
+                intervals.extend((start, agent_span_end) for start in io_state.tool_open.values())
+            _record_tool_spans(
+                ledger, run_id=str(task_row["run_id"]), task_id=task_id, attempt=attempt,
+                parent_id=agent_span, intervals=intervals, events=events,
+                agent_start=agent_span_start, agent_end=agent_span_end, phase_state=phase_state,
+            )
         if acp_result is not None:
             round_usage = (
                 acp_result.input_tokens,
@@ -4864,12 +5061,7 @@ def _run_claimed_attempt(
             )
         else:
             round_usage = _extract_round_usage(events, adapter_kind=adapter_kind)
-        for key, value in zip(
-            ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens", "cost_usd"),
-            round_usage,
-        ):
-            if value is not None:
-                common_obs[key] = common_obs.get(key, 0) + value
+        _accumulate_round_usage(common_obs, round_usage)
         # A crash after this point must still persist the tokens already observed for this attempt.
         for token_key in ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens", "cost_usd"):
             if common_obs.get(token_key) is not None:
@@ -5011,6 +5203,12 @@ def _run_claimed_attempt(
                 wrap_wait_timeout_s = min(
                     lease_wait_timeout_s, max(0.0, wrapup_timeout_s)
                 )
+                wrap_wait_start = time.monotonic()
+                wrap_span = _span_start(
+                    ledger, str(task_row["run_id"]), "queue_wait", wrap_wait_start,
+                    task_id=task_id, attempt=attempt,
+                )
+                _track_span(phase_state, wrap_span)
                 wrap_chan_slot, wrap_waited_s = _wait_for_channel_lease(
                     ledger,
                     task_id=task_id,
@@ -5022,6 +5220,8 @@ def _run_claimed_attempt(
                     lease_lost=lease_lost,
                     max_parallel_writers=max_parallel_writers,
                 )
+                _span_finish(ledger, wrap_span, time.monotonic(), outcome="ok" if wrap_chan_slot else "timeout")
+                _untrack_span(phase_state, wrap_span)
                 total_waited_s = round(total_waited_s + wrap_waited_s, 3)
                 common_obs["queue_waited_s"] = total_waited_s
                 if wrap_chan_slot is None or lease_lost.is_set():
@@ -5065,6 +5265,14 @@ def _run_claimed_attempt(
             wrapup_usage: tuple[
                 int | None, int | None, int | None, int | None, float | None
             ] = (None, None, None, None, None)
+            wrap_agent_span: str | None = None
+            wrap_agent_start = wrapup_start_ts
+            if wrapup_allowed:
+                wrap_agent_span = _span_start(
+                    ledger, str(task_row["run_id"]), "agent_exec", wrap_agent_start,
+                    task_id=task_id, attempt=attempt,
+                )
+                _track_span(phase_state, wrap_agent_span)
             try:
                 if not wrapup_allowed:
                     pass
@@ -5293,22 +5501,21 @@ def _run_claimed_attempt(
                 wrapup_tool_starts += 1
             tool_use_count += wrapup_tool_starts
             budget_tracker.wrapup_tool_calls = wrapup_tool_starts
+            wrap_agent_end = time.monotonic()
             agent_exec_s = _non_neg_s(
-                agent_exec_s + _non_neg_s(time.monotonic() - wrapup_start_ts)
+                agent_exec_s + _non_neg_s(wrap_agent_end - wrapup_start_ts)
             )
             phase_state["agent_exec_s"] = agent_exec_s
-            for key, value in zip(
-                (
-                    "input_tokens",
-                    "cached_input_tokens",
-                    "output_tokens",
-                    "reasoning_output_tokens",
-                    "cost_usd",
-                ),
-                wrapup_usage,
-            ):
-                if value is not None:
-                    common_obs[key] = common_obs.get(key, 0) + value
+            if wrap_agent_span is not None:
+                _span_finish(ledger, wrap_agent_span, wrap_agent_end, outcome="ok")
+                _untrack_span(phase_state, wrap_agent_span)
+                _record_tool_spans(
+                    ledger, run_id=str(task_row["run_id"]), task_id=task_id, attempt=attempt,
+                    parent_id=wrap_agent_span, intervals=(), events=wrapup_events,
+                    agent_start=wrap_agent_start, agent_end=wrap_agent_end, phase_state=phase_state,
+                )
+            if wrapup_allowed:
+                _accumulate_round_usage(common_obs, wrapup_usage)
             for token_key in (
                 "input_tokens",
                 "cached_input_tokens",
@@ -5861,6 +6068,14 @@ def _run_claimed_attempt(
         ver_summary = None
         if (failure_kind == FailureKind.NONE or timeout_salvage_eligible) and all_checks and not revert_failures:
             checks_start = time.monotonic()
+            ver_waits = tuple(filter(None, [_latest_closed_span(
+                ledger, str(task_row["run_id"]), ("agent_exec", "hydrate"),
+            )]))
+            ver_span = _span_start(
+                ledger, str(task_row["run_id"]), "verify", checks_start,
+                task_id=task_id, attempt=attempt, waits_on=ver_waits,
+            )
+            _track_span(phase_state, ver_span)
             try:
                 ver_summary = verify_with_frozen_overlay(
                     work_dir=ws.work_dir, project_root=project_root, checks=all_checks, contract=contract,
@@ -5878,6 +6093,8 @@ def _run_claimed_attempt(
                 checks_span_s = _non_neg_s(time.monotonic() - checks_start)
                 checks_s = _non_neg_s(checks_s + checks_span_s)
                 phase_state["checks_s"] = checks_s
+                _span_finish(ledger, ver_span, time.monotonic(), outcome="ok")
+                _untrack_span(phase_state, ver_span)
 
         with selfcheck_lock:
             portal_tampered_now = portal_tampering_detected

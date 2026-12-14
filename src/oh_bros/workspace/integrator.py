@@ -14,6 +14,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
@@ -81,6 +82,41 @@ from oh_bros.workspace.project_contract import (
     load_project_contract,
 )
 from oh_bros.workspace.scope_lock import path_matches_any, path_matches_pattern
+
+
+def _begin_run_span(ledger: Ledger, run_id: str, phase: str) -> str | None:
+    record = getattr(ledger, "record_span", None)
+    if not callable(record):
+        return None
+    try:
+        return str(record(run_id, phase, time.monotonic()))
+    except Exception:
+        return None
+
+
+def _finish_run_span(ledger: Ledger, span_id: str | None, *, outcome: str = "ok") -> None:
+    if not span_id:
+        return
+    finish = getattr(ledger, "finish_span", None)
+    if not callable(finish):
+        return
+    try:
+        finish(span_id, time.monotonic(), outcome=outcome)
+    except Exception:
+        pass
+
+
+@contextmanager
+def _run_phase_span(ledger: Ledger, run_id: str, phase: str) -> Iterator[None]:
+    span_id = _begin_run_span(ledger, run_id, phase)
+    outcome = "ok"
+    try:
+        yield
+    except Exception:
+        outcome = "crash"
+        raise
+    finally:
+        _finish_run_span(ledger, span_id, outcome=outcome)
 
 if sys.platform == "win32":
     _CREATE_NO_WINDOW = subprocess.CREATE_NO_WINDOW
@@ -3015,17 +3051,18 @@ def integrate_accepted_tasks(
     isolated snapshot AFTER dropping the workspace lock, then reacquires it for the CAS proof write.
     """
     paths = paths or resolve_paths()
-    with _locked_run_handle(run_id, ledger, paths) as (run, lock_handle):
-        return _drain(
-            run,
-            ledger,
-            paths,
-            defer_verification=defer_verification,
-            max_parallel_checks=max_parallel_checks,
-            verify_scope=verify_scope,
-            release_lock_during_verify=release_lock_during_verify,
-            lock_handle=lock_handle,
-        )
+    with _run_phase_span(ledger, run_id, "integrate"):
+        with _locked_run_handle(run_id, ledger, paths) as (run, lock_handle):
+            return _drain(
+                run,
+                ledger,
+                paths,
+                defer_verification=defer_verification,
+                max_parallel_checks=max_parallel_checks,
+                verify_scope=verify_scope,
+                release_lock_during_verify=release_lock_during_verify,
+                lock_handle=lock_handle,
+            )
 
 
 def integrate_batch(
@@ -6218,106 +6255,111 @@ def apply_run_to_main(
     if mode not in ("branch", "patch", "apply"):
         return {"ok": False, "error": f"Unknown apply mode: {mode}"}
     override = str(override_reason or "").strip()
-    with _apply_lock(run_id, ledger) as busy:
-        if busy is not None:
-            return busy
-        with _locked_run(run_id, ledger, paths) as run:
-            run_dir = paths.runs_dir / run_id
-            if mark_applied:
+    with _run_phase_span(ledger, run_id, "apply"):
+        with _apply_lock(run_id, ledger) as busy:
+            if busy is not None:
+                return busy
+            with _locked_run(run_id, ledger, paths) as run:
+                run_dir = paths.runs_dir / run_id
+                if mark_applied:
+                    try:
+                        return _mark_run_applied(run, ledger, override_reason=override)
+                    except (
+                        KeyError,
+                        OSError,
+                        RuntimeError,
+                        ValueError,
+                        sqlite3.Error,
+                        subprocess.TimeoutExpired,
+                    ) as exc:
+                        return {"ok": False, "error": f"Failed to mark run applied: {exc}"}
+                gate: dict[str, Any] | None = None
+                gate_error: str | None = None
                 try:
-                    return _mark_run_applied(run, ledger, override_reason=override)
-                except (
-                    KeyError,
-                    OSError,
-                    RuntimeError,
-                    ValueError,
-                    sqlite3.Error,
-                    subprocess.TimeoutExpired,
-                ) as exc:
-                    return {"ok": False, "error": f"Failed to mark run applied: {exc}"}
-            gate: dict[str, Any] | None = None
-            gate_error: str | None = None
-            try:
-                gate = (_evaluate_release_gate(run, run_dir, ledger) if mode == "apply"
-                        else _evaluate_release_gate(run, run_dir, ledger, mode=mode))
-            except Exception as exc:
-                gate_error = str(exc)[:300]
-            if gate is None:
-                decision = evaluate_release_gate_policy({"active_failures": [f"release_gate_error:{gate_error}"]}, mode=mode)
-            else:
-                decision = gate.get("release_gate") or evaluate_release_gate_policy(gate, mode=mode, override_reason=override)
-            if not decision["allowed"]:
-                failures = (gate or {}).get("active_failures") or []
-                reasons = decision["blocking_reasons"]
-                delivery = decision["delivery_gate"]
-                if gate and "base_moved" in reasons:
-                    return {**_moved_reply("base_moved", gate["base"], gate["current"],
-                                          str(gate["state_id"]).removeprefix("git:")), "release_gate": decision}
-                message = (
-                    "RiskLevel.HIGH release gate requires current integration proof and "
-                    "1 independent passing review family."
-                    if delivery["risk_effective_final"] == "high" else "Release gate requirements are unmet."
-                )
-                return {**decision, "ok": False, "release_gate": decision,
-                        "error": "integration_verification_failed" if failures or gate_error else "release_gate_blocked",
-                        "detail": gate_error or "; ".join(failures)[:600], "active_failures": failures,
-                        "reasons": reasons, **delivery, "allowed": False,
-                        "integration_state_id": (gate or {}).get("state_id"),
-                        "spec_digest": (gate or {}).get("spec_digest", ""), "message": message}
-            if mode == "apply" and override:
-                try:
-                    ledger.record_apply_override(run_id, reason=override, detail="")
-                except (sqlite3.Error, KeyError, OSError, ValueError) as exc:
-                    return {"ok": False, "error": f"Failed to audit apply override: {exc}"}
-            try:
-                if run.get("base_commit"):
-                    expected_tip: str | None = None
-                    if (
-                        mode == "apply"
-                        and gate is not None
-                        and str(gate.get("state_id") or "").startswith("git:")
-                    ):
-                        expected_tip = str(gate["state_id"]).removeprefix("git:").strip()
-                    if mode == "apply" and expected_tip is None:
-                        raise ValueError("Missing gate-approved Git integration tip.")
-                    result = _apply_git(run, run_dir, mode, ledger, expected_tip=expected_tip)
-                else:
-                    approved_manifest_sha256: str | None = None
-                    approved_manifest_files: dict[str, dict[str, Any]] | None = None
-                    if mode == "apply" and gate is not None and (
-                        "approved_manifest_sha256" in gate or "approved_manifest_files" in gate
-                    ):
-                        raw_sha = gate.get("approved_manifest_sha256")
-                        raw_files = gate.get("approved_manifest_files")
-                        if not isinstance(raw_sha, str) or not isinstance(raw_files, dict):
-                            raise ValueError(
-                                "Release gate did not approve a pinned non-Git integration manifest."
-                            )
-                        approved_manifest_sha256 = raw_sha
-                        approved_manifest_files = raw_files
-                    result = _apply_snapshot(
-                        run,
-                        run_dir,
-                        mode,
-                        ledger,
-                        approved_manifest_sha256=approved_manifest_sha256,
-                        approved_manifest_files=approved_manifest_files,
+                    gate = (_evaluate_release_gate(run, run_dir, ledger) if mode == "apply"
+                            else _evaluate_release_gate(run, run_dir, ledger, mode=mode))
+                except Exception as exc:
+                    gate_error = str(exc)[:300]
+                if gate is None:
+                    decision = evaluate_release_gate_policy(
+                        {"active_failures": [f"release_gate_error:{gate_error}"]}, mode=mode,
                     )
-            except _FileConflict as exc:
-                return _conflict_reply(run_dir, "apply", exc)
-            except (KeyError, OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
-                return {"ok": False, "error": str(exc)}
-            if mode in ("branch", "patch") and result.get("ok"):
-                if gate is not None:
-                    result["verification"] = {"passed": gate["proof_passed"], "proof_ok": gate["proof_ok"],
-                                              "integration_state_id": gate["state_id"], "spec_digest": gate["spec_digest"],
-                                              "active_failures": gate["active_failures"]}
-                    result["review"] = {"passed": gate["review_ok"], "review_task_id": gate["review_task_id"],
-                                        "review_pending": gate["review_pending"], "required": gate["strict"]}
                 else:
-                    result["verification"] = {"error": gate_error}
-                    result["review"] = {"error": gate_error}
-            return {**result, "release_gate": decision}
+                    decision = gate.get("release_gate") or evaluate_release_gate_policy(
+                        gate, mode=mode, override_reason=override,
+                    )
+                if not decision["allowed"]:
+                    failures = (gate or {}).get("active_failures") or []
+                    reasons = decision["blocking_reasons"]
+                    delivery = decision["delivery_gate"]
+                    if gate and "base_moved" in reasons:
+                        return {**_moved_reply("base_moved", gate["base"], gate["current"],
+                                              str(gate["state_id"]).removeprefix("git:")), "release_gate": decision}
+                    message = (
+                        "RiskLevel.HIGH release gate requires current integration proof and "
+                        "1 independent passing review family."
+                        if delivery["risk_effective_final"] == "high" else "Release gate requirements are unmet."
+                    )
+                    return {**decision, "ok": False, "release_gate": decision,
+                            "error": "integration_verification_failed" if failures or gate_error else "release_gate_blocked",
+                            "detail": gate_error or "; ".join(failures)[:600], "active_failures": failures,
+                            "reasons": reasons, **delivery, "allowed": False,
+                            "integration_state_id": (gate or {}).get("state_id"),
+                            "spec_digest": (gate or {}).get("spec_digest", ""), "message": message}
+                if mode == "apply" and override:
+                    try:
+                        ledger.record_apply_override(run_id, reason=override, detail="")
+                    except (sqlite3.Error, KeyError, OSError, ValueError) as exc:
+                        return {"ok": False, "error": f"Failed to audit apply override: {exc}"}
+                try:
+                    if run.get("base_commit"):
+                        expected_tip: str | None = None
+                        if (
+                            mode == "apply"
+                            and gate is not None
+                            and str(gate.get("state_id") or "").startswith("git:")
+                        ):
+                            expected_tip = str(gate["state_id"]).removeprefix("git:").strip()
+                        if mode == "apply" and expected_tip is None:
+                            raise ValueError("Missing gate-approved Git integration tip.")
+                        result = _apply_git(run, run_dir, mode, ledger, expected_tip=expected_tip)
+                    else:
+                        approved_manifest_sha256: str | None = None
+                        approved_manifest_files: dict[str, dict[str, Any]] | None = None
+                        if mode == "apply" and gate is not None and (
+                            "approved_manifest_sha256" in gate or "approved_manifest_files" in gate
+                        ):
+                            raw_sha = gate.get("approved_manifest_sha256")
+                            raw_files = gate.get("approved_manifest_files")
+                            if not isinstance(raw_sha, str) or not isinstance(raw_files, dict):
+                                raise ValueError(
+                                    "Release gate did not approve a pinned non-Git integration manifest."
+                                )
+                            approved_manifest_sha256 = raw_sha
+                            approved_manifest_files = raw_files
+                        result = _apply_snapshot(
+                            run,
+                            run_dir,
+                            mode,
+                            ledger,
+                            approved_manifest_sha256=approved_manifest_sha256,
+                            approved_manifest_files=approved_manifest_files,
+                        )
+                except _FileConflict as exc:
+                    return _conflict_reply(run_dir, "apply", exc)
+                except (KeyError, OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
+                    return {"ok": False, "error": str(exc)}
+                if mode in ("branch", "patch") and result.get("ok"):
+                    if gate is not None:
+                        result["verification"] = {"passed": gate["proof_passed"], "proof_ok": gate["proof_ok"],
+                                                  "integration_state_id": gate["state_id"], "spec_digest": gate["spec_digest"],
+                                                  "active_failures": gate["active_failures"]}
+                        result["review"] = {"passed": gate["review_ok"], "review_task_id": gate["review_task_id"],
+                                            "review_pending": gate["review_pending"], "required": gate["strict"]}
+                    else:
+                        result["verification"] = {"error": gate_error}
+                        result["review"] = {"error": gate_error}
+                return {**result, "release_gate": decision}
 
 
 @contextmanager

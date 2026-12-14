@@ -8,6 +8,7 @@ import os
 import shutil
 import sqlite3
 import threading
+import time
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
@@ -805,6 +806,46 @@ def _run_prepare_lock(run_id: str, paths: OhBrosPaths, *,
                     _RUN_PREPARE_RLOCKS[lock_key] = (cur_lock, waiters - 1)
 
 
+def _mcp_prepare_span(fn: Callable[..., str]) -> Callable[..., str]:
+    """Best-effort `mcp_prepare` span; never changes prepare success or failure."""
+    signature = inspect.signature(fn)
+
+    @wraps(fn)
+    def wrapped(*args: Any, **kwargs: Any) -> str:
+        bound = signature.bind_partial(*args, **kwargs)
+        run_id = str(bound.arguments.get("run_id") or "")
+        paths = bound.arguments.get("paths")
+        started = time.monotonic()
+        span_id: str | None = None
+        ledger: Ledger | None = None
+        try:
+            resolved = paths or resolve_paths()
+            ensure_dirs(resolved)
+            ledger = Ledger(resolved.db_path)
+            record = getattr(ledger, "record_span", None)
+            if callable(record) and run_id:
+                span_id = str(record(run_id, "mcp_prepare", started))
+        except Exception:
+            span_id = None
+            ledger = None
+        outcome = "ok"
+        try:
+            return fn(*args, **kwargs)
+        except Exception:
+            outcome = "crash"
+            raise
+        finally:
+            if ledger is not None and span_id:
+                try:
+                    finish = getattr(ledger, "finish_span", None)
+                    if callable(finish):
+                        finish(span_id, time.monotonic(), outcome=outcome)
+                except Exception:
+                    pass
+
+    return wrapped
+
+
 def _serialize_run_prepare(fn: Callable[..., str]) -> Callable[..., str]:
     """Serialize all task/DAG preparations and rollbacks for a given `run_id`."""
     signature = inspect.signature(fn)
@@ -865,6 +906,7 @@ class PrepareServices:
 
 
 @_serialize_run_prepare
+@_mcp_prepare_span
 def prepare_task_operation(
     run_id: str, request_id: str, project_root: str, brief: TaskBrief, *, run_objective: str = "",
     review_mode: str = "auto", allow_deferred_integration: bool = False,
