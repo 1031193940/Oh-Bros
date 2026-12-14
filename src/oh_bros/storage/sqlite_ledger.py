@@ -563,6 +563,46 @@ def _needs_decision_msg(task_id: str) -> str:
     )
 
 
+def _budget_decision_msg(task_id: str) -> str:
+    return (
+        f"Task '{task_id}' hit its tool-call budget and requires an explicit continue/reroute/cancel "
+        "decision before re-claiming."
+    )
+
+
+def _row_requires_budget_decision(row: Mapping[str, Any] | sqlite3.Row) -> bool:
+    """True only for an `interrupted` row whose stored observation demands a budget decision.
+
+    Deliberately state-aware: `record_decision(continue|reroute)` moves the row to `prepared`
+    without clearing `result_json`, so the stale flag is ignored and the task can be claimed.
+    """
+    try:
+        state = str(row["state"] or "")
+    except (KeyError, IndexError):
+        return False
+    if state != TaskState.INTERRUPTED.value:
+        return False
+    try:
+        raw = row["result_json"]
+    except (KeyError, IndexError):
+        return False
+    if not isinstance(raw, str) or not raw.strip():
+        return False
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError, RecursionError):
+        return False
+    if not isinstance(parsed, Mapping):
+        return False
+    observed = parsed.get("observed")
+    if not isinstance(observed, Mapping):
+        return False
+    budget = observed.get("tool_budget")
+    if not isinstance(budget, Mapping):
+        return False
+    return budget.get("requires_budget_decision") is True
+
+
 def _write_patterns(brief: TaskBrief) -> list[str]:
     out: list[str] = []
     for p in brief.write_scope or ["*"]:
@@ -1685,6 +1725,9 @@ class Ledger:
         if task["state"] == TaskState.NEEDS_DECISION.value:
             conn.execute("DELETE FROM lease_queue WHERE task_id = ?", (task_id,))
             raise ConflictError(_needs_decision_msg(task_id))
+        if _row_requires_budget_decision(task):
+            conn.execute("DELETE FROM lease_queue WHERE task_id = ?", (task_id,))
+            raise ConflictError(_budget_decision_msg(task_id))
         if task["state"] not in CLAIMABLE_STATES:
             conn.execute("DELETE FROM lease_queue WHERE task_id = ?", (task_id,))
             raise ConflictError(
@@ -1919,6 +1962,9 @@ class Ledger:
             if state == TaskState.NEEDS_DECISION.value:
                 conn.execute("DELETE FROM lease_queue WHERE task_id = ?", (task_id,))
                 raise ConflictError(_needs_decision_msg(task_id))
+            if _row_requires_budget_decision(task):
+                conn.execute("DELETE FROM lease_queue WHERE task_id = ?", (task_id,))
+                raise ConflictError(_budget_decision_msg(task_id))
             if state == TaskState.RUNNING.value:
                 raise ConflictError(f"Task '{task_id}' is already running.")
             if state in (TaskState.PREPARED.value, TaskState.INTERRUPTED.value, TaskState.FAILED.value):

@@ -20,6 +20,41 @@ from oh_bros.workspace.scope_lock import scopes_overlap
 
 _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 _GLOB_CHARS = ("*", "?", "[")
+# Optional per-slice tool-budget/timeout knobs shared by `ModuleSlice` and `ContractStageSpec`.
+# `None` means "inherit the DAG-level default" so `0` / `False` overrides are never swallowed.
+TOOL_BUDGET_FIELDS: tuple[str, ...] = (
+    "max_tool_calls",
+    "timeout_s",
+    "tool_idle_timeout_s",
+    "reasoning_timeout_s",
+    "task_profile",
+    "salvage_on_timeout",
+)
+
+
+def _reject_bool(value: Any, field_name: str) -> None:
+    if isinstance(value, bool):
+        raise ValueError(f"{field_name} must be an integer, not a bool")
+
+
+def _coerce_optional_int(value: Any, *, field_name: str, allow_zero: bool) -> int | None:
+    """Normalize an optional integer knob, rejecting bools and out-of-range values."""
+    if value is None:
+        return None
+    _reject_bool(value, field_name)
+    if isinstance(value, int):
+        parsed = value
+    elif isinstance(value, float) and value.is_integer():
+        parsed = int(value)
+    elif isinstance(value, str) and value.strip().lstrip("+-").isdigit():
+        parsed = int(value.strip())
+    else:
+        raise ValueError(f"{field_name} must be an integer")
+    if allow_zero and parsed < 0:
+        raise ValueError(f"{field_name} must be >= 0")
+    if not allow_zero and parsed <= 0:
+        raise ValueError(f"{field_name} must be > 0")
+    return parsed
 
 
 class ModuleSlice(BaseModel):
@@ -35,11 +70,28 @@ class ModuleSlice(BaseModel):
     frozen_paths: list[str] = Field(default_factory=list)
     role: TaskRole = TaskRole.IMPLEMENT
     access: AccessMode = AccessMode.WRITE
+    # P5 optional tool-budget knobs (`None` inherits the DAG-level default).
+    max_tool_calls: int | None = None  # 0 disables the guard.
+    timeout_s: int | None = None
+    tool_idle_timeout_s: int | None = None
+    reasoning_timeout_s: int | None = None
+    task_profile: str | None = None
+    salvage_on_timeout: bool | None = None
 
     @field_validator("summary", mode="before")
     @classmethod
     def _normalize_summary(cls, value: Any) -> str:
         return normalize_task_summary(value)
+
+    @field_validator("max_tool_calls", mode="before")
+    @classmethod
+    def _validate_max_tool_calls(cls, value: Any) -> int | None:
+        return _coerce_optional_int(value, field_name="max_tool_calls", allow_zero=True)
+
+    @field_validator("timeout_s", "tool_idle_timeout_s", "reasoning_timeout_s", mode="before")
+    @classmethod
+    def _validate_timeouts(cls, value: Any) -> int | None:
+        return _coerce_optional_int(value, field_name="timeout", allow_zero=False)
 
 
 class ContractStageSpec(BaseModel):
@@ -51,11 +103,28 @@ class ContractStageSpec(BaseModel):
     contract_paths: list[str]
     acceptance_criteria: list[AcceptanceCriterion] = Field(default_factory=list)
     risk: RiskLevel = RiskLevel.HIGH
+    # P5 optional tool-budget knobs (`None` inherits the DAG-level default).
+    max_tool_calls: int | None = None  # 0 disables the guard.
+    timeout_s: int | None = None
+    tool_idle_timeout_s: int | None = None
+    reasoning_timeout_s: int | None = None
+    task_profile: str | None = None
+    salvage_on_timeout: bool | None = None
 
     @field_validator("summary", mode="before")
     @classmethod
     def _normalize_summary(cls, value: Any) -> str:
         return normalize_task_summary(value)
+
+    @field_validator("max_tool_calls", mode="before")
+    @classmethod
+    def _validate_max_tool_calls(cls, value: Any) -> int | None:
+        return _coerce_optional_int(value, field_name="max_tool_calls", allow_zero=True)
+
+    @field_validator("timeout_s", "tool_idle_timeout_s", "reasoning_timeout_s", mode="before")
+    @classmethod
+    def _validate_timeouts(cls, value: Any) -> int | None:
+        return _coerce_optional_int(value, field_name="timeout", allow_zero=False)
 
 
 class PartitionPlan(BaseModel):

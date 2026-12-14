@@ -50,7 +50,7 @@ from oh_bros.quality.verifier import resolve_check_mode
 from oh_bros.routing.ratchet import evaluate_diff_ast_ratchet, is_gate_surface_path
 from oh_bros.routing.triage import triage_task_brief
 from oh_bros.storage.artifacts import write_text_atomic
-from oh_bros.storage.sqlite_ledger import Ledger, normalize_project_root
+from oh_bros.storage.sqlite_ledger import Ledger, _row_requires_budget_decision, normalize_project_root
 from oh_bros.workspace.context_pack import _open_file_fd_safe
 from oh_bros.workspace.feature_partitioner import PartitionPlan, validate_and_partition_feature
 from oh_bros.workspace.integrator import (
@@ -3922,6 +3922,7 @@ class AutonomousDagRuntime:
                         persisted_owd is not None
                         or stored_res is not None
                         or stored_obs is not None
+                        or _row_requires_budget_decision(row)
                         or _is_same_cause_halt(row, stored_obs)
                         or _extract_claimed_status(row, stored_claimed) == "needs_decision"
                         or bool(_extract_raw_observed_violations(row)[0])
@@ -4374,6 +4375,25 @@ class AutonomousDagRuntime:
         result_state: TaskState | None = None,
         claimed: Any = None,
     ) -> OneWayDoorInterrupt | None:
+        if (
+            str(row.get("state") or "") == TaskState.INTERRUPTED.value
+            and _row_requires_budget_decision(row)
+        ):
+            # A budget-aborted attempt must stop here for an explicit operator decision; silently
+            # re-claiming it would re-run a task whose budget was already exhausted. Once
+            # `oh_bros_decide(continue|reroute)` moves the row to `prepared`, this guard is inert.
+            return OneWayDoorInterrupt(
+                reason="execution_failed",
+                task_id=task_id,
+                detail=(
+                    "Task hit its tool-call budget and requires an explicit continue/reroute/cancel "
+                    "decision before it can run again."
+                ),
+                escalation_payload={
+                    "state": TaskState.INTERRUPTED.value,
+                    "requires_budget_decision": True,
+                },
+            )
         try:
             brief = TaskBrief.model_validate_json(str(row.get("brief_json") or "{}"))
         except (TypeError, ValueError):
