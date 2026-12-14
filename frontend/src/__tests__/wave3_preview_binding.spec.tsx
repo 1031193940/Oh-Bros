@@ -186,3 +186,59 @@ it.each(["branch", "patch"] as const)("sends frozen dual keys and mode %s on con
     expected_state_id: "git:abc", expected_spec_digest: "digest-a",
   });
 });
+
+const f3PassingGate: ReleaseGateView = {
+  strict: true, proof_ok: true, review_ok: true, active_failures: [], overridable: false,
+  blocking_reasons: [], state_id: "git:snapshot", spec_digest: "snapshot-digest", apply_override_reason: "",
+  modes: { apply: { allowed: true, needs_override: false }, branch: { allowed: true }, patch: { allowed: true } },
+};
+
+const f3BlockedGate: ReleaseGateView = {
+  strict: true, proof_ok: false, review_ok: true, active_failures: ["missing_integration_verification"],
+  overridable: false, blocking_reasons: ["missing_integration_verification"],
+  state_id: "git:snapshot", spec_digest: "snapshot-digest", apply_override_reason: "",
+  modes: { apply: { allowed: false, needs_override: false }, branch: { allowed: true }, patch: { allowed: true } },
+};
+
+it("enables confirm for a passing v0.8 F3 gate with overridable=false and sends dual keys without override_reason", async () => {
+  const r1 = run("r1");
+  const initial = { ...snapshot(r1), selected_run: { ...snapshot(r1).selected_run!, release_gate: f3PassingGate } };
+  const call = mount(initial, (name, args = {}) => {
+    if (name === "snapshot") return initial;
+    if (name === "run_action" && args.action === "apply_preview") {
+      return preview("r1", "git:abc", "digest-a", { release_gate: { ...f3PassingGate, state_id: "git:abc", spec_digest: "digest-a" } });
+    }
+    if (name === "run_action" && args.action === "apply") return { ok: true };
+    return {};
+  });
+  await openBoundPreview(call);
+  expect(screen.queryByText(/已阻断/)).toBeNull();
+  expect(screen.queryByText(/需要覆盖原因/)).toBeNull();
+  expect(button("确认应用").matches(":disabled")).toBe(false);
+  click("确认应用");
+  await waitFor(() => expect(applies(call)).toHaveLength(1));
+  expect(applies(call)[0][1]).toEqual({
+    action: "apply", run_id: "r1", mode: "apply", confirm: true,
+    expected_state_id: "git:abc", expected_spec_digest: "digest-a",
+  });
+  expect(applies(call)[0][1]).not.toHaveProperty("override_reason");
+});
+
+it("disables confirm for a blocked non-overridable v0.8 F3 gate", async () => {
+  const r1 = run("r1");
+  const initial = { ...snapshot(r1), selected_run: { ...snapshot(r1).selected_run!, release_gate: f3BlockedGate } };
+  const call = mount(initial, (name, args = {}) => {
+    if (name === "snapshot") return initial;
+    if (name === "run_action" && args.action === "apply_preview") {
+      return preview("r1", "git:abc", "digest-a", { release_gate: { ...f3BlockedGate, state_id: "git:abc", spec_digest: "digest-a" } });
+    }
+    if (name === "run_action" && args.action === "apply") return { ok: true };
+    return {};
+  });
+  click("预览应用");
+  await screen.findByText("preview git:abc", { exact: false });
+  expect(screen.getByText(/已阻断（不可覆盖）/)).toBeTruthy();
+  expect(button("确认应用").matches(":disabled")).toBe(true);
+  click("确认应用");
+  expect(applies(call)).toHaveLength(0);
+});

@@ -653,18 +653,18 @@ export function Monitor({
                     <span
                       className="badge"
                       data-severity={
-                        gate.overridable
-                          ? gate.modes.apply.allowed
-                            ? "ok"
-                            : "warning"
-                          : "error"
+                        gate.modes.apply.allowed
+                          ? "ok"
+                          : gate.modes.apply.needs_override
+                            ? "warning"
+                            : "error"
                       }
                     >
-                      {gate.overridable
-                        ? gate.modes.apply.allowed
-                          ? "门禁已通过"
-                          : "需复核说明"
-                        : "门禁已阻断"}
+                      {gate.modes.apply.allowed
+                        ? "门禁已通过"
+                        : gate.modes.apply.needs_override
+                          ? "需复核说明"
+                          : "门禁已阻断"}
                     </span>
                   )}
                 </div>
@@ -767,7 +767,12 @@ function RunModal({
     if (next) setStaleNotice("");
   }, [action, mode, preview.error, preview.value, run]);
   const gate = (preview.value?.release_gate ?? snapshot.selected_run?.release_gate ?? null) as ReleaseGateView | null;
-  const applyBlocked = action === "apply" && mode === "apply" && gate?.overridable === false;
+  const applyBlocked =
+    action === "apply" &&
+    mode === "apply" &&
+    gate !== null &&
+    !gate.modes.apply.allowed &&
+    (gate.overridable === false || !gate.modes.apply.needs_override);
   const needsOverride = Boolean(action === "apply" && mode === "apply" && gate?.overridable !== false && gate?.modes.apply.needs_override);
   const applyReady = binding !== null && binding.run_id === run && preview.value?.ok !== false && !applyBlocked;
   const changeMode = (next: string) => {
@@ -854,11 +859,11 @@ function RunModal({
             <section className="gate">
               <h3>
                 发布门禁 ·{" "}
-                {gate.overridable
-                  ? gate.modes.apply.allowed
-                    ? "通过"
-                    : "需要覆盖原因"
-                  : "已阻断（不可覆盖）"}
+                {gate.modes.apply.allowed
+                  ? "通过"
+                  : gate.modes.apply.needs_override
+                    ? "需要覆盖原因"
+                    : "已阻断（不可覆盖）"}
               </h3>
               <Tags
                 items={[
