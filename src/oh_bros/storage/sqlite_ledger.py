@@ -86,6 +86,13 @@ CLAIMABLE_STATES: tuple[str, ...] = (
     TaskState.INTERRUPTED.value,
     TaskState.FAILED.value,
 )
+# Immutable terminal outcomes: a late attempt commit / decision must never overwrite these.
+TERMINAL_TASK_STATES: tuple[str, ...] = (
+    TaskState.CANCELLED.value,
+    TaskState.ACCEPTED.value,
+    TaskState.FINDINGS_LOGGED.value,
+    TaskState.SUPERSEDED.value,
+)
 
 # Canonical run-id contract shared with the MCP server and CLI. Leading `_` is allowed (`_run`);
 # a leading `.`, trailing `.`/whitespace, path separators, `:` and `..` are all rejected.
@@ -292,6 +299,7 @@ CREATE TABLE IF NOT EXISTS attempt_phases (
     run_id TEXT NOT NULL,
     task_id TEXT NOT NULL,
     attempt INTEGER NOT NULL,
+    agent_id TEXT NOT NULL DEFAULT '',
     prepare_s REAL NOT NULL DEFAULT 0.0,
     worktree_s REAL NOT NULL DEFAULT 0.0,
     hydrate_s REAL NOT NULL DEFAULT 0.0,
@@ -384,6 +392,8 @@ _COLUMN_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     # M2 Wave 1: integration verification CAS generation + task author-family attribution.
     ("runs", "integration_verify_gen", "INTEGER NOT NULL DEFAULT 0"),
     ("tasks", "author_families_json", "TEXT NOT NULL DEFAULT '[]'"),
+    # M4 Wave 1A: native phase attribution on the existing v6 attempt_phases table.
+    ("attempt_phases", "agent_id", "TEXT NOT NULL DEFAULT ''"),
 )
 
 _RISK_RANK: dict[str, int] = {
@@ -1087,6 +1097,13 @@ class Ledger:
             row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
             if row is not None:
                 self._assert_run_project_root(row, norm_root)
+                # Preserve an existing objective; only fill it when it is still blank.
+                if objective.strip() and not str(row["objective"] or "").strip():
+                    conn.execute(
+                        "UPDATE runs SET objective = ?, updated_at = ? WHERE run_id = ?",
+                        (objective, now, run_id),
+                    )
+                    row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
                 return dict(row)
             self._assert_no_case_collision(conn, run_id)
             conn.execute(
@@ -1099,6 +1116,19 @@ class Ledger:
             )
             row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
             return dict(row)
+
+    def set_run_objective(self, run_id: str, objective: str, *, overwrite: bool = False) -> None:
+        """Bind a run-level objective, preserving a non-empty one unless `overwrite=True`."""
+        with self._tx(immediate=True) as conn:
+            row = conn.execute("SELECT objective FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+            if row is None:
+                raise KeyError(f"Run '{run_id}' not found")
+            if not overwrite and str(row["objective"] or "").strip():
+                return
+            conn.execute(
+                "UPDATE runs SET objective = ?, updated_at = ? WHERE run_id = ?",
+                (objective, utc_now_iso(), run_id),
+            )
 
     def get_run(self, run_id: str) -> dict[str, Any] | None:
         conn = self._connect()
@@ -2155,7 +2185,7 @@ class Ledger:
                     (result.task_id, result.attempt),
                 )
                 return False
-            if task["state"] in (TaskState.CANCELLED.value, TaskState.ACCEPTED.value):
+            if task["state"] in TERMINAL_TASK_STATES:
                 if slot_id:
                     conn.execute("DELETE FROM leases WHERE slot_id = ?", (slot_id,))
                 conn.execute(
@@ -2256,7 +2286,13 @@ class Ledger:
             )
             if phase_timings:
                 self.record_attempt_phases(
-                    result.run_id, result.task_id, result.attempt, phase_timings, _conn=conn, _now=now
+                    result.run_id,
+                    result.task_id,
+                    result.attempt,
+                    phase_timings,
+                    agent_id=result.observed.agent_id,
+                    _conn=conn,
+                    _now=now,
                 )
             if checks:
                 self.record_check_runs(
@@ -2310,8 +2346,10 @@ class Ledger:
             state = str(task["state"])
             group = (new_brief.competing_group or "").strip() if new_brief is not None else task["competing_group"]
             depends_on_json = json.dumps(new_brief.depends_on) if new_brief is not None else task["depends_on_json"]
-            if state == TaskState.CANCELLED.value:
-                raise ConflictError(f"Task '{task_id}' is cancelled; no further decisions are allowed.")
+            if state in TERMINAL_TASK_STATES:
+                raise ConflictError(
+                    f"Task '{task_id}' is in terminal state '{state}'; no further decisions are allowed."
+                )
             if decision == DecisionKind.ACCEPT:
                 # Check both memberships if this decision also changes the brief.
                 for candidate_group, deps in {(task["competing_group"], task["depends_on_json"]), (group, depends_on_json)}:
@@ -2365,6 +2403,17 @@ class Ledger:
             reset_integration = False
             if decision == DecisionKind.ACCEPT:
                 next_state = TaskState.ACCEPTED.value
+                conn.execute("DELETE FROM leases WHERE task_id = ?", (task_id,))
+                conn.execute("DELETE FROM scope_leases WHERE task_id = ?", (task_id,))
+            elif decision == DecisionKind.ACKNOWLEDGE_FINDINGS:
+                # A completed review/explore outcome: immutable, releases every lease, keeps integration proof.
+                next_state = TaskState.FINDINGS_LOGGED.value
+                conn.execute("DELETE FROM leases WHERE task_id = ?", (task_id,))
+                conn.execute("DELETE FROM scope_leases WHERE task_id = ?", (task_id,))
+            elif decision == DecisionKind.SUPERSEDE:
+                # A terminally replaced task: immutable, releases every lease, keeps integration proof.
+                next_state = TaskState.SUPERSEDED.value
+                conn.execute("DELETE FROM leases WHERE task_id = ?", (task_id,))
                 conn.execute("DELETE FROM scope_leases WHERE task_id = ?", (task_id,))
             elif decision == DecisionKind.CANCEL:
                 next_state = TaskState.CANCELLED.value
@@ -3538,6 +3587,7 @@ class Ledger:
         *,
         expected_upstream_commit: str | None = None,
         expected_integration_seq: int | None = None,
+        phase_timings: dict[str, Any] | AttemptPhaseTimings | None = None,
     ) -> dict[str, Any]:
         """Record a native subagent (`native:research|browser|self`) execution into the unified ledger.
 
@@ -3552,6 +3602,11 @@ class Ledger:
                 raise KeyError(f"Task '{result.task_id}' not found in run '{result.run_id}'")
             if not str(task["agent_id"]).startswith("native:"):
                 raise ConflictError("Only native subagent tasks can use report_submit")
+            if task["state"] in TERMINAL_TASK_STATES:
+                raise ConflictError(
+                    f"Task '{result.task_id}' is in terminal state '{task['state']}'; "
+                    "a late native result cannot overwrite it."
+                )
             if task["state"] not in (TaskState.PREPARED.value, TaskState.RUNNING.value):
                 raise ConflictError(
                     f"Task '{result.task_id}' is in state '{task['state']}'; "
@@ -3725,6 +3780,23 @@ class Ledger:
                     result_fixed.observed.reasoning_output_tokens,
                 ),
             )
+            native_timings: dict[str, Any] | AttemptPhaseTimings
+            if phase_timings is not None:
+                native_timings = phase_timings
+            elif result_fixed.observed.phase_timings:
+                native_timings = result_fixed.observed.phase_timings
+            else:
+                duration = float(result_fixed.observed.duration_s or 0.0)
+                native_timings = {"total_s": duration, "agent_exec_s": duration}
+            self.record_attempt_phases(
+                result_fixed.run_id,
+                result_fixed.task_id,
+                next_attempt,
+                native_timings,
+                agent_id=result_fixed.observed.agent_id,
+                _conn=conn,
+                _now=now,
+            )
             if task["role"] == TaskRole.VERIFY_REVIEW.value and result_fixed.state == TaskState.SUCCEEDED:
                 _record_review_finding_patterns_in_tx(conn, task_row=task, result=result_fixed, now=now)
             conn.execute("UPDATE runs SET updated_at = ? WHERE run_id = ?", (now, result.run_id))
@@ -3740,10 +3812,13 @@ class Ledger:
         attempt: int,
         timings: dict[str, Any] | AttemptPhaseTimings,
         *,
+        agent_id: str | None = None,
         _conn: sqlite3.Connection | None = None,
         _now: str | None = None,
     ) -> None:
         raw = timings.model_dump() if isinstance(timings, AttemptPhaseTimings) else dict(timings or {})
+        if agent_id is None:
+            agent_id = str(raw.get("agent_id") or "")
         now = _now or utc_now_iso()
         sec_vals = [float(raw.get(k, 0.0) or 0.0) for k in _PHASE_SECOND_KEYS]
         hit_vals = [1 if raw.get(k) else 0 for k in _PHASE_HIT_KEYS]
@@ -3751,13 +3826,14 @@ class Ledger:
             conn.execute(
                 """
                 INSERT INTO attempt_phases(
-                    run_id, task_id, attempt,
+                    run_id, task_id, attempt, agent_id,
                     prepare_s, worktree_s, hydrate_s, ttft_s, agent_exec_s,
                     checks_s, integration_s, total_s, dead_air_s,
                     process_warm_hit, session_resume_hit, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(task_id, attempt) DO UPDATE SET
                     run_id = excluded.run_id,
+                    agent_id = excluded.agent_id,
                     prepare_s = excluded.prepare_s,
                     worktree_s = excluded.worktree_s,
                     hydrate_s = excluded.hydrate_s,
@@ -3771,7 +3847,7 @@ class Ledger:
                     session_resume_hit = excluded.session_resume_hit,
                     created_at = excluded.created_at
                 """,
-                (run_id, task_id, int(attempt), *sec_vals, *hit_vals, now),
+                (run_id, task_id, int(attempt), agent_id, *sec_vals, *hit_vals, now),
             )
 
     def get_attempt_phases(self, task_id: str, attempt: int | None = None) -> list[dict[str, Any]]:
