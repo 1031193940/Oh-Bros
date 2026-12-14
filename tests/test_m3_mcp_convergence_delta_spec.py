@@ -436,6 +436,64 @@ def test_truncated_prior_full_review_requires_covered_pass(
         assert delta["error"] == "delta_rereview_ineligible"
 
 
+def _seed_multi_reviewer_round(
+    ledger: Ledger, paths, run_id: str, repo: Path, *, state_id: str, brief: TaskBrief,
+    order: list[str], pack_name: str, truncated: bool = True,
+    p0_p1_omitted_files: list[str] | None = None,
+) -> None:
+    pack = _prior_pack(paths, run_id, repo, state_id, brief, "value.py", name=pack_name,
+                       truncated=truncated, p0_p1_omitted_files=p0_p1_omitted_files)
+    for index, verdict in enumerate(order):
+        findings = [] if verdict == "pass" else [
+            {"severity": "high", "location": "value.py:1", "detail": "blocking finding"}
+        ]
+        _seed_review(ledger, repo, run_id, f"{pack_name}-{index}", state_id=state_id, pack=pack,
+                     base_commit=state_id.removeprefix("git:"), review_verdict=verdict,
+                     review_coverage_ok=True, findings=findings)
+
+
+@pytest.mark.parametrize("order", [["pass", "fail"], ["fail", "pass"]],
+                         ids=["pass-then-fail", "fail-then-pass"])
+def test_multi_reviewer_truncated_round_fails_closed(project, paths, monkeypatch, tmp_path, order):
+    """A failing peer on a truncated pack must fail the whole round, regardless of order."""
+    run_id = "m3s2c-multi-trunc-" + "-".join(order)
+    ledger = _db()
+    head, _ = _seed_integration(ledger, project, run_id)
+    integrated = next(task for task in ledger.list_tasks(run_id) if task.get("integrated"))
+    brief = TaskBrief.model_validate_json(integrated["brief_json"])
+    _seed_multi_reviewer_round(ledger, paths, run_id, project, state_id=f"git:{head}",
+                               brief=brief, order=order, pack_name="blind-multi.md",
+                               p0_p1_omitted_files=["value.py"])
+    assert mcp._prior_full_integration_review(run_id, ledger, paths) is None
+
+    new_head = _commit(project, {"value.py": "x = 1\ny = 2\n"})
+    monkeypatch.setattr(mcp, "_evaluate_release_gate", lambda *args, **kwargs: _gate(f"git:{new_head}"))
+    monkeypatch.setattr(mcp, "build_blind_review_pack", lambda run_id, **kwargs: _fake_pack(tmp_path))
+    auto = _prepare(project, run_id, "multi-trunc-auto", review_mode="auto")
+    assert auto["ok"] is True, auto
+    assert auto["review_pack_mode"] == "full"
+    delta = _prepare(project, run_id, "multi-trunc-delta", review_mode="delta")
+    assert delta["ok"] is False, delta
+    assert delta["error"] == "delta_rereview_ineligible"
+
+
+def test_disqualified_truncated_round_does_not_fall_back_to_eligible_earlier_round(project, paths):
+    run_id = "m3s2c-multi-trunc-fallback"
+    ledger = _db()
+    head, _ = _seed_integration(ledger, project, run_id)
+    integrated = next(task for task in ledger.list_tasks(run_id) if task.get("integrated"))
+    brief = TaskBrief.model_validate_json(integrated["brief_json"])
+    _seed_multi_reviewer_round(ledger, paths, run_id, project, state_id=f"git:{head}", brief=brief,
+                               order=["pass"], pack_name="blind-round1.md", truncated=False,
+                               p0_p1_omitted_files=[])
+    assert mcp._prior_full_integration_review(run_id, ledger, paths) is not None
+    second_head = _commit(project, {"value.py": "x = 1\ny = 2\n"})
+    _seed_multi_reviewer_round(ledger, paths, run_id, project, state_id=f"git:{second_head}",
+                               brief=brief, order=["pass", "fail"], pack_name="blind-round2.md",
+                               p0_p1_omitted_files=["value.py"])
+    assert mcp._prior_full_integration_review(run_id, ledger, paths) is None
+
+
 # (d) truncated review shard guidance.
 
 

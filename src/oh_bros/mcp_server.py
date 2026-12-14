@@ -1657,7 +1657,7 @@ def _prior_full_integration_review(
             if is_truncated and omitted_p0_p1:
                 verdict = str(observed.get("review_verdict") or "").strip().casefold()
                 if verdict != "pass" or observed.get("review_coverage_ok") is not True:
-                    continue
+                    return None
             round_state = state_id
             eligible.append({
                 "task": task,
