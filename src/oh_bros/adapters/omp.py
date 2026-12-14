@@ -82,6 +82,7 @@ def build_omp_env(
 class OmpAdapter(AccessAwareSessionStreamAdapter):
     agent_id = "omp"
     buffers_tool_start = False
+    supports_direct_read_only = True
 
     def build_env(
         self, *, agent: AgentRecord, effort: str | None = None, env_overrides: dict[str, str] | None = None,

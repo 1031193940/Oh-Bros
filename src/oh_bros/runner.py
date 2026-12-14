@@ -49,7 +49,7 @@ from typing import Any
 from oh_bros.adapters.base import NormalizedEvent, apply_safe_env_overrides
 from oh_bros.adapters.codex import _codex_home
 from oh_bros.adapters.generic_cli import GenericCLIAdapter
-from oh_bros.adapters.registry import get_adapter
+from oh_bros.adapters.registry import adapter_declares_direct_read_only, get_adapter
 from oh_bros.contracts import (
     AccessMode,
     AcceptanceCriterion,
@@ -1199,26 +1199,29 @@ def _ensure_run_baseline_snapshot(
 
 
 def _adapter_supports_direct_read_only(agent: AgentRecord, paths: OhBrosPaths) -> tuple[bool, str]:
-    """True when the CLI adapter enforces read-only mode without needing an isolated directory copy.
+    """True when the resolved CLI adapter enforces read-only mode without an isolated directory copy.
 
-    Built-in adapters (`claude-code`, `codex`, `deepseek-harness`, `cursor-agent`) enforce native read-only
-    sandboxes. Custom `generic_cli` agents qualify only when `read_only_args` is explicitly declared
-    in `custom_agents.yaml`; unsandboxed custom CLIs fall back to the budget-guarded snapshot path.
+    Capability is declared by the adapter instance (`supports_direct_read_only`), including custom
+    aliases that wrap a built-in adapter. Custom `generic_cli` agents qualify only when
+    `read_only_args` is a non-empty list; unsandboxed custom CLIs stay fail-closed.
     """
     kind = str(agent.adapter or agent.agent_id)
-    if kind in ("claude-code", "codex", "deepseek-harness", "cursor-agent"):
-        return True, f"builtin_readonly_sandbox:{kind}"
-    custom_cfg = load_yaml_file(paths.config_dir / "custom_agents.yaml")
-    agents_map = custom_cfg.get("agents", {})
-    entry = agents_map.get(agent.agent_id) if isinstance(agents_map, dict) else None
-    if isinstance(entry, dict):
-        entry_adapter = entry.get("adapter")
-        if isinstance(entry_adapter, str) and entry_adapter in ("claude-code", "codex", "deepseek-harness"):
-            return True, f"custom_builtin_readonly_sandbox:{entry_adapter}"
-        if isinstance(entry.get("read_only_args"), list) and len(entry["read_only_args"]) > 0:
+    try:
+        adapter = get_adapter(
+            agent.agent_id, paths=paths, **_supported_kwargs(get_adapter, adapter_kind=agent.adapter),
+        )
+    except KeyError:
+        return False, f"unsupported_adapter:{kind}"
+    if isinstance(adapter, GenericCLIAdapter):
+        if adapter_declares_direct_read_only(adapter):
             return True, "generic_cli_explicit_read_only_args"
         return False, "generic_cli_without_read_only_args"
-    return False, f"unsupported_adapter:{kind}"
+    adapter_id = str(getattr(adapter, "agent_id", "") or "")
+    if not adapter_declares_direct_read_only(adapter):
+        return False, f"unsupported_adapter:{kind}"
+    if kind == adapter_id:
+        return True, f"builtin_readonly_sandbox:{adapter_id}"
+    return True, f"custom_builtin_readonly_sandbox:{adapter_id}"
 
 
 def _expand_dependency_ancestors(
@@ -4811,13 +4814,18 @@ def _run_claimed_attempt(
         tool_budget_detail = ""
         sandbox_aborted = False
         sandbox_signature = ""
-        blocked = kimi_project_config_preflight(ws.work_dir, paths=paths, agent_id=adapter_kind)
+        preflight_kind = (
+            adapter_kind
+            if isinstance(adapter, GenericCLIAdapter)
+            else str(getattr(adapter, "agent_id", "") or adapter_kind)
+        )
+        blocked = kimi_project_config_preflight(ws.work_dir, paths=paths, agent_id=preflight_kind)
         if blocked:
             return reject_invocation(*blocked)
-        blocked = omp_project_config_preflight(ws.work_dir, paths=paths, agent_id=adapter_kind)
+        blocked = omp_project_config_preflight(ws.work_dir, paths=paths, agent_id=preflight_kind)
         if blocked:
             return reject_invocation(*blocked)
-        blocked = cursor_agent_project_config_preflight(ws.work_dir, paths=paths, agent_id=adapter_kind)
+        blocked = cursor_agent_project_config_preflight(ws.work_dir, paths=paths, agent_id=preflight_kind)
         if blocked:
             return reject_invocation(*blocked)
         if (
@@ -5656,7 +5664,8 @@ def _run_claimed_attempt(
         else:
             final_text = adapter.extract_final_text(
                 events=events,
-                stdout_text=stdout_text if adapter_kind == "kimi-code" else "",
+                # Generic CLI reports are plain stdout; withholding it drops the worker markdown.
+                stdout_text=stdout_text if adapter_kind == "kimi-code" or isinstance(adapter, GenericCLIAdapter) else "",
                 last_message_file=last_message_file,
             )
         assistant_text = final_text

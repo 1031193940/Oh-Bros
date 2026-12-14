@@ -278,6 +278,7 @@ def _write_agent_file(attempt_dir: Path, access: AccessMode, *, block_shell: boo
 class KimiCodeAdapter(AccessAwareSessionStreamAdapter):
     agent_id = "kimi-code"
     buffers_tool_start = True
+    supports_direct_read_only = True
 
     def build_env(
         self,

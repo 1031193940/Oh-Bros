@@ -357,6 +357,7 @@ def _tool_name(obj: dict[str, Any]) -> str:
 
 class DeepSeekHarnessAdapter:
     agent_id = "deepseek-harness"
+    supports_direct_read_only = True
 
     def build_invocation(
         self,

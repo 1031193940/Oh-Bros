@@ -33,6 +33,11 @@ def _custom_config(agent_id: str, paths: OhBrosPaths | None) -> dict[str, Any] |
     return config if isinstance(config, dict) else None
 
 
+def adapter_declares_direct_read_only(adapter: SessionStreamAdapter) -> bool:
+    """Fail closed unless the resolved adapter explicitly declares the capability."""
+    return bool(getattr(adapter, "supports_direct_read_only", False))
+
+
 def get_adapter(
     agent_id: str, paths: OhBrosPaths | None = None, adapter_kind: str | None = None,
 ) -> SessionStreamAdapter:

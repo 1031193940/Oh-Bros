@@ -108,6 +108,7 @@ def _windows_sandbox_drift_reason(codex_home: Path, desired_ports: set[int]) -> 
 
 class CodexAdapter:
     agent_id = "codex"
+    supports_direct_read_only = True
 
     def build_invocation(
         self,

@@ -203,6 +203,7 @@ def resolve_grok_model(model: str | None, default_model: str | None) -> str:
 class CursorAgentAdapter(AccessAwareSessionStreamAdapter):
     agent_id = "cursor-agent"
     buffers_tool_start = False
+    supports_direct_read_only = True
 
     def build_invocation(
         self, *, agent: AgentRecord, brief: TaskBrief, prompt_text: str, cwd: Path, attempt_dir: Path,

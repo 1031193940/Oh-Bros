@@ -146,6 +146,8 @@ class _InvocationArgs(TypedDict):
 
 class SessionStreamAdapter(Protocol):
     agent_id: str
+    # Declared by each adapter; runner must query this instead of hardcoding adapter names.
+    supports_direct_read_only: bool
 
     def build_invocation(self, **kwargs: Unpack[_InvocationArgs]) -> InvocationSpec: ...
 

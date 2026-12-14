@@ -43,6 +43,9 @@ class GenericCLIAdapter:
         self.agent_id = agent_id
         self.config = config
         self.buffers_tool_start: bool = bool(config.get("buffers_tool_start", False))
+        raw_ro_args = config.get("read_only_args")
+        # Unsandboxed generic CLIs stay fail-closed unless `read_only_args` is a non-empty list.
+        self.supports_direct_read_only = isinstance(raw_ro_args, list) and len(raw_ro_args) > 0
 
     def _resolve_effort(self, effort: str | None, agent: AgentRecord) -> tuple[str | None, list[str]]:
         """Map the requested effort onto a declared CLI value, clamping or omitting when unsupported."""
