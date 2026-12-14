@@ -409,6 +409,31 @@ class AttemptPhaseTimings(BaseModel):
     pool_miss_reason: str = ""
 
 
+class ToolBudgetObservation(BaseModel):
+    """Backward-compatible tool-budget telemetry attached to an observed report."""
+
+    mode: str = "legacy"
+    source: str = "role"
+    base_limit: int = 0
+    step_limit: int = 0
+    raw_limit: int = 0
+    raw_calls: int = 0
+    work_quarters: int = 0
+    complexity_score: int = 0
+    repo_scale: str = "auto"
+    context_coverage: str = "full"
+    enforcement: str = "live"
+    soft_reached: bool = False
+    live_aborted: bool = False
+    abort_reason: str | None = None
+    shadow_would_abort_at: str | None = None
+    discarded_round_calls: int = 0
+    wrapup_attempted: bool = False
+    wrapup_completed: bool = False
+    wrapup_tool_calls: int = 0
+    requires_budget_decision: bool = False
+
+
 class ObservedReport(BaseModel):
     agent_id: str
     family: str
@@ -427,6 +452,7 @@ class ObservedReport(BaseModel):
     failure_detail: str = ""
     tool_degraded: bool = False
     tool_use_count: int = 0
+    tool_budget: ToolBudgetObservation | None = None
     diff_files: list[str] = Field(default_factory=list)
     untracked_files: list[str] = Field(default_factory=list)
     added_lines: int = 0

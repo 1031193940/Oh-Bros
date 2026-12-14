@@ -39,6 +39,7 @@ from oh_bros.contracts import AccessMode
 from oh_bros.execution.liveness import sample_process_tree
 from oh_bros.execution.process_tree import ManagedProcess, spawn_managed_process
 from oh_bros.execution.sandbox_policy import SANDBOX_NATIVE, SANDBOX_WORKTREE_UNCONFINED
+from oh_bros.execution.tool_budget import FILE_INSPECTION_TOOLS as _FILE_INSPECTION_TOOLS, ToolBudgetTracker
 from oh_bros.quality.selfcheck_portal import SELFCHECK_REQUEST_NAME, SELFCHECK_RESULT_NAME
 from oh_bros.ui.live_state import LiveActivityTracker
 from oh_bros.workspace.isolation import is_reparse_or_symlink
@@ -85,7 +86,6 @@ _TTFT_SESSION_UPDATES = frozenset({
     "tool_call_update",
     "usage_update",
 })
-_FILE_INSPECTION_TOOLS = frozenset({"read", "grep", "glob"})
 _CONTENT_PATH_RE = re.compile(
     r"^\s*(?:writing|editing|reading|modifying|creating|deleting|removing|listing|searching)"
     r"\s+(?:(?:to|in|from)\s+)?(?:file\s+)?[`'\"]?([^\r\n`'\"]+?)[`'\"]?\s*$",
@@ -983,6 +983,9 @@ class ACPTurnResult:
     first_event_ts: float | None = None
     process_warm_hit: bool = False
     session_resume_hit: bool = False
+    tool_budget_aborted: bool = False
+    tool_budget_reason: str | None = None
+    tool_budget_detail: str = ""
 
 
 class ACPClientSession:
@@ -1007,6 +1010,7 @@ class ACPClientSession:
         dispatched_state: dict[str, bool] | None = None,
         strict_config: bool = True,
         on_poll_tick: Callable[[], None] | None = None,
+        budget_tracker: ToolBudgetTracker | None = None,
     ) -> None:
         self._binary = binary
         self._work_dir = work_dir
@@ -1025,6 +1029,7 @@ class ACPClientSession:
         self._dispatched_state = dispatched_state
         self._strict_config = strict_config
         self._on_poll_tick = on_poll_tick
+        self._budget_tracker = budget_tracker
 
         self._mp: ManagedProcess | None = None
         self._stdin_pipe: IO[bytes] | None = None
@@ -1084,6 +1089,10 @@ class ACPClientSession:
         self._context_size: int | None = None
         self._first_event_ts: float | None = None
         self._eof_seen = False
+        self._tool_budget_aborted = False
+        self._tool_budget_reason: str | None = None
+        self._tool_budget_detail = ""
+        self._budget_cancelling = False
 
     def _next_request_id(self) -> int:
         req_id = self._next_id
@@ -1431,7 +1440,8 @@ class ACPClientSession:
         options = params.get("options") if isinstance(params, dict) else None
 
         sid_ok = bool(self._session_id) and req_sid == self._session_id
-        if force_cancel or not self._turn_active or not sid_ok:
+        active_sid_ok = (not force_cancel) and self._turn_active and sid_ok
+        if not active_sid_ok:
             result = _build_permission_result(False, options, cancelled=True)
             self._write_event_json({
                 "type": "acp.permission",
@@ -1439,6 +1449,32 @@ class ACPClientSession:
                 "kind": raw_tool_call.get("kind") if isinstance(raw_tool_call, dict) else None,
                 "allowed": False,
                 "cancelled": True,
+            })
+            if req_id is not None:
+                self._send_packet({"jsonrpc": "2.0", "id": req_id, "result": result})
+            return
+
+        tracker = self._budget_tracker
+        budget_deny = self._tool_budget_aborted or (
+            tracker is not None and tracker.should_deny_new_permission()
+        )
+        if budget_deny:
+            if tracker is not None and tracker.deny_all_tools:
+                tracker.mark_live_abort("wrapup_tool_violation")
+                self._tool_budget_aborted = True
+                self._tool_budget_reason = "wrapup_tool_violation"
+                self._tool_budget_detail = tracker.format_abort_detail(tracker.role or "worker")
+            elif tracker is not None and tracker.is_draining():
+                tracker.mark_live_abort("tool_started_while_draining")
+                self._tool_budget_aborted = True
+                self._tool_budget_reason = "tool_started_while_draining"
+                self._tool_budget_detail = tracker.format_abort_detail(tracker.role or "worker")
+            result = _build_permission_result(False, options, cancelled=False)
+            self._write_event_json({
+                "type": "acp.permission",
+                "tool": raw_tool_call.get("title") if isinstance(raw_tool_call, dict) else None,
+                "kind": raw_tool_call.get("kind") if isinstance(raw_tool_call, dict) else None,
+                "allowed": False,
             })
             if req_id is not None:
                 self._send_packet({"jsonrpc": "2.0", "id": req_id, "result": result})
@@ -1524,6 +1560,7 @@ class ACPClientSession:
             self._write_event_json({"type": "acp.update", "sessionUpdate": update_type, "update": update})
             self._events.append(ev)
             self._tracker.record_event(ev)
+            self._observe_budget_event(ev)
             with self._wd_lock:
                 self._watchdog.mark_event(event_type="thinking_delta")
             return
@@ -1544,6 +1581,7 @@ class ACPClientSession:
             self._write_event_json({"type": "acp.update", "sessionUpdate": update_type, "update": update})
             self._events.append(ev)
             self._tracker.record_event(ev)
+            self._observe_budget_event(ev)
             with self._wd_lock:
                 self._watchdog.mark_event(event_type="message")
             return
@@ -1554,7 +1592,8 @@ class ACPClientSession:
             self._cache_tool_call(call_id, update)
             raw_name = update.get("title") or update.get("name") or update.get("kind")
             tool_name = str(raw_name) if raw_name is not None else None
-            if call_id is None or call_id not in self._seen_tool_ids:
+            first_count = call_id is None or call_id not in self._seen_tool_ids
+            if first_count:
                 self._tool_use_count += 1
                 if call_id is not None:
                     self._seen_tool_ids.add(call_id)
@@ -1565,6 +1604,8 @@ class ACPClientSession:
             self._write_event_json({"type": "acp.update", "sessionUpdate": update_type, "update": update})
             self._events.append(ev)
             self._tracker.record_event(ev, tool_name_fallback=self._tool_calls.get(call_id or ""))
+            if first_count:
+                self._observe_budget_event(ev)
             with self._wd_lock:
                 self._watchdog.mark_event(event_type="tool_start", call_id=call_id)
             return
@@ -1601,6 +1642,7 @@ class ACPClientSession:
                 self._write_event_json({"type": "acp.update", "sessionUpdate": update_type, "update": update})
                 self._events.append(ev)
                 self._tracker.record_event(ev, tool_name_fallback=self._tool_calls.get(call_id or ""))
+                self._observe_budget_event(ev)
                 with self._wd_lock:
                     self._watchdog.mark_event(event_type="tool_end", call_id=call_id)
             else:
@@ -1699,7 +1741,8 @@ class ACPClientSession:
         """Wait for JSON-RPC response matching `req_id`.
 
         Returns `(response_dict | None, status)` where status is one of:
-        `"ok"`, `"eof"`, `"timeout"`, `"watchdog:<reason>"`, `"lease_lost"`, `"stdin_backpressured"`.
+        `"ok"`, `"eof"`, `"timeout"`, `"watchdog:<reason>"`, `"lease_lost"`, `"stdin_backpressured"`,
+        `"tool_budget"`.
         """
         effective_timeout = max(0.0, timeout_s)
         if enforce_watchdog_deadline:
@@ -1746,6 +1789,28 @@ class ACPClientSession:
                                 self._tracker.update_liveness(diag)
                     else:
                         last_sample_at = None
+                if not self._budget_cancelling:
+                    if self._tool_budget_aborted:
+                        return None, "tool_budget"
+                    budget_tracker = self._budget_tracker
+                    if budget_tracker is not None:
+                        started_at = getattr(self._watchdog, "started_at", None)
+                        elapsed_s = (
+                            max(0.0, time.monotonic() - float(started_at))
+                            if isinstance(started_at, (int, float))
+                            else 0.0
+                        )
+                        decision = budget_tracker.evaluate(
+                            elapsed_s=elapsed_s,
+                            remaining_wall_s=self._remaining_task_budget_s(),
+                        )
+                        if decision.should_abort:
+                            self._tool_budget_aborted = True
+                            self._tool_budget_reason = decision.reason
+                            self._tool_budget_detail = budget_tracker.format_abort_detail(
+                                budget_tracker.role or "worker"
+                            )
+                            return None, "tool_budget"
                 with self._wd_lock:
                     hit, reason = self._watchdog.check()
                 if hit:
@@ -1883,6 +1948,16 @@ class ACPClientSession:
         self._context_used = None
         self._context_size = None
         self._first_event_ts = None
+        self._tool_budget_aborted = False
+        self._tool_budget_reason = None
+        self._tool_budget_detail = ""
+        self._budget_cancelling = False
+
+    def _observe_budget_event(self, ev: NormalizedEvent) -> None:
+        tracker = self._budget_tracker
+        if tracker is None:
+            return
+        tracker.observe_frame([ev], adapter_kind="kimi-code", buffers_tool_start=False)
 
     def is_transport_alive(self) -> bool:
         """True iff the underlying ACP child process and stdio transport are open, live, and clean."""
@@ -1920,6 +1995,7 @@ class ACPClientSession:
         dispatched_state: dict[str, bool] | None = None,
         strict_config: bool | None = None,
         on_poll_tick: Callable[[], None] | None = None,
+        budget_tracker: ToolBudgetTracker | None = None,
     ) -> None:
         """Rebind all attempt-scoped handles/state and rotate log files before reusing a warm transport."""
         self._arm_idle_eof_callback(None)
@@ -1938,10 +2014,15 @@ class ACPClientSession:
             if strict_config is not None:
                 self._strict_config = strict_config
             self._on_poll_tick = on_poll_tick
+            self._budget_tracker = budget_tracker
             self._rebound_at_ns = self._next_io_ns()
         self._last_error_result = None
         self._session_id = None
         self._session_resume_hit = False
+        self._tool_budget_aborted = False
+        self._tool_budget_reason = None
+        self._tool_budget_detail = ""
+        self._budget_cancelling = False
         self._reset_turn_state()
 
         # Drain stray unsolicited messages that arrived while idle in the pool.
@@ -2366,6 +2447,106 @@ class ACPClientSession:
                 poll_watchdog=True,
             )
             self._turn_active = False
+            if status == "tool_budget":
+                self._budget_cancelling = True
+                self._tool_budget_aborted = True
+                self._transport_dirty = True
+                result_sid = self._session_id
+                if not self._is_stdin_backpressured():
+                    self._send_packet({
+                        "jsonrpc": "2.0",
+                        "method": "session/cancel",
+                        "params": {"sessionId": self._session_id},
+                    })
+                    cancel_resp, cancel_status = self._wait_rpc_response(
+                        prompt_req_id,
+                        timeout_s=_CANCEL_GRACE_S,
+                        track_turn=True,
+                        force_cancel_perms=True,
+                        poll_watchdog=False,
+                        enforce_watchdog_deadline=False,
+                        ignore_lease_lost=True,
+                        abort_on_stdin_backpressure=True,
+                    )
+                    # The cancelled turn may still bill tokens in its grace response; preserve
+                    # usage without ever clearing the locked tool-budget abort classification.
+                    if cancel_status == "ok" and isinstance(cancel_resp, dict):
+                        cancel_result = cancel_resp.get("result")
+                        if isinstance(cancel_result, dict):
+                            cancel_usage = cancel_result.get("usage")
+                            if isinstance(cancel_usage, dict):
+                                cancel_in = _extract_int_usage(
+                                    cancel_usage, "inputTokens", "input_tokens"
+                                )
+                                cancel_out = _extract_int_usage(
+                                    cancel_usage, "outputTokens", "output_tokens"
+                                )
+                                cancel_cost = _extract_float_usage(
+                                    cancel_usage, "costUsd", "cost_usd"
+                                )
+                                if cancel_in is not None:
+                                    self._input_tokens = cancel_in
+                                if cancel_out is not None:
+                                    self._output_tokens = cancel_out
+                                if cancel_cost is not None:
+                                    self._cost_usd = cancel_cost
+                if result_sid:
+                    mp = self._mp
+                    if (
+                        mp is not None
+                        and not self._eof_seen
+                        and not self._stdout_eof.is_set()
+                        and not self._stdin_closed.is_set()
+                        and not self._is_stdin_backpressured()
+                        and mp.poll() is None
+                    ):
+                        close_resp, close_status = self._call_rpc(
+                            "session/close",
+                            {"sessionId": result_sid},
+                            timeout_s=_CLOSE_GRACE_S,
+                            track_turn=False,
+                            force_cancel_perms=True,
+                            enforce_watchdog_deadline=False,
+                            ignore_lease_lost=True,
+                            abort_on_stdin_backpressure=True,
+                        )
+                        resp_result = close_resp.get("result") if isinstance(close_resp, dict) else None
+                        if (
+                            close_status != "ok"
+                            or not isinstance(close_resp, dict)
+                            or "error" in close_resp
+                            or "result" not in close_resp
+                            or (isinstance(resp_result, dict) and resp_result.get("ok") is False)
+                        ):
+                            self._transport_dirty = True
+                    else:
+                        self._transport_dirty = True
+                self._session_id = None
+                polled_exit = self._mp.poll() if self._mp is not None else None
+                return ACPTurnResult(
+                    fallback_to_cli=False,
+                    session_id=result_sid,
+                    final_text="".join(self._message_chunks).strip(),
+                    events=list(self._events),
+                    event_errors=list(self._event_errors),
+                    tool_outputs=list(self._tool_outputs),
+                    stderr_chunks=self._snapshot_stderr_chunks(),
+                    tool_use_count=self._tool_use_count,
+                    exit_code=polled_exit if polled_exit is not None else 137,
+                    timed_out_reason="",
+                    stop_reason=stop_reason,
+                    input_tokens=self._input_tokens,
+                    output_tokens=self._output_tokens,
+                    cost_usd=self._cost_usd,
+                    context_used=self._context_used,
+                    context_size=self._context_size,
+                    first_event_ts=self._first_event_ts,
+                    process_warm_hit=bool(process_warm_hit),
+                    session_resume_hit=bool(self._session_resume_hit),
+                    tool_budget_aborted=True,
+                    tool_budget_reason=self._tool_budget_reason,
+                    tool_budget_detail=self._tool_budget_detail,
+                )
             if status.startswith("watchdog:") or status == "lease_lost":
                 if status.startswith("watchdog:"):
                     timed_out_reason = status.split(":", 1)[1]
@@ -3307,6 +3488,17 @@ def close_default_acp_transport_pool() -> None:
 atexit.register(close_default_acp_transport_pool)
 
 
+def _callable_supported_kwargs(func: Any, **candidates: Any) -> dict[str, Any]:
+    """Keep only keyword arguments `func` accepts (all of them if it takes `**kwargs`)."""
+    try:
+        params = inspect.signature(func).parameters
+    except (TypeError, ValueError):
+        return dict(candidates)
+    if any(param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()):
+        return dict(candidates)
+    return {key: value for key, value in candidates.items() if key in params}
+
+
 def _supports_pooled_lifecycle(session: Any) -> bool:
     required = (
         "open_transport",
@@ -3344,10 +3536,12 @@ def run_acp_turn(
     on_poll_tick: Callable[[], None] | None = None,
     transport_pool: ACPTransportPool | None = None,
     use_pool: bool = True,
+    budget_tracker: ToolBudgetTracker | None = None,
 ) -> ACPTurnResult:
     """Execute one real-time streaming ACP turn, reusing warm pooled transports by default."""
 
     env_snapshot = dict(env) if env is not None else {}
+    session_budget_kwargs = _callable_supported_kwargs(ACPClientSession, budget_tracker=budget_tracker)
 
     def _make_session() -> ACPClientSession:
         if ACPClientSession is _REAL_ACP_CLIENT_SESSION:
@@ -3368,6 +3562,7 @@ def run_acp_turn(
                 dispatched_state=dispatched_state,
                 strict_config=strict_config,
                 on_poll_tick=on_poll_tick,
+                **session_budget_kwargs,
             )
         return ACPClientSession(
             binary=binary,
@@ -3385,6 +3580,7 @@ def run_acp_turn(
             lease_lost=lease_lost,
             dispatched_state=dispatched_state,
             on_poll_tick=on_poll_tick,
+            **session_budget_kwargs,
         )
 
     # Compatibility guard: never pool monkeypatched fake/mock sessions in the process-wide default pool.
@@ -3452,6 +3648,7 @@ def run_acp_turn(
                     dispatched_state=dispatched_state,
                     strict_config=strict_config,
                     on_poll_tick=on_poll_tick,
+                    **_callable_supported_kwargs(session.rebind_attempt, budget_tracker=budget_tracker),
                 )
                 if not session.is_transport_alive():
                     warm_hit = False
@@ -3483,6 +3680,7 @@ def run_acp_turn(
                 and not result.timed_out_reason
                 and not result.event_errors
                 and not lease_lost.is_set()
+                and not result.tool_budget_aborted
             )
             if not turn_clean:
                 force_kill = True
