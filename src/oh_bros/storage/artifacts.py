@@ -49,6 +49,48 @@ _PRESERVED_REF_KEYS = (
 )
 
 
+_SENSITIVE_SUFFIXES = (".sqlite", ".sqlite-wal", ".sqlite-shm", ".sqlite-journal", ".db", ".db-wal", ".db-shm", ".db-journal")
+_SENSITIVE_NAMES = frozenset(
+    {
+        "oh_bros.db",
+        "oh_bros.db-wal",
+        "oh_bros.db-shm",
+        "oh-bros.sqlite",
+        "oh-bros.sqlite-wal",
+        "oh-bros.sqlite-shm",
+        "dsh_overlay.yml",
+        "dsh_probe_overlay.yml",
+        "dsh_calibrate_overlay.yml",
+    }
+)
+
+
+def is_sensitive_artifact(target: Path) -> bool:
+    name = target.name.lower()
+    if name in _SENSITIVE_NAMES or name.endswith(_SENSITIVE_SUFFIXES):
+        return True
+    return "overlay" in name and name.endswith((".yml", ".yaml"))
+
+
+_SECRET_SNAPSHOT_DIRS = ("baseline_snapshot", "rollback_backup")
+
+
+def is_secret_bearing_artifact(target: Path, runs_root: Path) -> bool:
+    """Project-copy directories may hold raw user files; `.env*`/`.envrc` are never readable anywhere."""
+    if target.name.lower().startswith(".env"):
+        return True
+    try:
+        parts = [p.lower() for p in target.relative_to(runs_root).parts]
+    except ValueError:
+        return True
+    # `.baseline_snapshot.<pid>.<rand>.tmp` staging dirs are covered too.
+    return any(
+        part == d or (part.startswith(f".{d}.") and part.endswith(".tmp"))
+        for part in parts
+        for d in _SECRET_SNAPSHOT_DIRS
+    )
+
+
 def _unique_tmp(path: Path) -> Path:
     return path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
 

@@ -31,7 +31,7 @@ from pydantic import ValidationError
 
 from oh_bros import __version__
 from oh_bros import audit as audit_module
-from oh_bros import setup_cmd
+from oh_bros import setup_cmd, task_ops
 from oh_bros.adapters.base import ADAPTER_AUTH_ENV_KEYS, apply_safe_env_overrides, env_override_has_value, is_auth_env_key, is_identity_env_key
 from oh_bros.contracts import (
     AccessMode, AgentRecord, AuthState, BreakerState, CredentialStatus, ExecutorKind, FailureKind, HealthLevel, ModelOption, RiskLevel, TaskBrief,
@@ -51,7 +51,7 @@ from oh_bros.routing.policy import ROUTING_PRESETS, RoutingPolicy, _PreferencesL
 from oh_bros.routing.router import Router
 from oh_bros.runner import _file_mutex
 from oh_bros.setup_cmd import _agent_is_usable, run_doctor
-from oh_bros.storage.artifacts import write_bytes_atomic, write_text_atomic
+from oh_bros.storage.artifacts import is_secret_bearing_artifact, is_sensitive_artifact, write_bytes_atomic, write_text_atomic
 from oh_bros.storage.mission_view import compact_ratchet_events, compute_task_risk_meta
 from oh_bros.storage.sqlite_ledger import Ledger, normalize_project_root
 from oh_bros.storage.live_state import read_live_events, read_live_state
@@ -137,13 +137,6 @@ def clear_worktree_summary_cache() -> None:
     with _WORKTREE_CACHE_LOCK:
         _WORKTREE_ROOTS_CACHE.clear()
         _WORKTREE_SUMMARY_CACHE.clear()
-
-
-def _core() -> Any:
-    """Lazy import: `oh_bros.mcp_server` registers this module's tools at import time (avoid a cycle)."""
-    from oh_bros import mcp_server
-
-    return mcp_server
 
 
 def _val(value: Any) -> Any:
@@ -653,7 +646,6 @@ def simulate_routes(
     router: Router, records: list[AgentRecord], paths: OhBrosPaths | None = None,
 ) -> list[dict[str, Any]]:
     """Route a medium-risk probe brief for every role (doctor semantics: `verify_review` excludes host family)."""
-    core = _core()
     host_family = resolve_host_native_family(paths)[0]
     routes: list[dict[str, Any]] = []
     for role in TaskRole:
@@ -672,7 +664,7 @@ def simulate_routes(
             continue
         entry["degraded"] = decision.degraded_reason
         if decision.selected_agent is not None:
-            meta = core._route_meta(decision)
+            meta = task_ops._route_meta(decision)
             entry.update(ok=True, agent_id=decision.selected_agent.agent_id, family=meta["family"],
                          executor=_val(decision.selected_agent.executor), model=decision.selected_model,
                          effort=decision.selected_effort, tier=meta["tier"], provider_channel=meta["channel"],
@@ -954,8 +946,7 @@ def _agent_status_summary(r: AgentRecord, *, options: list[ModelOption], write_s
 
 def agent_view(view: _View, r: AgentRecord, *, policy: RoutingPolicy, prefs: dict[str, Any], router: Router | None,
                breakers: list[Any], disabled: set[str]) -> dict[str, Any]:
-    core = _core()
-    options = core._routable_options(router, r, prefs)
+    options = task_ops.routable_options(router, r, prefs)
     open_keys = {b.key for b in breakers if b.state == BreakerState.OPEN}
     exempt = policy.is_native_tier_exempt(r.agent_id, r.executor)
     floor = _TIERS.index(_val(policy.min_tier))
@@ -981,9 +972,9 @@ def agent_view(view: _View, r: AgentRecord, *, policy: RoutingPolicy, prefs: dic
         "sandbox_mode": write_sandbox,
         "capabilities": list(r.capabilities),
         "efforts": list(r.efforts),
-        "channels": core._channel_health(r, open_keys, options),
+        "channels": task_ops.channel_health(r, open_keys, options, usable=_agent_is_usable(r)),
         "tiers": tiers,
-        "probes": {mode: {"passed": p.passed, "status": core._compact_probe(p), "sandbox_mode": p.sandbox_mode,
+        "probes": {mode: {"passed": p.passed, "status": task_ops.compact_probe(p), "sandbox_mode": p.sandbox_mode,
                           "reason": p.reason, "remediation": p.remediation} for mode, p in r.mode_probes.items()},
         "breakers": _agent_breakers(r, channels, breakers),
         "status_summary": _agent_status_summary(r, options=options, write_sandbox=write_sandbox, breakers=breakers, disabled=disabled,
@@ -1556,7 +1547,7 @@ def build_snapshot(run_id: str | None = None, project_root: str | None = None, *
     wanted: str | None = None
     if run_id is not None and str(run_id).strip():
         try:
-            wanted = _core()._validated_run_id(str(run_id).strip(), paths)
+            wanted = task_ops._validated_run_id(str(run_id).strip(), paths)
         except (ValueError, TypeError) as exc:
             return {"ok": False, "error": str(exc)}
 
@@ -1694,7 +1685,6 @@ def _utf8_cut(raw: bytes) -> bytes:
 
 def read_page(ref: Any, runs_dir: Path, offset: int, limit: int) -> dict[str, Any]:
     """Bounded artifact page with `oh_bros_artifact` containment / sensitive-file rules."""
-    core = _core()
     page: dict[str, Any] = {"text": "", "offset": max(0, offset), "total_bytes": 0, "has_more": False}
     try:
         target = Path(str(ref)).expanduser().resolve()
@@ -1703,7 +1693,7 @@ def read_page(ref: Any, runs_dir: Path, offset: int, limit: int) -> dict[str, An
         return {**page, "error": "Access denied: invalid artifact path."}
     if runs_root not in target.parents:
         return {**page, "error": "Access denied: artifact path must reside inside the Oh-Bros runs directory."}
-    if core._is_sensitive_artifact(target) or core._is_secret_bearing_artifact(target, runs_root):
+    if is_sensitive_artifact(target) or is_secret_bearing_artifact(target, runs_root):
         return {**page, "error": "Access denied: ledger databases, overlays, snapshots and secrets are not readable."}
     try:
         if not target.is_file():
@@ -1750,7 +1740,7 @@ def task_detail(run_id: str, task_id: str, since_seq: int = 0, include_diff: boo
                 paths: OhBrosPaths | None = None) -> dict[str, Any]:
     paths = _paths(paths)
     try:
-        run_id = _core()._validated_run_id(run_id, paths)
+        run_id = task_ops._validated_run_id(run_id, paths)
         since, offset, limit = int(since_seq or 0), int(diff_offset or 0), int(diff_limit or 32768)
     except (ValueError, TypeError) as exc:
         return {"ok": False, "error": str(exc)}
@@ -1842,11 +1832,11 @@ def _parse_tool_json(raw: str) -> dict[str, Any]:
 
 def task_decide(run_id: str, task_id: str, revision: int, decision: str, feedback: str = "",
                 reroute_agent: str | None = None, escalate_tier: bool = False, rework_reason: str = "",
-                override_reason: str = "") -> dict[str, Any]:
-    return _parse_tool_json(_core().oh_bros_decide(
+                override_reason: str = "", *, paths: OhBrosPaths | None = None) -> dict[str, Any]:
+    return _parse_tool_json(task_ops.decide_task_operation(
         run_id=run_id, task_id=task_id, revision=revision, decision=decision, feedback=feedback or "",
         reroute_agent=reroute_agent or "auto", rework_reason=rework_reason or "", escalate_tier=bool(escalate_tier),
-        override_reason=override_reason or "",
+        override_reason=override_reason or "", paths=paths, _resolve_paths=resolve_paths,
     ))
 
 
@@ -1868,7 +1858,7 @@ def _file_uri(base: Path, rel: str) -> str | None:
 
 def apply_preview(run_id: str | None, *, paths: OhBrosPaths) -> dict[str, Any]:
     try:
-        rid = _core()._validated_run_id(run_id, paths)
+        rid = task_ops._validated_run_id(run_id, paths)
     except (ValueError, TypeError) as exc:
         return {"ok": False, "error": str(exc)}
     ledger = Ledger(paths.db_path)
@@ -1962,7 +1952,7 @@ def run_action(action: str, run_id: str | None = None, mode: str = "apply", proj
         ensure_dirs(paths)
         return clean_worktrees(Ledger(paths.db_path), paths, project_root)
     try:
-        rid = _core()._validated_run_id(run_id, paths)
+        rid = task_ops._validated_run_id(run_id, paths)
     except (ValueError, TypeError) as exc:
         return {"ok": False, "error": str(exc)}
     if action == "apply":
@@ -2411,7 +2401,7 @@ def verify_agent_login(agent_id: Any, job_id: str | None = None, *, paths: OhBro
         refreshed = next((r for r in _discover(shadow, paths) if r.agent_id == agent), None)
         if refreshed is not None:
             ledger.save_agent_record(refreshed.model_copy(update={"scorecard": ledger.get_scorecard(agent)}))
-        _core()._invalidate_quick_discovery_cache()
+        task_ops.invalidate_quick_discovery_cache()
         return {"ok": True, "agent_id": agent, "status": "verified", "auth_state": _val(record.auth_state),
                 "cleared_breakers": deleted, "message_zh": _LOGIN_MESSAGES["verified"]}
 

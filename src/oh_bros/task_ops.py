@@ -1,52 +1,74 @@
-"""Run-scoped task preparation and compensation for MCP and the DAG runtime."""
+"""Shared task preparation, discovery and decisions for MCP, UI and the DAG runtime."""
 from __future__ import annotations
 
 import hashlib
 import inspect
 import json
 import os
+import re
 import shutil
 import sqlite3
+import stat
+import sys
 import threading
 import time
+import uuid
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from functools import wraps
 from pathlib import Path
 from subprocess import SubprocessError
-from typing import Any
+from typing import Any, Literal
 
-from pydantic import ValidationError
+from pydantic import StrictInt, ValidationError
 
+from oh_bros import native_verify
+from oh_bros.check_rules import compute_ready_task_ids
 from oh_bros.contracts import (
-    TOOL_BUDGET_FIELDS, AccessMode, AgentRecord, DecisionKind, ModelOption, ModelTier, RiskLevel,
+    TOOL_BUDGET_FIELDS, AccessMode, AgentRecord, CredentialStatus, DecisionKind, FailureKind, ModeProbeResult, ModelOption, ModelTier, RiskLevel,
     TaskBrief, TaskRole, TaskState,
 )
-from oh_bros.discovery.engine import DiscoveryEngine
+from oh_bros.discovery.engine import DiscoveryEngine, quick_credential_cache_digest
 from oh_bros.native_verify import prepare_native_read_workspace, prepare_native_write_workspace, verify_native_read_workspace
-from oh_bros.paths import OhBrosPaths, ensure_dirs, resolve_paths, resolve_worktree_root
+from oh_bros.paths import OhBrosPaths, ensure_dirs, load_yaml_file, resolve_paths, resolve_worktree_root
+from oh_bros.quality.handoff import build_reroute_handoff
 from oh_bros.quality.verifier import merge_effective_checks
 from oh_bros.recursion_guard import _check_recursion_guard
+from oh_bros.routing import circuit_breaker as _cb
+from oh_bros.routing.circuit_breaker import CircuitBreakerManager, liveness_breaker_key
 from oh_bros.routing.lanes import select_lane
-from oh_bros.routing.policy import EFFORT_RANK, RoutingPolicy, load_routing_policy_safe
+from oh_bros.routing.policy import EFFORT_RANK, RoutingPolicy, load_routing_policy_safe, resolve_effort_for_option
 from oh_bros.routing.router import Router
 from oh_bros.routing.triage import triage_task_brief
 from oh_bros.runner import _file_mutex
-from oh_bros.storage.artifacts import MCP_MAX_BYTES, cap_mcp_json, write_text_atomic
+from oh_bros.sandbox_rules import SANDBOX_WORKTREE_UNCONFINED
+from oh_bros.storage.artifacts import MCP_MAX_BYTES, cap_mcp_json, is_sensitive_artifact, write_bytes_atomic, write_text_atomic
 from oh_bros.storage.mission_view import (
     build_run_task_risk_meta, compact_ratchet_events, compute_task_risk_meta,
     read_task_triage_snapshot, update_mission_file, write_task_triage_snapshot,
 )
 from oh_bros.storage.sqlite_ledger import (
-    ACTIVE_SCOPE_STATES, _CREATED_TASK_SINK, ConflictError, Ledger, ScopeConflictError,
-    normalize_project_root, validate_run_id,
+    ACTIVE_SCOPE_STATES, _ADJUDICATION_DISPOSITIONS, _ADJUDICATION_SEVERITIES, _CREATED_TASK_SINK, ConflictError, Ledger, ScopeConflictError,
+    extract_task_author_families, normalize_project_root, validate_run_id,
 )
+from oh_bros.workspace.context_pack import _win32_final_path_for_fd
+from oh_bros.workspace.integrator import IntegrationOutcome, _evaluate_release_gate, integrate_accepted_tasks
 from oh_bros.workspace.isolation import (
     WorkspaceSnapshotError, _run_git, detect_git_repo, is_reparse_or_symlink, preflight_snapshot_budget,
 )
 from oh_bros.workspace.project_contract import ProjectContract, load_project_contract
-from oh_bros.workspace.scope_lock import normalize_pattern, scopes_overlap
+from oh_bros.workspace.scope_lock import normalize_pattern, path_matches_any, scopes_overlap
+
+try:  # Track 1 frozen interface
+    from oh_bros.routing.router import escalate_tier as _router_escalate_tier
+except ImportError:  # pragma: no cover - exercised only on partial installs
+    _router_escalate_tier = None  # type: ignore[assignment]
+
+try:  # Track 1 frozen interface
+    from oh_bros.discovery.engine import classify_model_tier as _classify_model_tier
+except ImportError:  # pragma: no cover - exercised only on partial installs
+    _classify_model_tier = None  # type: ignore[assignment]
 
 _TIER_ORDER: tuple[str, ...] = (ModelTier.FLAGSHIP.value, ModelTier.WORKHORSE.value, ModelTier.FAST.value)
 _RISK_RANK: dict[RiskLevel, int] = {
@@ -55,6 +77,33 @@ _RISK_RANK: dict[RiskLevel, int] = {
     RiskLevel.HIGH: 2,
     RiskLevel.CRITICAL: 3,
 }
+_TIER_RANK: dict[str, int] = {
+    ModelTier.FAST.value: 0,
+    ModelTier.WORKHORSE.value: 1,
+    ModelTier.FLAGSHIP.value: 2,
+}
+_ESCALATION_LADDER: dict[str, str] = {
+    ModelTier.FAST.value: ModelTier.WORKHORSE.value,
+    ModelTier.WORKHORSE.value: ModelTier.FLAGSHIP.value,
+    ModelTier.FLAGSHIP.value: ModelTier.FLAGSHIP.value,
+}
+# Channel-domain failures: quota/auth/rate bucket outages -> same-tier swap to another healthy channel.
+_CHANNEL_FAILURES = frozenset(
+    {FailureKind.RATE_LIMITED.value, FailureKind.QUOTA_EXHAUSTED.value, FailureKind.AUTH_EXPIRED.value}
+)
+# Liveness / wall-clock timeout interruptions -> same-tier recovery without permanent family exclusion.
+_TIMEOUT_FAILURES = frozenset({FailureKind.IDLE_TIMEOUT.value, FailureKind.TIMEOUT.value})
+# Infrastructure failures never justify a quality-driven tier escalation.
+_INFRA_FAILURES = _CHANNEL_FAILURES | _TIMEOUT_FAILURES | frozenset(
+    {
+        FailureKind.LEASE_TIMEOUT.value,
+        FailureKind.UNINSTALLED.value,
+        FailureKind.CANCELLED.value,
+        FailureKind.TRANSIENT_ERROR.value,
+        FailureKind.SANDBOX_BROKEN.value,
+        FailureKind.PERMISSION_BLOCKED.value,
+    }
+)
 _NATIVE_CREDENTIAL_FIELDS = ("lease_token", "expected_attempt", "expected_revision")
 
 
@@ -885,6 +934,42 @@ def _serialize_run_prepare(fn: Callable[..., str]) -> Callable[..., str]:
 
 
 
+def _serialize_task_mutation(
+    fn: Callable[..., str], *,
+    guard: Callable[[], str | None] | None = _check_recursion_guard,
+    get_paths: Callable[[], OhBrosPaths] = resolve_paths,
+    mutex: Callable[[Path], AbstractContextManager[Any]] = _file_mutex,
+) -> Callable[..., str]:
+    """Serialize filesystem verification and publication with other decisions for this request."""
+    signature = inspect.signature(fn)
+
+    @wraps(fn)
+    def serialized(*args: Any, **kwargs: Any) -> str:
+        check = kwargs.get("_guard", guard)
+        if check is not None and (error := check()):
+            return _err(error)
+        params = signature.bind(*args, **kwargs).arguments
+        paths = params.get("paths") or kwargs.get("_resolve_paths", get_paths)()
+        if "paths" in signature.parameters:
+            kwargs["paths"] = paths
+        try:
+            run_id = _validated_run_id(params["run_id"], paths)
+        except (ValueError, TypeError) as exc:
+            return _err(str(exc))
+        request_id = params.get("request_id")
+        if "task_id" in params:
+            row = Ledger(paths.db_path).get_task(params["task_id"])
+            if not row or row["run_id"] != run_id:
+                return fn(*args, **kwargs)  # Preserve argument validation for unknown tasks.
+            request_id = row["request_id"]
+        key = hashlib.sha256(f"{run_id}\0{request_id}".encode()).hexdigest()
+        request_mutex = kwargs.get("_mutex", mutex)
+        with request_mutex(paths.data_dir / "workspace_locks" / f"request-{key}.sqlite"):
+            return fn(*args, **kwargs)
+
+    return serialized
+
+
 def _cap_dispatch_receipt(response: dict[str, Any]) -> str:
     serialized = cap_mcp_json(response)
     if "lease_token" in response and "lease_token" not in json.loads(serialized):
@@ -895,6 +980,304 @@ def _cap_dispatch_receipt(response: dict[str, Any]) -> str:
             "expected_revision",
         )})
     return serialized
+
+
+# Bounded in-process TTL cache for `DiscoveryEngine.discover(mode="quick")` inside `oh_bros_prepare` so
+# back-to-back prepares skip redundant binary/auth scans. Keyed by ledger path (+ custom agent catalog
+# stamp); invalidated on `oh_bros_discover(refresh=True)` / `reset_breaker` and on every `oh_bros_decide`.
+_QUICK_DISCOVERY_TTL_S = 30.0
+_QUICK_DISCOVERY_MAX_ENTRIES = 16
+_quick_discovery_lock = threading.Lock()
+_QUICK_DISCOVERY_CACHE: dict[str, tuple[float, list[AgentRecord]]] = {}
+_DISCOVERY_CACHE_GEN: int = 0
+
+# Short read-only TTL caches for `oh_bros_prepare`
+# Back-to-back prepares only need a cheap stat-stamp to prove HEAD/contract did not change. Every
+# cache key also binds `id(<source function>)` so a pytest monkeypatch (or any runtime shim) can
+# never be shadowed by an entry produced by the original function.
+_GIT_REPO_CACHE_TTL_S = 3.0
+_GIT_REPO_CACHE_MAX_ENTRIES = 64
+_git_repo_cache_lock = threading.Lock()
+_git_repo_cache: dict[
+    tuple[int, str, str | None], tuple[float, tuple[bool, Path | None, str | None]]
+] = {}
+
+_CONTRACT_CACHE_TTL_S = 3.0
+_CONTRACT_CACHE_MAX_ENTRIES = 64
+_contract_cache_lock = threading.Lock()
+_contract_cache: dict[tuple[int, str, str], tuple[float, ProjectContract]] = {}
+
+
+def _git_head_stamp(project_root: Path) -> str | None:
+    """Cheap HEAD identity: `.git/HEAD` stat plus its `ref: ...` file stat for normal repos.
+
+    A commit/checkout rewrites either HEAD itself (branch switch / detached checkout) or the ref
+    file, so the stamp changes without running `git`. A `.git` file (linked worktree) or a missing
+    repository cannot be stamped cheaply: return `None` and let the 3s TTL bound staleness.
+    """
+    git_dir = project_root / ".git"
+    if not git_dir.is_dir():
+        return None
+    head_path = git_dir / "HEAD"
+    try:
+        head_stat = os.stat(head_path)
+    except OSError:
+        return None
+    stamp = f"{head_stat.st_mtime_ns}:{head_stat.st_size}"
+    try:
+        raw = head_path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return stamp
+    if not raw.startswith("ref:"):
+        return stamp
+    ref = raw.split(":", 1)[1].strip()
+    parts = [part for part in ref.split("/") if part]
+    if not parts or any(part in (".", "..") for part in parts):
+        return f"{stamp}|invalid-ref"
+    try:
+        ref_stat = os.stat(git_dir.joinpath(*parts))
+    except OSError:
+        return f"{stamp}|ref-absent"
+    return f"{stamp}|{ref_stat.st_mtime_ns}:{ref_stat.st_size}"
+
+
+def _contract_file_stamp(contract_root: Path) -> str:
+    """Stat stamp for both accepted contract filenames; an edit changes mtime and/or size."""
+    parts: list[str] = []
+    for name in (".oh-bros.yaml", ".oh-bros.yml"):
+        try:
+            st = os.stat(contract_root / name)
+        except OSError:
+            parts.append(f"{name}=absent")
+        else:
+            parts.append(f"{name}={st.st_mtime_ns}:{st.st_size}")
+    return "|".join(parts)
+
+
+def _detect_git_repo_cached(
+    project_root: Path, *, detect: Callable[[Path], tuple[bool, Path | None, str | None]] = detect_git_repo,
+) -> tuple[bool, Path | None, str | None]:
+    """3s TTL wrapper around `detect_git_repo`, invalidated immediately by any HEAD move."""
+    norm_root = str(_unresolved_abs(project_root))
+    key = (id(detect), norm_root, _git_head_stamp(project_root))
+    now = time.monotonic()
+    with _git_repo_cache_lock:
+        hit = _git_repo_cache.get(key)
+        if hit is not None and 0 <= now - hit[0] < _GIT_REPO_CACHE_TTL_S:
+            return hit[1]
+    value = detect(project_root)
+    with _git_repo_cache_lock:
+        if len(_git_repo_cache) >= _GIT_REPO_CACHE_MAX_ENTRIES:
+            _git_repo_cache.clear()
+        _git_repo_cache[key] = (now, value)
+    return value
+
+
+def _load_project_contract_cached(
+    contract_root: Path, *, load: Callable[[Path], ProjectContract] = load_project_contract,
+) -> ProjectContract:
+    """3s TTL wrapper around `load_project_contract`; callers always receive a deep copy."""
+    norm_root = str(_unresolved_abs(contract_root))
+    key = (id(load), norm_root, _contract_file_stamp(contract_root))
+    now = time.monotonic()
+    with _contract_cache_lock:
+        hit = _contract_cache.get(key)
+        if hit is not None and 0 <= now - hit[0] < _CONTRACT_CACHE_TTL_S:
+            return hit[1].model_copy(deep=True)
+    value = load(contract_root)
+    with _contract_cache_lock:
+        if len(_contract_cache) >= _CONTRACT_CACHE_MAX_ENTRIES:
+            _contract_cache.clear()
+        _contract_cache[key] = (now, value)
+    return value.model_copy(deep=True)
+
+
+def _clear_prepare_caches() -> None:
+    """Drop the short-lived prepare caches (tests and explicit invalidation hooks)."""
+    with _git_repo_cache_lock:
+        _git_repo_cache.clear()
+    with _contract_cache_lock:
+        _contract_cache.clear()
+
+
+def _quick_discovery_cache_key(paths: OhBrosPaths) -> str:
+    try:
+        st = os.stat(paths.config_dir / "custom_agents.yaml")
+        stamp = f"{st.st_mtime_ns}:{st.st_size}"
+    except OSError:
+        stamp = "absent"
+    return f"{paths.db_path}|{stamp}|{quick_credential_cache_digest(paths)}"
+
+
+def _quick_discovery_cached(
+    ledger: Ledger, paths: OhBrosPaths, *, engine: type[DiscoveryEngine] = DiscoveryEngine,
+) -> list[AgentRecord]:
+    key = _quick_discovery_cache_key(paths)
+    now = time.monotonic()
+    with _quick_discovery_lock:
+        hit = _QUICK_DISCOVERY_CACHE.get(key)
+        if hit is not None and 0 <= now - hit[0] < _QUICK_DISCOVERY_TTL_S:
+            return list(hit[1])
+        gen = _DISCOVERY_CACHE_GEN
+    records = engine(ledger, paths=paths).discover(mode="quick")
+    with _quick_discovery_lock:
+        if _DISCOVERY_CACHE_GEN == gen:
+            if len(_QUICK_DISCOVERY_CACHE) >= _QUICK_DISCOVERY_MAX_ENTRIES:
+                _QUICK_DISCOVERY_CACHE.clear()
+            _QUICK_DISCOVERY_CACHE[key] = (now, list(records))
+    return records
+
+
+def invalidate_quick_discovery_cache() -> None:
+    global _DISCOVERY_CACHE_GEN
+    _clear_prepare_caches()
+    with _quick_discovery_lock:
+        _DISCOVERY_CACHE_GEN += 1
+        _QUICK_DISCOVERY_CACHE.clear()
+
+
+def _resolve_run_project_root(run_row: dict[str, Any] | None) -> Path | None:
+    if run_row is None:
+        return None
+    raw = run_row.get("project_root")
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        resolved = Path(raw).expanduser().resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return resolved if resolved.is_dir() else None
+
+
+def _escalate(tier: str) -> str:
+    if _router_escalate_tier is not None:
+        try:
+            return str(ModelTier(_router_escalate_tier(tier)).value)
+        except (ValueError, TypeError, KeyError):
+            pass
+    return _ESCALATION_LADDER.get(tier, ModelTier.FLAGSHIP.value)
+
+
+def _infer_tier_from_slug(slug: str | None, paths: OhBrosPaths) -> str | None:
+    if not slug or _classify_model_tier is None:
+        return None
+    try:
+        prefs = load_yaml_file(paths.config_dir / "preferences.yaml")
+        tier, _src = _classify_model_tier(slug, preferences=prefs)
+        return _normalize_tier(tier)
+    except Exception:  # inference is best-effort
+        return None
+
+
+def _exact_model_option(agent: AgentRecord, model: str | None, channel: str | None) -> ModelOption | None:
+    """Strictly match `model` slug against `agent.model_options` without falling back to another model."""
+    if not model:
+        return None
+    options = list(agent.model_options or [])
+    if channel is not None:
+        for opt in options:
+            if opt.slug == model and opt.provider_channel == channel:
+                return opt
+    for opt in options:
+        if opt.slug == model:
+            return opt
+    return None
+
+
+def _parse_enum(enum_cls: Any, value: Any, field_name: str) -> tuple[Any, str | None]:
+    try:
+        return enum_cls(str(value).strip().lower() if isinstance(value, str) else value), None
+    except ValueError:
+        allowed = ", ".join(m.value for m in enum_cls)
+        return None, f"Invalid {field_name} '{value}'. Allowed: {allowed}."
+
+
+def _channel_breaker_keys(agent: AgentRecord, opt: ModelOption) -> list[str]:
+    """Compute the channel breaker key(s) of an option across both known key layouts."""
+    fn = getattr(_cb, "channel_breaker_key", None)
+    if fn is None:
+        return []
+    keys: list[str] = []
+    try:
+        n_params = len(inspect.signature(fn).parameters)
+    except (TypeError, ValueError):
+        n_params = 1
+    try:
+        if n_params >= 2:
+            keys.append(str(fn(agent.agent_id, opt.provider_channel, opt.account_fingerprint)))
+        else:
+            resolve = getattr(_cb, "resolve_channel_key", None)
+            if resolve is not None:
+                channel_key = resolve(opt.provider or agent.vendor, opt.account_fingerprint, opt.provider_channel)
+            else:
+                channel_key = opt.provider_channel
+            keys.append(str(fn(channel_key)))
+    except Exception:  # health index is advisory
+        pass
+    return keys
+
+
+def _agent_options(r: AgentRecord) -> list[ModelOption]:
+    if r.model_options:
+        return list(r.model_options)
+    if r.default_model or r.models:
+        slug = r.default_model or r.models[0]
+        return [
+            ModelOption(
+                slug=slug,
+                provider=r.vendor,
+                provider_channel=r.provider_channel,
+                account_fingerprint=r.account_fingerprint,
+                family=r.family,
+            )
+        ]
+    return []
+
+
+def routable_options(router: Router | None, r: AgentRecord, prefs: dict[str, Any]) -> list[ModelOption]:
+    """Options with router-normalized `provider_channel` keys (exactly what `oh_bros_prepare` accepts)."""
+    normalize = getattr(router, "_options", None) if router is not None else None
+    if callable(normalize):
+        try:
+            opts = normalize(r, prefs)
+            if isinstance(opts, list) and all(isinstance(o, ModelOption) for o in opts):
+                return opts
+        except Exception:  # fall back to raw catalog
+            pass
+    return _agent_options(r)
+
+
+def channel_health(
+    r: AgentRecord, open_keys: set[str], options: list[ModelOption], *, usable: bool,
+) -> dict[str, str]:
+    """`{provider_channel: ok|open|nocred|down}` for every channel an agent exposes."""
+    grouped: dict[str, list[ModelOption]] = {}
+    for opt in options:
+        grouped.setdefault(opt.provider_channel or "default", []).append(opt)
+    if not grouped:
+        grouped[r.provider_channel or "default"] = []
+    out: dict[str, str] = {}
+    for channel, opts in grouped.items():
+        if not usable:
+            out[channel] = "down"
+            continue
+        if opts and any(k in open_keys for opt in opts for k in _channel_breaker_keys(r, opt)):
+            out[channel] = "open"
+            continue
+        if opts and all(o.credential in (CredentialStatus.MISSING, CredentialStatus.INVALID) for o in opts):
+            out[channel] = "nocred"
+            continue
+        out[channel] = "ok"
+    return out
+
+
+def compact_probe(probe: ModeProbeResult) -> str:
+    if probe.passed:
+        return "ok/unconf" if probe.sandbox_mode == SANDBOX_WORKTREE_UNCONFINED else "ok"
+    if probe.shell_passed is False:
+        return "shell_broken"
+    reason = (probe.reason or "").partition(":")[0]
+    return f"broken:{reason}" if reason in FailureKind else "broken:probe"
 
 
 def _discover(ledger: Ledger, paths: OhBrosPaths) -> list[AgentRecord]:
@@ -1510,3 +1893,1407 @@ def prepare_dag_operation(
         return _err(f"prepare_dag_failed: {exc}", **detail)
     finally:
         _CREATED_TASK_SINK.reset(token)
+
+
+def _unsafe_write_scope_entry(entry: object, contract: ProjectContract | None) -> str | None:
+    """Reject scope entries that are unsafe to *add* to an already prepared write task.
+
+    `oh_bros_prepare` keeps the cheap ``_has_invalid_write_scope`` gate for backwards
+    compatibility; expansion happens after a task has already been routed, so it additionally
+    rejects absolute/parent-traversal paths, secret-bearing names, and contract-protected paths.
+    """
+    if not isinstance(entry, str) or not entry.strip():
+        return "write_scope entries must be non-empty strings"
+    raw = entry.strip()
+    normalized = normalize_pattern(raw)
+    if _has_invalid_write_scope([normalized]):
+        return f"unsafe whole-repo or recursive write_scope pattern {entry!r}"
+    candidate = raw.replace("\\", "/")
+    if candidate.startswith(("/", "//")) or re.match(r"^[A-Za-z]:", candidate):
+        return f"absolute write_scope path {entry!r} is not allowed"
+    parts = normalized.replace("\\", "/").split("/")
+    if ".." in parts:
+        return f"parent-traversal write_scope path {entry!r} is not allowed"
+    lowered = [part.casefold() for part in parts if part]
+    if any(part.startswith(".env") for part in lowered) or (
+        lowered and is_sensitive_artifact(Path(lowered[-1]))
+    ):
+        return f"secret-bearing write_scope path {entry!r} is not allowed"
+    if contract is not None and contract.protected_paths:
+        protected = [str(pattern) for pattern in contract.protected_paths]
+        if path_matches_any(normalized, protected, basename_fallback=True):
+            return f"protected write_scope path {entry!r} is not allowed"
+        norm_protected = [
+            norm_p for pattern in protected if (norm_p := normalize_pattern(pattern))
+        ]
+        # Never prefix slash-less protected files with `**/`: that makes them overlap EVERY
+        # directory scope (`src/`, `tests/`, ...). Directory scopes remain allowed because the
+        # runtime scope_guard still protects lockfiles inside them.
+        if norm_protected and scopes_overlap([normalized], norm_protected):
+            return f"protected write_scope path {entry!r} is not allowed"
+        # Catch nested file-like leaf patterns (`packages/*.lock`, `sub/uv.*`) against slash-less
+        # protected files without re-introducing the directory-scope false positive above.
+        slashless_protected = [p for p in norm_protected if "/" not in p]
+        if slashless_protected and not normalized.endswith("/"):
+            leaf = normalized.rsplit("/", 1)[-1]
+            stem, dot, ext = leaf.rpartition(".")
+            file_like_leaf = (
+                "." in leaf
+                and leaf not in ("*", "**")
+                and (not leaf.startswith(".") or bool(stem and ext))
+            )
+            if file_like_leaf and scopes_overlap([leaf], slashless_protected):
+                return f"protected write_scope path {entry!r} is not allowed"
+    return None
+
+
+def _expand_write_scope(
+    existing: list[str],
+    additions: list[str],
+    contract: ProjectContract | None,
+) -> tuple[list[str], list[str], str | None]:
+    """Return `(expanded_scope, added_normalized_patterns, error)` preserving caller order."""
+    expanded = [str(pattern) for pattern in existing]
+    seen = {normalize_pattern(pattern) for pattern in expanded}
+    added: list[str] = []
+    for entry in additions:
+        error = _unsafe_write_scope_entry(entry, contract)
+        if error is not None:
+            return expanded, added, error
+        normalized = normalize_pattern(str(entry))
+        if normalized in seen:
+            continue
+        seen.add(normalized)
+        expanded.append(normalized)
+        added.append(normalized)
+    return expanded, added, None
+
+
+def _expanded_scope_conflicts(
+    ledger: Ledger,
+    run_id: str,
+    task_id: str,
+    brief: TaskBrief,
+    write_scope: list[str],
+) -> list[dict[str, Any]]:
+    """Fail-closed preflight using the same overlap logic as `_refresh_scope_leases`."""
+    check = getattr(ledger, "_check_same_run_overlaps", None)
+    tx = getattr(ledger, "_tx", None)
+    if callable(check) and callable(tx):
+        try:
+            with tx() as conn:
+                check(
+                    conn,
+                    run_id=run_id,
+                    write_scope=write_scope,
+                    depends_on=brief.depends_on,
+                    competing_group=(brief.competing_group or "").strip(),
+                    self_task_id=task_id,
+                )
+        except ScopeConflictError as exc:
+            return list(exc.conflicts)
+        return []
+    candidate = brief.model_copy(update={"write_scope": write_scope})
+    return _same_run_scope_conflicts(ledger, run_id, candidate, exclude_task_id=task_id)
+
+
+def _normalized_adjudications(items: list[dict[str, Any]] | None) -> tuple[list[dict[str, str]], str | None]:
+    """Validate every adjudication BEFORE the decision CAS commit (all-or-nothing)."""
+    if not items:
+        return [], None
+    normalized: list[dict[str, str]] = []
+    for index, item in enumerate(items):
+        if not isinstance(item, dict):
+            return [], f"adjudicate_findings[{index}] must be an object"
+        finding_key = str(item.get("finding_key") or "").strip()
+        if not finding_key:
+            return [], f"adjudicate_findings[{index}].finding_key must not be empty"
+        disposition = str(item.get("disposition") or "").strip().casefold()
+        if disposition not in _ADJUDICATION_DISPOSITIONS:
+            allowed = ", ".join(sorted(_ADJUDICATION_DISPOSITIONS))
+            return [], f"adjudicate_findings[{index}].disposition must be one of: {allowed}"
+        rationale = str(item.get("rationale") or "").strip()
+        if not rationale:
+            return [], f"adjudicate_findings[{index}].rationale must not be empty"
+        severity = str(item.get("severity") or "medium").strip().casefold()
+        if severity not in _ADJUDICATION_SEVERITIES:
+            allowed = ", ".join(_ADJUDICATION_SEVERITIES)
+            return [], f"adjudicate_findings[{index}].severity must be one of: {allowed}"
+        decided_by = str(item.get("decided_by") or "user").strip() or "user"
+        normalized.append({"finding_key": finding_key, "disposition": disposition,
+                           "rationale": rationale, "severity": severity, "decided_by": decided_by})
+    return normalized, None
+
+
+def _previous_failure_kind(task_row: dict[str, Any]) -> str:
+    try:
+        res = json.loads(task_row.get("result_json") or "{}")
+        return str(res.get("observed", {}).get("failure_kind") or FailureKind.NONE.value)
+    except (ValueError, TypeError, AttributeError, RecursionError):
+        return FailureKind.NONE.value
+
+
+def _decision_tool_budget_hint(task_row: dict[str, Any]) -> dict[str, Any] | None:
+    """Compact read-only advisory when the stored attempt hit its tool-call budget.
+
+    Never mutates `brief`; `oh_bros_decide` only applies a budget change when the caller
+    explicitly passes `max_tool_calls` / `reset_max_tool_calls` / timeouts.
+    """
+    try:
+        result = json.loads(task_row.get("result_json") or "{}")
+    except (TypeError, ValueError, RecursionError):
+        return None
+    if not isinstance(result, dict):
+        return None
+    observed = result.get("observed")
+    if not isinstance(observed, dict):
+        return None
+    budget = observed.get("tool_budget")
+    budget_dict = budget if isinstance(budget, dict) else {}
+    failure_detail = str(observed.get("failure_detail") or "")
+    if budget_dict.get("live_aborted") is not True and not failure_detail.startswith(
+        "tool_call_budget_exceeded:"
+    ):
+        return None
+
+    def _nonneg_int(key: str) -> int:
+        value = budget_dict.get(key)
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+            return value
+        return 0
+
+    used_raw_calls = _nonneg_int("raw_calls")
+    previous_raw_limit = _nonneg_int("raw_limit")
+    suggested = min(
+        300,
+        max(60, int(max(previous_raw_limit, used_raw_calls, 45) * 1.5)),
+    )
+    return {
+        "previous_mode": str(budget_dict.get("mode") or ""),
+        "used_raw_calls": used_raw_calls,
+        "used_work_units": round(_nonneg_int("work_quarters") / 4, 2),
+        "previous_step_limit": _nonneg_int("step_limit"),
+        "previous_raw_limit": previous_raw_limit,
+        "abort_reason": str(
+            budget_dict.get("abort_reason") or failure_detail or "tool_call_budget_exceeded"
+        )[:200],
+        "suggested_max_tool_calls": suggested,
+    }
+
+
+def _reroute_spec_changed(
+    task_row: dict[str, Any],
+    new_brief: TaskBrief | None,
+    *,
+    new_tier: str | None,
+    rework_reason: str,
+    escalated_from: str | None,
+) -> bool:
+    """True when a reroute is a *revised* attempt (rework reason, tier escalation, or brief/AC/scope change).
+
+    A verbatim reroute (same tier, same spec, no rework reason) is NOT a change: after the same deterministic
+    failure twice the ledger blocks it with `same_root_cause_x2`.
+    """
+    if rework_reason.strip() or escalated_from:
+        return True
+    prev_tier = _normalize_tier(task_row.get("tier"))
+    if prev_tier and _normalize_tier(new_tier) and _normalize_tier(new_tier) != prev_tier:
+        return True
+    if new_brief is None:
+        return False
+    try:
+        old_brief = TaskBrief.model_validate_json(task_row["brief_json"])
+    except (ValidationError, TypeError, ValueError):
+        return False
+    return _spec_view(new_brief) != _spec_view(old_brief)
+
+
+def _discard_handoff(handoff: Any) -> None:
+    """Remove un-published handoff artifacts produced by a request that lost the revision CAS."""
+    for raw in (getattr(handoff, "handoff_doc_path", None), getattr(handoff, "carry_patch_path", None)):
+        if not raw:
+            continue
+        try:
+            Path(raw).unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _has_any_reparse_component(path: Path) -> bool:
+    """True if `path` is relative, contains `..`, or has ANY symlink/reparse component from root to leaf."""
+    if not path.is_absolute():
+        return True
+    parts = path.parts
+    if not parts or ".." in parts:
+        return True
+    cur = Path(path.anchor)
+    for part in parts[1:]:
+        cur = cur / part
+        if is_reparse_or_symlink(cur):
+            return True
+    return False
+
+
+_MAX_AUTO_HANDOFF_PATCH_BYTES = 64 * 1024 * 1024
+
+
+def _read_fd_all_bounded(fd: int, max_bytes: int = _MAX_AUTO_HANDOFF_PATCH_BYTES) -> bytes | None:
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            return None
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _has_reparse_under_base(base: Path, target: Path) -> bool | None:
+    """Return True if `target` has any symlink/reparse component under `base`, False if clean, None if outside."""
+    if not target.is_absolute() or ".." in target.parts:
+        return True
+    if not base.is_absolute() or ".." in base.parts:
+        return True
+    base_norm = Path(os.path.normpath(str(base)))
+    target_norm = Path(os.path.normpath(str(target)))
+    try:
+        rel = target_norm.relative_to(base_norm)
+    except ValueError:
+        return None
+    cur = base_norm
+    for part in rel.parts:
+        cur = cur / part
+        if is_reparse_or_symlink(cur):
+            return True
+    return False
+
+
+def _read_auto_handoff_bytes_safe(
+    runs_dir: Path,
+    rel_parts: tuple[str, ...],
+    expected_raw: Path,
+    diff_path: Path,
+    *,
+    data_dir: Path | None = None,
+) -> bytes | None:
+    """Open + read `diff.patch` ONCE with descriptor-bound containment proof (eliminates double-read TOCTOU)."""
+    if sys.platform != "win32":
+        if not rel_parts or any(not seg or seg in (".", "..") or "/" in seg or "\\" in seg for seg in rel_parts):
+            return None
+        if ".." in runs_dir.parts or is_reparse_or_symlink(runs_dir):
+            return None
+        if data_dir is not None and (".." in data_dir.parts or is_reparse_or_symlink(data_dir)):
+            return None
+        if not diff_path.is_absolute() or ".." in diff_path.parts or ".." in expected_raw.parts:
+            return None
+        runs_abs_str = os.path.normpath(os.path.abspath(str(runs_dir)))
+        expected_abs_str = os.path.normpath(os.path.abspath(str(expected_raw)))
+        diff_abs_str = os.path.normpath(os.path.abspath(str(diff_path)))
+        if diff_abs_str != expected_abs_str:
+            return None
+        runs_abs = Path(runs_abs_str)
+        expected_abs = Path(expected_abs_str)
+        if expected_abs != Path(os.path.normpath(str(runs_abs.joinpath(*rel_parts)))):
+            return None
+        anchor_raw = runs_abs.parent
+        if data_dir is not None:
+            data_abs = Path(os.path.normpath(os.path.abspath(str(data_dir))))
+            if runs_abs.is_relative_to(data_abs):
+                anchor_raw = data_abs.parent
+        try:
+            rel_from_anchor = expected_abs.relative_to(anchor_raw).parts
+        except ValueError:
+            return None
+        if not rel_from_anchor or any(seg in ("", ".", "..") for seg in rel_from_anchor):
+            return None
+        if _has_reparse_under_base(anchor_raw, expected_abs) is not False:
+            return None
+        try:
+            base_anchor = anchor_raw.resolve()
+        except OSError:
+            return None
+        if not base_anchor.is_absolute() or not base_anchor.parts or ".." in base_anchor.parts:
+            return None
+        expected_walk_path = base_anchor.joinpath(*rel_from_anchor)
+        cloexec = getattr(os, "O_CLOEXEC", 0)
+        nofollow = getattr(os, "O_NOFOLLOW", 0)
+        nonblock = getattr(os, "O_NONBLOCK", 0)
+        o_dir = getattr(os, "O_DIRECTORY", 0)
+        root_flags = os.O_RDONLY | o_dir | cloexec
+        dir_flags = os.O_RDONLY | o_dir | nofollow | cloexec
+        file_flags = os.O_RDONLY | nofollow | nonblock | cloexec
+        cur_fd: int | None = None
+        fd: int | None = None
+        try:
+            cur_fd = os.open("/", root_flags)
+            for part in (*base_anchor.parts[1:], *rel_from_anchor[:-1]):
+                next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+                os.close(cur_fd)
+                cur_fd = next_fd
+            fd = os.open(rel_from_anchor[-1], file_flags, dir_fd=cur_fd)
+            os.close(cur_fd)
+            cur_fd = None
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                return None
+            if _has_reparse_under_base(anchor_raw, expected_abs) is not False:
+                return None
+            if not os.path.samestat(st, os.lstat(str(expected_walk_path))):
+                return None
+            return _read_fd_all_bounded(fd)
+        except OSError:
+            return None
+        finally:
+            if cur_fd is not None:
+                try:
+                    os.close(cur_fd)
+                except OSError:
+                    pass
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+    # Walk EVERY component of BOTH expected and supplied paths BEFORE opening on Windows.
+    if _has_any_reparse_component(expected_raw) or _has_any_reparse_component(diff_path):
+        return None
+    if diff_path.resolve() != expected_raw.resolve():
+        return None
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(expected_raw, flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        handle_final_path = _win32_final_path_for_fd(fd)
+        if not handle_final_path:
+            return None
+        expected_resolved = expected_raw.resolve()
+        if Path(handle_final_path).resolve() != expected_resolved:
+            return None
+        if _has_any_reparse_component(expected_raw) or _has_any_reparse_component(diff_path):
+            return None
+        if not os.path.samestat(st, os.lstat(expected_raw)):
+            return None
+        if not os.path.samestat(st, os.lstat(diff_path)):
+            return None
+        return _read_fd_all_bounded(fd)
+    except (OSError, ValueError):
+        return None
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _resolve_auto_handoff_bytes(
+    task_row: dict[str, Any], *, paths: OhBrosPaths | None = None
+) -> tuple[Literal["clean_base", "carry_diff"], Path | None, bytes | None]:
+    """Resolve `handoff_mode='auto'` from the previous attempt's observed evidence in a single verified read.
+
+    Fails closed (`clean_base`) unless the evidence is from THIS attempt, every safety field is explicitly
+    present and clean, and the diff artifact is opened ONCE as a regular non-reparse file at the exact
+    attempt path with descriptor-bound containment proof.
+    """
+    raw_task_attempt = task_row.get("attempt")
+    if not isinstance(raw_task_attempt, int) or isinstance(raw_task_attempt, bool):
+        return "clean_base", None, None
+    task_attempt = raw_task_attempt
+    if task_attempt < 1:
+        return "clean_base", None, None
+    raw = task_row.get("result_json")
+    if not isinstance(raw, str) or not raw.strip():
+        return "clean_base", None, None
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError, RecursionError):
+        return "clean_base", None, None
+    if not isinstance(parsed, dict):
+        return "clean_base", None, None
+    raw_parsed_attempt = parsed.get("attempt")
+    if not isinstance(raw_parsed_attempt, int) or isinstance(raw_parsed_attempt, bool):
+        return "clean_base", None, None
+    if raw_parsed_attempt != task_attempt:
+        return "clean_base", None, None
+    if "task_id" in parsed and parsed.get("task_id") != task_row.get("task_id"):
+        return "clean_base", None, None
+    obs = parsed.get("observed")
+    if not isinstance(obs, dict):
+        return "clean_base", None, None
+    if (
+        obs.get("test_tampering_detected") is not False
+        or obs.get("head_moved") is not False
+        or obs.get("reparse_violations") != []
+        or obs.get("revert_failures") != []
+        or obs.get("scope_violations") != []
+    ):
+        return "clean_base", None, None
+    diff_ref = obs.get("diff_artifact_ref")
+    if not isinstance(diff_ref, str) or not diff_ref.strip():
+        return "clean_base", None, None
+    eff_paths = paths or resolve_paths()
+    try:
+        run_id_seg = str(task_row["run_id"])
+        task_id_seg = str(task_row["task_id"])
+        for seg in (run_id_seg, task_id_seg):
+            if not seg or seg in (".", "..") or "/" in seg or "\\" in seg:
+                return "clean_base", None, None
+        rel_parts = (run_id_seg, "tasks", task_id_seg, f"a{task_attempt}", "diff.patch")
+        expected_raw = eff_paths.runs_dir.joinpath(*rel_parts)
+        diff_path = Path(diff_ref)
+        raw_bytes = _read_auto_handoff_bytes_safe(
+            eff_paths.runs_dir,
+            rel_parts,
+            expected_raw,
+            diff_path,
+            data_dir=eff_paths.data_dir,
+        )
+    except (KeyError, OSError, ValueError):
+        return "clean_base", None, None
+    if raw_bytes is None or not raw_bytes.strip():
+        return "clean_base", None, None
+    return "carry_diff", diff_path, raw_bytes
+
+
+def _resolve_auto_handoff(
+    task_row: dict[str, Any], *, paths: OhBrosPaths | None = None
+) -> tuple[Literal["clean_base", "carry_diff"], Path | None]:
+    """Backward-compatible 2-tuple wrapper over `_resolve_auto_handoff_bytes`."""
+    mode, diff_path, _raw_bytes = _resolve_auto_handoff_bytes(task_row, paths=paths)
+    return mode, diff_path
+
+
+def _is_handoff_artifact_ref(raw: Any) -> bool:
+    """True when `raw` points at a generated `handoffs/` artifact (not an operator-supplied ref)."""
+    text = str(raw or "").strip().replace("\\", "/")
+    segments = [segment for segment in text.split("/") if segment]
+    return len(segments) >= 2 and any(segment.casefold() == "handoffs" for segment in segments[:-1])
+
+
+def _replace_handoff_background(background: str, summary: str) -> str:
+    """Keep prior context but replace any previous compact `[Handoff ...]` block with the latest one."""
+    blocks = [
+        block.strip()
+        for block in re.split(r"\n\s*\n", background.strip())
+        if block.strip()
+    ]
+    kept = [
+        block
+        for block in blocks
+        if not block.casefold().startswith(("[handoff", "[reroute handoff"))
+    ]
+    latest = summary.strip()
+    if latest:
+        kept.append(latest)
+    return "\n\n".join(kept)
+
+
+def _prepare_reroute_carry_patch(
+    task_row: dict[str, Any],
+    *,
+    run_id: str,
+    base_commit: str | None,
+    paths: OhBrosPaths,
+    token: str,
+    verified_bytes: bytes | None = None,
+) -> Path | None:
+    """Materialize and verify the carry patch BEFORE the handoff text is rendered.
+
+    `auto` supplies the already descriptor-verified bytes from the previous attempt; explicit
+    `carry_diff` re-exports the live task worktree through the same scope-filtered integrator path.
+    A missing/empty/unexportable patch resolves the handoff to `clean_base`, never a contradictory doc.
+    """
+    task_id = str(task_row.get("task_id") or "")
+    try:
+        attempt = int(task_row.get("attempt") or 0)
+    except (TypeError, ValueError):
+        return None
+    if not task_id:
+        return None
+    safe_token = re.sub(r"[^A-Za-z0-9_-]", "", token)[:32] or uuid.uuid4().hex[:8]
+    patch_path = paths.runs_dir / run_id / "handoffs" / f"{task_id}-a{attempt}-{safe_token}-carry.patch"
+    if verified_bytes is not None:
+        if not verified_bytes.strip():
+            return None
+        try:
+            write_bytes_atomic(patch_path, verified_bytes)
+        except OSError:
+            return None
+        return patch_path
+
+    worktree = task_row.get("worktree_path")
+    patch_base = task_row.get("base_commit_used") or base_commit
+    if not isinstance(worktree, str) or not worktree or not patch_base:
+        return None
+    try:
+        wt = Path(worktree)
+        if not wt.exists():
+            return None
+        brief = TaskBrief.model_validate_json(task_row["brief_json"])
+        from oh_bros.workspace import integrator as _integrator
+
+        excluded = _integrator._worker_artifacts(task_row, paths.runs_dir / run_id)
+        if _integrator.export_task_patch_git(
+            wt,
+            str(patch_base),
+            patch_path,
+            write_scope=brief.write_scope,
+            exclude_paths=excluded,
+        ):
+            return patch_path
+    except (OSError, ValueError, RuntimeError, KeyError):
+        pass
+    try:
+        patch_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+    return None
+
+
+@dataclass(frozen=True)
+class DecideServices:
+    """Entry-specific discovery, routing, handoff, verification and receipt bindings."""
+
+    discovery: type[DiscoveryEngine] = DiscoveryEngine
+    router: type[Router] = Router
+    contract: Callable[[Path], ProjectContract] = load_project_contract
+    cached_contract: Callable[[Path], ProjectContract] = _load_project_contract_cached
+    triage: Callable[..., Any] = triage_task_brief
+    resolve_handoff: Callable[..., tuple[Literal["clean_base", "carry_diff"], Path | None, bytes | None]] = _resolve_auto_handoff_bytes
+    build_handoff: Callable[..., Any] = build_reroute_handoff
+    release_gate: Callable[..., dict[str, Any]] = _evaluate_release_gate
+    ready_tasks: Callable[[list[dict[str, Any]]], list[str]] = compute_ready_task_ids
+    native_workspace: Callable[..., Any] = prepare_native_write_workspace
+    cap_receipt: Callable[[dict[str, Any]], str] = _cap_dispatch_receipt
+
+
+@_serialize_task_mutation
+def decide_task_operation(
+    run_id: str,
+    task_id: str,
+    revision: int,
+    decision: str,
+    feedback: str = "",
+    reroute_agent: str = "auto",
+    handoff_mode: str = "clean_base",
+    rework_reason: str = "",
+    escalate_tier: bool = False,
+    override_reason: str = "",
+    defer_integration_verify: bool = False,
+    failure_attribution: str | None = None,
+    verify_scope: str = "auto",
+    adjudicate_findings: list[dict[str, Any]] | None = None,
+    expand_write_scope: list[str] | None = None,
+    max_tool_calls: StrictInt | None = None,
+    reset_max_tool_calls: bool = False,
+    timeout_s: StrictInt | None = None,
+    tool_idle_timeout_s: StrictInt | None = None,
+    reasoning_timeout_s: StrictInt | None = None,
+    *,
+    paths: OhBrosPaths | None = None,
+    services: DecideServices = DecideServices(),
+    _resolve_paths: Callable[[], OhBrosPaths] = resolve_paths,
+    _guard: Callable[[], str | None] = _check_recursion_guard,
+    _mutex: Callable[[Path], AbstractContextManager[Any]] = _file_mutex,
+    _integrate: Callable[..., IntegrationOutcome] = integrate_accepted_tasks,
+) -> str:
+    """Apply a guarded, request-serialized decision and return its bounded JSON receipt."""
+    guard_err = _guard()
+    if guard_err:
+        return _err(guard_err)
+    invalidate_quick_discovery_cache()
+
+    assert paths is not None  # Resolved by the request-lock wrapper.
+    try:
+        run_id = _validated_run_id(run_id, paths)
+    except (ValueError, TypeError) as exc:
+        return _err(str(exc))
+    dec_kind, dec_err = _parse_enum(DecisionKind, decision, "decision")
+    if dec_err:
+        return _err(dec_err)
+    budget_requested = (
+        max_tool_calls is not None
+        or timeout_s is not None
+        or tool_idle_timeout_s is not None
+        or reasoning_timeout_s is not None
+        or bool(reset_max_tool_calls)
+    )
+    if budget_requested and dec_kind not in (DecisionKind.CONTINUE, DecisionKind.REROUTE):
+        return _err(
+            "max_tool_calls/reset_max_tool_calls/timeout overrides are only allowed with "
+            f"decision='continue' or 'reroute' (got {dec_kind.value!r})."
+        )
+    if reset_max_tool_calls and max_tool_calls is not None:
+        return _err("reset_max_tool_calls=True cannot be combined with an explicit max_tool_calls.")
+    validated_budget, budget_err = _validated_tool_budget_args(
+        max_tool_calls=max_tool_calls,
+        timeout_s=timeout_s,
+        tool_idle_timeout_s=tool_idle_timeout_s,
+        reasoning_timeout_s=reasoning_timeout_s,
+    )
+    if budget_err is not None:
+        return _err(budget_err)
+    if expand_write_scope is not None:
+        if dec_kind != DecisionKind.CONTINUE:
+            return _err("expand_write_scope is only allowed with decision='continue'.")
+        if not isinstance(expand_write_scope, list):
+            return _err("invalid_write_scope", detail="expand_write_scope must be a list of paths.")
+    norm_verify_scope = str(verify_scope or "auto").strip().lower()
+    if norm_verify_scope not in ("auto", "full", "incremental"):
+        return _err(
+            f"Invalid verify_scope '{verify_scope}'. Allowed: auto, full, incremental."
+        )
+    normalized_adjudications, adjudication_err = _normalized_adjudications(adjudicate_findings)
+    if adjudication_err is not None:
+        return _err("invalid_finding_adjudication", detail=adjudication_err)
+    try:
+        expected_revision = int(revision)
+    except (TypeError, ValueError):
+        return _err(f"Invalid revision '{revision}'.")
+
+    ensure_dirs(paths)
+    ledger = Ledger(paths.db_path)
+
+    task_row = ledger.get_task(task_id)
+    if task_row is None or task_row["run_id"] != run_id:
+        return _err(f"Task '{task_id}' not found in run '{run_id}'.")
+    if int(task_row["revision"]) != expected_revision:
+        # Cheap pre-CAS check: stale requests never build (or overwrite) handoff artifacts.
+        return _err(
+            f"Revision mismatch for task '{task_id}': expected {expected_revision}, actual {task_row['revision']}."
+        )
+    run_row = ledger.get_run(run_id)
+
+    try:
+        brief = TaskBrief.model_validate_json(task_row["brief_json"])
+    except ValidationError as exc:
+        return _err(f"Stored brief is invalid: {str(exc)[:200]}")
+    new_brief: TaskBrief | None = None
+    new_agent_id: str | None = None
+    new_family: str | None = None
+    new_model: str | None = None
+    new_effort: str | None = None
+    new_meta: dict[str, Any] = {}
+    handoff_ref: str | None = None
+    handoff: Any = None
+    handoff_unique = False
+    escalated_from: str | None = None
+    diversity_warning: str | None = None
+    explicit_override = str(override_reason or "").strip()
+    expanded_scope: list[str] = []
+    expand_added: list[str] = []
+    expand_old_risk: RiskLevel | None = None
+    expand_risk: RiskLevel | None = None
+    expand_signals: list[Any] = []
+
+    if (
+        expand_write_scope is not None
+        and dec_kind == DecisionKind.CONTINUE
+        and brief.access != AccessMode.WRITE
+    ):
+        return _err(
+            "expand_write_scope requires a write task; read-only tasks cannot expand write scope."
+        )
+
+    if dec_kind == DecisionKind.CONTINUE:
+        eff_risk = RiskLevel(ledger.get_effective_risk(task_id, default_risk=brief.risk.value))
+        if brief.risk == RiskLevel.CRITICAL:
+            eff_risk = RiskLevel.CRITICAL
+        if expand_write_scope:
+            if run_row is None:
+                return _err(f"Run '{run_id}' not found.")
+            contract_root = _resolve_run_project_root(run_row)
+            if contract_root is None:
+                return _err(f"Run '{run_id}' has no usable project_root for write-scope triage.")
+            contract = services.cached_contract(contract_root)
+            expanded_scope, expand_added, scope_err = _expand_write_scope(
+                brief.write_scope, expand_write_scope, contract
+            )
+            if scope_err is not None:
+                return _err("invalid_write_scope", detail=scope_err)
+            if expand_added:
+                conflicts = _expanded_scope_conflicts(
+                    ledger, run_id, task_id, brief, expanded_scope
+                )
+                if conflicts:
+                    return cap_mcp_json(
+                        {
+                            "ok": False,
+                            "error": "write_scope_conflict",
+                            "message": (
+                                "expanded write_scope overlaps active write task(s) without "
+                                f"`depends_on`: {conflicts}"
+                            )[:600],
+                            "conflicts": _shorten(conflicts, 160),
+                        }
+                    )
+                candidate_brief = brief.model_copy(update={"write_scope": expanded_scope})
+                triage_root = contract_root if contract_root.is_dir() else None
+                triage = services.triage(
+                    candidate_brief, project_root=triage_root, contract=contract
+                )
+                expand_old_risk = eff_risk
+                expanded_risk = triage.risk_static
+                if _RISK_RANK[expanded_risk] > _RISK_RANK[eff_risk]:
+                    eff_risk = expanded_risk
+                expand_risk = eff_risk
+                expand_signals = list(triage.signals)
+            else:
+                expand_risk = eff_risk
+        if eff_risk == RiskLevel.CRITICAL:
+            cur_agent_id = str(task_row.get("agent_id") or "")
+            discovered_agents = services.discovery(ledger, paths=paths).discover(mode="quick")
+            cur_agent = next((a for a in discovered_agents if a.agent_id == cur_agent_id), None)
+            if cur_agent is None and cur_agent_id and hasattr(ledger, "get_agent_record"):
+                cur_agent = ledger.get_agent_record(cur_agent_id)
+            stored_model = str(task_row.get("model") or "").strip()
+            stored_channel = task_row.get("provider_channel")
+            if cur_agent is None:
+                return _err(
+                    f"Task '{task_id}' ratcheted to RiskLevel.CRITICAL (requires flagship + xhigh), "
+                    f"but current agent '{cur_agent_id or 'unknown'}' was not found in discovery or ledger; "
+                    "use decision='reroute'."
+                )
+            if stored_model:
+                cur_opt = _exact_model_option(cur_agent, stored_model, stored_channel)
+            else:
+                cur_opt = (
+                    _exact_model_option(cur_agent, cur_agent.default_model, stored_channel)
+                    if cur_agent.default_model
+                    else None
+                )
+                if cur_opt is None and len(cur_agent.model_options) == 1:
+                    cur_opt = cur_agent.model_options[0]
+            if cur_opt is None:
+                return _err(
+                    f"Task '{task_id}' ratcheted to RiskLevel.CRITICAL (requires flagship + xhigh), "
+                    f"but stored model '{stored_model or cur_agent_id}' is not present in "
+                    f"'{cur_agent_id}' model_options; use decision='reroute'."
+                )
+            if cur_opt.tier != ModelTier.FLAGSHIP:
+                return _err(
+                    f"Task '{task_id}' ratcheted to RiskLevel.CRITICAL (requires flagship + xhigh), "
+                    f"but current model '{cur_opt.slug}' has tier '{cur_opt.tier.value}'; "
+                    "use decision='reroute'."
+                )
+            allowed_efforts = list(cur_opt.efforts or cur_agent.efforts or [])
+            resolved_effort, effort_ok = resolve_effort_for_option(
+                allowed_efforts, "xhigh", "xhigh", native_exempt=False
+            )
+            if (
+                not effort_ok
+                or not resolved_effort
+                or EFFORT_RANK.get(resolved_effort, -1) < EFFORT_RANK["xhigh"]
+            ):
+                return _err(
+                    f"Task '{task_id}' ratcheted to RiskLevel.CRITICAL (requires flagship + xhigh), "
+                    f"but current model '{cur_opt.slug}' cannot run at 'xhigh'; "
+                    "use decision='reroute'."
+                )
+            new_effort = resolved_effort
+            brief.effort = new_effort
+        brief.session_mode = "resume"
+        brief.resume_session_id = task_row.get("session_id")
+        if expand_added:
+            brief.write_scope = expanded_scope
+            if expand_risk is not None:
+                # Upward-only: `expand_risk` is `max(previous_effective, expanded_static)`.
+                brief.risk = expand_risk
+        new_brief = brief
+    elif dec_kind == DecisionKind.REROUTE:
+        policy, _, policy_err = load_routing_policy_safe(paths)
+        if policy_err:
+            return _err(policy_err)
+        discovery = services.discovery(ledger, paths=paths)
+        router = services.router(ledger, paths=paths)
+        agents = discovery.discover(mode="quick")
+
+        prev_kind = _previous_failure_kind(task_row)
+        channel_failure = prev_kind in _CHANNEL_FAILURES
+        timeout_failure = prev_kind in _TIMEOUT_FAILURES
+        infra_failure = prev_kind in _INFRA_FAILURES
+        is_review = brief.role == TaskRole.VERIFY_REVIEW
+        prev_family = str(task_row["family"])
+        caller_excluded = set(brief.exclude_families)
+
+        verified_auto_bytes: bytes | None = None
+        norm_handoff = str(handoff_mode or "clean_base").strip().lower()
+        safe_handoff_mode: Literal["clean_base", "carry_diff"]
+        if norm_handoff == "auto":
+            safe_handoff_mode, _auto_diff_path, verified_auto_bytes = services.resolve_handoff(
+                task_row, paths=paths
+            )
+        elif norm_handoff == "carry_diff":
+            safe_handoff_mode = "carry_diff"
+        else:
+            safe_handoff_mode = "clean_base"
+        token = uuid.uuid4().hex[:8]
+        handoff_kwargs = _supported_kwargs(services.build_handoff, unique_token=token)
+        handoff_unique = "unique_token" in handoff_kwargs
+        handoff_task_row = task_row
+        if norm_handoff == "auto":
+            # Prevent `build_reroute_handoff` from re-reading `diff_artifact_ref` on disk:
+            # `_resolve_auto_handoff_bytes` already performed the single descriptor-bound read.
+            handoff_task_row = dict(task_row)
+            raw_res = handoff_task_row.get("result_json")
+            if isinstance(raw_res, str) and raw_res.strip():
+                try:
+                    parsed_res = json.loads(raw_res)
+                    if isinstance(parsed_res, dict) and isinstance(parsed_res.get("observed"), dict):
+                        obs_copy = dict(parsed_res["observed"])
+                        obs_copy.pop("diff_artifact_ref", None)
+                        parsed_res["observed"] = obs_copy
+                        handoff_task_row["result_json"] = json.dumps(parsed_res)
+                except (TypeError, ValueError, RecursionError):
+                    pass
+        final_handoff_mode: Literal["clean_base", "carry_diff"] = safe_handoff_mode
+        prepared_patch: Path | None = None
+        if final_handoff_mode == "carry_diff":
+            # Resolve and materialize the patch first; the handoff doc must describe the state that
+            # the next worker will actually inherit.
+            prepared_patch = _prepare_reroute_carry_patch(
+                task_row,
+                run_id=run_id,
+                base_commit=run_row.get("base_commit") if run_row else None,
+                paths=paths,
+                token=token,
+                verified_bytes=verified_auto_bytes if norm_handoff == "auto" else None,
+            )
+            if prepared_patch is None:
+                final_handoff_mode = "clean_base"
+        precomputed_kwargs: dict[str, Any] = {}
+        if final_handoff_mode == "carry_diff" and prepared_patch is not None:
+            precomputed_kwargs["precomputed_carry_patch_path"] = prepared_patch
+        try:
+            handoff = services.build_handoff(
+                run_id=run_id,
+                task_row=handoff_task_row,
+                feedback=feedback,
+                handoff_mode=final_handoff_mode,
+                effective_handoff_mode=final_handoff_mode,
+                base_commit=run_row.get("base_commit") if run_row else None,
+                paths=paths,
+                **handoff_kwargs,
+                **precomputed_kwargs,
+            )
+        except (OSError, ValueError, RuntimeError) as exc:
+            return _err(f"Failed to build reroute handoff: {exc}")
+        if final_handoff_mode == "carry_diff":
+            if prepared_patch is not None and (norm_handoff == "auto" or not handoff.carry_patch_path):
+                # `auto` MUST publish the single-FD verified bytes; never trust the builder's own
+                # worktree re-export (which could observe a post-verification disk swap).
+                handoff.carry_patch_path = str(prepared_patch)
+            elif not handoff.carry_patch_path:
+                # The builder could not attach the preflight patch (e.g. worktree raced away). Rebuild
+                # a truthful clean-base handoff instead of returning carry_diff text with no patch.
+                final_handoff_mode = "clean_base"
+                try:
+                    handoff = services.build_handoff(
+                        run_id=run_id,
+                        task_row=handoff_task_row,
+                        feedback=feedback,
+                        handoff_mode="clean_base",
+                        effective_handoff_mode="clean_base",
+                        base_commit=run_row.get("base_commit") if run_row else None,
+                        paths=paths,
+                        **handoff_kwargs,
+                    )
+                except (OSError, ValueError, RuntimeError) as exc:
+                    return _err(f"Failed to build reroute handoff: {exc}")
+        if final_handoff_mode == "clean_base":
+            handoff.carry_patch_path = None
+        safe_handoff_mode = final_handoff_mode
+        handoff_ref = str(handoff.handoff_doc_path)
+
+        brief.session_mode = "fresh"
+        brief.resume_session_id = None
+        brief.handoff_mode = safe_handoff_mode
+        brief.carry_patch_path = handoff.carry_patch_path
+        # Carry-diff inherits historical bytes, so every prior author family stays excluded from a
+        # later blind review. Clean-base starts from the verified base and drops that history.
+        brief.carried_author_families = (
+            extract_task_author_families(task_row) if safe_handoff_mode == "carry_diff" else []
+        )
+        brief.agent = reroute_agent or "auto"
+        if brief.agent != str(task_row["agent_id"]):
+            # Model/provider pins belong to the previous agent; let the router pick anew.
+            brief.model = None
+            brief.provider = None
+            brief.provider_channel = None
+
+        # Quality rework -> optional tier escalation (never for lease/channel/infra outages).
+        if (escalate_tier or rework_reason.strip()) and not infra_failure:
+            current = (
+                _normalize_tier(brief.tier)
+                or _normalize_tier(task_row.get("tier"))
+                or _infer_tier_from_slug(task_row.get("model"), paths)
+            )
+            if current is not None:
+                escalated = _escalate(current)
+                if escalated != current:
+                    escalated_from = current
+                brief.tier = escalated
+                brief.model = None
+        if explicit_override:
+            brief.override_reason = explicit_override
+        if brief.agent == "auto" and not (brief.override_reason or "").strip():
+            floor = policy.effective_min_tier(brief.role)
+            if brief.tier in _TIER_ORDER and _TIER_ORDER.index(brief.tier) > _TIER_ORDER.index(floor):
+                brief.tier = floor.value
+            min_effort = policy.effective_min_effort(brief.role)
+            if min_effort and brief.effort in EFFORT_RANK and EFFORT_RANK[brief.effort] < EFFORT_RANK[min_effort]:
+                brief.effort = min_effort
+        if rework_reason.strip():
+            brief.extra_instructions = f"{brief.extra_instructions}\n\n[Rework Reason]\n{rework_reason.strip()}".strip()
+
+        # Family diversity: quality reroutes (and non-timeout reviews) avoid the failed family; channel outages on
+        # non-review roles may stay in-family on another healthy channel / agent; timeout/liveness interruptions
+        # NEVER permanently exclude the previous family from `brief.exclude_families`.
+        if (
+            brief.agent == "auto"
+            and not timeout_failure
+            and (is_review or not channel_failure)
+            and prev_family not in brief.exclude_families
+        ):
+            brief.exclude_families.append(prev_family)
+        brief.background = _replace_handoff_background(brief.background, handoff.handoff_summary)
+        brief.upstream_refs = [
+            ref for ref in brief.upstream_refs if not _is_handoff_artifact_ref(ref)
+        ]
+        brief.upstream_refs.append(handoff_ref)
+
+        effective_reroute_risk = RiskLevel(
+            ledger.get_effective_risk(task_id, default_risk=brief.risk.value)
+        )
+        reroute_brief = brief.model_copy(update={"risk": effective_reroute_risk})
+
+        if brief.agent == "auto" and timeout_failure:
+            orig_tier = (
+                _normalize_tier(task_row.get("tier"))
+                or _infer_tier_from_slug(task_row.get("model"), paths)
+                or _normalize_tier(brief.tier)
+            )
+            brief_tier_norm = _normalize_tier(brief.tier)
+            route_brief = (
+                reroute_brief.model_copy(update={"tier": orig_tier})
+                if (
+                    not escalate_tier
+                    and orig_tier is not None
+                    and brief_tier_norm is not None
+                    and _TIER_RANK.get(brief_tier_norm, -1) > _TIER_RANK.get(orig_tier, 99)
+                )
+                else reroute_brief
+            )
+            probe_routed = None
+            if prev_family and prev_family not in route_brief.exclude_families:
+                probe_brief = route_brief.model_copy(
+                    update={"exclude_families": [*route_brief.exclude_families, prev_family]}
+                )
+                probe_routed = router.route(probe_brief, agents)
+            probe_tier = (
+                _normalize_tier(_route_meta(probe_routed).get("tier"))
+                if probe_routed is not None and probe_routed.selected_agent is not None
+                else None
+            )
+            probe_acceptable = (
+                probe_routed is not None
+                and probe_routed.selected_agent is not None
+                and (escalate_tier or orig_tier is None or probe_tier == orig_tier)
+            )
+            baseline_routed = None
+            if probe_acceptable and orig_tier is None and not escalate_tier:
+                # Even without a recorded tier, never silently upgrade above what the original brief would pick.
+                baseline_routed = router.route(route_brief, agents)
+                baseline_tier = (
+                    _normalize_tier(_route_meta(baseline_routed).get("tier"))
+                    if baseline_routed.selected_agent is not None
+                    else None
+                )
+                if (
+                    baseline_tier is not None
+                    and probe_tier is not None
+                    and _TIER_RANK.get(probe_tier, 99) > _TIER_RANK.get(baseline_tier, 99)
+                ):
+                    probe_acceptable = False
+            if probe_acceptable and probe_routed is not None:
+                routed = probe_routed
+            else:
+                routed = baseline_routed if baseline_routed is not None else router.route(route_brief, agents)
+                if routed.selected_agent is not None:
+                    sel_meta = _route_meta(routed)
+                    sel_family = sel_meta["family"] or routed.selected_agent.family
+                    sel_tier = _normalize_tier(sel_meta.get("tier"))
+                    if (
+                        not escalate_tier
+                        and orig_tier is not None
+                        and sel_tier is not None
+                        and _TIER_RANK.get(sel_tier, 99) > _TIER_RANK.get(orig_tier, 99)
+                    ):
+                        if handoff_unique:
+                            _discard_handoff(handoff)
+                        return _err(
+                            f"No healthy candidate at tier '{orig_tier}' after {prev_kind}; "
+                            "pass escalate_tier=True to upgrade."
+                        )
+                    if sel_family == prev_family:
+                        reason_note = (
+                            f"no alternate healthy family at tier '{orig_tier}'"
+                            if orig_tier and probe_tier and probe_tier != orig_tier
+                            else "no alternate healthy family available"
+                        )
+                        diversity_warning = (
+                            f"Reroute after {prev_kind}: {reason_note}; "
+                            f"retrying on remaining healthy family '{sel_family}'"
+                            + (f" at tier '{sel_tier}'." if sel_tier else ".")
+                        )
+        else:
+            routed = router.route(reroute_brief, agents)
+        if routed.selected_agent is not None and brief.agent == "auto" and channel_failure and not is_review:
+            meta_try = _route_meta(routed)
+            same_agent = routed.selected_agent.agent_id == str(task_row["agent_id"])
+            prev_channel = task_row.get("provider_channel")
+            same_channel = prev_channel is None or meta_try["channel"] in (None, prev_channel)
+            if same_agent and same_channel:
+                # Re-dispatching to the identical failed bucket is pointless -> diversify by family.
+                if prev_family not in brief.exclude_families:
+                    brief.exclude_families.append(prev_family)
+                routed = router.route(brief.model_copy(update={"risk": effective_reroute_risk}), agents)
+
+        if routed.selected_agent is not None and brief.agent == "auto":
+            sel_family = _route_meta(routed)["family"] or routed.selected_agent.family
+            # Review independence is a HARD rule; caller-supplied exclusions are hard for every role.
+            # The failed family we appended ourselves is only a diversity preference for non-review roles.
+            if (is_review and (sel_family == "unknown" or sel_family in brief.exclude_families)) or (
+                sel_family in caller_excluded
+            ):
+                if handoff_unique:
+                    _discard_handoff(handoff)
+                return _err(
+                    f"No independent agent available for reroute (selected family '{sel_family}' is excluded).",
+                    exclude_families=brief.exclude_families[:6],
+                )
+        if routed.selected_agent is None:
+            if handoff_unique:
+                _discard_handoff(handoff)
+            return _err(routed.degraded_reason or "No alternate agent available for reroute.")
+        new_meta = _route_meta(routed)
+        if effective_reroute_risk == RiskLevel.CRITICAL or brief.risk == RiskLevel.CRITICAL:
+            sel_tier = _normalize_tier(new_meta.get("tier"))
+            sel_effort = str(routed.selected_effort or "").strip().lower()
+            if sel_tier != ModelTier.FLAGSHIP.value or EFFORT_RANK.get(sel_effort, -1) < EFFORT_RANK["xhigh"]:
+                if handoff_unique:
+                    _discard_handoff(handoff)
+                return _err(
+                    f"RiskLevel.CRITICAL requires flagship + >=xhigh "
+                    f"(routed tier={sel_tier!r}, effort={sel_effort!r})."
+                )
+        new_brief = brief
+        new_agent_id = routed.selected_agent.agent_id
+        new_family = new_meta["family"] or routed.selected_agent.family
+        new_model = routed.selected_model
+        new_effort = routed.selected_effort
+
+    if new_brief is not None and dec_kind in (DecisionKind.CONTINUE, DecisionKind.REROUTE):
+        # Apply the P5 tool-budget overrides to the persisted brief. These fields are deliberately
+        # OUTSIDE `_spec_view()`: a budget-only reroute is not a revised spec attempt.
+        budget_update: dict[str, Any] = {}
+        if reset_max_tool_calls:
+            budget_update["max_tool_calls"] = None
+        elif "max_tool_calls" in validated_budget:
+            budget_update["max_tool_calls"] = validated_budget["max_tool_calls"]
+        for _budget_field in ("timeout_s", "tool_idle_timeout_s", "reasoning_timeout_s"):
+            if _budget_field in validated_budget:
+                budget_update[_budget_field] = validated_budget[_budget_field]
+        if budget_update:
+            new_brief = TaskBrief.model_validate(
+                {**new_brief.model_dump(mode="python"), **budget_update}
+            )
+
+    extra_kwargs: dict[str, Any] = {}
+    if dec_kind == DecisionKind.REROUTE:
+        clear_session = (
+            new_meta.get("channel") != task_row.get("provider_channel")
+            or new_agent_id != task_row.get("agent_id")
+        )
+        extra_kwargs = _supported_kwargs(
+            ledger.record_decision,
+            new_provider=new_meta.get("provider"),
+            new_provider_channel=new_meta.get("channel"),
+            new_account_fingerprint=new_meta.get("account"),
+            new_tier=new_meta.get("tier"),
+            clear_session=clear_session,
+            spec_changed=_reroute_spec_changed(
+                task_row, new_brief, new_tier=new_meta.get("tier"), rework_reason=rework_reason,
+                escalated_from=escalated_from,
+            ),
+        )
+    if dec_kind == DecisionKind.ACCEPT and run_row is not None:
+        contract = services.contract(Path(run_row["project_root"]))
+        extra_kwargs.update(
+            _supported_kwargs(
+                ledger.record_decision,
+                regression_test_paths=list(contract.verification.regression_test_paths),
+            )
+        )
+    if dec_kind == DecisionKind.CONTINUE and expand_added:
+        extra_kwargs.update(_supported_kwargs(ledger.record_decision, spec_changed=True))
+    if explicit_override:
+        extra_kwargs.update(_supported_kwargs(ledger.record_decision, override_reason=explicit_override))
+
+    # Resolve the liveness breaker key BEFORE committing the decision: a post-commit agent-record
+    # read/deserialization error must never leave a committed cancel without its liveness strike.
+    hang_strike_lkey: str | None = None
+    if dec_kind == DecisionKind.CANCEL and str(failure_attribution or "").strip().casefold() == "hang":
+        agent_id = str(task_row.get("agent_id") or "")
+        agent_record = ledger.get_agent_record(agent_id) if agent_id else None
+        model = task_row.get("model")
+        version: str | None = None
+        if agent_record is not None:
+            version = agent_record.version
+            model = model or agent_record.default_model
+        hang_strike_lkey = liveness_breaker_key(agent_id, version, model, task_row.get("effort"))
+
+    try:
+        updated = ledger.record_decision(
+            run_id=run_id,
+            task_id=task_id,
+            expected_revision=expected_revision,
+            decision=dec_kind,
+            feedback=feedback,
+            new_brief=new_brief,
+            new_agent_id=new_agent_id,
+            new_family=new_family,
+            new_model=new_model,
+            new_effort=new_effort,
+            **extra_kwargs,
+        )
+    except (ConflictError, KeyError, ValueError) as exc:
+        if handoff is not None and handoff_unique:
+            _discard_handoff(handoff)
+        return _err(str(exc))
+    invalidate_quick_discovery_cache()
+
+    adjudications_recorded = 0
+    if normalized_adjudications:
+        try:
+            for item in normalized_adjudications:
+                ledger.record_finding_adjudication(
+                    run_id,
+                    finding_key=item["finding_key"],
+                    disposition=item["disposition"],
+                    rationale=item["rationale"],
+                    severity=item["severity"],
+                    decided_by=item["decided_by"],
+                )
+                adjudications_recorded += 1
+        except (KeyError, ValueError, sqlite3.Error) as exc:
+            return _err(
+                "finding_adjudication_failed",
+                detail=str(exc)[:400],
+                decision_committed=True,
+                task_id=task_id,
+                state=updated["state"],
+                revision=updated["revision"],
+                adjudications_recorded=adjudications_recorded,
+            )
+        _clear_prepare_caches()
+
+    if hang_strike_lkey is not None:
+        CircuitBreakerManager(ledger).record_liveness_strike(
+            hang_strike_lkey,
+            task_id,
+            failure_kind=FailureKind.IDLE_TIMEOUT,
+            reason="Explicit cancel with failure_attribution='hang'.",
+        )
+
+    if dec_kind == DecisionKind.CONTINUE and expand_added and expand_signals:
+        running_risk = expand_old_risk or RiskLevel(brief.risk.value)
+        for signal in sorted(
+            expand_signals,
+            key=lambda item: _RISK_RANK[item.risk],
+            reverse=True,
+        ):
+            if _RISK_RANK[signal.risk] <= _RISK_RANK[running_risk]:
+                continue
+            try:
+                ledger.append_risk_ratchet(
+                    run_id,
+                    task_id,
+                    signal.signal_id,
+                    running_risk.value,
+                    signal.risk.value,
+                    signal.evidence,
+                    signal.reason,
+                )
+            except (KeyError, TypeError, ValueError, sqlite3.Error) as exc:
+                return _err(
+                    "risk_ratchet_failed",
+                    detail=str(exc)[:400],
+                    decision_committed=True,
+                    task_id=task_id,
+                    state=updated["state"],
+                    revision=updated["revision"],
+                )
+            if _RISK_RANK[signal.risk] > _RISK_RANK[running_risk]:
+                running_risk = signal.risk
+
+    if dec_kind in (DecisionKind.ACKNOWLEDGE_FINDINGS, DecisionKind.SUPERSEDE):
+        try:
+            run_after = ledger.get_run(run_id) or run_row
+            if run_after is not None:
+                update_mission_file(
+                    paths.runs_dir / run_id,
+                    run=run_after,
+                    tasks=ledger.list_tasks(run_id),
+                    breakers=[b.model_dump() for b in ledger.list_breakers()],
+                )
+        except (OSError, KeyError, TypeError, ValueError):
+            pass
+
+    integration_info: dict[str, Any] | None = None
+    if dec_kind == DecisionKind.ACCEPT:
+        try:
+            int_res = _integrate(
+                run_id,
+                ledger=ledger,
+                paths=paths,
+                defer_verification=defer_integration_verify,
+                **_supported_kwargs(_integrate, verify_scope=norm_verify_scope),
+            )
+        except Exception as exc:  # decision already committed; never trigger CAS retries
+            payload = {
+                "ok": True,
+                "task_id": task_id,
+                "decision": "accept",
+                "state": updated["state"],
+                "revision": updated["revision"],
+                "ready_tasks": services.ready_tasks(ledger.list_tasks(run_id)),
+                "integration_error": str(exc)[:600],
+            }
+            if adjudications_recorded:
+                payload["adjudications_recorded"] = adjudications_recorded
+            return cap_mcp_json(payload)
+        integration_info = {
+            "merged": int_res.merged_tasks,
+            "pending_deps": int_res.pending_deps_tasks,
+            "branch": int_res.integration_branch,
+            "conflicts": int_res.conflicts,
+            "verification_passed": int_res.verification_passed,
+            "verification_detail": int_res.verification_detail,
+            "verification_runs_count": int_res.verification_runs_count,
+            "verification_deferred": int_res.verification_deferred,
+            "verification_level": str(getattr(int_res, "verification_level", "full")),
+        }
+        # A read-only accept after an earlier `defer_integration_verify=True` write accept performs no
+        # verification itself, so `IntegrationOutcome.verification_passed` defaults to True. Never report
+        # that as proof for already-integrated write tasks that still lack a passing ledger proof row.
+        if (
+            int_res.verification_passed
+            and not int_res.verification_deferred
+            and int_res.verification_runs_count == 0
+        ):
+            integrated_writes = False
+            for task in ledger.list_tasks(run_id):
+                if not task.get("integrated"):
+                    continue
+                try:
+                    brief_now = TaskBrief.model_validate_json(str(task.get("brief_json") or ""))
+                except (ValidationError, TypeError, ValueError):
+                    continue
+                if brief_now.access == AccessMode.WRITE:
+                    integrated_writes = True
+                    break
+            if integrated_writes:
+                run_after = ledger.get_run(run_id)
+                try:
+                    proof_ok = bool(
+                        services.release_gate(run_after, paths.runs_dir / run_id, ledger)["proof_ok"]
+                    ) if run_after is not None else False
+                except (OSError, ValueError, RuntimeError, KeyError):
+                    proof_ok = False
+                if not proof_ok:
+                    integration_info["verification_passed"] = False
+                    integration_info["verification_detail"] = (
+                        "Verification pending: integrated write tasks lack a passing integration verification proof."
+                    )
+
+    exec_cmd = (
+        _resolve_exec_command(task_id)
+        if dec_kind in (DecisionKind.CONTINUE, DecisionKind.REROUTE)
+        else None
+    )
+    response: dict[str, Any] = {
+        "ok": True,
+        "task_id": task_id,
+        "decision": dec_kind.value,
+        "state": updated["state"],
+        "revision": updated["revision"],
+        "agent": updated["agent_id"],
+        "handoff_ref": handoff_ref,
+        "integration": integration_info,
+        "exec_command": exec_cmd,
+        "ready_tasks": services.ready_tasks(ledger.list_tasks(run_id)),
+    }
+    if adjudications_recorded:
+        response["adjudications_recorded"] = adjudications_recorded
+    tool_budget_hint = _decision_tool_budget_hint(task_row)
+    if tool_budget_hint is not None:
+        response["tool_budget_hint"] = tool_budget_hint
+    if dec_kind in (DecisionKind.CONTINUE, DecisionKind.REROUTE) and updated["agent_id"].startswith("native:"):
+        response.update(_native_credentials(updated))
+        if updated["agent_id"] == "native:self" and brief.access == AccessMode.WRITE:
+            meta = paths.runs_dir / run_id / "tasks" / task_id / "native_workspace.json"
+            if (dec_kind == DecisionKind.REROUTE or updated.get("prompt_path") != str(meta)
+                    or not meta.is_file() or not updated.get("worktree_path") or not Path(updated["worktree_path"]).is_dir()):
+                if run_row is None:
+                    return _err(f"Run '{run_id}' not found", task_id=task_id, revision=updated["revision"])
+                try:
+                    updated = services.native_workspace(updated, run_row, brief, ledger=ledger, paths=paths)
+                except (sqlite3.Error, ValueError, OSError, RuntimeError, SubprocessError) as exc:
+                    return _err(f"Native workspace preparation failed: {exc}", task_id=task_id, revision=updated["revision"])
+        elif brief.access == AccessMode.READ_ONLY and run_row is not None:
+            try:
+                updated = native_verify.prepare_native_read_workspace(updated, run_row, brief, ledger=ledger, paths=paths)
+            except (sqlite3.Error, ValueError, OSError, RuntimeError) as exc:
+                return _err(f"Native read workspace preparation failed: {exc}", task_id=task_id, revision=updated["revision"])
+        response.update(_dispatch_fields(updated))
+    if run_row and task_row.get("worktree_path") and dec_kind in (
+        DecisionKind.CONTINUE, DecisionKind.REROUTE, DecisionKind.CANCEL,
+    ):
+        try:
+            native_verify.cleanup_native_read_workspace(task_row, run_row, paths)
+        except OSError as exc:
+            ledger.enqueue_cleanup(task_row["worktree_path"], "dir_snapshot", str(exc))
+    if dec_kind == DecisionKind.CONTINUE and new_effort is not None:
+        response["effort"] = updated.get("effort")
+        if updated.get("tier") is not None:
+            response["tier"] = updated.get("tier")
+    if dec_kind == DecisionKind.REROUTE:
+        response["tier"] = new_meta.get("tier")
+        response["model"] = new_model
+        response["effort"] = new_effort
+        if routed.policy_override:
+            response["policy_override"] = True
+        if routed.degraded_reason is not None:
+            response["degraded"] = routed.degraded_reason
+        response["provider_channel"] = new_meta.get("channel")
+        if escalated_from:
+            response["escalated_from"] = escalated_from
+        if diversity_warning:
+            response["diversity_warning"] = diversity_warning
+    if expand_write_scope:
+        response["expanded_write_scope"] = list(expanded_scope)
+        if expand_added:
+            response["added_write_scope"] = list(expand_added)
+        if expand_risk is not None:
+            response["risk_effective"] = expand_risk.value
+    return services.cap_receipt(response)

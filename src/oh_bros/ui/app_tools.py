@@ -15,6 +15,7 @@ from typing import Any, Callable
 
 from mcp.types import CallToolResult, TextContent
 
+from oh_bros.recursion_guard import _check_recursion_guard
 from oh_bros.ui import service as svc
 
 APP_URI = "ui://oh-bros/dashboard.html"
@@ -53,8 +54,6 @@ def tool_result(payload: dict[str, Any], text: str | None = None, *, normalized:
 
 
 def _guard_error() -> str | None:
-    from oh_bros.mcp_server import _check_recursion_guard
-
     return _check_recursion_guard()
 
 
