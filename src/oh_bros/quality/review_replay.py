@@ -1634,14 +1634,6 @@ def replay_cited_frozen_checks(
                 for criterion_id in requested
             ]
         try:
-            preflight_snapshot_budget(
-                project_root,
-                Path(tempfile.gettempdir()),
-                extra_excludes=contract.snapshot_exclude,
-                max_bytes=contract.max_snapshot_bytes,
-                max_files=contract.max_snapshot_files,
-                copies=1,
-            )
             isolated_workspace = _materialize_isolated_workspace(project_root)
         except (WorkspaceSnapshotError, OSError, ValueError) as exc:
             return [

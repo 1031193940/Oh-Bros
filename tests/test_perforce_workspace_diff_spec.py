@@ -16,7 +16,7 @@ from oh_bros.contracts import AccessMode, ParsedFinding, TaskBrief
 from oh_bros.paths import ensure_dirs, resolve_paths
 from oh_bros.quality import blind_review, review_replay
 from oh_bros.quality.blind_review import (
-    _build_self_contained_context, _safe_walk_context_files, _workspace_diff_p4,
+    _build_self_contained_context, _context_search_roots, _safe_walk_context_files, _workspace_diff_p4,
     _workspace_diff_snapshot, build_blind_review_pack, compute_live_workspace_diff_sha256,
 )
 from oh_bros.storage.sqlite_ledger import Ledger
@@ -346,7 +346,21 @@ def test_context_walk_and_self_contained_p4_bounds(tmp_path, monkeypatch, p4_env
              "@@ -1,2 +1,2 @@\n def foo():\n-    return 1\n+    return 2\n")
     body, *_rest = _build_self_contained_context(root, [("src/pkg/mod.py", patch)], include_callers_and_tests=True)
     roots = captured.get("roots") or []
-    assert {"src", "src/pkg"} <= set(roots) and not {"Assets", "Content"} & set(roots) and "Assets/hero.py" not in body
+    assert "src/pkg" in set(roots) and "src" not in set(roots)
+    assert "src" in _context_search_roots(root, ["src/app.py"])
+    assert not {"Assets", "Content"} & set(roots) and "Assets/hero.py" not in body
+    for rel in ("Engine/Plugins/ML/mod.py", "Engine/Content/huge.py"):
+        _write(root, rel, "def foo():\n    return 2\n")
+    seen = _spy(monkeypatch)
+    captured.clear()
+    ml_patch = ("diff --git a/Engine/Plugins/ML/mod.py b/Engine/Plugins/ML/mod.py\n"
+                "--- a/Engine/Plugins/ML/mod.py\n+++ b/Engine/Plugins/ML/mod.py\n"
+                "@@ -1,2 +1,2 @@\n def foo():\n-    return 1\n+    return 2\n")
+    ml_body, *_ml = _build_self_contained_context(
+        root, [("Engine/Plugins/ML/mod.py", ml_patch)], include_callers_and_tests=True)
+    ml_roots = set(captured.get("roots") or [])
+    assert "Engine/Plugins/ML" in ml_roots and "Engine" not in ml_roots
+    assert not _hit(seen, root, "Engine/Content") and "Engine/Content/huge.py" not in ml_body
 
 
 def test_snapshot_and_workspace_diff_snapshot_pushdown(tmp_path, monkeypatch):
@@ -498,3 +512,48 @@ def test_hooks_mcp_replay_native_and_context_pack(tmp_path, monkeypatch, p4_env)
     matched, _cache = context_pack._resolve_patterns(tree, tree.resolve(), ["src", "**/test_*.py"], None)
     assert "src/app.py" in walked and "Assets/hero.py" not in walked and not _hit(seen, tree, "Assets")
     assert not _hit(seen, tree, "Content") and {"src/app.py", "tests/test_app.py"} <= set(matched) and "Assets/hero.py" not in matched
+
+
+def test_p4_unopened_local_delete_and_budget_skips_print(tmp_path, monkeypatch, p4_env):
+    root = _proj(tmp_path)
+    fake = FakeP4(root)
+    fake.bind("src/local_gone.py")
+    fake.fstat["./src/local_gone.py"] = {
+        "depotFile": "//depot/src/local_gone.py", "haveRev": "3",
+        "path": str(root / "src" / "local_gone.py"),
+    }
+    _install(monkeypatch, fake)
+    printed: list[tuple[str, str | None]] = []
+
+    def fake_print(project_root, spec, rev=None, *, max_bytes=None, timeout=10.0):
+        printed.append((spec, rev))
+        return b"gone-body\n", False
+
+    monkeypatch.setattr(perforce, "print_p4_revision_bytes", fake_print)
+    monkeypatch.setattr(blind_review, "print_p4_revision_bytes", fake_print)
+    info = P4WorkspaceInfo(True, root, "cli")
+    text, names = _workspace_diff_p4(root, ["src/local_gone.py"], info=info)
+    assert "src/local_gone.py" in names and "deleted file mode" in text and "gone-body" in text
+    assert printed and "local_gone.py" in printed[0][0]
+    printed.clear()
+    fake.bind("src/gone.py")
+    fake.opened = _opened("src/gone.py", "delete")
+    monkeypatch.setattr(blind_review, "_MAX_DIFF_CHARS", 0)
+    text0, names0 = _workspace_diff_p4(root, None, info=info)
+    assert printed == [] and "src/gone.py" in names0 and "deleted file mode" in text0
+    assert "+++ /dev/null" in text0
+
+
+def test_verify_self_edits_rejects_clean_p4_file(tmp_path, monkeypatch, p4_env):
+    root = _proj(tmp_path)
+    monkeypatch.setattr(mcp_server, "detect_git_repo", lambda *_: (False, None, None))
+    monkeypatch.setattr(mcp_server, "detect_p4_repo", lambda *_a, **_k: (True, root, "cli"))
+    monkeypatch.setattr(mcp_server, "list_p4_opened", lambda *_a, **_k: ([], True))
+    monkeypatch.setattr(mcp_server, "inspect_p4_concrete_paths", lambda *_a, **_k: {
+        "src/app.py": {"depotFile": "//depot/src/app.py", "haveRev": "1"},
+    })
+    monkeypatch.setattr(mcp_server, "diff_p4_files", lambda *_a, **_k: {"src/app.py": ("", False)})
+    verified = mcp_server._verify_self_edits(root, ["src/app.py"])
+    assert verified.get("vcs") == "p4"
+    assert "src/app.py" not in verified.get("p4_verified", [])
+    assert "src/app.py" in verified.get("unverified", [])

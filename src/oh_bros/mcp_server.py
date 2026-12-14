@@ -5553,7 +5553,7 @@ def _verify_self_edits(project_root: Path, files_touched: list[str]) -> dict[str
             blob, is_binary = diff_item if diff_item is not None else ("", False)
             if (
                 (opened_ok and key in opened_rels)
-                or bool(rec.get("action") or rec.get("depotFile") or rec.get("haveRev"))
+                or bool(rec.get("action"))
                 or bool(blob.strip())
                 or is_binary
             ):

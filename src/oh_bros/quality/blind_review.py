@@ -1340,6 +1340,8 @@ def _workspace_diff_p4(
         except OSError:
             exists = False
         if not exists:
+            if rec.get("depotFile") and rec.get("haveRev"):
+                items.append(("delete", rel, None, rel, None))
             continue
         if blob.strip() or is_binary:
             items.append(("edit", rel, None, rel, rel))
@@ -1358,11 +1360,14 @@ def _workspace_diff_p4(
             section = _p4_add_section(project_root, project_resolved, rel, budget) or ""
         elif kind == "delete":
             data, truncated = (None, False)
-            if opened_entry is not None and opened_entry.depot_file and opened_entry.have_rev:
+            rec = inspected.get(rel) or {}
+            depot = opened_entry.depot_file if opened_entry is not None else rec.get("depotFile")
+            have = opened_entry.have_rev if opened_entry is not None else rec.get("haveRev")
+            if depot and have and budget > 0:
                 data, truncated = print_p4_revision_bytes(
-                    project_root, opened_entry.depot_file, opened_entry.have_rev, max_bytes=_MAX_UNTRACKED_FILE_BYTES,
+                    project_root, depot, have, max_bytes=_MAX_UNTRACKED_FILE_BYTES,
                 )
-            section = _p4_delete_section(rel, data, truncated=truncated)
+            section = _p4_delete_section(rel, data, truncated=truncated or (bool(depot and have) and budget <= 0))
         else:
             blob, is_binary = extra_diffs[rel] if rel in extra_diffs else diffs.get(rel, ("", False))
             digest = _p4_live_digest(project_root, project_resolved, rel) if is_binary else None
@@ -1581,19 +1586,27 @@ def _safe_walk_context_files(
 
 def _context_search_roots(root: Path, modified_files: Sequence[str]) -> list[str]:
     roots: set[str] = set()
+
+    def add_if_dir(rel: str) -> None:
+        cand = root.joinpath(*rel.split("/"))
+        try:
+            if cand.is_dir() and not _is_link_fail_closed(cand):
+                roots.add(rel)
+        except OSError:
+            return
+
     for rel in modified_files:
         parts = [p for p in rel.replace("\\", "/").split("/") if p and p != "."]
         if len(parts) <= 1:
             continue
-        for i in range(1, len(parts)):
-            roots.add("/".join(parts[:i]))
+        parent = "/".join(parts[:-1])
+        roots.add(parent)
+        add_if_dir(f"{parent}/tests")
+        top_tests = f"{parts[0]}/tests"
+        if top_tests != f"{parent}/tests":
+            add_if_dir(top_tests)
     for name in ("tests", "test"):
-        cand = root / name
-        try:
-            if cand.is_dir() and not _is_link_fail_closed(cand):
-                roots.add(name)
-        except OSError:
-            continue
+        add_if_dir(name)
     return sorted(roots)
 
 
