@@ -38,9 +38,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO
 
+from oh_bros.runtime_primitives import IS_WINDOWS, ManagedProcess, spawn_managed_process
+from oh_bros.workspace.snapshot_evidence import ENV_MANAGED_DIRS, tree_fingerprint
 from oh_bros.check_rules import resolve_check_mode
 from oh_bros.contracts import AcceptanceCriterion, ProjectContract
-from oh_bros.execution.process_tree import IS_WINDOWS, ManagedProcess, spawn_managed_process
 from oh_bros.paths import resolve_paths
 from oh_bros.storage.sqlite_ledger import Ledger
 from oh_bros.workspace.hydrate import (
@@ -71,7 +72,6 @@ _LAUNCH_FAILURE_MARKERS = (
     "不是内部或外部命令",
 )
 # Hydration-managed trees: never fingerprinted, never "cleaned" (their churn is not candidate evidence).
-ENV_MANAGED_DIRS = frozenset({".git", ".venv", "node_modules", ".oh-bros-cargo-target"})
 _SAVE_BUDGET_BYTES = 64 * 1024 * 1024
 
 # ── Failed test-case parsing ────────────────────────────────────────────────
@@ -752,29 +752,6 @@ def baseline_cache_key(
     )
     digest = hashlib.sha256(material.encode("utf-8")).hexdigest()[:16]
     return f"cmd@{BASELINE_CACHE_VERSION}:{digest}"
-
-
-def tree_fingerprint(root: Path) -> str:
-    """Content fingerprint of a non-Git tree (hydration-managed dirs and links excluded)."""
-    hasher = hashlib.sha256()
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-        dp = Path(dirpath)
-        dirnames[:] = sorted(
-            d for d in dirnames
-            if d not in ENV_MANAGED_DIRS and d not in ("__pycache__", ".pytest_cache")
-            and not is_reparse_or_symlink(dp / d)
-        )
-        for f in sorted(filenames):
-            full = dp / f
-            if is_reparse_or_symlink(full) or f.endswith((".pyc", ".pyo")):
-                continue
-            try:
-                digest = hashlib.sha256(full.read_bytes()).hexdigest()
-            except OSError:
-                digest = "<unreadable>"
-            hasher.update(full.relative_to(root).as_posix().encode("utf-8"))
-            hasher.update(b"\0" + digest.encode("ascii") + b"\n")
-    return hasher.hexdigest()[:24]
 
 
 def baseline_identity(baseline_cwd: Path, base_commit: str | None) -> tuple[str, bool]:

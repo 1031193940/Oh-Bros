@@ -18,7 +18,7 @@ from oh_bros.adapters.base import (
 )
 from oh_bros.adapters.kimi_code import _extract_text_content
 from oh_bros.contracts import AccessMode, AgentRecord, TaskBrief
-from oh_bros.execution.sandbox_policy import SANDBOX_NATIVE, SANDBOX_WORKTREE_UNCONFINED
+from oh_bros.sandbox_rules import SANDBOX_NATIVE, SANDBOX_WORKTREE_UNCONFINED
 
 _OMP_IDENTITY_KEYS = ("PI_CODING_AGENT_DIR", "OMP_DIR", "PI_CONFIG_DIR")
 

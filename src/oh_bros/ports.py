@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import io
 import os
+import sys
 from datetime import datetime, timezone
 from collections.abc import Callable
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
+from types import ModuleType
 from typing import TYPE_CHECKING, Any, Protocol
 
 if TYPE_CHECKING:
@@ -90,3 +92,20 @@ def parse_utc_iso(raw: Any) -> datetime | None:
     if dt.tzinfo is None:
         return dt.replace(tzinfo=timezone.utc)
     return dt.astimezone(timezone.utc)
+
+
+def share_legacy_bindings(module_name: str, owner: ModuleType, names: tuple[str, ...] | dict[str, str]) -> None:
+    """Keep explicit overrides at a former import path visible to its relocated implementation.
+
+    Normal calls use ordinary imports. The old module may still be used to replace a
+    platform binding, clock or workspace operation for a caller's execution context.
+    """
+    targets = names if isinstance(names, dict) else {name: name for name in names}
+
+    class LegacyModule(ModuleType):
+        def __setattr__(self, name: str, value: Any) -> None:
+            if name in targets:
+                setattr(owner, targets[name], value)
+            super().__setattr__(name, value)
+
+    sys.modules[module_name].__class__ = LegacyModule

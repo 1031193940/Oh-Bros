@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 
 from oh_bros.adapters.base import AdapterCapabilities, InvocationSpec, NormalizedEvent, apply_safe_env_overrides
 from oh_bros.contracts import AccessMode, AgentRecord, TaskBrief
-from oh_bros.execution.sandbox_policy import SANDBOX_WORKTREE_UNCONFINED
+from oh_bros.sandbox_rules import SANDBOX_WORKTREE_UNCONFINED
 
 _TOOL_ITEM_TYPES = ("command_execution", "tool_call", "mcp_tool_call")
 _PROXY_ENV_NAMES = frozenset({"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"})

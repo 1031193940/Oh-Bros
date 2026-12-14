@@ -20,9 +20,9 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from oh_bros.runtime_primitives import IS_WINDOWS, parse_dsh_cmd_direct_launch as parse_dsh_cmd_direct_launch
 from oh_bros.contracts import BinaryCandidate
 
-IS_WINDOWS = sys.platform == "win32"
 IS_MACOS = sys.platform == "darwin"
 
 
@@ -492,55 +492,6 @@ def locate_deepseek_harness(machine_cfg: dict[str, Any]) -> list[BinaryCandidate
                 )
 
     return _dedupe_candidates(out)
-
-
-def parse_dsh_cmd_direct_launch(dsh_cmd_path: Path) -> tuple[list[str], dict[str, str]] | None:
-    """Parse `dsh.cmd` to bypass `cmd.exe` and invoke the underlying Electron/Node binary directly.
-
-    Handles the standard layout:
-      set "ELECTRON_RUN_AS_NODE=1"
-      "%~dp0..\\..\\..\\..\\DeepSeek Harness.exe" --expose-internals "%~dp0...\\cli.js" %*
-    """
-    if not dsh_cmd_path.exists() or dsh_cmd_path.suffix.lower() not in (".cmd", ".bat"):
-        return None
-    try:
-        text = dsh_cmd_path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return None
-
-    env_overrides: dict[str, str] = {}
-    for m in re.finditer(r'^\s*set\s+"?([A-Za-z_][A-Za-z0-9_]*)=([^"\r\n]*)"?\s*$', text, re.MULTILINE | re.IGNORECASE):
-        env_overrides[m.group(1)] = m.group(2)
-
-    base_dir = str(dsh_cmd_path.parent) + os.sep
-    # Look for a line containing %~dp0 and %*
-    for line in text.splitlines():
-        if "%*" not in line or "%~dp0" not in line:
-            continue
-        expanded = line.replace("%~dp0", base_dir).replace("%*", "").strip()
-        # Tokenize quoted and unquoted segments
-        tokens = [
-            t[0] or t[1]
-            for t in re.findall(r'"([^"]+)"|(\S+)', expanded)
-            if (t[0] or t[1])
-        ]
-        if not tokens:
-            continue
-        exe_path = Path(tokens[0]).resolve()
-        if not exe_path.exists():
-            continue
-        resolved_argv = [str(exe_path)]
-        for tok in tokens[1:]:
-            if os.sep in tok or tok.endswith(".js"):
-                candidate = Path(tok)
-                if candidate.exists() or "app.asar" in tok:
-                    resolved_argv.append(str(candidate.resolve()) if candidate.exists() else os.path.normpath(tok))
-                else:
-                    resolved_argv.append(tok)
-            else:
-                resolved_argv.append(tok)
-        return resolved_argv, env_overrides
-    return None
 
 
 def locate_custom_cli(command: str) -> list[BinaryCandidate]:

@@ -37,14 +37,33 @@ import tempfile
 import threading
 import time
 import tomllib
-import uuid
 from collections import Counter
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import ExitStack, closing, contextmanager, suppress
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from oh_bros.ports import share_legacy_bindings
+from oh_bros.quality.blind_review import _collect_all_checks_and_frozen
+from oh_bros.runtime_primitives import (
+    _budget_violations, _expand_dependency_ancestors as _expand_dependency_ancestors, _file_mutex,
+)
+from oh_bros.workspace import snapshot_evidence
+from oh_bros.workspace.snapshot_evidence import (
+    _NON_GIT_BASELINE_SKIP_DIRS as _NON_GIT_BASELINE_SKIP_DIRS, _NON_GIT_INTEGRATION_EXCLUDES,
+    _bounded_filtered_snapshot_hashes,
+    _bounded_filtered_snapshot_hashes_posix as _bounded_filtered_snapshot_hashes_posix,
+    _bounded_filtered_snapshot_hashes_windows as _bounded_filtered_snapshot_hashes_windows,
+    _capture_baseline_symlinks as _capture_baseline_symlinks,
+    _compute_bounded_workspace_diff_sha256 as _compute_bounded_workspace_diff_sha256,
+    _ensure_run_baseline_snapshot, _integrated_upstream_tip, _is_snapshot_disk_full,
+    _matches_excluded_snapshot_entry as _matches_excluded_snapshot_entry, _normalize_bounded_rel,
+    _observe_bounded_non_git_workspace, _read_link_target as _read_link_target,
+    _read_regular_file_bytes_bounded as _read_regular_file_bytes_bounded,
+    _resolve_non_git_integration_snapshot,
+    _sha256_regular_file_nofollow_bounded as _sha256_regular_file_nofollow_bounded, _snapshot_diff, export_task_patch_git,
+)
 from oh_bros.ports import read_chunk as _read_chunk
 from oh_bros.adapters.base import NormalizedEvent, apply_safe_env_overrides
 from oh_bros.adapters.codex import _codex_home
@@ -112,7 +131,7 @@ from oh_bros.quality.report_parser import (
 from oh_bros.quality.review_orchestrator import evaluate_review_evidence, resolve_expected_read_roots
 from oh_bros.quality.review_replay import extract_cli_read_files, parse_pack_file_list, replay_cited_frozen_checks
 from oh_bros.quality.selfcheck_portal import SELFCHECK_REQUEST_NAME, SelfCheckPortal
-from oh_bros.quality.verifier import freeze_test_paths, is_clean_red_exit, merge_effective_checks, verify_with_frozen_overlay
+from oh_bros.quality.verifier import freeze_test_paths, is_clean_red_exit, verify_with_frozen_overlay
 from oh_bros.routing import circuit_breaker as _cb
 from oh_bros.routing.circuit_breaker import (
     CircuitBreakerManager,
@@ -137,17 +156,11 @@ from oh_bros.storage.live_state import LiveActivityTracker
 from oh_bros.workspace.context_pack import _extract_check_referenced_files, build_context_pack
 from oh_bros.workspace.hydrate import HydrationResult, hydrate_workspace, resolve_inside
 from oh_bros.workspace.isolation import (
-    DEFAULT_MAX_SNAPSHOT_BYTES,
-    DEFAULT_MAX_SNAPSHOT_FILES,
     PreparedWorkspace,
     WorkspaceObservation,
     WorkspaceSnapshotError,
-    _diff_line_counts,
-    _env_int,
-    _is_excluded,
-    _normalize_excludes,
     _run_git,
-    _win32_final_path_for_fd,
+    _win32_final_path_for_fd as _win32_final_path_for_fd,
     cleanup_workspace,
     compute_diff_budget_stats,
     compute_workspace_diff_sha256,
@@ -158,18 +171,15 @@ from oh_bros.workspace.isolation import (
     preflight_snapshot_budget,
     prepare_direct_workspace,
     prepare_isolated_workspace,
-    scan_reparse_points,
     snapshot_directory_hashes,
-    READONLY_INTEGRATION_EXCLUDES, allocate_readonly_integration_view, verify_readonly_integration_view,
+    allocate_readonly_integration_view, verify_readonly_integration_view,
 )
-from oh_bros.workspace.integrator import export_task_patch_git
 from oh_bros.workspace.project_contract import (
     ProjectContract,
     compute_review_policy_digest,
     load_project_contract,
 )
 from oh_bros.workspace.scope_guard import enforce_and_revert_out_of_scope
-from oh_bros.workspace.scope_lock import path_matches_any, path_matches_pattern
 from oh_bros.workspace.worktree_pool import (
     WorktreePool,
     acquire_selfcheck_worktree_guard,
@@ -205,8 +215,6 @@ _FILE_INSPECTION_TOOLS = frozenset({"read", "grep", "glob"})
 # `ttft_s` measure the first real content frame instead of a silent handshake.
 _PROTOCOL_EVENT_KINDS = frozenset({"session_started", "other"})
 _CONTENT_EVENT_KINDS = frozenset({"message", "tool_start", "tool_end", "thinking_delta", "final"})
-_NON_GIT_BASELINE_SKIP_DIRS = frozenset({".git", ".venv", "node_modules", ".oh-bros-cargo-target", "__pycache__"})
-_NON_GIT_INTEGRATION_EXCLUDES = READONLY_INTEGRATION_EXCLUDES
 
 CONCURRENCY_DEFAULTS: dict[str, Any] = {
     "max_global": 6,
@@ -843,11 +851,6 @@ def _observed(**fields: Any) -> ObservedReport:
     return ObservedReport(**{k: v for k, v in fields.items() if not known or k in known})
 
 
-def _is_snapshot_disk_full(exc: OSError) -> bool:
-    """True for disk-full / quota-exhausted OS errors on POSIX and Windows."""
-    return exc.errno in (errno.ENOSPC, errno.EDQUOT) or getattr(exc, "winerror", None) in (39, 112, 1295)
-
-
 def _make_snapshot_staging_dir(parent: Path, prefix: str) -> Path:
     """Create a staging directory, translating disk-full errors into `WorkspaceSnapshotError`."""
     try:
@@ -973,12 +976,6 @@ def _build_digest(result: TaskExecutionResult) -> str:
     return line
 
 
-def _collect_all_checks_and_frozen(brief: TaskBrief, contract: ProjectContract) -> tuple[list[AcceptanceCriterion], list[str]]:
-    checks, paths = merge_effective_checks(brief.acceptance_criteria, contract, scope_paths=brief.write_scope,
-                                           include_project_checks=brief.access != AccessMode.READ_ONLY)
-    return checks, list(dict.fromkeys([*brief.frozen_paths, *paths]))
-
-
 def _review_pack_has_diff(review_meta: Mapping[str, str]) -> bool:
     """Skip fallback unless the metadata positively identifies an empty blind pack."""
     return not (
@@ -1012,177 +1009,6 @@ def _prepare_context_pack_brief(
     ) else None
 
 
-def _budget_violations(brief: TaskBrief, stats: tuple[int, int, int]) -> list[str]:
-    limits = (brief.max_changed_lines, 2 * brief.max_changed_lines, brief.max_changed_files)
-    return [f"{name}={actual} exceeds {limit}" for name, actual, limit in
-            zip(("non_test_lines", "total_lines", "total_files"), stats, limits) if limit is not None and actual > limit]
-
-
-@contextmanager
-def _file_mutex(lock_file: Path) -> Iterator[None]:
-    """Cross-process mutex released automatically if the holder dies."""
-    lock_file.parent.mkdir(parents=True, exist_ok=True)
-    with closing(sqlite3.connect(str(lock_file), timeout=300)) as conn:
-        conn.execute("BEGIN IMMEDIATE")
-        try:
-            yield
-        finally:
-            try:
-                conn.execute("ROLLBACK")
-            except sqlite3.Error:
-                pass
-
-
-def _read_link_target(path: Path) -> str:
-    try:
-        target = os.readlink(path)
-        return target if target else "<reparse>"
-    except OSError:
-        return "<reparse>"
-
-
-def _capture_baseline_symlinks(
-    project_root: Path,
-    extra_excludes: Iterable[str] | None = None,
-) -> dict[str, str]:
-    """Capture pre-existing symlinks/junctions in `project_root` (`{rel_posix: target_or_reparse}`)."""
-    symlinks: dict[str, str] = {}
-    if not project_root.is_dir():
-        return symlinks
-    exclude_patterns = [
-        str(pat).replace("\\", "/").strip().removeprefix("./").strip("/")
-        for pat in (extra_excludes or ())
-        if str(pat).strip()
-    ]
-    for dirpath, dirnames, filenames in os.walk(project_root, followlinks=False):
-        directory = Path(dirpath)
-        for name in list(dirnames):
-            name_cmp = name.casefold() if IS_WINDOWS else name
-            if name_cmp in _NON_GIT_BASELINE_SKIP_DIRS:
-                dirnames.remove(name)
-                continue
-            full = directory / name
-            rel = full.relative_to(project_root).as_posix()
-            if exclude_patterns and path_matches_any(rel, exclude_patterns, basename_fallback=True):
-                dirnames.remove(name)
-                continue
-            try:
-                is_link = is_reparse_or_symlink(full)
-            except OSError:
-                is_link = False
-            if is_link:
-                dirnames.remove(name)
-                symlinks[rel] = _read_link_target(full)
-        for name in filenames:
-            full = directory / name
-            rel = full.relative_to(project_root).as_posix()
-            if exclude_patterns and path_matches_any(rel, exclude_patterns, basename_fallback=True):
-                continue
-            try:
-                is_link = is_reparse_or_symlink(full)
-            except OSError:
-                is_link = False
-            if is_link:
-                symlinks[rel] = _read_link_target(full)
-    return dict(sorted(symlinks.items()))
-
-
-def _ensure_run_baseline_snapshot(
-    run_dir: Path,
-    project_root: Path,
-    *,
-    paths: OhBrosPaths | None = None,
-    extra_excludes: Iterable[str] | None = None,
-    max_bytes: int | None = None,
-    max_files: int | None = None,
-    min_free_bytes: int | None = None,
-) -> Path:
-    """Atomically create the run's immutable non-Git baseline (cross-process locked + preflight guarded)."""
-    try:
-        run_resolved = run_dir.resolve()
-        project_resolved = project_root.resolve()
-    except OSError as exc:
-        raise WorkspaceSnapshotError(
-            f"Refusing baseline snapshot with unresolvable run/project path: {exc}"
-        ) from exc
-    if (
-        run_resolved == project_resolved
-        or run_resolved.is_relative_to(project_resolved)
-        or project_resolved.is_relative_to(run_resolved)
-    ):
-        raise WorkspaceSnapshotError(
-            f"Refusing baseline snapshot: run directory '{run_dir}' overlaps project root '{project_root}'."
-        )
-    baseline = run_dir / "baseline_snapshot"
-    if baseline.is_dir():
-        return baseline
-    lock_file = (
-        paths.data_dir / "workspace_locks" / f"baseline-{run_dir.name}.sqlite"
-        if paths is not None
-        else run_dir / ".baseline.lock.sqlite"
-    )
-    try:
-        with _file_mutex(lock_file):
-            if baseline.is_dir():
-                return baseline
-            preflight_snapshot_budget(
-                project_root,
-                run_dir,
-                extra_excludes=extra_excludes,
-                max_bytes=max_bytes,
-                max_files=max_files,
-                min_free_bytes=min_free_bytes,
-                copies=1,
-            )
-            try:
-                run_dir.mkdir(parents=True, exist_ok=True)
-            except OSError as exc:
-                if _is_snapshot_disk_full(exc):
-                    raise WorkspaceSnapshotError(
-                        f"Disk full while creating run directory '{run_dir}': {exc}"
-                    ) from exc
-                raise
-            tmp = run_dir / f".baseline_snapshot.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
-            try:
-                copy_tree_without_links(
-                    project_root,
-                    tmp,
-                    extra_excludes=extra_excludes,
-                    max_bytes=max_bytes,
-                    max_files=max_files,
-                )
-                symlinks_map = _capture_baseline_symlinks(project_root, extra_excludes=extra_excludes)
-                symlinks_file = run_dir / "baseline_symlinks.json"
-                try:
-                    write_text_atomic(
-                        symlinks_file,
-                        json.dumps(symlinks_map, ensure_ascii=False, sort_keys=True),
-                    )
-                except OSError as exc:
-                    if _is_snapshot_disk_full(exc):
-                        raise WorkspaceSnapshotError(
-                            f"Disk full while publishing baseline symlinks '{symlinks_file}': {exc}"
-                        ) from exc
-                    raise
-                try:
-                    os.rename(tmp, baseline)
-                except OSError as exc:
-                    if _is_snapshot_disk_full(exc):
-                        raise WorkspaceSnapshotError(
-                            f"Disk full while publishing baseline snapshot '{baseline}': {exc}"
-                        ) from exc
-                    if not baseline.is_dir():
-                        raise
-            finally:
-                if tmp.exists():
-                    shutil.rmtree(tmp, ignore_errors=True)
-    except sqlite3.OperationalError as exc:
-        raise WorkspaceSnapshotError(
-            f"Timed out or failed acquiring baseline snapshot lock '{lock_file}': {exc}"
-        ) from exc
-    return baseline
-
-
 def _adapter_supports_direct_read_only(agent: AgentRecord, paths: OhBrosPaths) -> tuple[bool, str]:
     """True when the resolved CLI adapter enforces read-only mode without an isolated directory copy.
 
@@ -1209,58 +1035,6 @@ def _adapter_supports_direct_read_only(agent: AgentRecord, paths: OhBrosPaths) -
     return True, f"custom_builtin_readonly_sandbox:{adapter_id}"
 
 
-def _expand_dependency_ancestors(
-    ledger: Ledger, run_id: str, direct_deps: Sequence[str]
-) -> list[str]:
-    """Expand `direct_deps` transitively across same-run ancestor tasks (cycle-safe, order-preserving)."""
-    ordered: list[str] = []
-    visited: set[str] = set()
-    queue: list[str] = [str(dep) for dep in direct_deps if isinstance(dep, str) and dep]
-    get_task = getattr(ledger, "get_task", None)
-    idx = 0
-    while idx < len(queue):
-        dep_id = queue[idx]
-        idx += 1
-        if dep_id in visited:
-            continue
-        visited.add(dep_id)
-        ordered.append(dep_id)
-        if not callable(get_task):
-            continue
-        try:
-            dep_row = get_task(dep_id)
-        except Exception:
-            continue
-        if not isinstance(dep_row, dict):
-            continue
-        dep_run_id = dep_row.get("run_id")
-        if run_id and dep_run_id is not None and str(dep_run_id) != run_id:
-            continue
-        parent_deps: Any = None
-        raw_deps = dep_row.get("depends_on_json")
-        if isinstance(raw_deps, (str, bytes, bytearray)):
-            try:
-                parent_deps = json.loads(raw_deps)
-            except (TypeError, ValueError):
-                parent_deps = None
-        elif isinstance(raw_deps, list):
-            parent_deps = raw_deps
-        if not isinstance(parent_deps, list):
-            raw_brief = dep_row.get("brief_json")
-            if isinstance(raw_brief, (str, bytes, bytearray)):
-                try:
-                    parsed_brief = json.loads(raw_brief)
-                    if isinstance(parsed_brief, dict) and isinstance(parsed_brief.get("depends_on"), list):
-                        parent_deps = parsed_brief["depends_on"]
-                except (TypeError, ValueError):
-                    parent_deps = None
-        if isinstance(parent_deps, list):
-            for parent_id in parent_deps:
-                if isinstance(parent_id, str) and parent_id and parent_id not in visited:
-                    queue.append(parent_id)
-    return ordered
-
-
 def _non_git_integration_budget_excludes(
     contract: ProjectContract, *, is_read_only: bool
 ) -> list[str]:
@@ -1271,273 +1045,6 @@ def _non_git_integration_budget_excludes(
         if marker not in excludes:
             excludes.append(marker)
     return excludes
-
-
-def _matches_excluded_snapshot_entry(
-    name: str,
-    rel_posix: str,
-    patterns: tuple[str, ...],
-    *,
-    is_top: bool,
-    is_dir: bool,
-) -> bool:
-    if is_dir:
-        name_cmp = name.casefold() if IS_WINDOWS else name
-        if name_cmp in _NON_GIT_BASELINE_SKIP_DIRS:
-            return True
-    if _is_excluded(name, rel_posix, patterns, is_top=is_top):
-        return True
-    if is_dir:
-        for pat in patterns:
-            if pat.endswith("/**"):
-                prefix = pat[:-3].rstrip("/")
-                if prefix and path_matches_pattern(rel_posix, prefix):
-                    return True
-    return False
-
-
-def _sha256_regular_file_nofollow_bounded(
-    path: Path,
-    root_resolved: Path,
-    *,
-    max_remaining_bytes: int,
-    root_for_error: Path,
-    eff_max_bytes: int,
-) -> tuple[str, int]:
-    """Hash a regular file via nofollow/handle-bound open while enforcing a byte budget during reads."""
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
-    if sys.platform != "win32":
-        flags |= getattr(os, "O_NONBLOCK", 0)
-    fd = os.open(path, flags)
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise OSError(errno.EINVAL, "not a regular file", os.fspath(path))
-        if sys.platform == "win32":
-            final_path = _win32_final_path_for_fd(fd)
-            if not final_path:
-                raise OSError(errno.EPERM, "cannot resolve the open handle path", os.fspath(path))
-            try:
-                contained = Path(final_path).resolve().is_relative_to(root_resolved)
-            except (OSError, ValueError):
-                contained = False
-            if not contained:
-                raise OSError(errno.EPERM, "file escapes the snapshot root", os.fspath(path))
-            if not os.path.samestat(st, os.lstat(path)):
-                raise OSError(errno.EPERM, "descriptor no longer matches the path", os.fspath(path))
-        digest = hashlib.sha256()
-        read_total = 0
-        while True:
-            remaining = max_remaining_bytes - read_total
-            chunk_size = min(1024 * 1024, max(1, remaining + 1))
-            chunk = os.read(fd, chunk_size)
-            if not chunk:
-                break
-            read_total += len(chunk)
-            if read_total > max_remaining_bytes:
-                raise WorkspaceSnapshotError(
-                    f"Aborted non-Git snapshot hash of '{root_for_error}': size exceeded limit "
-                    f"({eff_max_bytes} bytes)."
-                )
-            digest.update(chunk)
-        return digest.hexdigest(), read_total
-    finally:
-        os.close(fd)
-
-
-def _bounded_filtered_snapshot_hashes_posix(
-    root: Path,
-    patterns: tuple[str, ...],
-    *,
-    eff_max_files: int,
-    eff_max_bytes: int,
-) -> dict[str, str]:
-    hashes: dict[str, str] = {}
-    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
-    o_directory = getattr(os, "O_DIRECTORY", 0)
-    o_cloexec = getattr(os, "O_CLOEXEC", 0)
-    o_nonblock = getattr(os, "O_NONBLOCK", 0)
-    dir_flags = os.O_RDONLY | o_directory | o_nofollow | o_cloexec
-    file_flags = os.O_RDONLY | o_nofollow | o_nonblock | o_cloexec
-    scandir_fn: Any = os.scandir
-    file_count = 0
-    total_bytes = 0
-
-    def _walk_fd(dir_fd: int, rel_prefix: str, *, is_top: bool) -> None:
-        nonlocal file_count, total_bytes
-        with scandir_fn(dir_fd) as it:
-            names = sorted(entry.name for entry in it)
-        for name in names:
-            rel = f"{rel_prefix}/{name}" if rel_prefix else name
-            st = os.lstat(name, dir_fd=dir_fd)
-            if stat.S_ISLNK(st.st_mode):
-                continue
-            if stat.S_ISDIR(st.st_mode):
-                if _matches_excluded_snapshot_entry(name, rel, patterns, is_top=is_top, is_dir=True):
-                    continue
-                child_fd = os.open(name, dir_flags, dir_fd=dir_fd)
-                try:
-                    _walk_fd(child_fd, rel, is_top=False)
-                finally:
-                    os.close(child_fd)
-            elif stat.S_ISREG(st.st_mode):
-                if _matches_excluded_snapshot_entry(name, rel, patterns, is_top=is_top, is_dir=False):
-                    continue
-                file_count += 1
-                if file_count > eff_max_files:
-                    raise WorkspaceSnapshotError(
-                        f"Aborted non-Git snapshot hash of '{root}': file count exceeded limit "
-                        f"({eff_max_files} files)."
-                    )
-                if total_bytes + int(st.st_size) > eff_max_bytes:
-                    raise WorkspaceSnapshotError(
-                        f"Aborted non-Git snapshot hash of '{root}': size exceeded limit "
-                        f"({eff_max_bytes} bytes)."
-                    )
-                fd = os.open(name, file_flags, dir_fd=dir_fd)
-                try:
-                    fst = os.fstat(fd)
-                    if not stat.S_ISREG(fst.st_mode):
-                        continue
-                    digest = hashlib.sha256()
-                    while True:
-                        remaining = eff_max_bytes - total_bytes
-                        chunk_size = min(1024 * 1024, max(1, remaining + 1))
-                        chunk = os.read(fd, chunk_size)
-                        if not chunk:
-                            break
-                        total_bytes += len(chunk)
-                        if total_bytes > eff_max_bytes:
-                            raise WorkspaceSnapshotError(
-                                f"Aborted non-Git snapshot hash of '{root}': size exceeded limit "
-                                f"({eff_max_bytes} bytes)."
-                            )
-                        digest.update(chunk)
-                    hashes[rel] = digest.hexdigest()
-                finally:
-                    os.close(fd)
-
-    root_fd = os.open(root, dir_flags)
-    try:
-        _walk_fd(root_fd, "", is_top=True)
-    finally:
-        os.close(root_fd)
-    return hashes
-
-
-def _bounded_filtered_snapshot_hashes_windows(
-    root: Path,
-    patterns: tuple[str, ...],
-    *,
-    eff_max_files: int,
-    eff_max_bytes: int,
-    strict_root: bool = False,
-) -> dict[str, str]:
-    hashes: dict[str, str] = {}
-    if is_reparse_or_symlink(root):
-        if strict_root:
-            raise WorkspaceSnapshotError(f"Refusing symlink/reparse snapshot directory '{root}'.")
-        return hashes
-    root_resolved = root.resolve(strict=True)
-    file_count = 0
-    total_bytes = 0
-    stack: list[tuple[Path, str, bool]] = [(root, "", True)]
-
-    while stack:
-        cur_dir, rel_prefix, is_top = stack.pop()
-        with os.scandir(cur_dir) as it:
-            items = sorted(((entry.name, Path(entry.path)) for entry in it), key=lambda pair: pair[0])
-        subdirs: list[tuple[Path, str, bool]] = []
-        for name, entry_path in items:
-            rel = f"{rel_prefix}/{name}" if rel_prefix else name
-            if is_reparse_or_symlink(entry_path):
-                continue
-            st = os.lstat(entry_path)
-            if stat.S_ISLNK(st.st_mode):
-                continue
-            if stat.S_ISDIR(st.st_mode):
-                if _matches_excluded_snapshot_entry(name, rel, patterns, is_top=is_top, is_dir=True):
-                    continue
-                if not entry_path.resolve(strict=True).is_relative_to(root_resolved):
-                    raise OSError(errno.EPERM, "directory escapes snapshot root", os.fspath(entry_path))
-                subdirs.append((entry_path, rel, False))
-            elif stat.S_ISREG(st.st_mode):
-                if _matches_excluded_snapshot_entry(name, rel, patterns, is_top=is_top, is_dir=False):
-                    continue
-                if not entry_path.resolve(strict=True).is_relative_to(root_resolved):
-                    raise OSError(errno.EPERM, "file escapes snapshot root", os.fspath(entry_path))
-                file_count += 1
-                if file_count > eff_max_files:
-                    raise WorkspaceSnapshotError(
-                        f"Aborted non-Git snapshot hash of '{root}': file count exceeded limit "
-                        f"({eff_max_files} files)."
-                    )
-                if total_bytes + int(st.st_size) > eff_max_bytes:
-                    raise WorkspaceSnapshotError(
-                        f"Aborted non-Git snapshot hash of '{root}': size exceeded limit "
-                        f"({eff_max_bytes} bytes)."
-                    )
-                file_hash, read_bytes = _sha256_regular_file_nofollow_bounded(
-                    entry_path,
-                    root_resolved,
-                    max_remaining_bytes=eff_max_bytes - total_bytes,
-                    root_for_error=root,
-                    eff_max_bytes=eff_max_bytes,
-                )
-                total_bytes += read_bytes
-                hashes[rel] = file_hash
-        for sub in reversed(subdirs):
-            stack.append(sub)
-    return hashes
-
-
-def _bounded_filtered_snapshot_hashes(
-    root: Path,
-    *,
-    exclude_patterns: Sequence[str] = (),
-    max_files: int | None = None,
-    max_bytes: int | None = None,
-    strict_root: bool = False,
-) -> dict[str, str]:
-    """Hash non-excluded regular files under `root` while enforcing file-count and byte-read budgets."""
-    if is_reparse_or_symlink(root):
-        if strict_root:
-            raise WorkspaceSnapshotError(f"Refusing symlink/reparse snapshot directory '{root}'.")
-        return {}
-    if not os.path.lexists(root) or not root.is_dir():
-        if strict_root:
-            raise WorkspaceSnapshotError(f"Missing or invalid snapshot directory '{root}'.")
-        return {}
-    eff_max_files = (
-        max_files
-        if (max_files is not None and max_files > 0)
-        else _env_int("OH_BROS_MAX_SNAPSHOT_FILES", DEFAULT_MAX_SNAPSHOT_FILES, minimum=1)
-    )
-    eff_max_bytes = (
-        max_bytes
-        if (max_bytes is not None and max_bytes > 0)
-        else _env_int("OH_BROS_MAX_SNAPSHOT_BYTES", DEFAULT_MAX_SNAPSHOT_BYTES, minimum=1)
-    )
-    patterns = _normalize_excludes(exclude_patterns)
-    if (
-        sys.platform != "win32"
-        and os.name != "nt"
-        and hasattr(os, "O_NOFOLLOW")
-        and hasattr(os, "O_DIRECTORY")
-    ):
-        return _bounded_filtered_snapshot_hashes_posix(
-            root,
-            patterns,
-            eff_max_files=eff_max_files,
-            eff_max_bytes=eff_max_bytes,
-        )
-    return _bounded_filtered_snapshot_hashes_windows(
-        root,
-        patterns,
-        eff_max_files=eff_max_files,
-        eff_max_bytes=eff_max_bytes,
-        strict_root=strict_root,
-    )
 
 
 def _merge_integration_snapshot_excludes(exclude_patterns: Sequence[str]) -> list[str]:
@@ -1615,171 +1122,6 @@ def _read_bounded_manifest_bytes(
         os.close(fd)
 
 
-def _normalize_bounded_rel(rel: str) -> str:
-    norm = rel.replace("\\", "/") if (IS_WINDOWS and os.name == "nt") else rel
-    while norm.startswith("./") or norm.startswith("/"):
-        norm = norm[2:] if norm.startswith("./") else norm[1:]
-    return norm.rstrip("/")
-
-
-def _read_regular_file_bytes_bounded(
-    root: Path,
-    rel: str,
-    *,
-    max_remaining_bytes: int,
-    eff_max_bytes: int,
-) -> tuple[bytes | None, int]:
-    """Read a regular non-symlink file beneath `root` via bounded chunks, enforcing `max_remaining_bytes`."""
-    norm = _normalize_bounded_rel(rel)
-    if not norm:
-        return None, 0
-    parts = norm.split("/")
-    if any(p in ("", ".", "..") for p in parts):
-        return None, 0
-    if max_remaining_bytes < 0:
-        raise WorkspaceSnapshotError(
-            f"Aborted non-Git workspace diff read of '{root}': size exceeded limit ({eff_max_bytes} bytes)."
-        )
-
-    use_posix_dir_fd = (
-        sys.platform != "win32"
-        and os.name != "nt"
-        and hasattr(os, "O_NOFOLLOW")
-        and hasattr(os, "O_DIRECTORY")
-    )
-    fd: int | None = None
-    full: Path | None = None
-    root_resolved: Path | None = None
-    if use_posix_dir_fd:
-        dir_flags = (
-            os.O_RDONLY
-            | getattr(os, "O_DIRECTORY", 0)
-            | getattr(os, "O_NOFOLLOW", 0)
-            | getattr(os, "O_CLOEXEC", 0)
-        )
-        file_flags = (
-            os.O_RDONLY
-            | getattr(os, "O_NOFOLLOW", 0)
-            | getattr(os, "O_NONBLOCK", 0)
-            | getattr(os, "O_CLOEXEC", 0)
-        )
-        try:
-            cur_fd = os.open(root, dir_flags)
-        except (FileNotFoundError, NotADirectoryError):
-            return None, 0
-        except OSError as exc:
-            if exc.errno == errno.ELOOP:
-                return None, 0
-            raise
-        try:
-            for part in parts[:-1]:
-                try:
-                    next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
-                except (FileNotFoundError, NotADirectoryError):
-                    return None, 0
-                except OSError as exc:
-                    if exc.errno == errno.ELOOP:
-                        return None, 0
-                    raise
-                os.close(cur_fd)
-                cur_fd = next_fd
-            try:
-                st_leaf = os.lstat(parts[-1], dir_fd=cur_fd)
-            except (FileNotFoundError, NotADirectoryError):
-                return None, 0
-            if stat.S_ISLNK(st_leaf.st_mode) or not stat.S_ISREG(st_leaf.st_mode):
-                return None, 0
-            if int(st_leaf.st_size) > max_remaining_bytes:
-                raise WorkspaceSnapshotError(
-                    f"Aborted non-Git workspace diff read of '{root}': size exceeded limit ({eff_max_bytes} bytes)."
-                )
-            try:
-                fd = os.open(parts[-1], file_flags, dir_fd=cur_fd)
-            except (FileNotFoundError, NotADirectoryError):
-                return None, 0
-            except OSError as exc:
-                if exc.errno == errno.ELOOP:
-                    return None, 0
-                raise
-        finally:
-            os.close(cur_fd)
-    else:
-        try:
-            root_resolved = root.resolve(strict=True)
-        except OSError:
-            return None, 0
-        cur = root
-        for part in parts[:-1]:
-            cur = cur / part
-            try:
-                st = os.lstat(cur)
-            except (FileNotFoundError, NotADirectoryError):
-                return None, 0
-            if is_reparse_or_symlink(cur) or not stat.S_ISDIR(st.st_mode):
-                return None, 0
-        full = cur / parts[-1]
-        try:
-            st = os.lstat(full)
-        except (FileNotFoundError, NotADirectoryError):
-            return None, 0
-        if is_reparse_or_symlink(full) or not stat.S_ISREG(st.st_mode):
-            return None, 0
-        if int(st.st_size) > max_remaining_bytes:
-            raise WorkspaceSnapshotError(
-                f"Aborted non-Git workspace diff read of '{root}': size exceeded limit ({eff_max_bytes} bytes)."
-            )
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
-        if sys.platform != "win32":
-            flags |= getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
-        try:
-            fd = os.open(full, flags)
-        except (FileNotFoundError, NotADirectoryError):
-            return None, 0
-        except OSError as exc:
-            if exc.errno == errno.ELOOP:
-                return None, 0
-            raise
-
-    assert fd is not None
-    try:
-        fst = os.fstat(fd)
-        if not stat.S_ISREG(fst.st_mode):
-            return None, 0
-        if sys.platform == "win32" and full is not None and root_resolved is not None:
-            final_path = _win32_final_path_for_fd(fd)
-            if not final_path:
-                raise OSError(errno.EPERM, "cannot resolve the open handle path", os.fspath(full))
-            try:
-                contained = Path(final_path).resolve().is_relative_to(root_resolved)
-            except (OSError, ValueError):
-                contained = False
-            if not contained:
-                raise OSError(errno.EPERM, "file escapes the snapshot root", os.fspath(full))
-            if not os.path.samestat(fst, os.lstat(full)):
-                raise OSError(errno.EPERM, "descriptor no longer matches the path", os.fspath(full))
-        if int(fst.st_size) > max_remaining_bytes:
-            raise WorkspaceSnapshotError(
-                f"Aborted non-Git workspace diff read of '{root}': size exceeded limit ({eff_max_bytes} bytes)."
-            )
-        chunks: list[bytes] = []
-        total = 0
-        while True:
-            remaining = max_remaining_bytes - total
-            chunk_size = min(1024 * 1024, max(1, remaining + 1))
-            chunk = os.read(fd, chunk_size)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > max_remaining_bytes:
-                raise WorkspaceSnapshotError(
-                    f"Aborted non-Git workspace diff read of '{root}': size exceeded limit ({eff_max_bytes} bytes)."
-                )
-            chunks.append(chunk)
-        return b"".join(chunks), total
-    finally:
-        os.close(fd)
-
-
 def _absolute_read_paths(read_paths: Sequence[str], work_dir: Path) -> list[str]:
     """Resolve relative CLI read receipts against the reviewer's own worktree.
 
@@ -1798,182 +1140,6 @@ def _absolute_read_paths(read_paths: Sequence[str], work_dir: Path) -> list[str]
             candidate = Path(work_dir) / candidate
         resolved.append(os.path.abspath(str(candidate)))
     return resolved
-
-
-def _compute_bounded_workspace_diff_sha256(
-    work_dir: Path,
-    digest_paths: Sequence[str],
-    *,
-    hashed_files: dict[str, str],
-    reparse_violations: set[str],
-    remaining_bytes: int,
-    eff_max_bytes: int,
-) -> str:
-    """Compute canonical `compute_workspace_diff_sha256` format without unbounded `read_bytes()`."""
-    hasher = hashlib.sha256()
-    norm_paths = sorted({_normalize_bounded_rel(p) for p in digest_paths if _normalize_bounded_rel(p)})
-    rem = remaining_bytes
-    for rel in norm_paths:
-        parts = rel.split("/")
-        if not rel or any(p in ("", ".", "..") for p in parts):
-            kind, token = "invalid", "<invalid>"
-        elif rel in reparse_violations:
-            kind, token = "reparse", "<reparse>"
-        elif rel in hashed_files:
-            kind, token = "file", hashed_files[rel]
-        else:
-            cur = work_dir
-            kind = ""
-            token = ""
-            for part in parts[:-1]:
-                cur = cur / part
-                try:
-                    os.lstat(cur)
-                except (FileNotFoundError, NotADirectoryError):
-                    kind, token = "deleted", "<deleted>"
-                    break
-                if is_reparse_or_symlink(cur):
-                    kind, token = "reparse", "<reparse>"
-                    break
-            if not kind:
-                full = cur / parts[-1]
-                try:
-                    st = os.lstat(full)
-                except (FileNotFoundError, NotADirectoryError):
-                    kind, token = "deleted", "<deleted>"
-                else:
-                    if is_reparse_or_symlink(full):
-                        kind, token = "reparse", "<reparse>"
-                    elif stat.S_ISREG(st.st_mode):
-                        raw, nbytes = _read_regular_file_bytes_bounded(
-                            work_dir, rel, max_remaining_bytes=rem, eff_max_bytes=eff_max_bytes
-                        )
-                        rem -= nbytes
-                        if raw is None:
-                            kind, token = "deleted", "<deleted>"
-                        else:
-                            kind, token = "file", hashlib.sha256(raw).hexdigest()
-                    elif stat.S_ISDIR(st.st_mode):
-                        kind, token = "dir", "<dir>"
-                    else:
-                        kind, token = "other", "<other>"
-        rel_bytes = rel.encode("utf-8")
-        hasher.update(f"{len(rel_bytes)}:".encode("ascii"))
-        hasher.update(rel_bytes)
-        hasher.update(b"\0")
-        hasher.update(kind.encode("ascii"))
-        hasher.update(b"\0")
-        hasher.update(token.encode("ascii"))
-        hasher.update(b"\n")
-    return hasher.hexdigest()
-
-
-def _observe_bounded_non_git_workspace(
-    ws: PreparedWorkspace,
-    *,
-    read_only: bool,
-    write_scope: list[str],
-    exclude_patterns: Sequence[str],
-    max_files: int | None,
-    max_bytes: int | None,
-    preflight_dest_parent: Path,
-) -> WorkspaceObservation:
-    """Observe changes in a resumed non-Git workspace using the exact same exclude rules & budget."""
-    eff_max_bytes = (
-        max_bytes
-        if (max_bytes is not None and max_bytes > 0)
-        else _env_int("OH_BROS_MAX_SNAPSHOT_BYTES", DEFAULT_MAX_SNAPSHOT_BYTES, minimum=1)
-    )
-    obs = WorkspaceObservation()
-    obs.reparse_violations = scan_reparse_points(
-        ws.work_dir,
-        ws.allowed_reparse,
-        allowed_targets=dict(ws.allowed_reparse_targets),
-        allowed_identities=ws.allowed_reparse_target_identities or None,
-    )
-    preflight_snapshot_budget(
-        ws.work_dir,
-        preflight_dest_parent,
-        extra_excludes=exclude_patterns,
-        max_bytes=max_bytes,
-        max_files=max_files,
-        copies=1,
-        min_free_bytes=0,
-    )
-    after = _bounded_filtered_snapshot_hashes(
-        ws.work_dir,
-        exclude_patterns=exclude_patterns,
-        max_files=max_files,
-        max_bytes=max_bytes,
-    )
-    before = ws.baseline_hashes
-    eff_baseline_dir = ws.baseline_dir
-    remaining_diff_bytes = eff_max_bytes
-    for rel, h in after.items():
-        if rel not in before:
-            obs.untracked_files.append(rel)
-            after_bytes, an = _read_regular_file_bytes_bounded(
-                ws.work_dir,
-                rel,
-                max_remaining_bytes=remaining_diff_bytes,
-                eff_max_bytes=eff_max_bytes,
-            )
-            remaining_diff_bytes -= an
-            add_n, rem_n = _diff_line_counts(None, after_bytes)
-            obs.added_lines += add_n
-            obs.removed_lines += rem_n
-        elif before[rel] != h:
-            obs.diff_files.append(rel)
-            if eff_baseline_dir is not None:
-                before_bytes, bn = _read_regular_file_bytes_bounded(
-                    eff_baseline_dir,
-                    rel,
-                    max_remaining_bytes=remaining_diff_bytes,
-                    eff_max_bytes=eff_max_bytes,
-                )
-                remaining_diff_bytes -= bn
-                after_bytes, an = _read_regular_file_bytes_bounded(
-                    ws.work_dir,
-                    rel,
-                    max_remaining_bytes=remaining_diff_bytes,
-                    eff_max_bytes=eff_max_bytes,
-                )
-                remaining_diff_bytes -= an
-                add_n, rem_n = _diff_line_counts(before_bytes, after_bytes)
-                obs.added_lines += add_n
-                obs.removed_lines += rem_n
-    for rel in before:
-        if rel not in after:
-            obs.diff_files.append(rel)
-            if eff_baseline_dir is not None:
-                before_bytes, bn = _read_regular_file_bytes_bounded(
-                    eff_baseline_dir,
-                    rel,
-                    max_remaining_bytes=remaining_diff_bytes,
-                    eff_max_bytes=eff_max_bytes,
-                )
-                remaining_diff_bytes -= bn
-                add_n, rem_n = _diff_line_counts(before_bytes, None)
-                obs.added_lines += add_n
-                obs.removed_lines += rem_n
-
-    all_touched = sorted(set(obs.diff_files) | set(obs.untracked_files))
-    digest_paths = sorted(set(all_touched) | set(obs.reparse_violations))
-    obs.diff_sha256 = _compute_bounded_workspace_diff_sha256(
-        ws.work_dir,
-        digest_paths,
-        hashed_files=after,
-        reparse_violations={_normalize_bounded_rel(p) for p in obs.reparse_violations},
-        remaining_bytes=remaining_diff_bytes,
-        eff_max_bytes=eff_max_bytes,
-    )
-    if read_only:
-        obs.scope_violations = all_touched
-    elif write_scope:
-        obs.scope_violations = [
-            p for p in all_touched if not any(path_matches_pattern(p, pat) for pat in write_scope)
-        ]
-    return obs
 
 
 def _non_git_integration_snapshot_digest(
@@ -2163,24 +1329,6 @@ def _pre_upgrade_baseline_matches_integration(
     return True
 
 
-def _integrated_upstream_tip(
-    ledger: Ledger, run_row: dict[str, Any], brief: TaskBrief, toplevel: Path
-) -> str | None:
-    """Tip of the run's integration branch when any transitive upstream write dependency is integrated."""
-    if not brief.depends_on or not run_row.get("integration_branch"):
-        return None
-    getter = getattr(ledger, "get_latest_integrated_commit", None)
-    run_id = str(run_row["run_id"])
-    all_ancestors = _expand_dependency_ancestors(ledger, run_id, brief.depends_on)
-    upstream = getter(run_id, all_ancestors) if callable(getter) else None
-    if not upstream:
-        return None
-    branch = str(run_row["integration_branch"])
-    res = _run_git(toplevel, ["rev-parse", "--verify", "--quiet", f"refs/heads/{branch}^{{commit}}"])
-    tip = res.stdout.strip() if res.returncode == 0 else ""
-    return tip or upstream
-
-
 def _cli_spec_emits_resume_args(adapter: Any, spec: Any, resume_sid: str | None) -> bool:
     """True iff the launched CLI invocation actually encodes `resume_sid` as a resume argument."""
     sid = (resume_sid or "").strip() if isinstance(resume_sid, str) else ""
@@ -2203,81 +1351,6 @@ def _cli_spec_emits_resume_args(adapter: Any, spec: Any, resume_sid: str | None)
     if isinstance(argv, str):
         return f'"{sid}"' in argv or f" {sid} " in f" {argv} " or f"={sid}" in argv
     return False
-
-
-def _resolve_non_git_integration_snapshot(
-    run_row: dict[str, Any],
-    run_dir: Path,
-    *,
-    paths: OhBrosPaths | None = None,
-) -> Path | None:
-    """Validate and return the run's non-Git `integration/snapshot` directory, or `None` if unset.
-
-    Fails closed (`WorkspaceSnapshotError`, a `RuntimeError` subclass) whenever `integration_worktree`
-    is set on the run but is missing, is a symlink/reparse point (including `run_dir` itself), is not
-    a directory, or resolves outside `(run_dir / "integration" / "snapshot").resolve()`.
-    """
-    raw_int_wt = run_row.get("integration_worktree")
-    if raw_int_wt is None:
-        return None
-    raw_str = str(raw_int_wt).strip()
-    if not raw_str:
-        return None
-    int_wt_path = Path(raw_str)
-    integration_dir = run_dir / "integration"
-    expected_snapshot = integration_dir / "snapshot"
-    link_candidates: list[Path] = [run_dir, integration_dir, expected_snapshot, int_wt_path, int_wt_path.parent]
-    if int_wt_path.parent.parent != int_wt_path.parent:
-        link_candidates.append(int_wt_path.parent.parent)
-    try:
-        has_link = any(is_reparse_or_symlink(candidate) for candidate in link_candidates)
-    except OSError as exc:
-        raise WorkspaceSnapshotError(
-            f"Unable to inspect non-Git integration_worktree '{int_wt_path}': {exc}"
-        ) from exc
-    if has_link:
-        raise WorkspaceSnapshotError(
-            f"Refusing non-Git integration_worktree '{int_wt_path}': path or parent is a symlink/reparse point."
-        )
-    if paths is not None:
-        run_id = str(run_row.get("run_id") or "").strip()
-        if not run_id or run_id in (".", "..") or "/" in run_id or "\\" in run_id:
-            raise WorkspaceSnapshotError(
-                f"Refusing non-Git integration_worktree '{int_wt_path}': invalid run_id '{run_id}'."
-            )
-        try:
-            resolved_run_dir = run_dir.resolve(strict=False)
-            expected_run_dir = paths.runs_dir.resolve(strict=False) / run_id
-        except OSError as exc:
-            raise WorkspaceSnapshotError(
-                f"Unable to resolve run_dir '{run_dir}' for non-Git integration_worktree: {exc}"
-            ) from exc
-        if Path(os.path.normcase(str(resolved_run_dir))) != Path(os.path.normcase(str(expected_run_dir))):
-            raise WorkspaceSnapshotError(
-                f"Refusing non-Git integration_worktree '{int_wt_path}': run_dir '{run_dir}' resolves to "
-                f"'{resolved_run_dir}' instead of '{expected_run_dir}'."
-            )
-    if not int_wt_path.is_dir():
-        raise WorkspaceSnapshotError(
-            f"Missing non-Git integration_worktree directory '{int_wt_path}'; refusing fallback to stale baseline_snapshot."
-        )
-    try:
-        resolved_int = int_wt_path.resolve(strict=True)
-        resolved_expected = expected_snapshot.resolve(strict=False)
-    except OSError as exc:
-        raise WorkspaceSnapshotError(
-            f"Unable to resolve non-Git integration_worktree '{int_wt_path}': {exc}"
-        ) from exc
-    if Path(os.path.normcase(str(resolved_int))) != Path(os.path.normcase(str(resolved_expected))):
-        raise WorkspaceSnapshotError(
-            f"Refusing non-Git integration_worktree '{int_wt_path}': resolved path '{resolved_int}' "
-            f"does not match run snapshot '{resolved_expected}'."
-        )
-    if not resolved_expected.is_dir():
-        raise WorkspaceSnapshotError(
-            f"Missing non-Git integration snapshot directory '{resolved_expected}'."
-        )
-    return expected_snapshot
 
 
 def _emitted_session_ids(events: Sequence[NormalizedEvent]) -> list[str]:
@@ -2937,7 +2010,7 @@ def _live_review_target_state(
         if target == "integration":
             raw_int_wt = str(run_row.get("integration_worktree") or "").strip()
             if raw_int_wt and Path(raw_int_wt).is_dir():
-                from oh_bros.workspace.integrator import _integration_state_id
+                from oh_bros.workspace.snapshot_evidence import _integration_state_id
 
                 try:
                     state_id = _integration_state_id(
@@ -6103,8 +5176,6 @@ def _run_claimed_attempt(
                     export_task_patch_git(ws.work_dir, ws.base_commit, diff_file, write_scope=brief.write_scope,
                                           exclude_paths=tuple(copied_set.difference(ws_obs.diff_files)))
                 elif ws.baseline_dir:
-                    from oh_bros.native_verify import _snapshot_diff
-
                     write_bytes_atomic(diff_file, _snapshot_diff(ws.baseline_dir, ws.work_dir, touched))
         elif ws_obs.diff_text:
             write_text_atomic(diff_file, ws_obs.diff_text)
@@ -6669,3 +5740,17 @@ __all__ = [
     "load_concurrency_config",
     "resolve_bucket_key",
 ]
+
+
+share_legacy_bindings(__name__, snapshot_evidence, (
+    "_bounded_filtered_snapshot_hashes",
+    "_observe_bounded_non_git_workspace",
+    "copy_tree_without_links",
+    "preflight_snapshot_budget",
+    "_read_regular_file_bytes_bounded",
+    "_win32_final_path_for_fd",
+    "_sha256_regular_file_nofollow_bounded",
+    "is_reparse_or_symlink",
+    "IS_WINDOWS",
+    "write_text_atomic",
+))

@@ -9,6 +9,8 @@ import re
 from pathlib import Path
 from typing import Any, TypeGuard
 
+from oh_bros.runtime_primitives import IS_WINDOWS
+from oh_bros.sandbox_rules import SANDBOX_NATIVE, SANDBOX_WORKTREE_UNCONFINED, agent_has_vendor_os_sandbox
 from oh_bros.adapters.base import (
     AccessAwareSessionStreamAdapter,
     AdapterCapabilities,
@@ -19,8 +21,6 @@ from oh_bros.adapters.base import (
 )
 from oh_bros.adapters.kimi_code import _extract_text_content
 from oh_bros.contracts import AccessMode, AgentRecord, TaskBrief
-from oh_bros.discovery.locators import IS_WINDOWS
-from oh_bros.execution.sandbox_policy import SANDBOX_NATIVE, SANDBOX_WORKTREE_UNCONFINED, agent_has_vendor_os_sandbox
 from oh_bros.host_family import infer_model_family
 
 _VERSION_DIR = re.compile(r"(\d{4})\.(\d{1,2})\.(\d{1,2})(?:-(\d{2})-(\d{2})-(\d{2}))?-[a-fA-F0-9]+")
@@ -73,7 +73,7 @@ def build_cursor_agent_launcher(
         argv, env = direct
         return [*argv, *args], env, ["Launched Cursor Agent Node runtime directly (bypassed shell wrapper)."]
     if IS_WINDOWS and path.suffix.lower() in (".cmd", ".bat"):
-        from oh_bros.workspace.hydrate import build_shell_invocation
+        from oh_bros.runtime_primitives import build_shell_invocation
 
         if any(any(c in '%"\0\r\n' for c in token) for token in tokens):
             raise ValueError("Unsupported quoting character in Cursor Agent batch launcher arguments.")

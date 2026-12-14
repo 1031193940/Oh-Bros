@@ -17,7 +17,7 @@ from oh_bros.adapters.base import (
     apply_safe_env_overrides,
 )
 from oh_bros.contracts import AccessMode, AgentRecord, TaskBrief
-from oh_bros.execution.sandbox_policy import SANDBOX_NATIVE, SANDBOX_WORKTREE_UNCONFINED
+from oh_bros.sandbox_rules import SANDBOX_NATIVE, SANDBOX_WORKTREE_UNCONFINED
 
 
 def _extract_text_content(content: Any) -> str | None:

@@ -26,6 +26,15 @@ from urllib.parse import urlsplit
 
 import yaml
 
+from oh_bros.discovery.circuit_breaker import CircuitBreakerManager
+from oh_bros.runtime_primitives import (
+    spawn_managed_process, ActivityWatchdog, account_breaker_key, channel_breaker_key, classify_failure,
+    is_model_catalog_error, mode_breaker_key, model_breaker_key, resolve_channel_key,
+)
+from oh_bros.sandbox_rules import (
+    SANDBOX_NATIVE, SANDBOX_WORKTREE_UNCONFINED, detect_sandbox_error_signature, diff_critical_host_metadata,
+    resolve_sandbox_mode, snapshot_critical_host_metadata,
+)
 from oh_bros.adapters.base import (
     ADAPTER_AUTH_ENV_KEYS,
     SessionStreamAdapter,
@@ -80,28 +89,8 @@ from oh_bros.discovery.locators import (
     locate_kimi_code,
     locate_omp,
 )
-from oh_bros.execution.process_tree import spawn_managed_process
-from oh_bros.execution.sandbox_policy import (
-    SANDBOX_NATIVE,
-    SANDBOX_WORKTREE_UNCONFINED,
-    detect_sandbox_error_signature,
-    diff_critical_host_metadata,
-    resolve_sandbox_mode,
-    snapshot_critical_host_metadata,
-)
-from oh_bros.execution.watchdog import ActivityWatchdog
 from oh_bros.host_family import infer_model_family, resolve_host_native_family
 from oh_bros.paths import OhBrosPaths, load_yaml_file, resolve_paths
-from oh_bros.routing.circuit_breaker import (
-    CircuitBreakerManager,
-    account_breaker_key,
-    channel_breaker_key,
-    classify_failure,
-    is_model_catalog_error,
-    mode_breaker_key,
-    model_breaker_key,
-    resolve_channel_key,
-)
 from oh_bros.storage.sqlite_ledger import Ledger
 
 _SEMVER_RE = re.compile(r"(\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.\-]+)?)")

@@ -1,4 +1,4 @@
-"""Freeze the P0 public surface and ratchet the physical import graph after F5 slice 1."""
+"""Freeze the P0 public surface and ratchet the physical import graph through F5 phase P3."""
 
 from __future__ import annotations
 
@@ -31,7 +31,7 @@ LAYERS = {
     "W": "workspace",
     "A": "adapters",
     "S": "storage",
-    "C": "contracts ports check_rules bench_suites paths recursion_guard host_family",
+    "C": "contracts ports check_rules bench_suites paths recursion_guard host_family sandbox_rules runtime_primitives",
 }
 
 
@@ -108,38 +108,12 @@ def _upward_edges() -> set[tuple[str, str]]:
     }
 
 # Remaining reverse imports, recorded as physical module pairs, never whole-layer exceptions.
-# P3 removes the adapter/discovery/snapshot edges.
 # P4 removes the review -> lanes edge. The independent UI/MCP cycle is due in P6.
-REMAINING_UPWARD = {
-    "adapters.codex": {"execution.sandbox_policy"},
-    "adapters.cursor_agent": {"discovery.locators", "execution.sandbox_policy", "workspace.hydrate"},
-    "adapters.deepseek_harness": {
-        "discovery.engine", "discovery.locators", "execution.sandbox_policy", "workspace.hydrate",
-    },
-    "adapters.generic_cli": {"routing.policy"},
-    "adapters.kimi_code": {"execution.sandbox_policy"},
-    "adapters.omp": {"execution.sandbox_policy"},
-    "discovery.engine": {
-        "execution.process_tree", "execution.sandbox_policy", "execution.watchdog", "routing.circuit_breaker",
-    },
-    "native_verify": {"runner"},
-    "quality.baseline": {"execution.process_tree"},
-    "quality.blind_review": {"workspace.integrator"},
-    "quality.handoff": {"workspace.integrator"},
-    "quality.review_orchestrator": {"routing.lanes"},
-    "quality.review_replay": {"native_verify", "workspace.integrator"},
-    "routing.circuit_breaker": {"execution.sandbox_policy"},
-    "routing.router": {"execution.sandbox_policy"},
-}
+REMAINING_UPWARD = {"quality.review_orchestrator": {"routing.lanes"}}
 
-# P0 SCC-2 (ledger/baseline/verifier/ratchet) and SCC-5 (cli/bench) have no exceptions.
-# P0 SCC-1 split in two when the runner projection and checkpoint reader moved.
-# Keep the halves independent. SCC-3 and SCC-4 retain their original ceilings.
 REMAINING_COMPONENTS = (
     {"mcp_server", "ui.app_tools", "ui.service"},
-    {"native_verify", "quality.review_replay", "runner"},
-    {"adapters.deepseek_harness", "adapters.registry", "discovery.engine"},
-    {"quality.blind_review", "quality.review_orchestrator", "workspace.integrator"},
+    {"quality.blind_review", "quality.review_orchestrator"},
 )
 
 
@@ -166,6 +140,7 @@ def test_physical_cycles_only_shrink() -> None:
 
 
 @pytest.mark.parametrize(("module", "forbidden"), [
+    ("adapters.registry", ("discovery.engine", "execution.sandbox_policy", "routing.policy")),
     ("task_ops", ("runtime", "mcp_server", "cli", "ui.service", "hooks_cmd", "setup_cmd")),
     ("storage.sqlite_ledger", ("quality.verifier", "ui.service", "ui.live_state", "mcp_server", "cli")),
     ("bench", ("cli", "hooks_cmd", "mcp_server", "ui.live_state")),

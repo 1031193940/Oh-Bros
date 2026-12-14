@@ -25,7 +25,7 @@ from oh_bros.contracts import (
     TaskRole,
 )
 from oh_bros.discovery.engine import classify_model_tier, load_priors
-from oh_bros.execution.sandbox_policy import (
+from oh_bros.sandbox_rules import (
     SANDBOX_NATIVE,
     SANDBOX_WORKTREE_UNCONFINED,
     get_configured_agent_sandbox_mode,

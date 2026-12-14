@@ -16,7 +16,7 @@ from oh_bros.adapters.base import (
     is_identity_env_key,
 )
 from oh_bros.contracts import AccessMode, AgentRecord, TaskBrief
-from oh_bros.routing.policy import EFFORT_RANK, resolve_effort_for_option
+from oh_bros.runtime_primitives import EFFORT_RANK, resolve_effort_for_option
 
 
 def _append_flag(argv: list[str], flag: str, value: str) -> None:

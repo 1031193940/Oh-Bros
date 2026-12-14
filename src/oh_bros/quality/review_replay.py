@@ -667,7 +667,7 @@ def _canonical_patch_diff_sha256(
 def _live_integration_manifest_state(run_dir: Path, integration_worktree: Path) -> str | None:
     """Recompute a non-Git integration tree's manifest fingerprint, or `None` when impossible."""
     try:
-        from oh_bros.workspace.integrator import _integration_state_id
+        from oh_bros.workspace.snapshot_evidence import _integration_state_id
 
         return str(_integration_state_id(run_dir, integration_worktree, git=False))
     except (OSError, ValueError, RuntimeError, KeyError, TypeError, sqlite3.Error, subprocess.SubprocessError):
@@ -723,7 +723,7 @@ def _live_task_worktree_diff_sha256(
     if not base_commit:
         return None
     try:
-        from oh_bros.workspace.integrator import export_task_patch_git
+        from oh_bros.workspace.snapshot_evidence import export_task_patch_git
 
         with tempfile.TemporaryDirectory(prefix="ohbros-live-task-diff-") as scratch:
             patch = Path(scratch) / "diff.patch"
@@ -749,7 +749,7 @@ def _live_snapshot_task_diff_sha256(
 ) -> str | None:
     """Canonical hash of a NON-Git task worktree's live diff against the run baseline snapshot.
 
-    The non-Git `diff.patch` artifact is `native_verify._snapshot_diff(baseline, worktree, touched)`,
+    The non-Git `diff.patch` artifact is `snapshot_evidence._snapshot_diff(baseline, worktree, touched)`,
     so replay re-exports the same snapshot diff from the live tree. Comparing content hashes first
     means ANY post-pack mutation (a second edited file, a new file, a deletion) changes the file set
     and therefore the hash; `None` when the baseline snapshot is absent/unreadable (fail closed).
@@ -758,7 +758,7 @@ def _live_snapshot_task_diff_sha256(
     try:
         if not baseline.is_dir() or not _is_safe_exec_dir(worktree):
             return None
-        from oh_bros.native_verify import _snapshot_diff
+        from oh_bros.workspace.snapshot_evidence import _snapshot_diff
 
         effective_paths = _effective_review_paths(review_paths, target_brief)
 
@@ -1222,7 +1222,7 @@ def _integration_batch_changed_files(
     if int_wt is not None and _is_safe_exec_dir(int_wt):
         base_commit = str(run_row.get("base_commit") or "").strip() or None
         try:
-            from oh_bros.workspace.integrator import _integrated_changed_files
+            from oh_bros.workspace.snapshot_evidence import _integrated_changed_files
 
             resolved = _integrated_changed_files(run_dir, int_wt, base_commit=base_commit)
         except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError):

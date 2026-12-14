@@ -36,6 +36,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO, Any
 
+from oh_bros import runtime_primitives
+from oh_bros.ports import share_legacy_bindings
+from oh_bros.runtime_primitives import (
+    IS_WINDOWS, _resolve_comspec as _resolve_comspec, _windows_join_lines as _windows_join_lines,
+    build_shell_invocation,
+)
 from oh_bros.paths import resolve_paths
 from oh_bros.storage.artifacts import write_text_atomic
 from oh_bros.workspace.isolation import (
@@ -46,7 +52,6 @@ from oh_bros.workspace.isolation import (
 )
 from oh_bros.workspace.project_contract import ProjectContract, load_project_contract
 
-IS_WINDOWS = sys.platform == "win32"
 _CREATE_NO_WINDOW = 0x08000000 if IS_WINDOWS else 0
 _ENV_LINE_RE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$")
 
@@ -682,51 +687,6 @@ def build_isolated_env(
     else:
         env["PYTHONDONTWRITEBYTECODE"] = "1"
     return env
-
-
-def _resolve_comspec() -> str:
-    comspec = os.environ.get("ComSpec") or os.environ.get("COMSPEC") or ""
-    if comspec and os.path.isabs(comspec) and os.path.isfile(comspec):
-        return comspec
-    system_root = os.environ.get("SystemRoot") or os.environ.get("SYSTEMROOT") or r"C:\Windows"
-    return os.path.join(system_root, "System32", "cmd.exe")
-
-
-def _windows_join_lines(cmd: str) -> str:
-    """cmd.exe silently ignores everything after the first newline: chain lines fail-fast with `&&`."""
-    parts: list[str] = []
-    pending = ""
-    for raw in cmd.splitlines():
-        line = raw.strip()
-        if line.endswith("^"):  # explicit cmd line continuation
-            pending += line[:-1].rstrip() + " "
-            continue
-        line = (pending + line).strip()
-        pending = ""
-        low = line.lower()
-        if not line or low == "rem" or low.startswith("rem ") or line.startswith("::"):
-            continue
-        parts.append(line)
-    if pending.strip():
-        parts.append(pending.strip())
-    return " && ".join(parts)
-
-
-def build_shell_invocation(cmd: str) -> str | list[str]:
-    """Popen-ready shell invocation that runs `cmd` verbatim (embedded quotes intact) and fail-fast.
-
-    Windows: returns a *string* command line `"<ComSpec>" /d /s /c "<cmd>"`. With `/s`, cmd.exe strips
-    exactly the outer quote pair and executes the rest unchanged; `/d` skips registry AutoRun hooks; the
-    fully-qualified ComSpec avoids current-directory executable search hijacking.
-    POSIX: `["/bin/sh", "-c", cmd]`, with `set -e` prepended for multi-line scripts.
-    """
-    if IS_WINDOWS:
-        inner = _windows_join_lines(cmd) if ("\n" in cmd or "\r" in cmd) else cmd.strip()
-        return f'"{_resolve_comspec()}" /d /s /c "{inner}"'
-    script = cmd
-    if "\n" in cmd.strip():
-        script = "set -e\n" + cmd
-    return ["/bin/sh", "-c", script]
 
 
 def _run_cmd(
@@ -1798,3 +1758,9 @@ def redact_secret_values(text: str, injected_env: dict[str, str]) -> str:
     for variant in sorted(variants, key=len, reverse=True):
         out = out.replace(variant, REDACTION_MARK)
     return out
+
+
+share_legacy_bindings(__name__, runtime_primitives, (
+    "_resolve_comspec",
+    "IS_WINDOWS",
+))

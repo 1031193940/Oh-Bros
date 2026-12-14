@@ -23,12 +23,11 @@ from typing import Any
 
 import yaml
 
+from oh_bros.runtime_primitives import IS_WINDOWS, parse_dsh_cmd_direct_launch, build_shell_invocation
+from oh_bros.sandbox_rules import SANDBOX_WORKTREE_UNCONFINED
 from oh_bros.adapters.base import AdapterCapabilities, InvocationSpec, NormalizedEvent, apply_safe_env_overrides
 from oh_bros.contracts import AccessMode, AgentRecord, CredentialStatus, ModelOption, TaskBrief
-from oh_bros.discovery.engine import infer_model_family
-from oh_bros.discovery.locators import IS_WINDOWS, parse_dsh_cmd_direct_launch
-from oh_bros.execution.sandbox_policy import SANDBOX_WORKTREE_UNCONFINED
-from oh_bros.workspace.hydrate import build_shell_invocation
+from oh_bros.host_family import infer_model_family
 
 _DSH_EFFORTS = ("low", "medium", "high", "max")
 _NATIVE_PROVIDER = "deepseek-official"

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import difflib
 import errno
 import fnmatch
 import hashlib
@@ -22,20 +21,21 @@ from subprocess import SubprocessError
 from typing import Any
 from uuid import uuid4
 
-from oh_bros import runner as _runner
+from oh_bros.quality.blind_review import _collect_all_checks_and_frozen
+from oh_bros.runtime_primitives import _budget_violations, _expand_dependency_ancestors, _file_mutex
+from oh_bros.workspace import snapshot_evidence
+from oh_bros.workspace.snapshot_evidence import (
+    _NON_GIT_INTEGRATION_EXCLUDES, _ensure_run_baseline_snapshot, _integrated_upstream_tip,
+    _resolve_non_git_integration_snapshot, _snapshot_diff, _checked_worktree, _git, export_task_patch_git,
+)
 from oh_bros.contracts import AcceptanceCriterion, AccessMode, FailureKind, ObservedReport, RiskLevel, TaskBrief, TaskState
 from oh_bros.paths import OhBrosPaths, resolve_worktree_root
 from oh_bros.quality.baseline import baseline_cache_key, baseline_identity, compute_frozen_dir_digest, effective_allowlist_env, ensure_baseline
 from oh_bros.quality.verifier import detect_test_tampering, freeze_test_paths, resolve_freeze_dir, verify_with_frozen_overlay
 from oh_bros.routing.ratchet import evaluate_diff_ast_ratchet, evaluate_runtime_ratchet, persist_ratchet_events
-from oh_bros.runner import (
-    _NON_GIT_INTEGRATION_EXCLUDES, _budget_violations, _collect_all_checks_and_frozen, _ensure_run_baseline_snapshot,
-    _expand_dependency_ancestors, _file_mutex, _integrated_upstream_tip, _resolve_non_git_integration_snapshot,
-)
 from oh_bros.storage.artifacts import write_bytes_atomic, write_text_atomic
 from oh_bros.storage.sqlite_ledger import Ledger
 from oh_bros.workspace.hydrate import hydrate_workspace, remove_entry
-from oh_bros.workspace.integrator import _checked_worktree, _git, export_task_patch_git
 from oh_bros.workspace.isolation import (
     DEFAULT_MAX_SNAPSHOT_BYTES, DEFAULT_MAX_SNAPSHOT_FILES, IS_WINDOWS, PreparedWorkspace, WorkspaceObservation,
     WorkspaceSnapshotError, _diff_line_counts, _parse_porcelain_z, _read_regular_file_bytes,
@@ -1675,7 +1675,7 @@ def _non_git_snapshot_digest(
     max_bytes: int | None = None,
 ) -> str:
     """Compute a deterministic SHA-256 digest of a non-Git snapshot's bounded filtered file hashes."""
-    hashes = _runner._bounded_filtered_snapshot_hashes(
+    hashes = snapshot_evidence._bounded_filtered_snapshot_hashes(
         snap_dir,
         exclude_patterns=excludes,
         max_files=max_files,
@@ -2606,7 +2606,7 @@ def _refresh_native_worktree_from_integration_locked(
             min_free_bytes=0,
             copies=1,
         )
-        int_filtered = _runner._bounded_filtered_snapshot_hashes(
+        int_filtered = snapshot_evidence._bounded_filtered_snapshot_hashes(
             int_snap,
             exclude_patterns=snapshot_excludes,
             max_files=contract.max_snapshot_files,
@@ -2634,7 +2634,7 @@ def _refresh_native_worktree_from_integration_locked(
                 min_free_bytes=0,
                 copies=1,
             )
-            cur_filtered = _runner._bounded_filtered_snapshot_hashes(
+            cur_filtered = snapshot_evidence._bounded_filtered_snapshot_hashes(
                 current_baseline,
                 exclude_patterns=snapshot_excludes,
                 max_files=contract.max_snapshot_files,
@@ -2658,7 +2658,7 @@ def _refresh_native_worktree_from_integration_locked(
                 min_free_bytes=0,
                 copies=1,
             )
-            cur_filtered = _runner._bounded_filtered_snapshot_hashes(
+            cur_filtered = snapshot_evidence._bounded_filtered_snapshot_hashes(
                 current_baseline,
                 exclude_patterns=snapshot_excludes,
                 max_files=contract.max_snapshot_files,
@@ -2678,7 +2678,7 @@ def _refresh_native_worktree_from_integration_locked(
         copied = set(hints.get("copied_env_files", [])).intersection(
             p.strip().replace("\\", "/").lstrip("/") for p in contract.env_files_copy_allowlist
         )
-        changes = _runner._observe_bounded_non_git_workspace(
+        changes = snapshot_evidence._observe_bounded_non_git_workspace(
             ws,
             read_only=False,
             write_scope=brief.write_scope,
@@ -2974,27 +2974,6 @@ def refresh_non_git_native_worktree_from_integration(
     if status == "error" and "integration_worktree" in detail:
         raise WorkspaceSnapshotError(detail)
     return status == "refreshed"
-
-
-def _snapshot_diff(snapshot: Path, work: Path, names: list[str]) -> bytes:
-    chunks = []
-    for name in sorted(names):
-        old, new = snapshot / name, work / name
-        before = old.read_bytes() if old.is_file() else b""
-        after = new.read_bytes() if new.is_file() else b""
-        chunks.append(f"diff --git a/{name} b/{name}\n".encode())
-        if b"\x00" in before or b"\x00" in after:
-            chunks.append(f"Binary file {name} changed\n".encode())
-        else:
-            for rec in difflib.diff_bytes(
-                difflib.unified_diff, before.splitlines(True), after.splitlines(True),
-                f"a/{name}".encode() if old.exists() else b"/dev/null",
-                f"b/{name}".encode() if new.exists() else b"/dev/null",
-            ):
-                chunks.append(rec if rec.endswith(b"\n") else rec + b"\n")
-        if not chunks[-1].endswith(b"\n"):
-            chunks.append(b"\n")
-    return b"".join(chunks)
 
 
 def _read_untracked_file_for_diff(root: Path, rel: str, *, max_bytes: int) -> bytes | None:

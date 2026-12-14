@@ -92,14 +92,14 @@ def build_reroute_handoff(
     )
     if effective_mode == "carry_diff" and not precomputed_attached and wt_str and Path(wt_str).exists() and patch_base:
         from oh_bros.contracts import TaskBrief
-        from oh_bros.workspace import integrator
+        from oh_bros.workspace import snapshot_evidence
 
         wt = Path(wt_str)
         patch_out = handoff_dir / f"{stem}-carry.patch"
         try:
             brief = TaskBrief.model_validate_json(task_row["brief_json"])
-            excluded = integrator._worker_artifacts(task_row, run_dir)
-            if integrator.export_task_patch_git(
+            excluded = snapshot_evidence._worker_artifacts(task_row, run_dir)
+            if snapshot_evidence.export_task_patch_git(
                 wt, str(patch_base), patch_out, write_scope=brief.write_scope, exclude_paths=excluded
             ):
                 carry_patch_path = str(patch_out)

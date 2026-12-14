@@ -24,7 +24,7 @@ from oh_bros.contracts import (
     CheckMode,
     TaskBrief,
 )
-from oh_bros.discovery.engine import resolve_host_native_family
+from oh_bros.host_family import resolve_host_native_family
 from oh_bros.paths import OhBrosPaths, resolve_paths
 from oh_bros.storage.artifacts import write_text_atomic
 from oh_bros.storage.sqlite_ledger import Ledger, extract_task_author_families, validate_run_id
@@ -2251,7 +2251,7 @@ def build_blind_review_pack(
     context_root: Path | None = None
 
     if target == "integration":
-        from oh_bros.workspace.integrator import _integration_state_id
+        from oh_bros.workspace.snapshot_evidence import _integration_state_id
 
         # Only what actually landed on the integration branch (never merely `succeeded` work).
         selected_tasks = [
@@ -2554,3 +2554,9 @@ def build_blind_review_pack(
         review_policy_digest=review_policy_digest, contract_sha256=contract_sha256,
         file_patch_bytes=file_patch_bytes, renames=renames,
     )
+
+
+def _collect_all_checks_and_frozen(brief: TaskBrief, contract: ProjectContract) -> tuple[list[AcceptanceCriterion], list[str]]:
+    checks, paths = merge_effective_checks(brief.acceptance_criteria, contract, scope_paths=brief.write_scope,
+                                           include_project_checks=brief.access != AccessMode.READ_ONLY)
+    return checks, list(dict.fromkeys([*brief.frozen_paths, *paths]))

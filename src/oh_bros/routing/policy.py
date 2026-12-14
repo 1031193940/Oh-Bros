@@ -8,10 +8,12 @@ from typing import Any, Literal, get_args
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, field_validator, model_validator
 
+from oh_bros.runtime_primitives import (
+    EFFORT_RANK as EFFORT_RANK, RoutingPolicyError, resolve_effort_for_option as resolve_effort_for_option,
+)
 from oh_bros.contracts import ExecutorKind, ModelTier, RiskLevel, TaskRole
 from oh_bros.paths import OhBrosPaths, resolve_paths
 
-EFFORT_RANK: dict[str, int] = {"none": 0, "minimal": 1, "low": 2, "medium": 3, "high": 4, "xhigh": 5, "max": 6}
 ROUTING_PRESETS: dict[str, dict[str, Any]] = {
     "default": {"min_tier": "fast", "min_effort": None},
     "no_fast": {"min_tier": "workhorse", "min_effort": None},
@@ -21,10 +23,6 @@ EffortFloor = Literal["low", "medium", "high", "xhigh", "max"]
 TierAction = Literal["fail", "fallback"]
 EffortAction = Literal["clamp_max", "strict"]
 EffortTarget = Literal["none", "minimal", "low", "medium", "high", "xhigh", "max", "default"]
-
-
-class RoutingPolicyError(ValueError):
-    """A preferences file cannot be used for routing."""
 
 
 class RoleRoutingOverride(BaseModel):
@@ -161,19 +159,3 @@ def load_routing_policy_safe(paths: OhBrosPaths | None = None) -> tuple[RoutingP
         return RoutingPolicy(), {}, str(error)
 
 
-def resolve_effort_for_option(
-    allowed_efforts: list[str], target_effort: str | None, min_effort: str | None, *, native_exempt: bool = False,
-) -> tuple[str | None, bool]:
-    if min_effort is not None and min_effort not in EFFORT_RANK:
-        raise RoutingPolicyError(f"Unknown min_effort '{min_effort}'")
-    floor = -1 if native_exempt or min_effort is None else EFFORT_RANK.get(min_effort, -1)
-    target = max(EFFORT_RANK.get(target_effort, -1) if target_effort is not None else -1, floor)
-    ranked = sorted((effort for effort in allowed_efforts if effort in EFFORT_RANK), key=EFFORT_RANK.__getitem__)
-    if ranked and target < 0:
-        return ranked[-1], True
-    if target < 0 and target_effort in allowed_efforts:
-        return target_effort, True
-    if ranked:
-        picked = next((effort for effort in ranked if EFFORT_RANK[effort] >= target), ranked[-1])
-        return picked, EFFORT_RANK[picked] >= floor
-    return (allowed_efforts[-1] if allowed_efforts else None), floor < 0
