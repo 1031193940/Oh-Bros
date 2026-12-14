@@ -6,9 +6,10 @@ import ast
 import hashlib
 import json
 import fnmatch
+import math
 import os
 import re
-from collections import deque
+from collections import Counter, defaultdict, deque
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
@@ -19,6 +20,149 @@ from oh_bros.contracts import AccessMode, TaskBrief, TaskState, CheckKind, Check
 
 _WHOLE_REPO = ("*", "**", "**/*")
 _CASE_INSENSITIVE = os.name == "nt"
+
+
+_INTAKE = {"intake", "host_intake", "host", "host_prepare", "host/prepare", "prepare"}
+_DELIVERY = {"delivery", "deliver", "host_delivery", "final_delivery"}
+_INTEGRATE = {"integrate", "integration"}
+_ORCHESTRATION = _INTAKE | _DELIVERY | _INTEGRATE | {
+    "orchestration", "mcp_prepare", "snapshot", "hydrate", "worktree", "check", "checks", "verify", "review",
+}
+
+
+def _span_category(phase: str) -> str:
+    if phase in _ORCHESTRATION:
+        return "orchestration"
+    if phase in {"queue", "queue_wait"}:
+        return "queue_wait"
+    if phase in {"agent", "agent_exec"}:
+        return "agent_exec"
+    if phase in {"tool", "tool_call", "tool_exec"}:
+        return "tool"
+    if phase in {"model_wait", "human_wait"}:
+        return phase
+    return "unknown"
+
+
+def compute_critical_path_breakdown(spans: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Attribute a single run's aligned, half-open intervals along its delivery wait chain.
+
+    A parent can be a preceding phase or a containing envelope. A nested tool belongs only
+    to its own agent. Coarse agent time and uncovered gaps stay in the unknown bucket.
+    """
+    categories = ("tool", "human_wait", "queue_wait", "model_wait", "unknown", "orchestration")
+    totals = {name: 0.0 for name in categories}
+    report: dict[str, Any] = {
+        **{f"{name}_s": seconds for name, seconds in totals.items()},
+        "wall_clock_s": None, "orchestration_ratio": None, "queue_ratio": None,
+        "orchestration_plus_queue_ratio": None, "breakdown_determinable": False,
+        "end_to_end_determinable": False, "incomplete_spans": sum(s.get("end_s") is None for s in spans),
+    }
+    domains = {s.get("clock_domain", "host_mono") for s in spans}
+    if len(domains) != 1 or not all(domains):
+        return report
+    if len({s.get("run_id") for s in spans}) != 1:
+        return report
+
+    rows = {s["span_id"]: s for s in spans if s.get("span_id")}
+    if len(rows) != len(spans):
+        return report
+    intervals: dict[str, tuple[float, float]] = {}
+    children: dict[str, list[str]] = defaultdict(list)
+    for key, row in rows.items():
+        if row.get("parent_id"):
+            children[row["parent_id"]].append(key)
+        if row.get("end_s") is not None:
+            start, end = row["start_s"], row["end_s"]
+            if not (math.isfinite(start) and math.isfinite(end) and start <= end):
+                return report
+            intervals[key] = (start, end)
+    if not intervals:
+        return report
+
+    def latest(keys: Sequence[str]) -> str:
+        return max(keys, key=lambda k: (intervals[k][1], k))
+
+    deliveries = [key for key in intervals if rows[key]["phase"] in _DELIVERY]
+    integrations = [key for key in intervals if rows[key]["phase"] in _INTEGRATE]
+    tip = latest(deliveries or integrations or list(intervals))
+    path: set[str] = set()
+    linked = True
+    current = tip
+    while current not in path:
+        path.add(current)
+        row = rows[current]
+        waits = row.get("waits_on", row.get("waits_on_json", []))
+        if isinstance(waits, str):
+            try:
+                waits = json.loads(waits)
+            except ValueError:
+                return report
+        if not isinstance(waits, (list, tuple)) or any(not isinstance(k, str) for k in waits):
+            return report
+        if any(k not in intervals for k in waits):
+            linked = False
+        predecessors = [k for k in waits if k in intervals]
+        if any(intervals[k][1] > intervals[current][1] for k in predecessors):
+            linked = False
+        parent = row.get("parent_id")
+        if parent and parent not in intervals:
+            linked = False
+        if parent in intervals and intervals[parent][1] <= intervals[current][0]:
+            predecessors.append(parent)
+        if predecessors:
+            current = latest(predecessors)
+        elif parent in intervals:
+            current = parent
+        else:
+            break
+    else:
+        linked = False
+
+    start = min(intervals[k][0] for k in path)
+    end = intervals[tip][1]
+    events: dict[float, Counter[str]] = defaultdict(Counter)
+
+    def cover(left: float, right: float, category: str) -> None:
+        left, right = max(left, start), min(right, end)
+        if left < right:
+            events[left][category] += 1
+            events[right][category] -= 1
+
+    for key in path:
+        left, right = intervals[key]
+        category = _span_category(rows[key]["phase"])
+        if category == "agent_exec":
+            category = "unknown"
+            for child in children[key]:
+                if child not in intervals:
+                    continue
+                detail = _span_category(rows[child]["phase"])
+                a, b = intervals[child]
+                if detail in {"tool", "model_wait"} and left <= a < b <= right:
+                    cover(a, b, detail)
+                    if detail == "tool":
+                        category = "model_wait"
+        cover(left, right, category)
+
+    active: Counter[str] = Counter()
+    previous = start
+    for boundary in sorted({start, end, *events}):
+        category = next((name for name in categories if active[name] > 0), "unknown")
+        totals[category] += boundary - previous
+        active.update(events[boundary])
+        previous = boundary
+    wall = end - start
+    has_intake = any(rows[k]["phase"] in _INTAKE and intervals[k][0] == start for k in path)
+    complete = linked and not report["incomplete_spans"]
+    end_to_end = bool(complete and has_intake and (deliveries or integrations))
+    report.update({f"{name}_s": seconds for name, seconds in totals.items()})
+    report.update(wall_clock_s=wall, breakdown_determinable=complete and totals["unknown"] == 0,
+                  end_to_end_determinable=end_to_end)
+    if end_to_end and wall > 0:
+        report.update(orchestration_ratio=totals["orchestration"] / wall, queue_ratio=totals["queue_wait"] / wall,
+                      orchestration_plus_queue_ratio=(totals["orchestration"] + totals["queue_wait"]) / wall)
+    return report
 
 
 def normalize_pattern(pattern: str) -> str:

@@ -528,6 +528,9 @@ class ObservedReport(BaseModel):
     output_tokens: int | None = None
     reasoning_output_tokens: int | None = None
     cost_usd: float | None = None
+    rounds_total: int | None = None
+    rounds_missing_usage: int | None = None
+    missing_fields: list[str] | None = None
     review_independence: str = "independent"
     review_verdict: str = ""
     review_target: str | None = None

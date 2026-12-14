@@ -27,7 +27,7 @@ from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Iterator, Mapping
+from typing import Any, Iterator, Mapping, Sequence
 
 from oh_bros.contracts import (
     AccessMode,
@@ -228,6 +228,29 @@ CREATE TABLE IF NOT EXISTS telemetry (
 
 CREATE INDEX IF NOT EXISTS idx_telemetry_agent_role ON telemetry(agent_id, role);
 
+CREATE TABLE IF NOT EXISTS execution_spans (
+    span_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, task_id TEXT, attempt INTEGER, parent_id TEXT,
+    waits_on_json TEXT NOT NULL DEFAULT '[]', phase TEXT NOT NULL, clock_domain TEXT NOT NULL DEFAULT 'host_mono',
+    start_s REAL NOT NULL, end_s REAL, outcome TEXT NOT NULL DEFAULT 'ok', created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_execution_spans_run ON execution_spans(run_id, start_s);
+
+CREATE TABLE IF NOT EXISTS host_usage (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL, host_call_id TEXT NOT NULL,
+    attribution TEXT NOT NULL DEFAULT '', input_tokens INTEGER, cached_input_tokens INTEGER, output_tokens INTEGER,
+    reasoning_output_tokens INTEGER, cost_usd REAL, source TEXT NOT NULL DEFAULT '',
+    outcome TEXT NOT NULL DEFAULT 'ok', created_at TEXT NOT NULL, UNIQUE(run_id, host_call_id)
+);
+
+CREATE TABLE IF NOT EXISTS telemetry_legacy_archive (
+    original_id INTEGER PRIMARY KEY, task_id TEXT, attempt INTEGER, row_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS issued_attempts (
+    task_id TEXT NOT NULL REFERENCES tasks(task_id) ON DELETE CASCADE, attempt INTEGER NOT NULL,
+    PRIMARY KEY(task_id, attempt)
+);
+
 CREATE TABLE IF NOT EXISTS scope_leases (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     run_id TEXT NOT NULL,
@@ -412,7 +435,7 @@ _COLUMN_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ("tasks", "access", "TEXT NOT NULL DEFAULT ''"),
     ("runs", "apply_override_reason", "TEXT NOT NULL DEFAULT ''"),
     # v6
-    ("telemetry", "task_id", "TEXT NOT NULL DEFAULT ''"),
+    ("telemetry", "task_id", "TEXT"),
     ("telemetry", "run_id", "TEXT NOT NULL DEFAULT ''"),
     ("telemetry", "tool_use_count", "INTEGER NOT NULL DEFAULT 0"),
     ("telemetry", "input_tokens", "INTEGER"),
@@ -420,6 +443,12 @@ _COLUMN_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     # Wave 1B token accounting detail; deliberately does not bump SCHEMA_VERSION.
     ("telemetry", "cached_input_tokens", "INTEGER"),
     ("telemetry", "reasoning_output_tokens", "INTEGER"),
+    ("telemetry", "cost_usd", "REAL"),
+    ("telemetry", "rounds_total", "INTEGER"),
+    ("telemetry", "rounds_missing_usage", "INTEGER"),
+    ("telemetry", "missing_fields_json", "TEXT"),
+    ("telemetry", "usage_conflict_json", "TEXT"),
+    ("telemetry", "attribution_status", "TEXT"),
     # M2 Wave 1: integration verification CAS generation + task author-family attribution.
     ("runs", "integration_verify_gen", "INTEGER NOT NULL DEFAULT 0"),
     ("tasks", "author_families_json", "TEXT NOT NULL DEFAULT '[]'"),
@@ -959,6 +988,158 @@ def _non_doc_files_modified(observed: dict[str, Any]) -> bool:
     return False
 
 
+_USAGE_FIELDS = ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens", "cost_usd",
+                 "rounds_total", "rounds_missing_usage")
+
+
+def _archive_telemetry(conn: sqlite3.Connection, row: sqlite3.Row) -> None:
+    conn.execute(
+        "INSERT OR IGNORE INTO telemetry_legacy_archive(original_id, task_id, attempt, row_json) VALUES(?,?,?,?)",
+        (row["id"], row["task_id"], row["attempt"], json.dumps(dict(row))),
+    )
+
+
+def _merge_usage(existing: sqlite3.Row, incoming: Mapping[str, Any]) -> dict[str, Any]:
+    """Keep each first reported value and audit distinct alternatives, including an explicit zero."""
+    changes: dict[str, Any] = {}
+    conflicts = json.loads(existing["usage_conflict_json"] or "{}")
+    for field in _USAGE_FIELDS:
+        known, new = existing[field], incoming.get(field)
+        if new is None or new == known:
+            continue
+        if known is None:
+            changes[field] = new
+        else:
+            alternatives = conflicts.setdefault(field, [known])
+            if new not in alternatives:
+                alternatives.append(new)
+                changes["usage_conflict_json"] = json.dumps(conflicts, sort_keys=True)
+    missing = incoming.get("missing_fields_json")
+    if missing is not None:
+        known_missing = existing["missing_fields_json"]
+        if known_missing is not None:
+            missing = json.dumps(sorted(set(json.loads(known_missing)).intersection(json.loads(missing))))
+        if missing != known_missing:
+            changes["missing_fields_json"] = missing
+    return changes
+
+
+def _update_telemetry(conn: sqlite3.Connection, row_id: int, changes: Mapping[str, Any]) -> None:
+    if changes:
+        assignments = ", ".join(f"{field} = ?" for field in changes)
+        conn.execute(f"UPDATE telemetry SET {assignments} WHERE id = ?", (*changes.values(), row_id))
+
+
+def _upsert_telemetry(conn: sqlite3.Connection, values: dict[str, Any], *, authoritative: bool = False) -> None:
+    """Caller owns the immediate transaction and has checked issuance and ownership for keyed rows."""
+    row = conn.execute("SELECT * FROM telemetry WHERE task_id = ? AND attempt = ?",
+                       (values["task_id"], values["attempt"])).fetchone()
+    if row is None:
+        columns = ", ".join(values)
+        placeholders = ", ".join("?" for _ in values)
+        conn.execute(f"INSERT INTO telemetry({columns}) VALUES({placeholders})", tuple(values.values()))
+        return
+    if row["run_id"] != values["run_id"]:
+        # A pre-P5 caller could write another run's identity. Preserve its evidence separately.
+        _archive_telemetry(conn, row)
+        _update_telemetry(conn, row["id"], {**values, "usage_conflict_json": None})
+        return
+    changes = _merge_usage(row, values)
+    if authoritative:
+        for field in ("agent_id", "family", "role", "model", "effort", "succeeded", "scope_violated",
+                      "tool_degraded", "failure_kind", "duration_s", "tool_use_count"):
+            if row[field] != values[field]:
+                changes[field] = values[field]
+    _update_telemetry(conn, row["id"], changes)
+
+
+def _result_telemetry(result: TaskExecutionResult, role: str, now: str) -> dict[str, Any]:
+    obs = result.observed
+    return dict(task_id=result.task_id, run_id=result.run_id, attempt=result.attempt,
+                agent_id=obs.agent_id, family=obs.family, role=role, model=obs.model, effort=obs.effort,
+                succeeded=result.state == TaskState.SUCCEEDED, scope_violated=bool(obs.scope_violations),
+                tool_degraded=obs.tool_degraded, failure_kind=obs.failure_kind.value, duration_s=obs.duration_s,
+                created_at=now, tool_use_count=obs.tool_use_count, attribution_status="known",
+                missing_fields_json=json.dumps(sorted(set(obs.missing_fields))) if obs.missing_fields is not None else None,
+                **{field: getattr(obs, field) for field in _USAGE_FIELDS})
+
+
+def _attempt_issued(conn: sqlite3.Connection, run_id: str, task_id: str, attempt: int) -> bool:
+    return conn.execute(
+        """SELECT 1 FROM issued_attempts i JOIN tasks t USING(task_id)
+           WHERE t.run_id = ? AND i.task_id = ? AND i.attempt = ?""", (run_id, task_id, attempt),
+    ).fetchone() is not None
+
+
+def _migrate_telemetry(conn: sqlite3.Connection) -> None:
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_telemetry_task_attempt'").fetchone():
+        return
+    # Earlier v6 used the empty string for anonymous rows. Keep each such observation outside
+    # the partial unique index, including subsequent anonymous writes to the upgraded database.
+    task_id_col = next(c for c in conn.execute("PRAGMA table_info(telemetry)") if c["name"] == "task_id")
+    if task_id_col["notnull"]:
+        conn.execute("ALTER TABLE telemetry ADD COLUMN nullable_task_id TEXT")
+        conn.execute("UPDATE telemetry SET nullable_task_id = NULLIF(task_id, '')")
+        conn.execute("ALTER TABLE telemetry DROP COLUMN task_id")
+        conn.execute("ALTER TABLE telemetry RENAME COLUMN nullable_task_id TO task_id")
+    else:
+        conn.execute("UPDATE telemetry SET task_id = NULL WHERE task_id = ''")
+    # Index the lookups below even for a large v6 history. The final unique index replaces this one.
+    conn.execute("CREATE INDEX idx_telemetry_migrating ON telemetry(task_id, attempt)")
+
+    # A fence can advance tasks.attempt without issuing that number. Recover only witnessed claims.
+    conn.execute("""INSERT OR IGNORE INTO issued_attempts
+                    SELECT task_id, attempt FROM tasks WHERE state='running' AND attempt > 0
+                    UNION SELECT l.task_id, l.attempt FROM leases l JOIN tasks t USING(task_id)
+                          WHERE l.attempt BETWEEN 1 AND t.attempt
+                    UNION SELECT p.task_id, p.attempt FROM attempt_phases p JOIN tasks t USING(task_id, run_id)
+                          WHERE p.attempt BETWEEN 1 AND t.attempt
+                    UNION SELECT task_id, target_attempt FROM native_dispatch_grants WHERE purpose='running'""")
+    for t in conn.execute("SELECT task_id, run_id, attempt, result_json FROM tasks WHERE result_json IS NOT NULL"):
+        try:
+            stored = json.loads(t["result_json"])
+        except ValueError:
+            continue
+        if (isinstance(stored, dict) and stored.get("task_id") == t["task_id"] and stored.get("run_id") == t["run_id"]
+                and isinstance(stored.get("attempt"), int) and 0 < stored["attempt"] <= t["attempt"]
+                and conn.execute("SELECT 1 FROM telemetry WHERE task_id=? AND run_id=? AND attempt=?",
+                                 (t["task_id"], t["run_id"], stored["attempt"])).fetchone()):
+            conn.execute("INSERT OR IGNORE INTO issued_attempts VALUES(?,?)", (t["task_id"], stored["attempt"]))
+
+    duplicates = conn.execute("""SELECT task_id, attempt FROM telemetry WHERE task_id IS NOT NULL AND attempt IS NOT NULL
+                                 GROUP BY task_id, attempt HAVING count(*) > 1""").fetchall()
+    for task_id, attempt in duplicates:
+        rows = conn.execute("""SELECT * FROM telemetry WHERE task_id=? AND attempt=?
+                               ORDER BY CASE WHEN run_id=(SELECT run_id FROM tasks WHERE task_id=?) THEN 0 ELSE 1 END, id""",
+                            (task_id, attempt, task_id)).fetchall()
+        first = rows[0]
+        for row in rows:
+            _archive_telemetry(conn, row)
+        known = _attempt_issued(conn, first["run_id"], task_id, attempt)
+        canonical = first
+        for row in rows[1:]:
+            same_owner = all(row[f] == first[f] for f in ("run_id", "agent_id", "family", "role"))
+            same_result = all(row[f] == first[f] for f in (
+                "model", "effort", "succeeded", "scope_violated", "tool_degraded", "failure_kind", "duration_s",
+                "tool_use_count",
+            ))
+            if same_owner:
+                changes = _merge_usage(canonical, dict(row))
+                _update_telemetry(conn, first["id"], changes)
+                canonical = conn.execute("SELECT * FROM telemetry WHERE id=?", (first["id"],)).fetchone()
+            known = known and same_owner and same_result and not canonical["usage_conflict_json"]
+            conn.execute("DELETE FROM telemetry WHERE id=?", (row["id"],))
+        _update_telemetry(conn, first["id"], {"attribution_status": "known" if known else "unknown"})
+    conn.execute("""UPDATE telemetry SET attribution_status = CASE WHEN EXISTS (
+                      SELECT 1 FROM issued_attempts i JOIN tasks t USING(task_id)
+                      WHERE i.task_id=telemetry.task_id AND i.attempt=telemetry.attempt AND t.run_id=telemetry.run_id
+                    ) THEN 'known' ELSE 'unknown' END
+                    WHERE task_id IS NOT NULL AND attribution_status IS NULL""")
+    conn.execute("DROP INDEX idx_telemetry_migrating")
+    conn.execute("""CREATE UNIQUE INDEX IF NOT EXISTS idx_telemetry_task_attempt ON telemetry(task_id, attempt)
+                    WHERE task_id IS NOT NULL AND attempt IS NOT NULL""")
+
+
 class Ledger:
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
@@ -1005,6 +1186,7 @@ class Ledger:
                     prior_version = None
                 for table, column, col_def in _COLUMN_MIGRATIONS:
                     self._ensure_column(conn, table, column, col_def)
+                _migrate_telemetry(conn)
                 self._migrate_integration_verifications_level(conn)
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_int_verif_run_state "
@@ -1814,6 +1996,7 @@ class Ledger:
             """,
             (TaskState.RUNNING.value, next_attempt, waited_s, now_iso, task_id),
         )
+        conn.execute("INSERT INTO issued_attempts VALUES(?,?)", (task_id, next_attempt))
         return next_attempt, slot_id
 
     def claim_task_attempt(
@@ -2262,7 +2445,7 @@ class Ledger:
         with self._tx(immediate=True) as conn:
             task = conn.execute(
                 """
-                SELECT task_id, run_id, attempt, state, role, brief_json, family, access,
+                SELECT task_id, run_id, attempt, state, role, brief_json, family, access, result_json,
                        author_families_json, last_failure_sig, failure_streak, last_counted_attempt
                 FROM tasks WHERE task_id = ?
                 """,
@@ -2275,23 +2458,14 @@ class Ledger:
                 # `submit_native_result`: a result for run B — including one with an EMPTY caller
                 # run_id — can never commit into run A.
                 return False
-            if int(task["attempt"]) != result.attempt:
-                # Stale runner fenced out!
-                if slot_id:
-                    conn.execute("DELETE FROM leases WHERE slot_id = ?", (slot_id,))
-                conn.execute(
-                    "DELETE FROM leases WHERE task_id = ? AND attempt = ?",
-                    (result.task_id, result.attempt),
-                )
+            if not _attempt_issued(conn, result.run_id, result.task_id, result.attempt):
                 return False
-            if task["state"] in TERMINAL_TASK_STATES:
-                if slot_id:
-                    conn.execute("DELETE FROM leases WHERE slot_id = ?", (slot_id,))
-                conn.execute(
-                    "DELETE FROM leases WHERE task_id = ? AND attempt = ?",
-                    (result.task_id, result.attempt),
-                )
-                return False
+            current = task["attempt"] == result.attempt and task["state"] == TaskState.RUNNING.value
+            _upsert_telemetry(conn, _result_telemetry(result, task["role"], now), authoritative=current)
+            if not current:
+                # Acknowledge an exact replay without touching the task, receipts, queue or leases.
+                return bool(task["attempt"] == result.attempt and task["state"] == result.state.value
+                            and task["result_json"] == result.model_dump_json())
 
             # Same-root-cause streak: each attempt is counted at most once; infra / transient failures (empty
             # signature) never touch the streak, so they can never falsely trip the root-cause halt.
@@ -2328,7 +2502,7 @@ class Ledger:
                     last_counted_attempt = ?,
                     author_families_json = ?,
                     updated_at = ?
-                WHERE task_id = ? AND attempt = ?
+                WHERE task_id = ? AND attempt = ? AND state = 'running'
                 """,
                 (
                     result.state.value,
@@ -2344,45 +2518,12 @@ class Ledger:
                     result.attempt,
                 ),
             )
-            if slot_id:
-                conn.execute("DELETE FROM leases WHERE slot_id = ?", (slot_id,))
             conn.execute(
                 "DELETE FROM leases WHERE task_id = ? AND attempt = ?",
                 (result.task_id, result.attempt),
             )
             conn.execute("DELETE FROM lease_queue WHERE task_id = ?", (result.task_id,))
 
-            conn.execute(
-                """
-                INSERT INTO telemetry(
-                    agent_id, family, role, model, effort, attempt,
-                    succeeded, scope_violated, tool_degraded, failure_kind, duration_s, created_at,
-                    task_id, run_id, tool_use_count, input_tokens, output_tokens,
-                    cached_input_tokens, reasoning_output_tokens
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    result.observed.agent_id,
-                    result.observed.family,
-                    task["role"],
-                    result.observed.model,
-                    result.observed.effort,
-                    result.attempt,
-                    1 if result.state == TaskState.SUCCEEDED else 0,
-                    1 if result.observed.scope_violations else 0,
-                    1 if result.observed.tool_degraded else 0,
-                    result.observed.failure_kind.value,
-                    result.observed.duration_s,
-                    now,
-                    result.task_id,
-                    result.run_id,
-                    int(result.observed.tool_use_count or 0),
-                    result.observed.input_tokens,
-                    result.observed.output_tokens,
-                    result.observed.cached_input_tokens,
-                    result.observed.reasoning_output_tokens,
-                ),
-            )
             if phase_timings:
                 self.record_attempt_phases(
                     result.run_id,
@@ -3054,6 +3195,63 @@ class Ledger:
             )
             return [dict(row) for row in rows]
 
+    def record_span(
+        self, run_id: str, phase: str, start_s: float, *, span_id: str | None = None,
+        task_id: str | None = None, attempt: int | None = None, parent_id: str | None = None,
+        waits_on: Sequence[str] = (), clock_domain: str = "host_mono", end_s: float | None = None, outcome: str = "ok",
+    ) -> str:
+        if end_s is not None and end_s < start_s:
+            raise ValueError("end_s precedes start_s")
+        key = span_id or uuid.uuid4().hex
+        with self._tx(immediate=True) as conn:
+            conn.execute(
+                """INSERT INTO execution_spans(span_id,run_id,task_id,attempt,parent_id,waits_on_json,phase,
+                                               clock_domain,start_s,end_s,outcome,created_at)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (key, run_id, task_id, attempt, parent_id, json.dumps(list(waits_on)), phase,
+                 clock_domain, start_s, end_s, outcome, utc_now_iso()),
+            )
+        return key
+
+    def finish_span(self, span_id: str, end_s: float, *, outcome: str = "ok") -> bool:
+        """Close an open interval once, preserving the first observed end and outcome on replay."""
+        with self._tx(immediate=True) as conn:
+            return conn.execute(
+                "UPDATE execution_spans SET end_s=?, outcome=? WHERE span_id=? AND end_s IS NULL AND start_s <= ?",
+                (end_s, outcome, span_id, end_s),
+            ).rowcount == 1
+
+    def list_spans(self, run_id: str) -> list[dict[str, Any]]:
+        with self._tx() as conn:
+            rows = conn.execute("SELECT * FROM execution_spans WHERE run_id=? ORDER BY start_s,span_id", (run_id,))
+            return [dict(row, waits_on=json.loads(row["waits_on_json"])) for row in rows]
+
+    def record_host_usage(
+        self, run_id: str, host_call_id: str, *, attribution: str = "", input_tokens: int | None = None,
+        cached_input_tokens: int | None = None, output_tokens: int | None = None,
+        reasoning_output_tokens: int | None = None, cost_usd: float | None = None,
+        source: str = "", outcome: str = "ok",
+    ) -> None:
+        with self._tx(immediate=True) as conn:
+            conn.execute(
+                """INSERT INTO host_usage(run_id,host_call_id,attribution,input_tokens,cached_input_tokens,
+                           output_tokens,reasoning_output_tokens,cost_usd,source,outcome,created_at)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(run_id,host_call_id) DO UPDATE SET
+                     input_tokens=coalesce(input_tokens,excluded.input_tokens),
+                     cached_input_tokens=coalesce(cached_input_tokens,excluded.cached_input_tokens),
+                     output_tokens=coalesce(output_tokens,excluded.output_tokens),
+                     reasoning_output_tokens=coalesce(reasoning_output_tokens,excluded.reasoning_output_tokens),
+                     cost_usd=coalesce(cost_usd,excluded.cost_usd),
+                     attribution=coalesce(nullif(attribution,''),excluded.attribution),
+                     source=coalesce(nullif(source,''),excluded.source)""",
+                (run_id, host_call_id, attribution, input_tokens, cached_input_tokens, output_tokens,
+                 reasoning_output_tokens, cost_usd, source, outcome, utc_now_iso()),
+            )
+
+    def list_host_usage(self, run_id: str) -> list[dict[str, Any]]:
+        with self._tx() as conn:
+            return [dict(row) for row in conn.execute("SELECT * FROM host_usage WHERE run_id=? ORDER BY id", (run_id,))]
+
     def list_telemetry_summary(self, limit_recent: int = 50) -> dict[str, Any]:
         stats = "count(*) AS count, coalesce(sum(succeeded), 0) AS succeeded, coalesce(avg(duration_s), 0.0) AS avg_duration_s"
         with self._tx() as conn:
@@ -3077,48 +3275,32 @@ class Ledger:
         failure_kind: str | FailureKind = FailureKind.NONE,
         duration_s: float = 0.0,
         created_at: str | None = None,
-        task_id: str = "",
+        task_id: str | None = None,
         run_id: str = "",
         tool_use_count: int = 0,
         input_tokens: int | None = None,
         output_tokens: int | None = None,
         cached_input_tokens: int | None = None,
         reasoning_output_tokens: int | None = None,
+        cost_usd: float | None = None,
+        rounds_total: int | None = None,
+        rounds_missing_usage: int | None = None,
+        missing_fields: Sequence[str] | None = None,
     ) -> None:
-        """Append one telemetry row for callers that do not have a full ``TaskExecutionResult``."""
-        kind = failure_kind.value if isinstance(failure_kind, FailureKind) else str(failure_kind)
+        """Merge usage for an issued attempt. Anonymous observations remain independent rows."""
         with self._tx(immediate=True) as conn:
-            conn.execute(
-                """
-                INSERT INTO telemetry(
-                    agent_id, family, role, model, effort, attempt,
-                    succeeded, scope_violated, tool_degraded, failure_kind, duration_s, created_at,
-                    task_id, run_id, tool_use_count, input_tokens, output_tokens,
-                    cached_input_tokens, reasoning_output_tokens
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    agent_id,
-                    family,
-                    role,
-                    model,
-                    effort,
-                    attempt,
-                    1 if succeeded else 0,
-                    1 if scope_violated else 0,
-                    1 if tool_degraded else 0,
-                    kind,
-                    float(duration_s),
-                    created_at or utc_now_iso(),
-                    task_id,
-                    run_id,
-                    int(tool_use_count or 0),
-                    input_tokens,
-                    output_tokens,
-                    cached_input_tokens,
-                    reasoning_output_tokens,
-                ),
-            )
+            if task_id and not _attempt_issued(conn, run_id, task_id, attempt):
+                raise ConflictError("telemetry requires an issued attempt belonging to this run")
+            _upsert_telemetry(conn, dict(
+                agent_id=agent_id, family=family, role=role, attempt=attempt, succeeded=succeeded,
+                model=model, effort=effort, scope_violated=scope_violated, tool_degraded=tool_degraded,
+                failure_kind=str(failure_kind), duration_s=duration_s, created_at=created_at or utc_now_iso(),
+                task_id=task_id or None, run_id=run_id, tool_use_count=tool_use_count, input_tokens=input_tokens,
+                output_tokens=output_tokens, cached_input_tokens=cached_input_tokens,
+                reasoning_output_tokens=reasoning_output_tokens, cost_usd=cost_usd, rounds_total=rounds_total,
+                rounds_missing_usage=rounds_missing_usage, attribution_status="known" if task_id else "unknown",
+                missing_fields_json=json.dumps(sorted(set(missing_fields))) if missing_fields is not None else None,
+            ))
 
     def get_scorecard(self, agent_id: str) -> dict[str, Any]:
         conn = self._connect()
@@ -3811,18 +3993,20 @@ class Ledger:
             if not lease_token and not str(task["agent_id"]).startswith("native:"):
                 raise ConflictError("Only native subagent tasks can use report_submit")
             payload_sha256 = _request_sha256 or hashlib.sha256(json.dumps(
-                [result.model_dump(mode="json", exclude={"completed_at"}),
+                [result.model_dump(mode="json", exclude={"completed_at": True, "observed": {
+                    field for field in ("rounds_total", "rounds_missing_usage", "missing_fields")
+                    if getattr(result.observed, field) is None}}),
                  phase_timings.model_dump(mode="json") if isinstance(phase_timings, AttemptPhaseTimings)
                  else phase_timings], sort_keys=True, separators=(",", ":"),
             ).encode()).hexdigest()
             grant = self._native_grant(conn, task, lease_token, expected_attempt, expected_revision, payload_sha256)
-            if grant["consumed_at"]:
-                return dict(json.loads(grant["consumed_response_json"]), idempotent_replay=True)
             next_attempt = grant["target_attempt"]
             if result.attempt != next_attempt:
                 raise ConflictError("native attempt fencing mismatch")
             if result.observed.agent_id != grant["agent_id"]:
                 raise ConflictError("stale_native_dispatch_grant: result agent does not match dispatch")
+            if grant["consumed_at"]:
+                return dict(json.loads(grant["consumed_response_json"]), idempotent_replay=True)
             if not str(task["agent_id"]).startswith("native:"):
                 raise ConflictError("Only native subagent tasks can use report_submit")
             if task["state"] in TERMINAL_TASK_STATES:
@@ -3959,37 +4143,8 @@ class Ledger:
             if cur.rowcount != 1:
                 raise ConflictError(f"Task '{result.task_id}' changed concurrently; retry report_submit.")
             conn.execute("DELETE FROM leases WHERE task_id = ?", (result.task_id,))
-            failure_kind = result_fixed.observed.failure_kind
-            conn.execute(
-                """
-                INSERT INTO telemetry(
-                    agent_id, family, role, model, effort, attempt,
-                    succeeded, scope_violated, tool_degraded, failure_kind, duration_s, created_at,
-                    task_id, run_id, tool_use_count, input_tokens, output_tokens,
-                    cached_input_tokens, reasoning_output_tokens
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    result_fixed.observed.agent_id,
-                    result_fixed.observed.family,
-                    task["role"],
-                    result_fixed.observed.model,
-                    result_fixed.observed.effort,
-                    next_attempt,
-                    1 if result_fixed.state == TaskState.SUCCEEDED else 0,
-                    1 if result_fixed.observed.scope_violations else 0,
-                    failure_kind.value if isinstance(failure_kind, FailureKind) else str(failure_kind),
-                    result_fixed.observed.duration_s,
-                    now,
-                    result_fixed.task_id,
-                    result_fixed.run_id,
-                    int(result_fixed.observed.tool_use_count or 0),
-                    result_fixed.observed.input_tokens,
-                    result_fixed.observed.output_tokens,
-                    result_fixed.observed.cached_input_tokens,
-                    result_fixed.observed.reasoning_output_tokens,
-                ),
-            )
+            conn.execute("INSERT OR IGNORE INTO issued_attempts VALUES(?,?)", (result.task_id, next_attempt))
+            _upsert_telemetry(conn, _result_telemetry(result_fixed, task["role"], now), authoritative=True)
             native_timings: dict[str, Any] | AttemptPhaseTimings
             if phase_timings is not None:
                 native_timings = phase_timings
