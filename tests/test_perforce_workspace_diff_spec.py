@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -16,12 +18,15 @@ from oh_bros.contracts import AccessMode, ParsedFinding, TaskBrief
 from oh_bros.paths import ensure_dirs, resolve_paths
 from oh_bros.quality import blind_review, review_replay
 from oh_bros.quality.blind_review import (
-    _build_self_contained_context, _context_search_roots, _safe_walk_context_files, _workspace_diff_p4,
-    _workspace_diff_snapshot, build_blind_review_pack, compute_live_workspace_diff_sha256,
+    _build_self_contained_context, _context_search_roots, _p4_delete_section, _p4_edit_section,
+    _safe_walk_context_files, _workspace_diff_p4, _workspace_diff_snapshot, build_blind_review_pack,
+    compute_live_workspace_diff_sha256, compute_patch_diff_sha256,
 )
 from oh_bros.storage.sqlite_ledger import Ledger
 from oh_bros.workspace import context_pack, isolation, perforce
-from oh_bros.workspace.isolation import WorkspaceSnapshotError, snapshot_directory_hashes
+from oh_bros.workspace.isolation import (
+    WorkspaceSnapshotError, _snapshot_directory_hashes_fd, snapshot_directory_hashes,
+)
 from oh_bros.workspace.perforce import (
     P4OpenedEntry, P4WorkspaceInfo, detect_p4_repo, detect_p4_workspace,
     has_p4_workspace_hint, safe_p4_rel_path,
@@ -557,3 +562,67 @@ def test_verify_self_edits_rejects_clean_p4_file(tmp_path, monkeypatch, p4_env):
     assert verified.get("vcs") == "p4"
     assert "src/app.py" not in verified.get("p4_verified", [])
     assert "src/app.py" in verified.get("unverified", [])
+
+
+def test_posix_snapshot_fd_rejects_dotdot_traversal(monkeypatch):
+    seen: list[object] = []
+    fake_fd = {"n": 20}
+
+    def fake_open(path, flags, dir_fd=None, **kwargs):
+        seen.append(path)
+        fake_fd["n"] += 1
+        return fake_fd["n"]
+
+    def fake_lstat(path, dir_fd=None, **kwargs):
+        seen.append(path)
+        return os.stat_result((stat.S_IFREG | 0o644, 0, 0, 1, 0, 0, 4, 0, 0, 0))
+
+    monkeypatch.setattr(os, "open", fake_open)
+    monkeypatch.setattr(os, "lstat", fake_lstat)
+    monkeypatch.setattr(os, "listdir", lambda fd: [])
+    monkeypatch.setattr(os, "close", lambda fd: None)
+    monkeypatch.setattr(os, "fstat", lambda fd: os.stat_result((stat.S_IFREG | 0o644, 0, 0, 1, 0, 0, 4, 0, 0, 0)))
+    monkeypatch.setattr(os, "read", lambda fd, n: b"")
+    _snapshot_directory_hashes_fd(3, paths=["../secret.txt", "src/../../outside.txt", "./sub/ok.txt"])
+    assert seen
+    assert all(name != ".." and ".." not in str(name).replace("\\", "/").split("/") for name in seen)
+
+
+def test_materialize_isolated_workspace_honors_snapshot_exclude(tmp_path):
+    from oh_bros.quality.review_replay import _materialize_isolated_workspace
+
+    root = tmp_path / "proj"
+    _write(root, ".oh-bros.yaml", "version: 1\nhydration:\n  mode: none\nsnapshot_exclude:\n  - Assets/**\n")
+    _write(root, "src/app.py", "VALUE = 1\n")
+    _write(root, "Assets/huge.uasset", "HUGE\n")
+    copied = _materialize_isolated_workspace(root)
+    try:
+        assert (copied / "src" / "app.py").read_text(encoding="utf-8") == "VALUE = 1\n"
+        assert not (copied / "Assets" / "huge.uasset").exists()
+    finally:
+        shutil.rmtree(copied, ignore_errors=True)
+
+
+def test_p4_edit_and_delete_section_preserve_hunk_fidelity():
+    def blob(old, new, extra=""):
+        return (
+            "==== //depot/src/app.py - /ws/src/app.py ====\n"
+            "--- /ws/src/app.py\n+++ /ws/src/app.py\n@@ -1 +1 @@\n"
+            f"{old}\n{new}\n{extra}"
+        )
+
+    sec_a = _p4_edit_section("src/app.py", blob("--- comment A", "+++ comment B"), is_binary=False)
+    sec_b = _p4_edit_section("src/app.py", blob("--- comment B", "+++ comment C"), is_binary=False)
+    sec_eq = _p4_edit_section("src/app.py", blob("-==== old", "+==== new"), is_binary=False)
+    assert "--- comment A" in sec_a and "+++ comment B" in sec_a
+    assert "--- comment B" in sec_b and "+++ comment C" in sec_b
+    assert "-==== old" in sec_eq and "+==== new" in sec_eq
+    assert sec_a != sec_b
+    assert compute_patch_diff_sha256(sec_a, ["src/app.py"]) != compute_patch_diff_sha256(sec_b, ["src/app.py"])
+    with_nl = _p4_delete_section("src/a.py", b"a\n")
+    no_nl = _p4_delete_section("src/a.py", b"a")
+    none_ok = _p4_delete_section("src/a.py", None, truncated=False)
+    none_trunc = _p4_delete_section("src/a.py", None, truncated=True)
+    assert with_nl != no_nl and "\\ No newline at end of file" in no_nl
+    assert "\\ No newline at end of file" not in with_nl
+    assert none_ok != none_trunc and "+++ /dev/null" in none_trunc and "\\ (truncated)" in none_trunc

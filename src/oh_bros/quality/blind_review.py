@@ -87,6 +87,7 @@ _CALLER_SUFFIXES = frozenset({
 _TEST_FILE_SUFFIXES = frozenset({".py", ".ts", ".tsx", ".js", ".jsx"})
 _GENERIC_STEMS = frozenset({"__init__", "__main__", "conftest", "setup", "index", "mod"})
 _HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+_P4_HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 _TARGET_SAFE_RE = re.compile(r"[^A-Za-z0-9._-]")
 # Git commit SHAs are 40 (SHA-1) or 64 (SHA-256) hex chars; short refs may be as short as 7.
 _GIT_STATE_RE = re.compile(r"^(?:git:)?([0-9a-fA-F]{7,64})$")
@@ -1149,7 +1150,21 @@ def _p4_edit_section(rel: str, blob: str, *, is_binary: bool, digest: str | None
     out = [f"diff --git a/{rel} b/{rel}"]
     saw_old = saw_new = False
     in_hunk = False
+    old_left = new_left = 0
     for line in lines:
+        if in_hunk and (old_left > 0 or new_left > 0):
+            out.append(line)
+            if not line.startswith("\\"):
+                if line.startswith("-"):
+                    old_left = max(0, old_left - 1)
+                elif line.startswith("+"):
+                    new_left = max(0, new_left - 1)
+                else:
+                    old_left = max(0, old_left - 1)
+                    new_left = max(0, new_left - 1)
+            if old_left == 0 and new_left == 0:
+                in_hunk = False
+            continue
         if line.startswith("===="):
             continue
         if line.startswith("--- "):
@@ -1162,7 +1177,12 @@ def _p4_edit_section(rel: str, blob: str, *, is_binary: bool, digest: str | None
             continue
         if line.startswith("@@"):
             in_hunk = True
+            match = _P4_HUNK_RE.match(line)
+            old_left = int(match.group(2)) if match and match.group(2) is not None else (1 if match else 0)
+            new_left = int(match.group(4)) if match and match.group(4) is not None else (1 if match else 0)
             out.append(line)
+            if old_left == 0 and new_left == 0:
+                in_hunk = False
             continue
         if in_hunk or line.startswith(("index ", "old mode ", "new mode ")):
             out.append(line)
@@ -1184,7 +1204,7 @@ def _p4_rename_section(old: str, new: str, body: str) -> str:
 def _p4_delete_section(rel: str, data: bytes | None, *, truncated: bool = False) -> str:
     header = f"diff --git a/{rel} b/{rel}\ndeleted file mode 100644\n"
     if data is None:
-        return header + f"--- a/{rel}\n+++ /dev/null\n"
+        return header + f"--- a/{rel}\n+++ /dev/null\n" + ("\\ (truncated)\n" if truncated else "")
     marker = "\\ (truncated)\n" if truncated else ""
     if _is_probably_binary(data):
         digest = hashlib.sha256(data).hexdigest()
@@ -1192,7 +1212,8 @@ def _p4_delete_section(rel: str, data: bytes | None, *, truncated: bool = False)
     text = _p4_normalize_text(data[:_MAX_UNTRACKED_FILE_BYTES].decode("utf-8", errors="replace"))
     lines = text.splitlines()
     body = "".join(f"-{line}\n" for line in lines)
-    return header + f"--- a/{rel}\n+++ /dev/null\n@@ -1,{len(lines)} +0,0 @@\n" + body + marker
+    no_nl = "\\ No newline at end of file\n" if lines and not text.endswith("\n") and not truncated else ""
+    return header + f"--- a/{rel}\n+++ /dev/null\n@@ -1,{len(lines)} +0,0 @@\n" + body + no_nl + marker
 
 
 def _p4_live_digest(root: Path, root_resolved: Path, rel: str) -> str:

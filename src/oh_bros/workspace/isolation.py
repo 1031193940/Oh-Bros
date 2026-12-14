@@ -619,7 +619,11 @@ def _snapshot_directory_hashes_fd(root_fd: int, *, paths: Sequence[str] | None =
         for raw in patterns:
             base, directory = _pattern_base(normalize_pattern(raw))
             parts = tuple(p for p in base.split("/") if p)
-            if not parts or any(p in _SNAPSHOT_SKIP_TOP for p in parts[:-1]):
+            if (
+                not parts
+                or any(p in (".", "..") or "\\" in p or "\0" in p for p in parts)
+                or any(p in _SNAPSHOT_SKIP_TOP for p in parts[:-1])
+            ):
                 continue
             parent = open_prefix(parts[:-1]) if parts[:-1] else root_fd
             is_dir = False

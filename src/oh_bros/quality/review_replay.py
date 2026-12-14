@@ -60,6 +60,8 @@ from oh_bros.quality.verifier import (
 from oh_bros.storage.sqlite_ledger import Ledger
 from oh_bros.workspace.isolation import (
     WorkspaceSnapshotError,
+    _is_excluded,
+    _normalize_excludes,
     _run_git,
     is_reparse_or_symlink,
     preflight_snapshot_budget,
@@ -1106,6 +1108,7 @@ def _materialize_isolated_workspace(project_root: Path) -> Path:
     destination = Path(tempfile.mkdtemp(prefix="ohbros-review-replay-"))
     try:
         contract = load_project_contract(root)
+        extra_patterns = _normalize_excludes(contract.snapshot_exclude)
         preflight_snapshot_budget(
             root,
             destination.parent,
@@ -1117,9 +1120,14 @@ def _materialize_isolated_workspace(project_root: Path) -> Path:
         for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
             current = Path(dirpath)
             rel_dir = current.relative_to(root)
+            is_top = rel_dir == Path(".")
+            rel_prefix = "" if is_top else rel_dir.as_posix()
             kept: list[str] = []
             for name in dirnames:
                 if name.casefold() in _ISOLATED_REPLAY_SKIP_DIRS_CASEFOLD:
+                    continue
+                rel_child = name if is_top else f"{rel_prefix}/{name}"
+                if _is_excluded(name, rel_child, extra_patterns, is_top=is_top):
                     continue
                 child = current / name
                 try:
@@ -1136,6 +1144,9 @@ def _materialize_isolated_workspace(project_root: Path) -> Path:
                 if name.casefold() == ".git":
                     # A linked worktree's root `.git` is a FILE pointing at the real gitdir. Copying
                     # it would let a replayed check (`git add`) mutate the real worktree index.
+                    continue
+                rel_child = name if is_top else f"{rel_prefix}/{name}"
+                if _is_excluded(name, rel_child, extra_patterns, is_top=is_top):
                     continue
                 source = current / name
                 try:
