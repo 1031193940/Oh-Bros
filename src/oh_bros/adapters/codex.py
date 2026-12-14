@@ -49,6 +49,9 @@ def _windows_sandbox_is_elevated(codex_home: Path) -> bool:
             config = tomllib.load(stream)
     except (OSError, ValueError):
         return False
+    features = config.get("features")
+    if isinstance(features, dict) and features.get("prefer_mxc") is True:
+        return False
     windows = config.get("windows")
     if not isinstance(windows, dict):
         return False
@@ -106,6 +109,134 @@ def _windows_sandbox_drift_reason(codex_home: Path, desired_ports: set[int]) -> 
     return None
 
 
+def _env_key(env: Mapping[str, str], name: str) -> str | None:
+    wanted = name.upper()
+    for key in env:
+        if key.upper() == wanted:
+            return key
+    return None
+
+
+def _windows_path_entries(path_value: str) -> list[str]:
+    entries: list[str] = []
+    for raw in path_value.split(";"):
+        item = raw.strip()
+        if len(item) >= 2 and item[0] == item[-1] == '"':
+            item = item[1:-1]
+        if item:
+            entries.append(item)
+    return entries
+
+
+def _path_has_windowsapps(value: str | Path) -> bool:
+    text = str(value).replace("/", "\\")
+    return any(part.casefold() == "windowsapps" for part in text.split("\\"))
+
+
+def _is_regular_file(candidate: Path) -> bool:
+    try:
+        return candidate.is_file()
+    except OSError:
+        return False
+
+
+def _windowsapps_alias_present(candidate: Path) -> bool:
+    try:
+        present = os.path.lexists(candidate)
+    except OSError:
+        return False
+    if not present:
+        return False
+    try:
+        return not candidate.is_dir()
+    except OSError:
+        return True
+
+
+def _env_relative_file(env: Mapping[str, str], name: str, relative: Path) -> Path | None:
+    root = (_env_value(env, name) or "").strip()
+    if not root:
+        return None
+    candidate = Path(root) / relative
+    if _path_has_windowsapps(candidate) or not _is_regular_file(candidate):
+        return None
+    return candidate
+
+
+def _prepend_path_dir(env: dict[str, str], directory: Path) -> None:
+    path_key = _env_key(env, "PATH")
+    if path_key is None:
+        return
+    current = env[path_key]
+    entries = _windows_path_entries(current)
+    if entries and Path(entries[0]) == directory:
+        return
+    env[path_key] = f"{directory};{current}" if current else str(directory)
+
+
+def _stabilize_windows_powershell_path(env: dict[str, str], notes: list[str]) -> None:
+    for key, value in env.items():
+        if key.upper() == "CODEX_POWERSHELL_PATH" and value.strip():
+            return
+    path_key = _env_key(env, "PATH")
+    if path_key is None:
+        return
+    entries = _windows_path_entries(env[path_key])
+    first_is_windowsapps = False
+    found_pwsh = False
+    for entry in entries:
+        candidate = Path(entry) / "pwsh.exe"
+        in_apps = _path_has_windowsapps(entry)
+        present = _windowsapps_alias_present(candidate) if in_apps else _is_regular_file(candidate)
+        if present:
+            found_pwsh = True
+            first_is_windowsapps = in_apps
+            break
+    if not found_pwsh or not first_is_windowsapps:
+        return
+
+    replacement: Path | None = None
+    is_pwsh = True
+    for entry in entries:
+        if _path_has_windowsapps(entry):
+            continue
+        candidate = Path(entry) / "pwsh.exe"
+        if _is_regular_file(candidate):
+            replacement = candidate
+            break
+    if replacement is None:
+        for name in ("ProgramFiles", "ProgramW6432"):
+            replacement = _env_relative_file(env, name, Path("PowerShell") / "7" / "pwsh.exe")
+            if replacement is not None:
+                break
+    if replacement is None:
+        is_pwsh = False
+        for entry in entries:
+            if _path_has_windowsapps(entry):
+                continue
+            candidate = Path(entry) / "powershell.exe"
+            if _is_regular_file(candidate):
+                replacement = candidate
+                break
+    if replacement is None:
+        relative = Path("System32") / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+        for name in ("SystemRoot", "WINDIR"):
+            replacement = _env_relative_file(env, name, relative)
+            if replacement is not None:
+                break
+    if replacement is None:
+        return
+
+    for key in [item for item in env if item.upper() == "CODEX_POWERSHELL_PATH"]:
+        del env[key]
+    env["CODEX_POWERSHELL_PATH"] = str(replacement)
+    if is_pwsh:
+        _prepend_path_dir(env, replacement.parent)
+    notes.append(
+        "Windows native sandbox: set CODEX_POWERSHELL_PATH to a non-WindowsApps PowerShell executable."
+    )
+
+
 class CodexAdapter:
     agent_id = "codex"
     capabilities = AdapterCapabilities(direct_read_only=True, resume=True)
@@ -156,6 +287,7 @@ class CodexAdapter:
         windows_override: list[str] = []
         force_unelevated = bool(force_unelevated) or os.environ.get("OH_BROS_CODEX_FORCE_UNELEVATED") == "1"
         if sys.platform == "win32" and sandbox != "danger-full-access":
+            _stabilize_windows_powershell_path(env, notes)
             if force_unelevated:
                 windows_override = ["-c", 'windows.sandbox="unelevated"']
                 notes.append(
