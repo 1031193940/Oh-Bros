@@ -7,6 +7,7 @@ import inspect
 import json
 import math
 import os
+import random
 import shutil
 import sqlite3
 import stat
@@ -16,7 +17,8 @@ import tempfile
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterator, Mapping
+from collections import Counter, defaultdict
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, closing, contextmanager, suppress
 from contextvars import ContextVar
 from pathlib import Path
@@ -58,6 +60,7 @@ from oh_bros.quality import baseline as baseline_mod
 from oh_bros.quality import blind_review as blind_review_mod
 from oh_bros.quality import selfcheck_portal as selfcheck_portal_mod
 from oh_bros.quality import verifier as verifier_mod
+from oh_bros.routing.ratchet import evaluate_release_gate_policy
 from oh_bros.storage.artifacts import write_text_atomic
 from oh_bros.storage.sqlite_ledger import ConflictError, Ledger, ScopeConflictError, validate_run_id
 from oh_bros.storage.live_state import LiveActivityTracker
@@ -3377,6 +3380,471 @@ def run_phase3_suite() -> dict[str, Any]:
 # ── Entry point ─────────────────────────────────────────────────────────────
 
 
+@dataclasses.dataclass(frozen=True)
+class PairedArmEnv:
+    """Private locations for one trial. Child processes never mutate the parent environment."""
+
+    root: Path
+
+    @property
+    def repo(self) -> Path:
+        return self.root / "repo"
+
+    def environment(self) -> dict[str, str]:
+        env = os.environ.copy()
+        for key in (*_ISOLATED_UNSET_KEYS, *_GIT_TARGET_ENV_KEYS, "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS",
+                    "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID"):
+            env.pop(key, None)
+        dirs = {
+            "OH_BROS_CONFIG_DIR": "config", "OH_BROS_CACHE_DIR": "cache", "OH_BROS_DATA_DIR": "data",
+            "OH_BROS_WORKTREE_ROOT": "wt", "OH_BROS_GLOBAL_PLUGIN_DIR": "home/plugins",
+            "HOME": "home", "USERPROFILE": "home", "APPDATA": "home/roaming", "LOCALAPPDATA": "home/local",
+            "XDG_CACHE_HOME": "home/cache", "XDG_DATA_HOME": "home/data", "XDG_CONFIG_HOME": "home/config",
+            "XDG_STATE_HOME": "home/state", "CODEX_HOME": "home/.codex", "DSH_HOME": "home/.dsh",
+            "CLAUDE_CONFIG_DIR": "home/.claude", "KIMI_CODE_HOME": "home/.kimi",
+            "GEMINI_CLI_HOME": "home", "TEMP": "tmp", "TMP": "tmp", "TMPDIR": "tmp",
+        }
+        env.update({key: str(self.root / rel) for key, rel in dirs.items()})
+        env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_CEILING_DIRECTORIES=str(self.root),
+                   OH_BROS_ALLOW_WORKTREE_HOST="1")
+        return env
+
+    def run(self, command: Sequence[str], *, stdin: str = "", timeout: float = 900) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(command, cwd=self.repo, env=self.environment(), input=stdin, capture_output=True,
+                              timeout=timeout, encoding="utf-8", errors="replace", check=False)
+
+
+def create_isolated_arm_workspace(
+    base_dir: Path, pair_id: str, arm_name: str, source_repo: Path, config_baseline_dir: Path,
+) -> PairedArmEnv:
+    """Clone committed HEAD (also for linked worktrees) and copy the immutable config into a fresh arm."""
+    parent = base_dir.resolve() / validate_run_id(pair_id)
+    root = parent / validate_run_id(arm_name)
+    if parent.resolve() != parent:
+        raise ValueError("pair directory is redirected")
+    source, config = source_repo.resolve(strict=True), config_baseline_dir.resolve(strict=True)
+    if root.is_relative_to(config) or root.is_relative_to(source):
+        raise ValueError("arm workspace must be outside the experiment inputs")
+    root.mkdir(parents=True, exist_ok=False)
+    arm = PairedArmEnv(root)
+    try:
+        for name in ("home", "data", "cache", "tmp", "wt"):
+            (root / name).mkdir()
+        # Copy the contents, not permissions: even a read-only baseline yields a writable private config.
+        shutil.copytree(config, root / "config", copy_function=shutil.copyfile)
+        for directory in (root / "config", *(root / "config").rglob("*")):
+            if directory.is_dir():
+                directory.chmod(directory.stat().st_mode | stat.S_IWUSR)
+        # A bundle contains only the pinned commit and its reachable history. This also works for
+        # detached linked worktrees, without inheriting alternates or contacting a transport helper.
+        bundle = root / "input.bundle" if source.is_dir() else source
+        if source.is_dir():
+            _run_git(source, "bundle", "create", str(bundle), "HEAD")
+        clone = subprocess.run(["git", "clone", "--", str(bundle), str(arm.repo)], cwd=root,
+                               env=arm.environment(), capture_output=True, encoding="utf-8", errors="replace")
+        if clone.returncode:
+            raise RuntimeError(f"could not clone paired input: {clone.stderr.strip()}")
+        arm.run(["git", "remote", "remove", "origin"]).check_returncode()
+        if source.is_dir():
+            bundle.unlink()
+    except BaseException:
+        errors: list[str] = []
+        _remove_bench_temp(root, errors)
+        if errors:
+            raise OSError("; ".join(errors))
+        raise
+    return arm
+
+
+def observe_paired_apply(
+    run_id: str, delivery_unit_id: str, *, ledger: Ledger, paths: OhBrosPaths, mode: str = "apply",
+) -> dict[str, Any]:
+    """Apply in the trial repository and capture host evidence, independently of the worker report."""
+    run = ledger.get_run(run_id)
+    if run is None:
+        raise ValueError(f"unknown trial run {run_id}")
+    evidence = integrator_mod.collect_release_gate_evidence(run, paths.runs_dir / run_id, ledger)
+    state, spec = evidence["state_id"], evidence["spec_digest"]
+    proof = ledger.get_integration_verification(run_id, integration_state_id=state, spec_digest=spec) if state else None
+    if proof is not None:
+        proof["passed"] = proof["passed"] == 1  # SQLite INTEGER
+    result = integrator_mod.apply_run_to_main(run_id, ledger=ledger, paths=paths, mode=mode)
+    applied = ledger.get_run(run_id) or {}
+    target = None
+    if result.get("ok") and mode == "apply" and applied.get("applied_state") == "applied":
+        repo = Path(run["project_root"])
+        if run.get("base_commit"):
+            target = "git:" + _run_git(repo, "rev-parse", "HEAD").stdout.strip()
+        else:
+            # The snapshot apply transaction verifies its manifest pin and each written file.
+            if result.get("applied_files") == len(evidence.get("approved_manifest_files") or {}):
+                target = state
+    return {"delivery_unit_id": delivery_unit_id, "gate_evidence": evidence, "verification": proof,
+            "apply_result": result, "applied_state": applied.get("applied_state"), "applied_target": target}
+
+
+def evaluate_delivery_unit_success(arm_record: Mapping[str, Any]) -> bool:
+    """Evaluate one observed code delivery. The caller deduplicates passing attempts by registered unit.
+
+    gate_evidence is collect_release_gate_evidence immediately before apply. apply_result is the
+    integrator response; applied_target and applied_state are independently observed after apply.
+    verification identifies the full proof looked up for this run, tree and specification.
+    """
+    if not arm_record.get("delivery_unit_id") or arm_record.get("kind", "code") != "code":
+        return False
+    evidence, result, proof = (arm_record.get(key) for key in ("gate_evidence", "apply_result", "verification"))
+    if not isinstance(evidence, dict) or not isinstance(result, dict) or not isinstance(proof, dict):
+        return False
+    target, spec = evidence.get("state_id"), evidence.get("spec_digest")
+    if not (target and spec and evidence.get("proof_ok") is True and evidence.get("proof_passed") is True
+            and arm_record.get("applied_state") == "applied" and arm_record.get("applied_target") == target
+            and proof.get("integration_state_id") == target and proof.get("spec_digest") == spec
+            and proof.get("verification_level") == "full" and proof.get("passed") is True
+            and result.get("mode") == "apply" and result.get("ok") is True and not result.get("already_applied")
+            and not arm_record.get("override_reason") and not arm_record.get("manual_skip")):
+        return False
+    # Re-evaluate the same evidence under the common observer's policy, including independent families.
+    # The input digest in the receipt binds it to this snapshot, even if a ref moved between observations.
+    authors = evidence.get("author_families")
+    if not isinstance(authors, list) or not authors or any(
+        not isinstance(family, str) or family.strip().casefold() in ("", "unknown") for family in authors
+    ):
+        return False
+    try:
+        decision = evaluate_release_gate_policy(evidence, mode="apply")
+    except (TypeError, ValueError):
+        return False
+    return (decision["allowed"] is True and decision["review_ok"] is True
+            and decision["delivery_gate"]["allowed"] is True and result.get("release_gate") == decision)
+
+
+_PAIR_ARMS = ("baseline", "candidate")
+_TOKEN_KPIS = ("agent_only_kpi", "end_to_end_kpi")
+
+
+def _quantile(sorted_values: list[float], q: float) -> float | None:
+    """Linearly interpolate the q*(n-1) order statistic (input already sorted)."""
+    if not sorted_values:
+        return None
+    position = q * (len(sorted_values) - 1)
+    left = math.floor(position)
+    return sorted_values[left] + (sorted_values[math.ceil(position)] - sorted_values[left]) * (position - left)
+
+
+def _count(value: Any, name: str) -> int:
+    if type(value) is not int or value < 0:
+        raise ValueError(f"{name} must be a nonnegative integer")
+    return value
+
+
+def _trial_metrics(pair: Mapping[str, Any], arm_name: str) -> dict[str, Any]:
+    trial = pair[arm_name]
+    attempts = trial["attempts"]
+    kind = pair["kind"]
+    unit = pair["delivery_unit_id"]
+    errors: Counter[str] = Counter()
+    worker = host = missing_worker = missing_host = 0
+    delivered = False
+    for attempt in attempts:
+        if attempt.get("delivery_unit_id") != unit:
+            raise ValueError(f"attempt does not belong to registered delivery unit {unit!r}")
+        agent_tokens, host_tokens = attempt.get("agent_tokens"), attempt.get("host_tokens")
+        worker += _count(agent_tokens, "agent_tokens") if agent_tokens is not None else 0
+        host += _count(host_tokens, "host_tokens") if host_tokens is not None else 0
+        missing_worker += max(agent_tokens is None, _count(attempt.get("rounds_missing_usage", 0), "missing rounds"))
+        missing_host += max(host_tokens is None, _count(attempt.get("host_calls_missing", 0), "missing host calls"))
+        if attempt.get("error"):
+            errors[str(attempt["error"])] += 1
+        if kind == "code":
+            passed = evaluate_delivery_unit_success(attempt)
+        else:
+            passed = attempt.get("access") == "read_only" and attempt.get("report_state") == "accepted"
+        delivered |= passed
+    if trial.get("driver_error") or not attempts:
+        missing_worker += 1
+        missing_host += 1
+        errors[trial.get("driver_error") or "missing_attempt"] += 1
+    if not delivered and not errors:
+        errors["delivery_unverified"] += 1
+    wall, orch = trial.get("wall_s"), trial.get("orchestration_s")
+    for value in (wall, orch):
+        if value is not None and (type(value) not in (int, float) or not math.isfinite(value) or value < 0):
+            raise ValueError("invalid trial timing")
+    if orch is not None and wall is not None and orch > wall:
+        raise ValueError("exclusive orchestration time exceeds wall time")
+    return {
+        "attempts": len(attempts), "code_attempts": len(attempts) if kind == "code" else 0,
+        "code_units": int(kind == "code"), "report_units": int(kind == "report"),
+        "unique_successes": int(kind == "code" and delivered), "accepted_reports": int(kind == "report" and delivered),
+        "agent_only_total_tokens": worker, "end_to_end_total_tokens": worker + host,
+        "rounds_missing_usage": missing_worker, "host_calls_missing": missing_host,
+        "wall_s": wall, "orchestration_ratio": orch / wall if orch is not None and wall else None,
+        "errors": errors, "quality_regressed": trial.get("quality_regressed", False),
+    }
+
+
+def _arm_totals(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    totals: dict[str, Any] = {key: sum(row[key] for row in rows) for key in (
+        "attempts", "code_attempts", "code_units", "report_units", "unique_successes", "accepted_reports",
+        "agent_only_total_tokens", "end_to_end_total_tokens", "rounds_missing_usage", "host_calls_missing",
+    )}
+    n = totals["unique_successes"]
+    agent_complete = bool(rows) and totals["rounds_missing_usage"] == 0
+    end_complete = agent_complete and totals["host_calls_missing"] == 0
+    totals.update(
+        success_rate=n / totals["code_units"] if totals["code_units"] else None,
+        successes_per_code_attempt=n / totals["code_attempts"] if totals["code_attempts"] else None,
+        accepted_report_rate=totals["accepted_reports"] / totals["report_units"] if totals["report_units"] else None,
+        agent_only_determinable=agent_complete, end_to_end_determinable=end_complete,
+        agent_only_kpi=totals["agent_only_total_tokens"] / n if n and agent_complete else None,
+        end_to_end_kpi=totals["end_to_end_total_tokens"] / n if n and end_complete else None,
+    )
+    for metric in ("wall_s", "orchestration_ratio"):
+        values = sorted(row[metric] for row in rows if row[metric] is not None)
+        totals[metric] = {"p50": _quantile(values, .5), "p95": _quantile(values, .95),
+                          "missing": len(rows) - len(values)}
+    errors: Counter[str] = Counter()
+    for row in rows:
+        errors.update(row["errors"])
+    totals["errors"] = dict(errors)
+    return totals
+
+
+def _paired_contrasts(left: Mapping[str, Any], right: Mapping[str, Any]) -> dict[str, float | None]:
+    contrasts: dict[str, float | None] = {}
+    for key in ("unique_successes", "accepted_reports", "agent_only_total_tokens", "end_to_end_total_tokens",
+                "success_rate", "accepted_report_rate", *_TOKEN_KPIS):
+        a, b = left[key], right[key]
+        contrasts[key] = b - a if a is not None and b is not None else None
+        if key in _TOKEN_KPIS:
+            contrasts[key + "_remaining_ratio"] = b / a if a and b is not None else None
+    for metric in ("wall_s", "orchestration_ratio"):
+        for q in ("p50", "p95"):
+            a, b = left[metric][q], right[metric][q]
+            contrasts[f"{metric}_{q}"] = b - a if a is not None and b is not None else None
+    return contrasts
+
+
+def _paired_timing_quantiles(diffs: Sequence[Mapping[str, Any]]) -> dict[str, float | None]:
+    # A percentile of paired differences differs from the difference between two marginal percentiles.
+    result = {}
+    for metric in ("wall_s", "orchestration_ratio"):
+        values = sorted(row[metric + "_p50"] for row in diffs if row[metric + "_p50"] is not None)
+        for label, q in (("p50", .5), ("p95", .95)):
+            result[f"paired_{metric}_{label}"] = _quantile(values, q) if len(values) == len(diffs) else None
+    return result
+
+
+def summarize_paired_experiment(
+    pairs: Sequence[Mapping[str, Any]], *, bootstrap_samples: int = 500, seed: int = 0,
+    target_kpi: str = "end_to_end_kpi", target_remaining_ratio: float = 1.0,
+) -> dict[str, Any]:
+    """Compare registered tasks. Each pair has pair_id, delivery_unit_id, kind (code/report),
+    stratum (cold/warm), and baseline/candidate observations. Each arm contains end-to-end wall_s,
+    exclusive critical-path orchestration_s and an attempts list. Each attempt carries its unit id
+    and disjoint, reconciled agent_tokens / host_tokens (input + output, including late usage).
+    Partial counts are lower bounds; report rounds_missing_usage / host_calls_missing alongside them.
+    Retries of one registered unit belong in its attempts list. All costs enter both KPI numerators.
+
+    Deltas are candidate minus baseline. Bootstrap draws whole task pairs with replacement inside
+    their original strata and recomputes both ratio-of-totals KPIs on each draw.
+    """
+    if bootstrap_samples < 1 or target_kpi not in _TOKEN_KPIS or not 0 < target_remaining_ratio <= 1:
+        raise ValueError("invalid bootstrap sample count, target KPI or remaining ratio")
+    strata: dict[str, list[int]] = defaultdict(list)
+    seen_pairs: set[str] = set()
+    seen_units: set[str] = set()
+    observations: dict[str, list[dict[str, Any]]] = {arm: [] for arm in _PAIR_ARMS}
+    pair_diffs = []
+    for i, pair in enumerate(pairs):
+        pid, unit, kind, stratum = (pair[key] for key in ("pair_id", "delivery_unit_id", "kind", "stratum"))
+        if not pid or not unit or pid in seen_pairs or unit in seen_units:
+            raise ValueError("each registered pair and delivery unit must have a unique nonempty id")
+        if kind not in ("code", "report") or stratum not in ("cold", "warm"):
+            raise ValueError("invalid pair kind or stratum")
+        seen_pairs.add(pid)
+        seen_units.add(unit)
+        strata[stratum].append(i)
+        for arm in _PAIR_ARMS:
+            observations[arm].append(_trial_metrics(pair, arm))
+        left, right = (_arm_totals([observations[arm][-1]]) for arm in _PAIR_ARMS)
+        pair_diffs.append({"pair_id": pid, "delivery_unit_id": unit, "kind": kind, "stratum": stratum,
+                           "baseline": left, "candidate": right, "diff": _paired_contrasts(left, right)})
+    totals = {arm: _arm_totals(observations[arm]) for arm in _PAIR_ARMS}
+    for arm in _PAIR_ARMS:
+        totals[arm]["accepted_report"] = [p["delivery_unit_id"] for p in pair_diffs if p[arm]["accepted_reports"]]
+    contrasts = _paired_contrasts(totals["baseline"], totals["candidate"])
+    pair_metrics = [pair["diff"] for pair in pair_diffs]
+    paired_quantiles = _paired_timing_quantiles(pair_metrics)
+    contrasts.update(paired_quantiles)
+    rng = random.Random(seed)
+    draws: dict[str, list[float]] = defaultdict(list)
+    for _ in range(bootstrap_samples):
+        indices = [i for group in strata.values() for i in rng.choices(group, k=len(group))]
+        left, right = (_arm_totals([observations[arm][i] for i in indices]) for arm in _PAIR_ARMS)
+        sample = _paired_contrasts(left, right)
+        sample.update(_paired_timing_quantiles([pair_metrics[i] for i in indices]))
+        for key, delta in sample.items():
+            if delta is not None:
+                draws[key].append(delta)
+    ci: dict[str, list[float | None] | None] = {}
+    for key in contrasts:
+        values = sorted(draws[key])
+        ci[key] = ([_quantile(values, .025), _quantile(values, .975)]
+                   if len(values) == bootstrap_samples else None)
+    comparisons: dict[str, Any] = {}
+    for key in _TOKEN_KPIS:
+        ratio = contrasts[key + "_remaining_ratio"]
+        comparisons[key] = {"remaining_ratio": ratio, "savings_rate": 1 - ratio if ratio is not None else None}
+    regressed = any(c["quality_regressed"] or c["unique_successes"] < b["unique_successes"]
+                    or c["accepted_reports"] < b["accepted_reports"]
+                    for b, c in zip(observations["baseline"], observations["candidate"], strict=True))
+    complete = all(a["end_to_end_determinable"] and not a["wall_s"]["missing"]
+                   and not a["orchestration_ratio"]["missing"] for a in totals.values())
+    interval = ci[target_kpi + "_remaining_ratio"]
+    upper = interval[1] if interval else None
+    enough_pairs = bool(strata) and all(len(group) >= 2 for group in strata.values())
+    verdict = "inconclusive"
+    if regressed:
+        verdict = "quality_regressed"
+    elif complete and enough_pairs and upper is not None and upper < 1 and upper <= target_remaining_ratio:
+        verdict = "benefit_proven"
+    return {**totals, "pairs": pair_diffs, "paired_quantiles": paired_quantiles, "comparisons": comparisons,
+            **comparisons[target_kpi], "ci_95": ci,
+            "bootstrap_samples": bootstrap_samples, "seed": seed, "target_kpi": target_kpi,
+            "target_remaining_ratio": target_remaining_ratio, "complete": complete, "verdict": verdict}
+
+
+def _run_paired_trial(
+    arm: PairedArmEnv, task: Mapping[str, Any], command: Sequence[str], warmup: Sequence[str] | None, timeout: float,
+) -> dict[str, Any]:
+    payload = json.dumps(task)
+    started = time.perf_counter()
+    observation: dict[str, Any] = {}
+    child = None
+    try:
+        if warmup is not None:
+            arm.run(warmup, stdin=payload, timeout=timeout).check_returncode()
+        started = time.perf_counter()  # Equivalent preconditioning is outside the measured task interval.
+        child = arm.run(command, stdin=payload, timeout=timeout)
+        decoded = json.loads(child.stdout)
+        if not isinstance(decoded, dict) or not isinstance(decoded.get("attempts"), list):
+            raise ValueError("expected a trial observation with an attempts list")
+        observation = decoded
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        observation["driver_error"] = type(exc).__name__
+    if child is not None and child.returncode:
+        observation["driver_error"] = f"driver_exit_{child.returncode}"
+        observation["driver_detail"] = child.stderr[-1500:]
+    observation["wall_s"] = time.perf_counter() - started
+    observation.setdefault("attempts", [])
+    return observation
+
+
+def run_paired_experiment(
+    base_dir: Path, source_repo: Path, config_baseline_dir: Path, tasks: Sequence[Mapping[str, Any]], *,
+    baseline_command: Sequence[str], candidate_command: Sequence[str], warmup_command: Sequence[str] | None = None,
+    seed: int = 0, bootstrap_samples: int = 500, timeout: float = 900,
+    target_kpi: str = "end_to_end_kpi", target_remaining_ratio: float = 1.0,
+) -> dict[str, Any]:
+    """Run trusted observation drivers in fresh processes. Each reads the same registered task JSON
+    on stdin and prints one JSON arm observation (see summarize_paired_experiment). Provision pinned
+    executables, model, budget, AC and gate policy in the commands/immutable task manifest. Driver
+    output must include every charged attempt, even on nonzero exit. Caller owns the fresh arm trees.
+    """
+    manifest = [dict(task) for task in tasks]
+    if not manifest or len({t["delivery_unit_id"] for t in manifest}) != len(manifest):
+        raise ValueError("register a nonempty list of distinct delivery units")
+    if len({t["pair_id"].casefold() for t in manifest}) != len(manifest):
+        raise ValueError("duplicate pair ids")
+    for task in manifest:
+        validate_run_id(task["pair_id"])
+        if task["kind"] not in ("code", "report") or task["stratum"] not in ("cold", "warm"):
+            raise ValueError("invalid pair kind or stratum")
+        if task["stratum"] == "warm" and not warmup_command:
+            raise ValueError("warm strata require a common warmup command")
+    rng = random.Random(seed)
+    rng.shuffle(manifest)
+    commands = dict(baseline=baseline_command, candidate=candidate_command)
+    trials = []
+    if base_dir.resolve().is_relative_to(config_baseline_dir.resolve()):
+        raise ValueError("experiment output must be outside the config baseline")
+    base_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=base_dir, prefix="seed-") as tmp:
+        bundle = Path(tmp).resolve() / "input.bundle"
+        _run_git(source_repo, "bundle", "create", str(bundle), "HEAD")
+        config = Path(tmp) / "config"
+        shutil.copytree(config_baseline_dir, config, copy_function=shutil.copyfile)
+        for task in manifest:
+            order = list(_PAIR_ARMS)
+            rng.shuffle(order)
+            pair = {**task, "order": order}
+            for name in order:
+                arm = create_isolated_arm_workspace(base_dir, task["pair_id"], name, bundle, config)
+                pair[name] = _run_paired_trial(arm, task, commands[name],
+                                               warmup_command if task["stratum"] == "warm" else None, timeout)
+            trials.append(pair)
+    return {**summarize_paired_experiment(trials, seed=seed, bootstrap_samples=bootstrap_samples,
+                                          target_kpi=target_kpi, target_remaining_ratio=target_remaining_ratio),
+            "trials": trials}
+
+
+def _paired_control_driver() -> None:
+    """Offline negative control: real idempotent prepare, two export receipts, and a refused apply."""
+    task = json.load(sys.stdin)
+    paths = resolve_paths()
+    ensure_dirs(paths)
+    ledger = Ledger(paths.db_path)
+    repo = Path.cwd()
+    base = _run_git(repo, "rev-parse", "HEAD").stdout.strip()
+    run_id = "paired-control"
+    writer, created = ledger.prepare_task(
+        run_id=run_id, request_id=task["delivery_unit_id"], project_root=str(repo), base_commit=base,
+        brief=TaskBrief(goal="Negative control", access=AccessMode.WRITE, write_scope=["control.txt"]),
+        family="control", agent_id="control", model=None, effort=None,
+    )
+    wt = paths.default_worktree_root / "control"
+    (paths.runs_dir / run_id / "integration").mkdir(parents=True, exist_ok=True)
+    _run_git(repo, "worktree", "add", "-b", "bench-control", str(wt), base)
+    (wt / "control.txt").write_text("unverified change\n", encoding="utf-8")
+    _run_git(wt, "add", "control.txt")
+    _run_git(wt, "-c", "user.name=Bench", "-c", "user.email=bench@example.invalid", "commit", "-m", "control")
+    ledger.set_run_integration_info(run_id, branch="bench-control", worktree=str(wt))
+    ledger.mark_task_integrated(run_id=run_id, task_id=writer["task_id"], status="merged",
+                                commit_sha=_run_git(wt, "rev-parse", "HEAD").stdout.strip())
+    attempts = []
+    for mode in ("branch", "patch", "apply"):
+        record = observe_paired_apply(run_id, task["delivery_unit_id"], ledger=ledger, paths=paths, mode=mode)
+        record.update(agent_tokens=0, host_tokens=0, error=record["apply_result"].get("error") or "export_only")
+        attempts.append(record)
+    print(json.dumps({"created": created, "attempts": attempts}))
+
+
+def run_paired_suite() -> dict[str, Any]:
+    """Falsify the delivery counter offline, without making a model-performance claim."""
+    cleanup: list[str] = []
+    with _bench_temp_dir("f16-", cleanup) as root:
+        with _isolated_bench_env(root):
+            _init_git_repo(root / "source", {"README.md": "paired negative control\n"})
+        config = root / "config"
+        config.mkdir(exist_ok=True)
+        cmd = [sys.executable, "-c", "from oh_bros.bench import _paired_control_driver; _paired_control_driver()"]
+        report = run_paired_experiment(
+            root / "arms", root / "source", config,
+            [{"pair_id": "p1", "delivery_unit_id": "same-request", "kind": "code", "stratum": "cold"}],
+            baseline_command=cmd, candidate_command=cmd,
+        )
+        def control_ok(arm: str) -> bool:
+            trial = report["trials"][0][arm]
+            results = [a.get("apply_result", {}) for a in trial["attempts"]]
+            return (trial.get("created") is True and report[arm]["unique_successes"] == 0 and len(results) == 3
+                    and [r.get("mode") for r in results[:2]] == ["branch", "patch"]
+                    and all(r.get("ok") is True for r in results[:2])
+                    and results[-1].get("release_gate", {}).get("allowed") is False)
+        report.update(ok=all(control_ok(arm) for arm in _PAIR_ARMS), provenance="offline_negative_control")
+    return _finalize_bench_report(report, cleanup)
+
+
 def run_bench(
     *,
     suite: str = "all",
@@ -3393,6 +3861,7 @@ def run_bench(
         "meta": run_meta_suite,
         "benchmark1": lambda: run_benchmark1_suite(live=live, agent=agent),
         "phase3": run_phase3_suite,
+        "paired": run_paired_suite,
     }
     suites_report: dict[str, dict[str, Any]] = {}
     for name in selected:
@@ -3414,12 +3883,19 @@ def run_bench(
 
 
 __all__ = [
+    "PairedArmEnv",
     "VALID_SUITES",
+    "create_isolated_arm_workspace",
+    "evaluate_delivery_unit_success",
+    "observe_paired_apply",
     "run_bench",
     "run_benchmark1_suite",
     "run_meta_suite",
+    "run_paired_experiment",
+    "run_paired_suite",
     "run_phase3_suite",
     "run_quality_suite",
     "run_speed_suite",
     "run_telemetry_suite",
+    "summarize_paired_experiment",
 ]
