@@ -6701,8 +6701,95 @@ def _apply_snapshot(
     return {"ok": True, "mode": "apply", "applied_files": len(changes), "rollback_ref": str(receipt)}
 
 
+def _mark_applied_error(
+    run_id: str, error: str, message: str, **extra: Any
+) -> dict[str, Any]:
+    return {"ok": False, "error": error, "run_id": run_id, "message": message, **extra}
+
+
+def _mark_run_applied(
+    run: dict[str, Any], ledger: Ledger, *, override_reason: str
+) -> dict[str, Any]:
+    """Reconcile an already manually merged run without touching the main working tree."""
+    run_id = str(run["run_id"])
+    if run.get("applied_state") == "applied":
+        return {"ok": True, "mode": "mark_applied", "run_id": run_id,
+                "applied_state": "applied", "already_applied": True}
+
+    base_commit = run.get("base_commit")
+    if base_commit:
+        branch = run.get("integration_branch")
+        if not branch:
+            return _mark_applied_error(
+                run_id, "nothing_to_mark_applied", "Run has no integration branch with integrated work."
+            )
+        project = Path(run["project_root"])
+        branch_ref = str(branch)
+        if not branch_ref.startswith("refs/"):
+            branch_ref = f"refs/heads/{branch_ref}"
+        try:
+            tip_sha = _git_revision(project, f"{branch_ref}^{{commit}}")
+        except (RuntimeError, subprocess.TimeoutExpired):
+            return _mark_applied_error(
+                run_id, "nothing_to_mark_applied",
+                f"Integration branch {branch!r} does not resolve to a commit.",
+            )
+        merged = [row for row in ledger.list_integrations(run_id) if row.get("status") == "merged"]
+        if not merged and tip_sha.lower() == str(base_commit).lower():
+            return _mark_applied_error(
+                run_id, "nothing_to_mark_applied",
+                "Integration branch tip equals the base commit and no task was merged.",
+            )
+
+        head_sha = _git_revision(project)
+        try:
+            _git(project, "merge-base", "--is-ancestor", tip_sha, head_sha)
+            ancestor_verified = True
+        except (RuntimeError, subprocess.TimeoutExpired):
+            ancestor_verified = False
+
+        if ancestor_verified:
+            ledger.set_run_applied(run_id, applied_state="applied", rollback_ref=f"manual:{head_sha}")
+            return {"ok": True, "mode": "mark_applied", "run_id": run_id, "applied_state": "applied",
+                    "head_commit": head_sha, "integration_tip": tip_sha, "ancestor_verified": True}
+        if not override_reason:
+            return {
+                "ok": False, "error": "integration_not_merged_in_head",
+                "head_commit": head_sha, "integration_tip": tip_sha,
+                "message": (
+                    "Integration branch tip is not an ancestor of main HEAD; merge it first or pass "
+                    "--override-reason for squash/cherry-pick merges."
+                ),
+            }
+        ledger.record_apply_override(
+            run_id, reason=override_reason,
+            detail=f"mark_applied:not_ancestor tip={tip_sha} head={head_sha}",
+        )
+        ledger.set_run_applied(run_id, applied_state="applied", rollback_ref=f"manual-override:{head_sha}")
+        return {"ok": True, "mode": "mark_applied", "run_id": run_id, "applied_state": "applied",
+                "head_commit": head_sha, "integration_tip": tip_sha, "ancestor_verified": False,
+                "override_reason": override_reason}
+
+    if not override_reason:
+        return _mark_applied_error(
+            run_id, "override_reason_required",
+            "Non-Git snapshots cannot be verified with Git ancestry; pass --override-reason to "
+            "confirm the changes were applied manually.",
+        )
+    ledger.record_apply_override(run_id, reason=override_reason, detail="mark_applied:non_git")
+    ledger.set_run_applied(run_id, applied_state="applied", rollback_ref="manual:non_git")
+    return {"ok": True, "mode": "mark_applied", "run_id": run_id, "applied_state": "applied",
+            "ancestor_verified": False, "override_reason": override_reason}
+
+
 def apply_run_to_main(
-    run_id: str, *, mode: str = "branch", ledger: Ledger, paths: OhBrosPaths | None = None, override_reason: str = "",
+    run_id: str,
+    *,
+    mode: str = "branch",
+    ledger: Ledger,
+    paths: OhBrosPaths | None = None,
+    override_reason: str = "",
+    mark_applied: bool = False,
 ) -> dict[str, Any]:
     """Deliver a branch or patch, or explicitly write integrated changes into the main workspace."""
     paths = paths or resolve_paths()
@@ -6714,6 +6801,18 @@ def apply_run_to_main(
             return busy
         with _locked_run(run_id, ledger, paths) as run:
             run_dir = paths.runs_dir / run_id
+            if mark_applied:
+                try:
+                    return _mark_run_applied(run, ledger, override_reason=override)
+                except (
+                    KeyError,
+                    OSError,
+                    RuntimeError,
+                    ValueError,
+                    sqlite3.Error,
+                    subprocess.TimeoutExpired,
+                ) as exc:
+                    return {"ok": False, "error": f"Failed to mark run applied: {exc}"}
             gate: dict[str, Any] | None = None
             gate_error: str | None = None
             waived: list[str] = []
