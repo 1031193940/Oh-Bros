@@ -6368,7 +6368,7 @@ def _run_claimed_attempt(
                 untracked_files=[] if "T2" in ratchet_seen_triggers else ratchet_untracked_files,
                 added_lines=0 if "T3" in ratchet_seen_triggers else ratchet_non_test_lines,
                 removed_lines=0 if "T3" in ratchet_seen_triggers else 0,
-                non_test_changed_lines=ratchet_non_test_lines,
+                non_test_changed_lines=0 if "T3" in ratchet_seen_triggers else ratchet_non_test_lines,
                 newly_failed_cases=(
                     []
                     if "T5" in ratchet_seen_triggers

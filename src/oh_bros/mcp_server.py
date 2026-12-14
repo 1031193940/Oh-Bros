@@ -1144,10 +1144,17 @@ def _unsafe_write_scope_entry(entry: object, contract: ProjectContract | None) -
         lowered and _is_sensitive_artifact(Path(lowered[-1]))
     ):
         return f"secret-bearing write_scope path {entry!r} is not allowed"
-    if contract is not None and contract.protected_paths and path_matches_any(
-        normalized, [str(pattern) for pattern in contract.protected_paths]
-    ):
-        return f"protected write_scope path {entry!r} is not allowed"
+    if contract is not None and contract.protected_paths:
+        protected = [str(pattern) for pattern in contract.protected_paths]
+        if path_matches_any(normalized, protected, basename_fallback=True):
+            return f"protected write_scope path {entry!r} is not allowed"
+        protected_patterns = [
+            f"**/{norm_p}" if "/" not in norm_p else norm_p
+            for norm_p in (normalize_pattern(pattern) for pattern in protected)
+            if norm_p
+        ]
+        if protected_patterns and scopes_overlap([normalized], protected_patterns):
+            return f"protected write_scope path {entry!r} is not allowed"
     return None
 
 
@@ -1483,7 +1490,7 @@ def _completed_integration_reviews(tasks: list[dict[str, Any]]) -> list[tuple[di
     """Completed integration reviews in chronological task order."""
     reviews: list[tuple[dict[str, Any], TaskBrief, dict[str, Any], dict[str, Any]]] = []
     for task in tasks:
-        if str(task.get("state")) not in _COMPLETED_STATES:
+        if str(task.get("state")) not in _COMPLETED_REVIEW_STATES:
             continue
         raw_brief = task.get("brief_json")
         if not isinstance(raw_brief, (str, bytes, bytearray)) or not raw_brief:
@@ -2445,14 +2452,12 @@ def oh_bros_prepare(
 
     existing_run = ledger.get_run(run_id)
     desired_run_objective = str(run_objective or "").strip() or goal
-    if existing_run is not None and desired_run_objective and not str(
+    # Never mutate runs.objective before project-root ownership and every prepare gate has passed:
+    # a rejected prepare must leave the run row byte-for-byte untouched. The blank-objective
+    # backfill happens only after `ledger.prepare_task` succeeds.
+    run_objective_was_empty = existing_run is not None and not str(
         existing_run.get("objective") or ""
-    ).strip():
-        try:
-            ledger.set_run_objective(run_id, desired_run_objective)
-        except (KeyError, TypeError, ValueError, sqlite3.Error) as exc:
-            return _err(f"Failed to bind run objective: {exc}")
-        existing_run = ledger.get_run(run_id) or existing_run
+    ).strip()
     contract_root = (
         Path(existing_run["project_root"]).expanduser().resolve()
         if existing_run is not None and existing_run.get("project_root")
@@ -2752,6 +2757,14 @@ def oh_bros_prepare(
         )
     except (ConflictError, ValueError, KeyError) as exc:
         return _err(str(exc))
+
+    if run_objective_was_empty and desired_run_objective:
+        # Post-gate/post-commit best-effort backfill: the run row already exists with a blank
+        # objective (prepare_task only seeds a brand-new run), and the task is now durable.
+        try:
+            ledger.set_run_objective(run_id, desired_run_objective)
+        except (KeyError, TypeError, ValueError, sqlite3.Error):
+            pass
 
     if not created_new:
         try:
@@ -3167,6 +3180,7 @@ def oh_bros_prepare_dag(
             run_id=run_id,
             request_id=request_id,
             project_root=project_root,
+            run_objective=objective,
             **kwargs,
         )
         try:
@@ -3294,6 +3308,9 @@ def oh_bros_prepare_dag(
 
 _REVIEW_PENDING_TARGETS = ("workspace_diff", "integration")
 _COMPLETED_STATES = (TaskState.SUCCEEDED.value, TaskState.ACCEPTED.value)
+# Review tasks can terminalize through `acknowledge_findings` (`findings_logged`); they still count
+# as completed for convergence rounds, Delta prior-review lookup, and pending-review tracking.
+_COMPLETED_REVIEW_STATES = (*_COMPLETED_STATES, TaskState.FINDINGS_LOGGED.value)
 
 
 def _result_completed_at(task: dict[str, Any]) -> str:
@@ -3328,8 +3345,6 @@ def _review_pending(tasks: list[dict[str, Any]]) -> str | None:
     latest_self_write = ""
     reviews_done: list[str] = []
     for t in tasks:
-        if str(t.get("state")) not in _COMPLETED_STATES:
-            continue
         raw_brief = t.get("brief_json")
         if not isinstance(raw_brief, (str, bytes, bytearray)):
             continue
@@ -3337,12 +3352,19 @@ def _review_pending(tasks: list[dict[str, Any]]) -> str | None:
             brief = TaskBrief.model_validate_json(raw_brief)
         except (ValidationError, TypeError, ValueError):
             continue
+        is_review = (
+            str(t.get("role")) == TaskRole.VERIFY_REVIEW.value
+            and brief.review_target in _REVIEW_PENDING_TARGETS
+        )
+        # `findings_logged` is a completed review outcome, but never a completed write outcome.
+        completed_states = _COMPLETED_REVIEW_STATES if is_review else _COMPLETED_STATES
+        if str(t.get("state")) not in completed_states:
+            continue
         if str(t.get("agent_id")) == "native:self" and brief.access == AccessMode.WRITE:
             done_at = _result_completed_at(t) or str(t.get("updated_at") or "")
             latest_self_write = max(latest_self_write, done_at)
         elif (
-            str(t.get("role")) == TaskRole.VERIFY_REVIEW.value
-            and brief.review_target in _REVIEW_PENDING_TARGETS
+            is_review
             and str(t.get("family") or "").strip().casefold() not in excluded
         ):
             reviews_done.append(_result_completed_at(t) or str(t.get("updated_at") or ""))

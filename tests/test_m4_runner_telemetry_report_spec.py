@@ -173,6 +173,63 @@ def test_large_test_diff_sets_non_test_lines_without_false_t3(
     assert Path(result.observed.report_artifact_ref or "").read_text(encoding="utf-8") == report
 
 
+def test_t3_does_not_double_escalate_across_resume_rounds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project_root = _project(tmp_path)
+    brief = TaskBrief(
+        goal="T3 resume ratchet", access=AccessMode.WRITE, write_scope=["src/app.py"],
+        max_changed_lines=10, max_inner_heal=2,
+        acceptance_criteria=[AcceptanceCriterion(id="AC1", text="unit", check="check-AC1")],
+    )
+    paths = resolve_paths()
+    ledger = Ledger(paths.db_path)
+    agent = _agent("codex").model_copy(
+        update={"capabilities": ["code_read", "code_write", "resume"]}
+    )
+    ledger.save_agent_record(agent)
+    row, _ = ledger.prepare_task(
+        run_id="r-m4-t3-resume", request_id="t3-resume", project_root=str(project_root),
+        brief=brief, agent_id=agent.agent_id, family=agent.family, model=None, effort=None,
+    )
+    task_id = str(row["task_id"])
+    rounds: list[int] = []
+
+    def spawn(argv: list[str], **kwargs: object) -> _RecordedWorker:
+        del argv, kwargs
+        rounds.append(1)
+        return _RecordedWorker([
+            {"type": "thread.started", "thread_id": "sess-t3"},
+            {"type": "item.completed", "item": {
+                "type": "agent_message", "text": "## Status\ndone\n\n## Summary\nretry",
+            }},
+        ])
+
+    def fake_verify(**kwargs: object) -> SimpleNamespace:
+        del kwargs
+        return SimpleNamespace(
+            checks=[VerificationCheckResult(
+                id="AC1", cmd="check-AC1", exit_code=1, passed=False,
+                excerpt="FAILED tests/test_app.py::test_ok - AssertionError",
+            )],
+            all_passed=False, test_tampering_detected=False, tampered_files=[],
+            preexisting_failures=[], newly_failed_cases=[], overlay_errors=[], hidden_added_files=[],
+            unrestored_artifacts=[], cache_hits={"AC1": False},
+        )
+
+    monkeypatch.setattr(runner, "spawn_managed_process", spawn)
+    monkeypatch.setattr(runner, "verify_with_frozen_overlay", fake_verify)
+    monkeypatch.setattr(runner, "compute_diff_budget_stats", lambda *a, **kw: (100, 100, 1))
+    monkeypatch.setattr(runner, "_budget_violations", lambda brief, stats: [])
+
+    result = runner.execute_task(task_id, paths=paths)
+
+    assert result.state == TaskState.FAILED, result.observed.failure_detail
+    assert len(rounds) == 2
+    triggers = [str(ev["trigger_id"]) for ev in ledger.get_risk_ratchet(task_id)]
+    assert triggers.count("T3") == 1, triggers
+
+
 def test_bounded_failure_report_keeps_parsed_events_and_drops_raw_ndjson() -> None:
     raw = "\n".join(json.dumps({"type": "stream", "text": "x" * 120}) for _ in range(2500))
     events = [

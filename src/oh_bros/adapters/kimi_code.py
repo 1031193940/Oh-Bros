@@ -133,6 +133,18 @@ def _extract_kimi_usage(obj: dict[str, Any]) -> tuple[int | None, int | None, in
             "cache_write_input_tokens",
             "cache_write_tokens",
         )
+        # Anthropic reports input_tokens exclusive of cache reads/writes; OpenAI Responses
+        # reports input_tokens inclusive of `cached_input_tokens`/`input_tokens_details`.
+        anthropic_cache_split = any(
+            key in usage
+            for key in (
+                "cache_read_input_tokens",
+                "input_cache_read",
+                "cache_creation_input_tokens",
+                "cache_write_input_tokens",
+                "cache_write_tokens",
+            )
+        )
         output = _first_int(usage, "output_tokens", "completion_tokens")
         reasoning = _first_int(usage, "reasoning_output_tokens", "reasoning_tokens")
         if reasoning is None:
@@ -149,7 +161,8 @@ def _extract_kimi_usage(obj: dict[str, Any]) -> tuple[int | None, int | None, in
             total_input = prompt_tokens
         elif raw_input is not None:
             # Anthropic input_tokens excludes cache reads/writes, so add them to expose the total.
-            total_input = raw_input + (cached or 0) + (cache_write or 0)
+            # OpenAI Responses input_tokens already includes cached tokens: never double-count.
+            total_input = raw_input + ((cached or 0) + (cache_write or 0) if anthropic_cache_split else 0)
         elif cached is not None or cache_write is not None:
             total_input = (cached or 0) + (cache_write or 0)
         else:
@@ -386,8 +399,11 @@ class KimiCodeAdapter(AccessAwareSessionStreamAdapter):
             return events
         if role == "tool":
             call_id = obj.get("tool_call_id")
-            return NormalizedEvent(kind="tool_end", call_id=call_id if isinstance(call_id, str) else None,
-                                   text=text, raw={**obj, "content": text})
+            return _with_usage(
+                NormalizedEvent(kind="tool_end", call_id=call_id if isinstance(call_id, str) else None,
+                                text=text, raw={**obj, "content": text}),
+                usage,
+            )
         error_text = _error_event_text(obj)
         if error_text is not None:
             return _with_usage(NormalizedEvent(kind="error", text=error_text, raw=obj), usage)

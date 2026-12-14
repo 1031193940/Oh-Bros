@@ -89,6 +89,37 @@ def test_kimi_meta_usage_frames(
     assert event.cost_usd == (None if tokens[4] is None else pytest.approx(tokens[4]))
 
 
+def test_kimi_openai_responses_cached_tokens_are_not_double_counted() -> None:
+    top_level = _parse({
+        "role": "assistant", "content": "x",
+        "usage": {"input_tokens": 100, "cached_input_tokens": 40, "output_tokens": 5},
+    })
+    nested = _parse({
+        "role": "assistant", "content": "x",
+        "usage": {"input_tokens": 100, "input_tokens_details": {"cached_tokens": 40},
+                  "output_tokens": 5},
+    })
+    for event in (top_level, nested):
+        assert (event.input_tokens, event.cached_input_tokens, event.output_tokens) == (100, 40, 5)
+
+    # Anthropic's input_tokens stays exclusive of cache reads/writes, so those are still added.
+    anthropic = _parse({
+        "role": "assistant", "content": "x",
+        "usage": {"input_tokens": 100, "cache_read_input_tokens": 30,
+                  "cache_creation_input_tokens": 10, "output_tokens": 5},
+    })
+    assert (anthropic.input_tokens, anthropic.cached_input_tokens) == (140, 30)
+
+
+def test_kimi_tool_frame_forwards_usage_to_tool_end() -> None:
+    event = _parse({
+        "role": "tool", "tool_call_id": "call-9", "content": "result",
+        "usage": {"input_tokens": 10, "cached_input_tokens": 3, "output_tokens": 2},
+    })
+    assert (event.kind, event.call_id, event.text) == ("tool_end", "call-9", "result")
+    assert (event.input_tokens, event.cached_input_tokens, event.output_tokens) == (10, 3, 2)
+
+
 def test_kimi_top_level_result_usage_frame_is_parsed() -> None:
     event = _parse({
         "type": "result", "total_cost_usd": 0.3,

@@ -28,6 +28,7 @@ from oh_bros.contracts import (
 from oh_bros.paths import ensure_dirs, resolve_paths
 from oh_bros.routing.triage import TriageResult, TriageSignal
 from oh_bros.storage.sqlite_ledger import Ledger
+from oh_bros.workspace.project_contract import ProjectContract
 
 
 def _ledger() -> Ledger:
@@ -419,6 +420,139 @@ def test_prepare_backfills_empty_run_objective(repo: Path, monkeypatch: pytest.M
     run = ledger.get_run(run_id)
     assert run is not None
     assert run["objective"] == "Backfilled Epic Goal"
+
+
+def _raw_task(
+    task_id: str,
+    brief: TaskBrief,
+    *,
+    state: str,
+    family: str,
+    agent_id: str,
+    updated_at: str,
+    completed_at: str | None = None,
+) -> dict[str, Any]:
+    result = {"completed_at": completed_at} if completed_at is not None else {}
+    return {
+        "task_id": task_id,
+        "state": state,
+        "role": brief.role.value,
+        "brief_json": brief.model_dump_json(),
+        "result_json": json.dumps(result),
+        "family": family,
+        "agent_id": agent_id,
+        "updated_at": updated_at,
+    }
+
+
+def test_findings_logged_integration_review_counts_as_completed() -> None:
+    brief = TaskBrief(
+        role=TaskRole.VERIFY_REVIEW,
+        goal="review integration",
+        access=AccessMode.READ_ONLY,
+        review_target="integration",
+    )
+    row = _raw_task(
+        "t-review", brief, state=TaskState.FINDINGS_LOGGED.value,
+        family="reviewer", agent_id="reviewer-a", updated_at="2024-01-02T00:00:00Z",
+    )
+    assert [task["task_id"] for task, *_ in mcp._completed_integration_reviews([row])] == ["t-review"]
+
+
+def test_findings_logged_review_clears_pending_review() -> None:
+    write_brief = _write_brief(["src/a.py"])
+    review_brief = TaskBrief(
+        role=TaskRole.VERIFY_REVIEW,
+        goal="review workspace diff",
+        access=AccessMode.READ_ONLY,
+        review_target="workspace_diff",
+    )
+    write_row = _raw_task(
+        "t-write", write_brief, state=TaskState.ACCEPTED.value,
+        family="openai", agent_id="native:self", updated_at="2024-01-01T00:00:00Z",
+    )
+    review_row = _raw_task(
+        "t-review", review_brief, state=TaskState.FINDINGS_LOGGED.value,
+        family="reviewer", agent_id="reviewer-a", updated_at="2024-01-02T00:00:00Z",
+        completed_at="2024-01-02T00:00:00Z",
+    )
+    assert mcp._review_pending([write_row, review_row]) is None
+
+
+@pytest.mark.parametrize(
+    ("protected", "entry"),
+    [
+        ("uv.lock", "packages/api/uv.lock"),
+        ("package-lock.json", "sub/package-lock.json"),
+        (".github/", ".github/workflows/ci.yml"),
+        (".github/workflows", ".github/workflows/ci.yml"),
+        (".github/**", ".github/workflows/ci.yml"),
+        ("*.lock", "nested/dir/foo.lock"),
+    ],
+)
+def test_expand_write_scope_rejects_protected_path_variants(protected: str, entry: str) -> None:
+    contract = ProjectContract(protected_paths=[protected])
+    assert mcp._unsafe_write_scope_entry(entry, contract) is not None
+    assert mcp._unsafe_write_scope_entry("src/app.py", contract) is None
+
+
+def test_prepare_dag_forwards_run_objective_to_every_slice(
+    repo: Path, paths: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    del paths
+    seen: list[dict[str, Any]] = []
+
+    def fake_prepare(*, created_out: list[str], **kwargs: Any) -> str:
+        del created_out
+        seen.append(kwargs)
+        return json.dumps({"ok": True, "task_id": f"t-{kwargs['request_id']}"})
+
+    monkeypatch.setattr(mcp, "_oh_bros_prepare_impl", fake_prepare)
+    monkeypatch.setattr(mcp, "write_text_atomic", lambda path, text: path)
+
+    reply = json.loads(
+        mcp.oh_bros_prepare_dag(
+            "m4s2c-dag-objective",
+            str(repo),
+            "DAG-wide objective",
+            [{"slice_id": "api", "goal": "slice-specific goal", "write_scope": ["src/api.py"]}],
+        )
+    )
+
+    assert reply["ok"] is True, reply
+    assert seen
+    assert all(call["run_objective"] == "DAG-wide objective" for call in seen)
+
+
+def test_prepare_rejection_does_not_mutate_run_objective(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ledger = _ledger()
+    run_id = "m4s2c-run-objective-no-mutate"
+    ledger.ensure_run(run_id, str(repo))
+    agents = [_agent()]
+    monkeypatch.setattr(mcp, "_quick_discovery_cached", lambda ledger, paths: agents)
+    monkeypatch.setattr(mcp.DiscoveryEngine, "discover", lambda self, **kwargs: agents)
+
+    reply = json.loads(
+        mcp.oh_bros_prepare(
+            run_id,
+            "task-1",
+            str(repo),
+            "Write without checks",
+            access="write",
+            write_scope=["src/app.py"],
+            agent="writer-a",
+            model="model-a",
+            run_objective="Must Not Bind",
+        )
+    )
+
+    assert reply["ok"] is False, reply
+    assert reply["error"] == "missing_verification_checks"
+    run = ledger.get_run(run_id)
+    assert run is not None
+    assert run["objective"] == ""
 
 
 # ── oh_bros_report_submit attempt_phases telemetry ───────────────────────────
