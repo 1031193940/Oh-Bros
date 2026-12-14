@@ -101,6 +101,7 @@ class VerificationSummary:
     unrestored_artifacts: list[str] = field(default_factory=list)
     overlay_errors: list[str] = field(default_factory=list)
     diagnostics: list[str] = field(default_factory=list)
+    cache_hits: dict[str, bool] = field(default_factory=dict)
     parallel_workers: int = 1
     wall_clock_s: float = 0.0
     sum_check_s: float = 0.0
@@ -2691,6 +2692,9 @@ def verify_with_frozen_overlay(
         overlay = _FrozenOverlay(work_dir, freeze_dir, overlay=insp.changed + insp.deleted, hide=insp.added)
     slot_root: Path | None = None
     base_map = baseline_map or {}
+    summary.cache_hits = {
+        ac.id: bool((base_map.get(ac.id) or {}).get("cache_hit", False)) for ac in runnable
+    }
     replay_base = base_commit.strip() if isinstance(base_commit, str) and base_commit.strip() else ""
     replay_files = [str(path) for path in changed_files] if changed_files else []
     ordered: list[_CheckExecution] = []

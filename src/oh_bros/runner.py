@@ -3144,9 +3144,138 @@ def _select_blind_review_pack(
     return None, {}
 
 
+_FAILURE_REPORT_MAX_BYTES = 16_384
+
+
+def _is_raw_ndjson_line(line: str) -> bool:
+    """True for a line that is (or strongly resembles) a raw JSON/NDJSON stream frame."""
+    stripped = line.strip()
+    if not stripped.startswith("{"):
+        return False
+    try:
+        if isinstance(json.loads(stripped), dict):
+            return True
+    except (ValueError, RecursionError):
+        pass
+    # Fail closed for malformed frames: a brace-delimited line carrying stream keys is still raw noise.
+    return stripped.endswith("}") and ('"type"' in stripped or '"kind"' in stripped)
+
+
+def _bounded_report_excerpt(text: str, *, max_chars: int, tail: bool = False) -> str:
+    """Strip raw NDJSON frames and bound a human-readable excerpt."""
+    kept: list[str] = []
+    for raw_line in (text or "").splitlines():
+        if _is_raw_ndjson_line(raw_line):
+            continue
+        line = raw_line.rstrip()
+        if not line.strip():
+            if kept and kept[-1] != "":
+                kept.append("")
+            continue
+        if len(line) > 1_000:
+            line = line[:1_000] + "…"
+        # Never let an excerpt forge a top-level report section (`## Status` / `## Summary`).
+        line = re.sub(r"^(\s*)(#{1,6})(\s)", r"\1\\\2\3", line)
+        kept.append(line)
+    excerpt = "\n".join(kept).strip()
+    if len(excerpt) > max_chars:
+        excerpt = excerpt[-max_chars:] if tail else excerpt[:max_chars]
+    return excerpt.strip()
+
+
+def _truncate_utf8_bytes(text: str, max_bytes: int) -> str:
+    """Hard-cap UTF-8 encoded size without splitting a code point."""
+    if max_bytes <= 0:
+        return ""
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    marker = "\n\n… [truncated]"
+    marker_bytes = marker.encode("utf-8")
+    if max_bytes <= len(marker_bytes):
+        return encoded[:max_bytes].decode("utf-8", errors="ignore")
+    head = encoded[: max_bytes - len(marker_bytes)].decode("utf-8", errors="ignore")
+    return head + marker
+
+
+def _format_bounded_failure_report(
+    *,
+    final_text: str,
+    events: list[NormalizedEvent],
+    stdout_text: str,
+    stderr_text: str,
+    failure_kind: FailureKind,
+    failure_detail: str,
+    timed_out_reason: str | None,
+    exit_code: int | None,
+    max_bytes: int = _FAILURE_REPORT_MAX_BYTES,
+) -> str:
+    """Return a <= ``max_bytes`` parsed failure summary, never a raw NDJSON/stdout dump.
+
+    Successful runs with an adapter-extracted final message are returned byte-for-byte unchanged.
+    Timeout / crash / empty-final-text runs get a concise Markdown summary built only from parsed
+    event text plus non-JSON stderr/stdout tails.
+    """
+    if failure_kind == FailureKind.NONE and not timed_out_reason and final_text:
+        return final_text
+    status = "failed" if (failure_kind != FailureKind.NONE or timed_out_reason) else "unknown"
+    lines: list[str] = ["## Status", status, "", "## Summary"]
+    header: list[str] = []
+    if failure_kind != FailureKind.NONE:
+        header.append(f"failure_kind: {failure_kind.value}")
+    if timed_out_reason:
+        header.append(f"timeout: {timed_out_reason}")
+    header.append(f"exit_code: {exit_code if exit_code is not None else 'unknown'}")
+    detail_excerpt = _bounded_report_excerpt(failure_detail, max_chars=600)
+    if detail_excerpt:
+        header.append(f"detail: {detail_excerpt}")
+    lines.extend(header)
+    assistant_snippets: list[str] = []
+    for ev in events:
+        if ev.kind in ("final", "message") and ev.text:
+            snippet = _bounded_report_excerpt(ev.text, max_chars=1_200)
+            if snippet:
+                assistant_snippets.append(snippet)
+    if not assistant_snippets and final_text:
+        snippet = _bounded_report_excerpt(final_text, max_chars=1_200)
+        if snippet:
+            assistant_snippets.append(snippet)
+    if assistant_snippets:
+        lines.extend(["", "### Latest assistant message", ""])
+        for snippet in assistant_snippets[-2:]:
+            lines.extend([snippet, ""])
+    tool_lines: list[str] = []
+    for ev in events:
+        if ev.kind == "error":
+            snippet = _bounded_report_excerpt(ev.text or "", max_chars=300)
+            tool_lines.append(f"- error: {snippet}" if snippet else "- error")
+        elif ev.kind == "tool_end":
+            name = ev.tool_name or "tool"
+            exit_part = f" (exit {ev.exit_code})" if ev.exit_code is not None else ""
+            snippet = _bounded_report_excerpt(ev.text or "", max_chars=200)
+            tool_lines.append(f"- {name}{exit_part}" + (f": {snippet}" if snippet else ""))
+        elif ev.kind == "tool_start":
+            tool_lines.append(f"- tool_start: {ev.tool_name or 'tool'}")
+    if tool_lines:
+        lines.extend(["", "### Recent tool calls / errors", ""])
+        lines.extend(tool_lines[-6:])
+    stderr_excerpt = _bounded_report_excerpt(stderr_text, max_chars=2_000, tail=True)
+    if stderr_excerpt:
+        lines.extend(["", "### stderr tail", "", "```text", stderr_excerpt, "```"])
+    # With zero parsed events, a generic CLI's stdout may be the only human signal. Keep only
+    # non-JSON lines so a raw NDJSON stream can never leak into report.md.
+    if not events:
+        stdout_excerpt = _bounded_report_excerpt(stdout_text, max_chars=3_000, tail=True)
+        if stdout_excerpt:
+            lines.extend(["", "### stdout tail (non-JSON)", "", "```text", stdout_excerpt, "```"])
+    report = "\n".join(lines).strip() + "\n"
+    return _truncate_utf8_bytes(report, max_bytes)
+
+
 def _finish(
     ledger: Ledger, *, task_row: dict[str, Any], attempt: int, state: TaskState, obs: ObservedReport,
     slot_id: str, claimed: ClaimedReport | None = None, tracker: LiveActivityTracker | None = None,
+    cache_hits: dict[str, bool] | None = None,
 ) -> TaskExecutionResult:
     if state == TaskState.FAILED and not getattr(obs, "failure_signature", ""):
         # Early deterministic failures (hydration / carry_diff / env resolution) still feed the root-cause streak.
@@ -3175,6 +3304,7 @@ def _finish(
         ledger.commit_attempt_result,
         phase_timings=obs.phase_timings or None,
         checks=list(obs.checks) if obs.checks else None,
+        cache_hits=cache_hits,
     )
     committed = ledger.commit_attempt_result(result=res, slot_id=slot_id, **commit_extra)
     if committed:
@@ -3184,6 +3314,7 @@ def _finish(
                 task_id=task_row["task_id"],
                 attempt=attempt,
                 timings=obs.phase_timings,
+                **_supported_kwargs(ledger.record_attempt_phases, agent_id=obs.agent_id),
             )
         if "checks" not in commit_extra and obs.checks and hasattr(ledger, "record_check_runs"):
             ledger.record_check_runs(
@@ -3191,6 +3322,7 @@ def _finish(
                 task_id=task_row["task_id"],
                 attempt=attempt,
                 checks=list(obs.checks),
+                **_supported_kwargs(ledger.record_check_runs, cache_hits=cache_hits),
             )
     if tracker is not None:
         tracker.finish(state=state.value, summary=res.claimed.summary or obs.failure_detail,
@@ -3648,7 +3780,11 @@ def _run_claimed_attempt(
         )
 
     def finish_attempt(
-        *, state: TaskState, obs: ObservedReport, claimed: ClaimedReport | None = None
+        *,
+        state: TaskState,
+        obs: ObservedReport,
+        claimed: ClaimedReport | None = None,
+        cache_hits: dict[str, bool] | None = None,
     ) -> TaskExecutionResult:
         if _selfcheck_is_alive():
             _clear_active_selfcheck_worktree_path()
@@ -3663,6 +3799,7 @@ def _run_claimed_attempt(
             slot_id=slot_id,
             claimed=claimed,
             tracker=tracker,
+            cache_hits=cache_hits,
         )
     contract = load_project_contract(project_root)
     attempt_dir.mkdir(parents=True, exist_ok=True)
@@ -5522,11 +5659,25 @@ def _run_claimed_attempt(
                 stdout_text=stdout_text if adapter_kind == "kimi-code" else "",
                 last_message_file=last_message_file,
             )
-        messages = final_text or "\n".join(ev.text for ev in events if ev.kind in ("final", "message") and ev.text)
+        assistant_text = final_text
+        messages = assistant_text or "\n".join(
+            ev.text for ev in events if ev.kind in ("final", "message") and ev.text
+        )
         tool_degraded = bool(messages) and detect_tool_degraded(messages)
-        if not final_text and adapter_kind != "kimi-code":
-            final_text = stdout_text.strip()
-        write_text_atomic(report_file, final_text)
+        # Never fall back to a raw (possibly 8 MB NDJSON) stdout dump. Before classification we only
+        # know whether the round timed out; the summary is rebuilt once the failure kind is known.
+        report_text = _format_bounded_failure_report(
+            final_text=assistant_text,
+            events=events,
+            stdout_text=stdout_text,
+            stderr_text=stderr_text,
+            failure_kind=FailureKind.NONE,
+            failure_detail="",
+            timed_out_reason=timed_out_reason or None,
+            exit_code=exit_code,
+        )
+        write_text_atomic(report_file, report_text)
+        report_text_written = report_text
         if (sandbox_fast_fail or (not timed_out_reason and sandbox_aborted)) and not tool_budget_aborted:
             # Streaming sandbox fail-fast: the managed process tree was terminated for a runaway
             # sandbox spawn error before it could burn further tool calls / tokens.
@@ -5589,6 +5740,23 @@ def _run_claimed_attempt(
             tool_degraded = False
             failure_kind = FailureKind.TIMEOUT
             failure_detail = tool_budget_detail[:400]
+
+        # Rebuild once the failure kind is known so a timeout/crash report is a bounded parsed
+        # summary (<=16 KiB) instead of a huge raw stream; successful final text stays byte-identical.
+        report_text = _format_bounded_failure_report(
+            final_text=assistant_text,
+            events=events,
+            stdout_text=stdout_text,
+            stderr_text=stderr_text,
+            failure_kind=failure_kind,
+            failure_detail=failure_detail,
+            timed_out_reason=timed_out_reason or None,
+            exit_code=exit_code,
+        )
+        if report_text != report_text_written:
+            write_text_atomic(report_file, report_text)
+            report_text_written = report_text
+        final_text = report_text
 
         # rc=0 self-heal guard: a degraded zero-exit must not clear an open SANDBOX_BROKEN mode breaker.
         # A single recovered failure (successful shell afterwards) keeps `unrecovered_sandbox_streak == 0`
@@ -5881,6 +6049,21 @@ def _run_claimed_attempt(
         pre_obs.untracked_files = [f for f in pre_obs.untracked_files if f not in copied_set]
         pre_obs.scope_violations = [f for f in pre_obs.scope_violations if f not in copied_set]
 
+        # T3 is a non-test line budget: capture the pre-revert count too so an out-of-scope source
+        # edit that is auto-reverted still ratchets, while a large test-only diff does not.
+        pre_non_test_changed_lines: int | None = None
+        if not is_read_only:
+            pre_touched = sorted(set(pre_obs.diff_files) | set(pre_obs.untracked_files))
+            if pre_touched:
+                pre_stats = compute_diff_budget_stats(
+                    ws.work_dir,
+                    ws=ws,
+                    touched_files=pre_touched,
+                    baseline_dir=ws.baseline_dir,
+                    regression_test_paths=contract.verification.regression_test_paths,
+                )
+                pre_non_test_changed_lines = int(pre_stats[0])
+
         revert_res = enforce_and_revert_out_of_scope(
             ws,
             pre_obs,
@@ -5920,9 +6103,11 @@ def _run_claimed_attempt(
         touched = sorted(set(ws_obs.diff_files) | set(ws_obs.untracked_files))
         diff_sha256 = compute_workspace_diff_sha256(ws.work_dir, touched)
         budget_violations: list[str] = []
+        non_test_changed_lines: int | None = None
         if not is_read_only:
             stats = compute_diff_budget_stats(ws.work_dir, ws=ws, touched_files=touched, baseline_dir=ws.baseline_dir,
                                               regression_test_paths=contract.verification.regression_test_paths)
+            non_test_changed_lines = int(stats[0])
             budget_violations = _budget_violations(brief, stats)
             if not (ws_obs.reparse_violations or ws_obs.head_moved or revert_failures):
                 if ws.base_commit:
@@ -6167,10 +6352,10 @@ def _run_claimed_attempt(
             ratchet_touched = sorted(
                 set(ratchet_diff_files) | set(ratchet_untracked_files) | set(revert_res.reverted_files)
             )
-            if (pre_obs.added_lines + pre_obs.removed_lines) >= (ws_obs.added_lines + ws_obs.removed_lines):
-                ratchet_added, ratchet_removed = pre_obs.added_lines, pre_obs.removed_lines
-            else:
-                ratchet_added, ratchet_removed = ws_obs.added_lines, ws_obs.removed_lines
+            # T3 counts only non-test changed lines. The ratchet still reads `added_lines` /
+            # `removed_lines`, so feed it the exact non-test budget (pre-revert max) while the final
+            # ObservedReport below keeps the truthful total added/removed counts.
+            ratchet_non_test_lines = max(pre_non_test_changed_lines or 0, non_test_changed_lines or 0)
             pre_ratchet_obs = _observed(
                 agent_id=agent.agent_id,
                 family=routed_family,
@@ -6181,8 +6366,9 @@ def _run_claimed_attempt(
                 reverted_violations=[] if "T1" in ratchet_seen_triggers else revert_res.reverted_files,
                 diff_files=[] if "T2" in ratchet_seen_triggers else ratchet_diff_files,
                 untracked_files=[] if "T2" in ratchet_seen_triggers else ratchet_untracked_files,
-                added_lines=0 if "T3" in ratchet_seen_triggers else ratchet_added,
-                removed_lines=0 if "T3" in ratchet_seen_triggers else ratchet_removed,
+                added_lines=0 if "T3" in ratchet_seen_triggers else ratchet_non_test_lines,
+                removed_lines=0 if "T3" in ratchet_seen_triggers else 0,
+                non_test_changed_lines=0 if "T3" in ratchet_seen_triggers else ratchet_non_test_lines,
                 newly_failed_cases=(
                     []
                     if "T5" in ratchet_seen_triggers
@@ -6431,6 +6617,7 @@ def _run_claimed_attempt(
             untracked_files=ws_obs.untracked_files,
             added_lines=ws_obs.added_lines,
             removed_lines=ws_obs.removed_lines,
+            non_test_changed_lines=non_test_changed_lines,
             scope_violations=observed_scope_violations,
             reverted_violations=revert_res.reverted_files,
             revert_failures=revert_failures,
@@ -6460,7 +6647,16 @@ def _run_claimed_attempt(
             salvaged_from_timeout=salvaged_from_timeout,
             **common_obs,
         )
-        result = finish_attempt(state=final_state, obs=observed, claimed=claimed)
+        result = finish_attempt(
+            state=final_state,
+            obs=observed,
+            claimed=claimed,
+            cache_hits=(
+                dict(ver_summary.cache_hits)
+                if ver_summary is not None and getattr(ver_summary, "cache_hits", None)
+                else None
+            ),
+        )
 
         all_tasks = ledger.list_tasks(task_row["run_id"])
         all_breakers = [b.model_dump() for b in ledger.list_breakers()]

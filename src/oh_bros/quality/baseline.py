@@ -853,6 +853,7 @@ def ensure_baseline(
             "exit_code": int(cached["exit_code"]),
             "failed_cases": list(cached.get("failed_cases", [])),
             "excerpt": str(cached.get("excerpt", "")),
+            "cache_hit": True,
         }
 
     for ac in runnable:
@@ -897,7 +898,12 @@ def ensure_baseline(
             finally:
                 restore_tree_state(state)
 
-            results[ac.id] = {"exit_code": rc, "failed_cases": failed, "excerpt": out[-300:]}
+            results[ac.id] = {
+                "exit_code": rc,
+                "failed_cases": failed,
+                "excerpt": out[-300:],
+                "cache_hit": False,
+            }
             if rc != TIMEOUT_EXIT_CODE and TIMEOUT_CASE not in failed and not is_launch_failure(rc, out):
                 ledger.save_baseline(
                     repo_hash=repo_hash,

@@ -44,7 +44,7 @@ _ASSUMPTION_RE = re.compile(
 # Task states that mean a decision was already resolved interactively: a stale persisted
 # `runtime_interrupt` for such a task must never resurface as a blocking one-way door.
 _RESOLVED_INTERRUPT_TASK_STATES: frozenset[str] = frozenset(
-    {"accepted", "cancelled", "prepared", "queued", "running"}
+    {"accepted", "cancelled", "findings_logged", "prepared", "queued", "running", "superseded"}
 )
 # Terminal states whose `claimed.status` may still legitimately be a live `needs_decision`.
 _CLAIMED_BLOCKING_STATES: frozenset[str] = frozenset({"succeeded", "failed", "interrupted"})
@@ -527,7 +527,9 @@ def _is_blocking_task_row(task: Mapping[str, Any]) -> bool:
 
 _APPLY_RESOLVED_STATES: frozenset[str] = frozenset({"applied", "applying"})
 _APPLY_STATUSES: frozenset[str] = frozenset({"applied", "cancelled"})
-_MERGE_CONFLICT_RESOLVED_STATES: frozenset[str] = frozenset({"prepared", "queued", "running", "cancelled"})
+_MERGE_CONFLICT_RESOLVED_STATES: frozenset[str] = frozenset(
+    {"prepared", "queued", "running", "cancelled", "superseded", "findings_logged"}
+)
 
 
 def _apply_confirmation_resolved(run: Mapping[str, Any]) -> bool:

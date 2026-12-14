@@ -186,6 +186,27 @@ def _escalate(
     return _raise_to(current, trigger_id, events, floor=_RISK_ORDER[index], detail=detail)
 
 
+def _non_test_changed_line_count(observed: ObservedReport) -> int:
+    """T3 evidence: changed lines outside test files, with backward-compatible fallbacks."""
+    if observed.non_test_changed_lines is not None:
+        return int(observed.non_test_changed_lines)
+    ref = observed.diff_artifact_ref
+    if ref:
+        artifact = Path(ref)
+        if artifact.is_file():
+            try:
+                parsed = _parse_diff(artifact.read_text(encoding="utf-8", errors="replace"))
+            except OSError:
+                parsed = None
+            if parsed is not None and parsed.hunks:
+                changed = [*parsed.added, *parsed.removed]
+                return sum(1 for path, _text, _lineno in changed if not _is_test_file(path))
+    touched = set(observed.diff_files) | set(observed.untracked_files)
+    if touched and all(_is_test_file(path) for path in touched):
+        return 0
+    return int(observed.added_lines + observed.removed_lines)
+
+
 def evaluate_runtime_ratchet(
     *,
     current_risk: RiskLevel,
@@ -206,11 +227,12 @@ def evaluate_runtime_ratchet(
     if (brief.max_changed_files is not None and len(touched) > brief.max_changed_files) or len(touched) >= 8:
         matched_triggers.append("T2")
         risk = _escalate(risk, "T2", events, detail=f"{len(touched)} changed files")
-    if observed.added_lines + observed.removed_lines > brief.max_changed_lines:
+    non_test_lines = _non_test_changed_line_count(observed)
+    if non_test_lines > brief.max_changed_lines:
         matched_triggers.append("T3")
         risk = _escalate(
             risk, "T3", events,
-            detail=f"{observed.added_lines + observed.removed_lines} changed lines > {brief.max_changed_lines}",
+            detail=f"{non_test_lines} non-test changed lines > {brief.max_changed_lines}",
         )
     if inner_heal_rounds >= 2 or same_cause_triggered:
         matched_triggers.append("T4")

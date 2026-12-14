@@ -11,9 +11,11 @@ from typing import Any
 from oh_bros.quality.report_parser import _verdict_from_summary
 from oh_bros.storage.sqlite_ledger import normalize_project_root
 
-_SUCCESS = {"succeeded", "accepted"}
+_SUCCESS = {"succeeded", "accepted", "findings_logged"}
 _REVIEW_STATES = _SUCCESS | {"failed"}
 _EXECUTED_STATES = _REVIEW_STATES | {"interrupted", "needs_decision"}
+# Terminal replacements are deliberately absent from every denominator and signature count: a superseded
+# task's failure/retry history must not inflate the active run's rates or recurring-finding alerts.
 
 
 def _rate(count: int, total: int) -> float | None:
@@ -161,7 +163,7 @@ def _read_snapshot(
     for task in tasks:
         sig = str(task["obs_signature"] or "").strip() or str(task["last_signature"] or "").strip()
         counts.record(task, sig)
-        if sig:
+        if sig and task["state"] != "superseded":
             key = (task["root"], sig)
             count, latest = signatures.get(key, (0, ("", "")))
             signatures[key] = (count + 1, max(latest, (task["updated_at"], task["run_id"])))

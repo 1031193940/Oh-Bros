@@ -165,6 +165,10 @@ class TaskState(StrEnum):
     # Healthy worker paused on an architecture / one-way-door question: releases its execution lease, keeps its
     # write-scope lease, and must be resolved via `decide(continue|reroute|cancel)` (or an explicit override).
     NEEDS_DECISION = "needs_decision"
+    # Explicit terminal outcomes: acknowledged findings are a completed review/explore result, while a
+    # superseded task was terminally replaced by another task. Both release every lease and are immutable.
+    FINDINGS_LOGGED = "findings_logged"
+    SUPERSEDED = "superseded"
 
 
 class DecisionKind(StrEnum):
@@ -172,6 +176,8 @@ class DecisionKind(StrEnum):
     CONTINUE = "continue"
     REROUTE = "reroute"
     CANCEL = "cancel"
+    ACKNOWLEDGE_FINDINGS = "acknowledge_findings"
+    SUPERSEDE = "supersede"
 
 
 class BinaryCandidate(BaseModel):
@@ -480,6 +486,8 @@ class ObservedReport(BaseModel):
     # M2 Wave 1: host-salvaged timeout result plus the author families that produced the diff.
     salvaged_from_timeout: bool = False
     author_families: list[str] = Field(default_factory=list)
+    # M4 Wave 1A: host-counted changed lines outside test files (`None` for pre-M4 reports).
+    non_test_changed_lines: int | None = None
 
 
 class TaskExecutionResult(BaseModel):
