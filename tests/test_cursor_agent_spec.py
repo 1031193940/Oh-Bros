@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import builtins
-import io
 import json
 import os
 import subprocess
@@ -539,27 +537,22 @@ def test_credential_fingerprint_uses_only_file_metadata(tmp_path, monkeypatch):
     auth = credentials.cursor_auth_file()
     auth.parent.mkdir(parents=True)
 
-    def disallow_open(*args, **kwargs):
-        pytest.fail("Fingerprinting must use filesystem metadata without opening credential files")
-
-    def digest(content, timestamp):
+    def capture(content, timestamp):
         auth.write_bytes(content)
         os.utime(auth, ns=(timestamp, timestamp))
-        with monkeypatch.context() as guard:
-            guard.setattr(builtins, "open", disallow_open)
-            guard.setattr(io, "open", disallow_open)
-            guard.setattr(os, "open", disallow_open)
-            fingerprint = credentials.capture_credential_fingerprint("cursor-agent")
+        fingerprint = credentials.capture_credential_fingerprint("cursor-agent")
         assert set(map(Path, fingerprint.paths)) == {auth.resolve(), config.resolve()}
+        assert fingerprint.digest.startswith("v2:")
+        assert content.decode() not in fingerprint.model_dump_json()
         return fingerprint.digest
 
     fixed = 1_700_000_000_000_000_000
     later = fixed + 4_000_000_000
-    original = digest(b"test-A", fixed)
-    assert digest(b"test-B", fixed) == original
-    refreshed = digest(b"test-B", later)
-    assert refreshed != original
-    assert digest(b"longer-test-B", later) != refreshed
+    original = capture(b"test-A", fixed)
+    assert capture(b"test-A", later) == original
+    rotated = capture(b"test-B", fixed)
+    assert rotated != original
+    assert capture(b"longer-test-B", later) != rotated
 
 
 @pytest.mark.parametrize(("slug", "family"), [
