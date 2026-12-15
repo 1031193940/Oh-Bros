@@ -561,6 +561,65 @@ def test_dsh_channel_breaker_isolation_and_missing_credentials(oh_env: OhBrosPat
     assert blocked.selected_agent is None
 
 
+@pytest.mark.parametrize("case, kind", [
+    ("recover", FailureKind.QUOTA_EXHAUSTED),
+    ("recover", FailureKind.RATE_LIMITED),
+    ("recover", FailureKind.AUTH_EXPIRED),
+    ("no_account", FailureKind.QUOTA_EXHAUSTED),
+    ("multi_channel", FailureKind.QUOTA_EXHAUSTED),
+    ("reopened", FailureKind.QUOTA_EXHAUSTED),
+])
+def test_runner_success_recovers_only_matching_half_open_breakers(oh_env, tmp_path, monkeypatch, case, kind):
+    from oh_bros import runner
+    from test_windows_sandbox_policy import _RecordedWorker
+
+    ledger = Ledger(oh_env.db_path)
+    agent = _dsh_multi_provider()
+    active = agent.model_options[1]
+    sibling = _channel_key(agent.provider_channel)
+    if case != "multi_channel":
+        agent.provider_channel = active.provider_channel
+        agent.model_options = [active, active.model_copy(update={"slug": "deepseek-flash"})]
+    ledger.save_agent_record(agent)
+    project = tmp_path / "project"
+    project.mkdir()
+    row, _ = ledger.prepare_task(
+        run_id="recovery", request_id="inspect", project_root=str(project), brief=_brief(TaskRole.EXPLORE),
+        agent_id=agent.agent_id, family=agent.family, model=active.slug, effort="high",
+        provider=active.provider, provider_channel=active.provider_channel,
+    )
+    channel = _channel_key(active.provider_channel)
+    account = "account:deepseek:default"
+    half = CircuitBreakerRecord(key=channel, state=BreakerState.HALF_OPEN, failure_kind=kind, retry_count=2)
+    ledger.save_breaker(half)
+    if case != "no_account":
+        ledger.save_breaker(half.model_copy(update={"key": account}))
+    if case == "multi_channel":
+        ledger.save_breaker(half.model_copy(update={"key": sibling}))
+
+    def spawn(*args, **kwargs):
+        if case == "reopened":
+            # Another request failed while this one was in flight.
+            _open_breaker(ledger, channel)
+            _open_breaker(ledger, account)
+        return _RecordedWorker([{"type": "message", "text": "## Status\ndone"}])
+
+    monkeypatch.setattr(runner, "spawn_managed_process", spawn)
+    result = runner.execute_task(row["task_id"], paths=oh_env)
+    assert result.state == TaskState.SUCCEEDED, result.observed.failure_detail
+    if case == "reopened":
+        assert ledger.get_breaker(channel).state == ledger.get_breaker(account).state == BreakerState.OPEN
+        return
+    assert ledger.get_breaker(channel) == CircuitBreakerRecord(key=channel)
+    if case == "recover":
+        assert ledger.get_breaker(account) == CircuitBreakerRecord(key=account)
+    elif case == "no_account":
+        assert not any(b.key.startswith("account:") for b in ledger.list_breakers())
+    else:
+        for key in (account, sibling):
+            assert ledger.get_breaker(key) == half.model_copy(update={"key": key})
+
+
 def test_model_breaker_blocks_only_that_slug_on_shared_channel(oh_env: OhBrosPaths) -> None:
     from oh_bros.routing.circuit_breaker import model_breaker_key
 

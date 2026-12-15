@@ -39,6 +39,7 @@ from oh_bros.contracts import (
     AccessMode,
     AgentRecord,
     AuthState,
+    BreakerState,
     ClaimedReport,
     DecisionKind,
     FailureKind,
@@ -1637,6 +1638,9 @@ def main() -> int:
     if scenario == "ok":
         events.append({"type": "status", "sessionId": sid, "status": "turn_end", "reason": {"kind": "completed"}})
         events.append({"type": "final", "sessionId": sid, "text": "## Status\ndone\n\n## Summary\n混沌 DSH 端到端通过。\n\n## Findings\n- none\n\n## Open Questions\n- none"})
+    elif scenario == "provider_error":
+        error = json.loads(os.environ["CHAOS_DSH_ERROR"])
+        events.append({"type": "status", "sessionId": sid, "phase": "turn_end", "reason": {"kind": "error", "error": error}})
     else:
         events.append({"type": "status", "sessionId": sid, "status": "turn_end", "reason": {"kind": "error", "error": {"message": "provider stream aborted mid-turn"}}})
     out = sys.stdout.buffer
@@ -1644,6 +1648,9 @@ def main() -> int:
     for ev in events:
         out.write(json.dumps(ev, ensure_ascii=False).encode("utf-8") + b"\n")
     out.flush()
+    if scenario == "provider_error" and os.environ.get("CHAOS_DSH_STDERR"):
+        print(os.environ["CHAOS_DSH_STDERR"], file=sys.stderr)
+        return 1
     return 0
 
 
@@ -1752,6 +1759,41 @@ def test_dsh_turn_end_error_is_not_recorded_as_success(
     assert res.state != TaskState.SUCCEEDED, (
         f"aborted DSH turn committed as {res.state.value} (failure_kind={res.observed.failure_kind.value})"
     )
+
+
+@pytest.mark.parametrize(("code", "message"), [
+    ("STREAM_CLOSED", "DeepSeek Messages stream ended before message_stop"),
+    ("TRANSPORT", "DeepSeek Messages transport failed"),
+])
+def test_dsh_transport_errors_do_not_trip_breaker(
+    oh_env: OhBrosPaths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, code: str, message: str,
+) -> None:
+    monkeypatch.setenv("CHAOS_DSH_ERROR", json.dumps({"code": code, "message": message}))
+    first, ledger, _, _ = _run_fake_dsh_task(oh_env, tmp_path, monkeypatch, "provider_error")
+    tid = _prep(ledger, first.run_id, "q2", agent_id="deepseek-harness", family="deepseek",
+                project_root=str(tmp_path / "proj"), role=TaskRole.EXPLORE)
+    second = execute_task(tid, paths=oh_env)
+    for result in (first, second):
+        assert result.state == TaskState.FAILED
+        assert result.observed.failure_kind == FailureKind.TRANSIENT_ERROR, result.observed.failure_detail
+    assert all(b.state == BreakerState.CLOSED and b.retry_count == 0 for b in ledger.list_breakers())
+
+
+@pytest.mark.parametrize(("error", "stderr", "expected"), [
+    ({"code": "TRANSPORT", "message": "HTTP 402"}, "", FailureKind.QUOTA_EXHAUSTED),
+    ({"code": "STREAM_CLOSED", "message": "connection ended"}, "HTTP 429", FailureKind.RATE_LIMITED),
+    ({"code": "TRANSPORT", "message": "HTTP 401"}, "", FailureKind.AUTH_EXPIRED),
+    ({"code": "TRANSPORT", "message": "CreateProcessAsUserW failed"}, "", FailureKind.SANDBOX_BROKEN),
+    ({"message": "Unknown TRANSPORT configuration"}, "", FailureKind.CRASH),
+])
+def test_dsh_transport_error_precedence(
+    oh_env: OhBrosPaths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    error: dict[str, str], stderr: str, expected: FailureKind,
+) -> None:
+    monkeypatch.setenv("CHAOS_DSH_ERROR", json.dumps(error))
+    monkeypatch.setenv("CHAOS_DSH_STDERR", stderr)
+    result, _, _, _ = _run_fake_dsh_task(oh_env, tmp_path, monkeypatch, "provider_error")
+    assert result.observed.failure_kind == expected, result.observed.failure_detail
 
 
 @pytest.mark.skipif(not IS_WINDOWS, reason="cmd.exe `/s` quote stripping is Windows-only")
