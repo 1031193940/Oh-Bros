@@ -462,11 +462,14 @@ class DeepSeekHarnessAdapter:
             reason = obj.get("reason")
             if isinstance(reason, dict) and reason.get("kind") == "error":
                 err = reason.get("error", {})
+                transport_error = False
                 if isinstance(err, dict):
                     msg = str(err.get("message") or err)
                     codes: list[str] = []
                     for value in (err.get("code"), err.get("type")):
                         code = str(value).strip() if value is not None else ""
+                        if code in ("STREAM_CLOSED", "TRANSPORT"):
+                            transport_error = True
                         if code and not re.search(rf"(?<!\w){re.escape(code)}(?!\w)", msg) and code not in codes:
                             codes.append(code)
                     if codes:
@@ -475,6 +478,7 @@ class DeepSeekHarnessAdapter:
                     msg = str(err)
                 return NormalizedEvent(
                     kind="error",
+                    transport_error=transport_error,
                     session_id=str(sid) if sid else None,
                     text=msg,
                     raw=obj,

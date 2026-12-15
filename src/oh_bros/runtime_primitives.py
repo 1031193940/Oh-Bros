@@ -1406,7 +1406,7 @@ _QUOTA_PATTERNS = re.compile(
 )
 
 _RATE_LIMIT_PATTERNS = re.compile(
-    r"(429\b|rate[_\s-]?limit|too\s+many\s+requests|throttl|overloaded|capacity\s+exceeded|\bresource[_\s-]exhausted\b)",
+    r"(\b429\b|rate[_\s-]?limit|too\s+many\s+requests|throttl|overloaded|capacity\s+exceeded|\bresource[_\s-]exhausted\b)",
     re.IGNORECASE,
 )
 
@@ -1475,6 +1475,7 @@ def classify_failure(
     binary_missing: bool = False,
     event_errors: list[str] | None = None,
     tool_outputs: list[str] | None = None,
+    transport_error: bool = False,
 ) -> tuple[FailureKind, str]:
     """Classify a CLI run outcome into one of the canonical failure kinds.
 
@@ -1534,7 +1535,7 @@ def classify_failure(
     if exit_code == 4 or session_held:
         return FailureKind.TRANSIENT_ERROR, "Session held by another process."
 
-    return FailureKind.CRASH, _excerpt(
+    return (FailureKind.TRANSIENT_ERROR if transport_error else FailureKind.CRASH), _excerpt(
         event_text or diagnostics or (f"Exited with code {exit_code}" if exit_code else "Worker emitted an error event.")
     )
 

@@ -63,6 +63,7 @@ from oh_bros.contracts import (
     ModelOption,
     ModelTier,
     TaskBrief,
+    utc_now_iso,
 )
 from oh_bros.discovery.credentials import (
     capture_credential_fingerprint,
@@ -105,6 +106,7 @@ _PROBE_TIMEOUTS = {"codex": 45.0, "deepseek-harness": 15.0, "claude-code": 25.0,
 _CHANNEL_PROBE_FAILURES = frozenset({
     FailureKind.AUTH_EXPIRED, FailureKind.QUOTA_EXHAUSTED, FailureKind.RATE_LIMITED,
 })
+_PROVIDER_FAILURES = _CHANNEL_PROBE_FAILURES | {FailureKind.TRANSIENT_ERROR}
 _CREDENTIAL_RANK = {
     CredentialStatus.VERIFIED: 4, CredentialStatus.PRESENT: 3, CredentialStatus.UNKNOWN: 2,
     CredentialStatus.MISSING: 1, CredentialStatus.INVALID: 0,
@@ -872,6 +874,16 @@ class _CursorModelRejection(ModeProbeResult):
     """Local policy refused the model before any probe could test the channel or sandbox."""
 
 
+def _provider_failure(probe: ModeProbeResult) -> FailureKind | None:
+    # Old probe records also store the classified failure as the reason prefix.
+    prefix = (probe.reason or "").partition(":")[0]
+    return FailureKind(prefix) if not probe.passed and prefix in _PROVIDER_FAILURES else None
+
+
+def _has_mode_evidence(probe: ModeProbeResult) -> bool:
+    return bool(probe.sandbox_error_tag) or _provider_failure(probe) is None
+
+
 class DiscoveryEngine:
     """Discovers available agents (<200ms L0 incremental) and manages L0-L3 probes."""
 
@@ -1082,7 +1094,9 @@ class DiscoveryEngine:
             reprobe = credentials_changed and cached_same is not None and any(
                 opt.credential == CredentialStatus.VERIFIED for opt in cached_same.model_options
             )
-            modes = dict(cached_same.mode_probes) if cached_same and not version_changed and not credentials_changed else {}
+            modes = {
+                k: p for k, p in cached_same.mode_probes.items() if _has_mode_evidence(p)
+            } if cached_same and not version_changed and not credentials_changed else {}
             health = HealthLevel.ABSENT
             if binary:
                 health = HealthLevel.L2 if version or not builtin else HealthLevel.L0
@@ -1366,15 +1380,22 @@ class DiscoveryEngine:
                     else nullcontext()
                 )
                 with lock:
+                    started_at = utc_now_iso()
                     result = self._probe_mode(
                         adapter, rec, mode, probe_dir, cwd, active, env_overrides, sandbox_mode, nonce,
                     )
-                rec.mode_probes[mode.value] = result
+                # A provider outage says nothing about the last verified mode.
+                if _has_mode_evidence(result):
+                    rec.mode_probes[mode.value] = result
+                else:
+                    rec.notes.append(f"Mode '{mode.value}' not verified: {result.reason}")
                 if result.passed and result.recovered_shell_failures > 0:
                     rec.notes.append(
                         f"Mode '{mode.value}' recovered {result.recovered_shell_failures} shell err."
                     )
-                self._apply_probe_outcome(rec, rec.version or "unknown", mode.value, result)
+                self._apply_probe_outcome(rec, rec.version or "unknown", mode.value, result, started_at=started_at)
+                if _provider_failure(result) in _CHANNEL_PROBE_FAILURES:
+                    break
         finally:
             shutil.rmtree(probe_dir)
 
@@ -1512,10 +1533,12 @@ class DiscoveryEngine:
         other_failed_tool_outputs: list[str] = []
         messages: list[str] = []
         errors: list[str] = []
+        transport_error = False
         stdout: list[str] = []
         stderr: list[str] = []
 
         def drain_stdout() -> None:
+            nonlocal transport_error
             assert mp.popen.stdout is not None
             with mp.popen.stdout as stream:
                 for raw_line in stream:
@@ -1557,6 +1580,7 @@ class DiscoveryEngine:
                         elif event.kind in ("message", "final") and event.text and event.text.strip():
                             messages.append(event.text)
                         elif event.kind == "error":
+                            transport_error |= event.transport_error
                             errors.append(event.text or "Probe emitted an error event.")
 
         def drain_stderr() -> None:
@@ -1606,7 +1630,7 @@ class DiscoveryEngine:
         kind, detail = classify_failure(
             exit_code=exit_code if exit_code is not None else 1,
             stdout_text=stdout_text, stderr_text=stderr_text, tool_degraded=tool_degraded,
-            event_errors=errors, tool_outputs=effective_tool_outputs,
+            event_errors=errors, tool_outputs=effective_tool_outputs, transport_error=transport_error,
         )
         # Codex mirrors a recovered shell spawn failure onto raw stderr. Subtract those exact mirrors, but keep an
         # unexplained stderr sandbox signature fatal (no recovered tool output accounts for it).
@@ -1626,9 +1650,9 @@ class DiscoveryEngine:
                 if channel_kind in _CHANNEL_PROBE_FAILURES:
                     kind, detail = channel_kind, channel_detail
                     break
-        llm_passed = (exit_code == 0 or bool(messages)) and kind not in _CHANNEL_PROBE_FAILURES
+        llm_passed = (exit_code == 0 or bool(messages)) and kind not in _PROVIDER_FAILURES
         shell_passed = None
-        if shell_probe:
+        if shell_probe and (kind not in _PROVIDER_FAILURES or effective_sandbox_tag):
             shell_passed = not timed_out and not effective_sandbox_tag and any(
                 map(nonce_pattern.search, shell_outputs)
             )
@@ -1665,6 +1689,7 @@ class DiscoveryEngine:
             mode=mode, passed=passed, reason=reason, llm_passed=llm_passed, shell_passed=shell_passed,
             sandbox_mode=sandbox_mode, tool_degraded=tool_degraded, duration_s=round(time.monotonic() - watchdog.started_at, 2),
             recovered_shell_failures=recovered_shell_failures,
+            sandbox_error_tag=effective_sandbox_tag,
         )
 
 
@@ -1674,6 +1699,8 @@ class DiscoveryEngine:
         version: str,
         mode_name: str,
         res: ModeProbeResult,
+        *,
+        started_at: str | None = None,
     ) -> None:
         if isinstance(res, _CursorModelRejection):
             return
@@ -1712,21 +1739,20 @@ class DiscoveryEngine:
             )
 
         if passed:
-            self.breakers.record_success(mode_key)
-            for key in keys:
-                self.breakers.record_success(key)
+            recovered = [mode_key, *keys]
             if rec.default_model:
-                self.breakers.record_success(model_breaker_key(channel, rec.default_model))
+                recovered.append(model_breaker_key(channel, rec.default_model))
+            self.ledger.close_breakers_before(recovered, started_at or utc_now_iso())
             for option in active_options:
                 option.credential = CredentialStatus.VERIFIED
             rec.auth_state = AuthState.VERIFIED
         else:
-            kind = next((kind for kind in _CHANNEL_PROBE_FAILURES if reason.startswith(f"{kind.value}:")), None)
+            kind = _provider_failure(res)
             if rec.default_model and is_model_catalog_error(reason):
                 self.breakers.record_failure(
                     key=model_breaker_key(channel, rec.default_model), failure_kind=FailureKind.CRASH, reason=reason,
                 )
-            elif kind:
+            elif kind in _CHANNEL_PROBE_FAILURES:
                 if kind == FailureKind.AUTH_EXPIRED:
                     for option in active_options:
                         option.credential = CredentialStatus.INVALID

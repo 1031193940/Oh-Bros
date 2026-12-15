@@ -3116,6 +3116,17 @@ class Ledger:
                 (record.key, record.model_dump_json(), now),
             )
 
+    def close_breakers_before(self, keys: Sequence[str], started_at: str, *, half_open_only: str | None = None) -> None:
+        """Close existing breakers together, leaving newer observations untouched."""
+        with self._tx(immediate=True) as conn:
+            now = utc_now_iso()
+            conn.executemany(
+                """UPDATE circuit_breakers SET record_json = ?, updated_at = ?
+                   WHERE breaker_key = ? AND updated_at < ?
+                   AND (? OR json_extract(record_json, '$.state') = 'half_open')""",
+                [(CircuitBreakerRecord(key=k).model_dump_json(), now, k, started_at, k != half_open_only) for k in keys],
+            )
+
     def get_breaker(self, breaker_key: str) -> CircuitBreakerRecord | None:
         conn = self._connect()
         try:

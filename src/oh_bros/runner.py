@@ -92,6 +92,7 @@ from oh_bros.contracts import (
     TaskState,
     ToolBudgetObservation,
     VerificationCheckResult,
+    utc_now_iso,
 )
 from oh_bros.discovery.credentials import capture_credential_fingerprint
 from oh_bros.discovery.engine import DiscoveryEngine
@@ -4577,6 +4578,7 @@ def _run_claimed_attempt(
         cli_exit_ts: float | None = None
         watchdog: Any = None
         agent_span_start = time.monotonic()
+        inference_started_at = utc_now_iso()
         agent_span: str | None = None
         if not budget_exhausted_before_spawn:
             agent_span = phase_span("agent_exec", agent_span_start, chan_span or prior_round_span,
@@ -5730,7 +5732,8 @@ def _run_claimed_attempt(
                 event_errors=event_errors,
             )
             classify_kwargs = _supported_kwargs(
-                classify_failure, event_errors=list(event_errors), tool_outputs=tool_outputs
+                classify_failure, event_errors=list(event_errors), tool_outputs=tool_outputs,
+                transport_error=any(e.transport_error for e in events if e.kind == "error"),
             )
             failure_kind, failure_detail = classify_failure(
                 exit_code=exit_code,
@@ -6575,11 +6578,14 @@ def _run_claimed_attempt(
                 last_message_file.unlink(missing_ok=True)
             continue
         if failure_kind == FailureKind.NONE:
-            breakers.record_success(ckey)
+            recovered = [ckey, lkey]
             if not disable_shell_tools and not rc0_sandbox_degraded:
-                breakers.record_success(mkey)
-            if ledger.get_breaker(lkey) is not None:
-                breakers.record_success(lkey)
+                recovered.append(mkey)
+            account_key = account_breaker_key(agent.vendor, agent.account_fingerprint)
+            channels = {o.provider_channel for o in agent.model_options} or {agent.provider_channel}
+            if channels == {bucket_key}:
+                recovered.append(account_key)
+            ledger.close_breakers_before(recovered, inference_started_at, half_open_only=account_key)
         final_effective_risk = RiskLevel(ledger.get_effective_risk(task_id, default_risk=current_risk.value))
         persisted_ratchet_events = ledger.get_risk_ratchet(task_id)
 

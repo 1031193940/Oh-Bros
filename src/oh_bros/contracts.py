@@ -230,6 +230,7 @@ class ModeProbeResult(BaseModel):
     sandbox_mode: str = "native"  # native | worktree_unconfined
     remediation: str = ""
     recovered_shell_failures: int = 0
+    sandbox_error_tag: str | None = None
 
 
 class CredentialFingerprint(BaseModel):
@@ -588,6 +589,7 @@ class NormalizedEvent:
     output_tokens: int | None = None
     reasoning_output_tokens: int | None = None
     cost_usd: float | None = None
+    transport_error: bool = False
 
 
 ThreatModel = Literal["local_trusted_host", "shared_host", "multi_tenant_untrusted"]
