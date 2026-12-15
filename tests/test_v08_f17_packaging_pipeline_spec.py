@@ -124,8 +124,10 @@ def test_ci_workflow_linear_three_platform_dag():
     assert "if" not in per_os
     assert per_os["with"]["path"] == "dashboard-manifest.json"
     assert uploads["dashboard-bundle"]["if"] == "matrix.os == 'ubuntu-latest'"
-    assert "dashboard-bundle" in package_blob
-    assert "download-artifact" in package_blob
+    download = next(step["with"] for step in jobs["package"]["steps"] if "download-artifact" in step.get("uses", ""))
+    assert download["name"] == "dashboard-bundle"
+    # A second src/ tree under the checkout would also ship in the sdist.
+    assert download["path"].startswith("${{ runner.temp }}/")
     assert "verify-input" in package_blob
     assert "uv build" in package_blob
     assert "verify-dist" in package_blob
