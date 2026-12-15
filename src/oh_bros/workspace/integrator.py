@@ -6030,6 +6030,11 @@ def _delivery_tree(project: Path, paths: list[str], *commits: str) -> str:
                 raise _FileConflict([rel]) from exc
             if rel not in tracked_dirs or not stat.S_ISDIR(mode) or is_reparse_or_symlink(path):
                 raise _FileConflict([rel])
+            # Some Git versions allow read-tree to remove ignored files during a
+            # directory-to-file swap. Include ignored and staged additions explicitly.
+            children = _git(project, "--literal-pathspecs", "ls-files", "--cached", "--others", "-z", "--", rel)
+            if any(os.fsdecode(child) not in index for child in children.split(b"\0") if child):
+                raise _FileConflict([rel])
         elif entry.mode in ("100644", "100755"):
             try:
                 mode = path.lstat().st_mode

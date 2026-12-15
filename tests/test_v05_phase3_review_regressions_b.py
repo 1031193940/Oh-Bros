@@ -2197,7 +2197,7 @@ def test_r3_rt4_legacy_checkpoint_tightened_must_pass_rejects_nonzero_exit_proof
     assert rejected.interrupt is not None and rejected.interrupt.reason == "delivery_gate_unmet"
     assert "exit_code==0" in rejected.interrupt.detail
 
-    # Once `strict_gate` has BOTH passed=True AND exit_code=0, legacy checkpoint verifies cleanly.
+    # Zero exit is necessary, but a legacy row still cannot attest to the original commands.
     checkpoint.write_text(legacy_cp_text, encoding="utf-8")
     with db._tx(immediate=True) as conn:
         conn.execute(
@@ -2212,6 +2212,11 @@ def test_r3_rt4_legacy_checkpoint_tightened_must_pass_rejects_nonzero_exit_proof
                 run_id,
             ),
         )
+    stale = runtime.resume_run(run_id, ledger=db, paths=paths)
+    assert not stale.batch_verified and stale.interrupt is not None
+    assert "fresh full verification" in stale.interrupt.detail
+    checkpoint.write_text(legacy_cp_text, encoding="utf-8")
+    assert harness.integrator.integrate_batch(run_id, ledger=db, paths=paths).verification_passed
     accepted = runtime.resume_run(run_id, ledger=db, paths=paths)
     assert accepted.status == "completed_ready_for_apply" and accepted.batch_verified is True
 

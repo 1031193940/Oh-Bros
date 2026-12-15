@@ -86,6 +86,11 @@ def test_apply_and_rollback_file_to_directory(tmp_path, monkeypatch):
         with pytest.raises((RuntimeError, ValueError)):
             move(tip, base)
         assert local.read_text() == "operator data" and _git(env.repo, "rev-parse", "HEAD") == tip
+    _git(env.repo, "add", "-f", "entry/local")
+    with pytest.raises((RuntimeError, ValueError)):
+        move(tip, base)
+    assert _git(env.repo, "show", ":entry/local") == local.read_text() == "operator data"
+    assert _git(env.repo, "rev-parse", "HEAD") == tip
 
 
 @pytest.mark.parametrize("event", ["commit", "switch-branch"])
