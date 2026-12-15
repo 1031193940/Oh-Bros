@@ -430,7 +430,9 @@ def build_parser() -> argparse.ArgumentParser:
     # apply / rollback
     p_app = sub.add_parser("apply", help="Safely apply integrated run changes after user confirmation.")
     p_app.add_argument("run_id")
-    p_app.add_argument("--mode", choices=["branch", "patch", "apply"], default="branch")
+    p_app.add_argument("--mode", choices=["preview", "branch", "patch", "apply"], default="branch")
+    p_app.add_argument("--expected-state-id", help="Integration state ID returned by --mode preview.")
+    p_app.add_argument("--expected-spec-digest", help="Spec digest returned by --mode preview.")
     p_app.add_argument("--override-reason", default="", help="Audited reason to waive missing/stale proof or review.")
     p_app.add_argument(
         "--mark-applied",
@@ -638,11 +640,19 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"  {label:<24} {f'{ratio:.2%}' if ratio is not None else 'unknown'}")
                 print("Token KPIs")
                 print(f"  Verified code deliveries  {tokens['unique_successful_deliveries']}")
+                if tokens.get("branch_ready_runs", 0) > 0:
+                    print(f"  Branch-ready runs         {tokens['branch_ready_runs']}")
                 print(f"  Accepted reports          {tokens['read_only_accepted_reports']}")
+                completed = tokens.get("read_only_completed_reports")
+                if completed is not None and completed != tokens["read_only_accepted_reports"]:
+                    print(f"  Completed reports         {completed}")
                 print(f"  Known token lower bound   {tokens['known_lower_bound_tokens']}")
                 for label, key in (("Agent-only per delivery", "agent_only_kpi"), ("End-to-end per delivery", "end_to_end_kpi")):
                     value = tokens[key]
-                    print(f"  {label:<24} {f'{value:.2f}' if value is not None else 'unknown'}")
+                    display = f"{value:.2f}" if value is not None else "unknown"
+                    if key == "end_to_end_kpi" and value is None and tokens.get("host_usage_status") == "unavailable":
+                        display = "unknown (host usage unavailable)"
+                    print(f"  {label:<24} {display}")
             if report["promotion_alerts"]:
                 print("\nPromotion alerts (advisory only)")
                 print("COUNT  PATTERN  REPOSITORY  SUMMARY")
@@ -669,31 +679,48 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(data, indent=2, ensure_ascii=False))
         return 0
 
-    if args.command == "apply":
+    if args.command in ("apply", "rollback"):
+        import sqlite3
+
         from oh_bros.storage.sqlite_ledger import Ledger
-        from oh_bros.workspace.integrator import apply_run_to_main
+        from oh_bros.workspace import integrator
 
         paths = resolve_paths()
-        ledger = Ledger(paths.db_path)
-        res = apply_run_to_main(
-            args.run_id,
-            mode=args.mode,
-            ledger=ledger,
-            paths=paths,
-            override_reason=args.override_reason,
-            mark_applied=bool(getattr(args, "mark_applied", False)),
-        )
-        print(json.dumps(res, indent=2, ensure_ascii=False))
-        return 0 if res.get("ok") else 1
+        preview = args.command == "apply" and args.mode == "preview"
+        try:
+            if preview:
+                # Ledger.__init__ creates/migrates the DB. Even a missing-run preview must be read-only.
+                class PreviewLedger(Ledger):
+                    def __init__(self, db_path: Path) -> None:
+                        self.db_path = db_path
 
-    if args.command == "rollback":
-        from oh_bros.storage.sqlite_ledger import Ledger
-        from oh_bros.workspace.integrator import rollback_run
+                    def _connect(self) -> sqlite3.Connection:
+                        conn = sqlite3.connect(f"{self.db_path.resolve().as_uri()}?mode=ro", uri=True, isolation_level=None)
+                        conn.row_factory = sqlite3.Row
+                        return conn
 
-        paths = resolve_paths()
-        ledger = Ledger(paths.db_path)
-        res = rollback_run(args.run_id, ledger=ledger, paths=paths)
-        print(json.dumps(res, indent=2, ensure_ascii=False))
+                if not paths.db_path.is_file():
+                    raise KeyError(f"Run '{args.run_id}' not found")
+                res = integrator.preview_apply_run(args.run_id, ledger=PreviewLedger(paths.db_path), paths=paths)
+            elif args.command == "rollback":
+                res = integrator.rollback_run(args.run_id, ledger=Ledger(paths.db_path), paths=paths)
+            else:
+                res = integrator.apply_run_to_main(
+                    args.run_id, mode=args.mode, ledger=Ledger(paths.db_path), paths=paths,
+                    override_reason=args.override_reason, mark_applied=args.mark_applied,
+                    expected_state_id=args.expected_state_id, expected_spec_digest=args.expected_spec_digest,
+                    require_preview_binding=args.expected_state_id is not None or args.expected_spec_digest is not None,
+                )
+        except KeyError as exc:
+            _cli_error("not_found", exc)
+            return 1
+        if preview and not args.as_json and res.get("ok"):
+            for field in ("state_id", "spec_digest", "workspace_clean", "allowed", "blocking_reasons"):
+                print(f"{field}: {res.get(field)}")
+            print(f"changed_files: {len(res['changed_files'])}")
+            print(f"diff_stat: {res['diff_stat']}")
+        else:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
         return 0 if res.get("ok") else 1
 
     if args.command == "calibrate":

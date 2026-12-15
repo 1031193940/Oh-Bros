@@ -21,7 +21,6 @@ from subprocess import SubprocessError
 from typing import Any
 from uuid import uuid4
 
-from oh_bros.quality.blind_review import _collect_all_checks_and_frozen
 from oh_bros.runtime_primitives import _budget_violations, _expand_dependency_ancestors, _file_mutex
 from oh_bros.workspace import snapshot_evidence
 from oh_bros.workspace.snapshot_evidence import (
@@ -31,7 +30,9 @@ from oh_bros.workspace.snapshot_evidence import (
 from oh_bros.contracts import AcceptanceCriterion, AccessMode, FailureKind, ObservedReport, RiskLevel, TaskBrief, TaskState
 from oh_bros.paths import OhBrosPaths, resolve_worktree_root
 from oh_bros.quality.baseline import baseline_cache_key, baseline_identity, compute_frozen_dir_digest, effective_allowlist_env, ensure_baseline
-from oh_bros.quality.verifier import detect_test_tampering, freeze_test_paths, resolve_freeze_dir, verify_with_frozen_overlay
+from oh_bros.quality.verifier import (
+    detect_test_tampering, freeze_test_paths, merge_effective_checks, resolve_freeze_dir, verify_with_frozen_overlay,
+)
 from oh_bros.routing.ratchet import evaluate_diff_ast_ratchet, evaluate_runtime_ratchet, persist_ratchet_events
 from oh_bros.storage.artifacts import write_bytes_atomic, write_text_atomic
 from oh_bros.storage.sqlite_ledger import Ledger
@@ -1809,6 +1810,15 @@ def cleanup_native_read_workspace(task: dict, run: dict, paths: OhBrosPaths) -> 
     ))
 
 
+def _native_checks_and_frozen(brief: TaskBrief, contract: ProjectContract) -> tuple[list[AcceptanceCriterion], list[str]]:
+    checks, inherited = merge_effective_checks(
+        brief.acceptance_criteria, contract, scope_paths=brief.write_scope,
+        include_project_checks=brief.access == AccessMode.WRITE,
+        allow_frozen_path_updates=brief.allow_frozen_path_updates,
+    )
+    return checks, list(dict.fromkeys([*brief.frozen_paths, *inherited]))
+
+
 def prepare_native_write_workspace(task_row: dict, run_row: dict, brief: TaskBrief, *,
                                    ledger: Ledger, paths: OhBrosPaths) -> dict:
     run_id, tid = task_row["run_id"], task_row["task_id"]
@@ -1913,10 +1923,13 @@ def prepare_native_write_workspace(task_row: dict, run_row: dict, brief: TaskBri
                 contract=contract,
                 excludes=snapshot_excludes,
             )
-        checks, patterns = _collect_all_checks_and_frozen(brief, contract)
+        checks, patterns = _native_checks_and_frozen(brief, contract)
         ws.allowed_reparse_targets.update(hydration.allowed_reparse_targets)
         with _file_mutex(paths.data_dir / "workspace_locks" / f"freeze-{run_id}.sqlite"):
-            freeze_dir = freeze_test_paths(source_root=work, run_dir=run_dir, frozen_paths=patterns, base_commit=ws.base_commit)
+            freeze_dir = freeze_test_paths(
+                source_root=work, run_dir=run_dir, frozen_paths=patterns, base_commit=ws.base_commit,
+                allow_frozen_path_updates=brief.allow_frozen_path_updates,
+            )
         if contract.verification.baseline_required:
             ensure_baseline(ledger=ledger, project_root=project, base_commit=base, baseline_cwd=work,
                             checks=checks, contract=contract, extra_env=hydration.extra_env,
@@ -2235,10 +2248,11 @@ def _refresh_git_native_worktree_from_integration(
             post_refresh_extra_files - pre_extra_post_co,
             copied_env_files=hydration.copied_env_files,
         )
-        checks, patterns = _collect_all_checks_and_frozen(brief, contract)
+        checks, patterns = _native_checks_and_frozen(brief, contract)
         with _file_mutex(paths.data_dir / "workspace_locks" / f"freeze-{run_id}.sqlite"):
             freeze_dir = freeze_test_paths(
-                source_root=work, run_dir=run_dir, frozen_paths=patterns, base_commit=target_tip
+                source_root=work, run_dir=run_dir, frozen_paths=patterns, base_commit=target_tip,
+                allow_frozen_path_updates=brief.allow_frozen_path_updates,
             )
         if contract.verification.baseline_required and checks:
             frozen_digest = compute_frozen_dir_digest(freeze_dir)
@@ -2701,7 +2715,7 @@ def _refresh_native_worktree_from_integration_locked(
             f"Native non-Git worktree '{work}' has local edits; refusing to overwrite.",
         )
 
-    checks, patterns = _collect_all_checks_and_frozen(brief, contract)
+    checks, patterns = _native_checks_and_frozen(brief, contract)
     old_base_key = (
         baseline_identity(current_baseline, None)[0]
         if (contract.verification.baseline_required and checks)
@@ -2787,7 +2801,8 @@ def _refresh_native_worktree_from_integration_locked(
 
         with _file_mutex(paths.data_dir / "workspace_locks" / f"freeze-{run_id}.sqlite"):
             freeze_dir = freeze_test_paths(
-                source_root=work, run_dir=run_dir, frozen_paths=patterns, base_commit=None
+                source_root=work, run_dir=run_dir, frozen_paths=patterns, base_commit=None,
+                allow_frozen_path_updates=brief.allow_frozen_path_updates,
             )
         if contract.verification.baseline_required and checks:
             frozen_digest = compute_frozen_dir_digest(freeze_dir)
@@ -3223,7 +3238,7 @@ def verify_native_write_submission(task_row: dict, run_row: dict, brief: TaskBri
     claimed_state = TaskState.SUCCEEDED if claimed_succeeded else TaskState.FAILED
     try:
         contract = load_project_contract(project)
-        checks, patterns = _collect_all_checks_and_frozen(brief, contract)
+        checks, patterns = _native_checks_and_frozen(brief, contract)
         if not task_row["prompt_path"]:
             # Imported ready_task rows have no preparation receipt. Project-wide checks on those
             # rows still run at integration; a task-specific executable AC requires isolated evidence.
@@ -3352,9 +3367,14 @@ def verify_native_write_submission(task_row: dict, run_row: dict, brief: TaskBri
                     changes.scope_violations = sorted(set(changes.scope_violations) | set(hydrated_unrestorable))
             return changes, untouched_hydrated, sorted(set(hydrated_unrestorable))
 
-        freeze_dir = resolve_freeze_dir(run_dir, base_commit=ws.base_commit, frozen_paths=patterns)
+        freeze_dir = resolve_freeze_dir(
+            run_dir, base_commit=ws.base_commit, frozen_paths=patterns,
+            allow_frozen_path_updates=brief.allow_frozen_path_updates,
+        )
         before, _, hydrated_unrestorable_violations = observe(check_hydrated_baseline=True)
-        tampered = detect_test_tampering(work_dir=work, freeze_dir=freeze_dir)
+        tampered = detect_test_tampering(
+            work_dir=work, freeze_dir=freeze_dir, allow_frozen_path_updates=brief.allow_frozen_path_updates,
+        )
         if (files_touched and not (before.diff_files or before.untracked_files or before.reparse_violations
                                   or before.head_moved or before.scope_violations or tampered)):
             claimed_paths = {Path(p).as_posix() for p in files_touched}
@@ -3521,6 +3541,7 @@ def verify_native_write_submission(task_row: dict, run_row: dict, brief: TaskBri
             checks=checks,
             contract=contract,
             freeze_dir=freeze_dir,
+            allow_frozen_path_updates=brief.allow_frozen_path_updates,
             baseline_map=baseline_map,
             extra_env=extra_env,
             base_commit=base,

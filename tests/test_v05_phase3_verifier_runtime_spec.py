@@ -411,7 +411,7 @@ def test_runtime_waves_and_checkpoint(repo, tmp_path, scenario):
     assert isinstance(state, DagRunState) and not state.applied_to_main and not (repo / "first.txt").exists()
     assert state.status in json.dumps(json.loads(checkpoint.read_bytes()))
     if scenario in {"finish", "restart"}:
-        assert state.status == "completed_ready_for_apply" and state.batch_verified and state.wall_clock_s > 0
+        assert state.status == "completed_needs_review" and state.batch_verified and state.wall_clock_s > 0
         assert 0 <= state.dead_air_ratio < 0.05 and calls[0] == "first" and sorted(calls) == ["first", "left", "right"]
         hook.assert_called_once()
         assert all(r["integrated"] for r in db.list_tasks(RUN) if r["role"] == "implement")

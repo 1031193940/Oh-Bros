@@ -9,6 +9,7 @@ workspace: applying a completed run always requires an explicit operator action.
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -26,8 +27,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from threading import RLock, Thread
-from time import perf_counter
+from threading import Event, RLock, Thread
+from time import monotonic, perf_counter
 from typing import Any, Literal, overload
 
 from pydantic import BaseModel, Field, ValidationError
@@ -64,9 +65,11 @@ from oh_bros.workspace.integrator import (
     _DEFERRED_MARKER,
     IntegrationOutcome,
     _collect_integration_checks,
+    _evaluate_release_gate,
     _git,
     _integrated_changed_files,
     _integrated_write_tasks,
+    _integration_frozen_updates,
     _integration_state_id,
     _read_verification_failure_marker,
     _verification_deferred,
@@ -231,6 +234,11 @@ _RISK_RANK: dict[RiskLevel, int] = {
     RiskLevel.CRITICAL: 3,
 }
 _FAILURE_PEER_GRACE_S = 0.75
+_WAVE_JOIN_S = 0.75
+_REVIEW_BLOCKERS = frozenset({
+    "missing_independent_review", "review_pending",
+    "insufficient_independent_reviews", "non_passing_review_verdict",
+})
 _GIT_UNTRACKED_SCRATCH_DIRS = frozenset(
     {
         ".venv",
@@ -274,7 +282,8 @@ class DagRunState(BaseModel):
     """Persisted runtime state for one DAG run (`runtime_state.json`)."""
 
     run_id: str
-    status: Literal["running", "completed_ready_for_apply", "interrupted_one_way_door", "failed"]
+    status: Literal["running", "completed_ready_for_apply", "completed_needs_review", "interrupted_one_way_door", "failed"]
+    next_step: str | None = None
     completed_tasks: list[str] = Field(default_factory=list)
     merged_tasks: list[str] = Field(default_factory=list)
     review_tasks: list[str] = Field(default_factory=list)
@@ -2848,7 +2857,7 @@ class AutonomousDagRuntime:
 
         initial_rows = ledger.list_tasks(plan.run_id)
 
-        if state.status == "completed_ready_for_apply":
+        if state.status in ("completed_ready_for_apply", "completed_needs_review"):
             order = self._ordered_slices(plan)
             has_write_tasks = self._plan_has_write_tasks(plan)
             if not order:
@@ -2944,11 +2953,17 @@ class AutonomousDagRuntime:
                             ),
                             proof_meta=preserved_proof_meta or None,
                         )
+                if has_write_tasks:
+                    return self._finish_verified(
+                        state, plan, persisted_task_map, paths, clock, ledger, prior_proof_meta,
+                        verified_checkpoint=None,
+                    )
                 return state
             # At least one mapped task was reset out of `accepted` (e.g. prepared/running/needs_decision):
             # invalidate stale completion and fall through to resume/re-evaluate.
             state.batch_verified = False
             state.status = "running"
+            state.next_step = None
             state.interrupt = None
 
         # An open One-Way-Door or failure requires an explicit human decision unless resolved in ledger/live proof.
@@ -2997,20 +3012,10 @@ class AutonomousDagRuntime:
                         self._sync_completed(
                             plan, resolved_map, state, ledger, prefetched_rows=initial_rows
                         )
-                        state.status = "completed_ready_for_apply"
-                        state.interrupt = None
-                        state.batch_verified = True
-                        state.applied_to_main = False
-                        self._stamp_and_save(
-                            state,
-                            plan,
-                            resolved_map,
-                            paths,
-                            clock,
-                            proof_meta=proof_meta,
+                        return self._finish_verified(
+                            state, plan, resolved_map, paths, clock, ledger, proof_meta,
                             verified_checkpoint=verified_cp,
                         )
-                        return state
             state.status = "running"
             state.interrupt = None
             state.batch_verified = False
@@ -3590,7 +3595,6 @@ class AutonomousDagRuntime:
         order = [slice_id for slice_id, _ in self._ordered_slices(plan)]
         dependencies = self._dependencies(plan)
         contract_paths = plan.stage0_contract.contract_paths if plan.stage0_contract is not None else ()
-        executor = executor_fn or (lambda task_id: self._default_executor(task_id, paths))
         workers = max(1, int(max_workers))
         has_write_tasks = self._plan_has_write_tasks(plan)
 
@@ -3921,11 +3925,14 @@ class AutonomousDagRuntime:
                 progressed = True
 
             if to_execute:
+                cancel_event = Event()
+                executor = executor_fn or (lambda task_id: self._default_executor(task_id, paths, cancel_event))
                 wave_results, wave_rows, wave_interrupt = self._run_wave_bounded(
                     to_execute,
                     task_map,
                     executor,
                     workers,
+                    cancel_event=cancel_event,
                     ledger=ledger,
                     contract_paths=contract_paths,
                     run_id=run_id,
@@ -4209,7 +4216,52 @@ class AutonomousDagRuntime:
                     },
                 ),
             )
-        state.status = "completed_ready_for_apply"
+        return self._finish_verified(
+            state, plan, task_map, paths, clock, ledger, proof_meta,
+            verified_checkpoint=verified_checkpoint,
+        )
+
+    def _finish_verified(
+        self,
+        state: DagRunState,
+        plan: PartitionPlan,
+        task_map: Mapping[str, str],
+        paths: OhBrosPaths,
+        clock: _RuntimeClock,
+        ledger: Ledger,
+        proof_meta: Mapping[str, Any],
+        *,
+        verified_checkpoint: Path | None,
+    ) -> DagRunState:
+        """A valid batch proof may still need a current independent review."""
+        previous = state.status, state.next_step
+        state.next_step = None
+        if self._plan_has_write_tasks(plan):
+            phase = clock.mark()
+            run = ledger.get_run(plan.run_id)
+            if run is None:
+                raise ValueError(f"Missing run for release gate: {plan.run_id}")
+            decision = _evaluate_release_gate(run, paths.runs_dir / plan.run_id, ledger)["release_gate"]
+            clock.add(phase)
+            if not decision["allowed"]:
+                reasons = decision["blocking_reasons"]
+                if not reasons or not _REVIEW_BLOCKERS.issuperset(reasons):
+                    return self._interrupt(
+                        state, plan, task_map, paths, clock,
+                        OneWayDoorInterrupt(
+                            reason="delivery_gate_unmet",
+                            detail=f"Release gate blocked: {', '.join(reasons)}",
+                            escalation_payload={"blocking_reasons": reasons},
+                        ),
+                        proof_meta=proof_meta,
+                    )
+                state.next_step = (
+                    "Obtain passing cross-family blind review before oh-bros apply --mode apply. "
+                    f"Release gate blockers: {', '.join(reasons)}."
+                )
+        state.status = "completed_needs_review" if state.next_step else "completed_ready_for_apply"
+        if previous == (state.status, state.next_step):
+            return state
         state.batch_verified = True
         state.interrupt = None
         state.applied_to_main = False
@@ -4225,10 +4277,12 @@ class AutonomousDagRuntime:
         return state
 
     @staticmethod
-    def _default_executor(task_id: str, paths: OhBrosPaths) -> TaskExecutionResult:
-        from oh_bros.runner import execute_task
+    def _default_executor(task_id: str, paths: OhBrosPaths, cancel_event: Event) -> TaskExecutionResult:
+        from oh_bros.runner import _supported_kwargs, execute_task
 
-        return execute_task(task_id, paths=paths)
+        if cancel_event.is_set():
+            raise RuntimeError("DAG wave cancelled before execution")
+        return execute_task(task_id, paths=paths, **_supported_kwargs(execute_task, cancel_event=cancel_event))
 
     @staticmethod
     def _is_accepted(row: Mapping[str, Any] | None) -> bool:
@@ -4693,6 +4747,44 @@ class AutonomousDagRuntime:
             return None
         return min(candidates, key=lambda item: _INTERRUPT_PRIORITY.get(item.reason, 99))
 
+    @staticmethod
+    def _interrupt_wave_attempts(ledger: Ledger, attempts: Mapping[str, tuple[str, int]]) -> None:
+        """Fence only this wave's attempts. Runner heartbeats stop the process tree on lease loss."""
+        if not attempts:
+            return
+        with ledger._tx(immediate=True) as conn:
+            for tid, (rid, attempt) in attempts.items():
+                row = conn.execute(
+                    "SELECT state, attempt FROM tasks WHERE run_id=? AND task_id=?", (rid, tid)
+                ).fetchone()
+                if row is None or row["attempt"] > attempt:
+                    continue
+                if row["state"] not in (
+                    TaskState.PREPARED.value, TaskState.QUEUED.value,
+                    TaskState.RUNNING.value, TaskState.INTERRUPTED.value,
+                ):
+                    continue
+                # A runner PID is the host process (shared across tasks), never a kill target.
+                if conn.execute(
+                    "SELECT 1 FROM leases WHERE task_id=? AND attempt=? AND pid<>?",
+                    (tid, attempt, os.getpid()),
+                ).fetchone():
+                    continue
+                if row["attempt"] == attempt:
+                    conn.execute(
+                        "UPDATE tasks SET state='interrupted', revision=revision+1, updated_at=? "
+                        "WHERE task_id=? AND attempt=? AND state='running'",
+                        (utc_now_iso(), tid, attempt),
+                    )
+                    conn.execute("DELETE FROM leases WHERE task_id=? AND attempt=?", (tid, attempt))
+                conn.execute("DELETE FROM lease_queue WHERE task_id=? AND pid=?", (tid, os.getpid()))
+                # The initial queue_wait span precedes the claim and has no attempt number.
+                conn.execute(
+                    "UPDATE execution_spans SET end_s=max(start_s, ?), outcome='interrupted' "
+                    "WHERE run_id=? AND task_id=? AND (attempt=? OR attempt IS NULL) AND end_s IS NULL",
+                    (monotonic(), rid, tid, attempt),
+                )
+
     @classmethod
     def _run_wave_bounded(
         cls,
@@ -4703,12 +4795,20 @@ class AutonomousDagRuntime:
         *,
         ledger: Ledger,
         contract_paths: Sequence[str],
+        cancel_event: Event | None = None,
         run_id: str | None = None,
         clock: _RuntimeClock | None = None,
         on_task_complete: Callable[[], None] | None = None,
     ) -> tuple[dict[str, TaskExecutionResult], dict[str, dict[str, Any]], OneWayDoorInterrupt | None]:
         """Dispatch at most `max_workers` daemon workers concurrently and halt cleanly on One-Way-Door/failure."""
         workers = max(1, min(max_workers, len(ready)))
+        cancellation = cancel_event if cancel_event is not None else Event()
+        attempts: dict[str, tuple[str, int]] = {}
+        try:
+            accepts_cancel = "cancel_event" in inspect.signature(executor).parameters
+        except (ValueError, TypeError):
+            accepts_cancel = False
+        worker_kwargs: dict[str, Any] = {"cancel_event": cancellation} if accepts_cancel else {}
         pending = deque(ready)
         order_index = {sid: idx for idx, sid in enumerate(ready)}
         in_flight: dict[Future[TaskExecutionResult], str] = {}
@@ -4725,6 +4825,13 @@ class AutonomousDagRuntime:
 
         work_queue: queue.SimpleQueue[tuple[Future[TaskExecutionResult], str] | None] = queue.SimpleQueue()
 
+        def _cancel_queued() -> None:
+            pending.clear()
+            for future, sid in list(in_flight.items()):
+                if future.cancel():
+                    del in_flight[future]
+                    attempts.pop(task_map[sid], None)
+
         def _worker_loop() -> None:
             while True:
                 item = work_queue.get()
@@ -4734,7 +4841,9 @@ class AutonomousDagRuntime:
                 if not fut.set_running_or_notify_cancel():
                     continue
                 try:
-                    value = executor(tid)
+                    if cancellation.is_set():
+                        raise RuntimeError("DAG wave cancelled before execution")
+                    value = executor(tid, **worker_kwargs)
                 except BaseException as exc:
                     fut.set_exception(exc)
                 else:
@@ -4744,17 +4853,22 @@ class AutonomousDagRuntime:
             Thread(target=_worker_loop, name=f"oh-bros-dag-worker-{idx}", daemon=True)
             for idx in range(workers)
         ]
-        for worker_thread in threads:
-            worker_thread.start()
-
         try:
             try:
+                for worker_thread in threads:
+                    worker_thread.start()
                 while in_flight or (pending and not stop_dispatch):
                     while not stop_dispatch and pending and len(in_flight) < workers:
                         sid = pending.popleft()
+                        tid = task_map[sid]
+                        initial = ledger.get_task(tid)
+                        if initial and initial["state"] != TaskState.RUNNING.value and (
+                            not run_id or initial["run_id"] == run_id
+                        ):
+                            attempts[tid] = (initial["run_id"], int(initial["attempt"]) + 1)
                         fut: Future[TaskExecutionResult] = Future()
                         in_flight[fut] = sid
-                        work_queue.put((fut, task_map[sid]))
+                        work_queue.put((fut, tid))
                     if not in_flight:
                         break
                     wait_timeout: float | None = None
@@ -4763,10 +4877,7 @@ class AutonomousDagRuntime:
                     done, _ = wait(in_flight, timeout=wait_timeout, return_when=FIRST_COMPLETED)
                     if not done:
                         # Grace window expired while a peer remains stalled after an earlier failure.
-                        pending.clear()
-                        for pending_fut in list(in_flight):
-                            if pending_fut.cancel():
-                                in_flight.pop(pending_fut, None)
+                        _cancel_queued()
                         break
 
                     completed_cleanly = False
@@ -4781,10 +4892,7 @@ class AutonomousDagRuntime:
                             errors.append((idx, tid, exc))
                             stop_dispatch = True
                             newly_failed = True
-                            pending.clear()
-                            for pending_fut in list(in_flight):
-                                if pending_fut.cancel():
-                                    in_flight.pop(pending_fut, None)
+                            _cancel_queued()
                             continue
 
                         row = ledger.get_task(tid) or {}
@@ -4866,10 +4974,7 @@ class AutonomousDagRuntime:
                             )
                             stop_dispatch = True
                             immediate_owd = True
-                            pending.clear()
-                            for pending_fut in list(in_flight):
-                                if pending_fut.cancel():
-                                    in_flight.pop(pending_fut, None)
+                            _cancel_queued()
                             continue
 
                         if row_state == TaskState.NEEDS_DECISION.value or row_claimed_status == "needs_decision":
@@ -4893,10 +4998,7 @@ class AutonomousDagRuntime:
                             )
                             stop_dispatch = True
                             immediate_owd = True
-                            pending.clear()
-                            for pending_fut in list(in_flight):
-                                if pending_fut.cancel():
-                                    in_flight.pop(pending_fut, None)
+                            _cancel_queued()
                             continue
 
                         if row_attempt is not None and (
@@ -4924,10 +5026,7 @@ class AutonomousDagRuntime:
                             )
                             stop_dispatch = True
                             immediate_owd = True
-                            pending.clear()
-                            for pending_fut in list(in_flight):
-                                if pending_fut.cancel():
-                                    in_flight.pop(pending_fut, None)
+                            _cancel_queued()
                             continue
 
                         persisted_owd = cls._inspect_persisted_row_interrupt(
@@ -4995,28 +5094,18 @@ class AutonomousDagRuntime:
                             interrupts.append((idx, best_task_owd))
                             stop_dispatch = True
                             immediate_owd = True
-                            pending.clear()
-                            for pending_fut in list(in_flight):
-                                if pending_fut.cancel():
-                                    in_flight.pop(pending_fut, None)
+                            _cancel_queued()
                         elif res_state != TaskState.SUCCEEDED:
                             non_succeeded.append((idx, tid, f"Task finished in state {res_state!r}."))
                             stop_dispatch = True
                             newly_failed = True
-                            pending.clear()
-                            for pending_fut in list(in_flight):
-                                if pending_fut.cancel():
-                                    in_flight.pop(pending_fut, None)
+                            _cancel_queued()
                         else:
+                            attempts.pop(tid, None)
                             completed_cleanly = True
 
                     if immediate_owd:
-                        # Cancel unstarted futures and exit without waiting on stalled peers so
-                        # One-Way-Door decisions reach the operator immediately.
-                        pending.clear()
-                        for pending_fut in list(in_flight):
-                            if pending_fut.cancel():
-                                in_flight.pop(pending_fut, None)
+                        # Stop dispatch immediately. The shared finally block drains started peers.
                         break
 
                     if newly_failed:
@@ -5048,19 +5137,8 @@ class AutonomousDagRuntime:
                         # save (zero dead air); only reset `wave_mark` after the save when no worker runs.
                         if clock is not None and not in_flight:
                             wave_mark = clock.mark()
-            except BaseException as orig_exc:
-                stop_dispatch = True
-                pending.clear()
-                for pending_fut in list(in_flight):
-                    if pending_fut.cancel():
-                        in_flight.pop(pending_fut, None)
-                if in_flight:
-                    try:
-                        settled, _ = wait(in_flight, timeout=min(0.5, _FAILURE_PEER_GRACE_S))
-                    except BaseException:
-                        settled = set()
-                    for settled_fut in settled:
-                        in_flight.pop(settled_fut, None)
+            except BaseException:
+                cancellation.set()
                 if clock is not None:
                     clock.add(wave_mark)
                     wave_mark = clock.mark()
@@ -5069,14 +5147,25 @@ class AutonomousDagRuntime:
                         on_task_complete()
                     except BaseException:
                         pass
-                raise orig_exc
+                raise
         finally:
-            detach_workers = bool(in_flight)
+            if interrupts or errors or non_succeeded or in_flight:
+                cancellation.set()
+            _cancel_queued()
             for _ in threads:
                 work_queue.put(None)
-            if not detach_workers:
+            try:
+                # Revoking the fence first lets lease-aware workers stop during the join.
+                if cancellation.is_set() and in_flight:
+                    cls._interrupt_wave_attempts(ledger, attempts)
+                deadline = monotonic() + _WAVE_JOIN_S
                 for worker_thread in threads:
-                    worker_thread.join()
+                    if worker_thread.is_alive():
+                        worker_thread.join(timeout=max(0.0, deadline - monotonic()))
+            finally:
+                # Catch claims and spans opened concurrently with cancellation.
+                if cancellation.is_set():
+                    cls._interrupt_wave_attempts(ledger, attempts)
             if clock is not None:
                 clock.add(wave_mark)
 
@@ -5259,7 +5348,10 @@ class AutonomousDagRuntime:
             )
         except ValueError as exc:
             return False, stale_meta, f"integration check conflict: {exc}"
-        effective_spec_digest = compute_effective_spec_digest(effective_checks, merged_frozen)
+        effective_spec_digest = compute_effective_spec_digest(
+            effective_checks, merged_frozen,
+            allowed_updates=_integration_frozen_updates(integrated_writers, changed_files),
+        )
 
         proof_file = run_dir / "integration" / "proof.json"
         proof_doc = None
@@ -5398,6 +5490,7 @@ class AutonomousDagRuntime:
         proof_meta: Mapping[str, Any] | None = None,
     ) -> DagRunState:
         state.status = "interrupted_one_way_door"
+        state.next_step = None
         state.interrupt = interrupt
         state.batch_verified = False
         state.applied_to_main = False

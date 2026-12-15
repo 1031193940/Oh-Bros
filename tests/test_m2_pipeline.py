@@ -17,7 +17,7 @@ from oh_bros.adapters.deepseek_harness import (
     generate_dsh_overlay,
     infer_model_family,
 )
-from oh_bros.contracts import AcceptanceCriterion
+from oh_bros.contracts import AcceptanceCriterion, TaskBrief
 from oh_bros.paths import OhBrosPaths
 from oh_bros.quality.baseline import (
     baseline_cache_key,
@@ -248,7 +248,7 @@ print("## Status\\ndone\\n## Summary\\nTests are green now!")
     )
     _setup_mock_env(tmp_path, monkeypatch, cheater, "mock-cheater", "fam_a")
 
-    prep_cheat = json.loads(
+    rejected = json.loads(
         mcp_server.oh_bros_prepare(
             run_id="r-tamper",
             request_id="req-cheat",
@@ -258,6 +258,18 @@ print("## Status\\ndone\\n## Summary\\nTests are green now!")
             agent="mock-cheater",
             write_scope=["src/math_mod.py", "tests/test_math.py"],
         )
+    )
+    assert rejected["error"] == "frozen_path_scope_conflict"
+    assert rejected["conflicting_paths"] == ["tests/test_math.py"]
+
+    # Simulate a legacy task admitted before the prepare guard. Scope repair must
+    # leave the modified test in place for the frozen overlay to detect.
+    from oh_bros.paths import resolve_paths
+
+    prep_cheat, _ = Ledger(resolve_paths().db_path).prepare_task(
+        run_id="r-tamper", request_id="req-cheat", project_root=str(repo),
+        agent_id="mock-cheater", family="fam_a", model=None, effort=None,
+        brief=TaskBrief(goal="Fix add()", access="write", write_scope=["src/math_mod.py", "tests/test_math.py"]),
     )
     res_cheat = execute_task(prep_cheat["task_id"])
     assert res_cheat.state.value == "failed"

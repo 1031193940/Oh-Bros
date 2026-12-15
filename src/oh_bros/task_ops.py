@@ -26,14 +26,14 @@ from pydantic import StrictInt, ValidationError
 from oh_bros import native_verify
 from oh_bros.check_rules import compute_ready_task_ids
 from oh_bros.contracts import (
-    TOOL_BUDGET_FIELDS, AccessMode, AcceptanceCriterion, AgentRecord, CredentialStatus, DecisionKind, FailureKind, ModeProbeResult, ModelOption, ModelTier, RiskLevel,
+    TOOL_BUDGET_FIELDS, AccessMode, AcceptanceCriterion, AgentRecord, CredentialStatus, DecisionKind, ExecutorKind, FailureKind, ModeProbeResult, ModelOption, ModelTier, RiskLevel,
     TaskBrief, TaskRole, TaskState,
 )
 from oh_bros.discovery.engine import DiscoveryEngine, quick_credential_cache_digest
 from oh_bros.native_verify import prepare_native_read_workspace, prepare_native_write_workspace, verify_native_read_workspace
 from oh_bros.paths import OhBrosPaths, ensure_dirs, load_yaml_file, resolve_paths, resolve_worktree_root
 from oh_bros.quality.handoff import build_reroute_handoff
-from oh_bros.quality.verifier import merge_effective_checks
+from oh_bros.quality.verifier import find_frozen_scope_conflicts, merge_effective_checks
 from oh_bros.recursion_guard import _check_recursion_guard
 from oh_bros.routing import circuit_breaker as _cb
 from oh_bros.routing.circuit_breaker import CircuitBreakerManager, liveness_breaker_key, project_breakers_for_display
@@ -92,6 +92,8 @@ _ESCALATION_LADDER: dict[str, str] = {
 _CHANNEL_FAILURES = frozenset(
     {FailureKind.RATE_LIMITED.value, FailureKind.QUOTA_EXHAUSTED.value, FailureKind.AUTH_EXPIRED.value}
 )
+_TOOL_BUDGET_MODES = ("adaptive", "strict", "disabled")
+_INVALID_BUDGET_MODE = "Invalid tool_budget_mode. Allowed: adaptive, strict, disabled."
 # Liveness / wall-clock timeout interruptions -> same-tier recovery without permanent family exclusion.
 _TIMEOUT_FAILURES = frozenset({FailureKind.IDLE_TIMEOUT.value, FailureKind.TIMEOUT.value})
 # Infrastructure failures never justify a quality-driven tier escalation.
@@ -416,6 +418,38 @@ def _route_meta(decision: Any) -> dict[str, Any]:
     return {"provider": provider, "channel": channel, "account": account, "family": family, "tier": tier}
 
 
+_NATIVE_EFFORT_HINT = (
+    "cannot meet min_effort 'xhigh' (declare a verified flagship xhigh host in host_model.json "
+    "or set routing.native_critical_eligible: true in preferences.yaml)"
+)
+
+
+def _route_failure(decision: Any, brief: TaskBrief, fallback: str) -> str:
+    if brief.agent == "native:self" and brief.risk == RiskLevel.CRITICAL:
+        for label, reason in (decision.filtered_out or {}).items():
+            if label.partition("@")[0] == brief.agent and reason.startswith("cannot meet min_effort 'xhigh'"):
+                return _NATIVE_EFFORT_HINT
+    return str(decision.degraded_reason or fallback)
+
+
+def _critical_route_error(agent: AgentRecord, model: str | None, effort: str | None,
+                          meta: dict[str, Any], policy: RoutingPolicy) -> str | None:
+    tier = _normalize_tier(meta.get("tier"))
+    selected = (effort or "").strip().lower()
+    if tier == ModelTier.FLAGSHIP.value:
+        if agent.agent_id == "native:self":
+            option = _exact_model_option(agent, model, meta.get("channel"))
+            efforts = (option.efforts or agent.efforts) if option else []
+            if agent.executor == ExecutorKind.NATIVE and (
+                policy.native_critical_eligible or {"xhigh", "max"}.intersection(efforts)
+            ):
+                return None
+            return _NATIVE_EFFORT_HINT
+        if EFFORT_RANK.get(selected, -1) >= EFFORT_RANK["xhigh"]:
+            return None
+    return f"RiskLevel.CRITICAL requires flagship + >=xhigh (routed tier={tier!r}, effort={selected!r})."
+
+
 def _has_invalid_write_scope(write_scope: list[str]) -> bool:
     if not write_scope:
         return True
@@ -485,7 +519,7 @@ def _spec_view(brief: TaskBrief) -> dict[str, Any]:
             "files", "max_changed_lines", "max_changed_files", "max_inner_heal",
             "allow_dependency_changes", "depends_on", "role", "review_target",
             "task_profile", "requires_shell", "competing_group", "review_paths",
-            "safety_override_reason",
+            "safety_override_reason", "allow_frozen_path_updates",
         },
     )
     # `kind` is optional P0 metadata: a caller that omits it must keep the pre-P0 idempotency view, so
@@ -770,6 +804,7 @@ def _ensure_replay_triage_snapshot(
             contract,
             scope_paths=stored_brief.write_scope,
             include_project_checks=(stored_brief.access == AccessMode.WRITE),
+            allow_frozen_path_updates=stored_brief.allow_frozen_path_updates,
         )
         has_checks = any((ac.check or "").strip() for ac in lane_checks)
     except ValueError:
@@ -934,7 +969,15 @@ def _run_prepare_lock(run_id: str, paths: OhBrosPaths, *,
 
 
 def _mcp_prepare_span(fn: Callable[..., str]) -> Callable[..., str]:
-    """Best-effort `mcp_prepare` span; never changes prepare success or failure."""
+    return _operation_span(fn, "mcp_prepare")
+
+
+def _decide_span(fn: Callable[..., str]) -> Callable[..., str]:
+    return _operation_span(fn, "decide")
+
+
+def _operation_span(fn: Callable[..., str], phase: str) -> Callable[..., str]:
+    """Best-effort timing inside the request lock, including rejected operations."""
     signature = inspect.signature(fn)
 
     @wraps(fn)
@@ -943,6 +986,8 @@ def _mcp_prepare_span(fn: Callable[..., str]) -> Callable[..., str]:
         run_id = str(bound.arguments.get("run_id") or "")
         paths = bound.arguments.get("paths")
         started = time.monotonic()
+        task_id = bound.arguments.get("task_id")
+        brief = bound.arguments.get("brief")
         span_id: str | None = None
         ledger: Ledger | None = None
         try:
@@ -951,12 +996,22 @@ def _mcp_prepare_span(fn: Callable[..., str]) -> Callable[..., str]:
             ledger = Ledger(resolved.db_path)
             record = getattr(ledger, "record_span", None)
             if callable(record) and run_id:
-                span_id = str(record(run_id, "mcp_prepare", started))
+                predecessors = [task_id] if task_id else (brief.depends_on if brief else [])
+                latest: dict[str, tuple[float, float, str]] = {}
+                if predecessors:
+                    wanted = set(predecessors)
+                    for row in ledger.list_spans(run_id):
+                        tid, end = row["task_id"], row["end_s"]
+                        if tid in wanted and end is not None and end <= started:
+                            candidate = (end, row["start_s"], row["span_id"])
+                            if tid not in latest or candidate > latest[tid]:
+                                latest[tid] = candidate
+                waits = [latest[tid][2] for tid in dict.fromkeys(predecessors) if tid in latest]
+                span_id = str(record(run_id, phase, started, task_id=task_id, waits_on=waits))
         except Exception:
             span_id = None
             ledger = None
         outcome = "ok"
-        task_id = None
         try:
             result = fn(*args, **kwargs)
             try:
@@ -1048,14 +1103,16 @@ def _serialize_task_mutation(
     return serialized
 
 
-def _cap_dispatch_receipt(response: dict[str, Any]) -> str:
-    serialized = cap_mcp_json(response)
+def _cap_dispatch_receipt(
+    response: dict[str, Any], *, cap: Callable[[dict[str, Any]], str] = cap_mcp_json,
+) -> str:
+    serialized = cap(response)
     if "lease_token" in response and "lease_token" not in json.loads(serialized):
         # A large risk/route projection must never truncate the only copy of the dispatch grant.
-        return cap_mcp_json({k: v for k, v in response.items() if k in (
+        return cap({k: v for k, v in response.items() if k in (
             "ok", "run_id", "task_id", "created", "decision", "state", "revision", "agent", "executor",
             "exec_command", "worktree_path", "integration_seq", "state_digest", "native_invocation_hint", "lease_token", "expected_attempt",
-            "expected_revision",
+            "expected_revision", "stale_base_warning",
         )})
     return serialized
 
@@ -1443,12 +1500,27 @@ class PrepareServices:
 def prepare_task_operation(
     run_id: str, request_id: str, project_root: str, brief: TaskBrief, *, run_objective: str = "",
     review_mode: str = "auto", allow_deferred_integration: bool = False,
+    allow_frozen_path_updates: list[str] | None = None, tool_budget_mode: str | None = None,
     paths: OhBrosPaths | None = None, services: PrepareServices = PrepareServices(),
     _guard: Callable[[], str | None] = _check_recursion_guard,
     _mutex: Callable[[Path], AbstractContextManager[Any]] = _file_mutex,
 ) -> str:
     """Prepare a validated brief, including idempotent replay and native dispatch grants."""
     assert paths is not None
+    if tool_budget_mode is not None or allow_frozen_path_updates is not None:
+        if tool_budget_mode is not None and tool_budget_mode not in _TOOL_BUDGET_MODES:
+            return _err(_INVALID_BUDGET_MODE)
+        data = brief.model_dump()
+        if tool_budget_mode is not None:
+            data["tool_budget_mode"] = tool_budget_mode
+        if allow_frozen_path_updates is not None:
+            data["allow_frozen_path_updates"] = allow_frozen_path_updates
+        try:
+            brief = TaskBrief.model_validate(data)
+        except ValidationError as exc:
+            return _err(f"Invalid task brief: {exc}")
+    if brief.allow_frozen_path_updates and not (brief.override_reason or "").strip():
+        return _err("override_reason is required for allow_frozen_path_updates.")
     role_enum, access_enum = brief.role, brief.access
     review_target, tier_value = brief.review_target, brief.tier
     ensure_dirs(paths)
@@ -1574,28 +1646,42 @@ def prepare_task_operation(
     )
     contract = services.contract(contract_root)
 
-    # Gate 3: global No-Check-No-Write policy (contract require_checks: medium_high | all | none)
-    if brief.access == AccessMode.WRITE and not safety_override:
+    # A safety override can waive required checks, but never implicitly unfreeze tests.
+    try:
+        lane_checks, inherited = merge_effective_checks(
+            brief.acceptance_criteria, contract, scope_paths=brief.write_scope,
+            include_project_checks=access_enum == AccessMode.WRITE,
+            allow_frozen_path_updates=brief.allow_frozen_path_updates,
+        )
+    except ValueError as exc:
+        return _err(str(exc))
+    has_effective_checks = any((ac.check or "").strip() for ac in lane_checks)
+    if access_enum == AccessMode.WRITE:
+        conflicts = find_frozen_scope_conflicts(
+            brief.write_scope, [*brief.frozen_paths, *inherited], allowed_updates=brief.allow_frozen_path_updates,
+        )
+        if conflicts:
+            return _err(
+                "frozen_path_scope_conflict", conflicting_paths=conflicts,
+                detail="write_scope overlaps frozen_paths (including inherited project checks). "
+                       "Remove the frozen test file from write_scope or explicitly pass "
+                       "allow_frozen_path_updates=[...] with an override_reason.",
+            )
         req_policy = contract.verification.require_checks
-        if req_policy == "all" or (
-            req_policy == "medium_high"
-            and brief.risk in (RiskLevel.MEDIUM, RiskLevel.HIGH, RiskLevel.CRITICAL)
+        if not safety_override and not has_effective_checks and (
+            req_policy == "all" or (
+                req_policy == "medium_high" and brief.risk in (RiskLevel.MEDIUM, RiskLevel.HIGH, RiskLevel.CRITICAL)
+            )
         ):
-            try:
-                merged_checks, _ = merge_effective_checks(
-                    brief.acceptance_criteria, contract, scope_paths=brief.write_scope, include_project_checks=True)
-            except ValueError as exc:
-                return _err(str(exc))
-            if not any((ac.check or "").strip() for ac in merged_checks):
-                return _err(
-                    "missing_verification_checks",
-                    detail=(
-                        "Write tasks require at least one executable verification check. "
-                        "Put the executable command in `check` on an acceptance_criteria item "
-                        "with keys `id`, `text`, `check`, `mode`, `kind`."
-                    ),
-                    expected_item_schema=EXPECTED_AC_ITEM_SCHEMA,
-                )
+            return _err(
+                "missing_verification_checks",
+                detail=(
+                    "Write tasks require at least one executable verification check. "
+                    "Put the executable command in `check` on an acceptance_criteria item "
+                    "with keys `id`, `text`, `check`, `mode`, `kind`."
+                ),
+                expected_item_schema=EXPECTED_AC_ITEM_SCHEMA,
+            )
 
     review_info: dict[str, Any] = {}
     if role_enum == TaskRole.VERIFY_REVIEW and review_target:
@@ -1628,16 +1714,6 @@ def prepare_task_operation(
                 "flagship tier with xhigh effort is strictly required."
             )
 
-    try:
-        lane_checks, _ = merge_effective_checks(
-            brief.acceptance_criteria,
-            contract,
-            scope_paths=brief.write_scope,
-            include_project_checks=(brief.access == AccessMode.WRITE),
-        )
-    except ValueError as exc:
-        return _err(str(exc))
-    has_effective_checks = any((ac.check or "").strip() for ac in lane_checks)
     routed_brief = brief.model_copy(update={"risk": risk_effective})
     lane_plan = select_lane(
         risk_effective=risk_effective,
@@ -1650,19 +1726,15 @@ def prepare_task_operation(
     decision = Router(ledger, paths=paths).route(routed_brief, agents)
     if decision.selected_agent is None:
         return _err(
-            decision.degraded_reason or "No eligible agent available.",
+            _route_failure(decision, routed_brief, "No eligible agent available."),
             filtered_out=_shorten(dict(list((decision.filtered_out or {}).items())[:8]), 100),
         )
 
     chosen = decision.selected_agent
     meta = _route_meta(decision)
     if brief.risk == RiskLevel.CRITICAL or risk_effective == RiskLevel.CRITICAL:
-        sel_tier = _normalize_tier(meta.get("tier"))
-        sel_effort = str(decision.selected_effort or "").strip().lower()
-        if sel_tier != ModelTier.FLAGSHIP.value or EFFORT_RANK.get(sel_effort, -1) < EFFORT_RANK["xhigh"]:
-            return _err(
-                f"RiskLevel.CRITICAL requires flagship + >=xhigh (routed tier={sel_tier!r}, effort={sel_effort!r})."
-            )
+        if error := _critical_route_error(chosen, decision.selected_model, decision.selected_effort, meta, policy):
+            return _err(error)
 
     if existing_run is not None:
         snap_is_git, _, snap_head = services.detect_git(contract_root)
@@ -1713,6 +1785,25 @@ def prepare_task_operation(
                 )
         except WorkspaceSnapshotError as exc:
             return _err(str(exc))
+
+    stale_base_warning = None
+    uses_run_base = access_enum == AccessMode.WRITE or (
+        role_enum in (TaskRole.EXPLORE, TaskRole.DESIGN) and not review_target
+    )
+    if (uses_run_base and not brief.depends_on and existing_run
+            and existing_run.get("base_commit") and existing_run.get("integration_branch")):
+        integrated = [t["task_id"] for t in ledger.list_tasks(run_id)
+                      if t.get("integrated") and t.get("access") != AccessMode.READ_ONLY]
+        if integrated:
+            # Tasks are listed in creation order, which can differ from the merge sequence.
+            latest = next((entry["task_id"] for entry in reversed(ledger.list_integrations(run_id))
+                           if entry["status"] == "merged" and entry["task_id"] in integrated), integrated[-1])
+            stale_base_warning = (
+                f"Run already has {len(integrated)} integrated task(s) on {existing_run['integration_branch']} "
+                f"(latest: {latest}). Because depends_on was omitted, this task starts from base_commit "
+                f"{existing_run['base_commit'][:12]} instead of the integration tip. "
+                f"Pass depends_on=['{latest}'] to build on the integration tip."
+            )
 
     cross_run_warnings: list[Any] = []
     if access_enum == AccessMode.WRITE and hasattr(ledger, "find_cross_run_scope_overlaps"):
@@ -1940,6 +2031,8 @@ def prepare_task_operation(
             pass
 
     response = _prepare_receipt(task_row, created=True)
+    if stale_base_warning:
+        response["stale_base_warning"] = stale_base_warning
     response.update(credentials)
     response.update(
         alternatives=decision.alternatives,
@@ -2228,8 +2321,10 @@ def _decision_tool_budget_hint(task_row: dict[str, Any]) -> dict[str, Any] | Non
         300,
         max(60, int(max(previous_raw_limit, used_raw_calls, 45) * 1.5)),
     )
+    previous_mode = str(budget_dict.get("mode") or "")
     return {
-        "previous_mode": str(budget_dict.get("mode") or ""),
+        "previous_mode": previous_mode,
+        "suggested_mode": "strict" if previous_mode in ("strict", "legacy") else "adaptive",
         "used_raw_calls": used_raw_calls,
         "used_work_units": round(_nonneg_int("work_quarters") / 4, 2),
         "previous_step_limit": _nonneg_int("step_limit"),
@@ -2637,6 +2732,7 @@ class DecideServices:
 
 
 @_serialize_task_mutation
+@_decide_span
 def decide_task_operation(
     run_id: str,
     task_id: str,
@@ -2658,6 +2754,7 @@ def decide_task_operation(
     timeout_s: StrictInt | None = None,
     tool_idle_timeout_s: StrictInt | None = None,
     reasoning_timeout_s: StrictInt | None = None,
+    tool_budget_mode: str | None = None,
     *,
     paths: OhBrosPaths | None = None,
     services: DecideServices = DecideServices(),
@@ -2680,8 +2777,11 @@ def decide_task_operation(
     dec_kind, dec_err = _parse_enum(DecisionKind, decision, "decision")
     if dec_err:
         return _err(dec_err)
+    if tool_budget_mode is not None and tool_budget_mode not in _TOOL_BUDGET_MODES:
+        return _err(_INVALID_BUDGET_MODE)
     budget_requested = (
-        max_tool_calls is not None
+        tool_budget_mode is not None
+        or max_tool_calls is not None
         or timeout_s is not None
         or tool_idle_timeout_s is not None
         or reasoning_timeout_s is not None
@@ -2689,7 +2789,7 @@ def decide_task_operation(
     )
     if budget_requested and dec_kind not in (DecisionKind.CONTINUE, DecisionKind.REROUTE):
         return _err(
-            "max_tool_calls/reset_max_tool_calls/timeout overrides are only allowed with "
+            "tool_budget_mode/max_tool_calls/reset_max_tool_calls/timeout overrides are only allowed with "
             f"decision='continue' or 'reroute' (got {dec_kind.value!r})."
         )
     if reset_max_tool_calls and max_tool_calls is not None:
@@ -2846,14 +2946,20 @@ def decide_task_operation(
                     "use decision='reroute'."
                 )
             allowed_efforts = list(cur_opt.efforts or cur_agent.efforts or [])
+            native_exempt = False
+            if cur_agent_id == "native:self":
+                policy, _, policy_err = load_routing_policy_safe(paths)
+                if policy_err:
+                    return _err(policy_err)
+                if cur_agent.executor != ExecutorKind.NATIVE:
+                    return _err(_NATIVE_EFFORT_HINT)
+                native_exempt = policy.native_critical_eligible
             resolved_effort, effort_ok = resolve_effort_for_option(
-                allowed_efforts, "xhigh", "xhigh", native_exempt=False
+                allowed_efforts, "xhigh", "xhigh", native_exempt=native_exempt
             )
-            if (
-                not effort_ok
-                or not resolved_effort
-                or EFFORT_RANK.get(resolved_effort, -1) < EFFORT_RANK["xhigh"]
-            ):
+            if not effort_ok:
+                if cur_agent_id == "native:self":
+                    return _err(_NATIVE_EFFORT_HINT)
                 return _err(
                     f"Task '{task_id}' ratcheted to RiskLevel.CRITICAL (requires flagship + xhigh), "
                     f"but current model '{cur_opt.slug}' cannot run at 'xhigh'; "
@@ -3144,18 +3250,15 @@ def decide_task_operation(
         if routed.selected_agent is None:
             if handoff_unique:
                 _discard_handoff(handoff)
-            return _err(routed.degraded_reason or "No alternate agent available for reroute.")
+            return _err(_route_failure(routed, reroute_brief, "No alternate agent available for reroute."))
         new_meta = _route_meta(routed)
         if effective_reroute_risk == RiskLevel.CRITICAL or brief.risk == RiskLevel.CRITICAL:
-            sel_tier = _normalize_tier(new_meta.get("tier"))
-            sel_effort = str(routed.selected_effort or "").strip().lower()
-            if sel_tier != ModelTier.FLAGSHIP.value or EFFORT_RANK.get(sel_effort, -1) < EFFORT_RANK["xhigh"]:
+            if error := _critical_route_error(
+                routed.selected_agent, routed.selected_model, routed.selected_effort, new_meta, policy,
+            ):
                 if handoff_unique:
                     _discard_handoff(handoff)
-                return _err(
-                    f"RiskLevel.CRITICAL requires flagship + >=xhigh "
-                    f"(routed tier={sel_tier!r}, effort={sel_effort!r})."
-                )
+                return _err(error)
         new_brief = brief
         new_agent_id = routed.selected_agent.agent_id
         new_family = new_meta["family"] or routed.selected_agent.family
@@ -3166,6 +3269,8 @@ def decide_task_operation(
         # Apply the P5 tool-budget overrides to the persisted brief. These fields are deliberately
         # OUTSIDE `_spec_view()`: a budget-only reroute is not a revised spec attempt.
         budget_update: dict[str, Any] = {}
+        if tool_budget_mode is not None:
+            budget_update["tool_budget_mode"] = tool_budget_mode
         if reset_max_tool_calls:
             budget_update["max_tool_calls"] = None
         elif "max_tool_calls" in validated_budget:

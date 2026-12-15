@@ -310,15 +310,7 @@ _NATIVE_CREDENTIAL_FIELDS = ("lease_token", "expected_attempt", "expected_revisi
 
 
 def _cap_dispatch_receipt(response: dict[str, Any]) -> str:
-    serialized = cap_mcp_json(response)
-    if "lease_token" in response and "lease_token" not in json.loads(serialized):
-        # A large risk/route projection must never truncate the only copy of the dispatch grant.
-        return cap_mcp_json({k: v for k, v in response.items() if k in (
-            "ok", "run_id", "task_id", "created", "decision", "state", "revision", "agent", "executor",
-            "exec_command", "worktree_path", "integration_seq", "state_digest", "native_invocation_hint", "lease_token", "expected_attempt",
-            "expected_revision",
-        )})
-    return serialized
+    return task_ops._cap_dispatch_receipt(response, cap=cap_mcp_json)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1267,6 +1259,8 @@ def oh_bros_prepare(
     summary: str = "",
     run_objective: str = "",
     salvage_on_timeout: bool = True,
+    allow_frozen_path_updates: list[str] | None = None,
+    tool_budget_mode: str | None = None,
 ) -> str:
     """Idempotently prepare and route a task (`run_id + request_id`).
     Omit `agent`/`model`/`tier` for automatic `role x risk -> tier` routing; pin with `agent`/`model`/`tier`
@@ -1279,6 +1273,8 @@ def oh_bros_prepare(
     an existing non-empty `runs.objective` is never overwritten.
     `max_tool_calls` sets the per-attempt tool-call budget (`0` disables it; omitted inherits the role
     default) and `salvage_on_timeout` keeps partial work when the attempt times out.
+    Set tool_budget_mode to adaptive, strict or disabled. Editing frozen tests requires
+    allow_frozen_path_updates and a non-blank override_reason.
     """
     role_enum, role_err = _parse_enum(TaskRole, role, "role")
     risk_enum, risk_err = _parse_enum(RiskLevel, risk, "risk")
@@ -1380,6 +1376,7 @@ def oh_bros_prepare(
 
     return task_ops.prepare_task_operation(
         run_id, request_id, project_root, brief, run_objective=run_objective, review_mode=norm_review_mode,
+        allow_frozen_path_updates=allow_frozen_path_updates, tool_budget_mode=tool_budget_mode,
         allow_deferred_integration=allow_deferred_integration, _guard=_check_recursion_guard, _mutex=_file_mutex,
         services=task_ops.PrepareServices(
             detect_git=_detect_git_repo_cached, detect_p4=_detect_p4_repo_cached,
@@ -2178,6 +2175,7 @@ def oh_bros_decide(
     timeout_s: StrictInt | None = None,
     tool_idle_timeout_s: StrictInt | None = None,
     reasoning_timeout_s: StrictInt | None = None,
+    tool_budget_mode: str | None = None,
 ) -> str:
     """Record an orchestrator decision (`accept` | `continue` | `reroute` | `cancel` |
     `acknowledge_findings` | `supersede`) with revision CAS.
@@ -2191,6 +2189,7 @@ def oh_bros_decide(
     - `acknowledge_findings`: terminal `findings_logged` outcome for a completed review/explore task.
     - `supersede`: terminal `superseded` outcome for a replaced task.
     - `cancel`: terminal cancellation; accepts `failure_attribution="hang"` to record a liveness strike.
+    For continue/reroute, tool_budget_mode selects adaptive, strict or disabled.
     Tool-budget overrides (`continue`/`reroute` only): `max_tool_calls` pins the next attempt's budget
     (`0` disables the guard), `reset_max_tool_calls=True` clears the explicit pin (back to inherited),
     and `timeout_s` / `tool_idle_timeout_s` / `reasoning_timeout_s` override the attempt timeouts.
@@ -2199,7 +2198,7 @@ def oh_bros_decide(
     `same_root_cause_x2` (two identical deterministic failures) a budget-only `reroute` stays blocked
     until the caller also passes `rework_reason`, escalates the tier, or changes the spec/scope.
     When the previous attempt hit its tool budget, the response carries a read-only `tool_budget_hint`
-    (`suggested_max_tool_calls`); it never mutates the brief unless `max_tool_calls` was passed explicitly.
+    with `suggested_max_tool_calls` and `suggested_mode`. Only explicit overrides change the budget.
     Hard gates (bypassable ONLY with an audited `override_reason`): `accept` requires green observed evidence;
     at most 2 `continue`s per task (`max_continues_reached`); after the same deterministic failure twice
     (`same_root_cause_x2`) `continue` and a verbatim same-tier `reroute` are blocked (use `rework_reason`/tier
@@ -2213,6 +2212,7 @@ def oh_bros_decide(
         override_reason=override_reason, defer_integration_verify=defer_integration_verify,
         failure_attribution=failure_attribution, verify_scope=verify_scope,
         adjudicate_findings=adjudicate_findings, expand_write_scope=expand_write_scope,
+        tool_budget_mode=tool_budget_mode,
         max_tool_calls=max_tool_calls, reset_max_tool_calls=reset_max_tool_calls, timeout_s=timeout_s,
         tool_idle_timeout_s=tool_idle_timeout_s, reasoning_timeout_s=reasoning_timeout_s,
         _resolve_paths=resolve_paths, _guard=_check_recursion_guard, _mutex=_file_mutex,
@@ -2665,9 +2665,13 @@ def oh_bros_report_submit(
     summary = " ".join((claimed.summary or "").split())[:150]
     cs_part = f" cs={claimed.status}" if claimed.status not in ("done", "unknown", "") else ""
     files_count = len(observed.diff_files) + len(observed.untracked_files)
+    tamper_summary = ""
+    if observed.test_tampering_detected:
+        filenames = ", ".join(observed.tampered_files[:3])
+        tamper_summary = f" TEST_TAMPERING! ({len(observed.tampered_files)}) {_truncate_utf8(filenames, 220)}"
     raw_digest = (
         f"[oh-bros] task={task_id} attempt={attempt_num} agent={observed.agent_id} "
-        f"state={state.value} dur={observed.duration_s:.1f}s files={files_count}{cs_part} | {summary}"
+        f"state={state.value} dur={observed.duration_s:.1f}s files={files_count}{cs_part}{tamper_summary} | {summary}"
     )
     digest = _truncate_utf8(raw_digest, 512)
 
@@ -2695,6 +2699,9 @@ def oh_bros_report_submit(
         "findings_count": len(claimed.findings),
         "report_ref": str(report_file),
     }
+    if tamper_summary:
+        response.update(digest=digest, test_tampering_detected=True,
+                        tampered_files=[_truncate_utf8(path, 120) for path in observed.tampered_files[:3]])
     if self_edit is not None:
         response["self_edit"] = self_edit
 
@@ -2750,6 +2757,21 @@ def oh_bros_report_submit(
         )
     except (KeyError, ValueError) as exc:
         return _err(str(exc.args[0]) if isinstance(exc, KeyError) and exc.args else str(exc))
+
+    # Only committed submissions close execution. Replay and failed CAS paths exit above.
+    now = time.monotonic()
+    outcome = "ok" if state == TaskState.SUCCEEDED else "error"
+    try:
+        if task_row["state"] == TaskState.PREPARED.value:
+            ledger.record_span(run_id, "native_exec", max(0.0, now - duration), end_s=now,
+                               task_id=task_id, attempt=attempt_num, outcome=outcome)
+        else:
+            for span in ledger.list_spans(run_id):
+                if (span["phase"] == "native_exec" and span["task_id"] == task_id
+                        and span["attempt"] == attempt_num and span["end_s"] is None):
+                    runner._span_finish(ledger, span["span_id"], now, outcome=outcome)
+    except Exception:
+        pass  # Telemetry must not invalidate an already committed report.
 
     if not phase_timings_persisted:
         record_phases = getattr(ledger, "record_attempt_phases", None)
@@ -3403,6 +3425,7 @@ def oh_bros_native_ack(
     try:
         updated = ledger.ack_native_task(
             run_id, task_id, max_parallel_writers=contract.verification.max_parallel_writers,
+            lease_ttl_s=max(int(brief.timeout_s * 2), 3600) if brief is not None else 3600,
             lease_token=lease_token, expected_attempt=expected_attempt, expected_revision=expected_revision,
             **({"expected_integration_seq": read_binding["integration_seq"]} if read_binding else {}),
         )
@@ -3487,6 +3510,11 @@ def oh_bros_native_ack(
                 revision=current["revision"],
                 **retry_grant,
             )
+    if newly_claimed:
+        started = time.monotonic()
+        prepare_id = runner._latest_closed_span(ledger, run_id, ("mcp_prepare",), task_id=task_id, before_s=started)
+        runner._span_start(ledger, run_id, "native_exec", started, task_id=task_id, attempt=updated["attempt"],
+                           waits_on=[prepare_id] if prepare_id else [])
     payload: dict[str, Any] = {
         "ok": True, "run_id": run_id, "task_id": task_id,
         "state": updated["state"], "revision": updated["revision"], "attempt": updated["attempt"],

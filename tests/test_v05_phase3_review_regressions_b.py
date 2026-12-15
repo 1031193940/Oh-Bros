@@ -1035,7 +1035,7 @@ def test_b10_resume_accumulates_timings_and_excludes_checkpoint_io(repo, tmp_pat
     final_state = AutonomousDagRuntime().resume_run(
         run_id, ledger=harness.db(), paths=paths, executor_fn=execute, max_workers=1
     )
-    assert final_state.status == "completed_ready_for_apply"
+    assert final_state.status == "completed_needs_review"
     assert final_state.batch_verified is True
     # Cumulative timings MUST accumulate onto prior leg, never reset to 0.
     assert final_state.wall_clock_s > pre_wall + 0.04
@@ -2146,7 +2146,7 @@ def test_r3_rt4_legacy_checkpoint_tightened_must_pass_rejects_nonzero_exit_proof
 
     runtime = AutonomousDagRuntime()
     done = runtime.run_plan(plan, ledger=db, paths=paths, executor_fn=execute, max_workers=1)
-    assert done.status == "completed_ready_for_apply" and done.batch_verified is True
+    assert done.status == "completed_needs_review" and done.batch_verified is True
 
     # Simulate a legacy checkpoint + legacy proof.json (neither has `effective_spec_digest`) + old `no_regression` proof with exit_code=1, passed=True.
     checkpoint = paths.runs_dir / run_id / "runtime_state.json"
@@ -2218,7 +2218,7 @@ def test_r3_rt4_legacy_checkpoint_tightened_must_pass_rejects_nonzero_exit_proof
     checkpoint.write_text(legacy_cp_text, encoding="utf-8")
     assert harness.integrator.integrate_batch(run_id, ledger=db, paths=paths).verification_passed
     accepted = runtime.resume_run(run_id, ledger=db, paths=paths)
-    assert accepted.status == "completed_ready_for_apply" and accepted.batch_verified is True
+    assert accepted.status == "completed_needs_review" and accepted.batch_verified is True
 
 
 # ── R3 #5: Daemon worker threads do not hang on OWD or execution_failed ──────
@@ -2400,20 +2400,20 @@ def test_r3_rt6_resume_recovers_from_delivery_gate_unmet_after_fresh_batch_proof
     assert batch_out.verification_passed and batch_out.verification_runs_count == 1
     assert not deferred_marker.exists()
 
-    # Now resume_run MUST detect the fresh valid proof and transition cleanly to completed_ready_for_apply!
+    # Now resume_run MUST detect the fresh valid proof and transition cleanly to completed_needs_review!
     recovered = runtime.resume_run(run_id, ledger=db, paths=paths)
-    assert recovered.status == "completed_ready_for_apply"
+    assert recovered.status == "completed_needs_review"
     assert recovered.batch_verified is True
     assert recovered.interrupt is None
     assert recovered.applied_to_main is False
 
-    # Persisted checkpoint reflects recovery and a second resume stays completed_ready_for_apply.
+    # Persisted checkpoint reflects recovery and a second resume stays completed_needs_review.
     saved = json.loads((paths.runs_dir / run_id / "runtime_state.json").read_text(encoding="utf-8"))
-    assert saved["state"]["status"] == "completed_ready_for_apply"
+    assert saved["state"]["status"] == "completed_needs_review"
     assert saved["state"]["batch_verified"] is True
     assert saved.get("effective_spec_digest")
     again = runtime.resume_run(run_id, ledger=db, paths=paths)
-    assert again.status == "completed_ready_for_apply" and again.batch_verified is True
+    assert again.status == "completed_needs_review" and again.batch_verified is True
 
 
 # ── R3 #7: Symlinked runtime_state.json -> dag_plan.json rejected ────────────
@@ -2701,7 +2701,7 @@ def test_r4_rt2_consecutive_resume_keeps_rejecting_stale_frozen_paths_proof_unti
 
     runtime = AutonomousDagRuntime()
     done = runtime.run_plan(plan, ledger=db, paths=paths, executor_fn=execute, max_workers=1)
-    assert done.status == "completed_ready_for_apply" and done.batch_verified is True
+    assert done.status == "completed_needs_review" and done.batch_verified is True
 
     checkpoint = paths.runs_dir / run_id / "runtime_state.json"
     before_cp = json.loads(checkpoint.read_text(encoding="utf-8"))
@@ -2743,7 +2743,7 @@ def test_r4_rt2_consecutive_resume_keeps_rejecting_stale_frozen_paths_proof_unti
     assert batch_out.verification_passed and batch_out.verification_runs_count == 1
 
     recovered = runtime.resume_run(run_id, ledger=db, paths=paths)
-    assert recovered.status == "completed_ready_for_apply"
+    assert recovered.status == "completed_needs_review"
     assert recovered.batch_verified is True
     assert recovered.interrupt is None
     assert recovered.applied_to_main is False
@@ -2751,7 +2751,7 @@ def test_r4_rt2_consecutive_resume_keeps_rejecting_stale_frozen_paths_proof_unti
     recovered_cp = json.loads(checkpoint.read_text(encoding="utf-8"))
     assert recovered_cp.get("effective_spec_digest") != orig_eff_digest
     stable = runtime.resume_run(run_id, ledger=db, paths=paths)
-    assert stable.status == "completed_ready_for_apply" and stable.batch_verified is True
+    assert stable.status == "completed_needs_review" and stable.batch_verified is True
 
     # Explicit mismatched effective_spec_digest inside proof.json also fails closed.
     proof_file = paths.runs_dir / run_id / "integration" / "proof.json"
