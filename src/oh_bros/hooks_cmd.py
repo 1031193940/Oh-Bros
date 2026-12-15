@@ -79,7 +79,9 @@ _QUOTE_DELIMITERS: dict[str, str] = {
 }
 
 HOST_READ_FILES_NAME = "host_read_files.jsonl"
-_READ_TOOL_NAMES = frozenset({"read_file", "Read", "view_file", "view_file_outline", "view_code_item"})
+WRITE_TOOL_NAMES = ("write_file", "edit_file", "write_to_file", "replace_file_content", "multi_replace_file_content")
+READ_TOOL_NAMES = ("read_file", "Read", "view_file", "view_file_outline", "view_code_item")
+_READ_TOOL_NAMES = frozenset(READ_TOOL_NAMES)
 _READ_PATH_ARG_KEYS = ("Path", "path", "file_path", "AbsolutePath", "target_file")
 # ONLY these host tools execute a shell command; any other tool's `command`-shaped args are inert.
 _SHELL_EXEC_TOOL_NAMES = frozenset({"run_command", "bash", "shell", "exec_command"})
@@ -139,6 +141,19 @@ def _write_text_atomic(path: Path, text: str) -> None:
     tmp.replace(path)
 
 
+def _host_effort(payload: dict[str, Any]) -> str | None:
+    for source in (payload, payload.get("model"), payload.get("settings")):
+        if not isinstance(source, dict):
+            continue
+        for key in ("effort", "reasoningEffort", "reasoning_effort", "modelEffort"):
+            value = source.get(key)
+            if isinstance(value, str):
+                effort = value.strip().casefold()
+                if effort in ("low", "medium", "high", "xhigh", "max"):
+                    return effort
+    return None
+
+
 def _record_host_model(payload: dict[str, Any]) -> None:
     name = payload.get("modelName")
     if not isinstance(name, str):
@@ -148,8 +163,12 @@ def _record_host_model(payload: dict[str, Any]) -> None:
         return
     with suppress(OSError):
         path = resolve_paths().data_dir / "host_model.json"
-        if _read_json_dict(path).get("modelName") != name:
-            _write_text_atomic(path, json.dumps({"modelName": name}))
+        previous = _read_json_dict(path)
+        record = previous.copy() if previous.get("modelName") == name else {"modelName": name}
+        if (effort := _host_effort(payload)) is not None:
+            record["effort"] = effort
+        if record != previous:
+            _write_text_atomic(path, json.dumps(record))
 
 
 def _connect_readonly(db_path: Path) -> sqlite3.Connection:
@@ -1747,8 +1766,36 @@ def _is_trusted_subagent(payload: dict[str, Any]) -> bool:
     return False
 
 
+def _remember_subagent(state: dict[str, Any], payload: dict[str, Any]) -> bool:
+    changed = state.get("is_subagent") is not True
+    state["is_subagent"] = True
+    parent = payload.get("parentConversationId")
+    if isinstance(parent, str) and parent.strip() and parent != state.get("parent_conversation_id"):
+        state["parent_conversation_id"] = parent
+        changed = True
+    return changed
+
+
+def _has_explicit_parent(parent: Any) -> bool:
+    return (
+        isinstance(parent, str) and bool(parent.strip())
+        and _current_turn_is_explicit({"conversationId": parent})
+    )
+
+
+def _has_managed_parent(payload: dict[str, Any]) -> bool:
+    if _has_explicit_parent(payload.get("parentConversationId")):
+        return True
+    with suppress(OSError, ValueError):
+        path = _session_path(payload, resolve_paths().data_dir)
+        if path is not None and path.exists():
+            state = _read_session(path)
+            return state.get("is_subagent") is True and _has_explicit_parent(state.get("parent_conversation_id"))
+    return False
+
+
 def _has_oh_bros_task_token(payload: dict[str, Any]) -> bool:
-    """Detect `[oh-bros task=t-<10hex>]` in prompt fields (suppresses duplicate roster ONLY)."""
+    """Detect an Oh-Bros task marker for roster suppression and direct CLI policy."""
     for key in ("prompt", "userPrompt", "initialPrompt", "message"):
         val = payload.get(key)
         if isinstance(val, str) and _TASK_TOKEN_RE.search(val):
@@ -2407,8 +2454,7 @@ def handle_session_start(payload: dict[str, Any]) -> dict[str, Any]:
                 state["preexisting_dirty"] = preexisting_dirty
                 state["dirty_snapshotted"] = True
                 changed = True
-            if trusted_subagent and state.get("is_subagent") is not True:
-                state["is_subagent"] = True
+            if trusted_subagent and _remember_subagent(state, payload):
                 changed = True
             if raw_input is None and state.get("turn_completed") is True:
                 # A text-less SessionStart after a finished turn belongs to that turn: never
@@ -3141,22 +3187,22 @@ def handle_pre_tool(payload: dict[str, Any]) -> dict[str, Any]:
         }
 
     if _command_invokes_direct_cli(cmd):
+        # Subagent identity alone says nothing about opt-in. Read the parent's open
+        # turn without forwarding child text or sequence numbers into that session.
         conversation_id = payload.get("conversationId")
-        managed_subagent = _is_trusted_subagent(payload) or _has_oh_bros_task_token(payload)
-        if not managed_subagent and isinstance(conversation_id, str) and conversation_id.strip():
-            with suppress(OSError, ValueError):
-                session_path = _session_path(payload, resolve_paths().data_dir)
-                if session_path is not None and _read_session(session_path).get("is_subagent") is True:
-                    managed_subagent = True
-        if not managed_subagent:
-            has_turn_context = (
-                isinstance(conversation_id, str) and bool(conversation_id.strip())
-            ) or _extract_user_input(payload) is not None
-            if has_turn_context and not _current_turn_is_explicit(payload):
-                # Normal Antigravity conversations must never be interrupted by Oh-Bros CLI policy.
-                return {"decision": "ask"}
-        else:
+        parent = payload.get("parentConversationId")
+        managed_subagent = _has_oh_bros_task_token(payload) or _has_managed_parent(payload)
+        has_turn_context = (
+            (isinstance(conversation_id, str) and bool(conversation_id.strip()))
+            or (isinstance(parent, str) and bool(parent.strip()))
+            or bool(payload.get("isSubagent"))
+            or _extract_user_input(payload) is not None
+        )
+        if managed_subagent:
             _sync_existing_session_passthrough(payload)
+        elif has_turn_context and not _current_turn_is_explicit(payload):
+            return {"decision": "ask"}
+        # Legacy calls with no turn context fail closed.
         return {
             "decision": "deny",
             "reason": (
@@ -3509,10 +3555,7 @@ def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
                 # An older or replayed invocation already lost the race: never let it clobber
                 # the newer turn or steal its binding/counters.
                 return {}
-            changed = False
-            if trusted_subagent and state.get("is_subagent") is not True:
-                state["is_subagent"] = True
-                changed = True
+            changed = trusted_subagent and _remember_subagent(state, payload)
             raw_ws_root = state.get("workspace_root")
             ws_root = raw_ws_root if isinstance(raw_ws_root, str) and raw_ws_root else None
             # A new explicit turn must re-baseline the workspace OUT OF LOCK. This includes a
@@ -4392,7 +4435,7 @@ def _has_fresh_passing_external_review(
                 "SELECT tasks.family, tasks.created_at, tasks.result_json, tasks.brief_json "
                 "FROM tasks JOIN runs ON runs.run_id = tasks.run_id "
                 f"WHERE {external} AND tasks.role = 'verify_review' "
-                f"AND tasks.state IN ('succeeded', 'accepted') AND {root_expr} = ?"
+                f"AND tasks.state IN ('succeeded', 'accepted', 'findings_logged') AND {root_expr} = ?"
             )
             rows = conn.execute(query, (workspace_root,)).fetchall()
     except (OSError, ValueError, sqlite3.Error):

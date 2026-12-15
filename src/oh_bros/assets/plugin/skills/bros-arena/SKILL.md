@@ -13,7 +13,7 @@ description: >-
   single-path tasks (use `bros-orchestrate`) or pure diff review (use `bros-review`).
 ---
 
-# bros-arena — Competing Best-of-N Synthesis (v0.5)
+# bros-arena — Competing Best-of-N Synthesis
 
 > **Explicit invocation required**: Do NOT use this skill unless the user explicitly invokes `/bros-arena` (or explicitly asks to use Oh-Bros). Never auto-trigger or load it on your own; for an ordinary Antigravity conversation, handle the request directly with the conversation's currently selected model.
 
@@ -38,8 +38,10 @@ Checklist: `Frame` → `Fan out` → `Cross-judge` → `Pick` → `Graft` → `V
   short Rationale naming alternatives considered and rejected.
 - Execute every prepared candidate: if `executor == "cli"`, run all
   `oh-bros exec <task_id>` in parallel in the background and stop calling tools until
-  woken; if `executor == "native"`, call `oh_bros_native_ack(run_id, task_id)`, invoke
-  the built-in subagent with `[oh-bros task=<task_id>]` (and the allocated
+  woken; if `executor == "native"`, pass the latest prepare or continue/reroute receipt’s
+  `lease_token`, `expected_attempt` and `expected_revision` to `oh_bros_native_ack`.
+  Keep the replacement credentials from the ack receipt for heartbeats and
+  `oh_bros_report_submit`. Invoke the built-in subagent with `[oh-bros task=<task_id>]` (and the allocated
   `worktree_path` when present), then submit its output via
   `oh_bros_report_submit(...)`. If a candidate drops out, proceed with N-1 (min 2)
   and note the dropout.
@@ -53,8 +55,10 @@ Checklist: `Frame` → `Fan out` → `Cross-judge` → `Pick` → `Graft` → `V
   candidate pool when healthy — to score criterion-by-criterion on the Rubric and
   recommend a base.
 - Execute the prepared judge before waiting for its verdict: `oh-bros exec <task_id>`
-  when `executor == "cli"`; when `executor == "native"`, call
-  `oh_bros_native_ack(run_id, task_id)`, invoke the built-in subagent with
+  when `executor == "cli"`; when `executor == "native"`, pass the latest prepare or continue/reroute receipt’s
+  `lease_token`, `expected_attempt` and `expected_revision` to `oh_bros_native_ack`.
+  Keep the replacement credentials from the ack receipt for heartbeats and
+  `oh_bros_report_submit`. Invoke the built-in subagent with
   `[oh-bros task=<task_id>]` (and the allocated `worktree_path` when present), then
   submit its verdict via `oh_bros_report_submit(...)`.
 

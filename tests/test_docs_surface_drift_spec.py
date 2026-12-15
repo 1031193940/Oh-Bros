@@ -221,6 +221,15 @@ def test_skill_frontmatter_name_matches_dir_and_has_no_stale_skill_tokens(skill:
         assert stale not in text, f"{skill} still references stale skill id `{stale}`"
 
 
+@pytest.mark.parametrize("skill", PLUGIN_SKILL_NAMES)
+def test_native_dispatch_documents_fencing_credentials(skill: str) -> None:
+    text = (PLUGIN_DIR / "skills" / skill / "SKILL.md").read_text(encoding="utf-8")
+    for section in re.split(r"^## ", text, flags=re.MULTILINE):
+        if "oh_bros_native_ack" in section or "oh_bros_report_submit" in section:
+            for field in ("lease_token", "expected_attempt", "expected_revision"):
+                assert field in section, f"{skill} omits {field} from native dispatch"
+
+
 def test_bros_why_documents_record_based_investigation() -> None:
     text = (PLUGIN_DIR / "skills/bros-why/SKILL.md").read_text(encoding="utf-8")
     assert "git log" in text and "gh pr view" in text  # commits & PRs are harvested first

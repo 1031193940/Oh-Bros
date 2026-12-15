@@ -728,7 +728,7 @@ def test_direct_cli_deny_reason_names_explicit_invocation(paths: OhBrosPaths) ->
         {"toolCall": {"name": "run_command", "args": {"CommandLine": "git status"}}}
     )
     assert ordinary == {"decision": "ask"}
-    # Legacy stateless CLI-matcher callers (no conversationId and no user input) keep hard deny.
+    # Legacy direct CLI calls without any turn context fail closed.
     stateless = hooks_cmd.handle_pre_tool(
         {"toolCall": {"name": "run_command", "args": {"CommandLine": "codex exec hi"}}}
     )
@@ -829,7 +829,7 @@ def test_pre_tool_direct_cli_policy_only_applies_to_explicit_turns(paths: OhBros
     )
     assert active["decision"] == "deny"
 
-    # Legacy stateless matcher callers keep hard deny.
+    # A missing turn context is distinct from an ordinary non-explicit turn.
     stateless = hooks_cmd.handle_pre_tool(
         {"toolCall": {"name": "run_command", "args": {"CommandLine": "codex --version"}}}
     )
@@ -1653,15 +1653,15 @@ def test_round4_explicit_command_detection_counterexamples(text: str, expected: 
 
 
 @pytest.mark.parametrize(
-    "identity",
+    "identity,expected",
     [
-        {"isSubagent": True},
-        {"parentConversationId": "outer-parent"},
-        {"prompt": "[oh-bros task=t-0123abcdef] run the worker"},
+        ({"isSubagent": True}, "ask"),
+        ({"parentConversationId": "outer-parent"}, "ask"),
+        ({"prompt": "[oh-bros task=t-0123abcdef] run the worker"}, "deny"),
     ],
 )
-def test_managed_native_subagent_identity_denies_direct_cli(
-    paths: OhBrosPaths, monkeypatch: pytest.MonkeyPatch, identity: dict
+def test_subagent_identity_requires_evidence_of_management(
+    paths: OhBrosPaths, monkeypatch: pytest.MonkeyPatch, identity: dict, expected: str
 ) -> None:
     monkeypatch.delenv("OH_BROS_SUBAGENT", raising=False)
     payload = {
@@ -1670,10 +1670,10 @@ def test_managed_native_subagent_identity_denies_direct_cli(
         "toolCall": {"name": "run_command", "args": {"CommandLine": "codex --version"}},
         **identity,
     }
-    assert hooks_cmd.handle_pre_tool(payload)["decision"] == "deny"
+    assert hooks_cmd.handle_pre_tool(payload)["decision"] == expected
 
 
-def test_subagent_env_and_persisted_session_deny_direct_cli(
+def test_subagent_env_and_persisted_identity_alone_do_not_deny_direct_cli(
     paths: OhBrosPaths, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("OH_BROS_SUBAGENT", "1")
@@ -1681,11 +1681,10 @@ def test_subagent_env_and_persisted_session_deny_direct_cli(
         "conversationId": "managed-sub-env",
         "toolCall": {"name": "run_command", "args": {"CommandLine": "codex --version"}},
     }
-    assert hooks_cmd.handle_pre_tool(env_payload)["decision"] == "deny"
+    assert hooks_cmd.handle_pre_tool(env_payload)["decision"] == "ask"
     monkeypatch.delenv("OH_BROS_SUBAGENT", raising=False)
 
-    # A session persisted as a managed native subagent must keep denying even when the host
-    # omits the subagent metadata on later PreToolUse payloads.
+    # Persisted subagent identity suppresses rosters but does not imply an explicit turn.
     assert hooks_cmd.handle_session_start(
         {"conversationId": "managed-sub-persisted", "isSubagent": True, "lastUserInput": "worker"}
     ) == {}
@@ -1693,7 +1692,7 @@ def test_subagent_env_and_persisted_session_deny_direct_cli(
         "conversationId": "managed-sub-persisted",
         "toolCall": {"name": "run_command", "args": {"CommandLine": "codex --version"}},
     }
-    assert hooks_cmd.handle_pre_tool(persisted)["decision"] == "deny"
+    assert hooks_cmd.handle_pre_tool(persisted)["decision"] == "ask"
 
 
 def test_ordinary_parent_conversation_gets_ask_for_direct_cli(paths: OhBrosPaths) -> None:

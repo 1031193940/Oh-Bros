@@ -813,7 +813,10 @@ def test_clean_skips_intermediate_symlink_or_junction_ancestor_in_worktree_root(
     assert (child / "keep.txt").read_text(encoding="utf-8") == "safe"
 
 
-def test_clean_stale_ledger_symlink_unregistered_dash_t_and_cancelled_write(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize("linked", [False, True], ids=["ordinary", "linked"])
+def test_clean_stale_ledger_symlink_unregistered_dash_t_and_cancelled_write(
+    tmp_path: Path, monkeypatch, linked: bool
+) -> None:
     import sqlite3
     from contextlib import closing
 
@@ -829,19 +832,30 @@ def test_clean_stale_ledger_symlink_unregistered_dash_t_and_cancelled_write(tmp_
     personal.mkdir()
     (personal / "secret.txt").write_text("mine", encoding="utf-8")
 
-    # 1. Stale integrated task whose worktree_path now symlinks/junctions to `personal`
-    stale_link = root / "old-integrated-wt"
-    _make_dir_link(personal, stale_link)
+    # 1. Stale integrated worktree, optionally replaced by a link to `personal`.
+    stale_wt = root / "old-integrated-wt"
+    if linked:
+        try:
+            _make_dir_link(personal, stale_wt)
+        except PermissionError as exc:
+            if sys.platform != "win32" or exc.winerror != 5:
+                raise
+            pytest.skip(f"Windows denied junction creation: {exc}")
+    else:
+        stale_wt.mkdir()
 
     # 2. Unregistered directory matching `<anything>-t-<10hex>` (must NOT be deleted)
     archive = root / "archive-t-1234567890"
     archive.mkdir()
     (archive / "notes.txt").write_text("keep", encoding="utf-8")
 
-    # 3. Cancelled write task worktree (must stay protected)
+    # 3. Cancelled writers can be cleaned up, running writers must stay protected.
     cancelled_wt = root / "oh-bros--t-0000000099"
     cancelled_wt.mkdir()
     (cancelled_wt / "wip.py").write_text("x = 1\n", encoding="utf-8")
+    running_wt = root / "oh-bros--t-0000000077"
+    running_wt.mkdir()
+    (running_wt / "wip.py").write_text("x = 2\n", encoding="utf-8")
 
     # 4. Genuine stale orphan Oh-Bros worktree (must be removed)
     orphan = root / "oh-bros--t-0000000088"
@@ -870,10 +884,19 @@ def test_clean_stale_ledger_symlink_unregistered_dash_t_and_cancelled_write(tmp_
         effort=None,
         brief=TaskBrief(goal="cancelled", access="write", write_scope=["b.py"]),
     )
+    running_row, _ = ledger.prepare_task(
+        run_id="r-clean-safety", request_id="running-writer", project_root=str(repo),
+        agent_id="native:self", family="google", model=None, effort=None,
+        brief=TaskBrief(goal="running", access="write", write_scope=["c.py"]),
+    )
     with closing(sqlite3.connect(paths.db_path)) as conn, conn:
         conn.execute(
+            "UPDATE tasks SET state = 'running', worktree_path = ? WHERE task_id = ?",
+            (str(running_wt), running_row["task_id"]),
+        )
+        conn.execute(
             "UPDATE tasks SET state = 'accepted', integrated = 1, worktree_path = ? WHERE task_id = ?",
-            (str(stale_link), done_row["task_id"]),
+            (str(stale_wt), done_row["task_id"]),
         )
         conn.execute(
             "UPDATE tasks SET state = 'cancelled', integrated = 0, worktree_path = ? WHERE task_id = ?",
@@ -883,9 +906,14 @@ def test_clean_stale_ledger_symlink_unregistered_dash_t_and_cancelled_write(tmp_
     res = clean_safe_worktrees(paths, project_dir=repo)
     assert res["ok"] is True
     assert not orphan.exists()
+    if linked:
+        assert stale_wt.samefile(personal)
+    else:
+        assert not stale_wt.exists()
     assert (personal / "secret.txt").read_text(encoding="utf-8") == "mine"
     assert (archive / "notes.txt").read_text(encoding="utf-8") == "keep"
-    assert (cancelled_wt / "wip.py").read_text(encoding="utf-8") == "x = 1\n"
+    assert not cancelled_wt.exists()
+    assert (running_wt / "wip.py").read_text(encoding="utf-8") == "x = 2\n"
 
 
 def test_supports_posix_fd_bound_write_cpython312_capability_set() -> None:
