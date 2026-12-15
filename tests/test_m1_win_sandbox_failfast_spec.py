@@ -13,6 +13,7 @@ from typing import Any
 import pytest
 
 from oh_bros import cli, mcp_server, runner
+from oh_bros.adapters import codex
 from oh_bros.adapters.base import NormalizedEvent
 from oh_bros.adapters.codex import CodexAdapter
 from oh_bros.contracts import (
@@ -359,13 +360,20 @@ def test_degraded_rc0_without_successful_shell_does_not_clear_mode_breaker(
 # ── 2. Reachable Codex `unelevated` fallback before the breaker opens ─────────
 
 
+def _configure_windows_codex(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    # Keep the host platform for real workspace I/O while exercising Windows fallback and argv.
+    monkeypatch.setattr(runner, "IS_WINDOWS", True)
+    monkeypatch.setattr(codex, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.delenv("OH_BROS_CODEX_FORCE_UNELEVATED", raising=False)
+    codex_home = tmp_path / "codex-home"
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    return codex_home
+
+
 def test_codex_unelevated_fallback_runs_before_mode_breaker_opens(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(runner, "IS_WINDOWS", True)
-    monkeypatch.setattr(sys, "platform", "win32")
-    monkeypatch.delenv("OH_BROS_CODEX_FORCE_UNELEVATED", raising=False)
-    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex-home"))
+    _configure_windows_codex(tmp_path, monkeypatch)
     paths = _paths(tmp_path, monkeypatch)
     agent, ledger, task_id = _prepare_runner_task(paths, tmp_path / "project", monkeypatch)
     workers = [
@@ -399,13 +407,9 @@ def test_codex_unelevated_fallback_runs_before_mode_breaker_opens(
 def test_codex_config_controls_unelevated_fallback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, config_body: str, expect_fallback: bool,
 ) -> None:
-    monkeypatch.setattr(runner, "IS_WINDOWS", True)
-    monkeypatch.setattr(sys, "platform", "win32")
-    monkeypatch.delenv("OH_BROS_CODEX_FORCE_UNELEVATED", raising=False)
-    codex_home = tmp_path / "codex-home"
+    codex_home = _configure_windows_codex(tmp_path, monkeypatch)
     codex_home.mkdir()
     (codex_home / "config.toml").write_text(config_body, encoding="utf-8")
-    monkeypatch.setenv("CODEX_HOME", str(codex_home))
     paths = _paths(tmp_path, monkeypatch)
     _agent_record, _ledger, task_id = _prepare_runner_task(paths, tmp_path / "project", monkeypatch)
     workers = [_ExitedWorker(_codex_events([(_SPAWN_FAILURE, 1)] * 3))]
@@ -432,10 +436,7 @@ def test_codex_config_controls_unelevated_fallback(
 def test_codex_fallback_discards_stale_last_message(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(runner, "IS_WINDOWS", True)
-    monkeypatch.setattr(sys, "platform", "win32")
-    monkeypatch.delenv("OH_BROS_CODEX_FORCE_UNELEVATED", raising=False)
-    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex-home"))
+    _configure_windows_codex(tmp_path, monkeypatch)
     paths = _paths(tmp_path, monkeypatch)
     _agent_record, _ledger, task_id = _prepare_runner_task(paths, tmp_path / "project", monkeypatch)
     workers = [
@@ -839,10 +840,7 @@ def test_delayed_mirrored_stderr_after_success_does_not_rearm_sandbox_hang(
 def test_codex_fallback_runs_on_hang_after_spawn_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hang_verdict: str, attribution: str,
 ) -> None:
-    monkeypatch.setattr(runner, "IS_WINDOWS", True)
-    monkeypatch.setattr(sys, "platform", "win32")
-    monkeypatch.delenv("OH_BROS_CODEX_FORCE_UNELEVATED", raising=False)
-    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex-home"))
+    _configure_windows_codex(tmp_path, monkeypatch)
     paths = _paths(tmp_path, monkeypatch)
     _agent_record, _ledger, task_id = _prepare_runner_task(paths, tmp_path / "project", monkeypatch)
     workers = [
@@ -893,10 +891,7 @@ def test_codex_fallback_runs_on_hang_after_spawn_error(
 def test_codex_fallback_refuses_on_reparse_or_head_move(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dirty_field: str, dirty_value: Any,
 ) -> None:
-    monkeypatch.setattr(runner, "IS_WINDOWS", True)
-    monkeypatch.setattr(sys, "platform", "win32")
-    monkeypatch.delenv("OH_BROS_CODEX_FORCE_UNELEVATED", raising=False)
-    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex-home"))
+    _configure_windows_codex(tmp_path, monkeypatch)
     paths = _paths(tmp_path, monkeypatch)
     _agent_record, _ledger, task_id = _prepare_runner_task(paths, tmp_path / "project", monkeypatch)
     spawns: list[Any] = []
@@ -920,10 +915,7 @@ def test_codex_fallback_refuses_on_reparse_or_head_move(
 def test_codex_fallback_refuses_on_frozen_tamper_for_both_access_modes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, access: AccessMode,
 ) -> None:
-    monkeypatch.setattr(runner, "IS_WINDOWS", True)
-    monkeypatch.setattr(sys, "platform", "win32")
-    monkeypatch.delenv("OH_BROS_CODEX_FORCE_UNELEVATED", raising=False)
-    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex-home"))
+    _configure_windows_codex(tmp_path, monkeypatch)
     paths = _paths(tmp_path, monkeypatch)
     if access == AccessMode.READ_ONLY:
         # Force the isolated read-only workspace so the gate can observe the worker's write.
@@ -1039,10 +1031,7 @@ def test_same_tick_progress_disarms_sandbox_hang(monkeypatch: pytest.MonkeyPatch
 def test_codex_fallback_after_auto_resume_restores_prompt_and_events(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(runner, "IS_WINDOWS", True)
-    monkeypatch.setattr(sys, "platform", "win32")
-    monkeypatch.delenv("OH_BROS_CODEX_FORCE_UNELEVATED", raising=False)
-    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex-home"))
+    _configure_windows_codex(tmp_path, monkeypatch)
     paths = _paths(tmp_path, monkeypatch)
     agent = _agent().model_copy(update={"capabilities": ["code_read", "code_write", "resume"]})
     _agent_record, ledger, task_id = _prepare_runner_task(
@@ -1103,10 +1092,7 @@ def test_resume_delta_round_refuses_session_less_fallback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """`use_resume_delta` skips ContextPack/brief rendering: clearing `resume_sid` would be corrupt."""
-    monkeypatch.setattr(runner, "IS_WINDOWS", True)
-    monkeypatch.setattr(sys, "platform", "win32")
-    monkeypatch.delenv("OH_BROS_CODEX_FORCE_UNELEVATED", raising=False)
-    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex-home"))
+    _configure_windows_codex(tmp_path, monkeypatch)
     paths = _paths(tmp_path, monkeypatch)
     agent = _agent().model_copy(update={"capabilities": ["code_read", "code_write", "resume"]})
     _agent_record, _ledger, task_id = _prepare_runner_task(
@@ -1139,10 +1125,7 @@ def test_tool_budget_abort_is_not_hijacked_by_post_exit_sandbox_frames(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A live budget kill stays TIMEOUT even when drained `tool_end` frames look like a sandbox abort."""
-    monkeypatch.setattr(runner, "IS_WINDOWS", True)
-    monkeypatch.setattr(sys, "platform", "win32")
-    monkeypatch.delenv("OH_BROS_CODEX_FORCE_UNELEVATED", raising=False)
-    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex-home"))
+    _configure_windows_codex(tmp_path, monkeypatch)
     paths = _paths(tmp_path, monkeypatch)
     agent, ledger, task_id = _prepare_runner_task(
         paths, tmp_path / "project", monkeypatch,
@@ -1182,10 +1165,7 @@ def test_tool_budget_abort_is_not_hijacked_by_post_exit_sandbox_frames(
 def test_codex_fallback_refuses_when_frozen_path_is_touched(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(runner, "IS_WINDOWS", True)
-    monkeypatch.setattr(sys, "platform", "win32")
-    monkeypatch.delenv("OH_BROS_CODEX_FORCE_UNELEVATED", raising=False)
-    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex-home"))
+    _configure_windows_codex(tmp_path, monkeypatch)
     paths = _paths(tmp_path, monkeypatch)
     agent, ledger, task_id = _prepare_runner_task(
         paths, tmp_path / "project", monkeypatch,

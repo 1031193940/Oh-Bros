@@ -305,7 +305,10 @@ def test_hook_shim_core_stdlib_and_origin_matching_are_exact(
     version_dir = f"python{sys.version_info[0]}.{sys.version_info[1]}"
     is_core = namespace["_is_core_stdlib_path"]
     assert is_core(str(prefix / "lib" / version_dir))
-    assert is_core(str(prefix / "lib")) and is_core(str(prefix / f"python{sys.version_info[0]}{sys.version_info[1]}.zip"))
+    assert is_core(str(prefix / f"python{sys.version_info[0]}{sys.version_info[1]}.zip"))
+    with monkeypatch.context() as windows:
+        windows.setattr(sys, "platform", "win32")
+        assert is_core(str(prefix / "lib"))
     assert not is_core(str(prefix / "lib" / "python-tools"))  # no arbitrary `python*` prefix match
     assert not is_core(str(prefix / "lib" / "python3.99"))
     # A differently-cased path inside the CWD must still be recognized as the CWD itself.

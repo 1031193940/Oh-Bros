@@ -1971,11 +1971,11 @@ def test_r5_auto_handoff_posix_pre_resolve_guard_and_macos_var_canonicalization(
     fake_nonblock = 0x800
     fake_dir = 0x10000
     fake_cloexec = 0x80000
-    patch_stat = os.lstat(patch)
     canon_runs = tmp_path / "private" / "data" / "runs"
     canon_patch = canon_runs / RUN / "tasks" / task_id / "a1" / "diff.patch"
     canon_patch.parent.mkdir(parents=True, exist_ok=True)
     canon_patch.write_bytes(expected_bytes)
+    patch_stat = os.lstat(canon_patch)
     orig_resolve = Path.resolve
 
     def _macos_resolve(self: Path, *args: Any, **kwargs: Any) -> Path:
@@ -1996,7 +1996,6 @@ def test_r5_auto_handoff_posix_pre_resolve_guard_and_macos_var_canonicalization(
         m.setattr(os, "open", lambda p, f, *a, dir_fd=None: open_calls.append((p, f, dir_fd)) or next(fds))
         m.setattr(os, "close", lambda fd: None)
         m.setattr(os, "fstat", lambda fd: patch_stat)
-        m.setattr(os, "lstat", lambda p: patch_stat if str(p) == str(canon_patch.resolve()) else os.stat(p))
         chunks = iter([expected_bytes, b""])
         m.setattr(os, "read", lambda fd, n: next(chunks))
 

@@ -326,7 +326,7 @@ class _FakeProc:
         return self.returncode
 
 
-def _popen_spy(monkeypatch: pytest.MonkeyPatch) -> tuple[list, list]:
+def _popen_spy(monkeypatch: pytest.MonkeyPatch, *, os_name: str = "nt") -> tuple[list, list]:
     calls: list[tuple[list, dict]] = []
     procs: list[_FakeProc] = []
 
@@ -336,6 +336,8 @@ def _popen_spy(monkeypatch: pytest.MonkeyPatch) -> tuple[list, list]:
         procs.append(proc)
         return proc
 
+    # Exercise the Windows console branch without changing the host OS seen by pathlib.
+    monkeypatch.setattr(svc, "os", SimpleNamespace(name=os_name, environ=os.environ))
     monkeypatch.setattr(subprocess, "Popen", fake)
     return calls, procs
 
@@ -377,6 +379,15 @@ def test_launch_login_allowlisted_argv(env, monkeypatch, adapter, expected_args,
     assert kwargs["stdin"] is None and kwargs["stdout"] is None and kwargs["stderr"] is None
     assert kwargs["close_fds"] is True
     assert Path(kwargs["cwd"]).is_dir()
+
+
+def test_launch_login_posix_uses_manual_guide_even_for_known_exe(env, monkeypatch):
+    calls, _ = _popen_spy(monkeypatch, os_name="posix")
+    exe = _exe(env.tmp, "codex.exe")
+    env.state.records = [rec("codex", selected_binary=exe, candidates=[BinaryCandidate(path=exe, source="known")])]
+    out = svc.agent_action("launch_login", "codex", paths=env.paths)
+    assert out["ok"] and out["mode"] == "manual_guide"
+    assert not calls and not svc._LOGIN_JOBS
 
 
 def test_launch_login_manual_guide_for_unsupported_and_api_key_modes(env, monkeypatch):
@@ -425,7 +436,7 @@ def test_launch_login_cmd_trust_rules(env, monkeypatch):
     entry.write_text("// cli\n", encoding="utf-8")
     (shim_dir / "node.exe").write_bytes(b"MZ")
     shim = shim_dir / "codex.cmd"
-    shim.write_text('@IF EXIST "%~dp0\\node.exe" SET "_prog=%~dp0\\node.exe"\n"%_prog%" "%~dp0\\node_modules\\@openai\\codex\\bin\\codex.js" %*\n',
+    shim.write_text(f'@IF EXIST "%~dp0\\node.exe" SET "_prog=%~dp0\\node.exe"\n"%_prog%" "%~dp0\\{entry.relative_to(shim_dir)}" %*\n',
                     encoding="utf-8")
     env.state.records = [rec("codex", selected_binary=str(shim),
                              candidates=[BinaryCandidate(path=str(shim), source="known", entry_type="cmd")])]

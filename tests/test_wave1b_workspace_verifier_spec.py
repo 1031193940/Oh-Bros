@@ -79,8 +79,11 @@ def repo(tmp_path, monkeypatch):
 def test_scan_link_target_spelling(tmp_path, monkeypatch, observed, recorded):
     link = put(tmp_path / "tracked")
     model_link(monkeypatch, isolation, link, [observed])
-    recorded = recorded.swapcase() if os.name == "nt" else recorded
-    assert isolation.scan_reparse_points(tmp_path, allowed_targets={"tracked": recorded}) == []
+    monkeypatch.setattr(isolation, "IS_WINDOWS", True)
+    assert isolation.scan_reparse_points(tmp_path, allowed_targets={"tracked": recorded.swapcase()}) == []
+    monkeypatch.setattr(isolation, "IS_WINDOWS", False)
+    assert isolation.scan_reparse_points(tmp_path, allowed_targets={"tracked": recorded}) == ["tracked"]
+    assert isolation.scan_reparse_points(tmp_path, allowed_targets={"tracked": observed}) == []
 
 
 def test_observe_checks_committed_link_and_hydration_targets(repo, monkeypatch):

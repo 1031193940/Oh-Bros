@@ -640,9 +640,11 @@ def test_dotted_import_selects_parent_package_init_files(tmp_path):
 
 def test_case_insensitive_import_graph_and_coverage_map_merge(tmp_path, monkeypatch):
     monkeypatch.setattr(verifier, "_IS_WINDOWS", True)
-    _write(tmp_path, "src/pkg/__init__.py", "")
-    _write(tmp_path, "src/pkg/core.py", "VALUE = 1\n")
+    # Keep the changed path real on a case-sensitive host. The import still differs in case.
+    _write(tmp_path, "SRC/Pkg/__init__.py", "")
+    _write(tmp_path, "SRC/Pkg/Core.py", "VALUE = 1\n")
     _write(tmp_path, "tests/Test_Core.py", "import pkg.core\n")
+    assert "tests/Test_Core.py" in verifier._static_affected_tests(tmp_path, ["src/pkg/core.py"])
     plan = select_affected_tests(project_root=tmp_path, changed_files=["SRC/Pkg/Core.py"])
     assert plan.mode == "affected" and "tests/Test_Core.py" in plan.selected_tests
 
