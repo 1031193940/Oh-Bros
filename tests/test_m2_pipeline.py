@@ -412,8 +412,13 @@ def test_topological_merge_blind_review_apply_rollback_and_native_submit(tmp_pat
     from oh_bros.paths import resolve_paths
     paths = resolve_paths()
     ledger = Ledger(paths.db_path)
+    # The automatic pack inspection is still pending even after the separate native review passed.
+    blocked = apply_run_to_main(run_id, mode="apply", ledger=ledger, paths=paths)
+    assert not blocked["ok"] and blocked["reasons"] == ["review_pending"], blocked
+    cancel = json.loads(mcp_server.oh_bros_decide(run_id, rev_prep["task_id"], rev_prep["revision"], "cancel"))
+    assert cancel["ok"] and cancel["state"] == "cancelled", cancel
     app = apply_run_to_main(run_id, mode="apply", ledger=ledger, paths=paths)
-    assert app["ok"] is True
+    assert app["ok"] is True, app
     assert "return a + b" in (repo / "src" / "math_mod.py").read_text(encoding="utf-8")
     assert "VAL = 2" in (repo / "src" / "other.py").read_text(encoding="utf-8")
 

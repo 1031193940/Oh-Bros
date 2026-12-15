@@ -5443,6 +5443,7 @@ def test_r9_runner_checks_snapshot_budget_before_hashing_on_resume_and_post_chan
 ) -> None:
     from oh_bros import native_verify
     from oh_bros.paths import resolve_worktree_root
+    from oh_bros.workspace import isolation
 
     paths = resolve_paths()
     ensure_dirs(paths)
@@ -5574,6 +5575,7 @@ def test_r9_runner_checks_snapshot_budget_before_hashing_on_resume_and_post_chan
             effort="high",
         )
         post_wait_digest_spy = Mock(wraps=runner._non_git_integration_snapshot_digest)
+        file_hash_spy = Mock(wraps=isolation._sha256_regular_file_nofollow)
         wait_spawn_spy = Mock(side_effect=AssertionError("spawn_managed_process must not run after post-wait breach"))
 
         def _grow_snapshot_during_wait(*args: Any, **kwargs: Any) -> tuple[str | None, float]:
@@ -5584,12 +5586,15 @@ def test_r9_runner_checks_snapshot_budget_before_hashing_on_resume_and_post_chan
 
         with monkeypatch.context() as mp:
             mp.setattr(runner, "_non_git_integration_snapshot_digest", post_wait_digest_spy)
+            mp.setattr(isolation, "_sha256_regular_file_nofollow", file_hash_spy)
             mp.setattr(runner, "_wait_for_channel_lease", _grow_snapshot_during_wait)
             mp.setattr(runner, "spawn_managed_process", wait_spawn_spy)
             res_wait = runner.execute_task(str(row_wait["task_id"]), paths=paths)
         assert res_wait.state == TaskState.INTERRUPTED
         assert res_wait.observed.failure_kind == FailureKind.CANCELLED
-        assert "size exceeds limit" in (res_wait.observed.failure_detail or "")
+        expected = "Read-only snapshot exceeds budget" if access == AccessMode.READ_ONLY else "size exceeds limit"
+        assert expected in (res_wait.observed.failure_detail or "")
+        assert all(call.args[0] != huge_file for call in file_hash_spy.call_args_list)
         assert post_wait_digest_spy.call_count == 0
         assert wait_spawn_spy.call_count == 0
 

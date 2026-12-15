@@ -6,6 +6,7 @@ import io
 import json
 import sys
 import threading
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -363,6 +364,145 @@ def test_unconfined_probe_success_does_not_clear_native_breaker(local_paths, tmp
     assert engine.breakers.evaluate(unconfined_key).state == BreakerState.CLOSED
 
 
+@pytest.mark.parametrize("message,kind,cooldown", [
+    ("Insufficient Balance", FailureKind.QUOTA_EXHAUSTED, 3600),
+    ("HTTP 429 Retry-After: 93", FailureKind.RATE_LIMITED, 93),
+    ("HTTP 401", FailureKind.AUTH_EXPIRED, None),
+])
+def test_channel_failure_stops_probe_round(local_paths, tmp_path, monkeypatch, message, kind, cooldown):
+    prior = ModeProbeResult(mode="write", passed=False, shell_passed=False, reason="sandbox_broken: acl")
+    record = _agent("deepseek-harness", write_probe=prior)
+    engine = discovery.DiscoveryEngine(Ledger(local_paths.db_path), paths=local_paths)
+    calls = []
+
+    def spawn(argv, **kwargs):
+        calls.append(argv)
+        return _RecordedWorker([{"type": "error", "message": message}])
+
+    monkeypatch.setattr(discovery, "spawn_managed_process", spawn)
+    engine._run_l3_probes(record, cwd=tmp_path)
+    assert len(calls) == 1
+    assert record.mode_probes == {"write": prior}
+    for key in (channel_breaker_key(f"{record.vendor}:default"), account_breaker_key(record.vendor)):
+        b = engine.ledger.get_breaker(key)
+        assert b.state == BreakerState.OPEN and b.failure_kind == kind and b.retry_count == 1
+        if cooldown:
+            assert (datetime.fromisoformat(b.cooldown_until) - datetime.fromisoformat(b.opened_at)).total_seconds() == pytest.approx(cooldown, abs=1)
+        else:
+            assert b.cooldown_until is None
+
+
+@pytest.mark.parametrize("code,message", [
+    ("QUOTA", "Insufficient Balance"),
+    ("STREAM_CLOSED", "DeepSeek Messages stream ended before message_stop"),
+    ("TRANSPORT", "DeepSeek Messages transport failed"),
+    ("MODEL_NOT_FOUND", "model not found"),
+])
+def test_provider_error_before_shell_has_no_mode_verdict(local_paths, tmp_path, monkeypatch, code, message):
+    engine = discovery.DiscoveryEngine(Ledger(local_paths.db_path), paths=local_paths)
+    record = _agent("deepseek-harness")
+    error = {"kind": "error", "error": {"code": code, "message": message}}
+    monkeypatch.setattr(discovery, "spawn_managed_process", lambda *a, **kw: _RecordedWorker([
+        {"type": "status", "phase": "turn_end", "reason": error},
+    ]))
+    probe = engine._probe_mode(DeepSeekHarnessAdapter(), record, AccessMode.WRITE, tmp_path, tmp_path,
+                               None, {}, SANDBOX_NATIVE, "OH_BROS_NONCE_0123456789")
+    assert not probe.passed and probe.shell_passed is None and not probe.remediation
+    engine._apply_probe_outcome(record, record.version, "write", probe)
+    assert engine.ledger.get_breaker(mode_breaker_key(record.agent_id, record.version, "write")) is None
+    if code == "MODEL_NOT_FOUND":
+        assert [b.key for b in engine.ledger.list_breakers()] == [
+            discovery.model_breaker_key(f"{record.vendor}:default", record.default_model)
+        ]
+    elif code != "QUOTA":
+        assert not engine.ledger.list_breakers()
+
+
+@pytest.mark.parametrize("error", [
+    {"type": "error", "error": {"code": "TRANSPORT", "message": "connection ended"}},
+    {"type": "failed", "code": "STREAM_CLOSED", "message": "connection ended"},
+    {"type": "error", "code": "STREAM_CLOSED", "error": {"message": "stream ended"}},
+])
+def test_dsh_top_level_transport_errors(error):
+    event = DeepSeekHarnessAdapter().parse_event_line(json.dumps(error))
+    assert event.kind == "error" and event.transport_error
+
+
+@pytest.mark.parametrize("error,kind", [
+    ({"message": "request failed", "error": "HTTP 402"}, FailureKind.QUOTA_EXHAUSTED),
+    ({"status": 429, "error": {"code": "TRANSPORT", "message": "stream ended"}}, FailureKind.RATE_LIMITED),
+])
+def test_dsh_nested_provider_error(error, kind):
+    event = DeepSeekHarnessAdapter().parse_event_line(json.dumps({"type": "error", **error}))
+    assert discovery.classify_failure(exit_code=0, stdout_text="", stderr_text="", event_errors=[event.text],
+                                      transport_error=event.transport_error)[0] == kind
+
+
+def test_shell_failure_before_quota_is_preserved(local_paths, tmp_path, monkeypatch):
+    engine = discovery.DiscoveryEngine(Ledger(local_paths.db_path), paths=local_paths)
+    record = _agent("deepseek-harness")
+
+    def spawn(argv, *, cwd, **kwargs):
+        if _dsh_patch(argv)["sandbox-policy"]["config"]["mode"] == "read-only":
+            return _RecordedWorker([_dsh_result("read", (cwd / ".oh_bros_probe_nonce.txt").read_text())])
+        return _RecordedWorker([_dsh_result("pwsh", "command failed", exitCode=1),
+                                {"type": "error", "message": "Insufficient Balance"}])
+
+    monkeypatch.setattr(discovery, "spawn_managed_process", spawn)
+    engine._run_l3_probes(record, cwd=tmp_path)
+    assert record.mode_probes["write"].shell_passed is False
+    assert engine.ledger.get_breaker(account_breaker_key(record.vendor)).failure_kind == FailureKind.QUOTA_EXHAUSTED
+
+
+@pytest.mark.parametrize("reason,blocked", [
+    ("quota_exhausted: [QUOTA] Insufficient Balance", False),
+    ("crash: [TRANSPORT] DeepSeek Messages transport failed", False),
+    ("crash: [STREAM_CLOSED] DeepSeek Messages stream ended before message_stop", False),
+    ("crash: [MODEL_NOT_FOUND] model not found", False),
+    ("crash: unknown TRANSPORT configuration", True),
+    ("sandbox_broken: win32_acl_write_dac", True),
+])
+def test_legacy_probe_cache_matches_shell_routing_and_dashboard(local_paths, monkeypatch, reason, blocked):
+    from oh_bros.ui.service import _agent_status_summary
+
+    monkeypatch.setattr(discovery, "locate_deepseek_harness", lambda _: [
+        BinaryCandidate(path=sys.executable, source="path", version="1.2.3"),
+    ])
+    save_yaml_file(local_paths.config_dir / "custom_agents.yaml", {"agents": {"deepseek-api": {
+        "adapter": "deepseek-harness", "provider": "deepseek-official", "models": ["deepseek-flash"],
+        "env": {"DEEPSEEK_BASE_URL": "https://api.example.invalid", "DEEPSEEK_API_KEY": "test-only"},
+    }}})
+    ledger = Ledger(local_paths.db_path)
+    engine = discovery.DiscoveryEngine(ledger, paths=local_paths)
+
+    def refresh():
+        return next(a for a in engine.discover(mode="quick") if a.agent_id == "deepseek-api")
+
+    agent = refresh()
+    # Reproduce v0.9.0's HMAC domain for an alias instead of seeding a current-version fingerprint.
+    import hmac
+    from oh_bros.discovery.credentials import _host_key
+
+    old = hmac.new(_host_key(local_paths.data_dir), digestmod="sha256")
+    for value in ("oh-bros-credential-v2", agent.agent_id, agent.provider_channel, agent.adapter,
+                  "identity", "DEEPSEEK_BASE_URL", "https://api.example.invalid",
+                  "environment", "DEEPSEEK_API_KEY", "test-only"):
+        data = value.encode()
+        old.update(len(data).to_bytes(8, "big") + data)
+    agent.credential_fingerprint.digest = "v2:" + old.hexdigest()
+    agent.model_options[0].credential = CredentialStatus.VERIFIED
+    monkeypatch.setattr(engine, "_run_l3_probes", lambda *a, **kw: pytest.fail("unexpected live probe on upgrade"))
+    agent.mode_probes["write"] = ModeProbeResult(mode="write", passed=False, llm_passed=reason.startswith("crash:"), shell_passed=False, reason=reason)
+    ledger.save_agent_record(agent)
+    agent = refresh()
+    brief = TaskBrief(goal="Inspect", agent=agent.agent_id, access=AccessMode.WRITE, requires_shell=True)
+    route = Router(ledger, paths=local_paths).route(brief, [agent])
+    status = _agent_status_summary(agent, options=agent.model_options, write_sandbox=SANDBOX_NATIVE,
+                                   breakers=ledger.list_breakers(), disabled=set(), paths=local_paths)
+    assert (route.selected_agent is None) == blocked, route.degraded_reason
+    assert status["status"] == ("degraded" if blocked else "ready")
+
+
 @pytest.mark.parametrize("quota_failure", [False, True])
 def test_probe_checks_stderr_for_sandbox_signatures(local_paths, tmp_path, monkeypatch, quota_failure):
     record = _agent("deepseek-harness")
@@ -383,6 +523,10 @@ def test_probe_checks_stderr_for_sandbox_signatures(local_paths, tmp_path, monke
     assert result.llm_passed is (not quota_failure)
     assert result.shell_passed is result.passed is False
     assert ("quota_exhausted" if quota_failure else "win32_acl_write_dac") in result.reason
+    if quota_failure:
+        mode = mode_breaker_key(record.agent_id, record.version, "write")
+        assert engine.ledger.get_breaker(mode).failure_kind == FailureKind.SANDBOX_BROKEN
+        assert engine.ledger.get_breaker(account_breaker_key(record.vendor)).failure_kind == FailureKind.QUOTA_EXHAUSTED
 
 
 def test_discovery_quick_skips_subprocesses_and_probe_runs_agents_concurrently(local_paths, monkeypatch):

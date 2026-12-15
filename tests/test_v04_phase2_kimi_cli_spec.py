@@ -174,7 +174,7 @@ def test_ac_p2_1_unauthenticated_discovery_is_required(spec_paths: OhBrosPaths) 
     assert "kimi login" in record.model_dump_json()
 
 
-def test_ac_p2_1_credentials_file_authenticates_and_fingerprints_metadata(spec_paths: OhBrosPaths) -> None:
+def test_ac_p2_1_credentials_file_authenticates_and_fingerprints_content(spec_paths: OhBrosPaths) -> None:
     root = Path(os.environ["KIMI_CODE_HOME"])
     _write_kimi_home(root, api_key=False, credentials=True)
     first = _kimi_record(spec_paths)
@@ -186,8 +186,14 @@ def test_ac_p2_1_credentials_file_authenticates_and_fingerprints_metadata(spec_p
     stat = credential_file.stat()
     os.utime(credential_file, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
     second = _kimi_record(spec_paths)
-    assert first.credential_fingerprint.digest
-    assert first.credential_fingerprint.digest != second.credential_fingerprint.digest
+    assert first.credential_fingerprint.digest.startswith("v2:")
+    assert first.credential_fingerprint.digest == second.credential_fingerprint.digest
+    rotated = SENTINEL[:-1] + "8"
+    credential_file.write_text(json.dumps({"access_token": rotated}), encoding="utf-8")
+    os.utime(credential_file, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    third = _kimi_record(spec_paths)
+    assert first.credential_fingerprint.digest != third.credential_fingerprint.digest
+    assert rotated not in third.model_dump_json()
 
 
 def test_ac_p2_1_zero_secret_value_leakage(spec_paths: OhBrosPaths, capsys: pytest.CaptureFixture[str]) -> None:

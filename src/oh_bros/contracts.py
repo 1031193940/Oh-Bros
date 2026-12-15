@@ -230,6 +230,8 @@ class ModeProbeResult(BaseModel):
     sandbox_mode: str = "native"  # native | worktree_unconfined
     remediation: str = ""
     recovered_shell_failures: int = 0
+    provider_failure: FailureKind | None = None
+    sandbox_error_tag: str | None = None
 
 
 class CredentialFingerprint(BaseModel):
@@ -238,6 +240,10 @@ class CredentialFingerprint(BaseModel):
     paths: list[str] = Field(default_factory=list)
     digest: str = ""
     captured_at: str = Field(default_factory=utc_now_iso)
+    legacy_digest: str | None = Field(default=None, exclude=True, repr=False)
+
+    def matches(self, digest: str) -> bool:
+        return digest == self.digest or digest == self.legacy_digest
 
 
 class CircuitBreakerRecord(BaseModel):
@@ -589,6 +595,7 @@ class NormalizedEvent:
     output_tokens: int | None = None
     reasoning_output_tokens: int | None = None
     cost_usd: float | None = None
+    transport_error: bool = False
 
 
 ThreatModel = Literal["local_trusted_host", "shared_host", "multi_tenant_untrusted"]

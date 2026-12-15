@@ -242,7 +242,12 @@ def test_release_gate_modes_follow_live_proof_and_review(paths, tmp_path, monkey
     ledger.set_run_integration_info("run-a", worktree=str(proj))
     ledger.record_apply_override("run-a", reason="previous waiver")
     gate = service.build_release_gate_view("run-a", ledger, paths)
-    assert not gate["strict"] and gate["overridable"] and not gate["blocking_reasons"]
+    assert not gate["strict"] and not gate["overridable"]
+    assert gate["blocking_reasons"] == ["missing_integration_verification"]
+    assert ledger.record_integration_verification("run-a", integration_state_id=gate["state_id"],
+                                                  spec_digest=gate["spec_digest"], passed=True, checks=[])
+    gate = service.build_release_gate_view("run-a", ledger, paths)
+    assert gate["proof_ok"] and not gate["blocking_reasons"]
     assert gate["modes"]["apply"]["allowed"] and not gate["modes"]["apply"]["needs_override"]
     tid = task(ledger, proj, "writer", access="write", write_scope=["a.py"],
                acceptance_criteria=[{"id": "A", "text": "verify", "check": "verify"}])
@@ -253,8 +258,8 @@ def test_release_gate_modes_follow_live_proof_and_review(paths, tmp_path, monkey
     assert gate["strict"] and not gate["proof_ok"] and not gate["review_ok"]
     assert (gate["state_id"], gate["spec_digest"]) == (blocked["integration_state_id"], blocked["spec_digest"])
     assert set(gate["blocking_reasons"]) == set(blocked["reasons"])
-    assert gate["apply_override_reason"] == "previous waiver" and not gate["active_failures"] and gate["overridable"]
-    assert not gate["modes"]["apply"]["allowed"] and gate["modes"]["apply"]["needs_override"]
+    assert gate["apply_override_reason"] == "previous waiver" and not gate["active_failures"] and not gate["overridable"]
+    assert not gate["modes"]["apply"]["allowed"] and not gate["modes"]["apply"]["needs_override"]
 
     read_diff = Mock(wraps=integrator._integrated_changed_files)
     monkeypatch.setattr(integrator, "_integrated_changed_files", read_diff)
@@ -265,7 +270,7 @@ def test_release_gate_modes_follow_live_proof_and_review(paths, tmp_path, monkey
     assert selected() == gate
     read_diff.reset_mock()
     assert selected() == gate
-    read_diff.assert_not_called()
+    read_diff.assert_called_once()  # Re-evaluate live evidence on every snapshot.
     with ledger._tx() as db:
         db.execute("UPDATE tasks SET result_json=?, updated_at='2099-01-01' WHERE task_id=?",
                    (json.dumps({"observed": {"scope_violations": ["off-limits"]}}), tid))

@@ -55,7 +55,7 @@ _KERNEL32: Any = None
 def _kernel32() -> Any:
     """Lazily load and cache `kernel32` (avoids re-resolving the DLL on every safe-open call)."""
     global _KERNEL32
-    if _KERNEL32 is None:
+    if sys.platform == "win32" and _KERNEL32 is None:
         import ctypes
 
         _KERNEL32 = ctypes.WinDLL("kernel32", use_last_error=True)

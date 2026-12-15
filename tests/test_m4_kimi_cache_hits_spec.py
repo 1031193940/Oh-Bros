@@ -192,7 +192,7 @@ def test_ensure_baseline_marks_cold_then_warm_cache_hits(
     root.mkdir()
     criterion, calls = _ac("unit", "pytest tests/test_demo.py -q"), []
     monkeypatch.setattr(baseline, "run_trusted_check_command", _fake_run(calls))
-    monkeypatch.setattr(baseline, "baseline_identity", lambda cwd, base_commit: ("deadbeef", True))
+    monkeypatch.setattr(baseline, "baseline_identity", lambda cwd, base_commit, *, extra_excludes: ("deadbeef", True))
     kwargs: dict[str, Any] = {
         "ledger": ledger, "project_root": root, "base_commit": "deadbeef",
         "baseline_cwd": root, "contract": ProjectContract(),

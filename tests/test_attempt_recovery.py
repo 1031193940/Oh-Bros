@@ -81,7 +81,7 @@ def test_breaker_busy_does_not_invalidate_committed_receipt(writer, monkeypatch,
         assert wave.db().get_task(writer)["state"] == "succeeded"
         raise sqlite3.OperationalError("busy")
 
-    monkeypatch.setattr(runner.CircuitBreakerManager, "record_success", busy)
+    monkeypatch.setattr(Ledger, "close_unchanged_breakers", busy)
     assert cli.main(["exec", writer]) == 0
     assert "breaker" in caplog.text.lower()
 

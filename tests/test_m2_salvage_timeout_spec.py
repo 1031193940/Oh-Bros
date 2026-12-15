@@ -539,7 +539,10 @@ def test_accept_gate_refuses_overlay_integrity_errors(
     corrupt = res.model_copy(
         update={"observed": res.observed.model_copy(update={field: [f"{field}-failure"]})}
     )
-    assert lab.db.commit_attempt_result(result=corrupt) is True
+    # A completed attempt is fenced. Inject corruption directly into the stored evidence.
+    assert lab.db.commit_attempt_result(result=corrupt) is False
+    with lab.db._tx(immediate=True) as db:
+        db.execute("UPDATE tasks SET result_json = ? WHERE task_id = ?", (corrupt.model_dump_json(), tid))
     fresh = lab.db.get_task(tid)
     assert fresh is not None
     with pytest.raises(ConflictError, match=field):

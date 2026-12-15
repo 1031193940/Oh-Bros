@@ -50,10 +50,11 @@ def test_pack_renders_only_visible_goals_and_bounded_sanitized_spec(tmp_path, mo
     monkeypatch.setattr(blind, "_read_context_text_git", lambda *a, **kw: pytest.fail("unexpected new-file read"))
     pack = blind.build_blind_review_pack(RUN, ledger=ledger)
     content = pack.pack_path.read_text(encoding="utf-8")
-    spec = content[content.index("## Objective"):content.index("## Observed Verification")]
-    assert len(spec) <= 12_000 and "[truncated]" in spec
+    spec = content[content.index("## Objective"):content.index("## Threat Model")].rstrip()
+    assert len(spec) <= 8_000 and "[truncated]" in spec
     assert spec.count("run objective") == spec.count("shared criterion") == spec.count("non-goal") == 1
-    assert spec.count("**AC**") == 2 and "visible goal" in spec and "irrelevant goal" not in spec
+    assert spec.count("**AC-") == 2 and "**AC-0001**" in spec and "**AC-0002**: Independent criterion" in spec
+    assert "visible goal" in spec and "irrelevant goal" not in spec
     body = content[content.index("## Objective"):]
     assert not any(token in body for token in ("Codex", "Alice", "case-20"))
     assert "case-19" in body and body.count("def value()") == 1 and pack.context_chars == 0

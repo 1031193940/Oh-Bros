@@ -49,6 +49,7 @@ from oh_bros.ports import share_legacy_bindings
 from oh_bros.quality.blind_review import _collect_all_checks_and_frozen
 from oh_bros.runtime_primitives import (
     _budget_violations, _expand_dependency_ancestors as _expand_dependency_ancestors, _file_mutex,
+    matching_account_failure, resolve_model_binding,
 )
 from oh_bros.workspace import snapshot_evidence
 from oh_bros.workspace.snapshot_evidence import (
@@ -986,11 +987,24 @@ def effective_channel_limit(cfg: dict[str, Any], bucket_key: str, agent_max: int
 def resolve_bucket_key(task_row: dict[str, Any], agent: AgentRecord | None, agent_id: str) -> str:
     """THE canonical channel key shared by the FIFO lease queue and the channel circuit breaker."""
     stored = task_row.get("provider_channel")
-    if stored:
+    if stored and stored != "default":
         return str(stored)
     provider = task_row.get("provider") or (agent.vendor if agent else agent_id)
     account_fp = task_row.get("account_fingerprint") or (agent.account_fingerprint if agent else "default") or "default"
     raw_channel = agent.provider_channel if (agent and agent.provider_channel not in (None, "", "default")) else None
+    if agent and task_row.get("provider"):
+        # Older tasks can specify a provider and model but leave the channel at "default".
+        matches = set()
+        for option in agent.model_options:
+            if task_row.get("model") and option.slug != task_row["model"]:
+                continue
+            name, channel, account = resolve_model_binding(agent, option)
+            if name == provider and account == account_fp:
+                matches.add(channel)
+        if len(matches) == 1:
+            return matches.pop()
+        if raw_channel and raw_channel.partition(":")[0] != provider:
+            raw_channel = None
     if _resolve_channel_key is not None:
         try:
             return str(_resolve_channel_key(str(provider), str(account_fp), raw_channel))
@@ -4343,6 +4357,9 @@ def _run_claimed_attempt(
     # fired while the task was already HIGH/CRITICAL must still be persisted on the ObservedReport.
     ratchet_matched_triggers: set[str] = set()
     gate_erosion_signals: list[dict[str, Any]] = []
+    ckey = _channel_key_for(bucket_key, agent)
+    account_key = account_breaker_key(agent.vendor, agent.account_fingerprint)
+    lkey = liveness_breaker_key(agent.agent_id, agent.version, task_row.get("model") or agent.default_model, task_row.get("effort"))
 
     for _spawn_round in range(max(3, brief.max_inner_heal + 2)):
         budget_tracker.begin_round()
@@ -4593,6 +4610,7 @@ def _run_claimed_attempt(
         cli_exit_ts: float | None = None
         watchdog: Any = None
         agent_span_start = time.monotonic()
+        breaker_snapshot = ledger.breaker_snapshot((ckey, account_key, lkey, mkey))
         agent_span: str | None = None
         if not budget_exhausted_before_spawn:
             agent_span = phase_span("agent_exec", agent_span_start, chan_span or prior_round_span,
@@ -5746,7 +5764,8 @@ def _run_claimed_attempt(
                 event_errors=event_errors,
             )
             classify_kwargs = _supported_kwargs(
-                classify_failure, event_errors=list(event_errors), tool_outputs=tool_outputs
+                classify_failure, event_errors=list(event_errors), tool_outputs=tool_outputs,
+                transport_error=any(e.transport_error for e in events if e.kind == "error"),
             )
             failure_kind, failure_detail = classify_failure(
                 exit_code=exit_code,
@@ -6312,20 +6331,13 @@ def _run_claimed_attempt(
             final_state = TaskState.FAILED
         elif str(claimed.status or "").strip().lower() == "needs_decision":
             # Healthy worker asking an architecture / one-way-door question: never auto-`succeeded` (blocks a
-            # careless accept), never a breaker failure (failure_kind stays NONE -> record_success below).
+            # careless accept), never a breaker failure (failure_kind stays NONE).
             final_state = TaskState.NEEDS_DECISION
         else:
             final_state = TaskState.SUCCEEDED
 
         # Step 10: Defer breaker writes until the ledger accepts this attempt.
         record_failure: Callable[[], Any] | None = None
-        ckey = _channel_key_for(bucket_key, agent)
-        lkey = liveness_breaker_key(
-            agent.agent_id,
-            agent.version,
-            task_row.get("model") or agent.default_model,
-            task_row.get("effort"),
-        )
         model_slug = task_row.get("model")
         model_specific = bool(
             model_slug
@@ -6758,11 +6770,14 @@ def _run_claimed_attempt(
             if record_failure is not None:
                 record_failure()
             elif failure_kind == FailureKind.NONE:
-                breakers.record_success(ckey)
-                if not disable_shell_tools and not rc0_sandbox_degraded:
-                    breakers.record_success(mkey)
-                if ledger.get_breaker(lkey) is not None:
-                    breakers.record_success(lkey)
+                if disable_shell_tools or rc0_sandbox_degraded:
+                    breaker_snapshot.pop(mkey, None)
+                if account_key in breaker_snapshot and (
+                    task_row.get("account_fingerprint") not in (None, agent.account_fingerprint)
+                    or not matching_account_failure(agent, bucket_key, breaker_snapshot)
+                ):
+                    del breaker_snapshot[account_key]
+                ledger.close_unchanged_breakers(breaker_snapshot)
         except sqlite3.Error:
             logger.warning("Could not update circuit breaker after committing %s attempt %s", task_id, attempt, exc_info=True)
 

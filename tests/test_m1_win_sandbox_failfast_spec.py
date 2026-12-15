@@ -20,6 +20,7 @@ from oh_bros.contracts import (
     AcceptanceCriterion,
     AgentRecord,
     BreakerState,
+    CircuitBreakerRecord,
     FailureKind,
     TaskBrief,
     TaskState,
@@ -335,18 +336,12 @@ def test_recovered_empty_success_shell_keeps_self_heal_rc0_green(tmp_path: Path)
 def test_degraded_rc0_without_successful_shell_does_not_clear_mode_breaker(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    class _SpyBreakers(CircuitBreakerManager):
-        success_keys: list[str] = []
-
-        def record_success(self, key: str) -> Any:
-            type(self).success_keys.append(key)
-            return super().record_success(key)
-
     monkeypatch.setattr(runner, "IS_WINDOWS", False)
-    monkeypatch.setattr(runner, "CircuitBreakerManager", _SpyBreakers)
-    _SpyBreakers.success_keys = []
     paths = _paths(tmp_path, monkeypatch)
-    agent, _ledger, task_id = _prepare_runner_task(paths, tmp_path / "project", monkeypatch)
+    agent, ledger, task_id = _prepare_runner_task(paths, tmp_path / "project", monkeypatch)
+    key = mode_breaker_key(agent.agent_id, agent.version or "", "write", SANDBOX_NATIVE)
+    pending = CircuitBreakerRecord(key=key, state=BreakerState.HALF_OPEN, failure_kind=FailureKind.IDLE_TIMEOUT)
+    ledger.save_breaker(pending)
     message = json.dumps({"type": "item.completed", "item": {
         "type": "agent_message", "text": "done",
     }}).encode("utf-8") + b"\n"
@@ -358,8 +353,7 @@ def test_degraded_rc0_without_successful_shell_does_not_clear_mode_breaker(
     assert result.observed.failure_kind == FailureKind.NONE
     assert result.state == TaskState.SUCCEEDED
     assert result.observed.tool_degraded is True
-    key = mode_breaker_key(agent.agent_id, agent.version or "", "write", SANDBOX_NATIVE)
-    assert key not in _SpyBreakers.success_keys
+    assert ledger.get_breaker(key) == pending
 
 
 # ── 2. Reachable Codex `unelevated` fallback before the breaker opens ─────────

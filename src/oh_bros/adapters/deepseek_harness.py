@@ -354,6 +354,21 @@ def _tool_name(obj: dict[str, Any]) -> str:
     return str(obj.get("tool") or obj.get("name") or "")
 
 
+def _error_info(event: dict[str, Any]) -> tuple[str, bool]:
+    """DSH can split the status, transport code and diagnostic across two levels."""
+    nested = event.get("error")
+    parts = (event, nested) if isinstance(nested, dict) else (event,)
+    messages = [value for part in parts for value in (part.get("error"), part.get("message"), part.get("detail"))
+                if isinstance(value, (str, int)) and value]
+    message = " ".join(dict.fromkeys(map(str, messages)))
+    codes = [str(value).strip() for part in parts for key in ("code", "type", "status")
+             if (value := part.get(key)) and value not in ("error", "failed")]
+    prefix = "".join(f"[{code}] " for code in dict.fromkeys(codes)
+                     if code and not re.search(rf"(?<!\w){re.escape(code)}(?!\w)", message))
+    transport = any(part.get(key) in ("STREAM_CLOSED", "TRANSPORT") for part in parts for key in ("code", "type"))
+    return (prefix + message).strip() or "DeepSeek Harness reported an error", transport
+
+
 class DeepSeekHarnessAdapter:
     agent_id = "deepseek-harness"
     capabilities = AdapterCapabilities(direct_read_only=True, resume=True)
@@ -461,20 +476,10 @@ class DeepSeekHarnessAdapter:
             )
             reason = obj.get("reason")
             if isinstance(reason, dict) and reason.get("kind") == "error":
-                err = reason.get("error", {})
-                if isinstance(err, dict):
-                    msg = str(err.get("message") or err)
-                    codes: list[str] = []
-                    for value in (err.get("code"), err.get("type")):
-                        code = str(value).strip() if value is not None else ""
-                        if code and not re.search(rf"(?<!\w){re.escape(code)}(?!\w)", msg) and code not in codes:
-                            codes.append(code)
-                    if codes:
-                        msg = f"{' '.join(f'[{code}]' for code in codes)} {msg}"
-                else:
-                    msg = str(err)
+                msg, transport_error = _error_info(reason)
                 return NormalizedEvent(
                     kind="error",
+                    transport_error=transport_error,
                     session_id=str(sid) if sid else None,
                     text=msg,
                     raw=obj,
@@ -554,10 +559,12 @@ class DeepSeekHarnessAdapter:
             )
 
         if ev_type in ("error", "failed"):
+            msg, transport_error = _error_info(obj)
             return NormalizedEvent(
                 kind="error",
                 session_id=str(sid) if sid else None,
-                text=str(obj.get("error") or obj.get("message") or ""),
+                text=msg,
+                transport_error=transport_error,
                 raw=obj,
             )
 

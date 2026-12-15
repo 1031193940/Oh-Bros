@@ -44,6 +44,7 @@ from oh_bros.routing.policy import (
     EFFORT_RANK, RoutingPolicy, RoutingPolicyError, load_routing_policy_safe, resolve_effort_for_option,
 )
 from oh_bros.storage.sqlite_ledger import Ledger
+from oh_bros.runtime_primitives import resolve_model_binding
 
 _TIER_ORDER = (ModelTier.FAST, ModelTier.WORKHORSE, ModelTier.FLAGSHIP)
 _DELIVERABLE_ROLES = frozenset({TaskRole.DESIGN, TaskRole.IMPLEMENT, TaskRole.VERIFY_REVIEW})
@@ -258,24 +259,10 @@ class Router:
         cursor = agent.agent_id == "cursor-agent" or agent.adapter == "cursor-agent"
         if agent.model_options:
             options = []
-            record_channel = resolve_channel_key(
-                agent.vendor, agent.account_fingerprint,
-                agent.provider_channel if agent.provider_channel != "default" else None,
-            )
-            record_provider = record_channel.split(":", 1)[0]
             for option in agent.model_options:
                 if cursor and not is_grok_model(option.slug):
                     continue  # Older persisted records can still contain non-Grok options.
-                raw_channel = option.provider_channel if option.provider_channel != "default" else None
-                provider = option.provider or (
-                    raw_channel.split(":", 1)[0] if raw_channel and ":" in raw_channel else record_provider
-                )
-                account = option.account_fingerprint
-                if not raw_channel and account == "default":
-                    account = agent.account_fingerprint
-                    if provider.lower() == record_provider:
-                        raw_channel = record_channel
-                channel = resolve_channel_key(provider, account, raw_channel)
+                provider, channel, account = resolve_model_binding(agent, option)
                 options.append(option.model_copy(update={
                     "provider": provider, "provider_channel": channel, "account_fingerprint": account,
                 }))
@@ -295,14 +282,12 @@ class Router:
         tier, tier_source = classify_model_tier(
             slug, preferences=preferences, priors=self.priors, default_tier=metadata.get("default_tier"),
         )
-        channel = resolve_channel_key(
-            agent.vendor, agent.account_fingerprint, agent.provider_channel if agent.provider_channel != "default" else None,
-        )
+        provider, channel, account = resolve_model_binding(agent)
         return [ModelOption(
             slug=slug,
-            provider=channel.split(":", 1)[0],
+            provider=provider,
             provider_channel=channel,
-            account_fingerprint=agent.account_fingerprint,
+            account_fingerprint=account,
             family=agent.family,
             tier=tier,
             tier_src=tier_source,

@@ -269,3 +269,33 @@ def test_doctor_and_cli_report_recovered_shell_failures(
     printed = capsys.readouterr().out
     assert "read_only:OK (recovered 2 shell err)" in printed
     assert "write:OK (recovered" not in printed
+
+
+@pytest.mark.parametrize("kind", [FailureKind.QUOTA_EXHAUSTED, FailureKind.AUTH_EXPIRED])
+def test_dsh_failure_stops_only_aliases_on_the_same_channel(local_paths, monkeypatch, kind):
+    _stub_discovery(monkeypatch, BinaryCandidate(path=sys.executable, source="path", version="1.2.3"))
+    monkeypatch.setattr(discovery, "_run_quick_version", lambda *a, **kw: "1.2.3")
+    bindings = {"dsh-a": "shared", "dsh-b": "shared", "dsh-c": "independent"}
+    save_yaml_file(local_paths.config_dir / "custom_agents.yaml", {"agents": {
+        name: {"adapter": "deepseek-harness", "provider": "deepseek-official", "models": ["deepseek-flash"],
+               "env": {"DEEPSEEK_BASE_URL": f"https://{endpoint}.invalid"}} for name, endpoint in bindings.items()
+    }})
+    engine = discovery.DiscoveryEngine(Ledger(local_paths.db_path), paths=local_paths)
+    calls = []
+
+    def probe(adapter, rec, mode, *args):
+        calls.append((rec.provider_channel, mode.value))
+        if bindings[rec.agent_id] == "shared":
+            return ModeProbeResult(mode=mode.value, passed=False, provider_failure=kind, reason=f"{kind.value}: rejected")
+        return ModeProbeResult(mode=mode.value, passed=True, shell_passed=True)
+
+    monkeypatch.setattr(engine, "_probe_mode", probe)
+    records = {r.agent_id: r for r in engine.discover(mode="probe", probe_agents=list(bindings))}
+    a, b, c = (records[name] for name in bindings)
+    assert a.provider_channel == b.provider_channel != c.provider_channel
+    assert [mode for channel, mode in calls if channel == a.provider_channel] == ["read_only"]
+    assert [mode for channel, mode in calls if channel == c.provider_channel] == ["read_only", "write"]
+    breaker = engine.ledger.get_breaker(discovery.channel_breaker_key(a.provider_channel))
+    assert breaker and breaker.state == BreakerState.OPEN and breaker.failure_kind == kind
+    assert breaker.retry_count == 1 and a.breaker == b.breaker == breaker
+    assert c.health == HealthLevel.L3

@@ -5822,7 +5822,7 @@ def test_r12_nongit_apply_pins_gate_manifest_and_git_apply_verifies_target_branc
             approved_manifest_files=gate_pre["approved_manifest_files"],
         )
 
-    # Part B: verify the original target on both sides of the Git ref transaction.
+    # Part B: Git apply pins the target branch across the update-ref transaction.
     git_repo = tmp_path / "git-apply-repo"
     git_repo.mkdir()
     (git_repo / "app.txt").write_text("v1\n", encoding="utf-8")
@@ -5862,40 +5862,52 @@ def test_r12_nongit_apply_pins_gate_manifest_and_git_apply_verifies_target_branc
         "rollback_ref": None,
     }
 
-    def apply_changes():
-        return integrator._apply_git(git_run, git_run_dir, "apply", fake_ledger, expected_tip=tip_sha)
-
-    # Switch after the initial branch read but before update-ref takes the HEAD lock.
+    # B1: A branch switch at the same SHA before locking still invalidates the target.
     move = integrator._move_git_tree
 
-    def switch_before_prepare(*args, **kwargs):
+    def switch_before_lock(*args, **kwargs):
         git(git_repo, "checkout", "other-branch")
         return move(*args, **kwargs)
 
     with monkeypatch.context() as patch:
-        patch.setattr(integrator, "_move_git_tree", switch_before_prepare)
-        assert apply_changes()["error"] == "base_moved"
-    assert integrator._branch_ref(git_repo) == "refs/heads/other-branch"
-    assert integrator._git_revision(git_repo) == integrator._git_revision(git_repo, default_ref) == base_sha
+        patch.setattr(integrator, "_move_git_tree", switch_before_lock)
+        result = integrator._apply_git(git_run, git_run_dir, "apply", fake_ledger, expected_tip=tip_sha)  # type: ignore[arg-type]
+    assert result["ok"] is False and result["error"] == "base_moved" and result["retryable"]
     assert not applied_states
+    assert git(git_repo, "rev-parse", default_ref).decode("ascii").strip() == base_sha
+    assert git(git_repo, "rev-parse", "HEAD").decode("ascii").strip() == base_sha
 
-    # A switch after commit cannot undo the ref update, but must prevent a success receipt.
+    # B2: Git prevents the switch while locked. A switch just after commit must still
+    # fail the final ref check before the ledger records an applied run.
     git(git_repo, "checkout", default_ref.removeprefix("refs/heads/"))
-    branch_ref = integrator._branch_ref
+    real_write = integrator.write_text_atomic
+    real_branch = integrator._branch_ref
+    lock_checked = False
 
-    def switch_after_commit(project):
-        if project == git_repo and integrator._git_revision(project) == tip_sha:
-            git(project, "checkout", "other-branch")
-        return branch_ref(project)
+    def try_switch_while_locked(path: Path, text: str) -> None:
+        nonlocal lock_checked
+        real_write(path, text)
+        if path.name == "applied-git.json":
+            with pytest.raises(subprocess.CalledProcessError) as blocked:
+                git(git_repo, "checkout", "other-branch")
+            assert b"HEAD.lock" in blocked.value.stderr
+            lock_checked = True
 
-    with monkeypatch.context() as patch:
-        patch.setattr(integrator, "_branch_ref", switch_after_commit)
-        with pytest.raises(ValueError, match="Main branch or HEAD changed"):
-            apply_changes()
-    assert branch_ref(git_repo) == "refs/heads/other-branch"
-    assert integrator._git_revision(git_repo) == base_sha
-    assert integrator._git_revision(git_repo, default_ref) == tip_sha
-    assert applied_states == ["applying"]
+    def switch_after_commit(worktree: Path) -> str:
+        if worktree == git_repo and integrator._git_revision(worktree) == tip_sha:
+            git(worktree, "checkout", "other-branch")
+        return real_branch(worktree)
+
+    monkeypatch.setattr(integrator, "write_text_atomic", try_switch_while_locked)
+    monkeypatch.setattr(integrator, "_branch_ref", switch_after_commit)
+    with pytest.raises(ValueError, match="branch or HEAD changed during Git delivery"):
+        integrator._apply_git(
+            git_run, git_run_dir, "apply", fake_ledger, expected_tip=tip_sha  # type: ignore[arg-type]
+        )
+    assert lock_checked and applied_states == ["applying"]
+    assert real_branch(git_repo) == "refs/heads/other-branch"
+    assert git(git_repo, "rev-parse", "other-branch").decode("ascii").strip() == base_sha
+    assert git(git_repo, "rev-parse", default_ref).decode("ascii").strip() == tip_sha
 
 
 def test_r12_ratchet_dedent_if_block_separate_deleted_lines_and_single_line_ast_perf(

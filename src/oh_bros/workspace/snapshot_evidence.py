@@ -30,6 +30,7 @@ from oh_bros.workspace.isolation import (
     READONLY_INTEGRATION_EXCLUDES,
     WorkspaceObservation,
     WorkspaceSnapshotError,
+    _CREATE_NO_WINDOW,
     _diff_line_counts,
     _env_int,
     _is_excluded,
@@ -46,7 +47,6 @@ from oh_bros.workspace.isolation import (
 )
 from oh_bros.workspace.scope_lock import path_matches_any, path_matches_pattern
 
-_CREATE_NO_WINDOW = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
 _NON_GIT_BASELINE_SKIP_DIRS = frozenset({".git", ".venv", "node_modules", ".oh-bros-cargo-target", "__pycache__"})
 _NON_GIT_INTEGRATION_EXCLUDES = READONLY_INTEGRATION_EXCLUDES
 
