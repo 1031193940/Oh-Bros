@@ -12,7 +12,7 @@ Pipeline:
 7. Spawn worker inside OS Process-Tree Job Object with UTF-8 stdin & event activity watchdog
 8. Observe workspace -> archive & auto-revert out-of-scope/protected edits -> re-observe clean diff
 9. Run frozen-overlay verification (anti-test-tampering + differential baseline + allowlisted `.env`)
-10. Update per-channel circuit breakers, commit observed truth via CAS, update MISSION.md, emit <=512B digest!
+10. Commit observed truth via CAS, update circuit breakers and MISSION.md, emit <=512B digest!
 
 Any exception after the lease claim commits an INTERRUPTED attempt, so a task is never stranded in RUNNING.
 """
@@ -41,6 +41,7 @@ from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack, suppress
 from dataclasses import dataclass, field, replace
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -162,7 +163,6 @@ from oh_bros.routing.ratchet import (
     _parse_diff,
     evaluate_diff_ast_ratchet,
     evaluate_runtime_ratchet,
-    persist_ratchet_events,
 )
 from oh_bros.routing.router import _native_dsh_file_only
 from oh_bros.storage.artifacts import write_bytes_atomic, write_text_atomic
@@ -2633,24 +2633,25 @@ def _finish(
         checks=list(obs.checks) if obs.checks else None,
         cache_hits=cache_hits,
     )
-    committed = ledger.commit_attempt_result(result=res, slot_id=slot_id, **commit_extra)
-    if committed:
-        if "phase_timings" not in commit_extra and obs.phase_timings and hasattr(ledger, "record_attempt_phases"):
-            ledger.record_attempt_phases(
-                run_id=task_row["run_id"],
-                task_id=task_row["task_id"],
-                attempt=attempt,
-                timings=obs.phase_timings,
-                **_supported_kwargs(ledger.record_attempt_phases, agent_id=obs.agent_id),
-            )
-        if "checks" not in commit_extra and obs.checks and hasattr(ledger, "record_check_runs"):
-            ledger.record_check_runs(
-                run_id=task_row["run_id"],
-                task_id=task_row["task_id"],
-                attempt=attempt,
-                checks=list(obs.checks),
-                **_supported_kwargs(ledger.record_check_runs, cache_hits=cache_hits),
-            )
+    if not ledger.commit_attempt_result(result=res, slot_id=slot_id, **commit_extra):
+        # The ledger can retain late usage even when a decision has superseded this result.
+        raise ConflictError(f"Task '{res.task_id}' attempt {attempt} is no longer current. Result rejected.")
+    if "phase_timings" not in commit_extra and obs.phase_timings and hasattr(ledger, "record_attempt_phases"):
+        ledger.record_attempt_phases(
+            run_id=task_row["run_id"],
+            task_id=task_row["task_id"],
+            attempt=attempt,
+            timings=obs.phase_timings,
+            **_supported_kwargs(ledger.record_attempt_phases, agent_id=obs.agent_id),
+        )
+    if "checks" not in commit_extra and obs.checks and hasattr(ledger, "record_check_runs"):
+        ledger.record_check_runs(
+            run_id=task_row["run_id"],
+            task_id=task_row["task_id"],
+            attempt=attempt,
+            checks=list(obs.checks),
+            **_supported_kwargs(ledger.record_check_runs, cache_hits=cache_hits),
+        )
     if tracker is not None:
         tracker.finish(state=state.value, summary=res.claimed.summary or obs.failure_detail,
                        files=obs.diff_files + obs.untracked_files)
@@ -2773,7 +2774,8 @@ def execute_task(
             )
         queue_outcome = "ok" if claim is not None else "timeout"
     finally:
-        _span_finish(ledger, queue_span, time.monotonic(), outcome=queue_outcome)
+        if claim is None:
+            _span_finish(ledger, queue_span, time.monotonic(), outcome=queue_outcome)
     if claim is None:
         if not use_decoupled_leases:
             ledger.dequeue_task(
@@ -2831,15 +2833,22 @@ def execute_task(
     def _release_channel_slot() -> None:
         prev = _set_channel_slot(None)
         if prev:
-            ledger.release_lease(prev)
+            # A failed cleanup must not replace the worker's exception or host interrupt.
+            unwinding = sys.exception() is not None
+            try:
+                ledger.release_lease(prev)
+            except sqlite3.Error:
+                if not unwinding:
+                    raise
 
-    stop_hb, hb_thread, lease_lost = _start_heartbeat(ledger, slot_id, extra_slot_getter=_get_channel_slot)
+    hb_thread = None
     start_ts = time.monotonic()
     attempt_cleanup = ExitStack()
-    attempt_cleanup.callback(_release_channel_slot)
     crash_context = {"sandbox_mode_used": SANDBOX_NATIVE, "cwd": str(project_root)}
     phase_state: dict[str, Any] = {"queue_span_id": queue_span}
     try:
+        _span_finish(ledger, queue_span, start_ts, outcome=queue_outcome)
+        stop_hb, hb_thread, lease_lost = _start_heartbeat(ledger, slot_id, extra_slot_getter=_get_channel_slot)
         # A decision (e.g. `reroute`) may have changed brief/agent/model while we waited in the queue:
         # everything below must use the POST-claim row, never the pre-queue snapshot.
         fresh_row = ledger.get_task(task_id)
@@ -2915,8 +2924,8 @@ def execute_task(
             set_channel_slot=_set_channel_slot,
             release_channel_slot=_release_channel_slot,
         )
-    except Exception as exc:
-        # Crash-safe state machine: never strand the task in RUNNING with no live runner.
+    except (Exception, KeyboardInterrupt, SystemExit) as exc:
+        interrupted = isinstance(exc, (KeyboardInterrupt, SystemExit))
         _close_open_spans(ledger, phase_state, outcome="incomplete")
         try:
             current = ledger.get_task(task_id)
@@ -2954,9 +2963,9 @@ def execute_task(
                     queue_waited_s=waited_s,
                     exit_code=-1,
                     duration_s=round(time.monotonic() - start_ts, 2),
-                    failure_kind=FailureKind.CRASH,
+                    failure_kind=FailureKind.CANCELLED if interrupted else FailureKind.CRASH,
                     **crash_context,
-                    failure_detail=f"Runner crashed: {type(exc).__name__}: {exc}"[:600],
+                    failure_detail=f"Runner {'interrupted' if interrupted else 'crashed'}: {type(exc).__name__}: {exc}"[:600],
                     phase_timings=crash_timings,
                 )
                 _finish(
@@ -2969,10 +2978,12 @@ def execute_task(
         try:
             attempt_cleanup.close()
         finally:
-            stop_hb.set()
-            hb_thread.join(timeout=2.0)
+            # Only a committed result or a decision releases the fence. If SQLite was
+            # unavailable during repair, the expired fence lets recovery retire the attempt.
+            if hb_thread is not None:
+                stop_hb.set()
+                hb_thread.join(timeout=2.0)
             _release_channel_slot()
-            ledger.release_lease(slot_id)
 
 
 def kimi_project_config_preflight(
@@ -3102,6 +3113,11 @@ def _run_claimed_attempt(
     phase_state = phase_state if phase_state is not None else {}
     task_id = str(task_row["task_id"])
     run_id = str(task_row["run_id"])
+
+    def persist_attempt_risk(events: Sequence[RatchetEvent]) -> None:
+        for event in events:
+            ledger.append_risk_ratchet(run_id, task_id, event.trigger_id, event.old_risk, event.new_risk,
+                                       event.evidence_ref, event.detail, attempt=attempt)
 
     def phase_span(phase: str, started: float, previous: str | None, phases: Sequence[str]) -> str | None:
         predecessor = previous or _latest_closed_span(
@@ -6026,8 +6042,7 @@ def _run_claimed_attempt(
                     inner_heal_rounds=inner_heal_rounds,
                     same_cause_triggered=False,
                 )
-                if sc_rt.events:
-                    persist_ratchet_events(ledger, run_id=task_row["run_id"], task_id=task_id, outcome=sc_rt)
+                persist_attempt_risk(sc_rt.events)
                 ratchet_matched_triggers.update(sc_rt.matched_triggers)
                 ratchet_matched_triggers.update(event.trigger_id for event in sc_rt.events)
             sc_final_risk = RiskLevel(ledger.get_effective_risk(task_id, default_risk=sc_risk.value))
@@ -6302,7 +6317,8 @@ def _run_claimed_attempt(
         else:
             final_state = TaskState.SUCCEEDED
 
-        # Step 10: Update per-channel / model / mode / liveness circuit breakers (never on lease timeouts)
+        # Step 10: Defer breaker writes until the ledger accepts this attempt.
+        record_failure: Callable[[], Any] | None = None
         ckey = _channel_key_for(bucket_key, agent)
         lkey = liveness_breaker_key(
             agent.agent_id,
@@ -6344,33 +6360,25 @@ def _run_claimed_attempt(
                 use_resume_delta=use_resume_delta,
             )
             if not spawn_fallback_skipped:
-                breakers.record_failure(
-                    key=mkey,
-                    failure_kind=failure_kind,
-                    reason=breaker_reason,
-                )
+                record_failure = partial(breakers.record_failure, key=mkey, failure_kind=failure_kind, reason=breaker_reason)
         elif failure_kind in (FailureKind.IDLE_TIMEOUT, FailureKind.TIMEOUT):
             if wd_verdict in _MODE_LIVENESS_VERDICTS or (
                 wd_verdict is None
                 and failure_kind == FailureKind.IDLE_TIMEOUT
                 and getattr(watchdog, "in_tool_call", False)
             ):
-                breakers.record_failure(
-                    key=mkey,
-                    failure_kind=failure_kind,
-                    reason=breaker_reason,
-                )
+                record_failure = partial(breakers.record_failure, key=mkey, failure_kind=failure_kind, reason=breaker_reason)
             else:
-                breakers.record_liveness_strike(
-                    lkey,
-                    task_id,
+                record_failure = partial(
+                    breakers.record_liveness_strike, lkey, task_id,
                     failure_kind=failure_kind,
                     reason=breaker_reason,
                     cooldown_s=300.0,
                 )
         elif model_specific:
             # A missing / unknown model must not take the whole channel down.
-            breakers.record_failure(
+            record_failure = partial(
+                breakers.record_failure,
                 key=_model_breaker_key(bucket_key, str(model_slug)),  # type: ignore[misc]
                 failure_kind=failure_kind,
                 reason=breaker_reason,
@@ -6396,8 +6404,8 @@ def _run_claimed_attempt(
                 )
             else:
                 post_fp = agent.credential_fingerprint
-            breakers.record_failure(
-                key=ckey,
+            record_failure = partial(
+                breakers.record_failure, key=ckey,
                 failure_kind=failure_kind,
                 reason=breaker_reason,
                 remediation=remediation if failure_kind == FailureKind.AUTH_EXPIRED else "",
@@ -6514,11 +6522,9 @@ def _run_claimed_attempt(
             for signal in ast_outcome.gate_erosion_signals:
                 if signal not in gate_erosion_signals:
                     gate_erosion_signals.append(signal)
-            if rt_outcome.events:
-                persist_ratchet_events(ledger, run_id=task_row["run_id"], task_id=task_id, outcome=rt_outcome)
-                ratchet_seen_triggers.update(ev.trigger_id for ev in rt_outcome.events)
-            if ast_outcome.events:
-                persist_ratchet_events(ledger, run_id=task_row["run_id"], task_id=task_id, outcome=ast_outcome)
+            persist_attempt_risk(rt_outcome.events)
+            ratchet_seen_triggers.update(ev.trigger_id for ev in rt_outcome.events)
+            persist_attempt_risk(ast_outcome.events)
 
         effective_risk_after_round = RiskLevel(
             ledger.get_effective_risk(task_id, default_risk=brief.risk.value)
@@ -6574,12 +6580,6 @@ def _run_claimed_attempt(
             if last_message_file:
                 last_message_file.unlink(missing_ok=True)
             continue
-        if failure_kind == FailureKind.NONE:
-            breakers.record_success(ckey)
-            if not disable_shell_tools and not rc0_sandbox_degraded:
-                breakers.record_success(mkey)
-            if ledger.get_breaker(lkey) is not None:
-                breakers.record_success(lkey)
         final_effective_risk = RiskLevel(ledger.get_effective_risk(task_id, default_risk=current_risk.value))
         persisted_ratchet_events = ledger.get_risk_ratchet(task_id)
 
@@ -6753,6 +6753,18 @@ def _run_claimed_attempt(
                 else None
             ),
         )
+
+        try:
+            if record_failure is not None:
+                record_failure()
+            elif failure_kind == FailureKind.NONE:
+                breakers.record_success(ckey)
+                if not disable_shell_tools and not rc0_sandbox_degraded:
+                    breakers.record_success(mkey)
+                if ledger.get_breaker(lkey) is not None:
+                    breakers.record_success(lkey)
+        except sqlite3.Error:
+            logger.warning("Could not update circuit breaker after committing %s attempt %s", task_id, attempt, exc_info=True)
 
         _refresh_run_mission(ledger, paths, run_dir, run_row, project_root, contract)
 

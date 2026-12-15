@@ -503,7 +503,8 @@ _SHELL_WRAPPERS = frozenset(
     {"sh", "bash", "dash", "zsh", "ksh", "cmd", "pwsh", "powershell", "powershell_ise"}
 )
 _RUNNER_VALUE_OPTIONS = frozenset(
-    {"--extra", "--with", "--python", "--project", "--directory", "--package", "--index", "-p", "--env-file"}
+    {"--extra", "--no-extra", "--group", "--no-group", "--only-group", "--with", "--with-editable",
+     "--with-requirements", "--python", "--project", "--directory", "--package", "--index", "-p", "--env-file"}
 )
 _TRIVIAL_HEAD_COMMANDS = frozenset({"true", ":", "echo", "printf", "write-output"})
 # Flags that make a test runner show help/version/collection only: zero tests execute, so the exit
@@ -991,16 +992,34 @@ def _skip_runner_options(tokens: list[str]) -> list[str]:
     return tokens[index:]
 
 
+def _python_module_tokens(tokens: list[str]) -> list[str] | None:
+    """Find a Python -m invocation without consuming a script's own arguments."""
+    index = 1
+    while index < len(tokens):
+        flag = tokens[index]
+        if not flag.startswith("-") or flag in ("-", "--") or flag.startswith("-c"):
+            break
+        if flag == "-m":
+            return tokens[index + 1:]
+        if flag.startswith("-m"):
+            return [flag[2:], *tokens[index + 1:]]
+        index += 2 if flag in ("-W", "-X", "--check-hash-based-pycs") else 1
+    return None
+
+
 def _effective_command_tokens(cmd: str) -> list[str]:
     """Command tokens after stripping shell wrappers and package/interpreter runners."""
     text = _unwrap_shell_chain(_strip_ansi(cmd))
     tokens = [token for token, _start, _end in _tokenize_command_spans(text)]
-    while tokens and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tokens[0]):
-        tokens = tokens[1:]
     for _ in range(8):
+        while tokens and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tokens[0]):
+            tokens = tokens[1:]
         if not tokens:
             break
         head = _command_basename(tokens[0])
+        if head == "env":
+            tokens = tokens[1:]
+            continue
         if head in {"uv", "poetry", "pipenv"} and len(tokens) > 1 and tokens[1] == "run":
             tokens = _skip_runner_options(tokens[2:])
             continue
@@ -1010,9 +1029,11 @@ def _effective_command_tokens(cmd: str) -> list[str]:
         if head in {"pnpm", "yarn", "npm"} and len(tokens) > 2 and tokens[1] == "exec":
             tokens = _skip_runner_options(tokens[2:])
             continue
-        if _is_python_command(head) and len(tokens) > 2 and tokens[1] == "-m":
-            tokens = tokens[2:]
-            continue
+        if _is_python_command(head):
+            module = _python_module_tokens(tokens)
+            if module is not None:
+                tokens = module
+                continue
         break
     return tokens
 

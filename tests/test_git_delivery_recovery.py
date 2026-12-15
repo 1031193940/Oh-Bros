@@ -36,6 +36,58 @@ def _values(repo):
     return _git(repo, "show", ":src/app.py"), (repo / "src/app.py").read_text().strip()
 
 
+def test_apply_pins_branch_before_gate(delivery, monkeypatch):
+    env, _ = delivery
+    original_gate = integrator._evaluate_release_gate
+    original = integrator._branch_ref(env.repo)
+
+    def switch(*args, **kwargs):
+        gate = original_gate(*args, **kwargs)
+        _git(env.repo, "checkout", "-b", "other-at-base")
+        return gate
+
+    monkeypatch.setattr(integrator, "_evaluate_release_gate", switch)
+    assert _apply(env)["error"] == "base_moved"
+    assert _git(env.repo, "symbolic-ref", "--short", "HEAD") == "other-at-base"
+    assert _git(env.repo, "rev-parse", "HEAD") == _git(env.repo, "rev-parse", original) == env.base
+    assert _values(env.repo) == ("VALUE = 1", "VALUE = 1")
+    assert env.ledger.get_run(RUN)["applied_state"] == "unapplied"
+
+
+def test_apply_and_rollback_file_to_directory(tmp_path, monkeypatch):
+    env = _init_env(tmp_path, monkeypatch)
+    (env.repo / "entry").write_text("before")
+    _git(env.repo, "add", "entry")
+    _git(env.repo, "commit", "-m", "file")
+    base = _git(env.repo, "rev-parse", "HEAD")
+    (env.repo / "entry").unlink()
+    (env.repo / "entry").mkdir()
+    (env.repo / "entry/item").write_text("after")
+    (env.repo / "entry/nested").mkdir()
+    (env.repo / "entry/nested/child").write_text("nested")
+    _git(env.repo, "add", "entry")
+    _git(env.repo, "commit", "-m", "directory")
+    tip = _git(env.repo, "rev-parse", "HEAD")
+    branch = integrator._branch_ref(env.repo)
+    def move(old, new):
+        return integrator._move_git_tree(env.repo, branch, old, old, new, on_prepared=lambda: None, recovering=False)
+
+    for old, new in [(tip, base), (base, tip)]:
+        assert move(old, new) is None
+        assert _git(env.repo, "rev-parse", "HEAD") == new
+        assert not _git(env.repo, "status", "--porcelain")
+
+    # Collapsing the directory must not discard a local file, including one ignored by Git.
+    local = env.repo / "entry/local"
+    local.write_text("operator data")
+    for ignored in (False, True):
+        if ignored:
+            (env.repo / ".git/info/exclude").write_text("/entry/local\n")
+        with pytest.raises((RuntimeError, ValueError)):
+            move(tip, base)
+        assert local.read_text() == "operator data" and _git(env.repo, "rev-parse", "HEAD") == tip
+
+
 @pytest.mark.parametrize("event", ["commit", "switch-branch"])
 def test_rollback_rejects_external_change_after_reading_head(delivery, monkeypatch, event):
     env, tip = delivery
@@ -65,6 +117,31 @@ def test_rollback_rejects_external_change_after_reading_head(delivery, monkeypat
         assert (env.repo / "other.txt").read_text() == "independent work"
     assert _values(env.repo) == ("VALUE = 2", "VALUE = 2")
     assert env.ledger.get_run(RUN)["applied_state"] == "applied"
+
+
+def test_git_transaction_holds_head_during_write_and_checks_files_before_success(delivery, monkeypatch):
+    env, tip = delivery
+    git = integrator._git
+    transitions = []
+
+    def after_write(project, *args, **kwargs):
+        result = git(project, *args, **kwargs)
+        if args[:3] == ("read-tree", "-u", "-m"):
+            source, target = args[-2:]
+            transitions.append((source, target))
+            other = subprocess.run(["git", "update-ref", "HEAD", target, source], cwd=project, capture_output=True)
+            assert other.returncode != 0 and _git(project, "rev-parse", "HEAD") == source
+            if target == env.base:
+                (project / "src/app.py").write_text("operator edit")
+        return result
+
+    monkeypatch.setattr(integrator, "_git", after_write)
+    assert _apply(env)["ok"]
+    result = _rollback(env)
+    assert transitions == [(env.base, tip), (tip, env.base)]
+    assert not result["ok"] and "src/app.py" in str(result)
+    assert _values(env.repo) == ("VALUE = 1", "operator edit")
+    assert env.ledger.get_run(RUN)["applied_state"] == "rolling_back"
 
 
 def _interrupt(env, operation, point):

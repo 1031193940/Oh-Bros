@@ -6,12 +6,12 @@ from pathlib import Path
 
 import pytest
 
-from oh_bros.contracts import TaskBrief
+from oh_bros.contracts import ProjectContract, TaskBrief
 from oh_bros.paths import resolve_paths
 from oh_bros.runtime import AutonomousDagRuntime
 from oh_bros.workspace import integrator
 from test_m2_integrator_speedup_spec import _check, _gate_task, _install_runner, _install_verify_env, _outcome, _write_test_file
-from test_wave2b_integrator_mcp_spec import RUN, area, db, land, proof, query, repo  # noqa: F401
+from test_wave2b_integrator_mcp_spec import RUN, area, contract, db, land, proof, query, repo as repo
 
 
 @pytest.mark.parametrize("workers", [1, 4, 8])
@@ -48,7 +48,7 @@ def test_full_never_rewrites_or_combines_commands(tmp_path, monkeypatch, scope):
     assert outcome.verification_level == "full" and calls == [commands]
 
 
-def test_release_and_resume_reject_legacy_proofs(repo):  # noqa: F811
+def test_release_and_resume_reject_legacy_proofs(repo):
     land(repo)
     ledger = db()
     run = ledger.get_run(RUN)
@@ -66,6 +66,34 @@ def test_release_and_resume_reject_legacy_proofs(repo):  # noqa: F811
     assert verdicts() == (False, False)
     assert integrator.integrate_batch(RUN, ledger=ledger).verification_passed
     assert verdicts() == (True, True)
+    path = area() / "proof.json"
+    document = json.loads(path.read_text(encoding="utf-8"))
+    path.chmod(0o644)
+    path.write_text(json.dumps(dict(document, verification_level="incremental")), encoding="utf-8")
+    assert verdicts() == (False, False)
+    path.unlink()
+    contract(repo, baseline_required=False, frozen_checks=[
+        dict(id="frozen", cmd="python probe.py green", frozen_paths=["probe.py"]),
+    ])
+    assert integrator.integrate_batch(RUN, ledger=ledger).verification_passed
+    assert verdicts() == (True, True)
+    path.chmod(0o644)
+    path.unlink()
+    assert verdicts() == (False, False)
+
+
+def test_changing_project_check_to_red_invalidates_proof():
+    task = _gate_task()
+    writers = [(task, TaskBrief.model_validate_json(task["brief_json"]))]
+
+    def digest(mode):
+        config = ProjectContract.model_validate({"verification": {
+            "frozen_checks": [dict(id="feature", cmd="pytest tests", mode=mode)]
+        }})
+        checks, frozen = integrator._collect_integration_checks(writers, config, changed_files=["x.py"])
+        return integrator.compute_effective_spec_digest(checks, frozen)
+
+    assert digest("must_pass") != digest("red_to_green")
 
 
 def test_full_rechecks_original_red_cases_after_merging(tmp_path, monkeypatch):
@@ -90,3 +118,8 @@ def test_full_rechecks_original_red_cases_after_merging(tmp_path, monkeypatch):
     _write_test_file(tree, "tests/test_a.py", "def test_case(): pass\ndef test_other(): pass\n")
     integrator._verify_integration(run, ledger, outcome, directory)
     assert outcome.verification_passed is True
+
+    # A second writer sharing the command cannot borrow the first writer's evidence.
+    ledger.tasks.append({**task, "task_id": "t2", "result_json": "{}"})
+    integrator._verify_integration(run, ledger, outcome, directory)
+    assert outcome.verification_passed is False

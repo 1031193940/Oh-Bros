@@ -48,7 +48,6 @@ from oh_bros.contracts import (
 )
 from oh_bros.paths import OhBrosPaths, resolve_paths
 from oh_bros.quality.blind_review import compute_spec_digest
-from oh_bros.quality.verifier import resolve_check_mode
 from oh_bros.routing.ratchet import evaluate_diff_ast_ratchet, is_gate_surface_path
 from oh_bros.routing.triage import triage_task_brief
 from oh_bros.storage.checkpoint import (
@@ -71,6 +70,8 @@ from oh_bros.workspace.integrator import (
     _integration_state_id,
     _read_verification_failure_marker,
     _verification_deferred,
+    compute_effective_spec_digest,
+    integration_checks_error,
     integrate_accepted_tasks,
     integrate_batch,
 )
@@ -5258,17 +5259,10 @@ class AutonomousDagRuntime:
             )
         except ValueError as exc:
             return False, stale_meta, f"integration check conflict: {exc}"
-        effective_spec_digest = compute_spec_digest(
-            [
-                TaskBrief(
-                    goal="effective_integration_spec",
-                    acceptance_criteria=effective_checks,
-                    frozen_paths=merged_frozen,
-                )
-            ]
-        )
+        effective_spec_digest = compute_effective_spec_digest(effective_checks, merged_frozen)
 
         proof_file = run_dir / "integration" / "proof.json"
+        proof_doc = None
         if proof_file.is_file():
             try:
                 proof_doc = json.loads(proof_file.read_text(encoding="utf-8"))
@@ -5285,16 +5279,17 @@ class AutonomousDagRuntime:
             if str(proof_doc.get("spec_digest") or "") != spec_digest:
                 return False, stale_meta, "integration proof.json spec_digest mismatch"
             doc_eff_digest = proof_doc.get("effective_spec_digest")
-            if (
-                isinstance(doc_eff_digest, str)
-                and doc_eff_digest
-                and doc_eff_digest != effective_spec_digest
-            ):
+            if proof_doc.get("verification_level", "full") != "full":
+                return False, stale_meta, "incremental integration proof cannot verify delivery"
+            if doc_eff_digest != effective_spec_digest and ("effective_spec_digest" in proof_doc or merged_frozen):
                 return (
                     False,
                     stale_meta,
                     f"integration proof.json effective_spec_digest changed: expected {doc_eff_digest}, got {effective_spec_digest}",
                 )
+
+        elif merged_frozen:
+            return False, stale_meta, "missing integration proof.json for frozen paths"
 
         if (
             expected_effective_spec_digest is not None
@@ -5325,80 +5320,13 @@ class AutonomousDagRuntime:
                     f"effective_spec_digest changed: expected {prior_eff}, got {effective_spec_digest}",
                 )
 
-        try:
-            raw_checks = json.loads(proof_row.get("checks_json") or "[]")
-        except (TypeError, ValueError):
-            return False, stale_meta, "unreadable checks_json in integration verification proof"
-        if not isinstance(raw_checks, list):
-            return False, stale_meta, "invalid checks_json in integration verification proof"
-        passed_entries: dict[tuple[str, str], list[dict[str, Any]]] = {}
-        executed_passed = 0
-        for chk in raw_checks:
-            if not isinstance(chk, dict):
-                return False, stale_meta, "invalid check entry in integration verification proof"
-            if chk.get("passed") is not True:
-                return (
-                    False,
-                    stale_meta,
-                    f"integration verification proof contains failed check {chk.get('id')!r}",
-                )
-            cmd_raw = chk.get("cmd")
-            if isinstance(cmd_raw, str) and cmd_raw.strip():
-                pair = (str(chk.get("id") or ""), cmd_raw.strip())
-                passed_entries.setdefault(pair, []).append(chk)
-                executed_passed += 1
-
-        required_checks = [
-            (ac.id, (ac.check or "").strip(), resolve_check_mode(ac.id, ac.mode))
-            for ac in effective_checks
-            if (ac.check or "").strip()
-        ]
-        if (require_writers or bool(integrated_writers)) and (
-            not effective_checks or not required_checks
-        ):
-            return (
-                False,
-                stale_meta,
-                "no executable verification checks configured for write tasks",
-            )
-        if not raw_checks or executed_passed == 0:
-            return (
-                False,
-                stale_meta,
-                "integration verification proof contains zero executed passing checks",
-            )
-
-        missing_ids: list[str] = []
-        must_pass_failed_ids: list[str] = []
-        for req_id, req_cmd, req_mode in required_checks:
-            entries = passed_entries.get((req_id, req_cmd))
-            if not entries:
-                missing_ids.append(req_id)
-                continue
-            if req_mode == "must_pass":
-                has_zero_exit = any(
-                    isinstance(entry.get("exit_code"), int)
-                    and not isinstance(entry.get("exit_code"), bool)
-                    and entry.get("exit_code") == 0
-                    for entry in entries
-                )
-                if not has_zero_exit:
-                    must_pass_failed_ids.append(req_id)
-        if missing_ids:
-            return (
-                False,
-                stale_meta,
-                "required project/task check(s) missing from integration proof: "
-                + ", ".join(sorted(set(missing_ids))),
-            )
-        if must_pass_failed_ids:
-            return (
-                False,
-                stale_meta,
-                "required must_pass check(s) do not have exit_code==0 in integration proof: "
-                + ", ".join(sorted(set(must_pass_failed_ids))),
-            )
-
+        if (require_writers or integrated_writers) and not effective_checks:
+            return False, stale_meta, "no executable verification checks configured for write tasks"
+        error = integration_checks_error(proof_row, effective_checks, integrated_writers, contract)
+        if error:
+            return False, stale_meta, error
+        if proof_doc is not None and proof_doc.get("checks") != json.loads(proof_row["checks_json"]):
+            return False, stale_meta, "integration proof.json checks mismatch"
         return (
             True,
             {

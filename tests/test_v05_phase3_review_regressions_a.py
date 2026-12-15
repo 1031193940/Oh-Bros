@@ -143,8 +143,9 @@ def test_runtime_ratchet_matched_triggers_keep_masked_rules():
         brief=TaskBrief(goal="regression"),
     )
     assert {"T1", "T5", "T6", "T7"} <= set(outcome.matched_triggers)
-    # T1 already raised HIGH -> CRITICAL, so the remaining events are suppressed.
-    assert [event.trigger_id for event in outcome.events] == ["T1"]
+    # Ordinary signals stop at HIGH. T6 raises to CRITICAL, masking T7.
+    assert [event.trigger_id for event in outcome.events] == ["T6"]
+    assert outcome.risk_after == RiskLevel.CRITICAL
 
 
 # ── baseline.py + verifier.py: slot isolation wins over project `.env` ───────
@@ -524,58 +525,25 @@ def test_stuck_hook_join_is_bounded_when_verification_raises(repo, monkeypatch):
     )
 
 
-# ── R2 ratchet.py: indented public methods are an A1 API-surface change ──────
+# ── R2 ratchet.py: removing an indented public method breaks the API ─────────
 
 
-def test_a1_indented_public_method_addition_and_removal_trigger():
-    added = diff(
-        "class Box:\n    def keep(self):\n        return 1",
-        "class Box:\n    def keep(self):\n        return 1\n\n    def label(self):\n        return 2",
-        "pkg/core.py",
-    )
-    outcome = evaluate_diff_ast_ratchet(current_risk=RiskLevel.LOW, diff_text=added)
-    assert "A1" in outcome.matched_triggers
-    assert RiskLevel(outcome.risk_after) != RiskLevel.LOW
-
-    removed = diff(
-        "class Box:\n    def keep(self):\n        return 1\n\n    def label(self):\n        return 2",
-        "class Box:\n    def keep(self):\n        return 1",
-        "pkg/core.py",
-    )
-    outcome = evaluate_diff_ast_ratchet(current_risk=RiskLevel.LOW, diff_text=removed)
-    assert "A1" in outcome.matched_triggers
-
-    async_added = diff(
-        "class Box:\n    def keep(self):\n        return 1",
-        "class Box:\n    def keep(self):\n        return 1\n\n    async def label(self):\n        return 2",
-        "pkg/core.py",
-    )
-    outcome = evaluate_diff_ast_ratchet(current_risk=RiskLevel.LOW, diff_text=async_added)
-    assert "A1" in outcome.matched_triggers
-
-    dunder_added = diff(
-        "class Box:\n    def keep(self):\n        return 1",
-        "class Box:\n    def keep(self):\n        return 1\n\n    def __init__(self):\n        self.value = 1",
-        "pkg/core.py",
-    )
-    outcome = evaluate_diff_ast_ratchet(current_risk=RiskLevel.LOW, diff_text=dunder_added)
-    assert "A1" in outcome.matched_triggers
-
-    private_added = diff(
-        "class Box:\n    def keep(self):\n        return 1",
-        "class Box:\n    def keep(self):\n        return 1\n\n    def _label(self):\n        return 2",
-        "pkg/core.py",
-    )
-    outcome = evaluate_diff_ast_ratchet(current_risk=RiskLevel.LOW, diff_text=private_added)
-    assert "A1" not in outcome.matched_triggers
-
-    test_added = diff(
-        "class TestBox:\n    def test_keep(self):\n        assert 1",
-        "class TestBox:\n    def test_keep(self):\n        assert 1\n\n    def test_label(self):\n        assert 2",
-        "tests/test_core.py",
-    )
-    outcome = evaluate_diff_ast_ratchet(current_risk=RiskLevel.LOW, diff_text=test_added)
-    assert "A1" not in outcome.matched_triggers
+@pytest.mark.parametrize("path, method, public", [
+    ("pkg/core.py", "def label", True),
+    ("pkg/core.py", "async def label", True),
+    ("pkg/core.py", "def __init__", True),
+    ("pkg/core.py", "def _label", False),
+    ("tests/test_core.py", "def test_label", False),
+])
+def test_a1_indented_public_method_addition_and_removal_trigger(path, method, public):
+    before = "class Box:\n    def keep(self):\n        return 1"
+    after = f"{before}\n\n    {method}(self):\n        pass"
+    added = evaluate_diff_ast_ratchet(current_risk=RiskLevel.LOW, diff_text=diff(before, after, path))
+    assert "A1" not in added.matched_triggers
+    assert added.risk_after == RiskLevel.LOW
+    removed = evaluate_diff_ast_ratchet(current_risk=RiskLevel.LOW, diff_text=diff(after, before, path))
+    assert ("A1" in removed.matched_triggers) == public
+    assert removed.risk_after == (RiskLevel.HIGH if public else RiskLevel.LOW)
 
 
 # ── R2 baseline.py: Windows env override + overridden secret redaction ───────
@@ -847,40 +815,21 @@ def test_missing_baseline_snapshot_fails_closed(repo):
     assert "baseline" in result.verification_detail.lower()
 
 
-def test_non_git_apply_blocks_unlisted_dependency_drift(repo, monkeypatch):
+def test_non_git_apply_blocks_unlisted_dependency_drift(repo):
     from oh_bros.runner import execute_task
 
     _write(repo, "dep.txt", "stable\n")
-    task = _low_risk_task(repo, "apply-unlisted-drift", agent="writer")
+    task = _low_risk_task(repo, "apply-unlisted-drift", agent="writer", checked=True)
     task_id = str(task["task_id"])
     assert execute_task(task_id).state.value == "succeeded"
     assert harness.accept(task_id)["integration"]["verification_passed"] is True
 
-    # Exercise the apply-time drift check independently of the release gate (which needs a review
-    # for this checkless low-risk task).
-    monkeypatch.setattr(
-        integrator,
-        "_evaluate_release_gate",
-        lambda *_args, **_kwargs: {
-            "active_failures": [],
-            "strict": False,
-            "proof_ok": True,
-            "proof_passed": True,
-            "risk_effective_final": "low",
-            "delivered_review_families": [],
-            "author_families": [],
-            "review_verdicts": [],
-            "review_task_id": None,
-            "review_pending": None,
-            "review_ok": True,
-            "state_id": "test-state",
-            "spec_digest": "test-digest",
-        },
-    )
+    harness.complete_review(repo, "reader")
     (repo / "dep.txt").write_text("drifted\n", encoding="utf-8")
     result = integrator.apply_run_to_main(RUN, ledger=harness.db(), mode="apply")
     assert result["ok"] is False
     assert "unlisted dependency drift" in result["error"].lower()
+    assert "dep.txt" in result["error"]
     assert (repo / "value.txt").read_bytes() == b"red\n"
 
 
@@ -1014,36 +963,19 @@ def test_tracked_scratch_named_path_is_never_filtered_from_git_status(tmp_path):
     assert not any("untracked.js" in line for line in dirty)
 
 
-def test_non_git_apply_blocks_new_unlisted_file_after_verification(repo, monkeypatch):
+def test_non_git_apply_blocks_new_unlisted_file_after_verification(repo):
     from oh_bros.runner import execute_task
 
-    task = _low_risk_task(repo, "r3-apply-new-unlisted", agent="writer")
+    task = _low_risk_task(repo, "r3-apply-new-unlisted", agent="writer", checked=True)
     task_id = str(task["task_id"])
     assert execute_task(task_id).state.value == "succeeded"
     assert harness.accept(task_id)["integration"]["verification_passed"] is True
 
-    monkeypatch.setattr(
-        integrator,
-        "_evaluate_release_gate",
-        lambda *_args, **_kwargs: {
-            "active_failures": [],
-            "strict": False,
-            "proof_ok": True,
-            "proof_passed": True,
-            "risk_effective_final": "low",
-            "delivered_review_families": [],
-            "author_families": [],
-            "review_verdicts": [],
-            "review_task_id": None,
-            "review_pending": None,
-            "review_ok": True,
-            "state_id": "test-state",
-            "spec_digest": "test-digest",
-        },
-    )
+    harness.complete_review(repo, "reader")
     (repo / "settings_local.py").write_text("SECRET = 1\n", encoding="utf-8")
     result = integrator.apply_run_to_main(RUN, ledger=harness.db(), mode="apply")
     assert result["ok"] is False
+    assert "unlisted dependency drift" in result["error"].lower()
     assert "settings_local.py" in result["error"]
     assert (repo / "value.txt").read_bytes() == b"red\n"
     assert (repo / "settings_local.py").is_file()
@@ -1185,7 +1117,7 @@ def test_apply_gate_rejects_stale_no_regression_proof_for_must_pass_check(tmp_pa
 
     class GateLedger:
         def __init__(self, checks: list[dict[str, object]]) -> None:
-            self.checks_json = json.dumps(checks)
+            self.checks_json = json.dumps([dict(c, verification_version=integrator.VERIFICATION_VERSION) for c in checks])
 
         def list_tasks(self, _run_id: str) -> list[dict[str, object]]:
             return [task]
@@ -1342,8 +1274,8 @@ def test_is_test_file_matches_only_real_test_paths():
 
 def test_contest_method_is_a1_but_nested_local_helper_is_not():
     method_patch = diff(
-        "class Box:\n    def keep(self):\n        return 1",
-        "class Box:\n    def keep(self):\n        return 1\n\n    def label(self):\n        pass",
+        "class Box:\n    def label(self):\n        pass",
+        "class Box:\n    def label(self, value):\n        pass",
         "pkg/contest.py",
     )
     outcome = evaluate_diff_ast_ratchet(current_risk=RiskLevel.LOW, diff_text=method_patch)
@@ -1351,8 +1283,8 @@ def test_contest_method_is_a1_but_nested_local_helper_is_not():
     assert outcome.risk_after == RiskLevel.HIGH
 
     helper_patch = diff(
-        "def compute():\n    value = 1\n    return value",
-        "def compute():\n    def helper():\n        pass\n    value = 1\n    return value",
+        "def compute():\n    def helper():\n        pass\n    return 1",
+        "def compute():\n    def helper(value):\n        pass\n    return 1",
         "pkg/core.py",
     )
     outcome = evaluate_diff_ast_ratchet(current_risk=RiskLevel.LOW, diff_text=helper_patch)
@@ -1688,7 +1620,7 @@ def test_release_gate_rejects_json_false_must_pass_exit_code(tmp_path):
 
     class GateLedger:
         def __init__(self, checks: list[dict[str, object]]) -> None:
-            self.checks_json = json.dumps(checks)
+            self.checks_json = json.dumps([dict(c, verification_version=integrator.VERIFICATION_VERSION) for c in checks])
 
         def list_tasks(self, _run_id: str) -> list[dict[str, object]]:
             return [task]
@@ -1904,7 +1836,8 @@ def test_r5_release_gate_changed_files_error_is_fatal(tmp_path, monkeypatch):
             return {
                 "passed": True,
                 "checks_json": json.dumps(
-                    [{"id": "api", "cmd": "echo api", "passed": True, "exit_code": 0}]
+                    [{"id": "api", "cmd": "echo api", "passed": True, "exit_code": 0,
+                      "verification_version": integrator.VERIFICATION_VERSION}]
                 ),
             }
 
@@ -2282,7 +2215,8 @@ def test_r6_non_git_release_gate_validates_frozen_manifest_patterns(tmp_path, mo
             return {
                 "passed": True,
                 "checks_json": json.dumps(
-                    [{"id": "unit", "cmd": "echo ok", "passed": True, "exit_code": 0}]
+                    [{"id": "unit", "cmd": "echo ok", "passed": True, "exit_code": 0,
+                      "verification_version": integrator.VERIFICATION_VERSION}]
                 ),
             }
 
@@ -2325,6 +2259,7 @@ def test_r6_non_git_release_gate_validates_frozen_manifest_patterns(tmp_path, mo
                 "spec_digest": spec_digest,
                 "effective_spec_digest": eff_digest_old,
                 "frozen_paths": eff_frozen_old,
+                "checks": json.loads(ledger.get_integration_verification()["checks_json"]),
                 "passed": True,
             }
         ),
@@ -4972,16 +4907,19 @@ def test_r11_apply_git_rejects_branch_tip_advance_after_release_gate(repo, monke
     reply = integrator.apply_run_to_main(RUN, ledger=ledger, mode="apply")
     monkeypatch.setattr(integrator, "_evaluate_release_gate", real_eval_gate)
 
-    assert reply["ok"] is False
-    assert "moved after release gate" in str(reply.get("error", ""))
+    moved_tip = git(int_wt, "rev-parse", "HEAD").decode("ascii").strip()
+    assert moved_tip != verified_tip
+    assert reply["ok"] is False and reply["retryable"] is True
+    assert (reply["error"], reply["base"], reply["current"], reply["approved_tip"]) == (
+        "candidate_moved", main_head_before, moved_tip, verified_tip,
+    )
     assert git(repo, "rev-parse", "HEAD").decode("ascii").strip() == main_head_before
     assert not (repo / "unverified_sneak.txt").exists()
 
     # Direct `_apply_git(..., expected_tip=verified_tip)` must also reject the advanced tip.
-    with pytest.raises(ValueError, match="moved after release gate"):
-        integrator._apply_git(
-            ledger.get_run(RUN), run_dir, "apply", ledger, expected_tip=verified_tip
-        )
+    direct = integrator._apply_git(ledger.get_run(RUN), run_dir, "apply", ledger, expected_tip=verified_tip)
+    assert direct == {key: reply[key] for key in ("ok", "error", "retryable", "base", "current", "approved_tip")}
+    assert git(repo, "rev-parse", "HEAD").decode("ascii").strip() == main_head_before
 
 
 def test_r11_ratchet_local_multiline_def_ignored_and_signature_scan_fast(tmp_path):
@@ -5884,7 +5822,7 @@ def test_r12_nongit_apply_pins_gate_manifest_and_git_apply_verifies_target_branc
             approved_manifest_files=gate_pre["approved_manifest_files"],
         )
 
-    # Part B: `_apply_git` aborts if main repo switches branch before OR during `git merge --ff-only`.
+    # Part B: verify the original target on both sides of the Git ref transaction.
     git_repo = tmp_path / "git-apply-repo"
     git_repo.mkdir()
     (git_repo / "app.txt").write_text("v1\n", encoding="utf-8")
@@ -5924,50 +5862,40 @@ def test_r12_nongit_apply_pins_gate_manifest_and_git_apply_verifies_target_branc
         "rollback_ref": None,
     }
 
-    # Case B1: Branch switches immediately before `git merge --ff-only`.
-    real_write = integrator.write_text_atomic
-    switched_pre = False
+    def apply_changes():
+        return integrator._apply_git(git_run, git_run_dir, "apply", fake_ledger, expected_tip=tip_sha)
 
-    def switch_before_merge(path: Path, text: str) -> None:
-        nonlocal switched_pre
-        real_write(path, text)
-        if not switched_pre and path.name == "applied-git.json":
-            switched_pre = True
-            git(git_repo, "checkout", "other-branch")
+    # Switch after the initial branch read but before update-ref takes the HEAD lock.
+    move = integrator._move_git_tree
 
-    monkeypatch.setattr(integrator, "write_text_atomic", switch_before_merge)
-    with pytest.raises(ValueError, match="branch or HEAD switched"):
-        integrator._apply_git(
-            git_run, git_run_dir, "apply", fake_ledger, expected_tip=tip_sha  # type: ignore[arg-type]
-        )
-    monkeypatch.setattr(integrator, "write_text_atomic", real_write)
-    assert "applied" not in applied_states
-    assert git(git_repo, "rev-parse", "HEAD").decode("ascii").strip() == base_sha
+    def switch_before_prepare(*args, **kwargs):
+        git(git_repo, "checkout", "other-branch")
+        return move(*args, **kwargs)
 
-    # Case B2: Branch switches right as `merge --ff-only` executes (post-merge target ref check catches it!).
+    with monkeypatch.context() as patch:
+        patch.setattr(integrator, "_move_git_tree", switch_before_prepare)
+        assert apply_changes()["error"] == "base_moved"
+    assert integrator._branch_ref(git_repo) == "refs/heads/other-branch"
+    assert integrator._git_revision(git_repo) == integrator._git_revision(git_repo, default_ref) == base_sha
+    assert not applied_states
+
+    # A switch after commit cannot undo the ref update, but must prevent a success receipt.
     git(git_repo, "checkout", default_ref.removeprefix("refs/heads/"))
-    orig_ref = git(git_repo, "rev-parse", "--symbolic-full-name", "HEAD").decode("ascii").strip()
-    assert orig_ref == default_ref
-    assert orig_ref != "refs/heads/other-branch"
-    applied_states.clear()
-    real_git = integrator._git
+    branch_ref = integrator._branch_ref
 
-    def switch_during_merge(
-        cwd: Path, *args: str, index: Path | None = None, stdin: bytes | None = None
-    ) -> bytes:
-        if args and args[0] == "merge" and "--ff-only" in args:
-            # Switch to `other-branch` right before running merge so `other-branch` advances instead of `orig_ref`!
-            real_git(cwd, "checkout", "other-branch")
-        return real_git(cwd, *args, index=index, stdin=stdin)
+    def switch_after_commit(project):
+        if project == git_repo and integrator._git_revision(project) == tip_sha:
+            git(project, "checkout", "other-branch")
+        return branch_ref(project)
 
-    monkeypatch.setattr(integrator, "_git", switch_during_merge)
-    with pytest.raises(ValueError, match="branch or HEAD mismatch after apply merge"):
-        integrator._apply_git(
-            git_run, git_run_dir, "apply", fake_ledger, expected_tip=tip_sha  # type: ignore[arg-type]
-        )
-    monkeypatch.setattr(integrator, "_git", real_git)
-    assert "applied" not in applied_states
-    assert git(git_repo, "rev-parse", orig_ref).decode("ascii").strip() == base_sha
+    with monkeypatch.context() as patch:
+        patch.setattr(integrator, "_branch_ref", switch_after_commit)
+        with pytest.raises(ValueError, match="Main branch or HEAD changed"):
+            apply_changes()
+    assert branch_ref(git_repo) == "refs/heads/other-branch"
+    assert integrator._git_revision(git_repo) == base_sha
+    assert integrator._git_revision(git_repo, default_ref) == tip_sha
+    assert applied_states == ["applying"]
 
 
 def test_r12_ratchet_dedent_if_block_separate_deleted_lines_and_single_line_ast_perf(
@@ -5981,6 +5909,8 @@ def test_r12_ratchet_dedent_if_block_separate_deleted_lines_and_single_line_ast_
         "def prior():\n"
         "    return 1\n"
         "if enabled:\n"
+        "    def api(val: int = 1) -> int:\n"
+        "        return val\n"
         "    x = 1\n"
     )
     cond_single_new = (

@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from oh_bros.contracts import AcceptanceCriterion, ProjectContract
-from oh_bros.quality.baseline import ensure_baseline
+from oh_bros.quality.baseline import ensure_baseline, is_pytest_command
 from oh_bros.quality.verifier import freeze_test_paths, verify_with_frozen_overlay
 from oh_bros.storage.sqlite_ledger import Ledger
 from test_p0_behavioral_verification_spec import _commit_all, _init_git_repo, _pytest_check, _write
@@ -51,6 +51,29 @@ def test_frozen_checks_also_verify_the_restored_tree(project, mode, added_passes
     assert "rerun.log" in verified.cleaned_artifacts
     assert not (project / "rerun.log").exists()
     assert (project / "tests/test_added.py").read_text(encoding="utf-8") == added
+
+
+@pytest.mark.parametrize("cmd", [
+    "python -W error -m pytest tests", "python -X dev -m pytest -q", "python -mpytest -q",
+    "uv run --group tests pytest tests", "uv run --frozen --extra dev python -m pytest tests",
+    "env FEATURE=1 python -m pytest tests",
+])
+def test_pytest_regression_evidence_follows_launcher_options(cmd):
+    assert is_pytest_command(cmd)
+    assert not is_pytest_command("python script.py -m pytest")
+
+
+@pytest.mark.parametrize("target", ["tests/test_new.py", "tests"])
+@pytest.mark.parametrize("mode", ["must_pass", "no_regression"])
+def test_only_new_test_is_visible_after_restore(project, target, mode):
+    _write(project, "tests/README", "no tests yet")
+    frozen = freeze_test_paths(source_root=project, run_dir=project.parent / "run", frozen_paths=["tests/**"])
+    _write(project, "tests/test_new.py", "def test_new(): pass\n")
+    criterion = AcceptanceCriterion(id="suite", text="suite", check=_pytest_check(target), mode=mode)
+    result = verify_with_frozen_overlay(
+        work_dir=project, project_root=project, checks=[criterion], contract=ProjectContract(), freeze_dir=frozen,
+    )
+    assert result.all_passed and "1 passed" in result.checks[0].excerpt
 
 
 def test_restored_success_cannot_rescue_a_frozen_failure(project):
@@ -163,3 +186,79 @@ def test_non_pytest_red_to_green_remains_compatible(project: Path):
         baseline_map={"fix": {"exit_code": 1, "failed_cases": [], "excerpt": "AssertionError"}},
     )
     assert verified.all_passed
+
+
+@pytest.mark.parametrize("stage", ["setup", "teardown"])
+def test_pytest_differential_keeps_fixture_errors_and_failures_hidden_by_report_flags(project, stage):
+    fail = "    raise RuntimeError('unavailable')\n"
+    fixture = (
+        "import pytest\n"
+        "@pytest.fixture\n"
+        "def fixture():\n"
+        + (fail if stage == "setup" else "    yield\n" + fail)
+        + "def test_known(fixture): pass\n"
+    )
+    _write(project, "tests/test_existing.py", fixture)
+    criterion = AcceptanceCriterion(id="suite", text="suite", check=_pytest_check("tests", "-rE"), mode="no_regression")
+    contract = ProjectContract()
+    baseline = ensure_baseline(
+        ledger=Ledger(project.parent / "ledger.sqlite"), project_root=project, baseline_cwd=project, base_commit=None,
+        checks=[criterion], contract=contract,
+    )
+    assert baseline["suite"]["failed_cases"] == ["tests/test_existing.py::test_known"]
+    frozen = freeze_test_paths(source_root=project, run_dir=project.parent / "run", frozen_paths=["tests/**"])
+    _write(project, "tests/test_new.py", "def test_new(): assert False\n")
+    result = verify_with_frozen_overlay(
+        work_dir=project, project_root=project, checks=[criterion], contract=contract,
+        freeze_dir=frozen, baseline_map=baseline,
+    )
+    assert not result.all_passed and not result.checks[0].passed
+    assert result.newly_failed_cases == ["tests/test_new.py::test_new"]
+
+
+def test_no_regression_fails_closed_without_pytest_reports(project, monkeypatch):
+    from oh_bros.quality import baseline
+
+    _write(project, "tests/test_existing.py", "def test_known(): assert False\n")
+    monkeypatch.setattr(baseline, "_install_pytest_observer", lambda env, directory: directory / "absent.jsonl")
+    criterion = AcceptanceCriterion(id="suite", text="suite", check=_pytest_check("tests"), mode="no_regression")
+    result = verify_with_frozen_overlay(
+        work_dir=project, project_root=project, checks=[criterion], contract=ProjectContract(),
+        baseline_map={"suite": {"exit_code": 1, "failed_cases": ["tests/test_existing.py::test_known"]}},
+    )
+    assert result.checks[0].exit_code == 1
+    assert not result.all_passed
+
+
+@pytest.mark.parametrize("status", ["missing", "skip", "xfail", "pass"])
+def test_pytest_regression_must_pass_in_both_sessions(project, status):
+    _write(project, "tests/test_order.py", """
+import sys
+import pytest
+from pathlib import Path
+status = Path("status.txt").read_text()
+second = "--maxfail=1" in sys.argv
+
+if not second or status != "missing":
+    @pytest.mark.skipif(second and status == "skip", reason="disabled")
+    @pytest.mark.xfail(second and status == "xfail", reason="disabled")
+    def test_order():
+        assert not second or status == "pass"
+
+def test_other(): pass
+""")
+    cmd = _pytest_check("tests") + " && " + _pytest_check("tests", "--maxfail=1")
+    criterion = AcceptanceCriterion(id="fix", text="fix", check=cmd, mode="red_to_green")
+    _write(project, "status.txt", "broken")
+    baseline = ensure_baseline(
+        ledger=Ledger(project.parent / "ledger.sqlite"), project_root=project, baseline_cwd=project,
+        base_commit=None, checks=[criterion], contract=ProjectContract(),
+    )
+    assert baseline["fix"]["exit_code"] == 1
+    _write(project, "status.txt", status)
+    result = verify_with_frozen_overlay(
+        work_dir=project, project_root=project, checks=[criterion], contract=ProjectContract(),
+        baseline_map=baseline,
+    )
+    assert result.checks[0].exit_code == 0
+    assert result.all_passed is (status == "pass")

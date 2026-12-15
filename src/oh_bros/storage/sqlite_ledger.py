@@ -1859,6 +1859,17 @@ class Ledger:
         return not pid_is_alive(lease["pid"])
 
     @staticmethod
+    def _interrupt_if_unleased(conn: sqlite3.Connection, task_id: str, attempt: int, now_iso: str) -> None:
+        changed = conn.execute(
+            """UPDATE tasks SET state = ?, attempt = attempt + 1, revision = revision + 1, updated_at = ?
+               WHERE task_id = ? AND attempt = ? AND state = ?
+                 AND NOT EXISTS (SELECT 1 FROM leases WHERE task_id = tasks.task_id AND attempt = tasks.attempt)""",
+            (TaskState.INTERRUPTED.value, now_iso, task_id, attempt, TaskState.RUNNING.value),
+        )
+        if changed.rowcount:
+            conn.execute("DELETE FROM lease_queue WHERE task_id = ?", (task_id,))
+
+    @staticmethod
     def _reap_stale_leases_and_zombies(conn: sqlite3.Connection, now_iso: str) -> None:
         now = _parse_iso(now_iso) or _now()
         leases = conn.execute("SELECT * FROM leases").fetchall()
@@ -1872,11 +1883,7 @@ class Ledger:
                 )
             else:
                 conn.execute("DELETE FROM leases WHERE slot_id = ?", (lease["slot_id"],))
-            conn.execute(
-                """UPDATE tasks SET state = ?, attempt = attempt + 1, revision = revision + 1, updated_at = ?
-                   WHERE task_id = ? AND state = ? AND NOT EXISTS (SELECT 1 FROM leases WHERE task_id = tasks.task_id)""",
-                (TaskState.INTERRUPTED.value, _iso(now), lease["task_id"], TaskState.RUNNING.value),
-            )
+            Ledger._interrupt_if_unleased(conn, lease["task_id"], lease["attempt"], now_iso)
         tickets = conn.execute("SELECT ticket, pid, heartbeat_at, expires_at FROM lease_queue").fetchall()
         for ticket in tickets:
             if Ledger._lease_is_stale(ticket, now):
@@ -1884,7 +1891,15 @@ class Ledger:
 
     def recover_zombie_tasks(self) -> None:
         with self._tx(immediate=True) as conn:
-            self._reap_stale_leases_and_zombies(conn, _iso(_now()))
+            now_iso = _iso(_now())
+            self._reap_stale_leases_and_zombies(conn, now_iso)
+            # Older CLI runners could remove their own last lease on Ctrl+C.
+            running = conn.execute(
+                "SELECT task_id, attempt FROM tasks WHERE state = ? AND agent_id NOT LIKE 'native:%'",
+                (TaskState.RUNNING.value,),
+            ).fetchall()
+            for task in running:
+                self._interrupt_if_unleased(conn, task["task_id"], task["attempt"], now_iso)
 
     @contextmanager
     def _claim_tx(
@@ -1904,6 +1919,8 @@ class Ledger:
                 self._assert_claimable(conn, task, task_id)
             now = _now()
             self._reap_stale_leases_and_zombies(conn, _iso(now))
+            if was_running and not task["agent_id"].startswith("native:"):
+                self._interrupt_if_unleased(conn, task_id, task["attempt"], _iso(now))
             conn.execute("SAVEPOINT claim")
             try:
                 if was_running:
@@ -2390,17 +2407,7 @@ class Ledger:
                     )
                 else:
                     conn.execute("DELETE FROM leases WHERE slot_id = ?", (slot_id,))
-                conn.execute(
-                    """UPDATE tasks SET state = ?, attempt = attempt + 1, revision = revision + 1, updated_at = ?
-                       WHERE task_id = ? AND state = ?
-                         AND NOT EXISTS (SELECT 1 FROM leases WHERE task_id = tasks.task_id)""",
-                    (
-                        TaskState.INTERRUPTED.value,
-                        now_iso,
-                        lease["task_id"],
-                        TaskState.RUNNING.value,
-                    ),
-                )
+                self._interrupt_if_unleased(conn, lease["task_id"], lease["attempt"], now_iso)
                 return False
             task = conn.execute(
                 """SELECT t.state, t.attempt, r.status AS run_status
@@ -2459,11 +2466,16 @@ class Ledger:
             if not _attempt_issued(conn, result.run_id, result.task_id, result.attempt):
                 return False
             current = task["attempt"] == result.attempt and task["state"] == TaskState.RUNNING.value
-            _upsert_telemetry(conn, _result_telemetry(result, task["role"], now), authoritative=current)
+            telemetry = _result_telemetry(result, task["role"], now)
             if not current:
-                # Acknowledge an exact replay without touching the task, receipts, queue or leases.
-                return bool(task["attempt"] == result.attempt and task["state"] == result.state.value
-                            and task["result_json"] == result.model_dump_json())
+                replay = (task["attempt"] == result.attempt and task["state"] == result.state.value
+                          and task["result_json"] == result.model_dump_json())
+                if not replay:
+                    # Charge late usage once. Existing authoritative outcomes are never replaced.
+                    telemetry.update(succeeded=False, failure_kind=FailureKind.CANCELLED.value)
+                _upsert_telemetry(conn, telemetry)
+                return bool(replay)
+            _upsert_telemetry(conn, telemetry, authoritative=True)
 
             # Same-root-cause streak: each attempt is counted at most once; infra / transient failures (empty
             # signature) never touch the streak, so they can never falsely trip the root-cause halt.
@@ -4303,6 +4315,8 @@ class Ledger:
         new_risk: str | RiskLevel,
         evidence_ref: str = "",
         detail: str = "",
+        *,
+        attempt: int | None = None,
     ) -> bool:
         """Append a strictly monotonic risk ratchet event (downgrades raise `ValueError`)."""
         old_norm = _normalize_risk(old_risk)
@@ -4315,6 +4329,11 @@ class Ledger:
             )
         now = utc_now_iso()
         with self._tx(immediate=True) as conn:
+            if attempt is not None and not conn.execute(
+                "SELECT 1 FROM tasks WHERE run_id = ? AND task_id = ? AND attempt = ? AND state = 'running'",
+                (run_id, task_id, attempt),
+            ).fetchone():
+                return False
             existing = conn.execute(
                 "SELECT new_risk FROM risk_ratchet WHERE task_id = ? ORDER BY id ASC",
                 (task_id,),
