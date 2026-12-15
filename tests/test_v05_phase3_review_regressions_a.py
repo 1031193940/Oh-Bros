@@ -6229,12 +6229,13 @@ def test_r13_isolated_verify_rehydrates_unstamped_real_venv_preserves_internal_b
         }
     }
     try:
-        os.symlink("../tool/bin/cli.js", tool_link)
+        os.symlink(os.path.relpath(cli_js, bin_dir), tool_link)
         can_file_symlink = True
     except (OSError, NotImplementedError):
         can_file_symlink = False
 
     if can_file_symlink:
+        assert tool_link.samefile(cli_js)
         dst_nm = tmp_path / "r13-nm-dst" / "node_modules"
         created_links: dict[str, str] = {}
         created_identities: dict[str, dict[str, Any]] = {}
