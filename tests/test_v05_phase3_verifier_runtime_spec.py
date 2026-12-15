@@ -385,8 +385,12 @@ def test_runtime_waves_and_checkpoint(repo, tmp_path, scenario):
         db.set_task_paths(tid, worktree_path=str(worker))
         attempt, slot = db.claim_task_attempt(task_id=tid, account_key=tid, pid=os.getpid())
         state = "needs_decision" if name == "first" and scenario == "needs_decision" else "succeeded"
+        # Include the declared worker check in the measured wave, including after a checkpoint restart.
+        check = brief.acceptance_criteria[0]
+        rc, output, _ = verifier.run_trusted_check_command(check.check, cwd=worker, project_root=repo, env_allowlist=[])
+        assert rc == 0, output
         obs = observed(diff_files=brief.write_scope, test_tampering_detected=name == "first" and scenario == "scope_or_tampering_violation",
-                       checks=[dict(id="probe", cmd=AC["check"], passed=True, exit_code=0)])
+                       checks=[dict(id=check.id, cmd=check.check, passed=rc == 0, exit_code=rc)])
         result = TaskExecutionResult(run_id=RUN, task_id=tid, attempt=attempt, state=state, observed=obs,
                                      claimed={"status": "needs_decision" if state == "needs_decision" else "done"})
         assert db.commit_attempt_result(result=result, slot_id=slot)
