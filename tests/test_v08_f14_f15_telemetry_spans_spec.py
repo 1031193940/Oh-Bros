@@ -246,7 +246,7 @@ def test_prepare_runner_integrator_spans_and_critical_path(
     spans = ledger.list_spans(RUN)
     chain = [r for r in spans if r["phase"] != "tool"]
     assert [r["phase"] for r in chain] == [
-        "mcp_prepare", "queue_wait", "hydrate", "queue_wait", "agent_exec", "verify", "integrate", "apply",
+        "mcp_prepare", "queue_wait", "worktree", "hydrate", "queue_wait", "agent_exec", "verify", "integrate", "apply",
     ]
     assert all(r["outcome"] == "ok" for r in chain)
     assert chain[0]["task_id"] == task_id
@@ -304,9 +304,10 @@ def test_token_kpis_share_denominator_and_host_completeness(tmp_path: Path) -> N
     complete = audit.compute_run_token_kpis(ledger, run_id, unique_successful_deliveries=1)
     assert complete["host_total_tokens"] == 15
     assert complete["host_usage_count"] == 1
-    assert complete["end_to_end_total_tokens"] == 180
-    assert complete["end_to_end_determinable"] is True
-    assert complete["end_to_end_kpi"] == 180
+    assert complete["end_to_end_total_tokens"] is None
+    assert complete["known_lower_bound_tokens"] == 180
+    assert complete["end_to_end_determinable"] is False
+    assert complete["end_to_end_kpi"] is None
     assert complete["agent_only_kpi"] == 165
 
     ledger.record_host_usage(run_id, "partial", output_tokens=3)
@@ -397,7 +398,7 @@ def test_retry_links_preparation_and_previous_verify_and_records_crash(tmp_path,
 
 
 def test_wrapup_tools_use_stdout_measurements(tmp_path, monkeypatch):
-    brief = TaskBrief(goal="report", role=TaskRole.EXPLORE, access=AccessMode.READ_ONLY, max_tool_calls=1, timeout_s=300)
+    brief = TaskBrief(goal="report", role=TaskRole.EXPLORE, access=AccessMode.READ_ONLY, max_tool_calls=1, tool_budget_mode="strict", timeout_s=300)
     paths, db, task, _ = _prepare_ledger(_project(tmp_path), brief, "wrap", resume=True)
     monkeypatch.setattr(time, "monotonic", time.perf_counter)
     start = {"type": "item.started", "item": {"type": "command_execution", "id": "cmd"}}
@@ -420,8 +421,10 @@ def test_wrapup_tools_use_stdout_measurements(tmp_path, monkeypatch):
     assert len(observed) == 2 and not observed[0] and len(observed[1]) == 1
     spans = db.list_spans(RUN)
     main, wrap = [s for s in spans if s["phase"] == "agent_exec"]
-    tool, = [s for s in spans if s["phase"] == "tool"]
-    assert tool["parent_id"] == wrap["span_id"]
+    interrupted, = [s for s in spans if s["parent_id"] == main["span_id"] and s["phase"] == "tool"]
+    assert interrupted["outcome"] == "interrupted"
+    assert main["outcome"] == wrap["outcome"] == "error"
+    tool, = [s for s in spans if s["parent_id"] == wrap["span_id"] and s["phase"] == "tool"]
     assert (tool["start_s"], tool["end_s"]) == observed[1][0]
     queue, = [s for s in spans if s["span_id"] in wrap["waits_on"]]
     assert queue["waits_on"] == [main["span_id"]]

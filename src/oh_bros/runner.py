@@ -46,7 +46,6 @@ from pathlib import Path
 from typing import Any
 
 from oh_bros.ports import share_legacy_bindings
-from oh_bros.quality.blind_review import _collect_all_checks_and_frozen
 from oh_bros.runtime_primitives import (
     _budget_violations, _expand_dependency_ancestors as _expand_dependency_ancestors, _file_mutex,
     matching_account_failure, resolve_model_binding,
@@ -149,7 +148,7 @@ from oh_bros.quality.review_pack_meta import (
 from oh_bros.quality.review_orchestrator import evaluate_review_evidence, resolve_expected_read_roots
 from oh_bros.quality.review_replay import extract_cli_read_files, parse_pack_file_list, replay_cited_frozen_checks
 from oh_bros.quality.selfcheck_portal import SELFCHECK_REQUEST_NAME, SelfCheckPortal
-from oh_bros.quality.verifier import freeze_test_paths, is_clean_red_exit, verify_with_frozen_overlay
+from oh_bros.quality.verifier import freeze_test_paths, is_clean_red_exit, merge_effective_checks, verify_with_frozen_overlay
 from oh_bros.routing import circuit_breaker as _cb
 from oh_bros.routing.circuit_breaker import (
     CircuitBreakerManager,
@@ -282,6 +281,21 @@ _MODE_LIVENESS_VERDICTS = frozenset({"dead_tool_hang", "tool_spin"})
 _WINDOWS_SANDBOX_SPAWN_RE = re.compile(
     r"CreateProcessAsUserW\s+failed|windows\s+sandbox\s+failed", re.IGNORECASE
 )
+
+
+class _RunnerBudgetTracker(ToolBudgetTracker):
+    wrapup_exit_code: int | None = None
+    wrapup_failure_detail: str | None = None
+
+
+def _wrapup_timeout(remaining_s: float) -> float:
+    return min(120.0, max(45.0, remaining_s * 0.5), max(0.0, remaining_s))
+
+
+def _wrapup_effort(agent: AgentRecord, model: str | None, effort: str | None) -> str | None:
+    option = next((opt for opt in agent.model_options if opt.slug == (model or agent.default_model)), None)
+    supported = option.efforts if option and option.efforts else agent.efforts
+    return "medium" if effort in ("high", "xhigh", "max") and "medium" in supported else effort
 
 
 class _WrapupSkipped(Exception):
@@ -542,7 +556,9 @@ def _observe_tool_health(io_state: _RoundIOState, ev: NormalizedEvent) -> bool:
 def _run_stdout_reader(io_state: _RoundIOState) -> None:
     stream = io_state.mp.popen.stdout
     assert stream is not None
-    mark_stdout = getattr(io_state.watchdog, "mark_stdout_activity", None)
+    mark_stdout = getattr(io_state.watchdog, "mark_raw_stdout", None)
+    if not callable(mark_stdout):
+        mark_stdout = getattr(io_state.watchdog, "mark_stdout_activity", None)
 
     def _on_chunk() -> None:
         with io_state.delivery_lock:
@@ -550,6 +566,8 @@ def _run_stdout_reader(io_state: _RoundIOState) -> None:
                 return
             if callable(mark_stdout):
                 mark_stdout()
+            else:
+                io_state.watchdog.mark_event(event_type="other")
 
     with io_state.events_file.open("ab" if io_state.append_logs else "wb") as ef:
         def _on_line(raw_line: bytes) -> None:
@@ -591,7 +609,7 @@ def _run_stdout_reader(io_state: _RoundIOState) -> None:
                                 io_state.tool_use_count += 1
                             if ev.call_id and ev.tool_name:
                                 io_state.tool_calls[ev.call_id] = ev.tool_name
-                            io_state.tool_open[call_id or f"anon:{event_ts}:{io_state.tool_use_count}"] = event_ts
+                            io_state.tool_open.setdefault(call_id or f"anon:{event_ts}:{io_state.tool_use_count}", event_ts)
                         elif ev.kind == "tool_end":
                             call_id = str(ev.call_id).strip() if ev.call_id else ""
                             start = io_state.tool_open.pop(call_id, None) if call_id else None
@@ -1672,25 +1690,64 @@ def _close_open_spans(ledger: Ledger, phase_state: dict[str, Any], *, outcome: s
     phase_state["open_spans"] = []
 
 
+class _RunnerActivityTracker(LiveActivityTracker):
+    # ACP forwards the same event objects to the tracker and the turn result.
+    # Capture receipt time here since NormalizedEvent has no required timestamp.
+    acp_tool_times: dict[int, float] | None = None
+
+    def record_event(self, ev: NormalizedEvent, *, tool_name_fallback: str | None = None) -> None:
+        if self.acp_tool_times is not None and ev.kind in ("tool_start", "tool_end"):
+            self.acp_tool_times[id(ev)] = time.monotonic()
+        super().record_event(ev, tool_name_fallback=tool_name_fallback)
+
+
 def _record_tool_spans(
     ledger: Ledger, *, run_id: str, task_id: str, attempt: int, parent_id: str | None,
     intervals: Sequence[tuple[float, float]], agent_start: float, agent_end: float,
-    events: Sequence[NormalizedEvent] = (), phase_state: dict[str, Any] | None = None,
+    events: Sequence[NormalizedEvent] = (), event_times: Mapping[int, float] | None = None,
+    open_tools: Sequence[float] = (), exit_ts: float | None = None,
 ) -> None:
-    """Record paired stdout timestamps. Event order alone carries no duration information."""
+    """Record measured CLI and ACP spans. Event order alone carries no duration information."""
     if not parent_id or not (math.isfinite(agent_start) and math.isfinite(agent_end) and agent_start <= agent_end):
         return
-    for start, end in intervals:
+
+    def record(start: float, end: float, outcome: str = "ok") -> None:
         if not (math.isfinite(start) and math.isfinite(end)):
-            continue
+            return
         start, end = max(start, agent_start), min(end, agent_end)
         if start > end:
-            continue
+            return
         span_id = _span_start(
             ledger, run_id, "tool", start, task_id=task_id, attempt=attempt, parent_id=parent_id,
         )
         if span_id:
-            _span_finish(ledger, span_id, end)
+            _span_finish(ledger, span_id, end, outcome=outcome)
+
+    for start, end in intervals:
+        record(start, end)
+    pending: dict[str, float] = {}
+    for i, ev in enumerate(events):
+        if ev.kind not in ("tool_start", "tool_end"):
+            continue
+        ts = (event_times or {}).get(id(ev))
+        if ts is None:
+            for name in ("monotonic_s", "timestamp_s", "timestamp", "ts"):
+                value = getattr(ev, name, None)
+                if value is None and isinstance(ev.raw, dict):
+                    value = ev.raw.get(name)
+                if isinstance(value, (int, float)) and agent_start <= value <= agent_end:
+                    ts = float(value)
+                    break
+        key = (ev.call_id or "").strip()
+        if ev.kind == "tool_start":
+            if ts is not None:
+                pending.setdefault(key or f"anon:{i}", ts)
+        else:
+            paired_start = pending.pop(key or next(iter(pending), ""), None)
+            if paired_start is not None and ts is not None:
+                record(paired_start, ts)
+    for start in (*open_tools, *pending.values()):
+        record(start, exit_ts if exit_ts is not None else agent_end, "interrupted")
 
 
 def _accumulate_round_usage(
@@ -2586,7 +2643,7 @@ def _wrapup_failure_reason(
     run_error: bool,
     wrapup_tool_violation: bool,
     timed_out: bool,
-    exit_code: int,
+    exit_code: int | None,
     valid_report: bool,
 ) -> str | None:
     """Structured wrap-up failure taxonomy; ``None`` means the wrap-up completed."""
@@ -2600,7 +2657,7 @@ def _wrapup_failure_reason(
         return "lease_unavailable"
     if build_error:
         return "build_error"
-    if run_error:
+    if run_error or exit_code is None:
         return "run_error"
     if wrapup_tool_violation:
         return "wrapup_tool_violation"
@@ -2758,11 +2815,11 @@ def execute_task(
     run_id = str(task_row["run_id"])
     prepare_id = _latest_closed_span(ledger, run_id, ("mcp_prepare",), task_id=task_id, before_s=queue_start)
     retry_id = _latest_closed_span(
-        ledger, run_id, ("verify", "agent_exec", "hydrate", "queue_wait"),
+        ledger, run_id, ("verify", "agent_wrapup", "agent_exec", "hydrate", "worktree", "queue_wait"),
         task_id=task_id, attempt=initial_attempt, before_s=queue_start,
     ) if initial_attempt > 0 else None
     queue_span = _span_start(
-        ledger, run_id, "queue_wait", queue_start, task_id=task_id,
+        ledger, run_id, "queue_wait", queue_start, task_id=task_id, attempt=initial_attempt + 1,
         waits_on=[key for key in (prepare_id, retry_id) if key is not None],
     )
     claim: tuple[int, str] | None = None
@@ -3167,7 +3224,7 @@ def _run_claimed_attempt(
         except Exception:
             pass
 
-    tracker = LiveActivityTracker(
+    tracker = _RunnerActivityTracker(
         attempt_dir, run_id=task_row["run_id"], task_id=task_row["task_id"], attempt=attempt,
         agent_id=agent_id, family=task_row["family"], model=task_row.get("model"),
         effort=task_row.get("effort"), tier=task_row.get("tier"),
@@ -3205,7 +3262,7 @@ def _run_claimed_attempt(
         if not obs.phase_timings:
             obs = obs.model_copy(update={"phase_timings": _current_phase_timings()})
         _close_open_spans(
-            ledger, phase_state, outcome="incomplete" if state == TaskState.INTERRUPTED else "ok",
+            ledger, phase_state, outcome="incomplete" if state == TaskState.INTERRUPTED else "error",
         )
         return _finish(
             ledger,
@@ -3291,6 +3348,7 @@ def _run_claimed_attempt(
     resumed_non_git_excludes: list[str] | None = None
     wt_start = time.monotonic()
     phase_state["_wt_start"] = wt_start
+    wt_span = phase_span("worktree", wt_start, phase_state.get("queue_span_id"), ("queue_wait",))
     if reuse_dir and reuse_dir.exists():
         resume_baseline = task_dir / "baselines" / reuse_dir.name
         if not resume_baseline.is_dir() or is_reparse_or_symlink(resume_baseline):
@@ -3600,7 +3658,10 @@ def _run_claimed_attempt(
             )
             return finish_attempt(state=TaskState.FAILED, obs=obs)
     phase_state.pop("_wt_start", None)
-    worktree_s = _non_neg_s(time.monotonic() - wt_start)
+    wt_end = time.monotonic()
+    _span_finish(ledger, wt_span, wt_end)
+    _untrack_span(phase_state, wt_span)
+    worktree_s = _non_neg_s(wt_end - wt_start)
     phase_state["worktree_s"] = worktree_s
 
     if ws.mode == "git_worktree" and ws.base_commit and hasattr(ledger, "set_task_base_commit_used"):
@@ -3655,7 +3716,7 @@ def _run_claimed_attempt(
     # Keep the original task prompt: the sandbox fallback must never resume on an auto-resume/inner-heal shim.
     initial_prompt_text = ""
     budget_plan: ToolBudgetPlan | None = None
-    budget_tracker: ToolBudgetTracker | None = None
+    budget_tracker: _RunnerBudgetTracker | None = None
     with ExitStack() as preparation:
         preparation.callback(release_workspace)
         sandbox_mode, sandbox_reason = resolve_sandbox_mode(
@@ -3680,10 +3741,14 @@ def _run_claimed_attempt(
             return finish_attempt(state=TaskState.FAILED, obs=obs)
 
         # Step 4: Project Dependency Hydration (with Python false-green guard, reparse whitelist & Git RO zero-hydration)
-        all_checks, frozen_paths = _collect_all_checks_and_frozen(brief, contract)
+        all_checks, project_frozen = merge_effective_checks(
+            brief.acceptance_criteria, contract, scope_paths=brief.write_scope,
+            include_project_checks=not is_read_only, allow_frozen_path_updates=brief.allow_frozen_path_updates,
+        )
+        frozen_paths = list(dict.fromkeys([*brief.frozen_paths, *project_frozen]))
         tracker.set_phase("hydrating", "Hydrating workspace", sandbox_mode=sandbox_mode, worktree_path=str(ws.work_dir))
         hyd_span_start = time.monotonic()
-        hyd_span = phase_span("hydrate", hyd_span_start, phase_state.get("queue_span_id"), ("queue_wait",))
+        hyd_span = phase_span("hydrate", hyd_span_start, wt_span, ("worktree", "queue_wait"))
         phase_state["hydrate_span_id"] = hyd_span
         try:
             if ws.mode == "direct" or ws.readonly_manifest is not None:
@@ -3804,6 +3869,7 @@ def _run_claimed_attempt(
                     source_root=ws.work_dir,
                     run_dir=run_dir,
                     frozen_paths=frozen_paths, base_commit=ws.base_commit,
+                    allow_frozen_path_updates=brief.allow_frozen_path_updates,
                 )
         baseline_map: dict[str, dict[str, Any]] = {}
         ran_prespawn_baseline = False
@@ -4052,6 +4118,48 @@ def _run_claimed_attempt(
             len(target_paths) >= 16 or len(scope_top_level) >= 4
         ):
             probe_repo_scale_cached(project_root)
+        effective_feedback = (
+            _resolve_resume_feedback(
+                feedback=feedback,
+                brief=brief,
+                # The claim increments revision exactly once after the prepared decision.
+                revision=int(task_row["revision"]) - 1,
+                ledger=ledger,
+                run_id=task_row["run_id"],
+                task_id=task_id,
+            )
+            if brief.session_mode == "resume"
+            else feedback
+        )
+
+        def render_prompt(budget_guidance: str = "", budget_guidance_compact: str = "") -> str:
+            delta_text = _render_resume_delta_prompt(
+                brief, feedback=effective_feedback, task_id=task_id, attempt=attempt,
+                budget_guidance=budget_guidance_compact,
+            ) if use_resume_delta else ""
+            if delta_text and len(delta_text.encode("utf-8")) <= 4096:
+                return delta_text
+            else:
+                # Keep leading/trailing whitespace inside the full renderer's upstream block.
+                # Its outer strip applies only to the envelope, never to the decision text.
+                full_feedback = effective_feedback
+                if brief.session_mode == "resume" and effective_feedback:
+                    size = len(effective_feedback.encode("utf-8"))
+                    full_feedback = f"<!-- oh-bros-feedback v1 bytes={size} -->\n{effective_feedback}\n<!-- end feedback -->"
+                return render_worker_prompt(
+                    effective_brief,
+                    task_id=task_id,
+                    attempt=attempt,
+                    workspace_dir=str(ws.work_dir),
+                    feedback=full_feedback,
+                    **_supported_kwargs(
+                        render_worker_prompt,
+                        context_pack_markdown=context_pack_markdown,
+                        budget_guidance=budget_guidance,
+                    ),
+                )
+
+        prompt_text = render_prompt()
         budget_ctx = ToolBudgetContext(
             role=role_label,
             access=str(getattr(brief.access, "value", brief.access)),
@@ -4068,61 +4176,25 @@ def _run_claimed_attempt(
             base_commit=ws.base_commit,
             timeout_s=float(brief.timeout_s),
             adapter_kind=adapter_kind,
-            prompt_char_len=0,
+            prompt_char_len=len(prompt_text),
             kimi_prompt_file_path=str(attempt_dir / "prompt_in" / "task_prompt.md"),
         )
-        budget_plan = resolve_tool_budget(
-            brief=brief, contract=contract, context=budget_ctx, environ=os.environ
-        )
-        budget_tracker = ToolBudgetTracker(budget_plan, role=role_label)
-        logger.debug(
-            "tool budget resolved: mode=%s coverage_gap=%d", budget_plan.mode, context_gap
-        )
-        budget_guidance = budget_plan.render_prompt_guidance(
-            remaining_wall_s=float(brief.timeout_s)
-        )
-        budget_guidance_compact = budget_plan.render_prompt_guidance(
-            remaining_wall_s=float(brief.timeout_s), compact=True
-        )
-
-        effective_feedback = (
-            _resolve_resume_feedback(
-                feedback=feedback,
-                brief=brief,
-                # The claim increments revision exactly once after the prepared decision.
-                revision=int(task_row["revision"]) - 1,
-                ledger=ledger,
-                run_id=task_row["run_id"],
-                task_id=task_id,
+        # The adaptive replay ceiling includes the prompt itself. Re-render until the
+        # digit count of the ceiling (and thus the actual prompt length) stabilizes.
+        for _ in range(4):
+            budget_ctx.prompt_char_len = len(prompt_text)
+            budget_plan = resolve_tool_budget(
+                brief=brief, contract=contract, context=budget_ctx, environ=os.environ
             )
-            if brief.session_mode == "resume"
-            else feedback
-        )
-        delta_text = _render_resume_delta_prompt(
-            brief, feedback=effective_feedback, task_id=task_id, attempt=attempt,
-            budget_guidance=budget_guidance_compact,
-        ) if use_resume_delta else ""
-        if delta_text and len(delta_text.encode("utf-8")) <= 4096:
-            prompt_text = delta_text
-        else:
-            # Keep leading/trailing whitespace inside the full renderer's upstream block.
-            # Its outer strip applies only to the envelope, never to the decision text.
-            full_feedback = effective_feedback
-            if brief.session_mode == "resume" and effective_feedback:
-                size = len(effective_feedback.encode("utf-8"))
-                full_feedback = f"<!-- oh-bros-feedback v1 bytes={size} -->\n{effective_feedback}\n<!-- end feedback -->"
-            prompt_text = render_worker_prompt(
-                effective_brief,
-                task_id=task_id,
-                attempt=attempt,
-                workspace_dir=str(ws.work_dir),
-                feedback=full_feedback,
-                **_supported_kwargs(
-                    render_worker_prompt,
-                    context_pack_markdown=context_pack_markdown,
-                    budget_guidance=budget_guidance,
-                ),
+            prompt_text = render_prompt(
+                budget_plan.render_prompt_guidance(remaining_wall_s=float(brief.timeout_s)),
+                budget_plan.render_prompt_guidance(remaining_wall_s=float(brief.timeout_s), compact=True),
             )
+            if len(prompt_text) == budget_ctx.prompt_char_len:
+                break
+        assert budget_plan is not None
+        budget_tracker = _RunnerBudgetTracker(budget_plan, role=role_label)
+        logger.debug("tool budget resolved: mode=%s coverage_gap=%d", budget_plan.mode, context_gap)
         write_text_atomic(prompt_file, prompt_text)
         budget_tracker.seed_initial_prompt(
             prompt_text,
@@ -4223,7 +4295,10 @@ def _run_claimed_attempt(
         return budget_tracker.to_observation(
             enforcement=_budget_enforcement_kind(),
             requires_budget_decision=bool(aborted and not wrapup_completed),
-        )
+        ).model_copy(update={
+            "wrapup_exit_code": budget_tracker.wrapup_exit_code,
+            "wrapup_failure_detail": budget_tracker.wrapup_failure_detail,
+        })
 
     def reject_invocation(kind: FailureKind, reason: str) -> TaskExecutionResult:
         obs = _observed(
@@ -4361,7 +4436,41 @@ def _run_claimed_attempt(
     account_key = account_breaker_key(agent.vendor, agent.account_fingerprint)
     lkey = liveness_breaker_key(agent.agent_id, agent.version, task_row.get("model") or agent.default_model, task_row.get("effort"))
 
+    model_slug = task_row.get("model")
+    model_key = _model_breaker_key(bucket_key, str(model_slug)) if model_slug and _model_breaker_key else None
+    probe_owner = f"{task_id}:a{attempt}"
+    held_probes: set[str] = set()
+    expected_opened: dict[str, str] = {}
+    breaker_snapshot: dict[str, str] = {}
+
+    def check_queued_breakers(liveness_key: str) -> tuple[FailureKind, str] | None:
+        keys = [ckey, account_key, liveness_key, mkey]
+        if model_key:
+            keys.append(model_key)
+        for key in dict.fromkeys(keys):
+            rec = breakers.evaluate(key)
+            if rec.state == BreakerState.OPEN:
+                if key == mkey and disable_shell_tools and rec.failure_kind == FailureKind.SANDBOX_BROKEN:
+                    continue
+                kind = rec.failure_kind
+                if not kind or kind == FailureKind.NONE:
+                    kind = FailureKind.QUOTA_EXHAUSTED if key in (ckey, account_key) else FailureKind.CRASH
+                return kind, f"Aborted before execution: breaker opened while queued ({key}): {rec.reason}"
+            if (rec.state == BreakerState.HALF_OPEN and key not in held_probes
+                    and hasattr(breakers, "try_acquire_half_open_probe")):
+                if not breakers.try_acquire_half_open_probe(key, owner=probe_owner):
+                    return FailureKind.TRANSIENT_ERROR, f"Aborted before execution: half-open probe busy ({key})"
+                held_probes.add(key)
+                attempt_cleanup.callback(breakers.release_half_open_probe, key, owner=probe_owner)
+            if key != model_key or key in held_probes:
+                # Only recover rows actually admitted for this round. A later read alone
+                # could capture a sibling's new failure between admission and dispatch.
+                breaker_snapshot[key] = rec.model_dump_json()
+                expected_opened[key] = rec.opened_at or "1970-01-01T00:00:00+00:00"
+        return None
+
     for _spawn_round in range(max(3, brief.max_inner_heal + 2)):
+        breaker_snapshot.clear()
         budget_tracker.begin_round()
         reset_tool_dedupe = getattr(tracker, "reset_tool_dedupe", None)
         if callable(reset_tool_dedupe):
@@ -4458,11 +4567,13 @@ def _run_claimed_attempt(
                     duration_s=round(time.monotonic() - start_ts, 2), failure_kind=kind, failure_detail=detail, **common_obs,
                 )
                 return finish_attempt(state=TaskState.INTERRUPTED, obs=obs)
-        if use_decoupled_leases and not budget_exhausted_before_spawn and chan_slot is not None:
-            if set_channel_slot is not None:
+        if not budget_exhausted_before_spawn:
+            if chan_slot is not None and set_channel_slot is not None:
                 set_channel_slot(chan_slot)
 
-            def _abort_after_channel_wait(detail: str) -> TaskExecutionResult:
+            def _abort_after_channel_wait(
+                detail: str, kind: FailureKind = FailureKind.CANCELLED,
+            ) -> TaskExecutionResult:
                 nonlocal released, poisoned_workspace
                 if release_channel_slot is not None:
                     release_channel_slot()
@@ -4512,12 +4623,17 @@ def _run_claimed_attempt(
                     cwd=str(ws.work_dir),
                     exit_code=-1,
                     duration_s=round(time.monotonic() - start_ts, 2),
-                    failure_kind=FailureKind.CANCELLED,
+                    failure_kind=kind,
                     failure_detail=detail,
                     **common_obs,
                 )
                 return finish_attempt(state=TaskState.INTERRUPTED, obs=obs)
 
+            breaker_block = check_queued_breakers(lkey)
+            if breaker_block:
+                return _abort_after_channel_wait(breaker_block[1], breaker_block[0])
+
+        if use_decoupled_leases and not budget_exhausted_before_spawn and chan_slot is not None:
             post_chan_unmet = ledger.get_unmet_dependencies(task_id)
             if post_chan_unmet:
                 return _abort_after_channel_wait(
@@ -4610,7 +4726,9 @@ def _run_claimed_attempt(
         cli_exit_ts: float | None = None
         watchdog: Any = None
         agent_span_start = time.monotonic()
-        breaker_snapshot = ledger.breaker_snapshot((ckey, account_key, lkey, mkey))
+        if hasattr(ledger, "breaker_snapshot"):
+            current = ledger.breaker_snapshot(tuple(breaker_snapshot))
+            breaker_snapshot = {k: raw for k, raw in current.items() if raw == breaker_snapshot.get(k)}
         agent_span: str | None = None
         if not budget_exhausted_before_spawn:
             agent_span = phase_span("agent_exec", agent_span_start, chan_span or prior_round_span,
@@ -4656,6 +4774,7 @@ def _run_claimed_attempt(
                 timed_out_reason, budget_exhausted_before_spawn = "timeout", True
             pre_turn_fallback_reason: str | None = None
             acp_dispatched_state: dict[str, bool] = {"dispatched": False}
+            tracker.acp_tool_times = {}
             acp_spawn_ts = time.monotonic()
             acp_extra_kwargs = _supported_kwargs(
                 run_acp_turn,
@@ -4946,6 +5065,12 @@ def _run_claimed_attempt(
                                 terminated_tree = True
                                 break
                             poll_interval = 0.05 if selfcheck_portal is not None else 0.2
+                            # Wake at the drain deadline while the child is still live. Do not
+                            # turn a natural exit into a post-exit budget failure.
+                            draining_since = budget_tracker.draining_started_at
+                            if budget_decision.phase == "draining" and draining_since is not None:
+                                drain_left = draining_since + budget_plan.drain_window_s - time.monotonic()
+                                poll_interval = min(poll_interval, max(0.0, drain_left))
                             if getattr(time, "sleep", None) is not _REAL_TIME_SLEEP:
                                 if not budget_tracker.abort_event.is_set():
                                     # An injected clock advances through its own sleep.
@@ -5050,6 +5175,7 @@ def _run_claimed_attempt(
                     # 0.0 with buffered output): a later recovery round must never overwrite it.
                     spawn_recorded = True
 
+        turn_exit_ts = cli_exit_ts if cli_exit_ts is not None else time.monotonic()
         # Release the scarce model-channel quota lease IMMEDIATELY after inference (BEFORE Step 8/9 checks).
         if release_channel_slot is not None:
             release_channel_slot()
@@ -5165,15 +5291,19 @@ def _run_claimed_attempt(
         phase_state["pool_miss_reason"] = pool_miss_reason
         agent_span_end = time.monotonic()
         if agent_span is not None:
-            _span_finish(
-                ledger, agent_span, agent_span_end,
-                outcome="crash" if worker_error is not None else "ok",
-            )
-            _untrack_span(phase_state, agent_span)
             _record_tool_spans(
                 ledger, run_id=run_id, task_id=task_id, attempt=attempt, parent_id=agent_span,
-                intervals=io_state.tool_intervals if io_state else (), agent_start=agent_span_start, agent_end=agent_span_end,
+                intervals=io_state.tool_intervals if io_state else (),
+                open_tools=list(io_state.tool_open.values()) if io_state else (),
+                events=acp_result.events if acp_result else (), event_times=tracker.acp_tool_times,
+                agent_start=agent_span_start, agent_end=agent_span_end, exit_ts=turn_exit_ts,
             )
+            # Finish abnormal exits before any auto-resume or wrap-up. A zero exit can
+            # still carry a provider error, so defer its outcome until classification.
+            if timed_out_reason or worker_error or exit_code != 0 or tool_budget_aborted or lease_lost.is_set():
+                _span_finish(ledger, agent_span, agent_span_end, outcome="timeout" if timed_out_reason else "error")
+                _untrack_span(phase_state, agent_span)
+                agent_span = None
         if acp_result is not None:
             round_usage = (
                 acp_result.input_tokens,
@@ -5264,6 +5394,9 @@ def _run_claimed_attempt(
             and not tool_budget_aborted
             and budget_tracker.remaining_work_units() >= 8.0
         ):
+            if agent_span is not None:
+                _span_finish(ledger, agent_span, agent_span_end, outcome="timeout")
+                _untrack_span(phase_state, agent_span)
             auto_resume_count += 1
             resume_sid = session_id
             prompt_text = _AUTO_RESUME_PROMPT
@@ -5294,6 +5427,7 @@ def _run_claimed_attempt(
                 stdout_text=stdout_text if (adapter_uses_text_stdout(adapter) or isinstance(adapter, GenericCLIAdapter)) else "",
                 last_message_file=last_message_file,
             )
+        preserve_budget_report = tool_budget_aborted and is_valid_structured_report(final_text)
         if (
             is_read_only
             and tool_budget_aborted
@@ -5301,17 +5435,17 @@ def _run_claimed_attempt(
             and not sandbox_fast_fail
             and not sandbox_aborted
             and not lease_lost.is_set()
-            and not is_valid_structured_report(final_text)
+            and not preserve_budget_report
             and bool(session_id)
             and _adapter_supports_resume(adapter, agent, session_id)
-            and remaining_wall_s >= 60.0
+            and remaining_wall_s > 0.0
             and budget_wrapup_count == 0
         ):
             budget_wrapup_count += 1
             budget_tracker.wrapup_attempted = True
             budget_tracker.wrapup_failure_reason = None
             wrapup_prompt = _BUDGET_WRAPUP_PROMPT
-            wrapup_timeout_s = min(120.0, max(0.0, remaining_wall_s))
+            wrap_effort = _wrapup_effort(agent, model_slug, task_row.get("effort"))
             wrapup_dir = attempt_dir / "wrapup"
             try:
                 wrapup_dir.mkdir(parents=True, exist_ok=True)
@@ -5358,9 +5492,27 @@ def _run_claimed_attempt(
                         wrapup_lease_unavailable = True
                 elif set_channel_slot is not None:
                     set_channel_slot(wrap_chan_slot)
+            if wrapup_allowed:
+                wrap_lkey = liveness_breaker_key(
+                    agent.agent_id, agent.version, model_slug or agent.default_model, wrap_effort,
+                )
+                breaker_block = check_queued_breakers(wrap_lkey)
+                if breaker_block:
+                    if release_channel_slot is not None:
+                        release_channel_slot()
+                    elif wrap_chan_slot is not None:
+                        ledger.release_lease(wrap_chan_slot)
+                    budget_tracker.wrapup_failure_detail = breaker_block[1][:400]
+                    obs = _observed(
+                        agent_id=agent.agent_id, family=agent.family, cwd=str(ws.work_dir), exit_code=exit_code,
+                        duration_s=round(time.monotonic() - start_ts, 2),
+                        failure_kind=breaker_block[0], failure_detail=breaker_block[1],
+                        tool_budget=_current_tool_budget_observation(aborted=True), **common_obs,
+                    )
+                    return finish_attempt(state=TaskState.INTERRUPTED, obs=obs)
             wrapup_start_ts = time.monotonic()
             remaining_after_lease_s = float(brief.timeout_s) - (wrapup_start_ts - budget_origin)
-            wrapup_timeout_s = min(120.0, max(0.0, remaining_after_lease_s))
+            wrapup_timeout_s = _wrapup_timeout(remaining_after_lease_s)
             if lease_lost.is_set() or wrapup_timeout_s <= 0.0:
                 wrapup_allowed = False
                 if wrapup_timeout_s <= 0.0:
@@ -5388,19 +5540,16 @@ def _run_claimed_attempt(
             wrapup_events: list[NormalizedEvent] = []
             wrapup_stdout_chunks: list[str] = []
             wrapup_final_text = ""
-            wrapup_exit_code = -1
+            wrapup_exit_code: int | None = None
             wrapup_timed_out = ""
             wrapup_fence_aborted = False
             wrapup_usage: tuple[
                 int | None, int | None, int | None, int | None, float | None
             ] = (None, None, None, None, None)
-            wrap_agent_span: str | None = None
             wrap_io: _RoundIOState | None = None
-            wrap_agent_start = wrapup_start_ts
-            if wrapup_allowed:
-                wrap_agent_span = phase_span("agent_exec", wrap_agent_start, wrap_span or phase_state.get("agent_span_id"),
-                                             ("queue_wait", "agent_exec"))
-                phase_state["agent_span_id"] = wrap_agent_span
+            wrap_exit_ts: float | None = None
+            wrap_error = ""
+            tracker.acp_tool_times = {} if adapter_kind == "kimi-code" else None
             try:
                 if not wrapup_allowed:
                     pass
@@ -5410,7 +5559,7 @@ def _run_claimed_attempt(
                         if callable(build_env_fn):
                             wrapup_env = build_env_fn(
                                 agent=agent,
-                                effort=task_row.get("effort"),
+                                effort=wrap_effort,
                                 env_overrides=env_overrides,
                             )
                         else:
@@ -5431,7 +5580,7 @@ def _run_claimed_attempt(
                     )
                     wrap_wd_extra = _supported_kwargs(
                         ActivityWatchdog,
-                        effort=(task_row.get("effort") or "high"),
+                        effort=(wrap_effort or "high"),
                         buffers_tool_start=False,
                     )
                     wrapup_watchdog: Any = ActivityWatchdog(
@@ -5446,9 +5595,9 @@ def _run_claimed_attempt(
                         budget_tracker=wrapup_fence,
                         on_poll_tick=_poll_selfcheck if selfcheck_portal is not None else None,
                     )
-                    if lease_lost.is_set() or rem_before_spawn <= 0.0:
+                    if lease_lost.is_set() or time.monotonic() >= wrapup_deadline:
                         wrapup_allowed = False
-                        if rem_before_spawn <= 0.0:
+                        if not lease_lost.is_set():
                             wrapup_deadline_exhausted = True
                         raise _WrapupSkipped
                     wrap_res = run_acp_turn(
@@ -5461,7 +5610,7 @@ def _run_claimed_attempt(
                         sandbox_mode=sandbox_mode,
                         disable_shell_tools=disable_shell_tools,
                         model=task_row.get("model"),
-                        effort=task_row.get("effort"),
+                        effort=wrap_effort,
                         resume_session_id=session_id,
                         watchdog=wrapup_watchdog,
                         tracker=tracker,
@@ -5471,7 +5620,11 @@ def _run_claimed_attempt(
                         lease_lost=lease_lost,
                         **wrapup_acp_kwargs,
                     )
-                    if wrap_res is not None and not getattr(wrap_res, "fallback_to_cli", False):
+                    wrap_exit_ts = time.monotonic()
+                    if wrap_res is None or getattr(wrap_res, "fallback_to_cli", False):
+                        wrapup_run_error = True
+                        wrap_error = getattr(wrap_res, "fallback_reason", "") or "ACP wrap-up unavailable"
+                    else:
                         wrapup_events = list(wrap_res.events)
                         wrapup_stdout_chunks = [wrap_res.final_text] if wrap_res.final_text else []
                         wrapup_final_text = getattr(wrap_res, "final_text", "") or ""
@@ -5496,7 +5649,7 @@ def _run_claimed_attempt(
                             cwd=ws.work_dir,
                             attempt_dir=wrapup_dir,
                             model=task_row.get("model"),
-                            effort=task_row.get("effort"),
+                            effort=wrap_effort,
                             resume_session_id=session_id,
                             fallback_write_sandbox=False,
                             **_supported_kwargs(
@@ -5521,7 +5674,7 @@ def _run_claimed_attempt(
                     )
                     wrap_wd_extra = _supported_kwargs(
                         ActivityWatchdog,
-                        effort=(task_row.get("effort") or "high"),
+                        effort=(wrap_effort or "high"),
                         buffers_tool_start=bool(getattr(adapter, "buffers_tool_start", False)),
                     )
                     wrapup_watchdog = ActivityWatchdog(
@@ -5530,9 +5683,9 @@ def _run_claimed_attempt(
                         reasoning_timeout_s=float(brief.reasoning_timeout_s),
                         **wrap_wd_extra,
                     )
-                    if lease_lost.is_set() or rem_before_spawn <= 0.0:
+                    if lease_lost.is_set() or time.monotonic() >= wrapup_deadline:
                         wrapup_allowed = False
-                        if rem_before_spawn <= 0.0:
+                        if not lease_lost.is_set():
                             wrapup_deadline_exhausted = True
                         raise _WrapupSkipped
                     wrap_mp = spawn_managed_process(
@@ -5593,6 +5746,7 @@ def _run_claimed_attempt(
                         try:
                             if wrap_mp.poll() is None and not wrap_terminated:
                                 wrap_mp.terminate_tree()
+                            wrap_exit_ts = time.monotonic()
                             for reader in (wrap_t_out, wrap_t_err):
                                 if reader.ident is not None:
                                     reader.join(timeout=3.0)
@@ -5627,7 +5781,8 @@ def _run_claimed_attempt(
                         wrapup_fence_aborted = True
             except _WrapupSkipped:
                 pass
-            except Exception:
+            except Exception as exc:
+                wrap_error = f"Wrap-up failed ({type(exc).__name__})"
                 logger.debug("Read-only tool-budget wrap-up failed", exc_info=True)
                 wrapup_run_error = True
                 wrapup_fence_aborted = (
@@ -5639,69 +5794,66 @@ def _run_claimed_attempt(
                         release_channel_slot()
                     else:
                         ledger.release_lease(wrap_chan_slot)
-            wrapup_seen_ids: set[str] = set()
-            wrapup_tool_starts = 0
-            for wrap_ev in wrapup_events:
-                if wrap_ev.kind != "tool_start":
-                    continue
-                wrap_cid = str(wrap_ev.call_id).strip() if wrap_ev.call_id else ""
-                if wrap_cid:
-                    if wrap_cid in wrapup_seen_ids:
-                        continue
-                    wrapup_seen_ids.add(wrap_cid)
-                wrapup_tool_starts += 1
-            tool_use_count += wrapup_tool_starts
-            budget_tracker.wrapup_tool_calls = wrapup_tool_starts
-            wrap_agent_end = time.monotonic()
-            agent_exec_s = _non_neg_s(
-                agent_exec_s + _non_neg_s(wrap_agent_end - wrapup_start_ts)
+            # Some ACP transports deliver a batch without observing it on the live fence.
+            if not wrapup_fence.wrapup_tool_calls and wrapup_events:
+                wrapup_fence.observe_frame(wrapup_events, adapter_kind=adapter_kind, buffers_tool_start=False)
+            budget_tracker.wrapup_tool_calls = wrapup_fence.wrapup_tool_calls
+            tool_use_count += budget_tracker.wrapup_tool_calls
+            budget_tracker.wrapup_exit_code = wrapup_exit_code
+            wrapup_valid_report = is_valid_structured_report(wrapup_final_text)
+            wrapup_fence_aborted = wrapup_fence_aborted or bool(budget_tracker.wrapup_tool_calls)
+            wrapup_completed = budget_tracker.wrapup_completed = (
+                wrapup_exit_code == 0 and not wrapup_run_error and not wrapup_fence_aborted
+                and not wrapup_timed_out and not lease_lost.is_set() and wrapup_valid_report
             )
-            phase_state["agent_exec_s"] = agent_exec_s
-            if wrap_agent_span is not None:
-                _span_finish(ledger, wrap_agent_span, wrap_agent_end, outcome="ok")
+            reason = budget_tracker.wrapup_failure_reason = _wrapup_failure_reason(
+                completed=wrapup_completed,
+                lease_lost=lease_lost.is_set(),
+                deadline_exhausted=wrapup_deadline_exhausted,
+                lease_unavailable=wrapup_lease_unavailable,
+                build_error=wrapup_build_error,
+                run_error=wrapup_run_error,
+                wrapup_tool_violation=wrapup_fence_aborted,
+                timed_out=bool(wrapup_timed_out),
+                exit_code=wrapup_exit_code,
+                valid_report=wrapup_valid_report,
+            )
+            if reason:
+                budget_tracker.wrapup_failure_detail = (wrap_error or {
+                    "lease_lost": "Concurrency lease lost during wrap-up",
+                    "deadline_exhausted": "No wall time left for wrap-up",
+                    "lease_unavailable": "No channel lease available for wrap-up",
+                    "build_error": "Could not build wrap-up invocation",
+                    "run_error": "Wrap-up did not return an exit code",
+                    "wrapup_tool_violation": "Tool call prohibited during read-only wrap-up",
+                    "timeout": f"Wrap-up timeout: {wrapup_timed_out}",
+                    "invalid_report": "Wrap-up did not return a valid structured report",
+                }.get(reason, f"Wrap-up exited with code {wrapup_exit_code}"))[:400]
+            else:
+                final_text = wrapup_final_text
+            if wrapup_allowed:
+                wrap_agent_end = time.monotonic()
+                agent_exec_s = _non_neg_s(agent_exec_s + _non_neg_s(wrap_agent_end - wrapup_start_ts))
+                phase_state["agent_exec_s"] = agent_exec_s
+                wrap_agent_span = phase_span(
+                    "agent_exec" if budget_tracker.wrapup_tool_calls else "agent_wrapup",
+                    wrapup_start_ts, wrap_span or phase_state.get("agent_span_id"), ("queue_wait", "agent_exec"),
+                )
+                phase_state["agent_span_id"] = wrap_agent_span
+                _span_finish(ledger, wrap_agent_span, wrap_agent_end,
+                             outcome="ok" if wrapup_completed else "timeout" if wrapup_timed_out else "error")
                 _untrack_span(phase_state, wrap_agent_span)
                 _record_tool_spans(
-                    ledger, run_id=str(task_row["run_id"]), task_id=task_id, attempt=attempt,
+                    ledger, run_id=run_id, task_id=task_id, attempt=attempt,
                     parent_id=wrap_agent_span, intervals=wrap_io.tool_intervals if wrap_io else (),
-                    agent_start=wrap_agent_start, agent_end=wrap_agent_end,
+                    open_tools=list(wrap_io.tool_open.values()) if wrap_io else (),
+                    events=() if wrap_io else wrapup_events, event_times=tracker.acp_tool_times,
+                    agent_start=wrapup_start_ts, agent_end=wrap_agent_end, exit_ts=wrap_exit_ts,
                 )
-            if wrapup_allowed:
                 _accumulate_round_usage(common_obs, wrapup_usage)
-            for token_key in (
-                "input_tokens",
-                "cached_input_tokens",
-                "output_tokens",
-                "reasoning_output_tokens",
-                "cost_usd",
-            ):
-                if common_obs.get(token_key) is not None:
-                    crash_context[token_key] = common_obs[token_key]
-            wrapup_valid_report = is_valid_structured_report(wrapup_final_text)
-            if (
-                wrapup_exit_code == 0
-                and not wrapup_fence_aborted
-                and not wrapup_timed_out
-                and not lease_lost.is_set()
-                and wrapup_valid_report
-            ):
-                wrapup_completed = True
-                budget_tracker.wrapup_completed = True
-                budget_tracker.wrapup_failure_reason = None
-                final_text = wrapup_final_text
-            else:
-                wrapup_completed = False
-                budget_tracker.wrapup_failure_reason = _wrapup_failure_reason(
-                    completed=False,
-                    lease_lost=lease_lost.is_set(),
-                    deadline_exhausted=wrapup_deadline_exhausted,
-                    lease_unavailable=wrapup_lease_unavailable,
-                    build_error=wrapup_build_error,
-                    run_error=wrapup_run_error,
-                    wrapup_tool_violation=wrapup_fence_aborted,
-                    timed_out=bool(wrapup_timed_out),
-                    exit_code=wrapup_exit_code,
-                    valid_report=wrapup_valid_report,
-                )
+                for token_key in _ROUND_USAGE_FIELDS:
+                    if common_obs.get(token_key) is not None:
+                        crash_context[token_key] = common_obs[token_key]
         assistant_text = final_text
         messages = assistant_text or "\n".join(
             ev.text for ev in events if ev.kind in ("final", "message") and ev.text
@@ -5709,7 +5861,9 @@ def _run_claimed_attempt(
         tool_degraded = bool(messages) and detect_tool_degraded(messages)
         # Never fall back to a raw (possibly 8 MB NDJSON) stdout dump. Before classification we only
         # know whether the round timed out; the summary is rebuilt once the failure kind is known.
-        if wrapup_completed:
+        if preserve_budget_report:
+            report_text = final_text
+        elif wrapup_completed:
             report_text = final_text + _BUDGET_WRAPUP_NOTE
         else:
             report_text = _format_bounded_failure_report(
@@ -5789,9 +5943,14 @@ def _run_claimed_attempt(
             failure_kind = FailureKind.TIMEOUT
             failure_detail = tool_budget_detail[:400]
 
+        if agent_span is not None:
+            _span_finish(ledger, agent_span, agent_span_end,
+                         outcome="ok" if failure_kind == FailureKind.NONE else "error")
+            _untrack_span(phase_state, agent_span)
+
         # Rebuild once the failure kind is known so a timeout/crash report is a bounded parsed
         # summary (<=16 KiB) instead of a huge raw stream; successful final text stays byte-identical.
-        if not wrapup_completed:
+        if not wrapup_completed and not preserve_budget_report:
             report_text = _format_bounded_failure_report(
                 final_text=assistant_text,
                 events=events,
@@ -6243,6 +6402,7 @@ def _run_claimed_attempt(
                     **_supported_kwargs(
                         verify_with_frozen_overlay,
                         direct_workspace=(ws.mode == "direct"),
+                        allow_frozen_path_updates=brief.allow_frozen_path_updates,
                         base_commit=ws.base_commit,
                         task_profile=brief.task_profile,
                         changed_files=sorted(set(ws_obs.diff_files) | set(ws_obs.untracked_files)),
@@ -6338,7 +6498,6 @@ def _run_claimed_attempt(
 
         # Step 10: Defer breaker writes until the ledger accepts this attempt.
         record_failure: Callable[[], Any] | None = None
-        model_slug = task_row.get("model")
         model_specific = bool(
             model_slug
             and _model_breaker_key is not None
@@ -6374,7 +6533,14 @@ def _run_claimed_attempt(
             if not spawn_fallback_skipped:
                 record_failure = partial(breakers.record_failure, key=mkey, failure_kind=failure_kind, reason=breaker_reason)
         elif failure_kind in (FailureKind.IDLE_TIMEOUT, FailureKind.TIMEOUT):
-            if wd_verdict in _MODE_LIVENESS_VERDICTS or (
+            real_hang = wd_verdict in _MODE_LIVENESS_VERDICTS or wd_verdict in (
+                "dead_reasoning_hang", "model_wait_no_progress", "sandbox_hang",
+            )
+            if (budget_exhausted_before_spawn or wd_verdict == "total_deadline"
+                    or (salvaged_from_timeout and ver_summary is not None and ver_summary.all_passed)
+                    or (getattr(watchdog, "attribution", None) == "task_budget" and not real_hang)):
+                pass
+            elif wd_verdict in _MODE_LIVENESS_VERDICTS or (
                 wd_verdict is None
                 and failure_kind == FailureKind.IDLE_TIMEOUT
                 and getattr(watchdog, "in_tool_call", False)
@@ -6777,7 +6943,14 @@ def _run_claimed_attempt(
                     or not matching_account_failure(agent, bucket_key, breaker_snapshot)
                 ):
                     del breaker_snapshot[account_key]
-                ledger.close_unchanged_breakers(breaker_snapshot)
+                if hasattr(ledger, "close_unchanged_breakers"):
+                    # Exact row CAS also protects same-timestamp and deleted records.
+                    ledger.close_unchanged_breakers(breaker_snapshot)
+                else:
+                    for key in breaker_snapshot:
+                        breakers.record_success(
+                            key, **_supported_kwargs(breakers.record_success, expected_opened_at=expected_opened[key])
+                        )
         except sqlite3.Error:
             logger.warning("Could not update circuit breaker after committing %s attempt %s", task_id, attempt, exc_info=True)
 

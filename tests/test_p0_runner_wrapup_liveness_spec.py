@@ -308,7 +308,7 @@ def test_split_wrapup_lease_and_exec_timeouts_and_success_reason(
     _install_scripted_invocation(lab, monkeypatch, handler)
     tid = phase1.task(
         lab, "wrapup-split-timeouts", role="explore", files=["core.py"],
-        max_tool_calls=1, timeout_s=300,
+        max_tool_calls=1, tool_budget_mode="strict", timeout_s=300,
     )
     result = lab.runner.execute_task(tid, paths=lab.paths)
     assert result.state == TaskState.NEEDS_DECISION, result.observed.failure_detail
@@ -350,7 +350,7 @@ def test_wrapup_lease_unavailable_records_failure_reason(
     _install_scripted_invocation(lab, monkeypatch, handler)
     tid = phase1.task(
         lab, "wrapup-lease-unavailable", role="explore", files=["core.py"],
-        max_tool_calls=1, timeout_s=300,
+        max_tool_calls=1, tool_budget_mode="strict", timeout_s=300,
     )
     result = lab.runner.execute_task(tid, paths=lab.paths)
     assert result.observed.tool_budget is not None
@@ -384,7 +384,7 @@ def test_wrapup_invalid_report_and_tool_violation_reasons(
     _install_scripted_invocation(lab, monkeypatch, invalid_handler)
     tid = phase1.task(
         lab, "wrapup-invalid-report", role="explore", files=["core.py"],
-        max_tool_calls=1, timeout_s=300,
+        max_tool_calls=1, tool_budget_mode="strict", timeout_s=300,
     )
     result = lab.runner.execute_task(tid, paths=lab.paths)
     assert result.observed.tool_budget is not None
@@ -413,7 +413,7 @@ def test_wrapup_invalid_report_and_tool_violation_reasons(
     _install_scripted_invocation(lab, monkeypatch, violation_handler)
     tid = phase1.task(
         lab, "wrapup-tool-violation", role="explore", files=["core.py"],
-        max_tool_calls=1, timeout_s=300,
+        max_tool_calls=1, tool_budget_mode="strict", timeout_s=300,
     )
     result = lab.runner.execute_task(tid, paths=lab.paths)
     assert result.observed.tool_budget is not None

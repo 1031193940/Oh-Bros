@@ -466,6 +466,7 @@ def test_readonly_cli_wrapup_success_lands_needs_decision(
         "wrapup-cli-success",
         role="explore",
         files=["core.py"],
+        tool_budget_mode="strict",
         max_tool_calls=1,
         timeout_s=300,
     )
@@ -546,6 +547,7 @@ def test_readonly_wrapup_acquires_and_releases_a_channel_lease(
         "wrapup-channel-lease",
         role="explore",
         files=["core.py"],
+        tool_budget_mode="strict",
         max_tool_calls=1,
         timeout_s=300,
     )
@@ -595,6 +597,7 @@ def test_readonly_wrapup_skips_spawn_when_channel_lease_is_unavailable(
         "wrapup-no-channel-lease",
         role="explore",
         files=["core.py"],
+        tool_budget_mode="strict",
         max_tool_calls=1,
         timeout_s=300,
     )
@@ -657,6 +660,7 @@ def test_readonly_wrapup_skips_spawn_when_lease_lost_after_build_invocation(
         "wrapup-lease-lost-before-spawn",
         role="explore",
         files=["core.py"],
+        tool_budget_mode="strict",
         max_tool_calls=1,
         timeout_s=300,
     )
@@ -737,6 +741,7 @@ def test_readonly_wrapup_recomputes_budget_after_channel_lease_wait(
         "wrapup-lease-deadline-recompute",
         role="explore",
         files=["core.py"],
+        tool_budget_mode="strict",
         max_tool_calls=1,
         timeout_s=timeout_s,
     )
@@ -899,6 +904,7 @@ def test_write_task_budget_abort_never_wraps_up_or_salvages(
         "write-budget-no-salvage",
         access="write",
         write_scope=["core.py"],
+        tool_budget_mode="strict",
         max_tool_calls=1,
         timeout_s=120,
     )
@@ -947,6 +953,7 @@ def test_selfcheck_still_running_on_budget_abort_fast_joins_and_stays_interrupte
         "budget-selfcheck",
         access="write",
         write_scope=["core.py"],
+        tool_budget_mode="strict",
         max_tool_calls=2,
         acceptance_criteria=[phase1.criterion("live")],
         timeout_s=30,
@@ -1071,7 +1078,7 @@ def test_auto_resume_is_skipped_on_tool_budget_abort(
 
     calls = _install_scripted_invocation(lab, monkeypatch, handler)
     tid = phase1.task(
-        lab, "no-auto-resume", role="explore", files=["core.py"], max_tool_calls=1, timeout_s=300
+        lab, "no-auto-resume", role="explore", files=["core.py"], max_tool_calls=1, tool_budget_mode="strict", timeout_s=300
     )
     result = lab.runner.execute_task(tid, paths=lab.paths)
     assert len(calls) == 1
@@ -1105,6 +1112,7 @@ def test_auto_resume_is_skipped_when_remaining_work_units_below_eight(
         "no-auto-resume-low-budget",
         role="explore",
         files=["core.py"],
+        tool_budget_mode="strict",
         max_tool_calls=5,
         timeout_s=300,
     )
@@ -1226,6 +1234,7 @@ def test_inner_heal_is_skipped_when_remaining_work_units_below_eight(
         frozen_paths=["tests/check.py"],
         max_changed_lines=1,
         acceptance_criteria=[check],
+        tool_budget_mode="strict",
         max_tool_calls=5,
     )
     result = lab.runner.execute_task(tid, paths=lab.paths)
