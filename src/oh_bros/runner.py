@@ -40,9 +40,8 @@ import tomllib
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack, suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from time import sleep as _system_sleep
 from typing import Any
 
 from oh_bros.ports import share_legacy_bindings
@@ -210,6 +209,7 @@ except ImportError:  # pragma: no cover - depends on peer track
     _resolve_custom_env_overrides = None  # type: ignore[assignment]
 
 _resolve_channel_key: Callable[..., str] | None = getattr(_cb, "resolve_channel_key", None)
+_REAL_TIME_SLEEP = time.sleep
 _channel_breaker_key: Callable[..., str] | None = getattr(_cb, "channel_breaker_key", None)
 _model_breaker_key: Callable[..., str] | None = getattr(_cb, "model_breaker_key", None)
 _is_model_catalog_error: Callable[[str], bool] | None = getattr(_cb, "is_model_catalog_error", None)
@@ -957,6 +957,17 @@ def load_concurrency_config(paths: OhBrosPaths) -> dict[str, Any]:
             pass
     cfg["max_per_account"] = min(cfg["max_global"], cfg["max_per_account"])
     return cfg
+
+
+def _load_disabled_agents(paths: OhBrosPaths) -> list[str]:
+    """Read `preferences.yaml` `disabled_agents`; corrupt or missing files yield an empty list."""
+    try:
+        raw = load_yaml_file(paths.config_dir / "preferences.yaml").get("disabled_agents")
+    except Exception:
+        return []
+    if not isinstance(raw, list):
+        return []
+    return [str(agent_id) for agent_id in raw]
 
 
 def effective_channel_limit(cfg: dict[str, Any], bucket_key: str, agent_max: int | None = None) -> int:
@@ -2489,6 +2500,7 @@ def _format_bounded_failure_report(
         for snippet in assistant_snippets[-2:]:
             lines.extend([snippet, ""])
     tool_lines: list[str] = []
+    seen_tool_start_ids: set[str] = set()
     for ev in events:
         if ev.kind == "error":
             snippet = _bounded_report_excerpt(ev.text or "", max_chars=300)
@@ -2499,6 +2511,11 @@ def _format_bounded_failure_report(
             snippet = _bounded_report_excerpt(ev.text or "", max_chars=200)
             tool_lines.append(f"- {name}{exit_part}" + (f": {snippet}" if snippet else ""))
         elif ev.kind == "tool_start":
+            call_id = str(ev.call_id).strip() if ev.call_id else ""
+            if call_id:
+                if call_id in seen_tool_start_ids:
+                    continue
+                seen_tool_start_ids.add(call_id)
             tool_lines.append(f"- tool_start: {ev.tool_name or 'tool'}")
     if tool_lines:
         lines.extend(["", "### Recent tool calls / errors", ""])
@@ -2533,11 +2550,53 @@ def _format_bounded_failure_report(
                 (
                     f"- wrapup: attempted={tool_budget.wrapup_attempted} "
                     f"completed={tool_budget.wrapup_completed} tool_calls={tool_budget.wrapup_tool_calls}"
+                    + (
+                        f" reason={tool_budget.wrapup_failure_reason}"
+                        if tool_budget.wrapup_failure_reason
+                        else ""
+                    )
                 ),
             ]
         )
     report = "\n".join(lines).strip() + "\n"
     return _truncate_utf8_bytes(report, max_bytes)
+
+
+def _wrapup_failure_reason(
+    *,
+    completed: bool,
+    lease_lost: bool,
+    deadline_exhausted: bool,
+    lease_unavailable: bool,
+    build_error: bool,
+    run_error: bool,
+    wrapup_tool_violation: bool,
+    timed_out: bool,
+    exit_code: int,
+    valid_report: bool,
+) -> str | None:
+    """Structured wrap-up failure taxonomy; ``None`` means the wrap-up completed."""
+    if completed:
+        return None
+    if lease_lost:
+        return "lease_lost"
+    if deadline_exhausted:
+        return "deadline_exhausted"
+    if lease_unavailable:
+        return "lease_unavailable"
+    if build_error:
+        return "build_error"
+    if run_error:
+        return "run_error"
+    if wrapup_tool_violation:
+        return "wrapup_tool_violation"
+    if timed_out:
+        return "timeout"
+    if exit_code != 0:
+        return f"exit_code:{exit_code}"
+    if not valid_report:
+        return "invalid_report"
+    return "invalid_report"
 
 
 def _finish(
@@ -2609,16 +2668,18 @@ def _refresh_run_mission(
     breakers = [b.model_dump() for b in ledger.list_breakers()]
     policy, _, _ = load_routing_policy_safe(paths)
     root = project_root if project_root.is_dir() else None
+    disabled_agents = _load_disabled_agents(paths)
     if ports.refresh_mission_view is not None:
         ports.refresh_mission_view(
             run_dir, run=run, tasks=tasks, breakers=breakers, ledger=ledger,
             project_root=root, contract=contract, min_lane=policy.min_lane,
+            **_supported_kwargs(ports.refresh_mission_view, disabled_agents=disabled_agents),
         )
         return
     snapshot = dict(
         run_dir=str(run_dir), run=run, tasks=tasks, breakers=breakers, db_path=str(ledger.db_path),
         project_root=str(root) if root else None, contract=contract.model_dump(mode="json"),
-        min_lane=policy.min_lane,
+        min_lane=policy.min_lane, disabled_agents=disabled_agents,
     )
     subprocess.run(
         [sys.executable, "-m", "oh_bros.storage.mission_view"],
@@ -4269,6 +4330,9 @@ def _run_claimed_attempt(
 
     for _spawn_round in range(max(3, brief.max_inner_heal + 2)):
         budget_tracker.begin_round()
+        reset_tool_dedupe = getattr(tracker, "reset_tool_dedupe", None)
+        if callable(reset_tool_dedupe):
+            reset_tool_dedupe()
         tool_budget_aborted = False
         tool_budget_reason: str | None = None
         tool_budget_detail = ""
@@ -4665,6 +4729,9 @@ def _run_claimed_attempt(
             if rem_pre_cli is not None and rem_pre_cli <= 0.0:
                 timed_out_reason, budget_exhausted_before_spawn = "timeout", True
         if acp_result is None and worker_error is None and not lease_lost.is_set() and not budget_exhausted_before_spawn:
+            budget_now = time.monotonic()
+            if exec_budget_start is None:
+                exec_budget_start = budget_now
             try:
                 spec = adapter.build_invocation(
                     agent=agent,
@@ -4792,9 +4859,11 @@ def _run_claimed_attempt(
                             if selfcheck_portal is not None:
                                 _poll_selfcheck()
                             now = time.monotonic()
-                            last_ev = getattr(watchdog, "last_event_at", None)
-                            if isinstance(last_ev, (int, float)):
-                                silent_s = now - last_ev
+                            last_semantic = getattr(watchdog, "last_semantic_at", None)
+                            if last_semantic is None:
+                                last_semantic = getattr(watchdog, "last_event_at", None)
+                            if isinstance(last_semantic, (int, float)):
+                                silent_s = now - last_semantic
                                 if silent_s >= 15.0:
                                     cadence_fn = getattr(watchdog, "sampling_cadence_s", None)
                                     cadence = float(cadence_fn()) if callable(cadence_fn) else 10.0
@@ -4842,12 +4911,13 @@ def _run_claimed_attempt(
                                 mp.terminate_tree()
                                 terminated_tree = True
                                 break
-                            poll_s = 0.05 if selfcheck_portal is not None else 0.2
-                            if time.sleep is _system_sleep:
-                                budget_tracker.abort_event.wait(timeout=poll_s)
-                            elif not budget_tracker.abort_event.is_set():
-                                # An injected clock advances through its own sleep.
-                                time.sleep(poll_s)
+                            poll_interval = 0.05 if selfcheck_portal is not None else 0.2
+                            if getattr(time, "sleep", None) is not _REAL_TIME_SLEEP:
+                                if not budget_tracker.abort_event.is_set():
+                                    # An injected clock advances through its own sleep.
+                                    time.sleep(poll_interval)
+                            else:
+                                budget_tracker.abort_event.wait(timeout=poll_interval)
                     finally:
                         # Capture the instant the child exited BEFORE joining readers or killing the
                         # process tree: teardown latency must never be charged to the CLI turn or
@@ -5205,8 +5275,9 @@ def _run_claimed_attempt(
         ):
             budget_wrapup_count += 1
             budget_tracker.wrapup_attempted = True
+            budget_tracker.wrapup_failure_reason = None
             wrapup_prompt = _BUDGET_WRAPUP_PROMPT
-            wrapup_timeout_s = min(45.0, max(1.0, remaining_wall_s))
+            wrapup_timeout_s = min(120.0, max(0.0, remaining_wall_s))
             wrapup_dir = attempt_dir / "wrapup"
             try:
                 wrapup_dir.mkdir(parents=True, exist_ok=True)
@@ -5216,12 +5287,16 @@ def _run_claimed_attempt(
             wrapup_stderr_file = wrapup_dir / "stderr.log"
             wrap_chan_slot: str | None = None
             wrapup_allowed = True
+            wrapup_build_error = False
+            wrapup_run_error = False
+            wrapup_deadline_exhausted = False
+            wrapup_lease_unavailable = False
             wrap_span = None
             if use_decoupled_leases:
                 # The main round already released its channel lease before verification; acquire a
                 # fresh one so the read-only wrap-up turn cannot bypass the model-channel quota.
                 wrap_wait_timeout_s = min(
-                    lease_wait_timeout_s, max(0.0, wrapup_timeout_s)
+                    lease_wait_timeout_s, 45.0, max(0.0, remaining_wall_s)
                 )
                 wrap_wait_start = time.monotonic()
                 wrap_span = phase_span("queue_wait", wrap_wait_start, phase_state.get("agent_span_id"), ("agent_exec",))
@@ -5245,13 +5320,17 @@ def _run_claimed_attempt(
                         ledger.release_lease(wrap_chan_slot)
                         wrap_chan_slot = None
                     wrapup_allowed = False
+                    if wrap_chan_slot is None and not lease_lost.is_set():
+                        wrapup_lease_unavailable = True
                 elif set_channel_slot is not None:
                     set_channel_slot(wrap_chan_slot)
             wrapup_start_ts = time.monotonic()
             remaining_after_lease_s = float(brief.timeout_s) - (wrapup_start_ts - budget_origin)
-            wrapup_timeout_s = min(45.0, remaining_after_lease_s)
+            wrapup_timeout_s = min(120.0, max(0.0, remaining_after_lease_s))
             if lease_lost.is_set() or wrapup_timeout_s <= 0.0:
                 wrapup_allowed = False
+                if wrapup_timeout_s <= 0.0:
+                    wrapup_deadline_exhausted = True
             wrapup_deadline = wrapup_start_ts + max(0.0, wrapup_timeout_s)
             wrapup_fence = ToolBudgetTracker(
                 ToolBudgetPlan(
@@ -5292,28 +5371,37 @@ def _run_claimed_attempt(
                 if not wrapup_allowed:
                     pass
                 elif adapter_kind == "kimi-code":
-                    build_env_fn = getattr(adapter, "build_env", None)
-                    if callable(build_env_fn):
-                        wrapup_env = build_env_fn(
-                            agent=agent,
-                            effort=task_row.get("effort"),
-                            env_overrides=env_overrides,
-                        )
-                    else:
-                        wrapup_env = apply_safe_env_overrides(
-                            os.environ.copy(),
-                            env_overrides,
-                            strip_inherited_auth=agent.account_fingerprint != "default",
-                            adapter_kind=adapter_kind,
-                        )
-                    wrapup_env.update(hydration.extra_env)
+                    try:
+                        build_env_fn = getattr(adapter, "build_env", None)
+                        if callable(build_env_fn):
+                            wrapup_env = build_env_fn(
+                                agent=agent,
+                                effort=task_row.get("effort"),
+                                env_overrides=env_overrides,
+                            )
+                        else:
+                            wrapup_env = apply_safe_env_overrides(
+                                os.environ.copy(),
+                                env_overrides,
+                                strip_inherited_auth=agent.account_fingerprint != "default",
+                                adapter_kind=adapter_kind,
+                            )
+                        wrapup_env.update(hydration.extra_env)
+                    except Exception:
+                        wrapup_build_error = True
+                        wrapup_allowed = False
+                        raise _WrapupSkipped
+                    rem_before_spawn = wrapup_deadline - time.monotonic()
+                    wrapup_fence.plan = replace(
+                        wrapup_fence.plan, timeout_s=max(0.0, rem_before_spawn)
+                    )
                     wrap_wd_extra = _supported_kwargs(
                         ActivityWatchdog,
                         effort=(task_row.get("effort") or "high"),
                         buffers_tool_start=False,
                     )
                     wrapup_watchdog: Any = ActivityWatchdog(
-                        total_timeout_s=wrapup_timeout_s,
+                        total_timeout_s=max(0.0, rem_before_spawn),
                         tool_idle_timeout_s=float(brief.tool_idle_timeout_s),
                         reasoning_timeout_s=float(brief.reasoning_timeout_s),
                         **wrap_wd_extra,
@@ -5324,8 +5412,10 @@ def _run_claimed_attempt(
                         budget_tracker=wrapup_fence,
                         on_poll_tick=_poll_selfcheck if selfcheck_portal is not None else None,
                     )
-                    if lease_lost.is_set() or wrapup_timeout_s <= 0.0:
+                    if lease_lost.is_set() or rem_before_spawn <= 0.0:
                         wrapup_allowed = False
+                        if rem_before_spawn <= 0.0:
+                            wrapup_deadline_exhausted = True
                         raise _WrapupSkipped
                     wrap_res = run_acp_turn(
                         binary=agent.selected_binary,
@@ -5364,41 +5454,52 @@ def _run_claimed_attempt(
                             getattr(wrap_res, "cost_usd", None),
                         )
                 else:
-                    wrap_spec = adapter.build_invocation(
-                        agent=agent,
-                        brief=effective_brief,
-                        prompt_text=wrapup_prompt,
-                        cwd=ws.work_dir,
-                        attempt_dir=wrapup_dir,
-                        model=task_row.get("model"),
-                        effort=task_row.get("effort"),
-                        resume_session_id=session_id,
-                        fallback_write_sandbox=False,
-                        **_supported_kwargs(
-                            adapter.build_invocation,
-                            provider=task_row.get("provider"),
-                            env_overrides=env_overrides,
-                            sandbox_mode=sandbox_mode,
-                            disable_shell_tools=disable_shell_tools,
-                            resume_access=resume_access,
-                            force_unelevated=codex_force_unelevated,
-                        ),
-                    )
+                    try:
+                        wrap_spec = adapter.build_invocation(
+                            agent=agent,
+                            brief=effective_brief,
+                            prompt_text=wrapup_prompt,
+                            cwd=ws.work_dir,
+                            attempt_dir=wrapup_dir,
+                            model=task_row.get("model"),
+                            effort=task_row.get("effort"),
+                            resume_session_id=session_id,
+                            fallback_write_sandbox=False,
+                            **_supported_kwargs(
+                                adapter.build_invocation,
+                                provider=task_row.get("provider"),
+                                env_overrides=env_overrides,
+                                sandbox_mode=sandbox_mode,
+                                disable_shell_tools=disable_shell_tools,
+                                resume_access=resume_access,
+                                force_unelevated=codex_force_unelevated,
+                            ),
+                        )
+                    except Exception:
+                        wrapup_build_error = True
+                        wrapup_allowed = False
+                        raise _WrapupSkipped
                     wrap_spec.env.update(hydration.extra_env)
                     wrap_last_message_file = wrap_spec.last_message_file
+                    rem_before_spawn = wrapup_deadline - time.monotonic()
+                    wrapup_fence.plan = replace(
+                        wrapup_fence.plan, timeout_s=max(0.0, rem_before_spawn)
+                    )
                     wrap_wd_extra = _supported_kwargs(
                         ActivityWatchdog,
                         effort=(task_row.get("effort") or "high"),
                         buffers_tool_start=bool(getattr(adapter, "buffers_tool_start", False)),
                     )
                     wrapup_watchdog = ActivityWatchdog(
-                        total_timeout_s=wrapup_timeout_s,
+                        total_timeout_s=max(0.0, rem_before_spawn),
                         tool_idle_timeout_s=float(brief.tool_idle_timeout_s),
                         reasoning_timeout_s=float(brief.reasoning_timeout_s),
                         **wrap_wd_extra,
                     )
-                    if lease_lost.is_set() or wrapup_timeout_s <= 0.0:
+                    if lease_lost.is_set() or rem_before_spawn <= 0.0:
                         wrapup_allowed = False
+                        if rem_before_spawn <= 0.0:
+                            wrapup_deadline_exhausted = True
                         raise _WrapupSkipped
                     wrap_mp = spawn_managed_process(
                         wrap_spec.argv,
@@ -5494,6 +5595,7 @@ def _run_claimed_attempt(
                 pass
             except Exception:
                 logger.debug("Read-only tool-budget wrap-up failed", exc_info=True)
+                wrapup_run_error = True
                 wrapup_fence_aborted = (
                     wrapup_fence_aborted or wrapup_fence.abort_event.is_set()
                 )
@@ -5540,18 +5642,32 @@ def _run_claimed_attempt(
             ):
                 if common_obs.get(token_key) is not None:
                     crash_context[token_key] = common_obs[token_key]
+            wrapup_valid_report = is_valid_structured_report(wrapup_final_text)
             if (
                 wrapup_exit_code == 0
                 and not wrapup_fence_aborted
                 and not wrapup_timed_out
                 and not lease_lost.is_set()
-                and is_valid_structured_report(wrapup_final_text)
+                and wrapup_valid_report
             ):
                 wrapup_completed = True
                 budget_tracker.wrapup_completed = True
+                budget_tracker.wrapup_failure_reason = None
                 final_text = wrapup_final_text
             else:
                 wrapup_completed = False
+                budget_tracker.wrapup_failure_reason = _wrapup_failure_reason(
+                    completed=False,
+                    lease_lost=lease_lost.is_set(),
+                    deadline_exhausted=wrapup_deadline_exhausted,
+                    lease_unavailable=wrapup_lease_unavailable,
+                    build_error=wrapup_build_error,
+                    run_error=wrapup_run_error,
+                    wrapup_tool_violation=wrapup_fence_aborted,
+                    timed_out=bool(wrapup_timed_out),
+                    exit_code=wrapup_exit_code,
+                    valid_report=wrapup_valid_report,
+                )
         assistant_text = final_text
         messages = assistant_text or "\n".join(
             ev.text for ev in events if ev.kind in ("final", "message") and ev.text

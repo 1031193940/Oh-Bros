@@ -403,6 +403,7 @@ class ToolBudgetTracker:
         self.shadow_would_abort_at: str | None = None
         self.discarded_round_calls = self.wrapup_tool_calls = self.prompt_char_len = 0
         self.wrapup_attempted = self.wrapup_completed = self._kimi_prompt_armed = False
+        self.wrapup_failure_reason: str | None = None
         self.adapter_kind = ""
         self._kimi_prompt_file: str | None = None
 
@@ -644,6 +645,7 @@ class ToolBudgetTracker:
             self.seen_call_ids.clear()
             self.active_read_calls.clear()
             self.active_batch_read_count = 0
+            self.wrapup_failure_reason = None
 
     def mark_live_abort(self, reason: str) -> None:
         with self._lock:
@@ -657,6 +659,7 @@ class ToolBudgetTracker:
                 "active_batch_read_count": 0, "phase": "running", "soft_reached": False, "draining_started_at": None,
                 "live_aborted": False, "abort_reason": None, "shadow_would_abort_at": None, "kimi_prompt_read_exempted": False,
                 "wrapup_attempted": False, "wrapup_completed": False, "wrapup_tool_calls": 0,
+                "wrapup_failure_reason": None,
                 "prompt_char_len": 0, "adapter_kind": "", "_kimi_prompt_armed": False, "_kimi_prompt_file": None,
             })
             self.seen_call_ids.clear()
@@ -694,5 +697,6 @@ class ToolBudgetTracker:
                 soft_reached=self.soft_reached, live_aborted=self.live_aborted, abort_reason=self.abort_reason,
                 shadow_would_abort_at=self.shadow_would_abort_at, discarded_round_calls=self.discarded_round_calls,
                 wrapup_attempted=self.wrapup_attempted, wrapup_completed=self.wrapup_completed,
-                wrapup_tool_calls=self.wrapup_tool_calls, requires_budget_decision=requires_budget_decision,
+                wrapup_tool_calls=self.wrapup_tool_calls, wrapup_failure_reason=self.wrapup_failure_reason,
+                requires_budget_decision=requires_budget_decision,
             )
