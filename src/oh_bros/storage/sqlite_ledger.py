@@ -3116,15 +3116,24 @@ class Ledger:
                 (record.key, record.model_dump_json(), now),
             )
 
-    def close_breakers_before(self, keys: Sequence[str], started_at: str, *, half_open_only: str | None = None) -> None:
-        """Close existing breakers together, leaving newer observations untouched."""
+    def breaker_snapshot(self, keys: Sequence[str]) -> dict[str, str]:
+        """Capture existing records in one read, preserving the exact JSON for comparison."""
+        with self._tx() as conn:
+            return dict(conn.execute(
+                "SELECT breaker_key, record_json FROM circuit_breakers WHERE breaker_key IN (SELECT value FROM json_each(?))",
+                (json.dumps(keys),),
+            ))
+
+    def close_unchanged_breakers(self, snapshot: Mapping[str, str]) -> None:
+        """Recover only rows unchanged since the request began, even on a coarse clock."""
+        if not snapshot:
+            return
         with self._tx(immediate=True) as conn:
             now = utc_now_iso()
             conn.executemany(
                 """UPDATE circuit_breakers SET record_json = ?, updated_at = ?
-                   WHERE breaker_key = ? AND updated_at < ?
-                   AND (? OR json_extract(record_json, '$.state') = 'half_open')""",
-                [(CircuitBreakerRecord(key=k).model_dump_json(), now, k, started_at, k != half_open_only) for k in keys],
+                   WHERE breaker_key = ? AND record_json = ?""",
+                [(CircuitBreakerRecord(key=k).model_dump_json(), now, k, raw) for k, raw in snapshot.items()],
             )
 
     def get_breaker(self, breaker_key: str) -> CircuitBreakerRecord | None:

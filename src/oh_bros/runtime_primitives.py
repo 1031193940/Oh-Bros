@@ -29,7 +29,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, BinaryIO, Literal, Protocol
 
-from oh_bros.contracts import BreakerState, CircuitBreakerRecord, CredentialFingerprint, FailureKind, TaskBrief, utc_now_iso
+from oh_bros.contracts import (
+    AgentRecord, BreakerState, CircuitBreakerRecord, CredentialFingerprint, FailureKind, ModelOption, TaskBrief, utc_now_iso,
+)
 from oh_bros.sandbox_rules import SANDBOX_NATIVE, detect_sandbox_error_signature
 
 IS_WINDOWS = sys.platform == "win32"
@@ -1406,7 +1408,7 @@ _QUOTA_PATTERNS = re.compile(
 )
 
 _RATE_LIMIT_PATTERNS = re.compile(
-    r"(\b429\b|rate[_\s-]?limit|too\s+many\s+requests|throttl|overloaded|capacity\s+exceeded|\bresource[_\s-]exhausted\b)",
+    r"((?<!\d)429\b|rate[_\s-]?limit|too\s+many\s+requests|throttl|overloaded|capacity\s+exceeded|\bresource[_\s-]exhausted\b)",
     re.IGNORECASE,
 )
 
@@ -1465,6 +1467,25 @@ def parse_cooldown_seconds(text: str, default_s: int) -> tuple[int, str | None]:
     return default_s, until
 
 
+def channel_failure(text: str, stderr: str = "") -> tuple[FailureKind, str] | None:
+    for pattern, kind in (
+        (_QUOTA_PHRASES, FailureKind.QUOTA_EXHAUSTED),
+        (_AUTH_PATTERNS, FailureKind.AUTH_EXPIRED),
+        (_QUOTA_402_PATTERN, FailureKind.QUOTA_EXHAUSTED),
+        (_RATE_LIMIT_PATTERNS, FailureKind.RATE_LIMITED),
+    ):
+        if pattern.search(text):
+            detail = _excerpt(text)
+            if kind != FailureKind.AUTH_EXPIRED:
+                # Keep a server retry hint even if it is beyond the excerpt or on stderr.
+                hint = (_RETRY_AFTER_SECS_RE.search(text) or _RETRY_AFTER_SECS_RE.search(stderr)
+                        or _RESET_ISO_RE.search(text) or _RESET_ISO_RE.search(stderr))
+                if hint and hint[0] not in detail:
+                    detail = _excerpt(f"{hint[0]} {text}")
+            return kind, detail
+    return None
+
+
 def classify_failure(
     *,
     exit_code: int,
@@ -1481,8 +1502,7 @@ def classify_failure(
 
     Windows sandbox failure signatures (see `oh_bros.sandbox_rules`) classify as SANDBOX_BROKEN:
     - from explicit structured channels (`tool_outputs`, `event_errors`) regardless of the exit code;
-    - from raw process output only when the process failed (`exit_code != 0`), and then only from stderr and
-      non-JSON stdout lines, so model prose / tool transcripts that merely mention the signatures never match.
+    - from stderr on process or structured transport failure, and non-JSON stdout only on nonzero exit.
     Callers should pass only FAILED tool outputs (non-zero exit / error status) in `tool_outputs`.
     """
     if binary_missing:
@@ -1500,9 +1520,9 @@ def classify_failure(
 
     sandbox_sources = [text for text in (tool_outputs or []) if isinstance(text, str)]
     sandbox_sources.append(event_text)
-    if exit_code:
+    if exit_code or transport_error:
         raw_stderr = stderr_text[-12000:]
-        plain_stdout = _non_json_lines(stdout_text)
+        plain_stdout = _non_json_lines(stdout_text) if exit_code else ""
         session_held = session_held or "session held" in stderr_text.casefold() or "session held" in plain_stdout.casefold()
         raw_stdout = plain_stdout[-12000:]
         sandbox_sources.extend((raw_stderr, raw_stdout))
@@ -1512,19 +1532,17 @@ def classify_failure(
         if tag:
             return FailureKind.SANDBOX_BROKEN, f"windows_sandbox:{tag}: {_excerpt(source)}"[:400]
 
-    patterns = (
-        (_QUOTA_PHRASES, FailureKind.QUOTA_EXHAUSTED),
-        (_AUTH_PATTERNS, FailureKind.AUTH_EXPIRED),
-        (_QUOTA_402_PATTERN, FailureKind.QUOTA_EXHAUSTED),
-        (_RATE_LIMIT_PATTERNS, FailureKind.RATE_LIMITED),
-        (_PERMISSION_PATTERNS, FailureKind.PERMISSION_BLOCKED),
-        (_TRANSIENT_PATTERNS, FailureKind.TRANSIENT_ERROR),
-    )
-    messages = (event_text, diagnostics) if exit_code else (event_text,)
+    # A structured stream failure may wrap a more specific HTTP error.
+    messages = (f"{event_text}\n{diagnostics}",) if transport_error else (event_text, diagnostics)
     for message in messages:
-        for pattern, kind in patterns:
-            if pattern.search(message):
-                return kind, _excerpt(message)
+        if not message:
+            continue
+        if failure := channel_failure(message, stderr_text):
+            return failure
+        if _PERMISSION_PATTERNS.search(message):
+            return FailureKind.PERMISSION_BLOCKED, _excerpt(message)
+        if _TRANSIENT_PATTERNS.search(message):
+            return FailureKind.TRANSIENT_ERROR, _excerpt(message)
 
     if exit_code == 0:
         auth_pattern = _AUTH_PATTERNS if event_errors else _AUTH_PHRASES
@@ -1572,6 +1590,46 @@ def resolve_channel_key(provider: str, account_fp: str = "default", provider_cha
     if ":" in channel:
         provider, _, channel = channel.partition(":")
     return f"{provider.strip().lower()}:{channel.strip() or (account_fp or '').strip() or 'default'}"
+
+
+def resolve_model_binding(agent: AgentRecord, option: ModelOption | None = None) -> tuple[str, str, str]:
+    """Resolve the same provider, channel and account for routing, probes and recovery."""
+    channel = resolve_channel_key(
+        agent.vendor, agent.account_fingerprint, agent.provider_channel if agent.provider_channel != "default" else None,
+    )
+    record_provider = channel.split(":", 1)[0]
+    if option is None:
+        return record_provider, channel, agent.account_fingerprint
+    raw = option.provider_channel if option.provider_channel != "default" else None
+    provider = option.provider or (raw.split(":", 1)[0] if raw and ":" in raw else record_provider)
+    account = option.account_fingerprint
+    if not raw and account == "default":
+        account = agent.account_fingerprint
+        if provider.lower() == record_provider:
+            raw = channel
+    return provider, resolve_channel_key(provider, account, raw), account
+
+
+def single_channel_account(agent: AgentRecord, channel: str) -> bool:
+    if not agent.model_options:
+        return resolve_model_binding(agent)[1] == channel
+    binding = (channel, agent.account_fingerprint)
+    return all(resolve_model_binding(agent, option)[1:] == binding for option in agent.model_options)
+
+
+def matching_account_failure(agent: AgentRecord, channel: str, snapshot: dict[str, str], *, probe: bool = False) -> bool:
+    """Only a matching channel can recover an account shared by aliases."""
+    channel_json = snapshot.get(channel_breaker_key(channel))
+    if not channel_json:
+        return False
+    account = CircuitBreakerRecord.model_validate_json(snapshot[account_breaker_key(agent.vendor, agent.account_fingerprint)])
+    failure = CircuitBreakerRecord.model_validate_json(channel_json)
+    return (
+        (probe or account.state == failure.state == BreakerState.HALF_OPEN)
+        and account.failure_kind == failure.failure_kind
+        and account.credential_digest == failure.credential_digest
+        and single_channel_account(agent, channel)
+    )
 
 
 def channel_breaker_key(channel_key: str) -> str:

@@ -1653,7 +1653,7 @@ def main() -> int:
     out.flush()
     if scenario == "provider_error" and os.environ.get("CHAOS_DSH_STDERR"):
         print(os.environ["CHAOS_DSH_STDERR"], file=sys.stderr)
-        return 1
+        return int(os.environ.get("CHAOS_DSH_EXIT", "1"))
     return 0
 
 
@@ -1782,19 +1782,24 @@ def test_dsh_transport_errors_do_not_trip_breaker(
     assert all(b.state == BreakerState.CLOSED and b.retry_count == 0 for b in ledger.list_breakers())
 
 
-@pytest.mark.parametrize(("error", "stderr", "expected"), [
-    ({"code": "TRANSPORT", "message": "HTTP 402"}, "", FailureKind.QUOTA_EXHAUSTED),
-    ({"code": "STREAM_CLOSED", "message": "connection ended"}, "HTTP 429", FailureKind.RATE_LIMITED),
-    ({"code": "TRANSPORT", "message": "HTTP 401"}, "", FailureKind.AUTH_EXPIRED),
-    ({"code": "TRANSPORT", "message": "CreateProcessAsUserW failed"}, "", FailureKind.SANDBOX_BROKEN),
-    ({"message": "Unknown TRANSPORT configuration"}, "", FailureKind.CRASH),
+@pytest.mark.parametrize(("error", "stderr", "rc", "expected"), [
+    ({"code": "TRANSPORT", "message": "HTTP 402"}, "", 0, FailureKind.QUOTA_EXHAUSTED),
+    ({"code": "TRANSPORT", "message": "network error"}, "HTTP 402", 1, FailureKind.QUOTA_EXHAUSTED),
+    ({"code": "STREAM_CLOSED", "message": "connection ended"}, "HTTP 429", 1, FailureKind.RATE_LIMITED),
+    ({"code": "STREAM_CLOSED", "message": "connection ended"}, "HTTP 429", 0, FailureKind.RATE_LIMITED),
+    ({"code": "TRANSPORT", "message": "HTTP 401"}, "", 0, FailureKind.AUTH_EXPIRED),
+    ({"code": "TRANSPORT", "message": "CreateProcessAsUserW failed"}, "", 0, FailureKind.SANDBOX_BROKEN),
+    ({"code": "TRANSPORT", "message": "connection ended"}, "CreateProcessAsUserW failed", 0, FailureKind.SANDBOX_BROKEN),
+    ({"code": "TRANSPORT", "message": "interrupted req-1429"}, "", 0, FailureKind.TRANSIENT_ERROR),
+    ({"message": "Unknown TRANSPORT configuration"}, "", 0, FailureKind.CRASH),
 ])
 def test_dsh_transport_error_precedence(
     oh_env: OhBrosPaths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-    error: dict[str, str], stderr: str, expected: FailureKind,
+    error: dict[str, str], stderr: str, rc: int, expected: FailureKind,
 ) -> None:
     monkeypatch.setenv("CHAOS_DSH_ERROR", json.dumps(error))
     monkeypatch.setenv("CHAOS_DSH_STDERR", stderr)
+    monkeypatch.setenv("CHAOS_DSH_EXIT", str(rc))
     result, _, _, _ = _run_fake_dsh_task(oh_env, tmp_path, monkeypatch, "provider_error")
     assert result.observed.failure_kind == expected, result.observed.failure_detail
 

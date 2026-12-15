@@ -28,8 +28,9 @@ import yaml
 
 from oh_bros.discovery.circuit_breaker import CircuitBreakerManager
 from oh_bros.runtime_primitives import (
-    spawn_managed_process, ActivityWatchdog, account_breaker_key, channel_breaker_key, classify_failure,
-    is_model_catalog_error, mode_breaker_key, model_breaker_key, resolve_channel_key,
+    spawn_managed_process, ActivityWatchdog, account_breaker_key, channel_breaker_key, channel_failure, classify_failure,
+    is_model_catalog_error, matching_account_failure, mode_breaker_key, model_breaker_key, resolve_channel_key,
+    resolve_model_binding, single_channel_account,
 )
 from oh_bros.sandbox_rules import (
     SANDBOX_NATIVE, SANDBOX_WORKTREE_UNCONFINED, detect_sandbox_error_signature, diff_critical_host_metadata,
@@ -63,7 +64,6 @@ from oh_bros.contracts import (
     ModelOption,
     ModelTier,
     TaskBrief,
-    utc_now_iso,
 )
 from oh_bros.discovery.credentials import (
     capture_credential_fingerprint,
@@ -874,14 +874,26 @@ class _CursorModelRejection(ModeProbeResult):
     """Local policy refused the model before any probe could test the channel or sandbox."""
 
 
-def _provider_failure(probe: ModeProbeResult) -> FailureKind | None:
-    # Old probe records also store the classified failure as the reason prefix.
-    prefix = (probe.reason or "").partition(":")[0]
-    return FailureKind(prefix) if not probe.passed and prefix in _PROVIDER_FAILURES else None
+def _has_mode_evidence(probe: ModeProbeResult, adapter: str) -> bool:
+    if probe.provider_failure:
+        return probe.shell_passed is False or bool(probe.sandbox_error_tag)
+    # v0.9.0 recorded provider refusals as failed shell checks, including DSH stream failures.
+    reason = probe.reason or ""
+    if probe.passed or probe.sandbox_error_tag or detect_sandbox_error_signature(reason):
+        return True
+    if adapter == "deepseek-harness" and reason.startswith(("crash: [TRANSPORT]", "crash: [STREAM_CLOSED]")):
+        return False
+    if reason.startswith("crash:") and is_model_catalog_error(reason):
+        return False
+    return reason.partition(":")[0] not in _PROVIDER_FAILURES
 
 
-def _has_mode_evidence(probe: ModeProbeResult) -> bool:
-    return bool(probe.sandbox_error_tag) or _provider_failure(probe) is None
+def _probe_channel(rec: AgentRecord) -> tuple[str, list[str]]:
+    _, channel, _ = resolve_model_binding(rec)
+    keys = [channel_breaker_key(channel)]
+    if single_channel_account(rec, channel):
+        keys.append(account_breaker_key(rec.vendor, rec.account_fingerprint))
+    return channel, keys
 
 
 class DiscoveryEngine:
@@ -1095,7 +1107,7 @@ class DiscoveryEngine:
                 opt.credential == CredentialStatus.VERIFIED for opt in cached_same.model_options
             )
             modes = {
-                k: p for k, p in cached_same.mode_probes.items() if _has_mode_evidence(p)
+                k: p for k, p in cached_same.mode_probes.items() if _has_mode_evidence(p, adapter)
             } if cached_same and not version_changed and not credentials_changed else {}
             health = HealthLevel.ABSENT
             if binary:
@@ -1201,11 +1213,21 @@ class DiscoveryEngine:
 
         if pending_probes:
             probe_root = cwd or Path.cwd()
-            with ThreadPoolExecutor(max_workers=min(4, len(pending_probes))) as executor:
-                futures = [executor.submit(self._run_l3_probes, rec, cwd=probe_root) for rec in pending_probes]
-                for rec, future in zip(pending_probes, futures):
-                    future.result()
+            groups: dict[str, list[AgentRecord]] = {}
+            for rec in pending_probes:
+                groups.setdefault(rec.provider_channel, []).append(rec)
+
+            def probe_channel(aliases: list[AgentRecord]) -> None:
+                blocked = False
+                for rec in aliases:
+                    if blocked:
+                        self._refresh_channel_states(rec)
+                    else:
+                        blocked = self._run_l3_probes(rec, cwd=probe_root)
                     self.ledger.save_agent_record(rec)
+
+            with ThreadPoolExecutor(max_workers=min(4, len(groups))) as executor:
+                list(executor.map(probe_channel, groups.values()))
 
         host_family, _ = resolve_host_native_family(self.paths)
         for agent_id in ("native:research", "native:browser", "native:self"):
@@ -1339,8 +1361,8 @@ class DiscoveryEngine:
             rec.auth_state = AuthState.REQUIRED
 
 
-    def _run_l3_probes(self, rec: AgentRecord, *, cwd: Path) -> None:
-        """Probe the active channel against a fresh fixture outside the project."""
+    def _run_l3_probes(self, rec: AgentRecord, *, cwd: Path) -> bool:
+        """Return whether a channel-wide failure precludes further probes this round."""
         from oh_bros.adapters.registry import get_adapter, resolve_custom_env_overrides
 
         adapter = get_adapter(rec.agent_id, paths=self.paths, adapter_kind=rec.adapter)
@@ -1370,6 +1392,10 @@ class DiscoveryEngine:
                     paths=self.paths,
                     allow_temp_dir=probe_dir,
                 )
+            blocked = False
+            channel, keys = _probe_channel(rec)
+            if rec.default_model:
+                keys.append(model_breaker_key(channel, rec.default_model))
             for mode in modes:
                 nonce = f"OH_BROS_NONCE_{uuid.uuid4().hex[:10]}"
                 (probe_dir / _PROBE_NONCE_FILE).write_text(nonce, encoding="utf-8")
@@ -1380,21 +1406,22 @@ class DiscoveryEngine:
                     else nullcontext()
                 )
                 with lock:
-                    started_at = utc_now_iso()
+                    mode_key = mode_breaker_key(rec.agent_id, rec.version or "unknown", mode.value, sandbox_mode=sandbox_mode)
+                    snapshot = self.ledger.breaker_snapshot([*keys, mode_key])
                     result = self._probe_mode(
                         adapter, rec, mode, probe_dir, cwd, active, env_overrides, sandbox_mode, nonce,
                     )
                 # A provider outage says nothing about the last verified mode.
-                if _has_mode_evidence(result):
+                if _has_mode_evidence(result, adapter_id):
                     rec.mode_probes[mode.value] = result
                 else:
-                    rec.notes.append(f"Mode '{mode.value}' not verified: {result.reason}")
+                    rec.notes.append(f"Mode '{mode.value}' not verified: {(result.reason or '').partition(':')[0]}")
                 if result.passed and result.recovered_shell_failures > 0:
                     rec.notes.append(
                         f"Mode '{mode.value}' recovered {result.recovered_shell_failures} shell err."
                     )
-                self._apply_probe_outcome(rec, rec.version or "unknown", mode.value, result, started_at=started_at)
-                if _provider_failure(result) in _CHANNEL_PROBE_FAILURES:
+                blocked = self._apply_probe_outcome(rec, rec.version or "unknown", mode.value, result, snapshot=snapshot)
+                if blocked:
                     break
         finally:
             shutil.rmtree(probe_dir)
@@ -1403,6 +1430,7 @@ class DiscoveryEngine:
             rec.health = HealthLevel.L3
         elif rec.health == HealthLevel.L3:
             rec.health = HealthLevel.L2 if rec.version or rec.agent_id != rec.adapter else HealthLevel.L0
+        return blocked
 
     def _probe_mode(
         self,
@@ -1483,6 +1511,7 @@ class DiscoveryEngine:
             if host_tampered := diff_critical_host_metadata(pre_host_meta, post_host_meta):
                 result.passed = result.shell_passed = result.llm_passed = False
                 result.reason = f"Critical host metadata modified under worktree_unconfined: {host_tampered}"
+                result.sandbox_error_tag = "host_metadata_modified"
                 result.remediation = "Inspect and restore the reported host metadata before retrying."
         if result.shell_passed is False and sandbox_mode == SANDBOX_NATIVE:
             result.remediation = (
@@ -1645,15 +1674,13 @@ class DiscoveryEngine:
                 effective_sandbox_tag = detect_sandbox_error_signature(stderr_text)
         if kind not in _CHANNEL_PROBE_FAILURES and (errors or (exit_code != 0 and stderr_text)):
             # Shell signatures take precedence in task classification. Probe health also tracks provider failures.
-            for diagnostics in (*errors, stderr_text):
-                channel_kind, channel_detail = classify_failure(exit_code=1, stdout_text="", stderr_text=diagnostics)
-                if channel_kind in _CHANNEL_PROBE_FAILURES:
-                    kind, detail = channel_kind, channel_detail
-                    break
-        llm_passed = (exit_code == 0 or bool(messages)) and kind not in _PROVIDER_FAILURES
+            if failure := channel_failure("\n".join([*errors, stderr_text])):
+                kind, detail = failure
+        provider_failure = kind if kind in _PROVIDER_FAILURES or (kind == FailureKind.CRASH and is_model_catalog_error(detail)) else None
+        llm_passed = (exit_code == 0 or bool(messages)) and not provider_failure
         shell_passed = None
-        if shell_probe and (kind not in _PROVIDER_FAILURES or effective_sandbox_tag):
-            shell_passed = not timed_out and not effective_sandbox_tag and any(
+        if shell_probe and (not provider_failure or effective_sandbox_tag or unrecovered_failed_shells):
+            shell_passed = not timed_out and not effective_sandbox_tag and not unrecovered_failed_shells and any(
                 map(nonce_pattern.search, shell_outputs)
             )
 
@@ -1689,6 +1716,7 @@ class DiscoveryEngine:
             mode=mode, passed=passed, reason=reason, llm_passed=llm_passed, shell_passed=shell_passed,
             sandbox_mode=sandbox_mode, tool_degraded=tool_degraded, duration_s=round(time.monotonic() - watchdog.started_at, 2),
             recovered_shell_failures=recovered_shell_failures,
+            provider_failure=provider_failure,
             sandbox_error_tag=effective_sandbox_tag,
         )
 
@@ -1700,10 +1728,10 @@ class DiscoveryEngine:
         mode_name: str,
         res: ModeProbeResult,
         *,
-        started_at: str | None = None,
-    ) -> None:
+        snapshot: dict[str, str] | None = None,
+    ) -> bool:
         if isinstance(res, _CursorModelRejection):
-            return
+            return False
         res.mode = mode_name
         mode_key = mode_breaker_key(rec.agent_id, version, mode_name, sandbox_mode=res.sandbox_mode)
         native_file_probe = (
@@ -1715,15 +1743,11 @@ class DiscoveryEngine:
             rec.agent_id == "deepseek-harness" and mode_name == "write" and res.sandbox_mode == SANDBOX_NATIVE
             and res.llm_passed is True and res.shell_passed is False
         )
-        channel = resolve_channel_key(
-            rec.vendor, rec.account_fingerprint, rec.provider_channel if rec.provider_channel != "default" else None,
-        )
-        keys = [channel_breaker_key(channel)]
-        if len({option.provider_channel for option in rec.model_options}) <= 1:
-            keys.append(account_breaker_key(rec.vendor, rec.account_fingerprint))
+        channel, keys = _probe_channel(rec)
         active_options = [option for option in rec.model_options if option.provider_channel == channel]
         reason = res.reason or "probe failed"
-        if passed or reason.startswith(f"{FailureKind.AUTH_EXPIRED.value}:"):
+        kind = res.provider_failure
+        if passed or kind == FailureKind.AUTH_EXPIRED:
             # A probe can refresh credential metadata while it runs.
             custom = load_yaml_file(self.paths.config_dir / "custom_agents.yaml").get("agents")
             config = custom.get(rec.agent_id) if isinstance(custom, dict) else None
@@ -1739,20 +1763,15 @@ class DiscoveryEngine:
             )
 
         if passed:
-            recovered = [mode_key, *keys]
-            if rec.default_model:
-                recovered.append(model_breaker_key(channel, rec.default_model))
-            self.ledger.close_breakers_before(recovered, started_at or utc_now_iso())
+            account_key = account_breaker_key(rec.vendor, rec.account_fingerprint)
+            if snapshot and account_key in snapshot and not matching_account_failure(rec, channel, snapshot, probe=True):
+                del snapshot[account_key]
+            self.ledger.close_unchanged_breakers(snapshot or {})
             for option in active_options:
                 option.credential = CredentialStatus.VERIFIED
             rec.auth_state = AuthState.VERIFIED
         else:
-            kind = _provider_failure(res)
-            if rec.default_model and is_model_catalog_error(reason):
-                self.breakers.record_failure(
-                    key=model_breaker_key(channel, rec.default_model), failure_kind=FailureKind.CRASH, reason=reason,
-                )
-            elif kind in _CHANNEL_PROBE_FAILURES:
+            if kind is not None and kind in _CHANNEL_PROBE_FAILURES:
                 if kind == FailureKind.AUTH_EXPIRED:
                     for option in active_options:
                         option.credential = CredentialStatus.INVALID
@@ -1765,6 +1784,17 @@ class DiscoveryEngine:
                     )
                 if kind == FailureKind.AUTH_EXPIRED and not rec.model_options:
                     rec.auth_state = AuthState.REQUIRED
+                if res.sandbox_error_tag:
+                    self.breakers.record_failure(
+                        key=mode_key, failure_kind=FailureKind.SANDBOX_BROKEN,
+                        reason=f"sandbox_broken: {res.sandbox_error_tag}", remediation=res.remediation,
+                    )
+            elif kind == FailureKind.TRANSIENT_ERROR:
+                pass  # No breaker for an interrupted request.
+            elif rec.default_model and is_model_catalog_error(reason):
+                self.breakers.record_failure(
+                    key=model_breaker_key(channel, rec.default_model), failure_kind=FailureKind.CRASH, reason=reason,
+                )
             elif reason.startswith((f"{FailureKind.IDLE_TIMEOUT.value}:", f"{FailureKind.TIMEOUT.value}:")):
                 self.breakers.record_failure(
                     key=mode_key, failure_kind=FailureKind.IDLE_TIMEOUT, reason=reason,
@@ -1774,7 +1804,7 @@ class DiscoveryEngine:
                 pass  # The native file tools remain routable with shell tools disabled.
             elif res.tool_degraded and res.shell_passed is not False:
                 self.breakers.record_failure(key=mode_key, failure_kind=FailureKind.TOOL_DEGRADED, reason=reason)
-            elif not reason.startswith(f"{FailureKind.TRANSIENT_ERROR.value}:"):
+            else:
                 self.breakers.record_failure(
                     key=mode_key, failure_kind=FailureKind.SANDBOX_BROKEN, reason=reason,
                     remediation=res.remediation,
@@ -1785,3 +1815,4 @@ class DiscoveryEngine:
         else:
             rec.breaker = self.breakers.evaluate(keys[0], current_cred_fingerprint=rec.credential_fingerprint)
         rec.models_by_tier = summarize_models_by_tier(rec.model_options)
+        return not passed and kind in _CHANNEL_PROBE_FAILURES

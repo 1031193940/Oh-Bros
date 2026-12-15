@@ -230,6 +230,7 @@ class ModeProbeResult(BaseModel):
     sandbox_mode: str = "native"  # native | worktree_unconfined
     remediation: str = ""
     recovered_shell_failures: int = 0
+    provider_failure: FailureKind | None = None
     sandbox_error_tag: str | None = None
 
 

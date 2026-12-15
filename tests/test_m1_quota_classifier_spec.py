@@ -86,6 +86,22 @@ def test_explicit_quota_phrases_classify_without_numeric_codes() -> None:
     )[0] == FailureKind.CRASH
 
 
+@pytest.mark.parametrize("hint_in_stderr", [True, False])
+def test_rate_limit_keeps_retry_hint_outside_excerpt(hint_in_stderr: bool) -> None:
+    hint = "Retry-After: 93"
+    message = "HTTP429 " + "x" * 300
+    kind, detail = classify_failure(
+        exit_code=1, stdout_text="", stderr_text=hint if hint_in_stderr else "",
+        event_errors=[message if hint_in_stderr else f"{message} {hint}"],
+    )
+    assert kind == FailureKind.RATE_LIMITED and hint in detail
+
+
+def test_429_requires_a_numeric_boundary() -> None:
+    kind, _ = classify_failure(exit_code=1, stdout_text="", stderr_text="request_id: req-1429")
+    assert kind == FailureKind.CRASH
+
+
 def test_402_requires_a_numeric_boundary() -> None:
     for stderr in (
         "request_id: req-1402",

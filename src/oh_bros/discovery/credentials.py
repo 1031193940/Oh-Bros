@@ -240,10 +240,12 @@ def capture_credential_fingerprint(
         hasher.update(len(value).to_bytes(8, "big"))
         hasher.update(value)
 
-    for label in ("oh-bros-credential-v2", agent_id, channel, adapter_kind or agent_id):
+    kind = adapter_kind or agent_id
+    # Bound aliases share a credential identity. Renaming one is not a login.
+    identity = kind if ":" in channel else agent_id
+    for label in ("oh-bros-credential-v2", identity, channel, kind):
         field(label.encode())
     existing_paths: list[str] = []
-    kind = adapter_kind or agent_id
     overrides = {key.upper(): value for key, value in (env_overrides or {}).items()}
     identity_keys = _identity_keys(overrides)
     bound = bool(credential_paths or identity_keys)

@@ -567,7 +567,12 @@ def test_dsh_channel_breaker_isolation_and_missing_credentials(oh_env: OhBrosPat
     ("recover", FailureKind.AUTH_EXPIRED),
     ("no_account", FailureKind.QUOTA_EXHAUSTED),
     ("multi_channel", FailureKind.QUOTA_EXHAUSTED),
+    ("multi_default", FailureKind.QUOTA_EXHAUSTED),
     ("reopened", FailureKind.QUOTA_EXHAUSTED),
+    ("raw_default", FailureKind.QUOTA_EXHAUSTED),
+    ("alias", FailureKind.QUOTA_EXHAUSTED),
+    ("other_failure", FailureKind.RATE_LIMITED),
+    ("other_account", FailureKind.QUOTA_EXHAUSTED),
 ])
 def test_runner_success_recovers_only_matching_half_open_breakers(oh_env, tmp_path, monkeypatch, case, kind):
     from oh_bros import runner
@@ -577,24 +582,35 @@ def test_runner_success_recovers_only_matching_half_open_breakers(oh_env, tmp_pa
     agent = _dsh_multi_provider()
     active = agent.model_options[1]
     sibling = _channel_key(agent.provider_channel)
-    if case != "multi_channel":
+    if case not in ("multi_channel", "multi_default"):
         agent.provider_channel = active.provider_channel
         agent.model_options = [active, active.model_copy(update={"slug": "deepseek-flash"})]
+    if case == "raw_default":
+        # Older records kept the default placeholder in both the catalog and the task.
+        agent.provider_channel = "default"
+        for option in agent.model_options:
+            option.provider_channel = "default"
+        active = Router(ledger, oh_env)._options(agent, {})[0]
     ledger.save_agent_record(agent)
     project = tmp_path / "project"
     project.mkdir()
     row, _ = ledger.prepare_task(
         run_id="recovery", request_id="inspect", project_root=str(project), brief=_brief(TaskRole.EXPLORE),
         agent_id=agent.agent_id, family=agent.family, model=active.slug, effort="high",
-        provider=active.provider, provider_channel=active.provider_channel,
+        provider=active.provider, provider_channel="default" if case in ("raw_default", "multi_default") else active.provider_channel,
+        account_fingerprint="other" if case == "other_account" else agent.account_fingerprint,
     )
     channel = _channel_key(active.provider_channel)
     account = "account:deepseek:default"
     half = CircuitBreakerRecord(key=channel, state=BreakerState.HALF_OPEN, failure_kind=kind, retry_count=2)
-    ledger.save_breaker(half)
+    if case != "alias":
+        ledger.save_breaker(half)
+    account_half = half.model_copy(update={"key": account})
+    if case == "other_failure":
+        account_half.failure_kind = FailureKind.QUOTA_EXHAUSTED
     if case != "no_account":
-        ledger.save_breaker(half.model_copy(update={"key": account}))
-    if case == "multi_channel":
+        ledger.save_breaker(account_half)
+    if case in ("multi_channel", "multi_default", "alias"):
         ledger.save_breaker(half.model_copy(update={"key": sibling}))
 
     def spawn(*args, **kwargs):
@@ -610,14 +626,60 @@ def test_runner_success_recovers_only_matching_half_open_breakers(oh_env, tmp_pa
     if case == "reopened":
         assert ledger.get_breaker(channel).state == ledger.get_breaker(account).state == BreakerState.OPEN
         return
-    assert ledger.get_breaker(channel) == CircuitBreakerRecord(key=channel)
-    if case == "recover":
+    assert ledger.get_breaker(channel) == (None if case == "alias" else CircuitBreakerRecord(key=channel))
+    if case in ("recover", "raw_default"):
         assert ledger.get_breaker(account) == CircuitBreakerRecord(key=account)
     elif case == "no_account":
         assert not any(b.key.startswith("account:") for b in ledger.list_breakers())
     else:
-        for key in (account, sibling):
-            assert ledger.get_breaker(key) == half.model_copy(update={"key": key})
+        assert ledger.get_breaker(account) == account_half
+    if case in ("multi_channel", "multi_default", "alias"):
+        assert ledger.get_breaker(sibling) == half.model_copy(update={"key": sibling})
+
+
+@pytest.mark.parametrize("matching", [True, False])
+def test_probe_success_only_recovers_account_with_corresponding_channel(oh_env, tmp_path, monkeypatch, matching):
+    from oh_bros.contracts import ModeProbeResult
+    from oh_bros.discovery.engine import DiscoveryEngine
+
+    ledger = Ledger(oh_env.db_path)
+    engine = DiscoveryEngine(ledger, paths=oh_env)
+    agent = _dsh_multi_provider()
+    sibling = _channel_key(agent.provider_channel)
+    active = agent.model_options[1]
+    agent.provider_channel, agent.model_options = active.provider_channel, [active]
+    account = "account:deepseek:default"
+    _open_breaker(ledger, account)
+    _open_breaker(ledger, sibling)
+    if matching:
+        _open_breaker(ledger, _channel_key(active.provider_channel))
+
+    def probe(adapter, rec, mode, *args):
+        return ModeProbeResult(mode=mode.value, passed=True, shell_passed=True)
+
+    monkeypatch.setattr(engine, "_probe_mode", probe)
+    engine._run_l3_probes(agent, cwd=tmp_path)
+    assert ledger.get_breaker(account).state == (BreakerState.CLOSED if matching else BreakerState.OPEN)
+    assert ledger.get_breaker(sibling).state == BreakerState.OPEN
+
+
+def test_breaker_recovery_compares_rows_even_when_timestamps_match(oh_env, monkeypatch):
+    from oh_bros.storage import sqlite_ledger
+
+    ledger = Ledger(oh_env.db_path)
+    now = utc_now_iso()
+    monkeypatch.setattr(sqlite_ledger, "utc_now_iso", lambda: now)
+    keys = ["channel:a:default", "mode:a:1:write", "account:a:default", "liveness:a:1:m:low"]
+    for key in keys[:3]:
+        ledger.save_breaker(CircuitBreakerRecord(key=key, state=BreakerState.HALF_OPEN))
+    snapshot = ledger.breaker_snapshot(keys)
+    _open_breaker(ledger, keys[1])
+    ledger.delete_breaker(keys[2])
+    _open_breaker(ledger, keys[3])
+    ledger.close_unchanged_breakers(snapshot)
+    assert ledger.get_breaker(keys[0]) == CircuitBreakerRecord(key=keys[0])
+    assert ledger.get_breaker(keys[1]).state == ledger.get_breaker(keys[3]).state == BreakerState.OPEN
+    assert ledger.get_breaker(keys[2]) is None
 
 
 def test_model_breaker_blocks_only_that_slug_on_shared_channel(oh_env: OhBrosPaths) -> None:
