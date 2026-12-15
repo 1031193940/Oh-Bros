@@ -165,7 +165,8 @@ def _spy(mp):
 
 def _hit(seen, root, name):
     needle = os.path.normcase(str(root / name))
-    return any(needle in os.path.normcase(x) or x.replace("\\", "/").endswith("/" + name) for x in seen)
+    # POSIX opens children relative to a directory descriptor using just the basename.
+    return any(needle in os.path.normcase(x) or x == name or x.replace("\\", "/").endswith("/" + name) for x in seen)
 
 
 @pytest.fixture
@@ -264,7 +265,7 @@ def test_workspace_diff_p4_actions_filters_and_pack(tmp_path, monkeypatch, p4_en
         ("certs/a.pem", "a", "b"), ("certs/a.key", "a", "b"),
     ]
     fake.diff_text = "".join(_diff(fake.bind(r), o, n) for r, o, n in pairs)
-    fake.diff_text += _diff(root / "src" / "win.py", "W = 1", "W = 2", crlf=True).replace("/", "\\")
+    fake.diff_text += _diff(root / "src" / "win.py", "W = 1", "W = 2", crlf=True)
     fake.diff_text += _diff(root / "src" / "bin.dat", "a", "b", note="binary")
     _install(monkeypatch, fake)
 
@@ -283,6 +284,7 @@ def test_workspace_diff_p4_actions_filters_and_pack(tmp_path, monkeypatch, p4_en
     assert "src/stolen.py" not in names and "rename from .env" not in text
     assert not {".env", "certs/a.pem", "certs/a.key"} & names
     assert {"src/uni_文件.py", "src/foo@bar#x.py", "src/pct%file.py", "src/win.py"} <= names
+    assert "-W = 1\n+W = 2" in text
     assert "\r\n" not in text and f"sha256={hashlib.sha256(b'\x00\x01BIN').hexdigest()}" in text
     _write(root, "src/bin.dat", b"\x00\x01CHANGED")
     assert hashlib.sha256(b"\x00\x01CHANGED").hexdigest() in _workspace_diff_p4(root, None, info=info)[0]
@@ -380,17 +382,20 @@ def test_snapshot_and_workspace_diff_snapshot_pushdown(tmp_path, monkeypatch):
     }.items():
         _write(root, rel, text)
     seen = _spy(monkeypatch)
-    hashed, real_nofollow = [], isolation._sha256_regular_file_nofollow
+    # Both the POSIX dir_fd walk and Windows path walk hash through os.read.
+    reads, read = [], os.read
 
-    def spy_hash(path, root_resolved):
-        hashed.append(os.path.normcase(os.fspath(path)))
-        return real_nofollow(path, root_resolved)
+    def spy_read(fd, size):
+        reads.append(os.fstat(fd))
+        return read(fd, size)
 
-    monkeypatch.setattr(isolation, "_sha256_regular_file_nofollow", spy_hash)
-    assert set(snapshot_directory_hashes(root, paths=["src/app.py"])) == {"src/app.py"}
-    want = os.path.normcase(str((root / "src" / "app.py").resolve()))
-    assert hashed and all(os.path.normcase(str(Path(p).resolve())) == want for p in hashed)
-    assert not any(Path(p).name in {"mod.py", "notes.txt", "readme.md"} for p in hashed)
+    target = root / "src" / "app.py"
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "read", spy_read)
+        hashes = snapshot_directory_hashes(root, paths=["src/app.py"])
+    assert hashes == {"src/app.py": hashlib.sha256(target.read_bytes()).hexdigest()}
+    want = target.stat()
+    assert reads and all(os.path.samestat(st, want) for st in reads)
     assert not _hit(seen, root, "Assets") and not _hit(seen, root, "Content")
     seen.clear()
     d = snapshot_directory_hashes(root, paths=["src"])

@@ -9571,6 +9571,7 @@ def test_r14_pre_upgrade_baseline_matches_preserves_posix_backslash_manifest_key
     h_bs = hashlib.sha256(b"posix-backslash-file").hexdigest()
     h_sl = hashlib.sha256(b"posix-slash-file").hexdigest()
 
+    # Switch the manifest rules only. pathlib still needs the host OS for the real snapshot paths.
     # 1. Exact POSIX match: manifest key `a\b` matches `{r"a\b": h_bs, "a/b": h_sl}` in both snapshots.
     manifest_path.write_text(
         json.dumps({"files": {r"a\b": {"new_sha256": h_bs}, "a/b": {"new_sha256": h_sl}}}),
@@ -9578,7 +9579,6 @@ def test_r14_pre_upgrade_baseline_matches_preserves_posix_backslash_manifest_key
     )
     with monkeypatch.context() as mp:
         mp.setattr(runner, "IS_WINDOWS", False)
-        mp.setattr(os, "name", "posix")
         mp.setattr(
             runner,
             "_bounded_filtered_snapshot_hashes",
@@ -9593,7 +9593,6 @@ def test_r14_pre_upgrade_baseline_matches_preserves_posix_backslash_manifest_key
     )
     with monkeypatch.context() as mp:
         mp.setattr(runner, "IS_WINDOWS", False)
-        mp.setattr(os, "name", "posix")
         mp.setattr(
             runner,
             "_bounded_filtered_snapshot_hashes",
@@ -9608,7 +9607,6 @@ def test_r14_pre_upgrade_baseline_matches_preserves_posix_backslash_manifest_key
     )
     with monkeypatch.context() as mp:
         mp.setattr(runner, "IS_WINDOWS", False)
-        mp.setattr(os, "name", "posix")
         mp.setattr(
             runner,
             "_bounded_filtered_snapshot_hashes",
@@ -9621,10 +9619,9 @@ def test_r14_pre_upgrade_baseline_matches_preserves_posix_backslash_manifest_key
         json.dumps({"files": {"/a/b": {"new_sha256": h_sl}}}),
         encoding="utf-8",
     )
-    for is_win, os_name in ((False, "posix"), (True, "nt")):
+    for is_win in (False, True):
         with monkeypatch.context() as mp:
             mp.setattr(runner, "IS_WINDOWS", is_win)
-            mp.setattr(os, "name", os_name)
             mp.setattr(
                 runner,
                 "_bounded_filtered_snapshot_hashes",
