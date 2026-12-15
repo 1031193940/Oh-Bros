@@ -209,6 +209,7 @@ def _row_io_tokens(row: dict[str, Any]) -> int:
 
 
 def _host_row_complete(row: dict[str, Any]) -> bool:
+    """Worker usage must meet the same input/output requirements as host usage."""
     return all(
         isinstance(row.get(field), int) and not isinstance(row.get(field), bool) and row[field] >= 0
         for field in ("input_tokens", "output_tokens")
@@ -266,17 +267,19 @@ def compute_run_token_kpis(
         host_rows = _run_rows(conn, "SELECT input_tokens, output_tokens FROM host_usage WHERE run_id = ?", run_id)
         access = _task_access_sql(conn)
         reports = _run_rows(conn, f"""
-            SELECT count(DISTINCT task_id) AS n FROM tasks t WHERE run_id = ?
-              AND {access} != 'write' AND role != 'verify_review' AND state IN ('accepted', 'findings_logged')
+            SELECT count(DISTINCT task_id) FILTER (WHERE state IN ('accepted', 'findings_logged')) AS accepted,
+                   count(DISTINCT task_id) AS completed
+            FROM tasks t WHERE run_id = ? AND {access} != 'write' AND role != 'verify_review'
+              AND state IN ('succeeded', 'accepted', 'findings_logged')
         """, run_id)
+        run = _run_rows(conn, "SELECT applied_state FROM runs WHERE run_id = ?", run_id)
         deliveries = unique_successful_deliveries
         if deliveries is None:
             counts = _run_rows(conn, f"""
                 SELECT count(DISTINCT t.task_id) AS n FROM tasks t JOIN runs r ON r.run_id = t.run_id
                 WHERE t.run_id = ? AND {access} = 'write' AND t.role != 'verify_review'
                   AND t.state = 'accepted' AND t.integrated = 1 AND r.applied_state = 'applied'
-                  AND coalesce(r.rollback_ref, '') NOT LIKE 'manual:%'
-                  AND coalesce(r.rollback_ref, '') NOT LIKE 'manual-override:%'
+                  AND (coalesce(r.rollback_ref, '') NOT LIKE 'manual%' OR r.rollback_ref LIKE 'manual-verified:%')
                   AND 1 = (SELECT v.passed FROM integration_verifications v
                            WHERE v.run_id = r.run_id AND v.verification_level = 'full'
                            ORDER BY v.created_at DESC, v.id DESC LIMIT 1)
@@ -287,9 +290,10 @@ def compute_run_token_kpis(
     host_total = sum(_row_io_tokens(row) for row in host_rows)
     host_complete = bool(host_rows) and all(_host_row_complete(row) for row in host_rows)
     lower_bound = agent_only_total + host_total
-    end_to_end_total = lower_bound if host_complete else None
     rounds_total = sum(_nonneg_int(row.get("rounds_total")) for row in worker_rows)
     rounds_missing = sum(_nonneg_int(row.get("rounds_missing_usage")) for row in worker_rows)
+    worker_complete = bool(worker_rows) and rounds_missing == 0 and all(_host_row_complete(row) for row in worker_rows)
+    end_to_end_total = lower_bound if host_complete and worker_complete else None
     agent_only_kpi = agent_only_total / deliveries if deliveries > 0 else None
     end_to_end_kpi = (
         end_to_end_total / deliveries if deliveries > 0 and end_to_end_total is not None else None
@@ -299,11 +303,14 @@ def compute_run_token_kpis(
         "agent_only_kpi": agent_only_kpi,
         "host_total_tokens": host_total,
         "host_usage_count": len(host_rows),
+        "host_usage_status": "available" if host_complete else ("partial" if host_rows else "unavailable"),
         "end_to_end_total_tokens": end_to_end_total,
-        "end_to_end_determinable": host_complete,
+        "end_to_end_determinable": end_to_end_total is not None,
         "end_to_end_kpi": end_to_end_kpi,
         "unique_successful_deliveries": deliveries,
-        "read_only_accepted_reports": reports[0]["n"] if reports else 0,
+        "branch_ready_runs": int(bool(run) and run[0]["applied_state"] == "branch_ready"),
+        "read_only_accepted_reports": reports[0]["accepted"] if reports else 0,
+        "read_only_completed_reports": reports[0]["completed"] if reports else 0,
         "rounds_total": rounds_total,
         "rounds_missing_usage": rounds_missing,
         "known_lower_bound_tokens": lower_bound,
