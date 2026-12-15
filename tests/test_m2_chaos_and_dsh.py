@@ -726,10 +726,14 @@ def test_cancel_fences_out_late_commit(tmp_path: Path) -> None:
     tid = _prep(ledger, "r-fence", "c1")
     attempt, slot = ledger.claim_task_attempt(task_id=tid, account_key="openai:default", pid=os.getpid())
     ledger.record_decision(run_id="r-fence", task_id=tid, expected_revision=2, decision=DecisionKind.CANCEL)
-    assert ledger.commit_attempt_result(result=_result("r-fence", tid, attempt), slot_id=slot) is False
+    late = _result("r-fence", tid, attempt)
+    late.observed.input_tokens = 120
+    for _ in range(2):
+        assert ledger.commit_attempt_result(result=late, slot_id=slot) is False
     row = ledger.get_task(tid)
     assert row is not None and row["state"] == "cancelled"
-    assert _count(db, "leases") == 0 and _count(db, "telemetry") == 0
+    assert _count(db, "leases") == 0
+    assert _query(db, "SELECT task_id, attempt, input_tokens FROM telemetry") == [(tid, attempt, 120)]
 
 
 def test_dependency_gate_opens_only_on_accept(tmp_path: Path) -> None:
