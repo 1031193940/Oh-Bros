@@ -25,6 +25,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
 import shutil as shutil
 import sqlite3
@@ -46,11 +47,13 @@ from oh_bros.task_ops import (
     routable_options as _routable_options,
     compact_probe as _compact_probe,
     _git_repo_cache as _git_repo_cache,
+    _p4_repo_cache as _p4_repo_cache,
     _contract_cache as _contract_cache,
     _clear_prepare_caches as _clear_prepare_caches,
     invalidate_quick_discovery_cache as _invalidate_quick_discovery_cache,
     _quick_discovery_cache_key as _quick_discovery_cache_key,
     _git_head_stamp as _git_head_stamp,
+    _p4_config_stamp as _p4_config_stamp,
     _contract_file_stamp as _contract_file_stamp,
     _escalate as _escalate,
     _infer_tier_from_slug as _infer_tier_from_slug,
@@ -194,6 +197,12 @@ from oh_bros.workspace.isolation import (
     is_reparse_or_symlink,
     preflight_snapshot_budget,
 )
+from oh_bros.workspace.perforce import (
+    detect_p4_repo,
+    diff_p4_files,
+    inspect_p4_concrete_paths,
+    list_p4_opened,
+)
 from oh_bros.workspace.project_contract import (
     ProjectContract,
     compute_review_policy_digest,
@@ -246,6 +255,10 @@ _MAX_TASK_QUESTIONS_TOTAL_BYTES = 600
 
 def _detect_git_repo_cached(project_root: Path) -> tuple[bool, Path | None, str | None]:
     return task_ops._detect_git_repo_cached(project_root, detect=detect_git_repo)
+
+
+def _detect_p4_repo_cached(project_root: Path) -> tuple[bool, Path | None, str | None]:
+    return task_ops._detect_p4_repo_cached(project_root, detect=detect_p4_repo)
 
 
 def _load_project_contract_cached(contract_root: Path) -> ProjectContract:
@@ -1372,7 +1385,8 @@ def oh_bros_prepare(
         run_id, request_id, project_root, brief, run_objective=run_objective, review_mode=norm_review_mode,
         allow_deferred_integration=allow_deferred_integration, _guard=_check_recursion_guard, _mutex=_file_mutex,
         services=task_ops.PrepareServices(
-            detect_git=_detect_git_repo_cached, contract=_load_project_contract_cached, discover=_quick_discovery_cached,
+            detect_git=_detect_git_repo_cached, detect_p4=_detect_p4_repo_cached,
+            contract=_load_project_contract_cached, discover=_quick_discovery_cached,
             review=_prepare_targeted_review, triage=triage_task_brief, write_triage=write_task_triage_snapshot,
             native_workspace=prepare_native_write_workspace, cleanup=_cleanup_aborted_prepared_task,
             same_volume=_same_volume, cap_receipt=_cap_dispatch_receipt,
@@ -2257,8 +2271,20 @@ def oh_bros_artifact(
 # ─────────────────────────────────────────────────────────────────────────────
 
 
+def _claimed_rel_path(project_root: Path, raw: str) -> str:
+    text = str(raw).strip().replace("\\", "/").removeprefix("./")
+    try:
+        candidate = Path(raw)
+        if candidate.is_absolute():
+            rel = os.path.relpath(os.path.abspath(str(candidate)), os.path.abspath(str(project_root)))
+            text = rel.replace("\\", "/")
+    except (OSError, ValueError):
+        pass
+    return text
+
+
 def _verify_self_edits(project_root: Path, files_touched: list[str]) -> dict[str, Any]:
-    """Best-effort Git verification of files a `native:self` writer claims to have touched."""
+    """Best-effort Git/P4 verification of files a `native:self` writer claims to have touched."""
     info: dict[str, Any] = {
         "note": "Direct native:self edits landed in the main workspace; run review_target=\"workspace_diff\".",
     }
@@ -2266,10 +2292,54 @@ def _verify_self_edits(project_root: Path, files_touched: list[str]) -> dict[str
         is_git, toplevel, _ = detect_git_repo(project_root)
     except Exception:
         is_git, toplevel = False, None
-    if not is_git or toplevel is None:
-        info["git"] = "not a git repository (unverified)"
-        return info
     claimed = [str(f) for f in files_touched[:50] if str(f).strip()]
+    if not is_git or toplevel is None:
+        try:
+            is_p4, _, _ = detect_p4_repo(project_root)
+        except Exception:
+            is_p4 = False
+        if not is_p4:
+            info["git"] = "not a git repository (unverified)"
+            return info
+        info["vcs"] = "p4"
+        claimed_rels = [_claimed_rel_path(project_root, item) for item in claimed]
+        try:
+            opened, opened_ok = list_p4_opened(project_root)
+            inspected = inspect_p4_concrete_paths(project_root, claimed_rels) if claimed_rels else {}
+            diffs = diff_p4_files(project_root, claimed_rels, force_unopened=True) if claimed_rels else {}
+        except Exception:
+            info["p4_verified"] = []
+            info["unverified"] = claimed[:20]
+            return info
+        opened_rels = {
+            os.path.normcase((entry.rel_path or "").replace("\\", "/"))
+            for entry in opened
+            if entry.rel_path
+        }
+        verified: list[str] = []
+        for original, rel in zip(claimed, claimed_rels, strict=False):
+            key = os.path.normcase(rel)
+            rec = inspected.get(rel) or next(
+                (value for name, value in inspected.items() if os.path.normcase(name) == key),
+                {},
+            )
+            diff_item = diffs.get(rel)
+            if diff_item is None:
+                diff_item = next(
+                    (value for name, value in diffs.items() if os.path.normcase(name) == key),
+                    None,
+                )
+            blob, is_binary = diff_item if diff_item is not None else ("", False)
+            if (
+                (opened_ok and key in opened_rels)
+                or bool(rec.get("action"))
+                or bool(blob.strip())
+                or is_binary
+            ):
+                verified.append(original)
+        info["p4_verified"] = verified[:20]
+        info["unverified"] = [item for item in claimed if item not in verified][:20]
+        return info
     try:
         res = _run_git(toplevel, ["status", "--porcelain=v1", "--untracked-files=all", "--", *claimed])
         changed_lines = (res.stdout or "").splitlines() if res.returncode == 0 else []

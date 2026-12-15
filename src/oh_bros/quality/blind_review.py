@@ -37,11 +37,23 @@ from oh_bros.storage.sqlite_ledger import Ledger, extract_task_author_families, 
 from oh_bros.workspace.context_pack import _open_file_fd_safe
 from oh_bros.quality.verifier import merge_effective_checks, resolve_check_mode
 from oh_bros.workspace.isolation import (
+    _dir_could_match_paths,
     _run_git,
     detect_git_repo,
+    detect_p4_workspace,
     is_reparse_or_symlink,
     is_secret_filename,
     snapshot_directory_hashes,
+)
+from oh_bros.workspace.perforce import (
+    P4OpenedEntry,
+    P4WorkspaceInfo,
+    diff_p4_files,
+    inspect_p4_concrete_paths,
+    list_p4_opened,
+    print_p4_revision_bytes,
+    resolve_p4_where_paths,
+    safe_p4_rel_path,
 )
 from oh_bros.workspace.project_contract import (
     ProjectContract,
@@ -70,6 +82,10 @@ _GIT_BATCH_TIMEOUT_S = 30.0
 _GIT_CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
 _DIFF_BATCH_MAX_PATHS = 150
 _DIFF_BATCH_MAX_CHARS = 12_000
+_SNAPSHOT_LIST_MAX_FILES = 50_000
+_SNAPSHOT_LIST_TIMEOUT_S = 2.0
+_CONTEXT_WALK_MAX_ENTRIES = 30_000
+_CONTEXT_WALK_TIMEOUT_S = 2.0
 _SKIP_DIRS = {".git", ".venv", "node_modules", "__pycache__", ".oh-bros-cargo-target"}
 _SKIP_DIRS_LOWER = frozenset(d.lower() for d in _SKIP_DIRS)
 _CALLER_SUFFIXES = frozenset({
@@ -78,6 +94,7 @@ _CALLER_SUFFIXES = frozenset({
 _TEST_FILE_SUFFIXES = frozenset({".py", ".ts", ".tsx", ".js", ".jsx"})
 _GENERIC_STEMS = frozenset({"__init__", "__main__", "conftest", "setup", "index", "mod"})
 _HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+_P4_HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 _TARGET_SAFE_RE = re.compile(r"[^A-Za-z0-9._-]")
 # Git commit SHAs are 40 (SHA-1) or 64 (SHA-256) hex chars; short refs may be as short as 7.
 _GIT_STATE_RE = re.compile(r"^(?:git:)?([0-9a-fA-F]{7,64})$")
@@ -831,10 +848,14 @@ def compute_live_workspace_diff_sha256(
         if is_git and toplevel is not None:
             diff_text, diff_files = _workspace_diff_git(toplevel, review_paths, "HEAD")
         else:
-            baseline = (Path(run_dir) / "baseline_snapshot") if run_dir is not None else None
-            if baseline is None or not baseline.is_dir():
-                return None
-            diff_text, diff_files = _workspace_diff_snapshot(root, baseline, review_paths)
+            p4_info = detect_p4_workspace(root)
+            if p4_info.is_p4:
+                diff_text, diff_files = _workspace_diff_p4(root, review_paths, info=p4_info)
+            else:
+                baseline = (Path(run_dir) / "baseline_snapshot") if run_dir is not None else None
+                if baseline is None or not baseline.is_dir():
+                    return None
+                diff_text, diff_files = _workspace_diff_snapshot(root, baseline, review_paths)
     except (OSError, subprocess.SubprocessError):
         return None
     return compute_patch_diff_sha256(diff_text, sorted(diff_files), review_paths)
@@ -1002,14 +1023,432 @@ def _workspace_diff_git(project_root: Path, paths: list[str] | None, *refs: str)
     return "\n".join(sections), files
 
 
+def _p4_fold(text: str, *, insensitive: bool | None = None) -> str:
+    fold = sys.platform == "win32" if insensitive is None else bool(insensitive)
+    return text.lower() if fold else text
+
+
+def _p4_is_glob_path(raw: str) -> bool:
+    norm = raw.replace("\\", "/")
+    return any(ch in norm for ch in "*?[") or "..." in norm
+
+
+def _p4_concrete_paths(paths: list[str] | None) -> list[str]:
+    if not paths:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in paths:
+        if _p4_is_glob_path(raw) or str(raw).replace("\\", "/").endswith("/"):
+            continue
+        rel = _normalize_target_path(raw)
+        if not rel or rel in seen or ".." in rel.split("/"):
+            continue
+        seen.add(rel)
+        out.append(rel)
+    return out
+
+
+def _p4_rel_ok(rel: str, paths: list[str] | None) -> bool:
+    return bool(rel) and rel.split("/", 1)[0] not in _SKIP_DIRS and _visible(rel, paths)
+
+
+def _p4_normalize_text(text: str) -> str:
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _p4_edit_section(rel: str, blob: str, *, is_binary: bool, digest: str | None = None) -> str:
+    if is_binary:
+        return f"diff --git a/{rel} b/{rel}\nBinary file {rel} changed (sha256={digest or ''})\n"
+    lines = _p4_normalize_text(blob).split("\n")
+    out = [f"diff --git a/{rel} b/{rel}"]
+    saw_old = saw_new = saw_hunk = False
+    in_hunk = False
+    old_left = new_left = 0
+    for line in lines:
+        if in_hunk and (old_left > 0 or new_left > 0):
+            out.append(line)
+            if not line.startswith("\\"):
+                if line.startswith("-"):
+                    old_left = max(0, old_left - 1)
+                elif line.startswith("+"):
+                    new_left = max(0, new_left - 1)
+                else:
+                    old_left = max(0, old_left - 1)
+                    new_left = max(0, new_left - 1)
+            if old_left == 0 and new_left == 0:
+                in_hunk = False
+            continue
+        if saw_hunk and line.startswith("\\"):
+            out.append(line)
+            continue
+        if line.startswith("===="):
+            continue
+        if line.startswith("--- "):
+            out.append(f"--- a/{rel}")
+            saw_old = True
+            continue
+        if line.startswith("+++ "):
+            out.append(f"+++ b/{rel}")
+            saw_new = True
+            continue
+        if line.startswith("@@"):
+            in_hunk = saw_hunk = True
+            match = _P4_HUNK_RE.match(line)
+            old_left = int(match.group(2)) if match and match.group(2) is not None else (1 if match else 0)
+            new_left = int(match.group(4)) if match and match.group(4) is not None else (1 if match else 0)
+            out.append(line)
+            if old_left == 0 and new_left == 0:
+                in_hunk = False
+            continue
+        if in_hunk or line.startswith(("index ", "old mode ", "new mode ")):
+            out.append(line)
+    if not saw_old:
+        out.insert(1, f"--- a/{rel}")
+    if not saw_new:
+        insert_at = 2 if any(line.startswith("--- ") for line in out) else 1
+        out.insert(insert_at, f"+++ b/{rel}")
+    return "\n".join(out).rstrip("\n") + "\n"
+
+
+def _p4_rename_section(old: str, new: str, body: str) -> str:
+    header = f"diff --git a/{old} b/{new}\nrename from {old}\nrename to {new}\n"
+    rest = body.partition("\n")[2] if body.startswith("diff --git ") else body
+    rest = rest.replace(f"--- a/{new}\n", f"--- a/{old}\n", 1)
+    return header + rest
+
+
+def _p4_delete_section(rel: str, data: bytes | None, *, truncated: bool = False) -> str:
+    header = f"diff --git a/{rel} b/{rel}\ndeleted file mode 100644\n"
+    if data is None:
+        return header + f"--- a/{rel}\n+++ /dev/null\n" + ("\\ (truncated)\n" if truncated else "")
+    marker = "\\ (truncated)\n" if truncated else ""
+    if _is_probably_binary(data):
+        digest = hashlib.sha256(data).hexdigest()
+        label = f"prefix-sha256={digest}, truncated" if truncated else f"sha256={digest}"
+        return header + f"Binary file {rel} deleted ({label})\n" + marker
+    text = _p4_normalize_text(data[:_MAX_UNTRACKED_FILE_BYTES].decode("utf-8", errors="replace"))
+    lines = text.splitlines()
+    body = "".join(f"-{line}\n" for line in lines)
+    no_nl = "\\ No newline at end of file\n" if lines and not text.endswith("\n") and not truncated else ""
+    return header + f"--- a/{rel}\n+++ /dev/null\n@@ -1,{len(lines)} +0,0 @@\n" + body + no_nl + marker
+
+
+def _p4_live_digest(root: Path, root_resolved: Path, rel: str) -> str:
+    with _open_file_fd_safe(root, root_resolved, rel) as fd:
+        if fd is None:
+            return ""
+        return _fd_sha256(fd)
+
+
+def _p4_add_section(root: Path, root_resolved: Path, rel: str, budget: int) -> str | None:
+    try:
+        with _open_file_fd_safe(root, root_resolved, rel) as fd:
+            if fd is None:
+                return None
+            data = _read_fd_bytes(fd, _MAX_UNTRACKED_FILE_BYTES + 1) if budget > 0 else b""
+            section = _add_file_section(rel, data)
+            if len(data) > _MAX_UNTRACKED_FILE_BYTES or budget <= 0:
+                os.lseek(fd, 0, os.SEEK_SET)
+                digest = _fd_sha256(fd)
+                section = section.removesuffix("\\ (truncated)\n") + f"\\ content-sha256 {digest}\n\\ (truncated)\n"
+            return section
+    except OSError:
+        return None
+
+
+def _p4_map_spec_rel(project_root: Path, project_resolved: Path, spec: str, where: Mapping[str, Path]) -> str | None:
+    local = where.get(spec)
+    if local is None:
+        folded = spec.replace("\\", "/").lower() if sys.platform == "win32" else spec.replace("\\", "/")
+        for key, value in where.items():
+            key_norm = key.replace("\\", "/")
+            if (key_norm.lower() if sys.platform == "win32" else key_norm) == folded:
+                local = value
+                break
+    if local is None:
+        return None
+    return safe_p4_rel_path(project_root, project_resolved, local)
+
+
+def _workspace_diff_p4(
+    project_root: Path, paths: list[str] | None, *, info: P4WorkspaceInfo | None = None,
+) -> tuple[str, set[str]]:
+    """Build a Git-compatible live diff from Perforce opened files and concrete review paths."""
+    try:
+        project_resolved = project_root.resolve()
+    except OSError:
+        return "", set()
+    opened, opened_ok = list_p4_opened(project_root)
+    if not opened_ok:
+        raise subprocess.SubprocessError("p4 opened failed")
+    insensitive = bool(info.case_insensitive) if info is not None else sys.platform == "win32"
+
+    def fold(text: str) -> str:
+        return _p4_fold(text, insensitive=insensitive or sys.platform == "win32")
+
+    by_key: dict[str, P4OpenedEntry] = {}
+    for entry in opened:
+        for key in (entry.rel_path, entry.depot_file, entry.client_file):
+            if key:
+                by_key[fold(key.replace("\\", "/"))] = entry
+
+    move_specs = [e.moved_file for e in opened if e.moved_file]
+    where = resolve_p4_where_paths(project_root, move_specs) if move_specs else {}
+
+    def mapped_rel(entry: P4OpenedEntry | None, spec: str | None) -> str | None:
+        if entry is not None and entry.rel_path:
+            return entry.rel_path
+        if spec:
+            return _p4_map_spec_rel(project_root, project_resolved, spec, where)
+        return None
+
+    def _spec_secret(spec: str | None) -> bool:
+        if not spec:
+            return False
+        return any(is_secret_filename(seg) for seg in spec.replace("\\", "/").split("/") if seg)
+
+    consumed: set[int] = set()
+    items: list[tuple[str, str, P4OpenedEntry | None, str | None, str | None]] = []
+    for entry in opened:
+        action = (entry.action or "").lower()
+        if action not in {"move/delete", "move/add"} or id(entry) in consumed:
+            continue
+        partner = None
+        if entry.moved_file:
+            partner = by_key.get(fold(entry.moved_file.replace("\\", "/")))
+            if partner is entry:
+                partner = None
+        if partner is None:
+            partner = next(
+                (
+                    other for other in opened
+                    if other is not entry
+                    and (other.action or "").lower() in {"move/delete", "move/add"}
+                    and (other.action or "").lower() != action
+                    and other.moved_file
+                    and fold(other.moved_file.replace("\\", "/")) in {
+                        fold(entry.depot_file.replace("\\", "/")),
+                        fold(entry.client_file.replace("\\", "/")),
+                        fold((entry.rel_path or "").replace("\\", "/")),
+                    }
+                ),
+                None,
+            )
+        if partner is not None and (partner.action or "").lower() == action:
+            partner = None
+        old_entry = entry if action == "move/delete" else partner
+        new_entry = entry if action == "move/add" else partner
+        old_rel = mapped_rel(old_entry, old_entry.depot_file if old_entry else entry.moved_file)
+        new_rel = mapped_rel(new_entry, new_entry.depot_file if new_entry else entry.moved_file)
+        if old_rel and new_rel and old_rel == new_rel:
+            old_rel, new_rel = (old_rel, None) if action == "move/delete" else (None, new_rel)
+        if old_entry is not None:
+            consumed.add(id(old_entry))
+        if new_entry is not None:
+            consumed.add(id(new_entry))
+        consumed.add(id(entry))
+        secret_unmapped = old_rel is None and (
+            _spec_secret(entry.moved_file) or _spec_secret(partner.moved_file if partner is not None else None)
+        )
+        if old_rel and new_rel:
+            if _visible(old_rel, None) and _p4_rel_ok(new_rel, paths) and old_rel.split("/", 1)[0] not in _SKIP_DIRS:
+                items.append(("rename", new_rel, new_entry or entry, old_rel, new_rel))
+        elif new_rel and _p4_rel_ok(new_rel, paths) and not secret_unmapped:
+            items.append(("add", new_rel, new_entry or entry, None, new_rel))
+        elif old_rel and _p4_rel_ok(old_rel, paths):
+            items.append(("delete", old_rel, old_entry or entry, old_rel, None))
+
+    opened_rels = {fold(e.rel_path) for e in opened if e.rel_path}
+    for entry in opened:
+        if id(entry) in consumed:
+            continue
+        rel = entry.rel_path
+        if not rel or not _p4_rel_ok(rel, paths):
+            continue
+        action = (entry.action or "").lower()
+        if action in {"add", "branch"}:
+            items.append(("add", rel, entry, None, rel))
+        elif action == "delete":
+            items.append(("delete", rel, entry, rel, None))
+        elif action in {"edit", "integrate"}:
+            items.append((action, rel, entry, rel, rel))
+        elif action in {"move/add", "move/delete"}:
+            if action == "move/add" and _spec_secret(entry.moved_file):
+                continue
+            items.append(("add" if action == "move/add" else "delete", rel, entry, rel if action == "move/delete" else None, rel if action == "move/add" else None))
+
+    extra: list[str] = []
+    for rel in _p4_concrete_paths(paths):
+        if fold(rel) in opened_rels or not _p4_rel_ok(rel, paths):
+            continue
+        try:
+            if stat.S_ISDIR(os.lstat(project_root.joinpath(*rel.split("/"))).st_mode):
+                continue
+        except OSError:
+            pass
+        extra.append(rel)
+    inspected = inspect_p4_concrete_paths(project_root, extra) if extra else {}
+    extra_diffs = diff_p4_files(project_root, extra, force_unopened=True, raise_on_error=True) if extra else {}
+    for rel in extra:
+        rec = inspected.get(rel) or {}
+        blob, is_binary = extra_diffs.get(rel, ("", False))
+        exists = False
+        try:
+            with _open_file_fd_safe(project_root, project_resolved, rel) as fd:
+                exists = fd is not None
+        except OSError:
+            exists = False
+        if not exists:
+            if rec.get("depotFile") and rec.get("haveRev"):
+                items.append(("delete", rel, None, rel, None))
+            continue
+        if blob.strip() or is_binary:
+            items.append(("edit", rel, None, rel, rel))
+        elif not rec.get("depotFile") and not rec.get("haveRev"):
+            items.append(("add", rel, None, None, rel))
+
+    items.sort(key=lambda item: (_diff_risk_priority(item[1]), item[1]))
+    edit_rels = [item[1] for item in items if item[0] in {"edit", "integrate", "rename"}]
+    diffs = diff_p4_files(project_root, edit_rels, raise_on_error=True) if edit_rels else {}
+    sections: list[str] = []
+    files: set[str] = set()
+    budget = _MAX_DIFF_CHARS
+    for kind, rel, opened_entry, old_rel, new_rel in items:
+        section = ""
+        if kind == "add":
+            section = _p4_add_section(project_root, project_resolved, rel, budget) or ""
+        elif kind == "delete":
+            data, truncated = (None, False)
+            rec = inspected.get(rel) or {}
+            depot = opened_entry.depot_file if opened_entry is not None else rec.get("depotFile")
+            have = opened_entry.have_rev if opened_entry is not None else rec.get("haveRev")
+            if depot and have and budget > 0:
+                data, truncated = print_p4_revision_bytes(
+                    project_root, depot, have, max_bytes=_MAX_UNTRACKED_FILE_BYTES,
+                )
+            section = _p4_delete_section(rel, data, truncated=truncated or (bool(depot and have) and budget <= 0))
+        else:
+            blob, is_binary = extra_diffs[rel] if rel in extra_diffs else diffs.get(rel, ("", False))
+            digest = _p4_live_digest(project_root, project_resolved, rel) if is_binary else None
+            body = _p4_edit_section(rel, blob, is_binary=is_binary, digest=digest)
+            empty = not blob.strip() and not is_binary
+            if kind == "integrate" and (opened_entry is None or not opened_entry.have_rev or empty):
+                added = _p4_add_section(project_root, project_resolved, rel, budget)
+                if added:
+                    section = added
+                elif not empty:
+                    section = body
+            elif kind == "rename" and old_rel and new_rel:
+                if empty and not is_binary:
+                    body = f"diff --git a/{new_rel} b/{new_rel}\n--- a/{new_rel}\n+++ b/{new_rel}\n"
+                section = _p4_rename_section(old_rel, new_rel, body)
+            elif empty:
+                continue
+            else:
+                section = body
+        if not section:
+            continue
+        files.add(rel)
+        budget -= len(section)
+        sections.append(section)
+    return "\n".join(sections), files
+
+
+def _list_visible_snapshot_files(
+    root: Path, paths: list[str] | None, *, max_files: int = _SNAPSHOT_LIST_MAX_FILES, timeout_s: float = _SNAPSHOT_LIST_TIMEOUT_S,
+) -> set[str]:
+    """Enumerate visible regular files without hashing (used when no baseline snapshot exists)."""
+    paths = paths or None
+    found: set[str] = set()
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
+    try:
+        root_resolved = root.resolve()
+    except OSError:
+        return found
+
+    def consider(rel: str, full: Path) -> bool:
+        if time.monotonic() > deadline or len(found) >= max_files:
+            return False
+        if rel.split("/", 1)[0] in _SKIP_DIRS or not _visible(rel, paths) or _is_link_fail_closed(full):
+            return True
+        try:
+            if not stat.S_ISREG(os.lstat(full).st_mode):
+                return True
+            full.resolve().relative_to(root_resolved)
+        except (OSError, ValueError):
+            return True
+        found.add(rel)
+        return True
+
+    def walk_from(start: Path) -> None:
+        try:
+            start.resolve().relative_to(root_resolved)
+        except (OSError, ValueError):
+            return
+        for dirpath, dirnames, filenames in os.walk(start, followlinks=False):
+            if time.monotonic() > deadline or len(found) >= max_files:
+                return
+            dp = Path(dirpath)
+            try:
+                rel_dir = "" if dp == root else dp.relative_to(root).as_posix()
+            except ValueError:
+                continue
+            dirnames[:] = [
+                d for d in sorted(dirnames)
+                if d not in _SKIP_DIRS and d.lower() not in _SKIP_DIRS_LOWER and not _is_link_fail_closed(dp / d)
+                and (paths is None or _dir_could_match_paths(d if not rel_dir else f"{rel_dir}/{d}", paths))
+            ]
+            for fname in sorted(filenames):
+                if not consider((dp / fname).relative_to(root).as_posix(), dp / fname):
+                    return
+
+    concrete = paths is not None and bool(paths) and all(not _p4_is_glob_path(p) for p in paths)
+    if concrete and paths is not None:
+        for raw in paths:
+            raw_text = str(raw).strip().replace("\\", "/")
+            if raw_text.startswith("/") or (len(raw_text) >= 2 and raw_text[1] == ":"):
+                continue
+            rel = _normalize_target_path(raw).rstrip("/")
+            parts = rel.split("/") if rel else []
+            if not rel or any(part in ("", ".", "..") for part in parts):
+                continue
+            full = root.joinpath(*parts)
+            try:
+                full.resolve().relative_to(root_resolved)
+            except (OSError, ValueError):
+                continue
+            cur, blocked = root, False
+            for part in parts:
+                cur = cur / part
+                if _is_link_fail_closed(cur):
+                    blocked = True
+                    break
+            if blocked or _is_link_fail_closed(full):
+                continue
+            try:
+                mode = os.lstat(full).st_mode
+            except OSError:
+                continue
+            if stat.S_ISDIR(mode):
+                walk_from(full)
+            elif stat.S_ISREG(mode):
+                consider(rel, full)
+        return found
+    walk_from(root)
+    return found
+
+
 def _workspace_diff_snapshot(project_root: Path, baseline: Path | None, paths: list[str] | None) -> tuple[str, set[str]]:
     import difflib
 
-    current = {k: v for k, v in snapshot_directory_hashes(project_root).items() if _visible(k, paths) and k.split("/", 1)[0] not in _SKIP_DIRS}
+    paths = paths or None
     if baseline is None or not baseline.is_dir():
-        listing = "\n".join(f"diff --git a/{rel} b/{rel}\n# workspace file: {rel}" for rel in sorted(current))
-        return listing, set(current)
-    before = {k: v for k, v in snapshot_directory_hashes(baseline).items() if _visible(k, paths) and k.split("/", 1)[0] not in _SKIP_DIRS}
+        current_names = _list_visible_snapshot_files(project_root, paths)
+        listing = "\n".join(f"diff --git a/{rel} b/{rel}\n# workspace file: {rel}" for rel in sorted(current_names))
+        return listing, set(current_names)
+    current = {k: v for k, v in snapshot_directory_hashes(project_root, paths=paths).items() if _visible(k, paths) and k.split("/", 1)[0] not in _SKIP_DIRS}
+    before = {k: v for k, v in snapshot_directory_hashes(baseline, paths=paths).items() if _visible(k, paths) and k.split("/", 1)[0] not in _SKIP_DIRS}
     sections: list[str] = []
     files: set[str] = set()
     budget = _MAX_DIFF_CHARS
@@ -1063,33 +1502,99 @@ def _safe_walk_context_files(
     root_resolved: Path,
     *,
     max_files: int = _MAX_CONTEXT_SCAN_FILES,
+    max_entries: int = _CONTEXT_WALK_MAX_ENTRIES,
+    timeout_s: float = _CONTEXT_WALK_TIMEOUT_S,
+    search_roots: Sequence[str] | None = None,
     state: dict[str, bool] | None = None,
 ) -> list[str]:
     """Walk `root` safely without following symlinks/junctions, skipping ignored dirs & secrets."""
     found: list[str] = []
+    seen: set[str] = set()
     if not root.is_dir():
         return found
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-        dp = Path(dirpath)
-        dirnames[:] = [d for d in sorted(dirnames) if not _is_ignored_or_secret_parts((d,)) and not _is_link_fail_closed(dp / d)]
-        for fname in sorted(filenames):
-            full = dp / fname
-            if is_secret_filename(fname) or _is_link_fail_closed(full):
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
+    entries = 0
+
+    def mark_truncated() -> list[str]:
+        if state is not None:
+            state["truncated"] = True
+        return sorted(found)
+
+    starts: list[Path] = []
+    if search_roots is not None:
+        for raw in search_roots:
+            rel = str(raw).replace("\\", "/").strip("/")
+            if not rel or rel == ".":
+                starts.append(root)
                 continue
+            if _is_ignored_or_secret_parts(rel.split("/")):
+                continue
+            cand = root.joinpath(*rel.split("/"))
             try:
-                if not stat.S_ISREG(os.lstat(full).st_mode):
-                    continue
-                full.resolve().relative_to(root_resolved)
-                rel = full.relative_to(root).as_posix()
+                if cand.is_dir() and not _is_link_fail_closed(cand):
+                    cand.resolve().relative_to(root_resolved)
+                    starts.append(cand)
             except (OSError, ValueError):
                 continue
-            if not _is_ignored_or_secret_parts(rel.split("/")):
+    else:
+        starts.append(root)
+
+    for start in starts:
+        for dirpath, dirnames, filenames in os.walk(start, followlinks=False):
+            if time.monotonic() > deadline or entries >= max_entries:
+                return mark_truncated()
+            dp = Path(dirpath)
+            kept = [d for d in sorted(dirnames) if not _is_ignored_or_secret_parts((d,)) and not _is_link_fail_closed(dp / d)]
+            entries += len(dirnames) + len(filenames)
+            dirnames[:] = kept
+            if entries > max_entries:
+                return mark_truncated()
+            for fname in sorted(filenames):
+                if time.monotonic() > deadline:
+                    return mark_truncated()
+                full = dp / fname
+                if is_secret_filename(fname) or _is_link_fail_closed(full):
+                    continue
+                try:
+                    if not stat.S_ISREG(os.lstat(full).st_mode):
+                        continue
+                    full.resolve().relative_to(root_resolved)
+                    rel = full.relative_to(root).as_posix()
+                except (OSError, ValueError):
+                    continue
+                if rel in seen or _is_ignored_or_secret_parts(rel.split("/")):
+                    continue
                 if len(found) >= max_files:
-                    if state is not None:
-                        state["truncated"] = True
-                    return sorted(found)
+                    return mark_truncated()
+                seen.add(rel)
                 found.append(rel)
     return sorted(found)
+
+
+def _context_search_roots(root: Path, modified_files: Sequence[str]) -> list[str]:
+    roots: set[str] = set()
+
+    def add_if_dir(rel: str) -> None:
+        cand = root.joinpath(*rel.split("/"))
+        try:
+            if cand.is_dir() and not _is_link_fail_closed(cand):
+                roots.add(rel)
+        except OSError:
+            return
+
+    for rel in modified_files:
+        parts = [p for p in rel.replace("\\", "/").split("/") if p and p != "."]
+        if len(parts) <= 1:
+            continue
+        parent = "/".join(parts[:-1])
+        roots.add(parent)
+        add_if_dir(f"{parent}/tests")
+        top_tests = f"{parts[0]}/tests"
+        if top_tests != f"{parent}/tests":
+            add_if_dir(top_tests)
+    for name in ("tests", "test"):
+        add_if_dir(name)
+    return sorted(roots)
 
 
 def _read_context_text_safe(
@@ -1671,10 +2176,19 @@ def _build_self_contained_context(
     )
     if include_callers_and_tests and (modified_symbols or has_stems):
         list_state: dict[str, bool] = {"truncated": False}
-        safe_files = (
-            _list_context_files_git(context_root, git_ref, state=list_state)
-            if git_ref else _safe_walk_context_files(context_root, root_resolved, state=list_state)
-        )
+        if git_ref:
+            safe_files = _list_context_files_git(context_root, git_ref, state=list_state)
+        else:
+            search_roots: list[str] | None = None
+            try:
+                if detect_p4_workspace(context_root).is_p4:
+                    search_roots = _context_search_roots(context_root, modified_files)
+            except (OSError, subprocess.SubprocessError):
+                search_roots = None
+            safe_files = _safe_walk_context_files(
+                context_root, root_resolved, state=list_state, timeout_s=_CONTEXT_WALK_TIMEOUT_S,
+                search_roots=search_roots,
+            )
         truncated = truncated or list_state.get("truncated", False)
         callers, callers_truncated = _scan_context_reverse_callers(
             context_root, root_resolved, modified_symbols, safe_files, git_ref=git_ref,
@@ -2238,7 +2752,11 @@ def build_blind_review_pack(
             diff_text, ws_files = _workspace_diff_git(toplevel, review_paths, "HEAD")
         else:
             context_root = project_root
-            diff_text, ws_files = _workspace_diff_snapshot(project_root, run_dir / "baseline_snapshot", review_paths)
+            p4_info = detect_p4_workspace(project_root)
+            if p4_info.is_p4:
+                diff_text, ws_files = _workspace_diff_p4(project_root, review_paths, info=p4_info)
+            else:
+                diff_text, ws_files = _workspace_diff_snapshot(project_root, run_dir / "baseline_snapshot", review_paths)
         diff_files.update(ws_files)
         selected_tasks = [
             t for t in tasks

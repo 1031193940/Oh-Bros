@@ -3371,8 +3371,8 @@ def verify_native_write_submission(task_row: dict, run_row: dict, brief: TaskBri
                               "--", *sorted(claimed_paths))
                 dirty = {p[3:].decode("utf-8", "surrogateescape") for p in status.split(b"\0") if p}
             else:
-                main_hashes = snapshot_directory_hashes(project)
-                original = snapshot_directory_hashes(run_dir / "baseline_snapshot")
+                main_hashes = snapshot_directory_hashes(project, paths=sorted(claimed_paths))
+                original = snapshot_directory_hashes(run_dir / "baseline_snapshot", paths=sorted(claimed_paths))
                 dirty = {p for p in claimed_paths if main_hashes.get(p) != original.get(p)}
             if dirty:
                 if not claimed_paths.issubset(dirty):

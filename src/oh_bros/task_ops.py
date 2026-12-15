@@ -57,6 +57,7 @@ from oh_bros.workspace.integrator import IntegrationOutcome, _evaluate_release_g
 from oh_bros.workspace.isolation import (
     WorkspaceSnapshotError, _run_git, detect_git_repo, is_reparse_or_symlink, preflight_snapshot_budget,
 )
+from oh_bros.workspace.perforce import detect_p4_repo
 from oh_bros.workspace.project_contract import ProjectContract, load_project_contract
 from oh_bros.workspace.scope_lock import normalize_pattern, path_matches_any, scopes_overlap
 
@@ -1007,6 +1008,14 @@ _CONTRACT_CACHE_MAX_ENTRIES = 64
 _contract_cache_lock = threading.Lock()
 _contract_cache: dict[tuple[int, str, str], tuple[float, ProjectContract]] = {}
 
+_P4_REPO_CACHE_TTL_S = 3.0
+_P4_REPO_CACHE_MAX_ENTRIES = 64
+_p4_repo_cache_lock = threading.Lock()
+_p4_repo_cache: dict[
+    tuple[int, str, str], tuple[float, tuple[bool, Path | None, str | None]]
+] = {}
+_P4_ENV_KEYS = ("P4CLIENT", "P4PORT", "P4CONFIG", "P4USER", "P4CHARSET", "P4IGNORE")
+
 
 def _git_head_stamp(project_root: Path) -> str | None:
     """Cheap HEAD identity: `.git/HEAD` stat plus its `ref: ...` file stat for normal repos.
@@ -1092,10 +1101,62 @@ def _load_project_contract_cached(
     return value.model_copy(deep=True)
 
 
+def _p4_config_stamp(project_root: Path) -> str:
+    """Cheap identity for P4 env + nearby `.p4config` files; any change busts the 3s cache."""
+    parts = [f"{key}={os.environ.get(key, '')}" for key in _P4_ENV_KEYS]
+    names = [".p4config", "p4config.txt", ".p4ignore", ".p4settings"]
+    cfg = (os.environ.get("P4CONFIG") or "").strip()
+    if cfg and cfg not in names:
+        names.append(cfg)
+    try:
+        cur = Path(os.path.abspath(str(project_root)))
+    except OSError:
+        cur = project_root
+    seen: set[str] = set()
+    for _ in range(8):
+        key = os.path.normcase(str(cur))
+        if key in seen:
+            break
+        seen.add(key)
+        for name in names:
+            try:
+                st = os.stat(cur / name)
+            except OSError:
+                parts.append(f"{key}/{name}=absent")
+            else:
+                parts.append(f"{key}/{name}={st.st_mtime_ns}:{st.st_size}")
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    return "|".join(parts)
+
+
+def _detect_p4_repo_cached(
+    project_root: Path, *, detect: Callable[[Path], tuple[bool, Path | None, str | None]] = detect_p4_repo,
+) -> tuple[bool, Path | None, str | None]:
+    """3s TTL wrapper around `detect_p4_repo`, invalidated by `.p4config` / P4 env changes."""
+    norm_root = str(_unresolved_abs(project_root))
+    key = (id(detect), norm_root, _p4_config_stamp(project_root))
+    now = time.monotonic()
+    with _p4_repo_cache_lock:
+        hit = _p4_repo_cache.get(key)
+        if hit is not None and 0 <= now - hit[0] < _P4_REPO_CACHE_TTL_S:
+            return hit[1]
+    value = detect(project_root)
+    with _p4_repo_cache_lock:
+        if len(_p4_repo_cache) >= _P4_REPO_CACHE_MAX_ENTRIES:
+            _p4_repo_cache.clear()
+        _p4_repo_cache[key] = (now, value)
+    return value
+
+
 def _clear_prepare_caches() -> None:
     """Drop the short-lived prepare caches (tests and explicit invalidation hooks)."""
     with _git_repo_cache_lock:
         _git_repo_cache.clear()
+    with _p4_repo_cache_lock:
+        _p4_repo_cache.clear()
     with _contract_cache_lock:
         _contract_cache.clear()
 
@@ -1288,6 +1349,7 @@ def _discover(ledger: Ledger, paths: OhBrosPaths) -> list[AgentRecord]:
 class PrepareServices:
     """Entry-specific caches, targeted review packaging and dispatch receipt formatting."""
     detect_git: Callable[[Path], tuple[bool, Path | None, str | None]] = detect_git_repo
+    detect_p4: Callable[[Path], tuple[bool, Path | None, str | None]] = detect_p4_repo
     contract: Callable[[Path], ProjectContract] = load_project_contract
     discover: Callable[[Ledger, OhBrosPaths], list[AgentRecord]] = _discover
     review: Callable[..., str | tuple[TaskBrief, dict[str, Any]]] | None = None
@@ -1324,6 +1386,12 @@ def prepare_task_operation(
     except (OSError, RuntimeError, ValueError) as exc:
         return _err(f"Invalid project_root: {exc}")
     is_git, git_toplevel, base_commit = (False, None, None) if existing else services.detect_git(proj)
+    is_p4 = False
+    if existing is None and not is_git:
+        try:
+            is_p4, _, _ = services.detect_p4(proj)
+        except Exception:
+            is_p4 = False
 
     blind_pack_ref: str | None = None
 
@@ -1519,7 +1587,14 @@ def prepare_task_operation(
     else:
         snap_is_git, snap_base = is_git, base_commit
 
-    if not (snap_is_git and snap_base) and access_enum == AccessMode.WRITE:
+    skip_snapshot_preflight = bool(
+        role_enum == TaskRole.VERIFY_REVIEW and review_target == "workspace_diff"
+    ) or bool(is_p4 and review_target == "workspace_diff")
+    if (
+        not skip_snapshot_preflight
+        and not (snap_is_git and snap_base)
+        and access_enum == AccessMode.WRITE
+    ):
         snap_contract = services.contract(contract_root)
         has_baseline = (paths.runs_dir / run_id / "baseline_snapshot").is_dir()
         wt_copies = 1 if chosen.agent_id == "native:self" else 2
