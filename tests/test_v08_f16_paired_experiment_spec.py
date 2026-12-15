@@ -114,6 +114,33 @@ def test_code_requires_exact_full_proof_independent_reviews_and_real_apply(secti
     assert not bench.evaluate_delivery_unit_success(attempt)
 
 
+_PAIRED_LEDGER = """
+import json, sqlite3
+from oh_bros.contracts import TaskBrief
+from oh_bros.paths import resolve_paths
+from oh_bros.storage.sqlite_ledger import Ledger
+from oh_bros.workspace.integrator import collect_release_gate_evidence
+p = resolve_paths()
+db = Ledger(p.db_path)
+rid = "paired-control"
+"""
+
+_SEED_PAIRED_PROOF = """
+run = db.get_run(rid)
+e = collect_release_gate_evidence(run, p.runs_dir / rid, db)
+db.record_integration_verification(rid, integration_state_id=e["state_id"], spec_digest=e["spec_digest"],
+                                   checks=[], passed=True)
+review, _ = db.prepare_task(run_id=rid, request_id="review", project_root=run["project_root"],
+    brief=TaskBrief(goal="review", role="verify_review", review_target="integration"),
+    family="reviewer", agent_id="reviewer", model=None, effort=None)
+observed = {"family":"reviewer", "review_target":"integration", "integration_state_id":e["state_id"],
+            "spec_digest":e["spec_digest"], "review_policy_digest":e["review_policy_digest"], "review_verdict":"pass"}
+with sqlite3.connect(p.db_path) as conn:
+    conn.execute("UPDATE tasks SET state='succeeded',result_json=? WHERE task_id=?",
+                 (json.dumps({"observed":observed}), review["task_id"]))
+"""
+
+
 def test_real_failed_gate_exports_and_mark_applied_keep_cost_and_time(tmp_path, inputs):
     arm = bench.create_isolated_arm_workspace(tmp_path / "arms", "p", "a", *inputs)
     child = arm.run([sys.executable, "-c", "from oh_bros.bench import _paired_control_driver; _paired_control_driver()"],
@@ -126,12 +153,15 @@ def test_real_failed_gate_exports_and_mark_applied_keep_cost_and_time(tmp_path, 
     assert not blocked["ok"] and blocked["release_gate"]["allowed"] is False
     assert all("apply" not in r["release_gate"]["allowed_modes"] for r in (branch, patch))
     arm.run(["git", "merge", "--ff-only", branch["branch"]]).check_returncode()
-    mark = arm.run([sys.executable, "-c", """
-import json
+    mark = arm.run([sys.executable, "-c", _PAIRED_LEDGER + """
 from oh_bros.workspace.integrator import apply_run_to_main
-from oh_bros.storage.sqlite_ledger import Ledger
-from oh_bros.paths import resolve_paths
-print(json.dumps(apply_run_to_main("paired-control", ledger=Ledger(resolve_paths().db_path), mark_applied=True)))
+reason = "paired experiment manual override"
+for override in ("", reason):
+    denied = apply_run_to_main(rid, ledger=db, mark_applied=True, override_reason=override)
+    assert not denied["ok"] and denied["error"] == "release_gate_blocked", denied
+    assert "missing_integration_verification" in denied["reasons"]
+""" + _SEED_PAIRED_PROOF + """
+print(json.dumps(apply_run_to_main(rid, ledger=db, mark_applied=True, override_reason=reason)))
 """])
     assert mark.returncode == 0, mark.stderr
     receipt = json.loads(mark.stdout)
@@ -157,28 +187,8 @@ def test_observer_counts_real_gated_apply_once(tmp_path_factory, inputs):
     assert not (arm.repo / "control.txt").exists()
     # Seed verification and a distinct, target-bound review in the ledger. The production gate
     # collects these records and the real apply transaction moves and checks the destination HEAD.
-    child = arm.run([sys.executable, "-c", """
-import json, sqlite3
+    child = arm.run([sys.executable, "-c", _PAIRED_LEDGER + _SEED_PAIRED_PROOF + """
 from oh_bros.bench import observe_paired_apply
-from oh_bros.contracts import TaskBrief
-from oh_bros.paths import resolve_paths
-from oh_bros.storage.sqlite_ledger import Ledger
-from oh_bros.workspace.integrator import collect_release_gate_evidence
-p = resolve_paths()
-db = Ledger(p.db_path)
-rid = "paired-control"
-run = db.get_run(rid)
-e = collect_release_gate_evidence(run, p.runs_dir / rid, db)
-db.record_integration_verification(rid, integration_state_id=e["state_id"], spec_digest=e["spec_digest"],
-                                   checks=[], passed=True)
-review, _ = db.prepare_task(run_id=rid, request_id="review", project_root=run["project_root"],
-    brief=TaskBrief(goal="review", role="verify_review", review_target="integration"),
-    family="reviewer", agent_id="reviewer", model=None, effort=None)
-observed = {"family":"reviewer", "review_target":"integration", "integration_state_id":e["state_id"],
-            "spec_digest":e["spec_digest"], "review_policy_digest":e["review_policy_digest"], "review_verdict":"pass"}
-with sqlite3.connect(p.db_path) as conn:
-    conn.execute("UPDATE tasks SET state='succeeded',result_json=? WHERE task_id=?",
-                 (json.dumps({"observed":observed}), review["task_id"]))
 print(json.dumps([observe_paired_apply(rid, "u", ledger=db, paths=p) for _ in range(2)]))
 """])
     assert child.returncode == 0, child.stderr

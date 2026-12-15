@@ -120,7 +120,7 @@ from oh_bros.storage.artifacts import write_text_atomic
 from oh_bros.workspace.hydrate import is_path_within, remove_entry, resolve_inside
 from oh_bros.workspace.isolation import _run_git, is_reparse_or_symlink
 from oh_bros.workspace.project_contract import ProjectContract
-from oh_bros.workspace.scope_lock import path_matches_pattern, scopes_overlap
+from oh_bros.workspace.scope_lock import path_matches_any, path_matches_pattern, scopes_overlap
 
 _IS_WINDOWS = os.name == "nt"
 # Never walked when collecting frozen files / looking for additions (tooling + caches, any depth).
@@ -361,13 +361,43 @@ def _walk_files(root: Path, *, include_links: bool = False) -> list[str]:
     return files
 
 
-def _collect_matching_files(root: Path, patterns: list[str], *, include_links: bool = False) -> list[str]:
+def _update_patterns(updates: Sequence[str] | None) -> list[str]:
+    # Empty scope patterns mean the entire repository to the scope matcher.
+    return [clean for p in updates or () if (clean := _clean_pattern(p))]
+
+
+def _fully_allowed(pattern: str, allowed: list[str]) -> bool:
+    """A glob matching the spelling of another glob need not cover all its files."""
+    if not allowed:
+        return False
+    clean = _clean_pattern(pattern)
+    if any(c in clean for c in "*?["):
+        return any(_fold(clean) == _fold(p) for p in allowed)
+    return path_matches_any(clean, allowed)
+
+
+def find_frozen_scope_conflicts(
+    write_scope: Sequence[str], frozen_paths: Sequence[str], allowed_updates: Sequence[str] | None = None,
+) -> list[str]:
+    """Return conflicting write entries, retaining broad scopes with partially allowed overlaps."""
+    allowed = _update_patterns(allowed_updates)
+    frozen = [p for p in frozen_paths if p.strip() and not _fully_allowed(p, allowed)]
+    if not frozen:
+        return []
+    return [p for p in dict.fromkeys(write_scope) if not _fully_allowed(p, allowed) and scopes_overlap([p], frozen)]
+
+
+def _collect_matching_files(
+    root: Path, patterns: list[str], *, include_links: bool = False, exclude_patterns: Sequence[str] | None = None,
+) -> list[str]:
     if not patterns or not root.exists():
         return []
+    excluded = _update_patterns(exclude_patterns)
     matched = {
         rel
         for rel in _walk_files(root, include_links=include_links)
         if any(_pattern_matches(rel, pat) for pat in patterns)
+        and (not path_matches_any(rel, excluded) or (include_links and is_reparse_or_symlink(root / rel)))
     }
     return sorted(matched)
 
@@ -415,6 +445,9 @@ def _load_manifest(freeze_dir: Path | None) -> dict[str, Any] | None:
         return None
     if not isinstance(data.get("patterns", []), list):
         return None
+    excluded = data.get("exclude_patterns", [])
+    if not isinstance(excluded, list) or not all(isinstance(p, str) for p in excluded):
+        return None
     data.setdefault("patterns", [])
     return data
 
@@ -440,6 +473,7 @@ def resolve_freeze_dir(
     *,
     base_commit: str | None = None,
     frozen_paths: list[str] | None = None,
+    allow_frozen_path_updates: Sequence[str] | None = None,
 ) -> Path | None:
     """Resolve the freeze directory for a run; `None` when no frozen paths were requested.
 
@@ -450,9 +484,13 @@ def resolve_freeze_dir(
     if not sorted_pats:
         return None
     base_root = run_dir / "frozen_tests"
-    if not base_commit:
+    excluded = sorted(set(_update_patterns(allow_frozen_path_updates)))
+    if not base_commit and not excluded:
         return base_root
-    material = base_commit + "\0" + "\0".join(sorted_pats)
+    material = (base_commit or "") + "\0" + "\0".join(sorted_pats)
+    if excluded:
+        # Never narrow another task's snapshot, including the shared non-Git manifest.
+        material += "\0\0" + "\0".join(excluded)
     digest = hashlib.sha256(material.encode("utf-8")).hexdigest()[:16]
     return base_root / digest
 
@@ -463,15 +501,18 @@ def freeze_test_paths(
     run_dir: Path,
     frozen_paths: list[str],
     base_commit: str | None = None,
+    allow_frozen_path_updates: Sequence[str] | None = None,
 ) -> Path | None:
     """Snapshot all `frozen_paths` before worker execution into `resolve_freeze_dir(...)`.
 
-    Idempotent per freeze dir; a later task that requests patterns not yet covered extends the manifest (files
-    already frozen keep their original snapshot).
+    Idempotent per freeze dir. Later tasks may extend the shared non-Git snapshot.
+    An explicit update list gets a separate snapshot so exclusions never leak to other tasks.
     """
     if not frozen_paths:
         return None
-    freeze_dir = resolve_freeze_dir(run_dir, base_commit=base_commit, frozen_paths=frozen_paths)
+    excluded = _update_patterns(allow_frozen_path_updates)
+    freeze_dir = resolve_freeze_dir(run_dir, base_commit=base_commit, frozen_paths=frozen_paths,
+                                    allow_frozen_path_updates=excluded)
     assert freeze_dir is not None
     manifest_file = freeze_dir / "manifest.json"
     files_dir = freeze_dir / "files"
@@ -483,24 +524,28 @@ def freeze_test_paths(
         if not missing:
             return freeze_dir
         hashes: dict[str, str] = dict(manifest["files"])
-        new_rels = [rel for rel in _collect_matching_files(source_root, missing) if rel not in hashes]
+        new_rels = [rel for rel in _collect_matching_files(source_root, missing, exclude_patterns=excluded)
+                    if rel not in hashes]
         _snapshot_files(source_root, files_dir, new_rels, hashes)
         write_text_atomic(
             manifest_file,
-            json.dumps({"patterns": known + missing, "files": hashes}, indent=2, ensure_ascii=False),
+            json.dumps({**manifest, "patterns": known + missing, "files": hashes}, indent=2, ensure_ascii=False),
         )
         return freeze_dir
 
-    files = _collect_matching_files(source_root, frozen_paths)
-    if not files:
+    files = _collect_matching_files(source_root, frozen_paths, exclude_patterns=excluded)
+    if not files and not excluded:
         return None
     hashes = {}
     _snapshot_files(source_root, files_dir, files, hashes)
-    if not hashes:
+    if not hashes and not excluded:
         return None
+    snapshot: dict[str, Any] = {"patterns": list(frozen_paths), "files": hashes}
+    if excluded:
+        snapshot["exclude_patterns"] = excluded
     write_text_atomic(
         manifest_file,
-        json.dumps({"patterns": list(frozen_paths), "files": hashes}, indent=2, ensure_ascii=False),
+        json.dumps(snapshot, indent=2, ensure_ascii=False),
     )
     return freeze_dir
 
@@ -517,7 +562,9 @@ class _FrozenInspection:
     added_harness: list[str] = field(default_factory=list)  # tampering
 
 
-def _inspect_frozen_tree(work_dir: Path, freeze_dir: Path | None) -> _FrozenInspection:
+def _inspect_frozen_tree(
+    work_dir: Path, freeze_dir: Path | None, *, allow_frozen_path_updates: Sequence[str] | None = None,
+) -> _FrozenInspection:
     manifest = _load_manifest(freeze_dir)
     # An explicitly supplied freeze directory that EXISTS but has no readable/valid manifest cannot
     # be verified: silently skipping frozen checks would let tampered tests run unopposed.  An
@@ -528,9 +575,13 @@ def _inspect_frozen_tree(work_dir: Path, freeze_dir: Path | None) -> _FrozenInsp
     if manifest is None or freeze_dir is None:
         return insp
     frozen_hashes: dict[str, str] = manifest["files"]
+    excluded = _update_patterns(allow_frozen_path_updates)
     files_dir = freeze_dir / "files"
     for rel, orig_hash in sorted(frozen_hashes.items()):
         cur = resolve_inside(work_dir, rel)
+        if (path_matches_any(rel, excluded) and cur is not None
+                and (not os.path.lexists(cur) or (not is_reparse_or_symlink(cur) and cur.is_file()))):
+            continue
         if cur is None or not os.path.lexists(cur) or is_reparse_or_symlink(cur) or not cur.is_file():
             if cur is not None and os.path.lexists(cur):
                 insp.changed.append(rel)  # replaced by a link or a directory
@@ -549,7 +600,9 @@ def _inspect_frozen_tree(work_dir: Path, freeze_dir: Path | None) -> _FrozenInsp
             insp.modified.append(rel)
 
     patterns = [str(p) for p in manifest.get("patterns", [])]
-    for rel in _collect_matching_files(work_dir, patterns, include_links=True):
+    # Entries explicitly left out of a scoped snapshot must not be hidden as additions.
+    excluded.extend(manifest.get("exclude_patterns", []))
+    for rel in _collect_matching_files(work_dir, patterns, include_links=True, exclude_patterns=excluded):
         if rel in frozen_hashes or _is_generated_artifact(rel):
             continue
         insp.added.append(rel)
@@ -559,9 +612,11 @@ def _inspect_frozen_tree(work_dir: Path, freeze_dir: Path | None) -> _FrozenInsp
     return insp
 
 
-def detect_test_tampering(*, work_dir: Path, freeze_dir: Path | None) -> list[str]:
+def detect_test_tampering(
+    *, work_dir: Path, freeze_dir: Path | None, allow_frozen_path_updates: Sequence[str] | None = None,
+) -> list[str]:
     """Compare current `work_dir` files against frozen pre-dispatch hashes (see module docstring)."""
-    insp = _inspect_frozen_tree(work_dir, freeze_dir)
+    insp = _inspect_frozen_tree(work_dir, freeze_dir, allow_frozen_path_updates=allow_frozen_path_updates)
     if insp.manifest_missing:
         return ["<frozen-snapshot-missing>"]
     return sorted(
@@ -1114,12 +1169,14 @@ def merge_effective_checks(
     *,
     scope_paths: list[str] | None = None,
     include_project_checks: bool = True,
+    allow_frozen_path_updates: Sequence[str] | None = None,
 ) -> tuple[list[AcceptanceCriterion], list[str]]:
     """Merge brief checks with project `frozen_checks` and overlapping `path_gates`.
 
     Identical IDs deduplicate ONLY when stripped `cmd` and resolved `CheckMode` match (unioning
     `frozen_paths`) and any explicit non-None `kind` values agree. Any same-ID command/empty-command,
     resolved-mode or `kind` conflict raises `ValueError(f"project_check_id_conflict: {id}")`.
+    Pass the same updates to freeze_test_paths or verify_with_frozen_overlay for partial glob exclusions.
     """
     if not include_project_checks:
         return list(brief_checks), []
@@ -1128,10 +1185,11 @@ def merge_effective_checks(
     seen: dict[str, tuple[int, str, CheckMode, bool]] = {}
     frozen_paths: list[str] = []
     seen_frozen: set[str] = set()
+    allowed = _update_patterns(allow_frozen_path_updates)
 
     def _add_frozen(paths: list[str]) -> None:
         for fp in paths:
-            if fp not in seen_frozen:
+            if fp not in seen_frozen and not _fully_allowed(fp, allowed):
                 seen_frozen.add(fp)
                 frozen_paths.append(fp)
 
@@ -1786,6 +1844,7 @@ def verify_with_frozen_overlay(
     checks: list[AcceptanceCriterion],
     contract: ProjectContract,
     freeze_dir: Path | None = None,
+    allow_frozen_path_updates: Sequence[str] | None = None,
     baseline_map: dict[str, dict[str, object]] | None = None,
     extra_env: dict[str, str] | None = None,
     direct_workspace: bool = False,
@@ -1869,7 +1928,7 @@ def verify_with_frozen_overlay(
         summary.sum_check_s = round(sum(c.duration_s for c in summary.checks), 4)
         return summary
 
-    insp = _inspect_frozen_tree(work_dir, freeze_dir)
+    insp = _inspect_frozen_tree(work_dir, freeze_dir, allow_frozen_path_updates=allow_frozen_path_updates)
     if insp.manifest_missing:
         summary.all_passed = False
         summary.diagnostics.append("Explicit frozen snapshot directory is missing")
