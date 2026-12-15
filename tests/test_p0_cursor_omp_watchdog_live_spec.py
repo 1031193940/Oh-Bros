@@ -153,6 +153,22 @@ def test_review_replay_credits_completed_function_reads_only(tmp_path):
     assert extract_cli_read_files(log) == ["ok.py", "nested.py", "named.py", "legacy.py"]
 
 
+def test_review_replay_envelope_iserror_beats_inner_success(tmp_path):
+    rows = [
+        {"type": "tool_call", "subtype": "completed", "call_id": "fn-fail", "tool_call": {
+            "isError": True,
+            "function": {"name": "read_file", "args": {"path": "a.py"}, "result": {"success": True}},
+        }},
+        {"type": "tool_call", "subtype": "completed", "call_id": "legacy-fail", "tool_call": {
+            "isError": True,
+            "readToolCall": {"args": {"path": "b.py"}, "result": {"success": True}},
+        }},
+    ]
+    log = tmp_path / "events.ndjson"
+    log.write_text("\n".join(json.dumps(row) for row in rows), encoding="utf-8")
+    assert extract_cli_read_files(log) == []
+
+
 def test_omp_message_update_thinking_and_text_delta():
     adapter = OmpAdapter()
     thinking = adapter.parse_event_line(json.dumps({

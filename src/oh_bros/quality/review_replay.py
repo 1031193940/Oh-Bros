@@ -343,6 +343,30 @@ def _has_failure_indicator(node: Mapping[str, Any]) -> bool:
     return False
 
 
+def _cursor_envelope_failed(
+    node: Mapping[str, Any],
+    cursor_call: Mapping[str, Any],
+    extra: Sequence[Any] = (),
+) -> bool:
+    """Failure on any envelope container wins over an inner `result.success=True`."""
+    if _has_failure_indicator(node) or _has_failure_indicator(cursor_call):
+        return True
+    function = cursor_call.get("function")
+    seen: set[int] = set()
+    while isinstance(function, Mapping):
+        ident = id(function)
+        if ident in seen:
+            break
+        seen.add(ident)
+        if _has_failure_indicator(function):
+            return True
+        function = function.get("function")
+    for item in extra:
+        if isinstance(item, Mapping) and _has_failure_indicator(item):
+            return True
+    return False
+
+
 def _node_phase(node: Mapping[str, Any], inherited_phase: str) -> str:
     session_update = str(node.get("sessionUpdate") or "").strip().casefold()
     if session_update == "tool_call":
@@ -433,10 +457,14 @@ def _collect_read_paths(
     cursor_call = node.get("tool_call")
     if node.get("type") == "tool_call" and isinstance(cursor_call, Mapping) and "readToolCall" in cursor_call:
         read = cursor_call["readToolCall"]
-        if node.get("subtype") == "completed" and not failed and isinstance(read, Mapping):
-            args, result = read.get("args"), read.get("result")
+        result = read.get("result") if isinstance(read, Mapping) else None
+        if inherited_failed or _cursor_envelope_failed(node, cursor_call, (read, result)):
+            if call_id:
+                pending.pop(call_id, None)
+            return
+        if node.get("subtype") == "completed" and isinstance(read, Mapping):
+            args = read.get("args")
             if (isinstance(args, Mapping) and isinstance(result, Mapping)
-                    and not _has_failure_indicator(read) and not _has_failure_indicator(result)
                     and status not in _PENDING_STATUSES
                     and (isinstance(result.get("success"), Mapping) or result.get("success") is True)):
                 path = args.get("path")
@@ -448,17 +476,20 @@ def _collect_read_paths(
     function_payload = _cursor_function_payload(cursor_call) if (
         node.get("type") == "tool_call" and isinstance(cursor_call, Mapping)
     ) else None
-    if function_payload is not None:
+    if function_payload is not None and isinstance(cursor_call, Mapping):
+        result = function_payload.get("result")
+        if inherited_failed or _cursor_envelope_failed(node, cursor_call, (function_payload, result)):
+            if call_id:
+                pending.pop(call_id, None)
+            return
         name = str(
             function_payload.get("name") or function_payload.get("tool_name") or function_payload.get("toolName") or ""
         ).strip().casefold()
-        if name in {"read", "read_file", "view_file"} and node.get("subtype") == "completed" and not failed:
+        if name in {"read", "read_file", "view_file"} and node.get("subtype") == "completed":
             args = function_payload.get("args")
             if not isinstance(args, Mapping):
                 args = _coerce_args(function_payload.get("arguments"))
-            result = function_payload.get("result")
             if (isinstance(args, Mapping) and isinstance(result, Mapping)
-                    and not _has_failure_indicator(function_payload) and not _has_failure_indicator(result)
                     and status not in _PENDING_STATUSES
                     and (isinstance(result.get("success"), Mapping) or result.get("success") is True)):
                 path = args.get("path")

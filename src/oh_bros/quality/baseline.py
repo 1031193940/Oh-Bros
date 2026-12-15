@@ -791,8 +791,16 @@ def tree_fingerprint(root: Path, extra_excludes: Iterable[str] | None = None) ->
     return hasher.hexdigest()[:24]
 
 
-def _p4_have_change_token(baseline_cwd: Path) -> str | None:
-    """O(1) P4 identity: `p4:<client>@<have/change>` without walking the tree."""
+def _positive_p4_change(records: list[dict[str, str]]) -> str | None:
+    for record in records:
+        raw = str(record.get("change") or "").strip()
+        if raw.isdigit() and int(raw) > 0:
+            return raw
+    return None
+
+
+def _p4_have_change_token(baseline_cwd: Path) -> tuple[str, bool] | None:
+    """O(1) P4 identity: `(p4:<client>@<have>, pristine)` or `None` to fall back to a tree fingerprint."""
     try:
         info = detect_p4_workspace(baseline_cwd)
     except (OSError, RuntimeError, ValueError):
@@ -802,20 +810,24 @@ def _p4_have_change_token(baseline_cwd: Path) -> str | None:
     client = (info.client_name or "").strip()
     if not client:
         return None
-    change = ""
     try:
-        changes = _run_p4(baseline_cwd, ["-d", str(baseline_cwd), "-ztag", "changes", "-m1"], timeout=3.0)
-        records = parse_ztag_records(changes.stdout or "")
-        if records:
-            change = str(records[0].get("change") or "").strip()
-        if not change:
-            counter = _run_p4(baseline_cwd, ["-d", str(baseline_cwd), "counter", "change"], timeout=3.0)
-            change = (counter.stdout or "").strip().split()[-1] if (counter.stdout or "").strip() else ""
+        changes = _run_p4(
+            baseline_cwd,
+            ["-ztag", "changes", "-m", "1", f"//{client}/...#have"],
+            timeout=3.0,
+        )
+        if changes.returncode != 0:
+            return None
+        change = _positive_p4_change(parse_ztag_records(changes.stdout or ""))
+        if change is None:
+            return None
+        opened = _run_p4(baseline_cwd, ["-ztag", "opened"], timeout=3.0)
+        if opened.returncode != 0:
+            return None
+        pristine = not parse_ztag_records(opened.stdout or "")
     except (FileNotFoundError, OSError, TimeoutError, ValueError, subprocess.TimeoutExpired):
         return None
-    if not change:
-        change = "0"
-    return f"p4:{client}@{change}"
+    return f"p4:{client}@{change}", pristine
 
 
 def baseline_identity(
@@ -826,9 +838,9 @@ def baseline_identity(
     """`(cache identity, pristine)`. A Git tree is pristine only if HEAD is `base_commit` and its content
     (staged + unstaged, ignoring EOL-only phantoms) is identical to it."""
     if not base_commit:
-        p4_token = _p4_have_change_token(baseline_cwd)
-        if p4_token:
-            return p4_token, True
+        p4_identity = _p4_have_change_token(baseline_cwd)
+        if p4_identity is not None:
+            return p4_identity
         return f"non-git:{tree_fingerprint(baseline_cwd, extra_excludes=extra_excludes)}", True
     head = _run_git(baseline_cwd, ["rev-parse", "HEAD"])
     if head.returncode != 0 or head.stdout.strip() != base_commit:

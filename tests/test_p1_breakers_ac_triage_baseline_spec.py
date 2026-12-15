@@ -255,7 +255,9 @@ def test_p4_baseline_identity_is_constant_time(tmp_path: Path, monkeypatch: pyte
     )
 
     def fake_p4(cwd: Path, args: list[str], *, stdin_text: str | None = None, timeout: float = 10.0):
-        stdout = "... change 42\n... status submitted\n\n" if "changes" in args else "42\n"
+        if "opened" in args:
+            return subprocess.CompletedProcess(["p4", *args], 0, "", "")
+        stdout = "... change 42\n... status submitted\n\n" if "changes" in args else ""
         return subprocess.CompletedProcess(["p4", *args], 0, stdout, "")
 
     monkeypatch.setattr("oh_bros.quality.baseline._run_p4", fake_p4)
@@ -266,6 +268,96 @@ def test_p4_baseline_identity_is_constant_time(tmp_path: Path, monkeypatch: pyte
     monkeypatch.setattr(os, "walk", boom)
     identity, pristine = baseline_identity(root, None)
     assert identity == "p4:demo-client@42"
+    assert pristine is True
+
+
+def _mark_p4_workspace(root: Path, monkeypatch: pytest.MonkeyPatch, client: str = "demo-client") -> None:
+    monkeypatch.setattr(
+        "oh_bros.quality.baseline.detect_p4_workspace",
+        lambda project_root, timeout=3.0: P4WorkspaceInfo(True, root, client),
+    )
+
+
+def _excluded_fingerprint(root: Path) -> str:
+    return f"non-git:{tree_fingerprint(root, extra_excludes=['Assets'])}"
+
+
+@pytest.mark.parametrize("changes_rc, changes_out", [(1, ""), (0, "")])
+def test_p4_changes_failure_falls_back_to_excluded_fingerprint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, changes_rc: int, changes_out: str,
+) -> None:
+    root = tmp_path / "p4ws"
+    (root / "src").mkdir(parents=True)
+    (root / "Assets").mkdir()
+    (root / "src" / "a.txt").write_text("a\n", encoding="utf-8")
+    (root / "Assets" / "big.bin").write_text("one\n", encoding="utf-8")
+    _mark_p4_workspace(root, monkeypatch)
+
+    def fake_p4(cwd: Path, args: list[str], *, stdin_text: str | None = None, timeout: float = 10.0):
+        if "changes" in args:
+            return subprocess.CompletedProcess(["p4", *args], changes_rc, changes_out, "p4 failed")
+        return subprocess.CompletedProcess(["p4", *args], 0, "", "")
+
+    monkeypatch.setattr("oh_bros.quality.baseline._run_p4", fake_p4)
+    identity, pristine = baseline_identity(root, None, extra_excludes=["Assets"])
+    assert identity != "p4:demo-client@0"
+    assert identity == _excluded_fingerprint(root)
+    assert pristine is True
+
+
+def test_p4_have_change_clean_opened_is_pristine(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = tmp_path / "p4ws"
+    root.mkdir()
+    (root / "file.txt").write_text("payload\n", encoding="utf-8")
+    _mark_p4_workspace(root, monkeypatch, client="ws")
+
+    def fake_p4(cwd: Path, args: list[str], *, stdin_text: str | None = None, timeout: float = 10.0):
+        if "opened" in args:
+            return subprocess.CompletedProcess(["p4", *args], 0, "", "")
+        stdout = "... change 17\n... status submitted\n\n" if "changes" in args else ""
+        return subprocess.CompletedProcess(["p4", *args], 0, stdout, "")
+
+    monkeypatch.setattr("oh_bros.quality.baseline._run_p4", fake_p4)
+    assert baseline_identity(root, None) == ("p4:ws@17", True)
+
+
+def test_p4_have_change_opened_file_is_dirty(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = tmp_path / "p4ws"
+    root.mkdir()
+    (root / "file.txt").write_text("payload\n", encoding="utf-8")
+    _mark_p4_workspace(root, monkeypatch, client="ws")
+
+    def fake_p4(cwd: Path, args: list[str], *, stdin_text: str | None = None, timeout: float = 10.0):
+        if "opened" in args:
+            stdout = "... depotFile //ws/file.txt\n... action edit\n\n"
+            return subprocess.CompletedProcess(["p4", *args], 0, stdout, "")
+        stdout = "... change 17\n... status submitted\n\n" if "changes" in args else ""
+        return subprocess.CompletedProcess(["p4", *args], 0, stdout, "")
+
+    monkeypatch.setattr("oh_bros.quality.baseline._run_p4", fake_p4)
+    assert baseline_identity(root, None) == ("p4:ws@17", False)
+
+
+def test_p4_opened_failure_falls_back_to_excluded_fingerprint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = tmp_path / "p4ws"
+    (root / "src").mkdir(parents=True)
+    (root / "Assets").mkdir()
+    (root / "src" / "a.txt").write_text("a\n", encoding="utf-8")
+    (root / "Assets" / "big.bin").write_text("one\n", encoding="utf-8")
+    _mark_p4_workspace(root, monkeypatch)
+
+    def fake_p4(cwd: Path, args: list[str], *, stdin_text: str | None = None, timeout: float = 10.0):
+        if "opened" in args:
+            return subprocess.CompletedProcess(["p4", *args], 1, "", "opened failed")
+        stdout = "... change 17\n... status submitted\n\n" if "changes" in args else ""
+        return subprocess.CompletedProcess(["p4", *args], 0, stdout, "")
+
+    monkeypatch.setattr("oh_bros.quality.baseline._run_p4", fake_p4)
+    identity, pristine = baseline_identity(root, None, extra_excludes=["Assets"])
+    assert identity != "p4:demo-client@0"
+    assert identity == _excluded_fingerprint(root)
     assert pristine is True
 
 
