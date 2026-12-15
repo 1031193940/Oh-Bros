@@ -129,8 +129,9 @@ RETIRED_CASE = "qa/retired file.case" if os.name == "nt" else "qa/retired\tfile.
 @pytest.fixture(params=["git", "snapshot"])
 def changed_workspace(request, tmp_path, monkeypatch):
     # Isolate discovery, excludes, hooks and EOL policy from the invoking developer's Git settings.
+    # Removing GIT_CONFIG_COUNT disables the indexed entries. Restoring empty values loses them on Windows.
     for name in list(os.environ):
-        if name.startswith("GIT_"):
+        if name.startswith("GIT_") and not name.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")):
             monkeypatch.delenv(name)
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
