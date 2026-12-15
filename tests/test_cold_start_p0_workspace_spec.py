@@ -108,6 +108,7 @@ def test_baseline_cache_only_reads_ledger_without_commands_or_git(
             "exit_code": 0,
             "failed_cases": ["tests/test_old.py::test_known"],
             "excerpt": "known preexisting failure",
+            "cache_hit": True,
         }
     }
 
@@ -503,13 +504,17 @@ def test_has_executable_pth_files_fails_closed(tmp_path: Path, monkeypatch: pyte
     except (OSError, NotImplementedError) as exc:
         pytest.skip(f"file symlink unavailable: {exc}")
     assert hydrate._has_executable_pth_files(linked) is True  # link target bytes are never trusted
+
+
+def test_has_executable_pth_files_fails_closed_on_open_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     broken = _fake_python_workspace(tmp_path / "broken")
     put(broken / ".venv/site-packages/plain.pth", "plain/path\n")
+    assert hydrate._has_executable_pth_files(broken) is False
 
     def _boom(_path: object) -> object:
-        raise OSError("stat failed")
+        raise OSError("open failed")
 
-    monkeypatch.setattr(hydrate.os, "stat", _boom)
+    monkeypatch.setattr(hydrate, "_open_regular_pth", _boom)
     assert hydrate._has_executable_pth_files(broken) is True  # ANY OSError must fail closed
 
 

@@ -488,7 +488,7 @@ def _dir_could_match_paths(rel_dir: str, patterns: Sequence[str]) -> bool:
 
 def _win_true_name(path: Path) -> str | None:
     """Return the on-disk leaf name without listing sibling directory entries."""
-    if not IS_WINDOWS:
+    if sys.platform != "win32":
         return path.name
     import ctypes
     from ctypes import wintypes

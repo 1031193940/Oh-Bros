@@ -382,9 +382,8 @@ def test_watchdog_budget_is_not_shrunk_by_pre_spawn_work(
         repo, TaskBrief(goal="Inspect module", access="write", write_scope=["app.py"], timeout_s=240),
     )
     _stub_pack(monkeypatch)
-    offset = [0.0]
-    real_monotonic = time.monotonic
-    monkeypatch.setattr(time, "monotonic", lambda: real_monotonic() + offset[0])
+    clock = [1000.0]
+    monkeypatch.setattr(runner, "time", SimpleNamespace(monotonic=lambda: clock[0], sleep=time.sleep))
     seen: list[float] = []
 
     class _SpyWatchdog(runner.ActivityWatchdog):
@@ -395,7 +394,7 @@ def test_watchdog_budget_is_not_shrunk_by_pre_spawn_work(
     real_prepare = runner.prepare_isolated_workspace
 
     def delayed_prepare(*args: Any, **kwargs: Any) -> Any:
-        offset[0] += 120.0
+        clock[0] += 120.0
         return real_prepare(*args, **kwargs)
 
     monkeypatch.setattr(runner, "prepare_isolated_workspace", delayed_prepare)
@@ -414,9 +413,8 @@ def test_multi_round_watchdog_budget_is_anchored_at_first_execution_round(
     repo = _repo(tmp_path)
     brief = TaskBrief(goal="Resume inspection", timeout_s=240)
     _db, tid = _task(repo, brief, capabilities=["code_read", "code_write", "resume"])
-    offset = [0.0]
-    real_monotonic = time.monotonic
-    monkeypatch.setattr(time, "monotonic", lambda: real_monotonic() + offset[0])
+    clock = [1000.0]
+    monkeypatch.setattr(runner, "time", SimpleNamespace(monotonic=lambda: clock[0], sleep=time.sleep))
     seen: list[float] = []
 
     class _SpyWatchdog(runner.ActivityWatchdog):
@@ -430,8 +428,8 @@ def test_multi_round_watchdog_budget_is_anchored_at_first_execution_round(
 
     def fake_reader(io_state: runner._RoundIOState) -> None:
         # Simulate one long turn per round; the second round is an auto-resume.
-        offset[0] += 50.0
-        now = time.monotonic()
+        clock[0] += 50.0
+        now = clock[0]
         io_state.first_event_ts = io_state.first_protocol_ts = io_state.first_content_ts = now
         io_state.session_id = "sid-resume"
         io_state.tool_use_count = 1
@@ -442,9 +440,7 @@ def test_multi_round_watchdog_budget_is_anchored_at_first_execution_round(
     monkeypatch.setattr(runner, "_run_stdout_reader", fake_reader)
     result = runner.execute_task(tid, paths=resolve_paths())
     assert result.state.value == "succeeded", result.observed.failure_detail
-    assert len(seen) == 2, "the dead-tool hang must trigger exactly one auto-resume round"
-    assert seen[0] == 240.0, "round 0 must start with the full brief budget"
-    assert 180.0 < seen[1] < 240.0, "round 1 must spend from the shared execution budget"
+    assert seen == [240.0, 190.0], "the one auto-resume must spend from the shared execution budget"
 
 
 def test_baseline_filters_modes_and_reports_baseline_seconds(
