@@ -234,17 +234,26 @@ def capture_credential_fingerprint(
 ) -> CredentialFingerprint:
     """Fingerprint bound metadata, or use the adapter's default credential locations."""
     secret = _host_key((paths or resolve_paths()).data_dir)
-    hasher = hmac.new(secret, digestmod="sha256")
+    kind = adapter_kind or agent_id
+
+    def framed(value: bytes) -> bytes:
+        return len(value).to_bytes(8, "big") + value
+
+    def start(identity: str) -> hmac.HMAC:
+        labels = ("oh-bros-credential-v2", identity, channel, kind)
+        return hmac.new(secret, b"".join(framed(label.encode()) for label in labels), digestmod="sha256")
+
+    # Aliases share an identity. Compare v0.9.0's alias-specific digest against the same inputs on upgrade.
+    identity = kind if ":" in channel else agent_id
+    hasher = start(identity)
+    legacy = start(agent_id) if identity != agent_id else None
 
     def field(value: bytes) -> None:
-        hasher.update(len(value).to_bytes(8, "big"))
-        hasher.update(value)
+        chunk = framed(value)
+        hasher.update(chunk)
+        if legacy:
+            legacy.update(chunk)
 
-    kind = adapter_kind or agent_id
-    # Bound aliases share a credential identity. Renaming one is not a login.
-    identity = kind if ":" in channel else agent_id
-    for label in ("oh-bros-credential-v2", identity, channel, kind):
-        field(label.encode())
     existing_paths: list[str] = []
     overrides = {key.upper(): value for key, value in (env_overrides or {}).items()}
     identity_keys = _identity_keys(overrides)
@@ -304,6 +313,7 @@ def capture_credential_fingerprint(
     return CredentialFingerprint(
         paths=existing_paths,
         digest="v2:" + hasher.hexdigest(),
+        legacy_digest="v2:" + legacy.hexdigest() if legacy else None,
         captured_at=utc_now_iso(),
     )
 

@@ -358,7 +358,7 @@ def _error_info(event: dict[str, Any]) -> tuple[str, bool]:
     """DSH can split the status, transport code and diagnostic across two levels."""
     nested = event.get("error")
     parts = (event, nested) if isinstance(nested, dict) else (event,)
-    messages = [value for part in parts for value in (part.get("error"), part.get("message"))
+    messages = [value for part in parts for value in (part.get("error"), part.get("message"), part.get("detail"))
                 if isinstance(value, (str, int)) and value]
     message = " ".join(dict.fromkeys(map(str, messages)))
     codes = [str(value).strip() for part in parts for key in ("code", "type", "status")
@@ -366,7 +366,7 @@ def _error_info(event: dict[str, Any]) -> tuple[str, bool]:
     prefix = "".join(f"[{code}] " for code in dict.fromkeys(codes)
                      if code and not re.search(rf"(?<!\w){re.escape(code)}(?!\w)", message))
     transport = any(part.get(key) in ("STREAM_CLOSED", "TRANSPORT") for part in parts for key in ("code", "type"))
-    return (prefix + message).strip(), transport
+    return (prefix + message).strip() or "DeepSeek Harness reported an error", transport
 
 
 class DeepSeekHarnessAdapter:

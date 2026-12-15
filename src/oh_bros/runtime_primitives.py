@@ -1408,7 +1408,7 @@ _QUOTA_PATTERNS = re.compile(
 )
 
 _RATE_LIMIT_PATTERNS = re.compile(
-    r"((?<!\d)429\b|rate[_\s-]?limit|too\s+many\s+requests|throttl|overloaded|capacity\s+exceeded|\bresource[_\s-]exhausted\b)",
+    r"(\b(?:HTTP)?429\b|rate[_\s-]?limit|too\s+many\s+requests|throttl|overloaded|capacity\s+exceeded|\bresource[_\s-]exhausted\b)",
     re.IGNORECASE,
 )
 
@@ -1678,7 +1678,7 @@ def _try_half_open_record(
         rec.failure_kind == FailureKind.AUTH_EXPIRED
         and current_cred_fingerprint is not None
         and rec.credential_digest
-        and current_cred_fingerprint.digest != rec.credential_digest
+        and not current_cred_fingerprint.matches(rec.credential_digest)
     ):
         return rec.model_copy(
             update={

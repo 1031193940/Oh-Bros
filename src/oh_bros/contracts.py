@@ -240,6 +240,10 @@ class CredentialFingerprint(BaseModel):
     paths: list[str] = Field(default_factory=list)
     digest: str = ""
     captured_at: str = Field(default_factory=utc_now_iso)
+    legacy_digest: str | None = Field(default=None, exclude=True, repr=False)
+
+    def matches(self, digest: str) -> bool:
+        return digest == self.digest or digest == self.legacy_digest
 
 
 class CircuitBreakerRecord(BaseModel):

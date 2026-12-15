@@ -1791,6 +1791,9 @@ def test_dsh_transport_errors_do_not_trip_breaker(
     ({"code": "TRANSPORT", "message": "CreateProcessAsUserW failed"}, "", 0, FailureKind.SANDBOX_BROKEN),
     ({"code": "TRANSPORT", "message": "connection ended"}, "CreateProcessAsUserW failed", 0, FailureKind.SANDBOX_BROKEN),
     ({"code": "TRANSPORT", "message": "interrupted req-1429"}, "", 0, FailureKind.TRANSIENT_ERROR),
+    ({"code": "TRANSPORT", "message": "interrupted req-abc429"}, "", 0, FailureKind.TRANSIENT_ERROR),
+    ({"detail": "HTTP 402"}, "", 0, FailureKind.QUOTA_EXHAUSTED),
+    ({}, "", 0, FailureKind.CRASH),
     ({"message": "Unknown TRANSPORT configuration"}, "", 0, FailureKind.CRASH),
 ])
 def test_dsh_transport_error_precedence(

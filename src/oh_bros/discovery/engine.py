@@ -1102,7 +1102,7 @@ class DiscoveryEngine:
                 agent_id, channel=channel, paths=self.paths, adapter_kind=adapter,
                 credential_paths=credential_paths, env_overrides=env,
             )
-            credentials_changed = cached_same is not None and cached_same.credential_fingerprint.digest != fp.digest
+            credentials_changed = cached_same is not None and not fp.matches(cached_same.credential_fingerprint.digest)
             reprobe = credentials_changed and cached_same is not None and any(
                 opt.credential == CredentialStatus.VERIFIED for opt in cached_same.model_options
             )
@@ -1156,11 +1156,7 @@ class DiscoveryEngine:
                 if rec.model_options:
                     rec.family = "xai"
             cached_cursor_missing = False
-            if (
-                cached_same is not None
-                and not version_changed
-                and cached_same.credential_fingerprint.digest == rec.credential_fingerprint.digest
-            ):
+            if cached_same is not None and not version_changed and not credentials_changed:
                 verified_channels = {
                     option.provider_channel for option in cached_same.model_options if option.credential == CredentialStatus.VERIFIED
                 }

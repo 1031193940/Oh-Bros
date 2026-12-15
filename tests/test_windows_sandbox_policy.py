@@ -470,7 +470,7 @@ def test_legacy_probe_cache_matches_shell_routing_and_dashboard(local_paths, mon
     ])
     save_yaml_file(local_paths.config_dir / "custom_agents.yaml", {"agents": {"deepseek-api": {
         "adapter": "deepseek-harness", "provider": "deepseek-official", "models": ["deepseek-flash"],
-        "env": {"DEEPSEEK_API_KEY": "test-only"},
+        "env": {"DEEPSEEK_BASE_URL": "https://api.example.invalid", "DEEPSEEK_API_KEY": "test-only"},
     }}})
     ledger = Ledger(local_paths.db_path)
     engine = discovery.DiscoveryEngine(ledger, paths=local_paths)
@@ -479,6 +479,19 @@ def test_legacy_probe_cache_matches_shell_routing_and_dashboard(local_paths, mon
         return next(a for a in engine.discover(mode="quick") if a.agent_id == "deepseek-api")
 
     agent = refresh()
+    # Reproduce v0.9.0's HMAC domain for an alias instead of seeding a current-version fingerprint.
+    import hmac
+    from oh_bros.discovery.credentials import _host_key
+
+    old = hmac.new(_host_key(local_paths.data_dir), digestmod="sha256")
+    for value in ("oh-bros-credential-v2", agent.agent_id, agent.provider_channel, agent.adapter,
+                  "identity", "DEEPSEEK_BASE_URL", "https://api.example.invalid",
+                  "environment", "DEEPSEEK_API_KEY", "test-only"):
+        data = value.encode()
+        old.update(len(data).to_bytes(8, "big") + data)
+    agent.credential_fingerprint.digest = "v2:" + old.hexdigest()
+    agent.model_options[0].credential = CredentialStatus.VERIFIED
+    monkeypatch.setattr(engine, "_run_l3_probes", lambda *a, **kw: pytest.fail("unexpected live probe on upgrade"))
     agent.mode_probes["write"] = ModeProbeResult(mode="write", passed=False, llm_passed=reason.startswith("crash:"), shell_passed=False, reason=reason)
     ledger.save_agent_record(agent)
     agent = refresh()
