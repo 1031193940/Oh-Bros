@@ -86,9 +86,9 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: dashboard-bundle
-          path: dashboard-bundle
+          path: ${{ runner.temp }}/dashboard-bundle
       - name: Verify and replace packaging HTML input
-        run: uv run --no-sync python scripts/verify_release_bundle.py verify-input --artifact-html dashboard-bundle/src/oh_bros/assets/ui/dashboard.html --manifest dashboard-bundle/dashboard-manifest.json --target src/oh_bros/assets/ui/dashboard.html --expected-commit ${{ github.sha }}
+        run: uv run --no-sync python scripts/verify_release_bundle.py verify-input --artifact-html "$RUNNER_TEMP/dashboard-bundle/src/oh_bros/assets/ui/dashboard.html" --manifest "$RUNNER_TEMP/dashboard-bundle/dashboard-manifest.json" --target src/oh_bros/assets/ui/dashboard.html --expected-commit ${{ github.sha }}
       - name: Build distribution artifacts
         run: uv build
       - name: Build pinned v0.7.0 baseline wheel
@@ -97,7 +97,7 @@ jobs:
           git archive d03e1cda1b62f46d137fcbb2bd2eba22ed22d0e4 | tar -x -C "$baseline_src"
           uv build --wheel "$baseline_src" --out-dir "$GITHUB_WORKSPACE/baseline"
       - name: Verify wheel and sdist dashboard SHA-256
-        run: uv run --no-sync python scripts/verify_release_bundle.py verify-dist --dist-dir dist --manifest dashboard-bundle/dashboard-manifest.json --baseline-wheel baseline/oh_bros-0.7.0-py3-none-any.whl --out dist-manifest.json
+        run: uv run --no-sync python scripts/verify_release_bundle.py verify-dist --dist-dir dist --manifest "$RUNNER_TEMP/dashboard-bundle/dashboard-manifest.json" --baseline-wheel baseline/oh_bros-0.7.0-py3-none-any.whl --out dist-manifest.json
       - name: Upload verified dist bundle
         uses: actions/upload-artifact@v4
         with:

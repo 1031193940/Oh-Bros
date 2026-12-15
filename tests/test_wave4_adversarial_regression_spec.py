@@ -315,7 +315,10 @@ def test_ac4_5_post_review_merge_invalidates_review_for_same_spec(repo, tmp_path
                                           checks=[AcceptanceCriterion(**flow.CHECK)])
     assert verified.all_passed
     flow.db().record_integration_verification(flow.RUN, integration_state_id=state_id, spec_digest=digest,
-                                              passed=True, checks=[c.model_dump(mode="json") for c in verified.checks])
+                                              passed=True, checks=[
+                                                  dict(c.model_dump(mode="json"), verification_version=integrator.VERIFICATION_VERSION)
+                                                  for c in verified.checks
+                                              ])
     after = gate()
     assert after["proof_ok"] and not after["review_ok"]
     reply = flow.apply()
@@ -373,4 +376,4 @@ def test_ac4_5_snapshot_apply_requires_independent_review(repo):
 def test_ac4_5_release_versions_agree():
     project = tomllib.loads((ROOT / "pyproject.toml").read_text("utf-8"))
     plugin = json.loads((ROOT / "src/oh_bros/assets/plugin/plugin.json").read_text("utf-8"))
-    assert project["project"]["version"] == __version__ == plugin["version"] == "0.9.1"
+    assert project["project"]["version"] == __version__ == plugin["version"] == "0.9.2"

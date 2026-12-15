@@ -422,6 +422,7 @@ class VerificationCheckResult(BaseModel):
     duration_s: float = 0.0
     kind: ObservedCheckKind = ""
     base_patch_replayed: bool = False
+    red_case_ids: list[str] = Field(default_factory=list)
 
 
 class ReviewReplayReceipt(BaseModel):

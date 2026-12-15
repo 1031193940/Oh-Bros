@@ -1119,7 +1119,7 @@ def test_apply_gate_rejects_stale_no_regression_proof_for_must_pass_check(tmp_pa
 
     class GateLedger:
         def __init__(self, checks: list[dict[str, object]]) -> None:
-            self.checks_json = json.dumps(checks)
+            self.checks_json = json.dumps([dict(c, verification_version=integrator.VERIFICATION_VERSION) for c in checks])
 
         def list_tasks(self, _run_id: str) -> list[dict[str, object]]:
             return [task]
@@ -1622,7 +1622,7 @@ def test_release_gate_rejects_json_false_must_pass_exit_code(tmp_path):
 
     class GateLedger:
         def __init__(self, checks: list[dict[str, object]]) -> None:
-            self.checks_json = json.dumps(checks)
+            self.checks_json = json.dumps([dict(c, verification_version=integrator.VERIFICATION_VERSION) for c in checks])
 
         def list_tasks(self, _run_id: str) -> list[dict[str, object]]:
             return [task]
@@ -1838,7 +1838,8 @@ def test_r5_release_gate_changed_files_error_is_fatal(tmp_path, monkeypatch):
             return {
                 "passed": True,
                 "checks_json": json.dumps(
-                    [{"id": "api", "cmd": "echo api", "passed": True, "exit_code": 0}]
+                    [{"id": "api", "cmd": "echo api", "passed": True, "exit_code": 0,
+                      "verification_version": integrator.VERIFICATION_VERSION}]
                 ),
             }
 
@@ -2216,7 +2217,8 @@ def test_r6_non_git_release_gate_validates_frozen_manifest_patterns(tmp_path, mo
             return {
                 "passed": True,
                 "checks_json": json.dumps(
-                    [{"id": "unit", "cmd": "echo ok", "passed": True, "exit_code": 0}]
+                    [{"id": "unit", "cmd": "echo ok", "passed": True, "exit_code": 0,
+                      "verification_version": integrator.VERIFICATION_VERSION}]
                 ),
             }
 
@@ -2259,6 +2261,7 @@ def test_r6_non_git_release_gate_validates_frozen_manifest_patterns(tmp_path, mo
                 "spec_digest": spec_digest,
                 "effective_spec_digest": eff_digest_old,
                 "frozen_paths": eff_frozen_old,
+                "checks": json.loads(ledger.get_integration_verification()["checks_json"]),
                 "passed": True,
             }
         ),
@@ -5862,14 +5865,14 @@ def test_r12_nongit_apply_pins_gate_manifest_and_git_apply_verifies_target_branc
     }
 
     # B1: A branch switch at the same SHA before locking still invalidates the target.
-    real_overlap = integrator._check_git_overlap
+    move = integrator._move_git_tree
 
-    def switch_before_lock(project, before, after):
-        real_overlap(project, before, after)
-        git(project, "checkout", "other-branch")
+    def switch_before_lock(*args, **kwargs):
+        git(git_repo, "checkout", "other-branch")
+        return move(*args, **kwargs)
 
     with monkeypatch.context() as patch:
-        patch.setattr(integrator, "_check_git_overlap", switch_before_lock)
+        patch.setattr(integrator, "_move_git_tree", switch_before_lock)
         result = integrator._apply_git(git_run, git_run_dir, "apply", fake_ledger, expected_tip=tip_sha)  # type: ignore[arg-type]
     assert result["ok"] is False and result["error"] == "base_moved" and result["retryable"]
     assert not applied_states
@@ -5899,7 +5902,7 @@ def test_r12_nongit_apply_pins_gate_manifest_and_git_apply_verifies_target_branc
 
     monkeypatch.setattr(integrator, "write_text_atomic", try_switch_while_locked)
     monkeypatch.setattr(integrator, "_branch_ref", switch_after_commit)
-    with pytest.raises(ValueError, match="branch or HEAD mismatch after apply merge"):
+    with pytest.raises(ValueError, match="branch or HEAD changed during Git delivery"):
         integrator._apply_git(
             git_run, git_run_dir, "apply", fake_ledger, expected_tip=tip_sha  # type: ignore[arg-type]
         )

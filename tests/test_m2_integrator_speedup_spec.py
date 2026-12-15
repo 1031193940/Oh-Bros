@@ -884,7 +884,7 @@ def _install_gate_env(monkeypatch, tmp_path: Path, checks: list[AcceptanceCriter
     return run, run_dir, ledger
 
 
-def _write_gate_proof(run_dir: Path, checks: list[AcceptanceCriterion], *, level: str,
+def _write_gate_proof(run_dir: Path, checks: list[AcceptanceCriterion], proof_checks: list[dict], *, level: str,
                       spec_digest: str) -> None:
     effective = integrator.compute_effective_spec_digest(checks, [])
     (run_dir / "integration" / "proof.json").write_text(
@@ -896,7 +896,7 @@ def _write_gate_proof(run_dir: Path, checks: list[AcceptanceCriterion], *, level
                 "effective_spec_digest": effective,
                 "verification_level": level,
                 "passed": True,
-                "checks": [c.model_dump(mode="json") for c in checks],
+                "checks": proof_checks,
             }
         ),
         encoding="utf-8",
@@ -907,7 +907,8 @@ def test_release_gate_refuses_incremental_only_proof(monkeypatch, tmp_path) -> N
     checks = [_check("spec-a", "pytest -q tests/test_a.py")]
     run, run_dir, ledger = _install_gate_env(monkeypatch, tmp_path, checks)
     spec_digest = compute_spec_digest([TaskBrief.model_validate_json(_gate_task()["brief_json"])])
-    proof_checks = [{"id": "spec-a", "cmd": "pytest -q tests/test_a.py", "passed": True, "exit_code": 0}]
+    proof_checks = [{"id": "spec-a", "cmd": "pytest -q tests/test_a.py", "passed": True, "exit_code": 0,
+                     "verification_version": integrator.VERIFICATION_VERSION}]
     ledger.rows.append(
         {
             "run_id": RUN,
@@ -919,7 +920,7 @@ def test_release_gate_refuses_incremental_only_proof(monkeypatch, tmp_path) -> N
             "detail": "",
         }
     )
-    _write_gate_proof(run_dir, checks, level="incremental", spec_digest=spec_digest)
+    _write_gate_proof(run_dir, checks, proof_checks, level="incremental", spec_digest=spec_digest)
     gate = integrator._evaluate_release_gate(run, run_dir, ledger)
     assert gate["proof_ok"] is False
 
@@ -935,7 +936,7 @@ def test_release_gate_refuses_incremental_only_proof(monkeypatch, tmp_path) -> N
             "detail": "",
         }
     )
-    _write_gate_proof(run_dir, checks, level="full", spec_digest=spec_digest)
+    _write_gate_proof(run_dir, checks, proof_checks, level="full", spec_digest=spec_digest)
     gate = integrator._evaluate_release_gate(run, run_dir, ledger)
     assert gate["proof_ok"] is True
 

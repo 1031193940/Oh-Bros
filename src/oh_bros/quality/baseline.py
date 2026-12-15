@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import os
 import re
 import secrets
@@ -40,7 +41,12 @@ from typing import IO
 
 from oh_bros.runtime_primitives import IS_WINDOWS, ManagedProcess, spawn_managed_process
 from oh_bros.workspace.snapshot_evidence import ENV_MANAGED_DIRS, tree_fingerprint as _snapshot_tree_fingerprint
-from oh_bros.check_rules import resolve_check_mode
+from oh_bros.check_rules import (
+    _command_basename,
+    _effective_command_tokens,
+    _top_level_segments,
+    resolve_check_mode,
+)
 from oh_bros.contracts import AcceptanceCriterion, ProjectContract
 from oh_bros.paths import resolve_paths
 from oh_bros.storage.sqlite_ledger import Ledger
@@ -61,7 +67,7 @@ from oh_bros.workspace.hydrate import (
 
 TIMEOUT_EXIT_CODE = 124
 TIMEOUT_CASE = "<timeout>"
-BASELINE_CACHE_VERSION = "v3"
+BASELINE_CACHE_VERSION = "v4"
 BASELINE_LOCKFILES = ("uv.lock", "pyproject.toml", "package-lock.json", "Cargo.lock", "go.sum")
 _HMAC_KEY_LOCK = threading.Lock()
 _HMAC_KEY_CACHE: dict[str, bytes] = {}
@@ -299,6 +305,49 @@ def _redact_short_key_value_secrets(
     return text
 
 
+def is_pytest_command(cmd: str) -> bool:
+    """Recognize pytest and python -m pytest, including package runners and command chains."""
+    for _, segment in _top_level_segments(cmd):
+        tokens = _effective_command_tokens(segment)
+        if tokens and _command_basename(tokens[0]) in ("pytest", "py.test"):
+            return True
+    return False
+
+
+def _install_pytest_observer(env: dict[str, str], directory: Path) -> Path:
+    # Preserve the exact command, the project's own plugins and its import roots.
+    name = "_oh_bros_cases_" + secrets.token_hex(8)
+    module = directory / f"{name}.py"
+    shutil.copyfile(Path(__file__).with_name("_pytest_cases.py"), module)
+    path = _env_get(env, "PYTHONPATH") or ""
+    plugins = _env_get(env, "PYTEST_PLUGINS") or ""
+    _set_env_ci(env, {
+        "PYTHONPATH": os.pathsep.join(filter(None, (str(directory), path))),
+        "PYTEST_PLUGINS": ",".join(filter(None, (plugins, name))),
+    })
+    return module.with_suffix(".jsonl")
+
+
+def _read_pytest_cases(report: Path) -> dict[str, set[str]]:
+    """Keep every outcome, including multiple sessions selecting the same node ID."""
+    cases: dict[str, set[str]] = {}
+    try:
+        for index, line in enumerate(report.read_text(encoding="utf-8").splitlines(), start=1):
+            session = json.loads(line)
+            if not isinstance(session, list):
+                return {}
+            for case, status in session:
+                if not isinstance(case, str) or not isinstance(status, str):
+                    return {}
+                # A later invocation may select the same node under different flags. Keep
+                # the first ID stable when an initial failure short-circuits an && chain.
+                key = case if index == 1 else f"[pytest {index}] {case}"
+                cases.setdefault(key, set()).add(status)
+    except (OSError, TypeError, ValueError):
+        return {}
+    return cases
+
+
 def run_trusted_check_command(
     cmd: str,
     *,
@@ -307,6 +356,8 @@ def run_trusted_check_command(
     env_allowlist: list[str],
     extra_env: dict[str, str] | None = None,
     timeout_s: float | None = None,
+    pytest_passed_cases: set[str] | None = None,
+    pytest_differential: bool = False,
 ) -> tuple[int, str, list[str]]:
     """Run a verification command in an isolated env with ONLY allowlisted `.env` vars and redaction.
 
@@ -361,8 +412,10 @@ def run_trusted_check_command(
             # Per-slot isolation vars (TMPDIR/TEMP/TMP/COVERAGE_FILE/...) MUST win over a project
             # `.env`, otherwise parallel slots would share cache/temp/coverage state.
             _set_env_ci(env, extra_env)
+        report = _install_pytest_observer(env, pyc_dir) if pytest_passed_cases is not None or pytest_differential else None
         try:
             rc, raw, timed_out = _run_shell_with_tree_timeout(cmd, cwd=cwd, env=env, timeout_s=timeout)
+            cases = _read_pytest_cases(report) if report is not None else {}
         except OSError as exc:
             return 127, _redact(f"Failed to launch verification check: {exc}"), []
     finally:
@@ -372,6 +425,15 @@ def run_trusted_check_command(
     if timed_out:
         notice = f"Verification check timed out after {timeout:.0f}s (process tree killed)."
         return TIMEOUT_EXIT_CODE, f"{safe_out}\n{notice}".strip(), [TIMEOUT_CASE]
+    if report is not None:
+        # Differential checks must also catch fixture errors. Only real call failures can
+        # establish a red baseline, and every observation of a fixed case must be a pass.
+        if pytest_passed_cases is not None:
+            pytest_passed_cases.update(_redact(case) for case, statuses in cases.items() if statuses == {"passed"})
+        return rc, safe_out, [
+            _redact(case) for case, statuses in cases.items()
+            if "failed" in statuses or (pytest_differential and "error" in statuses)
+        ]
     return rc, safe_out, parse_failed_test_cases(safe_out, cwd=cwd)
 
 
@@ -949,12 +1011,16 @@ def ensure_baseline(
             state = capture_tree_state(baseline_cwd)
             try:
                 assert ac.check is not None
+                mode = resolve_check_mode(ac.id, ac.mode)
+                pytest_check = is_pytest_command(ac.check)
                 rc, out, failed = run_trusted_check_command(
                     ac.check,
                     cwd=baseline_cwd,
                     project_root=project_root,
                     env_allowlist=contract.verification.env_allowlist,
                     extra_env=extra_env,
+                    pytest_passed_cases=set() if mode == "red_to_green" and pytest_check else None,
+                    pytest_differential=mode == "no_regression" and pytest_check,
                 )
             finally:
                 restore_tree_state(state)

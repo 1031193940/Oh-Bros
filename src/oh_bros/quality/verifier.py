@@ -111,6 +111,7 @@ from oh_bros.quality.baseline import (
     _set_env_ci,
     capture_tree_state,
     is_launch_failure,
+    is_pytest_command,
     restore_tree_state,
     run_trusted_check_command,
 )
@@ -1044,6 +1045,7 @@ def replay_test_patch_on_base(
     contract: ProjectContract,
     changed_files: Sequence[str],
     extra_env: dict[str, str] | None = None,
+    failed_case_ids: list[str] | None = None,
 ) -> tuple[bool, int | None, str]:
     """Replay ONLY the changed regression tests on a clean tree extracted at `base_commit`.
 
@@ -1089,15 +1091,18 @@ def replay_test_patch_on_base(
             if os.path.lexists(target) and (is_reparse_or_symlink(target) or target.is_dir()):
                 remove_entry(target)
             shutil.copy2(source, target)
-        rc, out, _failed_cases = run_trusted_check_command(
+        rc, out, failed_cases = run_trusted_check_command(
             command,
             cwd=tree,
             project_root=project_root,
             env_allowlist=contract.verification.env_allowlist,
+            pytest_passed_cases=set() if is_pytest_command(command) else None,
             extra_env=_replay_env(
                 work_dir=work_dir, project_root=project_root, tree=tree, extra_env=extra_env
             ),
         )
+        if failed_case_ids is not None:
+            failed_case_ids.extend(failed_cases)
         return is_clean_red_exit(rc, out, cmd=command), rc, out
     finally:
         shutil.rmtree(tmp_root, ignore_errors=True)
@@ -1594,6 +1599,8 @@ class _CheckExecution:
     result: VerificationCheckResult
     preexisting: list[str]
     new_fails: list[str]
+    pytest_passed_cases: set[str] | None = None
+    missing_test: str = ""
 
 
 def _execute_check(
@@ -1604,11 +1611,14 @@ def _execute_check(
     contract: ProjectContract,
     base_info: dict[str, object] | None,
     extra_env: dict[str, str] | None,
+    require_cases: bool = False,
 ) -> _CheckExecution:
     assert ac.check is not None
     eff_mode = resolve_check_mode(ac.id, ac.mode)
     raw_rc = base_info.get("exit_code") if base_info else None
     base_rc: int | None = raw_rc if isinstance(raw_rc, int) and not isinstance(raw_rc, bool) else None
+    track_cases = require_cases or (eff_mode == "red_to_green" and is_pytest_command(ac.check))
+    passed_cases: set[str] | None = set() if track_cases else None
     check_start = time.monotonic()
     rc, out, failed_cases = run_trusted_check_command(
         ac.check,
@@ -1616,6 +1626,8 @@ def _execute_check(
         project_root=project_root,
         env_allowlist=contract.verification.env_allowlist,
         extra_env=extra_env,
+        pytest_passed_cases=passed_cases,
+        pytest_differential=eff_mode == "no_regression" and is_pytest_command(ac.check),
     )
     check_duration_s = round(max(0.0, time.monotonic() - check_start), 4)
     raw_failed = base_info.get("failed_cases", []) if base_info else []
@@ -1663,6 +1675,10 @@ def _execute_check(
         passed = False
         excerpt = f"{excerpt} [vacuous check rejected]"
 
+    missing_test = ""
+    if rc == 4 and (missing := re.search(r"file or directory not found: ([^\r\n]+)", _strip_ansi(out))):
+        path = Path(missing[1].strip().split("::")[0])
+        missing_test = _lookup_key(_normalize_rel(str(path.relative_to(work_dir) if path.is_relative_to(work_dir) else path)))
     return _CheckExecution(
         result=VerificationCheckResult(
             id=ac.id,
@@ -1677,6 +1693,8 @@ def _execute_check(
         ),
         preexisting=preexisting,
         new_fails=new_fails,
+        pytest_passed_cases=passed_cases,
+        missing_test=missing_test,
     )
 
 
@@ -1722,42 +1740,43 @@ def _make_check_slot_root(work_dir: Path) -> Path:
     raise RuntimeError("No writable check-slot temp root outside work_dir is available")
 
 
-def _baseline_is_clean_red(base_info: dict[str, object] | None) -> bool:
-    if base_info is None:
-        return False
-    raw_rc = base_info.get("exit_code")
-    if not isinstance(raw_rc, int) or isinstance(raw_rc, bool):
-        return False
-    return is_clean_red_exit(raw_rc, str(base_info.get("excerpt") or ""))
-
-
 def _rerun_candidate_check(
     ac: AcceptanceCriterion,
     *,
     work_dir: Path,
     project_root: Path,
     contract: ProjectContract,
+    base_info: dict[str, object] | None,
     extra_env: dict[str, str] | None,
-) -> tuple[int, str, list[str], list[str], list[str]]:
-    """Re-run `ac.check` on the restored candidate tree, then undo every artifact it created.
-
-    Returns `(exit_code, output, failed_cases, cleaned, unrestorable)`. Used when a hidden
-    worker-added test must be visible again before a `red_to_green` verdict can be certified.
-    `failed_cases` are propagated into `VerificationSummary.newly_failed_cases` so the runtime
-    ratchet (T5) always observes tests that only fail WITH the worker's added test visible.
-    """
+    require_cases: bool,
+    summary: VerificationSummary,
+) -> _CheckExecution:
+    """Run the original check with additions visible and restore all artifacts it creates."""
     state = capture_tree_state(work_dir)
     try:
-        rc, out, failed_cases = run_trusted_check_command(
-            ac.check or "",
-            cwd=work_dir,
-            project_root=project_root,
-            env_allowlist=contract.verification.env_allowlist,
-            extra_env=extra_env,
+        execution = _execute_check(
+            ac, work_dir=work_dir, project_root=project_root, contract=contract, base_info=base_info,
+            extra_env=extra_env, require_cases=require_cases,
         )
     finally:
         cleaned, unrestorable = restore_tree_state(state)
-    return rc, out, failed_cases, cleaned, unrestorable
+        summary.cleaned_artifacts.extend(rel for rel in cleaned if rel not in summary.cleaned_artifacts)
+        summary.unrestored_artifacts.extend(unrestorable)
+    summary.newly_failed_cases.extend(case for case in execution.new_fails if case not in summary.newly_failed_cases)
+    return execution
+
+
+def _require_passing_cases(execution: _CheckExecution, targets: Sequence[str]) -> None:
+    """Neither a zero exit nor unrelated passes can prove a failed pytest case was fixed."""
+    passed = execution.pytest_passed_cases or set()
+    missing = sorted(set(targets) - passed)
+    result = execution.result
+    if not targets or missing:
+        result.passed = False
+        detail = ", ".join(missing)[:200] if targets else "missing baseline case IDs"
+        result.excerpt += f" [regression cases not proven: {detail}]"
+    else:
+        result.red_case_ids = sorted(set(targets))
 
 
 def verify_with_frozen_overlay(
@@ -1774,6 +1793,7 @@ def verify_with_frozen_overlay(
     base_commit: str | None = None,
     task_profile: str | None = None,
     changed_files: Sequence[str] | None = None,
+    required_passed_cases: Mapping[str, Sequence[str]] | None = None,
 ) -> VerificationSummary:
     """Run acceptance checks with frozen tests overlaid on top of candidate code (anti-test-tampering).
 
@@ -1789,9 +1809,9 @@ def verify_with_frozen_overlay(
     `base_commit` + `changed_files` enable single-task base-tree test-patch replay: a `red_to_green`
     check that is green on the candidate but not cleanly red at baseline is re-run on a clean
     `base_commit` tree with ONLY the changed regression tests copied in. Production edits are never
-    replayed, so a new test that also passes on the old code is rejected. A worker-added regression
-    test hidden by the frozen overlay is re-run against the restored candidate first (with tree-state
-    cleanup) and only certified when that run is green AND the base replay is cleanly red.
+    replayed, so a new test that also passes on the old code is rejected. If added files were hidden,
+    checks must also pass on the restored candidate. `required_passed_cases` binds integrated pytest
+    checks to the actual failing cases witnessed during the worker's red-to-green verification.
     `task_profile` is accepted for callers that scope the replay by profile.
     """
     _ = task_profile  # accepted for profile-scoped callers; replay eligibility is evidence-driven
@@ -1895,6 +1915,7 @@ def verify_with_frozen_overlay(
         overlay = _FrozenOverlay(work_dir, freeze_dir, overlay=insp.changed + insp.deleted, hide=insp.added)
     slot_root: Path | None = None
     base_map = baseline_map or {}
+    required = required_passed_cases or {}
     summary.cache_hits = {
         ac.id: bool((base_map.get(ac.id) or {}).get("cache_hit", False)) for ac in runnable
     }
@@ -1961,6 +1982,7 @@ def verify_with_frozen_overlay(
                         contract=contract,
                         base_info=base_map.get(ac.id),
                         extra_env=slot_env,
+                        require_cases=ac.id in required,
                     )
 
                 executions: list[_CheckExecution | None] = [None] * len(runnable)
@@ -1980,6 +2002,7 @@ def verify_with_frozen_overlay(
                         contract=contract,
                         base_info=base_map.get(ac.id),
                         extra_env=extra_env,
+                        require_cases=ac.id in required,
                     )
                     for ac in runnable
                 ]
@@ -2019,115 +2042,68 @@ def verify_with_frozen_overlay(
         and not summary.unrestored_artifacts
         and not summary.test_tampering_detected
     ):
-        for execution, ac in zip(ordered, runnable, strict=True):
+        for index, (execution, ac) in enumerate(zip(ordered, runnable, strict=True)):
             result = execution.result
-            if result.mode != "red_to_green":
-                continue
-            # A hidden worker-added test named DIRECTLY on the command line (`pytest tests/test_x.py`)
-            # makes the frozen run exit 4/5: the file is not visible, so zero tests execute (and the
-            # excerpt is classified vacuous).  That is not a real failure of the frozen suite, so let
-            # the post-restore candidate re-run decide. Real test failures (rc=1 or non-empty
-            # `new_fails`) are never rescued this way.
-            hidden_rerun = bool(
-                hidden_regression_test and result.exit_code in (4, 5) and not execution.new_fails
+            red_to_green = result.mode == "red_to_green"
+            # The overlay can hide the named file (pytest 4) or the only tests (pytest 5).
+            # A real failure or unrelated usage error in the frozen suite always wins.
+            hidden_rerun = (
+                bool(hidden_keys) and result.mode != "expect_red" and not execution.new_fails
+                and (execution.missing_test in hidden_keys or result.exit_code == 5)
+                and is_pytest_command(result.cmd)
             )
-            if result.kind == "vacuous" and not hidden_rerun:
-                continue
-            if result.exit_code != 0 and not hidden_rerun:
-                continue
-            can_replay = bool(replay_base and replay_files and matched_test_files)
-            base_is_red = _baseline_is_clean_red(base_map.get(ac.id))
-            if hidden_regression_test:
-                # The frozen overlay HID the worker's new regression test while this check ran, so a
-                # green exit proves only that the FROZEN tests pass. Re-run against the restored
-                # candidate (fixed code + the worker's added test) before certifying red_to_green; the
-                # run is wrapped in tree-state capture/restore so its artifacts never leak.
-                (
-                    cand_rc,
-                    cand_out,
-                    cand_failed_cases,
-                    cand_cleaned,
-                    cand_unrestorable,
-                ) = _rerun_candidate_check(
-                    ac,
-                    work_dir=work_dir,
-                    project_root=project_root,
-                    contract=contract,
-                    extra_env=extra_env,
-                )
-                summary.cleaned_artifacts.extend(
-                    rel for rel in cand_cleaned if rel not in summary.cleaned_artifacts
-                )
-                summary.unrestored_artifacts.extend(
-                    rel for rel in cand_unrestorable if rel not in summary.unrestored_artifacts
-                )
-                if cand_rc != 0 or cand_unrestorable:
-                    # Surface the added-test failures to the T5 runtime ratchet even though the
-                    # frozen overlay hid them from the primary check run.
-                    for case in cand_failed_cases:
-                        if (
-                            case not in summary.preexisting_failures
-                            and case not in summary.newly_failed_cases
-                        ):
-                            summary.newly_failed_cases.append(case)
-                    result.exit_code = cand_rc
-                    result.passed = False
-                    result.base_patch_replayed = False
-                    result.kind = classify_check_kind(
-                        ac.check or "", explicit_kind=ac.kind, excerpt=cand_out
-                    )
-                    cleaned_excerpt = result.excerpt.replace(_RED_TO_GREEN_MARKER, "")
-                    result.excerpt = f"{cleaned_excerpt}{_CANDIDATE_ADDED_TEST_MARKER}"
+            if not hidden_rerun:
+                if red_to_green:
+                    if result.exit_code != 0 or result.kind == "vacuous":
+                        continue
+                elif not result.passed:
                     continue
-                # Green WITH the worker's added test visible: normalise the hidden-run rc=4/5 (or
-                # the already-green rc=0) to a green candidate run. The verdict is NOT certified
-                # here: `result.passed` stays fail-closed until the baseline/replay proof below.
-                result.exit_code = 0
-                result.excerpt = cand_out[-300:]
-                # Re-classify from the actual candidate output: the frozen run's zero-test excerpt
-                # (hidden file) must not leave a passing candidate permanently vacuous.
-                result.kind = classify_check_kind(
-                    ac.check or "", explicit_kind=ac.kind, excerpt=cand_out
+
+            if summary.hidden_added_files and result.mode != "expect_red":
+                frozen_duration = result.duration_s
+                execution = _rerun_candidate_check(
+                    ac, work_dir=work_dir, project_root=project_root, contract=contract,
+                    base_info=base_map.get(ac.id), extra_env=extra_env, require_cases=ac.id in required,
+                    summary=summary,
                 )
+                result = summary.checks[index] = execution.result
+                summary.wall_clock_s += result.duration_s
+                summary.sum_check_s += result.duration_s
+                result.duration_s += frozen_duration
+                if summary.unrestored_artifacts:
+                    result.passed = False
+                    break
                 if result.kind == "vacuous":
-                    result.passed = False
-                    result.excerpt = f"{result.excerpt} [vacuous check rejected]"
                     continue
-            if base_is_red:
-                # The trusted baseline was ALREADY a clean red for this check, so the red_to_green
-                # transition is proven without a base-tree replay (this also covers non-Git snapshot
-                # workspaces, where no `base_commit` exists to replay).
-                result.passed = True
+                if result.exit_code != 0 and not result.passed:
+                    result.excerpt = result.excerpt.replace(_RED_TO_GREEN_MARKER, "") + _CANDIDATE_ADDED_TEST_MARKER
+                    continue
+
+            if not red_to_green:
+                if result.passed and ac.id in required:
+                    _require_passing_cases(execution, required[ac.id])
                 continue
-            if not can_replay:
-                # No `base_commit` is available to prove the red_to_green claim. Only a hidden
-                # worker-added test needs the replay verdict rewritten; otherwise preserve the
-                # fail-closed `_execute_check` result (already `passed=False` with the
-                # red_to_green marker) untouched.
-                if hidden_regression_test:
-                    result.passed = False
-                    result.base_patch_replayed = False
-                    cleaned_excerpt = result.excerpt.replace(_RED_TO_GREEN_MARKER, "")
-                    result.excerpt = f"{cleaned_excerpt}{_BASE_REPLAY_REJECT_MARKER}"
-                continue
-            replayed_red, replay_rc, _replay_out = replay_test_patch_on_base(
-                ac=ac,
-                work_dir=work_dir,
-                project_root=project_root,
-                base_commit=replay_base,
-                contract=contract,
-                changed_files=replay_files,
-                extra_env=extra_env,
-            )
-            result.base_patch_replayed = True
-            result.baseline_exit_code = replay_rc
-            result.passed = replayed_red
-            cleaned_excerpt = result.excerpt.replace(_RED_TO_GREEN_MARKER, "")
-            result.excerpt = (
-                cleaned_excerpt
-                if replayed_red
-                else f"{cleaned_excerpt}{_BASE_REPLAY_REJECT_MARKER}"
-            )
+
+            targets = execution.preexisting
+            # A zero exit without proven baseline failure still requires a test-patch replay.
+            if not result.passed:
+                if not (replay_base and matched_test_files):
+                    if hidden_regression_test:
+                        result.excerpt = result.excerpt.replace(_RED_TO_GREEN_MARKER, "") + _BASE_REPLAY_REJECT_MARKER
+                    continue
+                targets = []
+                replayed_red, replay_rc, _ = replay_test_patch_on_base(
+                    ac=ac, work_dir=work_dir, project_root=project_root, base_commit=replay_base,
+                    contract=contract, changed_files=replay_files, extra_env=extra_env, failed_case_ids=targets,
+                )
+                result.base_patch_replayed = True
+                result.baseline_exit_code = replay_rc
+                result.passed = replayed_red
+                result.excerpt = result.excerpt.replace(_RED_TO_GREEN_MARKER, "")
+                if not replayed_red:
+                    result.excerpt += _BASE_REPLAY_REJECT_MARKER
+            if result.passed and execution.pytest_passed_cases is not None:
+                _require_passing_cases(execution, targets)
     if summary.unrestored_artifacts:
         # Checks mutated files we could not restore: the tree no longer matches the candidate, so
         # this verification must never be exported as a passing proof.

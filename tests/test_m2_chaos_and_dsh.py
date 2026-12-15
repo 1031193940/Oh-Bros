@@ -728,12 +728,29 @@ def test_cancel_fences_out_late_commit(tmp_path: Path) -> None:
     attempt, slot = ledger.claim_task_attempt(task_id=tid, account_key="openai:default", pid=os.getpid())
     ledger.record_decision(run_id="r-fence", task_id=tid, expected_revision=2, decision=DecisionKind.CANCEL)
     late = _result("r-fence", tid, attempt)
-    late.observed.input_tokens = 17
-    assert ledger.commit_attempt_result(result=late, slot_id=slot) is False
+    late.observed.input_tokens = 120
+    for _ in range(2):
+        assert ledger.commit_attempt_result(result=late, slot_id=slot) is False
     row = ledger.get_task(tid)
     assert row is not None and row["state"] == "cancelled" and row["result_json"] is None
     assert _count(db, "leases") == 0
-    assert _query(db, "SELECT task_id, attempt, input_tokens FROM telemetry") == [(tid, attempt, 17)]
+    assert _query(db, "SELECT task_id, attempt, input_tokens FROM telemetry") == [(tid, attempt, 120)]
+    assert ledger.list_telemetry_summary()["totals"]["succeeded"] == 0
+    assert ledger.get_scorecard("codex")["implement"]["passed"] == 0
+
+
+def test_late_usage_does_not_downgrade_an_authoritative_success(tmp_path: Path) -> None:
+    ledger = Ledger(tmp_path / "accepted.sqlite")
+    tid = _prep(ledger, "r-late", "first")
+    attempt, slot = ledger.claim_task_attempt(task_id=tid, account_key="openai:default", pid=os.getpid())
+    result = _result("r-late", tid, attempt)
+    assert ledger.commit_attempt_result(result=result, slot_id=slot)
+    ledger.record_decision(run_id="r-late", task_id=tid, expected_revision=3, decision=DecisionKind.CONTINUE)
+    before = ledger.get_task(tid)
+    result.observed.output_tokens = 20
+    assert not ledger.commit_attempt_result(result=result, slot_id=slot)
+    assert _query(ledger.db_path, "SELECT succeeded, failure_kind, output_tokens FROM telemetry") == [(1, "none", 20)]
+    assert ledger.get_task(tid) == before
 
 
 def test_dependency_gate_opens_only_on_accept(tmp_path: Path) -> None:

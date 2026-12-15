@@ -50,6 +50,7 @@ from oh_bros.quality.baseline import (
     baseline_identity,
     compute_frozen_dir_digest,
     effective_allowlist_env,
+    is_pytest_command,
     tree_fingerprint,
 )
 from oh_bros.quality.blind_review import compute_contract_sha256, compute_spec_digest
@@ -4062,6 +4063,9 @@ def _remap_env_for_verify_worktree(
 
 # ── Verification speedup: quote-aware dedup, pytest file-union buckets, incremental pruning ─────
 
+VERIFICATION_VERSION = 2
+
+
 _UV_RUN_FILLER = frozenset({"--frozen", "--extra", "dev"})
 # Rebuilding a union command is only safe when every token survives a plain space join unchanged.
 _SHELL_SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_@%+=:,./\\-]+$")
@@ -4878,11 +4882,16 @@ def _verify_integration(
         except ValueError as exc:
             outcome.verification_passed, outcome.verification_detail = False, f"Integration check conflict: {exc}"
             return checks_dicts
+        proof_effective_checks = effective_checks
+        # Only execution promotes red_to_green. The signed spec must retain the original mode.
+        effective_checks = [
+            ac.model_copy(update={"mode": "must_pass"}) if ac.mode == "red_to_green" else ac
+            for ac in effective_checks
+        ]
         if incremental_active:
             effective_checks, _ = _incremental_prune(
                 effective_checks, affected_plan, protected_ids=path_gate_ids
             )
-        proof_effective_checks = list(effective_checks)
         proof_frozen_paths = list(merged_frozen)
         if not effective_checks:
             if batch_mode:
@@ -4928,17 +4937,22 @@ def _verify_integration(
                 if cached is not None:
                     baseline_map[check.id] = cached
         outcome.verification_runs_count = 1
-        ver = _run_checks_with_speedup(
-            effective_checks,
-            work_dir=verify_wt,
-            project_root=project_root,
-            contract=contract,
-            freeze_dir=freeze_dir,
-            baseline_map=baseline_map,
-            extra_env=extra_env,
-            max_parallel_checks=max_parallel_checks,
-        )
+        if incremental_active:
+            ver = _run_checks_with_speedup(
+                effective_checks, work_dir=verify_wt, project_root=project_root, contract=contract,
+                freeze_dir=freeze_dir, baseline_map=baseline_map, extra_env=extra_env, max_parallel_checks=max_parallel_checks,
+            )
+        else:
+            # A full proof attests to each original command, including its process/session boundary.
+            ver = verify_with_frozen_overlay(
+                checks=effective_checks, work_dir=verify_wt, project_root=project_root, contract=contract,
+                freeze_dir=freeze_dir, baseline_map=baseline_map, extra_env=extra_env, max_parallel_checks=max_parallel_checks,
+                required_passed_cases=_integration_red_cases(integrated_writers, proof_effective_checks, contract),
+            )
         checks_dicts = [c.model_dump(mode="json") for c in ver.checks]
+        if not incremental_active:
+            for row in checks_dicts:
+                row["verification_version"] = VERIFICATION_VERSION
         outcome.verification_passed = ver.all_passed
         if not ver.all_passed:
             details = [
@@ -5392,10 +5406,95 @@ def _collect_integration_checks(
         task_checks, contract, scope_paths=changed_files if changed_files else None, include_project_checks=True,
     )
     effective = [
-        ac.model_copy(update={"mode": "must_pass"}) if resolve_check_mode(ac.id, ac.mode) == "red_to_green" else ac
-        for ac in merged if (ac.check or "").strip() and resolve_check_mode(ac.id, ac.mode) != "expect_red"
+        ac for ac in merged if (ac.check or "").strip() and resolve_check_mode(ac.id, ac.mode) != "expect_red"
     ]
     return effective, list(dict.fromkeys([*contract_frozen, *brief_frozen]))
+
+
+def _integration_red_cases(
+    writers: list[tuple[dict[str, Any], TaskBrief]], checks: list[AcceptanceCriterion], contract: ProjectContract,
+) -> dict[str, list[str]]:
+    """Keep pytest regression targets when integration promotes red_to_green to must_pass.
+
+    A check ID can be renamed on collision. Match original evidence within its task and
+    combine targets by the exact command across writers. Empty targets fail verification.
+    """
+    active = {ac.id: (ac.check or "").strip() for ac in checks
+              if ac.mode == "red_to_green" and is_pytest_command(ac.check or "")}
+    if not active:
+        return {}
+    targets: dict[str, set[str]] = {cmd: set() for cmd in active.values()}
+    missing: set[str] = set()
+    for task, brief in writers:
+        criteria, _ = merge_effective_checks(brief.acceptance_criteria, contract, scope_paths=brief.write_scope)
+        red = [(ac.id, (ac.check or "").strip()) for ac in criteria if ac.mode == "red_to_green"]
+        if not red:
+            continue
+        try:
+            observed = json.loads(task.get("result_json") or "{}")["observed"]["checks"]
+        except (ValueError, KeyError, TypeError):
+            observed = []
+        if not isinstance(observed, list):
+            observed = []
+        evidence = {
+            (str(check.get("id")), str(check.get("cmd")).strip()): check.get("red_case_ids")
+            for check in observed
+            if isinstance(check, dict) and check.get("passed") is True and check.get("mode") == "red_to_green"
+        }
+        for key, cmd in red:
+            if cmd not in targets:
+                continue
+            cases = targets[cmd]
+            ids = evidence.get((key, cmd))
+            if not isinstance(ids, list) or not ids or not all(isinstance(case, str) and case for case in ids):
+                missing.add(cmd)
+            else:
+                cases.update(ids)
+    return {key: [] if cmd in missing else sorted(targets[cmd]) for key, cmd in active.items()}
+
+
+def integration_checks_error(
+    row: dict[str, Any], checks: list[AcceptanceCriterion],
+    writers: list[tuple[dict[str, Any], TaskBrief]], contract: ProjectContract,
+) -> str:
+    """Delivery and DAG resume must agree on the exact checks a full proof attests to."""
+    try:
+        entries = json.loads(row.get("checks_json") or "[]")
+    except (TypeError, ValueError):
+        return "unreadable checks_json in integration verification proof"
+    if not isinstance(entries, list):
+        return "invalid checks_json in integration verification proof"
+    executed: dict[tuple[str, str], dict[str, Any]] = {}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            return "invalid check entry in integration verification proof"
+        if entry.get("passed") is not True:
+            return f"integration verification proof contains failed check {entry.get('id')!r}"
+        cmd = entry.get("cmd")
+        if isinstance(cmd, str) and cmd.strip():
+            key = (str(entry.get("id") or ""), cmd.strip())
+            if key in executed:
+                return f"duplicate check in integration proof: {key[0]}"
+            executed[key] = entry
+    if not executed:
+        return "integration verification proof contains zero executed passing checks"
+    try:
+        targets = _integration_red_cases(writers, checks, contract)
+    except ValueError as exc:
+        return f"integration check conflict: {exc}"
+    for ac in checks:
+        stored = executed.get((ac.id, (ac.check or "").strip()))
+        if stored is None:
+            return f"required project/task check(s) missing from integration proof: {ac.id}"
+        if resolve_check_mode(ac.id, ac.mode) in ("must_pass", "red_to_green"):
+            code = stored.get("exit_code")
+            if type(code) is not int or code != 0:
+                return f"required must_pass check(s) do not have exit_code==0 in integration proof: {ac.id}"
+        if ac.id in targets and (not targets[ac.id] or stored.get("red_case_ids") != targets[ac.id]):
+            return f"missing or stale pytest regression evidence: {ac.id}"
+    if any(entry.get("verification_version") != VERIFICATION_VERSION for entry in entries):
+        return "legacy integration proof requires fresh full verification"
+    return ""
 
 
 def _clean_freeze_pattern(pat: str) -> str:
@@ -5744,49 +5843,14 @@ def collect_release_gate_evidence(run: dict[str, Any], run_dir: Path, ledger: Le
         or any(str(t.get("agent_id")) == "native:self" for t, _ in scoped_writers)
     )
     proof_passed: bool | None = None if proof_row is None else bool(proof_row["passed"])
-    if effective_checks:
-        required = [
-            (ac.id, (ac.check or "").strip(), resolve_check_mode(ac.id, ac.mode) == "must_pass")
-            for ac in effective_checks
-        ]
-        proof_checks: dict[tuple[str, str], dict[str, Any]] = {}
-        if proof_row is not None:
-            try:
-                raw_checks = json.loads(proof_row.get("checks_json") or "[]")
-            except (TypeError, ValueError):
-                raw_checks = []
-            if isinstance(raw_checks, list):
-                proof_checks = {
-                    (str(c.get("id") or ""), c["cmd"].strip()): c
-                    for c in raw_checks
-                    if isinstance(c, dict)
-                    and isinstance(c.get("cmd"), str)
-                    and c["cmd"].strip()
-                }
-        proof_ok = proof_passed is True
-        for check_id, cmd, must_pass in required:
-            stored = proof_checks.get((check_id, cmd))
-            if stored is None or stored.get("passed") is not True:
-                proof_ok = False
-                break
-            # A proof produced under `no_regression` may legitimately pass with a non-zero exit
-            # code.  A newly tightened `must_pass` requirement must never accept that stale row.
-            # JSON `false` / `true` must never be mistaken for the integer 0/1 (`False == 0`).
-            stored_exit = stored.get("exit_code")
-            if must_pass and not (
-                isinstance(stored_exit, int)
-                and not isinstance(stored_exit, bool)
-                and stored_exit == 0
-            ):
-                proof_ok = False
-                break
-    else:
-        proof_ok = proof_passed is True
+    proof_ok = proof_passed is True
+    if proof_ok and effective_checks and proof_row is not None:
+        proof_ok = not integration_checks_error(proof_row, effective_checks, integrated_writers, contract)
     if deferred_pending:
         proof_ok = False
     if changed_files_error is not None or corrupt_brief_error is not None or manifest_pin_error is not None:
         proof_ok = False
-    if proof_ok and scoped_writers:
+    if proof_ok and scoped_writers and proof_row is not None:
         # The ledger row alone cannot prove WHICH effective spec was verified: a project contract
         # change (e.g. a new `frozen_paths` entry) does not alter any task brief, so the proof document
         # must bind the effective checks + frozen paths too.
@@ -5807,6 +5871,8 @@ def collect_release_gate_evidence(run: dict[str, Any], run_dir: Path, ledger: Le
                     and proof_doc.get("spec_digest") == spec_digest
                 ):
                     proof_doc_matched = True
+                    if effective_checks and proof_doc.get("checks") != json.loads(proof_row["checks_json"]):
+                        proof_ok = False
                     if proof_doc.get("verification_level", "full") != "full":
                         # An incremental proof document can never satisfy the full-suite release gate.
                         proof_ok = False
@@ -5937,22 +6003,118 @@ def _evaluate_release_gate(
             "required_review_families": decision["delivery_gate"]["required_review_families"]}
 
 
-def _check_git_overlap(project: Path, before: str, after: str) -> None:
-    names = _git(project, "diff", "--name-only", "--no-renames", "-z", before, after, "--")
-    status = _git(project, "status", "--porcelain=v1", "--no-renames", "--untracked-files=all", "-z")
-    changed = {os.path.normcase(os.fsdecode(name)) for name in names.split(b"\0") if name}
-    dirty = [os.fsdecode(entry[3:]) for entry in status.split(b"\0") if entry]
-    overlap = sorted(name for name in dirty if os.path.normcase(name) in changed)
-    if overlap:
-        raise _FileConflict(overlap)
+def _delivery_tree(project: Path, paths: list[str], *commits: str) -> str:
+    """Require the index and files to agree on ONE complete image of the affected paths."""
+    trees = {sha: _tree_entries_for_paths(project, sha, paths) for sha in commits}
+    index, unmerged = _index_entries_for_paths(project, paths)
+    tracked_dirs = {parent for name in index for parent in _path_and_ancestors(name)[:-1]}
+    regular = []
+    for rel in paths:
+        entry = index.get(rel)
+        trees = {sha: tree for sha, tree in trees.items() if _entries_equal(entry, tree[rel])}
+        if not trees or rel in unmerged or not _is_safe_repo_rel(rel):
+            raise _FileConflict([rel])
+        # A file/directory swap includes both the old file and the leaves below it.
+        # A tracked regular ancestor is checked separately and precludes those leaves.
+        if entry is None and any(p in index and index[p].mode in ("100644", "100755") for p in _path_and_ancestors(rel)[:-1]):
+            continue
+        if _has_reparse_parent(project, rel):
+            raise _FileConflict([rel])
+        path = project / rel
+        if entry is None:
+            try:
+                mode = path.lstat().st_mode
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                raise _FileConflict([rel]) from exc
+            if rel not in tracked_dirs or not stat.S_ISDIR(mode) or is_reparse_or_symlink(path):
+                raise _FileConflict([rel])
+            # Some Git versions allow read-tree to remove ignored files during a
+            # directory-to-file swap. Include ignored and staged additions explicitly.
+            children = _git(project, "--literal-pathspecs", "ls-files", "--cached", "--others", "-z", "--", rel)
+            if any(os.fsdecode(child) not in index for child in children.split(b"\0") if child):
+                raise _FileConflict([rel])
+        elif entry.mode in ("100644", "100755"):
+            try:
+                mode = path.lstat().st_mode
+            except OSError as exc:
+                raise _FileConflict([rel]) from exc
+            if not stat.S_ISREG(mode) or is_reparse_or_symlink(path):
+                raise _FileConflict([rel])
+            if sys.platform != "win32" and bool(mode & 0o111) != (entry.mode == "100755"):
+                raise _FileConflict([rel])
+            regular.append(rel)
+        elif not _worktree_entry_matches(_worktree_entry(project, rel)[1], entry):
+            raise _FileConflict([rel])
+    # Hash actual files with Git's path-specific clean filters, independent of index stat caches.
+    for chunk in _chunked(regular):
+        hashes = _git(project, "hash-object", "--", *chunk).decode("ascii").splitlines()
+        for rel, sha in zip(chunk, hashes, strict=True):
+            if index[rel].blob != sha:
+                raise _FileConflict([rel])
+    return next(iter(trees))
 
 
-def _checkout_pre_apply(project: Path, branch_ref: str, base: str) -> None:
-    # Checkout's two-tree merge preserves unrelated staged AND unstaged changes.
-    if branch_ref == "HEAD":
-        _git(project, "checkout", "--no-overwrite-ignore", "--detach", base)
-    else:
-        _git(project, "checkout", "--no-overwrite-ignore", "-B", branch_ref.removeprefix("refs/heads/"), base)
+def _move_git_tree(
+    project: Path, branch_ref: str, current: str, source: str, target: str, *,
+    on_prepared: Callable[[], None], recovering: bool, candidate: str | None = None,
+) -> dict[str, Any] | None:
+    """Reserve refs before writing files. A retry may find read-tree complete but HEAD unchanged."""
+    commands = f"update HEAD {target} {current}\n" if current != target else f"verify HEAD {current}\n"
+    if candidate:
+        commands += f"verify refs/heads/{candidate} {target}\n"
+    environment = os.environ.copy()
+    for variable in ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
+        environment.pop(variable, None)
+    with subprocess.Popen(
+        ["git", "update-ref", "--stdin"], cwd=project, env=environment,
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        creationflags=_CREATE_NO_WINDOW,
+    ) as tx:
+        assert tx.stdin is not None and tx.stdout is not None and tx.stderr is not None
+        try:
+            tx.stdin.write(f"start\n{commands}prepare\n".encode())
+            tx.stdin.flush()
+            prepared = tx.stdout.readline().strip() == b"start: ok" and tx.stdout.readline().strip() == b"prepare: ok"
+            if not prepared or _branch_ref(project) != branch_ref:
+                tx.stdin.close()
+                head = _git_revision(project)
+                if head != current or _branch_ref(project) != branch_ref:
+                    if candidate:
+                        return _moved_reply("base_moved", source, head, target)
+                    raise ValueError("Main branch or HEAD changed since apply.")
+                if candidate:
+                    tip = _git_revision(project, f"refs/heads/{candidate}")
+                    if tip != target:
+                        return _moved_reply("candidate_moved", source, tip, target)
+                raise ValueError(tx.stderr.read().decode(errors="replace")[:600] or "Could not reserve Git refs.")
+
+            names = _git(project, "diff", "--name-only", "--no-renames", "-z", source, target, "--")
+            paths = [os.fsdecode(name) for name in names.split(b"\0") if name]
+            allowed = (source, target) if recovering else (current,)
+            tree = _delivery_tree(project, paths, *allowed)
+            if tree != target:
+                # Rewriting identical bytes changes timestamp metadata that read-tree checks.
+                _git(project, "update-index", "-q", "--unmerged", "--ignore-missing", "--refresh")
+                _git(project, "read-tree", "--dry-run", "-u", "-m", tree, target)
+            on_prepared()
+            # On a failed write leave the receipt and transitional state intact. A blanket
+            # reverse update could overwrite edits made since read-tree started.
+            if tree != target:
+                _git(project, "read-tree", "-u", "-m", tree, target)
+                _delivery_tree(project, paths, target)
+            tx.stdin.write(b"commit\n")
+            tx.stdin.flush()
+            if tx.stdout.readline().strip() != b"commit: ok":
+                raise ValueError("Git could not commit the prepared release ref transaction.")
+        finally:
+            tx.stdin.close()
+
+    _delivery_tree(project, paths, target)
+    if _branch_ref(project) != branch_ref or _git_revision(project) != target or _git_revision(project, branch_ref) != target:
+        raise ValueError("Main branch or HEAD changed during Git delivery.")
+    return None
 
 
 def _moved_reply(error: str, base: str, current: str, approved_tip: str) -> dict[str, Any]:
@@ -5975,6 +6137,7 @@ def _apply_git(
     ledger: Ledger,
     *,
     expected_tip: str | None = None,
+    expected_branch_ref: str | None = None,
     override_reason: str = "",
 ) -> dict[str, Any]:
     branch = run.get("integration_branch")
@@ -6032,97 +6195,49 @@ def _apply_git(
         return result
 
     current = _git_revision(project)
-    branch_ref = _branch_ref(project)
-    reply = {"ok": True, "mode": "apply", "applied_branch": branch, "rollback_ref": base}
-    if run["applied_state"] in ("applied", "applying"):
-        previous = json.loads(receipt.read_text("utf-8"))
-        same_target = (previous.get("branch_ref") == branch_ref
-                       and previous.get("tip", previous.get("applied_commit")) == approved_tip)
-        pre_apply = previous.get("pre_apply_head") or base
-        if same_target and current == previous.get("applied_commit"):
-            _check_git_overlap(project, pre_apply, current)
-            if run["applied_state"] == "applying":
-                _audit_apply_override(ledger, run["run_id"], override_reason)
-                ledger.set_run_applied(run["run_id"], applied_state="applied", rollback_ref=pre_apply)
-            return {**reply, "rollback_ref": pre_apply, "already_applied": True}
-        if run["applied_state"] == "applied" or not same_target:
-            raise ValueError("Run already applied or its target changed. Roll it back before applying another tip.")
-    if run["applied_state"] == "rolling_back":
+    branch_ref = expected_branch_ref or _branch_ref(project)
+    state = run["applied_state"]
+    if state == "rolling_back":
         raise ValueError("A Git rollback was interrupted. Retry rollback before applying this run.")
-
-    target = approved_tip
-    if current != base:
+    already_applied = False
+    if state in ("applied", "applying"):
+        previous = json.loads(receipt.read_text("utf-8"))
+        if (not isinstance(previous, dict) or previous.get("branch_ref") != branch_ref
+                or previous.get("applied_commit") != approved_tip or previous.get("tip", approved_tip) != approved_tip
+                or previous.get("pre_apply_head", base) != run.get("rollback_ref")):
+            raise ValueError("Run already applied or its target changed. Roll it back before applying another tip.")
+        base = previous.get("pre_apply_head", base)
+        if not _is_valid_git_hex_sha(base):
+            raise ValueError("Invalid pre-apply Git commit.")
+        already_applied = current == approved_tip
+        if state == "applied" and not already_applied:
+            raise ValueError("Main branch or HEAD changed since apply.")
+    if current != base and not already_applied:
         return _moved_reply("base_moved", base, current, approved_tip)
-    _check_git_overlap(project, current, target)
-    tip = _git_revision(worktree)
-    if tip.lower() != approved_tip.lower():
-        return _moved_reply("candidate_moved", base, tip, approved_tip)
-    before = _git_revision(project)
-    if _branch_ref(project) != branch_ref or before != current:
-        return _moved_reply("base_moved", base, before, approved_tip)
-    # Reserve both refs at their expected values before touching the index or worktree.
-    # Git holds these locks until commit (or abort on EOF). Two-tree read-tree preserves
-    # unrelated index/worktree edits and rejects untracked collisions.
-    environment = os.environ.copy()
-    for variable in ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
-        environment.pop(variable, None)
-    with subprocess.Popen(
-        ["git", "update-ref", "--stdin"], cwd=project, env=environment,
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        creationflags=_CREATE_NO_WINDOW,
-    ) as tx:
-        assert tx.stdin is not None and tx.stdout is not None and tx.stderr is not None
-        try:
-            tx.stdin.write(f"start\nupdate HEAD {target} {base}\nverify refs/heads/{branch} {target}\nprepare\n".encode())
-            tx.stdin.flush()
-            if tx.stdout.readline().strip() != b"start: ok" or tx.stdout.readline().strip() != b"prepare: ok":
-                main_now, candidate_now = _git_revision(project), _git_revision(worktree)
-                if main_now != base:
-                    return _moved_reply("base_moved", base, main_now, approved_tip)
-                if candidate_now != target:
-                    return _moved_reply("candidate_moved", base, candidate_now, approved_tip)
-                raise ValueError(tx.stderr.read().decode(errors="replace")[:600])
-            if _branch_ref(project) != branch_ref:
-                return _moved_reply("base_moved", base, _git_revision(project), approved_tip)
-            if override_reason:
-                _git(project, "read-tree", "--dry-run", "-u", "-m", current, target)
+
+    def prepare() -> None:
+        if state == "applied":
+            return
+        if state != "applying":
             _write_git_diff(worktree, patch, base, approved_tip)
-            _audit_apply_override(ledger, run["run_id"], override_reason)
-            write_text_atomic(receipt, json.dumps({"branch_ref": branch_ref, "applied_commit": target,
-                                                   "pre_apply_head": current, "tip": approved_tip}))
-            ledger.set_run_applied(run["run_id"], applied_state="applying", rollback_ref=current)
-            updated_tree = False
-            try:
-                _git(project, "read-tree", "-u", "-m", current, target)
-                updated_tree = True
-                tx.stdin.write(b"commit\n")
-                tx.stdin.flush()
-                if tx.stdout.readline().strip() != b"commit: ok":
-                    raise ValueError("Git could not commit the prepared release ref transaction.")
-            except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired):
-                if _branch_ref(project) == branch_ref and _git_revision(project) == current:
-                    if updated_tree:
-                        _git(project, "read-tree", "-u", "-m", target, current)
-                    ledger.set_run_applied(run["run_id"], applied_state=run["applied_state"],
-                                           rollback_ref=run.get("rollback_ref"))
-                raise
-        finally:
-            tx.stdin.close()
-    post_ref = _branch_ref(project)
-    post_head = _git_revision(project)
-    target_ref_commit = (
-        _git(project, "rev-parse", "--verify", f"{branch_ref}^{{commit}}")
-        .decode("ascii")
-        .strip()
+        _audit_apply_override(ledger, run["run_id"], override_reason)
+        if state != "applying":
+            write_text_atomic(receipt, json.dumps({"branch_ref": branch_ref, "applied_commit": approved_tip,
+                                                   "pre_apply_head": base, "tip": approved_tip}))
+            ledger.set_run_applied(run["run_id"], applied_state="applying", rollback_ref=base)
+
+    moved = _move_git_tree(
+        _lock_root(run), branch_ref, current, base, approved_tip, candidate=branch, on_prepared=prepare,
+        recovering=state == "applying" and current == base,
     )
-    if post_ref != branch_ref or post_head != target or target_ref_commit != target:
-        raise ValueError(
-            f"Main repository branch or HEAD mismatch after apply merge "
-            f"(expected {branch_ref}@{target[:12]}, got {post_ref}@{post_head[:12]} / "
-            f"{branch_ref}@{target_ref_commit[:12]}); refusing to mark applied."
-        )
-    ledger.set_run_applied(run["run_id"], applied_state="applied", rollback_ref=current)
-    return {**reply, "rollback_ref": current}
+    if moved:
+        return moved
+    if state != "applied":
+        ledger.set_run_applied(run["run_id"], applied_state="applied", rollback_ref=base)
+    reply = {"ok": True, "mode": "apply", "applied_branch": branch, "rollback_ref": base}
+    if already_applied:
+        reply["already_applied"] = True
+    return reply
 
 
 def _apply_snapshot(
@@ -6376,7 +6491,10 @@ def apply_run_to_main(
                         return {"ok": False, "error": f"Failed to mark run applied: {exc}"}
                 gate: dict[str, Any] | None = None
                 gate_error: str | None = None
+                expected_branch_ref = None
                 try:
+                    if mode == "apply" and run.get("base_commit"):
+                        expected_branch_ref = _branch_ref(Path(run["project_root"]))
                     gate = (_evaluate_release_gate(run, run_dir, ledger) if mode == "apply"
                             else _evaluate_release_gate(run, run_dir, ledger, mode=mode))
                 except Exception as exc:
@@ -6430,7 +6548,8 @@ def apply_run_to_main(
                             expected_tip = str(gate["state_id"]).removeprefix("git:").strip()
                         if (mode == "apply" or binding_active) and expected_tip is None:
                             raise ValueError("Missing gate-approved Git integration tip.")
-                        result = _apply_git(run, run_dir, mode, ledger, expected_tip=expected_tip, override_reason=override)
+                        result = _apply_git(run, run_dir, mode, ledger, expected_tip=expected_tip,
+                                            expected_branch_ref=expected_branch_ref, override_reason=override)
                     else:
                         approved_manifest_sha256: str | None = None
                         approved_manifest_files: dict[str, dict[str, Any]] | None = None
@@ -6509,15 +6628,21 @@ def _conflict_reply(run_dir: Path, operation: str, exc: "_FileConflict") -> dict
 
 
 def _rollback_git(run: dict[str, Any], run_dir: Path, ledger: Ledger) -> dict[str, Any]:
-    project = Path(run["project_root"])
+    project = _lock_root(run)
     base = run["rollback_ref"]
     current = _git_revision(project)
     branch_ref = _branch_ref(project)
+    state = run["applied_state"]
     receipt = run_dir / "integration" / "applied-git.json"
     if receipt.exists():
         applied = json.loads(receipt.read_text("utf-8"))
-        interrupted_at_base = run["applied_state"] in ("applying", "rolling_back") and current == base
-        if branch_ref != applied["branch_ref"] or (current != applied["applied_commit"] and not interrupted_at_base):
+        if not isinstance(applied, dict):
+            raise ValueError("Invalid Git apply receipt.")
+        tip = applied["applied_commit"]
+        if (branch_ref != applied["branch_ref"] or applied.get("pre_apply_head", base) != base
+                or applied.get("tip", tip) != tip
+                or not _is_valid_git_hex_sha(tip) or not _is_valid_git_hex_sha(base)
+                or (current != tip and not (state in ("applying", "rolling_back") and current == base))):
             raise ValueError("Main branch or HEAD changed since apply.")
     else:
         # Older runs recorded only the base. Recover the applied branch/tip from its fast-forward reflog.
@@ -6525,10 +6650,16 @@ def _rollback_git(run: dict[str, Any], run_dir: Path, ledger: Ledger) -> dict[st
         if (message != f"merge {run['integration_branch']}: Fast-forward"
                 or _git_revision(project, branch_ref + "@{1}") != base):
             raise ValueError("Cannot verify the original Git apply from this branch's reflog.")
-    _check_git_overlap(project, base, current)
-    if current != base:
-        ledger.set_run_applied(run["run_id"], applied_state="rolling_back")
-        _checkout_pre_apply(project, branch_ref, base)
+        tip = current
+
+    def prepare() -> None:
+        if current != base:
+            ledger.set_run_applied(run["run_id"], applied_state="rolling_back")
+
+    _move_git_tree(
+        project, branch_ref, current, tip, base, on_prepared=prepare,
+        recovering=(state == "applying" and current == base) or (state == "rolling_back" and current == tip),
+    )
     ledger.set_run_applied(run["run_id"], applied_state="rolled_back")
     return {"ok": True, "restored_commit": base}
 
