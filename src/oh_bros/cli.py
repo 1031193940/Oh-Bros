@@ -185,6 +185,9 @@ def _print_doctor_table(report: dict) -> None:
                 status = "NO-SHELL"
             else:
                 status = "BROKEN"
+            recovered = probe.get("recovered_shell_failures") or 0
+            if recovered > 0:
+                status = f"{status} (recovered {recovered} shell err)"
             statuses.append(f"{mode}:{status}")
             if probe.get("remediation"):
                 remediation_lines.append(f"  {a['agent_id']} {mode}: {probe['remediation']}")

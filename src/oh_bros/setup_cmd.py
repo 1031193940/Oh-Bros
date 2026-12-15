@@ -1003,6 +1003,7 @@ def run_doctor(
                         "passed": v.passed, "reason": v.reason, "duration_s": v.duration_s,
                         "llm_passed": v.llm_passed, "shell_passed": v.shell_passed,
                         "sandbox_mode": v.sandbox_mode, "remediation": v.remediation,
+                        "recovered_shell_failures": v.recovered_shell_failures,
                     }
                     for k, v in r.mode_probes.items()
                 },

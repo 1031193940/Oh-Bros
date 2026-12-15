@@ -207,27 +207,32 @@ def _prepend_path_dir(env: dict[str, str], directory: Path) -> None:
 
 
 def _stabilize_windows_powershell_path(env: dict[str, str], notes: list[str]) -> None:
-    for key, value in env.items():
-        if key.upper() == "CODEX_POWERSHELL_PATH" and value.strip():
-            return
+    explicit_raw = next(
+        (value.strip() for key, value in env.items() if key.upper() == "CODEX_POWERSHELL_PATH" and value.strip()),
+        None,
+    )
+    explicit_windowsapps = explicit_raw is not None and _candidate_targets_windowsapps(Path(explicit_raw))
+    if explicit_raw is not None and not explicit_windowsapps:
+        return
     path_key = _env_key(env, "PATH")
-    if path_key is None:
-        return
-    entries = _windows_path_entries(env[path_key])
-    first_is_windowsapps = False
-    found_pwsh = False
-    for entry in entries:
-        if not _is_windows_abs_path(entry):
-            continue
-        candidate = Path(entry) / "pwsh.exe"
-        in_apps = _candidate_targets_windowsapps(candidate) or _candidate_targets_windowsapps(Path(entry))
-        present = _windowsapps_alias_present(candidate) if in_apps else _is_regular_file(candidate)
-        if present:
-            found_pwsh = True
-            first_is_windowsapps = in_apps
-            break
-    if not found_pwsh or not first_is_windowsapps:
-        return
+    entries = _windows_path_entries(env[path_key]) if path_key is not None else []
+    if not explicit_windowsapps:
+        if path_key is None:
+            return
+        first_is_windowsapps = False
+        found_pwsh = False
+        for entry in entries:
+            if not _is_windows_abs_path(entry):
+                continue
+            candidate = Path(entry) / "pwsh.exe"
+            in_apps = _candidate_targets_windowsapps(candidate) or _candidate_targets_windowsapps(Path(entry))
+            present = _windowsapps_alias_present(candidate) if in_apps else _is_regular_file(candidate)
+            if present:
+                found_pwsh = True
+                first_is_windowsapps = in_apps
+                break
+        if not found_pwsh or not first_is_windowsapps:
+            return
 
     replacement: Path | None = None
     is_pwsh = True
@@ -264,6 +269,9 @@ def _stabilize_windows_powershell_path(env: dict[str, str], notes: list[str]) ->
             if replacement is not None:
                 break
     if replacement is None:
+        if explicit_windowsapps:
+            for key in [item for item in env if item.upper() == "CODEX_POWERSHELL_PATH"]:
+                del env[key]
         return
 
     for key in [item for item in env if item.upper() == "CODEX_POWERSHELL_PATH"]:

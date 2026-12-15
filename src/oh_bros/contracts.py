@@ -229,6 +229,7 @@ class ModeProbeResult(BaseModel):
     shell_passed: bool | None = None
     sandbox_mode: str = "native"  # native | worktree_unconfined
     remediation: str = ""
+    recovered_shell_failures: int = 0
 
 
 class CredentialFingerprint(BaseModel):
@@ -471,6 +472,7 @@ class ToolBudgetObservation(BaseModel):
     wrapup_attempted: bool = False
     wrapup_completed: bool = False
     wrapup_tool_calls: int = 0
+    wrapup_failure_reason: str | None = None
     requires_budget_decision: bool = False
 
 

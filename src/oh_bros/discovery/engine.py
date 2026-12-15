@@ -899,6 +899,8 @@ class DiscoveryEngine:
 
         machine = load_yaml_file(self.paths.config_dir / "machine.yaml")
         preferences = load_yaml_file(self.paths.config_dir / "preferences.yaml")
+        disabled_raw = preferences.get("disabled_agents")
+        disabled_agents = {str(agent_id) for agent_id in disabled_raw} if isinstance(disabled_raw, list) else set()
         custom = load_yaml_file(self.paths.config_dir / "custom_agents.yaml").get("agents")
         prior_agents = self.priors.get("agents", {})
         locators = {
@@ -943,7 +945,13 @@ class DiscoveryEngine:
             )
             missing_binding = credential_binding_missing(credential_paths, env)
             bound = account != "default"
-            fetch_versions = mode != "quick" and (mode != "probe" or probe_agents is None or agent_id in probe_agents)
+            explicit_probe = probe_agents is not None and agent_id in probe_agents
+            skip_disabled = agent_id in disabled_agents and not explicit_probe
+            fetch_versions = (
+                mode != "quick"
+                and not skip_disabled
+                and (mode != "probe" or probe_agents is None or agent_id in probe_agents)
+            )
             selected = _select_best_candidate(
                 adapter,
                 candidates,
@@ -1160,6 +1168,7 @@ class DiscoveryEngine:
             if (
                 (mode == "probe" or reprobe) and binary and not missing_binding and not empty_cursor
                 and (probe_agents is None or agent_id in probe_agents)
+                and not skip_disabled
             ):
                 pending_probes.append(rec)
 
@@ -1300,6 +1309,13 @@ class DiscoveryEngine:
             rec.breaker = self.breakers.evaluate(
                 account_breaker_key(rec.vendor, rec.account_fingerprint), current_cred_fingerprint=fp,
             )
+        version = rec.version or "unknown"
+        for mode_name in ("read_only", "write"):
+            for sandbox_mode in (SANDBOX_NATIVE, SANDBOX_WORKTREE_UNCONFINED):
+                self.breakers.evaluate(
+                    mode_breaker_key(rec.agent_id, version, mode_name, sandbox_mode=sandbox_mode),
+                    current_cred_fingerprint=fp,
+                )
         statuses = {option.credential for option in rec.model_options}
         if statuses & {CredentialStatus.VERIFIED, CredentialStatus.PRESENT}:
             rec.auth_state = AuthState.VERIFIED
@@ -1354,6 +1370,10 @@ class DiscoveryEngine:
                         adapter, rec, mode, probe_dir, cwd, active, env_overrides, sandbox_mode, nonce,
                     )
                 rec.mode_probes[mode.value] = result
+                if result.passed and result.recovered_shell_failures > 0:
+                    rec.notes.append(
+                        f"Mode '{mode.value}' recovered {result.recovered_shell_failures} shell err."
+                    )
                 self._apply_probe_outcome(rec, rec.version or "unknown", mode.value, result)
         finally:
             shutil.rmtree(probe_dir)
@@ -1638,9 +1658,13 @@ class DiscoveryEngine:
             reason = f"{kind.value}: {detail}"
         else:
             reason = "shell tool did not return the fixture nonce" if shell_probe else "probe read could not be verified"
+        recovered_shell_failures = sum(
+            1 for text in recovered_failed_shells if detect_sandbox_error_signature(text)
+        )
         return ModeProbeResult(
             mode=mode, passed=passed, reason=reason, llm_passed=llm_passed, shell_passed=shell_passed,
             sandbox_mode=sandbox_mode, tool_degraded=tool_degraded, duration_s=round(time.monotonic() - watchdog.started_at, 2),
+            recovered_shell_failures=recovered_shell_failures,
         )
 
 
