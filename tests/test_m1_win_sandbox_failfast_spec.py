@@ -362,7 +362,8 @@ def test_degraded_rc0_without_successful_shell_does_not_clear_mode_breaker(
 
 def _configure_windows_codex(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     # Keep the host platform for real workspace I/O while exercising Windows fallback and argv.
-    monkeypatch.setattr(runner, "IS_WINDOWS", True)
+    # setattr on runner also forwards this flag to the host's snapshot implementation.
+    monkeypatch.setitem(vars(runner), "IS_WINDOWS", True)
     monkeypatch.setattr(codex, "sys", SimpleNamespace(platform="win32"))
     monkeypatch.delenv("OH_BROS_CODEX_FORCE_UNELEVATED", raising=False)
     codex_home = tmp_path / "codex-home"
