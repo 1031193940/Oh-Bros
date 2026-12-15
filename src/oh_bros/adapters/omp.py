@@ -193,6 +193,12 @@ class OmpAdapter(AccessAwareSessionStreamAdapter):
                 output_tokens=tokens_out,
                 cost_usd=cost_usd,
             )
+        if kind == "message_update":
+            update = obj.get("assistantMessageEvent")
+            if isinstance(update, dict) and update.get("type") in ("thinking_delta", "text_delta"):
+                delta = update.get("delta")
+                text = delta if isinstance(delta, str) else _extract_text_content(delta)
+                return NormalizedEvent(kind=str(update["type"]), text=text, raw=obj)
         if kind == "agent_end":
             return NormalizedEvent(kind="final", raw=obj)
         if kind == "error":

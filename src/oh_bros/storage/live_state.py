@@ -122,8 +122,9 @@ class LiveActivityTracker:
             "activity": "Claiming attempt", "active_tools": [], "tool_use_count": 0, "event_count": 0,
             "error_count": 0, "last_event_seq": 0, "last_event_at": None, "started_at": now, "updated_at": now,
             "elapsed_s": 0.0, "pid": None, "sandbox_mode": None, "worktree_path": None, "files_preview": [],
-            "liveness": None,
+            "liveness": None, "thinking_events": 0, "thinking_chars": 0,
         }
+        self._seen_tool_call_ids: set[str] = set()
         for key, value in self._state.items():
             if isinstance(value, str):
                 self._state[key] = redact_sensitive_text(value)
@@ -172,8 +173,27 @@ class LiveActivityTracker:
         if path and path not in preview and len(preview) < 50:
             preview.append(path)
 
+    def reset_tool_dedupe(self) -> None:
+        with self._lock:
+            self._seen_tool_call_ids.clear()
+
     def record_event(self, ev: NormalizedEvent, *, tool_name_fallback: str | None = None) -> None:
         kind = "message" if ev.kind == "final" else ev.kind
+        if kind == "thinking_delta":
+            with self._lock:
+                state = self._state
+                if state["phase"] == "finished":
+                    return
+                text = ev.text or ""
+                state["thinking_events"] = int(state.get("thinking_events") or 0) + 1
+                state["thinking_chars"] = int(state.get("thinking_chars") or 0) + len(text)
+                state["updated_at"] = utc_now_iso()
+                state["elapsed_s"] = round(monotonic() - self._start, 2)
+                if state["phase"] in {"claiming", "running"}:
+                    state["activity"] = "Thinking"
+                if monotonic() - self._last_flush >= self._throttle:
+                    self._flush()
+            return
         if kind not in {"tool_start", "tool_end", "message", "error", "warning"}:
             return
         with self._lock:
@@ -198,7 +218,11 @@ class LiveActivityTracker:
                 for match in _FILE.finditer(text):
                     self._add_file(match[0])
                 if kind == "tool_start":
-                    state["tool_use_count"] += 1
+                    raw_call_id = ev.call_id if isinstance(ev.call_id, str) and ev.call_id else None
+                    if raw_call_id is None or raw_call_id not in self._seen_tool_call_ids:
+                        if raw_call_id is not None:
+                            self._seen_tool_call_ids.add(raw_call_id)
+                        state["tool_use_count"] += 1
                     self._tools[key] = dict(call_id=call_id, name=name, detail=detail, started_at=utc_now_iso())
                     if len(self._tools) > 20:
                         del self._tools[next(iter(self._tools))]

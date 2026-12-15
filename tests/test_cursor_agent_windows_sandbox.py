@@ -2,6 +2,7 @@
 
 import io
 import json
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -73,6 +74,7 @@ def test_windows_cursor_doctor_probes(opt_in, tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(discovery.DiscoveryEngine, "discover", lambda *args, **kwargs: [record])
     _print_doctor_table(run_doctor(paths=paths, probe=True))
     table = capsys.readouterr().out
-    assert "read_only:OK, write:requires machine.yaml opt-in" in table
+    read_status = "read_only:OK(no_os_sandbox)" if sys.platform == "win32" else "read_only:OK"
+    assert f"{read_status}, write:requires machine.yaml opt-in" in table
     assert write.remediation in table
     assert all(word not in table for word in ("Defender", "WRITE_DAC", "DLL", "crash:"))

@@ -6,6 +6,7 @@ import json
 import math
 import os
 import re
+import stat
 from pathlib import Path
 from typing import Any, TypeGuard
 
@@ -22,9 +23,22 @@ from oh_bros.adapters.base import (
 from oh_bros.adapters.kimi_code import _extract_text_content
 from oh_bros.contracts import AccessMode, AgentRecord, TaskBrief
 from oh_bros.host_family import infer_model_family
+from oh_bros.storage.artifacts import write_text_atomic
 
 _VERSION_DIR = re.compile(r"(\d{4})\.(\d{1,2})\.(\d{1,2})(?:-(\d{2})-(\d{2})-(\d{2}))?-[a-fA-F0-9]+")
 _RESULT_CASES = ("success", "failure", "rejected", "permissionDenied", "spawnError", "timeout", "error")
+_FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+_TOOL_NAME_ALIASES = {
+    "read_file": "read",
+    "view_file": "read",
+    "grep_search": "grep",
+    "rg": "grep",
+    "list_dir": "glob",
+    "ls": "glob",
+    "bash": "shell",
+    "run_command": "shell",
+    "run_terminal_cmd": "shell",
+}
 
 
 def _cursor_model_effort(slug: str) -> str | None:
@@ -128,12 +142,48 @@ def _result_text(value: Any) -> str | None:
     return None
 
 
+def _canonical_tool_name(name: str | None) -> str | None:
+    if not isinstance(name, str):
+        return None
+    folded = name.strip().casefold()
+    if not folded:
+        return None
+    if folded.endswith("toolcall"):
+        folded = folded[: -len("toolcall")]
+    return _TOOL_NAME_ALIASES.get(folded, folded)
+
+
+def _function_payload(envelope: dict[str, Any], obj: dict[str, Any]) -> tuple[str | None, dict[str, Any] | None]:
+    for container in (envelope, obj):
+        if not isinstance(container, dict):
+            continue
+        function = container.get("function")
+        if isinstance(function, dict):
+            nested = function.get("function")
+            payload = nested if isinstance(nested, dict) else function
+            name = payload.get("name") or payload.get("tool_name") or payload.get("toolName")
+            if isinstance(name, str) and name.strip():
+                return name, payload
+            if payload:
+                return None, payload
+        name = container.get("tool_name") or container.get("toolName")
+        if isinstance(name, str) and name.strip():
+            return name, container
+    return None, None
+
+
 def _tool_event(obj: dict[str, Any]) -> NormalizedEvent:
     envelope = obj.get("tool_call", obj.get("toolCall", obj))
     envelope = envelope if isinstance(envelope, dict) else {}
     tool_cases = tuple(k for k in envelope if k.endswith("ToolCall"))
     case, payload = _oneof(envelope, "tool", tool_cases)
-    name = case.removesuffix("ToolCall").lower() if case else None
+    name = case.removesuffix("ToolCall") if case else None
+    if not name:
+        func_name, func_payload = _function_payload(envelope, obj)
+        if func_payload is not None:
+            payload = func_payload
+        name = func_name or name
+    name = _canonical_tool_name(name)
     call_id = next(
         (
             candidate
@@ -147,7 +197,11 @@ def _tool_event(obj: dict[str, Any]) -> NormalizedEvent:
     event = NormalizedEvent(kind="tool_start", tool_name=name, call_id=call_id, raw=obj)
     if obj.get("subtype") == "completed":
         event.kind = "tool_end"
-        result = payload.get("result") if isinstance(payload, dict) else None
+        result = None
+        for container in (payload, envelope, obj):
+            if isinstance(container, dict) and "result" in container:
+                result = container.get("result")
+                break
         if isinstance(result, dict):
             status, output = _oneof(result, "result", _RESULT_CASES)
             if status is None:
@@ -157,7 +211,45 @@ def _tool_event(obj: dict[str, Any]) -> NormalizedEvent:
                 event.exit_code = _int_value(output.get("exitCode", output.get("exit_code")))
             if event.exit_code is None and status is not None:
                 event.exit_code = 0 if status == "success" else 1
+        elif result is not None:
+            event.text = _result_text(result)
     return event
+
+
+def _thinking_delta_text(obj: dict[str, Any]) -> str | None:
+    for key in ("text", "delta", "thinking", "content"):
+        value = obj.get(key)
+        if isinstance(value, str) and value:
+            return value
+        if text := _extract_text_content(value):
+            return text
+    message = obj.get("message")
+    if isinstance(message, dict):
+        if text := _extract_text_content(message.get("content")):
+            return text
+        value = message.get("text")
+        if isinstance(value, str) and value:
+            return value
+    return None
+
+
+def _is_reparse_or_symlink(path: Path) -> bool:
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(info.st_mode):
+        return True
+    return bool(getattr(info, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _managed_cursor_config_dir(attempt_dir: Path) -> Path:
+    if re.fullmatch(r"a\d+", attempt_dir.name):
+        return attempt_dir.parent / "cursor_config"
+    parent = attempt_dir.parent
+    if attempt_dir.name == "wrapup" and re.fullmatch(r"a\d+", parent.name):
+        return parent.parent / "cursor_config"
+    return attempt_dir / "cursor_config"
 
 
 CURSOR_WRITE_OPT_IN_REQUIRED = "cursor-agent has no OS sandbox on Windows. Write access requires machine.yaml opt-in."
@@ -268,14 +360,26 @@ class CursorAgentAdapter(AccessAwareSessionStreamAdapter):
             if read_only or disable_shell_tools:
                 deny.append("Shell(*)")
             # chats/ session state lives under CURSOR_CONFIG_DIR while auth.json remains independent.
-            config_dir = (
-                attempt_dir.parent / "cursor_config"
-                if re.fullmatch(r"a\d+", attempt_dir.name)
-                else attempt_dir / "cursor_config"
-            )
+            config_dir = _managed_cursor_config_dir(attempt_dir)
+            config_file = config_dir / "cli-config.json"
+            if _is_reparse_or_symlink(config_dir) or (
+                os.path.lexists(config_file) and _is_reparse_or_symlink(config_file)
+            ):
+                raise CursorSandboxPolicyError(
+                    "Managed cursor-agent config path is a symlink or reparse point.",
+                    "Remove the redirected cursor_config directory or cli-config.json and retry.",
+                )
             config_dir.mkdir(parents=True, exist_ok=True)
-            (config_dir / "cli-config.json").write_text(
-                json.dumps({"version": 1, "permissions": {"allow": [], "deny": deny}}), encoding="utf-8",
+            if _is_reparse_or_symlink(config_dir) or (
+                os.path.lexists(config_file) and _is_reparse_or_symlink(config_file)
+            ):
+                raise CursorSandboxPolicyError(
+                    "Managed cursor-agent config path is a symlink or reparse point.",
+                    "Remove the redirected cursor_config directory or cli-config.json and retry.",
+                )
+            write_text_atomic(
+                config_file,
+                json.dumps({"version": 1, "permissions": {"allow": [], "deny": deny}}),
             )
             # auth.json uses APPDATA, ~/.cursor or XDG_CONFIG_HOME independently, so
             # isolating cli-config.json preserves the default account's login.
@@ -295,6 +399,9 @@ class CursorAgentAdapter(AccessAwareSessionStreamAdapter):
             event.kind = "session_started"
         elif kind == "tool_call" and obj.get("subtype") in ("started", "completed"):
             event = _tool_event(obj)
+        elif kind == "thinking" and obj.get("subtype") == "delta":
+            event.kind = "thinking_delta"
+            event.text = _thinking_delta_text(obj)
         elif kind == "assistant":
             message = obj.get("message")
             if isinstance(message, dict):

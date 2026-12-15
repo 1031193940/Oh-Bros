@@ -250,6 +250,16 @@ def _normalize_read_path(raw: str) -> str:
     return text
 
 
+def _cursor_function_payload(cursor_call: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    function = cursor_call.get("function")
+    if isinstance(function, Mapping):
+        nested = function.get("function")
+        return nested if isinstance(nested, Mapping) else function
+    if any(isinstance(cursor_call.get(key), str) and str(cursor_call.get(key)).strip() for key in ("tool_name", "toolName")):
+        return cursor_call
+    return None
+
+
 def _tool_name(node: Mapping[str, Any]) -> str:
     for key in ("name", "tool", "tool_name", "toolName"):
         value = node.get(key)
@@ -434,6 +444,28 @@ def _collect_read_paths(
                     seen.add(normalized)
                     out.append(normalized)
         return  # The returned file contents are data, never nested tool receipts.
+
+    function_payload = _cursor_function_payload(cursor_call) if (
+        node.get("type") == "tool_call" and isinstance(cursor_call, Mapping)
+    ) else None
+    if function_payload is not None:
+        name = str(
+            function_payload.get("name") or function_payload.get("tool_name") or function_payload.get("toolName") or ""
+        ).strip().casefold()
+        if name in {"read", "read_file", "view_file"} and node.get("subtype") == "completed" and not failed:
+            args = function_payload.get("args")
+            if not isinstance(args, Mapping):
+                args = _coerce_args(function_payload.get("arguments"))
+            result = function_payload.get("result")
+            if (isinstance(args, Mapping) and isinstance(result, Mapping)
+                    and not _has_failure_indicator(function_payload) and not _has_failure_indicator(result)
+                    and status not in _PENDING_STATUSES
+                    and (isinstance(result.get("success"), Mapping) or result.get("success") is True)):
+                path = args.get("path")
+                if isinstance(path, str) and (normalized := _normalize_read_path(path)) and normalized not in seen:
+                    seen.add(normalized)
+                    out.append(normalized)
+        return  # Function-envelope file contents are data, never nested tool receipts.
 
     # Read receipts are extracted ONLY from confirmed read tools. Execute/edit/write/delete tools
     # never leak their `locations`/`rawInput` paths into review coverage evidence.

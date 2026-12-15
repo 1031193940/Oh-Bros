@@ -804,6 +804,8 @@ class ActivityWatchdog:
     reasoning_timeout_s: float = 420.0
     started_at: float = field(default_factory=_now)
     last_event_at: float = field(default_factory=_now)
+    last_semantic_at: float = field(default_factory=_now, kw_only=True)
+    thinking_started_at: float | None = field(default=None, kw_only=True)
     in_tool_call: bool = False
     tool_started_at: float | None = None
     active_call_ids: set[str] = field(default_factory=set)
@@ -821,6 +823,8 @@ class ActivityWatchdog:
     def __post_init__(self) -> None:
         self.last_t2_at: float = self.last_event_at
         self._last_progress_at: float = self.last_event_at
+        self.last_semantic_at = self.last_event_at
+        self.thinking_started_at = None
         self.verdict: str | None = None
         self.attribution: str | None = None
         self.state: str = "active"
@@ -930,6 +934,16 @@ class ActivityWatchdog:
         self.suspect_since = None
         self.spin_started_at = None
         self.state = "active"
+        if event_type == "thinking_delta":
+            if self.thinking_started_at is None:
+                self.thinking_started_at = now
+        elif event_type in (
+            "session_started", "tool_start", "tool_end", "message", "text_delta", "final", "turn_end", "error",
+        ):
+            self.last_semantic_at = self.last_event_at
+            self.thinking_started_at = None
+        elif self.thinking_started_at is None:
+            self.last_semantic_at = self.last_event_at
         if event_type == "tool_start":
             if call_id:
                 self.active_call_ids.add(call_id)
@@ -1127,6 +1141,10 @@ class ActivityWatchdog:
             "phase": self.phase,
             "state": self.state,
             "silent_s": round(max(0.0, now - self.last_event_at), 2),
+            "semantic_silent_s": round(max(0.0, now - self.last_semantic_at), 2),
+            "thinking_elapsed_s": (
+                round(max(0.0, now - self.thinking_started_at), 2) if self.thinking_started_at is not None else 0.0
+            ),
             "tcp_established": self.last_tcp_established,
             "cpu_delta_s": round(self._last_cpu_delta_s, 4),
             "io_delta_bytes": int(self._last_io_delta_bytes),
@@ -1201,6 +1219,12 @@ class ActivityWatchdog:
             return False, ""
 
         # MODEL_WAIT (not in_tool_call or buffers_tool_start)
+        if (
+            self.thinking_started_at is not None
+            and self.reasoning_timeout_s > 0
+            and now >= self.thinking_started_at + float(self.reasoning_timeout_s)
+        ):
+            return self._trigger(now, "thinking_timeout", "agent_behavior", "idle_timeout")
         dead_reasoning_s = min(self.dead_reasoning_idle_s, self.reasoning_timeout_s)
         remote_ceiling_s = self._effective_remote_wait_ceiling()
         t2_active = self._t2_active_since_t1 and now < t2_anchor + dead_reasoning_s
