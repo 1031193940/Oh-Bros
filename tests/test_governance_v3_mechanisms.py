@@ -164,12 +164,12 @@ def _decisions(ledger: Ledger, task_id: str) -> list[dict]:
 
 def test_schema_v3_to_v4_migration_is_idempotent_and_preserves_rows(tmp_path: Path) -> None:
     db = tmp_path / "legacy.db"
-    v4_cols = {"last_failure_sig", "failure_streak", "last_counted_attempt", "continue_count", "failure_sig", "override_reason"}
     conn = sqlite3.connect(str(db))
     conn.executescript(sqlite_ledger.SCHEMA_SQL)
     for table, column, col_def in sqlite_ledger._COLUMN_MIGRATIONS:
-        if column not in v4_cols:
-            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {col_def}")
+        if column == "last_failure_sig":  # First v4 column. Only replay the v2/v3 migrations.
+            break
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {col_def}")
     conn.execute("INSERT INTO schema_meta(key, value) VALUES ('version', '3')")
     conn.execute(
         "INSERT INTO runs(run_id, project_root, objective, status, created_at, updated_at, norm_project_root) "
@@ -291,10 +291,12 @@ def test_cli_needs_decision_keeps_scope_blocks_accept_and_exec_then_resumes_afte
 
     cont = json.loads(mcp_server.oh_bros_decide(RUN, tid, _rev(tid), "continue", feedback="Keep the old signature."))
     assert cont["ok"] is True and cont["state"] == "prepared", cont
-    assert "[Feedback]" in ledger.get_task(tid)["brief_json"]
+    assert ledger.get_continue_decision_feedback(RUN, tid, _rev(tid)) == "Keep the old signature."
+    assert "Keep the old signature." not in ledger.get_task(tid)["brief_json"]
 
     res2 = execute_task(tid)
     assert res2.state == TaskState.SUCCEEDED and res2.attempt == 2
+    assert "Keep the old signature." in Path(ledger.get_task(tid)["prompt_path"]).read_text(encoding="utf-8")
     assert "cs=" not in res2.digest
     acc = json.loads(mcp_server.oh_bros_decide(RUN, tid, _rev(tid), "accept"))
     assert acc["ok"] is True and acc["state"] == "accepted", acc

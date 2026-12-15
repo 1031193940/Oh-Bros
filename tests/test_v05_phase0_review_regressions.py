@@ -985,7 +985,7 @@ def test_r2_f09_consistent_frozen_digest_across_writer_native_and_integrator(
     # ensure_baseline binds frozen_digest into the cache key.
     db = Ledger(resolve_paths().db_path)
     contract = ProjectContract(verification=VerificationConfig(baseline_required=True, frozen_paths=["tests/**"]))
-    ac = AcceptanceCriterion(id="unit", text="unit", check=f'"{sys.executable}" -c "print(1)"', mode="must_pass")
+    ac = AcceptanceCriterion(id="unit", text="unit", check=f'"{sys.executable}" -B -c "from src.app import VAL; assert VAL in (1, 2)"', mode="must_pass")
     execs = 0
     real_run = baseline_mod.run_trusted_check_command
 

@@ -196,7 +196,11 @@ def _turn(tmp_path, monkeypatch, case, *, access=READ, resume=None, mode=SANDBOX
     brief = TaskBrief(goal=LARGE if case in ("occupancy", "explicit") else "Inspect app.txt", access=access,
                       write_scope=["app.txt"] if access == WRITE else [], timeout_s=25 + 5 * len(requests),
                       session_mode="resume" if resume else "fresh", resume_session_id=resume)
-    paths, _, tid = _task(tmp_path, brief)
+    paths, ledger, tid = _task(tmp_path, brief)
+    if resume:
+        # A read-only resume needs an existing binding on this task.
+        with ledger._tx(immediate=True) as db:
+            db.execute("UPDATE tasks SET session_id = ? WHERE task_id = ?", (resume, tid))
     attempt = paths.runs_dir / "p3" / "tasks" / tid / "a1"
     prompt_in = attempt / "prompt_in"
     prompt_in.mkdir(parents=True)

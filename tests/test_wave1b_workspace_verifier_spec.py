@@ -370,7 +370,10 @@ def test_concurrent_cache_misses_share_one_sqlite_guarded_run(tmp_path, monkeypa
     monkeypatch.setattr(baseline, "run_trusted_check_command", command)
     with ThreadPoolExecutor(2) as workers:
         results = list(workers.map(lambda ledger: baseline.ensure_baseline(ledger=ledger, **baseline_args), ledgers))
-    assert results[0] == results[1] and results[0]["unit"]["exit_code"] == 0
+    assert sorted(results, key=lambda row: row["unit"]["cache_hit"]) == [
+        {"unit": {"exit_code": 0, "failed_cases": [], "excerpt": "one run", "cache_hit": hit}}
+        for hit in (False, True)
+    ]
     assert lock_observations == [1]  # one invocation, with one locked SQLite database
 
 
