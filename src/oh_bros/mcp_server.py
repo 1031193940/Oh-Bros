@@ -101,10 +101,13 @@ from oh_bros.task_ops import (
     _fit_prepare_dag_payload as _fit_prepare_dag_payload,
     _run_prepare_lock as _run_prepare_lock,
     _serialize_run_prepare as _serialize_run_prepare,
+    EXPECTED_AC_ITEM_SCHEMA as EXPECTED_AC_ITEM_SCHEMA,
+    _parse_acceptance_criteria as _parse_acceptance_criteria,
+    preference_disabled_agents as preference_disabled_agents,
+    _mission_breaker_kwargs as _mission_breaker_kwargs,
 )
 from oh_bros.contracts import (
     AccessMode,
-    AcceptanceCriterion,
     AgentRecord,
     BreakerState,
     CredentialStatus,
@@ -155,6 +158,7 @@ from oh_bros.recursion_guard import (
     _cwd_inside_worker_worktree as _cwd_inside_worker_worktree,
     check_recursion_guard as check_recursion_guard,
 )
+from oh_bros.routing.circuit_breaker import project_breakers_for_display
 from oh_bros.routing.policy import RoutingPolicy, load_routing_policy_safe, resolve_effort_for_option
 from oh_bros.routing.router import Router
 from oh_bros.routing.triage import triage_task_brief
@@ -1296,17 +1300,10 @@ def oh_bros_prepare(
         if tier_value not in (*_TIER_ORDER, "auto"):
             return _err(f"Invalid tier '{tier}'. Allowed: flagship, workhorse, fast, auto.")
 
+    ac_models, ac_err = _parse_acceptance_criteria(acceptance_criteria)
+    if ac_err is not None:
+        return _err(ac_err, expected_item_schema=EXPECTED_AC_ITEM_SCHEMA)
     try:
-        ac_models = [
-            AcceptanceCriterion(
-                id=str(item.get("id", f"AC{idx + 1}")),
-                text=str(item.get("text", "")),
-                check=item.get("check"),
-                mode=item.get("mode"),
-            )
-            for idx, item in enumerate(acceptance_criteria or [])
-            if isinstance(item, dict)
-        ]
         eff_tool_idle = (
             int(tool_idle_timeout_s)
             if tool_idle_timeout_s is not None
@@ -1594,19 +1591,37 @@ def oh_bros_prepare_dag(
     except (ValueError, TypeError) as exc:
         return _err(str(exc))
 
+    def _normalize_dag_acceptance(raw: Any, *, label: str) -> dict[str, Any] | str:
+        if isinstance(raw, (ModuleSlice, ContractStageSpec)):
+            payload = raw.model_dump(mode="json")
+        elif isinstance(raw, dict):
+            payload = dict(raw)
+        else:
+            return f"{label}: expected an object"
+        parsed, parse_err = _parse_acceptance_criteria(payload.get("acceptance_criteria"))
+        if parse_err is not None:
+            return parse_err
+        payload["acceptance_criteria"] = [item.model_dump(mode="json") for item in parsed]
+        return payload
+
+    normalized_slices: list[dict[str, Any]] = []
+    for raw in slices:
+        normalized = _normalize_dag_acceptance(raw, label="invalid_slice")
+        if isinstance(normalized, str):
+            return _err(normalized, expected_item_schema=EXPECTED_AC_ITEM_SCHEMA)
+        normalized_slices.append(normalized)
     try:
-        module_slices = [
-            raw if isinstance(raw, ModuleSlice) else ModuleSlice.model_validate(raw) for raw in slices
-        ]
+        module_slices = [ModuleSlice.model_validate(raw) for raw in normalized_slices]
     except (ValidationError, TypeError, ValueError) as exc:
         return _err(f"invalid_slice: {exc}")
     try:
         if contract_stage is None:
             stage: ContractStageSpec | None = None
-        elif isinstance(contract_stage, ContractStageSpec):
-            stage = contract_stage
         else:
-            stage = ContractStageSpec.model_validate(contract_stage)
+            normalized_stage = _normalize_dag_acceptance(contract_stage, label="invalid_contract_stage")
+            if isinstance(normalized_stage, str):
+                return _err(normalized_stage, expected_item_schema=EXPECTED_AC_ITEM_SCHEMA)
+            stage = ContractStageSpec.model_validate(normalized_stage)
     except (ValidationError, TypeError, ValueError) as exc:
         return _err(f"invalid_contract_stage: {exc}")
 
@@ -1825,7 +1840,7 @@ def _truncate_utf8(text: str, max_bytes: int) -> str:
 
 # Keys `cap_mcp_json` may shed entirely before it ever trims `pending_human_decisions`.
 _STATUS_SHEDDABLE_KEYS: frozenset[str] = frozenset(
-    {"assumptions", "tasks", "ready_tasks", "review_pending", "active_breakers"}
+    {"disabled_breakers", "assumptions", "tasks", "ready_tasks", "review_pending", "active_breakers"}
 )
 
 
@@ -1985,8 +2000,16 @@ def oh_bros_status(run_id: str | None = None) -> str:
         tasks=tasks,
         runtime_checkpoint=runtime_checkpoint,
     )
-    breakers = [b.model_dump() for b in ledger.list_breakers() if b.state.value != "closed"]
-    status_policy, _, _ = load_routing_policy_safe(paths)
+    status_policy, status_prefs, _ = load_routing_policy_safe(paths)
+    disabled_agents = preference_disabled_agents(paths)
+    if not disabled_agents:
+        raw_disabled = status_prefs.get("disabled_agents")
+        if isinstance(raw_disabled, list):
+            disabled_agents = [str(agent_id) for agent_id in raw_disabled]
+    raw_breakers = [b.model_dump(mode="json") for b in ledger.list_breakers()]
+    active_breakers, disabled_breakers = project_breakers_for_display(
+        raw_breakers, disabled_agents=disabled_agents,
+    )
     status_root = _resolve_run_project_root(run_row)
     status_contract = load_project_contract(status_root) if status_root is not None else ProjectContract()
     review_convergence = _evaluate_run_review_convergence(run_id, ledger, status_contract)
@@ -2002,7 +2025,8 @@ def oh_bros_status(run_id: str | None = None) -> str:
         run_dir,
         run=run_row,
         tasks=tasks,
-        breakers=breakers,
+        breakers=raw_breakers,
+        disabled_agents=disabled_agents,
         task_risk_meta=risk_meta_map,
         # Explicit (possibly None) so MISSION.md rendering never re-reads the checkpoint and
         # races the one-shot read above.
@@ -2107,9 +2131,14 @@ def oh_bros_status(run_id: str | None = None) -> str:
         ]
     payload["tasks"] = compact_tasks
     payload["active_breakers"] = [
-        {"key": b["key"], "state": b["state"], "kind": b["failure_kind"]}
-        for b in breakers
+        {"key": b["key"], "state": b["state"], "kind": b.get("failure_kind")}
+        for b in active_breakers
     ]
+    if disabled_breakers:
+        payload["disabled_breakers"] = [
+            {"key": b["key"], "state": b["state"], "kind": b.get("failure_kind")}
+            for b in disabled_breakers
+        ]
     if review_convergence.round_count > 0 and review_convergence.should_halt:
         payload["review_convergence"] = {
             "should_halt": True,
@@ -2757,11 +2786,13 @@ def oh_bros_report_submit(
             min_lane=submit_policy.min_lane,
             run_dir=run_dir,
         )
+        mission_breakers = _mission_breaker_kwargs(ledger, paths)
         update_mission_file(
             run_dir,
             run=run_row,
             tasks=submit_tasks,
-            breakers=[b.model_dump() for b in ledger.list_breakers()],
+            breakers=mission_breakers["breakers"],
+            disabled_agents=mission_breakers["disabled_agents"],
             task_risk_meta=submit_risk_meta,
         )
     except OSError:

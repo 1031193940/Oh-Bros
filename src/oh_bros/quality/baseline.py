@@ -39,11 +39,13 @@ from pathlib import Path
 from typing import IO
 
 from oh_bros.runtime_primitives import IS_WINDOWS, ManagedProcess, spawn_managed_process
-from oh_bros.workspace.snapshot_evidence import ENV_MANAGED_DIRS, tree_fingerprint
+from oh_bros.workspace.snapshot_evidence import ENV_MANAGED_DIRS, tree_fingerprint as _snapshot_tree_fingerprint
 from oh_bros.check_rules import resolve_check_mode
 from oh_bros.contracts import AcceptanceCriterion, ProjectContract
 from oh_bros.paths import resolve_paths
 from oh_bros.storage.sqlite_ledger import Ledger
+from oh_bros.workspace.isolation import _is_excluded, _normalize_excludes, _run_git, is_reparse_or_symlink
+from oh_bros.workspace.perforce import _run_p4, detect_p4_workspace, parse_ztag_records
 from oh_bros.workspace.hydrate import (
     ENV_SELECTION_KEYS,
     MIN_REDACT_LEN,
@@ -56,7 +58,6 @@ from oh_bros.workspace.hydrate import (
     remove_entry,
     resolve_inside,
 )
-from oh_bros.workspace.isolation import _run_git, is_reparse_or_symlink
 
 TIMEOUT_EXIT_CODE = 124
 TIMEOUT_CASE = "<timeout>"
@@ -754,11 +755,81 @@ def baseline_cache_key(
     return f"cmd@{BASELINE_CACHE_VERSION}:{digest}"
 
 
-def baseline_identity(baseline_cwd: Path, base_commit: str | None) -> tuple[str, bool]:
+def tree_fingerprint(root: Path, extra_excludes: Iterable[str] | None = None) -> str:
+    """Content fingerprint of a non-Git tree, pruning `extra_excludes` when provided."""
+    patterns = _normalize_excludes(extra_excludes)
+    if not patterns:
+        return _snapshot_tree_fingerprint(root)
+    hasher = hashlib.sha256()
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dp = Path(dirpath)
+        rel_dir = "" if dp == root else dp.relative_to(root).as_posix()
+        kept_dirs: list[str] = []
+        for name in dirnames:
+            rel = name if not rel_dir else f"{rel_dir}/{name}"
+            if name in ENV_MANAGED_DIRS or name in ("__pycache__", ".pytest_cache"):
+                continue
+            if is_reparse_or_symlink(dp / name):
+                continue
+            if _is_excluded(name, rel, patterns, is_top=(dp == root)):
+                continue
+            kept_dirs.append(name)
+        dirnames[:] = sorted(kept_dirs)
+        for filename in sorted(filenames):
+            full = dp / filename
+            rel = filename if not rel_dir else f"{rel_dir}/{filename}"
+            if is_reparse_or_symlink(full) or filename.endswith((".pyc", ".pyo")):
+                continue
+            if _is_excluded(filename, rel, patterns, is_top=(dp == root)):
+                continue
+            try:
+                digest = hashlib.sha256(full.read_bytes()).hexdigest()
+            except OSError:
+                digest = "<unreadable>"
+            hasher.update(rel.encode("utf-8"))
+            hasher.update(b"\0" + digest.encode("ascii") + b"\n")
+    return hasher.hexdigest()[:24]
+
+
+def _p4_have_change_token(baseline_cwd: Path) -> str | None:
+    """O(1) P4 identity: `p4:<client>@<have/change>` without walking the tree."""
+    try:
+        info = detect_p4_workspace(baseline_cwd)
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if not info.is_p4:
+        return None
+    client = (info.client_name or "").strip()
+    if not client:
+        return None
+    change = ""
+    try:
+        changes = _run_p4(baseline_cwd, ["-d", str(baseline_cwd), "-ztag", "changes", "-m1"], timeout=3.0)
+        records = parse_ztag_records(changes.stdout or "")
+        if records:
+            change = str(records[0].get("change") or "").strip()
+        if not change:
+            counter = _run_p4(baseline_cwd, ["-d", str(baseline_cwd), "counter", "change"], timeout=3.0)
+            change = (counter.stdout or "").strip().split()[-1] if (counter.stdout or "").strip() else ""
+    except (FileNotFoundError, OSError, TimeoutError, ValueError, subprocess.TimeoutExpired):
+        return None
+    if not change:
+        change = "0"
+    return f"p4:{client}@{change}"
+
+
+def baseline_identity(
+    baseline_cwd: Path,
+    base_commit: str | None,
+    extra_excludes: Iterable[str] | None = None,
+) -> tuple[str, bool]:
     """`(cache identity, pristine)`. A Git tree is pristine only if HEAD is `base_commit` and its content
     (staged + unstaged, ignoring EOL-only phantoms) is identical to it."""
     if not base_commit:
-        return f"non-git:{tree_fingerprint(baseline_cwd)}", True
+        p4_token = _p4_have_change_token(baseline_cwd)
+        if p4_token:
+            return p4_token, True
+        return f"non-git:{tree_fingerprint(baseline_cwd, extra_excludes=extra_excludes)}", True
     head = _run_git(baseline_cwd, ["rev-parse", "HEAD"])
     if head.returncode != 0 or head.stdout.strip() != base_commit:
         return base_commit, False
@@ -814,7 +885,9 @@ def ensure_baseline(
     # whether the tree is pristine (i.e. whether a *missing* cache entry may be computed) or to fingerprint a
     # non-Git tree. Pure ledger lookups on an explicit commit must not pay for it.
     if runnable or not base_commit:
-        commit_key, pristine = baseline_identity(baseline_cwd, base_commit)
+        commit_key, pristine = baseline_identity(
+            baseline_cwd, base_commit, extra_excludes=contract.snapshot_exclude,
+        )
     else:
         commit_key, pristine = str(base_commit), False
 

@@ -26,7 +26,7 @@ from pydantic import StrictInt, ValidationError
 from oh_bros import native_verify
 from oh_bros.check_rules import compute_ready_task_ids
 from oh_bros.contracts import (
-    TOOL_BUDGET_FIELDS, AccessMode, AgentRecord, CredentialStatus, DecisionKind, FailureKind, ModeProbeResult, ModelOption, ModelTier, RiskLevel,
+    TOOL_BUDGET_FIELDS, AccessMode, AcceptanceCriterion, AgentRecord, CredentialStatus, DecisionKind, FailureKind, ModeProbeResult, ModelOption, ModelTier, RiskLevel,
     TaskBrief, TaskRole, TaskState,
 )
 from oh_bros.discovery.engine import DiscoveryEngine, quick_credential_cache_digest
@@ -36,7 +36,7 @@ from oh_bros.quality.handoff import build_reroute_handoff
 from oh_bros.quality.verifier import merge_effective_checks
 from oh_bros.recursion_guard import _check_recursion_guard
 from oh_bros.routing import circuit_breaker as _cb
-from oh_bros.routing.circuit_breaker import CircuitBreakerManager, liveness_breaker_key
+from oh_bros.routing.circuit_breaker import CircuitBreakerManager, liveness_breaker_key, project_breakers_for_display
 from oh_bros.routing.lanes import select_lane
 from oh_bros.routing.policy import EFFORT_RANK, RoutingPolicy, load_routing_policy_safe, resolve_effort_for_option
 from oh_bros.routing.router import Router
@@ -136,6 +136,83 @@ def _json_bytes(obj: Any) -> int:
 
 def _err(message: str, **extra: Any) -> str:
     return cap_mcp_json({"ok": False, "error": message, **extra})
+
+
+EXPECTED_AC_ITEM_SCHEMA: dict[str, str] = {
+    "id": "AC1",
+    "text": "Describe the expected outcome.",
+    "check": "<executable verification command>",
+    "mode": "must_pass",
+    "kind": "behavioral",
+}
+_AC_ALLOWED_KEYS = frozenset({"id", "text", "check", "mode", "kind"})
+_AC_ALIAS_KEYS = frozenset({"verify", "verify_cmd", "cmd", "command"})
+
+
+def _ac_schema_guidance(detail: str) -> str:
+    return (
+        f"{detail} Each acceptance_criteria item must use keys `id`, `text`, `check`, `mode`, `kind`. "
+        "Put the executable command in `check` (aliases `verify`/`verify_cmd`/`cmd`/`command` are rejected). "
+        f"expected_item_schema={EXPECTED_AC_ITEM_SCHEMA}"
+    )
+
+
+def _parse_acceptance_criteria(raw: Any) -> tuple[list[AcceptanceCriterion], str | None]:
+    """Strict-with-guidance parser shared by `oh_bros_prepare` and `oh_bros_prepare_dag`."""
+    if raw is None:
+        return [], None
+    if not isinstance(raw, list):
+        return [], _ac_schema_guidance("acceptance_criteria must be a list of objects.")
+    parsed: list[AcceptanceCriterion] = []
+    for idx, item in enumerate(raw):
+        if isinstance(item, AcceptanceCriterion):
+            parsed.append(item)
+            continue
+        if not isinstance(item, dict):
+            return [], _ac_schema_guidance(f"acceptance_criteria[{idx}] must be an object.")
+        unknown = sorted(str(key) for key in item if key not in _AC_ALLOWED_KEYS)
+        if unknown:
+            aliases = [key for key in unknown if key in _AC_ALIAS_KEYS]
+            extra = f" Unknown keys: {unknown}."
+            if aliases:
+                extra += (
+                    " Aliases `verify`/`verify_cmd`/`cmd`/`command` are not accepted; "
+                    "put the executable command in `check`."
+                )
+            return [], _ac_schema_guidance(f"acceptance_criteria[{idx}] has invalid schema.{extra}")
+        try:
+            parsed.append(AcceptanceCriterion(
+                id=str(item.get("id", f"AC{idx + 1}")),
+                text=str(item.get("text", "")),
+                check=item.get("check"),
+                mode=item.get("mode"),
+                kind=item.get("kind"),
+            ))
+        except ValidationError as exc:
+            return [], _ac_schema_guidance(f"acceptance_criteria[{idx}] is invalid: {exc}")
+    return parsed, None
+
+
+def preference_disabled_agents(paths: OhBrosPaths) -> list[str]:
+    try:
+        raw = load_yaml_file(paths.config_dir / "preferences.yaml").get("disabled_agents")
+    except Exception:
+        return []
+    if not isinstance(raw, list):
+        return []
+    return [str(agent_id) for agent_id in raw]
+
+
+def _mission_breaker_kwargs(ledger: Ledger, paths: OhBrosPaths) -> dict[str, Any]:
+    disabled = preference_disabled_agents(paths)
+    records = [breaker.model_dump(mode="json") for breaker in ledger.list_breakers()]
+    active, informational = project_breakers_for_display(records, disabled_agents=disabled)
+    return {
+        "breakers": [*active, *informational],
+        "disabled_agents": disabled,
+        "active_breakers": active,
+        "disabled_breakers": informational,
+    }
 
 
 def _supported_kwargs(fn: Callable[..., Any], **kwargs: Any) -> dict[str, Any]:
@@ -1510,8 +1587,15 @@ def prepare_task_operation(
             except ValueError as exc:
                 return _err(str(exc))
             if not any((ac.check or "").strip() for ac in merged_checks):
-                return _err("missing_verification_checks",
-                            detail="Write tasks require at least one executable verification check.")
+                return _err(
+                    "missing_verification_checks",
+                    detail=(
+                        "Write tasks require at least one executable verification check. "
+                        "Put the executable command in `check` on an acceptance_criteria item "
+                        "with keys `id`, `text`, `check`, `mode`, `kind`."
+                    ),
+                    expected_item_schema=EXPECTED_AC_ITEM_SCHEMA,
+                )
 
     review_info: dict[str, Any] = {}
     if role_enum == TaskRole.VERIFY_REVIEW and review_target:
@@ -1843,13 +1927,14 @@ def prepare_task_operation(
                 run_dir=paths.runs_dir / run_id,
             )
             risk_meta_map[str(task_row["task_id"])] = whitebox_meta
-            active_breakers = [b.model_dump() for b in ledger.list_breakers() if b.state.value != "closed"]
+            mission_breakers = _mission_breaker_kwargs(ledger, paths)
             update_mission_file(
                 paths.runs_dir / run_id,
                 run=run_row_now,
                 tasks=all_tasks,
-                breakers=active_breakers,
+                breakers=mission_breakers["breakers"],
                 task_risk_meta=risk_meta_map,
+                disabled_agents=mission_breakers["disabled_agents"],
             )
         except OSError:
             pass
@@ -3225,11 +3310,13 @@ def decide_task_operation(
         try:
             run_after = ledger.get_run(run_id) or run_row
             if run_after is not None:
+                mission_breakers = _mission_breaker_kwargs(ledger, paths)
                 update_mission_file(
                     paths.runs_dir / run_id,
                     run=run_after,
                     tasks=ledger.list_tasks(run_id),
-                    breakers=[b.model_dump() for b in ledger.list_breakers()],
+                    breakers=mission_breakers["breakers"],
+                    disabled_agents=mission_breakers["disabled_agents"],
                 )
         except (OSError, KeyError, TypeError, ValueError):
             pass

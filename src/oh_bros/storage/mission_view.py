@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
 from oh_bros import ports
 from oh_bros.contracts import AccessMode, RiskLevel, TaskBrief
+from oh_bros.paths import load_yaml_file, resolve_paths
 from oh_bros.quality.verifier import merge_effective_checks
+from oh_bros.routing.circuit_breaker import project_breakers_for_display
 from oh_bros.routing.lanes import ProcessLane, select_lane
 from oh_bros.routing.triage import triage_task_brief
 from oh_bros.storage.checkpoint import load_runtime_checkpoint_readonly
@@ -904,6 +906,24 @@ def _format_projection_task(question: Mapping[str, Any], limit: int | None = 300
     return f"- [`{tid}`] {text}"
 
 
+def _preference_disabled_agents() -> list[str]:
+    try:
+        raw = load_yaml_file(resolve_paths().config_dir / "preferences.yaml").get("disabled_agents")
+    except Exception:
+        return []
+    if not isinstance(raw, list):
+        return []
+    return [str(agent_id) for agent_id in raw]
+
+
+def _format_breaker_alert(breaker: Mapping[str, Any]) -> str:
+    rem = f" — Action: `{breaker['remediation']}`" if breaker.get("remediation") else ""
+    return (
+        f"- **`{breaker['key']}`**: `{breaker['state']}` (`{breaker.get('failure_kind')}`): "
+        f"{breaker.get('reason')}{rem}"
+    )
+
+
 def render_mission_markdown(
     *,
     run: dict[str, Any],
@@ -911,6 +931,7 @@ def render_mission_markdown(
     breakers: list[dict[str, Any]] | None = None,
     task_risk_meta: dict[str, dict[str, Any]] | None = None,
     runtime_checkpoint: dict[str, Any] | None = None,
+    disabled_agents: Iterable[str] | None = None,
 ) -> str:
     lines: list[str] = [
         f"# Oh-Bros Mission: `{run['run_id']}`",
@@ -1057,14 +1078,20 @@ def render_mission_markdown(
             lines.append(_format_projection_task(question, None))
 
     if breakers:
-        open_b = [b for b in breakers if b.get("state") != "closed"]
-        if open_b:
+        active_b, disabled_b = project_breakers_for_display(
+            breakers, disabled_agents=disabled_agents or (),
+        )
+        if active_b or disabled_b:
             lines.extend(["", "## 4. Active Agent Alerts / Circuit Breakers", ""])
-            for b in open_b:
-                rem = f" — Action: `{b['remediation']}`" if b.get("remediation") else ""
-                lines.append(
-                    f"- **`{b['key']}`**: `{b['state']}` (`{b.get('failure_kind')}`): {b.get('reason')}{rem}"
-                )
+            if active_b:
+                for breaker in active_b:
+                    lines.append(_format_breaker_alert(breaker))
+            else:
+                lines.append("- *(none)*")
+            if disabled_b:
+                lines.extend(["", "### Disabled Agents (Informational)", ""])
+                for breaker in disabled_b:
+                    lines.append(_format_breaker_alert(breaker))
 
     return "\n".join(lines) + "\n"
 
@@ -1080,6 +1107,7 @@ def update_mission_file(
     breakers: list[dict[str, Any]] | None = None,
     task_risk_meta: dict[str, dict[str, Any]] | None = None,
     runtime_checkpoint: Any = _UNSET,
+    disabled_agents: Iterable[str] | None = None,
 ) -> Path:
     """Write MISSION.md, reading `runtime_state.json` only when the caller did not supply it.
 
@@ -1095,6 +1123,7 @@ def update_mission_file(
         breakers=breakers,
         task_risk_meta=task_risk_meta,
         runtime_checkpoint=checkpoint if isinstance(checkpoint, dict) else None,
+        disabled_agents=disabled_agents,
     )
     return write_text_atomic(run_dir / "MISSION.md", content)
 
@@ -1107,7 +1136,10 @@ def _refresh_mission_view(
         tasks, ledger=ledger, project_root=project_root, contract=contract,
         min_lane=min_lane, run_dir=run_dir,
     )
-    update_mission_file(run_dir, run=run, tasks=tasks, breakers=breakers, task_risk_meta=meta)
+    update_mission_file(
+        run_dir, run=run, tasks=tasks, breakers=breakers, task_risk_meta=meta,
+        disabled_agents=_preference_disabled_agents(),
+    )
 
 
 ports.refresh_mission_view = _refresh_mission_view

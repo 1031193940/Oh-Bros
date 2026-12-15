@@ -23,6 +23,7 @@ ARTIFACT_PAGE_JSON_BYTES = ARTIFACT_MAX_BYTES
 # List-valued keys that may be progressively trimmed to honour the byte cap. `assumptions` is
 # first: non-blocking reversible assumptions must be shed before tasks/decisions are touched.
 _TRIMMABLE_KEYS = (
+    "disabled_breakers",
     "assumptions",
     "agents",
     "tasks",

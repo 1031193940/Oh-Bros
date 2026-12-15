@@ -144,7 +144,7 @@ def _matches_scope(pattern: str, path: str) -> bool:
 
 
 def _has_effective_checks(brief: TaskBrief, contract: ProjectContract | None) -> bool:
-    if brief.acceptance_criteria:
+    if any((ac.check or "").strip() for ac in brief.acceptance_criteria):
         return True
     if contract is None:
         return False
